@@ -1812,7 +1812,7 @@ impl GraphCtx {
         let (_pc, next_pc) = pc_span;
         if self.inline_depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
             || !self.vstack.is_empty()
-            || matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            || self.in_inline_ctor()
             || self.inline_stack.contains(&target_cell.addr())
         {
             return Ok(InlineOutcome::NotInlined);
@@ -1852,9 +1852,7 @@ impl GraphCtx {
         let this_val = self.reg_val(this_reg);
         let raw_args: Vec<ValueId> = (0..argc).map(|i| self.state[args_start + i]).collect();
         let raw_arg_tys: Vec<TypeSet> = (0..argc).map(|i| self.state_ty[args_start + i]).collect();
-        let fref = self.consts.intern(target_cell);
-        self.b
-            .emit_void(Op::GuardFunction(callee_val, fref), Some(call_fs));
+        let fref = self.emit_guard_fn(callee_val, target_cell, call_fs);
 
         let ret_opt = self.emit_inlined_callee_body(
             callee,
@@ -1890,7 +1888,7 @@ impl GraphCtx {
         let (_pc, next_pc) = pc_span;
         if self.inline_depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
             || !self.vstack.is_empty()
-            || matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            || self.in_inline_ctor()
         {
             return Ok(InlineOutcome::NotInlined);
         }
@@ -1987,13 +1985,7 @@ impl GraphCtx {
                 .b
                 .emit_val(Op::CmpTaggedIdentity(callee_val, exp), None);
             let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
-            self.b.terminate(Terminator::Branch {
-                cond,
-                then_target: hit_bb,
-                then_args: Vec::new(),
-                else_target: miss_bb,
-                else_args: Vec::new(),
-            });
+            self.b.br(cond, hit_bb, miss_bb);
             self.b.switch_to_block(hit_bb);
             if let Some((ret_val, ret_ty)) = self.emit_inlined_callee_body(
                 callee,
@@ -2140,29 +2132,14 @@ impl GraphCtx {
                     let cond = self.b.emit_val(Op::TestShape(this_val, sref), None);
                     let miss_bb = self.b.create_block();
                     if all_same_validity {
-                        self.b.terminate(Terminator::Branch {
-                            cond,
-                            then_target: group_hit_bb,
-                            then_args: Vec::new(),
-                            else_target: miss_bb,
-                            else_args: Vec::new(),
-                        });
+                        self.b.br(cond, group_hit_bb, miss_bb);
                     } else {
                         let arm_bb = self.b.create_block();
-                        self.b.terminate(Terminator::Branch {
-                            cond,
-                            then_target: arm_bb,
-                            then_args: Vec::new(),
-                            else_target: miss_bb,
-                            else_args: Vec::new(),
-                        });
+                        self.b.br(cond, arm_bb, miss_bb);
                         self.b.switch_to_block(arm_bb);
                         let vref = self.consts.intern(entry.validity);
                         self.b.emit_void(Op::GuardValidity(vref), Some(get_fs));
-                        self.b.terminate(Terminator::Jump {
-                            target: group_hit_bb,
-                            args: Vec::new(),
-                        });
+                        self.b.jmp(group_hit_bb);
                     }
                     self.b.switch_to_block(miss_bb);
                     next_miss_bb = miss_bb;
@@ -2200,13 +2177,7 @@ impl GraphCtx {
                 let sref = self.consts.intern(entry.shape);
                 let cond = self.b.emit_val(Op::TestShape(this_val, sref), None);
                 let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
-                self.b.terminate(Terminator::Branch {
-                    cond,
-                    then_target: hit_bb,
-                    then_args: Vec::new(),
-                    else_target: miss_bb,
-                    else_args: Vec::new(),
-                });
+                self.b.br(cond, hit_bb, miss_bb);
                 self.b.switch_to_block(hit_bb);
 
                 let (vref, href) = (
@@ -2268,7 +2239,7 @@ impl GraphCtx {
         let argc = raw_args.len();
         let can_inline = self.inline_depth < MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
             && self.vstack.is_empty()
-            && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            && !self.in_inline_ctor()
             && !self.inline_stack.contains(&fn_cell.addr())
             && self.snap.self_fn != Some(fn_cell)
             && self
@@ -2289,9 +2260,7 @@ impl GraphCtx {
                 });
 
         if can_inline && let Some(callee) = self.snap.inline_callees.remove(&fn_cell.addr()) {
-            let fref = self.consts.intern(fn_cell);
-            self.b
-                .emit_void(Op::GuardFunction(loaded_fn, fref), Some(get_fs));
+            let fref = self.emit_guard_fn(loaded_fn, fn_cell, get_fs);
             if let Some((ret_val, ret_ty)) = self.emit_inlined_callee_body(
                 callee,
                 fn_cell,
@@ -2482,7 +2451,7 @@ impl GraphCtx {
         }
         let (_pc, next_pc) = pc_span;
         let caller_after_fs = if has_tail {
-            if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            if self.in_inline_ctor() {
                 self.snap
                     .inline_ctors
                     .insert(target_cell.addr(), CtorSnap::Ready(ctor));
@@ -2501,9 +2470,7 @@ impl GraphCtx {
 
         let (args_start, argc) = arg_span;
         let callee_val = self.reg_val(func);
-        let fref = self.consts.intern(target_cell);
-        self.b
-            .emit_void(Op::GuardFunction(callee_val, fref), Some(fs));
+        self.emit_guard_fn(callee_val, target_cell, fs);
 
         // Guard `Ctor.prototype === expected_proto` and every derived constructor's `[[Prototype]]`
         // link (via its shape) so `Object.setPrototypeOf(Derived, ...)` deoptimizes cleanly.
@@ -2753,7 +2720,7 @@ impl GraphCtx {
     /// Transitions an active inlined constructor stage from `InlineFrame::Ctor` into
     /// `InlineFrame::Call { is_construct: true }` upon reaching its post-init `tail_call_pc`.
     pub(super) fn maybe_activate_ctor_tail_frame(&mut self, pc: u32) {
-        if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+        if !self.in_inline_ctor() {
             return;
         }
         let Some(chain) = self.ctor_chain.as_ref() else {

@@ -86,29 +86,10 @@ impl PropertyKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
-pub(crate) enum FieldRepr {
-    None,
-    Int32,
-    Number,
-    Any,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
-pub(crate) enum Constness {
-    Const,
-    Mutable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
 pub(crate) struct PropertyDetails {
     pub(crate) location: SlotLocation,
     pub(crate) attributes: SlotAttributes,
     pub(crate) kind: PropertyKind,
-    pub(crate) repr: FieldRepr,
-    pub(crate) constness: Constness,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1173,8 +1154,6 @@ impl ShapeCell {
                 ),
                 attributes,
                 kind,
-                repr: FieldRepr::None,
-                constness: Constness::Const,
             },
         };
         let parent_root = TempRoot::new(shape);

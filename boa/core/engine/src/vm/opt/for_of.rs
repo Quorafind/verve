@@ -467,19 +467,10 @@ impl GraphCtx {
             let sref = self.consts.intern(shape);
             let cond = self.b.emit_val(Op::TestShape(src_val, sref), None);
             let miss_bb = self.b.create_block();
-            self.b.terminate(Terminator::Branch {
-                cond,
-                then_target: arr_hit_bb,
-                then_args: Vec::new(),
-                else_target: miss_bb,
-                else_args: Vec::new(),
-            });
+            self.b.br(cond, arr_hit_bb, miss_bb);
             self.b.switch_to_block(miss_bb);
         }
-        self.b.terminate(Terminator::Jump {
-            target: gen_bb,
-            args: Vec::new(),
-        });
+        self.b.jmp(gen_bb);
 
         self.b.switch_to_block(arr_hit_bb);
         self.b.emit_void(
@@ -546,13 +537,7 @@ impl GraphCtx {
             self.b.create_block(),
             self.b.create_block(),
         );
-        self.b.terminate(Terminator::Branch {
-            cond: is_arr_mode,
-            then_target: arr_bb,
-            then_args: Vec::new(),
-            else_target: gen_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_arr_mode, arr_bb, gen_bb);
 
         // Exhausted exit shared by both modes: clear virtual slots and jump past `iterator_close`.
         self.b.switch_to_block(done_bb);
@@ -581,13 +566,7 @@ impl GraphCtx {
             .b
             .emit_val(Op::CmpI32(IntCmp::Ult, idx_i32, len_i32), None);
         let step_bb = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: in_bounds,
-            then_target: step_bb,
-            then_args: Vec::new(),
-            else_target: done_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(in_bounds, step_bb, done_bb);
 
         self.b.switch_to_block(step_bb);
         // `emit_guard_standard_array_shape` in `arr_bb` already proved `arr` has one of the 7
@@ -652,13 +631,7 @@ impl GraphCtx {
         let hole = self.c_val(ConstVal::Hole);
         let is_done = self.b.emit_val(Op::CmpTaggedIdentity(gen_val, hole), None);
         let gen_body_bb = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_done,
-            then_target: done_bb,
-            then_args: Vec::new(),
-            else_target: gen_body_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_done, done_bb, gen_body_bb);
 
         self.b.switch_to_block(gen_body_bb);
         let mut gen_body_state = self.state.clone();
@@ -724,13 +697,7 @@ impl GraphCtx {
             self.b.create_block(),
             self.b.create_block(),
         );
-        self.b.terminate(Terminator::Branch {
-            cond: need_deopt,
-            then_target: deopt_bb,
-            then_args: Vec::new(),
-            else_target: check_done_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(need_deopt, deopt_bb, check_done_bb);
 
         self.b.switch_to_block(deopt_bb);
         self.b.terminate(Terminator::Deopt {
@@ -741,13 +708,7 @@ impl GraphCtx {
         self.b.switch_to_block(check_done_bb);
         let hole = self.c_val(ConstVal::Hole);
         let is_done = self.b.emit_val(Op::CmpTaggedIdentity(gen_val, hole), None);
-        self.b.terminate(Terminator::Branch {
-            cond: is_done,
-            then_target: done_bb,
-            then_args: Vec::new(),
-            else_target: body_jump_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_done, done_bb, body_jump_bb);
 
         self.b.switch_to_block(done_bb);
         let mut exit_state = self.state.clone();
@@ -801,13 +762,7 @@ impl GraphCtx {
             let sref = self.consts.intern(shape);
             let cond = self.b.emit_val(Op::TestShape(arr, sref), None);
             let miss_bb = self.b.create_block();
-            self.b.terminate(Terminator::Branch {
-                cond,
-                then_target: hit_bb,
-                then_args: Vec::new(),
-                else_target: miss_bb,
-                else_args: Vec::new(),
-            });
+            self.b.br(cond, hit_bb, miss_bb);
             self.b.switch_to_block(miss_bb);
         }
         self.b.terminate(Terminator::Deopt {

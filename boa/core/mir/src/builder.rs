@@ -124,6 +124,23 @@ impl FuncBuilder {
     pub fn terminate(&mut self, term: Terminator) {
         self.0.blocks[self.1].term = term;
     }
+    /// Terminates the current block with an argument-free jump to `target`.
+    pub fn jmp(&mut self, target: BlockId) {
+        self.terminate(Terminator::Jump {
+            target,
+            args: Vec::new(),
+        });
+    }
+    /// Terminates the current block with an argument-free conditional branch.
+    pub fn br(&mut self, cond: ValueId, then_target: BlockId, else_target: BlockId) {
+        self.terminate(Terminator::Branch {
+            cond,
+            then_target,
+            then_args: Vec::new(),
+            else_target,
+            else_args: Vec::new(),
+        });
+    }
     /// Returns the number of MIR instructions emitted into the function so far.
     #[must_use]
     pub fn inst_count(&self) -> usize {

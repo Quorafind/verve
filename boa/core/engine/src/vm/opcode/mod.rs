@@ -562,8 +562,7 @@ macro_rules! generate_opcodes {
             }
 
             #[allow(unused_parens)]
-            pub(crate) fn next_instruction(&self, pc: usize) -> (Instruction, usize) {
-                let bytes = &self.bytes;
+            pub(crate) fn next_instruction_in(bytes: &[u8], pc: usize) -> (Instruction, usize) {
                 let opcode = Opcode::decode(bytes[pc]);
 
                 match opcode {
@@ -578,6 +577,11 @@ macro_rules! generate_opcodes {
                         }
                     ),*
                 }
+            }
+
+            #[inline]
+            pub(crate) fn next_instruction(&self, pc: usize) -> (Instruction, usize) {
+                Self::next_instruction_in(&self.bytes, pc)
             }
         }
     }

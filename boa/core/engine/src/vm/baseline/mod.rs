@@ -37,7 +37,9 @@ use crate::vm::options::TierMode;
 use crate::vm::{CompletionRecord, JitOptions, JitStats, JitUnavailable};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::vm::opt::runtime::{T2SafepointTrampoline, T2Trampolines, build_runtime_table};
+use crate::vm::opt::runtime::{
+    T2SafepointTrampoline, build_runtime_table_direct, build_t2_runtime_table,
+};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use {
@@ -67,43 +69,7 @@ pub(crate) struct BaselineEngine {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     trampoline: Option<T1Trampoline>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_call_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_alloc_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_construct_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_add_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_array_push_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_set_keyed_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_regexp_bool_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_set_array_length_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_concat_slice_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_add_chain_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_string_append_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_string_append_chain_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_new_map_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_new_set_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_get_sync_iter_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_iter_step_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_reflect_get_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_in_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_instance_of_trampoline: Option<T2SafepointTrampoline>,
+    t2_trampolines: Option<Box<[T2SafepointTrampoline]>>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -158,43 +124,7 @@ impl BaselineEngine {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             trampoline: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_call_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_alloc_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_construct_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_add_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_array_push_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_set_keyed_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_regexp_bool_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_set_array_length_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_concat_slice_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_add_chain_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_string_append_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_string_append_chain_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_new_map_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_new_set_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_get_sync_iter_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_iter_step_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_reflect_get_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_in_trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_instance_of_trampoline: None,
+            t2_trampolines: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_runtime_table: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -311,155 +241,19 @@ impl BaselineEngine {
         if let Some(table) = &self.t2_runtime_table {
             return table.as_ptr() as usize;
         }
-        let tramps = self.ensure_t2_trampolines();
-        let boxed = Box::new(build_runtime_table(tramps));
+        let table = if self.unavailable.is_some() {
+            build_runtime_table_direct()
+        } else if let Ok((tramps, table)) = build_t2_runtime_table(&self.trampoline_live) {
+            self.t2_trampolines = Some(tramps);
+            table
+        } else {
+            self.unavailable = Some(JitUnavailable::NoExecutableMemory);
+            build_runtime_table_direct()
+        };
+        let boxed = Box::new(table);
         let ptr = boxed.as_ptr() as usize;
         self.t2_runtime_table = Some(boxed);
         ptr
-    }
-
-    /// Ensures all shared T2 safepoint trampolines are compiled and returns their pointers.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub(crate) fn ensure_t2_trampolines(&mut self) -> T2Trampolines {
-        if self.unavailable.is_some() {
-            return T2Trampolines::null();
-        }
-        let ensure = |slot: &mut Option<T2SafepointTrampoline>,
-                      live: &Rc<LiveCode>,
-                      build: fn(
-            &Rc<LiveCode>,
-        )
-            -> Result<T2SafepointTrampoline, boa_masm::exec::ExecError>,
-                      unavailable: &mut Option<JitUnavailable>|
-         -> *const u8 {
-            if slot.is_none() {
-                let Ok(t) = build(live) else {
-                    *unavailable = Some(JitUnavailable::NoExecutableMemory);
-                    return core::ptr::null();
-                };
-                *slot = Some(t);
-            }
-            slot.as_ref()
-                .map_or(core::ptr::null(), T2SafepointTrampoline::entry_ptr)
-        };
-        let live = &self.trampoline_live;
-        let unavail = &mut self.unavailable;
-        T2Trampolines {
-            call: ensure(
-                &mut self.t2_call_trampoline,
-                live,
-                T2SafepointTrampoline::new_call_generic,
-                unavail,
-            ),
-            alloc: ensure(
-                &mut self.t2_alloc_trampoline,
-                live,
-                T2SafepointTrampoline::new_alloc_slow,
-                unavail,
-            ),
-            construct: ensure(
-                &mut self.t2_construct_trampoline,
-                live,
-                T2SafepointTrampoline::new_construct_generic,
-                unavail,
-            ),
-            add: ensure(
-                &mut self.t2_add_trampoline,
-                live,
-                T2SafepointTrampoline::new_add_generic,
-                unavail,
-            ),
-            array_push: ensure(
-                &mut self.t2_array_push_trampoline,
-                live,
-                T2SafepointTrampoline::new_array_push_slow,
-                unavail,
-            ),
-            set_keyed: ensure(
-                &mut self.t2_set_keyed_trampoline,
-                live,
-                T2SafepointTrampoline::new_set_keyed_generic,
-                unavail,
-            ),
-            regexp_exec_bool: ensure(
-                &mut self.t2_regexp_bool_trampoline,
-                live,
-                T2SafepointTrampoline::new_regexp_exec_bool,
-                unavail,
-            ),
-            set_array_length: ensure(
-                &mut self.t2_set_array_length_trampoline,
-                live,
-                T2SafepointTrampoline::new_set_array_length,
-                unavail,
-            ),
-            concat_slice: ensure(
-                &mut self.t2_concat_slice_trampoline,
-                live,
-                T2SafepointTrampoline::new_concat_slice,
-                unavail,
-            ),
-            add_chain: ensure(
-                &mut self.t2_add_chain_trampoline,
-                live,
-                T2SafepointTrampoline::new_add_chain,
-                unavail,
-            ),
-            string_append_owned: ensure(
-                &mut self.t2_string_append_trampoline,
-                live,
-                T2SafepointTrampoline::new_string_append_owned,
-                unavail,
-            ),
-            string_append_chain: ensure(
-                &mut self.t2_string_append_chain_trampoline,
-                live,
-                T2SafepointTrampoline::new_string_append_chain,
-                unavail,
-            ),
-            new_map: ensure(
-                &mut self.t2_new_map_trampoline,
-                live,
-                T2SafepointTrampoline::new_map,
-                unavail,
-            ),
-            new_set: ensure(
-                &mut self.t2_new_set_trampoline,
-                live,
-                T2SafepointTrampoline::new_set,
-                unavail,
-            ),
-            get_sync_iter: ensure(
-                &mut self.t2_get_sync_iter_trampoline,
-                live,
-                T2SafepointTrampoline::new_get_sync_iter,
-                unavail,
-            ),
-            iter_step: ensure(
-                &mut self.t2_iter_step_trampoline,
-                live,
-                T2SafepointTrampoline::new_iter_step,
-                unavail,
-            ),
-            reflect_get: ensure(
-                &mut self.t2_reflect_get_trampoline,
-                live,
-                T2SafepointTrampoline::new_reflect_get,
-                unavail,
-            ),
-            in_op: ensure(
-                &mut self.t2_in_trampoline,
-                live,
-                T2SafepointTrampoline::new_in,
-                unavail,
-            ),
-            instance_of: ensure(
-                &mut self.t2_instance_of_trampoline,
-                live,
-                T2SafepointTrampoline::new_instance_of,
-                unavail,
-            ),
-        }
     }
 
     /// Ensures the single shared entry/exit trampoline is compiled.

@@ -474,9 +474,10 @@ fn compile_and_install_t2(
     };
     let build_us = start.elapsed().as_micros();
     let mir_insts = built.func.insts.len();
-    let env_is_top_ctx = built.env_stack_idx.is_some()
-        && !built.uses_env_chain
-        && built.global_env_len.is_none()
+    let mut meta = built.meta;
+    let env_is_top_ctx = meta.env_stack_idx.is_some()
+        && !meta.flags.has(OptMetaFlags::USES_ENV_CHAIN)
+        && meta.global_env_len.is_none()
         && built.expected_fn.is_none()
         && !cb.has_function_scope()
         && context
@@ -493,13 +494,16 @@ fn compile_and_install_t2(
                 else {
                     return false;
                 };
-                crate::object::cell::cell_function_direct_info(fn_cell, built.env_stack_idx)
+                crate::object::cell::cell_function_direct_info(fn_cell, meta.env_stack_idx)
                     .is_some_and(|(fn_global, env_clean, env_bits)| {
                         env_clean
                             && fn_global == context.vm.frame().realm.global_object().cell_ptr()
                             && env_bits == top_bits
                     })
             });
+    meta.flags = meta
+        .flags
+        .with(OptMetaFlags::ENV_IS_TOP_CTX, env_is_top_ctx);
 
     if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
@@ -535,15 +539,7 @@ fn compile_and_install_t2(
             expected_fn: bg::PendingBgJob::raw_or_null(built.expected_fn),
             cb,
             const_cells,
-            string_consts: built.string_consts,
-            max_arg_count: built.max_arg_count,
-            uses_this: built.uses_this,
-            uses_env_chain: built.uses_env_chain,
-            is_pure_read_only: built.is_pure_read_only,
-            has_for_of_handlers: built.has_for_of_handlers,
-            env_stack_idx: built.env_stack_idx,
-            env_is_top_ctx,
-            global_env_len: built.global_env_len,
+            meta,
             bc_len: context.vm.frame().code_block.bytecode.bytes.len(),
             mir_insts,
             build_us,
@@ -579,23 +575,12 @@ fn compile_and_install_t2(
     };
     let pipe_us = compiled.pipe_us;
     let lower_us = compiled.lower_us;
-    let meta = FinalizeMeta {
-        max_arg_count: built.max_arg_count,
-        uses_this: built.uses_this,
-        uses_env_chain: built.uses_env_chain,
-        is_pure_read_only: built.is_pure_read_only,
-        has_for_of_handlers: built.has_for_of_handlers,
-        env_stack_idx: built.env_stack_idx,
-        env_is_top_ctx,
-        global_env_len: built.global_env_len,
-        expected_fn_present: built.expected_fn.is_some(),
-        string_consts: built.string_consts,
-    };
     let Some((opt, const_cells, code_b, fast_reg)) = finalize_opt_code(
         compiled,
         |href| built.consts.resolve(href),
         &cb,
         meta,
+        built.expected_fn.is_some(),
         context,
         None,
     ) else {
@@ -747,15 +732,7 @@ fn compile_and_install_osr(
             expected_fn: bg::PendingBgJob::raw_or_null(built.expected_fn),
             cb,
             const_cells,
-            string_consts: built.string_consts,
-            max_arg_count: built.max_arg_count,
-            uses_this: built.uses_this,
-            uses_env_chain: built.uses_env_chain,
-            is_pure_read_only: built.is_pure_read_only,
-            has_for_of_handlers: built.has_for_of_handlers,
-            env_stack_idx: built.env_stack_idx,
-            env_is_top_ctx: false,
-            global_env_len: built.global_env_len,
+            meta: built.meta,
             bc_len,
             mir_insts,
             build_us,
@@ -794,23 +771,12 @@ fn compile_and_install_osr(
     };
     let pipe_us = compiled.pipe_us;
     let lower_us = compiled.lower_us;
-    let meta = FinalizeMeta {
-        max_arg_count: built.max_arg_count,
-        uses_this: built.uses_this,
-        uses_env_chain: built.uses_env_chain,
-        is_pure_read_only: built.is_pure_read_only,
-        has_for_of_handlers: built.has_for_of_handlers,
-        env_stack_idx: built.env_stack_idx,
-        env_is_top_ctx: false,
-        global_env_len: built.global_env_len,
-        expected_fn_present: built.expected_fn.is_some(),
-        string_consts: built.string_consts,
-    };
     let Some((opt, const_cells, code_b, fast_reg)) = finalize_opt_code(
         compiled,
         |href| built.consts.resolve(href),
         &cb,
-        meta,
+        built.meta,
+        built.expected_fn.is_some(),
         context,
         Some(loop_pc),
     ) else {
@@ -1008,19 +974,42 @@ pub(super) struct CompiledMirData {
     lower_us: u128,
 }
 
+/// Compact bitflags summarizing MIR-level function metadata shared across sync/bg T2 compilation.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[allow(clippy::struct_excessive_bools)]
-struct FinalizeMeta {
-    max_arg_count: u32,
-    uses_this: bool,
-    uses_env_chain: bool,
-    is_pure_read_only: bool,
-    has_for_of_handlers: bool,
-    env_stack_idx: Option<u32>,
-    env_is_top_ctx: bool,
-    global_env_len: Option<usize>,
-    expected_fn_present: bool,
-    string_consts: Vec<boa_string::JsString>,
+#[derive(Clone, Copy, Default)]
+pub(super) struct OptMetaFlags(u8);
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl OptMetaFlags {
+    pub(super) const USES_THIS: u8 = 1 << 0;
+    pub(super) const USES_ENV_CHAIN: u8 = 1 << 1;
+    pub(super) const PURE_READ_ONLY: u8 = 1 << 2;
+    pub(super) const FOR_OF_HANDLERS: u8 = 1 << 3;
+    pub(super) const ENV_IS_TOP_CTX: u8 = 1 << 4;
+
+    #[inline]
+    pub(super) const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub(super) const fn with(self, bit: u8, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | bit)
+        } else {
+            Self(self.0 & !bit)
+        }
+    }
+}
+
+/// Shared T2 compilation metadata passed from graph building through background queues to `OptCode`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) struct OptCompileMeta {
+    pub(super) max_arg_count: u32,
+    pub(super) flags: OptMetaFlags,
+    pub(super) env_stack_idx: Option<u32>,
+    pub(super) global_env_len: Option<usize>,
+    pub(super) string_consts: Vec<boa_string::JsString>,
 }
 
 /// Runs the MIR optimization pipeline and Cranelift lowering on a pure-`Send` [`boa_mir::Func`].
@@ -1210,18 +1199,6 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
     let pipe_us = compiled.pipe_us;
     let lower_us = compiled.lower_us;
     let raw_consts = &job.const_cells;
-    let meta = FinalizeMeta {
-        max_arg_count: job.max_arg_count,
-        uses_this: job.uses_this,
-        uses_env_chain: job.uses_env_chain,
-        is_pure_read_only: job.is_pure_read_only,
-        has_for_of_handlers: job.has_for_of_handlers,
-        env_stack_idx: job.env_stack_idx,
-        env_is_top_ctx: job.env_is_top_ctx,
-        global_env_len: job.global_env_len,
-        expected_fn_present: expected_fn.is_some(),
-        string_consts: job.string_consts,
-    };
     let Some((opt, const_cells, code_b, fast_reg)) = finalize_opt_code(
         compiled,
         |href| {
@@ -1230,7 +1207,8 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
                 .and_then(bg::PendingBgJob::cell_of)
         },
         &job.cb,
-        meta,
+        job.meta,
+        expected_fn.is_some(),
         context,
         job.osr_pc,
     ) else {
@@ -1353,7 +1331,8 @@ fn finalize_opt_code(
     compiled: CompiledMirData,
     resolve_const: impl Fn(boa_mir::HeapRef) -> Option<CellPtr>,
     cb: &CodeBlock,
-    meta: FinalizeMeta,
+    meta: OptCompileMeta,
+    expected_fn_present: bool,
     context: &Context,
     osr_pc: Option<u32>,
 ) -> Option<(OptCode, Vec<CellPtr>, usize, bool)> {
@@ -1436,19 +1415,23 @@ fn finalize_opt_code(
     // Include `has_call_js` so callers entering a native T2-to-T2 call tree refresh the TLAB
     // bump window once and share it across all nested native callees with zero per-call sync.
     let has_alloc = has_obj_alloc || has_str_concat || has_call_js;
+    let meta_pure = meta.flags.has(OptMetaFlags::PURE_READ_ONLY);
+    let uses_this = meta.flags.has(OptMetaFlags::USES_THIS);
+    let uses_env_chain = meta.flags.has(OptMetaFlags::USES_ENV_CHAIN);
+    let has_for_of_handlers = meta.flags.has(OptMetaFlags::FOR_OF_HANDLERS);
     let is_pure_read_only =
-        meta.is_pure_read_only && !has_obj_alloc && !has_str_concat && !has_other_side_effect;
+        meta_pure && !has_obj_alloc && !has_str_concat && !has_other_side_effect;
     let is_pure_alloc_string =
-        meta.is_pure_read_only && has_str_concat && !has_obj_alloc && !has_other_side_effect;
+        meta_pure && has_str_concat && !has_obj_alloc && !has_other_side_effect;
     let direct_call_ok = osr_pc.is_none()
-        && !meta.has_for_of_handlers
+        && !has_for_of_handlers
         && cb.is_ordinary()
         && !cb.is_class_constructor()
         && !cb.is_derived_constructor()
         && !cb.in_class_field_initializer()
         && !cb.has_binding_identifier()
         && (!cb.has_function_scope() || meta.env_stack_idx.is_none())
-        && !(meta.uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
+        && !(uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
     let mut dep_protector_mask = 0u16;
     let mut unknown_protector = false;
     for &dep in &output.compiled.dependencies {
@@ -1478,16 +1461,16 @@ fn finalize_opt_code(
     if direct_call_ok && meta.global_env_len.is_none() && !unknown_protector {
         fast_flags |= code::OPT_FAST_OK;
     }
-    if meta.env_stack_idx.is_some() || meta.uses_env_chain {
+    if meta.env_stack_idx.is_some() || uses_env_chain {
         fast_flags |= code::OPT_FAST_NEEDS_ENV;
     }
-    if meta.uses_this && !is_strict {
+    if uses_this && !is_strict {
         fast_flags |= code::OPT_FAST_SLOPPY_THIS;
     }
-    if meta.expected_fn_present {
+    if expected_fn_present {
         fast_flags |= code::OPT_FAST_PIN_FN;
     }
-    if meta.env_is_top_ctx
+    if meta.flags.has(OptMetaFlags::ENV_IS_TOP_CTX)
         && (fast_flags & code::OPT_FAST_OK) != 0
         && (fast_flags & code::OPT_FAST_PIN_FN) == 0
     {
@@ -1526,15 +1509,15 @@ fn finalize_opt_code(
             safepoints: safepoints.into_boxed_slice(),
             register_count: cb.register_count,
             max_arg_count: meta.max_arg_count,
-            uses_this: meta.uses_this,
-            uses_env_chain: meta.uses_env_chain,
+            uses_this,
+            uses_env_chain,
             is_pure_read_only,
             is_pure_alloc_string,
             is_strict,
             direct_call_ok,
             has_alloc,
             may_gc,
-            has_for_of_handlers: meta.has_for_of_handlers,
+            has_for_of_handlers,
             env_stack_idx: meta.env_stack_idx,
             global_env_len: meta.global_env_len,
             osr_pc,

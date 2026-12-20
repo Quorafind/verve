@@ -19,7 +19,7 @@ use crate::object::elements::elements_shape_word;
 use crate::object::protectors::ProtectorKind;
 use crate::vm::opcode::{IndexOperand, Instruction, RegisterOperand};
 
-use super::graph::{BuildFailure, DecodedInst, GraphCtx, InlineFrame};
+use super::graph::{BuildFailure, DecodedInst, GraphCtx};
 use super::inline::{CtorSnap, InlineOutcome};
 use super::snapshot::{ENV_PARAM_IDX, MathIntrinsic, u32_off};
 
@@ -72,10 +72,7 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !(self.snap.invocation_count >= 64
-                && !self.in_osr_tail
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })))
-            {
+            if !(self.snap.invocation_count >= 64 && !self.in_osr_tail && !self.in_inline_ctor()) {
                 return Err(BuildFailure::NeedsFeedback);
             }
             // Mature hot function whose entry/header call site never populated call feedback:
@@ -98,19 +95,13 @@ impl GraphCtx {
             }
 
             // Fast path 1b: inline `Array.prototype.push(v)` (1 arg) with cold slow-path fallback.
-            if argc == 1
-                && self.snap.array_push_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-            {
+            if argc == 1 && self.snap.array_push_fn == Some(target_cell) && !self.in_inline_ctor() {
                 self.emit_inline_array_push(dst, this_reg, func, start, target_cell, fs, next_pc)?;
                 return Ok(false);
             }
 
             // Fast path 1c: inline `Array.prototype.pop()` (0 args) with cold fallback.
-            if argc == 0
-                && self.snap.array_pop_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-            {
+            if argc == 0 && self.snap.array_pop_fn == Some(target_cell) && !self.in_inline_ctor() {
                 self.emit_inline_array_pop(dst, this_reg, func, target_cell, fs, next_pc)?;
                 return Ok(false);
             }
@@ -119,7 +110,7 @@ impl GraphCtx {
             // compared against `null` / tested for truthiness and dead afterward.
             if argc == 1
                 && self.snap.regexp_exec_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                && !self.in_inline_ctor()
                 && is_result_only_null_or_bool_tested(
                     block_tail,
                     dst,
@@ -129,8 +120,7 @@ impl GraphCtx {
             {
                 self.is_pure_read_only = false;
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 let after_fs = self
                     .after_call_frame_state(next_pc, dst)
                     .ok_or(BuildFailure::Unsupported)?;
@@ -146,7 +136,7 @@ impl GraphCtx {
 
             // Fast path 1e: thin zero-copy `Map.prototype.{get,set,has,delete}` and
             // `Set.prototype.{add,has,delete}` helpers (no `CallFrame`, no `StringCell` copy).
-            if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            if !self.in_inline_ctor()
                 && self.try_emit_collection_method(
                     dst,
                     this_reg,
@@ -161,13 +151,10 @@ impl GraphCtx {
             }
 
             // Fast path 1f: zero-GC `parseFloat(x)` for strings/numbers (deopts on non-string/number).
-            if argc == 1
-                && self.snap.parse_float_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            if argc == 1 && self.snap.parse_float_fn == Some(target_cell) && !self.in_inline_ctor()
             {
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 let arg0 = self.state[start];
                 let ret = self
                     .b
@@ -178,13 +165,9 @@ impl GraphCtx {
             }
 
             // Fast path 1h: zero-GC `Number(x)` for primitives/strings (deopts on objects/symbols/bigints).
-            if argc <= 1
-                && self.snap.number_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-            {
+            if argc <= 1 && self.snap.number_fn == Some(target_cell) && !self.in_inline_ctor() {
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 if argc == 0 {
                     let zero = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
                     self.set_reg(dst, zero, TypeSet::INT32);
@@ -201,12 +184,9 @@ impl GraphCtx {
 
             // Fast path 1k: inline `Array.isArray(x)` via `TestObjKind(IsArray)`, delegating
             // `Proxy`/`Host`/`Boxed` objects to a cold `CallJs` so revoked Proxies throw `TypeError`.
-            if self.snap.array_is_array_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-            {
+            if self.snap.array_is_array_fn == Some(target_cell) && !self.in_inline_ctor() {
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 if argc == 0 {
                     let fval = self.c_val(ConstVal::Raw(RawValue::FALSE));
                     self.set_reg(dst, fval, TypeSet::BOOL);
@@ -228,13 +208,7 @@ impl GraphCtx {
                 let out = self
                     .b
                     .add_block_param(merge_bb, Repr::Tagged, TypeSet::BOOL);
-                self.b.terminate(Terminator::Branch {
-                    cond: is_slow,
-                    then_target: slow_bb,
-                    then_args: Vec::new(),
-                    else_target: fast_bb,
-                    else_args: Vec::new(),
-                });
+                self.b.br(is_slow, slow_bb, fast_bb);
 
                 self.b.switch_to_block(fast_bb);
                 let one = self.c_i32(1);
@@ -268,12 +242,11 @@ impl GraphCtx {
             // Fast path 1j: safepoint-backed `Reflect.get(target, key[, receiver])`.
             if (2..=3).contains(&argc)
                 && self.snap.reflect_get_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                && !self.in_inline_ctor()
             {
                 self.is_pure_read_only = false;
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 let after_fs = self
                     .after_call_frame_state(next_pc, dst)
                     .ok_or(BuildFailure::Unsupported)?;
@@ -293,13 +266,9 @@ impl GraphCtx {
             }
 
             // Fast path 1i: inline global `isNaN(x)` for numeric operands (`x !== x`).
-            if argc == 1
-                && self.snap.is_nan_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-            {
+            if argc == 1 && self.snap.is_nan_fn == Some(target_cell) && !self.in_inline_ctor() {
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 if self.state_ty[start] == TypeSet::INT32 {
                     let fval = self.c_val(ConstVal::Raw(RawValue::FALSE));
                     self.set_reg(dst, fval, TypeSet::BOOL);
@@ -316,11 +285,10 @@ impl GraphCtx {
             // Fast path 1g: inline `String.prototype.charCodeAt(i)` for in-bounds Latin-1 code units.
             if argc == 1
                 && self.snap.string_char_code_at_fn == Some(target_cell)
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                && !self.in_inline_ctor()
             {
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 let str_val = self.reg_val(this_reg);
                 self.b.emit_void(Op::GuardString(str_val), Some(fs));
                 let idx_val = self.state[start];
@@ -347,8 +315,7 @@ impl GraphCtx {
                 && self.snap.self_fn == Some(target_cell)
             {
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 let needed = if self.env_stack_idx.is_some() {
                     usize::from(ENV_PARAM_IDX) + 1
                 } else {
@@ -404,7 +371,7 @@ impl GraphCtx {
         }
 
         // General path: safepoint-backed `CallJs` -> `rt_t2_call_generic` (with T2-to-T2 fast path).
-        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+        if self.in_inline_ctor() {
             return Err(BuildFailure::Unsupported);
         }
         self.is_pure_read_only = false;
@@ -644,13 +611,7 @@ impl GraphCtx {
         let exp_ref = self.consts.intern(expected_shape);
         let is_shape = self.b.emit_val(Op::TestShape(arr, exp_ref), None);
         let chk_len = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_shape,
-            then_target: chk_len,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_shape, chk_len, slow_bb);
 
         self.b.switch_to_block(chk_len);
         let len = self
@@ -659,13 +620,7 @@ impl GraphCtx {
         let zero = self.c_i32(0);
         let is_zero = self.b.emit_val(Op::CmpI32(IntCmp::Eq, len, zero), None);
         let chk_elems = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_zero,
-            then_target: chk_elems,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_zero, chk_elems, slow_bb);
 
         self.b.switch_to_block(chk_elems);
         let cur_elems = self.b.emit_val(
@@ -682,13 +637,7 @@ impl GraphCtx {
             .b
             .emit_val(Op::CmpTaggedIdentity(cur_elems, null_v), None);
         let chk_flags = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_null,
-            then_target: chk_flags,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_null, chk_flags, slow_bb);
 
         self.b.switch_to_block(chk_flags);
         let oflags = self.b.emit_val(
@@ -710,13 +659,7 @@ impl GraphCtx {
             .emit_val(Op::BitOpI32(BitOp::And, oflags, forbidden), None);
         let oflags_ok = self.b.emit_val(Op::CmpI32(IntCmp::Eq, bad_o, zero), None);
         let chk_writable = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: oflags_ok,
-            then_target: chk_writable,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(oflags_ok, chk_writable, slow_bb);
 
         self.b.switch_to_block(chk_writable);
         let aflags = self.b.emit_val(
@@ -734,24 +677,12 @@ impl GraphCtx {
             .b
             .emit_val(Op::CmpI32(IntCmp::Ne, writable, zero), None);
         let chk_rc = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: aflags_ok,
-            then_target: chk_rc,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(aflags_ok, chk_rc, slow_bb);
 
         self.b.switch_to_block(chk_rc);
         let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
         let alloc_bb = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: not_rc,
-            then_target: alloc_bb,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(not_rc, alloc_bb, slow_bb);
 
         self.b.switch_to_block(alloc_bb);
         let sw = self.c_val(ConstVal::Word(elements_shape_word()));
@@ -792,7 +723,7 @@ impl GraphCtx {
         pc: u32,
         next_pc: u32,
     ) -> Result<(), BuildFailure> {
-        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+        if self.in_inline_ctor() {
             return Err(BuildFailure::Unsupported);
         }
         self.is_pure_read_only = false;
@@ -810,13 +741,7 @@ impl GraphCtx {
         let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
         let chk_elems = self.b.create_block();
         let try_empty = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_arr,
-            then_target: chk_elems,
-            then_args: Vec::new(),
-            else_target: try_empty,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_arr, chk_elems, try_empty);
 
         self.b.switch_to_block(chk_elems);
         let elems = self.b.emit_val(
@@ -831,24 +756,12 @@ impl GraphCtx {
         let null_v = self.c_val(ConstVal::Null);
         let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
         let chk_store = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_null,
-            then_target: slow_bb,
-            then_args: Vec::new(),
-            else_target: chk_store,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_null, slow_bb, chk_store);
 
         self.b.switch_to_block(chk_store);
         let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);
         let chk_cap = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: store_ok,
-            then_target: chk_cap,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(store_ok, chk_cap, slow_bb);
 
         self.b.switch_to_block(chk_cap);
         let len = self
@@ -865,13 +778,7 @@ impl GraphCtx {
         );
         let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, len, cap), None);
         let fast_bb = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: in_cap,
-            then_target: fast_bb,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(in_cap, fast_bb, slow_bb);
 
         self.b.switch_to_block(fast_bb);
         self.b
@@ -884,10 +791,7 @@ impl GraphCtx {
             Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
             None,
         );
-        self.b.terminate(Terminator::Jump {
-            target: merge_bb,
-            args: Vec::new(),
-        });
+        self.b.jmp(merge_bb);
 
         // Fast path B: fresh empty array (`[]` -> `[v]`) allocated inline in TLAB.
         self.b.switch_to_block(try_empty);
@@ -909,10 +813,7 @@ impl GraphCtx {
                 None,
             );
         } else {
-            self.b.terminate(Terminator::Jump {
-                target: slow_bb,
-                args: Vec::new(),
-            });
+            self.b.jmp(slow_bb);
         }
 
         self.b.switch_to_block(slow_bb);
@@ -921,10 +822,7 @@ impl GraphCtx {
             Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![arr, val, mode]),
             Some(post_fs),
         );
-        self.b.terminate(Terminator::Jump {
-            target: merge_bb,
-            args: Vec::new(),
-        });
+        self.b.jmp(merge_bb);
 
         self.b.switch_to_block(merge_bb);
         Ok(())
@@ -943,8 +841,7 @@ impl GraphCtx {
     ) -> Result<(), BuildFailure> {
         self.is_pure_read_only = false;
         let callee = self.reg_val(func);
-        let fref = self.consts.intern(target_cell);
-        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        self.emit_guard_fn(callee, target_cell, fs);
         self.b.emit_void(
             Op::GuardProtector(ProtectorId::new(ProtectorKind::NoElements as u16)),
             Some(fs),
@@ -967,13 +864,7 @@ impl GraphCtx {
         let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
         let chk_elems = self.b.create_block();
         let try_empty = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_arr,
-            then_target: chk_elems,
-            then_args: Vec::new(),
-            else_target: try_empty,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_arr, chk_elems, try_empty);
 
         self.b.switch_to_block(chk_elems);
         let elems = self.b.emit_val(
@@ -989,13 +880,7 @@ impl GraphCtx {
         let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
         let chk_store = self.b.create_block();
         let try_reused_empty = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_null,
-            then_target: try_reused_empty,
-            then_args: Vec::new(),
-            else_target: chk_store,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_null, try_reused_empty, chk_store);
 
         // Fast path for arrays truncated to `length = 0` (`elements == NULL`, already `PackedAny`).
         self.b.switch_to_block(try_reused_empty);
@@ -1019,10 +904,7 @@ impl GraphCtx {
                 Some(boxed_one),
             );
         } else {
-            self.b.terminate(Terminator::Jump {
-                target: slow_bb,
-                args: Vec::new(),
-            });
+            self.b.jmp(slow_bb);
         }
 
         // Fast path for fresh empty arrays (`ElementsKind::Empty`, `[]` -> `arr.push(v)`).
@@ -1050,22 +932,13 @@ impl GraphCtx {
                 Some(boxed_one),
             );
         } else {
-            self.b.terminate(Terminator::Jump {
-                target: slow_bb,
-                args: Vec::new(),
-            });
+            self.b.jmp(slow_bb);
         }
 
         self.b.switch_to_block(chk_store);
         let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);
         let chk_cap = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: store_ok,
-            then_target: chk_cap,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(store_ok, chk_cap, slow_bb);
 
         self.b.switch_to_block(chk_cap);
         let len = self
@@ -1082,13 +955,7 @@ impl GraphCtx {
         );
         let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, len, cap), None);
         let fast_bb = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: in_cap,
-            then_target: fast_bb,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(in_cap, fast_bb, slow_bb);
 
         self.b.switch_to_block(fast_bb);
         self.b
@@ -1135,8 +1002,7 @@ impl GraphCtx {
     ) -> Result<(), BuildFailure> {
         self.is_pure_read_only = false;
         let callee = self.reg_val(func);
-        let fref = self.consts.intern(target_cell);
-        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        let fref = self.emit_guard_fn(callee, target_cell, fs);
         self.b.emit_void(
             Op::GuardProtector(ProtectorId::new(ProtectorKind::NoElements as u16)),
             Some(fs),
@@ -1154,13 +1020,7 @@ impl GraphCtx {
 
         let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
         let chk_elems = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_arr,
-            then_target: chk_elems,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_arr, chk_elems, slow_bb);
 
         self.b.switch_to_block(chk_elems);
         let elems = self.b.emit_val(
@@ -1175,13 +1035,7 @@ impl GraphCtx {
         let null_v = self.c_val(ConstVal::Null);
         let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
         let chk_store = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_null,
-            then_target: slow_bb,
-            then_args: Vec::new(),
-            else_target: chk_store,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_null, slow_bb, chk_store);
 
         self.b.switch_to_block(chk_store);
         // An `Int32` dummy value checks `!NOT_EXTENSIBLE | !IS_PROTOTYPE | !WATCHED`, writable
@@ -1191,13 +1045,7 @@ impl GraphCtx {
             .b
             .emit_val(Op::TestDenseStore(arr, elems, dummy_i32), None);
         let chk_len = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: store_ok,
-            then_target: chk_len,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(store_ok, chk_len, slow_bb);
 
         self.b.switch_to_block(chk_len);
         let len = self
@@ -1206,13 +1054,7 @@ impl GraphCtx {
         let zero = self.c_i32(0);
         let gt0 = self.b.emit_val(Op::CmpI32(IntCmp::Gt, len, zero), None);
         let chk_cap = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: gt0,
-            then_target: chk_cap,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(gt0, chk_cap, slow_bb);
 
         self.b.switch_to_block(chk_cap);
         let cap = self.b.emit_val(
@@ -1226,13 +1068,7 @@ impl GraphCtx {
         );
         let le_cap = self.b.emit_val(Op::CmpI32(IntCmp::Le, len, cap), None);
         let load_bb = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: le_cap,
-            then_target: load_bb,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(le_cap, load_bb, slow_bb);
 
         self.b.switch_to_block(load_bb);
         let one = self.c_i32(1);
@@ -1243,24 +1079,12 @@ impl GraphCtx {
         let hole = self.c_val(ConstVal::Hole);
         let is_hole = self.b.emit_val(Op::CmpTaggedIdentity(val, hole), None);
         let chk_rc = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: is_hole,
-            then_target: slow_bb,
-            then_args: Vec::new(),
-            else_target: chk_rc,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_hole, slow_bb, chk_rc);
 
         self.b.switch_to_block(chk_rc);
         let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
         let fast_bb = self.b.create_block();
-        self.b.terminate(Terminator::Branch {
-            cond: not_rc,
-            then_target: fast_bb,
-            then_args: Vec::new(),
-            else_target: slow_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(not_rc, fast_bb, slow_bb);
 
         self.b.switch_to_block(fast_bb);
         self.b
@@ -1310,10 +1134,7 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !(self.snap.invocation_count >= 64
-                && !self.in_osr_tail
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })))
-            {
+            if !(self.snap.invocation_count >= 64 && !self.in_osr_tail && !self.in_inline_ctor()) {
                 return Err(BuildFailure::NeedsFeedback);
             }
             // Mature hot function whose entry/header call site never populated call feedback:
@@ -1332,22 +1153,20 @@ impl GraphCtx {
                     let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                     self.is_pure_read_only = false;
                     let callee = self.reg_val(func);
-                    let fref = self.consts.intern(target_cell);
-                    self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                    self.emit_guard_fn(callee, target_cell, fs);
                     let sref = self.consts.intern(map_shape);
                     let map_obj = self.b.emit_val(Op::Allocate(sref, 5), Some(fs));
                     self.set_reg(dst, map_obj, TypeSet::OBJECT);
                     return Ok(false);
                 }
-                if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+                if !self.in_inline_ctor() {
                     let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                     let after_fs = self
                         .after_call_frame_state(next_pc, dst)
                         .ok_or(BuildFailure::Unsupported)?;
                     self.is_pure_read_only = false;
                     let callee = self.reg_val(func);
-                    let fref = self.consts.intern(target_cell);
-                    self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                    self.emit_guard_fn(callee, target_cell, fs);
                     let ret = self.b.emit_val(
                         Op::CallRuntime(RuntimeFn::NewMap, Vec::new()),
                         Some(after_fs),
@@ -1356,18 +1175,14 @@ impl GraphCtx {
                     return Ok(false);
                 }
             }
-            if argc == 0
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-                && self.snap.set_ctor_fn == Some(target_cell)
-            {
+            if argc == 0 && !self.in_inline_ctor() && self.snap.set_ctor_fn == Some(target_cell) {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                 let after_fs = self
                     .after_call_frame_state(next_pc, dst)
                     .ok_or(BuildFailure::Unsupported)?;
                 self.is_pure_read_only = false;
                 let callee = self.reg_val(func);
-                let fref = self.consts.intern(target_cell);
-                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                self.emit_guard_fn(callee, target_cell, fs);
                 let ret = self.b.emit_val(
                     Op::CallRuntime(RuntimeFn::NewSet, Vec::new()),
                     Some(after_fs),
@@ -1399,7 +1214,7 @@ impl GraphCtx {
                 }
             }
         }
-        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+        if self.in_inline_ctor() {
             return Err(BuildFailure::Unsupported);
         }
         // General fallback: safepoint-backed `RuntimeFn::ConstructGeneric`.
@@ -1459,8 +1274,7 @@ impl GraphCtx {
         let (start, argc) = arg_span;
         self.is_pure_read_only = false;
         let callee = self.reg_val(func);
-        let fref = self.consts.intern(target_cell);
-        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        self.emit_guard_fn(callee, target_cell, fs);
         let after_fs = self
             .after_call_frame_state(next_pc, dst)
             .ok_or(BuildFailure::Unsupported)?;
@@ -1498,8 +1312,7 @@ impl GraphCtx {
     ) -> Result<(), BuildFailure> {
         let (args_start, argc) = arg_span;
         let callee = self.reg_val(func);
-        let fref = self.consts.intern(target_cell);
-        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        self.emit_guard_fn(callee, target_cell, fs);
         match op {
             MathIntrinsic::Abs
             | MathIntrinsic::Sqrt

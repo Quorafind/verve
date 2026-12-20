@@ -155,6 +155,7 @@ pub(crate) struct Elements(CellPtr);
 impl Elements {
     /// Allocates an immortal `capacity = 0` empty singleton in `PermSpace`.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn empty_in(heap: &mut Heap) -> Self {
         Self(
             heap.alloc_perm_dynamic_raw(&ELEMENTS_CELL_SHAPE, ELEMENTS_DATA_OFFSET, |base| {

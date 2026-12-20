@@ -21,13 +21,12 @@ use std::time::Instant;
 
 use boa_heap::{CellPtr, RawValue, Trace, Visitor, cell_ptr_from_raw_value, raw_value_slot_ref};
 use boa_mir::lower::LowerOptions;
-use boa_string::JsString;
 
 use crate::Context;
 use crate::heap::HeapBox;
 use crate::vm::CodeBlock;
 
-use super::{CompiledMirData, optimize_and_lower_mir};
+use super::{CompiledMirData, OptCompileMeta, optimize_and_lower_mir};
 
 /// Default worker thread cap for shared background T2 compilation (scaled to available cores).
 const MIN_BG_WORKER_THREADS: usize = 2;
@@ -67,7 +66,6 @@ pub(super) struct BgCompileResult {
 }
 
 /// Main-thread metadata and GC-traced roots retained while a T2 job compiles off-thread.
-#[allow(clippy::struct_excessive_bools)]
 pub(super) struct PendingBgJob {
     pub(super) job_id: u64,
     pub(super) osr_pc: Option<u32>,
@@ -78,15 +76,7 @@ pub(super) struct PendingBgJob {
     pub(super) expected_fn: Cell<RawValue>,
     pub(super) cb: HeapBox<CodeBlock>,
     pub(super) const_cells: Box<[Cell<RawValue>]>,
-    pub(super) string_consts: Vec<JsString>,
-    pub(super) max_arg_count: u32,
-    pub(super) uses_this: bool,
-    pub(super) uses_env_chain: bool,
-    pub(super) is_pure_read_only: bool,
-    pub(super) has_for_of_handlers: bool,
-    pub(super) env_stack_idx: Option<u32>,
-    pub(super) env_is_top_ctx: bool,
-    pub(super) global_env_len: Option<usize>,
+    pub(super) meta: OptCompileMeta,
     pub(super) bc_len: usize,
     pub(super) mir_insts: usize,
     pub(super) build_us: u128,

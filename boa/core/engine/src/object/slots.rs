@@ -5,8 +5,6 @@
 //! release external RC leaves (`JsString`/`JsSymbol`/`JsBigInt`) with zero leak or double-free.
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
-// J3-A1 foundation module wired into engine objects in J3-A2/J3-B.
-#![allow(dead_code)]
 
 use core::cell::Cell;
 use core::mem::{align_of, offset_of, size_of};

@@ -123,58 +123,6 @@ const _: () = {
     assert!(T2_SF_SP_OFFSET >= 0 && T2_SF_SP_OFFSET % 8 == 0 && T2_SF_SP_OFFSET < 32760);
 };
 
-/// Bundle of shared T2 safepoint trampoline entry pointers for `build_runtime_table`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct T2Trampolines {
-    pub(crate) call: *const u8,
-    pub(crate) alloc: *const u8,
-    pub(crate) construct: *const u8,
-    pub(crate) add: *const u8,
-    pub(crate) array_push: *const u8,
-    pub(crate) set_keyed: *const u8,
-    pub(crate) regexp_exec_bool: *const u8,
-    pub(crate) set_array_length: *const u8,
-    pub(crate) concat_slice: *const u8,
-    pub(crate) add_chain: *const u8,
-    pub(crate) string_append_owned: *const u8,
-    pub(crate) string_append_chain: *const u8,
-    pub(crate) new_map: *const u8,
-    pub(crate) new_set: *const u8,
-    pub(crate) get_sync_iter: *const u8,
-    pub(crate) iter_step: *const u8,
-    pub(crate) reflect_get: *const u8,
-    pub(crate) in_op: *const u8,
-    pub(crate) instance_of: *const u8,
-}
-
-impl T2Trampolines {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn null() -> Self {
-        Self {
-            call: ptr::null(),
-            alloc: ptr::null(),
-            construct: ptr::null(),
-            add: ptr::null(),
-            array_push: ptr::null(),
-            set_keyed: ptr::null(),
-            regexp_exec_bool: ptr::null(),
-            set_array_length: ptr::null(),
-            concat_slice: ptr::null(),
-            add_chain: ptr::null(),
-            string_append_owned: ptr::null(),
-            string_append_chain: ptr::null(),
-            new_map: ptr::null(),
-            new_set: ptr::null(),
-            get_sync_iter: ptr::null(),
-            iter_step: ptr::null(),
-            reflect_get: ptr::null(),
-            in_op: ptr::null(),
-            instance_of: ptr::null(),
-        }
-    }
-}
-
 /// Shared native safepoint trampoline capturing the caller's return PC and stack pointer into
 /// [`T2ExecCtx`] without altering stack alignment or argument registers.
 #[derive(Debug)]
@@ -188,96 +136,6 @@ impl T2SafepointTrampoline {
         let region =
             emit_native_t2_call_trampoline(live, rt_t2_call_generic as *const () as usize as u64)?;
         Ok(Self { region })
-    }
-
-    /// Emits and maps the shared `AllocSlow` safepoint trampoline.
-    pub(crate) fn new_alloc_slow(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_alloc_slow as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `ConstructGeneric` safepoint trampoline.
-    pub(crate) fn new_construct_generic(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_construct_generic as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `AddGeneric` safepoint trampoline.
-    pub(crate) fn new_add_generic(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_add_generic as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `GetKeyedGeneric` (`array_push_slow`) safepoint trampoline.
-    pub(crate) fn new_array_push_slow(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_array_push_slow as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `SetKeyedGeneric` safepoint trampoline.
-    pub(crate) fn new_set_keyed_generic(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_set_keyed_generic as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `ToBoolean` (`regexp_exec_bool`) safepoint trampoline.
-    pub(crate) fn new_regexp_exec_bool(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_regexp_exec_bool as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `SetArrayLength` safepoint trampoline.
-    pub(crate) fn new_set_array_length(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_set_array_length as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `ConcatSlice` safepoint trampoline.
-    pub(crate) fn new_concat_slice(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_concat_slice as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `AddChain` safepoint trampoline.
-    pub(crate) fn new_add_chain(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_add_chain as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `StringAppendOwned` safepoint trampoline.
-    pub(crate) fn new_string_append_owned(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_string_append_owned as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `StringAppendChain` safepoint trampoline.
-    pub(crate) fn new_string_append_chain(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_string_append_chain as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `NewMap` safepoint trampoline.
-    pub(crate) fn new_map(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_new_map as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `NewSet` safepoint trampoline.
-    pub(crate) fn new_set(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_new_set as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `GetSyncIter` safepoint trampoline.
-    pub(crate) fn new_get_sync_iter(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_get_sync_iter as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `IterStep` safepoint trampoline.
-    pub(crate) fn new_iter_step(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_iter_step as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `ReflectGet` safepoint trampoline.
-    pub(crate) fn new_reflect_get(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_reflect_get as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `In` safepoint trampoline.
-    pub(crate) fn new_in(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_in as *const () as usize as u64)
-    }
-
-    /// Emits and maps the shared `InstanceOf` safepoint trampoline.
-    pub(crate) fn new_instance_of(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_instance_of as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -1333,50 +1191,97 @@ fn try_direct_t2_call(
     }
 }
 
-pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeFn::COUNT] {
+/// Direct (non-safepoint) `RuntimeFn` entries populated without native trampolines.
+pub(crate) fn build_runtime_table_direct() -> [*const u8; RuntimeFn::COUNT] {
     let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
-    table[RuntimeFn::Deoptimize.index()] = rt_t2_deoptimize as *const u8;
-    table[RuntimeFn::TieringCheck.index()] = rt_t2_poll_requests as *const u8;
-    table[RuntimeFn::WriteBarrier.index()] = rt_t2_write_barrier as *const u8;
-    table[RuntimeFn::GetNamedGeneric.index()] = rt_t2_get_global_decl as *const u8;
-    table[RuntimeFn::SetNamedGeneric.index()] = rt_t2_store_inobject_rc as *const u8;
-    table[RuntimeFn::CallGeneric.index()] = tramps.call;
-    table[RuntimeFn::ConstructGeneric.index()] = tramps.construct;
-    table[RuntimeFn::AllocSlow.index()] = tramps.alloc;
-    table[RuntimeFn::AddGeneric.index()] = tramps.add;
-    table[RuntimeFn::GetKeyedGeneric.index()] = tramps.array_push;
-    table[RuntimeFn::SetKeyedGeneric.index()] = tramps.set_keyed;
-    table[RuntimeFn::ToBoolean.index()] = tramps.regexp_exec_bool;
-    table[RuntimeFn::SetArrayLength.index()] = tramps.set_array_length;
-    table[RuntimeFn::ConcatSlice.index()] = tramps.concat_slice;
-    table[RuntimeFn::AddChain.index()] = tramps.add_chain;
-    table[RuntimeFn::StringAppendOwned.index()] = tramps.string_append_owned;
-    table[RuntimeFn::StringAppendChain.index()] = tramps.string_append_chain;
-    table[RuntimeFn::StrictEq.index()] = rt_t2_strict_eq as *const u8;
-    table[RuntimeFn::NewMap.index()] = tramps.new_map;
-    table[RuntimeFn::NewSet.index()] = tramps.new_set;
-    table[RuntimeFn::MapGet.index()] = rt_t2_map_get as *const u8;
-    table[RuntimeFn::MapSet.index()] = rt_t2_map_set as *const u8;
-    table[RuntimeFn::MapHas.index()] = rt_t2_map_has as *const u8;
-    table[RuntimeFn::MapDelete.index()] = rt_t2_map_delete as *const u8;
-    table[RuntimeFn::SetAdd.index()] = rt_t2_set_add as *const u8;
-    table[RuntimeFn::SetHas.index()] = rt_t2_set_has as *const u8;
-    table[RuntimeFn::SetDelete.index()] = rt_t2_set_delete as *const u8;
-    table[RuntimeFn::GetSyncIter.index()] = tramps.get_sync_iter;
-    table[RuntimeFn::IterStep.index()] = tramps.iter_step;
-    table[RuntimeFn::StringChar.index()] = rt_t2_string_char as *const u8;
-    table[RuntimeFn::StringCmp.index()] = rt_t2_string_cmp as *const u8;
-    table[RuntimeFn::ParseFloat.index()] = rt_t2_parse_float as *const u8;
-    table[RuntimeFn::ToNumber.index()] = rt_t2_to_number as *const u8;
-    table[RuntimeFn::WeakMapGet.index()] = rt_t2_weak_map_get as *const u8;
-    table[RuntimeFn::WeakMapSet.index()] = rt_t2_weak_map_set as *const u8;
-    table[RuntimeFn::WeakMapHas.index()] = rt_t2_weak_map_has as *const u8;
-    table[RuntimeFn::WeakMapDelete.index()] = rt_t2_weak_map_delete as *const u8;
-    table[RuntimeFn::ReflectGet.index()] = tramps.reflect_get;
-    table[RuntimeFn::TypeOf.index()] = rt_t2_typeof as *const u8;
-    table[RuntimeFn::In.index()] = tramps.in_op;
-    table[RuntimeFn::InstanceOf.index()] = tramps.instance_of;
+    for &(rf, ptr) in &[
+        (RuntimeFn::Deoptimize, rt_t2_deoptimize as *const u8),
+        (RuntimeFn::TieringCheck, rt_t2_poll_requests as *const u8),
+        (RuntimeFn::WriteBarrier, rt_t2_write_barrier as *const u8),
+        (
+            RuntimeFn::GetNamedGeneric,
+            rt_t2_get_global_decl as *const u8,
+        ),
+        (
+            RuntimeFn::SetNamedGeneric,
+            rt_t2_store_inobject_rc as *const u8,
+        ),
+        (RuntimeFn::StrictEq, rt_t2_strict_eq as *const u8),
+        (RuntimeFn::MapGet, rt_t2_map_get as *const u8),
+        (RuntimeFn::MapSet, rt_t2_map_set as *const u8),
+        (RuntimeFn::MapHas, rt_t2_map_has as *const u8),
+        (RuntimeFn::MapDelete, rt_t2_map_delete as *const u8),
+        (RuntimeFn::SetAdd, rt_t2_set_add as *const u8),
+        (RuntimeFn::SetHas, rt_t2_set_has as *const u8),
+        (RuntimeFn::SetDelete, rt_t2_set_delete as *const u8),
+        (RuntimeFn::StringChar, rt_t2_string_char as *const u8),
+        (RuntimeFn::StringCmp, rt_t2_string_cmp as *const u8),
+        (RuntimeFn::ParseFloat, rt_t2_parse_float as *const u8),
+        (RuntimeFn::ToNumber, rt_t2_to_number as *const u8),
+        (RuntimeFn::WeakMapGet, rt_t2_weak_map_get as *const u8),
+        (RuntimeFn::WeakMapSet, rt_t2_weak_map_set as *const u8),
+        (RuntimeFn::WeakMapHas, rt_t2_weak_map_has as *const u8),
+        (RuntimeFn::WeakMapDelete, rt_t2_weak_map_delete as *const u8),
+        (RuntimeFn::TypeOf, rt_t2_typeof as *const u8),
+    ] {
+        table[rf.index()] = ptr;
+    }
     table
+}
+
+/// Emits all shared T2 safepoint trampolines and builds the full `RuntimeFn` dispatch table.
+pub(crate) fn build_t2_runtime_table(
+    live: &Rc<LiveCode>,
+) -> Result<(Box<[T2SafepointTrampoline]>, [*const u8; RuntimeFn::COUNT]), ExecError> {
+    let mut table = build_runtime_table_direct();
+    let targets: [(RuntimeFn, *const u8); 18] = [
+        (RuntimeFn::AllocSlow, rt_t2_alloc_slow as *const u8),
+        (
+            RuntimeFn::ConstructGeneric,
+            rt_t2_construct_generic as *const u8,
+        ),
+        (RuntimeFn::AddGeneric, rt_t2_add_generic as *const u8),
+        (
+            RuntimeFn::GetKeyedGeneric,
+            rt_t2_array_push_slow as *const u8,
+        ),
+        (
+            RuntimeFn::SetKeyedGeneric,
+            rt_t2_set_keyed_generic as *const u8,
+        ),
+        (RuntimeFn::ToBoolean, rt_t2_regexp_exec_bool as *const u8),
+        (
+            RuntimeFn::SetArrayLength,
+            rt_t2_set_array_length as *const u8,
+        ),
+        (RuntimeFn::ConcatSlice, rt_t2_concat_slice as *const u8),
+        (RuntimeFn::AddChain, rt_t2_add_chain as *const u8),
+        (
+            RuntimeFn::StringAppendOwned,
+            rt_t2_string_append_owned as *const u8,
+        ),
+        (
+            RuntimeFn::StringAppendChain,
+            rt_t2_string_append_chain as *const u8,
+        ),
+        (RuntimeFn::NewMap, rt_t2_new_map as *const u8),
+        (RuntimeFn::NewSet, rt_t2_new_set as *const u8),
+        (RuntimeFn::GetSyncIter, rt_t2_get_sync_iter as *const u8),
+        (RuntimeFn::IterStep, rt_t2_iter_step as *const u8),
+        (RuntimeFn::ReflectGet, rt_t2_reflect_get as *const u8),
+        (RuntimeFn::In, rt_t2_in as *const u8),
+        (RuntimeFn::InstanceOf, rt_t2_instance_of as *const u8),
+    ];
+    let mut trampolines = Vec::with_capacity(targets.len() + 1);
+    let call_tramp = T2SafepointTrampoline::new_call_generic(live)?;
+    table[RuntimeFn::CallGeneric.index()] = call_tramp.entry_ptr();
+    trampolines.push(call_tramp);
+    for (rf, target) in targets {
+        let tramp = T2SafepointTrampoline::new_for_target(live, target as usize as u64)?;
+        table[rf.index()] = tramp.entry_ptr();
+        trampolines.push(tramp);
+    }
+    Ok((trampolines.into_boxed_slice(), table))
 }
 
 pub(super) fn dependencies_intact(context: &Context, deps: &[Dependency]) -> bool {

@@ -12,6 +12,7 @@ use boa_jit_abi::{
 };
 use boa_string::{JsStr, JsStrVariant, JsString, StaticJsStrings};
 
+use crate::Context;
 use crate::builtins::iterable::{Stepper, entry_destructuring_is_unobservable};
 use crate::builtins::map::map_iterator::{MapIterator, RawMapStep};
 use crate::builtins::map::ordered_map::OrderedMap;
@@ -42,6 +43,18 @@ use super::runtime::{
     pin_rc_return, sync_jit_bump,
 };
 
+/// Unpacks `(exec, context)` from `jcx` at the boundary of a T2 `extern "C"` helper.
+///
+/// # Safety
+/// `jcx` must point to offset `0` of a live stack-allocated `T2ExecCtx` with a valid `context`.
+#[inline]
+unsafe fn unpack_exec<'a>(jcx: *mut JitContext) -> (&'a mut T2ExecCtx, &'a mut Context) {
+    // SAFETY: Caller upholds live `T2ExecCtx` + non-aliasing active `Context` invariants.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    let context = unsafe { &mut *exec.context };
+    (exec, context)
+}
+
 pub(super) extern "C" fn rt_t2_deoptimize(jcx: *mut JitContext, deopt_id: u32) {
     // SAFETY: `jcx` points to offset `0` of the live stack-allocated `T2ExecCtx`.
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
@@ -69,10 +82,8 @@ pub(super) extern "C" fn rt_t2_get_global_decl(
     env_bits: u64,
     idx_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx`; read-only access never triggers GC.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
     let Some(idx_i32) = RawValue::from_bits(idx_bits).as_i32() else {
         return HOLE_BITS;
     };
@@ -123,10 +134,8 @@ pub(super) extern "C" fn rt_t2_store_inobject_rc(
         let Ok(slot_idx) = u32::try_from(slot_i32) else {
             return HOLE_BITS;
         };
-        // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx`; `DeclarativeEnvironment::set` never GCs.
-        let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-        // SAFETY: `exec.context` points to the live active `Context`.
-        let context = unsafe { &mut *exec.context };
+        // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+        let (_, context) = unsafe { unpack_exec(jcx) };
         let env = context.vm.frame().realm.environment().clone();
         if env.poisoned() || env.get(slot_idx).is_none() {
             return HOLE_BITS;
@@ -162,7 +171,7 @@ fn bump_can_fit_latin1_string(bump: &Bump, len: usize) -> bool {
 #[inline]
 fn finish_latin1_heap_string(
     exec: &mut T2ExecCtx,
-    context: &mut crate::Context,
+    context: &mut Context,
     bytes_len: usize,
     write: impl FnOnce(&mut [u8]),
 ) -> Option<u64> {
@@ -536,10 +545,8 @@ pub(super) extern "C" fn rt_t2_add_generic(
     lhs_bits: u64,
     rhs_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
@@ -728,10 +735,8 @@ fn concat_slice_impl(
     count: usize,
     is_add_chain: bool,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
     if count == 0 {
         return crate::value::inner::pack_string_leaf(StaticJsStrings::EMPTY_STRING).to_bits();
     }
@@ -905,10 +910,8 @@ pub(super) extern "C" fn rt_t2_string_append_owned(
     lhs_bits: u64,
     rhs_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
@@ -1059,10 +1062,8 @@ pub(super) extern "C" fn rt_t2_string_append_chain(
     let raws = unsafe { core::slice::from_raw_parts(raws_ptr, count) };
     let lhs_bits = raws[0];
     let rhs_parts = &raws[1..];
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
     if let (Some(written), true) = pack_latin1_parts(rhs_parts, &mut stack_buf) {
@@ -1189,7 +1190,7 @@ fn fast_ordinary_set_keyed_raw(
     obj_cell: CellPtr,
     key_raw: RawValue,
     val_raw: RawValue,
-    context: &crate::Context,
+    context: &Context,
 ) -> bool {
     if !matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
         || !crate::object::cell::cell_is_ordinary(obj_cell)
@@ -1320,10 +1321,8 @@ pub(super) extern "C" fn rt_t2_array_push_slow(
     val_bits: u64,
     mode_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let mode = RawValue::from_bits(mode_bits).as_i32().unwrap_or(0);
     if mode == 3 {
@@ -1527,10 +1526,8 @@ pub(super) extern "C" fn rt_t2_set_keyed_generic(
     key_bits: u64,
     val_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     // Zero-GC fast path for ordinary object named property store / cached shape transition.
     if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(obj_bits))
@@ -1694,10 +1691,8 @@ pub(super) extern "C" fn rt_t2_set_array_length(
         }
     }
 
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -1749,10 +1744,8 @@ pub(super) extern "C" fn rt_t2_regexp_exec_bool(
     rx_bits: u64,
     arg_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     // Fast path: zero GC, zero `T2SafepointGuard`, zero `sync_jit_bump`, zero `RawGlobalSlot`,
     // and zero TLS borrow when `rx` is an unmodified template `RegExp` on `boa_regex` R2 JIT and
@@ -1882,20 +1875,14 @@ pub(super) extern "C" fn rt_t2_strict_eq(
             _ => false,
         }
     };
-    if eq {
-        RawValue::TRUE.to_bits()
-    } else {
-        RawValue::FALSE.to_bits()
-    }
+    RawValue::from_bool(eq).to_bits()
 }
 
 /// Safepoint-protected zero-argument `new Map()` allocation helper (zero `CallFrame`, zero
 /// `GlobalSlot`, zero empty-table heap allocation).
 pub(super) extern "C" fn rt_t2_new_map(jcx: *mut JitContext) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -1940,10 +1927,8 @@ pub(super) extern "C" fn rt_t2_new_map(jcx: *mut JitContext) -> u64 {
 /// Safepoint-protected zero-argument `new Set()` allocation helper (zero `CallFrame`, zero
 /// `GlobalSlot`, zero empty-table heap allocation).
 pub(super) extern "C" fn rt_t2_new_set(jcx: *mut JitContext) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -1991,7 +1976,7 @@ pub(super) extern "C" fn rt_t2_new_set(jcx: *mut JitContext) -> u64 {
 #[inline]
 fn set_collection_type_error(
     exec: &mut T2ExecCtx,
-    context: &mut crate::Context,
+    context: &mut Context,
     msg: &'static str,
 ) -> u64 {
     context.vm.pending_exception = Some(JsNativeError::typ().with_message(msg).into());
@@ -2001,10 +1986,8 @@ fn set_collection_type_error(
 
 /// Zero-copy `Map.prototype.get(key)` helper (never triggers GC).
 pub(super) extern "C" fn rt_t2_map_get(jcx: *mut JitContext, map_bits: u64, key_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2038,10 +2021,8 @@ pub(super) extern "C" fn rt_t2_map_set(
     key_bits: u64,
     val_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2066,10 +2047,8 @@ pub(super) extern "C" fn rt_t2_map_set(
 
 /// Zero-copy `Map.prototype.has(key)` helper (never triggers GC).
 pub(super) extern "C" fn rt_t2_map_has(jcx: *mut JitContext, map_bits: u64, key_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2085,11 +2064,7 @@ pub(super) extern "C" fn rt_t2_map_has(jcx: *mut JitContext, map_bits: u64, key_
             "method `Map.prototype.has` called on incompatible receiver",
         );
     };
-    if found {
-        RawValue::TRUE.to_bits()
-    } else {
-        RawValue::FALSE.to_bits()
-    }
+    RawValue::from_bool(found).to_bits()
 }
 
 /// Zero-copy `Map.prototype.delete(key)` helper (single hash probe, never triggers GC).
@@ -2098,10 +2073,8 @@ pub(super) extern "C" fn rt_t2_map_delete(
     map_bits: u64,
     key_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2117,11 +2090,7 @@ pub(super) extern "C" fn rt_t2_map_delete(
             "method `Map.prototype.delete` called on incompatible receiver",
         );
     };
-    if removed {
-        RawValue::TRUE.to_bits()
-    } else {
-        RawValue::FALSE.to_bits()
-    }
+    RawValue::from_bool(removed).to_bits()
 }
 
 /// Zero-copy `WeakMap.prototype.get(key)` helper (never triggers GC).
@@ -2130,10 +2099,8 @@ pub(super) extern "C" fn rt_t2_weak_map_get(
     map_bits: u64,
     key_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2173,10 +2140,8 @@ pub(super) extern "C" fn rt_t2_weak_map_set(
     key_bits: u64,
     val_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2212,10 +2177,8 @@ pub(super) extern "C" fn rt_t2_weak_map_has(
     map_bits: u64,
     key_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2237,11 +2200,7 @@ pub(super) extern "C" fn rt_t2_weak_map_has(
         return RawValue::FALSE.to_bits();
     };
     let hash = crate::object::cell::cell_header(key_cell).identity_hash();
-    if map.contains_key_raw(key_cell, hash) {
-        RawValue::TRUE.to_bits()
-    } else {
-        RawValue::FALSE.to_bits()
-    }
+    RawValue::from_bool(map.contains_key_raw(key_cell, hash)).to_bits()
 }
 
 /// Zero-copy `WeakMap.prototype.delete(key)` helper (never triggers GC).
@@ -2250,10 +2209,8 @@ pub(super) extern "C" fn rt_t2_weak_map_delete(
     map_bits: u64,
     key_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
         return set_collection_type_error(
@@ -2275,11 +2232,7 @@ pub(super) extern "C" fn rt_t2_weak_map_delete(
         return RawValue::FALSE.to_bits();
     };
     let hash = crate::object::cell::cell_header(key_cell).identity_hash();
-    if map.remove_raw(key_cell, hash) {
-        RawValue::TRUE.to_bits()
-    } else {
-        RawValue::FALSE.to_bits()
-    }
+    RawValue::from_bool(map.remove_raw(key_cell, hash)).to_bits()
 }
 
 /// Safepoint-backed `Reflect.get(target, key, receiver)` fast path.
@@ -2292,10 +2245,8 @@ pub(super) extern "C" fn rt_t2_reflect_get(
     key_bits: u64,
     receiver_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let target_raw = RawValue::from_bits(target_bits);
     let key_raw = RawValue::from_bits(key_bits);
@@ -2405,10 +2356,8 @@ pub(super) extern "C" fn rt_t2_reflect_get(
 
 /// Zero-copy `Set.prototype.add(val)` helper (never triggers GC).
 pub(super) extern "C" fn rt_t2_set_add(jcx: *mut JitContext, set_bits: u64, val_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(set_bits)) else {
         return set_collection_type_error(
@@ -2429,10 +2378,8 @@ pub(super) extern "C" fn rt_t2_set_add(jcx: *mut JitContext, set_bits: u64, val_
 
 /// Zero-copy `Set.prototype.has(val)` helper (never triggers GC).
 pub(super) extern "C" fn rt_t2_set_has(jcx: *mut JitContext, set_bits: u64, val_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(set_bits)) else {
         return set_collection_type_error(
@@ -2448,11 +2395,7 @@ pub(super) extern "C" fn rt_t2_set_has(jcx: *mut JitContext, set_bits: u64, val_
             "method `Set.prototype.has` called on incompatible receiver",
         );
     };
-    if set.contains_raw(RawValue::from_bits(val_bits)) {
-        RawValue::TRUE.to_bits()
-    } else {
-        RawValue::FALSE.to_bits()
-    }
+    RawValue::from_bool(set.contains_raw(RawValue::from_bits(val_bits))).to_bits()
 }
 
 /// Zero-copy `Set.prototype.delete(val)` helper (single hash probe, never triggers GC).
@@ -2461,10 +2404,8 @@ pub(super) extern "C" fn rt_t2_set_delete(
     set_bits: u64,
     val_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(set_bits)) else {
         return set_collection_type_error(
@@ -2480,11 +2421,7 @@ pub(super) extern "C" fn rt_t2_set_delete(
             "method `Set.prototype.delete` called on incompatible receiver",
         );
     };
-    if removed {
-        RawValue::TRUE.to_bits()
-    } else {
-        RawValue::FALSE.to_bits()
-    }
+    RawValue::from_bool(removed).to_bits()
 }
 
 /// Safepoint-protected synchronous `GetIterator(src)` for non-array `for-of` loops in T2.
@@ -2493,10 +2430,8 @@ pub(super) extern "C" fn rt_t2_set_delete(
 /// stack and returns a negative `Int32` sentinel `-(slot + 1)` so array loops (`>= 0`) and
 /// generic synchronous iterators (`< 0`) share the same virtual `idx` slot.
 pub(super) extern "C" fn rt_t2_get_sync_iter(jcx: *mut JitContext, src_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -2569,7 +2504,7 @@ const fn is_entry_step_mode(mode: i32) -> bool {
 }
 
 #[inline]
-fn pop_generic_iter_slot(exec: &mut T2ExecCtx, context: &mut crate::Context, slot: usize) {
+fn pop_generic_iter_slot(exec: &mut T2ExecCtx, context: &mut Context, slot: usize) {
     let iters = &mut context.vm.frame_mut().iterators;
     if slot + 1 == iters.len() {
         drop(iters.pop());
@@ -2590,10 +2525,8 @@ pub(super) extern "C" fn rt_t2_iter_step(
     neg_slot_bits: u64,
     mode_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let mode = RawValue::from_bits(mode_bits)
         .as_i32()
@@ -3016,10 +2949,8 @@ pub(super) extern "C" fn rt_t2_typeof(_jcx: *mut JitContext, val_bits: u64) -> u
 /// Safepoint-protected JS `lhs in rhs` operator with a zero-GC prototype-chain fast path for
 /// ordinary objects and string/int32 keys.
 pub(super) extern "C" fn rt_t2_in(jcx: *mut JitContext, lhs_bits: u64, rhs_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
@@ -3060,11 +2991,7 @@ pub(super) extern "C" fn rt_t2_in(jcx: *mut JitContext, lhs_bits: u64, rhs_bits:
                     hops += 1;
                 }
                 if let Some(hit) = resolved {
-                    return if hit {
-                        RawValue::TRUE.to_bits()
-                    } else {
-                        RawValue::FALSE.to_bits()
-                    };
+                    return RawValue::from_bool(hit).to_bits();
                 }
             }
             let mut cur = Some(cell_to_js_object::<ErasedObjectData>(rhs_cell));
@@ -3087,11 +3014,7 @@ pub(super) extern "C" fn rt_t2_in(jcx: *mut JitContext, lhs_bits: u64, rhs_bits:
                 hops += 1;
             }
             if let Some(hit) = resolved {
-                return if hit {
-                    RawValue::TRUE.to_bits()
-                } else {
-                    RawValue::FALSE.to_bits()
-                };
+                return RawValue::from_bool(hit).to_bits();
             }
         }
     }
@@ -3153,10 +3076,8 @@ pub(super) extern "C" fn rt_t2_instance_of(
     lhs_bits: u64,
     rhs_bits: u64,
 ) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {

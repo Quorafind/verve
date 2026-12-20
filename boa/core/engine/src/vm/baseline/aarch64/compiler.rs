@@ -25,7 +25,7 @@ use crate::vm::CodeBlock;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
 #[cfg(target_arch = "aarch64")]
-use super::super::code_cell::{CodeCell, CodeKind};
+use super::super::code_cell::CodeCell;
 use super::super::runtime::{
     rt_call_reg_fast, rt_exec_opcode, rt_move_slot, rt_return, rt_store_non_rc_slot,
 };
@@ -82,7 +82,7 @@ pub(crate) fn compile_baseline(
 ) -> Result<HeapBox<CodeCell>, CompileError> {
     let (machine_code, pc_map) = compile_baseline_bytes(code, string_consts, max_bytecode_len)?;
     let region = ExecRegion::new(&machine_code, live, Some(t1_unwind_spec()))?;
-    let cell = CodeCell::new(region, pc_map, code.register_count, CodeKind::Baseline);
+    let cell = CodeCell::new(region, pc_map);
     Ok(HeapBox::new_in(cell, heap))
 }
 
@@ -153,12 +153,9 @@ impl<'a> BaselineCompilerA64<'a> {
 
     /// Pass 1: discover every internal branch target so forward jumps bind cleanly in Pass 2.
     fn scan_targets(&mut self, bytes: &[u8]) {
-        let bc = crate::vm::opcode::Bytecode {
-            bytes: bytes.to_vec().into_boxed_slice(),
-        };
         let mut pc = 0usize;
         while pc < bytes.len() {
-            let (instr, next_pc) = bc.next_instruction(pc);
+            let (instr, next_pc) = crate::vm::opcode::Bytecode::next_instruction_in(bytes, pc);
             match instr {
                 Instruction::Jump { address }
                 | Instruction::JumpLoop { address }
@@ -195,9 +192,6 @@ impl<'a> BaselineCompilerA64<'a> {
 
     /// Pass 2: single-pass instruction emission recording `(bytecode_pc, native_offset)`.
     fn emit_body(&mut self, bytes: &[u8]) -> Result<(), CompileError> {
-        let bc = crate::vm::opcode::Bytecode {
-            bytes: bytes.to_vec().into_boxed_slice(),
-        };
         let mut pc = 0usize;
         while pc < bytes.len() {
             let pc_u32 = u32::try_from(pc).map_err(|_| CompileError::TooLarge)?;
@@ -208,7 +202,7 @@ impl<'a> BaselineCompilerA64<'a> {
                 u32::try_from(self.masm.asm().offset()).map_err(|_| CompileError::TooLarge)?;
             self.pc_map.push((pc_u32, native_off));
 
-            let (instr, next_pc) = bc.next_instruction(pc);
+            let (instr, next_pc) = crate::vm::opcode::Bytecode::next_instruction_in(bytes, pc);
             let next_u32 = u32::try_from(next_pc).map_err(|_| CompileError::TooLarge)?;
             self.emit_instruction(&instr, pc_u32, next_u32);
             pc = next_pc;

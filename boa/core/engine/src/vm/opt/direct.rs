@@ -26,8 +26,8 @@ use super::graph::MAX_T2_ARGS;
 use super::helpers::{rt_direct_add_generic, rt_direct_concat_slice};
 use super::native_call::T2ActiveExecGuard;
 use super::runtime::{
-    DirectShadowGuard, MAX_DEOPT_SLOTS, MAX_T2_NATIVE_DEPTH, T2EntryFn, T2ExecCtx, T2Trampolines,
-    build_runtime_table, compute_fast_call_limit, dependencies_intact, is_external_rc_bits,
+    DirectShadowGuard, MAX_DEOPT_SLOTS, MAX_T2_NATIVE_DEPTH, T2EntryFn, T2ExecCtx,
+    build_runtime_table_direct, compute_fast_call_limit, dependencies_intact, is_external_rc_bits,
     refresh_jit_bump, requests_flags_ptr, sync_jit_bump,
 };
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -288,7 +288,7 @@ impl DirectT2Callback {
     /// Wraps `callback` for lazy direct T2 invocation once its `OptCode` is compiled and ready.
     #[inline]
     pub(crate) fn new(callback: JsObject) -> Self {
-        let mut table = build_runtime_table(T2Trampolines::null());
+        let mut table = build_runtime_table_direct();
         table[RuntimeFn::TieringCheck.index()] = rt_direct_poll_requests as *const u8;
         table[RuntimeFn::AddGeneric.index()] = rt_direct_add_generic as *const u8;
         table[RuntimeFn::ConcatSlice.index()] = rt_direct_concat_slice as *const u8;

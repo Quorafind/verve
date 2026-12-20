@@ -24,6 +24,7 @@ use crate::vm::opcode::{Address, Bytecode, IndexOperand, Instruction, RegisterOp
 
 use super::for_of::{ForOfPlan, analyze_for_of_handlers};
 use super::snapshot::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
+use super::{OptCompileMeta, OptMetaFlags};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
 pub(super) const MAX_T2_REGISTERS: u32 = 120;
@@ -42,19 +43,11 @@ pub(crate) enum BuildFailure {
 }
 
 /// Output of bytecode-to-MIR graph construction prior to optimization and lowering.
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct BuiltMir {
     pub(crate) func: Func,
-    pub(crate) max_arg_count: u32,
-    pub(crate) uses_this: bool,
-    pub(crate) uses_env_chain: bool,
-    pub(crate) is_pure_read_only: bool,
-    pub(crate) has_for_of_handlers: bool,
-    pub(crate) env_stack_idx: Option<u32>,
-    pub(crate) global_env_len: Option<usize>,
+    pub(super) meta: OptCompileMeta,
     pub(crate) expected_fn: Option<CellPtr>,
     pub(crate) consts: HeapConstPool,
-    pub(crate) string_consts: Vec<JsString>,
 }
 
 #[derive(Clone, Copy)]
@@ -262,25 +255,25 @@ pub(crate) fn build_mir_from_bytecode_with_self(
     ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
         func: ctx.b.finish(),
-        max_arg_count: scanned.max_arg_count,
-        uses_this: ctx.uses_this,
-        uses_env_chain: ctx.uses_env_chain,
-        is_pure_read_only: ctx.is_pure_read_only,
-        has_for_of_handlers,
-        env_stack_idx: ctx.env_stack_idx,
-        global_env_len: ctx.global_env_len,
+        meta: OptCompileMeta {
+            max_arg_count: scanned.max_arg_count,
+            flags: OptMetaFlags::default()
+                .with(OptMetaFlags::USES_THIS, ctx.uses_this)
+                .with(OptMetaFlags::USES_ENV_CHAIN, ctx.uses_env_chain)
+                .with(OptMetaFlags::PURE_READ_ONLY, ctx.is_pure_read_only)
+                .with(OptMetaFlags::FOR_OF_HANDLERS, has_for_of_handlers),
+            env_stack_idx: ctx.env_stack_idx,
+            global_env_len: ctx.global_env_len,
+            string_consts: ctx.string_consts,
+        },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
-        string_consts: ctx.string_consts,
     })
 }
 
 /// Decodes constructor bytecode, additionally permitting derived-class `SuperCall`,
 /// `SuperCallDerived`, and `BindThisValue` instructions for static constructor-chain inlining.
 pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32)> {
-    let bc = Bytecode {
-        bytes: bytes.to_vec().into_boxed_slice(),
-    };
     let mut decoded = Vec::new();
     let mut leader_set = BTreeSet::new();
     leader_set.insert(0u32);
@@ -288,7 +281,7 @@ pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<
 
     let mut pc = 0usize;
     while pc < bytes.len() {
-        let (instr, next_pc) = bc.next_instruction(pc);
+        let (instr, next_pc) = Bytecode::next_instruction_in(bytes, pc);
         let pc_u32 = u32::try_from(pc).ok()?;
         let next_u32 = u32::try_from(next_pc).ok()?;
         let ctor_ok = (is_supported_instr(&instr)
@@ -340,15 +333,12 @@ pub(super) fn scan_for_t2(
     bytes: &[u8],
     handlers: &[crate::vm::code_block::Handler],
 ) -> Option<ScannedT2> {
-    let bc = Bytecode {
-        bytes: bytes.to_vec().into_boxed_slice(),
-    };
     let mut decoded = Vec::new();
     let mut leader_set = BTreeSet::new();
     leader_set.insert(0u32);
     let mut pc = 0usize;
     while pc < bytes.len() {
-        let (instr, next_pc) = bc.next_instruction(pc);
+        let (instr, next_pc) = Bytecode::next_instruction_in(bytes, pc);
         let pc_u32 = u32::try_from(pc).ok()?;
         let next_u32 = u32::try_from(next_pc).ok()?;
         if let Some(target) = branch_target(&instr) {
@@ -1664,6 +1654,18 @@ impl GraphCtx {
     }
 
     #[inline]
+    pub(super) const fn in_inline_ctor(&self) -> bool {
+        matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+    }
+
+    #[inline]
+    pub(super) fn emit_guard_fn(&mut self, val: ValueId, expected: CellPtr, fs: FsId) -> HeapRef {
+        let fref = self.consts.intern(expected);
+        self.b.emit_void(Op::GuardFunction(val, fref), Some(fs));
+        fref
+    }
+
+    #[inline]
     fn has_try_vstack(&self) -> bool {
         self.inline_frame.is_none()
             && !self.try_handler_ranges.is_empty()
@@ -1865,7 +1867,7 @@ impl GraphCtx {
         self.warm_for_cold_deopt
             && !self.cur_block_is_header
             && self.vstack.is_empty()
-            && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            && !self.in_inline_ctor()
     }
 
     fn param_val(&self, idx: u16) -> Option<ValueId> {
@@ -1928,7 +1930,7 @@ impl GraphCtx {
                     if !self.cur_block_is_header
                         && self.vstack.is_empty()
                         && self.pending_poly_method.is_none()
-                        && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                        && !self.in_inline_ctor()
                     {
                         let fs = self.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
                         self.b.terminate(Terminator::Deopt {
@@ -2558,10 +2560,7 @@ impl GraphCtx {
         let non_num = bits & (type_bits::STRING | type_bits::BIGINT | type_bits::OTHER);
         let l_str = self.state_ty[usize::from(lhs)] == TypeSet::STRING;
         let r_str = self.state_ty[usize::from(rhs)] == TypeSet::STRING;
-        if matches!(op, NumBin::Add)
-            && (non_num != 0 || l_str || r_str)
-            && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-        {
+        if matches!(op, NumBin::Add) && (non_num != 0 || l_str || r_str) && !self.in_inline_ctor() {
             let after_fs = self.after_call_frame_state(next_pc, dst)?;
             let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
             let is_owned_append =
@@ -2674,13 +2673,7 @@ impl GraphCtx {
                     Repr::Tagged,
                     TypeSet::INT32.union(TypeSet::DOUBLE),
                 );
-                self.b.terminate(Terminator::Branch {
-                    cond: fits_i32,
-                    then_target: i32_bb,
-                    then_args: Vec::new(),
-                    else_target: f64_bb,
-                    else_args: Vec::new(),
-                });
+                self.b.br(fits_i32, i32_bb, f64_bb);
                 self.b.switch_to_block(i32_bb);
                 let boxed_int = self.b.emit_val(Op::BoxInt32(res), None);
                 self.b.terminate(Terminator::Jump {
@@ -2983,13 +2976,7 @@ impl GraphCtx {
             self.b.create_block(),
         );
         let out = self.b.add_block_param(merge_bb, Repr::Bool, TypeSet::BOOL);
-        self.b.terminate(Terminator::Branch {
-            cond: is_slow,
-            then_target: slow_bb,
-            then_args: Vec::new(),
-            else_target: fast_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(is_slow, slow_bb, fast_bb);
 
         self.b.switch_to_block(fast_bb);
         let one = self.c_i32(1);
@@ -3074,13 +3061,7 @@ impl GraphCtx {
                     self.b.create_block(),
                 );
                 let out = self.b.add_block_param(merge_bb, Repr::Bool, TypeSet::BOOL);
-                self.b.terminate(Terminator::Branch {
-                    cond: same,
-                    then_target: eq_bb,
-                    then_args: Vec::new(),
-                    else_target: slow_bb,
-                    else_args: Vec::new(),
-                });
+                self.b.br(same, eq_bb, slow_bb);
                 self.b.switch_to_block(eq_bb);
                 let t_bool = self.c_val(ConstVal::Bool(true));
                 self.b.terminate(Terminator::Jump {
@@ -3181,20 +3162,11 @@ impl GraphCtx {
             let next_bb = self.b.create_block();
             let c = self.c_val(ConstVal::Raw(raw));
             let hit = self.b.emit_val(Op::CmpTaggedIdentity(v, c), None);
-            self.b.terminate(Terminator::Branch {
-                cond: hit,
-                then_target: ok_bb,
-                then_args: Vec::new(),
-                else_target: next_bb,
-                else_args: Vec::new(),
-            });
+            self.b.br(hit, ok_bb, next_bb);
             self.b.switch_to_block(next_bb);
         }
         self.b.emit_void(Op::GuardObject(v), Some(fs));
-        self.b.terminate(Terminator::Jump {
-            target: ok_bb,
-            args: Vec::new(),
-        });
+        self.b.jmp(ok_bb);
         self.b.switch_to_block(ok_bb);
     }
 
@@ -3349,13 +3321,7 @@ impl GraphCtx {
         } else {
             (RawValue::TRUE, RawValue::FALSE)
         };
-        self.b.terminate(Terminator::Branch {
-            cond,
-            then_target: t_bb,
-            then_args: Vec::new(),
-            else_target: f_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(cond, t_bb, f_bb);
         for (bb, raw) in [(t_bb, then_raw), (f_bb, else_raw)] {
             self.b.switch_to_block(bb);
             let val = self.b.emit_val(Op::Const(ConstVal::Raw(raw)), None);
@@ -3370,13 +3336,7 @@ impl GraphCtx {
 
     pub(super) fn emit_deopt_if_false(&mut self, cond: ValueId, fs: FsId, reason: DeoptReason) {
         let (ok_bb, deopt_bb) = (self.b.create_block(), self.b.create_block());
-        self.b.terminate(Terminator::Branch {
-            cond,
-            then_target: ok_bb,
-            then_args: Vec::new(),
-            else_target: deopt_bb,
-            else_args: Vec::new(),
-        });
+        self.b.br(cond, ok_bb, deopt_bb);
         self.b.switch_to_block(deopt_bb);
         self.b.terminate(Terminator::Deopt { fs, reason });
         self.b.switch_to_block(ok_bb);

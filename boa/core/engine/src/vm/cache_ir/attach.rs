@@ -12,8 +12,7 @@ use boa_jit_abi::{FeedbackIcState, InstanceType};
 
 use crate::builtins::typed_array::object::{typed_array_length_guard, typed_array_length_read};
 use crate::object::cell::{
-    cell_header, cell_is_array, cell_is_typed_array, cell_shape_ptr, cell_typed_array_ref,
-    cell_vtable,
+    cell_is_array, cell_is_typed_array, cell_shape_ptr, cell_typed_array_ref, cell_vtable,
 };
 use crate::object::internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
 use crate::object::protectors::ProtectorKind;
@@ -741,12 +740,4 @@ fn insert_megamorphic(
         .vm
         .megamorphic_cache
         .insert(shape_cell, shape_id, name.clone(), hit, validity);
-}
-
-/// Checks whether a live cell is an ordinary prototype-clean object eligible for direct slot store.
-#[inline]
-#[must_use]
-#[allow(dead_code)]
-pub(crate) fn cell_is_store_safe(cell: CellPtr) -> bool {
-    !cell_header(cell).is_prototype_or_watched()
 }

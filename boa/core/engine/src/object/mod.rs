@@ -20,10 +20,7 @@ use crate::{
 };
 
 use boa_heap::Trace;
-use std::{
-    any::{Any, TypeId},
-    fmt::Debug,
-};
+use std::{any::Any, fmt::Debug};
 
 #[cfg(test)]
 mod j3c_tests;
@@ -82,7 +79,6 @@ pub trait NativeObject: Any + Trace + JsData {
     fn type_name_of_value(&self) -> &'static str;
 }
 
-// TODO: Use super trait casting in Rust 1.75
 impl<T: Any + Trace + JsData> NativeObject for T {
     fn as_any(&self) -> &dyn Any {
         self
@@ -93,53 +89,32 @@ impl<T: Any + Trace + JsData> NativeObject for T {
     }
 
     fn type_name_of_value(&self) -> &'static str {
-        fn name_of_val<T: ?Sized>(_val: &T) -> &'static str {
-            std::any::type_name::<T>()
-        }
-
-        name_of_val(self)
+        std::any::type_name_of_val(self)
     }
 }
 
-// TODO: Use super trait casting in Rust 1.75
 impl dyn NativeObject {
     /// Returns `true` if the inner type is the same as `T`.
     #[inline]
     pub fn is<T: NativeObject>(&self) -> bool {
-        // Get `TypeId` of the type this function is instantiated with.
-        let t = TypeId::of::<T>();
-
-        // Get `TypeId` of the type in the trait object (`self`).
-        let concrete = self.type_id();
-
-        // Compare both `TypeId`s on equality.
-        t == concrete
+        let any: &dyn Any = self;
+        any.is::<T>()
     }
 
     /// Returns some reference to the inner value if it is of type `T`, or
     /// `None` if it isn't.
     #[inline]
     pub fn downcast_ref<T: NativeObject>(&self) -> Option<&T> {
-        if self.is::<T>() {
-            // SAFETY: just checked whether we are pointing to the correct type, and we can rely on
-            // that check for memory safety because we have implemented NativeObject for all types; no other
-            // impls can exist as they would conflict with our impl.
-            unsafe { Some(self.downcast_ref_unchecked()) }
-        } else {
-            None
-        }
+        let any: &dyn Any = self;
+        any.downcast_ref::<T>()
     }
 
     /// Returns some mutable reference to the inner value if it is of type `T`, or
     /// `None` if it isn't.
     #[inline]
     pub fn downcast_mut<T: NativeObject>(&mut self) -> Option<&mut T> {
-        if self.is::<T>() {
-            // SAFETY: Already checked if inner type is T, so this is safe.
-            unsafe { Some(self.downcast_mut_unchecked()) }
-        } else {
-            None
-        }
+        let any: &mut dyn Any = self;
+        any.downcast_mut::<T>()
     }
 
     /// Returns a reference to the inner value as type `dyn T`.

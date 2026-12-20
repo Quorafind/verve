@@ -123,29 +123,28 @@ pub(crate) fn build_osr_mir_from_bytecode(
     )?;
     Ok(BuiltMir {
         func: ctx.b.finish(),
-        max_arg_count,
-        uses_this: ctx.uses_this,
-        uses_env_chain: ctx.uses_env_chain,
-        is_pure_read_only: ctx.is_pure_read_only,
-        has_for_of_handlers: false,
-        env_stack_idx: ctx.env_stack_idx,
-        global_env_len: ctx.global_env_len,
+        meta: super::OptCompileMeta {
+            max_arg_count,
+            flags: super::OptMetaFlags::default()
+                .with(super::OptMetaFlags::USES_THIS, ctx.uses_this)
+                .with(super::OptMetaFlags::USES_ENV_CHAIN, ctx.uses_env_chain)
+                .with(super::OptMetaFlags::PURE_READ_ONLY, ctx.is_pure_read_only),
+            env_stack_idx: ctx.env_stack_idx,
+            global_env_len: ctx.global_env_len,
+            string_consts: ctx.string_consts,
+        },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
-        string_consts: ctx.string_consts,
     })
 }
 
 fn decode_all_instructions(bytes: &[u8]) -> (Vec<DecodedInst>, Vec<u32>) {
-    let bc = Bytecode {
-        bytes: bytes.to_vec().into_boxed_slice(),
-    };
     let mut decoded = Vec::new();
     let mut leader_set = BTreeSet::new();
     leader_set.insert(0u32);
     let mut pc = 0usize;
     while pc < bytes.len() {
-        let (instr, next) = bc.next_instruction(pc);
+        let (instr, next) = Bytecode::next_instruction_in(bytes, pc);
         #[allow(clippy::cast_possible_truncation)]
         let (pc_u32, next_u32) = (pc as u32, next as u32);
         if let Some(target) = branch_target(&instr) {
