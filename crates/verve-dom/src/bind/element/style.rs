@@ -3,14 +3,11 @@
 
 use std::borrow::Cow;
 
-use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue,
-    object::{LegacyPlatformObject, builtins::JsProxyBuilder},
-};
-use verve::native::{self, arg, arg_text, js_text, text_of, type_error};
+use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject};
+use verve::native::{arg, arg_text, js_text, text_of, type_error};
 
 use crate::bind::node::{read_dom, with_dom};
-use crate::bind::{Accessor, Handle, Kind, Method, handle_of, native_instance, opt_string, set};
+use crate::bind::{Accessor, Handle, Kind, Method, opt_string};
 use crate::cssom::{Decl, checked_value, shown_value};
 use crate::dom::{NodeId, camel_name, css_name};
 use crate::state::shared;
@@ -410,93 +407,98 @@ fn data_attribute(name: &str) -> Option<String> {
     Some(format!("data-{}", css_name(name)))
 }
 
+struct DatasetProperties;
+
+fn dataset_node(object: &JsObject) -> Option<NodeId> {
+    let handle = object.downcast_ref::<Handle>()?;
+    (handle.kind == Kind::Dataset).then_some(handle.id)
+}
+
+impl LegacyPlatformObject for DatasetProperties {
+    const NAMED: bool = true;
+    const NAMED_SETTER: bool = true;
+    const NAMED_DELETER: bool = true;
+
+    fn supports_name(object: &JsObject, name: &JsString, context: &mut Context) -> JsResult<bool> {
+        let Some(id) = dataset_node(object) else {
+            return Ok(false);
+        };
+        let Some(attr) = data_attribute(&name.to_std_string_escaped()) else {
+            return Ok(false);
+        };
+        Ok(read_dom(context, |dom| dom.get_attr(id, &attr).is_some()))
+    }
+
+    fn get_named(
+        object: &JsObject,
+        name: &JsString,
+        context: &mut Context,
+    ) -> JsResult<Option<JsValue>> {
+        let Some(id) = dataset_node(object) else {
+            return Ok(None);
+        };
+        let Some(attr) = data_attribute(&name.to_std_string_escaped()) else {
+            return Ok(None);
+        };
+        Ok(read_dom(context, |dom| dom.get_attr(id, &attr)).map(|v| js_text(&v)))
+    }
+
+    fn names(object: &JsObject, context: &mut Context) -> JsResult<Vec<JsString>> {
+        let Some(id) = dataset_node(object) else {
+            return Ok(Vec::new());
+        };
+        Ok(read_dom(context, |dom| {
+            dom.attributes(id)
+                .into_iter()
+                .filter_map(|(k, _)| k.strip_prefix("data-").map(camel_name))
+                .map(|k| JsString::from(k.as_str()))
+                .collect()
+        }))
+    }
+
+    fn set_named(
+        object: &JsObject,
+        name: &JsString,
+        value: JsValue,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let Some(id) = dataset_node(object) else {
+            return Ok(());
+        };
+        let Some(attr) = data_attribute(&name.to_std_string_escaped()) else {
+            return Err(crate::bind::dom_error(
+                context,
+                "Failed to set a named property on 'DOMStringMap': a '-' is followed by a lowercase letter.",
+                "SyntaxError",
+            ));
+        };
+        let value = text_of(&value, context)?;
+        with_dom(context, |dom| dom.set_attr(id, &attr, &value));
+        Ok(())
+    }
+
+    fn delete_named(object: &JsObject, name: &JsString, context: &mut Context) -> JsResult<bool> {
+        let Some(id) = dataset_node(object) else {
+            return Ok(true);
+        };
+        let attr = format!("data-{}", css_name(&name.to_std_string_escaped()));
+        with_dom(context, |dom| dom.remove_attr(id, &attr));
+        Ok(true)
+    }
+}
+
 /// An element's `dataset`: `data-*` attributes by their camel-cased names.
 pub(super) fn dataset_proxy(context: &mut Context, id: NodeId) -> JsResult<JsValue> {
-    let target = native_instance(context, "DOMStringMap", Kind::Dataset, id);
-    let proxy = JsProxyBuilder::new(target)
-        .get(|_, args, cx| {
-            let target = arg(args, 0);
-            let Some(name) = arg(args, 1).as_string() else {
-                return Ok(JsValue::undefined());
-            };
-            let id = handle_of(&target, Kind::Dataset).unwrap_or_default();
-            let Some(attr) = data_attribute(&name.to_std_string_escaped()) else {
-                return Ok(JsValue::undefined());
-            };
-            Ok(read_dom(cx, |dom| dom.get_attr(id, &attr))
-                .map_or(JsValue::undefined(), |v| js_text(&v)))
-        })
-        .set(|_, args, cx| {
-            let target = arg(args, 0);
-            let Some(name) = arg(args, 1).as_string() else {
-                return Ok(true.into());
-            };
-            let id = handle_of(&target, Kind::Dataset).unwrap_or_default();
-            let Some(attr) = data_attribute(&name.to_std_string_escaped()) else {
-                return Err(crate::bind::dom_error(
-                    cx,
-                    "Failed to set a named property on 'DOMStringMap': a '-' is followed by a lowercase letter.",
-                    "SyntaxError",
-                ));
-            };
-            let value = arg_text(args, 2, cx)?;
-            with_dom(cx, |dom| dom.set_attr(id, &attr, &value));
-            Ok(true.into())
-        })
-        .has(|_, args, cx| {
-            let target = arg(args, 0);
-            let Some(name) = arg(args, 1).as_string() else {
-                return Ok(false.into());
-            };
-            let id = handle_of(&target, Kind::Dataset).unwrap_or_default();
-            let Some(attr) = data_attribute(&name.to_std_string_escaped()) else {
-                return Ok(false.into());
-            };
-            Ok(read_dom(cx, |dom| dom.get_attr(id, &attr).is_some()).into())
-        })
-        .delete_property(|_, args, cx| {
-            let target = arg(args, 0);
-            let Some(name) = arg(args, 1).as_string() else {
-                return Ok(true.into());
-            };
-            let id = handle_of(&target, Kind::Dataset).unwrap_or_default();
-            let attr = format!("data-{}", css_name(&name.to_std_string_escaped()));
-            with_dom(cx, |dom| dom.remove_attr(id, &attr));
-            Ok(true.into())
-        })
-        .own_keys(|_, args, cx| {
-            let target = arg(args, 0);
-            let id = handle_of(&target, Kind::Dataset).unwrap_or_default();
-            let names: Vec<JsValue> = read_dom(cx, |dom| {
-                dom.attributes(id)
-                    .into_iter()
-                    .filter_map(|(k, _)| k.strip_prefix("data-").map(camel_name))
-                    .map(|k| js_text(&k))
-                    .collect()
-            });
-            Ok(native::array(cx, names))
-        })
-        .get_own_property_descriptor(|_, args, cx| {
-            let target = arg(args, 0);
-            let Some(name) = arg(args, 1).as_string() else {
-                return Ok(JsValue::undefined());
-            };
-            let id = handle_of(&target, Kind::Dataset).unwrap_or_default();
-            let Some(attr) = data_attribute(&name.to_std_string_escaped()) else {
-                return Ok(JsValue::undefined());
-            };
-            match read_dom(cx, |dom| dom.get_attr(id, &attr)) {
-                Some(value) => {
-                    let descriptor = native::object(cx);
-                    set(&descriptor, "value", js_text(&value), cx)?;
-                    set(&descriptor, "writable", true, cx)?;
-                    set(&descriptor, "enumerable", true, cx)?;
-                    set(&descriptor, "configurable", true, cx)?;
-                    Ok(descriptor.into())
-                }
-                None => Ok(JsValue::undefined()),
-            }
-        })
-        .build(context)?;
-    Ok(JsObject::from(proxy).into())
+    let prototype = crate::state::class_prototype(context, "DOMStringMap");
+    let object = JsObject::from_proto_and_data_legacy_platform_in::<DatasetProperties, _, _>(
+        prototype,
+        Handle {
+            kind: Kind::Dataset,
+            id,
+            target: crate::bind::computed::Target::default(),
+            serial: 0,
+        },
+        context.heap_mut(),
+    );
+    Ok(object.into())
 }

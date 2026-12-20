@@ -10,7 +10,7 @@ use boa_engine::{
     Context, JsObject, JsResult, JsString, JsValue,
     heap::HeapVal,
     js_string,
-    object::builtins::JsProxyBuilder,
+    object::LegacyPlatformObject,
     property::{Attribute, PropertyDescriptor},
 };
 use verve::native::{
@@ -515,77 +515,87 @@ const STORAGE_ACCESSORS: &[Accessor] = &[(
     None,
 )];
 
-/// A storage, its items readable as properties too (`localStorage.theme`).
+struct StorageProperties;
+
+fn storage_id(object: &JsObject) -> Option<u32> {
+    let handle = object.downcast_ref::<super::Handle>()?;
+    (handle.kind == Kind::Plain).then_some(handle.id)
+}
+
+impl LegacyPlatformObject for StorageProperties {
+    const NAMED: bool = true;
+    const NAMED_SETTER: bool = true;
+    const NAMED_DELETER: bool = true;
+
+    fn supports_name(object: &JsObject, name: &JsString, context: &mut Context) -> JsResult<bool> {
+        let Some(which) = storage_id(object) else {
+            return Ok(false);
+        };
+        let key = name.to_std_string_escaped();
+        Ok(read_storage(context, which, |s| s.contains_key(&key)))
+    }
+
+    fn get_named(
+        object: &JsObject,
+        name: &JsString,
+        context: &mut Context,
+    ) -> JsResult<Option<JsValue>> {
+        let Some(which) = storage_id(object) else {
+            return Ok(None);
+        };
+        let key = name.to_std_string_escaped();
+        Ok(read_storage(context, which, |s| s.get(&key).cloned()).map(|v| js_text(&v)))
+    }
+
+    fn names(object: &JsObject, context: &mut Context) -> JsResult<Vec<JsString>> {
+        let Some(which) = storage_id(object) else {
+            return Ok(Vec::new());
+        };
+        Ok(read_storage(context, which, |s| {
+            s.keys().map(|k| JsString::from(k.as_str())).collect()
+        }))
+    }
+
+    fn set_named(
+        object: &JsObject,
+        name: &JsString,
+        value: JsValue,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let Some(which) = storage_id(object) else {
+            return Ok(());
+        };
+        let key = name.to_std_string_escaped();
+        let value = text_of(&value, context)?;
+        with_storage(context, which, |s| s.insert(key, value));
+        Ok(())
+    }
+
+    fn delete_named(object: &JsObject, name: &JsString, context: &mut Context) -> JsResult<bool> {
+        let Some(which) = storage_id(object) else {
+            return Ok(true);
+        };
+        let key = name.to_std_string_escaped();
+        with_storage(context, which, |s| s.remove(&key));
+        Ok(true)
+    }
+}
+
+/// A storage, its items readable as properties too (`localStorage.theme`), backed directly by
+/// [`LegacyPlatformObject`] without a `Proxy` wrapper or per-access method `.bind()`.
 fn storage(context: &mut Context, which: u32) -> JsResult<JsValue> {
-    let target = native_instance(context, "Storage", Kind::Plain, which);
-    let proxy = JsProxyBuilder::new(target)
-        .get(|_, args, cx| {
-            let target = arg(args, 0);
-            let key = arg(args, 1);
-            let own = match target.as_object() {
-                Some(object) => object.get(key.to_property_key(cx)?, cx)?,
-                None => JsValue::undefined(),
-            };
-            if !own.is_undefined() || key.as_string().is_none() {
-                if own.is_callable() {
-                    return super::call_method(&own, "bind", &[target], cx);
-                }
-                return Ok(own);
-            }
-            let which = storage_of(&target)?;
-            let name = text_of(&key, cx)?;
-            Ok(read_storage(cx, which, |s| s.get(&name).cloned())
-                .map_or(JsValue::undefined(), |v| js_text(&v)))
-        })
-        .set(|_, args, cx| {
-            let target = arg(args, 0);
-            let which = storage_of(&target)?;
-            let name = text_of(&arg(args, 1), cx)?;
-            let value = text_of(&arg(args, 2), cx)?;
-            with_storage(cx, which, |s| s.insert(name, value));
-            Ok(true.into())
-        })
-        .has(|_, args, cx| {
-            let target = arg(args, 0);
-            let which = storage_of(&target)?;
-            let name = text_of(&arg(args, 1), cx)?;
-            let known = target
-                .as_object()
-                .map(|o| o.has_property(JsString::from(name.as_str()), cx))
-                .transpose()?
-                .unwrap_or(false);
-            Ok((known || read_storage(cx, which, |s| s.contains_key(&name))).into())
-        })
-        .delete_property(|_, args, cx| {
-            let target = arg(args, 0);
-            let which = storage_of(&target)?;
-            let name = text_of(&arg(args, 1), cx)?;
-            with_storage(cx, which, |s| s.remove(&name));
-            Ok(true.into())
-        })
-        .own_keys(|_, args, cx| {
-            let which = storage_of(&arg(args, 0))?;
-            let keys: Vec<JsValue> =
-                read_storage(cx, which, |s| s.keys().map(|k| js_text(k)).collect());
-            Ok(native::array(cx, keys))
-        })
-        .get_own_property_descriptor(|_, args, cx| {
-            let which = storage_of(&arg(args, 0))?;
-            let name = text_of(&arg(args, 1), cx)?;
-            match read_storage(cx, which, |s| s.get(&name).cloned()) {
-                Some(value) => {
-                    let descriptor = native::object(cx);
-                    set(&descriptor, "value", js_text(&value), cx)?;
-                    set(&descriptor, "writable", true, cx)?;
-                    set(&descriptor, "enumerable", true, cx)?;
-                    set(&descriptor, "configurable", true, cx)?;
-                    Ok(descriptor.into())
-                }
-                None => Ok(JsValue::undefined()),
-            }
-        })
-        .build(context)?;
-    Ok(JsObject::from(proxy).into())
+    let prototype = crate::state::class_prototype(context, "Storage");
+    let object = JsObject::from_proto_and_data_legacy_platform_in::<StorageProperties, _, _>(
+        prototype,
+        super::Handle {
+            kind: Kind::Plain,
+            id: which,
+            target: super::computed::Target::default(),
+            serial: 0,
+        },
+        context.heap_mut(),
+    );
+    Ok(object.into())
 }
 
 // ─── Frames and idle callbacks ──────────────────────────────────────────────────────────────

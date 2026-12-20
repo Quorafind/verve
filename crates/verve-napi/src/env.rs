@@ -243,6 +243,7 @@ pub struct NapiEnv {
     pub(crate) cleanup_hooks: RefCell<Vec<CleanupHook>>,
     pub(crate) async_cleanup_hooks: RefCell<Vec<AsyncCleanupHook>>,
     pub(crate) external_memory: Cell<i64>,
+    external_memory_reported: Cell<usize>,
     pub(crate) shutting_down: Cell<bool>,
 }
 
@@ -310,7 +311,32 @@ impl NapiEnv {
             cleanup_hooks: RefCell::new(Vec::new()),
             async_cleanup_hooks: RefCell::new(Vec::new()),
             external_memory: Cell::new(0),
+            external_memory_reported: Cell::new(0),
             shutting_down: Cell::new(false),
+        }
+    }
+
+    /// Adjusts the env's tracked external memory and forwards the non-negative delta to
+    /// `boa_heap`'s thread-local external-memory pressure accounting so native allocations
+    /// trigger GC timely.
+    pub(crate) fn adjust_external_memory(&self, change_in_bytes: i64) -> i64 {
+        let next = self.external_memory.get().saturating_add(change_in_bytes);
+        self.external_memory.set(next);
+        let prev_reported = self.external_memory_reported.get();
+        let next_reported = usize::try_from(next.max(0)).unwrap_or(usize::MAX);
+        if next_reported > prev_reported {
+            boa_heap::record_external_alloc(next_reported - prev_reported);
+        } else if prev_reported > next_reported {
+            boa_heap::record_external_free(prev_reported - next_reported);
+        }
+        self.external_memory_reported.set(next_reported);
+        next
+    }
+
+    fn release_reported_external_memory(&self) {
+        let reported = self.external_memory_reported.replace(0);
+        if reported > 0 {
+            boa_heap::record_external_free(reported);
         }
     }
 
@@ -816,6 +842,7 @@ impl NapiEnv {
         self.tsfn_js.borrow_mut().clear();
         self.handles.borrow_mut().clear();
         self.top.set(0);
+        self.release_reported_external_memory();
     }
 
     fn run_sync_cleanup_hooks(&self) {
@@ -886,6 +913,49 @@ impl NapiEnv {
                 }
             }
         });
+    }
+}
+
+impl Drop for NapiEnv {
+    fn drop(&mut self) {
+        self.release_reported_external_memory();
+    }
+}
+
+#[cfg(test)]
+mod external_memory_tests {
+    use super::*;
+
+    #[test]
+    fn adjust_external_memory_tracks_and_releases_heap_pressure() {
+        let baseline = boa_heap::thread_external_bytes();
+        {
+            let env = NapiEnv::new(
+                "test.node".into(),
+                10,
+                Arc::new(HostCallbacks {
+                    wake: Arc::new(|| {}),
+                    report_exception: |_, _| {},
+                    make_buffer: |_, _| Ok(JsValue::undefined()),
+                    make_buffer_from_ab: |_, _| Ok(JsValue::undefined()),
+                    is_buffer: |_, _| false,
+                }),
+                None,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            assert_eq!(env.adjust_external_memory(8192), 8192);
+            assert!(boa_heap::thread_external_bytes() >= baseline + 8192);
+            assert_eq!(env.adjust_external_memory(-2048), 6144);
+            assert!(boa_heap::thread_external_bytes() >= baseline + 6144);
+            // Going negative clamps heap accounting to 0 without underflow.
+            assert_eq!(env.adjust_external_memory(-10_000), -3856);
+            assert_eq!(boa_heap::thread_external_bytes(), baseline);
+            // Re-adding positive bytes reports only the positive portion above 0.
+            assert_eq!(env.adjust_external_memory(5000), 1144);
+            assert!(boa_heap::thread_external_bytes() >= baseline + 1144);
+        }
+        // Drop releases remaining reported external memory cleanly.
+        assert_eq!(boa_heap::thread_external_bytes(), baseline);
     }
 }
 

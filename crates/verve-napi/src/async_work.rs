@@ -787,8 +787,7 @@ pub unsafe extern "C" fn napi_adjust_external_memory(
     result: *mut i64,
 ) -> napi_status {
     napi_entry_basic(env, |e| {
-        let next = e.external_memory.get().saturating_add(change_in_bytes);
-        e.external_memory.set(next);
+        let next = e.adjust_external_memory(change_in_bytes);
         // SAFETY: `write_out` checks null before writing.
         unsafe { write_out(result, next) }
     })
