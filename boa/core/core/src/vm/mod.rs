@@ -51,6 +51,8 @@ pub mod cache_ir;
 #[allow(missing_docs)]
 mod call_frame;
 #[doc(hidden)]
+pub use call_frame::CallFrameLocation;
+#[doc(hidden)]
 #[allow(
     missing_docs,
     missing_debug_implementations,
@@ -130,10 +132,6 @@ pub mod flowgraph;
     unreachable_pub
 )]
 pub mod source_info;
-#[cfg(test)]
-pub(crate) use code_block::LiteralShapeCache;
-#[cfg(test)]
-mod tests;
 
 /// Virtual Machine.
 #[derive(Debug)]

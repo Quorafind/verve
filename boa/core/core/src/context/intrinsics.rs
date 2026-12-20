@@ -61,6 +61,7 @@ impl Intrinsics {
     /// Feature bitmask identifying which optional intrinsic groups are enabled in this build.
     #[must_use]
     pub(crate) const fn feature_mask() -> u32 {
+        #[allow(unused_mut)]
         let mut mask = 0u32;
         #[cfg(feature = "float16")]
         {

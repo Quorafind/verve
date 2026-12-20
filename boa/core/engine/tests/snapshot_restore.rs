@@ -43,6 +43,20 @@ fn snapshot_restored_context_matches_fresh_context_structurally_and_semantically
     );
     assert_eq!(fn_table.len(), fn_table_restored.len());
 
+    // Mutating a global binding must be detected cleanly by `diff`.
+    fresh
+        .register_global_property(
+            js_string!("__snapProbe"),
+            boa_engine::JsValue::new(123),
+            boa_engine::property::Attribute::all(),
+        )
+        .expect("define probe");
+    let (snap_mut, _) = fresh.capture_realm_snapshot();
+    assert!(
+        !snap_fresh.diff(&snap_mut).is_empty(),
+        "diff must detect mutated global bindings"
+    );
+
     // 3. Execute broad ECMAScript built-in, prototype, protector, and invariant checks.
     let result = restored
         .eval(Source::from_bytes(

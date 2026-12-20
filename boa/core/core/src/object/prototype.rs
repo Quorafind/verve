@@ -193,7 +193,8 @@ impl ProtoInfo {
             || cell_ptr_from_raw_value(raw).is_some_and(ValidityCell::is_valid_cell)
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
+    #[must_use]
     pub fn live_user_count(&self) -> usize {
         self.users
             .borrow()

@@ -121,7 +121,7 @@ impl FeedbackMetadata {
     }
 
     /// Reads the slot count of a materialized `FeedbackMetadataCell`.
-    #[cfg(test)]
+    #[doc(hidden)]
     #[must_use]
     pub fn cell_slot_count(cell: CellPtr) -> usize {
         // SAFETY: Caller passes a live `FeedbackMetadataCell`.
@@ -130,7 +130,7 @@ impl FeedbackMetadata {
     }
 
     /// Reads the raw slot-kind bytes of a materialized `FeedbackMetadataCell`.
-    #[cfg(test)]
+    #[doc(hidden)]
     #[must_use]
     pub fn cell_slot_kind(cell: CellPtr, index: usize) -> Option<FeedbackSlotKind> {
         // SAFETY: Caller passes a live `FeedbackMetadataCell`.

@@ -1,6 +1,4 @@
 //! Boa's implementation of ECMAScript's global `Promise` object.
-#[cfg(test)]
-mod tests;
 
 use super::{
     BuiltInBuilder, BuiltInConstructor, IntrinsicObject,

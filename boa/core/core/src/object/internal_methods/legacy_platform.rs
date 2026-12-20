@@ -458,6 +458,3 @@ fn own_property_keys<H: LegacyPlatformObject>(
     keys.extend(ordinary_own_property_keys(obj, context)?);
     Ok(keys)
 }
-
-#[cfg(test)]
-mod tests;

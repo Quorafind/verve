@@ -460,7 +460,7 @@ impl Hash for JsSymbol {
 mod tests {
     use boa_macros::js_str;
 
-    use crate::{Context, JsObject, JsValue, TestAction, run_test_actions, string::JsString};
+    use crate::{Context, JsObject, string::JsString};
 
     use super::JsSymbol;
     use std::collections::hash_set::HashSet;
@@ -502,24 +502,6 @@ mod tests {
             "Test data should have exactly one enumerable value, instead found {}",
             values.len()
         );
-    }
-
-    #[test]
-    fn type_conversions() {
-        run_test_actions([
-            TestAction::assert_eq(
-                r#"
-            let symbol = Symbol("symbol");
-            typeof symbol
-        "#,
-                js_str!("symbol"),
-            ),
-            TestAction::assert(
-                r#"
-            symbol == Object(symbol)
-        "#,
-            ),
-        ]);
     }
 
     #[test]

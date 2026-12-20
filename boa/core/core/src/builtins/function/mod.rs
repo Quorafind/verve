@@ -73,8 +73,6 @@ use super::Proxy;
 pub mod arguments;
 mod bound;
 pub use bound::BoundFunction;
-#[cfg(test)]
-mod tests;
 
 /// Represents the `[[ThisMode]]` internal slot of function objects.
 ///
@@ -333,14 +331,16 @@ impl OrdinaryFunction {
     }
 
     /// Returns the codeblock handle of the function.
+    #[doc(hidden)]
     #[must_use]
-    pub(crate) const fn code(&self) -> &HeapBox<CodeBlock> {
+    pub const fn code(&self) -> &HeapBox<CodeBlock> {
         &self.code
     }
 
     /// Returns the boxed codeblock handle of the function.
+    #[doc(hidden)]
     #[must_use]
-    pub(crate) const fn code_boxed(&self) -> &HeapBox<CodeBlock> {
+    pub const fn code_boxed(&self) -> &HeapBox<CodeBlock> {
         &self.code
     }
 
@@ -366,7 +366,9 @@ impl OrdinaryFunction {
     }
 
     /// Returns the function `[[HomeObject]]` slot if present.
-    pub(crate) fn get_home_object(&self) -> Option<JsObject> {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn get_home_object(&self) -> Option<JsObject> {
         self.owner.get().and_then(cell_function_home_object)
     }
 

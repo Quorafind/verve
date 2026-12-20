@@ -1,8 +1,6 @@
 //! Error-related types and conversions.
 
 mod stored;
-#[cfg(test)]
-mod tests;
 
 #[doc(hidden)]
 pub use stored::StoredError;
@@ -209,7 +207,9 @@ macro_rules! js_error {
 #[derive(Debug, Clone)]
 pub struct JsError {
     inner: Repr,
-    pub(crate) backtrace: Option<Backtrace>,
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub backtrace: Option<Backtrace>,
 }
 
 impl Eq for JsError {}

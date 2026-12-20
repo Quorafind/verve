@@ -40,13 +40,21 @@ boa_core = { workspace = true, default-features = false, features = ["builtins-e
 boa_jit = { workspace = true, optional = true }
 
 [dev-dependencies]
+boa_ast.workspace = true
+boa_heap = { workspace = true, features = ["thin-vec", "boa_string", "arrayvec"] }
+boa_jit_abi.workspace = true
+boa_macros.workspace = true
 boa_parser.workspace = true
 boa_string.workspace = true
 criterion.workspace = true
 float-cmp.workspace = true
+futures-lite.workspace = true
 indoc.workspace = true
+rustc-hash = { workspace = true, features = ["std"] }
+serde_json.workspace = true
 textwrap.workspace = true
 test-case.workspace = true
+thin-vec.workspace = true
 husky-rs.workspace = true
 
 [target.x86_64-unknown-linux-gnu.dev-dependencies]

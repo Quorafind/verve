@@ -115,9 +115,11 @@ impl<'a> ShapeView<'a> {
         self.shape_cell().is_dictionary()
     }
 
+    #[doc(hidden)]
+    #[allow(missing_docs)]
     #[inline]
     #[must_use]
-    pub(crate) fn is_prototype_or_watched(self) -> bool {
+    pub fn is_prototype_or_watched(self) -> bool {
         self.shape_cell().is_prototype_or_watched()
     }
 
@@ -211,9 +213,11 @@ impl<'a> ShapeView<'a> {
         self.shape_cell().has_enumerable_string_key()
     }
 
+    #[doc(hidden)]
+    #[allow(missing_docs)]
     #[inline]
     #[must_use]
-    pub(crate) fn to_addr_usize(self) -> usize {
+    pub fn to_addr_usize(self) -> usize {
         self.ptr.addr()
     }
 
@@ -327,9 +331,9 @@ impl Shape {
     }
 
     /// Creates a shared root ordinary [`Shape`] in `heap`.
-    #[cfg(test)]
+    #[doc(hidden)]
     #[must_use]
-    pub(crate) fn root_in(heap: &mut Heap) -> Self {
+    pub fn root_in(heap: &mut Heap) -> Self {
         use crate::object::cell::{
             ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND,
         };
@@ -380,12 +384,10 @@ impl Shape {
         self.cell_ptr().addr()
     }
 
-    #[cfg(test)]
-    pub(crate) fn change_prototype_transition(
-        &self,
-        prototype: &JsPrototype,
-        heap: &mut Heap,
-    ) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    #[must_use]
+    pub fn change_prototype_transition(&self, prototype: &JsPrototype, heap: &mut Heap) -> Self {
         let proto = prototype.as_ref().map(super::JsObject::cell_ptr);
         Self::from_cell_ptr(ShapeCell::transition_change_prototype_in(
             self.cell_ptr(),
@@ -414,13 +416,17 @@ impl Shape {
         self.as_view().shape_cell().property_transitions_count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn prototype_transitions_count(&self) -> (usize, u8) {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    #[must_use]
+    pub fn prototype_transitions_count(&self) -> (usize, u8) {
         self.as_view().shape_cell().prototype_transitions_count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn lookup_prototype_transition(&self, prototype: &JsPrototype) -> Option<Self> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    #[must_use]
+    pub fn lookup_prototype_transition(&self, prototype: &JsPrototype) -> Option<Self> {
         let proto = prototype.as_ref().map(super::JsObject::cell_ptr);
         self.as_view()
             .shape_cell()

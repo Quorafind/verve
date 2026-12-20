@@ -484,9 +484,10 @@ impl TracedValue {
     }
 
     /// Returns a rooted [`JsObject`] if this slot holds an object.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
-    pub(crate) fn as_object(&self) -> Option<JsObject> {
+    pub fn as_object(&self) -> Option<JsObject> {
         self.as_cell_ptr().map(cell_to_js_object)
     }
 

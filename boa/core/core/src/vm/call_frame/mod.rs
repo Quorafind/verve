@@ -3,8 +3,6 @@
 //! This module will provides everything needed to implement the `CallFrame`
 
 mod lent;
-#[cfg(test)]
-mod tests;
 
 pub use lent::Lent;
 

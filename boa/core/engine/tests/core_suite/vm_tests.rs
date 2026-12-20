@@ -1,6 +1,6 @@
 use crate::error::RuntimeLimitError;
 use crate::vm::CallFrame;
-use crate::vm::call_frame::CallFrameLocation;
+use crate::vm::CallFrameLocation;
 use crate::vm::source_info::SourcePath;
 use crate::{
     Context, JsNativeErrorKind, JsValue, NativeFunction, TestAction, js_string,

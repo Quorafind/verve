@@ -2,7 +2,10 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 use super::*;
+use crate::builtins::Number;
 use crate::object::internal_methods::InternalMethodPropertyContext;
+use crate::property::PropertyKey;
+use crate::value::{IntegerOrInfinity, Type};
 use crate::{TestAction, js_string, run_test_actions};
 
 use std::collections::hash_map::DefaultHasher;

@@ -34,8 +34,6 @@ pub(crate) mod range;
 pub(crate) mod reference;
 mod stack;
 pub(crate) mod syntax;
-#[cfg(test)]
-mod tests;
 pub(crate) mod r#type;
 pub(crate) mod uri;
 

@@ -345,7 +345,6 @@ impl ProtoTransitions {
         }
     }
 
-    #[cfg(test)]
     fn entry_count(&self) -> usize {
         let null_count = usize::from(self.null_target.is_some());
         let bucket_count: usize = self.buckets.values().map(Vec::len).sum();
@@ -1432,7 +1431,9 @@ impl ShapeCell {
             .map_or((0, 0), |p| (p.map.len(), p.insertions_since_prune))
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    #[must_use]
     pub fn prototype_transitions_count(&self) -> (usize, u8) {
         let Some(ptr) = cell_ptr_from_raw_value(self.transitions.get()) else {
             return (0, 0);
@@ -1444,7 +1445,9 @@ impl ShapeCell {
             .map_or((0, 0), |p| (p.entry_count(), p.insertions_since_prune))
     }
 
-    #[cfg(any(test, feature = "jit"))]
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    #[must_use]
     pub fn lookup_prototype_transition(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
         self.lookup_prototype_transition_raw(proto)
     }

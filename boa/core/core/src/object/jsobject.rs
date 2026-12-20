@@ -110,8 +110,9 @@ pub(crate) fn with_fallback_heap<R>(f: impl FnOnce(&mut boa_heap::Heap) -> R) ->
     FALLBACK_HEAP.with(|heap| f(&mut heap.borrow_mut()))
 }
 
-#[cfg(test)]
-pub(crate) fn fallback_heap_allocated_bytes() -> usize {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn fallback_heap_allocated_bytes() -> usize {
     FALLBACK_HEAP.with(|heap| heap.borrow().stats().allocated_bytes)
 }
 
@@ -1228,17 +1229,17 @@ impl<T: NativeObject> JsObject<T> {
     }
 
     /// Returns the raw stored identity hash (`0` if not yet lazily assigned).
-    #[cfg(test)]
+    #[doc(hidden)]
     #[inline]
     #[must_use]
-    pub(crate) fn raw_identity_hash(&self) -> u32 {
+    pub fn raw_identity_hash(&self) -> u32 {
         cell_header(self.cell_ptr()).raw_identity_hash()
     }
 
     /// Overrides the stored identity hash in tests to deterministically exercise 32-bit collisions.
-    #[cfg(test)]
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn set_identity_hash_for_test(&self, hash: u32) {
+    pub fn set_identity_hash_for_test(&self, hash: u32) {
         cell_header(self.cell_ptr()).set_identity_hash(hash);
     }
 

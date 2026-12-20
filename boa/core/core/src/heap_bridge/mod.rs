@@ -12,8 +12,6 @@ mod slots;
 #[cfg(test)]
 mod tests;
 mod traced;
-#[cfg(test)]
-mod traced_tests;
 
 pub use boa_heap::{
     Bump, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace,

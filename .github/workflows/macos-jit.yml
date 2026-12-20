@@ -54,15 +54,15 @@ jobs:
       - name: Boa JIT v2 T1 baseline & T2 optimizing compiler (non-zero guard)
         working-directory: boa
         run: |
-          t1_count=$(cargo test --locked --release -p boa_engine --features jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
+          t1_count=$(cargo test --locked --release -p boa_jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
           echo "j6_baseline matched ${t1_count} tests"
           test "${t1_count}" -gt 0 || { echo "ERROR: j6_baseline matched 0 tests"; exit 1; }
-          cargo test --locked --release -p boa_engine --features jit --lib tests::j6_baseline::
+          cargo test --locked --release -p boa_jit --lib tests::j6_baseline::
 
-          t2_count=$(cargo test --locked --release -p boa_engine --features jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
+          t2_count=$(cargo test --locked --release -p boa_jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
           echo "j7_opt matched ${t2_count} tests"
           test "${t2_count}" -gt 0 || { echo "ERROR: j7_opt matched 0 tests"; exit 1; }
-          cargo test --locked --release -p boa_engine --features jit --lib tests::j7_opt::
+          cargo test --locked --release -p boa_jit --lib tests::j7_opt::
       - name: Verve JIT integration tests (forced and defaults)
         run: |
           jit_count=$(cargo test --locked --release --features jit --test jit -- --list | grep -c ': test$')
@@ -128,7 +128,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95
       - name: POSIX directory descriptors and atomic storage writes
         run: cargo test --release --test fs
-      - name: Verve's JIT tests on aarch64 (j6_baseline/j7_opt are x86_64-gated and run in jit-x86_64)
+      - name: Boa JIT compiler & backend tests on aarch64 (non-zero guard)
+        working-directory: boa
         run: |
-          VERVE_JIT_THRESHOLD=0 cargo test --release --features jit --test jit
-          cargo test --release --features jit --test jit
+          cargo test --locked --release -p boa_masm
+          cargo test --locked --release -p boa_mir
+          cargo test --locked --release -p boa_regex
+
+          t1_count=$(cargo test --locked --release -p boa_jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
+          echo "aarch64 j6_baseline matched ${t1_count} tests"
+          test "${t1_count}" -gt 0 || { echo "ERROR: j6_baseline matched 0 tests"; exit 1; }
+          cargo test --locked --release -p boa_jit --lib tests::j6_baseline::
+
+          t2_count=$(cargo test --locked --release -p boa_jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
+          echo "aarch64 j7_opt matched ${t2_count} tests"
+          test "${t2_count}" -gt 0 || { echo "ERROR: j7_opt matched 0 tests"; exit 1; }
+          cargo test --locked --release -p boa_jit --lib tests::j7_opt::
+      - name: Verve's JIT integration tests on aarch64
+        run: |
+          VERVE_JIT_THRESHOLD=0 cargo test --locked --release --features jit --test jit
+          cargo test --locked --release --features jit --test jit

@@ -267,7 +267,8 @@ impl NameDictionary {
     pub fn version(self) -> u32 {
         self.hdr().version.get()
     }
-    #[cfg(test)]
+    #[doc(hidden)]
+    #[must_use]
     pub fn bucket_capacity(self) -> u32 {
         self.hdr().bucket_cap
     }

@@ -172,7 +172,7 @@ impl MegamorphicCache {
         }
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     #[must_use]
     pub const fn stats(&self) -> (u64, u64) {
         (self.hits, self.misses)

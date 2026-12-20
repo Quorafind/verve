@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use indoc::indoc;
 
-use super::LegacyPlatformObject;
+use crate::object::internal_methods::legacy_platform::LegacyPlatformObject;
 use crate::{
     Context, JsResult, JsString, JsValue, TestAction, js_string, object::JsObject,
     property::Attribute, run_test_actions,

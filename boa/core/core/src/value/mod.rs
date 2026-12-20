@@ -50,9 +50,6 @@ mod operations;
 mod r#type;
 mod variant;
 
-#[cfg(test)]
-mod tests;
-
 static TWO_E_64: LazyLock<BigInt> = LazyLock::new(|| {
     const TWO_E_64: u128 = 2u128.pow(64);
     BigInt::from(TWO_E_64)

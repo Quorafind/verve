@@ -3,6 +3,8 @@
 //! For the builtin object wrappers, please see [`object::builtins`][builtins] for implementors.
 
 pub use guard::{ObjectGuard, ObjectGuardMut, PropertiesView, PropertiesViewMut};
+#[doc(hidden)]
+pub use jsobject::fallback_heap_allocated_bytes;
 pub use jsobject::{RecursionLimiter, Ref, RefMut};
 pub use operations::IntegrityLevel;
 pub use property_map::*;
@@ -21,11 +23,6 @@ use crate::{
 
 use boa_heap::Trace;
 use std::{any::Any, fmt::Debug};
-
-#[cfg(test)]
-mod j3c_tests;
-#[cfg(test)]
-mod tests;
 
 #[doc(hidden)]
 #[allow(

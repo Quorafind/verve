@@ -115,9 +115,6 @@ mod spanned_source_text;
 use spanned_source_text::SourceText;
 pub use spanned_source_text::SpannedSourceText;
 
-#[cfg(test)]
-mod tests;
-
 /// A convenience module that re-exports the most commonly-used Boa APIs
 pub mod prelude {
     pub use crate::{
@@ -221,6 +218,7 @@ type PinBoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 struct TestAction(Inner);
 
 #[cfg(test)]
+#[allow(dead_code)]
 enum Inner {
     RunHarness,
     Run {
@@ -262,6 +260,7 @@ enum Inner {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl TestAction {
     /// Evaluates some utility functions used in tests.
     const fn run_harness() -> Self {

@@ -157,14 +157,12 @@ impl ObjectHeader {
         assigned
     }
 
-    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn raw_identity_hash(&self) -> u32 {
         self.hash.get()
     }
 
-    #[cfg(test)]
     #[inline]
     pub fn set_identity_hash(&self, hash: u32) {
         self.hash.set(hash);
