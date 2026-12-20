@@ -12,7 +12,8 @@ use boa_engine::{Context, JsObject, JsValue};
 
 use crate::env::{
     AsyncCleanupHook, AsyncContextRecord, AsyncResourceRef, CallbackScopeEntry, CleanupHook,
-    EnvAsyncBridge, NapiEnv, napi_entry, napi_entry_basic, write_out,
+    EnvAsyncBridge, NapiEnv, OutPtr, napi_entry_basic_out, napi_entry_basic_res, napi_entry_out,
+    napi_entry_res, require_non_null, write_opt,
 };
 use crate::sys::{
     napi_async_cleanup_hook, napi_async_cleanup_hook_handle, napi_async_complete_callback,
@@ -250,17 +251,16 @@ pub unsafe extern "C" fn napi_create_async_work(
     data: *mut c_void,
     result: *mut napi_async_work,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        if execute.is_none() || result.is_null() || async_resource_name.is_null() {
-            return napi_invalid_arg;
-        }
-        let name = match e.read_value(async_resource_name) {
-            Some(v) => match v.to_string(cx) {
-                Ok(s) => s.to_std_string_lossy(),
-                Err(err) => return e.catch_js_error(err, cx),
-            },
-            None => return napi_invalid_arg,
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        execute.ok_or(napi_invalid_arg)?;
+        require_non_null(result)?;
+        require_non_null(async_resource_name)?;
+        let name_val = e.require_value(async_resource_name)?;
+        let name = e
+            .check_js(name_val.to_string(cx), cx)?
+            .to_std_string_lossy();
         let resource_obj = if async_resource.is_null() {
             let proto = cx.intrinsics().constructors().object().prototype();
             JsObject::with_object_proto_in(proto, cx.heap_mut())
@@ -295,9 +295,7 @@ pub unsafe extern "C" fn napi_create_async_work(
                 .borrow_mut()
                 .insert(id, (async_id, resource_obj));
         }
-        // SAFETY: `result` checked non-null.
-        unsafe { *result = id as napi_async_work };
-        napi_ok
+        Ok(id as napi_async_work)
     })
 }
 
@@ -306,16 +304,14 @@ pub unsafe extern "C" fn napi_delete_async_work(
     env: napi_env,
     work: napi_async_work,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
+    napi_entry_basic_res(env, |e| {
+        require_non_null(work)?;
         let id = work as usize;
-        if id == 0 {
-            return napi_invalid_arg;
-        }
         e.async_works.borrow_mut().remove(&id);
         if let Some((async_id, _)) = e.async_work_resources.borrow_mut().remove(&id) {
             schedule_async_destroy(e, async_id);
         }
-        napi_ok
+        Ok(())
     })
 }
 
@@ -324,11 +320,13 @@ pub unsafe extern "C" fn napi_queue_async_work(
     env: napi_env,
     work: napi_async_work,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        let id = work as usize;
-        let Some(inner) = e.async_works.borrow().get(&id).cloned() else {
-            return napi_invalid_arg;
-        };
+    napi_entry_basic_res(env, |e| {
+        let inner = e
+            .async_works
+            .borrow()
+            .get(&(work as usize))
+            .cloned()
+            .ok_or(napi_invalid_arg)?;
         if inner
             .state
             .compare_exchange(
@@ -339,7 +337,7 @@ pub unsafe extern "C" fn napi_queue_async_work(
             )
             .is_err()
         {
-            return napi_generic_failure;
+            return Err(napi_generic_failure);
         }
         inner.has_ref.store(true, Ordering::Release);
         e.add_active_ref();
@@ -347,12 +345,12 @@ pub unsafe extern "C" fn napi_queue_async_work(
         if let Ok(mut queue) = pool.queue.lock() {
             queue.push_back(PoolTask::Napi(inner));
             pool.cv.notify_one();
-            napi_ok
+            Ok(())
         } else {
             if inner.has_ref.swap(false, Ordering::AcqRel) {
                 e.sub_active_ref();
             }
-            napi_generic_failure
+            Err(napi_generic_failure)
         }
     })
 }
@@ -362,11 +360,13 @@ pub unsafe extern "C" fn napi_cancel_async_work(
     env: napi_env,
     work: napi_async_work,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        let id = work as usize;
-        let Some(inner) = e.async_works.borrow().get(&id).cloned() else {
-            return napi_invalid_arg;
-        };
+    napi_entry_basic_res(env, |e| {
+        let inner = e
+            .async_works
+            .borrow()
+            .get(&(work as usize))
+            .cloned()
+            .ok_or(napi_invalid_arg)?;
         if inner
             .state
             .compare_exchange(
@@ -377,10 +377,10 @@ pub unsafe extern "C" fn napi_cancel_async_work(
             )
             .is_err()
         {
-            return napi_generic_failure;
+            return Err(napi_generic_failure);
         }
         push_completed(inner, napi_cancelled);
-        napi_ok
+        Ok(())
     })
 }
 
@@ -393,17 +393,15 @@ pub unsafe extern "C" fn napi_async_init(
     async_resource_name: napi_value,
     result: *mut napi_async_context,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        if result.is_null() || async_resource_name.is_null() {
-            return napi_invalid_arg;
-        }
-        let name = match e.read_value(async_resource_name) {
-            Some(v) => match v.to_string(cx) {
-                Ok(s) => s.to_std_string_lossy(),
-                Err(err) => return e.catch_js_error(err, cx),
-            },
-            None => return napi_invalid_arg,
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        require_non_null(result)?;
+        require_non_null(async_resource_name)?;
+        let name_val = e.require_value(async_resource_name)?;
+        let name = e
+            .check_js(name_val.to_string(cx), cx)?
+            .to_std_string_lossy();
         let (res_obj, res_ref) = if async_resource.is_null() {
             let proto = cx.intrinsics().constructors().object().prototype();
             let owned = JsObject::with_object_proto_in(proto, cx.heap_mut());
@@ -429,9 +427,7 @@ pub unsafe extern "C" fn napi_async_init(
                 resource: res_ref,
             },
         );
-        // SAFETY: checked non-null.
-        unsafe { *result = id as napi_async_context };
-        napi_ok
+        Ok(id as napi_async_context)
     })
 }
 
@@ -440,15 +436,16 @@ pub unsafe extern "C" fn napi_async_destroy(
     env: napi_env,
     async_context: napi_async_context,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        let id = async_context as usize;
-        if id == 0 {
-            return napi_invalid_arg;
-        }
-        if let Some(record) = e.async_contexts.borrow_mut().remove(&id) {
+    napi_entry_basic_res(env, |e| {
+        require_non_null(async_context)?;
+        if let Some(record) = e
+            .async_contexts
+            .borrow_mut()
+            .remove(&(async_context as usize))
+        {
             schedule_async_destroy(e, record.async_id);
         }
-        napi_ok
+        Ok(())
     })
 }
 
@@ -462,19 +459,13 @@ pub unsafe extern "C" fn napi_make_callback(
     argv: *const napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Some(func_val) = e.read_value(func) else {
-            return napi_invalid_arg;
-        };
-        let Some(callable) = func_val.as_callable() else {
-            return e.set_last_error(napi_function_expected);
-        };
+    napi_entry_res(env, false, |e, cx| {
+        let func_val = e.require_value(func)?;
+        let callable = func_val.as_callable().ok_or(napi_function_expected)?;
         let receiver = e.read_value(recv).unwrap_or_else(JsValue::undefined);
         let mut js_args = Vec::with_capacity(argc);
         if argc > 0 {
-            if argv.is_null() {
-                return napi_invalid_arg;
-            }
+            require_non_null(argv)?;
             for i in 0..argc {
                 // SAFETY: caller guarantees `argv` points to `argc` valid handles.
                 let h = unsafe { *argv.add(i) };
@@ -512,7 +503,7 @@ pub unsafe extern "C" fn napi_make_callback(
                     // SAFETY: checked non-null.
                     unsafe { *result = handle };
                 }
-                napi_ok
+                Ok(())
             }
             Err(err) => {
                 let err_val = err.into_opaque(cx).unwrap_or_else(|_| JsValue::undefined());
@@ -521,7 +512,7 @@ pub unsafe extern "C" fn napi_make_callback(
                     (h.domain_exit)(cx, domain);
                 }
                 e.set_pending_exception(err_val);
-                e.set_last_error(napi_pending_exception)
+                Err(napi_pending_exception)
             }
         }
     })
@@ -537,10 +528,10 @@ pub unsafe extern "C" fn napi_open_callback_scope(
     context: napi_async_context,
     result: *mut napi_callback_scope,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        if result.is_null() {
-            return napi_invalid_arg;
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        require_non_null(result)?;
         let async_pair = if context.is_null() {
             None
         } else {
@@ -568,9 +559,7 @@ pub unsafe extern "C" fn napi_open_callback_scope(
         e.callback_scopes
             .borrow_mut()
             .push(CallbackScopeEntry { id, async_id });
-        // SAFETY: checked non-null.
-        unsafe { *result = id as napi_callback_scope };
-        napi_ok
+        Ok(id as napi_callback_scope)
     })
 }
 
@@ -579,14 +568,14 @@ pub unsafe extern "C" fn napi_close_callback_scope(
     env: napi_env,
     scope: napi_callback_scope,
 ) -> napi_status {
-    napi_entry(env, true, |e, cx| {
+    napi_entry_res(env, true, |e, cx| {
         let top_matches = e
             .callback_scopes
             .borrow()
             .last()
             .is_some_and(|entry| entry.id == scope as usize);
         if !top_matches {
-            return napi_callback_scope_mismatch;
+            return Err(napi_callback_scope_mismatch);
         }
         let popped = e.callback_scopes.borrow_mut().pop();
         if let Some(entry) = popped
@@ -598,7 +587,7 @@ pub unsafe extern "C" fn napi_close_callback_scope(
         if e.callback_scopes.borrow().is_empty() && cx.stack_trace().next().is_none() {
             let _ = cx.run_jobs();
         }
-        napi_ok
+        Ok(())
     })
 }
 
@@ -610,10 +599,8 @@ pub unsafe extern "C" fn napi_add_env_cleanup_hook(
     fun: napi_cleanup_hook,
     arg: *mut c_void,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        if fun.is_none() {
-            return napi_invalid_arg;
-        }
+    napi_entry_basic_res(env, |e| {
+        fun.ok_or(napi_invalid_arg)?;
         let mut hooks = e.cleanup_hooks.borrow_mut();
         let dup = hooks.iter().any(|h| {
             h.fun.map(|f| f as usize) == fun.map(|f| f as usize) && std::ptr::eq(h.arg, arg)
@@ -621,7 +608,7 @@ pub unsafe extern "C" fn napi_add_env_cleanup_hook(
         if !dup {
             hooks.push(CleanupHook { fun, arg });
         }
-        napi_ok
+        Ok(())
     })
 }
 
@@ -631,17 +618,15 @@ pub unsafe extern "C" fn napi_remove_env_cleanup_hook(
     fun: napi_cleanup_hook,
     arg: *mut c_void,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        if fun.is_none() {
-            return napi_invalid_arg;
-        }
+    napi_entry_basic_res(env, |e| {
+        fun.ok_or(napi_invalid_arg)?;
         let mut hooks = e.cleanup_hooks.borrow_mut();
         if let Some(pos) = hooks.iter().position(|h| {
             h.fun.map(|f| f as usize) == fun.map(|f| f as usize) && std::ptr::eq(h.arg, arg)
         }) {
             hooks.remove(pos);
         }
-        napi_ok
+        Ok(())
     })
 }
 
@@ -733,10 +718,8 @@ pub unsafe extern "C" fn napi_add_async_cleanup_hook(
     arg: *mut c_void,
     remove_handle: *mut napi_async_cleanup_hook_handle,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        if hook.is_none() {
-            return napi_invalid_arg;
-        }
+    napi_entry_basic_res(env, |e| {
+        hook.ok_or(napi_invalid_arg)?;
         let handle_id = next_async_cleanup_handle_id();
         let state = Arc::new(AsyncCleanupState {
             removed: AtomicBool::new(false),
@@ -751,11 +734,9 @@ pub unsafe extern "C" fn napi_add_async_cleanup_hook(
             arg,
             state,
         });
-        if !remove_handle.is_null() {
-            // SAFETY: checked non-null.
-            unsafe { *remove_handle = handle_id as napi_async_cleanup_hook_handle };
-        }
-        napi_ok
+        // SAFETY: `remove_handle` is null or a valid out-pointer per N-API contract.
+        unsafe { write_opt(remove_handle, handle_id as napi_async_cleanup_hook_handle) };
+        Ok(())
     })
 }
 
@@ -786,11 +767,9 @@ pub unsafe extern "C" fn napi_adjust_external_memory(
     change_in_bytes: i64,
     result: *mut i64,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        let next = e.adjust_external_memory(change_in_bytes);
-        // SAFETY: `write_out` checks null before writing.
-        unsafe { write_out(result, next) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_basic_out(env, out, |e| Ok(e.adjust_external_memory(change_in_bytes)))
 }
 
 #[unsafe(no_mangle)]
@@ -798,9 +777,7 @@ pub unsafe extern "C" fn napi_get_uv_event_loop(
     env: napi_env,
     r#loop: *mut *mut c_void,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        let ptr = e.uv_loop.as_raw_ptr();
-        // SAFETY: `write_out` checks null before writing.
-        unsafe { write_out(r#loop, ptr) }
-    })
+    // SAFETY: `loop` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(r#loop) };
+    napi_entry_basic_out(env, out, |e| Ok(e.uv_loop.as_raw_ptr()))
 }

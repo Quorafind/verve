@@ -6,13 +6,15 @@ use std::ffi::c_char;
 use boa_engine::string::JsStrVariant;
 use boa_engine::{JsString, JsValue, JsVariant};
 
-use crate::env::{napi_entry, napi_entry_basic, napi_entry_no_cx, read_c_bytes, write_out};
+use crate::env::{
+    NapiEnv, NapiResult, OutPtr, napi_entry_basic_out, napi_entry_no_cx_out, napi_entry_no_cx_res,
+    napi_entry_out, read_c_bytes, require_non_null, write_opt, write_out,
+};
 use crate::sys::{
     NAPI_AUTO_LENGTH, NAPI_VERSION, napi_bigint, napi_boolean, napi_boolean_expected, napi_env,
     napi_escapable_handle_scope, napi_external, napi_function, napi_handle_scope, napi_invalid_arg,
-    napi_node_version, napi_null, napi_number, napi_number_expected, napi_object, napi_ok,
-    napi_status, napi_string, napi_string_expected, napi_symbol, napi_undefined, napi_value,
-    napi_valuetype,
+    napi_node_version, napi_null, napi_number, napi_number_expected, napi_object, napi_status,
+    napi_string, napi_string_expected, napi_symbol, napi_undefined, napi_value, napi_valuetype,
 };
 
 struct SyncNodeVersion(napi_node_version);
@@ -31,10 +33,9 @@ static NODE_VERSION: SyncNodeVersion = SyncNodeVersion(napi_node_version {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_version(env: napi_env, result: *mut u32) -> napi_status {
-    napi_entry_basic(env, |_| {
-        // SAFETY: `write_out` checks null before writing.
-        unsafe { write_out(result, NAPI_VERSION) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_basic_out(env, out, |_| Ok(NAPI_VERSION))
 }
 
 #[unsafe(no_mangle)]
@@ -42,10 +43,9 @@ pub unsafe extern "C" fn napi_get_node_version(
     env: napi_env,
     version: *mut *const napi_node_version,
 ) -> napi_status {
-    napi_entry_basic(env, |_| {
-        // SAFETY: `NODE_VERSION` has `'static` lifetime; `write_out` checks null.
-        unsafe { write_out(version, &raw const NODE_VERSION.0) }
-    })
+    // SAFETY: `NODE_VERSION` has `'static` lifetime; `version` is null or a valid out-pointer.
+    let out = unsafe { OutPtr::new(version) };
+    napi_entry_basic_out(env, out, |_| Ok(&raw const NODE_VERSION.0))
 }
 
 #[unsafe(no_mangle)]
@@ -53,11 +53,9 @@ pub unsafe extern "C" fn napi_open_handle_scope(
     env: napi_env,
     result: *mut napi_handle_scope,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let token = e.open_scope(false);
-        // SAFETY: `write_out` checks null before writing.
-        unsafe { write_out(result, token as napi_handle_scope) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.open_scope(false) as napi_handle_scope))
 }
 
 #[unsafe(no_mangle)]
@@ -65,10 +63,8 @@ pub unsafe extern "C" fn napi_close_handle_scope(
     env: napi_env,
     scope: napi_handle_scope,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        if scope.is_null() {
-            return napi_invalid_arg;
-        }
+    napi_entry_no_cx_res(env, |e| {
+        require_non_null(scope)?;
         e.close_scope(scope as usize)
     })
 }
@@ -78,10 +74,10 @@ pub unsafe extern "C" fn napi_open_escapable_handle_scope(
     env: napi_env,
     result: *mut napi_escapable_handle_scope,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let token = e.open_scope(true);
-        // SAFETY: `write_out` checks null before writing.
-        unsafe { write_out(result, token as napi_escapable_handle_scope) }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        Ok(e.open_scope(true) as napi_escapable_handle_scope)
     })
 }
 
@@ -90,10 +86,8 @@ pub unsafe extern "C" fn napi_close_escapable_handle_scope(
     env: napi_env,
     scope: napi_escapable_handle_scope,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        if scope.is_null() {
-            return napi_invalid_arg;
-        }
+    napi_entry_no_cx_res(env, |e| {
+        require_non_null(scope)?;
         e.close_scope(scope as usize)
     })
 }
@@ -105,21 +99,13 @@ pub unsafe extern "C" fn napi_escape_handle(
     escapee: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        if scope.is_null() || result.is_null() {
-            return napi_invalid_arg;
-        }
-        let Some(val) = e.read_value(escapee) else {
-            return napi_invalid_arg;
-        };
-        match e.escape_handle(scope as usize, val) {
-            Ok(escaped) => {
-                // SAFETY: checked non-null above.
-                unsafe { *result = escaped };
-                napi_ok
-            }
-            Err(status) => status,
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        require_non_null(scope)?;
+        require_non_null(result)?;
+        let val = e.require_value(escapee)?;
+        e.escape_handle(scope as usize, val)
     })
 }
 
@@ -127,28 +113,24 @@ pub unsafe extern "C" fn napi_escape_handle(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_undefined(env: napi_env, result: *mut napi_value) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let v = e.alloc_value(JsValue::undefined());
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.alloc_value(JsValue::undefined())))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_null(env: napi_env, result: *mut napi_value) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let v = e.alloc_value(JsValue::null());
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.alloc_value(JsValue::null())))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_global(env: napi_env, result: *mut napi_value) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let v = e.alloc_value(cx.global_object().into());
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        Ok(e.alloc_value(cx.global_object().into()))
     })
 }
 
@@ -158,11 +140,9 @@ pub unsafe extern "C" fn napi_get_boolean(
     value: bool,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let v = e.alloc_value(JsValue::from(value));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.alloc_value(JsValue::from(value))))
 }
 
 #[unsafe(no_mangle)]
@@ -171,23 +151,24 @@ pub unsafe extern "C" fn napi_get_value_bool(
     value: napi_value,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        let val = e.require_value(value)?;
         // Node checks `result` (`CHECK_ARG`) before the value's type.
-        if result.is_null() {
-            return napi_invalid_arg;
-        }
-        let Some(b) = val.as_boolean() else {
-            return e.set_last_error(napi_boolean_expected);
-        };
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, b) }
+        require_non_null(result)?;
+        val.as_boolean().ok_or(napi_boolean_expected)
     })
 }
 
 // ─── Numbers ────────────────────────────────────────────────────────────────────────────────
+
+fn require_number<T>(e: &NapiEnv, value: napi_value, result: *mut T) -> NapiResult<f64> {
+    let val = e.require_value(value)?;
+    // Node checks `result` (`CHECK_ARG`) before the value's type.
+    require_non_null(result)?;
+    val.as_number().ok_or(napi_number_expected)
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_int32(
@@ -195,11 +176,9 @@ pub unsafe extern "C" fn napi_create_int32(
     value: i32,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let v = e.alloc_value(JsValue::from(value));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.alloc_value(JsValue::from(value))))
 }
 
 #[unsafe(no_mangle)]
@@ -208,11 +187,9 @@ pub unsafe extern "C" fn napi_create_uint32(
     value: u32,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let v = e.alloc_value(JsValue::from(value));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.alloc_value(JsValue::from(value))))
 }
 
 #[unsafe(no_mangle)]
@@ -221,11 +198,9 @@ pub unsafe extern "C" fn napi_create_int64(
     value: i64,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let v = e.alloc_value(JsValue::from(value as f64));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.alloc_value(JsValue::from(value as f64))))
 }
 
 #[unsafe(no_mangle)]
@@ -234,11 +209,9 @@ pub unsafe extern "C" fn napi_create_double(
     value: f64,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let v = e.alloc_value(JsValue::from(value));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, v) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.alloc_value(JsValue::from(value))))
 }
 
 #[unsafe(no_mangle)]
@@ -247,20 +220,9 @@ pub unsafe extern "C" fn napi_get_value_double(
     value: napi_value,
     result: *mut f64,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        // Node checks `result` (`CHECK_ARG`) before the value's type.
-        if result.is_null() {
-            return napi_invalid_arg;
-        }
-        let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected);
-        };
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, n) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| require_number(e, value, result))
 }
 
 fn to_int32_trunc(n: f64) -> i32 {
@@ -277,19 +239,10 @@ pub unsafe extern "C" fn napi_get_value_int32(
     value: napi_value,
     result: *mut i32,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        // Node checks `result` (`CHECK_ARG`) before the value's type.
-        if result.is_null() {
-            return napi_invalid_arg;
-        }
-        let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected);
-        };
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, to_int32_trunc(n)) }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        Ok(to_int32_trunc(require_number(e, value, result)?))
     })
 }
 
@@ -299,19 +252,10 @@ pub unsafe extern "C" fn napi_get_value_uint32(
     value: napi_value,
     result: *mut u32,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        // Node checks `result` (`CHECK_ARG`) before the value's type.
-        if result.is_null() {
-            return napi_invalid_arg;
-        }
-        let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected);
-        };
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, to_int32_trunc(n) as u32) }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        Ok(to_int32_trunc(require_number(e, value, result)?) as u32)
     })
 }
 
@@ -321,20 +265,13 @@ pub unsafe extern "C" fn napi_get_value_int64(
     value: napi_value,
     result: *mut i64,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        // Node checks `result` (`CHECK_ARG`) before the value's type.
-        if result.is_null() {
-            return napi_invalid_arg;
-        }
-        let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected);
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        let n = require_number(e, value, result)?;
         // V8's `IntegerValue` saturates; Node answers 0 for every non-finite value, as
         // `napi_get_value_int32` does.
-        let out = if !n.is_finite() {
+        Ok(if !n.is_finite() {
             0
         } else if n >= i64::MAX as f64 {
             i64::MAX
@@ -342,9 +279,7 @@ pub unsafe extern "C" fn napi_get_value_int64(
             i64::MIN
         } else {
             n.trunc() as i64
-        };
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, out) }
+        })
     })
 }
 
@@ -357,15 +292,13 @@ pub unsafe extern "C" fn napi_create_string_utf8(
     length: usize,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
         // SAFETY: `read_c_bytes` enforces length / NUL termination contract.
-        let Some(bytes) = (unsafe { read_c_bytes(str_ptr, length) }) else {
-            return napi_invalid_arg;
-        };
+        let bytes = unsafe { read_c_bytes(str_ptr, length) }.ok_or(napi_invalid_arg)?;
         let s = String::from_utf8_lossy(bytes);
-        let handle = e.alloc_value(JsValue::from(JsString::from(s.as_ref())));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+        Ok(e.alloc_value(JsValue::from(JsString::from(s.as_ref()))))
     })
 }
 
@@ -376,15 +309,13 @@ pub unsafe extern "C" fn napi_create_string_latin1(
     length: usize,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
         // SAFETY: `read_c_bytes` enforces length / NUL termination contract.
-        let Some(bytes) = (unsafe { read_c_bytes(str_ptr, length) }) else {
-            return napi_invalid_arg;
-        };
+        let bytes = unsafe { read_c_bytes(str_ptr, length) }.ok_or(napi_invalid_arg)?;
         let s: String = bytes.iter().map(|&b| char::from(b)).collect();
-        let handle = e.alloc_value(JsValue::from(JsString::from(s.as_str())));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+        Ok(e.alloc_value(JsValue::from(JsString::from(s.as_str()))))
     })
 }
 
@@ -395,12 +326,14 @@ pub unsafe extern "C" fn napi_create_string_utf16(
     length: usize,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
         let slice: &[u16] = if str_ptr.is_null() {
             if length == 0 {
                 &[]
             } else {
-                return napi_invalid_arg;
+                return Err(napi_invalid_arg);
             }
         } else if length == NAPI_AUTO_LENGTH {
             let mut n = 0usize;
@@ -411,14 +344,12 @@ pub unsafe extern "C" fn napi_create_string_utf16(
             // SAFETY: `n` code units were validated readable above.
             unsafe { std::slice::from_raw_parts(str_ptr, n) }
         } else if length > i32::MAX as usize {
-            return napi_invalid_arg;
+            return Err(napi_invalid_arg);
         } else {
             // SAFETY: caller guaranteed `length` UTF-16 code units.
             unsafe { std::slice::from_raw_parts(str_ptr, length) }
         };
-        let handle = e.alloc_value(JsValue::from(JsString::from(slice)));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+        Ok(e.alloc_value(JsValue::from(JsString::from(slice))))
     })
 }
 
@@ -430,13 +361,9 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
     bufsize: usize,
     result: *mut usize,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        let Some(js_str) = val.as_string() else {
-            return e.set_last_error(napi_string_expected);
-        };
+    napi_entry_no_cx_res(env, |e| {
+        let val = e.require_value(value)?;
+        let js_str = val.as_string().ok_or(napi_string_expected)?;
         let utf8 = js_str.to_std_string_lossy();
         let bytes = utf8.as_bytes();
         if buf.is_null() {
@@ -459,11 +386,9 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
                 *buf.add(copy_len) = 0;
             }
         }
-        if !result.is_null() {
-            // SAFETY: checked non-null.
-            unsafe { *result = copy_len };
-        }
-        napi_ok
+        // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+        unsafe { write_opt(result, copy_len) };
+        Ok(())
     })
 }
 
@@ -475,13 +400,9 @@ pub unsafe extern "C" fn napi_get_value_string_latin1(
     bufsize: usize,
     result: *mut usize,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        let Some(js_str) = val.as_string() else {
-            return e.set_last_error(napi_string_expected);
-        };
+    napi_entry_no_cx_res(env, |e| {
+        let val = e.require_value(value)?;
+        let js_str = val.as_string().ok_or(napi_string_expected)?;
         let latin1: Vec<u8> = match js_str.as_str().variant() {
             JsStrVariant::Latin1(s) => s.to_vec(),
             JsStrVariant::Utf16(u) => u.iter().map(|&c| (c & 0xff) as u8).collect(),
@@ -502,11 +423,9 @@ pub unsafe extern "C" fn napi_get_value_string_latin1(
                 *buf.add(copy_len) = 0;
             }
         }
-        if !result.is_null() {
-            // SAFETY: checked non-null.
-            unsafe { *result = copy_len };
-        }
-        napi_ok
+        // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+        unsafe { write_opt(result, copy_len) };
+        Ok(())
     })
 }
 
@@ -518,13 +437,9 @@ pub unsafe extern "C" fn napi_get_value_string_utf16(
     bufsize: usize,
     result: *mut usize,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        let Some(js_str) = val.as_string() else {
-            return e.set_last_error(napi_string_expected);
-        };
+    napi_entry_no_cx_res(env, |e| {
+        let val = e.require_value(value)?;
+        let js_str = val.as_string().ok_or(napi_string_expected)?;
         let units: Vec<u16> = js_str.iter().collect();
         if buf.is_null() {
             // SAFETY: `write_out` checks null before writing.
@@ -542,11 +457,9 @@ pub unsafe extern "C" fn napi_get_value_string_utf16(
                 *buf.add(copy_len) = 0;
             }
         }
-        if !result.is_null() {
-            // SAFETY: checked non-null.
-            unsafe { *result = copy_len };
-        }
-        napi_ok
+        // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+        unsafe { write_opt(result, copy_len) };
+        Ok(())
     })
 }
 
@@ -579,12 +492,11 @@ pub unsafe extern "C" fn napi_typeof(
     value: napi_value,
     result: *mut napi_valuetype,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, value_typeof(&val)) }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        let val = e.require_value(value)?;
+        Ok(value_typeof(&val))
     })
 }
 
@@ -594,13 +506,11 @@ pub unsafe extern "C" fn napi_coerce_to_bool(
     value: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, _| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        let handle = e.alloc_value(JsValue::from(val.to_boolean()));
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, _| {
+        let val = e.require_value(value)?;
+        Ok(e.alloc_value(JsValue::from(val.to_boolean())))
     })
 }
 
@@ -610,18 +520,12 @@ pub unsafe extern "C" fn napi_coerce_to_number(
     value: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        match val.to_number(cx) {
-            Ok(n) => {
-                let handle = e.alloc_value(JsValue::from(n));
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, handle) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let val = e.require_value(value)?;
+        let n = e.check_js(val.to_number(cx), cx)?;
+        Ok(e.alloc_value(JsValue::from(n)))
     })
 }
 
@@ -631,18 +535,12 @@ pub unsafe extern "C" fn napi_coerce_to_object(
     value: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        match val.to_object(cx) {
-            Ok(obj) => {
-                let handle = e.alloc_value(obj.into());
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, handle) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let val = e.require_value(value)?;
+        let obj = e.check_js(val.to_object(cx), cx)?;
+        Ok(e.alloc_value(obj.into()))
     })
 }
 
@@ -652,18 +550,12 @@ pub unsafe extern "C" fn napi_coerce_to_string(
     value: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        match val.to_string(cx) {
-            Ok(s) => {
-                let handle = e.alloc_value(s.into());
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, handle) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let val = e.require_value(value)?;
+        let s = e.check_js(val.to_string(cx), cx)?;
+        Ok(e.alloc_value(s.into()))
     })
 }
 
@@ -674,12 +566,12 @@ pub unsafe extern "C" fn napi_strict_equals(
     rhs: napi_value,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        let (Some(a), Some(b)) = (e.read_value(lhs), e.read_value(rhs)) else {
-            return napi_invalid_arg;
-        };
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, a.strict_equals(&b)) }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
+        let a = e.require_value(lhs)?;
+        let b = e.require_value(rhs)?;
+        Ok(a.strict_equals(&b))
     })
 }
 
@@ -690,17 +582,12 @@ pub unsafe extern "C" fn napi_instanceof(
     constructor: napi_value,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let (Some(obj), Some(ctor)) = (e.read_value(object), e.read_value(constructor)) else {
-            return napi_invalid_arg;
-        };
-        match obj.instance_of(&ctor, cx) {
-            Ok(is_inst) => {
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, is_inst) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = e.require_value(object)?;
+        let ctor = e.require_value(constructor)?;
+        e.check_js(obj.instance_of(&ctor, cx), cx)
     })
 }
 

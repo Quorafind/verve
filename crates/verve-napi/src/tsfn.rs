@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use boa_engine::{Context, JsValue};
 
-use crate::env::{EnvAsyncBridge, NapiEnv, napi_entry, napi_entry_basic};
+use crate::env::{
+    EnvAsyncBridge, NapiEnv, OutPtr, napi_entry_basic_res, napi_entry_out, require_non_null,
+};
 use crate::sys::{
     napi_closing, napi_env, napi_finalize, napi_generic_failure, napi_invalid_arg, napi_ok,
     napi_queue_full, napi_status, napi_threadsafe_function, napi_threadsafe_function_call_js,
@@ -293,17 +295,20 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
     call_js_cb: napi_threadsafe_function_call_js,
     result: *mut napi_threadsafe_function,
 ) -> napi_status {
-    napi_entry(env, false, |e, _cx| {
-        if initial_thread_count == 0 || result.is_null() {
-            return napi_invalid_arg;
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, _cx| {
+        if initial_thread_count == 0 {
+            return Err(napi_invalid_arg);
         }
+        require_non_null(result)?;
         let js_func = if func.is_null() {
             None
         } else {
             e.read_value(func)
         };
         if js_func.is_none() && call_js_cb.is_none() {
-            return napi_invalid_arg;
+            return Err(napi_invalid_arg);
         }
         let id = next_tsfn_id();
         let inner = Arc::new(TsfnInner {
@@ -330,11 +335,9 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
         } else {
             e.tsfn_js.borrow_mut().remove(&id);
             e.sub_active_ref();
-            return napi_generic_failure;
+            return Err(napi_generic_failure);
         }
-        // SAFETY: checked non-null.
-        unsafe { *result = id as napi_threadsafe_function };
-        napi_ok
+        Ok(id as napi_threadsafe_function)
     })
 }
 
@@ -448,20 +451,18 @@ pub unsafe extern "C" fn napi_ref_threadsafe_function(
     env: napi_env,
     func: napi_threadsafe_function,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        let Some(tsfn) = lookup_tsfn(func) else {
-            return napi_invalid_arg;
-        };
+    napi_entry_basic_res(env, |e| {
+        let tsfn = lookup_tsfn(func).ok_or(napi_invalid_arg)?;
         // A finalized function (still listed while a thread holds it) keeps nothing alive:
         // Node's `uv_ref` of its closed handle does nothing, and no finalize would undo the count.
         // Ref and finalize both run on the isolate thread, so the flag cannot change under us.
         if tsfn.queue.lock().map_or(true, |q| q.finalized) {
-            return napi_ok;
+            return Ok(());
         }
         if !tsfn.refed.swap(true, Ordering::AcqRel) {
             e.add_active_ref();
         }
-        napi_ok
+        Ok(())
     })
 }
 
@@ -470,13 +471,11 @@ pub unsafe extern "C" fn napi_unref_threadsafe_function(
     env: napi_env,
     func: napi_threadsafe_function,
 ) -> napi_status {
-    napi_entry_basic(env, |e| {
-        let Some(tsfn) = lookup_tsfn(func) else {
-            return napi_invalid_arg;
-        };
+    napi_entry_basic_res(env, |e| {
+        let tsfn = lookup_tsfn(func).ok_or(napi_invalid_arg)?;
         if tsfn.refed.swap(false, Ordering::AcqRel) {
             e.sub_active_ref();
         }
-        napi_ok
+        Ok(())
     })
 }

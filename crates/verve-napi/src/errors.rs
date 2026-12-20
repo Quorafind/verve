@@ -8,7 +8,8 @@ use boa_engine::builtins::error::ErrorKind;
 use boa_engine::{Context, JsNativeError, JsValue, js_string};
 
 use crate::env::{
-    NapiEnv, napi_entry, napi_entry_keep_error, napi_entry_no_cx, read_c_bytes, write_out,
+    NapiEnv, OutPtr, napi_entry_keep_error, napi_entry_no_cx_out, napi_entry_out, napi_entry_res,
+    read_c_bytes, require_non_null,
 };
 use crate::sys::{
     NAPI_AUTO_LENGTH, napi_env, napi_extended_error_info, napi_invalid_arg, napi_ok, napi_status,
@@ -47,32 +48,24 @@ fn create_error_impl(
     msg: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Some(msg_val) = e.read_value(msg) else {
-            return napi_invalid_arg;
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let msg_val = e.require_value(msg)?;
         if !msg_val.is_string() {
-            return e.set_last_error(napi_string_expected);
+            return Err(napi_string_expected);
         }
         let code_val = if code.is_null() {
             None
         } else {
-            let Some(v) = e.read_value(code) else {
-                return napi_invalid_arg;
-            };
+            let v = e.require_value(code)?;
             if !v.is_undefined() && !v.is_string() {
-                return e.set_last_error(napi_string_expected);
+                return Err(napi_string_expected);
             }
             Some(v)
         };
-        match build_error(kind, code_val, msg_val, cx) {
-            Ok(obj) => {
-                let handle = e.alloc_value(obj);
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, handle) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+        let obj = e.check_js(build_error(kind, code_val, msg_val, cx), cx)?;
+        Ok(e.alloc_value(obj))
     })
 }
 
@@ -82,14 +75,10 @@ fn throw_c_error(
     code: *const c_char,
     msg: *const c_char,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        if msg.is_null() {
-            return napi_invalid_arg;
-        }
+    napi_entry_res(env, false, |e, cx| {
+        require_non_null(msg)?;
         // SAFETY: `msg` is a NUL-terminated UTF-8 string per N-API contract.
-        let Some(msg_bytes) = (unsafe { read_c_bytes(msg, NAPI_AUTO_LENGTH) }) else {
-            return napi_invalid_arg;
-        };
+        let msg_bytes = unsafe { read_c_bytes(msg, NAPI_AUTO_LENGTH) }.ok_or(napi_invalid_arg)?;
         let msg_str = String::from_utf8_lossy(msg_bytes);
         let code_val = if code.is_null() {
             None
@@ -100,18 +89,17 @@ fn throw_c_error(
                 String::from_utf8_lossy(bytes).as_ref(),
             )))
         };
-        match build_error(
-            kind,
-            code_val,
-            JsValue::from(boa_engine::JsString::from(msg_str.as_ref())),
+        let err_val = e.check_js(
+            build_error(
+                kind,
+                code_val,
+                JsValue::from(boa_engine::JsString::from(msg_str.as_ref())),
+                cx,
+            ),
             cx,
-        ) {
-            Ok(err_val) => {
-                e.set_pending_exception(err_val);
-                napi_ok
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+        )?;
+        e.set_pending_exception(err_val);
+        Ok(())
     })
 }
 
@@ -157,12 +145,9 @@ pub unsafe extern "C" fn node_api_create_syntax_error(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_throw(env: napi_env, error: napi_value) -> napi_status {
-    napi_entry(env, false, |e, _| {
-        let Some(val) = e.read_value(error) else {
-            return napi_invalid_arg;
-        };
-        e.set_pending_exception(val);
-        napi_ok
+    napi_entry_res(env, false, |e, _| {
+        e.set_pending_exception(e.require_value(error)?);
+        Ok(())
     })
 }
 
@@ -208,11 +193,11 @@ pub unsafe extern "C" fn napi_is_error(
     value: napi_value,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, true, |e, cx| {
-        let Some(val) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        let is_err = val.as_object().is_some_and(|o| {
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, true, out, |e, cx| {
+        let val = e.require_value(value)?;
+        Ok(val.as_object().is_some_and(|o| {
             o.is::<boa_engine::builtins::error::Error>()
                 || val
                     .instance_of(
@@ -220,9 +205,7 @@ pub unsafe extern "C" fn napi_is_error(
                         cx,
                     )
                     .unwrap_or(false)
-        });
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, is_err) }
+        }))
     })
 }
 
@@ -231,10 +214,9 @@ pub unsafe extern "C" fn napi_is_exception_pending(
     env: napi_env,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, e.has_pending_exception()) }
-    })
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| Ok(e.has_pending_exception()))
 }
 
 #[unsafe(no_mangle)]
@@ -242,13 +224,13 @@ pub unsafe extern "C" fn napi_get_and_clear_last_exception(
     env: napi_env,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_no_cx_out(env, out, |e| {
         let exc = e
             .take_pending_exception()
             .unwrap_or_else(JsValue::undefined);
-        let handle = e.alloc_value(exc);
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+        Ok(e.alloc_value(exc))
     })
 }
 
@@ -310,12 +292,10 @@ pub unsafe extern "C" fn napi_get_last_error_info(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_fatal_exception(env: napi_env, err: napi_value) -> napi_status {
-    napi_entry(env, true, |e, cx| {
-        let Some(val) = e.read_value(err) else {
-            return napi_invalid_arg;
-        };
+    napi_entry_res(env, true, |e, cx| {
+        let val = e.require_value(err)?;
         (e.host.report_exception)(cx, val);
-        napi_ok
+        Ok(())
     })
 }
 

@@ -7,14 +7,16 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::{Context, JsObject, JsString, JsValue, JsVariant, js_string};
 
-use crate::env::{NapiEnv, napi_entry, write_out};
+use crate::env::{
+    NapiEnv, NapiResult, OutPtr, napi_entry_out, napi_entry_res, require_non_null, write_opt,
+};
 use crate::functions::make_callback_function;
 use crate::sys::{
     NAPI_AUTO_LENGTH, napi_configurable, napi_enumerable, napi_env, napi_invalid_arg,
     napi_key_collection_mode, napi_key_configurable, napi_key_conversion, napi_key_enumerable,
     napi_key_filter, napi_key_include_prototypes, napi_key_numbers_to_strings,
     napi_key_skip_strings, napi_key_skip_symbols, napi_key_writable, napi_name_expected,
-    napi_object_expected, napi_ok, napi_property_attributes, napi_property_descriptor, napi_status,
+    napi_object_expected, napi_property_attributes, napi_property_descriptor, napi_status,
     napi_value, napi_writable,
 };
 use crate::values::c_utf8_to_js_string;
@@ -23,26 +25,19 @@ pub(crate) fn expect_object(
     e: &NapiEnv,
     val: napi_value,
     cx: &mut Context,
-) -> Result<JsObject, napi_status> {
-    let Some(v) = e.read_value(val) else {
-        return Err(napi_invalid_arg);
-    };
-    v.to_object(cx)
-        .map_err(|_| e.set_last_error(napi_object_expected))
-}
-
-fn to_property_key(val: JsValue, cx: &mut Context) -> Result<PropertyKey, boa_engine::JsError> {
-    val.to_property_key(cx)
+) -> NapiResult<JsObject> {
+    let v = e.require_value(val)?;
+    v.to_object(cx).map_err(|_| napi_object_expected)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_object(env: napi_env, result: *mut napi_value) -> napi_status {
-    napi_entry(env, false, |e, cx| {
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
         let proto = cx.intrinsics().constructors().object().prototype();
         let obj = JsObject::with_object_proto_in(proto, cx.heap_mut());
-        let handle = e.alloc_value(obj.into());
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+        Ok(e.alloc_value(obj.into()))
     })
 }
 
@@ -53,21 +48,13 @@ pub unsafe extern "C" fn napi_set_property(
     key: napi_value,
     value: napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        let (Some(k), Some(v)) = (e.read_value(key), e.read_value(value)) else {
-            return napi_invalid_arg;
-        };
-        let pk = match to_property_key(k, cx) {
-            Ok(pk) => pk,
-            Err(err) => return e.catch_js_error(err, cx),
-        };
-        match obj.set(pk, v, true, cx) {
-            Ok(_) => napi_ok,
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    napi_entry_res(env, false, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        let k = e.require_value(key)?;
+        let v = e.require_value(value)?;
+        let pk = e.check_js(k.to_property_key(cx), cx)?;
+        e.check_js(obj.set(pk, v, true, cx), cx)?;
+        Ok(())
     })
 }
 
@@ -78,25 +65,14 @@ pub unsafe extern "C" fn napi_get_property(
     key: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        let Some(k) = e.read_value(key) else {
-            return napi_invalid_arg;
-        };
-        let pk = match to_property_key(k, cx) {
-            Ok(pk) => pk,
-            Err(err) => return e.catch_js_error(err, cx),
-        };
-        match obj.get(pk, cx) {
-            Ok(val) => {
-                let handle = e.alloc_value(val);
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, handle) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        let k = e.require_value(key)?;
+        let pk = e.check_js(k.to_property_key(cx), cx)?;
+        let val = e.check_js(obj.get(pk, cx), cx)?;
+        Ok(e.alloc_value(val))
     })
 }
 
@@ -107,24 +83,13 @@ pub unsafe extern "C" fn napi_has_property(
     key: napi_value,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        let Some(k) = e.read_value(key) else {
-            return napi_invalid_arg;
-        };
-        let pk = match to_property_key(k, cx) {
-            Ok(pk) => pk,
-            Err(err) => return e.catch_js_error(err, cx),
-        };
-        match obj.has_property(pk, cx) {
-            Ok(has) => {
-                // SAFETY: `write_out` checks null before writing.
-                unsafe { write_out(result, has) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        let k = e.require_value(key)?;
+        let pk = e.check_js(k.to_property_key(cx), cx)?;
+        e.check_js(obj.has_property(pk, cx), cx)
     })
 }
 
@@ -135,29 +100,16 @@ pub unsafe extern "C" fn napi_delete_property(
     key: napi_value,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        let Some(k) = e.read_value(key) else {
-            return napi_invalid_arg;
-        };
-        let pk = match to_property_key(k, cx) {
-            Ok(pk) => pk,
-            Err(err) => return e.catch_js_error(err, cx),
-        };
+    napi_entry_res(env, false, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        let k = e.require_value(key)?;
+        let pk = e.check_js(k.to_property_key(cx), cx)?;
         // `[[Delete]]` itself, as V8's `Object::Delete`: a property that cannot be deleted
         // answers `false` rather than throwing.
-        match obj.delete_property(pk, cx) {
-            Ok(deleted) => {
-                if !result.is_null() {
-                    // SAFETY: checked non-null.
-                    unsafe { *result = deleted };
-                }
-                napi_ok
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+        let deleted = e.check_js(obj.delete_property(pk, cx), cx)?;
+        // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+        unsafe { write_opt(result, deleted) };
+        Ok(())
     })
 }
 
@@ -168,30 +120,20 @@ pub unsafe extern "C" fn napi_has_own_property(
     key: napi_value,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
         // Node's order: the key and the result are there, then the object, then the key's type.
-        let Some(k) = e.read_value(key) else {
-            return napi_invalid_arg;
-        };
-        if result.is_null() {
-            return napi_invalid_arg;
-        }
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+        let k = e.require_value(key)?;
+        require_non_null(result)?;
+        let obj = expect_object(e, object, cx)?;
         // Node takes only a name here: a string or a symbol, never coerced.
         let pk = match k.variant() {
             JsVariant::String(s) => PropertyKey::from(s),
             JsVariant::Symbol(s) => PropertyKey::from(s),
-            _ => return napi_name_expected,
+            _ => return Err(napi_name_expected),
         };
-        match obj.has_own_property(pk, cx) {
-            Ok(has) => {
-                // SAFETY: `write_out` checks null before writing.
-                unsafe { write_out(result, has) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+        e.check_js(obj.has_own_property(pk, cx), cx)
     })
 }
 
@@ -202,21 +144,14 @@ pub unsafe extern "C" fn napi_set_named_property(
     utf8name: *const c_char,
     value: napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+    napi_entry_res(env, false, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
         // SAFETY: `utf8name` is a NUL-terminated C string per N-API spec.
-        let Some(name) = (unsafe { c_utf8_to_js_string(utf8name, NAPI_AUTO_LENGTH) }) else {
-            return napi_invalid_arg;
-        };
-        let Some(v) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        match obj.set(name, v, true, cx) {
-            Ok(_) => napi_ok,
-            Err(err) => e.catch_js_error(err, cx),
-        }
+        let name =
+            unsafe { c_utf8_to_js_string(utf8name, NAPI_AUTO_LENGTH) }.ok_or(napi_invalid_arg)?;
+        let v = e.require_value(value)?;
+        e.check_js(obj.set(name, v, true, cx), cx)?;
+        Ok(())
     })
 }
 
@@ -227,22 +162,15 @@ pub unsafe extern "C" fn napi_get_named_property(
     utf8name: *const c_char,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
         // SAFETY: `utf8name` is a NUL-terminated C string per N-API spec.
-        let Some(name) = (unsafe { c_utf8_to_js_string(utf8name, NAPI_AUTO_LENGTH) }) else {
-            return napi_invalid_arg;
-        };
-        match obj.get(name, cx) {
-            Ok(val) => {
-                let handle = e.alloc_value(val);
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, handle) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+        let name =
+            unsafe { c_utf8_to_js_string(utf8name, NAPI_AUTO_LENGTH) }.ok_or(napi_invalid_arg)?;
+        let val = e.check_js(obj.get(name, cx), cx)?;
+        Ok(e.alloc_value(val))
     })
 }
 
@@ -253,21 +181,14 @@ pub unsafe extern "C" fn napi_has_named_property(
     utf8name: *const c_char,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
         // SAFETY: `utf8name` is a NUL-terminated C string per N-API spec.
-        let Some(name) = (unsafe { c_utf8_to_js_string(utf8name, NAPI_AUTO_LENGTH) }) else {
-            return napi_invalid_arg;
-        };
-        match obj.has_property(name, cx) {
-            Ok(has) => {
-                // SAFETY: `write_out` checks null before writing.
-                unsafe { write_out(result, has) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+        let name =
+            unsafe { c_utf8_to_js_string(utf8name, NAPI_AUTO_LENGTH) }.ok_or(napi_invalid_arg)?;
+        e.check_js(obj.has_property(name, cx), cx)
     })
 }
 
@@ -278,17 +199,11 @@ pub unsafe extern "C" fn napi_set_element(
     index: u32,
     value: napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        let Some(v) = e.read_value(value) else {
-            return napi_invalid_arg;
-        };
-        match obj.set(index, v, true, cx) {
-            Ok(_) => napi_ok,
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    napi_entry_res(env, false, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        let v = e.require_value(value)?;
+        e.check_js(obj.set(index, v, true, cx), cx)?;
+        Ok(())
     })
 }
 
@@ -299,18 +214,12 @@ pub unsafe extern "C" fn napi_get_element(
     index: u32,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        match obj.get(index, cx) {
-            Ok(val) => {
-                let handle = e.alloc_value(val);
-                // SAFETY: `write_out` checks null.
-                unsafe { write_out(result, handle) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        let val = e.check_js(obj.get(index, cx), cx)?;
+        Ok(e.alloc_value(val))
     })
 }
 
@@ -321,17 +230,11 @@ pub unsafe extern "C" fn napi_has_element(
     index: u32,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        match obj.has_property(index, cx) {
-            Ok(has) => {
-                // SAFETY: `write_out` checks null before writing.
-                unsafe { write_out(result, has) }
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        e.check_js(obj.has_property(index, cx), cx)
     })
 }
 
@@ -342,20 +245,12 @@ pub unsafe extern "C" fn napi_delete_element(
     index: u32,
     result: *mut bool,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        match obj.delete_property(index, cx) {
-            Ok(deleted) => {
-                if !result.is_null() {
-                    // SAFETY: checked non-null.
-                    unsafe { *result = deleted };
-                }
-                napi_ok
-            }
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    napi_entry_res(env, false, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        let deleted = e.check_js(obj.delete_property(index, cx), cx)?;
+        // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+        unsafe { write_opt(result, deleted) };
+        Ok(())
     })
 }
 
@@ -384,14 +279,12 @@ fn passes_descriptor_filter(
     key: &PropertyKey,
     key_filter: napi_key_filter,
     cx: &mut Context,
-) -> Result<bool, napi_status> {
+) -> NapiResult<bool> {
     if (key_filter & (napi_key_writable | napi_key_enumerable | napi_key_configurable)) == 0 {
         return Ok(true);
     }
     let obj_ctor = cx.intrinsics().constructors().object().constructor();
-    let get_desc = obj_ctor
-        .get(js_string!("getOwnPropertyDescriptor"), cx)
-        .map_err(|err| e.catch_js_error(err, cx))?;
+    let get_desc = e.check_js(obj_ctor.get(js_string!("getOwnPropertyDescriptor"), cx), cx)?;
     let key_js: JsValue = match key {
         PropertyKey::Index(i) => JsValue::from(i.get()),
         PropertyKey::String(s) => JsValue::from(s.clone()),
@@ -400,9 +293,10 @@ fn passes_descriptor_filter(
     let Some(callable) = get_desc.as_callable() else {
         return Ok(false);
     };
-    let desc_val = callable
-        .call(&obj_ctor.into(), &[cur.clone().into(), key_js], cx)
-        .map_err(|err| e.catch_js_error(err, cx))?;
+    let desc_val = e.check_js(
+        callable.call(&obj_ctor.into(), &[cur.clone().into(), key_js], cx),
+        cx,
+    )?;
     let Some(desc_obj) = desc_val.as_object() else {
         return Ok(false);
     };
@@ -423,18 +317,15 @@ pub unsafe extern "C" fn napi_get_all_property_names(
     key_conversion: napi_key_conversion,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
         let mut keys_out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut current = Some(obj);
         while let Some(cur) = current {
-            let own = match cur.own_property_keys(cx) {
-                Ok(k) => k,
-                Err(err) => return e.catch_js_error(err, cx),
-            };
+            let own = e.check_js(cur.own_property_keys(cx), cx)?;
             for key in own {
                 let is_symbol = matches!(key, PropertyKey::Symbol(_));
                 if (is_symbol && (key_filter & napi_key_skip_symbols) != 0)
@@ -442,10 +333,8 @@ pub unsafe extern "C" fn napi_get_all_property_names(
                 {
                     continue;
                 }
-                match passes_descriptor_filter(e, &cur, &key, key_filter, cx) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(status) => return status,
+                if !passes_descriptor_filter(e, &cur, &key, key_filter, cx)? {
+                    continue;
                 }
                 if !seen.insert(format!("{key:?}")) {
                     continue;
@@ -467,9 +356,7 @@ pub unsafe extern "C" fn napi_get_all_property_names(
             };
         }
         let arr = JsArray::from_iter(keys_out, cx);
-        let handle = e.alloc_value(arr.into());
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+        Ok(e.alloc_value(arr.into()))
     })
 }
 
@@ -478,18 +365,15 @@ pub(crate) fn apply_descriptor(
     target: &JsObject,
     desc: &napi_property_descriptor,
     cx: &mut Context,
-) -> Result<(), napi_status> {
+) -> NapiResult {
     let key = if !desc.utf8name.is_null() {
         // SAFETY: `utf8name` is a NUL-terminated UTF-8 string.
-        let Some(s) = (unsafe { c_utf8_to_js_string(desc.utf8name, NAPI_AUTO_LENGTH) }) else {
-            return Err(napi_invalid_arg);
-        };
+        let s = unsafe { c_utf8_to_js_string(desc.utf8name, NAPI_AUTO_LENGTH) }
+            .ok_or(napi_invalid_arg)?;
         PropertyKey::String(s)
     } else if !desc.name.is_null() {
-        let Some(v) = e.read_value(desc.name) else {
-            return Err(napi_invalid_arg);
-        };
-        to_property_key(v, cx).map_err(|err| e.catch_js_error(err, cx))?
+        let v = e.require_value(desc.name)?;
+        e.check_js(v.to_property_key(cx), cx)?
     } else {
         return Err(napi_invalid_arg);
     };
@@ -504,13 +388,11 @@ pub(crate) fn apply_descriptor(
             .enumerable(enumerable)
             .configurable(configurable);
         if let Some(g) = desc.getter {
-            let f = make_callback_function(e, "", g, desc.data, cx)
-                .map_err(|err| e.catch_js_error(err, cx))?;
+            let f = e.check_js(make_callback_function(e, "", g, desc.data, cx), cx)?;
             b = b.get(f);
         }
         if let Some(s) = desc.setter {
-            let f = make_callback_function(e, "", s, desc.data, cx)
-                .map_err(|err| e.catch_js_error(err, cx))?;
+            let f = e.check_js(make_callback_function(e, "", s, desc.data, cx), cx)?;
             b = b.set(f);
         }
         b.build()
@@ -519,8 +401,7 @@ pub(crate) fn apply_descriptor(
             PropertyKey::String(s) => s.to_std_string_lossy(),
             _ => String::new(),
         };
-        let f = make_callback_function(e, &name_str, m, desc.data, cx)
-            .map_err(|err| e.catch_js_error(err, cx))?;
+        let f = e.check_js(make_callback_function(e, &name_str, m, desc.data, cx), cx)?;
         PropertyDescriptor::builder()
             .value(f)
             .writable(writable)
@@ -531,7 +412,7 @@ pub(crate) fn apply_descriptor(
         let val = if desc.value.is_null() {
             JsValue::undefined()
         } else {
-            e.read_value(desc.value).ok_or(napi_invalid_arg)?
+            e.require_value(desc.value)?
         };
         PropertyDescriptor::builder()
             .value(val)
@@ -541,9 +422,7 @@ pub(crate) fn apply_descriptor(
             .build()
     };
 
-    target
-        .define_property_or_throw(key, pd, cx)
-        .map_err(|err| e.catch_js_error(err, cx))?;
+    e.check_js(target.define_property_or_throw(key, pd, cx), cx)?;
     Ok(())
 }
 
@@ -554,24 +433,20 @@ pub unsafe extern "C" fn napi_define_properties(
     property_count: usize,
     properties: *const napi_property_descriptor,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
+    napi_entry_res(env, false, |e, cx| {
         if property_count > 0 && properties.is_null() {
-            return napi_invalid_arg;
+            return Err(napi_invalid_arg);
         }
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+        let obj = expect_object(e, object, cx)?;
         if property_count == 0 {
-            return napi_ok;
+            return Ok(());
         }
         // SAFETY: caller guaranteed `property_count` valid descriptors.
         let slice = unsafe { std::slice::from_raw_parts(properties, property_count) };
         for desc in slice {
-            if let Err(st) = apply_descriptor(e, &obj, desc, cx) {
-                return st;
-            }
+            apply_descriptor(e, &obj, desc, cx)?;
         }
-        napi_ok
+        Ok(())
     })
 }
 
@@ -581,39 +456,35 @@ pub unsafe extern "C" fn napi_get_prototype(
     object: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+    // SAFETY: `result` is null or a valid out-pointer per N-API contract.
+    let out = unsafe { OutPtr::new(result) };
+    napi_entry_out(env, false, out, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
         let proto = obj.prototype().map_or_else(JsValue::null, JsValue::from);
-        let handle = e.alloc_value(proto);
-        // SAFETY: `write_out` checks null.
-        unsafe { write_out(result, handle) }
+        Ok(e.alloc_value(proto))
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_object_freeze(env: napi_env, object: napi_value) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        match obj.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, cx) {
-            Ok(_) => napi_ok,
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    napi_entry_res(env, false, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        e.check_js(
+            obj.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, cx),
+            cx,
+        )?;
+        Ok(())
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_object_seal(env: napi_env, object: napi_value) -> napi_status {
-    napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
-        match obj.set_integrity_level(boa_engine::object::IntegrityLevel::Sealed, cx) {
-            Ok(_) => napi_ok,
-            Err(err) => e.catch_js_error(err, cx),
-        }
+    napi_entry_res(env, false, |e, cx| {
+        let obj = expect_object(e, object, cx)?;
+        e.check_js(
+            obj.set_integrity_level(boa_engine::object::IntegrityLevel::Sealed, cx),
+            cx,
+        )?;
+        Ok(())
     })
 }

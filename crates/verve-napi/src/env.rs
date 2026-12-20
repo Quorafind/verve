@@ -14,7 +14,7 @@ use std::thread::ThreadId;
 use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::object::WeakJsObject;
 use boa_engine::symbol::WeakJsSymbol;
-use boa_engine::{Context, JsError, JsObject, JsValue, js_string};
+use boa_engine::{Context, JsError, JsObject, JsResult, JsValue, js_string};
 
 use crate::async_work::{AsyncCleanupState, AsyncWorkInner, CompletedWork};
 use crate::sys::{
@@ -476,6 +476,12 @@ impl NapiEnv {
         self.handles.borrow().get(idx - 1).cloned()
     }
 
+    /// Looks up a 1-based `napi_value` slot, returning `Err(napi_invalid_arg)` if null/invalid.
+    #[inline]
+    pub(crate) fn require_value(&self, handle: napi_value) -> NapiResult<JsValue> {
+        self.read_value(handle).ok_or(napi_invalid_arg)
+    }
+
     pub(crate) fn open_scope(&self, escapable: bool) -> usize {
         // Reserve one slot in the parent scope that `napi_escape_handle` will overwrite.
         let escape_slot = escapable.then(|| self.push_slot(JsValue::undefined()));
@@ -489,22 +495,18 @@ impl NapiEnv {
         scopes.len()
     }
 
-    pub(crate) fn close_scope(&self, token: usize) -> napi_status {
+    pub(crate) fn close_scope(&self, token: usize) -> NapiResult {
         let mut scopes = self.scopes.borrow_mut();
         if scopes.len() != token {
-            return napi_handle_scope_mismatch;
+            return Err(napi_handle_scope_mismatch);
         }
         if let Some(frame) = scopes.pop() {
             self.top.set(frame.base);
         }
-        napi_ok
+        Ok(())
     }
 
-    pub(crate) fn escape_handle(
-        &self,
-        token: usize,
-        value: JsValue,
-    ) -> Result<napi_value, napi_status> {
+    pub(crate) fn escape_handle(&self, token: usize, value: JsValue) -> NapiResult<napi_value> {
         let mut scopes = self.scopes.borrow_mut();
         let Some(frame) = scopes.get_mut(token.wrapping_sub(1)) else {
             return Err(napi_handle_scope_mismatch);
@@ -590,6 +592,13 @@ impl NapiEnv {
             .unwrap_or_else(|_| JsValue::undefined());
         self.set_pending_exception(val);
         self.set_last_error(napi_pending_exception)
+    }
+
+    /// Converts a Boa [`JsResult`] into a [`NapiResult`], recording any thrown JS error as the
+    /// env's pending exception.
+    #[inline]
+    pub(crate) fn check_js<T>(&self, res: JsResult<T>, context: &mut Context) -> NapiResult<T> {
+        res.map_err(|err| self.catch_js_error(err, context))
     }
 
     /// Whether the module was built with `NAPI_EXPERIMENTAL`.
@@ -1071,6 +1080,137 @@ pub(crate) fn napi_entry_keep_error(
     enter(env, Entry::KeepError, body)
 }
 
+/// Result type for fallible Node-API entry-point bodies.
+pub(crate) type NapiResult<T = ()> = Result<T, napi_status>;
+
+/// Validated nullable N-API out-pointer (`NULL` or valid for aligned writes).
+///
+/// Wrapping the raw pointer at the FFI boundary keeps the entry-point closure in a safe Rust
+/// context so inner `unsafe` blocks remain minimal and individually documented.
+#[repr(transparent)]
+pub(crate) struct OutPtr<T>(*mut T);
+
+impl<T> OutPtr<T> {
+    /// Wraps a raw C out-pointer.
+    ///
+    /// # Safety
+    /// `ptr` must be null or valid for aligned writes for the duration of the FFI call.
+    #[inline]
+    pub(crate) unsafe fn new(ptr: *mut T) -> Self {
+        Self(ptr)
+    }
+
+    #[inline]
+    fn write(self, value: T) -> NapiResult {
+        // SAFETY: `OutPtr::new` guarantees `self.0` is null or valid for writes.
+        unsafe { write_out(self.0, value) }
+    }
+}
+
+/// Raw pointer types accepted by [`require_non_null`].
+pub(crate) trait NullablePtr: Copy {
+    fn is_null_ptr(self) -> bool;
+}
+
+impl<T> NullablePtr for *const T {
+    #[inline]
+    fn is_null_ptr(self) -> bool {
+        self.is_null()
+    }
+}
+
+impl<T> NullablePtr for *mut T {
+    #[inline]
+    fn is_null_ptr(self) -> bool {
+        self.is_null()
+    }
+}
+
+/// Returns `Err(napi_invalid_arg)` when `ptr` is null.
+#[inline]
+pub(crate) fn require_non_null<P: NullablePtr>(ptr: P) -> NapiResult {
+    if ptr.is_null_ptr() {
+        Err(napi_invalid_arg)
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn status_from_result(res: NapiResult) -> napi_status {
+    match res {
+        Ok(()) => napi_ok,
+        Err(status) => status,
+    }
+}
+
+/// `Result`-returning variant of [`napi_entry`].
+pub(crate) fn napi_entry_res(
+    env: napi_env,
+    allow_pending_exception: bool,
+    body: impl FnOnce(&NapiEnv, &mut Context) -> NapiResult,
+) -> napi_status {
+    napi_entry(env, allow_pending_exception, |e, cx| {
+        status_from_result(body(e, cx))
+    })
+}
+
+/// `Result`-returning variant of [`napi_entry`] that writes the produced value to `out` on
+/// success (returning `napi_invalid_arg` if `out` is null).
+pub(crate) fn napi_entry_out<T>(
+    env: napi_env,
+    allow_pending_exception: bool,
+    out: OutPtr<T>,
+    body: impl FnOnce(&NapiEnv, &mut Context) -> NapiResult<T>,
+) -> napi_status {
+    napi_entry_res(env, allow_pending_exception, |e, cx| {
+        let val = body(e, cx)?;
+        out.write(val)
+    })
+}
+
+/// `Result`-returning variant of [`napi_entry_no_cx`].
+pub(crate) fn napi_entry_no_cx_res(
+    env: napi_env,
+    body: impl FnOnce(&NapiEnv) -> NapiResult,
+) -> napi_status {
+    napi_entry_no_cx(env, |e| status_from_result(body(e)))
+}
+
+/// `Result`-returning variant of [`napi_entry_no_cx`] that writes the produced value to `out` on
+/// success.
+pub(crate) fn napi_entry_no_cx_out<T>(
+    env: napi_env,
+    out: OutPtr<T>,
+    body: impl FnOnce(&NapiEnv) -> NapiResult<T>,
+) -> napi_status {
+    napi_entry_no_cx_res(env, |e| {
+        let val = body(e)?;
+        out.write(val)
+    })
+}
+
+/// `Result`-returning variant of [`napi_entry_basic`].
+pub(crate) fn napi_entry_basic_res(
+    env: napi_env,
+    body: impl FnOnce(&NapiEnv) -> NapiResult,
+) -> napi_status {
+    napi_entry_basic(env, |e| status_from_result(body(e)))
+}
+
+/// `Result`-returning variant of [`napi_entry_basic`] that writes the produced value to `out` on
+/// success.
+pub(crate) fn napi_entry_basic_out<T>(
+    env: napi_env,
+    out: OutPtr<T>,
+    body: impl FnOnce(&NapiEnv) -> NapiResult<T>,
+) -> napi_status {
+    napi_entry_basic_res(env, |e| {
+        let val = body(e)?;
+        out.write(val)
+    })
+}
+
 /// Reads a C string with either explicit byte length or `NAPI_AUTO_LENGTH` (NUL-terminated).
 ///
 /// # Safety
@@ -1090,17 +1230,30 @@ pub(crate) unsafe fn read_c_bytes<'a>(ptr: *const c_char, len: usize) -> Option<
     }
 }
 
-/// Writes `value` to `*out` if `out` is non-null, returning `napi_invalid_arg` if null.
+/// Writes `value` to `*out` if `out` is non-null, returning `Err(napi_invalid_arg)` if null.
 ///
 /// # Safety
 /// `out` must be null or valid for writes.
-pub(crate) unsafe fn write_out<T>(out: *mut T, value: T) -> napi_status {
+pub(crate) unsafe fn write_out<T>(out: *mut T, value: T) -> NapiResult {
     if out.is_null() {
-        return napi_invalid_arg;
+        return Err(napi_invalid_arg);
     }
     // SAFETY: checked non-null and aligned per C ABI contract.
     unsafe {
         *out = value;
     }
-    napi_ok
+    Ok(())
+}
+
+/// Writes `value` to `*out` when `out` is non-null (a no-op when null).
+///
+/// # Safety
+/// `out` must be null or valid for writes.
+pub(crate) unsafe fn write_opt<T>(out: *mut T, value: T) {
+    if !out.is_null() {
+        // SAFETY: checked non-null and aligned per C ABI contract.
+        unsafe {
+            *out = value;
+        }
+    }
 }
