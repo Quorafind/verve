@@ -22,7 +22,7 @@ use boa_masm::exec::{ExecRegion, LiveCode, UnwindSpec};
 use boa_masm::{
     AsmError, Assembler, Label,
     aarch64::{AArch64, Cond, Gpr, Mem, PairMode, Shift, try_encode_add_sub_imm},
-    macro_asm::aarch64_fixed_prologue_size,
+    exec::aarch64_fixed_prologue_size,
 };
 
 use crate::CharClass;

@@ -134,18 +134,6 @@ impl Xmm {
     pub const fn code(self) -> u8 {
         self as u8
     }
-
-    /// Returns the low 3 bits used in `ModR/M` fields.
-    #[must_use]
-    pub const fn low3(self) -> u8 {
-        self.code() & 0b111
-    }
-
-    /// Returns `true` if the register is `Xmm8`..`Xmm15` and sets a `REX` extension bit.
-    #[must_use]
-    pub const fn needs_rex(self) -> bool {
-        self.code() >= 8
-    }
 }
 
 /// Standard 4-bit x86-64 condition codes (`cc` field in `Jcc`, `CMOVcc`, `SETcc`).
@@ -284,20 +272,6 @@ impl Mem {
             base,
             index: Some((index, scale)),
             disp,
-        }
-    }
-
-    /// Fallible counterpart to [`Mem::indexed`] that returns `None` when `index` is [`Gpr::Rsp`].
-    #[must_use]
-    pub const fn try_indexed(base: Gpr, index: Gpr, scale: Scale, disp: i32) -> Option<Self> {
-        if matches!(index, Gpr::Rsp) {
-            None
-        } else {
-            Some(Self {
-                base,
-                index: Some((index, scale)),
-                disp,
-            })
         }
     }
 

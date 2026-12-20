@@ -173,8 +173,7 @@ mod x64_backend {
 
     use boa_masm::{
         AsmError, Assembler, Label,
-        exec::{ExecRegion, LiveCode, UnwindSpec},
-        macro_asm::fixed_prologue_size,
+        exec::{ExecRegion, LiveCode, UnwindSpec, fixed_prologue_size},
         x64::{Cond, Gpr, Mem, Scale, X64, Xmm},
     };
 

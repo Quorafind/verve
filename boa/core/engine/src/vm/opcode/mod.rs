@@ -473,6 +473,18 @@ macro_rules! generate_opcodes {
             }
         }
 
+        /// Out-of-line bytecode dispatch wrapper for cold loops (`run_loop_zeal`) and T1 baseline
+        /// slow paths so LLVM compiles the 256-way dispatch CFG once instead of cloning it into
+        /// cold functions.
+        #[inline(never)]
+        pub(crate) fn dispatch_opcode_outline(
+            context: &mut Context,
+            opcode: Opcode,
+            pc: usize,
+        ) -> ControlFlow<CompletionRecord> {
+            dispatch_opcode(context, opcode, pc)
+        }
+
         /// Budgeted bytecode dispatch for `run_async_with_budget`.
         #[inline(always)]
         #[allow(unused_parens)]

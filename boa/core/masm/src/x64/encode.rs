@@ -30,11 +30,10 @@ impl AluOp {
     }
 }
 
-/// Bitwise shift and rotate opcode extension in `/ext` of `D1`/`C1`/`D3`.
+/// Bitwise shift opcode extension in `/ext` of `D1`/`C1`/`D3`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShiftOp {
-    Ror = 1,
     Shl = 4,
     Shr = 5,
     Sar = 7,
@@ -201,10 +200,6 @@ pub(super) fn emit_alu_rr(asm: &mut Assembler<X64>, op: AluOp, rex_w: bool, dst:
 
 pub(super) fn emit_alu_rm(asm: &mut Assembler<X64>, op: AluOp, rex_w: bool, dst: Gpr, src: Mem) {
     emit_rm(asm, rex_w, &[op.op_rm()], dst.code(), src, false);
-}
-
-pub(super) fn emit_alu_mr(asm: &mut Assembler<X64>, op: AluOp, rex_w: bool, dst: Mem, src: Gpr) {
-    emit_rm(asm, rex_w, &[op.op_mr()], src.code(), dst, false);
 }
 
 pub(super) fn emit_alu_ri(asm: &mut Assembler<X64>, op: AluOp, rex_w: bool, dst: Gpr, imm: i32) {

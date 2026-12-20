@@ -5,21 +5,19 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-#[cfg(any(target_arch = "aarch64", test))]
-mod aarch64;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+mod backend;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod code_cell;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 mod compiler;
-#[cfg(target_arch = "x86_64")]
-mod emit_ic;
-#[cfg(target_arch = "x86_64")]
-mod emit_ops;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 mod ic_stubs;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+mod ops;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 mod runtime;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 mod trampoline;
 
 use std::ops::ControlFlow;
@@ -53,12 +51,8 @@ use {
     trampoline::{T1Exit, T1RuntimeCtx, T1Trampoline},
 };
 
-#[cfg(target_arch = "aarch64")]
-use aarch64::{IcStubCache, compile_baseline};
-#[cfg(target_arch = "x86_64")]
-use compiler::compile_baseline;
-#[cfg(target_arch = "x86_64")]
-use ic_stubs::IcStubCache;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use {backend::ActiveBaselineBackend, compiler::compile_baseline, ic_stubs::IcStubCache};
 
 /// Per-`Vm` state for the T1 baseline JIT compiler and executable-memory accounting.
 #[derive(Debug)]
@@ -382,7 +376,7 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
             _ => None,
         })
         .collect();
-    let compiled = compile_baseline(
+    let compiled = compile_baseline::<ActiveBaselineBackend>(
         &cb,
         &string_consts,
         opts.max_bytecode_len,

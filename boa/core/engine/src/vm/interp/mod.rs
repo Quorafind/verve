@@ -15,7 +15,7 @@ use crate::{
     Context, JsError, JsNativeError, JsResult,
     vm::{
         CallFrame, CompletionRecord, Opcode, native_stack_position,
-        opcode::{dispatch_opcode, dispatch_opcode_budget},
+        opcode::{dispatch_opcode, dispatch_opcode_budget, dispatch_opcode_outline},
         shadow_stack::ErrorStack,
     },
 };
@@ -493,7 +493,7 @@ impl Context {
             match self.execute_one(
                 |context, opcode| {
                     let pc = context.vm.frame().pc as usize;
-                    dispatch_opcode(context, opcode, pc)
+                    dispatch_opcode_outline(context, opcode, pc)
                 },
                 opcode,
             ) {

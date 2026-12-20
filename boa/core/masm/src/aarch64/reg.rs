@@ -86,25 +86,10 @@ pub enum Gpr {
 }
 
 impl Gpr {
-    /// Frame pointer alias (`x29`).
-    pub const FP: Self = Self::X29;
-    /// Link register alias (`x30`).
-    pub const LR: Self = Self::X30;
-    /// First intra-procedure-call scratch register (`x16`).
-    pub const IP0: Self = Self::X16;
-    /// Second intra-procedure-call scratch register (`x17`).
-    pub const IP1: Self = Self::X17;
-
     /// Returns `true` if this register is the stack pointer [`Gpr::Sp`].
     #[must_use]
     pub const fn is_sp(self) -> bool {
         matches!(self, Self::Sp)
-    }
-
-    /// Returns `true` if this register is the zero register [`Gpr::Xzr`].
-    #[must_use]
-    pub const fn is_zr(self) -> bool {
-        matches!(self, Self::Xzr)
     }
 
     /// Returns the 5-bit hardware encoding (`0..=31`) for an operand position where `31` means `XZR`/`WZR`.
@@ -137,16 +122,6 @@ impl Gpr {
             "XZR cannot be encoded in an SP operand position"
         );
         self as u32
-    }
-
-    /// Returns the raw 5-bit hardware encoding (`0..=31`), mapping both `Sp` and `Xzr` to `31`.
-    #[must_use]
-    pub const fn raw_code(self) -> u32 {
-        if matches!(self, Self::Xzr) {
-            31
-        } else {
-            self as u32
-        }
     }
 }
 
@@ -228,7 +203,7 @@ impl Fpr {
     }
 }
 
-/// Standard 4-bit `AArch64` condition codes (`cond` field in `B.cond`, `CSEL`, `CSINC`, `CSET`).
+/// Standard 4-bit `AArch64` condition codes (`cond` field in `B.cond`, `CSEL`, `CSET`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cond {
@@ -303,33 +278,9 @@ impl Cond {
     }
 }
 
-/// Shift operation applied to the second register operand in shifted-register ALU instructions.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShiftKind {
-    /// Logical shift left (`0b00`).
-    Lsl = 0b00,
-    /// Logical shift right (`0b01`).
-    Lsr = 0b01,
-    /// Arithmetic shift right (`0b10`).
-    Asr = 0b10,
-    /// Rotate right (`0b11`; legal only in logical instructions, not `ADD`/`SUB`).
-    Ror = 0b11,
-}
-
-impl ShiftKind {
-    /// Returns the 2-bit shift field (`0..=3`).
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Register shift operand `(kind, amount)` for `AArch64` shifted-register instructions.
+/// Logical left shift operand (`LSL #amount`) for `AArch64` shifted-register instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Shift {
-    /// Shift kind (`LSL`, `LSR`, `ASR`, or `ROR`).
-    pub kind: ShiftKind,
     /// Shift amount (`0..64` for 64-bit, `0..32` for 32-bit).
     pub amount: u8,
 }
@@ -341,89 +292,7 @@ impl Shift {
     /// Logical shift left by `amount` bits.
     #[must_use]
     pub const fn lsl(amount: u8) -> Self {
-        Self {
-            kind: ShiftKind::Lsl,
-            amount,
-        }
-    }
-
-    /// Logical shift right by `amount` bits.
-    #[must_use]
-    pub const fn lsr(amount: u8) -> Self {
-        Self {
-            kind: ShiftKind::Lsr,
-            amount,
-        }
-    }
-
-    /// Arithmetic shift right by `amount` bits.
-    #[must_use]
-    pub const fn asr(amount: u8) -> Self {
-        Self {
-            kind: ShiftKind::Asr,
-            amount,
-        }
-    }
-
-    /// Rotate right by `amount` bits (valid for logical shifted-register instructions).
-    #[must_use]
-    pub const fn ror(amount: u8) -> Self {
-        Self {
-            kind: ShiftKind::Ror,
-            amount,
-        }
-    }
-}
-
-/// Operand extension mode for `ADD`/`SUB (extended register)` instructions.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Extend {
-    /// Unsigned extend byte (`UXTB`, `0b000`).
-    Uxtb = 0b000,
-    /// Unsigned extend halfword (`UXTH`, `0b001`).
-    Uxth = 0b001,
-    /// Unsigned extend word (`UXTW`, `0b010`).
-    Uxtw = 0b010,
-    /// Unsigned extend doubleword / `LSL` (`UXTX`, `0b011`).
-    Uxtx = 0b011,
-    /// Signed extend byte (`SXTB`, `0b100`).
-    Sxtb = 0b100,
-    /// Signed extend halfword (`SXTH`, `0b101`).
-    Sxth = 0b101,
-    /// Signed extend word (`SXTW`, `0b110`).
-    Sxtw = 0b110,
-    /// Signed extend doubleword (`SXTX`, `0b111`).
-    Sxtx = 0b111,
-}
-
-impl Extend {
-    /// Returns the 3-bit `option` field (`0..=7`).
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Index register extension mode for `AArch64` register-offset load/store instructions.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum IndexExtend {
-    /// Zero-extend 32-bit index register (`UXTW`, `0b010`).
-    Uxtw = 0b010,
-    /// 64-bit index register with optional element scaling (`LSL`, `0b011`).
-    Lsl = 0b011,
-    /// Sign-extend 32-bit index register (`SXTW`, `0b110`).
-    Sxtw = 0b110,
-    /// 64-bit signed index register (`SXTX`, `0b111`).
-    Sxtx = 0b111,
-}
-
-impl IndexExtend {
-    /// Returns the 3-bit `option` field (`0b010`, `0b011`, `0b110`, or `0b111`).
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self as u32
+        Self { amount }
     }
 }
 
@@ -441,14 +310,12 @@ pub enum Mem {
         /// Byte offset from `base`.
         offset: i32,
     },
-    /// Base plus optionally extended and element-scaled index `[base, index, extend {#scale}]`.
+    /// Base plus 64-bit optionally element-scaled index `[base, index {, lsl #scale}]`.
     RegIndex {
         /// Base register (`X0`..`X30` or [`Gpr::Sp`]).
         base: Gpr,
         /// Index register (`X0`..`X30` or [`Gpr::Xzr`]).
         index: Gpr,
-        /// Extension mode applied to `index`.
-        extend: IndexExtend,
         /// When `true`, scales `index` by the access size (`lsl #log2(size)`).
         scaled: bool,
     },
@@ -473,18 +340,6 @@ impl Mem {
         Self::RegIndex {
             base,
             index,
-            extend: IndexExtend::Lsl,
-            scaled,
-        }
-    }
-
-    /// Creates an extended register-indexed memory operand `[base, index, extend {#scale}]`.
-    #[must_use]
-    pub const fn indexed_ext(base: Gpr, index: Gpr, extend: IndexExtend, scaled: bool) -> Self {
-        Self::RegIndex {
-            base,
-            index,
-            extend,
             scaled,
         }
     }

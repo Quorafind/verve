@@ -1,11 +1,9 @@
-//! Portable macro-assembler framework, native instruction encoders, and executable
-//! memory management for Boa JIT v2.
+//! Native instruction encoders and W^X executable memory management for Boa JIT v2.
 //!
 //! This crate provides:
 //! - the architecture-independent [`Assembler`] buffer, typed [`Label`] allocation,
 //!   and forward/backward branch fixup patching;
 //! - target instruction encoders ([`x64`] and [`aarch64`]);
-//! - the portable [`macro_asm::MacroAssembler`] trait and architecture backends;
 //! - [`exec`], the sole module permitted to use `unsafe` code, providing W^X
 //!   executable code pages, memory budgets, and platform unwind registration.
 
@@ -19,7 +17,6 @@ use std::error::Error;
 pub mod aarch64;
 #[allow(unsafe_code)]
 pub mod exec;
-pub mod macro_asm;
 pub mod x64;
 
 /// Opaque handle to a code position within an [`Assembler`].
@@ -32,7 +29,7 @@ pub struct Label(u32);
 impl Label {
     /// Returns the raw zero-based index of this label.
     #[must_use]
-    pub const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -79,8 +76,6 @@ pub(crate) enum FixupKind {
     Arm64B26,
     /// `AArch64` `B.cond`/`CBZ`/`CBNZ` signed 19-bit instruction offset (`±1 MiB`, 4-byte aligned, bits `[23:5]`).
     Arm64Cond19,
-    /// `AArch64` `TBZ`/`TBNZ` signed 14-bit instruction offset (`±32 KiB`, 4-byte aligned, bits `[18:5]`).
-    Arm64Test14,
     /// `AArch64` `ADR` signed 21-bit byte offset (`±1 MiB`, `immlo[30:29] | immhi[23:5]`).
     Arm64Adr21,
 }
@@ -144,12 +139,6 @@ impl<A: Arch> Assembler<A> {
             pending_error: None,
             _arch: PhantomData,
         }
-    }
-
-    /// Returns the bytes emitted so far.
-    #[must_use]
-    pub fn buf(&self) -> &[u8] {
-        &self.buf
     }
 
     /// Returns the current byte offset in the code buffer.
@@ -321,10 +310,7 @@ impl<A: Arch> Assembler<A> {
                 slice.copy_from_slice(&disp.to_le_bytes());
                 Ok(())
             }
-            kind @ (FixupKind::Arm64B26
-            | FixupKind::Arm64Cond19
-            | FixupKind::Arm64Test14
-            | FixupKind::Arm64Adr21) => {
+            kind @ (FixupKind::Arm64B26 | FixupKind::Arm64Cond19 | FixupKind::Arm64Adr21) => {
                 let mut raw = [0_u8; 4];
                 raw.copy_from_slice(slice);
                 let insn = u32::from_le_bytes(raw);
@@ -379,13 +365,6 @@ fn encode_a64_fixup(
             }
             let imm19 = signed_field(delta >> 2, 19)?;
             Ok(insn | (imm19 << 5))
-        }
-        FixupKind::Arm64Test14 => {
-            if (delta & 3) != 0 {
-                return Err(AsmError::DispOutOfRange);
-            }
-            let imm14 = signed_field(delta >> 2, 14)?;
-            Ok(insn | (imm14 << 5))
         }
         FixupKind::Arm64Adr21 => {
             let raw = signed_field(delta, 21)?;

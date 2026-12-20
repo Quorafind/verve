@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::error::Error;
 use std::rc::Rc;
 
-pub use unwind::UnwindSpec;
+pub use unwind::{UnwindSpec, aarch64_fixed_prologue_size, fixed_prologue_size};
 
 /// Byte ceilings enforced by [`LiveCode`] across executable code mappings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,7 +28,7 @@ pub struct CodeLimits {
 
 impl CodeLimits {
     /// Unrestricted budget allowing arbitrary live and cumulative mapped bytes.
-    pub const UNLIMITED: Self = Self {
+    pub(crate) const UNLIMITED: Self = Self {
         max_live_bytes: usize::MAX,
         max_total_bytes: usize::MAX,
     };
@@ -71,12 +71,6 @@ impl LiveCode {
     #[must_use]
     pub const fn unlimited() -> Self {
         Self::new(CodeLimits::UNLIMITED)
-    }
-
-    /// Returns the configured [`CodeLimits`].
-    #[must_use]
-    pub const fn limits(&self) -> CodeLimits {
-        self.limits
     }
 
     /// Returns the currently mapped page-rounded bytes across all live [`ExecRegion`]s.
@@ -273,12 +267,6 @@ impl ExecRegion {
     #[must_use]
     pub const fn code_len(&self) -> usize {
         self.code_len
-    }
-
-    /// Returns the total page-rounded mapping size owned by this region.
-    #[must_use]
-    pub fn mapped_len(&self) -> usize {
-        self.pages.len()
     }
 
     /// Returns `true` if platform unwind metadata is currently registered for this region.

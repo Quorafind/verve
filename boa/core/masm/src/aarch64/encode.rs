@@ -2,7 +2,7 @@
 
 use crate::Assembler;
 
-use super::reg::{AArch64, Cond, Extend, Fpr, Gpr, Mem, PairMode, Shift, ShiftKind};
+use super::reg::{AArch64, Cond, Fpr, Gpr, Mem, PairMode, Shift};
 
 /// Add/subtract operation selector `(is_sub, set_flags)` encoded in bits `[30:29]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,24 +25,6 @@ impl AddSubOp {
 
     const fn sets_flags(self) -> bool {
         matches!(self, Self::Adds | Self::Subs)
-    }
-}
-
-/// Pair load/store register class and access size metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PairKind {
-    Gpr64,
-    Gpr32,
-    Fpr64,
-}
-
-impl PairKind {
-    const fn fields(self) -> (u32, bool, u32) {
-        match self {
-            Self::Gpr64 => (0b10, false, 3),
-            Self::Gpr32 => (0b00, false, 2),
-            Self::Fpr64 => (0b01, true, 3),
-        }
     }
 }
 
@@ -303,10 +285,6 @@ pub(super) fn emit_add_sub_reg(
     rhs: Gpr,
     shift: Shift,
 ) {
-    assert!(
-        !matches!(shift.kind, ShiftKind::Ror),
-        "ADD/SUB shifted register does not support ROR"
-    );
     let max_shift = if is_64 { 63 } else { 31 };
     assert!(
         shift.amount <= max_shift,
@@ -316,38 +294,10 @@ pub(super) fn emit_add_sub_reg(
     let word = sf_bit(is_64)
         | (op.op_bits() << 29)
         | (0b01011 << 24)
-        | (shift.kind.bits() << 22)
         | (rhs.code_zr() << 16)
         | (u32::from(shift.amount) << 10)
         | (lhs.code_zr() << 5)
         | dst.code_zr();
-    asm.emit_u32(word);
-}
-
-pub(super) fn emit_add_sub_ext(
-    asm: &mut Assembler<AArch64>,
-    is_64: bool,
-    op: AddSubOp,
-    dst: Gpr,
-    lhs: Gpr,
-    rhs: Gpr,
-    extend: (Extend, u8),
-) {
-    let (ext_kind, shift) = extend;
-    assert!(shift <= 4, "extended register shift {shift} exceeds 4");
-    let rd = if op.sets_flags() {
-        dst.code_zr()
-    } else {
-        dst.code_sp()
-    };
-    let word = sf_bit(is_64)
-        | (op.op_bits() << 29)
-        | (0b0101_1001 << 21)
-        | (rhs.code_zr() << 16)
-        | (ext_kind.bits() << 13)
-        | (u32::from(shift) << 10)
-        | (lhs.code_sp() << 5)
-        | rd;
     asm.emit_u32(word);
 }
 
@@ -358,23 +308,14 @@ pub(super) fn emit_logical_reg(
     dst: Gpr,
     lhs: Gpr,
     rhs: Gpr,
-    shift: Shift,
 ) {
-    let max_shift = if is_64 { 63 } else { 31 };
-    assert!(
-        shift.amount <= max_shift,
-        "logical shift amount {} out of range (max {max_shift})",
-        shift.amount
-    );
     let opc = (opc_and_n >> 1) & 0b11;
     let invert_rhs = opc_and_n & 1;
     let word = sf_bit(is_64)
         | (opc << 29)
         | (0b01010 << 24)
-        | (shift.kind.bits() << 22)
         | (invert_rhs << 21)
         | (rhs.code_zr() << 16)
-        | (u32::from(shift.amount) << 10)
         | (lhs.code_zr() << 5)
         | dst.code_zr();
     asm.emit_u32(word);
@@ -478,27 +419,6 @@ pub(super) fn emit_bitfield(
     asm.emit_u32(word);
 }
 
-pub(super) fn emit_extr(
-    asm: &mut Assembler<AArch64>,
-    is_64: bool,
-    dst: Gpr,
-    rn: Gpr,
-    rm: Gpr,
-    lsb: u8,
-) {
-    let max = if is_64 { 63 } else { 31 };
-    assert!(lsb <= max, "EXTR lsb={lsb} out of range (max {max})");
-    let n = u32::from(is_64);
-    let word = sf_bit(is_64)
-        | (0b0010_0111 << 23)
-        | (n << 22)
-        | (rm.code_zr() << 16)
-        | (u32::from(lsb) << 10)
-        | (rn.code_zr() << 5)
-        | dst.code_zr();
-    asm.emit_u32(word);
-}
-
 pub(super) fn emit_cond_select(
     asm: &mut Assembler<AArch64>,
     is_64: bool,
@@ -521,12 +441,10 @@ pub(super) fn emit_cond_select(
 pub(super) fn emit_mem(
     asm: &mut Assembler<AArch64>,
     size_log2: u32,
-    is_fp: bool,
     opc: u32,
     rt_code: u32,
     mem: Mem,
 ) {
-    let v = u32::from(is_fp);
     match mem {
         Mem::Offset { base, offset } => {
             let align = 1_i32 << size_log2;
@@ -535,7 +453,6 @@ pub(super) fn emit_mem(
                 let imm12 = (offset >> size_log2) as u32;
                 let word = (size_log2 << 30)
                     | (0b111 << 27)
-                    | (v << 26)
                     | (0b01 << 24)
                     | (opc << 22)
                     | (imm12 << 10)
@@ -543,22 +460,21 @@ pub(super) fn emit_mem(
                     | rt_code;
                 asm.emit_u32(word);
             } else {
-                emit_mem_unscaled(asm, size_log2, is_fp, opc, rt_code, base, offset);
+                emit_mem_unscaled(asm, size_log2, opc, rt_code, base, offset);
             }
         }
         Mem::RegIndex {
             base,
             index,
-            extend,
             scaled,
         } => {
+            // `option = 0b011` selects 64-bit `LSL` index scaling.
             let word = (size_log2 << 30)
                 | (0b111 << 27)
-                | (v << 26)
                 | (opc << 22)
                 | (1 << 21)
                 | (index.code_zr() << 16)
-                | (extend.bits() << 13)
+                | (0b011 << 13)
                 | (u32::from(scaled) << 12)
                 | (0b10 << 10)
                 | (base.code_sp() << 5)
@@ -571,7 +487,6 @@ pub(super) fn emit_mem(
 pub(super) fn emit_mem_unscaled(
     asm: &mut Assembler<AArch64>,
     size_log2: u32,
-    is_fp: bool,
     opc: u32,
     rt_code: u32,
     base: Gpr,
@@ -585,7 +500,6 @@ pub(super) fn emit_mem_unscaled(
     let imm9 = (offset as u32) & 0x1FF;
     let word = (size_log2 << 30)
         | (0b111 << 27)
-        | (u32::from(is_fp) << 26)
         | (opc << 22)
         | (imm9 << 12)
         | (base.code_sp() << 5)
@@ -593,43 +507,34 @@ pub(super) fn emit_mem_unscaled(
     asm.emit_u32(word);
 }
 
-pub(super) fn emit_pair(
+pub(super) fn emit_pair_gpr64(
     asm: &mut Assembler<AArch64>,
-    kind: PairKind,
     is_load: bool,
-    regs: (u32, u32),
+    regs: (Gpr, Gpr),
     base: Gpr,
     offset: i32,
     mode: PairMode,
 ) {
-    let (opc, is_fp, scale_shift) = kind.fields();
-    let (rt1_code, rt2_code) = regs;
-    let scale = 1_i32 << scale_shift;
     assert!(
-        offset % scale == 0,
-        "AArch64 pair offset {offset} must be a multiple of {scale}"
+        offset % 8 == 0,
+        "AArch64 64-bit pair offset {offset} must be a multiple of 8"
     );
-    let scaled = offset >> scale_shift;
+    let scaled = offset >> 3;
     assert!(
         (-64..=63).contains(&scaled),
         "AArch64 pair offset {offset} out of signed 7-bit scaled range"
     );
     #[allow(clippy::cast_sign_loss)]
     let imm7 = (scaled as u32) & 0x7F;
-    let word = (opc << 30)
+    let word = (0b10 << 30)
         | (0b101 << 27)
-        | (u32::from(is_fp) << 26)
         | (mode.bits() << 23)
         | (u32::from(is_load) << 22)
         | (imm7 << 15)
-        | (rt2_code << 10)
+        | (regs.1.code_zr() << 10)
         | (base.code_sp() << 5)
-        | rt1_code;
+        | regs.0.code_zr();
     asm.emit_u32(word);
-}
-
-pub(super) fn emit_fp_1src(asm: &mut Assembler<AArch64>, base_op: u32, dst: Fpr, src: Fpr) {
-    asm.emit_u32(base_op | (src.code() << 5) | dst.code());
 }
 
 pub(super) fn emit_fp_2src(

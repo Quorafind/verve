@@ -20,11 +20,12 @@ use crate::Context;
 use crate::builtins::function::OrdinaryFunction;
 use crate::vm::cache_ir::{CacheIrStub, CacheIrWriter, FastStub, IcKind, ValueId};
 
-use super::compiler::compile_baseline_bytes;
-use super::ic_stubs::compile_stub_bytes;
+use super::super::super::compiler::compile_baseline_bytes;
+use super::super::super::ic_stubs::compile_stub_bytes;
 use super::{
-    AARCH64_T1_FRAME_BYTES, REG_JS_FP, emit_cmp32_imm_any, emit_ldr32_disp, emit_ldr64_disp,
-    emit_ldrb_disp, emit_orr32_mask, emit_str64_disp, emit_trampoline_bytes, emit_tst32_mask,
+    AARCH64_T1_FRAME_BYTES, AArch64Backend, AArch64StubBackend, REG_JS_FP, emit_cmp32_imm_any,
+    emit_ldr32_disp, emit_ldr64_disp, emit_ldrb_disp, emit_orr32_mask, emit_str64_disp,
+    emit_trampoline_bytes, emit_tst32_mask,
 };
 
 fn push_shdr(out: &mut Vec<u8>, name: u32, kind: u32, flags: u64, off: u64, size: u64, align: u64) {
@@ -208,8 +209,8 @@ fn a64_baseline_compiler_all_inline_templates_disassemble_cleanly() {
         })
         .collect();
 
-    let (bytes, pc_map) =
-        compile_baseline_bytes(cb, &string_consts, usize::MAX).expect("AArch64 T1 compile");
+    let (bytes, pc_map) = compile_baseline_bytes::<AArch64Backend>(cb, &string_consts, usize::MAX)
+        .expect("AArch64 T1 compile");
     assert_eq!(bytes.len() % 4, 0);
     assert!(!pc_map.is_empty());
     for pair in pc_map.windows(2) {
@@ -342,7 +343,7 @@ fn a64_ic_stubs_leaf_and_generic_disassemble_cleanly() {
     }
 
     for (name, stub) in &leaf_stubs {
-        let bytes = compile_stub_bytes(stub, dummy_table)
+        let bytes = compile_stub_bytes::<AArch64StubBackend>(stub, dummy_table)
             .unwrap_or_else(|| panic!("leaf stub {name} must compile"));
         if let Some(insns) = disassemble_a64(&bytes) {
             assert!(
@@ -361,7 +362,7 @@ fn a64_ic_stubs_leaf_and_generic_disassemble_cleanly() {
         build_misc_guards_stub(dummy_cell),
     ];
     for (idx, stub) in generic_stubs.iter().enumerate() {
-        let bytes = compile_stub_bytes(stub, dummy_table)
+        let bytes = compile_stub_bytes::<AArch64StubBackend>(stub, dummy_table)
             .unwrap_or_else(|| panic!("generic stub #{idx} must compile"));
         if let Some(insns) = disassemble_a64(&bytes) {
             assert_eq!(insns[0], "stp x29, x30, [sp, #-0x10]!");

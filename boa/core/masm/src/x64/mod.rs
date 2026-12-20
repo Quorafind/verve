@@ -16,95 +16,13 @@ pub use reg::{Cond, Gpr, Mem, Scale, X64, Xmm};
 use crate::{Assembler, Label};
 
 use encode::{
-    AluOp, Rex, ShiftOp, emit_alu_mr, emit_alu_ri, emit_alu_rm, emit_alu_rr, emit_ext_r, emit_rm,
-    emit_rr, emit_shift_cl, emit_shift_imm, emit_sse_rm, emit_sse_rr,
+    AluOp, Rex, ShiftOp, emit_alu_ri, emit_alu_rm, emit_alu_rr, emit_ext_r, emit_rm, emit_rr,
+    emit_shift_cl, emit_shift_imm, emit_sse_rm, emit_sse_rr,
 };
-
-macro_rules! define_alu_methods {
-    ($(($name64:ident, $name32:ident, $op:expr, $mnem:literal)),* $(,)?) => {
-        $(
-            #[doc = concat!("Emits `", $mnem, " dst, src` (64-bit).")]
-            pub fn $name64(&mut self, dst: Gpr, src: Gpr) {
-                emit_alu_rr(self, $op, true, dst, src);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dst32, src32` (32-bit).")]
-            pub fn $name32(&mut self, dst: Gpr, src: Gpr) {
-                emit_alu_rr(self, $op, false, dst, src);
-            }
-        )*
-    };
-}
-
-macro_rules! define_alu_family {
-    ($(($rr64:ident, $rm64:ident, $mr64:ident, $ri64:ident,
-        $rr32:ident, $rm32:ident, $mr32:ident, $ri32:ident,
-        $op:expr, $mnem:literal)),* $(,)?) => {
-        $(
-            define_alu_methods!(($rr64, $rr32, $op, $mnem));
-
-            #[doc = concat!("Emits `", $mnem, " dst, qword ptr [src]` (64-bit).")]
-            pub fn $rm64(&mut self, dst: Gpr, src: Mem) {
-                emit_alu_rm(self, $op, true, dst, src);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " qword ptr [dst], src` (64-bit).")]
-            pub fn $mr64(&mut self, dst: Mem, src: Gpr) {
-                emit_alu_mr(self, $op, true, dst, src);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dst, imm` (64-bit, `imm8` short form when in range).")]
-            pub fn $ri64(&mut self, dst: Gpr, imm: i32) {
-                emit_alu_ri(self, $op, true, dst, imm);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dst32, dword ptr [src]` (32-bit).")]
-            pub fn $rm32(&mut self, dst: Gpr, src: Mem) {
-                emit_alu_rm(self, $op, false, dst, src);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dword ptr [dst], src32` (32-bit).")]
-            pub fn $mr32(&mut self, dst: Mem, src: Gpr) {
-                emit_alu_mr(self, $op, false, dst, src);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dst32, imm` (32-bit, `imm8` short form when in range).")]
-            pub fn $ri32(&mut self, dst: Gpr, imm: i32) {
-                emit_alu_ri(self, $op, false, dst, imm);
-            }
-        )*
-    };
-}
-
-macro_rules! define_shift_family {
-    ($(($cl64:ident, $imm64:ident, $cl32:ident, $imm32:ident, $op:expr, $mnem:literal)),* $(,)?) => {
-        $(
-            #[doc = concat!("Emits `", $mnem, " dst, cl` (64-bit).")]
-            pub fn $cl64(&mut self, dst: Gpr) {
-                emit_shift_cl(self, $op, true, dst);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dst, imm8` (64-bit).")]
-            pub fn $imm64(&mut self, dst: Gpr, imm: u8) {
-                emit_shift_imm(self, $op, true, dst, imm);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dst32, cl` (32-bit).")]
-            pub fn $cl32(&mut self, dst: Gpr) {
-                emit_shift_cl(self, $op, false, dst);
-            }
-
-            #[doc = concat!("Emits `", $mnem, " dst32, imm8` (32-bit).")]
-            pub fn $imm32(&mut self, dst: Gpr, imm: u8) {
-                emit_shift_imm(self, $op, false, dst, imm);
-            }
-        )*
-    };
-}
 
 impl Assembler<X64> {
     // ------------------------------------------------------------------------
-    // Data movement and sign/zero extension
+    // Data movement and zero/sign extension
     // ------------------------------------------------------------------------
 
     /// Emits `mov dst, src` (64-bit register-to-register).
@@ -179,21 +97,6 @@ impl Assembler<X64> {
         emit_rm(self, false, &[0x0F, 0xB7], dst.code(), src, false);
     }
 
-    /// Emits `movsx dst, byte ptr [src]` (sign-extending 8-bit load to 64 bits).
-    pub fn movsx_rm8(&mut self, dst: Gpr, src: Mem) {
-        emit_rm(self, true, &[0x0F, 0xBE], dst.code(), src, false);
-    }
-
-    /// Emits `movsx dst, word ptr [src]` (sign-extending 16-bit load to 64 bits).
-    pub fn movsx_rm16(&mut self, dst: Gpr, src: Mem) {
-        emit_rm(self, true, &[0x0F, 0xBF], dst.code(), src, false);
-    }
-
-    /// Emits `movsxd dst, src32` (sign-extending 32-bit register to 64 bits).
-    pub fn movsxd_rr(&mut self, dst: Gpr, src: Gpr) {
-        emit_rr(self, true, &[0x63], dst.code(), src.code(), false);
-    }
-
     /// Emits `movsxd dst, dword ptr [src]` (sign-extending 32-bit memory load to 64 bits).
     pub fn movsxd_rm(&mut self, dst: Gpr, src: Mem) {
         emit_rm(self, true, &[0x63], dst.code(), src, false);
@@ -224,89 +127,124 @@ impl Assembler<X64> {
         self.emit_u8(0x58 + dst.low3());
     }
 
-    /// Emits `xchg dst, src` (64-bit register exchange).
-    pub fn xchg_rr(&mut self, dst: Gpr, src: Gpr) {
-        emit_rr(self, true, &[0x87], src.code(), dst.code(), false);
-    }
-
     // ------------------------------------------------------------------------
     // 64-bit and 32-bit integer ALU (add, sub, and, or, xor, cmp)
     // ------------------------------------------------------------------------
 
-    define_alu_family!(
-        (
-            add_rr,
-            add_rm,
-            add_mr,
-            add_ri,
-            add32_rr,
-            add32_rm,
-            add32_mr,
-            add32_ri,
-            AluOp::Add,
-            "add"
-        ),
-        (
-            sub_rr,
-            sub_rm,
-            sub_mr,
-            sub_ri,
-            sub32_rr,
-            sub32_rm,
-            sub32_mr,
-            sub32_ri,
-            AluOp::Sub,
-            "sub"
-        ),
-        (
-            and_rr,
-            and_rm,
-            and_mr,
-            and_ri,
-            and32_rr,
-            and32_rm,
-            and32_mr,
-            and32_ri,
-            AluOp::And,
-            "and"
-        ),
-        (
-            or_rr,
-            or_rm,
-            or_mr,
-            or_ri,
-            or32_rr,
-            or32_rm,
-            or32_mr,
-            or32_ri,
-            AluOp::Or,
-            "or"
-        ),
-        (
-            xor_rr,
-            xor_rm,
-            xor_mr,
-            xor_ri,
-            xor32_rr,
-            xor32_rm,
-            xor32_mr,
-            xor32_ri,
-            AluOp::Xor,
-            "xor"
-        ),
-        (
-            cmp_rr,
-            cmp_rm,
-            cmp_mr,
-            cmp_ri,
-            cmp32_rr,
-            cmp32_rm,
-            cmp32_mr,
-            cmp32_ri,
-            AluOp::Cmp,
-            "cmp"
-        ),
-    );
+    /// Emits `add dst, src` (64-bit).
+    pub fn add_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Add, true, dst, src);
+    }
+
+    /// Emits `add dst, imm` (64-bit, `imm8` short form when in range).
+    pub fn add_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Add, true, dst, imm);
+    }
+
+    /// Emits `add dst32, src32` (32-bit).
+    pub fn add32_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Add, false, dst, src);
+    }
+
+    /// Emits `add dst32, imm` (32-bit, `imm8` short form when in range).
+    pub fn add32_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Add, false, dst, imm);
+    }
+
+    /// Emits `sub dst, src` (64-bit).
+    pub fn sub_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Sub, true, dst, src);
+    }
+
+    /// Emits `sub dst, imm` (64-bit, `imm8` short form when in range).
+    pub fn sub_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Sub, true, dst, imm);
+    }
+
+    /// Emits `sub dst32, src32` (32-bit).
+    pub fn sub32_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Sub, false, dst, src);
+    }
+
+    /// Emits `sub dst32, imm` (32-bit, `imm8` short form when in range).
+    pub fn sub32_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Sub, false, dst, imm);
+    }
+
+    /// Emits `and dst, src` (64-bit).
+    pub fn and_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::And, true, dst, src);
+    }
+
+    /// Emits `and dst, imm` (64-bit, `imm8` short form when in range).
+    pub fn and_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::And, true, dst, imm);
+    }
+
+    /// Emits `and dst32, src32` (32-bit).
+    pub fn and32_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::And, false, dst, src);
+    }
+
+    /// Emits `and dst32, imm` (32-bit, `imm8` short form when in range).
+    pub fn and32_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::And, false, dst, imm);
+    }
+
+    /// Emits `or dst, src` (64-bit).
+    pub fn or_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Or, true, dst, src);
+    }
+
+    /// Emits `or dst32, src32` (32-bit).
+    pub fn or32_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Or, false, dst, src);
+    }
+
+    /// Emits `or dst32, imm` (32-bit, `imm8` short form when in range).
+    pub fn or32_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Or, false, dst, imm);
+    }
+
+    /// Emits `xor dst, imm` (64-bit, `imm8` short form when in range).
+    pub fn xor_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Xor, true, dst, imm);
+    }
+
+    /// Emits `xor dst32, src32` (32-bit).
+    pub fn xor32_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Xor, false, dst, src);
+    }
+
+    /// Emits `cmp dst, src` (64-bit).
+    pub fn cmp_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Cmp, true, dst, src);
+    }
+
+    /// Emits `cmp dst, qword ptr [src]` (64-bit).
+    pub fn cmp_rm(&mut self, dst: Gpr, src: Mem) {
+        emit_alu_rm(self, AluOp::Cmp, true, dst, src);
+    }
+
+    /// Emits `cmp dst, imm` (64-bit, `imm8` short form when in range).
+    pub fn cmp_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Cmp, true, dst, imm);
+    }
+
+    /// Emits `cmp dst32, src32` (32-bit).
+    pub fn cmp32_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_alu_rr(self, AluOp::Cmp, false, dst, src);
+    }
+
+    /// Emits `cmp dst32, dword ptr [src]` (32-bit).
+    pub fn cmp32_rm(&mut self, dst: Gpr, src: Mem) {
+        emit_alu_rm(self, AluOp::Cmp, false, dst, src);
+    }
+
+    /// Emits `cmp dst32, imm` (32-bit, `imm8` short form when in range).
+    pub fn cmp32_ri(&mut self, dst: Gpr, imm: i32) {
+        emit_alu_ri(self, AluOp::Cmp, false, dst, imm);
+    }
 
     // ------------------------------------------------------------------------
     // Test, multiply, unary, shifts, divide, conditional moves/sets
@@ -315,12 +253,6 @@ impl Assembler<X64> {
     /// Emits `test lhs, rhs` (64-bit bitwise AND setting flags).
     pub fn test_rr(&mut self, lhs: Gpr, rhs: Gpr) {
         emit_rr(self, true, &[0x85], rhs.code(), lhs.code(), false);
-    }
-
-    /// Emits `test lhs, imm32` (64-bit bitwise AND with sign-extended 32-bit immediate).
-    pub fn test_ri(&mut self, lhs: Gpr, imm: i32) {
-        emit_ext_r(self, true, &[0xF7], 0, lhs.code(), false);
-        self.emit_i32(imm);
     }
 
     /// Emits `test lhs32, rhs32` (32-bit bitwise AND setting flags).
@@ -334,30 +266,9 @@ impl Assembler<X64> {
         self.emit_u32(imm);
     }
 
-    /// Emits `imul dst, src` (64-bit signed multiply).
-    pub fn imul_rr(&mut self, dst: Gpr, src: Gpr) {
-        emit_rr(self, true, &[0x0F, 0xAF], dst.code(), src.code(), false);
-    }
-
-    /// Emits `imul dst, src, imm` (64-bit signed multiply by immediate, using `imm8` when possible).
-    pub fn imul_rri(&mut self, dst: Gpr, src: Gpr, imm: i32) {
-        if let Ok(imm8) = i8::try_from(imm) {
-            emit_rr(self, true, &[0x6B], dst.code(), src.code(), false);
-            self.emit_u8(imm8.to_le_bytes()[0]);
-        } else {
-            emit_rr(self, true, &[0x69], dst.code(), src.code(), false);
-            self.emit_i32(imm);
-        }
-    }
-
     /// Emits `imul dst32, src32` (32-bit signed multiply, zero-extending result to 64 bits).
     pub fn imul32_rr(&mut self, dst: Gpr, src: Gpr) {
         emit_rr(self, false, &[0x0F, 0xAF], dst.code(), src.code(), false);
-    }
-
-    /// Emits `neg dst` (64-bit two's-complement negation).
-    pub fn neg(&mut self, dst: Gpr) {
-        emit_ext_r(self, true, &[0xF7], 3, dst.code(), false);
     }
 
     /// Emits `neg dst32` (32-bit two's-complement negation).
@@ -365,36 +276,44 @@ impl Assembler<X64> {
         emit_ext_r(self, false, &[0xF7], 3, dst.code(), false);
     }
 
-    /// Emits `not dst` (64-bit bitwise NOT).
-    pub fn not(&mut self, dst: Gpr) {
-        emit_ext_r(self, true, &[0xF7], 2, dst.code(), false);
-    }
-
     /// Emits `not dst32` (32-bit bitwise NOT).
     pub fn not32(&mut self, dst: Gpr) {
         emit_ext_r(self, false, &[0xF7], 2, dst.code(), false);
     }
 
-    define_shift_family!(
-        (ror_cl, ror_imm, ror32_cl, ror32_imm, ShiftOp::Ror, "ror"),
-        (shl_cl, shl_imm, shl32_cl, shl32_imm, ShiftOp::Shl, "shl"),
-        (shr_cl, shr_imm, shr32_cl, shr32_imm, ShiftOp::Shr, "shr"),
-        (sar_cl, sar_imm, sar32_cl, sar32_imm, ShiftOp::Sar, "sar"),
-    );
+    /// Emits `shl dst, imm8` (64-bit).
+    pub fn shl_imm(&mut self, dst: Gpr, imm: u8) {
+        emit_shift_imm(self, ShiftOp::Shl, true, dst, imm);
+    }
+
+    /// Emits `shl dst32, cl` (32-bit).
+    pub fn shl32_cl(&mut self, dst: Gpr) {
+        emit_shift_cl(self, ShiftOp::Shl, false, dst);
+    }
+
+    /// Emits `shr dst, cl` (64-bit).
+    pub fn shr_cl(&mut self, dst: Gpr) {
+        emit_shift_cl(self, ShiftOp::Shr, true, dst);
+    }
+
+    /// Emits `shr dst, imm8` (64-bit).
+    pub fn shr_imm(&mut self, dst: Gpr, imm: u8) {
+        emit_shift_imm(self, ShiftOp::Shr, true, dst, imm);
+    }
+
+    /// Emits `shr dst32, cl` (32-bit).
+    pub fn shr32_cl(&mut self, dst: Gpr) {
+        emit_shift_cl(self, ShiftOp::Shr, false, dst);
+    }
+
+    /// Emits `sar dst32, cl` (32-bit).
+    pub fn sar32_cl(&mut self, dst: Gpr) {
+        emit_shift_cl(self, ShiftOp::Sar, false, dst);
+    }
 
     /// Emits `cdq` (sign-extends `eax` into `edx:eax`).
     pub fn cdq(&mut self) {
         self.emit_u8(0x99);
-    }
-
-    /// Emits `cqo` (sign-extends `rax` into `rdx:rax`).
-    pub fn cqo(&mut self) {
-        self.emit_slice(&[0x48, 0x99]);
-    }
-
-    /// Emits `idiv divisor` (signed 128-by-64 division of `rdx:rax` by `divisor`).
-    pub fn idiv_r(&mut self, divisor: Gpr) {
-        emit_ext_r(self, true, &[0xF7], 7, divisor.code(), false);
     }
 
     /// Emits `idiv divisor32` (signed 64-by-32 division of `edx:eax` by `divisor32`).
@@ -453,50 +372,14 @@ impl Assembler<X64> {
         emit_ext_r(self, false, &[0xFF], 2, target.code(), false);
     }
 
-    /// Emits `call rel32` to `target`.
-    pub fn call_rel(&mut self, target: Label) {
-        self.emit_u8(0xE8);
-        self.emit_rel32(target);
-    }
-
     /// Emits `ret` (near return).
     pub fn ret(&mut self) {
         self.emit_u8(0xC3);
     }
 
-    /// Emits `nop` (single-byte no-op).
-    pub fn nop(&mut self) {
-        self.emit_u8(0x90);
-    }
-
-    /// Emits `int3` (software breakpoint trap).
-    pub fn int3(&mut self) {
-        self.emit_u8(0xCC);
-    }
-
-    /// Emits `ud2` (guaranteed undefined instruction trap).
-    pub fn ud2(&mut self) {
-        self.emit_slice(&[0x0F, 0x0B]);
-    }
-
     // ------------------------------------------------------------------------
-    // SSE2 scalar double-precision floating-point
+    // SSE2 scalar double-precision floating-point & packed byte search
     // ------------------------------------------------------------------------
-
-    /// Emits `movsd dst, src` (scalar `f64` register-to-register move).
-    pub fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {
-        emit_sse_rr(self, 0xF2, &[0x0F, 0x10], false, dst.code(), src.code());
-    }
-
-    /// Emits `movsd dst, qword ptr [src]` (scalar `f64` load from memory).
-    pub fn movsd_rm(&mut self, dst: Xmm, src: Mem) {
-        emit_sse_rm(self, 0xF2, &[0x0F, 0x10], false, dst.code(), src);
-    }
-
-    /// Emits `movsd qword ptr [dst], src` (scalar `f64` store to memory).
-    pub fn movsd_mr(&mut self, dst: Mem, src: Xmm) {
-        emit_sse_rm(self, 0xF2, &[0x0F, 0x11], false, src.code(), dst);
-    }
 
     /// Emits `movq dst, src` (raw 64-bit transfer `GPR <- XMM`).
     pub fn movq_gx(&mut self, dst: Gpr, src: Xmm) {
@@ -528,11 +411,6 @@ impl Assembler<X64> {
         emit_sse_rr(self, 0xF2, &[0x0F, 0x5E], false, dst.code(), src.code());
     }
 
-    /// Emits `sqrtsd dst, src` (scalar `f64` square root).
-    pub fn sqrtsd(&mut self, dst: Xmm, src: Xmm) {
-        emit_sse_rr(self, 0xF2, &[0x0F, 0x51], false, dst.code(), src.code());
-    }
-
     /// Emits `ucomisd lhs, rhs` (unordered scalar `f64` comparison setting `ZF`/`PF`/`CF`).
     pub fn ucomisd(&mut self, lhs: Xmm, rhs: Xmm) {
         emit_sse_rr(self, 0x66, &[0x0F, 0x2E], false, lhs.code(), rhs.code());
@@ -541,31 +419,6 @@ impl Assembler<X64> {
     /// Emits `cvtsi2sd dst, src32` (signed 32-bit integer to `f64`).
     pub fn cvtsi2sd_32(&mut self, dst: Xmm, src: Gpr) {
         emit_sse_rr(self, 0xF2, &[0x0F, 0x2A], false, dst.code(), src.code());
-    }
-
-    /// Emits `cvtsi2sd dst, src64` (signed 64-bit integer to `f64`).
-    pub fn cvtsi2sd_64(&mut self, dst: Xmm, src: Gpr) {
-        emit_sse_rr(self, 0xF2, &[0x0F, 0x2A], true, dst.code(), src.code());
-    }
-
-    /// Emits `cvttsd2si dst32, src` (truncating `f64` to signed 32-bit integer).
-    pub fn cvttsd2si_32(&mut self, dst: Gpr, src: Xmm) {
-        emit_sse_rr(self, 0xF2, &[0x0F, 0x2C], false, dst.code(), src.code());
-    }
-
-    /// Emits `cvttsd2si dst64, src` (truncating `f64` to signed 64-bit integer).
-    pub fn cvttsd2si_64(&mut self, dst: Gpr, src: Xmm) {
-        emit_sse_rr(self, 0xF2, &[0x0F, 0x2C], true, dst.code(), src.code());
-    }
-
-    /// Emits `xorpd dst, src` (bitwise XOR of 128-bit `XMM` registers).
-    pub fn xorpd(&mut self, dst: Xmm, src: Xmm) {
-        emit_sse_rr(self, 0x66, &[0x0F, 0x57], false, dst.code(), src.code());
-    }
-
-    /// Emits `andpd dst, src` (bitwise AND of 128-bit `XMM` registers).
-    pub fn andpd(&mut self, dst: Xmm, src: Xmm) {
-        emit_sse_rr(self, 0x66, &[0x0F, 0x54], false, dst.code(), src.code());
     }
 
     /// Emits `punpcklqdq dst, src` (unpack and interleave low 64-bit lanes into `dst`).

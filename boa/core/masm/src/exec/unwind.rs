@@ -1,8 +1,73 @@
 //! Platform unwind metadata encoding and Windows x86-64 dynamic function table registration.
 
-use crate::macro_asm::{aarch64_fixed_prologue_size, align_frame_bytes, fixed_prologue_size};
+use crate::aarch64::{mov_imm64_insn_count, try_encode_add_sub_imm};
 
 use super::ExecError;
+
+const MAX_FRAME_BYTES: u32 = 0x7FFF_FFF0;
+const PROLOGUE_BASE_SIZE: u8 = 4;
+const PROLOGUE_SUB_IMM8_SIZE: u8 = 4;
+const PROLOGUE_SUB_IMM32_SIZE: u8 = 7;
+
+/// Rounds a requested fixed stack frame size up to a 16-byte boundary.
+///
+/// # Panics
+///
+/// Panics if `frame_bytes` exceeds the maximum 16-byte-aligned `imm32` displacement (`0x7FFF_FFF0`).
+#[must_use]
+pub(crate) const fn align_frame_bytes(frame_bytes: u32) -> u32 {
+    assert!(
+        frame_bytes <= MAX_FRAME_BYTES,
+        "frame_bytes exceeds maximum 16-byte-aligned imm32 stack frame"
+    );
+    let rem = frame_bytes % 16;
+    if rem == 0 {
+        frame_bytes
+    } else {
+        frame_bytes + (16 - rem)
+    }
+}
+
+/// Returns the exact machine-code byte length of a standard x86-64 fixed frame-pointer prologue
+/// (`push rbp; mov rbp, rsp; [sub rsp, align16(frame_bytes)]`).
+///
+/// # Panics
+///
+/// Panics if `frame_bytes` exceeds the maximum 16-byte-aligned `imm32` displacement.
+#[must_use]
+pub const fn fixed_prologue_size(frame_bytes: u32) -> u8 {
+    let alloc = align_frame_bytes(frame_bytes);
+    if alloc == 0 {
+        PROLOGUE_BASE_SIZE
+    } else if alloc <= i8::MAX as u32 {
+        PROLOGUE_BASE_SIZE + PROLOGUE_SUB_IMM8_SIZE
+    } else {
+        PROLOGUE_BASE_SIZE + PROLOGUE_SUB_IMM32_SIZE
+    }
+}
+
+/// Returns the exact machine-code byte length of a standard `AArch64` fixed frame-pointer prologue
+/// (`stp x29, x30, [sp, #-16]!; mov x29, sp; [sub sp, sp, #align16(frame_bytes)]`).
+///
+/// # Panics
+///
+/// Panics if `frame_bytes` exceeds the maximum 16-byte-aligned frame size.
+#[must_use]
+pub const fn aarch64_fixed_prologue_size(frame_bytes: u32) -> u8 {
+    let alloc = align_frame_bytes(frame_bytes);
+    let base: usize = 8;
+    let extra = if alloc == 0 {
+        0
+    } else if try_encode_add_sub_imm(alloc).is_some() {
+        4
+    } else {
+        mov_imm64_insn_count(alloc as u64) * 4 + 4
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        (base + extra) as u8
+    }
+}
 
 #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
 const UNWIND_VERSION_1: u8 = 1;
@@ -39,10 +104,7 @@ pub struct UnwindSpec {
 }
 
 impl UnwindSpec {
-    /// Builds the [`UnwindSpec`] matching the host architecture's fixed prologue
-    /// ([`AArch64MacroAssembler::emit_fixed_prologue`](crate::macro_asm::AArch64MacroAssembler)
-    /// on `AArch64`, [`X64MacroAssembler::emit_fixed_prologue`](crate::macro_asm::X64MacroAssembler)
-    /// otherwise).
+    /// Builds the [`UnwindSpec`] matching the host architecture's fixed prologue.
     ///
     /// # Panics
     ///
@@ -59,15 +121,15 @@ impl UnwindSpec {
         }
     }
 
-    /// Builds the [`UnwindSpec`] matching
-    /// [`X64MacroAssembler::emit_fixed_prologue`](crate::macro_asm::X64MacroAssembler)
+    /// Builds the [`UnwindSpec`] matching a standard x86-64 fixed frame-pointer prologue
     /// for a requested `frame_bytes` stack frame.
     ///
     /// # Panics
     ///
     /// Panics if `frame_bytes` exceeds the maximum 16-byte-aligned `imm32` displacement.
     #[must_use]
-    pub const fn for_x64_fixed_prologue(frame_bytes: u32) -> Self {
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    pub(crate) const fn for_x64_fixed_prologue(frame_bytes: u32) -> Self {
         Self {
             prologue_size: fixed_prologue_size(frame_bytes),
             stack_alloc: align_frame_bytes(frame_bytes),
@@ -75,8 +137,7 @@ impl UnwindSpec {
         }
     }
 
-    /// Builds the [`UnwindSpec`] matching
-    /// [`AArch64MacroAssembler::emit_fixed_prologue`](crate::macro_asm::AArch64MacroAssembler)
+    /// Builds the [`UnwindSpec`] matching a standard `AArch64` fixed frame-pointer prologue
     /// for a requested `frame_bytes` stack frame.
     ///
     /// # Panics
@@ -114,7 +175,8 @@ impl UnwindSpec {
     ///
     /// Returns [`ExecError::UnwindRegisterFailed`] if `stack_alloc` is not 8-byte aligned or
     /// `prologue_size` is inconsistent with `saved_rbp` and `stack_alloc`.
-    pub const fn validate_x64(self) -> Result<(), ExecError> {
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    pub(crate) const fn validate_x64(self) -> Result<(), ExecError> {
         if !self.stack_alloc.is_multiple_of(8)
             || (self.saved_rbp && self.prologue_size < PROLOGUE_SET_FPREG_END)
             || (self.stack_alloc > 0 && self.prologue_size == 0)
@@ -134,7 +196,8 @@ impl UnwindSpec {
     /// Returns [`ExecError::UnwindRegisterFailed`] if `stack_alloc` is not 16-byte aligned,
     /// `prologue_size` is not 4-byte instruction-aligned, or `prologue_size` is too short for
     /// `saved_rbp` and `stack_alloc`.
-    pub const fn validate_aarch64(self) -> Result<(), ExecError> {
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(crate) const fn validate_aarch64(self) -> Result<(), ExecError> {
         if !self.stack_alloc.is_multiple_of(16)
             || !self.prologue_size.is_multiple_of(4)
             || (self.saved_rbp && self.prologue_size < A64_PROLOGUE_FP_LR_SIZE)

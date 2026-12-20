@@ -13,7 +13,7 @@ use boa_heap::CellPtr;
 
 use crate::Context;
 use crate::heap::TracedValue;
-use crate::vm::opcode::{Opcode, dispatch_opcode};
+use crate::vm::opcode::{Opcode, dispatch_opcode_outline};
 
 use boa_jit_abi::RawValue;
 
@@ -125,7 +125,7 @@ pub(crate) extern "C" fn rt_call_reg_fast(
     let opcode = Opcode::decode(byte);
     context.vm.frame_mut().pc = pc;
 
-    let mut flow = dispatch_opcode(context, opcode, pc as usize);
+    let mut flow = dispatch_opcode_outline(context, opcode, pc as usize);
     if matches!(flow, ControlFlow::Continue(()))
         && context.vm.frames.len() == depth + 1
         && rctx.native_depth < MAX_T1_INLINE_DEPTH
@@ -156,7 +156,7 @@ pub(crate) extern "C" fn rt_exec_opcode(
     let opcode = Opcode::decode(byte);
     context.vm.frame_mut().pc = pc;
 
-    let mut flow = dispatch_opcode(context, opcode, pc as usize);
+    let mut flow = dispatch_opcode_outline(context, opcode, pc as usize);
     if opcode == Opcode::JumpLoop
         && matches!(flow, ControlFlow::Continue(()))
         && context.vm.frames.len() == depth

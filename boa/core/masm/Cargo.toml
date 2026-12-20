@@ -1,6 +1,6 @@
 [package]
 name = "boa_masm"
-description = "Portable macro-assembler, native instruction encoders, and executable memory manager for Boa JIT v2."
+description = "Native x86-64/AArch64 instruction encoders and W^X executable memory manager for Boa JIT v2."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -9,9 +9,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-boa_jit_abi.workspace = true
 # W^X page allocation and protection for executable code regions.
 region = "3.0.2"
+
+[dev-dependencies]
+boa_jit_abi.workspace = true
 
 # `MAP_JIT` pages on macOS, which the hardened runtime allows with `allow-jit` alone.
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -9,11 +9,7 @@
 use core::mem::offset_of;
 use std::rc::Rc;
 
-#[cfg(target_arch = "x86_64")]
-use boa_masm::Assembler;
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode, UnwindSpec};
-#[cfg(target_arch = "x86_64")]
-use boa_masm::x64::{Gpr, X64};
 
 use crate::{Context, vm::CompletionRecord};
 
@@ -111,57 +107,7 @@ pub(crate) struct T1Trampoline {
 impl T1Trampoline {
     /// Emits and maps the native entry/exit trampoline.
     pub(crate) fn new(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        #[cfg(target_arch = "x86_64")]
-        let bytes = {
-            let mut asm = Assembler::<X64>::with_capacity(64);
-            // Standard fixed frame + callee-saved R12/R13/R14 + 40-byte stack alignment + Win64
-            // shadow:
-            // Entry RSP % 16 == 8 -> push rbp (0) -> push r12 (8) -> push r13 (0) -> push r14 (8)
-            // -> sub rsp, 40 (0, >= 32 bytes shadow space).
-            asm.push_r(Gpr::Rbp);
-            asm.mov_rr(Gpr::Rbp, Gpr::Rsp);
-            asm.push_r(Gpr::R12);
-            asm.push_r(Gpr::R13);
-            asm.push_r(Gpr::R14);
-            asm.sub_ri(Gpr::Rsp, 40);
-
-            #[cfg(windows)]
-            {
-                // Win64 args: RCX = entry_fn, RDX = resume_ptr, R8 = rctx, R9 = js_fp.
-                asm.mov_rr(Gpr::R10, Gpr::Rcx); // entry_fn
-                asm.mov_rr(Gpr::Rcx, Gpr::Rdx); // resume_ptr -> arg0 of T1 function
-                asm.mov_rr(Gpr::R12, Gpr::R8); // JCX = rctx
-                asm.mov_rr(Gpr::R13, Gpr::R9); // JS_FP = js_fp
-            }
-            #[cfg(not(windows))]
-            {
-                // SysV args: RDI = entry_fn, RSI = resume_ptr, RDX = rctx, RCX = js_fp.
-                // Save `RCX` (`js_fp`) into `R13` before overwriting `RCX` with `resume_ptr`.
-                asm.mov_rr(Gpr::R10, Gpr::Rdi); // entry_fn
-                asm.mov_rr(Gpr::R13, Gpr::Rcx); // JS_FP = js_fp
-                asm.mov_rr(Gpr::Rcx, Gpr::Rsi); // resume_ptr -> RCX convention for T1 function
-                asm.mov_rr(Gpr::R12, Gpr::Rdx); // JCX = rctx
-            }
-
-            // Load R14 (FB) = [R12 + RCTX_FB_PTR_OFFSET].
-            asm.mov_rm(
-                Gpr::R14,
-                boa_masm::x64::Mem::disp(Gpr::R12, RCTX_FB_PTR_OFFSET),
-            );
-            asm.call_r(Gpr::R10);
-
-            asm.add_ri(Gpr::Rsp, 40);
-            asm.pop_r(Gpr::R14);
-            asm.pop_r(Gpr::R13);
-            asm.pop_r(Gpr::R12);
-            asm.pop_r(Gpr::Rbp);
-            asm.ret();
-
-            asm.finish()
-                .map_err(|_| ExecError::MapFailed("trampoline assembly failed".into()))?
-        };
-        #[cfg(target_arch = "aarch64")]
-        let bytes = super::aarch64::emit_trampoline_bytes()
+        let bytes = super::backend::emit_trampoline_bytes()
             .map_err(|_| ExecError::MapFailed("trampoline assembly failed".into()))?;
 
         let region = ExecRegion::new(&bytes, live, None)?;
@@ -191,16 +137,9 @@ impl T1Trampoline {
     }
 }
 
-/// Fixed local stack allocation in every T1 function frame.
-#[cfg(target_arch = "x86_64")]
-pub(crate) const T1_FRAME_BYTES: u32 = 32;
-/// Fixed local stack allocation in every `AArch64` T1 function frame (no shadow space needed).
-#[cfg(target_arch = "aarch64")]
-pub(crate) const T1_FRAME_BYTES: u32 = super::aarch64::AARCH64_T1_FRAME_BYTES;
-
 /// Returns the matching [`UnwindSpec`] for every T1 function's fixed prologue.
 #[inline]
 #[must_use]
 pub(crate) const fn t1_unwind_spec() -> UnwindSpec {
-    UnwindSpec::for_fixed_prologue(T1_FRAME_BYTES)
+    UnwindSpec::for_fixed_prologue(super::backend::T1_FRAME_BYTES)
 }
