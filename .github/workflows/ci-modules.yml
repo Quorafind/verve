@@ -124,7 +124,7 @@ jobs:
                 crates/verve-browser/*)
                   hit[browser]=true
                   ;;
-                boa/core/engine/src/vm/jit/*|boa/core/engine/src/vm/opt/*|boa/core/engine/src/vm/baseline/*|boa/core/engine/src/tests/j7_opt/*|boa/core/jit_abi/*|boa/core/mir/*|boa/core/masm/*)
+                boa/core/jit/*|boa/core/core/src/vm/jit.rs|boa/core/jit_abi/*|boa/core/mir/*|boa/core/masm/*)
                   hit[boa]=true
                   hit[jit_stress]=true
                   ;;
@@ -331,19 +331,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
-      - name: Boa heap, masm, mir, regex
+        with:
+          components: rustfmt
+      - name: Boa formatting
+        run: cargo fmt --manifest-path boa/Cargo.toml --all --check
+      - name: Boa heap, masm, mir, regex, builtins, engine
         run: |
           bash scripts/test.sh boa heap
           bash scripts/test.sh boa masm
           bash scripts/test.sh boa mir
           bash scripts/test.sh boa regex
+          bash scripts/test.sh boa builtins
+          bash scripts/test.sh boa engine
       - name: Boa x86_64 JIT T1 & T2 (non-zero guard)
         run: |
-          t1_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_engine --features jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
+          t1_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
           test "${t1_count}" -gt 0 || { echo "ERROR: j6_baseline matched 0 tests"; exit 1; }
           bash scripts/test.sh boa jit-t1
 
-          t2_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_engine --features jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
+          t2_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
           test "${t2_count}" -gt 0 || { echo "ERROR: j7_opt matched 0 tests"; exit 1; }
           bash scripts/test.sh boa jit-t2
       - name: Verve JIT integration

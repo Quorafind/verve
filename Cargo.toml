@@ -42,8 +42,8 @@ gpui_platform = { git = "https://github.com/Quorafind/zed-c", rev = "3672759c89d
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 boa_heap = { path = "boa/core/heap" }
 
-# The stricter lints every new crate takes (`[lints] workspace = true`); see docs/electron/style.md.
-# `verve` and `verve-dom` take them once the refactor gates have cleaned them up.
+# The stricter lints every workspace member crate takes (`[lints] workspace = true`); see docs/electron/style.md.
+# The root `verve` crate adopts them once its remaining long functions are cleaned up.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

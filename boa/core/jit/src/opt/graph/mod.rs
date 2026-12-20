@@ -314,7 +314,6 @@ pub(in crate::opt) struct PendingPolyMethod {
     pub(super) entries: Vec<PolyMethodEntry>,
 }
 
-#[allow(clippy::struct_excessive_bools)]
 /// Per-frame SSA lowering state swapped as a single unit when entering/exiting an inlined callee.
 #[allow(clippy::struct_excessive_bools)]
 pub(in crate::opt) struct LoweringFrame {

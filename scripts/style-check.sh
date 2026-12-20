@@ -110,9 +110,8 @@ while IFS= read -r hit; do
     fail "$hit (a TODO names the package that owns it: \`// P31: …\`)"
 done < <(sources | xargs grep -nE '(//|/\*).*\b(TODO|FIXME|XXX)\b' | grep -vE '\bP[0-9]{2}\b' || true)
 
-# 4. New crates take the workspace lints.
-for crate in verve-napi verve-page verve-webview verve-browser verve-electron verve-gpui verve-layout verve-net; do
-    manifest="crates/$crate/Cargo.toml"
+# 4. Workspace member crates take the workspace lints.
+for manifest in crates/*/Cargo.toml; do
     [ -f "$manifest" ] || continue
     grep -qE '^\[lints\]' "$manifest" && grep -qE '^workspace *= *true' "$manifest" ||
         fail "$manifest must have \`[lints] workspace = true\`"

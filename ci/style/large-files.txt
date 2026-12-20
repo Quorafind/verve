@@ -1,8 +1,8 @@
 src/buffer.rs 1725
-src/code_cache.rs 1624
-src/dom_events.rs 1786
-src/fetch.rs 1718
-src/fs.rs 1884
-src/intl.rs 1997
-src/network/http.rs 1765
+src/code_cache.rs 1578
+src/dom_events.rs 1768
+src/fetch.rs 1649
+src/fs.rs 1881
+src/intl.rs 1984
+src/network/http.rs 1555
 src/path.rs 1507
