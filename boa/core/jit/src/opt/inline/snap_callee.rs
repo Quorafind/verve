@@ -165,7 +165,6 @@ pub(in crate::opt) fn snapshot_inline_callee(
 /// Returns `true` when a `CallReg` feedback slot is monomorphically bound to a zero-overhead
 /// T2-lowered builtin (`Array.prototype.push`/`pop` or `Math.*`), preserving `is_small_leaf`.
 pub(super) fn is_fast_builtin_call_site(fb_cell: Option<CellPtr>, slot: u32) -> bool {
-    use boa_core::builtins::Array;
     use boa_core::native_function::{NativeFunctionObject, NativeFunctionPointer};
     use boa_core::object::cell::cell_try_downcast_ref;
     use boa_core::vm::feedback::FeedbackVector;
@@ -187,8 +186,8 @@ pub(super) fn is_fast_builtin_call_site(fb_cell: Option<CellPtr>, slot: u32) -> 
     };
     let fast_fns = boa_core::builtins::hooks::hooks().fast_builtin_fns;
     let builtins: [Option<NativeFunctionPointer>; 9] = [
-        Some(Array::push),
-        Some(Array::pop),
+        fast_fns.array_push,
+        fast_fns.array_pop,
         fast_fns.math_abs,
         fast_fns.math_sqrt,
         fast_fns.math_floor,

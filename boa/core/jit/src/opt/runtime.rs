@@ -27,7 +27,7 @@ use boa_core::builtins::RegExp;
 use boa_core::environments::Environment;
 use boa_core::error::JsNativeError;
 use boa_core::heap::TracedValue;
-use boa_core::native_function::{NativeFunctionObject, NativeFunctionPointer};
+use boa_core::native_function::NativeFunctionObject;
 use boa_core::object::cell::{
     alloc_array_cell_in, alloc_map_cell_in, alloc_ordinary_cell_in, cell_function_direct_info,
     cell_function_feedback_cell, cell_is_function, cell_try_downcast_ref,
@@ -702,7 +702,9 @@ fn try_direct_regexp_exec(
         return None;
     }
     let callee_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(callee_bits))?;
-    let expected: NativeFunctionPointer = RegExp::exec;
+    let expected = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .regexp_exec?;
     let is_exec = cell_try_downcast_ref::<NativeFunctionObject>(callee_cell)
         .and_then(|nf| nf.f.as_fn_ptr())
         .is_some_and(|fp| ptr::fn_addr_eq(fp, expected));

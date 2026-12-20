@@ -26,7 +26,7 @@ use boa_heap::Trace;
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-string-iterator-objects
 #[derive(Debug, Clone, Trace, JsData)]
-pub(crate) struct StringIterator {
+pub struct StringIterator {
     string: JsString,
     next_index: usize,
 }
@@ -51,7 +51,7 @@ impl IntrinsicObject for StringIterator {
 
 impl StringIterator {
     /// Create a new `StringIterator`.
-    pub(crate) fn create_string_iterator(string: JsString, context: &mut Context) -> JsObject {
+    pub fn create_string_iterator(string: JsString, context: &mut Context) -> JsObject {
         JsObject::from_proto_and_data_with_shared_shape_in(
             &context.root_shape,
             context

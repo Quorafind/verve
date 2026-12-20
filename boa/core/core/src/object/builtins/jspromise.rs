@@ -1225,7 +1225,9 @@ impl JsPromise {
         }
     }
 
-    pub(crate) fn await_native(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn await_native(
         &self,
         mut continuation: crate::native_function::NativeCoroutine,
         context: &mut Context,

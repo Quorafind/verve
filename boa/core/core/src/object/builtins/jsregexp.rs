@@ -1,7 +1,10 @@
 //! A Rust API wrapper for Boa's `RegExp` Builtin ECMAScript Object
 use crate::{
     Context, JsExpect, JsNativeError, JsResult, JsValue,
-    builtins::RegExp,
+    builtins::{
+        RegExp,
+        hooks::{RegExpOp, hooks},
+    },
     error::PanicError,
     object::{JsArray, JsObject},
     value::TryFromJs,
@@ -83,7 +86,13 @@ impl JsRegExp {
     /// Returns a boolean value for whether the `d` flag is present in `JsRegExp` flags
     #[inline]
     pub fn has_indices(&self, context: &mut Context) -> JsResult<bool> {
-        RegExp::get_has_indices(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetHasIndices,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -93,7 +102,13 @@ impl JsRegExp {
     /// Returns a boolean value for whether the `g` flag is present in `JsRegExp` flags
     #[inline]
     pub fn global(&self, context: &mut Context) -> JsResult<bool> {
-        RegExp::get_global(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetGlobal,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -103,7 +118,13 @@ impl JsRegExp {
     /// Returns a boolean value for whether the `i` flag is present in `JsRegExp` flags
     #[inline]
     pub fn ignore_case(&self, context: &mut Context) -> JsResult<bool> {
-        RegExp::get_ignore_case(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetIgnoreCase,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -113,7 +134,13 @@ impl JsRegExp {
     /// Returns a boolean value for whether the `m` flag is present in `JsRegExp` flags
     #[inline]
     pub fn multiline(&self, context: &mut Context) -> JsResult<bool> {
-        RegExp::get_multiline(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetMultiline,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -123,7 +150,13 @@ impl JsRegExp {
     /// Returns a boolean value for whether the `s` flag is present in `JsRegExp` flags
     #[inline]
     pub fn dot_all(&self, context: &mut Context) -> JsResult<bool> {
-        RegExp::get_dot_all(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetDotAll,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -133,7 +166,13 @@ impl JsRegExp {
     /// Returns a boolean value for whether the `u` flag is present in `JsRegExp` flags
     #[inline]
     pub fn unicode(&self, context: &mut Context) -> JsResult<bool> {
-        RegExp::get_unicode(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetUnicode,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -143,7 +182,13 @@ impl JsRegExp {
     /// Returns a boolean value for whether the `y` flag is present in `JsRegExp` flags
     #[inline]
     pub fn sticky(&self, context: &mut Context) -> JsResult<bool> {
-        RegExp::get_sticky(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetSticky,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -167,12 +212,13 @@ impl JsRegExp {
     /// ```
     #[inline]
     pub fn flags(&self, context: &mut Context) -> JsResult<String> {
-        RegExp::get_flags(&self.inner.clone().into(), &[], context).and_then(|v| {
-            v.as_string()
-                .js_expect("value must be string")?
-                .to_std_string()
-                .map_err(|e| PanicError::new(e.to_string()).into())
-        })
+        (hooks().call_regexp_method)(RegExpOp::GetFlags, &self.inner.clone().into(), &[], context)
+            .and_then(|v| {
+                v.as_string()
+                    .js_expect("value must be string")?
+                    .to_std_string()
+                    .map_err(|e| PanicError::new(e.to_string()).into())
+            })
     }
 
     /// Returns the source pattern of `JsRegExp` as a string
@@ -192,7 +238,13 @@ impl JsRegExp {
     /// ```
     #[inline]
     pub fn source(&self, context: &mut Context) -> JsResult<String> {
-        RegExp::get_source(&self.inner.clone().into(), &[], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::GetSource,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )
+        .and_then(|v| {
             v.as_string()
                 .js_expect("value must be string")?
                 .to_std_string()
@@ -219,7 +271,13 @@ impl JsRegExp {
     where
         S: Into<JsValue>,
     {
-        RegExp::test(&self.inner.clone().into(), &[search_string.into()], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::Test,
+            &self.inner.clone().into(),
+            &[search_string.into()],
+            context,
+        )
+        .and_then(|v| {
             v.as_boolean()
                 .js_expect("value must be a bool")
                 .map_err(Into::into)
@@ -233,7 +291,13 @@ impl JsRegExp {
     where
         S: Into<JsValue>,
     {
-        RegExp::exec(&self.inner.clone().into(), &[search_string.into()], context).and_then(|v| {
+        (hooks().call_regexp_method)(
+            RegExpOp::Exec,
+            &self.inner.clone().into(),
+            &[search_string.into()],
+            context,
+        )
+        .and_then(|v| {
             if v.is_null() {
                 Ok(None)
             } else {
@@ -262,12 +326,13 @@ impl JsRegExp {
     /// ```
     #[inline]
     pub fn to_string(&self, context: &mut Context) -> JsResult<String> {
-        RegExp::to_string(&self.inner.clone().into(), &[], context).and_then(|v| {
-            v.as_string()
-                .js_expect("value must be a string")?
-                .to_std_string()
-                .map_err(|e| PanicError::new(e.to_string()).into())
-        })
+        (hooks().call_regexp_method)(RegExpOp::ToString, &self.inner.clone().into(), &[], context)
+            .and_then(|v| {
+                v.as_string()
+                    .js_expect("value must be a string")?
+                    .to_std_string()
+                    .map_err(|e| PanicError::new(e.to_string()).into())
+            })
     }
 }
 

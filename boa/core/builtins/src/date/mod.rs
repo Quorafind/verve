@@ -7,12 +7,12 @@
 //! [spec]: https://tc39.es/ecma262/#sec-date-objects
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date
 
-#[cfg(feature = "temporal")]
-use crate::temporal::error::TemporalResultExt as _;
 #[cfg(feature = "intl")]
-use boa_core::builtins::intl::date_time_format::{
+use crate::intl::date_time_format::{
     FormatDefaults, FormatType, create_date_time_format, format_timestamp_with_dtf,
 };
+#[cfg(feature = "temporal")]
+use crate::temporal::error::TemporalResultExt as _;
 use boa_core::{
     Context, JsArgs, JsResult, JsString,
     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject, date::Date},

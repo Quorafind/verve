@@ -28,7 +28,8 @@ use crate::{
 mod continuation;
 mod erased;
 
-pub(crate) use continuation::{CoroutineBranch, CoroutineState, NativeCoroutine};
+#[doc(hidden)]
+pub use continuation::{CoroutineBranch, CoroutineState, NativeCoroutine};
 pub(crate) use erased::DeferredBox;
 
 /// The required signature for all native built-in function pointers.

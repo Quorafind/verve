@@ -16,7 +16,6 @@ use boa_core::builtins::set::ordered_set::OrderedSet;
 use boa_core::builtins::typed_array::{TypedArray, TypedArrayKind};
 use boa_core::builtins::weak_map::NativeWeakMap;
 use boa_core::builtins::weak_set::NativeWeakSet;
-use boa_core::builtins::{Array, Map, RegExp, Set};
 use boa_core::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use boa_core::object::cell::{
     cell_function_home_object_ptr, cell_get_inobject_raw, cell_header, cell_is_function,
@@ -417,11 +416,19 @@ impl OptSnapshot {
         let set_ctor = context.intrinsics().constructors().set();
         let map_proto_obj = map_ctor.prototype();
         let set_proto_obj = set_ctor.prototype();
-        let array_push_fn = snapshot_builtin_method(&array_proto_obj, "push", Array::push);
-        let array_pop_fn = snapshot_builtin_method(&array_proto_obj, "pop", Array::pop);
-        let array_is_array_fn =
-            snapshot_builtin_method(&array_ctor_obj, "isArray", Array::is_array);
-        let regexp_exec_fn = snapshot_builtin_method(&regexp_proto_obj, "exec", RegExp::exec);
+        let fast_fns = boa_core::builtins::hooks::hooks().fast_builtin_fns;
+        let array_push_fn = fast_fns
+            .array_push
+            .and_then(|fp| snapshot_builtin_method(&array_proto_obj, "push", fp));
+        let array_pop_fn = fast_fns
+            .array_pop
+            .and_then(|fp| snapshot_builtin_method(&array_proto_obj, "pop", fp));
+        let array_is_array_fn = fast_fns
+            .array_is_array
+            .and_then(|fp| snapshot_builtin_method(&array_ctor_obj, "isArray", fp));
+        let regexp_exec_fn = fast_fns
+            .regexp_exec
+            .and_then(|fp| snapshot_builtin_method(&regexp_proto_obj, "exec", fp));
         let parse_float_fn = Some(
             boa_core::object::JsObject::from(context.intrinsics().objects().parse_float())
                 .cell_ptr(),
@@ -437,19 +444,30 @@ impl OptSnapshot {
         let is_nan_fn = Some(
             boa_core::object::JsObject::from(context.intrinsics().objects().is_nan()).cell_ptr(),
         );
-        let string_char_code_at_fn = snapshot_builtin_method(
-            &string_proto_obj,
-            "charCodeAt",
-            boa_core::builtins::String::char_code_at,
-        );
-        let map_get_fn = snapshot_builtin_method(&map_proto_obj, "get", Map::get);
-        let map_set_fn = snapshot_builtin_method(&map_proto_obj, "set", Map::set);
-        let map_has_fn = snapshot_builtin_method(&map_proto_obj, "has", Map::has);
-        let map_delete_fn = snapshot_builtin_method(&map_proto_obj, "delete", Map::delete);
-        let set_add_fn = snapshot_builtin_method(&set_proto_obj, "add", Set::add);
-        let set_has_fn = snapshot_builtin_method(&set_proto_obj, "has", Set::has);
-        let set_delete_fn = snapshot_builtin_method(&set_proto_obj, "delete", Set::delete);
-        let fast_fns = boa_core::builtins::hooks::hooks().fast_builtin_fns;
+        let string_char_code_at_fn = fast_fns
+            .string_char_code_at
+            .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "charCodeAt", fp));
+        let map_get_fn = fast_fns
+            .map_get
+            .and_then(|fp| snapshot_builtin_method(&map_proto_obj, "get", fp));
+        let map_set_fn = fast_fns
+            .map_set
+            .and_then(|fp| snapshot_builtin_method(&map_proto_obj, "set", fp));
+        let map_has_fn = fast_fns
+            .map_has
+            .and_then(|fp| snapshot_builtin_method(&map_proto_obj, "has", fp));
+        let map_delete_fn = fast_fns
+            .map_delete
+            .and_then(|fp| snapshot_builtin_method(&map_proto_obj, "delete", fp));
+        let set_add_fn = fast_fns
+            .set_add
+            .and_then(|fp| snapshot_builtin_method(&set_proto_obj, "add", fp));
+        let set_has_fn = fast_fns
+            .set_has
+            .and_then(|fp| snapshot_builtin_method(&set_proto_obj, "has", fp));
+        let set_delete_fn = fast_fns
+            .set_delete
+            .and_then(|fp| snapshot_builtin_method(&set_proto_obj, "delete", fp));
         let weak_map_proto_obj = context.intrinsics().constructors().weak_map().prototype();
         let weak_map_get_fn = fast_fns
             .weak_map_get

@@ -23,7 +23,9 @@ use super::Array;
 /// Checks that `ArraySpeciesCreate(O, len)` for a default-shaped `Array` of the current realm is
 /// observably equivalent to creating a fresh `%Array%` via O(1) protector reads.
 #[inline]
-pub(super) fn array_species_is_default(context: &Context) -> bool {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn array_species_is_default(context: &Context) -> bool {
     let p = context.protectors();
     p.is_intact(ProtectorKind::NoElements) && p.is_intact(ProtectorKind::ArraySpecies)
 }
@@ -73,7 +75,9 @@ fn dense_array_ref(o: &JsObject, array_proto: CellPtr) -> Option<(ObjectGuard<'_
 }
 
 /// Copies `len` packed dense indexed elements into a newly allocated `Vec<JsValue>`.
-pub(crate) fn copy_dense_to_vec(props: PropertiesView<'_>, len: usize) -> Vec<JsValue> {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn copy_dense_to_vec(props: PropertiesView<'_>, len: usize) -> Vec<JsValue> {
     if len == 0 {
         return Vec::new();
     }
@@ -93,7 +97,9 @@ pub(crate) fn copy_dense_to_vec(props: PropertiesView<'_>, len: usize) -> Vec<Js
 }
 
 /// Copies `out.len()` packed dense indexed elements into a pre-sized slice.
-pub(crate) fn copy_dense_into_slice(props: PropertiesView<'_>, out: &mut [JsValue]) {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn copy_dense_into_slice(props: PropertiesView<'_>, out: &mut [JsValue]) {
     if out.is_empty() {
         return;
     }
@@ -159,7 +165,9 @@ impl Array {
     /// - a default-shaped packed `UnmappedArguments` object with clean `Object.prototype`,
     ///
     /// and its `length` equals its contiguous dense element count (no holes).
-    pub(crate) fn plain_dense_array_like<'a>(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn plain_dense_array_like<'a>(
         o: &'a JsObject,
         context: &Context,
     ) -> Option<(ObjectGuard<'a>, usize)> {
@@ -211,7 +219,9 @@ impl Array {
 
     /// Checks that `o` is a default-shaped dense (packed or holey) `Array` of the current realm
     /// with intact `NoElements` protector.
-    pub(crate) fn plain_dense_or_holey_array<'a>(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn plain_dense_or_holey_array<'a>(
         o: &'a JsObject,
         context: &Context,
     ) -> Option<(ObjectGuard<'a>, usize)> {
@@ -235,7 +245,9 @@ impl Array {
     /// Fast element read for `Array.prototype.forEach`: if `o` is a dense `ArrayObjectCell`
     /// containing own element `index`, reads it directly without prototype dispatch.
     #[inline]
-    pub(crate) fn dense_element_at(o: &JsObject, index: u64) -> Option<JsValue> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn dense_element_at(o: &JsObject, index: u64) -> Option<JsValue> {
         if !o.is_array() {
             return None;
         }
@@ -269,7 +281,9 @@ impl Array {
 
     /// Dense fast path for `Array.prototype.concat`. Returns `None` to fall back to the full spec
     /// algorithm whenever any guard fails.
-    pub(crate) fn concat_dense(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn concat_dense(
         this: &JsValue,
         args: &[JsValue],
         context: &mut Context,
@@ -347,7 +361,9 @@ impl Array {
     }
 
     /// Dense fast path for `Array.prototype.slice` after `start` and `end` have been resolved.
-    pub(crate) fn slice_dense(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn slice_dense(
         o: &JsObject,
         start: u64,
         end: u64,

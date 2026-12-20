@@ -18,7 +18,9 @@ use super::{
 
 /// In-heap mirror of [`JsError`] whose opaque payloads are held as [`HeapVal`] slots.
 #[derive(Debug, Clone, Trace)]
-pub(crate) struct StoredError {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct StoredError {
     inner: StoredRepr,
     backtrace: Option<Backtrace>,
 }
@@ -66,8 +68,10 @@ struct StoredPanicError {
 
 impl StoredError {
     /// Converts a rooted [`JsError`] into an in-heap [`StoredError`].
+    #[doc(hidden)]
+    #[allow(missing_docs)]
     #[must_use]
-    pub(crate) fn from_js_error(error: JsError) -> Self {
+    pub fn from_js_error(error: JsError) -> Self {
         Self {
             inner: match error.inner {
                 Repr::Opaque(val) => StoredRepr::Opaque(HeapVal::from_js_value(val)),
@@ -79,8 +83,10 @@ impl StoredError {
     }
 
     /// Consumes this in-heap error and materializes a rooted [`JsError`].
+    #[doc(hidden)]
+    #[allow(missing_docs)]
     #[must_use]
-    pub(crate) fn into_js_error(self) -> JsError {
+    pub fn into_js_error(self) -> JsError {
         JsError {
             inner: match self.inner {
                 StoredRepr::Opaque(val) => Repr::Opaque(val.into_js_value()),

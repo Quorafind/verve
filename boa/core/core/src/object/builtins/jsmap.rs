@@ -3,6 +3,7 @@ use crate::{
     Context, JsResult, JsValue,
     builtins::{
         Map,
+        hooks::{MapOp, hooks},
         iterable::IteratorHint,
         map::{add_entries_from_iterable, ordered_map::OrderedMap},
     },
@@ -208,8 +209,9 @@ impl JsMap {
     /// Returns a new [`JsMapIterator`] object that yields the `[key, value]` pairs within the [`JsMap`] in insertion order.
     #[inline]
     pub fn entries(&self, context: &mut Context) -> JsResult<JsMapIterator> {
-        let iterator_record = Map::entries(&self.inner.clone().into(), &[], context)?
-            .get_iterator(IteratorHint::Sync, context)?;
+        let iterator_record =
+            (hooks().call_map_method)(MapOp::Entries, &self.inner.clone().into(), &[], context)?
+                .get_iterator(IteratorHint::Sync, context)?;
         let map_iterator_object = iterator_record.iterator();
         JsMapIterator::from_object(map_iterator_object.clone())
     }
@@ -217,8 +219,9 @@ impl JsMap {
     /// Returns a new [`JsMapIterator`] object that yields the `key` for each element within the [`JsMap`] in insertion order.
     #[inline]
     pub fn keys(&self, context: &mut Context) -> JsResult<JsMapIterator> {
-        let iterator_record = Map::keys(&self.inner.clone().into(), &[], context)?
-            .get_iterator(IteratorHint::Sync, context)?;
+        let iterator_record =
+            (hooks().call_map_method)(MapOp::Keys, &self.inner.clone().into(), &[], context)?
+                .get_iterator(IteratorHint::Sync, context)?;
         let map_iterator_object = iterator_record.iterator();
         JsMapIterator::from_object(map_iterator_object.clone())
     }
@@ -252,7 +255,8 @@ impl JsMap {
         K: Into<JsValue>,
         V: Into<JsValue>,
     {
-        Map::set(
+        (hooks().call_map_method)(
+            MapOp::Set,
             &self.inner.clone().into(),
             &[key.into(), value.into()],
             context,
@@ -282,7 +286,7 @@ impl JsMap {
     /// ```
     #[inline]
     pub fn get_size(&self, context: &mut Context) -> JsResult<JsValue> {
-        Map::get_size(&self.inner.clone().into(), &[], context)
+        (hooks().call_map_method)(MapOp::GetSize, &self.inner.clone().into(), &[], context)
     }
 
     /// Removes element from [`JsMap`] with a matching `key` value.
@@ -314,7 +318,12 @@ impl JsMap {
     where
         T: Into<JsValue>,
     {
-        Map::delete(&self.inner.clone().into(), &[key.into()], context)
+        (hooks().call_map_method)(
+            MapOp::Delete,
+            &self.inner.clone().into(),
+            &[key.into()],
+            context,
+        )
     }
 
     /// Gets the value associated with the specified key within the [`JsMap`], or `undefined` if the key does not exist.
@@ -341,7 +350,12 @@ impl JsMap {
     where
         T: Into<JsValue>,
     {
-        Map::get(&self.inner.clone().into(), &[key.into()], context)
+        (hooks().call_map_method)(
+            MapOp::Get,
+            &self.inner.clone().into(),
+            &[key.into()],
+            context,
+        )
     }
 
     /// Removes all entries from the [`JsMap`].
@@ -367,7 +381,7 @@ impl JsMap {
     /// ```
     #[inline]
     pub fn clear(&self, context: &mut Context) -> JsResult<JsValue> {
-        Map::clear(&self.inner.clone().into(), &[], context)
+        (hooks().call_map_method)(MapOp::Clear, &self.inner.clone().into(), &[], context)
     }
 
     /// Checks if [`JsMap`] has an entry with the provided `key` value.
@@ -394,7 +408,12 @@ impl JsMap {
     where
         T: Into<JsValue>,
     {
-        Map::has(&self.inner.clone().into(), &[key.into()], context)
+        (hooks().call_map_method)(
+            MapOp::Has,
+            &self.inner.clone().into(),
+            &[key.into()],
+            context,
+        )
     }
 
     /// Executes the provided callback function for each key-value pair within the [`JsMap`].
@@ -405,7 +424,8 @@ impl JsMap {
         this_arg: JsValue,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        Map::for_each(
+        (hooks().call_map_method)(
+            MapOp::ForEach,
             &self.inner.clone().into(),
             &[callback.into(), this_arg],
             context,
@@ -425,8 +445,9 @@ impl JsMap {
     /// Returns a new [`JsMapIterator`] object that yields the `value` for each element within the [`JsMap`] in insertion order.
     #[inline]
     pub fn values(&self, context: &mut Context) -> JsResult<JsMapIterator> {
-        let iterator_record = Map::values(&self.inner.clone().into(), &[], context)?
-            .get_iterator(IteratorHint::Sync, context)?;
+        let iterator_record =
+            (hooks().call_map_method)(MapOp::Values, &self.inner.clone().into(), &[], context)?
+                .get_iterator(IteratorHint::Sync, context)?;
         let map_iterator_object = iterator_record.iterator();
         JsMapIterator::from_object(map_iterator_object.clone())
     }

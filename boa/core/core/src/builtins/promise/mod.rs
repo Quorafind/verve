@@ -188,24 +188,32 @@ pub struct PromiseCapability {
 
 /// In-heap storage representation for [`ResolvingFunctions`].
 #[derive(Debug, Clone, Trace)]
-pub(crate) struct StoredResolvingFunctions {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct StoredResolvingFunctions {
     resolve: HeapObj,
     reject: HeapObj,
 }
 
 impl StoredResolvingFunctions {
-    pub(crate) fn from_resolving_functions(functions: ResolvingFunctions) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn from_resolving_functions(functions: ResolvingFunctions) -> Self {
         Self {
             resolve: HeapObj::from_js_object(functions.resolve.into()),
             reject: HeapObj::from_js_object(functions.reject.into()),
         }
     }
 
-    pub(crate) fn resolve(&self) -> JsObject {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn resolve(&self) -> JsObject {
         self.resolve.to_js_object()
     }
 
-    pub(crate) fn reject(&self) -> JsObject {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn reject(&self) -> JsObject {
         self.reject.to_js_object()
     }
 }

@@ -4,7 +4,8 @@ mod stored;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use stored::StoredError;
+#[doc(hidden)]
+pub use stored::StoredError;
 
 use crate::{
     Context, JsResult, JsString, JsValue,

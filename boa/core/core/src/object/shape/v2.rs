@@ -1444,7 +1444,7 @@ impl ShapeCell {
             .map_or((0, 0), |p| (p.entry_count(), p.insertions_since_prune))
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(any(test, feature = "jit"))]
     pub fn lookup_prototype_transition(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
         self.lookup_prototype_transition_raw(proto)
     }

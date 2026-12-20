@@ -44,12 +44,24 @@ thread_local! {
 }
 
 /// Drops the widened Latin-1 subject when the `regress` scan that needed it ends.
-pub(super) struct ReleaseWidened;
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug)]
+pub struct ReleaseWidened;
+
+/// Returns `true` if a thread-local widened Latin-1 subject is currently cached for `regress`.
+#[doc(hidden)]
+#[must_use]
+pub fn has_widened_subject() -> bool {
+    WIDENED.with_borrow(Option::is_some)
+}
 
 impl ReleaseWidened {
     /// Releases at the end of the block, or keeps the widening for the next `exec` when `keep`
     /// is set (for example, a sticky probe of `@@split` or an ongoing global `regress` scan).
-    pub(super) fn unless(keep: bool) -> Option<Self> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn unless(keep: bool) -> Option<Self> {
         if keep { None } else { Some(Self) }
     }
 }
@@ -73,8 +85,10 @@ pub(super) enum FastMatchRange {
 }
 
 /// Lightweight unified match result produced by either `boa_regex` (`Fast`) or `regress`.
+#[doc(hidden)]
+#[allow(missing_docs)]
 #[derive(Debug, Clone)]
-pub(super) enum RegexMatch {
+pub enum RegexMatch {
     Fast(boa_regex::Match),
     Regress(regress::Match),
 }
@@ -82,7 +96,7 @@ pub(super) enum RegexMatch {
 impl RegexMatch {
     /// Start code-unit index of the whole match.
     #[inline]
-    pub(super) fn start(&self) -> usize {
+    pub fn start(&self) -> usize {
         match self {
             Self::Fast(m) => m.range.0,
             Self::Regress(m) => m.start(),
@@ -91,7 +105,7 @@ impl RegexMatch {
 
     /// End code-unit index of the whole match.
     #[inline]
-    pub(super) fn end(&self) -> usize {
+    pub fn end(&self) -> usize {
         match self {
             Self::Fast(m) => m.range.1,
             Self::Regress(m) => m.end(),
@@ -100,13 +114,13 @@ impl RegexMatch {
 
     /// Half-open code-unit range of the whole match.
     #[inline]
-    pub(super) fn range(&self) -> Range<usize> {
+    pub fn range(&self) -> Range<usize> {
         self.start()..self.end()
     }
 
     /// Number of 1-based capturing groups in the compiled pattern.
     #[inline]
-    pub(super) fn captures_len(&self) -> usize {
+    pub fn captures_len(&self) -> usize {
         match self {
             Self::Fast(m) => m.captures.len(),
             Self::Regress(m) => m.captures.len(),
@@ -115,7 +129,7 @@ impl RegexMatch {
 
     /// Range of capturing group `index` (`0` for whole match, `1..=N` for captures).
     #[inline]
-    pub(super) fn group(&self, index: usize) -> Option<Range<usize>> {
+    pub fn group(&self, index: usize) -> Option<Range<usize>> {
         match self {
             Self::Fast(m) => m.group(index).map(|(s, e)| s..e),
             Self::Regress(m) => m.group(index),
@@ -124,7 +138,7 @@ impl RegexMatch {
 
     /// Returns `true` if the pattern defines at least one named capturing group.
     #[inline]
-    pub(super) fn has_named_groups(&self) -> bool {
+    pub fn has_named_groups(&self) -> bool {
         match self {
             Self::Fast(_) => false,
             Self::Regress(m) => m.named_groups().len() != 0,
@@ -132,7 +146,7 @@ impl RegexMatch {
     }
 
     /// Invokes `f` for each `(name, range)` pair of named capturing groups.
-    pub(super) fn try_for_each_named_group<E>(
+    pub fn try_for_each_named_group<E>(
         &self,
         mut f: impl FnMut(&str, Option<Range<usize>>) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -146,8 +160,10 @@ impl RegexMatch {
 }
 
 /// `boa_regex` matcher state (boxed inside [`CompiledMatcher::Fast`] to keep the enum compact).
+#[doc(hidden)]
+#[allow(missing_docs)]
 #[derive(Debug)]
-pub(super) struct FastMatcher {
+pub struct FastMatcher {
     vm: CompiledRegex,
     jit: OnceCell<Option<Box<JitRegex>>>,
     hits: Cell<u8>,
@@ -156,8 +172,10 @@ pub(super) struct FastMatcher {
 
 /// Compiled regular expression backed either by `boa_regex` (R1 VM + lazy R2 x86-64 JIT) or
 /// `regress` for features outside the verified `boa_regex` semantics-equivalent subset.
+#[doc(hidden)]
+#[allow(missing_docs)]
 #[derive(Debug)]
-pub(super) enum CompiledMatcher {
+pub enum CompiledMatcher {
     Fast(Box<FastMatcher>),
     Regress(regress::Regex),
 }
@@ -233,7 +251,7 @@ impl CompiledMatcher {
     /// Returns `Some((found_range, capture_count))` when handled directly by `boa_regex` R2 JIT
     /// with `capture_count <= caps_out.len()`, or `None` to fall back to the general path.
     #[inline]
-    pub(super) fn find_into_fast(
+    pub fn find_into_fast(
         &self,
         input: &JsString,
         pos: usize,
@@ -275,7 +293,7 @@ impl CompiledMatcher {
     /// On the `Fast` backend, Latin-1 inputs are scanned in place without UTF-16 widening.
     /// On the `Regress` backend, `keep_widened` controls whether a heap-widened Latin-1 copy is
     /// retained in TLS for subsequent `exec` calls of the same scan.
-    pub(super) fn find_next(
+    pub fn find_next(
         &self,
         input: &JsString,
         pos: usize,
@@ -290,7 +308,7 @@ impl CompiledMatcher {
     }
 
     /// Collects one (non-global) or all (global) matches starting from `start`.
-    pub(super) fn collect_matches(
+    pub fn collect_matches(
         &self,
         input: &JsString,
         global: bool,
@@ -341,7 +359,7 @@ impl CompiledMatcher {
     /// Scans `input` and builds the literal replacement (containing no `$` substitutions) in a
     /// single pass, returning `(result, next_last_index)`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn replace_literal(
+    pub fn replace_literal(
         &self,
         input: &JsString,
         replacement: &JsString,
@@ -375,7 +393,7 @@ impl CompiledMatcher {
 
     /// Splits `input` up to `limit` elements (with `limit > 0` and non-empty `input`),
     /// returning the elements list ready for `Array::create_array_from_list`.
-    pub(super) fn split_non_empty(
+    pub fn split_non_empty(
         &self,
         input: &JsString,
         sticky: bool,
@@ -853,5 +871,74 @@ fn with_input_units<R>(
             }
         }
         JsStrVariant::Utf16(units) => f(units, full_unicode),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use boa_parser::lexer::regex::RegExpFlags;
+
+    use super::CompiledMatcher;
+    use crate::js_string;
+
+    #[test]
+    fn dual_backend_routing_and_lazy_r2_jit() {
+        let fast_jit_cases: &[(&str, RegExpFlags)] = &[
+            (
+                r#"//[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|===|!==|=>|&&|\|\||[+\-*/%<>=!?:;,.(){}\[\]]"#,
+                RegExpFlags::STICKY,
+            ),
+            (r"(\w+)@(\w+)\.com", RegExpFlags::GLOBAL),
+            (r"\d{4}-\d\d-\d+", RegExpFlags::GLOBAL),
+            (
+                r"https?://[\w.-]+(?:/[^\s]*)?",
+                RegExpFlags::GLOBAL | RegExpFlags::IGNORE_CASE,
+            ),
+            (r"[\u4e00-\u9fff]+", RegExpFlags::GLOBAL),
+            (r"^foo$", RegExpFlags::MULTILINE),
+            (r"a.b", RegExpFlags::DOT_ALL | RegExpFlags::HAS_INDICES),
+        ];
+
+        for &(pat, flags) in fast_jit_cases {
+            let matcher = CompiledMatcher::compile(&js_string!(pat), flags).unwrap();
+            assert!(matcher.is_fast(), "expected Fast backend for /{pat}/");
+            assert!(matcher.can_jit(), "expected can_jit() == true for /{pat}/");
+            assert!(!matcher.has_jit(), "JIT must stay lazy before 2nd hit");
+
+            let subject = js_string!("foo bar@example.com 2024-01-19 https://a.b/c 你好 a\nb");
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            drop(matcher.find_next(&subject, 0, sticky, false, false));
+            assert!(!matcher.has_jit(), "JIT must not trigger on 1st hit");
+
+            drop(matcher.find_next(&subject, 0, sticky, false, false));
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            assert!(
+                matcher.has_jit(),
+                "expected lazy R2 JIT on 2nd hit for /{pat}/"
+            );
+        }
+
+        let regress_cases: &[(&str, RegExpFlags)] = &[
+            (r"[a-z]", RegExpFlags::UNICODE),
+            (r"[a-z]", RegExpFlags::UNICODE_SETS),
+            (r"(?<name>\w+)", RegExpFlags::empty()),
+            (r"(?<=foo)bar", RegExpFlags::empty()),
+            (r"(\w+)-\1", RegExpFlags::empty()),
+            (r"[\1]", RegExpFlags::empty()),
+            (r"\u{41}", RegExpFlags::empty()),
+            (r"[é]", RegExpFlags::IGNORE_CASE),
+            (r"[\u00E0-\u02FF]", RegExpFlags::IGNORE_CASE),
+            (r"[\d-a]", RegExpFlags::empty()),
+            (r"\p{Letter}", RegExpFlags::UNICODE),
+            (r"\k<x>", RegExpFlags::empty()),
+        ];
+
+        for &(pat, flags) in regress_cases {
+            let matcher = CompiledMatcher::compile(&js_string!(pat), flags).unwrap();
+            assert!(
+                !matcher.is_fast(),
+                "expected Regress fallback for /{pat}/ ({flags:?})"
+            );
+        }
     }
 }

@@ -5,8 +5,6 @@ pub mod array_buffer;
 pub mod async_function;
 pub mod async_generator;
 pub mod async_generator_function;
-pub mod bigint;
-pub mod boolean;
 pub mod dataview;
 pub mod date;
 pub mod error;
@@ -26,7 +24,6 @@ pub mod proxy;
 pub mod regexp;
 pub mod set;
 pub mod string;
-pub mod symbol;
 pub mod typed_array;
 pub mod uri;
 pub mod weak_map;
@@ -50,22 +47,14 @@ use num_traits::Zero;
 #[cfg(feature = "intl")]
 pub mod intl;
 
-// TODO: remove `cfg` when `Temporal` gets to stage 4.
-#[cfg(any(feature = "intl", feature = "temporal"))]
-#[doc(hidden)]
-#[allow(missing_docs, unreachable_pub)]
-pub mod options;
-
 #[doc(hidden)]
 pub use self::{
     array::Array, date::Date, map::Map, number::Number, object::OrdinaryObject, regexp::RegExp,
-    set::Set, string::String,
+    set::Set,
 };
 
 pub(crate) use self::{
     async_function::AsyncFunction,
-    bigint::BigInt,
-    boolean::Boolean,
     dataview::DataView,
     error::{
         AggregateError, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, UriError,
@@ -73,35 +62,24 @@ pub(crate) use self::{
     eval::Eval,
     finalization_registry::FinalizationRegistry,
     function::BuiltInFunctionObject,
-    number::{IsFinite, IsNaN, ParseFloat, ParseInt},
     promise::Promise,
     proxy::Proxy,
-    symbol::Symbol,
-    typed_array::{
-        BigInt64Array, BigUint64Array, Float32Array, Float64Array, Int8Array, Int16Array,
-        Int32Array, Uint8Array, Uint8ClampedArray, Uint16Array, Uint32Array,
-    },
 };
 
 use crate::{
     Context, JsResult, JsString, JsValue,
     builtins::{
         array::ArrayIterator,
-        array_buffer::{ArrayBuffer, SharedArrayBuffer},
         async_generator::AsyncGenerator,
         async_generator_function::AsyncGeneratorFunction,
         error::r#type::ThrowTypeError,
         generator::Generator,
         generator_function::GeneratorFunction,
-        iterable::iterator_constructor::IteratorConstructor,
-        iterable::iterator_helper::IteratorHelper,
-        iterable::wrap_for_valid_iterator::WrapForValidIterator,
-        iterable::{AsyncFromSyncIterator, AsyncIterator, Iterator},
+        iterable::{AsyncFromSyncIterator, AsyncIterator},
         map::MapIterator,
         regexp::RegExpStringIterator,
         set::SetIterator,
         string::StringIterator,
-        typed_array::BuiltinTypedArray,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_string,
@@ -241,50 +219,15 @@ impl Realm {
     /// [spec]: https://tc39.es/ecma262/#sec-createintrinsics
     pub(crate) fn initialize(&self, heap: &mut boa_heap::Heap) {
         BuiltInFunctionObject::init(self, heap);
-        OrdinaryObject::init(self, heap);
-        Iterator::init(self, heap);
         AsyncIterator::init(self, heap);
         AsyncFromSyncIterator::init(self, heap);
-        IteratorConstructor::init(self, heap);
-        WrapForValidIterator::init(self, heap);
-        IteratorHelper::init(self, heap);
-        Array::init(self, heap);
         ArrayIterator::init(self, heap);
         Proxy::init(self, heap);
-        ArrayBuffer::init(self, heap);
-        SharedArrayBuffer::init(self, heap);
-        BigInt::init(self, heap);
-        Boolean::init(self, heap);
-        DataView::init(self, heap);
-        Map::init(self, heap);
         MapIterator::init(self, heap);
-        IsFinite::init(self, heap);
-        IsNaN::init(self, heap);
-        ParseInt::init(self, heap);
-        ParseFloat::init(self, heap);
-        Number::init(self, heap);
         Eval::init(self, heap);
-        Set::init(self, heap);
         SetIterator::init(self, heap);
-        String::init(self, heap);
         StringIterator::init(self, heap);
-        RegExp::init(self, heap);
         RegExpStringIterator::init(self, heap);
-        BuiltinTypedArray::init(self, heap);
-        Int8Array::init(self, heap);
-        Uint8Array::init(self, heap);
-        Uint8ClampedArray::init(self, heap);
-        Int16Array::init(self, heap);
-        Uint16Array::init(self, heap);
-        Int32Array::init(self, heap);
-        Uint32Array::init(self, heap);
-        BigInt64Array::init(self, heap);
-        BigUint64Array::init(self, heap);
-        #[cfg(feature = "float16")]
-        typed_array::Float16Array::init(self, heap);
-        Float32Array::init(self, heap);
-        Float64Array::init(self, heap);
-        Symbol::init(self, heap);
         Error::init(self, heap);
         RangeError::init(self, heap);
         ReferenceError::init(self, heap);
@@ -301,20 +244,6 @@ impl Realm {
         AsyncGenerator::init(self, heap);
         AsyncGeneratorFunction::init(self, heap);
         FinalizationRegistry::init(self, heap);
-
-        #[cfg(feature = "intl")]
-        {
-            intl::Intl::init(self, heap);
-            intl::Collator::init(self, heap);
-            intl::ListFormat::init(self, heap);
-            intl::Locale::init(self, heap);
-            intl::DateTimeFormat::init(self, heap);
-            intl::Segmenter::init(self, heap);
-            intl::segmenter::Segments::init(self, heap);
-            intl::segmenter::SegmentIterator::init(self, heap);
-            intl::PluralRules::init(self, heap);
-            intl::NumberFormat::init(self, heap);
-        }
 
         // Initialize builtins hosted in `boa_builtins`.
         (hooks::hooks().init_realm)(self, heap);
@@ -360,39 +289,8 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
     )?;
 
     global_binding::<BuiltInFunctionObject>(context)?;
-    global_binding::<OrdinaryObject>(context)?;
-    global_binding::<Array>(context)?;
     global_binding::<Proxy>(context)?;
-    global_binding::<ArrayBuffer>(context)?;
-    global_binding::<SharedArrayBuffer>(context)?;
-    global_binding::<BigInt>(context)?;
-    global_binding::<Boolean>(context)?;
-    global_binding::<DataView>(context)?;
-    global_binding::<Map>(context)?;
-    global_binding::<IsFinite>(context)?;
-    global_binding::<IsNaN>(context)?;
-    global_binding::<ParseInt>(context)?;
-    global_binding::<ParseFloat>(context)?;
-    global_binding::<Number>(context)?;
     global_binding::<Eval>(context)?;
-    global_binding::<Set>(context)?;
-    global_binding::<String>(context)?;
-    global_binding::<RegExp>(context)?;
-    global_binding::<BuiltinTypedArray>(context)?;
-    global_binding::<Int8Array>(context)?;
-    global_binding::<Uint8Array>(context)?;
-    global_binding::<Uint8ClampedArray>(context)?;
-    global_binding::<Int16Array>(context)?;
-    global_binding::<Uint16Array>(context)?;
-    global_binding::<Int32Array>(context)?;
-    global_binding::<Uint32Array>(context)?;
-    global_binding::<BigInt64Array>(context)?;
-    global_binding::<BigUint64Array>(context)?;
-    #[cfg(feature = "float16")]
-    global_binding::<typed_array::Float16Array>(context)?;
-    global_binding::<Float32Array>(context)?;
-    global_binding::<Float64Array>(context)?;
-    global_binding::<Symbol>(context)?;
     global_binding::<Error>(context)?;
     global_binding::<RangeError>(context)?;
     global_binding::<ReferenceError>(context)?;
@@ -402,11 +300,7 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
     global_binding::<UriError>(context)?;
     global_binding::<AggregateError>(context)?;
     global_binding::<Promise>(context)?;
-    global_binding::<IteratorConstructor>(context)?;
     global_binding::<FinalizationRegistry>(context)?;
-
-    #[cfg(feature = "intl")]
-    global_binding::<intl::Intl>(context)?;
 
     (hooks::hooks().install_globals)(context)?;
 

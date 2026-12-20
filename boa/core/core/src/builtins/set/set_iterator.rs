@@ -68,7 +68,7 @@ impl Drop for SetIteratorLock {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-set-iterator-objects
 #[derive(Debug, Trace, JsData)]
-pub(crate) struct SetIterator {
+pub struct SetIterator {
     iterated_set: Option<SetIteratorLock>,
     next_index: usize,
     #[boa_heap(ignore)]
@@ -102,7 +102,7 @@ impl SetIterator {
     ///  - [ECMA reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createsetiterator
-    pub(crate) fn create_set_iterator(
+    pub fn create_set_iterator(
         set: JsObject<OrderedSet>,
         kind: PropertyNameKind,
         context: &mut Context,

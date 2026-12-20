@@ -1,7 +1,10 @@
 //! A Rust API wrapper for Boa's `Array` Builtin ECMAScript Object
 use crate::{
     Context, JsExpect, JsResult, JsString, JsValue,
-    builtins::Array,
+    builtins::{
+        Array,
+        hooks::{ArrayOp, hooks},
+    },
     error::JsNativeError,
     object::{JsFunction, JsObject},
     value::{IntoOrUndefined, TryFromJs},
@@ -77,13 +80,13 @@ impl JsArray {
     /// Pushes a slice of elements to the array.
     #[inline]
     pub fn push_items(&self, items: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        Array::push(&self.inner.clone().into(), items, context)
+        (hooks().call_array_method)(ArrayOp::Push, &self.inner.clone().into(), items, context)
     }
 
     /// Pops an element from the array.
     #[inline]
     pub fn pop(&self, context: &mut Context) -> JsResult<JsValue> {
-        Array::pop(&self.inner.clone().into(), &[], context)
+        (hooks().call_array_method)(ArrayOp::Pop, &self.inner.clone().into(), &[], context)
     }
 
     /// Calls `Array.prototype.at()`.
@@ -91,34 +94,44 @@ impl JsArray {
     where
         T: Into<i64>,
     {
-        Array::at(&self.inner.clone().into(), &[index.into().into()], context)
+        (hooks().call_array_method)(
+            ArrayOp::At,
+            &self.inner.clone().into(),
+            &[index.into().into()],
+            context,
+        )
     }
 
     /// Calls `Array.prototype.shift()`.
     #[inline]
     pub fn shift(&self, context: &mut Context) -> JsResult<JsValue> {
-        Array::shift(&self.inner.clone().into(), &[], context)
+        (hooks().call_array_method)(ArrayOp::Shift, &self.inner.clone().into(), &[], context)
     }
 
     /// Calls `Array.prototype.unshift()`.
     #[inline]
     pub fn unshift(&self, items: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        Array::unshift(&self.inner.clone().into(), items, context)
+        (hooks().call_array_method)(ArrayOp::Unshift, &self.inner.clone().into(), items, context)
     }
 
     /// Calls `Array.prototype.reverse()`.
     #[inline]
     pub fn reverse(&self, context: &mut Context) -> JsResult<Self> {
-        Array::reverse(&self.inner.clone().into(), &[], context)?;
+        (hooks().call_array_method)(ArrayOp::Reverse, &self.inner.clone().into(), &[], context)?;
         Ok(self.clone())
     }
 
     /// Calls `Array.prototype.concat()`.
     #[inline]
     pub fn concat(&self, items: &[JsValue], context: &mut Context) -> JsResult<Self> {
-        let object = Array::concat(&self.inner.clone().into(), items, context)?
-            .as_object()
-            .js_expect("Array.prototype.concat should always return object")?;
+        let object = (hooks().call_array_method)(
+            ArrayOp::Concat,
+            &self.inner.clone().into(),
+            items,
+            context,
+        )?
+        .as_object()
+        .js_expect("Array.prototype.concat should always return object")?;
 
         Self::from_object(object)
     }
@@ -126,7 +139,8 @@ impl JsArray {
     /// Calls `Array.prototype.join()`.
     #[inline]
     pub fn join(&self, separator: Option<JsString>, context: &mut Context) -> JsResult<JsString> {
-        let result = Array::join(
+        let result = (hooks().call_array_method)(
+            ArrayOp::Join,
             &self.inner.clone().into(),
             &[separator.into_or_undefined()],
             context,
@@ -148,7 +162,8 @@ impl JsArray {
     where
         T: Into<JsValue>,
     {
-        Array::fill(
+        (hooks().call_array_method)(
+            ArrayOp::Fill,
             &self.inner.clone().into(),
             &[
                 value.into(),
@@ -170,7 +185,8 @@ impl JsArray {
     where
         T: Into<JsValue>,
     {
-        let index = Array::index_of(
+        let index = (hooks().call_array_method)(
+            ArrayOp::IndexOf,
             &self.inner.clone().into(),
             &[search_element.into(), from_index.into_or_undefined()],
             context,
@@ -196,7 +212,8 @@ impl JsArray {
     where
         T: Into<JsValue>,
     {
-        let index = Array::last_index_of(
+        let index = (hooks().call_array_method)(
+            ArrayOp::LastIndexOf,
             &self.inner.clone().into(),
             &[search_element.into(), from_index.into_or_undefined()],
             context,
@@ -220,7 +237,8 @@ impl JsArray {
         this_arg: Option<JsValue>,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        Array::find(
+        (hooks().call_array_method)(
+            ArrayOp::Find,
             &self.inner.clone().into(),
             &[predicate.into(), this_arg.into_or_undefined()],
             context,
@@ -235,7 +253,8 @@ impl JsArray {
         this_arg: Option<JsValue>,
         context: &mut Context,
     ) -> JsResult<Self> {
-        let object = Array::filter(
+        let object = (hooks().call_array_method)(
+            ArrayOp::Filter,
             &self.inner.clone().into(),
             &[callback.into(), this_arg.into_or_undefined()],
             context,
@@ -254,7 +273,8 @@ impl JsArray {
         this_arg: Option<JsValue>,
         context: &mut Context,
     ) -> JsResult<Self> {
-        let object = Array::map(
+        let object = (hooks().call_array_method)(
+            ArrayOp::Map,
             &self.inner.clone().into(),
             &[callback.into(), this_arg.into_or_undefined()],
             context,
@@ -273,7 +293,8 @@ impl JsArray {
         this_arg: Option<JsValue>,
         context: &mut Context,
     ) -> JsResult<bool> {
-        let result = Array::every(
+        let result = (hooks().call_array_method)(
+            ArrayOp::Every,
             &self.inner.clone().into(),
             &[callback.into(), this_arg.into_or_undefined()],
             context,
@@ -292,7 +313,8 @@ impl JsArray {
         this_arg: Option<JsValue>,
         context: &mut Context,
     ) -> JsResult<bool> {
-        let result = Array::some(
+        let result = (hooks().call_array_method)(
+            ArrayOp::Some,
             &self.inner.clone().into(),
             &[callback.into(), this_arg.into_or_undefined()],
             context,
@@ -306,7 +328,8 @@ impl JsArray {
     /// Calls `Array.prototype.sort()`.
     #[inline]
     pub fn sort(&self, compare_fn: Option<JsFunction>, context: &mut Context) -> JsResult<Self> {
-        Array::sort(
+        (hooks().call_array_method)(
+            ArrayOp::Sort,
             &self.inner.clone().into(),
             &[compare_fn.into_or_undefined()],
             context,
@@ -323,7 +346,8 @@ impl JsArray {
         end: Option<u32>,
         context: &mut Context,
     ) -> JsResult<Self> {
-        let object = Array::slice(
+        let object = (hooks().call_array_method)(
+            ArrayOp::Slice,
             &self.inner.clone().into(),
             &[start.into_or_undefined(), end.into_or_undefined()],
             context,
@@ -337,7 +361,7 @@ impl JsArray {
     /// Calls `Array.prototype.values()`.
     #[inline]
     pub fn values(&self, context: &mut Context) -> JsResult<JsValue> {
-        Array::values(&self.inner.clone().into(), &[], context)
+        (hooks().call_array_method)(ArrayOp::Values, &self.inner.clone().into(), &[], context)
     }
 
     /// Calls `Array.prototype.splice()`.
@@ -371,12 +395,12 @@ impl JsArray {
         items: &[JsValue],
         context: &mut Context,
     ) -> JsResult<Self> {
-        let start = JsValue::from(start);
-        let delete_count = delete_count.map(JsValue::from);
-        let object = Array::splice_internal(
+        let object = (hooks().call_array_method)(
+            ArrayOp::Splice {
+                start,
+                delete_count,
+            },
             &self.inner.clone().into(),
-            Some(&start),
-            delete_count.as_ref(),
             items,
             context,
         )?
@@ -394,7 +418,8 @@ impl JsArray {
         initial_value: Option<JsValue>,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        Array::reduce(
+        (hooks().call_array_method)(
+            ArrayOp::Reduce,
             &self.inner.clone().into(),
             &[callback.into(), initial_value.into_or_undefined()],
             context,
@@ -409,7 +434,8 @@ impl JsArray {
         initial_value: Option<JsValue>,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        Array::reduce_right(
+        (hooks().call_array_method)(
+            ArrayOp::ReduceRight,
             &self.inner.clone().into(),
             &[callback.into(), initial_value.into_or_undefined()],
             context,
@@ -419,7 +445,12 @@ impl JsArray {
     /// Calls `Array.prototype.toReversed`.
     #[inline]
     pub fn to_reversed(&self, context: &mut Context) -> JsResult<Self> {
-        let array = Array::to_reversed(&self.inner.clone().into(), &[], context)?;
+        let array = (hooks().call_array_method)(
+            ArrayOp::ToReversed,
+            &self.inner.clone().into(),
+            &[],
+            context,
+        )?;
 
         Ok(Self {
             inner: array
@@ -435,7 +466,8 @@ impl JsArray {
         compare_fn: Option<JsFunction>,
         context: &mut Context,
     ) -> JsResult<Self> {
-        let array = Array::to_sorted(
+        let array = (hooks().call_array_method)(
+            ArrayOp::ToSorted,
             &self.inner.clone().into(),
             &[compare_fn.into_or_undefined()],
             context,
@@ -451,7 +483,12 @@ impl JsArray {
     /// Calls `Array.prototype.with`.
     #[inline]
     pub fn with(&self, index: u64, value: JsValue, context: &mut Context) -> JsResult<Self> {
-        let array = Array::with(&self.inner.clone().into(), &[index.into(), value], context)?;
+        let array = (hooks().call_array_method)(
+            ArrayOp::With,
+            &self.inner.clone().into(),
+            &[index.into(), value],
+            context,
+        )?;
 
         Ok(Self {
             inner: array

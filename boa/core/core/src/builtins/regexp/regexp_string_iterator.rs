@@ -32,7 +32,7 @@ use regexp::{RegExp, advance_string_index};
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-regexp-string-iterator-objects
 #[derive(Debug, Clone, Trace, JsData)]
-pub(crate) struct RegExpStringIterator {
+pub struct RegExpStringIterator {
     matcher: HeapObj,
     string: JsString,
     global: bool,
@@ -76,7 +76,7 @@ impl RegExpStringIterator {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createregexpstringiterator
-    pub(crate) fn create_regexp_string_iterator(
+    pub fn create_regexp_string_iterator(
         matcher: JsObject,
         string: JsString,
         global: bool,

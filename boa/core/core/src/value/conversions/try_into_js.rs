@@ -53,23 +53,12 @@ impl_try_into_js_by_from![
     crate::JsObject,
     crate::JsSymbol,
     crate::object::JsArray,
-    crate::object::JsArrayBuffer,
-    crate::object::JsDataView,
     crate::object::JsFunction,
     crate::object::JsGenerator,
     crate::object::JsMapIterator,
     crate::object::JsMap,
     crate::object::JsSetIterator,
-    crate::object::JsSet,
-    crate::object::JsSharedArrayBuffer,
-    crate::object::JsInt8Array,
-    crate::object::JsInt16Array,
-    crate::object::JsInt32Array,
-    crate::object::JsUint8Array,
-    crate::object::JsUint16Array,
-    crate::object::JsUint32Array,
-    crate::object::JsFloat32Array,
-    crate::object::JsFloat64Array
+    crate::object::JsSet
 ];
 
 const MAX_SAFE_INTEGER_I64: i64 = (1 << 53) - 1;

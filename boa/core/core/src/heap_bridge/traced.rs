@@ -178,7 +178,9 @@ impl TracedValue {
     /// Materializes this in-heap slot as a rooted [`JsValue`].
     #[inline]
     #[must_use]
-    pub(crate) fn to_js_value(&self) -> JsValue {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn to_js_value(&self) -> JsValue {
         let raw = self.0.get();
         match raw.tag() {
             ValueTag::Undefined | ValueTag::Hole => JsValue::undefined(),

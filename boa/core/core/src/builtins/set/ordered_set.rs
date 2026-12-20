@@ -167,7 +167,9 @@ impl OrderedSet {
     }
 
     /// Deletes `value` and leaves a tombstone, never compacting.
-    pub(crate) fn delete_in_place(&mut self, value: &JsValue) -> bool {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn delete_in_place(&mut self, value: &JsValue) -> bool {
         if self.table.is_empty() {
             return false;
         }
@@ -334,10 +336,15 @@ impl OrderedSet {
     }
 }
 
-pub(crate) struct SetLock<'a>(&'a JsObject<OrderedSet>);
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug)]
+pub struct SetLock<'a>(&'a JsObject<OrderedSet>);
 
 impl<'a> SetLock<'a> {
-    pub(crate) fn new(js_object: &'a JsObject<OrderedSet>) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn new(js_object: &'a JsObject<OrderedSet>) -> Self {
         js_object.borrow_mut().data_mut().lock();
         Self(js_object)
     }
@@ -346,5 +353,30 @@ impl<'a> SetLock<'a> {
 impl Drop for SetLock<'_> {
     fn drop(&mut self) {
         self.0.borrow_mut().data_mut().unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy of a set is nobody's iteration: it starts unlocked, so it can compact. The copies the
+    /// set operations take would otherwise be locked for good while `this` is being iterated.
+    #[test]
+    fn a_copy_of_a_locked_set_can_compact() {
+        let mut set = OrderedSet::new();
+        for i in 0..100 {
+            set.add(JsValue::new(i));
+        }
+        set.lock();
+
+        let mut copy = set.clone();
+        for i in 0..60 {
+            copy.delete(&JsValue::new(i));
+        }
+
+        assert_eq!(copy.len(), 40);
+        assert_eq!(copy.full_len(), 49);
+        set.unlock();
     }
 }

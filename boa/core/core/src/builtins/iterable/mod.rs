@@ -32,18 +32,12 @@ use boa_jit_abi::ElementsKind;
 
 mod async_from_sync_iterator;
 mod entry_destructuring;
-pub(crate) mod iterator_constructor;
-pub(crate) mod iterator_helper;
-mod iterator_prototype;
-pub(crate) mod wrap_for_valid_iterator;
 
 #[doc(hidden)]
 pub use entry_destructuring::entry_destructuring_is_unobservable;
-#[cfg(test)]
-mod tests;
 
-pub(crate) use async_from_sync_iterator::AsyncFromSyncIterator;
-pub(crate) use iterator_prototype::Iterator;
+#[doc(hidden)]
+pub use async_from_sync_iterator::AsyncFromSyncIterator;
 
 /// `IfAbruptCloseIterator ( value, iteratorRecord )`
 ///
@@ -54,6 +48,8 @@ pub(crate) use iterator_prototype::Iterator;
 ///  - [ECMA reference][spec]
 ///
 ///  [spec]: https://tc39.es/ecma262/#sec-ifabruptcloseiterator
+#[macro_export]
+#[doc(hidden)]
 macro_rules! if_abrupt_close_iterator {
     ($value:expr, $iterator_record:expr, $context:expr) => {
         match $value {
@@ -66,7 +62,8 @@ macro_rules! if_abrupt_close_iterator {
 }
 
 // Export macro to crate level
-pub(crate) use if_abrupt_close_iterator;
+#[doc(hidden)]
+pub use crate::if_abrupt_close_iterator;
 
 use super::OrdinaryObject;
 
@@ -799,7 +796,9 @@ impl StoredIteratorRecord {
     /// Consumes this in-heap record into a stack-safe rooted [`IteratorRecord`].
     #[inline]
     #[must_use]
-    pub(crate) fn into_rooted(self) -> IteratorRecord {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn into_rooted(self) -> IteratorRecord {
         debug_assert!(
             self.inline_array_index.is_none(),
             "inline array record must be materialized with Context"
@@ -855,14 +854,18 @@ impl StoredIteratorRecord {
     /// Returns a rooted handle to `[[NextMethod]]`.
     #[inline]
     #[must_use]
-    pub(crate) fn next_method(&self) -> JsValue {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn next_method(&self) -> JsValue {
         self.next_method.to_js_value()
     }
 
     /// Returns the `[[Done]]` flag.
     #[inline]
     #[must_use]
-    pub(crate) const fn done(&self) -> bool {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub const fn done(&self) -> bool {
         self.done
     }
 
@@ -1036,7 +1039,9 @@ impl IteratorRecord {
     }
 
     /// Gets the `[[NextMethod]]` field of the `IteratorRecord`.
-    pub(crate) fn next_method(&self) -> JsValue {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn next_method(&self) -> JsValue {
         self.next_method.clone()
     }
 
@@ -1086,12 +1091,16 @@ impl IteratorRecord {
     }
 
     /// Get the `[[Done]]` field of the `IteratorRecord`.
-    pub(crate) const fn done(&self) -> bool {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub const fn done(&self) -> bool {
         self.done
     }
 
     /// Updates the current result value of this iterator record.
-    pub(crate) fn update_result(&mut self, result: JsValue, context: &mut Context) -> JsResult<()> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn update_result(&mut self, result: JsValue, context: &mut Context) -> JsResult<()> {
         self.set_done_on_err(|iter| {
             // 3. If Type(result) is not Object, throw a TypeError exception.
             // 4. Return result.
@@ -1269,7 +1278,9 @@ impl IteratorRecord {
     /// adapted to be used inside `NativeCoroutine`.
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-ifabruptcloseiterator
-    pub(crate) fn if_abrupt_close_iterator(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn if_abrupt_close_iterator(
         &self,
         completion: CompletionRecord,
         context: &mut Context,
@@ -1355,7 +1366,9 @@ impl IteratorRecord {
     ///  - [ECMA reference][spec]
     ///
     ///  [spec]: https://tc39.es/ecma262/#sec-iteratortolist
-    pub(crate) fn into_list(mut self, context: &mut Context) -> JsResult<Vec<JsValue>> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn into_list(mut self, context: &mut Context) -> JsResult<Vec<JsValue>> {
         // 1. Let values be a new empty List.
         let mut values = Vec::new();
 
@@ -1382,10 +1395,9 @@ impl IteratorRecord {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-getiteratordirect
-pub(crate) fn get_iterator_direct(
-    obj: &JsObject,
-    context: &mut Context,
-) -> JsResult<IteratorRecord> {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn get_iterator_direct(obj: &JsObject, context: &mut Context) -> JsResult<IteratorRecord> {
     // 1. Let nextMethod be ? Get(obj, "next").
     let next_method = obj.get(js_string!("next"), context)?;
     // 2. Let iteratorRecord be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: nextMethod, [[Done]]: false }.
@@ -1403,7 +1415,9 @@ pub(crate) fn get_iterator_direct(
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-getiteratorflattenable
-pub(crate) fn get_iterator_flattenable(
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn get_iterator_flattenable(
     obj: &JsValue,
     iterate_strings: bool,
     context: &mut Context,

@@ -34,7 +34,9 @@ impl From<IcuError> for JsError {
 }
 
 /// Custom [`DataProvider`] for `Intl` that caches some utilities.
-pub(crate) struct IntlProvider {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct IntlProvider {
     inner_provider: Box<dyn DynamicDryDataProvider<BufferMarker>>,
     locale_canonicalizer: OnceCell<LocaleCanonicalizer>,
     locale_expander: OnceCell<LocaleExpander>,
@@ -83,7 +85,9 @@ impl IntlProvider {
     /// # Errors
     ///
     /// Returns an error if any of the tools required cannot be constructed.
-    pub(crate) fn try_new_buffer(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn try_new_buffer(
         provider: impl DynamicDryDataProvider<BufferMarker> + 'static,
     ) -> IntlProvider {
         Self {
@@ -96,7 +100,9 @@ impl IntlProvider {
     }
 
     /// Gets the [`LocaleCanonicalizer`] tool.
-    pub(crate) fn locale_canonicalizer(&self) -> Result<&LocaleCanonicalizer, IcuError> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn locale_canonicalizer(&self) -> Result<&LocaleCanonicalizer, IcuError> {
         if let Some(lc) = self.locale_canonicalizer.get() {
             return Ok(lc);
         }
@@ -109,7 +115,9 @@ impl IntlProvider {
     }
 
     /// Gets the [`LocaleExpander`] tool.
-    pub(crate) fn locale_expander(&self) -> Result<&LocaleExpander, IcuError> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn locale_expander(&self) -> Result<&LocaleExpander, IcuError> {
         if let Some(le) = self.locale_expander.get() {
             return Ok(le);
         }
@@ -119,7 +127,9 @@ impl IntlProvider {
     }
 
     /// Gets the [`StringNormalizers`] tools.
-    pub(crate) fn string_normalizers(&self) -> Result<&StringNormalizers, IcuError> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn string_normalizers(&self) -> Result<&StringNormalizers, IcuError> {
         if let Some(sn) = self.string_normalizers.get() {
             return Ok(sn);
         }
@@ -133,7 +143,9 @@ impl IntlProvider {
     }
 
     /// Gets the [`CaseMapper`] tool.
-    pub(crate) fn case_mapper(&self) -> Result<&CaseMapper, IcuError> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn case_mapper(&self) -> Result<&CaseMapper, IcuError> {
         if let Some(cm) = self.case_mapper.get() {
             return Ok(cm);
         }
@@ -143,7 +155,9 @@ impl IntlProvider {
     }
 
     /// Gets the inner provider.
-    pub(crate) fn erased_provider(&self) -> &dyn DynamicDryDataProvider<BufferMarker> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn erased_provider(&self) -> &dyn DynamicDryDataProvider<BufferMarker> {
         &self.inner_provider
     }
 }

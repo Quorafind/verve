@@ -68,7 +68,9 @@ use thin_vec::ThinVec;
 
 use super::Proxy;
 
-pub(crate) mod arguments;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod arguments;
 mod bound;
 pub use bound::BoundFunction;
 #[cfg(test)]

@@ -22,27 +22,15 @@ either = ["dep:either", "boa_heap/either"]
 # Enables the `Intl` builtin object and bundles a default ICU4X data provider.
 intl_bundled = ["intl", "dep:boa_icu_provider"]
 
-# Enables Boa's `Intl` builtin implementation.
+# Enables Boa's `Intl` runtime hooks (ICU4X formatters live in `boa_builtins`).
 intl = [
     "boa_heap/icu",
     "icu_normalizer/serde",
     "dep:icu_locale",
-    "dep:icu_datetime",
-    "dep:icu_time",
-    "dep:icu_plurals",
     "dep:icu_provider",
-    "dep:icu_calendar",
-    "dep:icu_collator",
     "dep:icu_casemap",
-    "dep:icu_list",
-    "dep:icu_segmenter",
-    "dep:icu_decimal",
-    "dep:writeable",
-    "dep:sys-locale",
     "dep:yoke",
     "dep:zerofrom",
-    "dep:fixed_decimal",
-    "dep:tinystr",
     "dep:timezone_provider",
     "timezone_provider/experimental_tzif",
 ]
@@ -59,7 +47,7 @@ trace = ["js"]
 annex-b = ["boa_ast/annex-b", "boa_parser/annex-b"]
 
 # Enable Boa's Temporal proposal implementation.
-temporal = ["dep:icu_calendar", "dep:timezone_provider", "timezone_provider/experimental_tzif"]
+temporal = ["dep:timezone_provider", "timezone_provider/experimental_tzif"]
 
 # Enable access to host system timezone.
 system-time-zone = []
@@ -142,48 +130,17 @@ futures-concurrency.workspace = true
 oneshot = { workspace = true, features = ["async"] }
 async-channel.workspace = true
 
-# intl deps
+# intl core provider deps (formatters live in `boa_builtins`)
 boa_icu_provider = { workspace = true, features = ["std"], optional = true }
-sys-locale = { workspace = true, optional = true }
 icu_provider = { workspace = true, optional = true }
 icu_locale = { workspace = true, default-features = false, features = [
     "serde",
 ], optional = true }
-icu_datetime = { workspace = true, default-features = false, features = [
-    "serde",
-], optional = true }
-icu_time = { workspace = true, default-features = false, features = [
-    "serde",
-], optional = true }
-icu_calendar = { workspace = true, default-features = false, optional = true }
-icu_collator = { workspace = true, default-features = false, features = [
-    "serde",
-], optional = true }
-icu_plurals = { workspace = true, default-features = false, features = [
-    "serde",
-    "unstable",
-], optional = true }
-icu_list = { workspace = true, default-features = false, features = [
-    "serde",
-    "alloc",
-], optional = true }
 icu_casemap = { workspace = true, default-features = false, features = [
     "serde",
 ], optional = true }
-icu_segmenter = { workspace = true, default-features = false, features = [
-    "auto",
-    "serde",
-], optional = true }
-icu_decimal = { workspace = true, default-features = false, features = [
-    "serde", "unstable"
-], optional = true }
-writeable = { workspace = true, optional = true }
 yoke = { workspace = true, optional = true }
 zerofrom = { workspace = true, optional = true }
-fixed_decimal = { workspace = true, features = [
-    "ryu",
-], optional = true }
-tinystr = { workspace = true, optional = true }
 
 # temporal timezone provider (shared with intl)
 timezone_provider = { workspace = true, optional = true }

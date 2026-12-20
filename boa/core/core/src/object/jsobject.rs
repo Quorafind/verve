@@ -894,7 +894,9 @@ Cannot both specify accessors and a value or writable attribute",
 
     /// Casts to a `BufferObject` if the object is an `ArrayBuffer` or a `SharedArrayBuffer`.
     #[inline]
-    pub(crate) fn into_buffer_object(self) -> Result<BufferObject, JsObject> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn into_buffer_object(self) -> Result<BufferObject, JsObject> {
         match self.downcast::<ArrayBuffer>() {
             Ok(buffer) => Ok(BufferObject::from_buffer(buffer)),
             Err(object) => object
@@ -1074,7 +1076,9 @@ impl<T: NativeObject> JsObject<T> {
 
     /// Get the extensibility of the object.
     #[inline]
-    pub(crate) fn extensible(&self) -> bool {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn extensible(&self) -> bool {
         cell_header(self.cell_ptr()).is_extensible()
     }
 

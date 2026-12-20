@@ -6,7 +6,9 @@ use super::DeferredBox;
 use crate::{Context, JsError, JsResult, JsValue, vm::CompletionRecord};
 
 /// Utility trait to make it easy to break from a coroutine using the `?` operator.
-pub(crate) trait CoroutineBranch<T> {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub trait CoroutineBranch<T> {
     fn branch(self) -> ControlFlow<JsResult<()>, T>;
 }
 
@@ -32,7 +34,9 @@ impl CoroutineBranch<JsValue> for CompletionRecord {
     }
 }
 
-pub(crate) type CoroutineState = ControlFlow<JsResult<()>, JsValue>;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub type CoroutineState = ControlFlow<JsResult<()>, JsValue>;
 
 trait TraceableCoroutine: Trace {
     fn call(&self, completion: CompletionRecord, context: &mut Context) -> CoroutineState;
@@ -71,7 +75,9 @@ where
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
 #[derive(Clone, Trace)]
-pub(crate) struct NativeCoroutine {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct NativeCoroutine {
     inner: DeferredBox<dyn TraceableCoroutine>,
 }
 
@@ -83,7 +89,9 @@ impl std::fmt::Debug for NativeCoroutine {
 
 impl NativeCoroutine {
     /// Creates a `NativeCoroutine` from a `Copy` closure and a list of traceable captures.
-    pub(crate) fn from_copy_closure_with_captures<F, T>(closure: F, captures: T) -> Self
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn from_copy_closure_with_captures<F, T>(closure: F, captures: T) -> Self
     where
         F: Fn(CompletionRecord, &T, &mut Context) -> CoroutineState + Copy + 'static,
         T: Trace + 'static,
@@ -116,17 +124,17 @@ impl NativeCoroutine {
 
     /// Materializes a pending coroutine into `heap` as a fixed-size [`HeapBox`].
     #[inline]
-    pub(crate) fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
         self.inner.materialize_in(heap);
     }
 
     /// Calls this `NativeCoroutine`, forwarding the arguments to the corresponding function.
     #[inline]
-    pub(crate) fn call(
-        &self,
-        completion: CompletionRecord,
-        context: &mut Context,
-    ) -> CoroutineState {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn call(&self, completion: CompletionRecord, context: &mut Context) -> CoroutineState {
         self.inner
             .call_rooted(|inner| inner.call(completion, context))
     }

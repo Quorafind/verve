@@ -3,9 +3,7 @@
 //! The structs available in this module provide functionality to interact with native ECMAScript objects from Rust.
 
 mod jsarray;
-mod jsarraybuffer;
 mod jsasyncgenerator;
-mod jsdataview;
 mod jsfunction;
 mod jsgenerator;
 mod jsgeneratorfunction;
@@ -16,13 +14,9 @@ mod jsproxy;
 mod jsregexp;
 mod jsset;
 mod jsset_iterator;
-mod jssharedarraybuffer;
-mod jstypedarray;
 
 pub use jsarray::*;
-pub use jsarraybuffer::*;
 pub use jsasyncgenerator::JsAsyncGenerator;
-pub use jsdataview::*;
 pub use jsfunction::*;
 pub use jsgenerator::*;
 pub use jsgeneratorfunction::JsGeneratorFunction;
@@ -33,5 +27,3 @@ pub use jsproxy::{JsProxy, JsProxyBuilder, JsRevocableProxy};
 pub use jsregexp::JsRegExp;
 pub use jsset::*;
 pub use jsset_iterator::*;
-pub use jssharedarraybuffer::*;
-pub use jstypedarray::*;

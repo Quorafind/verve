@@ -22,7 +22,9 @@ use boa_heap::Trace;
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-properties-of-async-from-sync-iterator-instances
 #[derive(Clone, Debug, Trace, JsData)]
-pub(crate) struct AsyncFromSyncIterator {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct AsyncFromSyncIterator {
     // The [[SyncIteratorRecord]] internal slot.
     sync_iterator_record: StoredIteratorRecord,
 }
@@ -58,10 +60,9 @@ impl AsyncFromSyncIterator {
     ///  - [ECMA reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createasyncfromsynciterator
-    pub(crate) fn create(
-        sync_iterator_record: IteratorRecord,
-        context: &mut Context,
-    ) -> IteratorRecord {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn create(sync_iterator_record: IteratorRecord, context: &mut Context) -> IteratorRecord {
         // 1. Let asyncIterator be OrdinaryObjectCreate(%AsyncFromSyncIteratorPrototype%, « [[SyncIteratorRecord]] »).
         // 2. Set asyncIterator.[[SyncIteratorRecord]] to syncIteratorRecord.
         let async_iterator = JsObject::from_proto_and_data_with_shared_shape_in(

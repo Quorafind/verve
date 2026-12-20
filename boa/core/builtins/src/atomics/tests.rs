@@ -1,11 +1,11 @@
 use std::{rc::Rc, time::Duration};
 
-use crate::atomics::Atomics;
+use crate::{
+    atomics::Atomics,
+    wrappers::{JsInt32Array, JsSharedArrayBuffer},
+};
 use boa_core::{
-    Context, JsValue, js_string,
-    module::IdleModuleLoader,
-    object::{JsInt32Array, JsPromise, JsSharedArrayBuffer},
-    value::TryFromJs,
+    Context, JsValue, js_string, module::IdleModuleLoader, object::JsPromise, value::TryFromJs,
 };
 
 #[test]

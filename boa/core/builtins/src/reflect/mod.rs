@@ -14,7 +14,7 @@ use boa_core::builtins::{Array, BuiltInBuilder, IntrinsicObject};
 use boa_core::value::JsVariant;
 use boa_core::{
     Context, JsArgs, JsResult, JsString, JsValue,
-    builtins::{self, BuiltInObject},
+    builtins::BuiltInObject,
     context::intrinsics::Intrinsics,
     error::JsNativeError,
     js_string,
@@ -247,7 +247,7 @@ impl Reflect {
         if args.get_or_undefined(0).is_object() {
             // This function is the same as Object.prototype.getOwnPropertyDescriptor, that why
             // it is invoked here.
-            builtins::object::OrdinaryObject::get_own_property_descriptor(
+            crate::object::ObjectBuiltin::get_own_property_descriptor(
                 &JsValue::undefined(),
                 args,
                 context,

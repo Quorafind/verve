@@ -1251,7 +1251,9 @@ impl PropertiesViewMut<'_> {
     /// Removes and returns the last element from a non-dictionary `ArrayObjectCell` and decrements
     /// `length`. Caller guarantees the array is a plain extensible dense array with `NoElements`
     /// intact and writable `length`.
-    pub(crate) fn pop_dense_array_in(&mut self, heap: &mut Heap) -> Option<JsValue> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn pop_dense_array_in(&mut self, heap: &mut Heap) -> Option<JsValue> {
         let obj_ptr = self.cell.cell_ptr();
         if !cell_is_array(obj_ptr) || self.as_view().elements_kind() == ElementsKind::Dictionary {
             return None;
@@ -1322,7 +1324,9 @@ impl PropertiesViewMut<'_> {
     }
 
     /// Shifts a packed `ArrayObjectCell` left by one element (`Array.prototype.shift` fast path).
-    pub(crate) fn shift_dense_in(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn shift_dense_in(
         &mut self,
         len: u32,
         default_proto_clean: bool,
@@ -1357,7 +1361,9 @@ impl PropertiesViewMut<'_> {
     }
 
     /// Fills dense indices `[start..end)` of a plain array with `value`.
-    pub(crate) fn fill_dense_range_in(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn fill_dense_range_in(
         &mut self,
         start: u32,
         end: u32,
@@ -1391,11 +1397,9 @@ impl PropertiesViewMut<'_> {
     }
 
     /// Replaces indexed properties with a tightly packed dense `ElementsCell` inside `heap`.
-    pub(crate) fn override_indexed_properties_in(
-        &mut self,
-        properties: &[JsValue],
-        heap: &mut Heap,
-    ) {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn override_indexed_properties_in(&mut self, properties: &[JsValue], heap: &mut Heap) {
         if properties.is_empty() {
             let cell = self.cell.cell_ptr();
             cell_header(cell).set_elements(cell, RawValue::NULL);

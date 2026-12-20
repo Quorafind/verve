@@ -4,7 +4,9 @@ use std::ops::Deref;
 use crate::{
     Context, JsResult, JsValue,
     builtins::{
-        Set, canonicalize_keyed_collection_key, iterable::IteratorHint,
+        Set, canonicalize_keyed_collection_key,
+        hooks::{SetOp, hooks},
+        iterable::IteratorHint,
         set::ordered_set::OrderedSet,
     },
     error::JsNativeError,
@@ -61,7 +63,7 @@ impl JsSet {
     /// Same as JavaScript's `set.add(["one", "two", "three"])`
     #[inline]
     pub fn add_items(&self, items: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        Set::add(&self.inner.clone().into(), items, context)
+        (hooks().call_set_method)(SetOp::Add, &self.inner.clone().into(), items, context)
     }
 
     /// Removes all elements from the Set object.
@@ -106,8 +108,13 @@ impl JsSet {
     /// Same as JavaScript's `set.values()`.
     #[inline]
     pub fn values(&self, context: &mut Context) -> JsResult<JsSetIterator> {
-        let iterator_object = Set::values(&self.inner.clone().into(), &[JsValue::null()], context)?
-            .get_iterator(IteratorHint::Sync, context)?;
+        let iterator_object = (hooks().call_set_method)(
+            SetOp::Values,
+            &self.inner.clone().into(),
+            &[JsValue::null()],
+            context,
+        )?
+        .get_iterator(IteratorHint::Sync, context)?;
 
         JsSetIterator::from_object(iterator_object.iterator().clone())
     }
@@ -119,8 +126,13 @@ impl JsSet {
     /// Same as JavaScript's `set.keys()`.
     #[inline]
     pub fn keys(&self, context: &mut Context) -> JsResult<JsSetIterator> {
-        let iterator_object = Set::values(&self.inner.clone().into(), &[JsValue::null()], context)?
-            .get_iterator(IteratorHint::Sync, context)?;
+        let iterator_object = (hooks().call_set_method)(
+            SetOp::Values,
+            &self.inner.clone().into(),
+            &[JsValue::null()],
+            context,
+        )?
+        .get_iterator(IteratorHint::Sync, context)?;
 
         JsSetIterator::from_object(iterator_object.iterator().clone())
     }
@@ -137,7 +149,8 @@ impl JsSet {
         this_arg: JsValue,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        Set::for_each(
+        (hooks().call_set_method)(
+            SetOp::ForEach,
             &self.inner.clone().into(),
             &[callback.into(), this_arg],
             context,

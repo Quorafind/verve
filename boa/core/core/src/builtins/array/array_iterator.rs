@@ -87,7 +87,9 @@ impl ArrayIterator {
     ///  - [ECMA reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createarrayiterator
-    pub(crate) fn create_array_iterator(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn create_array_iterator(
         array: JsObject,
         kind: PropertyNameKind,
         context: &mut Context,

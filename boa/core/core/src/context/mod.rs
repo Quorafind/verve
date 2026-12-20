@@ -50,7 +50,9 @@ pub use time::Clock;
 
 mod hooks;
 #[cfg(feature = "intl")]
-pub(crate) mod icu;
+#[doc(hidden)]
+#[allow(missing_docs, unreachable_pub)]
+pub mod icu;
 pub mod intrinsics;
 pub mod snapshot;
 
@@ -1193,7 +1195,9 @@ impl Context {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#active-function-object
-    pub(crate) fn active_function_object(&self) -> Option<JsObject> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn active_function_object(&self) -> Option<JsObject> {
         if self.vm.native_active_function.is_some() {
             return self.vm.native_active_function.clone();
         }
@@ -1306,7 +1310,9 @@ impl Context {
 
     /// Get the Intl data provider.
     #[cfg(feature = "intl")]
-    pub(crate) const fn intl_provider(&self) -> &icu::IntlProvider {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub const fn intl_provider(&self) -> &icu::IntlProvider {
         &self.intl_provider
     }
 

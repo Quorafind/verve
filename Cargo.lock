@@ -647,22 +647,32 @@ dependencies = [
 name = "boa_builtins"
 version = "0.22.0"
 dependencies = [
+ "aligned-vec",
  "boa_core",
  "boa_heap",
  "boa_jit_abi",
  "boa_macros",
+ "boa_parser",
  "boa_string",
+ "bytemuck",
  "cow-utils",
+ "dashmap",
  "fast-float2",
+ "icu_normalizer",
  "indexmap",
  "intrusive-collections",
+ "itertools 0.15.0",
+ "num-bigint 0.5.1",
  "num-traits",
  "oneshot",
+ "portable-atomic",
  "rand 0.10.3",
  "rustc-hash 2.1.3",
  "ryu-js",
  "serde_json",
  "small_btree",
+ "tap",
+ "thin-vec",
  "time",
 ]
 

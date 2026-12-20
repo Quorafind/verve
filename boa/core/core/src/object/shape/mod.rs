@@ -94,7 +94,9 @@ impl<'a> ShapeView<'a> {
 
     #[inline]
     #[must_use]
-    pub(crate) fn shape_cell(self) -> &'a ShapeCell {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn shape_cell(self) -> &'a ShapeCell {
         // SAFETY: `ShapeView<'a>` is created from a live, non-forwarded `ShapeCell` under no-GC.
         unsafe { ShapeCell::from_cell(self.ptr) }
     }
@@ -186,7 +188,9 @@ impl<'a> ShapeView<'a> {
 
     #[inline]
     #[must_use]
-    pub(crate) fn inobject_capacity(self) -> u16 {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn inobject_capacity(self) -> u16 {
         self.shape_cell().inobject_capacity.get()
     }
 

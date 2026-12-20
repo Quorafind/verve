@@ -20,7 +20,7 @@ pub mod builtins {
     pub use boa_builtins::escape;
     #[cfg(feature = "temporal")]
     pub use boa_builtins::temporal;
-    pub use boa_builtins::{atomics, json, math, reflect, weak};
+    pub use boa_builtins::{atomics, bigint, boolean, json, math, reflect, symbol, weak};
     pub use boa_core::builtins::*;
 }
 

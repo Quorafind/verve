@@ -20,7 +20,9 @@ use rustc_hash::FxHashMap;
 use thin_vec::{ThinVec, thin_vec};
 #[derive(Debug, Copy, Clone, Trace, JsData)]
 #[boa_heap(empty)]
-pub(crate) struct UnmappedArguments;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct UnmappedArguments;
 
 impl UnmappedArguments {
     /// Creates a new unmapped Arguments ordinary object.
@@ -83,7 +85,9 @@ impl UnmappedArguments {
 ///
 /// This struct stores all the data to access mapped function parameters in their environment.
 #[derive(Debug, Clone, Trace)]
-pub(crate) struct MappedArguments {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct MappedArguments {
     #[boa_heap(ignore)]
     binding_indices: Vec<Option<u32>>,
     environment: HeapBox<DeclarativeEnvironment>,

@@ -28,17 +28,33 @@
 
 extern crate boa_core as boa_engine;
 
+pub mod array;
+pub mod array_buffer;
 pub mod atomics;
+pub mod bigint;
+pub mod boolean;
+pub mod dataview;
 pub mod date;
 #[cfg(feature = "annex-b")]
 pub mod escape;
+#[cfg(feature = "intl")]
+pub mod intl;
+pub mod iterable;
 pub mod json;
+pub mod map;
 pub mod math;
+pub mod number;
+pub mod object;
 #[cfg(any(feature = "intl", feature = "temporal"))]
 pub(crate) mod options;
 pub mod reflect;
+pub mod regexp;
+pub mod set;
+pub mod string;
+pub mod symbol;
 #[cfg(feature = "temporal")]
 pub mod temporal;
+pub mod typed_array;
 pub mod uri;
 pub mod weak;
 pub mod weak_map;
@@ -47,6 +63,8 @@ pub mod wrappers;
 
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod tests_j3d;
 #[cfg(test)]
 pub(crate) use test_support::{TestAction, run_test_actions};
 
@@ -60,6 +78,41 @@ use boa_core::{
 };
 
 fn init_realm(realm: &Realm, heap: &mut boa_heap::Heap) {
+    object::ObjectBuiltin::init(realm, heap);
+    iterable::Iterator::init(realm, heap);
+    iterable::IteratorConstructor::init(realm, heap);
+    iterable::WrapForValidIterator::init(realm, heap);
+    iterable::IteratorHelper::init(realm, heap);
+    array::ArrayBuiltin::init(realm, heap);
+    array_buffer::ArrayBufferBuiltin::init(realm, heap);
+    array_buffer::SharedArrayBufferBuiltin::init(realm, heap);
+    bigint::BigInt::init(realm, heap);
+    boolean::Boolean::init(realm, heap);
+    dataview::DataViewBuiltin::init(realm, heap);
+    map::MapBuiltin::init(realm, heap);
+    number::IsFinite::init(realm, heap);
+    number::IsNaN::init(realm, heap);
+    number::ParseInt::init(realm, heap);
+    number::ParseFloat::init(realm, heap);
+    number::Number::init(realm, heap);
+    set::SetBuiltin::init(realm, heap);
+    string::String::init(realm, heap);
+    regexp::RegExpBuiltin::init(realm, heap);
+    symbol::Symbol::init(realm, heap);
+    typed_array::BuiltinTypedArray::init(realm, heap);
+    typed_array::Int8Array::init(realm, heap);
+    typed_array::Uint8Array::init(realm, heap);
+    typed_array::Uint8ClampedArray::init(realm, heap);
+    typed_array::Int16Array::init(realm, heap);
+    typed_array::Uint16Array::init(realm, heap);
+    typed_array::Int32Array::init(realm, heap);
+    typed_array::Uint32Array::init(realm, heap);
+    typed_array::BigInt64Array::init(realm, heap);
+    typed_array::BigUint64Array::init(realm, heap);
+    #[cfg(feature = "float16")]
+    typed_array::Float16Array::init(realm, heap);
+    typed_array::Float32Array::init(realm, heap);
+    typed_array::Float64Array::init(realm, heap);
     math::Math::init(realm, heap);
     json::Json::init(realm, heap);
     date::DateBuiltin::init(realm, heap);
@@ -79,6 +132,20 @@ fn init_realm(realm: &Realm, heap: &mut boa_heap::Heap) {
         escape::Unescape::init(realm, heap);
     }
 
+    #[cfg(feature = "intl")]
+    {
+        intl::IntlBuiltin::init(realm, heap);
+        intl::Collator::init(realm, heap);
+        intl::ListFormat::init(realm, heap);
+        intl::Locale::init(realm, heap);
+        intl::DateTimeFormat::init(realm, heap);
+        intl::Segmenter::init(realm, heap);
+        intl::segmenter::Segments::init(realm, heap);
+        intl::segmenter::SegmentIterator::init(realm, heap);
+        intl::PluralRules::init(realm, heap);
+        intl::NumberFormat::init(realm, heap);
+    }
+
     #[cfg(feature = "temporal")]
     {
         temporal::Temporal::init(realm, heap);
@@ -95,6 +162,38 @@ fn init_realm(realm: &Realm, heap: &mut boa_heap::Heap) {
 }
 
 fn install_globals(context: &mut Context) -> JsResult<()> {
+    global_binding::<object::ObjectBuiltin>(context)?;
+    global_binding::<iterable::IteratorConstructor>(context)?;
+    global_binding::<array::ArrayBuiltin>(context)?;
+    global_binding::<array_buffer::ArrayBufferBuiltin>(context)?;
+    global_binding::<array_buffer::SharedArrayBufferBuiltin>(context)?;
+    global_binding::<bigint::BigInt>(context)?;
+    global_binding::<boolean::Boolean>(context)?;
+    global_binding::<dataview::DataViewBuiltin>(context)?;
+    global_binding::<map::MapBuiltin>(context)?;
+    global_binding::<number::IsFinite>(context)?;
+    global_binding::<number::IsNaN>(context)?;
+    global_binding::<number::ParseInt>(context)?;
+    global_binding::<number::ParseFloat>(context)?;
+    global_binding::<number::Number>(context)?;
+    global_binding::<set::SetBuiltin>(context)?;
+    global_binding::<string::String>(context)?;
+    global_binding::<regexp::RegExpBuiltin>(context)?;
+    global_binding::<symbol::Symbol>(context)?;
+    global_binding::<typed_array::BuiltinTypedArray>(context)?;
+    global_binding::<typed_array::Int8Array>(context)?;
+    global_binding::<typed_array::Uint8Array>(context)?;
+    global_binding::<typed_array::Uint8ClampedArray>(context)?;
+    global_binding::<typed_array::Int16Array>(context)?;
+    global_binding::<typed_array::Uint16Array>(context)?;
+    global_binding::<typed_array::Int32Array>(context)?;
+    global_binding::<typed_array::Uint32Array>(context)?;
+    global_binding::<typed_array::BigInt64Array>(context)?;
+    global_binding::<typed_array::BigUint64Array>(context)?;
+    #[cfg(feature = "float16")]
+    global_binding::<typed_array::Float16Array>(context)?;
+    global_binding::<typed_array::Float32Array>(context)?;
+    global_binding::<typed_array::Float64Array>(context)?;
     global_binding::<math::Math>(context)?;
     global_binding::<json::Json>(context)?;
     global_binding::<date::DateBuiltin>(context)?;
@@ -114,6 +213,9 @@ fn install_globals(context: &mut Context) -> JsResult<()> {
         global_binding::<escape::Unescape>(context)?;
     }
 
+    #[cfg(feature = "intl")]
+    global_binding::<intl::IntlBuiltin>(context)?;
+
     #[cfg(feature = "temporal")]
     global_binding::<temporal::Temporal>(context)?;
 
@@ -131,6 +233,10 @@ pub extern "Rust" fn __boa_builtins_hooks() -> BuiltinsHooks {
         json_parse: json::Json::parse,
         json_stringify: json::Json::stringify,
         date_to_iso_display: date::date_to_iso_display,
+        call_array_method: array::ArrayBuiltin::dispatch,
+        call_map_method: map::MapBuiltin::dispatch,
+        call_set_method: set::SetBuiltin::dispatch,
+        call_regexp_method: regexp::RegExpBuiltin::dispatch,
         fast_builtin_fns: FastBuiltinFns {
             math_abs: Some(math::Math::abs),
             math_sqrt: Some(math::Math::sqrt),
@@ -144,18 +250,18 @@ pub extern "Rust" fn __boa_builtins_hooks() -> BuiltinsHooks {
             weak_map_set: Some(weak_map::WeakMap::set),
             weak_map_has: Some(weak_map::WeakMap::has),
             weak_map_delete: Some(weak_map::WeakMap::delete),
-            array_push: None,
-            array_pop: None,
-            array_is_array: None,
-            map_get: None,
-            map_set: None,
-            map_has: None,
-            map_delete: None,
-            set_add: None,
-            set_has: None,
-            set_delete: None,
-            string_char_code_at: None,
-            regexp_exec: None,
+            array_push: Some(array::ArrayBuiltin::push),
+            array_pop: Some(array::ArrayBuiltin::pop),
+            array_is_array: Some(array::ArrayBuiltin::is_array),
+            map_get: Some(map::MapBuiltin::get),
+            map_set: Some(map::MapBuiltin::set),
+            map_has: Some(map::MapBuiltin::has),
+            map_delete: Some(map::MapBuiltin::delete),
+            set_add: Some(set::SetBuiltin::add),
+            set_has: Some(set::SetBuiltin::has),
+            set_delete: Some(set::SetBuiltin::delete),
+            string_char_code_at: Some(string::String::char_code_at),
+            regexp_exec: Some(regexp::RegExpBuiltin::exec),
         },
     }
 }

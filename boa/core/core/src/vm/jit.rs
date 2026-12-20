@@ -425,7 +425,9 @@ pub const fn noop_hooks() -> JitHooks {
 /// Returns the active [`JitHooks`] implementation.
 #[inline]
 #[must_use]
-pub(crate) fn hooks() -> JitHooks {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn hooks() -> JitHooks {
     #[cfg(feature = "jit-extern")]
     {
         unsafe extern "Rust" {

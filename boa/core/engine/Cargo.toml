@@ -32,7 +32,7 @@ xsum = ["boa_core/xsum", "boa_builtins/xsum"]
 native-backtrace = ["boa_core/native-backtrace", "boa_builtins/native-backtrace"]
 
 # JIT compilation feature gate (links `boa_jit` into `boa_core`'s hook surface).
-jit = ["boa_core/jit-extern", "dep:boa_jit"]
+jit = ["boa_core/jit-extern", "boa_builtins/jit", "dep:boa_jit"]
 
 [dependencies]
 boa_builtins = { workspace = true, default-features = false }

@@ -30,7 +30,7 @@ use boa_heap::Trace;
 use boa_jit_abi::ARRAY_BUFFER_FLAG_DETACHED;
 use boa_macros::js_str;
 
-use super::{ContentType, TypedArrayKind, is_valid_integer_index};
+use super::{ContentType, TypedArrayKind};
 
 /// Exotic internal method vtable shared by all 64-byte `TypedArrayObjectCell` instances.
 pub static TYPED_ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
@@ -977,4 +977,24 @@ pub fn typed_array_set_element(
 
     // 4. Return unused.
     Ok(())
+}
+
+/// Abstract operation `IsValidIntegerIndex ( O, index )`.
+///
+/// Returns `true` if the index is valid, or `false` otherwise.
+///
+/// [spec]: https://tc39.es/ecma262/#sec-isvalidintegerindex
+pub fn is_valid_integer_index(obj: &JsObject, index: f64) -> JsResult<bool> {
+    let inner = cell_typed_array_snapshot(obj.cell_ptr()).js_expect(
+        "integer indexed exotic method should only be callable from TypedArray objects",
+    )?;
+
+    let buf = inner.viewed_array_buffer();
+    let buf = buf.as_buffer();
+
+    let Some(buf_len) = buf.bytes(Ordering::Relaxed).map(|s| s.len()) else {
+        return Ok(false);
+    };
+
+    Ok(inner.validate_index(index, buf_len).is_some())
 }

@@ -50,7 +50,9 @@ pub(crate) enum GeneratorState {
 /// `saved_values`, which is traced directly by moving GC (no `#[boa_heap(ignore)]`). Resuming
 /// appends the snapshot on top of the active `JsStack` without replacing or cloning the stack.
 #[derive(Debug, Trace)]
-pub(crate) struct GeneratorContext {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub struct GeneratorContext {
     pub(crate) saved_values: Vec<TracedValue>,
     pub(crate) call_frame: Option<CallFrame>,
 }
@@ -82,7 +84,9 @@ impl GeneratorContext {
     }
 
     /// Creates a non-destructive single-frame snapshot of the current frame (used by `await_native`).
-    pub(crate) fn snapshot_current(context: &mut Context) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn snapshot_current(context: &mut Context) -> Self {
         context.vm.frame_mut().own_handles();
         let mut frame = context.vm.frame().clone();
         let saved_values = context.vm.stack.snapshot_from(frame.fp as usize);

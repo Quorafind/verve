@@ -722,11 +722,7 @@ unsafe fn batched_copy_atomic_to_bytes(src: *const AtomicU8, dest: *mut u8, coun
 ///
 /// - Both `src` and `dest` must have at least `count` bytes to read and write,
 ///   respectively.
-pub(super) unsafe fn copy_shared_to_shared(
-    src: *const AtomicU8,
-    dest: *const AtomicU8,
-    count: usize,
-) {
+pub unsafe fn copy_shared_to_shared(src: *const AtomicU8, dest: *const AtomicU8, count: usize) {
     // SAFETY: The invariants of this operation are ensured by the caller.
     unsafe { batched_atomic_copy_forward(src, dest, count) }
 }

@@ -381,7 +381,12 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
     }
 
     let arr_val = TracedValue::clone_from_raw(RawValue::from_bits(arr_bits)).into_js_value();
-    match Array::push(&arr_val, &[val], context) {
+    match (boa_core::builtins::hooks::hooks().call_array_method)(
+        boa_core::builtins::hooks::ArrayOp::Push,
+        &arr_val,
+        &[val],
+        context,
+    ) {
         Ok(res) => {
             let traced = TracedValue::from_js_value(res);
             let bits = traced.to_bits();

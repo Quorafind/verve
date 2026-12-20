@@ -119,7 +119,9 @@ pub struct JsFunction {
 
 impl JsFunction {
     /// Creates a new `JsFunction` from an object, without checking if the object is callable.
-    pub(crate) fn from_object_unchecked(object: JsObject) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn from_object_unchecked(object: JsObject) -> Self {
         Self { inner: object }
     }
 

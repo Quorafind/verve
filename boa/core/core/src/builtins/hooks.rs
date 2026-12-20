@@ -47,6 +47,87 @@ impl fmt::Debug for FastBuiltinFns {
     }
 }
 
+/// Dispatch tag for `JsArray` prototype method forwarding into `boa_builtins::array`.
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy)]
+pub enum ArrayOp {
+    Push,
+    Pop,
+    At,
+    Shift,
+    Unshift,
+    Reverse,
+    Concat,
+    Join,
+    Fill,
+    IndexOf,
+    LastIndexOf,
+    Find,
+    Filter,
+    Map,
+    Every,
+    Some,
+    Sort,
+    Slice,
+    Values,
+    Splice {
+        start: u32,
+        delete_count: Option<u32>,
+    },
+    Reduce,
+    ReduceRight,
+    ToReversed,
+    ToSorted,
+    With,
+}
+
+/// Dispatch tag for `JsMap` prototype method forwarding into `boa_builtins::map`.
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy)]
+pub enum MapOp {
+    Entries,
+    Keys,
+    Set,
+    GetSize,
+    Delete,
+    Get,
+    Clear,
+    Has,
+    ForEach,
+    Values,
+}
+
+/// Dispatch tag for `JsSet` prototype method forwarding into `boa_builtins::set`.
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy)]
+pub enum SetOp {
+    Add,
+    Values,
+    ForEach,
+}
+
+/// Dispatch tag for `JsRegExp` prototype method forwarding into `boa_builtins::regexp`.
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy)]
+pub enum RegExpOp {
+    GetHasIndices,
+    GetGlobal,
+    GetIgnoreCase,
+    GetMultiline,
+    GetDotAll,
+    GetUnicode,
+    GetSticky,
+    GetFlags,
+    GetSource,
+    Test,
+    Exec,
+    ToString,
+}
+
 /// Static hook table linking `boa_core` to `boa_builtins`.
 #[doc(hidden)]
 #[allow(missing_docs)]
@@ -57,6 +138,10 @@ pub struct BuiltinsHooks {
     pub json_parse: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
     pub json_stringify: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
     pub date_to_iso_display: fn(f64) -> Option<String>,
+    pub call_array_method: fn(ArrayOp, &JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+    pub call_map_method: fn(MapOp, &JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+    pub call_set_method: fn(SetOp, &JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+    pub call_regexp_method: fn(RegExpOp, &JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
     pub fast_builtin_fns: FastBuiltinFns,
 }
 
@@ -88,12 +173,46 @@ pub const fn noop_hooks() -> BuiltinsHooks {
     fn date_to_iso_display(_: f64) -> Option<String> {
         None
     }
+    fn call_array_method(
+        _: ArrayOp,
+        _: &JsValue,
+        _: &[JsValue],
+        _: &mut Context,
+    ) -> JsResult<JsValue> {
+        Err(JsNativeError::error()
+            .with_message("boa_builtins not linked: Array prototype methods unavailable")
+            .into())
+    }
+    fn call_map_method(_: MapOp, _: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+        Err(JsNativeError::error()
+            .with_message("boa_builtins not linked: Map prototype methods unavailable")
+            .into())
+    }
+    fn call_set_method(_: SetOp, _: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+        Err(JsNativeError::error()
+            .with_message("boa_builtins not linked: Set prototype methods unavailable")
+            .into())
+    }
+    fn call_regexp_method(
+        _: RegExpOp,
+        _: &JsValue,
+        _: &[JsValue],
+        _: &mut Context,
+    ) -> JsResult<JsValue> {
+        Err(JsNativeError::error()
+            .with_message("boa_builtins not linked: RegExp prototype methods unavailable")
+            .into())
+    }
     BuiltinsHooks {
         init_realm,
         install_globals,
         json_parse,
         json_stringify,
         date_to_iso_display,
+        call_array_method,
+        call_map_method,
+        call_set_method,
+        call_regexp_method,
         fast_builtin_fns: FastBuiltinFns {
             math_abs: None,
             math_sqrt: None,

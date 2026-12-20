@@ -622,7 +622,10 @@ impl OrderedMap<JsValue> {
     }
 }
 
-pub(crate) struct MapLock<'a, V: MapValue + 'static>(&'a JsObject<OrderedMap<V>>)
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug)]
+pub struct MapLock<'a, V: MapValue + 'static>(&'a JsObject<OrderedMap<V>>)
 where
     V::Slot: Trace + 'static;
 
@@ -630,7 +633,9 @@ impl<'a, V: MapValue + 'static> MapLock<'a, V>
 where
     V::Slot: Trace + 'static,
 {
-    pub(crate) fn new(js_object: &'a JsObject<OrderedMap<V>>) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn new(js_object: &'a JsObject<OrderedMap<V>>) -> Self {
         js_object.borrow_mut().data_mut().lock();
         Self(js_object)
     }
@@ -642,5 +647,47 @@ where
 {
     fn drop(&mut self) {
         self.0.borrow_mut().data_mut().unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_compacts_once_tombstones_outnumber_the_entries() {
+        let mut map = OrderedMap::new();
+        for i in 0..100 {
+            map.insert(JsValue::new(i), JsValue::new(i));
+        }
+        for i in 0..60 {
+            map.remove(&JsValue::new(i));
+        }
+
+        // `full_len` counts the slots of the index map, tombstones included. The 51st deletion left the
+        // tombstones outnumbering the entries that were left, so that one dropped them; the nine after
+        // it left nine tombstones, in 49 slots for the 40 entries that remain.
+        assert_eq!(map.len(), 40);
+        assert_eq!(map.full_len(), 49);
+        assert_eq!(map.get(&JsValue::new(60)), Some(JsValue::new(60)));
+    }
+
+    /// A copy of a map is nobody's iteration: it starts unlocked, so it can compact.
+    #[test]
+    fn a_copy_of_a_locked_map_can_compact() {
+        let mut map = OrderedMap::new();
+        for i in 0..100 {
+            map.insert(JsValue::new(i), JsValue::new(i));
+        }
+        map.lock();
+
+        let mut copy = map.clone();
+        for i in 0..60 {
+            copy.remove(&JsValue::new(i));
+        }
+
+        assert_eq!(copy.len(), 40);
+        assert_eq!(copy.full_len(), 49);
+        map.unlock();
     }
 }
