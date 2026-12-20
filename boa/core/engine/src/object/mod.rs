@@ -13,7 +13,7 @@ use crate::{
     context::intrinsics::StandardConstructor,
     heap::{HeapObj, HeapVal},
     js_string,
-    native_function::{NativeFunction, NativeFunctionObject},
+    native_function::{NativeCallBehavior, NativeFunction, NativeFunctionObject},
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
     string::StaticJsStrings,
@@ -275,7 +275,7 @@ pub struct FunctionObjectBuilder<'realm> {
     realm: &'realm Realm,
     function: NativeFunction,
     constructor: Option<ConstructorKind>,
-    call_with_this: bool,
+    call_behavior: NativeCallBehavior,
     name: JsString,
     length: usize,
 }
@@ -289,7 +289,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
             realm,
             function,
             constructor: None,
-            call_with_this: false,
+            call_behavior: NativeCallBehavior::Default,
             name: js_string!(),
             length: 0,
         }
@@ -328,11 +328,11 @@ impl<'realm> FunctionObjectBuilder<'realm> {
         self
     }
 
-    /// Specify whether ordinary `[[Call]]` forwards the receiver `this` even when `constructor(true)`.
+    /// Specify how ordinary `[[Call]]` (invocation without `new`) behaves when `constructor(true)`.
     #[inline]
     #[must_use]
-    pub const fn call_with_this(mut self, yes: bool) -> Self {
-        self.call_with_this = yes;
+    pub const fn call_behavior(mut self, behavior: NativeCallBehavior) -> Self {
+        self.call_behavior = behavior;
         self
     }
 
@@ -351,7 +351,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
             f: self.function,
             name: self.name.clone(),
             constructor: self.constructor,
-            call_with_this: self.call_with_this,
+            call_behavior: self.call_behavior,
             realm: Some(self.realm.clone()),
         };
         let object = if heap.is_live(template.shape().cell_ptr()) {
@@ -842,7 +842,7 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                 f: self.function,
                 name: self.name.clone(),
                 constructor: self.kind,
-                call_with_this: false,
+                call_behavior: NativeCallBehavior::Default,
                 realm: Some(self.context.realm().clone()),
             };
             let ctor_proto = if let Some(proto) = self.custom_prototype.take() {

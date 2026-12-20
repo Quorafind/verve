@@ -256,9 +256,6 @@ struct Shared {
     module_cache: JsObject,
     /// The URL-keyed ESM graph, shared by dynamic imports and require(esm).
     esm: Rc<esm::Loader>,
-    /// The `this` a class was called on without `new` (`EventEmitter.call(this)`), from its
-    /// `apply` trap to its constructor; see `native::instance`.
-    called_on: RefCell<Option<JsValue>>,
     /// The working folder `process.cwd()` answers and `process.chdir` changes.
     cwd: RefCell<String>,
     console: RefCell<Vec<ConsoleLine>>,
@@ -513,7 +510,6 @@ impl Runtime {
             families: RefCell::new(Vec::new()),
             module_cache,
             esm,
-            called_on: RefCell::new(None),
             cwd: RefCell::new(
                 std::env::current_dir()
                     .map(|dir| dir.to_string_lossy().into_owned())

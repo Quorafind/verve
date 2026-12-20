@@ -11,9 +11,11 @@
 //!   which calls the constructor as a plain function on an object it already made. The
 //!   constructor then sets up that object and answers it, as Node's own ES5 constructors do.
 //!
-//! Boa calls a native constructor called without `new` with no `this` at all, so the class
-//! JavaScript sees is a `Proxy` of it, whose traps are native too: `construct` hands `new.target`
-//! on, and `apply` hands on the `this` the caller gave, which the constructor then sets up.
+//! Each class is a native [`boa_engine::native_function::NativeFunctionObject`] constructor using
+//! [`NativeCallBehavior`] directly — no `Proxy` wrapper or side-channel `this` handoff is needed.
+//! During `[[Construct]]` (`new` / `super()`), `context.is_native_construct()` is `true` and `this`
+//! is `new.target`; during ordinary `[[Call]]`, the engine either forwards the caller's `this`
+//! verbatim (`ForwardThis`) or rejects the call (`RejectClass` / `RejectNative`).
 //!
 //! This module is also the embedder's toolkit: the native functions, classes and objects a host
 //! defining `obsidian`, `electron` or a document's own API builds its modules out of. Every
@@ -24,7 +26,7 @@ use boa_engine::{
     builtins::promise::ResolvingFunctions,
     heap::HeapObj,
     js_string,
-    native_function::NativeFunctionPointer,
+    native_function::{NativeCallBehavior, NativeFunctionPointer},
     object::{FunctionObjectBuilder, builtins::JsArray},
     property::{Attribute, PropertyDescriptor},
 };
@@ -470,30 +472,27 @@ pub fn is_instance(value: &JsValue, prototype: &JsObject) -> bool {
         .is_some_and(|p| inherits(&p, prototype))
 }
 
-/// The object a class's constructor sets up (see the module's comment). Constructed, Boa hands
-/// it `new.target` as `this`, and the object is made on that one's prototype. Called, it is
-/// handed nothing, and the class's `apply` trap has left the caller's `this` in the runtime's
-/// state: that object is set up, unless it is nothing or the global object — then, as
-/// `Readable()` without `new` in Node, a fresh one is made.
-///
-/// Not part of the embedder's toolkit: it depends on the handshake with [`class`]'s `apply` trap,
-/// which only classes made here keep.
-pub(crate) fn instance(
-    this: &JsValue,
-    prototype: &JsObject,
-    context: &mut Context,
-) -> JsResult<JsObject> {
-    if let Some(new_target) = this.as_object() {
-        let own = new_target.get(js_string!("prototype"), context)?;
+/// The object a class's constructor sets up (see the module's comment). Constructed (`new` /
+/// `super()`), `context.is_native_construct()` is `true` and `this` is `new.target`, so the
+/// object is made on `new.target.prototype`. Called without `new` (`Transform.call(this)` /
+/// `Readable()`), `this` is the caller's receiver: if it is a non-global object, it is set up
+/// in place; otherwise a fresh instance is created on `prototype`.
+fn instance(this: &JsValue, prototype: &JsObject, context: &mut Context) -> JsResult<JsObject> {
+    if context.is_native_construct() {
+        let own = match this.as_object() {
+            Some(new_target) => new_target
+                .get(js_string!("prototype"), context)?
+                .as_object(),
+            None => None,
+        };
         let made = object(context);
         made.set_prototype_in(
-            Some(own.as_object().unwrap_or_else(|| prototype.clone())),
+            Some(own.unwrap_or_else(|| prototype.clone())),
             context.heap_mut(),
         );
         return Ok(made);
     }
-    let given = crate::shared(context).called_on.borrow_mut().take();
-    if let Some(target) = given.as_ref().and_then(JsValue::as_object) {
+    if let Some(target) = this.as_object() {
         let global = context.global_object();
         if !JsObject::equals(&target, &global) {
             return Ok(target);
@@ -502,48 +501,6 @@ pub(crate) fn instance(
     let made = object(context);
     made.set_prototype_in(Some(prototype.clone()), context.heap_mut());
     Ok(made)
-}
-
-/// A class's `apply` trap — `Class.call(self, …)` — with `[target, this, arguments]`: the
-/// constructor called with the caller's `this` left where [`instance`] finds it.
-fn class_apply(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let target = arg(args, 0);
-    let list = list_of(&arg(args, 2), context)?;
-    let previous = crate::shared(context).called_on.replace(Some(arg(args, 1)));
-    let outcome = crate::call(context, &target, &JsValue::undefined(), &list);
-    *crate::shared(context).called_on.borrow_mut() = previous;
-    outcome
-}
-
-/// The `apply` trap of a class that is only ever constructed, as an ES `class` is:
-/// `Class(…)` and `Class.call(self, …)` throw V8's `TypeError`.
-fn class_apply_refused(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let name = get(&arg(args, 0), "name", context)?;
-    Err(type_error(format!(
-        "Class constructor {} cannot be invoked without 'new'",
-        crate::print(&name)
-    )))
-}
-
-/// The same for a class a host makes native (V8 `FunctionTemplate`): a plain `Error`.
-fn native_apply_refused(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Err(JsNativeError::error()
-        .with_message("Requires constructor call")
-        .into())
-}
-
-/// A class's `construct` trap — `new Class(…)`, `super(…)` — with
-/// `[target, arguments, new.target]`.
-fn class_construct(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let target = arg(args, 0);
-    let target = target
-        .as_object()
-        .ok_or_else(|| type_error("not a class"))?;
-    let list = list_of(&arg(args, 1), context)?;
-    let new_target = arg(args, 2).as_object();
-    Ok(target
-        .construct(&list, new_target.as_ref(), context)?
-        .into())
 }
 
 /// How a class sets up an object made by, or handed to, its constructor.
@@ -624,7 +581,7 @@ impl boa_heap::Trace for InitBox {
     fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
-/// Makes a class: answers its constructor — the `Proxy` JavaScript sees — and its prototype.
+/// Makes a native class: answers its constructor and prototype (no `Proxy` wrapper).
 /// It is not made a global; see [`define_global`].
 pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, JsObject)> {
     let prototype = object(context);
@@ -635,6 +592,11 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
     if let Some(parent_prototype) = parent_prototype {
         prototype.set_prototype_in(Some(parent_prototype), context.heap_mut());
     }
+    let call_behavior = match spec.new_only {
+        None => NativeCallBehavior::ForwardThis,
+        Some(NewOnly::Class) => NativeCallBehavior::RejectClass,
+        Some(NewOnly::Native) => NativeCallBehavior::RejectNative,
+    };
     let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
         &realm,
@@ -649,6 +611,7 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
     .name(JsString::from(spec.name))
     .length(spec.length)
     .constructor(true)
+    .call_behavior(call_behavior)
     .build_in(context.heap_mut())
     .into();
     if let Some(parent) = spec.parent {
@@ -666,22 +629,13 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
         context,
     )?;
     methods(context, &constructor, spec.statics)?;
-    let class: JsObject = boa_engine::object::builtins::JsProxy::builder(constructor)
-        .apply(match spec.new_only {
-            None => class_apply,
-            Some(NewOnly::Class) => class_apply_refused,
-            Some(NewOnly::Native) => native_apply_refused,
-        })
-        .construct(class_construct)
-        .build(context)?
-        .into();
     hidden(
         &prototype,
         js_string!("constructor"),
-        class.clone(),
+        constructor.clone(),
         context,
     )?;
-    Ok((class, prototype))
+    Ok((constructor, prototype))
 }
 
 /// A native function `name` of `length` parameters that `new` can call.

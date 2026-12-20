@@ -1,6 +1,6 @@
 use crate::{
     JsObject, JsString, JsValue, NativeFunction, js_string,
-    native_function::{NativeFunctionObject, NativeFunctionPointer},
+    native_function::{NativeCallBehavior, NativeFunctionObject, NativeFunctionPointer},
     object::{
         CONSTRUCTOR, FunctionBinding, JsFunction, JsPrototype, PROTOTYPE,
         guard::PendingPropertyValue, shape::slot::SlotAttributes,
@@ -499,7 +499,7 @@ impl BuiltInCallable<'_, '_> {
                     f: NativeFunction::from_fn_ptr(self.function),
                     name: self.name.clone(),
                     constructor: None,
-                    call_with_this: false,
+                    call_behavior: NativeCallBehavior::Default,
                     realm: Some(self.realm.clone()),
                 },
                 self.length,

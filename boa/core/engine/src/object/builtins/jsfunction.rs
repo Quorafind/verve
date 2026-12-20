@@ -2,7 +2,9 @@
 use crate::js_string;
 use crate::{
     Context, JsNativeError, JsResult, JsValue, NativeFunction, TryIntoJsResult,
-    builtins::function::ConstructorKind, native_function::NativeFunctionObject, object::JsObject,
+    builtins::function::ConstructorKind,
+    native_function::{NativeCallBehavior, NativeFunctionObject},
+    object::JsObject,
     value::TryFromJs,
 };
 use std::marker::PhantomData;
@@ -138,7 +140,7 @@ impl JsFunction {
                     f: NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
                     name: js_string!(),
                     constructor: constructor.then_some(ConstructorKind::Base),
-                    call_with_this: false,
+                    call_behavior: NativeCallBehavior::Default,
                     realm: None,
                 },
                 heap,

@@ -70,6 +70,21 @@ where
     }
 }
 
+/// How ordinary `[[Call]]` (invocation without `new`) behaves on a native constructor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeCallBehavior {
+    /// Standard ECMAScript built-in constructor: `[[Call]]` passes `undefined` as `this`.
+    #[default]
+    Default,
+    /// Forward the caller's `this` argument verbatim during `[[Call]]` (for N-API callbacks and
+    /// ES5-inheritable host classes such as Node's `EventEmitter` and `Readable`).
+    ForwardThis,
+    /// Reject `[[Call]]` with V8-style `TypeError: Class constructor <name> cannot be invoked without 'new'`.
+    RejectClass,
+    /// Reject `[[Call]]` with V8/Electron-style `Error: Requires constructor call`.
+    RejectNative,
+}
+
 #[derive(Clone, Debug)]
 /// The data of an object containing a `NativeFunction`.
 pub struct NativeFunctionObject {
@@ -82,8 +97,8 @@ pub struct NativeFunctionObject {
     /// The kind of the function constructor if it is a constructor.
     pub(crate) constructor: Option<ConstructorKind>,
 
-    /// If `true`, ordinary `[[Call]]` forwards the receiver `this` even when `constructor.is_some()`.
-    pub(crate) call_with_this: bool,
+    /// How ordinary `[[Call]]` behaves when `constructor.is_some()`.
+    pub(crate) call_behavior: NativeCallBehavior,
 
     /// The [`Realm`] in which the function is defined, or `None` if the realm is uninitialized.
     pub(crate) realm: Option<Realm>,
@@ -358,7 +373,7 @@ pub(crate) fn call_native_direct(
     // vm, but we'll eventually have to combine the native stack with the vm stack.
     context.check_runtime_limits()?;
 
-    let (function, name, is_constructor, call_with_this, mut realm_to_swap) = {
+    let (function, name, is_constructor, call_behavior, mut realm_to_swap) = {
         let native = obj
             .downcast_ref::<NativeFunctionObject>()
             .expect("the object should be a native function object");
@@ -371,7 +386,7 @@ pub(crate) fn call_native_direct(
             native.f.clone(),
             native.name.clone(),
             native.constructor.is_some(),
-            native.call_with_this,
+            native.call_behavior,
             swap,
         )
     };
@@ -380,7 +395,7 @@ pub(crate) fn call_native_direct(
     context
         .vm
         .shadow_stack
-        .push_native(pc, name, native_source_info);
+        .push_native(pc, name.clone(), native_source_info);
 
     // The realm that calls, for a function of another realm to ask; none for one of its own.
     let prev_caller = match realm_to_swap {
@@ -393,8 +408,20 @@ pub(crate) fn call_native_direct(
     let prev_active = context.vm.native_active_function.replace(obj.clone());
     let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, false);
 
-    let result = if is_constructor && !call_with_this {
-        function.call(&JsValue::undefined(), args, context)
+    let result = if is_constructor {
+        match call_behavior {
+            NativeCallBehavior::Default => function.call(&JsValue::undefined(), args, context),
+            NativeCallBehavior::ForwardThis => function.call(this, args, context),
+            NativeCallBehavior::RejectClass => Err(JsNativeError::typ()
+                .with_message(format!(
+                    "Class constructor {} cannot be invoked without 'new'",
+                    name.to_std_string_escaped()
+                ))
+                .into()),
+            NativeCallBehavior::RejectNative => Err(JsNativeError::error()
+                .with_message("Requires constructor call")
+                .into()),
+        }
     } else {
         function.call(this, args, context)
     }
@@ -458,7 +485,7 @@ fn native_function_construct(
         f: function,
         name,
         constructor,
-        call_with_this: _,
+        call_behavior: _,
         realm,
     } = obj
         .downcast_ref::<NativeFunctionObject>()
@@ -534,4 +561,106 @@ fn native_function_construct(
     context.vm.stack.push(result?);
 
     Ok(CallValue::Complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Source, js_string, property::Attribute};
+
+    #[test]
+    fn native_call_behavior_forward_and_reject() {
+        let mut ctx = Context::default();
+        let realm = ctx.realm().clone();
+
+        let forward = FunctionObjectBuilder::new(
+            &realm,
+            NativeFunction::from_fn_ptr(|this, _, cx| {
+                if cx.is_native_construct() {
+                    let obj = JsObject::with_object_proto_in(
+                        cx.intrinsics().constructors().object().prototype(),
+                        cx.heap_mut(),
+                    );
+                    obj.set(js_string!("kind"), js_string!("new"), false, cx)?;
+                    return Ok(obj.into());
+                }
+                if let Some(target) = this.as_object() {
+                    target.set(js_string!("kind"), js_string!("call"), false, cx)?;
+                    return Ok(target.into());
+                }
+                Ok(js_string!("bare").into())
+            }),
+        )
+        .name(js_string!("Forward"))
+        .constructor(true)
+        .call_behavior(NativeCallBehavior::ForwardThis)
+        .build_in(ctx.heap_mut());
+
+        let reject_class = FunctionObjectBuilder::new(
+            &realm,
+            NativeFunction::from_fn_ptr(|_, _, cx| {
+                assert!(cx.is_native_construct());
+                Ok(JsObject::with_object_proto_in(
+                    cx.intrinsics().constructors().object().prototype(),
+                    cx.heap_mut(),
+                )
+                .into())
+            }),
+        )
+        .name(js_string!("OnlyClass"))
+        .constructor(true)
+        .call_behavior(NativeCallBehavior::RejectClass)
+        .build_in(ctx.heap_mut());
+
+        let reject_native = FunctionObjectBuilder::new(
+            &realm,
+            NativeFunction::from_fn_ptr(|_, _, cx| {
+                assert!(cx.is_native_construct());
+                Ok(JsObject::with_object_proto_in(
+                    cx.intrinsics().constructors().object().prototype(),
+                    cx.heap_mut(),
+                )
+                .into())
+            }),
+        )
+        .name(js_string!("OnlyNative"))
+        .constructor(true)
+        .call_behavior(NativeCallBehavior::RejectNative)
+        .build_in(ctx.heap_mut());
+
+        for (name, func) in [
+            ("Forward", forward),
+            ("OnlyClass", reject_class),
+            ("OnlyNative", reject_native),
+        ] {
+            ctx.register_global_property(
+                JsString::from(name),
+                func,
+                Attribute::WRITABLE | Attribute::CONFIGURABLE,
+            )
+            .unwrap();
+        }
+
+        let res = ctx
+            .eval(Source::from_bytes(
+                r"
+                const a = new Forward();
+                const holder = {};
+                Forward.call(holder);
+                const bare = Forward();
+                let classErr = '';
+                try { OnlyClass(); } catch (e) { classErr = e.name + ':' + e.message; }
+                let nativeErr = '';
+                try { OnlyNative.call({}); } catch (e) { nativeErr = e.name + ':' + e.message; }
+                const c = new OnlyClass();
+                const n = new OnlyNative();
+                [a.kind, holder.kind, bare, classErr, nativeErr, typeof c, typeof n].join('|')
+                ",
+            ))
+            .unwrap();
+        assert_eq!(
+            res.to_string(&mut ctx).unwrap().to_std_string_escaped(),
+            "new|call|bare|TypeError:Class constructor OnlyClass cannot be invoked without 'new'|Error:Requires constructor call|object|object"
+        );
+    }
 }

@@ -129,7 +129,7 @@ pub(crate) fn make_callback_function(
     )
     .name(JsString::from(name))
     .constructor(true)
-    .call_with_this(true)
+    .call_behavior(boa_engine::native_function::NativeCallBehavior::ForwardThis)
     .build_in(cx.heap_mut())
     .into();
     fun.define_property_or_throw(
