@@ -189,7 +189,7 @@ fn video_frames_replace_old_textures_immediately_without_leaking() {
             seq,
             width: 2,
             height: 2,
-            pixels: Arc::from([b, 0, 0, 255].repeat(4)),
+            pixels: Arc::new([b, 0, 0, 255].repeat(4)),
         });
         Arc::new(VideoFrameTable::new([(7, frame)].into()))
     };
@@ -246,7 +246,7 @@ fn a_mask_without_video_is_kept_while_frames_change_and_one_with_video_is_remade
             seq,
             width: 2,
             height: 2,
-            pixels: Arc::from([0u8, 0, 0, 255].repeat(4)),
+            pixels: Arc::new([0u8, 0, 0, 255].repeat(4)),
         });
         Arc::new(VideoFrameTable::new([(7, frame)].into()))
     };
@@ -604,4 +604,57 @@ fn modest_offscreen_bakes_stay_cached_while_scrolling_across_viewport_edges() {
         .expect("shadow edge");
     assert!(Arc::ptr_eq(&s0.image, &s1.image));
     assert_eq!(s1.y, s0.y - 60);
+}
+
+#[test]
+fn video_picture_reuses_buffer_zero_copy_when_unique_and_clones_when_shared() {
+    let raw_pixels = vec![
+        10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
+    ];
+    let orig_ptr = raw_pixels.as_ptr();
+    let unique = Arc::new(VideoFrame {
+        seq: 1,
+        width: 2,
+        height: 2,
+        pixels: Arc::new(raw_pixels),
+    });
+    let img = video_picture(unique).expect("unique video frame");
+    assert_eq!(
+        img.as_bytes(0).expect("rendered bytes").as_ptr(),
+        orig_ptr,
+        "uniquely owned video frame must transfer its pixel Vec without reallocating"
+    );
+
+    let shared = Arc::new(VideoFrame {
+        seq: 2,
+        width: 1,
+        height: 1,
+        pixels: Arc::new(vec![11, 22, 33, 255]),
+    });
+    let keep_alive = Arc::clone(&shared);
+    let shared_img = video_picture(shared).expect("shared video frame");
+    assert_eq!(
+        shared_img.as_bytes(0).expect("shared bytes"),
+        &[11, 22, 33, 255]
+    );
+    assert_eq!(keep_alive.pixels.as_slice(), &[11, 22, 33, 255]);
+}
+
+#[test]
+fn fade_alpha_lut_is_bit_exact_across_all_alpha_values() {
+    let mut pixels = Vec::with_capacity(256 * 4);
+    for a in 0u8..=255 {
+        pixels.extend_from_slice(&[10, 20, 30, a]);
+    }
+    let img = image::RgbaImage::from_raw(256, 1, pixels).expect("rgba");
+    let plain = RenderImage::new(vec![image::Frame::new(img)]);
+    for opacity in [0.0_f32, 0.25, 0.333, 0.5, 0.75, 0.99] {
+        let faded = fade(&plain, opacity).expect("faded");
+        let out = faded.as_bytes(0).expect("bytes");
+        for a in 0u8..=255 {
+            let px = &out[usize::from(a) * 4..usize::from(a) * 4 + 4];
+            assert_eq!(&px[..3], &[10, 20, 30]);
+            assert_eq!(px[3], (f32::from(a) * opacity).round() as u8);
+        }
+    }
 }

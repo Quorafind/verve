@@ -679,3 +679,61 @@ fn the_real_path_is_found_once_when_the_archive_is_opened() {
     let archive = Archive::open(&at, &options(false)).unwrap();
     assert!(archive.real_path().ends_with("app.asar"));
 }
+
+#[test]
+fn materializing_a_node_addon_extracts_sibling_shared_libraries_in_same_folder() {
+    let dir = Dir::new("sibling-libs");
+    let at = dir.at("app.asar");
+    Pack::new()
+        .file("native/addon.node", b"NODE-BIN")
+        .file("native/libvips-42.dll", b"DLL-BYTES")
+        .file("native/libvips.so.42", b"SO42-BYTES")
+        .file("native/libvips.dylib", b"DYLIB-BYTES")
+        .link("native/libvips.so", "native/libvips.so.42")
+        .file("native/readme.txt", b"IGNORED")
+        .file("native/sub/nested.dll", b"NESTED-IGNORED")
+        .file("native/helper.bin", b"PLAIN-FILE")
+        .write(&at);
+
+    let overlay = AsarOverlay::new(options(false));
+    let addon_path = overlay
+        .materialize(&at.join("native/addon.node"))
+        .expect("inside asar")
+        .expect("materialize .node");
+    assert_eq!(std::fs::read(&addon_path).expect("read .node"), b"NODE-BIN");
+    let folder = addon_path.parent().expect("extract parent dir");
+    assert_eq!(
+        std::fs::read(folder.join("libvips-42.dll")).expect("sibling dll"),
+        b"DLL-BYTES"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("libvips.so.42")).expect("sibling versioned so"),
+        b"SO42-BYTES"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("libvips.so")).expect("sibling symlinked so"),
+        b"SO42-BYTES"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("libvips.dylib")).expect("sibling dylib"),
+        b"DYLIB-BYTES"
+    );
+    assert!(!folder.join("readme.txt").exists());
+    assert!(!folder.join("sub").exists());
+
+    // Repeated materialization hits the extraction cache and returns the exact same path.
+    let cached = overlay
+        .materialize(&at.join("native/addon.node"))
+        .expect("inside asar")
+        .expect("cached .node");
+    assert_eq!(cached, addon_path);
+
+    // Non-.node files do NOT extract sibling shared libraries.
+    let plain_path = overlay
+        .materialize(&at.join("native/helper.bin"))
+        .expect("inside asar")
+        .expect("materialize plain file");
+    let plain_folder = plain_path.parent().expect("plain parent dir");
+    assert!(!plain_folder.join("libvips-42.dll").exists());
+    assert!(!plain_folder.join("libvips.so.42").exists());
+}

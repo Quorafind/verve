@@ -71,7 +71,7 @@ impl FrameGrabber {
             seq,
             width,
             height,
-            pixels: Arc::from(pixels),
+            pixels: Arc::new(pixels),
         }))
     }
 

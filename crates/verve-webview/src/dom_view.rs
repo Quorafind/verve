@@ -857,7 +857,7 @@ mod tests {
             Arc::new(verve_page::VideoFrame {
                 width: 2,
                 height: 2,
-                pixels: Arc::from(vec![0u8; 16]),
+                pixels: Arc::new(vec![0u8; 16]),
                 seq: 1,
             }),
         )]));

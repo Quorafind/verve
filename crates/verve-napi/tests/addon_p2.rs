@@ -240,6 +240,97 @@ static napi_value cleanup_order_fn(napi_env env, napi_callback_info info) {
   return arr;
 }
 
+static int g_uv_once_hits = 0;
+static void uv_once_init_cb(void) { g_uv_once_hits++; }
+
+NAPI_SYM(void*, uv_default_loop, (void))
+NAPI_SYM(void*, uv_thread_self, (void))
+NAPI_SYM(void, uv_once, (void* guard, void (*cb)(void)))
+NAPI_SYM(int, uv_cond_init, (void* cond))
+NAPI_SYM(void, uv_cond_destroy, (void* cond))
+NAPI_SYM(void, uv_cond_signal, (void* cond))
+NAPI_SYM(void, uv_cond_broadcast, (void* cond))
+NAPI_SYM(int, uv_rwlock_init, (void* rwlock))
+NAPI_SYM(void, uv_rwlock_destroy, (void* rwlock))
+NAPI_SYM(int, uv_rwlock_tryrdlock, (void* rwlock))
+NAPI_SYM(void, uv_rwlock_rdunlock, (void* rwlock))
+NAPI_SYM(int, uv_rwlock_trywrlock, (void* rwlock))
+NAPI_SYM(void, uv_rwlock_wrunlock, (void* rwlock))
+NAPI_SYM(int, uv_sem_init, (void* sem, unsigned int value))
+NAPI_SYM(void, uv_sem_destroy, (void* sem))
+NAPI_SYM(void, uv_sem_post, (void* sem))
+NAPI_SYM(int, uv_sem_trywait, (void* sem))
+NAPI_SYM(int, uv_key_create, (void* key))
+NAPI_SYM(void, uv_key_delete, (void* key))
+NAPI_SYM(void*, uv_key_get, (void* key))
+NAPI_SYM(void, uv_key_set, (void* key, void* value))
+NAPI_SYM(int, uv_timer_init, (void* loop, void* handle))
+NAPI_SYM(int, uv_timer_start, (void* handle, void (*cb)(void*), uint64_t timeout, uint64_t repeat))
+NAPI_SYM(int, uv_timer_stop, (void* handle))
+NAPI_SYM(int, uv_timer_again, (void* handle))
+NAPI_SYM(void, uv_timer_set_repeat, (void* handle, uint64_t repeat))
+NAPI_SYM(uint64_t, uv_timer_get_repeat, (const void* handle))
+NAPI_SYM(void, uv_close, (void* handle, void (*cb)(void*)))
+NAPI_SYM(int, uv_cancel, (void* req))
+
+static void dummy_timer_cb(void* handle) { (void)handle; }
+
+static napi_value test_uv_exports(napi_env env, napi_callback_info info) {
+  (void)info;
+  void* def_loop = NAPI_CALL(uv_default_loop);
+  void* self_tid = NAPI_CALL(uv_thread_self);
+  uint64_t once_guard[4] = {0, 0, 0, 0};
+  NAPI_CALL(uv_once, once_guard, uv_once_init_cb);
+  NAPI_CALL(uv_once, once_guard, uv_once_init_cb);
+
+  uint64_t cond[12] = {0};
+  uint64_t rw[12] = {0};
+  uint64_t sem[4] = {0};
+  uint64_t key[2] = {0};
+  void* timer_hdr[4] = {0, 0, 0, 0};
+
+  bool ok = def_loop != NULL && self_tid != NULL && g_uv_once_hits == 1;
+  ok = ok && NAPI_CALL(uv_cond_init, cond) == 0;
+  NAPI_CALL(uv_cond_signal, cond);
+  NAPI_CALL(uv_cond_broadcast, cond);
+  NAPI_CALL(uv_cond_destroy, cond);
+
+  ok = ok && NAPI_CALL(uv_rwlock_init, rw) == 0
+    && NAPI_CALL(uv_rwlock_tryrdlock, rw) == 0;
+  NAPI_CALL(uv_rwlock_rdunlock, rw);
+  ok = ok && NAPI_CALL(uv_rwlock_trywrlock, rw) == 0;
+  NAPI_CALL(uv_rwlock_wrunlock, rw);
+  NAPI_CALL(uv_rwlock_destroy, rw);
+
+  ok = ok && NAPI_CALL(uv_sem_init, sem, 0) == 0
+    && NAPI_CALL(uv_sem_trywait, sem) != 0;
+  NAPI_CALL(uv_sem_post, sem);
+  ok = ok && NAPI_CALL(uv_sem_trywait, sem) == 0;
+  NAPI_CALL(uv_sem_destroy, sem);
+
+  ok = ok && NAPI_CALL(uv_key_create, key) == 0 && NAPI_CALL(uv_key_get, key) == NULL;
+  NAPI_CALL(uv_key_set, key, (void*)(intptr_t)0xBEEF);
+  ok = ok && NAPI_CALL(uv_key_get, key) == (void*)(intptr_t)0xBEEF;
+  NAPI_CALL(uv_key_delete, key);
+
+  void* env_loop = NULL;
+  NAPI_CALL(napi_get_uv_event_loop, env, &env_loop);
+  ok = ok && NAPI_CALL(uv_timer_init, env_loop, timer_hdr) == 0
+    && NAPI_CALL(uv_timer_start, timer_hdr, dummy_timer_cb, 1000, 25) == 0
+    && NAPI_CALL(uv_timer_get_repeat, timer_hdr) == 25;
+  NAPI_CALL(uv_timer_set_repeat, timer_hdr, 50);
+  ok = ok && NAPI_CALL(uv_timer_get_repeat, timer_hdr) == 50
+    && NAPI_CALL(uv_timer_again, timer_hdr) == 0
+    && NAPI_CALL(uv_timer_stop, timer_hdr) == 0;
+  NAPI_CALL(uv_close, timer_hdr, NULL);
+
+  ok = ok && NAPI_CALL(uv_cancel, NULL) != 0;
+
+  napi_value res;
+  NAPI_CALL(napi_get_boolean, env, ok, &res);
+  return res;
+}
+
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   // Register sync hooks (1, 2, 3), remove 2, plus async hook 10 -> LIFO order: 10, 3, 1.
   NAPI_CALL(napi_add_env_cleanup_hook, env, sync_hook, (void*)(intptr_t)1);
@@ -253,6 +344,7 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     { "runTsfn", NULL, run_tsfn, NULL, NULL, NULL, napi_default_method, NULL },
     { "testBoundedQueueFull", NULL, test_bounded_queue_full, NULL, NULL, NULL, napi_default_method, NULL },
     { "testMiscP2", NULL, test_misc_p2, NULL, NULL, NULL, napi_default_method, NULL },
+    { "testUvExports", NULL, test_uv_exports, NULL, NULL, NULL, napi_default_method, NULL },
     { "tsfnFinalizedCount", NULL, tsfn_finalized_count, NULL, NULL, NULL, napi_default_method, NULL },
     { "cleanupOrder", NULL, cleanup_order_fn, NULL, NULL, NULL, napi_default_method, NULL },
   };
@@ -380,8 +472,9 @@ fn p2_async_work_tsfn_scopes_and_cleanup_hooks() {
 
     let mut context = load_into_global(&state, &addon_path, "p2");
 
-    // 1. Misc P2: async_init, callback_scope, make_callback, external_memory, get_uv_event_loop
+    // 1. Misc P2: async_init, callback_scope, make_callback, external_memory, get_uv_event_loop, uv_* exports
     assert_eq!(eval_str(&mut context, "p2.testMiscP2(() => 123)"), "true");
+    assert_eq!(eval_str(&mut context, "p2.testUvExports()"), "true");
     assert_eq!(
         eval_str(&mut context, "p2.testBoundedQueueFull(() => {})"),
         "true"

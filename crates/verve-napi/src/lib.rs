@@ -15,6 +15,7 @@ mod objects_ext;
 pub mod sys;
 mod tsfn;
 mod uv_shim;
+mod uv_sync;
 mod v10;
 mod values;
 
@@ -513,6 +514,7 @@ fn force_link_p3() {
 
 fn force_link_uv() {
     let table: &[*const c_void] = &[
+        uv_shim::uv_default_loop as *const c_void,
         uv_shim::uv_async_init as *const c_void,
         uv_shim::uv_async_send as *const c_void,
         uv_shim::uv_check_init as *const c_void,
@@ -521,19 +523,51 @@ fn force_link_uv() {
         uv_shim::uv_idle_init as *const c_void,
         uv_shim::uv_idle_start as *const c_void,
         uv_shim::uv_idle_stop as *const c_void,
+        uv_shim::uv_timer_init as *const c_void,
+        uv_shim::uv_timer_start as *const c_void,
+        uv_shim::uv_timer_stop as *const c_void,
+        uv_shim::uv_timer_again as *const c_void,
+        uv_shim::uv_timer_set_repeat as *const c_void,
+        uv_shim::uv_timer_get_repeat as *const c_void,
         uv_shim::uv_close as *const c_void,
         uv_shim::uv_ref as *const c_void,
         uv_shim::uv_unref as *const c_void,
         uv_shim::uv_is_closing as *const c_void,
         uv_shim::uv_is_active as *const c_void,
         uv_shim::uv_queue_work as *const c_void,
+        uv_shim::uv_cancel as *const c_void,
         uv_shim::uv_mutex_init as *const c_void,
         uv_shim::uv_mutex_lock as *const c_void,
         uv_shim::uv_mutex_trylock as *const c_void,
         uv_shim::uv_mutex_unlock as *const c_void,
         uv_shim::uv_mutex_destroy as *const c_void,
+        uv_shim::uv_cond_init as *const c_void,
+        uv_shim::uv_cond_destroy as *const c_void,
+        uv_shim::uv_cond_signal as *const c_void,
+        uv_shim::uv_cond_broadcast as *const c_void,
+        uv_shim::uv_cond_wait as *const c_void,
+        uv_shim::uv_cond_timedwait as *const c_void,
+        uv_shim::uv_rwlock_init as *const c_void,
+        uv_shim::uv_rwlock_destroy as *const c_void,
+        uv_shim::uv_rwlock_rdlock as *const c_void,
+        uv_shim::uv_rwlock_tryrdlock as *const c_void,
+        uv_shim::uv_rwlock_rdunlock as *const c_void,
+        uv_shim::uv_rwlock_wrlock as *const c_void,
+        uv_shim::uv_rwlock_trywrlock as *const c_void,
+        uv_shim::uv_rwlock_wrunlock as *const c_void,
+        uv_shim::uv_sem_init as *const c_void,
+        uv_shim::uv_sem_destroy as *const c_void,
+        uv_shim::uv_sem_post as *const c_void,
+        uv_shim::uv_sem_wait as *const c_void,
+        uv_shim::uv_sem_trywait as *const c_void,
+        uv_shim::uv_key_create as *const c_void,
+        uv_shim::uv_key_delete as *const c_void,
+        uv_shim::uv_key_get as *const c_void,
+        uv_shim::uv_key_set as *const c_void,
+        uv_shim::uv_once as *const c_void,
         uv_shim::uv_thread_create as *const c_void,
         uv_shim::uv_thread_join as *const c_void,
+        uv_shim::uv_thread_self as *const c_void,
         uv_shim::uv_sleep as *const c_void,
         uv_shim::uv_hrtime as *const c_void,
         uv_shim::uv_now as *const c_void,

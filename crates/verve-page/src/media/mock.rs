@@ -699,7 +699,7 @@ fn make_solid_frame(seq: u64, width: u32, height: u32, bgra: [u8; 4]) -> Arc<Vid
         seq,
         width,
         height,
-        pixels: Arc::from(pixels),
+        pixels: Arc::new(pixels),
     })
 }
 

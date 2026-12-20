@@ -323,7 +323,7 @@ fn a_video_frame_is_drawn_from_video_table_without_changing_the_list() {
             seq,
             width: 2,
             height: 2,
-            pixels: Arc::from(bgra.repeat(4)),
+            pixels: Arc::new(bgra.repeat(4)),
         });
         VideoFrameTable::new([(42, frame)].into())
     };
@@ -726,7 +726,7 @@ fn render_with_videos_paints_video_frame_bgra_into_rgba_pixmap() {
         std::sync::Arc::new(verve_page::VideoFrame {
             width: 1,
             height: 1,
-            pixels: std::sync::Arc::from(vec![0u8, 255, 0, 255]),
+            pixels: std::sync::Arc::new(vec![0u8, 255, 0, 255]),
             seq: 1,
         }),
     )]));

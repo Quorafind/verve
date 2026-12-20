@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 use verve::encoding::hex;
+use verve::vfs::Kind;
 
-use super::archive::{Archive, Entry, Resolved};
+use super::archive::{Archive, AsarError, Entry, Resolved};
 
 /// How many names are tried for the folder before giving up: each is a fresh 64-bit draw.
 const ATTEMPTS: usize = 8;
@@ -113,18 +114,94 @@ fn private_dir(path: &Path) -> io::Result<()> {
 
 fn write_file(root: &Path, archive: &Archive, found: &Resolved<'_>) -> io::Result<PathBuf> {
     let bytes = archive.read_found(found)?;
+    let name = found.path.rsplit('/').next().unwrap_or(&found.path);
+    if !is_safe_file_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe entry file name",
+        ));
+    }
     let origin = format!("{}\0{}", archive.path().display(), found.path);
     let folder = root.join(&hex(&Sha256::digest(origin))[..16]);
     private_dir(&folder)?;
-    let name = found.path.rsplit('/').next().unwrap_or(&found.path);
     let path = folder.join(name);
     let executable = matches!(found.entry, Entry::File(file) if file.executable);
-    let written = create_new(&path, executable).and_then(|mut file| file.write_all(&bytes));
+    let written = create_new(&path, executable)
+        .and_then(|mut file| file.write_all(&bytes))
+        .and_then(|()| {
+            if is_native_addon(name) {
+                extract_sibling_libs(&folder, archive, found, name)?;
+            }
+            Ok(())
+        });
     if let Err(error) = written {
         let _ = std::fs::remove_dir_all(&folder);
         return Err(error);
     }
     Ok(path)
+}
+
+/// Extracts sibling shared libraries (`.dll`, `.so`, `.so.*`, `.dylib`) from the same archive
+/// directory alongside a materialized `.node` addon so OS dynamic loaders (`LoadLibraryExW` /
+/// `dlopen`) resolve co-located dependencies (e.g. `libvips`) by their original file names.
+fn extract_sibling_libs(
+    folder: &Path,
+    archive: &Archive,
+    found: &Resolved<'_>,
+    primary_name: &str,
+) -> io::Result<()> {
+    let parent_dir = found.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let entries = archive.list(parent_dir)?;
+    for (sib_name, kind) in entries {
+        if sib_name == primary_name || kind == Kind::Dir || !is_sibling_shared_lib(&sib_name) {
+            continue;
+        }
+        let sib_inner = if parent_dir.is_empty() {
+            sib_name.clone()
+        } else {
+            format!("{parent_dir}/{sib_name}")
+        };
+        let sib_found = match archive.resolve(&sib_inner, true) {
+            Ok(resolved) => resolved,
+            Err(err) if AsarError::of(&err).is_some_and(AsarError::is_integrity) => {
+                return Err(err);
+            }
+            Err(_) => continue,
+        };
+        let Entry::File(file) = sib_found.entry else {
+            continue;
+        };
+        let bytes = archive.read_found(&sib_found)?;
+        let sib_path = folder.join(&sib_name);
+        create_new(&sib_path, file.executable).and_then(|mut f| f.write_all(&bytes))?;
+    }
+    Ok(())
+}
+
+/// Guards against path traversal or drive-qualified names when joining onto the extraction folder.
+fn is_safe_file_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0', ':'])
+}
+
+/// Whether `name` is a Node-API / V8 native addon binary (`.node`).
+fn is_native_addon(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
+}
+
+/// Whether `name` is a safe sibling shared library name (`.dll`, `.dylib`, `.so`, or `.so.*`).
+fn is_sibling_shared_lib(name: &str) -> bool {
+    if !is_safe_file_name(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".dll") || lower.ends_with(".dylib") || lower.ends_with(".so") {
+        return true;
+    }
+    lower
+        .split_once(".so.")
+        .is_some_and(|(stem, rest)| !stem.is_empty() && !rest.is_empty())
 }
 
 /// A file that must not exist yet — so no link is followed — private to this user.
@@ -168,5 +245,29 @@ mod tests {
         );
         assert_ne!(a, b);
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn sibling_shared_lib_filter_matches_expected_extensions_and_rejects_traversal() {
+        assert!(is_native_addon("sharp.node"));
+        assert!(is_native_addon("ADDON.NODE"));
+        assert!(!is_native_addon("libvips.dll"));
+
+        assert!(is_sibling_shared_lib("libvips-42.dll"));
+        assert!(is_sibling_shared_lib("VCRUNTIME.DLL"));
+        assert!(is_sibling_shared_lib("libvips.dylib"));
+        assert!(is_sibling_shared_lib("libvips.so"));
+        assert!(is_sibling_shared_lib("libvips.so.42"));
+        assert!(is_sibling_shared_lib("libfoo.so.1.2.3"));
+
+        assert!(!is_sibling_shared_lib("addon.node"));
+        assert!(!is_sibling_shared_lib("index.js"));
+        assert!(!is_sibling_shared_lib(".so.42"));
+        assert!(!is_sibling_shared_lib("libfoo.so."));
+        assert!(!is_sibling_shared_lib("../evil.dll"));
+        assert!(!is_sibling_shared_lib("sub/lib.so"));
+        assert!(!is_sibling_shared_lib("sub\\lib.dll"));
+        assert!(!is_sibling_shared_lib("C:evil.dll"));
+        assert!(!is_sibling_shared_lib(".."));
     }
 }

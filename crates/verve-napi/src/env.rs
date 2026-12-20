@@ -229,6 +229,7 @@ pub struct NapiEnv {
     pub(crate) callback_scopes: RefCell<Vec<CallbackScopeEntry>>,
     pub(crate) next_callback_scope_id: Cell<usize>,
     pub(crate) tsfn_js: RefCell<HashMap<usize, Option<JsValue>>>,
+    pub(crate) tsfn_resources: RefCell<HashMap<usize, (u64, JsObject)>>,
     pub(crate) finalizers: RefCell<Vec<PendingFinalizer>>,
     /// The collector's count of collections when the weak tables were last swept: an object can
     /// only have died in a collection since, so a turn with none skips the sweep.
@@ -294,6 +295,7 @@ impl NapiEnv {
             callback_scopes: RefCell::new(Vec::new()),
             next_callback_scope_id: Cell::new(1),
             tsfn_js: RefCell::new(HashMap::new()),
+            tsfn_resources: RefCell::new(HashMap::new()),
             finalizers: RefCell::new(Vec::new()),
             swept_at: Cell::new(boa_engine::heap::collection_epoch() as usize),
             next_finalizer_id: Cell::new(1),
@@ -849,6 +851,7 @@ impl NapiEnv {
         self.pending_async_destroys.borrow_mut().clear();
         self.callback_scopes.borrow_mut().clear();
         self.tsfn_js.borrow_mut().clear();
+        self.tsfn_resources.borrow_mut().clear();
         self.handles.borrow_mut().clear();
         self.top.set(0);
         self.release_reported_external_memory();

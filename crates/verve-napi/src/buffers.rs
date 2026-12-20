@@ -2,9 +2,12 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::Ordering;
 
 use boa_engine::builtins::typed_array::TypedArrayKind;
-use boa_engine::object::builtins::{JsArray, JsArrayBuffer, JsDataView, JsTypedArray};
+use boa_engine::object::builtins::{
+    JsArray, JsArrayBuffer, JsDataView, JsSharedArrayBuffer, JsTypedArray,
+};
 use boa_engine::{Context, JsObject, JsValue};
 
 use crate::env::{
@@ -99,6 +102,29 @@ fn ab_raw_ptr_len(ab: &JsArrayBuffer) -> (*mut c_void, usize) {
         }
         None => (null_mut(), 0),
     }
+}
+
+fn sab_raw_ptr_len(sab: &JsSharedArrayBuffer) -> (*mut c_void, usize) {
+    let borrowed = sab.borrow();
+    let data = borrowed.data();
+    let len = data.len(Ordering::SeqCst);
+    let ptr = if len == 0 {
+        null_mut()
+    } else {
+        // `SharedArrayBuffer` stores `AlignedBox<[AtomicU8]>` which is layout-identical to `[u8]`
+        // and never detaches or reallocates even when growable.
+        data.as_ptr().cast_mut().cast::<c_void>()
+    };
+    (ptr, len)
+}
+
+fn backing_raw_ptr_len(obj: JsObject) -> Option<(*mut c_void, usize)> {
+    if let Ok(ab) = JsArrayBuffer::from_object(obj.clone()) {
+        return Some(ab_raw_ptr_len(&ab));
+    }
+    JsSharedArrayBuffer::from_object(obj)
+        .ok()
+        .map(|sab| sab_raw_ptr_len(&sab))
 }
 
 #[unsafe(no_mangle)]
@@ -249,6 +275,10 @@ fn typed_array_ctor(kind: napi_typedarray_type, cx: &Context) -> Option<JsObject
         sys::napi_float64_array => ctors.typed_float64_array().constructor(),
         sys::napi_bigint64_array => ctors.typed_bigint64_array().constructor(),
         sys::napi_biguint64_array => ctors.typed_biguint64_array().constructor(),
+        // `boa_engine` gates `Float16Array` behind its optional `float16` feature, which Verve's
+        // workspace dependency disables. Return `None` so `napi_create_typedarray` cleanly yields
+        // `napi_invalid_arg` without panicking.
+        sys::napi_float16_array => return None,
         _ => return None,
     };
     Some(ctor)
@@ -314,14 +344,13 @@ fn buffer_ptr_at_offset(buf_val: &JsValue, offset: usize) -> *mut c_void {
     let Some(obj) = buf_val.as_object() else {
         return null_mut();
     };
-    let Ok(ab) = JsArrayBuffer::from_object(obj) else {
+    let Some((base, len)) = backing_raw_ptr_len(obj) else {
         return null_mut();
     };
-    let (base, len) = ab_raw_ptr_len(&ab);
     if base.is_null() || offset > len {
         return null_mut();
     }
-    // SAFETY: `offset <= len` within the live ArrayBuffer allocation.
+    // SAFETY: `offset <= len` within the live ArrayBuffer or SharedArrayBuffer allocation.
     unsafe { base.cast::<u8>().add(offset).cast::<c_void>() }
 }
 
@@ -432,14 +461,25 @@ pub unsafe extern "C" fn napi_get_dataview_info(
 
 fn extract_buffer_ptr_len(val: &JsValue, cx: &mut Context) -> Option<(*mut c_void, usize)> {
     let obj = val.as_object()?;
-    let ta = JsTypedArray::from_object(obj).ok()?;
-    let len = ta.byte_length(cx).ok()?;
-    let offset = ta.byte_offset(cx).ok()?;
-    let ab_val = ta.buffer(cx).ok()?;
+    let (len, offset, buf_val) = if let Ok(ta) = JsTypedArray::from_object(obj.clone()) {
+        (
+            ta.byte_length(cx).ok()?,
+            ta.byte_offset(cx).ok()?,
+            ta.buffer(cx).ok()?,
+        )
+    } else if let Ok(dv) = JsDataView::from_object(obj) {
+        (
+            dv.byte_length(cx).ok()? as usize,
+            dv.byte_offset(cx).ok()? as usize,
+            dv.buffer(cx).ok()?,
+        )
+    } else {
+        return None;
+    };
     let ptr = if len == 0 {
         null_mut()
     } else {
-        buffer_ptr_at_offset(&ab_val, offset)
+        buffer_ptr_at_offset(&buf_val, offset)
     };
     Some((ptr, len))
 }
@@ -609,4 +649,196 @@ pub unsafe extern "C" fn napi_get_buffer_info(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use boa_engine::Source;
+
+    use crate::HostCallbacks;
+    use crate::sys::{napi_float16_array, napi_ok};
+
+    fn make_env() -> (Box<NapiEnv>, Context) {
+        let host = Arc::new(HostCallbacks {
+            wake: Arc::new(|| {}),
+            report_exception: |_cx, _val| {},
+            make_buffer: |cx, bytes| {
+                let arr = boa_engine::object::builtins::JsUint8Array::from_iter(bytes, cx)?;
+                Ok(arr.into())
+            },
+            make_buffer_from_ab: |cx, ab| {
+                let arr = boa_engine::object::builtins::JsUint8Array::from_array_buffer(ab, cx)?;
+                Ok(arr.into())
+            },
+            is_buffer: |val, _cx| {
+                val.as_object()
+                    .and_then(|o| JsTypedArray::from_object(o).ok())
+                    .is_some_and(|ta| ta.kind() == Some(TypedArrayKind::Uint8))
+            },
+        });
+        let env = Box::new(NapiEnv::new(
+            "buffers-test".to_owned(),
+            crate::sys::NAPI_VERSION as i32,
+            host,
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        (env, Context::default())
+    }
+
+    #[test]
+    fn shared_arraybuffer_typedarray_and_dataview_expose_backing_store() {
+        let (env, mut cx) = make_env();
+        let ta_val = cx
+            .eval(Source::from_bytes(
+                "globalThis.__sab = new SharedArrayBuffer(16); \
+                 const u8 = new Uint8Array(globalThis.__sab); \
+                 for (let i = 0; i < 16; i++) u8[i] = i + 1; \
+                 new Uint8Array(globalThis.__sab, 4, 8)",
+            ))
+            .expect("eval sab typedarray");
+        let dv_val = cx
+            .eval(Source::from_bytes("new DataView(globalThis.__sab, 6, 6)"))
+            .expect("eval sab dataview");
+        let sab_val = cx
+            .eval(Source::from_bytes("globalThis.__sab"))
+            .expect("eval sab");
+
+        let env_ptr = std::ptr::from_ref(&*env).cast_mut();
+        env.enter_context(&mut cx, |e| {
+            let (ta_h, dv_h, sab_h) = (
+                e.alloc_value(ta_val),
+                e.alloc_value(dv_val),
+                e.alloc_value(sab_val),
+            );
+            let mut is_ab = true;
+            // SAFETY: valid env and stack out-pointer.
+            let st_ab = unsafe { napi_is_arraybuffer(env_ptr, sab_h, &mut is_ab) };
+            assert_eq!(st_ab, napi_ok);
+            assert!(!is_ab);
+
+            let (mut kind, mut len, mut offset) = (-1, 0usize, 0usize);
+            let (mut data, mut backing) = (null_mut(), null_mut());
+            // SAFETY: valid env and stack out-pointers.
+            let st_ta = unsafe {
+                napi_get_typedarray_info(
+                    env_ptr,
+                    ta_h,
+                    &mut kind,
+                    &mut len,
+                    &mut data,
+                    &mut backing,
+                    &mut offset,
+                )
+            };
+            assert_eq!(
+                (st_ta, kind, len, offset),
+                (napi_ok, napi_uint8_array, 8, 4)
+            );
+            assert!(!data.is_null() && !backing.is_null());
+            // SAFETY: `data` points to bytes [4..12] of the live 16-byte SharedArrayBuffer.
+            let slice = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) };
+            assert_eq!(slice, &[5, 6, 7, 8, 9, 10, 11, 12]);
+            slice[0] = 0xAA;
+
+            let (mut dv_len, mut dv_off, mut dv_data) = (0usize, 0usize, null_mut());
+            // SAFETY: valid env and stack out-pointers.
+            let st_dv = unsafe {
+                napi_get_dataview_info(
+                    env_ptr,
+                    dv_h,
+                    &mut dv_len,
+                    &mut dv_data,
+                    null_mut(),
+                    &mut dv_off,
+                )
+            };
+            assert_eq!((st_dv, dv_len, dv_off), (napi_ok, 6, 6));
+            assert!(!dv_data.is_null());
+            // SAFETY: `dv_data` points to bytes [6..12] of the live 16-byte SharedArrayBuffer.
+            let dv_slice = unsafe { std::slice::from_raw_parts_mut(dv_data.cast::<u8>(), dv_len) };
+            assert_eq!(dv_slice, &[7, 8, 9, 10, 11, 12]);
+            dv_slice[1] = 0xBB;
+        });
+
+        let observed = cx
+            .eval(Source::from_bytes(
+                "const v = new Uint8Array(globalThis.__sab); `${v[4].toString(16)}|${v[7].toString(16)}`",
+            ))
+            .expect("read back sab")
+            .to_string(&mut cx)
+            .expect("to_string")
+            .to_std_string_escaped();
+        assert_eq!(observed, "aa|bb");
+    }
+
+    #[test]
+    fn shared_arraybuffer_buffer_info_handles_views_and_zero_length() {
+        let (env, mut cx) = make_env();
+        let ta_val = cx
+            .eval(Source::from_bytes(
+                "globalThis.__sab2 = new SharedArrayBuffer(16); \
+                 new Uint8Array(globalThis.__sab2, 4, 8)",
+            ))
+            .expect("eval sab ta");
+        let dv_val = cx
+            .eval(Source::from_bytes("new DataView(globalThis.__sab2, 6, 6)"))
+            .expect("eval sab dv");
+        let empty_ta = cx
+            .eval(Source::from_bytes(
+                "new Uint8Array(new SharedArrayBuffer(0))",
+            ))
+            .expect("eval empty sab view");
+
+        let env_ptr = std::ptr::from_ref(&*env).cast_mut();
+        env.enter_context(&mut cx, |e| {
+            let (ta_h, dv_h, empty_h) = (
+                e.alloc_value(ta_val),
+                e.alloc_value(dv_val),
+                e.alloc_value(empty_ta),
+            );
+            let (mut ta_ptr, mut ta_len) = (null_mut(), 0usize);
+            // SAFETY: valid env and stack out-pointers.
+            let st1 = unsafe { napi_get_buffer_info(env_ptr, ta_h, &mut ta_ptr, &mut ta_len) };
+            assert_eq!((st1, ta_len), (napi_ok, 8));
+            assert!(!ta_ptr.is_null());
+
+            let (mut dv_ptr, mut dv_len) = (null_mut(), 0usize);
+            // SAFETY: valid env and stack out-pointers.
+            let st2 = unsafe { napi_get_buffer_info(env_ptr, dv_h, &mut dv_ptr, &mut dv_len) };
+            assert_eq!((st2, dv_len), (napi_ok, 6));
+            // SAFETY: both views share the same 16-byte SAB at offsets 4 and 6.
+            assert_eq!(dv_ptr, unsafe { ta_ptr.cast::<u8>().add(2).cast() });
+
+            let (mut empty_ptr, mut empty_len) = (std::ptr::dangling_mut(), 99usize);
+            // SAFETY: valid env and stack out-pointers.
+            let st3 =
+                unsafe { napi_get_buffer_info(env_ptr, empty_h, &mut empty_ptr, &mut empty_len) };
+            assert_eq!((st3, empty_len), (napi_ok, 0));
+            assert!(empty_ptr.is_null());
+        });
+    }
+
+    #[test]
+    fn float16_typedarray_returns_invalid_arg_cleanly_when_engine_feature_disabled() {
+        let (env, mut cx) = make_env();
+        let env_ptr = std::ptr::from_ref(&*env).cast_mut();
+        env.enter_context(&mut cx, |_e| {
+            let mut ab: napi_value = null_mut();
+            // SAFETY: valid env and stack out-pointer.
+            let st_ab = unsafe { napi_create_arraybuffer(env_ptr, 8, null_mut(), &mut ab) };
+            assert_eq!(st_ab, napi_ok);
+            let mut ta: napi_value = null_mut();
+            // SAFETY: valid env and stack out-pointer.
+            let status =
+                unsafe { napi_create_typedarray(env_ptr, napi_float16_array, 4, ab, 0, &mut ta) };
+            assert_eq!(status, napi_invalid_arg);
+            assert!(ta.is_null());
+            assert!(!env.has_pending_exception());
+        });
+    }
 }

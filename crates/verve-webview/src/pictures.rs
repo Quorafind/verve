@@ -711,30 +711,27 @@ impl Pictures {
 
     /// Returns the GPU sprite image for the latest video frame of `node` at `opacity`.
     pub(crate) fn video(&mut self, node: NodeId, opacity: f32) -> Option<Arc<RenderImage>> {
-        let frame = Arc::clone(self.videos.get(node)?);
-        let stale = self
-            .by_video
-            .get(&node)
-            .is_some_and(|(seen_seq, _)| *seen_seq != frame.seq);
-        if stale && let Some((_, mut old)) = self.by_video.remove(&node) {
+        let seq = self.videos.get(node)?.seq;
+        if let Some((seen_seq, picture)) = self.by_video.get_mut(&node)
+            && *seen_seq == seq
+        {
+            return shown(picture, opacity, &mut self.retired);
+        }
+        if let Some((_, mut old)) = self.by_video.remove(&node) {
             old.give_up(&mut self.retired);
         }
-        let entry = match self.by_video.entry(node) {
-            Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => {
-                let plain = Arc::new(video_picture(&frame)?);
-                slot.insert((
-                    frame.seq,
-                    Picture {
-                        plain,
-                        faded: None,
-                        drawn: false,
-                        idle: 0,
-                    },
-                ))
-            }
-        };
-        shown(&mut entry.1, opacity, &mut self.retired)
+        let frame = Arc::clone(self.videos.get(node)?);
+        let plain = Arc::new(video_picture(frame)?);
+        let (_, picture) = self.by_video.entry(node).or_insert((
+            seq,
+            Picture {
+                plain,
+                faded: None,
+                drawn: false,
+                idle: 0,
+            },
+        ));
+        shown(picture, opacity, &mut self.retired)
     }
 
     /// The picture under `key` (at animation frame `frame`) for a place `pixels` wide and high (in
@@ -800,17 +797,20 @@ impl Pictures {
         frame: usize,
         opacity: f32,
     ) -> Option<Arc<RenderImage>> {
-        let frames = Arc::clone(self.table.get(key)?);
-        let frame_count = frames.frames.len();
+        let frames_ref = self.table.get(key)?;
+        let frame_count = frames_ref.frames.len();
         if frame_count == 0 {
             return None;
         }
         let frame_idx = frame.min(frame_count - 1);
-        let stale = self
-            .by_page
-            .get(&key)
-            .is_some_and(|seen| !Arc::ptr_eq(&seen.frames, &frames) || seen.frame != frame_idx);
-        if stale && let Some(mut old) = self.by_page.remove(&key) {
+        if let Some(seen) = self.by_page.get_mut(&key)
+            && Arc::ptr_eq(&seen.frames, frames_ref)
+            && seen.frame == frame_idx
+        {
+            return shown(&mut seen.picture, opacity, &mut self.retired);
+        }
+        let frames = Arc::clone(frames_ref);
+        if let Some(mut old) = self.by_page.remove(&key) {
             old.picture.give_up(&mut self.retired);
         }
         // A canvas that has a newer surface lets go of the older one at once: nothing draws it
@@ -828,30 +828,25 @@ impl Pictures {
                 }
             }
         }
-        let entry = match self.by_page.entry(key) {
-            Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => {
-                let t0 = crate::img_diag::enabled().then(std::time::Instant::now);
-                let plain = Arc::new(page_picture(&frames, frame_idx)?);
-                if let Some(t) = t0 {
-                    let ms = t.elapsed().as_secs_f64() * 1000.0;
-                    crate::img_diag::with_mut(|d| {
-                        d.img_new_n += 1;
-                        d.img_new_ms += ms;
-                    });
-                }
-                slot.insert(PagePicture {
-                    frames,
-                    frame: frame_idx,
-                    picture: Picture {
-                        plain,
-                        faded: None,
-                        drawn: false,
-                        idle: 0,
-                    },
-                })
-            }
-        };
+        let t0 = crate::img_diag::enabled().then(std::time::Instant::now);
+        let plain = Arc::new(page_picture(&frames, frame_idx)?);
+        if let Some(t) = t0 {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            crate::img_diag::with_mut(|d| {
+                d.img_new_n += 1;
+                d.img_new_ms += ms;
+            });
+        }
+        let entry = self.by_page.entry(key).or_insert(PagePicture {
+            frames,
+            frame: frame_idx,
+            picture: Picture {
+                plain,
+                faded: None,
+                drawn: false,
+                idle: 0,
+            },
+        });
         shown(&mut entry.picture, opacity, &mut self.retired)
     }
 
@@ -1190,8 +1185,17 @@ fn page_picture(frames: &ImageFrames, frame_idx: usize) -> Option<RenderImage> {
 }
 
 /// Converts a single decoded straight-alpha BGRA video frame into a GPUI sprite image.
-fn video_picture(frame: &VideoFrame) -> Option<RenderImage> {
-    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.to_vec())?;
+///
+/// Moves the pixel `Vec<u8>` directly into `image::RgbaImage` without copying when both the
+/// `VideoFrame` and its pixel buffer are uniquely owned; falls back to cloning when shared with
+/// the media backend or an offscreen effect snapshot.
+fn video_picture(frame: Arc<VideoFrame>) -> Option<RenderImage> {
+    let (width, height) = (frame.width, frame.height);
+    let bytes = match Arc::try_unwrap(frame) {
+        Ok(owned) => Arc::try_unwrap(owned.pixels).unwrap_or_else(|shared| (*shared).clone()),
+        Err(shared) => (*shared.pixels).clone(),
+    };
+    let image = image::RgbaImage::from_raw(width, height, bytes)?;
     Some(RenderImage::new(vec![image::Frame::new(image)]))
 }
 
@@ -1210,12 +1214,14 @@ fn draw(spec: &RasterSpec, scale: f32) -> Option<RenderImage> {
 
 /// A copy of `plain` that shows through at `opacity`: only the alpha channel changes.
 fn fade(plain: &RenderImage, opacity: f32) -> Option<RenderImage> {
-    let mut faded = Vec::new();
-    for at in 0..plain.frame_count() {
+    let lut: [u8; 256] = std::array::from_fn(|alpha| (alpha as f32 * opacity).round() as u8);
+    let count = plain.frame_count();
+    let mut faded = Vec::with_capacity(count);
+    for at in 0..count {
         let size = plain.size(at);
         let mut bytes = plain.as_bytes(at)?.to_vec();
         for pixel in bytes.chunks_exact_mut(4) {
-            pixel[3] = (f32::from(pixel[3]) * opacity).round() as u8;
+            pixel[3] = lut[usize::from(pixel[3])];
         }
         let image = image::RgbaImage::from_raw(
             u32::try_from(size.width.0).ok()?,

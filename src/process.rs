@@ -44,8 +44,10 @@ pub const ELECTRON_VERSION: &str = "39.2.0";
 /// `process.versions.chrome`: the Chromium that Electron release is built on.
 pub const CHROME_VERSION: &str = "142.0.7444.59";
 /// `process.versions.modules`, Node's `NODE_MODULE_VERSION`: the ABI a native addon is built
-/// for. Electron 39 reports 140 (observed on 39.8.10; Node 22 proper is 127).
+/// for in Electron 39 (observed on 39.8.10).
 pub const MODULES_VERSION: &str = "140";
+/// `process.versions.modules` in standalone Node 22 (`verve run`) mode (`NODE_MODULE_VERSION`).
+pub const NODE_MODULES_VERSION: &str = "127";
 const V8_VERSION: &str = "14.2.231.17-electron.0";
 
 /// What a realm's `process` is: the process an embedder is building — Electron's main process,
@@ -726,11 +728,16 @@ pub(crate) fn versions_list(electron_fields: bool) -> Vec<(&'static str, &'stati
         list.push(("electron", ELECTRON_VERSION));
         list.push(("chrome", CHROME_VERSION));
     }
+    let modules_version = if electron_fields {
+        MODULES_VERSION
+    } else {
+        NODE_MODULES_VERSION
+    };
     list.extend_from_slice(&[
         ("v8", V8_VERSION),
         ("uv", "1.51.0"),
         ("zlib", "1.3.0.1-motley"),
-        ("modules", MODULES_VERSION),
+        ("modules", modules_version),
         ("napi", "10"),
         ("openssl", "0.0.0"),
         ("unicode", "16.0"),
@@ -1393,4 +1400,36 @@ pub(crate) fn unhandled_rejection(context: &mut Context, reason: JsValue) {
         error
     };
     uncaught(context, &error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_modules_distinguishes_node_cli_and_electron_modes() {
+        let node_versions = versions_list(false);
+        assert!(node_versions.contains(&("modules", "127")));
+        assert!(!node_versions.iter().any(|(k, _)| *k == "electron"));
+
+        let electron_versions = versions_list(true);
+        assert!(electron_versions.contains(&("modules", "140")));
+        assert!(electron_versions.contains(&("electron", ELECTRON_VERSION)));
+
+        let mut rt = crate::Runtime::new();
+        let default_mod = rt
+            .eval("process.versions.modules")
+            .expect("eval electron default");
+        assert_eq!(crate::print(&default_mod), "140");
+
+        rt.set_process_info(ProcessInfo {
+            process_type: None,
+            title: "verve".into(),
+            electron_fields: false,
+            ..ProcessInfo::default()
+        })
+        .expect("set node process info");
+        let node_mod = rt.eval("process.versions.modules").expect("eval node mode");
+        assert_eq!(crate::print(&node_mod), "127");
+    }
 }

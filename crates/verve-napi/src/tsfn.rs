@@ -9,7 +9,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use boa_engine::{Context, JsValue};
+use boa_engine::{Context, JsObject, JsValue};
 
 use crate::env::{
     EnvAsyncBridge, NapiEnv, OutPtr, napi_entry_basic_res, napi_entry_out, require_non_null,
@@ -181,6 +181,12 @@ fn next_step(tsfn: &TsfnInner) -> Step {
 fn invoke_tsfn_js(e: &NapiEnv, tsfn: &TsfnInner, data: *mut c_void, context: &mut Context) {
     let env_ptr = std::ptr::from_ref(e).cast_mut();
     let js_func = e.tsfn_js.borrow().get(&tsfn.id).cloned().flatten();
+    let async_res = e.tsfn_resources.borrow().get(&tsfn.id).cloned();
+    if let (Some((async_id, res_obj)), Some(hooks)) = (&async_res, e.runtime_hooks.get())
+        && *async_id > 0
+    {
+        (hooks.async_before)(context, *async_id, res_obj);
+    }
     e.enter_context(context, |env_ref| {
         let exc = if let Some(call_js) = tsfn.call_js_cb {
             let func_handle = js_func
@@ -207,6 +213,11 @@ fn invoke_tsfn_js(e: &NapiEnv, tsfn: &TsfnInner, data: *mut c_void, context: &mu
             env_ref.report_uncaught(exc, false);
         }
     });
+    if let (Some((async_id, _)), Some(hooks)) = (&async_res, e.runtime_hooks.get())
+        && *async_id > 0
+    {
+        (hooks.async_after)(context, *async_id);
+    }
     let _ = context.run_jobs();
 }
 
@@ -230,6 +241,7 @@ fn finalize_tsfn(e: &NapiEnv, tsfn: &TsfnInner, context: &mut Context) {
         e.sub_active_ref();
     }
     e.tsfn_js.borrow_mut().remove(&tsfn.id);
+    let async_res = e.tsfn_resources.borrow_mut().remove(&tsfn.id);
     let teardown = e.shutting_down.get();
     e.enter_context(context, |env_ref| {
         let data = tsfn.finalize_data as *mut c_void;
@@ -258,6 +270,11 @@ fn finalize_tsfn(e: &NapiEnv, tsfn: &TsfnInner, context: &mut Context) {
             }));
         }
     }
+    if let (Some((async_id, _)), Some(hooks)) = (async_res, e.runtime_hooks.get())
+        && async_id > 0
+    {
+        (hooks.async_destroy)(context, async_id);
+    }
     if let Ok(q) = tsfn.queue.lock() {
         forget_if_done(tsfn, &q);
     }
@@ -285,8 +302,8 @@ pub(crate) fn shutdown_env(e: &NapiEnv, context: &mut Context) {
 pub unsafe extern "C" fn napi_create_threadsafe_function(
     env: napi_env,
     func: napi_value,
-    _async_resource: napi_value,
-    _async_resource_name: napi_value,
+    async_resource: napi_value,
+    async_resource_name: napi_value,
     max_queue_size: usize,
     initial_thread_count: usize,
     thread_finalize_data: *mut c_void,
@@ -297,11 +314,12 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
 ) -> napi_status {
     // SAFETY: `result` is null or a valid out-pointer per N-API contract.
     let out = unsafe { OutPtr::new(result) };
-    napi_entry_out(env, false, out, |e, _cx| {
+    napi_entry_out(env, false, out, |e, cx| {
         if initial_thread_count == 0 {
             return Err(napi_invalid_arg);
         }
         require_non_null(result)?;
+        require_non_null(async_resource_name)?;
         let js_func = if func.is_null() {
             None
         } else {
@@ -310,6 +328,26 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
         if js_func.is_none() && call_js_cb.is_none() {
             return Err(napi_invalid_arg);
         }
+        let name_val = e.require_value(async_resource_name)?;
+        let name = e
+            .check_js(name_val.to_string(cx), cx)?
+            .to_std_string_lossy();
+        let resource_obj = if async_resource.is_null() {
+            let proto = cx.intrinsics().constructors().object().prototype();
+            JsObject::with_object_proto_in(proto, cx.heap_mut())
+        } else {
+            match e.read_value(async_resource).and_then(|v| v.as_object()) {
+                Some(obj) => obj,
+                None => {
+                    let proto = cx.intrinsics().constructors().object().prototype();
+                    JsObject::with_object_proto_in(proto, cx.heap_mut())
+                }
+            }
+        };
+        let async_id = e
+            .runtime_hooks
+            .get()
+            .map_or(0, |hooks| (hooks.async_init)(cx, &resource_obj, &name));
         let id = next_tsfn_id();
         let inner = Arc::new(TsfnInner {
             id,
@@ -330,10 +368,20 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
         });
         e.add_active_ref();
         e.tsfn_js.borrow_mut().insert(id, js_func);
+        if async_id > 0 {
+            e.tsfn_resources
+                .borrow_mut()
+                .insert(id, (async_id, resource_obj));
+        }
         if let Ok(mut reg) = registry().lock() {
             reg.insert(id, inner);
         } else {
             e.tsfn_js.borrow_mut().remove(&id);
+            if let Some((aid, _)) = e.tsfn_resources.borrow_mut().remove(&id)
+                && let Some(hooks) = e.runtime_hooks.get()
+            {
+                (hooks.async_destroy)(cx, aid);
+            }
             e.sub_active_ref();
             return Err(napi_generic_failure);
         }
@@ -478,4 +526,186 @@ pub unsafe extern "C" fn napi_unref_threadsafe_function(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    use boa_engine::{Source, js_string};
+
+    use crate::sys::{napi_tsfn_nonblocking, napi_tsfn_release};
+    use crate::{HostCallbacks, RuntimeHooks};
+
+    thread_local! {
+        static HOOK_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static NEXT_ASYNC_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(100) };
+    }
+
+    fn hook_init(cx: &mut Context, resource: &JsObject, kind: &str) -> u64 {
+        let id = NEXT_ASYNC_ID.with(|c| {
+            let v = c.get();
+            c.set(v + 1);
+            v
+        });
+        let tag = resource
+            .get(js_string!("tag"), cx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .map_or(0, |n| n as i64);
+        HOOK_LOG.with(|log| log.borrow_mut().push(format!("init:{id}:{kind}:{tag}")));
+        id
+    }
+
+    fn hook_before(cx: &mut Context, id: u64, resource: &JsObject) {
+        let tag = resource
+            .get(js_string!("tag"), cx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .map_or(0, |n| n as i64);
+        let _ = cx
+            .global_object()
+            .set(js_string!("__activeAsyncId"), id as f64, false, cx);
+        HOOK_LOG.with(|log| log.borrow_mut().push(format!("before:{id}:{tag}")));
+    }
+
+    fn hook_after(cx: &mut Context, id: u64) {
+        let _ = cx
+            .global_object()
+            .set(js_string!("__activeAsyncId"), 0.0, false, cx);
+        HOOK_LOG.with(|log| log.borrow_mut().push(format!("after:{id}")));
+    }
+
+    fn hook_destroy(_cx: &mut Context, id: u64) {
+        HOOK_LOG.with(|log| log.borrow_mut().push(format!("destroy:{id}")));
+    }
+
+    fn make_hooked_env() -> (Box<NapiEnv>, Context) {
+        let host = Arc::new(HostCallbacks {
+            wake: Arc::new(|| {}),
+            report_exception: |_cx, _val| {},
+            make_buffer: |_cx, _bytes| Ok(JsValue::undefined()),
+            make_buffer_from_ab: |_cx, _ab| Ok(JsValue::undefined()),
+            is_buffer: |_val, _cx| false,
+        });
+        let hooks = RuntimeHooks {
+            async_init: hook_init,
+            async_before: hook_before,
+            async_after: hook_after,
+            async_destroy: hook_destroy,
+            domain_enter: |_cx, _recv| None,
+            domain_exit: |_cx, _dom| {},
+            domain_attach_thrown: |_cx, _err, _dom| {},
+        };
+        let env = Box::new(NapiEnv::new(
+            "tsfn-hooks-test".to_owned(),
+            crate::sys::NAPI_VERSION as i32,
+            host,
+            Some(hooks),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        (env, Context::default())
+    }
+
+    fn create_simple_tsfn(
+        env_ptr: napi_env,
+        cb_h: napi_value,
+        res_h: napi_value,
+        name_h: napi_value,
+    ) -> (napi_status, napi_threadsafe_function) {
+        let mut handle: napi_threadsafe_function = null_mut();
+        // SAFETY: caller supplies valid `env_ptr` and N-API handles inside `enter_context`.
+        let st = unsafe {
+            napi_create_threadsafe_function(
+                env_ptr,
+                cb_h,
+                res_h,
+                name_h,
+                0,
+                1,
+                null_mut(),
+                None,
+                null_mut(),
+                None,
+                &mut handle,
+            )
+        };
+        (st, handle)
+    }
+
+    #[test]
+    fn tsfn_propagates_async_hooks_context_and_cleans_up_resource() {
+        HOOK_LOG.with(|log| log.borrow_mut().clear());
+        NEXT_ASYNC_ID.with(|c| c.set(100));
+
+        let (env, mut cx) = make_hooked_env();
+        let cb_val = cx
+            .eval(Source::from_bytes(
+                "globalThis.__seen = []; \
+                 () => { globalThis.__seen.push(globalThis.__activeAsyncId); }",
+            ))
+            .expect("eval cb");
+        let res_val = cx
+            .eval(Source::from_bytes("({ tag: 42 })"))
+            .expect("eval resource");
+        let name_val = JsValue::from(js_string!("custom_tsfn"));
+
+        let env_ptr = std::ptr::from_ref(&*env).cast_mut();
+        let mut handle: napi_threadsafe_function = null_mut();
+        env.enter_context(&mut cx, |e| {
+            let (cb_h, res_h, name_h) = (
+                e.alloc_value(cb_val),
+                e.alloc_value(res_val),
+                e.alloc_value(name_val),
+            );
+            assert_eq!(
+                create_simple_tsfn(env_ptr, cb_h, res_h, null_mut()).0,
+                napi_invalid_arg
+            );
+            let (st, created) = create_simple_tsfn(env_ptr, cb_h, res_h, name_h);
+            assert_eq!(st, napi_ok);
+            assert!(!created.is_null());
+            assert_eq!(e.tsfn_resources.borrow().len(), 1);
+            handle = created;
+        });
+
+        // SAFETY: `handle` is live with thread_count == 1.
+        unsafe {
+            assert_eq!(
+                napi_call_threadsafe_function(handle, null_mut(), napi_tsfn_nonblocking),
+                napi_ok
+            );
+            assert_eq!(
+                napi_call_threadsafe_function(handle, null_mut(), napi_tsfn_nonblocking),
+                napi_ok
+            );
+            assert_eq!(
+                napi_release_threadsafe_function(handle, napi_tsfn_release),
+                napi_ok
+            );
+        }
+
+        assert!(drain_ready(&env, &mut cx));
+        assert!(env.tsfn_resources.borrow().is_empty());
+
+        let seen = cx
+            .eval(Source::from_bytes("globalThis.__seen.join(',')"))
+            .expect("read seen")
+            .to_string(&mut cx)
+            .expect("to_string")
+            .to_std_string_escaped();
+        assert_eq!(seen, "100,100");
+        assert_eq!(
+            HOOK_LOG.with(|l| l.borrow().clone()),
+            vec![
+                "init:100:custom_tsfn:42",
+                "before:100:42",
+                "after:100",
+                "before:100:42",
+                "after:100",
+                "destroy:100",
+            ]
+        );
+    }
 }

@@ -373,12 +373,56 @@ static napi_value test_date_symbol_bigint(napi_env env, napi_callback_info info)
   return out;
 }
 
+static napi_value test_sab_and_float16(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  NAPI_CALL(napi_get_cb_info, env, info, &argc, argv, NULL, NULL);
+
+  napi_typedarray_type ta_type;
+  size_t ta_len = 0, ta_off = 0;
+  void* ta_ptr = NULL;
+  napi_value ta_buf = NULL;
+  napi_status s_ta = NAPI_CALL(napi_get_typedarray_info, env, argv[0],
+                               &ta_type, &ta_len, &ta_ptr, &ta_buf, &ta_off);
+  bool sab_is_ab = true;
+  if (ta_buf) {
+    NAPI_CALL(napi_is_arraybuffer, env, ta_buf, &sab_is_ab);
+  }
+  bool ta_ok = s_ta == napi_ok && ta_type == napi_uint8_array && ta_len == 8
+    && ta_off == 4 && ta_ptr != NULL && !sab_is_ab
+    && ((uint8_t*)ta_ptr)[0] == 5;
+  if (ta_ptr) ((uint8_t*)ta_ptr)[0] = 0xCC;
+
+  size_t dv_len = 0, dv_off = 0;
+  void* dv_ptr = NULL;
+  napi_status s_dv = NAPI_CALL(napi_get_dataview_info, env, argv[1],
+                               &dv_len, &dv_ptr, NULL, &dv_off);
+  bool dv_ok = s_dv == napi_ok && dv_len == 6 && dv_off == 6 && dv_ptr != NULL
+    && ((uint8_t*)dv_ptr)[0] == 7;
+  if (dv_ptr) ((uint8_t*)dv_ptr)[1] = 0xDD;
+
+  void* buf_ptr = NULL;
+  size_t buf_len = 0;
+  napi_status s_buf = NAPI_CALL(napi_get_buffer_info, env, argv[0], &buf_ptr, &buf_len);
+  bool buf_ok = s_buf == napi_ok && buf_ptr == ta_ptr && buf_len == 8;
+
+  napi_value ab = NULL, f16 = NULL;
+  NAPI_CALL(napi_create_arraybuffer, env, 8, NULL, &ab);
+  napi_status s_f16 = NAPI_CALL(napi_create_typedarray, env, napi_float16_array, 4, ab, 0, &f16);
+  bool f16_ok = (s_f16 == napi_invalid_arg && f16 == NULL);
+
+  napi_value ok;
+  NAPI_CALL(napi_get_boolean, env, ta_ok && dv_ok && buf_ok && f16_ok, &ok);
+  return ok;
+}
+
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   AddonState* st = (AddonState*)calloc(1, sizeof(AddonState));
   NAPI_CALL(napi_set_instance_data, env, st, on_instance_finalize, NULL);
 
   napi_property_descriptor props[] = {
     { "arraysAndBuffers", NULL, test_arrays_and_buffers, NULL, NULL, NULL, napi_default_method, NULL },
+    { "sabAndFloat16", NULL, test_sab_and_float16, NULL, NULL, NULL, napi_default_method, NULL },
     { "detachAb", NULL, detach_ab_fn, NULL, NULL, NULL, napi_default_method, NULL },
     { "makeWrapped", NULL, make_wrapped, NULL, NULL, NULL, napi_default_method, NULL },
     { "readWrapped", NULL, read_wrapped, NULL, NULL, NULL, napi_default_method, NULL },
@@ -549,6 +593,17 @@ fn p1_arrays_buffers_wrap_refs_finalizers_promises_dates_symbols_and_bigints() {
         .expect("set global");
 
     verify_buffers_and_lifecycle(&mut context, &state);
+    assert_eq!(
+        eval_str(
+            &mut context,
+            "const sab = new SharedArrayBuffer(16); \
+             const full = new Uint8Array(sab); \
+             for (let i = 0; i < 16; i++) full[i] = i + 1; \
+             const ok = p1.sabAndFloat16(new Uint8Array(sab, 4, 8), new DataView(sab, 6, 6)); \
+             `${ok}|${full[4].toString(16)}|${full[7].toString(16)}`"
+        ),
+        "true|cc|dd"
+    );
     verify_refs_promises_and_scalars(&mut context);
 
     state.shutdown(&mut context);

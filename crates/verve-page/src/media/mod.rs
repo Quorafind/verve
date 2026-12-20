@@ -41,7 +41,10 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     /// 行主序 straight-alpha BGRA 像素（长度 `width * height * 4`）。
-    pub pixels: Arc<[u8]>,
+    ///
+    /// 使用 `Arc<Vec<u8>>` 而非 `Arc<[u8]>`，既避免抓帧产出 `Vec<u8>` 装箱为 `Arc<[u8]>` 时的
+    /// 整帧二次拷贝，又允许渲染侧在独占持有时经 `Arc::try_unwrap` 零拷贝移交像素所有权。
+    pub pixels: Arc<Vec<u8>>,
 }
 
 /// 按 DOM `NodeId` 索引的当前视频帧快照表（独立于 `DisplayList` 与 `ImageTable`）。
