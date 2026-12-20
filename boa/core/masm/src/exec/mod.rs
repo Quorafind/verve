@@ -157,6 +157,12 @@ enum Pages {
     MapJit(macos::JitPages),
 }
 
+// SAFETY: `Pages` owns an immutable read-execute memory mapping after construction; concurrent
+// read/execute access across threads has no mutable aliasing or thread affinity.
+unsafe impl Send for Pages {}
+// SAFETY: See `Send` impl above; `Pages` exposes no interior mutability.
+unsafe impl Sync for Pages {}
+
 impl Pages {
     fn as_ptr(&self) -> *const u8 {
         match self {
@@ -172,6 +178,72 @@ impl Pages {
             #[cfg(target_os = "macos")]
             Self::MapJit(pages) => pages.len,
         }
+    }
+}
+
+/// Process-shared read-execute machine-code mapping without per-context [`LiveCode`] tracking.
+///
+/// Intended for read-only trampolines stored in a process-wide [`std::sync::OnceLock`].
+pub struct StaticExecRegion {
+    pages: Pages,
+    code_len: usize,
+}
+
+impl fmt::Debug for StaticExecRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticExecRegion")
+            .field("ptr", &self.pages.as_ptr())
+            .field("code_len", &self.code_len)
+            .field("mapped_len", &self.pages.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StaticExecRegion {
+    /// Copies `code` into fresh W^X read-execute pages and flushes the instruction cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if `code` is empty or OS mapping/protection/icache sync fails.
+    pub fn new(code: &[u8]) -> Result<Self, ExecError> {
+        if code.is_empty() {
+            return Err(ExecError::EmptyCode);
+        }
+
+        #[cfg(test)]
+        if FAIL_NEXT_MAP.with(|flag| flag.replace(false)) {
+            return Err(ExecError::MapFailed(
+                "executable memory refused (test)".into(),
+            ));
+        }
+
+        let pages = map_executable_pages(code)?;
+        flush_icache(&pages, code.len())?;
+        Ok(Self {
+            pages,
+            code_len: code.len(),
+        })
+    }
+
+    /// Returns a pointer to the first byte of executable machine code.
+    #[inline]
+    #[must_use]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.pages.as_ptr()
+    }
+
+    /// Returns the exact byte length of the machine code copied into this region.
+    #[inline]
+    #[must_use]
+    pub const fn code_len(&self) -> usize {
+        self.code_len
+    }
+
+    /// Returns the OS page-rounded byte length of the underlying mapping.
+    #[inline]
+    #[must_use]
+    pub fn mapped_len(&self) -> usize {
+        self.pages.len()
     }
 }
 

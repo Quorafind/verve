@@ -10,9 +10,9 @@ mod a64;
 mod x64;
 
 #[cfg(target_arch = "aarch64")]
-pub(super) use a64::emit_native_t2_call_trampoline;
+pub(super) use a64::emit_native_t2_call_trampoline_bytes;
 #[cfg(target_arch = "x86_64")]
-pub(super) use x64::emit_native_t2_call_trampoline;
+pub(super) use x64::emit_native_t2_call_trampoline_bytes;
 
 use core::mem::{offset_of, size_of};
 use std::ptr;

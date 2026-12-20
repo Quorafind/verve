@@ -76,7 +76,7 @@ const DEOPT_REWARM_SKIP: u8 = 52;
 pub(crate) struct DirectT2CallbackImpl {
     callback: JsObject,
     target: Option<DirectTarget>,
-    table: [*const u8; RuntimeFn::COUNT],
+    table: [usize; RuntimeFn::COUNT],
     deopt_buf: [u64; MAX_DEOPT_SLOTS],
     args_buf: [u64; ARGS_BUF_LEN],
     direct_deopt_flag: Box<Cell<u8>>,
@@ -259,10 +259,10 @@ impl DirectT2CallbackImpl {
     #[inline]
     pub(crate) fn new(callback: JsObject) -> Self {
         let mut table = build_runtime_table_direct();
-        table[RuntimeFn::TieringCheck.index()] = rt_direct_poll_requests as *const u8;
-        table[RuntimeFn::AddGeneric.index()] = rt_direct_add_generic as *const u8;
-        table[RuntimeFn::ConcatSlice.index()] = rt_direct_concat_slice as *const u8;
-        table[RuntimeFn::AddChain.index()] = rt_direct_concat_slice as *const u8;
+        table[RuntimeFn::TieringCheck.index()] = rt_direct_poll_requests as *const u8 as usize;
+        table[RuntimeFn::AddGeneric.index()] = rt_direct_add_generic as *const u8 as usize;
+        table[RuntimeFn::ConcatSlice.index()] = rt_direct_concat_slice as *const u8 as usize;
+        table[RuntimeFn::AddChain.index()] = rt_direct_concat_slice as *const u8 as usize;
         Self {
             callback,
             target: None,
@@ -503,7 +503,7 @@ fn fast_guard_intact(context: &Context, target: DirectTarget) -> bool {
 fn invoke_direct(
     target: DirectTarget,
     args: &[RawValue],
-    table: &[*const u8; RuntimeFn::COUNT],
+    table: &[usize; RuntimeFn::COUNT],
     deopt_buf: &mut [u64; MAX_DEOPT_SLOTS],
     args_buf: &mut [u64; ARGS_BUF_LEN],
     context: &mut Context,

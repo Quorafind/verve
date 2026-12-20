@@ -83,7 +83,7 @@ impl Default for JitOptions {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold: 1000,
+            threshold: 24,
             max_bytecode_len: 32 * 1024,
             max_live_code_bytes: 64 * 1024 * 1024,
             max_total_code_bytes: 256 * 1024 * 1024,
@@ -119,7 +119,7 @@ impl JitOptions {
         match tier {
             TierMode::Default => {
                 self.enabled = true;
-                self.threshold = 1000;
+                self.threshold = 24;
                 self.background = true;
             }
             TierMode::T0 => {

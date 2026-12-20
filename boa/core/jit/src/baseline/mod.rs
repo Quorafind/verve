@@ -55,9 +55,7 @@ const fn deopt_reason_index(reason: boa_mir::DeoptReason) -> usize {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::opt::runtime::{
-    T2SafepointTrampoline, build_runtime_table_direct, build_t2_runtime_table,
-};
+use crate::opt::runtime::direct_runtime_table_ptr;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use {
@@ -68,7 +66,7 @@ use {
     boa_core::vm::sfi::SharedFunctionInfo,
     boa_heap::CellPtr,
     code_cell::CodeCell,
-    trampoline::{T1Exit, T1RuntimeCtx, T1Trampoline},
+    trampoline::{SharedJitTrampolines, T1Exit, T1RuntimeCtx},
 };
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -78,14 +76,6 @@ use {backend::ActiveBaselineBackend, compiler::compile_baseline, ic_stubs::IcStu
 #[derive(Debug)]
 pub(crate) struct BaselineEngine {
     live: Rc<LiveCode>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    trampoline_live: Rc<LiveCode>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    trampoline: Option<T1Trampoline>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_trampolines: Option<Box<[T2SafepointTrampoline]>>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     ic_stubs: IcStubCache,
     compiled: u64,
@@ -133,14 +123,6 @@ impl BaselineEngine {
         let live = Rc::new(LiveCode::new(limits));
         Self {
             live,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            trampoline_live: Rc::new(LiveCode::unlimited()),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            trampoline: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_trampolines: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            t2_runtime_table: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             ic_stubs: IcStubCache::new(),
             compiled: 0,
@@ -248,42 +230,34 @@ impl BaselineEngine {
         self.deopts_by_reason[idx] += 1;
     }
 
-    /// Returns a stable cached pointer to the T2 `RuntimeFn` dispatch table.
+    /// Returns a stable process-static pointer to the T2 `RuntimeFn` dispatch table.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     pub(crate) fn ensure_t2_runtime_table_ptr(&mut self) -> usize {
-        if let Some(table) = &self.t2_runtime_table {
-            return table.as_ptr() as usize;
+        if self.unavailable.is_some() {
+            return direct_runtime_table_ptr();
         }
-        let table = if self.unavailable.is_some() {
-            build_runtime_table_direct()
-        } else if let Ok((tramps, table)) = build_t2_runtime_table(&self.trampoline_live) {
-            self.t2_trampolines = Some(tramps);
-            table
+        if let Ok(tramps) = SharedJitTrampolines::get_or_init() {
+            tramps.t2_runtime_table_ptr()
         } else {
             self.unavailable = Some(JitUnavailable::NoExecutableMemory);
-            build_runtime_table_direct()
-        };
-        let boxed = Box::new(table);
-        let ptr = boxed.as_ptr() as usize;
-        self.t2_runtime_table = Some(boxed);
-        ptr
+            direct_runtime_table_ptr()
+        }
     }
 
-    /// Ensures the single shared entry/exit trampoline is compiled.
+    /// Ensures the process-shared JIT trampoline page is mapped.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn ensure_trampoline(&mut self) -> Option<&T1Trampoline> {
+    fn ensure_trampoline(&mut self) -> Option<&'static SharedJitTrampolines> {
         if self.unavailable.is_some() {
             return None;
         }
-        if self.trampoline.is_none() {
-            let Ok(t) = T1Trampoline::new(&self.trampoline_live) else {
+        match SharedJitTrampolines::get_or_init() {
+            Ok(tramps) => Some(tramps),
+            Err(_) => {
                 self.unavailable = Some(JitUnavailable::NoExecutableMemory);
-                return None;
-            };
-            self.trampoline = Some(t);
+                None
+            }
         }
-        self.trampoline.as_ref()
     }
 }
 
@@ -491,18 +465,12 @@ fn execute_t1_frame(
             completion: None,
         };
 
-        let trampoline_ptr = core::ptr::from_ref(
-            jit_state(context)
-                .baseline
-                .trampoline
-                .as_ref()
-                .expect("trampoline initialized before T1 execution"),
-        );
+        let tramps = SharedJitTrampolines::get_or_init()
+            .expect("shared trampolines initialized before T1 execution");
 
-        // SAFETY: `trampoline` and `entry_ptr` are live RX mappings rooted by `BaselineEngine`
-        // and `code_root`; `rctx` lives on this stack frame and `js_fp` is fixed-address memory.
-        let exit_code =
-            unsafe { (*trampoline_ptr).call(entry_ptr, resume_ptr, &raw mut rctx, js_fp) };
+        // SAFETY: `tramps` and `entry_ptr` are live RX mappings rooted process-wide and via
+        // `code_root`; `rctx` lives on this stack frame and `js_fp` is fixed-address memory.
+        let exit_code = unsafe { tramps.call_t1(entry_ptr, resume_ptr, &raw mut rctx, js_fp) };
 
         match exit_code {
             x if x == T1Exit::Break as u32 => {

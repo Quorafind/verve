@@ -4,8 +4,6 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use core::mem::offset_of;
-#[cfg(target_arch = "aarch64")]
-use std::rc::Rc;
 
 use boa_jit_abi::{
     CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, FEEDBACK_CELL_VECTOR_OFFSET,
@@ -15,7 +13,7 @@ use boa_jit_abi::{
 };
 use boa_masm::aarch64::{AArch64, Cond as A64Cond, Gpr as A64Gpr, Mem as A64Mem, PairMode};
 #[cfg(target_arch = "aarch64")]
-use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
+use boa_masm::exec::ExecError;
 use boa_masm::{AsmError, Assembler, Label};
 
 use super::super::code::{
@@ -872,20 +870,18 @@ fn emit_native_t2_call_trampoline_a64_bytes(
     em.asm.finish()
 }
 
-/// Emits and maps the shared `AArch64` native T2-to-T2 call trampoline replacing the plain
+/// Emits the shared `AArch64` native T2-to-T2 call trampoline machine code replacing the plain
 /// `CallGeneric` safepoint stub.
 #[cfg(target_arch = "aarch64")]
-pub(in crate::opt) fn emit_native_t2_call_trampoline(
-    live: &Rc<LiveCode>,
+pub(in crate::opt) fn emit_native_t2_call_trampoline_bytes(
     fallback_addr: u64,
-) -> Result<ExecRegion, ExecError> {
-    let bytes = emit_native_t2_call_trampoline_a64_bytes(
+) -> Result<Vec<u8>, ExecError> {
+    emit_native_t2_call_trampoline_a64_bytes(
         fallback_addr,
         rt_t2_pin_rc_ret as *const () as usize as u64,
         rt_t2_native_call_deopt as *const () as usize as u64,
     )
-    .map_err(|_| ExecError::MapFailed("native T2-to-T2 call trampoline assembly failed".into()))?;
-    ExecRegion::new(&bytes, live, None)
+    .map_err(|_| ExecError::MapFailed("native T2-to-T2 call trampoline assembly failed".into()))
 }
 
 #[cfg(test)]

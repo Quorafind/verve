@@ -6,7 +6,6 @@
 use core::mem::{ManuallyDrop, offset_of};
 use std::ops::ControlFlow;
 use std::ptr::{self, NonNull};
-use std::rc::Rc;
 
 use boa_heap::{CellPtr, RawValue, ValueTag, Visitor};
 use boa_jit_abi::{
@@ -16,7 +15,7 @@ use boa_jit_abi::{
 use boa_masm::Assembler;
 #[cfg(target_arch = "aarch64")]
 use boa_masm::aarch64::{AArch64, Gpr, Mem};
-use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
+use boa_masm::exec::ExecError;
 #[cfg(target_arch = "x86_64")]
 use boa_masm::x64::{Gpr, Mem, X64};
 use boa_mir::Dependency;
@@ -55,7 +54,7 @@ use super::helpers::{
     rt_t2_weak_map_get, rt_t2_weak_map_has, rt_t2_weak_map_set, rt_t2_write_barrier,
 };
 use super::native_call::{
-    NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline,
+    NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline_bytes,
 };
 use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -123,61 +122,42 @@ const _: () = {
     assert!(T2_SF_SP_OFFSET >= 0 && T2_SF_SP_OFFSET % 8 == 0 && T2_SF_SP_OFFSET < 32760);
 };
 
-/// Shared native safepoint trampoline capturing the caller's return PC and stack pointer into
-/// [`T2ExecCtx`] without altering stack alignment or argument registers.
-#[derive(Debug)]
-pub(crate) struct T2SafepointTrampoline {
-    region: ExecRegion,
+/// Emits the shared `CallGeneric` native T2-to-T2 dispatch + safepoint trampoline machine code.
+pub(crate) fn emit_t2_call_generic_trampoline_bytes() -> Result<Vec<u8>, ExecError> {
+    emit_native_t2_call_trampoline_bytes(rt_t2_call_generic as *const () as usize as u64)
 }
 
-impl T2SafepointTrampoline {
-    /// Emits and maps the shared `CallGeneric` dispatch + safepoint trampoline.
-    pub(crate) fn new_call_generic(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        let region =
-            emit_native_t2_call_trampoline(live, rt_t2_call_generic as *const () as usize as u64)?;
-        Ok(Self { region })
+/// Emits a native safepoint trampoline capturing the caller's return PC and stack pointer into
+/// [`T2ExecCtx`] without altering stack alignment or argument registers.
+pub(crate) fn emit_t2_safepoint_trampoline_bytes(target_addr: u64) -> Result<Vec<u8>, ExecError> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut asm = Assembler::<X64>::with_capacity(48);
+        let jcx_reg = if cfg!(windows) { Gpr::Rcx } else { Gpr::Rdi };
+        // mov rax, [rsp] ; mov [jcx + T2_SF_PC_OFFSET], rax
+        asm.mov_rm(Gpr::Rax, Mem::base(Gpr::Rsp));
+        asm.mov_mr(Mem::disp(jcx_reg, T2_SF_PC_OFFSET), Gpr::Rax);
+        // mov rax, rsp ; add rax, 8 ; mov [jcx + T2_SF_SP_OFFSET], rax
+        asm.mov_rr(Gpr::Rax, Gpr::Rsp);
+        asm.add_ri(Gpr::Rax, 8);
+        asm.mov_mr(Mem::disp(jcx_reg, T2_SF_SP_OFFSET), Gpr::Rax);
+        // mov rax, target_addr ; jmp rax
+        asm.mov_ri64(Gpr::Rax, target_addr);
+        asm.jmp_r(Gpr::Rax);
+        asm.finish()
+            .map_err(|_| ExecError::MapFailed("T2 safepoint trampoline assembly failed".into()))
     }
-
-    pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
-        #[cfg(target_arch = "x86_64")]
-        let bytes = {
-            let mut asm = Assembler::<X64>::with_capacity(48);
-            let jcx_reg = if cfg!(windows) { Gpr::Rcx } else { Gpr::Rdi };
-            // mov rax, [rsp] ; mov [jcx + T2_SF_PC_OFFSET], rax
-            asm.mov_rm(Gpr::Rax, Mem::base(Gpr::Rsp));
-            asm.mov_mr(Mem::disp(jcx_reg, T2_SF_PC_OFFSET), Gpr::Rax);
-            // mov rax, rsp ; add rax, 8 ; mov [jcx + T2_SF_SP_OFFSET], rax
-            asm.mov_rr(Gpr::Rax, Gpr::Rsp);
-            asm.add_ri(Gpr::Rax, 8);
-            asm.mov_mr(Mem::disp(jcx_reg, T2_SF_SP_OFFSET), Gpr::Rax);
-            // mov rax, target_addr ; jmp rax
-            asm.mov_ri64(Gpr::Rax, target_addr);
-            asm.jmp_r(Gpr::Rax);
-            asm.finish().map_err(|_| {
-                ExecError::MapFailed("T2 safepoint trampoline assembly failed".into())
-            })?
-        };
-        #[cfg(target_arch = "aarch64")]
-        let bytes = {
-            let mut asm = Assembler::<AArch64>::with_capacity(32);
-            // AAPCS64 entry: x0 = jcx, x30 (LR) = unsigned ret_pc, sp = caller_sp (no +8).
-            asm.str(Gpr::X30, Mem::disp(Gpr::X0, T2_SF_PC_OFFSET));
-            asm.mov_rr(Gpr::X16, Gpr::Sp);
-            asm.str(Gpr::X16, Mem::disp(Gpr::X0, T2_SF_SP_OFFSET));
-            asm.mov_imm64(Gpr::X16, target_addr);
-            asm.br(Gpr::X16);
-            asm.finish().map_err(|_| {
-                ExecError::MapFailed("T2 safepoint trampoline assembly failed".into())
-            })?
-        };
-        let region = ExecRegion::new(&bytes, live, None)?;
-        Ok(Self { region })
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn entry_ptr(&self) -> *const u8 {
-        self.region.as_ptr()
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut asm = Assembler::<AArch64>::with_capacity(32);
+        // AAPCS64 entry: x0 = jcx, x30 (LR) = unsigned ret_pc, sp = caller_sp (no +8).
+        asm.str(Gpr::X30, Mem::disp(Gpr::X0, T2_SF_PC_OFFSET));
+        asm.mov_rr(Gpr::X16, Gpr::Sp);
+        asm.str(Gpr::X16, Mem::disp(Gpr::X0, T2_SF_SP_OFFSET));
+        asm.mov_imm64(Gpr::X16, target_addr);
+        asm.br(Gpr::X16);
+        asm.finish()
+            .map_err(|_| ExecError::MapFailed("T2 safepoint trampoline assembly failed".into()))
     }
 }
 
@@ -1211,8 +1191,8 @@ fn try_direct_t2_call(
 }
 
 /// Direct (non-safepoint) `RuntimeFn` entries populated without native trampolines.
-pub(crate) fn build_runtime_table_direct() -> [*const u8; RuntimeFn::COUNT] {
-    let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
+pub(crate) fn build_runtime_table_direct() -> [usize; RuntimeFn::COUNT] {
+    let mut table = [0usize; RuntimeFn::COUNT];
     for &(rf, ptr) in &[
         (RuntimeFn::Deoptimize, rt_t2_deoptimize as *const u8),
         (RuntimeFn::TieringCheck, rt_t2_poll_requests as *const u8),
@@ -1243,64 +1223,79 @@ pub(crate) fn build_runtime_table_direct() -> [*const u8; RuntimeFn::COUNT] {
         (RuntimeFn::WeakMapDelete, rt_t2_weak_map_delete as *const u8),
         (RuntimeFn::TypeOf, rt_t2_typeof as *const u8),
     ] {
-        table[rf.index()] = ptr;
+        table[rf.index()] = ptr as usize;
     }
     table
 }
 
-/// Emits all shared T2 safepoint trampolines and builds the full `RuntimeFn` dispatch table.
-pub(crate) fn build_t2_runtime_table(
-    live: &Rc<LiveCode>,
-) -> Result<(Box<[T2SafepointTrampoline]>, [*const u8; RuntimeFn::COUNT]), ExecError> {
-    let mut table = build_runtime_table_direct();
-    let targets: [(RuntimeFn, *const u8); 18] = [
-        (RuntimeFn::AllocSlow, rt_t2_alloc_slow as *const u8),
+/// Process-wide direct-only `RuntimeFn` fallback table pointer (used when executable memory is
+/// unavailable).
+pub(crate) fn direct_runtime_table_ptr() -> usize {
+    static DIRECT_TABLE: std::sync::OnceLock<[usize; RuntimeFn::COUNT]> =
+        std::sync::OnceLock::new();
+    DIRECT_TABLE
+        .get_or_init(build_runtime_table_direct)
+        .as_ptr() as usize
+}
+
+/// Canonical `(RuntimeFn, target_fn_ptr)` list of all 18 T2 safepoint-wrapped helpers.
+pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); 18] {
+    [
+        (RuntimeFn::AllocSlow, rt_t2_alloc_slow as *const u8 as usize),
         (
             RuntimeFn::ConstructGeneric,
-            rt_t2_construct_generic as *const u8,
+            rt_t2_construct_generic as *const u8 as usize,
         ),
-        (RuntimeFn::AddGeneric, rt_t2_add_generic as *const u8),
+        (
+            RuntimeFn::AddGeneric,
+            rt_t2_add_generic as *const u8 as usize,
+        ),
         (
             RuntimeFn::GetKeyedGeneric,
-            rt_t2_array_push_slow as *const u8,
+            rt_t2_array_push_slow as *const u8 as usize,
         ),
         (
             RuntimeFn::SetKeyedGeneric,
-            rt_t2_set_keyed_generic as *const u8,
+            rt_t2_set_keyed_generic as *const u8 as usize,
         ),
-        (RuntimeFn::ToBoolean, rt_t2_regexp_exec_bool as *const u8),
+        (
+            RuntimeFn::ToBoolean,
+            rt_t2_regexp_exec_bool as *const u8 as usize,
+        ),
         (
             RuntimeFn::SetArrayLength,
-            rt_t2_set_array_length as *const u8,
+            rt_t2_set_array_length as *const u8 as usize,
         ),
-        (RuntimeFn::ConcatSlice, rt_t2_concat_slice as *const u8),
-        (RuntimeFn::AddChain, rt_t2_add_chain as *const u8),
+        (
+            RuntimeFn::ConcatSlice,
+            rt_t2_concat_slice as *const u8 as usize,
+        ),
+        (RuntimeFn::AddChain, rt_t2_add_chain as *const u8 as usize),
         (
             RuntimeFn::StringAppendOwned,
-            rt_t2_string_append_owned as *const u8,
+            rt_t2_string_append_owned as *const u8 as usize,
         ),
         (
             RuntimeFn::StringAppendChain,
-            rt_t2_string_append_chain as *const u8,
+            rt_t2_string_append_chain as *const u8 as usize,
         ),
-        (RuntimeFn::NewMap, rt_t2_new_map as *const u8),
-        (RuntimeFn::NewSet, rt_t2_new_set as *const u8),
-        (RuntimeFn::GetSyncIter, rt_t2_get_sync_iter as *const u8),
-        (RuntimeFn::IterStep, rt_t2_iter_step as *const u8),
-        (RuntimeFn::ReflectGet, rt_t2_reflect_get as *const u8),
-        (RuntimeFn::In, rt_t2_in as *const u8),
-        (RuntimeFn::InstanceOf, rt_t2_instance_of as *const u8),
-    ];
-    let mut trampolines = Vec::with_capacity(targets.len() + 1);
-    let call_tramp = T2SafepointTrampoline::new_call_generic(live)?;
-    table[RuntimeFn::CallGeneric.index()] = call_tramp.entry_ptr();
-    trampolines.push(call_tramp);
-    for (rf, target) in targets {
-        let tramp = T2SafepointTrampoline::new_for_target(live, target as usize as u64)?;
-        table[rf.index()] = tramp.entry_ptr();
-        trampolines.push(tramp);
-    }
-    Ok((trampolines.into_boxed_slice(), table))
+        (RuntimeFn::NewMap, rt_t2_new_map as *const u8 as usize),
+        (RuntimeFn::NewSet, rt_t2_new_set as *const u8 as usize),
+        (
+            RuntimeFn::GetSyncIter,
+            rt_t2_get_sync_iter as *const u8 as usize,
+        ),
+        (RuntimeFn::IterStep, rt_t2_iter_step as *const u8 as usize),
+        (
+            RuntimeFn::ReflectGet,
+            rt_t2_reflect_get as *const u8 as usize,
+        ),
+        (RuntimeFn::In, rt_t2_in as *const u8 as usize),
+        (
+            RuntimeFn::InstanceOf,
+            rt_t2_instance_of as *const u8 as usize,
+        ),
+    ]
 }
 
 pub(super) fn dependencies_intact(context: &Context, deps: &[Dependency]) -> bool {

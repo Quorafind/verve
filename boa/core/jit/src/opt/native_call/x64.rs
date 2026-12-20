@@ -4,7 +4,6 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use core::mem::offset_of;
-use std::rc::Rc;
 
 use boa_jit_abi::{
     CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, FEEDBACK_CELL_VECTOR_OFFSET,
@@ -12,7 +11,7 @@ use boa_jit_abi::{
     HOLE_BITS, InstanceType, OBJECT_SHAPE_OFFSET, OBJECT_TAG, POINTER_MASK,
     SHAPE_INSTANCE_TYPE_OFFSET, Status, UNDEFINED_BITS,
 };
-use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
+use boa_masm::exec::ExecError;
 use boa_masm::x64::{Cond, Gpr, Mem, Scale, X64};
 use boa_masm::{Assembler, Label};
 
@@ -756,20 +755,18 @@ impl X64TrampolineEmitter {
     }
 }
 
-/// Emits the shared x86-64 native T2-to-T2 call trampoline replacing the plain `CallGeneric`
-/// safepoint stub.
-pub(in crate::opt) fn emit_native_t2_call_trampoline(
-    live: &Rc<LiveCode>,
+/// Emits the shared x86-64 native T2-to-T2 call trampoline machine code replacing the plain
+/// `CallGeneric` safepoint stub.
+pub(in crate::opt) fn emit_native_t2_call_trampoline_bytes(
     fallback_addr: u64,
-) -> Result<ExecRegion, ExecError> {
+) -> Result<Vec<u8>, ExecError> {
     let mut em = X64TrampolineEmitter::new();
     em.emit_callee_guards();
     em.emit_general_frame_and_args();
     em.emit_general_invoke_and_epilogue();
     em.emit_fast_reg_path();
     em.emit_cold_handlers(fallback_addr);
-    let bytes = em.asm.finish().map_err(|_| {
-        ExecError::MapFailed("native T2-to-T2 call trampoline assembly failed".into())
-    })?;
-    ExecRegion::new(&bytes, live, None)
+    em.asm
+        .finish()
+        .map_err(|_| ExecError::MapFailed("native T2-to-T2 call trampoline assembly failed".into()))
 }

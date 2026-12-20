@@ -7,9 +7,14 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use core::mem::offset_of;
-use std::rc::Rc;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use std::sync::OnceLock;
 
-use boa_masm::exec::{ExecError, ExecRegion, LiveCode, UnwindSpec};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use boa_jit_abi::RuntimeFn;
+use boa_masm::exec::UnwindSpec;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use boa_masm::exec::{ExecError, StaticExecRegion};
 
 use boa_core::{Context, vm::CompletionRecord};
 
@@ -98,42 +103,150 @@ const _: () = {
 /// `fb_ptr` is loaded from `[r12 + RCTX_FB_PTR_OFFSET]` into callee-saved `R14`.
 type TrampolineFn = unsafe extern "C" fn(*const u8, *const u8, *mut T1RuntimeCtx, *mut u64) -> u32;
 
-/// Compiled once per [`BaselineEngine`] and reused for every T1 entry.
+/// Process-wide singleton holding the T1 entry trampoline, the T2 `CallGeneric` native call
+/// trampoline, and all 18 T2 safepoint helper trampolines packed into a single W^X executable
+/// page (`StaticExecRegion`), eliminating 20 per-context OS page mappings (80 KiB x64 / 320 KiB
+/// Apple Silicon) and iTLB fragmentation across isolates, tabs, and workers.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Debug)]
-pub(crate) struct T1Trampoline {
-    region: ExecRegion,
+pub(crate) struct SharedJitTrampolines {
+    #[allow(dead_code)]
+    region: StaticExecRegion,
+    t1_entry: usize,
+    t2_runtime_table: [usize; RuntimeFn::COUNT],
 }
 
-impl T1Trampoline {
-    /// Emits and maps the native entry/exit trampoline.
-    pub(crate) fn new(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        let bytes = super::backend::emit_trampoline_bytes()
-            .map_err(|_| ExecError::MapFailed("trampoline assembly failed".into()))?;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+static SHARED_TRAMPOLINES: OnceLock<SharedJitTrampolines> = OnceLock::new();
 
-        let region = ExecRegion::new(&bytes, live, None)?;
-        Ok(Self { region })
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn pad_trap_16(buf: &mut Vec<u8>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0xCC);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(buf.len().is_multiple_of(4));
+        let brk = 0xD420_0000_u32.to_le_bytes();
+        while !buf.len().is_multiple_of(16) {
+            buf.extend_from_slice(&brk);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl SharedJitTrampolines {
+    /// Returns the process-wide shared trampoline page, lazily assembling and mapping it once.
+    pub(crate) fn get_or_init() -> Result<&'static Self, ExecError> {
+        if let Some(shared) = SHARED_TRAMPOLINES.get() {
+            return Ok(shared);
+        }
+        let built = Self::build()?;
+        Ok(SHARED_TRAMPOLINES.get_or_init(|| built))
+    }
+
+    fn build() -> Result<Self, ExecError> {
+        use crate::opt::runtime::{
+            build_runtime_table_direct, emit_t2_call_generic_trampoline_bytes,
+            emit_t2_safepoint_trampoline_bytes, t2_safepoint_targets,
+        };
+
+        let mut image = Vec::with_capacity(4096);
+
+        let t1_off = image.len();
+        let t1_bytes = super::backend::emit_trampoline_bytes()
+            .map_err(|_| ExecError::MapFailed("trampoline assembly failed".into()))?;
+        image.extend_from_slice(&t1_bytes);
+        pad_trap_16(&mut image);
+
+        let call_generic_off = image.len();
+        let call_bytes = emit_t2_call_generic_trampoline_bytes()?;
+        image.extend_from_slice(&call_bytes);
+        pad_trap_16(&mut image);
+
+        let targets = t2_safepoint_targets();
+        let mut target_offs = [(RuntimeFn::AllocSlow, 0usize); 18];
+        for (slot, (rf, addr)) in target_offs.iter_mut().zip(targets) {
+            let off = image.len();
+            let sf_bytes = emit_t2_safepoint_trampoline_bytes(addr as u64)?;
+            image.extend_from_slice(&sf_bytes);
+            pad_trap_16(&mut image);
+            *slot = (rf, off);
+        }
+
+        let region = StaticExecRegion::new(&image)?;
+        let base = region.as_ptr() as usize;
+
+        let mut t2_runtime_table = build_runtime_table_direct();
+        t2_runtime_table[RuntimeFn::CallGeneric.index()] = base + call_generic_off;
+        for (rf, off) in target_offs {
+            t2_runtime_table[rf.index()] = base + off;
+        }
+
+        Ok(Self {
+            region,
+            t1_entry: base + t1_off,
+            t2_runtime_table,
+        })
     }
 
     /// Invokes a T1 compiled function at `entry_fn` (optionally resuming at `resume_ptr`).
     ///
     /// # Safety
-    /// - `entry_fn` must point to offset 0 of a live T1 [`ExecRegion`] conforming to the T1 ABI.
+    /// - `entry_fn` must point to offset 0 of a live T1 [`boa_masm::exec::ExecRegion`] conforming
+    ///   to the T1 ABI.
     /// - `resume_ptr` must be either null or a valid instruction boundary inside `entry_fn`.
     /// - `rctx` must point to a valid [`T1RuntimeCtx`] whose `context` and `js_fp` remain live
     ///   for the duration of this call.
     #[inline]
-    pub(crate) unsafe fn call(
+    pub(crate) unsafe fn call_t1(
         &self,
         entry_fn: *const u8,
         resume_ptr: *const u8,
         rctx: *mut T1RuntimeCtx,
         js_fp: *mut u64,
     ) -> u32 {
-        let raw_ptr = self.region.as_ptr();
-        // SAFETY: `self.region` holds verified x86-64 machine code matching `TrampolineFn`.
+        let raw_ptr = self.t1_entry as *const u8;
+        // SAFETY: `self.region` holds verified machine code matching `TrampolineFn`.
         let func: TrampolineFn = unsafe { core::mem::transmute(raw_ptr) };
         // SAFETY: Caller guarantees `entry_fn`, `resume_ptr`, `rctx`, and `js_fp` validity.
         unsafe { func(entry_fn, resume_ptr, rctx, js_fp) }
+    }
+
+    /// Returns a stable process-static pointer to the full T2 `RuntimeFn` dispatch table.
+    #[inline]
+    #[must_use]
+    pub(crate) fn t2_runtime_table_ptr(&self) -> usize {
+        self.t2_runtime_table.as_ptr() as usize
+    }
+
+    /// Returns the mapped byte size of the single shared trampoline region.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.region.mapped_len()
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod tests {
+    use super::SharedJitTrampolines;
+
+    #[test]
+    fn shared_trampolines_pack_into_single_process_page() {
+        let a = SharedJitTrampolines::get_or_init().expect("shared trampolines map cleanly");
+        let b = SharedJitTrampolines::get_or_init().expect("second lookup reuses singleton");
+        assert!(std::ptr::eq(a, b));
+        assert_eq!(a.t2_runtime_table_ptr(), b.t2_runtime_table_ptr());
+        // All 20 trampolines (T1 + CallGeneric + 18 safepoint helpers) fit inside 1 OS page.
+        assert!(
+            a.mapped_len() <= 16384,
+            "expected single shared page, got {} bytes",
+            a.mapped_len()
+        );
     }
 }
 
