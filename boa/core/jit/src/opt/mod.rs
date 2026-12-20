@@ -55,7 +55,7 @@ use {
     boa_heap::{CellPtr, RawValue},
     boa_jit_abi::{TierState, feedback_flags},
     boa_masm::exec::ExecRegion,
-    boa_mir::lower::{LowerOptions, OptLevel, lower_and_compile},
+    boa_mir::lower::{FastRegExtra, LowerOptions, OptLevel, lower_and_compile},
     boa_mir::pass::run_default_pipeline,
     code::OptCode,
     core::cell::Cell,
@@ -476,7 +476,8 @@ fn compile_and_install_t2(
     let mir_insts = built.func.insts.len();
     let mut meta = built.meta;
     let env_is_top_ctx = meta.env_stack_idx.is_some()
-        && !meta.flags.has(OptMetaFlags::USES_ENV_CHAIN)
+        && !meta.flags.has(OptMetaFlags::USES_NON_STACK_ENV)
+        && !meta.flags.has(OptMetaFlags::USES_PARENT_ENV)
         && meta.global_env_len.is_none()
         && built.expected_fn.is_none()
         && !cb.has_function_scope()
@@ -988,6 +989,8 @@ impl OptMetaFlags {
     pub(super) const PURE_READ_ONLY: u8 = 1 << 2;
     pub(super) const FOR_OF_HANDLERS: u8 = 1 << 3;
     pub(super) const ENV_IS_TOP_CTX: u8 = 1 << 4;
+    pub(super) const USES_NON_STACK_ENV: u8 = 1 << 5;
+    pub(super) const USES_PARENT_ENV: u8 = 1 << 6;
 
     #[inline]
     pub(super) const fn has(self, bit: u8) -> bool {
@@ -1447,9 +1450,9 @@ fn finalize_opt_code(
     let invalidated = Box::new(Cell::new(0u8));
     let source_info = Box::new(cb.source_info.clone());
     let entry_ptr = region.as_ptr() as usize;
-    let (fast_reg_entry, fast_reg_uses_env) = match output.fast_reg_offset {
-        Some((off, uses_env)) => (entry_ptr + off as usize, uses_env),
-        None => (0, false),
+    let (fast_reg_entry, fast_reg_extra) = match output.fast_reg_offset {
+        Some((off, extra)) => (entry_ptr + off as usize, extra),
+        None => (0, FastRegExtra::None),
     };
     let const_pool_ptr = if const_pool.is_empty() {
         0
@@ -1477,10 +1480,12 @@ fn finalize_opt_code(
     {
         fast_flags |= code::OPT_FAST_TOP_CTX;
     }
-    if fast_reg_entry != 0 && is_pure_read_only && (fast_flags & code::OPT_FAST_OK) != 0 {
+    if fast_reg_entry != 0 && !may_gc && !has_alloc && (fast_flags & code::OPT_FAST_OK) != 0 {
         fast_flags |= code::OPT_FAST_REG;
-        if fast_reg_uses_env {
-            fast_flags |= code::OPT_FAST_REG_ENV;
+        match fast_reg_extra {
+            FastRegExtra::Env => fast_flags |= code::OPT_FAST_REG_ENV,
+            FastRegExtra::This => fast_flags |= code::OPT_FAST_REG_THIS,
+            FastRegExtra::None => {}
         }
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -1527,7 +1532,7 @@ fn finalize_opt_code(
             source_info,
             stress_hits: Cell::new(0),
             fast_reg_entry,
-            fast_reg_uses_env,
+            fast_reg_extra,
             dependencies: output.compiled.dependencies.into_boxed_slice(),
             try_exc_pcs: compiled.try_exc_pcs.into_boxed_slice(),
         },

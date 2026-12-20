@@ -23,6 +23,7 @@ use boa_string::JsString;
 
 use boa_core::Context;
 use boa_core::builtins::RegExp;
+use boa_core::builtins::regexp::FastExecRawMatch;
 use boa_core::environments::Environment;
 use boa_core::error::JsNativeError;
 use boa_core::heap::TracedValue;
@@ -52,6 +53,7 @@ use super::helpers::{
     rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned,
     rt_t2_string_char, rt_t2_string_cmp, rt_t2_to_number, rt_t2_typeof, rt_t2_weak_map_delete,
     rt_t2_weak_map_get, rt_t2_weak_map_has, rt_t2_weak_map_set, rt_t2_write_barrier,
+    try_direct_string_builtin,
 };
 use super::native_call::{
     NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline_bytes,
@@ -485,6 +487,22 @@ extern "C" fn rt_t2_call_generic(
         return res_bits;
     }
 
+    // Fast path 1b: zero-safepoint `String.prototype.{startsWith, endsWith, slice}` operating
+    // directly on `HeapString`/`JsString` slices and active nursery TLAB.
+    if let Some(res_bits) =
+        try_direct_string_builtin(exec, context, callee_bits, this_bits, args_slice)
+    {
+        return res_bits;
+    }
+
+    // Fast path 1c: zero-`Match`/zero-`RawGlobalSlot` `RegExp.prototype.exec(str)` via R2 JIT
+    // stack capture buffers (`NoMatch` takes zero bump sync and zero safepoint overhead).
+    if let Some(res_bits) =
+        try_direct_regexp_exec_fast(exec, context, callee_bits, this_bits, args_ptr, args_slice)
+    {
+        return res_bits;
+    }
+
     // Commit inline-allocated nursery objects before entering any nested call or GC.
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -669,6 +687,74 @@ extern "C" fn rt_t2_construct_generic(
             UNDEFINED_BITS
         }
     }
+}
+
+/// Zero-`Match`, zero-`RawGlobalSlot`, `HeapString`-aware fast path for `RegExp.prototype.exec(s)`
+/// using stack-allocated capture buffers and R2 JIT `find_into_fast_str`.
+fn try_direct_regexp_exec_fast(
+    exec: &mut T2ExecCtx,
+    context: &mut Context,
+    callee_bits: u64,
+    this_bits: u64,
+    args_ptr: *const u64,
+    args_slice: &[u64],
+) -> Option<u64> {
+    let arg0_bits = *args_slice.first()?;
+    let arg0_raw = RawValue::from_bits(arg0_bits);
+    if !arg0_raw.is_any_string() {
+        return None;
+    }
+    let callee_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(callee_bits))?;
+    let expected = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .regexp_exec?;
+    let is_exec = cell_try_downcast_ref::<NativeFunctionObject>(callee_cell)
+        .and_then(|nf| nf.f.as_fn_ptr())
+        .is_some_and(|fp| ptr::fn_addr_eq(fp, expected));
+    if !is_exec {
+        return None;
+    }
+    let rx_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(this_bits))?;
+    let mut caps = [None; 16];
+    let (m_start, m_end, cap_count) =
+        match RegExp::try_exec_raw_fast_match(rx_cell, arg0_raw, context, &mut caps) {
+            FastExecRawMatch::NoMatch => return Some(NULL_BITS),
+            FastExecRawMatch::Matched {
+                start,
+                end,
+                cap_count,
+            } => (start, end, cap_count),
+            FastExecRawMatch::Fallback => return None,
+        };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let opt_cell = CellPtr::from_addr(exec.opt_cell)?;
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits,
+            this_bits,
+            args_ptr,
+            argc: args_slice.len(),
+        },
+    );
+
+    let arr_cell =
+        RegExp::build_match_cell_from_raw(arg0_raw, m_start, m_end, &caps[..cap_count], context)?;
+    Some(
+        arr_cell
+            .to_raw_value()
+            .map_or(UNDEFINED_BITS, RawValue::to_bits),
+    )
 }
 
 fn try_direct_regexp_exec(

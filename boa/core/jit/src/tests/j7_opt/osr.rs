@@ -840,3 +840,175 @@ fn osr_per_loop_rejection_and_multi_closure_top_ctx_direct_call() {
     let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc eval");
     assert_eq!(got_gc, expected);
 }
+
+#[test]
+fn j7_fast_top_ctx_fast_reg_this_and_string_regexp_direct_paths() {
+    let script = r###"
+        // 1. Multi-closure OPT_FAST_TOP_CTX (must actually set OPT_FAST_TOP_CTX bit).
+        function makeClosures() {
+            const list = [];
+            for (let i = 0; i < 32; i++) {
+                const limit = i + 1;
+                const fn = (e) => {
+                    e.hits++;
+                    if (e.hits >= limit) e.stopped = true;
+                };
+                list.push(fn);
+            }
+            return list;
+        }
+        const closures = makeClosures();
+        globalThis.__top_ctx_fn = closures[0];
+        let busSum = 0;
+        for (let r = 0; r < 120; r++) {
+            const ev = { hits: 0, stopped: false };
+            for (let i = 0; i < closures.length && !ev.stopped; i++) {
+                closures[i](ev);
+            }
+            busSum += ev.hits;
+        }
+
+        // 2. Method using `this` + non-WB StoreField after all guards (eligible for OPT_FAST_REG_THIS).
+        class Counter {
+            constructor(v) { this.state = v; }
+            bump(d) { this.state = (this.state | 0) + (d | 0); return this.state; }
+            // Method with StoreField BEFORE a deopt-capable guard (must NOT duplicate side effects).
+            bumpThenCheck(other) {
+                this.state = (this.state | 0) + 1;
+                return other.x + this.state;
+            }
+        }
+        class Alt1 { constructor(v) { this.state = v; } bump(d) { this.state = (this.state | 0) + (d | 0) + 1; return this.state; } }
+        class Alt2 { constructor(v) { this.state = v; } bump(d) { this.state = (this.state | 0) + (d | 0) + 2; return this.state; } }
+        class Alt3 { constructor(v) { this.state = v; } bump(d) { this.state = (this.state | 0) + (d | 0) + 3; return this.state; } }
+        class Alt4 { constructor(v) { this.state = v; } bump(d) { this.state = (this.state | 0) + (d | 0) + 4; return this.state; } }
+        globalThis.__bump_fn = Counter.prototype.bump;
+        const objs = [new Counter(0), new Alt1(0), new Alt2(0), new Alt3(0), new Alt4(0)];
+        let cSum = 0;
+        // Megamorphic receiver prevents inlining so `Counter.prototype.bump` compiles
+        // standalone to T2 and executes through the `OPT_FAST_REG_THIS` trampoline path.
+        for (let i = 0; i < 400; i++) {
+            cSum += objs[i % 5].bump(i & 3);
+        }
+        // Trigger deopt after first StoreField in `bumpThenCheck` by switching `other` shape.
+        let deoptSum = 0;
+        const good = { x: 10 };
+        const diff = { y: 1, x: 20 };
+        const c2 = new Counter(0);
+        for (let i = 0; i < 120; i++) {
+            deoptSum += c2.bumpThenCheck(i === 100 ? diff : good);
+        }
+
+        // 3. Direct String.{startsWith, endsWith, slice} + RegExp.exec on HeapStrings & UTF-16.
+        const rawDoc = [
+            "# Heading One",
+            "## Sub heading with **bold** and `code` and [link](https://example.com)",
+            "Plain text line with no markers at all",
+            "Another *italic* line with emoji 🚀 and `x` end",
+            "> quote line",
+        ].join("\n");
+        const inlineRe = /\*\*([^*]+)\*\*|\*([^*]+)\*|`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)/g;
+        function parseMini(doc) {
+            const lines = doc.split("\n");
+            let score = 0;
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                let body = line;
+                if (line.startsWith("## ")) {
+                    body = line.slice(3);
+                    score += 20;
+                } else if (line.startsWith("# ")) {
+                    body = line.slice(2);
+                    score += 10;
+                } else if (line.startsWith("> ")) {
+                    body = line.slice(2);
+                    score += 5;
+                }
+                if (body.endsWith("end")) score += 7;
+                if (body.slice(-3) === "end") score += 3;
+                if (body.slice(0) === body) score += 1;
+                if (body.slice(10, 2) === "") score += 1;
+                inlineRe.lastIndex = 0;
+                let m;
+                let last = 0;
+                while ((m = inlineRe.exec(body)) !== null) {
+                    const pre = body.slice(last, m.index);
+                    score += pre.length + m[0].length + m.input.length;
+                    if (m[1]) score += m[1].length * 2;
+                    if (m[2]) score += m[2].length * 3;
+                    if (m[3]) score += m[3].length * 5;
+                    if (m[4]) score += m[4].length * 7 + m[5].length;
+                    last = inlineRe.lastIndex;
+                }
+            }
+            return score;
+        }
+        let mdSum = 0;
+        for (let r = 0; r < 80; r++) mdSum += parseMini(rawDoc);
+
+        `${busSum}|${cSum}|${c2.state}|${deoptSum}|${mdSum}`;
+    "###;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 eval");
+
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::Default);
+    ctx.jit_options_mut().t2_sync = true;
+    let got = ctx.eval(Source::from_bytes(script)).expect("t2 eval");
+    assert_eq!(got, expected);
+
+    // Assert OPT_FAST_TOP_CTX is actually enabled on the multi-closure function (no deadlock).
+    let top_fn = ctx
+        .global_object()
+        .get(boa_core::JsString::from("__top_ctx_fn"), &mut ctx)
+        .expect("__top_ctx_fn")
+        .as_object()
+        .expect("top fn obj");
+    let top_opt = boa_core::object::cell::cell_function_feedback_cell(top_fn.cell_ptr())
+        .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .and_then(boa_core::vm::feedback::FeedbackVector::optimized_code)
+        .expect("top_ctx_fn must compile to T2");
+    let top_flags = unsafe { crate::opt::code::OptCode::from_cell(top_opt).fast.flags };
+    assert_ne!(
+        top_flags & crate::opt::code::OPT_FAST_TOP_CTX,
+        0,
+        "OPT_FAST_TOP_CTX must be set on single-level captured closures (flags={top_flags:#x})"
+    );
+
+    // Assert OPT_FAST_REG + OPT_FAST_REG_THIS is enabled on Counter.prototype.bump.
+    let bump_fn = ctx
+        .global_object()
+        .get(boa_core::JsString::from("__bump_fn"), &mut ctx)
+        .expect("__bump_fn")
+        .as_object()
+        .expect("bump fn obj");
+    let bump_opt = boa_core::object::cell::cell_function_feedback_cell(bump_fn.cell_ptr())
+        .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .and_then(boa_core::vm::feedback::FeedbackVector::optimized_code)
+        .expect("bump_fn must compile to T2");
+    let bump_flags = unsafe { crate::opt::code::OptCode::from_cell(bump_opt).fast.flags };
+    assert_ne!(
+        bump_flags & crate::opt::code::OPT_FAST_REG,
+        0,
+        "OPT_FAST_REG must be set on safe `this`-mutating leaf method (flags={bump_flags:#x})"
+    );
+    assert_ne!(
+        bump_flags & crate::opt::code::OPT_FAST_REG_THIS,
+        0,
+        "OPT_FAST_REG_THIS must be set on safe `this`-mutating leaf method (flags={bump_flags:#x})"
+    );
+
+    // Moving-GC + heap verification stress across all new fast paths.
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.jit_options_mut().t2_sync = true;
+    {
+        let mut heap_opts = gc_ctx.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc eval");
+    assert_eq!(got_gc, expected);
+}

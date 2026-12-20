@@ -128,6 +128,11 @@ pub(crate) fn build_osr_mir_from_bytecode(
             flags: super::OptMetaFlags::default()
                 .with(super::OptMetaFlags::USES_THIS, ctx.uses_this)
                 .with(super::OptMetaFlags::USES_ENV_CHAIN, ctx.uses_env_chain)
+                .with(
+                    super::OptMetaFlags::USES_NON_STACK_ENV,
+                    ctx.uses_non_stack_env,
+                )
+                .with(super::OptMetaFlags::USES_PARENT_ENV, ctx.uses_parent_env)
                 .with(super::OptMetaFlags::PURE_READ_ONLY, ctx.is_pure_read_only),
             env_stack_idx: ctx.frame.env_stack_idx,
             global_env_len: ctx.global_env_len,

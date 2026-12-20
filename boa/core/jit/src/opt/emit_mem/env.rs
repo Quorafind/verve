@@ -46,6 +46,7 @@ impl GraphCtx {
             }
             BindingMeta::GlobalDeclarative(slot_idx) => {
                 self.uses_env_chain = true;
+                self.uses_non_stack_env = true;
                 let env_raw = self.c_val(ConstVal::Undefined);
                 let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
                 let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));
@@ -59,6 +60,7 @@ impl GraphCtx {
             }
             BindingMeta::ModuleDeclarative { env_cell, slot_idx } => {
                 self.uses_env_chain = true;
+                self.uses_non_stack_env = true;
                 let env_val = self.c_heap(env_cell);
                 let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
                 let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));
@@ -78,6 +80,9 @@ impl GraphCtx {
                 validity,
             } => {
                 self.uses_env_chain = true;
+                if parent_hops > 0 {
+                    self.uses_parent_env = true;
+                }
                 if self.frame.inline_frame.is_none() {
                     if let Some(prev) = self.frame.env_stack_idx
                         && prev != env_idx
@@ -109,6 +114,9 @@ impl GraphCtx {
                 ..
             } => {
                 self.uses_env_chain = true;
+                if parent_hops > 0 {
+                    self.uses_parent_env = true;
+                }
                 if self.frame.inline_frame.is_none() {
                     if let Some(prev) = self.frame.env_stack_idx
                         && prev != env_idx
@@ -167,6 +175,7 @@ impl GraphCtx {
             .unwrap_or(BindingMeta::Other);
         if let BindingMeta::GlobalDeclarative(slot_idx) = meta {
             self.uses_env_chain = true;
+            self.uses_non_stack_env = true;
             let undef = self.c_val(ConstVal::Undefined);
             let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
             let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));
@@ -203,6 +212,9 @@ impl GraphCtx {
             return Err(BuildFailure::Unsupported);
         }
         self.uses_env_chain = true;
+        if parent_hops > 0 {
+            self.uses_parent_env = true;
+        }
         if self.frame.inline_frame.is_none() {
             if let Some(prev) = self.frame.env_stack_idx
                 && prev != env_idx
@@ -276,6 +288,7 @@ impl GraphCtx {
         pc: u32,
     ) -> Result<bool, BuildFailure> {
         self.uses_env_chain = true;
+        self.uses_non_stack_env = true;
         let g_ref = self.consts.intern(self.frame.snap.global_object);
         let obj = self.c_val(ConstVal::Heap(g_ref));
         if matches!(

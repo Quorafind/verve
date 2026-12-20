@@ -462,8 +462,12 @@ fn load_pure_opt_meta(opt_cell: CellPtr, context: &Context) -> Option<OptMeta> {
         }
         Some(OptMeta {
             entry_ptr: opt.entry_ptr(),
-            fast_reg_entry: if pure_ro { opt.fast_reg_entry } else { 0 },
-            fast_reg_uses_env: opt.fast_reg_uses_env,
+            fast_reg_entry: if pure_ro && opt.fast_reg_extra != boa_mir::lower::FastRegExtra::This {
+                opt.fast_reg_entry
+            } else {
+                0
+            },
+            fast_reg_uses_env: opt.fast_reg_extra == boa_mir::lower::FastRegExtra::Env,
             const_pool_ptr: opt.const_pool_ptr(),
             inv_ptr: opt.invalidated_ptr(),
             max_args: opt.max_arg_count as usize,

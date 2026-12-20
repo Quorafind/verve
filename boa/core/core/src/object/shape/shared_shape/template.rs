@@ -312,6 +312,95 @@ impl ObjectTemplate {
             heap,
         )
     }
+
+    /// `HeapString`-aware variant of [`Self::create_regexp_match_cell_in`] that avoids copying a
+    /// nursery `StringCell` into an out-of-line [`JsString`] before constructing the match array.
+    #[cfg(feature = "jit")]
+    #[must_use]
+    pub fn create_regexp_match_cell_from_heap_latin1_in(
+        shape: CellPtr,
+        input_cell: CellPtr,
+        start: usize,
+        end: usize,
+        caps: &[Option<(usize, usize)>],
+        heap: &mut Heap,
+    ) -> CellPtr {
+        use crate::object::string_cell::{
+            MAX_HEAP_STRING_BYTES, alloc_traced_latin1_in, string_cell_as_latin1,
+        };
+        use core::mem::MaybeUninit;
+
+        let len = u32::try_from(caps.len() + 1).expect("regexp match length fits in u32");
+        let shape_root = TempRoot::new(shape);
+        let input_root = TempRoot::new(input_cell);
+        let elems = Elements::alloc_in(len, heap);
+        let elem_root = TempRoot::new(elems.cell_ptr());
+
+        let make_sub = |s: usize, e: usize, heap: &mut Heap| -> TracedValue {
+            let sub_len = e - s;
+            if sub_len == 0 {
+                return TracedValue::from_string(boa_string::StaticJsStrings::EMPTY_STRING);
+            }
+            if sub_len == 1 {
+                // SAFETY: `input_root` keeps the Latin-1 `StringCell` live and updated across GC.
+                let byte = unsafe { string_cell_as_latin1(input_root.cell_ptr()) }
+                    .expect("rooted HeapString is Latin-1")[s];
+                return TracedValue::from_string(boa_string::StaticJsStrings::latin1_char(byte));
+            }
+            if sub_len <= MAX_HEAP_STRING_BYTES {
+                let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+                // SAFETY: Copy out of the live `StringCell` into stack memory before allocation.
+                let copied: &[u8] = unsafe {
+                    let src = string_cell_as_latin1(input_root.cell_ptr())
+                        .expect("rooted HeapString is Latin-1");
+                    let dst = core::slice::from_raw_parts_mut(
+                        stack_buf.as_mut_ptr().cast::<u8>(),
+                        sub_len,
+                    );
+                    dst.copy_from_slice(&src[s..e]);
+                    core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), sub_len)
+                };
+                alloc_traced_latin1_in(copied, heap)
+            } else {
+                // SAFETY: `input_root` is live prior to allocation; copy out before touching `heap`.
+                let owned = unsafe { string_cell_as_latin1(input_root.cell_ptr()) }
+                    .expect("rooted HeapString is Latin-1")[s..e]
+                    .to_vec();
+                alloc_traced_latin1_in(&owned, heap)
+            }
+        };
+
+        let m0 = make_sub(start, end, heap);
+        Elements::from_cell(elem_root.cell_ptr()).set_raw(0, m0);
+        for (i, cap) in caps.iter().copied().enumerate() {
+            let val = if let Some((cs, ce)) = cap {
+                make_sub(cs, ce, heap)
+            } else {
+                TracedValue::undefined()
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            Elements::from_cell(elem_root.cell_ptr()).set_raw(i as u32 + 1, val);
+        }
+
+        let slot_arr = SlotArray::alloc_in(3, heap);
+        let live_input = input_root
+            .cell_ptr()
+            .to_heap_string_raw_value()
+            .expect("rooted HeapString has valid raw value");
+        slot_arr.set(0, TracedValue::from_js_value(JsValue::from(start)));
+        slot_arr.set(1, TracedValue::clone_from_raw(live_input));
+        slot_arr.set(2, TracedValue::undefined());
+        let slot_root = TempRoot::new(slot_arr.cell_ptr());
+
+        alloc_array_cell_with_backing_in(
+            &shape_root,
+            ObjectFlags::EMPTY,
+            len,
+            &slot_root,
+            &elem_root,
+            heap,
+        )
+    }
 }
 
 enum PackedSlot {

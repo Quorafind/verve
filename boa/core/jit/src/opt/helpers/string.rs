@@ -1095,3 +1095,169 @@ pub(in crate::opt) extern "C" fn rt_t2_string_cmp(
     };
     RawValue::from_i32(code).to_bits()
 }
+
+/// Zero-safepoint direct fast path for hot `String.prototype.{startsWith, endsWith, slice}` calls
+/// invoked through `rt_t2_call_generic`, operating directly on `HeapString`/`JsString` slices
+/// without `JsObject::call`, `RawGlobalSlot`, or `HeapString -> JsString` copies.
+pub(in crate::opt) fn try_direct_string_builtin(
+    exec: &mut T2ExecCtx,
+    context: &mut Context,
+    callee_bits: u64,
+    this_bits: u64,
+    args_slice: &[u64],
+) -> Option<u64> {
+    let this_raw = RawValue::from_bits(this_bits);
+    if !this_raw.is_any_string() {
+        return None;
+    }
+    let callee_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(callee_bits))?;
+    let fp = boa_core::object::cell::cell_try_downcast_ref::<
+        boa_core::native_function::NativeFunctionObject,
+    >(callee_cell)?
+    .f
+    .as_fn_ptr()?;
+    let fast_fns = boa_core::builtins::hooks::hooks().fast_builtin_fns;
+
+    if fast_fns
+        .string_starts_with
+        .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+    {
+        return direct_string_starts_or_ends_with(this_raw, args_slice, true);
+    }
+    if fast_fns
+        .string_ends_with
+        .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+    {
+        return direct_string_starts_or_ends_with(this_raw, args_slice, false);
+    }
+    if fast_fns
+        .string_slice
+        .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+    {
+        return direct_string_slice(exec, context, this_raw, args_slice);
+    }
+    None
+}
+
+#[inline]
+fn direct_string_starts_or_ends_with(
+    this_raw: RawValue,
+    args_slice: &[u64],
+    is_starts: bool,
+) -> Option<u64> {
+    let arg0_raw = RawValue::from_bits(*args_slice.first()?);
+    if !arg0_raw.is_any_string() {
+        return None;
+    }
+    let pos_arg = match args_slice.get(1).copied().map(RawValue::from_bits) {
+        None => None,
+        Some(v) if v == RawValue::UNDEFINED => None,
+        Some(v) => Some(v.as_i32()?),
+    };
+    // SAFETY: No GC runs during read-only inspection of the live string operands.
+    let matched = unsafe {
+        with_raw_js_str(this_raw, |hay| {
+            with_raw_js_str(arg0_raw, |needle| {
+                let len = hay.len();
+                let nlen = needle.len();
+                if is_starts {
+                    let start = pos_arg.map_or(0usize, |p| p.max(0) as usize).min(len);
+                    let Some(end) = start.checked_add(nlen) else {
+                        return false;
+                    };
+                    if end > len {
+                        return false;
+                    }
+                    if nlen == 0 {
+                        return true;
+                    }
+                    match (hay.variant(), needle.variant()) {
+                        (JsStrVariant::Latin1(hb), JsStrVariant::Latin1(nb)) => {
+                            &hb[start..end] == nb
+                        }
+                        _ => hay.get_expect(start..end) == needle,
+                    }
+                } else {
+                    let end = pos_arg.map_or(len, |p| p.max(0) as usize).min(len);
+                    let Some(start) = end.checked_sub(nlen) else {
+                        return false;
+                    };
+                    if nlen == 0 {
+                        return true;
+                    }
+                    match (hay.variant(), needle.variant()) {
+                        (JsStrVariant::Latin1(hb), JsStrVariant::Latin1(nb)) => {
+                            &hb[start..end] == nb
+                        }
+                        _ => hay.get_expect(start..end) == needle,
+                    }
+                }
+            })
+        })
+        .flatten()?
+    };
+    Some(RawValue::from_bool(matched).to_bits())
+}
+
+#[inline]
+fn clamp_slice_index(idx: i32, len: usize) -> usize {
+    if idx < 0 {
+        (len as i64 + i64::from(idx)).max(0) as usize
+    } else {
+        (idx as usize).min(len)
+    }
+}
+
+#[inline]
+fn direct_string_slice(
+    exec: &mut T2ExecCtx,
+    context: &mut Context,
+    this_raw: RawValue,
+    args_slice: &[u64],
+) -> Option<u64> {
+    let start_arg = match args_slice.first().copied().map(RawValue::from_bits) {
+        None => None,
+        Some(v) if v == RawValue::UNDEFINED => None,
+        Some(v) => Some(v.as_i32()?),
+    };
+    let end_arg = match args_slice.get(1).copied().map(RawValue::from_bits) {
+        None => None,
+        Some(v) if v == RawValue::UNDEFINED => None,
+        Some(v) => Some(v.as_i32()?),
+    };
+    let len = raw_string_len(this_raw)?;
+    let start = start_arg.map_or(0, |i| clamp_slice_index(i, len));
+    let end = end_arg.map_or(len, |i| clamp_slice_index(i, len));
+    if start >= end {
+        return Some(
+            boa_core::value::inner::pack_string_leaf(StaticJsStrings::EMPTY_STRING).to_bits(),
+        );
+    }
+    let slice_len = end - start;
+    if start == 0 && slice_len == len {
+        let bits = this_raw.to_bits();
+        if is_external_rc_bits(bits) {
+            pin_rc_return(exec, context, TracedValue::clone_from_raw(this_raw));
+        }
+        return Some(bits);
+    }
+    if slice_len > MAX_HEAP_STRING_BYTES {
+        return None;
+    }
+    // Check Latin-1 representation before allocating so UTF-16 inputs fall back cleanly.
+    // SAFETY: No GC runs during read-only check.
+    let is_latin1 = unsafe { with_raw_js_str(this_raw, |s| s.is_latin1())? };
+    if !is_latin1 {
+        return None;
+    }
+    finish_latin1_heap_string(exec, context, slice_len, |dst| {
+        // SAFETY: `finish_latin1_heap_string` invokes `write` before any bump sync or GC.
+        let _ = unsafe {
+            with_raw_js_str(this_raw, |s| {
+                if let JsStrVariant::Latin1(bytes) = s.variant() {
+                    dst.copy_from_slice(&bytes[start..end]);
+                }
+            })
+        };
+    })
+}

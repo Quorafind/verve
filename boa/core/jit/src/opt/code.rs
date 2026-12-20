@@ -9,7 +9,7 @@ use boa_heap::{
     CellHeader, CellPtr, RawValue, Trace, Visitor, managed_payload_ref, raw_value_slot_ref,
 };
 use boa_masm::exec::ExecRegion;
-use boa_mir::lower::DeoptLayout;
+use boa_mir::lower::{DeoptLayout, FastRegExtra};
 use boa_mir::{Dependency, FrameState, VirtualObject};
 use boa_string::JsString;
 
@@ -33,6 +33,8 @@ pub(crate) const OPT_FAST_REG_ENV: u32 = 1 << 5;
 /// `FunctionObjectCell::context` (`FUNCTION_CONTEXT_OFFSET`), allowing multi-closure direct calls
 /// without pinning to a single `cached_env_fn`.
 pub(crate) const OPT_FAST_TOP_CTX: u32 = 1 << 6;
+/// `OptFastHeader::flags` bit 7: `fast_reg_entry`'s 4th register carries `this` instead of `a2`.
+pub(crate) const OPT_FAST_REG_THIS: u32 = 1 << 7;
 
 /// Fixed 64-byte `#[repr(C)]` hot header placed at offset `0` of [`OptCode`] (cell offset `+8`
 /// inside `ManagedCell<OptCode>`) so the native T2-to-T2 call trampoline reads every dispatch
@@ -101,10 +103,10 @@ pub(crate) struct OptCode {
     /// Heap-boxed source info at a stable address for zero-alloc `ShadowStack` entries in direct T2 calls.
     pub(crate) source_info: Box<SourceInfo>,
     pub(crate) stress_hits: Cell<u32>,
-    /// Optional 16-byte-aligned register-passed pure read-only entry inside `region` (`0` = none).
+    /// Optional 16-byte-aligned register-passed lightweight leaf entry inside `region` (`0` = none).
     pub(crate) fast_reg_entry: usize,
-    /// True when `fast_reg_entry`'s 4th register carries `env_bits` instead of `a2`.
-    pub(crate) fast_reg_uses_env: bool,
+    /// Meaning of `fast_reg_entry`'s 4th register (`a2`, `env_bits`, or `this_bits`).
+    pub(crate) fast_reg_extra: FastRegExtra,
     pub(crate) dependencies: Box<[Dependency]>,
     /// Mapping `(fs_id_raw, outer_try_pc)` for deopt sites inside an enclosing `try` handler.
     pub(crate) try_exc_pcs: Box<[(u32, u32)]>,

@@ -115,6 +115,17 @@ pub struct DeoptLayout {
     pub value_reprs: Vec<Repr>,
 }
 
+/// Extra context carried in the 4th register (`a2`) of a `fast_reg` leaf entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastRegExtra {
+    /// 4th register carries positional argument `a2` (`Param(2)`).
+    None,
+    /// 4th register carries captured environment `ContextCell` bits (`Param(14)`).
+    Env,
+    /// 4th register carries receiver `this` bits (`Param(15)`).
+    This,
+}
+
 /// Complete pure-data (`Send`) output of MIR lowering and native compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LowerOutput {
@@ -122,9 +133,9 @@ pub struct LowerOutput {
     pub compiled: CompiledFunction,
     /// Per-exit deoptimization buffer layouts indexed by [`DeoptLayout::deopt_id`].
     pub deopt_layouts: Vec<DeoptLayout>,
-    /// Optional 16-byte-aligned code offset and `uses_env` flag for the register-passed pure
-    /// read-only callback entry `extern "C" fn(jcx, a0, a1, a2_or_env) -> u64` (`HOLE_BITS` on deopt).
-    pub fast_reg_offset: Option<(u32, bool)>,
+    /// Optional 16-byte-aligned code offset and extra-register mode for the register-passed
+    /// lightweight leaf entry `extern "C" fn(jcx, a0, a1, a2|env|this) -> u64` (`HOLE_BITS` on deopt).
+    pub fast_reg_offset: Option<(u32, FastRegExtra)>,
 }
 
 const _: () = {
@@ -154,11 +165,12 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
     let (mut code, safepoints, mut meta) = compile_standard_clif(clif_func, meta, &*isa)?;
     let mut fast_reg_offset = None;
     if func.try_exc_pcs.is_empty()
-        && let Some(uses_env) = is_fast_reg_eligible(func)
+        && let Some(extra) = is_fast_reg_eligible(func)
         && let Ok((fast_clif, next_consts, next_deps)) = lower_to_clif_fast_reg(
             func,
             &*isa,
-            uses_env,
+            extra,
+            options.inline_immix_wb,
             meta.constants.clone(),
             meta.dependencies.clone(),
         )
@@ -173,7 +185,7 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
             code.extend_from_slice(&fast_code);
             meta.constants = next_consts;
             meta.dependencies = next_deps;
-            fast_reg_offset = Some((aligned_off, uses_env));
+            fast_reg_offset = Some((aligned_off, extra));
         }
     }
     Ok(LowerOutput {
@@ -277,48 +289,119 @@ pub(super) fn pad_trap_to(code: &mut Vec<u8>, aligned_off: usize) {
     }
 }
 
-/// Returns `Some(uses_env)` when `func` is a pure read-only leaf eligible for the register-passed
-/// callback entry `extern "C" fn(jcx, a0, a1, a2_or_env) -> u64` (`HOLE_BITS` on deopt).
-fn is_fast_reg_eligible(func: &Func) -> Option<bool> {
+/// Returns `Some(extra)` when `func` is a no-GC, no-alloc leaf eligible for the register-passed
+/// callback entry `extern "C" fn(jcx, a0, a1, a2|env|this) -> u64` (`HOLE_BITS` on deopt).
+///
+/// Write-barrier-free `Op::StoreField(_, _, _, _, false)` stores are permitted only when no
+/// possible bailout (guarded instruction, `Terminator::Deopt`, or loop-header interrupt poll) is
+/// reachable after any store, guaranteeing deopt replay never duplicates a side effect.
+fn is_fast_reg_eligible(func: &Func) -> Option<FastRegExtra> {
     const ENV_PARAM_IDX: u16 = 14;
+    const THIS_PARAM_IDX: u16 = 15;
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return None;
     }
-    let mut uses_env = false;
+    let block_count = func.blocks.len();
+    let mut extra = FastRegExtra::None;
     let mut max_arg = 0u16;
-    for (_, inst) in func.insts.iter_enumerated() {
-        match &inst.op {
-            Op::Param(idx) => {
-                if *idx == ENV_PARAM_IDX {
-                    uses_env = true;
-                } else if *idx < 3 {
-                    max_arg = max_arg.max(*idx + 1);
-                } else {
+    let mut has_store = vec![false; block_count];
+    let mut block_has_bailout = vec![false; block_count];
+    let mut any_store = false;
+
+    for (bid, block) in func.blocks.iter_enumerated() {
+        let mut seen_store = false;
+        for &iid in &block.insts {
+            let inst = &func.insts[iid];
+            let can_bail = inst.fs.is_some();
+            if can_bail {
+                block_has_bailout[bid.index()] = true;
+                if seen_store {
                     return None;
                 }
             }
-            Op::LoadFrameReg(_)
-            | Op::StoreField(..)
-            | Op::StoreFieldRc(..)
-            | Op::StoreFieldChecked(..)
-            | Op::StoreHeaderShape(..)
-            | Op::StoreElement(..)
-            | Op::StoreTypedElement(..)
-            | Op::StoreTypedRaw(..)
-            | Op::Allocate(..)
-            | Op::AllocElements(..)
-            | Op::CallSelf(..)
-            | Op::CallJs(..)
-            | Op::CallNative(..)
-            | Op::CallRuntime(..)
-            | Op::Intrinsic(IntrinsicOp::SetArrayLength(..)) => return None,
-            _ => {}
+            match &inst.op {
+                Op::Param(idx) => match *idx {
+                    0..3 => max_arg = max_arg.max(*idx + 1),
+                    ENV_PARAM_IDX => {
+                        if extra == FastRegExtra::This {
+                            return None;
+                        }
+                        extra = FastRegExtra::Env;
+                    }
+                    THIS_PARAM_IDX => {
+                        if extra == FastRegExtra::Env {
+                            return None;
+                        }
+                        extra = FastRegExtra::This;
+                    }
+                    _ => return None,
+                },
+                Op::StoreField(..)
+                | Op::StoreFieldChecked(..)
+                | Op::StoreFieldRc(..)
+                | Op::StoreElement(..) => {
+                    seen_store = true;
+                    has_store[bid.index()] = true;
+                    any_store = true;
+                }
+                Op::LoadFrameReg(_)
+                | Op::StoreHeaderShape(..)
+                | Op::StoreTypedElement(..)
+                | Op::StoreTypedRaw(..)
+                | Op::Allocate(..)
+                | Op::AllocElements(..)
+                | Op::CallSelf(..)
+                | Op::CallJs(..)
+                | Op::CallNative(..)
+                | Op::CallRuntime(..)
+                | Op::Intrinsic(IntrinsicOp::SetArrayLength(..)) => return None,
+                _ => {}
+            }
+        }
+        if matches!(block.term, Terminator::Deopt { .. }) {
+            block_has_bailout[bid.index()] = true;
+            if seen_store {
+                return None;
+            }
         }
     }
-    if uses_env && max_arg > 2 {
+    if extra != FastRegExtra::None && max_arg > 2 {
         return None;
     }
-    Some(uses_env)
+    if any_store {
+        let dom = DomTree::compute(func);
+        for (bid, block) in func.blocks.iter_enumerated() {
+            block.term.visit_edges(|target, _| {
+                if dom.dominates(target, bid) {
+                    block_has_bailout[target.index()] = true;
+                }
+            });
+        }
+        let mut visited = vec![false; block_count];
+        let mut worklist = Vec::new();
+        for (bid, block) in func.blocks.iter_enumerated() {
+            if has_store[bid.index()] {
+                block.term.visit_edges(|target, _| {
+                    if !visited[target.index()] {
+                        visited[target.index()] = true;
+                        worklist.push(target);
+                    }
+                });
+            }
+        }
+        while let Some(cur) = worklist.pop() {
+            if block_has_bailout[cur.index()] {
+                return None;
+            }
+            func.blocks[cur].term.visit_edges(|target, _| {
+                if !visited[target.index()] {
+                    visited[target.index()] = true;
+                    worklist.push(target);
+                }
+            });
+        }
+    }
+    Some(extra)
 }
 
 /// Lowers `func` to textual Cranelift IR (CLIF) without emitting machine code.
@@ -450,7 +533,7 @@ pub(super) struct PendingDeopt {
 pub(super) enum EntryMode {
     Standard,
     FastReg {
-        uses_env: bool,
+        extra: FastRegExtra,
         reg_params: [Value; 3],
         deopt_hole_bb: Option<Block>,
     },
@@ -531,7 +614,8 @@ fn lower_to_clif(
 fn lower_to_clif_fast_reg(
     func: &Func,
     isa: &dyn TargetIsa,
-    uses_env: bool,
+    extra: FastRegExtra,
+    inline_immix_wb: bool,
     shared_consts: Vec<HeapRef>,
     shared_deps: Vec<Dependency>,
 ) -> Result<(Function, Vec<HeapRef>, Vec<Dependency>), LowerError> {
@@ -571,11 +655,11 @@ fn lower_to_clif_fast_reg(
             call_conv,
             ptr_ty,
             mode: EntryMode::FastReg {
-                uses_env,
+                extra,
                 reg_params: [a0, a1, a2],
                 deopt_hole_bb: None,
             },
-            inline_immix_wb: false,
+            inline_immix_wb,
             jcx,
             args_ptr: jcx,
             out_ret: jcx,

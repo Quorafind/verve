@@ -60,14 +60,13 @@ impl Lowerer<'_, '_> {
             Op::Param(i) => Some(match self.mode {
                 EntryMode::Standard => self.load_t(I64, self.args_ptr, i32::from(*i) * 8),
                 EntryMode::FastReg {
-                    uses_env,
-                    reg_params,
-                    ..
+                    extra, reg_params, ..
                 } => match *i {
                     0 => reg_params[0],
                     1 => reg_params[1],
-                    2 if !uses_env => reg_params[2],
-                    14 if uses_env => reg_params[2],
+                    2 if extra == super::FastRegExtra::None => reg_params[2],
+                    14 if extra == super::FastRegExtra::Env => reg_params[2],
+                    15 if extra == super::FastRegExtra::This => reg_params[2],
                     _ => return Err(LowerError::UnsupportedOp("FastReg Param out of range")),
                 },
             }),

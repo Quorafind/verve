@@ -18,7 +18,7 @@ use boa_masm::{AsmError, Assembler, Label};
 
 use super::super::code::{
     OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG, OPT_FAST_REG_ENV,
-    OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX,
+    OPT_FAST_REG_THIS, OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX,
 };
 use super::super::snapshot::{ENV_PARAM_IDX, THIS_PARAM_IDX};
 use super::{
@@ -44,6 +44,7 @@ struct A64Labels {
     fast_reg: Label,
     fr_args_done: Label,
     fr_env_done: Label,
+    fr_this_done: Label,
     fr_ret: Label,
     fr_pin_rc: Label,
     fr_deopt: Label,
@@ -77,6 +78,7 @@ impl A64TrampolineEmitter {
             fast_reg: asm.new_label(),
             fr_args_done: asm.new_label(),
             fr_env_done: asm.new_label(),
+            fr_this_done: asm.new_label(),
             fr_ret: asm.new_label(),
             fr_pin_rc: asm.new_label(),
             fr_deopt: asm.new_label(),
@@ -691,6 +693,11 @@ impl A64TrampolineEmitter {
         self.asm.mov_rr(A64Gpr::X3, A64Gpr::X11);
 
         self.asm.bind(self.lbl.fr_env_done)?;
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG_THIS);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fr_this_done);
+        self.asm.mov_rr(A64Gpr::X3, A64Gpr::X21);
+
+        self.asm.bind(self.lbl.fr_this_done)?;
         self.asm.ldr(
             A64Gpr::X16,
             A64Mem::disp(A64Gpr::X24, off::OPT_FAST_REG_ENTRY),

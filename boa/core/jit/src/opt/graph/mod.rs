@@ -268,6 +268,8 @@ pub(crate) fn build_mir_from_bytecode_with_self(
             flags: OptMetaFlags::default()
                 .with(OptMetaFlags::USES_THIS, ctx.uses_this)
                 .with(OptMetaFlags::USES_ENV_CHAIN, ctx.uses_env_chain)
+                .with(OptMetaFlags::USES_NON_STACK_ENV, ctx.uses_non_stack_env)
+                .with(OptMetaFlags::USES_PARENT_ENV, ctx.uses_parent_env)
                 .with(OptMetaFlags::PURE_READ_ONLY, ctx.is_pure_read_only)
                 .with(OptMetaFlags::FOR_OF_HANDLERS, has_for_of_handlers),
             env_stack_idx: ctx.frame.env_stack_idx,
@@ -377,6 +379,8 @@ pub(in crate::opt) struct GraphCtx {
     pub(super) outer_bytecode_len: usize,
     pub(super) uses_this: bool,
     pub(super) uses_env_chain: bool,
+    pub(super) uses_non_stack_env: bool,
+    pub(super) uses_parent_env: bool,
     pub(super) is_pure_read_only: bool,
     pub(super) outer_strict: bool,
     pub(super) global_env_len: Option<usize>,
@@ -431,6 +435,8 @@ impl GraphCtx {
             outer_bytecode_len: 0,
             uses_this: false,
             uses_env_chain: false,
+            uses_non_stack_env: false,
+            uses_parent_env: false,
             is_pure_read_only: true,
             outer_strict: is_strict,
             global_env_len: None,

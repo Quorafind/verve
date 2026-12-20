@@ -258,6 +258,19 @@ impl CompiledMatcher {
         bt_buf: &mut Vec<u64>,
         caps_out: &mut [Option<(usize, usize)>],
     ) -> Option<(Option<(usize, usize)>, usize)> {
+        self.find_into_fast_str(input.as_str(), pos, bt_buf, caps_out)
+    }
+
+    /// Borrowed-slice variant of [`Self::find_into_fast`] allowing zero-copy scanning of young
+    /// `HeapString` cells without allocating an out-of-line [`JsString`].
+    #[inline]
+    pub fn find_into_fast_str(
+        &self,
+        input: boa_string::JsStr<'_>,
+        pos: usize,
+        bt_buf: &mut Vec<u64>,
+        caps_out: &mut [Option<(usize, usize)>],
+    ) -> Option<(Option<(usize, usize)>, usize)> {
         let Self::Fast(fast) = self else {
             return None;
         };
@@ -269,7 +282,7 @@ impl CompiledMatcher {
         if pos > input.len() {
             return Some((None, cap_count));
         }
-        let res = match input.as_str().variant() {
+        let res = match input.variant() {
             JsStrVariant::Latin1(bytes) => jit.find_latin1_into(
                 bytes,
                 pos,

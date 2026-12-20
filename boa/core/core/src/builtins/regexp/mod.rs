@@ -34,6 +34,25 @@ use std::rc::Rc;
 use std::str::FromStr;
 use thin_vec::ThinVec;
 
+/// Outcome of the zero-allocation R2 JIT `RegExp.prototype.exec` probe.
+#[cfg(feature = "jit")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastExecRawMatch {
+    /// Input did not match; `lastIndex` has already been reset if `global || sticky`.
+    NoMatch,
+    /// Input matched at `(start, end)` with `cap_count` capture ranges written into `caps_out`;
+    /// `lastIndex` has already been updated if `global || sticky`.
+    Matched {
+        start: usize,
+        end: usize,
+        cap_count: usize,
+    },
+    /// Pattern, flags, or `lastIndex` shape requires the full `abstract_builtin_exec` path.
+    Fallback,
+}
+
 /// How many compiled patterns a thread keeps; past it the cache starts over.
 const COMPILED_LIMIT: usize = 1024;
 
@@ -478,6 +497,155 @@ impl RegExp {
                 Some(false)
             }
             matcher::FastMatchRange::Fallback => None,
+        }
+    }
+
+    /// Zero-allocation, zero-`RawGlobalSlot`, `HeapString`-aware R2 JIT probe for
+    /// `RegExp.prototype.exec(str)` invoked from T2 (`try_direct_regexp_exec_fast`).
+    ///
+    /// Performs matching directly against borrowed string bytes (avoiding `HeapString -> JsString`
+    /// copies and `Match::captures` heap allocations) and updates `lastIndex` in place. On
+    /// [`FastExecRawMatch::Matched`], the caller allocates the match array under a safepoint.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn try_exec_raw_fast_match(
+        rx_cell: CellPtr,
+        input_raw: boa_heap::RawValue,
+        context: &mut Context,
+        caps_out: &mut [Option<(usize, usize)>],
+    ) -> FastExecRawMatch {
+        let template_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+        if cell_shape_ptr(rx_cell) != template_shape {
+            return FastExecRawMatch::Fallback;
+        }
+        let Some(slots) = SlotArray::from_raw_value(cell_header(rx_cell).slots.get()) else {
+            return FastExecRawMatch::Fallback;
+        };
+        let Some(last_index) = slots.get_raw(0).as_i32().map(|v| v.max(0) as usize) else {
+            return FastExecRawMatch::Fallback;
+        };
+        let Some(rx_ref) = cell_try_downcast_ref::<Self>(rx_cell) else {
+            return FastExecRawMatch::Fallback;
+        };
+        let flags = rx_ref.flags;
+        if flags.contains(RegExpFlags::HAS_INDICES) {
+            return FastExecRawMatch::Fallback;
+        }
+        let global = flags.contains(RegExpFlags::GLOBAL);
+        let sticky = flags.contains(RegExpFlags::STICKY);
+        let start = if global || sticky { last_index } else { 0 };
+
+        // SAFETY: No GC runs while probing the live string input with `find_into_fast_str`.
+        let probe = unsafe {
+            crate::object::string_cell::with_raw_js_str(input_raw, |s| {
+                if start > s.len() {
+                    Some((None, 0usize))
+                } else {
+                    rx_ref.matcher.find_into_fast_str(
+                        s,
+                        start,
+                        &mut context.vm.regex_bt_stack,
+                        caps_out,
+                    )
+                }
+            })
+            .flatten()
+        };
+        drop(rx_ref);
+
+        let Some((found, cap_count)) = probe else {
+            return FastExecRawMatch::Fallback;
+        };
+        match found {
+            Some((m_start, m_end)) => {
+                if global || sticky {
+                    if let Ok(end_i32) = i32::try_from(m_end) {
+                        slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(end_i32));
+                    } else {
+                        slots.set(0, TracedValue::from_js_value(JsValue::new(m_end)));
+                    }
+                }
+                FastExecRawMatch::Matched {
+                    start: m_start,
+                    end: m_end,
+                    cap_count,
+                }
+            }
+            None => {
+                if global || sticky {
+                    slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
+                }
+                FastExecRawMatch::NoMatch
+            }
+        }
+    }
+
+    /// Allocates a `RegExp` match array cell from a live raw string input (`HeapString` or
+    /// `JsString`) and R2 JIT capture ranges, handling optional GC collection safely.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn build_match_cell_from_raw(
+        input_raw: boa_heap::RawValue,
+        start: usize,
+        end: usize,
+        caps: &[Option<(usize, usize)>],
+        context: &mut Context,
+    ) -> Option<CellPtr> {
+        use core::mem::ManuallyDrop;
+        use std::ptr::{self, NonNull};
+
+        if input_raw.tag() == boa_heap::ValueTag::HeapString {
+            let input_cell = boa_heap::heap_string_ptr_from_raw_value(input_raw)?;
+            let input_root = crate::object::shape::v2::TempRoot::new(input_cell);
+            if context.heap.should_collect() {
+                let _ = context.collect_heap_auto();
+            }
+            let match_shape = context
+                .intrinsics()
+                .templates()
+                .regexp_match_array()
+                .shape()
+                .cell_ptr();
+            Some(
+                crate::object::shape::shared_shape::template::ObjectTemplate::create_regexp_match_cell_from_heap_latin1_in(
+                    match_shape,
+                    input_root.cell_ptr(),
+                    start,
+                    end,
+                    caps,
+                    &mut context.heap,
+                ),
+            )
+        } else {
+            let str_ptr = NonNull::new(ptr::with_exposed_provenance_mut(
+                input_raw.as_pointer_addr()?,
+            ))?;
+            if context.heap.should_collect() {
+                let _ = context.collect_heap_auto();
+            }
+            // SAFETY: `input_raw` is a live `STRING_TAG` value kept alive by the caller's T2 frame;
+            // wrapping in `ManuallyDrop` borrows `&JsString` without touching refcount.
+            let input = unsafe { ManuallyDrop::new(JsString::from_raw(str_ptr)) };
+            let match_shape = context
+                .intrinsics()
+                .templates()
+                .regexp_match_array()
+                .shape()
+                .cell_ptr();
+            Some(
+                crate::object::shape::shared_shape::template::ObjectTemplate::create_regexp_match_cell_in(
+                    match_shape,
+                    &input,
+                    start,
+                    end,
+                    caps,
+                    &mut context.heap,
+                ),
+            )
         }
     }
 

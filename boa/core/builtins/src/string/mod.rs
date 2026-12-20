@@ -881,9 +881,10 @@ impl String {
         } else {
             // 13. Let substring be the substring of S from start to end.
             // 14. Return ! SameValueNonNumeric(substring, searchStr).
-            // `SameValueNonNumeric` forwards to `==`, so directly check
-            // equality to avoid converting to `JsValue`
-            Ok(JsValue::new(search_string == string.get_expect(start..end)))
+            // Compare borrowed `JsStr` slices directly without allocating a temporary substring.
+            Ok(JsValue::new(
+                string.as_str().get_expect(start..end) == search_string.as_str(),
+            ))
         }
     }
 
@@ -944,9 +945,10 @@ impl String {
         if let Some(start) = end.checked_sub(search_length) {
             // 13. Let substring be the substring of S from start to end.
             // 14. Return ! SameValueNonNumeric(substring, searchStr).
-            // `SameValueNonNumeric` forwards to `==`, so directly check
-            // equality to avoid converting to `JsValue`
-            Ok(JsValue::new(search_str == string.get_expect(start..end)))
+            // Compare borrowed `JsStr` slices directly without allocating a temporary substring.
+            Ok(JsValue::new(
+                string.as_str().get_expect(start..end) == search_str.as_str(),
+            ))
         } else {
             // 12. If start < 0, return false.
             Ok(false.into())
