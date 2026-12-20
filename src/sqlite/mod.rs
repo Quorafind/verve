@@ -53,9 +53,40 @@ pub(super) struct DbInner {
     allow_unknown_named: bool,
     stmts: Vec<Weak<RefCell<StmtInner>>>,
     callbacks: Vec<RegisteredFn>,
+    accounted_bytes: usize,
 }
 
 impl DbInner {
+    /// Syncs this connection's live SQLite native memory usage (page cache, prepared statements,
+    /// schema, and lookaside) into `boa_heap`'s thread-local external memory accounting.
+    pub(super) fn sync_external_memory(&mut self) {
+        let now = if self.db.is_null() {
+            0
+        } else {
+            let mut total = 0usize;
+            for op in [
+                ffi::SQLITE_DBSTATUS_CACHE_USED,
+                ffi::SQLITE_DBSTATUS_STMT_USED,
+                ffi::SQLITE_DBSTATUS_SCHEMA_USED,
+                ffi::SQLITE_DBSTATUS_LOOKASIDE_USED,
+            ] {
+                let mut cur: c_int = 0;
+                let mut hiw: c_int = 0;
+                // SAFETY: `self.db` is an open SQLite handle and out pointers are valid.
+                let rc = unsafe { ffi::sqlite3_db_status(self.db, op, &mut cur, &mut hiw, 0) };
+                if rc == ffi::SQLITE_OK && cur > 0 {
+                    total = total.saturating_add(cur as usize);
+                }
+            }
+            total
+        };
+        if now > self.accounted_bytes {
+            boa_engine::heap::record_external_alloc(now - self.accounted_bytes);
+        } else if now < self.accounted_bytes {
+            boa_engine::heap::record_external_free(self.accounted_bytes - now);
+        }
+        self.accounted_bytes = now;
+    }
     pub(super) fn open_ptr(&self, cx: &mut Context) -> JsResult<*mut ffi::sqlite3> {
         if self.db.is_null() {
             return Err(coded_error(cx, "database is not open", "ERR_INVALID_STATE"));
@@ -142,11 +173,13 @@ impl DbInner {
                 ffi::sqlite3_busy_timeout(raw, self.timeout_ms);
             }
         }
+        self.sync_external_memory();
         Ok(())
     }
 
     fn close_internal(&mut self) {
         if self.db.is_null() {
+            self.sync_external_memory();
             return;
         }
         for weak in self.stmts.drain(..) {
@@ -160,6 +193,7 @@ impl DbInner {
         }
         self.db = std::ptr::null_mut();
         self.callbacks.clear();
+        self.sync_external_memory();
     }
 }
 
@@ -399,6 +433,7 @@ pub(super) fn prepare_statement_object(
             b.stmts.retain(|w| w.strong_count() > 0);
         }
         b.stmts.push(Rc::downgrade(&inner));
+        b.sync_external_memory();
     }
 
     let stmt_obj = JsObject::from_proto_and_data_in(None, StmtData::new(inner), cx.heap_mut());
@@ -542,8 +577,10 @@ fn db_exec(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVal
         return Err(err);
     }
     if rc != ffi::SQLITE_OK {
+        db.borrow_mut().sync_external_memory();
         return Err(sqlite_error(cx, raw, rc));
     }
+    db.borrow_mut().sync_external_memory();
     Ok(JsValue::undefined())
 }
 
@@ -616,8 +653,10 @@ fn db_enable_load_extension(
         )
     };
     if rc != ffi::SQLITE_OK {
+        db.borrow_mut().sync_external_memory();
         return Err(sqlite_error(cx, raw, rc));
     }
+    db.borrow_mut().sync_external_memory();
     Ok(JsValue::undefined())
 }
 
@@ -944,6 +983,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
                     allow_unknown_named,
                     stmts: Vec::new(),
                     callbacks: Vec::new(),
+                    accounted_bytes: 0,
                 };
                 if open_now {
                     inner.open(cx)?;

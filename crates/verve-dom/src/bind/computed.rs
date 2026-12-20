@@ -8,10 +8,10 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use boa_engine::{Context, JsObject, JsResult, JsValue};
-use verve::native::{arg, arg_text, function, get, js_text, type_error};
+use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject};
+use verve::native::js_text;
 
-use super::{Handle, Kind, Method, native_instance};
+use super::{Handle, Kind};
 use crate::css::{PseudoElement, Style, style_of, style_of_part};
 use crate::dom::NodeId;
 use crate::state::shared;
@@ -38,8 +38,7 @@ impl Target {
 }
 
 /// The element and the part a computed style declaration stands for.
-fn computed_target(value: &JsValue) -> Option<(NodeId, Target)> {
-    let object = value.as_object()?;
+fn computed_target_object(object: &JsObject) -> Option<(NodeId, Target)> {
     let handle = object.downcast_ref::<Handle>()?;
     (handle.kind == Kind::Computed).then_some((handle.id as NodeId, handle.target))
 }
@@ -282,112 +281,92 @@ pub fn rendered_text(context: &Context, id: NodeId) -> String {
     crate::inner_text::inner_text(dom, id, &|node| style_of(dom, &styler, node))
 }
 
-const COMPUTED_METHODS: &[Method] = &[
-    ("getPropertyValue", 1, |this, args, cx| {
-        let (id, target) = computed_target(this).ok_or_else(|| type_error("Illegal invocation"))?;
-        let property = arg_text(args, 0, cx)?;
-        Ok(js_text(
-            computed_value(cx, id, target, property.trim()).trim(),
-        ))
-    }),
-    ("getPropertyPriority", 1, |_, _, _| Ok(js_text(""))),
-    ("item", 1, |this, args, cx| {
-        let (id, target) = computed_target(this).ok_or_else(|| type_error("Illegal invocation"))?;
-        let at = arg(args, 0).to_number(cx)? as usize;
-        Ok(property_at(cx, id, target, at).map_or(js_text(""), |n| js_text(&n)))
-    }),
-    ("setProperty", 2, |_, _, cx| {
-        Err(super::dom_error(
-            cx,
-            "Failed to execute 'setProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
-            "NoModificationAllowedError",
-        ))
-    }),
-    ("removeProperty", 1, |_, _, cx| {
-        Err(super::dom_error(
-            cx,
-            "Failed to execute 'removeProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
-            "NoModificationAllowedError",
-        ))
-    }),
-];
+struct ComputedStyleProperties;
 
-/// `getComputedStyle(element[, pseudo])`: the element's — or one of its parts' — style after
-/// the cascade, read as properties — `style.color`, `style.getPropertyValue('--text-muted')`.
-pub fn computed_style(context: &mut Context, id: NodeId, target: Target) -> JsResult<JsValue> {
-    let declaration = native_instance(context, "CSSStyleDeclaration", Kind::Computed, id);
-    if let Some(mut handle) = declaration.downcast_mut::<Handle>() {
-        handle.target = target;
+impl LegacyPlatformObject for ComputedStyleProperties {
+    const UNENUMERABLE_NAMED: bool = true;
+    const INDEXED: bool = true;
+    const NAMED: bool = true;
+    const NAMED_SETTER: bool = true;
+
+    fn length(object: &JsObject, context: &mut Context) -> JsResult<u32> {
+        let Some((id, target)) = computed_target_object(object) else {
+            return Ok(0);
+        };
+        Ok(u32::try_from(computed_len(context, id, target)).unwrap_or(u32::MAX))
     }
-    let proxy = boa_engine::object::builtins::JsProxyBuilder::new(declaration)
-        .get(|_, args, cx| {
-            let declaration = arg(args, 0);
-            let key = arg(args, 1);
-            let Some(name) = key.as_string().map(|n| n.to_std_string_escaped()) else {
-                return Ok(JsValue::undefined());
-            };
-            if let Some((_, length, f)) = COMPUTED_METHODS.iter().find(|(m, ..)| *m == name) {
-                let method = function(cx, &name, *length, *f);
-                return super::call_method(&method.into(), "bind", &[declaration], cx);
-            }
-            let (id, target) = computed_target(&declaration).unwrap_or_default();
-            match name.as_str() {
-                "constructor" => return get(&declaration, "constructor", cx),
-                "length" => {
-                    let len = ComputedSource::for_target(cx, id, target).len(cx, id, target);
-                    return Ok(len.into());
-                }
-                "cssText" => return Ok(js_text("")),
-                "parentRule" => return Ok(JsValue::null()),
-                _ => {}
-            }
-            if let Ok(at) = name.parse::<usize>() {
-                return Ok(
-                    property_at(cx, id, target, at).map_or(JsValue::undefined(), |n| js_text(&n))
-                );
-            }
-            let property = if name.contains('-') {
-                name
-            } else {
-                crate::dom::css_name(&name)
-            };
-            Ok(js_text(computed_value(cx, id, target, &property).trim()))
-        })
-        .set(|_, _, _| Ok(true.into()))
-        .has(|_, args, cx| {
-            let declaration = arg(args, 0);
-            let key = arg(args, 1);
-            if let Some(name) = key.as_string().map(|n| n.to_std_string_escaped()) {
-                if is_member(&name) {
-                    return Ok(true.into());
-                }
-                if let Ok(at) = name.parse::<usize>() {
-                    let (id, target) = computed_target(&declaration).unwrap_or_default();
-                    let len = ComputedSource::for_target(cx, id, target).len(cx, id, target);
-                    return Ok((at < len).into());
-                }
-            }
-            // Whatever else the declaration's prototype has: `toString`, symbols.
-            let Some(object) = declaration.as_object() else {
-                return Ok(false.into());
-            };
-            let key = key.to_property_key(cx)?;
-            Ok(object.has_property(key, cx)?.into())
-        })
-        .build(context)?;
-    Ok(JsObject::from(proxy).into())
+
+    fn get_index(object: &JsObject, index: u32, context: &mut Context) -> JsResult<JsValue> {
+        let Some((id, target)) = computed_target_object(object) else {
+            return Ok(JsValue::undefined());
+        };
+        Ok(property_at(context, id, target, index as usize)
+            .map_or(JsValue::undefined(), |n| js_text(&n)))
+    }
+
+    fn supports_name(
+        _object: &JsObject,
+        name: &JsString,
+        _context: &mut Context,
+    ) -> JsResult<bool> {
+        Ok(is_known_css_property(&name.to_std_string_escaped()))
+    }
+
+    fn get_named(
+        object: &JsObject,
+        name: &JsString,
+        context: &mut Context,
+    ) -> JsResult<Option<JsValue>> {
+        let Some((id, target)) = computed_target_object(object) else {
+            return Ok(None);
+        };
+        let name = name.to_std_string_escaped();
+        let property = if name.contains('-') {
+            name
+        } else {
+            crate::dom::css_name(&name)
+        };
+        Ok(Some(js_text(
+            computed_value(context, id, target, &property).trim(),
+        )))
+    }
+
+    fn set_named(
+        _object: &JsObject,
+        _name: &JsString,
+        _value: JsValue,
+        _context: &mut Context,
+    ) -> JsResult<()> {
+        Ok(())
+    }
 }
 
-/// Whether `name` is a member every computed declaration has: a method, an attribute, or a
-/// property the engine knows, by its CSS name (`grid-template-columns`) or its camel-cased one
-/// (`gridTemplateColumns`). What `'color' in getComputedStyle(el)` answers, which is how pages
-/// and tests find out whether a property is supported.
-fn is_member(name: &str) -> bool {
-    if COMPUTED_METHODS.iter().any(|(method, ..)| *method == name)
-        || matches!(name, "length" | "cssText" | "parentRule" | "constructor")
-    {
-        return true;
-    }
+/// Number of computed properties on `(id, target)` (used by `CSSStyleDeclaration.prototype.length`).
+pub(crate) fn computed_len(context: &Context, id: NodeId, target: Target) -> usize {
+    ComputedSource::for_target(context, id, target).len(context, id, target)
+}
+
+/// `getComputedStyle(element[, pseudo])`: the element's — or one of its parts' — style after
+/// the cascade, backed directly by [`LegacyPlatformObject`] on `CSSStyleDeclaration.prototype`
+/// (no `Proxy` wrapper and no per-access method `.bind()`).
+pub fn computed_style(context: &mut Context, id: NodeId, target: Target) -> JsResult<JsValue> {
+    let prototype = crate::state::class_prototype(context, "CSSStyleDeclaration");
+    let object = JsObject::from_proto_and_data_legacy_platform_in::<ComputedStyleProperties, _, _>(
+        prototype,
+        Handle {
+            kind: Kind::Computed,
+            id,
+            target,
+            serial: 0,
+        },
+        context.heap_mut(),
+    );
+    Ok(object.into())
+}
+
+/// Whether `name` is a known CSS property supported on a computed declaration, by its CSS name
+/// (`grid-template-columns`) or its camel-cased name (`gridTemplateColumns`).
+fn is_known_css_property(name: &str) -> bool {
     if name.starts_with("--") || name.is_empty() {
         return false;
     }
@@ -403,7 +382,12 @@ fn is_member(name: &str) -> bool {
 }
 
 /// The name of the `at`th property of the declaration, in the order `item()` gives them.
-fn property_at(context: &Context, id: NodeId, target: Target, at: usize) -> Option<String> {
+pub(crate) fn property_at(
+    context: &Context,
+    id: NodeId,
+    target: Target,
+    at: usize,
+) -> Option<String> {
     let style = style_of_target(context, id, target);
     let mut names: Vec<&String> = style.keys().collect();
     names.sort();

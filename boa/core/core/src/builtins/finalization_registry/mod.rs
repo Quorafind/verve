@@ -1,7 +1,6 @@
 //! Boa's implementation of ECMAScript's `FinalizationRegistry` object.
 
 use std::{
-    cell::RefCell,
     slice,
     sync::{
         Arc,
@@ -15,9 +14,9 @@ use crate::{
     Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue, JsVariant,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     heap::{FinalizationToken, HeapVal, HeapWeakObj},
-    job::{Job, JobCallback, NativeAsyncJob, StoredJobCallback},
+    job::{JobCallback, StoredJobCallback},
     js_error, js_string,
-    object::{JsFunction, WeakJsObject, internal_methods::get_prototype_from_constructor},
+    object::{JsFunction, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -46,8 +45,6 @@ pub(crate) struct FinalizationRegistry {
     registry_id: u64,
     realm: Realm,
     callback: StoredJobCallback,
-    #[boa_heap(ignore)]
-    _cleanup_notifier: async_channel::Sender<()>,
     #[boa_heap(ignore)]
     cleanup_dirty: Arc<AtomicBool>,
     cells: Vec<RegistryCell>,
@@ -132,9 +129,7 @@ impl BuiltInConstructor for FinalizationRegistry {
         // 7. Set finalizationRegistry.[[Cells]] to a new empty List.
         let cells = Vec::new();
 
-        let (sender, receiver) = async_channel::bounded(1);
         let cleanup_dirty = Arc::new(AtomicBool::new(false));
-        let weak_notifier = sender.downgrade();
         let registry_id = context.next_finalization_registry_id();
 
         let registry = JsObject::new_unique_in(
@@ -144,49 +139,13 @@ impl BuiltInConstructor for FinalizationRegistry {
                 realm,
                 callback,
                 cells,
-                _cleanup_notifier: sender,
                 cleanup_dirty: Arc::clone(&cleanup_dirty),
             },
             &mut context.heap,
         );
 
         let weak_registry = registry.downgrade();
-        context.register_finalization_registry(
-            registry_id,
-            weak_registry.clone(),
-            cleanup_dirty,
-            weak_notifier,
-        );
-
-        {
-            async fn inner_cleanup(
-                weak_registry: WeakJsObject<FinalizationRegistry>,
-                receiver: async_channel::Receiver<()>,
-                context: &RefCell<&mut Context>,
-            ) -> JsResult<JsValue> {
-                let Ok(()) = receiver.recv().await else {
-                    return Ok(JsValue::undefined());
-                };
-
-                let Some(registry) = weak_registry.upgrade() else {
-                    return Ok(JsValue::undefined());
-                };
-
-                let result = FinalizationRegistry::cleanup(&registry, &mut context.borrow_mut());
-
-                context
-                    .borrow_mut()
-                    .enqueue_job(Job::FinalizationRegistryCleanupJob(NativeAsyncJob::new(
-                        async move |context| inner_cleanup(weak_registry, receiver, context).await,
-                    )));
-
-                result.map(|()| JsValue::undefined())
-            }
-
-            context.enqueue_job(Job::FinalizationRegistryCleanupJob(NativeAsyncJob::new(
-                async move |ctx| inner_cleanup(weak_registry, receiver, ctx).await,
-            )));
-        }
+        context.register_finalization_registry(registry_id, weak_registry, cleanup_dirty);
 
         // 8. Return finalizationRegistry.
         Ok(registry.upcast().into())
@@ -363,9 +322,8 @@ impl FinalizationRegistry {
         // 2. Let callback be finalizationRegistry.[[CleanupCallback]].
         let callback = std::mem::replace(
             &mut obj.borrow_mut().data_mut().callback,
-            StoredJobCallback::from_job_callback(JobCallback::new(
+            StoredJobCallback::from_job_callback(JobCallback::empty(
                 context.intrinsics().objects().throw_type_error(),
-                (),
             )),
         )
         .into_job_callback();

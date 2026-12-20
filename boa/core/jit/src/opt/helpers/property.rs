@@ -335,6 +335,7 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
+    context.enforce_heap_limit_at_gc_safepoint();
 
     let is_literal_push = mode == 1;
     let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
@@ -454,6 +455,7 @@ pub(in crate::opt) extern "C" fn rt_t2_set_keyed_generic(
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
+    context.enforce_heap_limit_at_gc_safepoint();
 
     // SAFETY: `opt_cell` is pinned by `_sp_guard`.
     let is_strict = unsafe { OptCode::from_cell(opt_cell).is_strict };
@@ -606,6 +608,7 @@ pub(in crate::opt) extern "C" fn rt_t2_set_array_length(
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
+    context.enforce_heap_limit_at_gc_safepoint();
 
     // SAFETY: `opt_cell` is pinned by `_sp_guard`.
     let is_strict = unsafe { OptCode::from_cell(opt_cell).is_strict };
@@ -714,6 +717,7 @@ pub(in crate::opt) extern "C" fn rt_t2_reflect_get(
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
+    context.enforce_heap_limit_at_gc_safepoint();
     let res = (|| -> boa_core::JsResult<JsValue> {
         let target = target_val
             .as_object()

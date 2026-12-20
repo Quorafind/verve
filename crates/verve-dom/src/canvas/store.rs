@@ -63,10 +63,32 @@ pub struct CanvasStore {
     pub fonts: Option<FontStack>,
     /// Whether the console was told a `<video>` is no image source.
     pub warned_video: bool,
+    bitmaps_accounted: usize,
     next: CanvasId,
 }
 
+impl Drop for CanvasStore {
+    fn drop(&mut self) {
+        if self.bitmaps_accounted > 0 {
+            boa_heap::record_external_free(self.bitmaps_accounted);
+            self.bitmaps_accounted = 0;
+        }
+    }
+}
+
 impl CanvasStore {
+    fn sync_bitmap_bytes(&mut self) {
+        let now: usize = self
+            .bitmaps
+            .values()
+            .fold(0usize, |acc, p| acc.saturating_add(p.data().len()));
+        if now > self.bitmaps_accounted {
+            boa_heap::record_external_alloc(now - self.bitmaps_accounted);
+        } else if now < self.bitmaps_accounted {
+            boa_heap::record_external_free(self.bitmaps_accounted - now);
+        }
+        self.bitmaps_accounted = now;
+    }
     pub(crate) fn allocate(&mut self) -> CanvasId {
         self.next += 1;
         self.next
@@ -145,7 +167,16 @@ impl CanvasStore {
     pub fn add_bitmap(&mut self, pixmap: Arc<Pixmap>) -> CanvasId {
         let id = self.allocate();
         self.bitmaps.insert(id, pixmap);
+        self.sync_bitmap_bytes();
         id
+    }
+
+    pub fn remove_bitmap(&mut self, id: CanvasId) -> Option<Arc<Pixmap>> {
+        let removed = self.bitmaps.remove(&id);
+        if removed.is_some() {
+            self.sync_bitmap_bytes();
+        }
+        removed
     }
 
     /// A copy of the path a command means: the `Path2D` given, or else the canvas's current one.
@@ -239,6 +270,7 @@ impl CanvasStore {
             .retain(|id, _| live_ids.contains(id) || used_patterns.contains(id));
         self.paths.retain(|id, _| live_ids.contains(id));
         self.bitmaps.retain(|id, _| live_ids.contains(id));
+        self.sync_bitmap_bytes();
     }
 }
 

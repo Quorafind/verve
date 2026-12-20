@@ -3,9 +3,11 @@
 //! add to. `new FormData(form, submitter)` checks its submitter and reads the form so; a
 //! submission does too. The class is the kernel's: a constructor in front of it reads the form.
 
-use boa_engine::object::builtins::JsProxyBuilder;
-use boa_engine::property::Attribute;
-use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
+use boa_engine::heap::HeapObj;
+use boa_engine::native_function::NativeCallBehavior;
+use boa_engine::object::FunctionObjectBuilder;
+use boa_engine::property::{Attribute, PropertyDescriptor};
+use boa_engine::{Context, JsObject, JsResult, JsValue, NativeFunction, js_string};
 use verve::native::{self, arg, js_text, list_of, type_error};
 
 use super::element::{input_type, option_selected};
@@ -298,7 +300,8 @@ fn construct(
     Ok(made.into())
 }
 
-/// Puts the constructor that reads a form in the place of the kernel's `FormData`.
+/// Puts the native constructor that reads a form in the place of the kernel's `FormData`
+/// (no `Proxy` wrapper).
 pub(crate) fn install(context: &mut Context) -> JsResult<()> {
     let original = context
         .global_object()
@@ -306,18 +309,41 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
     let Some(original) = original.as_object() else {
         return Ok(());
     };
-    let proxy = JsProxyBuilder::new(original)
-        .construct(|_, args, cx| {
-            let target = arg(args, 0)
-                .as_object()
-                .ok_or_else(|| type_error("no FormData"))?;
-            let given = list_of(&arg(args, 1), cx)?;
-            construct(&target, &given, &arg(args, 2), cx)
-        })
-        .build(context)?;
+    let original_proto = original.get(js_string!("prototype"), context)?;
+    let length = original
+        .get(js_string!("length"), context)?
+        .as_number()
+        .map_or(0, |n| n.max(0.0) as usize);
+    let realm = context.realm().clone();
+    let wrapper: JsObject = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_copy_closure_with_captures(
+            |new_target, args, target_obj: &HeapObj, cx| {
+                let target = target_obj.to_js_object();
+                construct(&target, args, new_target, cx)
+            },
+            HeapObj::from_js_object(original.clone()),
+        ),
+    )
+    .name(js_string!("FormData"))
+    .length(length)
+    .constructor(true)
+    .call_behavior(NativeCallBehavior::RejectClass)
+    .build_in(context.heap_mut())
+    .into();
+    wrapper.set_prototype_in(Some(original), context.heap_mut());
+    wrapper.define_property_or_throw(
+        js_string!("prototype"),
+        PropertyDescriptor::builder()
+            .value(original_proto)
+            .writable(false)
+            .enumerable(false)
+            .configurable(false),
+        context,
+    )?;
     context.register_global_property(
         js_string!("FormData"),
-        JsObject::from(proxy),
+        wrapper,
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )?;
     Ok(())

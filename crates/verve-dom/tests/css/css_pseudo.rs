@@ -298,13 +298,15 @@ fn what_a_declaration_is_about_is_not_a_property_a_script_can_see() {
             "#target::before { content: \"*\" }",
             r#"<div id="target">t</div>"#,
         );
+        // `CSSStyleDeclaration` is a WebIDL indexed legacy platform object, so its own keys are
+        // strictly the indexed property names (`"0"` for `content`) and never any internal target slot.
         assert_eq!(
             page.eval(
                 "(() => { const s = getComputedStyle(document.getElementById('target'), '::before');
                    return [Reflect.ownKeys(s).length, Object.keys(s).length,
                            '__pseudo' in s, JSON.stringify(Object.getOwnPropertyNames(s))].join('|') })()"
             ),
-            "0|0|false|[]"
+            "1|1|false|[\"0\"]"
         );
     });
 }

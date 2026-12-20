@@ -43,8 +43,7 @@ use crate::{
     realm::Realm,
 };
 use boa_heap::Trace;
-use futures_concurrency::future::FutureGroup;
-use futures_lite::{StreamExt, future};
+use futures_lite::future;
 use portable_atomic::AtomicBool;
 use std::any::Any;
 use std::cell::Cell;
@@ -763,51 +762,86 @@ impl PromiseJob {
     }
 }
 
+/// Shared empty host-defined payload returned by [`JobCallback::host_defined`] when unset.
+static EMPTY_HOST_DEFINED: () = ();
+
 /// [`JobCallback`][spec] records.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-jobcallback-records
 pub struct JobCallback {
     callback: JsFunction,
-    host_defined: Box<dyn NativeObject>,
+    host_defined: Option<Box<dyn NativeObject>>,
 }
 
 impl Debug for JobCallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JobCallback")
             .field("callback", &self.callback)
-            .field("host_defined", &"dyn NativeObject")
+            .field(
+                "host_defined",
+                if self.host_defined.is_some() {
+                    &"Some(dyn NativeObject)"
+                } else {
+                    &"None"
+                },
+            )
             .finish()
     }
 }
 
 impl JobCallback {
+    /// Creates a new `JobCallback` with no host-defined payload (zero heap allocation).
+    #[inline]
+    #[must_use]
+    pub const fn empty(callback: JsFunction) -> Self {
+        Self {
+            callback,
+            host_defined: None,
+        }
+    }
+
     /// Creates a new `JobCallback`.
     #[inline]
     pub fn new<T: NativeObject>(callback: JsFunction, host_defined: T) -> Self {
         Self {
             callback,
-            host_defined: Box::new(host_defined),
+            host_defined: Some(Box::new(host_defined)),
         }
     }
 
-    /// Gets the inner callback of the job.
+    /// Gets a cloned handle to the inner callback of the job.
     #[inline]
     #[must_use]
     pub fn callback(&self) -> JsFunction {
         self.callback.clone()
     }
 
+    /// Borrows the inner callback without cloning its root slot.
+    #[inline]
+    #[must_use]
+    pub const fn callback_ref(&self) -> &JsFunction {
+        &self.callback
+    }
+
+    /// Returns the optional host-defined payload, or `None` for an empty [`JobCallback`].
+    #[inline]
+    #[must_use]
+    pub fn host_defined_opt(&self) -> Option<&dyn NativeObject> {
+        self.host_defined.as_deref()
+    }
+
     /// Gets a reference to the host defined additional field as an [`NativeObject`] trait object.
     #[inline]
     #[must_use]
     pub fn host_defined(&self) -> &dyn NativeObject {
-        &*self.host_defined
+        self.host_defined.as_deref().unwrap_or(&EMPTY_HOST_DEFINED)
     }
 
     /// Gets a mutable reference to the host defined additional field as an [`NativeObject`] trait object.
     #[inline]
+    #[must_use]
     pub fn host_defined_mut(&mut self) -> &mut dyn NativeObject {
-        &mut *self.host_defined
+        &mut **self.host_defined.get_or_insert_with(|| Box::new(()))
     }
 }
 
@@ -815,7 +849,7 @@ impl JobCallback {
 #[derive(Trace)]
 pub(crate) struct StoredJobCallback {
     callback: HeapObj,
-    host_defined: Box<dyn NativeObject>,
+    host_defined: Option<Box<dyn NativeObject>>,
 }
 
 impl Debug for StoredJobCallback {
@@ -1122,8 +1156,23 @@ impl JobExecutor for SimpleJobExecutor {
     where
         Self: Sized,
     {
-        let mut group = FutureGroup::new();
-        let mut fr_group = FutureGroup::new();
+        async fn poll_one_group<F: Future<Output = JsResult<JsValue>> + Unpin>(
+            futures: &mut Vec<F>,
+        ) -> JsResult<()> {
+            let mut idx = 0;
+            while idx < futures.len() {
+                if let Some(res) = future::poll_once(&mut futures[idx]).await {
+                    drop(futures.swap_remove(idx));
+                    res?;
+                } else {
+                    idx += 1;
+                }
+            }
+            Ok(())
+        }
+
+        let mut group = Vec::new();
+        let mut fr_group = Vec::new();
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 self.stop.store(false, Ordering::Relaxed);
@@ -1132,11 +1181,11 @@ impl JobExecutor for SimpleJobExecutor {
             }
 
             for job in mem::take(&mut *self.async_jobs.borrow_mut()) {
-                group.insert(job.call(context));
+                group.push(job.call(context));
             }
 
             for job in mem::take(&mut *self.finalization_registry_jobs.borrow_mut()) {
-                fr_group.insert(job.call(context));
+                fr_group.push(job.call(context));
             }
 
             // Dispatch all past-due timeout jobs before the termination check.
@@ -1182,17 +1231,21 @@ impl JobExecutor for SimpleJobExecutor {
             }
 
             if self.is_empty() && group.is_empty() {
-                match future::poll_once(fr_group.next()).await.flatten() {
-                    Some(Err(err)) => {
-                        self.clear();
-                        return Err(err);
-                    }
-                    _ if !self.is_empty() => {}
-                    _ => break,
+                let fr_errors = context.borrow_mut().run_finalization_registries();
+                if let Some(err) = fr_errors.into_iter().next() {
+                    self.clear();
+                    return Err(err);
+                }
+                if let Err(err) = poll_one_group(&mut fr_group).await {
+                    self.clear();
+                    return Err(err);
+                }
+                if self.is_empty() {
+                    break;
                 }
             }
 
-            if let Some(Err(err)) = future::poll_once(group.next()).await.flatten() {
+            if let Err(err) = poll_one_group(&mut group).await {
                 self.clear();
                 return Err(err);
             }

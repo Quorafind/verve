@@ -374,6 +374,7 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
         if context.heap.should_collect() {
             let _ = context.collect_heap_auto();
         }
+        context.enforce_heap_limit_at_gc_safepoint();
         let cap = u32::try_from(bytes_or_cap).unwrap_or(4);
         let out = boa_core::object::elements::Elements::alloc_in(cap, &mut context.heap)
             .cell_ptr()
@@ -408,6 +409,7 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
+    context.enforce_heap_limit_at_gc_safepoint();
     let live_shape = shape_root.cell_ptr();
     // SAFETY: `live_shape` is rooted by `shape_root` and is a valid `ShapeCell`.
     let obj_cell = match unsafe { ShapeCell::from_cell(live_shape) }.instance_type {

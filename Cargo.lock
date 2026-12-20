@@ -682,7 +682,6 @@ version = "0.22.0"
 dependencies = [
  "aligned-vec",
  "arrayvec",
- "async-channel",
  "bitflags 2.13.2",
  "boa_ast",
  "boa_heap",
@@ -699,7 +698,6 @@ dependencies = [
  "dashmap",
  "dynify",
  "fast-float2",
- "futures-concurrency",
  "futures-lite",
  "hashbrown 0.17.1",
  "icu_normalizer",
@@ -710,7 +708,6 @@ dependencies = [
  "num-integer",
  "num-traits",
  "num_enum",
- "oneshot",
  "pastey 0.2.3",
  "portable-atomic",
  "rand 0.10.3",

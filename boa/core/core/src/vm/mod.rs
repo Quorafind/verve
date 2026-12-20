@@ -714,6 +714,76 @@ impl Context {
             .into()
     }
 
+    /// The error thrown when live heap + tracked external bytes remain above `heap_size_limit`
+    /// even after a full garbage collection.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn heap_limit_exceeded() -> JsError {
+        JsNativeError::range()
+            .with_message("Heap memory limit exceeded")
+            .into()
+    }
+
+    /// Enforces `heap_size_limit` at a valid GC safepoint (where all live JIT stack roots are
+    /// registered and any TLAB bump window has been synced). Runs a full GC when usage exceeds
+    /// the limit and sets `Requests::HEAP_LIMIT` so the next safepoint throws zero-GC.
+    #[doc(hidden)]
+    #[inline]
+    pub fn enforce_heap_limit_at_gc_safepoint(&mut self) {
+        let Some(limit) = self.vm.runtime_limits.heap_size_limit() else {
+            return;
+        };
+        let used = self
+            .heap
+            .stats()
+            .live_bytes
+            .saturating_add(boa_heap::thread_external_bytes());
+        if used <= limit {
+            return;
+        }
+        self.collect_heap();
+        let after = self
+            .heap
+            .stats()
+            .live_bytes
+            .saturating_add(boa_heap::thread_external_bytes());
+        if after > limit {
+            self.vm
+                .requests()
+                .flags
+                .fetch_or(sampling::HEAP_LIMIT, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Checks whether the configured optional `heap_size_limit` has been exceeded.
+    ///
+    /// Zero-cost fast path when no limit is configured. When exceeded, runs a full GC first so
+    /// reclaimable garbage never triggers a spurious OOM error.
+    #[inline]
+    pub(crate) fn check_heap_limit(&mut self) -> JsResult<()> {
+        let Some(limit) = self.vm.runtime_limits.heap_size_limit() else {
+            return Ok(());
+        };
+        let used = self
+            .heap
+            .stats()
+            .live_bytes
+            .saturating_add(boa_heap::thread_external_bytes());
+        if used <= limit {
+            return Ok(());
+        }
+        self.collect_heap();
+        let after = self
+            .heap
+            .stats()
+            .live_bytes
+            .saturating_add(boa_heap::thread_external_bytes());
+        if after > limit {
+            return Err(Self::heap_limit_exceeded());
+        }
+        Ok(())
+    }
+
     /// Checks if we haven't exceeded the defined runtime limits.
     #[inline]
     pub(crate) fn check_runtime_limits(&mut self) -> JsResult<()> {
@@ -721,7 +791,7 @@ impl Context {
         if self.runtime_limits_exceeded() {
             return Err(Self::stack_overflow());
         }
-        Ok(())
+        self.check_heap_limit()
     }
 
     /// Whether a call now would pass the recursion, native stack or stack size limit, which

@@ -23,7 +23,8 @@ pub use boa_heap::{
     RawWeakSlot, Scope, SizeRule, Trace, Value, ValueTag, VerifyError, Visitor, WeakMember,
     WeakSlot, WeakSlotRef, clone_raw_global, clone_raw_weak, collection_epoch, drop_raw_global,
     drop_raw_weak, managed_shape, mark_dirty_cell, raw_global_value, raw_weak_cell_ptr,
-    raw_weak_from_cell, trace_cell,
+    raw_weak_from_cell, record_external_alloc, record_external_free, thread_external_bytes,
+    trace_cell,
 };
 pub use facade::{FacadeObject, FacadeValue};
 #[cfg(feature = "jit")]
@@ -160,6 +161,7 @@ impl Context {
         Trace::trace(&self.private_elements, &mut visitor);
         let kind = self.heap.collect_recommended_with_roots_visitor(&visitor);
         self.process_pending_finalizations();
+        self.enforce_heap_limit_at_gc_safepoint();
         kind
     }
 

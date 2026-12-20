@@ -28,7 +28,7 @@ pub const BITMAP_METHODS: &[Method] = &[("close", 0, close_bitmap)];
 /// `close()`: the bitmap lets go of its pixels and is 0 by 0 from then on.
 fn close_bitmap(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let id = this_handle(this, Kind::Bitmap, "ImageBitmap")?;
-    shared(context).borrow_mut().canvas.bitmaps.remove(&id);
+    shared(context).borrow_mut().canvas.remove_bitmap(id);
     Ok(JsValue::undefined())
 }
 
@@ -232,7 +232,7 @@ fn transfer_from_image_bitmap(
     let state = shared(context);
     let mut state = state.borrow_mut();
     let store = &mut state.canvas;
-    let bitmap = source.and_then(|source| store.bitmaps.remove(&source));
+    let bitmap = source.and_then(|source| store.remove_bitmap(source));
     if let (Some(bitmap), Some(canvas)) = (bitmap, store.canvases.get_mut(&id)) {
         canvas.resize(bitmap.width(), bitmap.height());
         if let Some(target) = canvas.pixmap.as_mut() {

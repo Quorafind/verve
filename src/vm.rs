@@ -677,22 +677,35 @@ pub(crate) fn vm_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
 
 const V8_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("getHeapStatistics", 0, |_, _, cx| {
+        let hs = cx.heap().stats();
+        let external = boa_engine::heap::thread_external_bytes();
+        let used_heap = hs.live_bytes;
+        let total_heap = hs
+            .immix_blocks
+            .saturating_mul(32 * 1024)
+            .saturating_add(hs.perm_bytes)
+            .max(used_heap);
+        let heap_limit = cx
+            .runtime_limits()
+            .heap_size_limit()
+            .unwrap_or(4_345_298_944);
+        let total_available = heap_limit.saturating_sub(used_heap);
         let stats = object(cx);
         for (key, value) in [
-            ("total_heap_size", 100_000_000.),
-            ("total_heap_size_executable", 1_000_000.),
-            ("total_physical_size", 100_000_000.),
-            ("total_available_size", 4_000_000_000.),
-            ("used_heap_size", 50_000_000.),
-            ("heap_size_limit", 4_345_298_944.),
-            ("malloced_memory", 1_000_000.),
-            ("peak_malloced_memory", 2_000_000.),
+            ("total_heap_size", total_heap as f64),
+            ("total_heap_size_executable", 0.),
+            ("total_physical_size", total_heap as f64),
+            ("total_available_size", total_available as f64),
+            ("used_heap_size", used_heap as f64),
+            ("heap_size_limit", heap_limit as f64),
+            ("malloced_memory", 0.),
+            ("peak_malloced_memory", 0.),
             ("does_zap_garbage", 0.),
             ("number_of_native_contexts", 1.),
             ("number_of_detached_contexts", 0.),
-            ("total_global_handles_size", 8192.),
-            ("used_global_handles_size", 4096.),
-            ("external_memory", 1_000_000.),
+            ("total_global_handles_size", 0.),
+            ("used_global_handles_size", 0.),
+            ("external_memory", external as f64),
         ] {
             stats.set(JsString::from(key), value, false, cx)?;
         }

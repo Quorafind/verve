@@ -69,7 +69,7 @@ pub trait HostHooks {
         // The default implementation of HostMakeJobCallback performs the following steps when called:
 
         // 1. Return the JobCallback Record { [[Callback]]: callback, [[HostDefined]]: empty }.
-        JobCallback::new(callback, ())
+        JobCallback::empty(callback)
     }
 
     /// [`HostCallJobCallback ( jobCallback, V, argumentsList )`][spec]
@@ -91,8 +91,8 @@ pub trait HostHooks {
 
         // 1. Assert: IsCallable(jobCallback.[[Callback]]) is true.
         // already asserted by `Call`.
-        // 2. Return ? Call(jobCallback.[[Callback]], V, argumentsList).
-        job.callback().call(this, args, context)
+        // 2. Return ? Call(jobCallback.[[Callback]], V, argumentsList).
+        job.callback_ref().call(this, args, context)
     }
 
     /// [`HostPromiseRejectionTracker ( promise, operation )`][spec]

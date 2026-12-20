@@ -1,12 +1,14 @@
 //! DOM 地址解析与传输分离；真正的请求仍经过安装前的 Verve fetch 和权限链。
 
 use boa_engine::heap::{HeapObj, HeapVal};
+use boa_engine::native_function::NativeCallBehavior;
 use boa_engine::{
-    Context, JsObject, JsResult, JsValue, js_string, object::builtins::JsProxyBuilder,
-    property::Attribute,
+    Context, JsObject, JsResult, JsValue, NativeFunction, js_string,
+    object::FunctionObjectBuilder,
+    property::{Attribute, PropertyDescriptor},
 };
 use boa_heap::Trace;
-use verve::native::{self, arg, closure, get, js_text, list_of, text_of, type_error};
+use verve::native::{self, arg, closure, get, js_text, text_of, type_error};
 
 use crate::state::shared;
 
@@ -99,8 +101,9 @@ pub(crate) fn xhr_fetch(
     }
 }
 
-/// Wraps `globalThis.Request` so relative URLs (e.g. `new Request('/models/foo.glb')`) resolve
-/// against the document's `base_url` before constructing Verve's native `Request`.
+/// Wraps `globalThis.Request` with a native constructor so relative URLs (e.g.
+/// `new Request('/models/foo.glb')`) resolve against the document's `base_url` before
+/// constructing Verve's native `Request` (no `Proxy` wrapper).
 fn install_request_proxy(context: &mut Context) -> JsResult<JsValue> {
     let original = context
         .global_object()
@@ -108,29 +111,53 @@ fn install_request_proxy(context: &mut Context) -> JsResult<JsValue> {
     let Some(original_obj) = original.as_object() else {
         return Ok(original);
     };
-    let proxy = JsProxyBuilder::new(original_obj)
-        .construct(|_, args, cx| {
-            let target_val = arg(args, 0);
-            let target = target_val
-                .as_object()
-                .ok_or_else(|| type_error("no Request"))?;
-            let mut given = list_of(&arg(args, 1), cx)?;
-            let new_target = arg(args, 2);
-            if let Some(first) = given.first() {
-                let is_request = first.is_object() && first.instance_of(&target_val, cx)?;
-                if !is_request {
-                    let address = text_of(first, cx)?;
-                    let resolved = super::frames::window_base(cx)
-                        .join(&address)
-                        .map_err(|_| type_error(format!("Failed to parse URL from {address}")))?;
-                    given[0] = js_text(resolved.as_str());
+    let original_proto = original_obj.get(js_string!("prototype"), context)?;
+    let length = original_obj
+        .get(js_string!("length"), context)?
+        .as_number()
+        .map_or(1, |n| n.max(0.0) as usize);
+    let realm = context.realm().clone();
+    let wrapper: JsObject = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_copy_closure_with_captures(
+            |new_target, args, target_obj: &HeapObj, cx| {
+                let target = target_obj.to_js_object();
+                let target_val: JsValue = target.clone().into();
+                let mut given: Vec<JsValue> = args.to_vec();
+                if let Some(first) = given.first() {
+                    let is_request = first.is_object() && first.instance_of(&target_val, cx)?;
+                    if !is_request {
+                        let address = text_of(first, cx)?;
+                        let resolved =
+                            super::frames::window_base(cx).join(&address).map_err(|_| {
+                                type_error(format!("Failed to parse URL from {address}"))
+                            })?;
+                        given[0] = js_text(resolved.as_str());
+                    }
                 }
-            }
-            let made = target.construct(&given, new_target.as_object().as_ref(), cx)?;
-            Ok(made.into())
-        })
-        .build(context)?;
-    let value: JsValue = JsObject::from(proxy).into();
+                let made = target.construct(&given, new_target.as_object().as_ref(), cx)?;
+                Ok(made.into())
+            },
+            HeapObj::from_js_object(original_obj.clone()),
+        ),
+    )
+    .name(js_string!("Request"))
+    .length(length)
+    .constructor(true)
+    .call_behavior(NativeCallBehavior::RejectClass)
+    .build_in(context.heap_mut())
+    .into();
+    wrapper.set_prototype_in(Some(original_obj), context.heap_mut());
+    wrapper.define_property_or_throw(
+        js_string!("prototype"),
+        PropertyDescriptor::builder()
+            .value(original_proto)
+            .writable(false)
+            .enumerable(false)
+            .configurable(false),
+        context,
+    )?;
+    let value: JsValue = wrapper.into();
     context.register_global_property(
         js_string!("Request"),
         value.clone(),

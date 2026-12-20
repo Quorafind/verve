@@ -107,7 +107,32 @@ struct FinalizationRegistryEntry {
     id: u64,
     registry: WeakJsObject<FinalizationRegistry>,
     dirty: Arc<AtomicBool>,
-    notifier: async_channel::WeakSender<()>,
+}
+
+/// Isolate-scoped `FinalizationRegistry` registry table and monotonic identifier counter.
+#[derive(Default)]
+struct FinalizationState {
+    registries: Vec<FinalizationRegistryEntry>,
+    next_id: u64,
+}
+
+/// Embedder-supplied runtime services wired once per isolate via [`ContextBuilder`].
+struct HostServices {
+    host_hooks: Rc<dyn HostHooks>,
+    clock: Rc<dyn Clock>,
+    job_executor: Rc<dyn JobExecutor>,
+    module_loader: Rc<dyn DynModuleLoader>,
+    can_block: bool,
+}
+
+/// Isolate-level execution, compilation, and heap configuration knobs.
+#[derive(Debug, Clone, Copy)]
+struct IsolateConfig {
+    strict: bool,
+    optimizer_options: OptimizerOptions,
+    heap_options: HeapOptions,
+    lazy_compile: bool,
+    parser_identifier: u32,
 }
 
 /// ECMAScript context. It is the primary way to interact with the runtime.
@@ -115,8 +140,8 @@ pub struct Context {
     /// String interner in the context.
     interner: Interner,
 
-    /// Execute in strict mode,
-    strict: bool,
+    /// Isolate-level execution, compilation, and GC options.
+    config: IsolateConfig,
 
     /// Number of instructions remaining before a forced exit
     #[cfg(feature = "fuzz")]
@@ -131,10 +156,7 @@ pub struct Context {
     #[allow(missing_docs)]
     pub kept_alive: Vec<JsObject>,
 
-    finalization_registries: Vec<FinalizationRegistryEntry>,
-    next_finalization_registry_id: u64,
-
-    can_block: bool,
+    finalization: FinalizationState,
 
     #[cfg(any(feature = "temporal", feature = "intl"))]
     timezone_provider: Box<dyn TimeZoneProvider>,
@@ -143,29 +165,15 @@ pub struct Context {
     #[cfg(feature = "intl")]
     intl_provider: icu::IntlProvider,
 
-    host_hooks: Rc<dyn HostHooks>,
+    /// Embedder-provided hooks, clock, job executor, and module loader.
+    services: HostServices,
 
-    clock: Rc<dyn Clock>,
-
-    job_executor: Rc<dyn JobExecutor>,
-
-    module_loader: Rc<dyn DynModuleLoader>,
-
-    optimizer_options: OptimizerOptions,
-    heap_options: HeapOptions,
     #[doc(hidden)]
     #[allow(missing_docs)]
     pub root_shape: RootShape,
     /// Permanent `capacity = 0` singleton [`crate::object::slots::SlotArray`] cached per context.
     #[allow(dead_code)]
     pub(crate) empty_slot_array: crate::object::slots::SlotArray,
-
-    /// Whether a function's body is compiled when it is first called, not with the code that
-    /// declares it (see [`Context::set_lazy_compile`]).
-    lazy_compile: bool,
-
-    /// Unique identifier for each parser instance used during the context lifetime.
-    parser_identifier: u32,
 
     data: HostDefined<dyn Any>,
 
@@ -199,13 +207,13 @@ impl std::fmt::Debug for Context {
             .field("realm", &self.vm.frame().realm)
             .field("interner", &self.interner)
             .field("vm", &self.vm)
-            .field("strict", &self.strict)
+            .field("strict", &self.config.strict)
             .field("job_executor", &"JobExecutor")
             .field("hooks", &"HostHooks")
             .field("clock", &"Clock")
             .field("module_loader", &"ModuleLoader")
-            .field("optimizer_options", &self.optimizer_options)
-            .field("heap_options", &self.heap_options)
+            .field("optimizer_options", &self.config.optimizer_options)
+            .field("heap_options", &self.config.heap_options)
             .field("heap_stats", &self.heap.stats());
 
         #[cfg(feature = "intl")]
@@ -221,7 +229,7 @@ impl std::fmt::Debug for Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        if !self.can_block {
+        if !self.services.can_block {
             CANNOT_BLOCK_COUNTER.set(CANNOT_BLOCK_COUNTER.get() - 1);
         }
     }
@@ -645,12 +653,12 @@ impl Context {
     #[inline]
     #[must_use]
     pub const fn optimizer_options(&self) -> OptimizerOptions {
-        self.optimizer_options
+        self.config.optimizer_options
     }
     /// Enable or disable optimizations
     #[inline]
     pub fn set_optimizer_options(&mut self, optimizer_options: OptimizerOptions) {
-        self.optimizer_options = optimizer_options;
+        self.config.optimizer_options = optimizer_options;
     }
 
     /// Whether functions are compiled when they are first called, rather than with the script,
@@ -658,7 +666,7 @@ impl Context {
     #[inline]
     #[must_use]
     pub const fn lazy_compile(&self) -> bool {
-        self.lazy_compile
+        self.config.lazy_compile
     }
 
     /// Compile each function's body when the function is first called (`true`), or with the
@@ -671,13 +679,13 @@ impl Context {
     /// this context's, and a first call from another context throws a `TypeError`.
     #[inline]
     pub fn set_lazy_compile(&mut self, lazy: bool) {
-        self.lazy_compile = lazy;
+        self.config.lazy_compile = lazy;
     }
 
     /// Changes the strictness mode of the context.
     #[inline]
     pub fn strict(&mut self, strict: bool) {
-        self.strict = strict;
+        self.config.strict = strict;
     }
 
     /// Enqueues a [`Job`] on the [`JobExecutor`].
@@ -707,8 +715,8 @@ impl Context {
 
     /// Allocates the next unique identifier for a [`FinalizationRegistry`] on this context.
     pub(crate) fn next_finalization_registry_id(&mut self) -> u64 {
-        let id = self.next_finalization_registry_id;
-        self.next_finalization_registry_id = id.wrapping_add(1);
+        let id = self.finalization.next_id;
+        self.finalization.next_id = id.wrapping_add(1);
         id
     }
 
@@ -719,14 +727,13 @@ impl Context {
         id: u64,
         registry: WeakJsObject<FinalizationRegistry>,
         dirty: Arc<AtomicBool>,
-        notifier: async_channel::WeakSender<()>,
     ) {
-        self.finalization_registries
+        self.finalization
+            .registries
             .push(FinalizationRegistryEntry {
                 id,
                 registry,
                 dirty,
-                notifier,
             });
     }
 
@@ -737,15 +744,12 @@ impl Context {
         if tokens.is_empty() {
             return;
         }
-        self.finalization_registries.retain(|entry| {
+        self.finalization.registries.retain(|entry| {
             if !entry.registry.is_alive() {
                 return false;
             }
             if tokens.iter().any(|t| t.0 == entry.id) {
                 entry.dirty.store(true, Ordering::Release);
-                if let Some(sender) = entry.notifier.upgrade() {
-                    let _ = sender.try_send(());
-                }
             }
             true
         });
@@ -755,7 +759,7 @@ impl Context {
     /// were collected, returning any errors thrown by those callbacks.
     pub fn run_finalization_registries(&mut self) -> Vec<JsError> {
         let mut ready = Vec::new();
-        self.finalization_registries.retain(|entry| {
+        self.finalization.registries.retain(|entry| {
             let Some(registry) = entry.registry.upgrade() else {
                 return false;
             };
@@ -809,7 +813,7 @@ impl Context {
     /// What setting up the realm's global bindings threw.
     pub fn create_realm_with_this(&mut self, global_this: Option<JsObject>) -> JsResult<Realm> {
         let realm = Realm::create_with_this_in(
-            self.host_hooks.as_ref(),
+            self.services.host_hooks.as_ref(),
             &self.root_shape,
             global_this,
             &mut self.heap,
@@ -833,14 +837,14 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn host_hooks(&self) -> Rc<dyn HostHooks> {
-        self.host_hooks.clone()
+        self.services.host_hooks.clone()
     }
 
     /// Gets the internal clock.
     #[inline]
     #[must_use]
     pub fn clock(&self) -> &dyn Clock {
-        self.clock.as_ref()
+        self.services.clock.as_ref()
     }
 
     /// Gets the current job executor, or `None` if the current job executor
@@ -848,14 +852,14 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn downcast_job_executor<T: 'static>(&self) -> Option<Rc<T>> {
-        Rc::downcast(self.job_executor.clone()).ok()
+        Rc::downcast(self.services.job_executor.clone()).ok()
     }
 
     /// Gets the current module loader, or `None` if the current module loader
     /// is not a `T`.
     #[must_use]
     pub fn downcast_module_loader<T: 'static>(&self) -> Option<Rc<T>> {
-        Rc::downcast(self.module_loader.clone()).ok()
+        Rc::downcast(self.services.module_loader.clone()).ok()
     }
 
     /// A handle any thread can use to stop what this context is running: the next loop
@@ -875,12 +879,18 @@ impl Context {
     /// Set the [`RuntimeLimits`].
     #[inline]
     pub fn set_runtime_limits(&mut self, runtime_limits: RuntimeLimits) {
+        if runtime_limits.heap_size_limit().is_some() {
+            let _ = self.vm.requests();
+        }
         self.vm.runtime_limits = runtime_limits;
     }
 
     /// Get a mutable reference to the [`RuntimeLimits`].
     #[inline]
     pub fn runtime_limits_mut(&mut self) -> &mut RuntimeLimits {
+        // Pre-allocate `Requests` so any `set_heap_size_limit(Some(_))` is visible to T2 JIT
+        // loop headers immediately without extra runtime branches.
+        let _ = self.vm.requests();
         &mut self.vm.runtime_limits
     }
 
@@ -888,7 +898,7 @@ impl Context {
     #[inline]
     #[must_use]
     pub const fn heap_options(&self) -> &HeapOptions {
-        &self.heap_options
+        &self.config.heap_options
     }
 
     /// Returns a mutable guard for this context's [`HeapOptions`].
@@ -897,21 +907,21 @@ impl Context {
     /// are synchronized with [`Context::heap`] when the guard drops.
     #[inline]
     pub fn heap_options_mut(&mut self) -> HeapOptionsGuard<'_> {
-        HeapOptionsGuard::new(&mut self.heap_options, &mut self.heap)
+        HeapOptionsGuard::new(&mut self.config.heap_options, &mut self.heap)
     }
 
     /// Replaces this context's [`HeapOptions`], synchronizing them with [`Context::heap`].
     #[inline]
     pub fn set_heap_options(&mut self, options: HeapOptions) {
-        self.heap_options = options;
-        crate::heap_bridge::sync_heap_options(&self.heap_options, &mut self.heap);
+        self.config.heap_options = options;
+        crate::heap_bridge::sync_heap_options(&self.config.heap_options, &mut self.heap);
     }
 
     /// Returns `true` if this context can be suspended by an `Atomics.wait` call.
     #[inline]
     #[must_use]
     pub fn can_block(&self) -> bool {
-        self.can_block
+        self.services.can_block
     }
 
     /// Gets a mutable reference to the inner [`HostDefined`] field.
@@ -952,12 +962,12 @@ impl Context {
 impl Context {
     /// Gets the current job executor.
     pub(crate) fn job_executor(&self) -> Rc<dyn JobExecutor> {
-        self.job_executor.clone()
+        self.services.job_executor.clone()
     }
 
     /// Gets the current module loader.
     pub(crate) fn module_loader(&self) -> Rc<dyn DynModuleLoader> {
-        self.module_loader.clone()
+        self.services.module_loader.clone()
     }
 
     /// Swaps the currently active realm with `realm`.
@@ -973,8 +983,8 @@ impl Context {
 
     /// Increment and get the parser identifier.
     pub(crate) fn next_parser_identifier(&mut self) -> u32 {
-        self.parser_identifier += 1;
-        self.parser_identifier
+        self.config.parser_identifier += 1;
+        self.config.parser_identifier
     }
 
     /// `CanDeclareGlobalFunction ( N )`
@@ -1163,7 +1173,7 @@ impl Context {
 
     /// Returns `true` if this context is in strict mode.
     pub(crate) const fn is_strict(&self) -> bool {
-        self.strict
+        self.config.strict
     }
 
     /// `9.4.1 GetActiveScriptOrModule ( )`
@@ -1589,7 +1599,13 @@ impl ContextBuilder {
         let mut context = Context {
             interner: self.interner.unwrap_or_default(),
             vm,
-            strict: false,
+            config: IsolateConfig {
+                strict: false,
+                optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
+                heap_options,
+                lazy_compile: lazy_compile_default(),
+                parser_identifier: 0,
+            },
             #[cfg(feature = "temporal")]
             timezone_provider: if let Some(provider) = self.timezone_provider {
                 provider
@@ -1614,19 +1630,19 @@ impl ContextBuilder {
             #[cfg(feature = "fuzz")]
             instructions_remaining: self.instructions_remaining,
             kept_alive: Vec::new(),
-            finalization_registries: Vec::new(),
-            next_finalization_registry_id: 1,
-            host_hooks,
-            clock,
-            job_executor,
-            module_loader,
-            optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
-            heap_options,
+            finalization: FinalizationState {
+                registries: Vec::new(),
+                next_id: 1,
+            },
+            services: HostServices {
+                host_hooks,
+                clock,
+                job_executor,
+                module_loader,
+                can_block: self.can_block,
+            },
             root_shape,
             empty_slot_array,
-            lazy_compile: lazy_compile_default(),
-            parser_identifier: 0,
-            can_block: self.can_block,
             data: HostDefined::default(),
             private_elements: boa_heap::HeapWeakMap::new(),
             #[cfg(feature = "jit")]

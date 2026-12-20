@@ -157,6 +157,7 @@ impl Context {
         if self.heap.should_collect() {
             let _ = self.collect_heap_auto();
         }
+        self.check_heap_limit()?;
         Ok(())
     }
 
@@ -388,6 +389,11 @@ impl Context {
                 runtime_budget = budget;
                 if self.heap.should_collect() {
                     let _ = self.collect_heap_auto();
+                }
+                if let Err(err) = self.check_heap_limit()
+                    && let ControlFlow::Break(value) = self.handle_error(err)
+                {
+                    return value;
                 }
                 yield_now().await;
             }

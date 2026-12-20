@@ -57,9 +57,33 @@ pub struct Canvas2d {
     pub alpha: bool,
     pub will_read_frequently: bool,
     pub frame: Option<CanvasFrame>,
+    accounted_bytes: usize,
+}
+
+impl Drop for Canvas2d {
+    fn drop(&mut self) {
+        if self.accounted_bytes > 0 {
+            boa_heap::record_external_free(self.accounted_bytes);
+            self.accounted_bytes = 0;
+        }
+    }
 }
 
 impl Canvas2d {
+    fn sync_external_bytes(&mut self) {
+        let now = self
+            .pixmap
+            .as_ref()
+            .map_or(0, |p| p.data().len())
+            .saturating_add(self.frame.as_ref().map_or(0, |f| f.pixels.len()));
+        if now > self.accounted_bytes {
+            boa_heap::record_external_alloc(now - self.accounted_bytes);
+        } else if now < self.accounted_bytes {
+            boa_heap::record_external_free(self.accounted_bytes - now);
+        }
+        self.accounted_bytes = now;
+    }
+
     /// A canvas of a size, with the default state; `alpha` is `getContext`'s option.
     pub fn new(owner: CanvasOwner, width: u32, height: u32, alpha: bool) -> Self {
         let mut canvas = Canvas2d {
@@ -76,6 +100,7 @@ impl Canvas2d {
             alpha,
             will_read_frequently: false,
             frame: None,
+            accounted_bytes: 0,
         };
         canvas.resize(width, height);
         canvas
@@ -97,6 +122,7 @@ impl Canvas2d {
         {
             pixmap.fill(Color::BLACK);
         }
+        self.sync_external_bytes();
         self.dirty = true;
     }
 
@@ -126,6 +152,7 @@ impl Canvas2d {
             generation: self.generation,
             pixels: Arc::from(pixmap.data()),
         });
+        self.sync_external_bytes();
         Some(node)
     }
 

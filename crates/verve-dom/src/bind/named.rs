@@ -1,24 +1,21 @@
 //! Named access on the window: `<div id=box>` is `box` to a script, and `<iframe name=f>` is
 //! `f`, the frame's window (HTML § 7.2.2.3).
 //!
-//! The names live on an object between `Window.prototype` and `EventTarget.prototype`, as the
-//! HTML standard's `WindowProperties` does, so the window's own properties, `Window.prototype`'s,
-//! `EventTarget.prototype`'s and `Object.prototype`'s all come first: a `var box` or an
-//! `addEventListener` is never an element. It is a `Proxy` whose traps look the name up in the
-//! document; what was found is kept until the tree changes (the arena's `revision`), so a script
-//! that asks `typeof x` in a loop walks the document once.
+//! The names live on a WebIDL `WindowProperties` legacy platform object between
+//! `Window.prototype` and `EventTarget.prototype`, so the window's own properties,
+//! `Window.prototype`'s, `EventTarget.prototype`'s and `Object.prototype`'s all come first: a
+//! `var box` or an `addEventListener` is never an element. What was found is kept until the tree
+//! changes (the arena's `revision`), so a script that asks `typeof x` in a loop walks the
+//! document once.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use boa_engine::heap::HeapObj;
 use boa_engine::{
-    Context, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue,
-    object::builtins::JsProxyBuilder,
-    property::{PropertyDescriptor, PropertyKey},
+    Context, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, object::LegacyPlatformObject,
+    property::PropertyDescriptor,
 };
 use boa_heap::Trace;
-use verve::native::arg;
 
 use super::node::{read_dom, wrap};
 use crate::dom::{Dom, Namespace, NodeId};
@@ -36,10 +33,9 @@ enum Named {
     Elements(Vec<NodeId>),
 }
 
-/// The hidden target of the names' `Proxy`: what it found, and `Reflect.get` as it was.
+/// Internal state of `WindowProperties`: the document and per-revision lookup cache.
 #[derive(Trace, JsData)]
 struct WindowNames {
-    reflect_get: HeapObj,
     /// The document of the window whose names these are: the window's own, or a frame's.
     #[boa_heap(ignore)]
     document: NodeId,
@@ -50,27 +46,81 @@ struct WindowNames {
 /// What each name was found to be, and the arena's `revision` it was found at.
 type Found = (u64, HashMap<Box<str>, Option<Named>>);
 
+struct WindowProperties;
+
+impl LegacyPlatformObject for WindowProperties {
+    const UNENUMERABLE_NAMED: bool = true;
+    const INDEXED: bool = true;
+    const NAMED: bool = true;
+
+    fn length(object: &JsObject, context: &mut Context) -> JsResult<u32> {
+        let Some(names) = object.downcast_ref::<WindowNames>() else {
+            return Ok(0);
+        };
+        let state = crate::state::shared(context);
+        let state = state.borrow();
+        Ok(
+            u32::try_from(super::frames::child_frames(&state, names.document).len())
+                .unwrap_or(u32::MAX),
+        )
+    }
+
+    fn get_index(object: &JsObject, index: u32, context: &mut Context) -> JsResult<JsValue> {
+        let Some(frame) = frame_at(object, index, context) else {
+            return Ok(JsValue::undefined());
+        };
+        let element = wrap(context, frame);
+        super::iframe::content_window(&element, &[], context)
+    }
+
+    fn supports_name(object: &JsObject, name: &JsString, context: &mut Context) -> JsResult<bool> {
+        Ok(found(object, &name.to_std_string_escaped(), context).is_some())
+    }
+
+    fn get_named(
+        object: &JsObject,
+        name: &JsString,
+        context: &mut Context,
+    ) -> JsResult<Option<JsValue>> {
+        let name = name.to_std_string_escaped();
+        Ok(match found(object, &name, context) {
+            None => None,
+            Some(Named::Frame(frame)) => {
+                let element = wrap(context, frame);
+                Some(super::iframe::content_window(&element, &[], context)?)
+            }
+            Some(Named::Elements(elements)) if elements.len() == 1 => {
+                Some(wrap(context, elements[0]))
+            }
+            Some(Named::Elements(_)) => {
+                let document = object
+                    .downcast_ref::<WindowNames>()
+                    .map_or_else(|| read_dom(context, |dom| dom.document), |n| n.document);
+                Some(super::live::collection(context, move |dom| {
+                    match lookup(dom, document, &name) {
+                        Some(Named::Elements(elements)) => elements,
+                        _ => Vec::new(),
+                    }
+                })?)
+            }
+        })
+    }
+}
+
 /// Puts the names' object in the window's prototype chain, under `Window.prototype`.
 pub fn install(context: &mut Context) -> JsResult<()> {
     let window = crate::state::class_prototype(context, "Window");
     let parent = window.prototype();
-    // Taken before any script runs, so a page's own `Reflect.get` is not the one called.
-    let reflect = context
-        .global_object()
-        .get(JsString::from("Reflect"), context)?;
-    let reflect_get = reflect
-        .as_object()
-        .map(|reflect| reflect.get(JsString::from("get"), context))
-        .transpose()?
-        .and_then(|get| get.as_object())
-        .ok_or_else(|| boa_engine::JsNativeError::typ().with_message("no Reflect.get"))?;
     let names = WindowNames {
-        reflect_get: HeapObj::from(reflect_get),
         document: super::frames::window_document(context),
         found: RefCell::default(),
     };
-    let target = JsObject::from_proto_and_data_in(parent, names, context.heap_mut());
-    target.define_property_or_throw(
+    let object = JsObject::from_proto_and_data_legacy_platform_in::<WindowProperties, _, _>(
+        parent,
+        names,
+        context.heap_mut(),
+    );
+    object.define_property_or_throw(
         JsSymbol::to_string_tag(),
         PropertyDescriptor::builder()
             .value(JsString::from("WindowProperties"))
@@ -79,97 +129,8 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             .configurable(true),
         context,
     )?;
-    let proxy = JsProxyBuilder::new(target)
-        .get(trap_get)
-        .has(trap_has)
-        .build(context)?;
-    window.set_prototype_in(Some(proxy.into()), context.heap_mut());
+    window.set_prototype_in(Some(object), context.heap_mut());
     Ok(())
-}
-
-fn target_of(args: &[JsValue]) -> JsResult<JsObject> {
-    arg(args, 0).as_object().ok_or_else(|| {
-        boa_engine::JsNativeError::typ()
-            .with_message("no target")
-            .into()
-    })
-}
-
-fn trap_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let target = target_of(args)?;
-    let key = arg(args, 1).to_property_key(context)?;
-    // Whatever `EventTarget.prototype` or `Object.prototype` has comes before a name.
-    if !target.has_property(key.clone(), context)?
-        && let Some(value) = value_of(&target, &key, context)?
-    {
-        return Ok(value);
-    }
-    let reflect_get = target
-        .downcast_ref::<WindowNames>()
-        .map(|names| names.reflect_get.to_js_object())
-        .ok_or_else(|| boa_engine::JsNativeError::typ().with_message("no names"))?;
-    reflect_get.call(
-        &JsValue::undefined(),
-        &[target.into(), arg(args, 1), arg(args, 2)],
-        context,
-    )
-}
-
-fn trap_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let target = target_of(args)?;
-    let key = arg(args, 1).to_property_key(context)?;
-    if target.has_property(key.clone(), context)? {
-        return Ok(true.into());
-    }
-    if let PropertyKey::Index(index) = &key {
-        return Ok(frame_at(&target, index.get(), context).is_some().into());
-    }
-    let PropertyKey::String(name) = &key else {
-        return Ok(false.into());
-    };
-    Ok(found(&target, &name.to_std_string_escaped(), context)
-        .is_some()
-        .into())
-}
-
-/// What `key` names on the window, if anything.
-fn value_of(
-    target: &JsObject,
-    key: &PropertyKey,
-    context: &mut Context,
-) -> JsResult<Option<JsValue>> {
-    if let PropertyKey::Index(index) = key {
-        return match frame_at(target, index.get(), context) {
-            Some(frame) => {
-                let element = wrap(context, frame);
-                super::iframe::content_window(&element, &[], context).map(Some)
-            }
-            None => Ok(None),
-        };
-    }
-    let PropertyKey::String(name) = key else {
-        return Ok(None);
-    };
-    let name = name.to_std_string_escaped();
-    Ok(match found(target, &name, context) {
-        None => None,
-        Some(Named::Frame(frame)) => {
-            let element = wrap(context, frame);
-            Some(super::iframe::content_window(&element, &[], context)?)
-        }
-        Some(Named::Elements(elements)) if elements.len() == 1 => Some(wrap(context, elements[0])),
-        Some(Named::Elements(_)) => {
-            let document = target
-                .downcast_ref::<WindowNames>()
-                .map_or_else(|| read_dom(context, |dom| dom.document), |n| n.document);
-            Some(super::live::collection(context, move |dom| {
-                match lookup(dom, document, &name) {
-                    Some(Named::Elements(elements)) => elements,
-                    _ => Vec::new(),
-                }
-            })?)
-        }
-    })
 }
 
 /// The `<iframe>` of the window's `index`th frame (`window[0]`, `frames[1]`), if it has one.

@@ -15,6 +15,9 @@ pub struct RuntimeLimits {
 
     /// Max native stack, in bytes, that nested runs of the interpreter may take.
     native_stack: usize,
+
+    /// Optional hard limit on live heap + external bytes before a `RangeError` is thrown.
+    heap_size: Option<usize>,
 }
 
 impl Default for RuntimeLimits {
@@ -37,6 +40,7 @@ impl Default for RuntimeLimits {
             backtrace_limit: 50,
             stack_size: 1024 * 1024,
             native_stack: 1024 * 1024,
+            heap_size: None,
         }
     }
 }
@@ -128,5 +132,30 @@ impl RuntimeLimits {
     #[inline]
     pub fn set_native_stack_limit(&mut self, value: usize) {
         self.native_stack = value;
+    }
+
+    /// Get the optional heap memory limit (live managed bytes + tracked external bytes).
+    ///
+    /// Returns `None` when no heap memory limit is enforced (the default).
+    #[inline]
+    #[must_use]
+    pub const fn heap_size_limit(&self) -> Option<usize> {
+        self.heap_size
+    }
+
+    /// Set an optional heap memory limit in bytes.
+    ///
+    /// When live heap bytes plus tracked external memory exceed this limit at a safepoint,
+    /// the engine triggers a full garbage collection first and throws a `RangeError` if
+    /// usage still exceeds the limit.
+    #[inline]
+    pub fn set_heap_size_limit(&mut self, value: Option<usize>) {
+        self.heap_size = value;
+    }
+
+    /// Disable the heap memory limit.
+    #[inline]
+    pub fn disable_heap_size_limit(&mut self) {
+        self.heap_size = None;
     }
 }

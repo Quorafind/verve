@@ -53,6 +53,12 @@ fn stores(context: &mut Context) -> Rc<Stores> {
     stores
 }
 
+fn has_active_stores(context: &Context) -> bool {
+    context
+        .get_data::<Rc<Stores>>()
+        .is_some_and(|s| !s.active.borrow().is_empty())
+}
+
 fn current(context: &Context) -> Vec<(JsObject, JsValue)> {
     context
         .get_data::<Rc<Stores>>()
@@ -150,6 +156,9 @@ impl HostHooks for Hooks {
     }
 
     fn make_job_callback(&self, callback: JsFunction, context: &mut Context) -> JobCallback {
+        if !has_active_stores(context) {
+            return JobCallback::empty(callback);
+        }
         let snapshot = current(context)
             .into_iter()
             .map(|(storage, store)| {
@@ -169,18 +178,24 @@ impl HostHooks for Hooks {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        match job.host_defined().downcast_ref::<Registered>() {
-            Some(Registered(snapshot)) => {
-                let snapshot = snapshot
-                    .iter()
-                    .map(|(storage, store)| (storage.to_js_object(), store.to_js_value()))
-                    .collect();
-                within(context, snapshot, |context| {
-                    job.callback().call(this, args, context)
-                })
+        let Some(Registered(snapshot)) = job
+            .host_defined_opt()
+            .and_then(|d| d.downcast_ref::<Registered>())
+        else {
+            if !has_active_stores(context) {
+                return job.callback_ref().call(this, args, context);
             }
-            None => job.callback().call(this, args, context),
-        }
+            return within(context, Vec::new(), |context| {
+                job.callback_ref().call(this, args, context)
+            });
+        };
+        let snapshot = snapshot
+            .iter()
+            .map(|(storage, store)| (storage.to_js_object(), store.to_js_value()))
+            .collect();
+        within(context, snapshot, |context| {
+            job.callback_ref().call(this, args, context)
+        })
     }
 
     fn promise_rejection_tracker(

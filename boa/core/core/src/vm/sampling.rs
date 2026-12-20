@@ -43,6 +43,8 @@ use crate::{Context, JsResult, error::RuntimeLimitError};
 pub(crate) const INTERRUPT: u8 = 1;
 /// The bit of [`Requests::flags`] that asks for a sample of the stack.
 pub(crate) const SAMPLE: u8 = 2;
+/// The bit of [`Requests::flags`] that asks the next safepoint to verify `heap_size_limit`.
+pub(crate) const HEAP_LIMIT: u8 = 4;
 
 /// What other threads ask of a running context, read at its safe points.
 #[doc(hidden)]
@@ -372,13 +374,16 @@ impl Context {
         if flags & INTERRUPT != 0 {
             return Err(RuntimeLimitError::Interrupted.into());
         }
+        if flags & HEAP_LIMIT != 0 {
+            return Err(Self::heap_limit_exceeded());
+        }
         Ok(())
     }
 
     /// Serves a pending `SAMPLE` request for a direct T2 callback without consuming `INTERRUPT`.
     ///
-    /// Returns `true` when `INTERRUPT` is set so the direct callback exits cleanly to the
-    /// standard JS call path where `check_interrupt` throws `RuntimeLimitError::Interrupted`.
+    /// Returns `true` when `INTERRUPT` or `HEAP_LIMIT` is set so the direct callback exits
+    /// cleanly to the standard JS call path where `check_interrupt` throws.
     #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[cold]
     #[inline(never)]
@@ -392,7 +397,7 @@ impl Context {
             requests.flags.fetch_and(!SAMPLE, Ordering::Relaxed);
             self.take_sample();
         }
-        (flags & INTERRUPT) != 0
+        (flags & (INTERRUPT | HEAP_LIMIT)) != 0
     }
 
     /// A native function is returning: a sample asked for while it ran is taken now, with the

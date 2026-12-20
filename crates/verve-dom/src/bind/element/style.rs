@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject};
 use verve::native::{arg, arg_text, js_text, text_of, type_error};
 
+use crate::bind::computed::{Target as ComputedTarget, computed_len, computed_value, property_at};
 use crate::bind::node::{read_dom, with_dom};
-use crate::bind::{Accessor, Handle, Kind, Method, opt_string};
+use crate::bind::{Accessor, Handle, Kind, Method, dom_error, opt_string};
 use crate::cssom::{Decl, checked_value, shown_value};
 use crate::dom::{NodeId, camel_name, css_name};
 use crate::state::shared;
@@ -19,6 +20,8 @@ enum Block {
     Inline(NodeId),
     /// A CSSOM rule's declarations, by the rule's number.
     Rule(u32),
+    /// A read-only `getComputedStyle(element[, pseudo])` declaration.
+    Computed(NodeId, ComputedTarget),
 }
 
 fn block_of_object(object: &JsObject) -> Option<Block> {
@@ -26,6 +29,7 @@ fn block_of_object(object: &JsObject) -> Option<Block> {
     match handle.kind {
         Kind::Style => Some(Block::Inline(handle.id)),
         Kind::RuleStyle => Some(Block::Rule(handle.id)),
+        Kind::Computed => Some(Block::Computed(handle.id, handle.target)),
         _ => None,
     }
 }
@@ -40,6 +44,7 @@ fn length_of(context: &Context, block: Block) -> usize {
     match block {
         Block::Inline(id) => read_dom(context, |dom| dom.get(id).map_or(0, |n| n.style().len())),
         Block::Rule(id) => shared(context).borrow().cssom.decls(id).map_or(0, Vec::len),
+        Block::Computed(id, target) => computed_len(context, id, target),
     }
 }
 
@@ -56,6 +61,7 @@ fn item_at(context: &Context, block: Block, at: usize) -> Option<String> {
             .decls(id)
             .and_then(|decls| decls.get(at))
             .map(|d| d.name.clone()),
+        Block::Computed(id, target) => property_at(context, id, target, at),
     }
 }
 
@@ -69,6 +75,7 @@ fn is_important(context: &Context, block: Block, name: &str) -> bool {
             .cssom
             .decls(id)
             .is_some_and(|decls| decls.iter().any(|d| d.name == name && d.important)),
+        Block::Computed(..) => false,
     }
 }
 
@@ -95,6 +102,7 @@ fn entries(context: &Context, block: Block) -> Vec<Decl> {
             .decls(id)
             .cloned()
             .unwrap_or_default(),
+        Block::Computed(..) => Vec::new(),
     }
 }
 
@@ -110,6 +118,7 @@ fn value_of(context: &Context, block: Block, name: &str) -> Option<String> {
             .into_iter()
             .find(|d| d.name == name)
             .map(|d| d.value),
+        Block::Computed(id, target) => Some(computed_value(context, id, target, name.trim())),
     }
 }
 
@@ -135,6 +144,7 @@ fn put(context: &mut Context, block: Block, name: &str, value: &str, important: 
             });
             state.touch();
         }
+        Block::Computed(..) => {}
     }
 }
 
@@ -142,6 +152,7 @@ fn css_text(context: &Context, block: Block) -> String {
     match block {
         Block::Inline(id) => read_dom(context, |dom| dom.style_text(id)),
         Block::Rule(_) => crate::cssom::declarations_text(&entries(context, block)),
+        Block::Computed(..) => String::new(),
     }
 }
 
@@ -155,6 +166,7 @@ fn set_css_text(context: &mut Context, block: Block, text: &str) {
             state.cssom.change_decls(id, |own| *own = decls);
             state.touch();
         }
+        Block::Computed(..) => {}
     }
 }
 
@@ -171,6 +183,13 @@ fn property_name(name: String) -> String {
 pub(super) const STYLE_METHODS: &[Method] = &[
     ("setProperty", 3, |this, args, cx| {
         let block = block_of(this)?;
+        if matches!(block, Block::Computed(..)) {
+            return Err(dom_error(
+                cx,
+                "Failed to execute 'setProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
+                "NoModificationAllowedError",
+            ));
+        }
         let name = property_name(arg_text(args, 0, cx)?);
         let value = opt_string(args, 1, cx)?.unwrap_or_default();
         let priority = opt_string(args, 2, cx)?.unwrap_or_default();
@@ -188,6 +207,7 @@ pub(super) const STYLE_METHODS: &[Method] = &[
                 .borrow()
                 .cssom
                 .check_declaration(id, &name, &value),
+            Block::Computed(..) => None,
         };
         let Some(value) = checked else {
             return Ok(JsValue::undefined());
@@ -198,6 +218,9 @@ pub(super) const STYLE_METHODS: &[Method] = &[
     ("getPropertyValue", 1, |this, args, cx| {
         let block = block_of(this)?;
         let name = arg_text(args, 0, cx)?;
+        if let Block::Computed(id, target) = block {
+            return Ok(js_text(computed_value(cx, id, target, name.trim()).trim()));
+        }
         Ok(js_text(
             &value_of(cx, block, &name)
                 .map(|value| shown_value(&name, &value))
@@ -212,6 +235,13 @@ pub(super) const STYLE_METHODS: &[Method] = &[
     }),
     ("removeProperty", 1, |this, args, cx| {
         let block = block_of(this)?;
+        if matches!(block, Block::Computed(..)) {
+            return Err(dom_error(
+                cx,
+                "Failed to execute 'removeProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
+                "NoModificationAllowedError",
+            ));
+        }
         let name = property_name(arg_text(args, 0, cx)?);
         let old = value_of(cx, block, &name)
             .map(|value| shown_value(&name, &value))
@@ -258,7 +288,7 @@ pub(super) const STYLE_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let block = block_of(this)?;
             Ok(match block {
-                Block::Inline(_) => JsValue::null(),
+                Block::Inline(_) | Block::Computed(..) => JsValue::null(),
                 Block::Rule(id) => crate::bind::cssom::rule_object(cx, id),
             })
         }),
@@ -358,6 +388,7 @@ impl LegacyPlatformObject for StyleProperties {
                     .borrow()
                     .cssom
                     .check_declaration(id, &property, &value),
+                Block::Computed(..) => None,
             }
         {
             put(context, block, &property, &checked, false);

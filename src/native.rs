@@ -21,6 +21,9 @@
 //! defining `obsidian`, `electron` or a document's own API builds its modules out of. Every
 //! item here is public for that; the runtime's own modules use the same ones.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
     builtins::promise::ResolvingFunctions,
@@ -30,6 +33,36 @@ use boa_engine::{
     object::{FunctionObjectBuilder, builtins::JsArray},
     property::{Attribute, PropertyDescriptor},
 };
+
+/// Maximum number of short ASCII host property keys cached per isolate thread.
+const KEY_CACHE_LIMIT: usize = 1024;
+/// Maximum byte length of a property key eligible for per-thread interning.
+const KEY_CACHE_MAX_LEN: usize = 64;
+
+thread_local! {
+    static HOST_KEY_CACHE: RefCell<HashMap<Box<str>, JsString>> =
+        RefCell::new(HashMap::with_capacity(128));
+}
+
+/// Returns a cached [`JsString`] for short ASCII host property/method/error-code keys so repeated
+/// host lookups (`native::get`, `native::global`, class registration) avoid per-call allocation.
+#[inline]
+pub fn intern_key(key: &str) -> JsString {
+    if key.len() > KEY_CACHE_MAX_LEN || !key.is_ascii() {
+        return JsString::from(key);
+    }
+    HOST_KEY_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(key) {
+            return existing.clone();
+        }
+        let s = JsString::from(key);
+        if map.len() < KEY_CACHE_LIMIT {
+            map.insert(Box::from(key), s.clone());
+        }
+        s
+    })
+}
 
 /// Promise resolving functions stored inside GC-traced structs or closure captures.
 #[derive(Clone, boa_heap::Trace)]
@@ -107,7 +140,7 @@ pub fn coded_error(context: &mut Context, message: &str, code: &str) -> JsError 
     let error = JsNativeError::error()
         .with_message(message.to_owned())
         .into_opaque(context);
-    let _ = error.set(js_string!("code"), JsString::from(code), false, context);
+    let _ = error.set(js_string!("code"), intern_key(code), false, context);
     JsError::from_opaque(error.into())
 }
 
@@ -116,7 +149,7 @@ pub fn coded_type_error(context: &mut Context, message: &str, code: &str) -> JsE
     let error = JsNativeError::typ()
         .with_message(message.to_owned())
         .into_opaque(context);
-    let _ = error.set(js_string!("code"), JsString::from(code), false, context);
+    let _ = error.set(js_string!("code"), intern_key(code), false, context);
     JsError::from_opaque(error.into())
 }
 
@@ -207,7 +240,7 @@ pub fn function(
 ) -> JsObject {
     let realm = context.realm().clone();
     FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(f))
-        .name(JsString::from(name))
+        .name(intern_key(name))
         .length(length)
         .build_in(context.heap_mut())
         .into()
@@ -226,7 +259,7 @@ pub fn closure<T: boa_heap::Trace + 'static>(
         &realm,
         NativeFunction::from_copy_closure_with_captures(f, captures),
     )
-    .name(JsString::from(name))
+    .name(intern_key(name))
     .length(length)
     .build_in(context.heap_mut())
     .into()
@@ -277,7 +310,7 @@ pub fn methods(
 ) -> JsResult<()> {
     for (name, length, f) in list {
         let method = function(context, name, *length, *f);
-        hidden(target, JsString::from(*name), method, context)?;
+        hidden(target, intern_key(name), method, context)?;
     }
     Ok(())
 }
@@ -294,7 +327,7 @@ pub fn interface_members(
     for (name, length, f) in operations {
         let method = function(context, name, *length, *f);
         target.define_property_or_throw(
-            JsString::from(*name),
+            intern_key(name),
             PropertyDescriptor::builder()
                 .value(method)
                 .writable(true)
@@ -312,7 +345,7 @@ pub fn interface_members(
         if let Some(set) = set {
             descriptor = descriptor.set(function(context, &format!("set {name}"), 1, *set));
         }
-        target.define_property_or_throw(JsString::from(*name), descriptor, context)?;
+        target.define_property_or_throw(intern_key(name), descriptor, context)?;
     }
     Ok(())
 }
@@ -325,7 +358,7 @@ pub fn exports(
 ) -> JsResult<()> {
     for (name, length, f) in list {
         let method = function(context, name, *length, *f);
-        target.set(JsString::from(*name), method, false, context)?;
+        target.set(intern_key(name), method, false, context)?;
     }
     Ok(())
 }
@@ -345,7 +378,7 @@ pub fn accessors(
         if let Some(set) = set {
             descriptor = descriptor.set(function(context, &format!("set {name}"), 1, *set));
         }
-        target.define_property_or_throw(JsString::from(*name), descriptor, context)?;
+        target.define_property_or_throw(intern_key(name), descriptor, context)?;
     }
     Ok(())
 }
@@ -353,7 +386,15 @@ pub fn accessors(
 /// A property of `value` when it is an object; `undefined` otherwise.
 pub fn get(value: &JsValue, key: &str, context: &mut Context) -> JsResult<JsValue> {
     match value.as_object() {
-        Some(object) => object.get(JsString::from(key), context),
+        Some(object) => object.get(intern_key(key), context),
+        None => Ok(JsValue::undefined()),
+    }
+}
+
+/// A property of `value` using an already-constructed [`JsString`] key (zero cache lookup).
+pub fn get_key(value: &JsValue, key: JsString, context: &mut Context) -> JsResult<JsValue> {
+    match value.as_object() {
+        Some(object) => object.get(key, context),
         None => Ok(JsValue::undefined()),
     }
 }
@@ -417,7 +458,7 @@ pub fn array(context: &mut Context, items: Vec<JsValue>) -> JsValue {
 
 /// A global by name.
 pub fn global(context: &mut Context, name: &str) -> JsResult<JsValue> {
-    context.global_object().get(JsString::from(name), context)
+    context.global_object().get(intern_key(name), context)
 }
 
 /// Remembers the global `Buffer` as the class the runtime makes its buffers with.
@@ -608,7 +649,7 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
             ),
         ),
     )
-    .name(JsString::from(spec.name))
+    .name(intern_key(spec.name))
     .length(spec.length)
     .constructor(true)
     .call_behavior(call_behavior)
@@ -647,7 +688,7 @@ pub fn constructor(
 ) -> JsObject {
     let realm = context.realm().clone();
     FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(f))
-        .name(JsString::from(name))
+        .name(intern_key(name))
         .length(length)
         .constructor(true)
         .build_in(context.heap_mut())
@@ -687,7 +728,7 @@ pub fn plain_class(context: &mut Context, spec: PlainClass<'_>) -> JsResult<(JsO
     for (name, f) in spec.getters {
         let getter = function(context, &format!("get {name}"), 0, *f);
         prototype.define_property_or_throw(
-            JsString::from(*name),
+            intern_key(name),
             PropertyDescriptor::builder()
                 .get(getter)
                 .enumerable(true)
@@ -717,7 +758,7 @@ pub fn plain_class(context: &mut Context, spec: PlainClass<'_>) -> JsResult<(JsO
 /// its place.
 pub fn define_global(context: &mut Context, name: &str, value: impl Into<JsValue>) -> JsResult<()> {
     context.register_global_property(
-        JsString::from(name),
+        intern_key(name),
         value,
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )
@@ -742,7 +783,7 @@ impl boa_heap::Trace for MakerBox {
 /// it into a data property once made would be the plain way, but Boa's lookup of a global by
 /// name, cached by an earlier read, then calls the next `new Name()` without its `new.target`.
 pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsResult<()> {
-    let key = JsString::from(name);
+    let key = intern_key(name);
     let cell = JsObject::with_null_proto_in(context.heap_mut());
     let realm = context.realm().clone();
     let getter = FunctionObjectBuilder::new(
