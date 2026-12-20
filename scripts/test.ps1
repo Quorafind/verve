@@ -190,20 +190,20 @@ $ModuleCatalog = [ordered]@{
             mir      = "boa_mir SSA IR, verifier, passes, and Cranelift lowering"
             masm     = "boa_masm macro-assembler and executable memory"
             regex    = "boa_regex bytecode compiler and backtracking VM"
-            "jit-t1" = "boa_engine T1 baseline JIT tests (tests::j6_baseline)"
-            "jit-t2" = "boa_engine T2 optimizing JIT tests (tests::j7_opt::, or jit-t2:<arith|collections|deopt|diff|gc|ic|inline|osr|strings>)"
-            engine   = "boa_engine library unit tests"
+            "jit-t1" = "boa_jit T1 baseline JIT tests (tests::j6_baseline)"
+            "jit-t2" = "boa_jit T2 optimizing JIT tests (tests::j7_opt::, or jit-t2:<arith|collections|deopt|diff|gc|ic|inline|osr|strings>)"
+            engine   = "boa_core library unit tests + boa_engine facade integration tests"
         }
     }
     jit = [ordered]@{
         summary  = "Dedicated JIT v2 verification: T1/T2 suites, differential checks, stress matrix, and jit+fuzz"
-        sources  = "boa/core/{engine/src/vm/{jit,opt,baseline},jit_abi,mir,masm}/, tests/jit.rs"
+        sources  = "boa/core/{jit,jit_abi,mir,masm}/, boa/core/core/src/vm/jit.rs, tests/jit.rs"
         features = [ordered]@{
-            t1           = "boa_engine T1 baseline JIT tests (tests::j6_baseline)"
-            t2           = "boa_engine T2 optimizing JIT tests (tests::j7_opt)"
+            t1           = "boa_jit T1 baseline JIT tests (tests::j6_baseline)"
+            t2           = "boa_jit T2 optimizing JIT tests (tests::j7_opt)"
             diff         = "Deterministic multi-seed T0 == T1 == T2 differential suite (j7_opt::diff)"
             stress       = "T2 stress matrix: DEOPT_STRESS=first, GC_MOVE_ALL+HEAP_VERIFY, INVALIDATE_STRESS"
-            "fuzz-check" = "Verify boa_engine --features jit,fuzz compiles and runs JIT with unlimited budget"
+            "fuzz-check" = "Verify boa_jit --features fuzz compiles and runs JIT with unlimited budget"
             verve        = "Root verve --features jit --test jit integration suite"
         }
     }
@@ -540,31 +540,36 @@ function Get-FeatureSteps {
                     Write-Error "Unknown j7_opt submodule '$sub'. Available: $($J7Submodules -join ', ')"
                     exit 2
                 }
-                return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j7_opt::${sub}::")))
+                return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::${sub}::")))
             }
             switch ($Feature) {
                 "heap"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_heap"))) }
                 "mir"    { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_mir"))) }
                 "masm"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_masm"))) }
                 "regex"  { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_regex"))) }
-                "jit-t1" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j6_baseline::"))) }
-                "jit-t2" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j7_opt::"))) }
-                "engine" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--lib"))) }
+                "jit-t1" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j6_baseline::"))) }
+                "jit-t2" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::"))) }
+                "engine" {
+                    return @(
+                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_core", "--lib")),
+                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--tests"))
+                    )
+                }
             }
         }
         "jit" {
             switch ($Feature) {
-                "t1"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j6_baseline::"))) }
-                "t2"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j7_opt::"))) }
-                "diff" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j7_opt::diff::"))) }
+                "t1"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j6_baseline::"))) }
+                "t2"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::"))) }
+                "diff" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::diff::"))) }
                 "stress" {
                     return @(
-                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j7_opt::") -EnvVars ([ordered]@{ BOA_T2_SYNC = "1"; BOA_DEOPT_STRESS = "first" })),
-                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j7_opt::") -EnvVars ([ordered]@{ BOA_T2_SYNC = "1"; BOA_GC_MOVE_ALL = "1"; BOA_HEAP_VERIFY = "1" })),
-                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit", "--lib", "tests::j7_opt::") -EnvVars ([ordered]@{ BOA_T2_SYNC = "1"; BOA_INVALIDATE_STRESS = "1" }))
+                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::") -EnvVars ([ordered]@{ BOA_T2_SYNC = "1"; BOA_DEOPT_STRESS = "first" })),
+                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::") -EnvVars ([ordered]@{ BOA_T2_SYNC = "1"; BOA_GC_MOVE_ALL = "1"; BOA_HEAP_VERIFY = "1" })),
+                        (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::") -EnvVars ([ordered]@{ BOA_T2_SYNC = "1"; BOA_INVALIDATE_STRESS = "1" }))
                     )
                 }
-                "fuzz-check" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_engine", "--features", "jit,fuzz", "--lib", "tests::j7_opt::diff::"))) }
+                "fuzz-check" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--features", "fuzz", "--lib", "tests::j7_opt::diff::"))) }
                 "verve"      { return @((New-Step -CargoArgs @("-p", "verve", "--features", "jit", "--test", "jit"))) }
             }
         }
@@ -701,14 +706,14 @@ function Map-PathToTargets {
         '^boa/core/mir/'                             { return @("boa:mir") }
         '^boa/core/masm/'                            { return @("boa:masm") }
         '^boa/core/regex/'                           { return @("boa:regex") }
-        '^boa/core/engine/src/tests/j6_baseline'     { return @("boa:jit-t1") }
-        '^boa/core/engine/src/tests/j7_opt/([a-z]+)\.rs$' {
+        '^boa/core/jit/src/tests/j6_baseline'        { return @("boa:jit-t1") }
+        '^boa/core/jit/src/tests/j7_opt/([a-z]+)\.rs$' {
             $sub = $Matches[1]
             if ($sub -in $J7Submodules) { return @("boa:jit-t2:$sub") }
             return @("boa:jit-t2")
         }
-        '^boa/core/engine/src/tests/j7_opt'          { return @("boa:jit-t2") }
-        '^(boa/core/engine/src/vm/(jit|opt|baseline)/|boa/core/jit_abi/)' { return @("boa:jit-t1", "boa:jit-t2") }
+        '^boa/core/jit/src/tests/j7_opt'             { return @("boa:jit-t2") }
+        '^(boa/core/jit/|boa/core/core/src/vm/jit\.rs$|boa/core/jit_abi/)' { return @("boa:jit-t1", "boa:jit-t2") }
         '^boa/'                                      { return @("boa:engine") }
         '^(src/crypto|tests/node_io/crypto)'         { return @("node:crypto") }
         '^(src/stream|src/streams\.rs|tests/node_io/stream)' { return @("node:stream") }

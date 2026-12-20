@@ -1,0 +1,180 @@
+//! Concrete per-`Vm` JIT state (`BoaJitState`) and static [`JitHooks`] wiring.
+
+use std::any::Any;
+
+use boa_heap::Visitor;
+
+use boa_core::{
+    Context, JsObject, JsResult, JsValue,
+    vm::jit::{DirectT2Callback, JitHooks, JitOptions, JitState, JitStats},
+};
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use {
+    crate::opt::{
+        bg::BgOptState,
+        runtime::{ActiveT2Safepoint, T2ExecCtx},
+    },
+    boa_core::heap::TracedValue,
+    boa_core::vm::cache_ir::CacheIrStub,
+};
+
+use super::BaselineEngine;
+
+/// Concrete per-`Vm` state owning the T1 baseline engine, T2 safepoint/pin stacks, and background
+/// T2 compilation queue.
+#[derive(Debug)]
+pub(crate) struct BoaJitState {
+    pub(crate) baseline: BaselineEngine,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) active_t2_safepoints: Vec<ActiveT2Safepoint>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) active_t2_execs: Vec<*const T2ExecCtx>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) t2_rc_pin_pool: Vec<TracedValue>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) bg_opt: BgOptState,
+}
+
+impl BoaJitState {
+    #[must_use]
+    pub(crate) fn new(options: &JitOptions) -> Self {
+        Self {
+            baseline: BaselineEngine::new(options),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            active_t2_safepoints: Vec::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            active_t2_execs: Vec::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            t2_rc_pin_pool: Vec::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            bg_opt: BgOptState::new(),
+        }
+    }
+}
+
+impl JitState for BoaJitState {
+    #[inline]
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    #[inline]
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    #[inline]
+    fn stats(&self) -> JitStats {
+        self.baseline.stats()
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline]
+    fn compile_ic_stub(&mut self, stub: &CacheIrStub, char_table_ptr: usize) -> usize {
+        self.baseline.compile_ic_stub(stub, char_table_ptr)
+    }
+
+    #[inline]
+    fn trace_roots(&self, visitor: &mut Visitor) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            if !self.active_t2_safepoints.is_empty() {
+                crate::opt::runtime::trace_active_t2_safepoints(
+                    &self.active_t2_safepoints,
+                    visitor,
+                );
+            }
+            if !self.active_t2_execs.is_empty() {
+                crate::opt::native_call::trace_active_t2_execs(&self.active_t2_execs, visitor);
+            }
+            self.bg_opt.trace_roots(visitor);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = visitor;
+    }
+}
+
+/// Returns an immutable reference to the concrete [`BoaJitState`] installed on `context.vm`.
+#[inline]
+#[must_use]
+pub(crate) fn jit_state(context: &Context) -> &BoaJitState {
+    context
+        .vm
+        .jit_state
+        .as_any()
+        .downcast_ref::<BoaJitState>()
+        .expect("Vm::jit_state must be BoaJitState")
+}
+
+/// Returns a mutable reference to the concrete [`BoaJitState`] installed on `context.vm`.
+#[inline]
+#[must_use]
+pub(crate) fn jit_state_mut(context: &mut Context) -> &mut BoaJitState {
+    context
+        .vm
+        .jit_state
+        .as_any_mut()
+        .downcast_mut::<BoaJitState>()
+        .expect("Vm::jit_state must be BoaJitState")
+}
+
+fn create_state(options: &JitOptions) -> Box<dyn JitState> {
+    Box::new(BoaJitState::new(options))
+}
+
+fn poll_bg_compiles(context: &mut Context) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    crate::opt::bg::poll_bg_compiles(context);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = context;
+}
+
+fn clear_thread_caches() {
+    boa_mir::lower::clear_thread_caches();
+}
+
+fn create_direct_callback(callback: JsObject) -> Option<Box<dyn DirectT2Callback>> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        Some(Box::new(crate::opt::direct::DirectT2CallbackImpl::new(
+            callback,
+        )))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = callback;
+        None
+    }
+}
+
+fn try_for_each_dense_t2(
+    o: &JsObject,
+    len: u64,
+    callback: &JsObject,
+    this_arg: &JsValue,
+    context: &mut Context,
+) -> JsResult<u64> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        crate::opt::direct::try_for_each_dense_t2(o, len, callback, this_arg, context)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (o, len, callback, this_arg, context);
+        Ok(0)
+    }
+}
+
+/// Builds the concrete [`JitHooks`] table backed by the T1/T2 JIT implementation.
+#[must_use]
+pub(crate) const fn boa_jit_hooks() -> JitHooks {
+    JitHooks {
+        create_state,
+        try_enter_t1: super::try_enter_t1,
+        poll_bg_compiles,
+        clear_thread_caches,
+        create_direct_callback,
+        try_for_each_dense_t2,
+    }
+}

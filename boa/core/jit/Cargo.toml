@@ -1,0 +1,41 @@
+[package]
+name = "boa_jit"
+keywords = ["javascript", "js", "jit", "compiler"]
+categories = ["compilers"]
+description = "T1 baseline JIT and T2 SSA optimizing compiler for Boa."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+annex-b = ["boa_core/annex-b"]
+trace = ["boa_core/trace"]
+fuzz = ["boa_core/fuzz"]
+float16 = ["boa_core/float16"]
+
+[dependencies]
+boa_ast.workspace = true
+boa_core = { workspace = true, features = ["jit-extern"] }
+boa_heap = { workspace = true, features = ["thin-vec", "boa_string", "arrayvec"] }
+boa_jit_abi.workspace = true
+boa_masm.workspace = true
+boa_mir.workspace = true
+boa_string.workspace = true
+rustc-hash = { workspace = true, features = ["std"] }
+ryu-js.workspace = true
+
+[dev-dependencies]
+boa_parser.workspace = true
+indoc.workspace = true
+
+[lib]
+crate-type = ["lib"]
+name = "boa_jit"
+bench = false
+
+[lints]
+workspace = true

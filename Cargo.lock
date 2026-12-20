@@ -644,7 +644,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "boa_engine"
+name = "boa_core"
 version = "0.22.0"
 dependencies = [
  "aligned-vec",
@@ -657,7 +657,6 @@ dependencies = [
  "boa_jit_abi",
  "boa_macros",
  "boa_masm",
- "boa_mir",
  "boa_parser",
  "boa_regex",
  "boa_string",
@@ -697,6 +696,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "boa_engine"
+version = "0.22.0"
+dependencies = [
+ "boa_core",
+ "boa_jit",
+]
+
+[[package]]
 name = "boa_heap"
 version = "0.22.0"
 dependencies = [
@@ -722,6 +729,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "boa_jit"
+version = "0.22.0"
+dependencies = [
+ "boa_ast",
+ "boa_core",
+ "boa_heap",
+ "boa_jit_abi",
+ "boa_masm",
+ "boa_mir",
+ "boa_string",
+ "rustc-hash 2.1.3",
+ "ryu-js",
+]
+
+[[package]]
 name = "boa_jit_abi"
 version = "0.22.0"
 
@@ -741,7 +763,6 @@ dependencies = [
 name = "boa_masm"
 version = "0.22.0"
 dependencies = [
- "boa_jit_abi",
  "libc",
  "region",
  "wasmtime-internal-jit-icache-coherence",

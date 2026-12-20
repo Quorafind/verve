@@ -237,7 +237,11 @@ boa_string = { path = "boa/core/string" }
 taffy = { path = "patches/taffy" }
 
 # The interpreter unoptimised is several times slower, in tests as anywhere.
+[profile.dev.package.boa_core]
+opt-level = 3
 [profile.dev.package.boa_engine]
+opt-level = 3
+[profile.dev.package.boa_jit]
 opt-level = 3
 [profile.dev.package.boa_parser]
 opt-level = 3
@@ -290,6 +294,8 @@ codegen-units = 1
 strip = "symbols"
 opt-level = "s"
 
+[profile.release.package.boa_core]
+opt-level = 3
 [profile.release.package.boa_engine]
 opt-level = 3
 [profile.release.package.boa_parser]
