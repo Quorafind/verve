@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use boa_engine::{
     Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Script, Source,
-    context::intrinsics::Intrinsics,
+    context::{intrinsics::Intrinsics, snapshot::CompiledRealmSnapshot},
     error::{EngineError, RuntimeLimitError},
     heap::{HeapRefCell, HeapVal},
     js_string,
@@ -309,9 +309,13 @@ fn create_context(
     if let Some(realm) = realm_of(&sandbox.clone().into(), context)? {
         return Ok(realm);
     }
+    let blueprint = CompiledRealmSnapshot::try_default_realm()?;
     let handler = JsObject::with_null_proto_in(context.heap_mut());
     NEXT_GLOBAL.with(|next| next.replace(Some(handler.clone())));
-    let made = context.create_realm();
+    let made = match blueprint.as_deref() {
+        Some(blueprint) => context.create_realm_from_snapshot(blueprint, None),
+        None => context.create_realm(),
+    };
     NEXT_GLOBAL.with(|next| next.take());
     let realm = made?;
     in_realm(context, &realm, |cx| -> JsResult<()> {

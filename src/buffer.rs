@@ -19,7 +19,7 @@ use boa_engine::{
 };
 
 use crate::encoding::{base64, bytes_of};
-use crate::native::{arg, arg_text, constructor, function, get, hidden, js_text, object, text_of};
+use crate::native::{arg, arg_text, constructor, get, hidden, js_text, object, text_of};
 
 // ─── Errors as Node words them ───────────────────────────────────────────────────────────────
 
@@ -1521,14 +1521,15 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
     };
     let prototype = JsObject::with_null_proto_in(context.heap_mut());
     prototype.set_prototype_in(Some(uint8_prototype), context.heap_mut());
-    crate::native::methods(context, &prototype, METHODS)?;
-    crate::native::methods(context, &prototype, NUMBERS)?;
-    // `readUint16LE` and the rest, Node's other spelling.
+    crate::native::install_methods_fast(context, &prototype, METHODS);
+    crate::native::install_methods_fast(context, &prototype, NUMBERS);
+    // `readUint16LE` and the rest, Node's other spelling (cached via `intern_key`).
+    let realm = context.realm().clone();
+    let heap = context.heap_mut();
     for (name, length, f) in NUMBERS {
-        if name.contains("UInt") {
-            let alias = name.replace("UInt", "Uint");
-            let method = function(context, &alias, *length, *f);
-            hidden(&prototype, JsString::from(alias.as_str()), method, context)?;
+        if let Some((prefix, suffix)) = name.split_once("UInt") {
+            let key = crate::native::intern_key(&format!("{prefix}Uint{suffix}"));
+            crate::native::insert_method_fast(&realm, heap, &prototype, key, *length, *f);
         }
     }
     let inspect_fn = prototype.get(js_string!("inspect"), context)?;

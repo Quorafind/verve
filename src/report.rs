@@ -10,7 +10,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
+use boa_engine::{
+    Context, JsObject, JsResult, JsValue, NativeFunction, heap::HeapObj, js_string,
+    object::FunctionObjectBuilder, property::PropertyDescriptor,
+};
 use serde_json::{Map, Value, json};
 
 use crate::native::{accessors, arg, exports, js_text, object, text_of};
@@ -335,8 +338,69 @@ pub(crate) fn on_fatal_error(location: Option<&str>, message: &str) {
     }
 }
 
-/// Installs `process.report` on `process`.
+/// Installs `process.report` as a lazy enumerable, configurable accessor on `process` so realms
+/// that never touch `process.report` skip allocating its 18 accessors/methods at startup while
+/// preserving `Object.keys(process)` order.
 pub(crate) fn install(context: &mut Context, process: &JsObject) -> JsResult<()> {
+    let realm = context.realm().clone();
+    let getter = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_copy_closure_with_captures(
+            |_, _, proc_obj: &HeapObj, cx| {
+                let report = build_report_object(cx)?;
+                let proc_obj = proc_obj.to_js_object();
+                proc_obj.define_property_or_throw(
+                    js_string!("report"),
+                    PropertyDescriptor::builder()
+                        .value(report.clone())
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true),
+                    cx,
+                )?;
+                Ok(report.into())
+            },
+            HeapObj::from_js_object(process.clone()),
+        ),
+    )
+    .name(js_string!("get report"))
+    .build_in(context.heap_mut());
+    let setter = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_copy_closure_with_captures(
+            |_, args, proc_obj: &HeapObj, cx| {
+                let value = arg(args, 0);
+                let proc_obj = proc_obj.to_js_object();
+                proc_obj.define_property_or_throw(
+                    js_string!("report"),
+                    PropertyDescriptor::builder()
+                        .value(value)
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true),
+                    cx,
+                )?;
+                Ok(JsValue::undefined())
+            },
+            HeapObj::from_js_object(process.clone()),
+        ),
+    )
+    .name(js_string!("set report"))
+    .length(1)
+    .build_in(context.heap_mut());
+    process.define_property_or_throw(
+        js_string!("report"),
+        PropertyDescriptor::builder()
+            .get(getter)
+            .set(setter)
+            .enumerable(true)
+            .configurable(true),
+        context,
+    )?;
+    Ok(())
+}
+
+fn build_report_object(context: &mut Context) -> JsResult<JsObject> {
     let report = object(context);
     accessors(
         context,
@@ -446,8 +510,7 @@ pub(crate) fn install(context: &mut Context, process: &JsObject) -> JsResult<()>
             }),
         ],
     )?;
-    process.set(js_string!("report"), report, false, context)?;
-    Ok(())
+    Ok(report)
 }
 
 fn extract_error_message(val: &JsValue, cx: &mut Context) -> String {

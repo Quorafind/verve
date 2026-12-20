@@ -167,6 +167,16 @@ macro_rules! well_known_symbols {
 }
 
 impl JsSymbol {
+    /// Reconstructs a well-known [`JsSymbol`] from its reserved hash (`0..=14`), if valid.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_well_known_hash(hash: u64) -> Option<Self> {
+        let wk = WellKnown::from_tag(usize::try_from(hash).ok()?)?;
+        Some(Self {
+            repr: Tagged::from_tag(wk.hash() as usize),
+        })
+    }
+
     /// Creates a new symbol.
     ///
     /// Returns `None` if the maximum number of possible symbols has been reached (`u64::MAX`).

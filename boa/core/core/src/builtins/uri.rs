@@ -5,7 +5,10 @@
 
 use boa_heap::Trace;
 
-use crate::{heap::HeapObj, object::JsFunction};
+use crate::{
+    heap::HeapObj,
+    object::{JsFunction, JsObject},
+};
 
 /// Intrinsics for the [`URI Handling Functions`][spec].
 ///
@@ -33,6 +36,24 @@ impl UriFunctions {
             encode_uri: empty_fn(heap),
             encode_uri_component: empty_fn(heap),
         }
+    }
+
+    /// Collects all 4 URI handling intrinsic functions in canonical order for snapshot capture.
+    pub(crate) fn collect_slots(&self, out: &mut Vec<JsObject>) {
+        out.push(self.decode_uri.to_js_object());
+        out.push(self.decode_uri_component.to_js_object());
+        out.push(self.encode_uri.to_js_object());
+        out.push(self.encode_uri_component.to_js_object());
+    }
+
+    /// Reconstructs [`UriFunctions`] from canonical snapshot slots.
+    pub(crate) fn from_slots(slots: &mut impl Iterator<Item = JsObject>) -> Option<Self> {
+        Some(Self {
+            decode_uri: HeapObj::from_js_object(slots.next()?),
+            decode_uri_component: HeapObj::from_js_object(slots.next()?),
+            encode_uri: HeapObj::from_js_object(slots.next()?),
+            encode_uri_component: HeapObj::from_js_object(slots.next()?),
+        })
     }
 
     /// Returns the `%decodeURI%` intrinsic function.

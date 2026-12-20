@@ -308,11 +308,56 @@ pub fn methods(
     target: &JsObject,
     list: &[(&str, usize, NativeFunctionPointer)],
 ) -> JsResult<()> {
+    let realm = context.realm().clone();
     for (name, length, f) in list {
-        let method = function(context, name, *length, *f);
-        hidden(target, intern_key(name), method, context)?;
+        let key = intern_key(name);
+        let method: JsObject = FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(*f))
+            .name(key.clone())
+            .length(*length)
+            .build_in(context.heap_mut())
+            .into();
+        hidden(target, key, method, context)?;
     }
     Ok(())
+}
+
+/// Fast-path single non-enumerable method insertion onto a freshly allocated ordinary object.
+pub(crate) fn insert_method_fast(
+    realm: &boa_engine::realm::Realm,
+    heap: &mut boa_engine::heap::Heap,
+    target: &JsObject,
+    key: JsString,
+    length: usize,
+    f: NativeFunctionPointer,
+) {
+    let method: JsObject = FunctionObjectBuilder::new(realm, NativeFunction::from_fn_ptr(f))
+        .name(key.clone())
+        .length(length)
+        .build_in(heap)
+        .into();
+    target.borrow_mut().insert_in(
+        key,
+        PropertyDescriptor::builder()
+            .value(method)
+            .writable(true)
+            .enumerable(false)
+            .configurable(true),
+        heap,
+    );
+}
+
+/// Fast-path version of [`methods`] for freshly allocated ordinary extensible objects (e.g.
+/// newly created prototypes), inserting each non-enumerable method directly via `insert_in`.
+pub(crate) fn install_methods_fast(
+    context: &mut Context,
+    target: &JsObject,
+    list: &[(&str, usize, NativeFunctionPointer)],
+) {
+    let realm = context.realm().clone();
+    let heap = context.heap_mut();
+    for (name, length, f) in list {
+        insert_method_fast(&realm, heap, target, intern_key(name), *length, *f);
+    }
 }
 
 /// A WebIDL interface's operations and attributes on its prototype: enumerable, writable and

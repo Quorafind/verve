@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 
+use boa_engine::context::snapshot::CompiledRealmSnapshot;
 use boa_engine::object::JsData;
 use boa_engine::realm::Realm;
 use boa_engine::{Context, JsObject, JsResult};
@@ -162,7 +163,10 @@ fn make_world_with(context: &mut Context, global_this: Option<JsObject>) -> JsRe
         let first = (context.realm().clone(), context.global_object());
         context.insert_data(Worlds(RefCell::new(vec![Some(first)])));
     }
-    let realm = context.create_realm_with_this(global_this)?;
+    let realm = match CompiledRealmSnapshot::try_default_realm()? {
+        Some(blueprint) => context.create_realm_from_snapshot(&blueprint, global_this)?,
+        None => context.create_realm_with_this(global_this)?,
+    };
     let previous = context.enter_realm(realm.clone());
     // Made one of the worlds before the globals are installed, so that what the install makes
     // from the world's built-ins (`events` for `process`) is this world's, not the page's.

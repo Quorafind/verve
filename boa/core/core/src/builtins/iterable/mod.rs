@@ -128,6 +128,61 @@ impl IteratorPrototypes {
         }
     }
 
+    /// Collects all intrinsic iterator prototype objects (and `%ArrayIteratorPrototype%.next`)
+    /// in canonical order for [`crate::context::snapshot::RealmSnapshot`].
+    pub(crate) fn collect_slots(&self, out: &mut Vec<JsObject>) {
+        out.push(self.iterator.to_js_object());
+        out.push(self.async_iterator.to_js_object());
+        out.push(self.async_from_sync_iterator.to_js_object());
+        out.push(self.array.to_js_object());
+        out.push(self.set.to_js_object());
+        out.push(self.string.to_js_object());
+        out.push(self.regexp_string.to_js_object());
+        out.push(self.map.to_js_object());
+        #[cfg(feature = "intl")]
+        out.push(self.segment.to_js_object());
+        out.push(self.iterator_helper.to_js_object());
+        out.push(self.wrap_for_valid_iterator.to_js_object());
+        let array_next = self
+            .array_next
+            .to_js_value()
+            .as_object()
+            .expect("array iterator next intrinsic must be initialized");
+        out.push(array_next);
+    }
+
+    /// Reconstructs [`IteratorPrototypes`] from canonical snapshot slots.
+    pub(crate) fn from_slots(slots: &mut impl Iterator<Item = JsObject>) -> Option<Self> {
+        let iterator = HeapObj::from_js_object(slots.next()?);
+        let async_iterator = HeapObj::from_js_object(slots.next()?);
+        let async_from_sync_iterator = HeapObj::from_js_object(slots.next()?);
+        let array = HeapObj::from_js_object(slots.next()?);
+        let set = HeapObj::from_js_object(slots.next()?);
+        let string = HeapObj::from_js_object(slots.next()?);
+        let regexp_string = HeapObj::from_js_object(slots.next()?);
+        let map = HeapObj::from_js_object(slots.next()?);
+        #[cfg(feature = "intl")]
+        let segment = HeapObj::from_js_object(slots.next()?);
+        let iterator_helper = HeapObj::from_js_object(slots.next()?);
+        let wrap_for_valid_iterator = HeapObj::from_js_object(slots.next()?);
+        let array_next = TracedValue::from_js_value(slots.next()?.into());
+        Some(Self {
+            iterator,
+            async_iterator,
+            async_from_sync_iterator,
+            array,
+            set,
+            string,
+            regexp_string,
+            map,
+            #[cfg(feature = "intl")]
+            segment,
+            iterator_helper,
+            wrap_for_valid_iterator,
+            array_next,
+        })
+    }
+
     /// Saves the original `%ArrayIteratorPrototype%.next` function during realm init.
     pub(crate) fn set_array_next(&self, next: JsValue) {
         drop(self.array_next.replace(TracedValue::from_js_value(next)));

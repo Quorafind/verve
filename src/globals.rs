@@ -267,14 +267,18 @@ mod tests {
                 );
             }
         }
-        // `process.env` should also start as a lazy accessor on `process`.
-        let env_kind = rt
-            .eval("typeof Object.getOwnPropertyDescriptor(process, 'env')?.get")
-            .expect("process.env descriptor")
-            .as_string()
-            .expect("string")
-            .to_std_string_escaped();
-        assert_eq!(env_kind, "function", "process.env should start lazy");
+        // `process.env` and `process.report` should also start as lazy accessors on `process`.
+        let lazy_proc = rt
+            .eval(
+                "typeof Object.getOwnPropertyDescriptor(process, 'env')?.get === 'function' \
+                 && typeof Object.getOwnPropertyDescriptor(process, 'report')?.get === 'function'",
+            )
+            .expect("process lazy descriptors")
+            .to_boolean();
+        assert!(
+            lazy_proc,
+            "process.env and process.report should start lazy"
+        );
 
         // First access materialises each global once and caches the exact same object identity.
         let ok = rt
@@ -286,7 +290,10 @@ mod tests {
                  && typeof indexedDB.open === 'function' \
                  && indexedDB === indexedDB \
                  && typeof process.env === 'object' \
-                 && typeof Object.getOwnPropertyDescriptor(process, 'env').value === 'object'",
+                 && typeof Object.getOwnPropertyDescriptor(process, 'env').value === 'object' \
+                 && typeof process.report.getReport === 'function' \
+                 && process.report === process.report \
+                 && typeof Object.getOwnPropertyDescriptor(process, 'report').value === 'object'",
             )
             .expect("materialised globals")
             .to_boolean();
@@ -304,6 +311,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn warmed_realm_snapshot_restores_runtime_worlds_and_vm_contexts() {
+        crate::warm_realm_snapshot().expect("warm_realm_snapshot succeeds");
+        let mut rt = Runtime::new();
+        let w1 = rt.create_world().expect("world restored from snapshot");
+        let prev = rt.enter_world(w1);
+        let world_ok = rt
+            .eval(
+                "[1, 2, 3].map(x => x * 10).join(',') === '10,20,30' \
+                 && Buffer.from('hi').toString('hex') === '6869' \
+                 && typeof process.stdout.write === 'function'",
+            )
+            .expect("world eval")
+            .to_boolean();
+        rt.enter_world(prev);
+        assert!(world_ok);
+
+        // Verify `vm.createContext` (Proxy global object) restores cleanly from snapshot too.
+        let vm_mod = crate::modules::node_module(rt.context(), "vm").expect("load vm module");
+        crate::native::define_global(rt.context(), "__vm", vm_mod).expect("expose vm");
+        let vm_ok = rt
+            .eval(
+                "const sb = { x: 21 }; \
+                 __vm.createContext(sb); \
+                 __vm.runInContext('x = x * 2; [1,2].map(n => n + x).join(\",\")', sb) === '43,44' \
+                 && sb.x === 42",
+            )
+            .expect("vm context from snapshot")
+            .to_boolean();
+        assert!(vm_ok);
     }
 
     #[test]

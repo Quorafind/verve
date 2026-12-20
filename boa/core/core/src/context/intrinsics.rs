@@ -58,6 +58,60 @@ impl Intrinsics {
         })
     }
 
+    /// Feature bitmask identifying which optional intrinsic groups are enabled in this build.
+    #[must_use]
+    pub(crate) const fn feature_mask() -> u32 {
+        let mut mask = 0u32;
+        #[cfg(feature = "float16")]
+        {
+            mask |= 1 << 0;
+        }
+        #[cfg(feature = "annex-b")]
+        {
+            mask |= 1 << 1;
+        }
+        #[cfg(feature = "intl")]
+        {
+            mask |= 1 << 2;
+        }
+        #[cfg(feature = "temporal")]
+        {
+            mask |= 1 << 3;
+        }
+        mask
+    }
+
+    /// Collects every intrinsic constructor, prototype, and object in deterministic slot order.
+    pub(crate) fn collect_slots(&self) -> Vec<JsObject> {
+        let mut out = Vec::with_capacity(144);
+        self.constructors.collect_slots(&mut out);
+        self.objects.collect_slots(&mut out);
+        out
+    }
+
+    /// Reconstructs [`Intrinsics`] (including fresh [`ObjectTemplates`] and [`Protectors`])
+    /// from the canonical slot slice produced by [`Self::collect_slots`].
+    pub(crate) fn from_slots(
+        slots: &[JsObject],
+        root_shape: &RootShape,
+        heap: &mut boa_heap::Heap,
+    ) -> Option<Self> {
+        let mut iter = slots.iter().cloned();
+        let constructors = StandardConstructors::from_slots(&mut iter)?;
+        let objects = IntrinsicObjects::from_slots(&mut iter)?;
+        if iter.next().is_some() {
+            return None;
+        }
+        let templates = ObjectTemplates::new(root_shape, &constructors, heap);
+        let protectors = Protectors::new_in(heap);
+        Some(Self {
+            constructors,
+            objects,
+            templates,
+            protectors,
+        })
+    }
+
     /// Return the cached intrinsic objects.
     #[inline]
     #[must_use]
@@ -321,6 +375,196 @@ impl StandardConstructors {
             #[cfg(feature = "temporal")]
             calendar: StandardConstructor::uninit(heap),
         }
+    }
+    /// Collects all `(constructor, prototype)` pairs in canonical field order.
+    pub(crate) fn collect_slots(&self, out: &mut Vec<JsObject>) {
+        macro_rules! push_ctor {
+            ($($(#[$cfg:meta])* $field:ident),* $(,)?) => {
+                $(
+                    $(#[$cfg])*
+                    {
+                        out.push(self.$field.constructor());
+                        out.push(self.$field.prototype());
+                    }
+                )*
+            };
+        }
+        push_ctor!(
+            object,
+            proxy,
+            date,
+            function,
+            async_function,
+            generator_function,
+            async_generator_function,
+            array,
+            bigint,
+            number,
+            boolean,
+            string,
+            regexp,
+            symbol,
+            error,
+            type_error,
+            reference_error,
+            range_error,
+            syntax_error,
+            eval_error,
+            uri_error,
+            aggregate_error,
+            map,
+            set,
+            typed_array,
+            typed_int8_array,
+            typed_uint8_array,
+            typed_uint8clamped_array,
+            typed_int16_array,
+            typed_uint16_array,
+            typed_int32_array,
+            typed_uint32_array,
+            typed_bigint64_array,
+            typed_biguint64_array,
+            #[cfg(feature = "float16")]
+            typed_float16_array,
+            typed_float32_array,
+            typed_float64_array,
+            array_buffer,
+            shared_array_buffer,
+            data_view,
+            date_time_format,
+            promise,
+            weak_ref,
+            weak_map,
+            weak_set,
+            iterator,
+            finalization_registry,
+            #[cfg(feature = "intl")]
+            collator,
+            #[cfg(feature = "intl")]
+            list_format,
+            #[cfg(feature = "intl")]
+            locale,
+            #[cfg(feature = "intl")]
+            segmenter,
+            #[cfg(feature = "intl")]
+            plural_rules,
+            #[cfg(feature = "intl")]
+            number_format,
+            #[cfg(feature = "temporal")]
+            instant,
+            #[cfg(feature = "temporal")]
+            plain_date_time,
+            #[cfg(feature = "temporal")]
+            plain_date,
+            #[cfg(feature = "temporal")]
+            plain_time,
+            #[cfg(feature = "temporal")]
+            plain_year_month,
+            #[cfg(feature = "temporal")]
+            plain_month_day,
+            #[cfg(feature = "temporal")]
+            time_zone,
+            #[cfg(feature = "temporal")]
+            duration,
+            #[cfg(feature = "temporal")]
+            zoned_date_time,
+            #[cfg(feature = "temporal")]
+            calendar,
+        );
+    }
+
+    /// Reconstructs [`StandardConstructors`] from canonical `(constructor, prototype)` slots.
+    pub(crate) fn from_slots(slots: &mut impl Iterator<Item = JsObject>) -> Option<Self> {
+        let mut take_ctor = || -> Option<StandardConstructor> {
+            let constructor = HeapObj::from_js_object(slots.next()?);
+            let prototype = HeapObj::from_js_object(slots.next()?);
+            Some(StandardConstructor {
+                constructor,
+                prototype,
+            })
+        };
+        Some(Self {
+            object: take_ctor()?,
+            proxy: take_ctor()?,
+            date: take_ctor()?,
+            function: take_ctor()?,
+            async_function: take_ctor()?,
+            generator_function: take_ctor()?,
+            async_generator_function: take_ctor()?,
+            array: take_ctor()?,
+            bigint: take_ctor()?,
+            number: take_ctor()?,
+            boolean: take_ctor()?,
+            string: take_ctor()?,
+            regexp: take_ctor()?,
+            symbol: take_ctor()?,
+            error: take_ctor()?,
+            type_error: take_ctor()?,
+            reference_error: take_ctor()?,
+            range_error: take_ctor()?,
+            syntax_error: take_ctor()?,
+            eval_error: take_ctor()?,
+            uri_error: take_ctor()?,
+            aggregate_error: take_ctor()?,
+            map: take_ctor()?,
+            set: take_ctor()?,
+            typed_array: take_ctor()?,
+            typed_int8_array: take_ctor()?,
+            typed_uint8_array: take_ctor()?,
+            typed_uint8clamped_array: take_ctor()?,
+            typed_int16_array: take_ctor()?,
+            typed_uint16_array: take_ctor()?,
+            typed_int32_array: take_ctor()?,
+            typed_uint32_array: take_ctor()?,
+            typed_bigint64_array: take_ctor()?,
+            typed_biguint64_array: take_ctor()?,
+            #[cfg(feature = "float16")]
+            typed_float16_array: take_ctor()?,
+            typed_float32_array: take_ctor()?,
+            typed_float64_array: take_ctor()?,
+            array_buffer: take_ctor()?,
+            shared_array_buffer: take_ctor()?,
+            data_view: take_ctor()?,
+            date_time_format: take_ctor()?,
+            promise: take_ctor()?,
+            weak_ref: take_ctor()?,
+            weak_map: take_ctor()?,
+            weak_set: take_ctor()?,
+            iterator: take_ctor()?,
+            finalization_registry: take_ctor()?,
+            #[cfg(feature = "intl")]
+            collator: take_ctor()?,
+            #[cfg(feature = "intl")]
+            list_format: take_ctor()?,
+            #[cfg(feature = "intl")]
+            locale: take_ctor()?,
+            #[cfg(feature = "intl")]
+            segmenter: take_ctor()?,
+            #[cfg(feature = "intl")]
+            plural_rules: take_ctor()?,
+            #[cfg(feature = "intl")]
+            number_format: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            instant: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            plain_date_time: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            plain_date: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            plain_time: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            plain_year_month: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            plain_month_day: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            time_zone: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            duration: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            zoned_date_time: take_ctor()?,
+            #[cfg(feature = "temporal")]
+            calendar: take_ctor()?,
+        })
     }
 }
 
@@ -1219,6 +1463,104 @@ impl IntrinsicObjects {
             temporal: empty_obj(heap),
             #[cfg(feature = "temporal")]
             now: empty_obj(heap),
+        })
+    }
+
+    /// Collects all intrinsic objects in canonical field order.
+    pub(crate) fn collect_slots(&self, out: &mut Vec<JsObject>) {
+        out.push(self.reflect.to_js_object());
+        out.push(self.math.to_js_object());
+        out.push(self.json.to_js_object());
+        out.push(self.throw_type_error.to_js_object());
+        out.push(self.array_prototype_values.to_js_object());
+        out.push(self.array_prototype_to_string.to_js_object());
+        self.iterator_prototypes.collect_slots(out);
+        out.push(self.generator.to_js_object());
+        out.push(self.async_generator.to_js_object());
+        out.push(self.atomics.to_js_object());
+        out.push(self.eval.to_js_object());
+        self.uri_functions.collect_slots(out);
+        out.push(self.is_finite.to_js_object());
+        out.push(self.is_nan.to_js_object());
+        out.push(self.parse_float.to_js_object());
+        out.push(self.parse_int.to_js_object());
+        #[cfg(feature = "annex-b")]
+        {
+            out.push(self.escape.to_js_object());
+            out.push(self.unescape.to_js_object());
+        }
+        #[cfg(feature = "intl")]
+        {
+            out.push(self.intl.to_js_object().upcast());
+            out.push(self.segments_prototype.to_js_object());
+        }
+        #[cfg(feature = "temporal")]
+        {
+            out.push(self.temporal.to_js_object());
+            out.push(self.now.to_js_object());
+        }
+    }
+
+    /// Reconstructs [`IntrinsicObjects`] from canonical snapshot slots.
+    pub(crate) fn from_slots(slots: &mut impl Iterator<Item = JsObject>) -> Option<Self> {
+        let reflect = HeapObj::from_js_object(slots.next()?);
+        let math = HeapObj::from_js_object(slots.next()?);
+        let json = HeapObj::from_js_object(slots.next()?);
+        let throw_type_error = HeapObj::from_js_object(slots.next()?);
+        let array_prototype_values = HeapObj::from_js_object(slots.next()?);
+        let array_prototype_to_string = HeapObj::from_js_object(slots.next()?);
+        let iterator_prototypes = IteratorPrototypes::from_slots(slots)?;
+        let generator = HeapObj::from_js_object(slots.next()?);
+        let async_generator = HeapObj::from_js_object(slots.next()?);
+        let atomics = HeapObj::from_js_object(slots.next()?);
+        let eval = HeapObj::from_js_object(slots.next()?);
+        let uri_functions = UriFunctions::from_slots(slots)?;
+        let is_finite = HeapObj::from_js_object(slots.next()?);
+        let is_nan = HeapObj::from_js_object(slots.next()?);
+        let parse_float = HeapObj::from_js_object(slots.next()?);
+        let parse_int = HeapObj::from_js_object(slots.next()?);
+        #[cfg(feature = "annex-b")]
+        let escape = HeapObj::from_js_object(slots.next()?);
+        #[cfg(feature = "annex-b")]
+        let unescape = HeapObj::from_js_object(slots.next()?);
+        #[cfg(feature = "intl")]
+        let intl = HeapObj::from_js_object(slots.next()?.downcast::<Intl>().ok()?);
+        #[cfg(feature = "intl")]
+        let segments_prototype = HeapObj::from_js_object(slots.next()?);
+        #[cfg(feature = "temporal")]
+        let temporal = HeapObj::from_js_object(slots.next()?);
+        #[cfg(feature = "temporal")]
+        let now = HeapObj::from_js_object(slots.next()?);
+
+        Some(Self {
+            reflect,
+            math,
+            json,
+            throw_type_error,
+            array_prototype_values,
+            array_prototype_to_string,
+            iterator_prototypes,
+            generator,
+            async_generator,
+            atomics,
+            eval,
+            uri_functions,
+            is_finite,
+            is_nan,
+            parse_float,
+            parse_int,
+            #[cfg(feature = "annex-b")]
+            escape,
+            #[cfg(feature = "annex-b")]
+            unescape,
+            #[cfg(feature = "intl")]
+            intl,
+            #[cfg(feature = "intl")]
+            segments_prototype,
+            #[cfg(feature = "temporal")]
+            temporal,
+            #[cfg(feature = "temporal")]
+            now,
         })
     }
 

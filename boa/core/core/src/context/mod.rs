@@ -826,6 +826,25 @@ impl Context {
         Ok(self.enter_realm(old_realm))
     }
 
+    /// Creates a new [`Realm`] restored from a precompiled [`snapshot::CompiledRealmSnapshot`]
+    /// instead of re-running `Realm::initialize` and `set_default_global_bindings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if snapshot restoration fails.
+    pub fn create_realm_from_snapshot(
+        &mut self,
+        snapshot: &snapshot::CompiledRealmSnapshot,
+        global_this: Option<JsObject>,
+    ) -> JsResult<Realm> {
+        snapshot.restore_realm_in(
+            self.services.host_hooks.as_ref(),
+            &self.root_shape,
+            global_this,
+            &mut self.heap,
+        )
+    }
+
     /// Get the [`RootShape`].
     #[inline]
     #[must_use]
@@ -1346,6 +1365,7 @@ pub struct ContextBuilder {
     job_executor: Option<Rc<dyn JobExecutor>>,
     module_loader: Option<Rc<dyn DynModuleLoader>>,
     heap_options: Option<HeapOptions>,
+    snapshot: Option<Rc<snapshot::CompiledRealmSnapshot>>,
     can_block: bool,
     #[cfg(feature = "intl")]
     icu: Option<icu::IntlProvider>,
@@ -1364,6 +1384,7 @@ impl Default for ContextBuilder {
             job_executor: None,
             module_loader: None,
             heap_options: None,
+            snapshot: None,
             can_block: false,
             #[cfg(feature = "intl")]
             icu: None,
@@ -1524,6 +1545,14 @@ impl ContextBuilder {
         self
     }
 
+    /// Sets a precompiled [`snapshot::CompiledRealmSnapshot`] to restore the initial [`Realm`]
+    /// from instead of running full built-in initialization.
+    #[must_use]
+    pub fn snapshot(mut self, snapshot: Rc<snapshot::CompiledRealmSnapshot>) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
     /// [`AgentCanSuspend ( )`][spec] aka `[[CanBlock]]`
     ///
     /// Defines if this context can be suspended by calls to the [`Atomics.wait`][wait] function.
@@ -1581,7 +1610,12 @@ impl ContextBuilder {
 
         let host_hooks = self.host_hooks.unwrap_or(Rc::new(DefaultHooks));
         let clock = self.clock.unwrap_or_else(|| Rc::new(StdClock::new()));
-        let realm = Realm::create_in(host_hooks.as_ref(), &root_shape, &mut heap)?;
+        let from_snapshot = self.snapshot.is_some();
+        let realm = if let Some(snapshot) = self.snapshot {
+            snapshot.restore_realm_in(host_hooks.as_ref(), &root_shape, None, &mut heap)?
+        } else {
+            Realm::create_in(host_hooks.as_ref(), &root_shape, &mut heap)?
+        };
         let vm = Vm::new_in(realm, &mut heap);
 
         let module_loader: Rc<dyn DynModuleLoader> = if let Some(loader) = self.module_loader {
@@ -1652,7 +1686,9 @@ impl ContextBuilder {
             heap,
         };
 
-        builtins::set_default_global_bindings(&mut context)?;
+        if !from_snapshot {
+            builtins::set_default_global_bindings(&mut context)?;
+        }
 
         Ok(context)
     }

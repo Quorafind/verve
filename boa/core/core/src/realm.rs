@@ -114,10 +114,23 @@ impl Realm {
         let global_this = global_this
             .or_else(|| hooks.create_global_this_in(&intrinsics, heap))
             .unwrap_or_else(|| global_object.clone());
+        let realm = Self::from_parts_in(intrinsics, global_object, global_this, heap);
+        realm.initialize(heap);
+
+        Ok(realm)
+    }
+
+    /// Assembles a [`Realm`] from pre-built [`Intrinsics`], `global_object`, and `global_this`
+    /// without running `Realm::initialize` (used by [`crate::context::snapshot::CompiledRealmSnapshot`]).
+    pub(crate) fn from_parts_in(
+        intrinsics: Intrinsics,
+        global_object: JsObject,
+        global_this: JsObject,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         let environment = HeapBox::new_in(DeclarativeEnvironment::global(), heap);
         let scope = Scope::new_global();
-
-        let realm = Self {
+        Self {
             inner: RootedBox::new_in(
                 Inner {
                     intrinsics,
@@ -135,11 +148,7 @@ impl Realm {
                 },
                 heap,
             ),
-        };
-
-        realm.initialize(heap);
-
-        Ok(realm)
+        }
     }
 
     /// Gets the intrinsics of this `Realm`.

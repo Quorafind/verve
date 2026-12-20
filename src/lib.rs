@@ -159,13 +159,25 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsValue, Source, context::ContextBuilder,
-    job::PromiseJob, js_string,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsValue, Source,
+    context::{ContextBuilder, snapshot::CompiledRealmSnapshot},
+    job::PromiseJob,
+    js_string,
 };
 
 thread_local! {
     /// The stack size of this thread, when whoever made it said; see [`set_thread_stack`].
     static THREAD_STACK: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Pre-captures the canonical ECMAScript Realm snapshot once per process and warms the calling
+/// thread's precompiled blueprint cache.
+///
+/// Subsequent [`Runtime::new`], [`Runtime::with_clock`], [`Runtime::create_world`], and
+/// `vm.createContext` calls automatically restore their initial Realm from this blueprint instead
+/// of re-running built-in initialization. Single-runtime CLI invocations need not call this.
+pub fn warm_realm_snapshot() -> JsResult<()> {
+    CompiledRealmSnapshot::warm_default_realm()
 }
 
 /// Says how big this thread's stack is, so a runtime made on it lets scripts use about half of
@@ -463,12 +475,24 @@ impl Runtime {
         let t_start = trace_init.then(web_time::Instant::now);
         let microtasks = Rc::new(jobs::Microtasks::default());
         let esm = Rc::new(esm::Loader::default());
-        let mut context = ContextBuilder::new()
+        let mut builder = ContextBuilder::new()
             .host_hooks(Rc::new(hooks::Hooks))
             .job_executor(microtasks.clone())
-            .module_loader(esm.clone())
-            .build()
-            .expect("a Boa context builds");
+            .module_loader(esm.clone());
+        let snapshot_blueprint = CompiledRealmSnapshot::try_default_realm()
+            .ok()
+            .flatten()
+            .or_else(|| {
+                let forced =
+                    std::env::var_os("VERVE_SNAPSHOT").is_some_and(|v| !v.is_empty() && v != "0");
+                forced
+                    .then(|| CompiledRealmSnapshot::default_realm().ok())
+                    .flatten()
+            });
+        if let Some(blueprint) = snapshot_blueprint {
+            builder = builder.snapshot(blueprint);
+        }
+        let mut context = builder.build().expect("a Boa context builds");
         let boa_us = t_start.map(|t| t.elapsed().as_micros());
         // Deep recursion through natives stops with a RangeError before the thread's stack
         // runs out: half of it, on a thread whose size is known (see `set_thread_stack`).

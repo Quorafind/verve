@@ -428,7 +428,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
             realm: Some(self.realm.clone()),
         };
         let object = if heap.is_live(template.shape().cell_ptr()) {
-            template.create_in(data, vec![self.length.into(), self.name.into()], heap)
+            template.create_native_function_in(data, self.length, self.name, heap)
         } else {
             let proto = self
                 .realm

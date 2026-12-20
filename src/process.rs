@@ -20,7 +20,7 @@ mod env;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use boa_engine::{
     Context, JsBigInt, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, js_string,
@@ -89,9 +89,14 @@ pub struct ProcessInfo {
 
 impl Default for ProcessInfo {
     fn default() -> Self {
-        let exec_path = std::env::current_exe()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "electron".into());
+        static CURRENT_EXE: OnceLock<String> = OnceLock::new();
+        let exec_path = CURRENT_EXE
+            .get_or_init(|| {
+                std::env::current_exe()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "electron".into())
+            })
+            .clone();
         Self {
             title: "obsidian".into(),
             process_type: Some("renderer".into()),
@@ -473,27 +478,16 @@ fn memory_usage(context: &mut Context) -> JsResult<JsValue> {
     Ok(usage.into())
 }
 
-/// A stream of the process's own — `stdout`, `stderr`, `stdin` — as an `EventEmitter` with
-/// what code writing to it, or asking about it, reaches for. Writes go to the console.
-fn std_stream(context: &mut Context, emitter: &JsObject, fd: u32) -> JsResult<JsObject> {
-    let stream = emitter.construct(&[], None, context)?;
-    stream.set(js_string!("fd"), fd, false, context)?;
-    stream.set(js_string!("isTTY"), false, false, context)?;
-    stream.set(js_string!("writable"), fd != 0, false, context)?;
-    stream.set(js_string!("readable"), fd == 0, false, context)?;
-    stream.set(js_string!("columns"), 80, false, context)?;
-    stream.set(js_string!("rows"), 24, false, context)?;
-    stream.set(js_string!("_isStdio"), true, false, context)?;
-    let write: boa_engine::native_function::NativeFunctionPointer = if fd == 2 {
-        |_, args, cx| std_write(Level::Error, args, cx)
-    } else {
-        |_, args, cx| std_write(Level::Log, args, cx)
-    };
-    let write = function(context, "write", 3, write);
-    stream.set(js_string!("write"), write, false, context)?;
+/// Shared prototype for `process.stdin`, `process.stdout`, and `process.stderr`, inheriting
+/// `EventEmitter.prototype` so the 15 common stdio methods are allocated once per realm instead of
+/// three times.
+fn std_stream_prototype(context: &mut Context, emitter: &JsObject) -> JsResult<JsObject> {
+    let emitter_proto = emitter.get(js_string!("prototype"), context)?.as_object();
+    let proto = JsObject::with_null_proto_in(context.heap_mut());
+    proto.set_prototype_in(emitter_proto, context.heap_mut());
     exports(
         context,
-        &stream,
+        &proto,
         &[
             ("end", 3, |this, args, cx| {
                 if !arg(args, 0).is_callable() && !arg(args, 0).is_undefined() {
@@ -519,6 +513,33 @@ fn std_stream(context: &mut Context, emitter: &JsObject, fd: u32) -> JsResult<Js
             ("destroy", 0, |this, _, _| Ok(this.clone())),
         ],
     )?;
+    Ok(proto)
+}
+
+/// A stream of the process's own — `stdout`, `stderr`, `stdin` — as an `EventEmitter` with
+/// what code writing to it, or asking about it, reaches for. Writes go to the console.
+fn std_stream(
+    context: &mut Context,
+    emitter: &JsObject,
+    proto: &JsObject,
+    fd: u32,
+) -> JsResult<JsObject> {
+    let stream = emitter.construct(&[], None, context)?;
+    stream.set_prototype_in(Some(proto.clone()), context.heap_mut());
+    stream.set(js_string!("fd"), fd, false, context)?;
+    stream.set(js_string!("isTTY"), false, false, context)?;
+    stream.set(js_string!("writable"), fd != 0, false, context)?;
+    stream.set(js_string!("readable"), fd == 0, false, context)?;
+    stream.set(js_string!("columns"), 80, false, context)?;
+    stream.set(js_string!("rows"), 24, false, context)?;
+    stream.set(js_string!("_isStdio"), true, false, context)?;
+    let write: boa_engine::native_function::NativeFunctionPointer = if fd == 2 {
+        |_, args, cx| std_write(Level::Error, args, cx)
+    } else {
+        |_, args, cx| std_write(Level::Log, args, cx)
+    };
+    let write = function(context, "write", 3, write);
+    stream.set(js_string!("write"), write, false, context)?;
     Ok(stream)
 }
 
@@ -630,8 +651,9 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         context,
     )?;
 
+    let std_proto = std_stream_prototype(context, &emitter)?;
     for (name, fd) in [("stdin", 0), ("stdout", 1), ("stderr", 2)] {
-        let stream = std_stream(context, &emitter, fd)?;
+        let stream = std_stream(context, &emitter, &std_proto, fd)?;
         process.set(JsString::from(name), stream, false, context)?;
     }
     crate::permission::install(context, &process)?;
