@@ -100,7 +100,7 @@ fn apply_metadata(
 }
 
 fn apply_frame_ready(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
-    let activated = state.activation.is_some();
+    let activated = state.media.is_activated(state.activation);
     let policy = state.media.autoplay_policy;
     let should_autoplay = {
         let (r, _) = open_record(state, node);

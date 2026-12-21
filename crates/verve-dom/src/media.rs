@@ -37,8 +37,13 @@ pub(crate) struct MediaStore {
     serial: u64,
     pub can_play: Option<MediaTypeCheck>,
     pub autoplay_policy: AutoplayPolicy,
+    /// 由用户主动导航（地址栏、前进/后退、点击链接打开新页等）继承的粘性媒体自动播放激活；
+    /// 仅作用于自动播放策略，不授予瞬时激活（剪贴板/弹窗/文件选择器仍需页内交互）。
+    pub user_activated: bool,
     queued_source_errors: VecDeque<NodeId>,
     source_errors_queued: bool,
+    queued_property_events: VecDeque<(NodeId, &'static str)>,
+    property_events_queued: bool,
 }
 #[derive(Default)]
 pub(crate) struct Record {
@@ -69,6 +74,10 @@ pub(crate) struct Record {
 }
 
 impl MediaStore {
+    pub(crate) fn is_activated(&self, activation: Option<std::time::Instant>) -> bool {
+        self.user_activated || activation.is_some()
+    }
+
     pub(crate) fn can_play_type(&self, mime: &str) -> CanPlay {
         let trimmed = mime.trim();
         if trimmed.is_empty() {
@@ -275,7 +284,7 @@ pub(crate) fn sync(context: &mut Context) -> JsResult<()> {
         let (removed, changed, loop_changed) = {
             let state = shared(context);
             let mut state = state.borrow_mut();
-            let activated = state.activation.is_some();
+            let activated = state.media.is_activated(state.activation);
             let policy = state.media.autoplay_policy;
             let record = state.media.records.get_mut(&node).expect("record");
             let removed = record.connected && !connected;
@@ -411,6 +420,50 @@ fn flush_source_errors_cb(_: &JsValue, _: &[JsValue], context: &mut Context) -> 
         };
         if shared(context).borrow().dom.exists(source_node) {
             fire(context, source_node, "error")?;
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn queue_property_event(context: &mut Context, node: NodeId, kind: &'static str) {
+    let need_schedule = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        state.media.queued_property_events.push_back((node, kind));
+        if state.media.property_events_queued {
+            false
+        } else {
+            state.media.property_events_queued = true;
+            true
+        }
+    };
+    if need_schedule {
+        bind::queue_microtask(context, "mediaPropertyEvents", flush_property_events_cb);
+    }
+}
+
+fn flush_property_events_cb(
+    _: &JsValue,
+    _: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    loop {
+        let next = {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            match state.media.queued_property_events.pop_front() {
+                Some(entry) => Some(entry),
+                None => {
+                    state.media.property_events_queued = false;
+                    None
+                }
+            }
+        };
+        let Some((node, kind)) = next else {
+            break;
+        };
+        if shared(context).borrow().dom.exists(node) {
+            fire(context, node, kind)?;
         }
     }
     Ok(JsValue::undefined())
@@ -612,10 +665,10 @@ pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
         let state = shared(context);
         let state = state.borrow();
         let r = &state.media.records[&node];
-        let allowed = state
-            .media
-            .autoplay_policy
-            .allows(r.data.settings.muted, state.activation.is_some());
+        let allowed = state.media.autoplay_policy.allows(
+            r.data.settings.muted,
+            state.media.is_activated(state.activation),
+        );
         (
             r.data.generation,
             r.terminal,
@@ -749,6 +802,17 @@ impl Document {
     /// 设置当前文档的自动播放策略。
     pub fn set_autoplay_policy(&self, policy: AutoplayPolicy) {
         self.state.borrow_mut().media.autoplay_policy = policy;
+    }
+
+    /// 授予当前文档粘性媒体自动播放激活（用于用户主动导航或点击链接打开的目标页）。
+    /// 不授予瞬时用户激活，剪贴板/弹窗/文件选择器等安全权限不受影响。
+    pub fn grant_media_activation(&self) {
+        self.state.borrow_mut().media.user_activated = true;
+    }
+
+    /// 返回当前文档是否处于最近用户交互的瞬时激活窗口内（用于判断是否继承导航激活）。
+    pub fn has_user_activation(&self) -> bool {
+        self.state.borrow().has_activation()
     }
 
     /// 排空媒体命令。Load 隐含释放同 node 的旧代，Dispose 释放指定代。
@@ -915,7 +979,7 @@ fn setting(
             "IndexSizeError",
         ));
     }
-    let command = {
+    let (command, event) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
         let record = state.media.records.get_mut(&node).expect("record");
@@ -925,22 +989,36 @@ fn setting(
         let settings = &mut record.data.settings;
         match key {
             "muted" => {
-                settings.muted = value.to_boolean();
-                MediaCommandKind::SetMuted {
-                    muted: settings.muted,
-                }
+                let next = value.to_boolean();
+                let changed = settings.muted != next;
+                settings.muted = next;
+                (
+                    MediaCommandKind::SetMuted { muted: next },
+                    changed.then_some("volumechange"),
+                )
             }
             "playbackRate" => {
+                let changed = settings.playback_rate != number;
                 settings.playback_rate = number;
-                MediaCommandKind::SetPlaybackRate { rate: number }
+                (
+                    MediaCommandKind::SetPlaybackRate { rate: number },
+                    changed.then_some("ratechange"),
+                )
             }
             _ => {
+                let changed = settings.volume != number;
                 settings.volume = number;
-                MediaCommandKind::SetVolume { volume: number }
+                (
+                    MediaCommandKind::SetVolume { volume: number },
+                    changed.then_some("volumechange"),
+                )
             }
         }
     };
     queue_setting(context, node, command);
+    if let Some(kind) = event {
+        queue_property_event(context, node, kind);
+    }
     Ok(JsValue::undefined())
 }
 

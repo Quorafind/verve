@@ -243,15 +243,24 @@ impl WebPageGuest {
 
     pub(super) fn collect_requests(&mut self) {
         let (scrolls, rest) = split_scrolls(self.document.take_requests());
+        let user_activated = self.document.has_user_activation();
         for req in rest {
             match req {
                 Request::Navigate { url, replace } => {
-                    self.pending_events
-                        .push(TabEvent::NavigateRequest { url, replace });
+                    self.pending_events.push(TabEvent::NavigateRequest {
+                        url,
+                        replace,
+                        user_activated,
+                    });
                 }
-                Request::Reload => self.pending_events.push(TabEvent::ReloadRequest),
+                Request::Reload => self
+                    .pending_events
+                    .push(TabEvent::ReloadRequest { user_activated }),
                 Request::Open { url, .. } => {
-                    self.pending_events.push(TabEvent::OpenTab { url });
+                    self.pending_events.push(TabEvent::OpenTab {
+                        url,
+                        user_activated,
+                    });
                 }
                 Request::WriteClipboard {
                     text: Some(text), ..

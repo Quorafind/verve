@@ -90,10 +90,14 @@ pub enum TabEvent {
     NavigateRequest {
         url: String,
         replace: bool,
+        user_activated: bool,
     },
-    ReloadRequest,
+    ReloadRequest {
+        user_activated: bool,
+    },
     OpenTab {
         url: String,
+        user_activated: bool,
     },
     WriteClipboard {
         text: String,
@@ -115,8 +119,8 @@ pub enum TabAction {
     MetaChanged,
     /// Document switched to a new generation (dismiss open `<select>` popups / typing echo).
     DocumentChanged(u64),
-    /// Page called `window.open(url)` — open a new tab.
-    OpenTab(String),
+    /// Page called `window.open(url)` — open a new tab (carrying user activation if triggered by input).
+    OpenTab { url: String, user_activated: bool },
     /// Page wrote text to the clipboard.
     WriteClipboard(String),
     /// Active page entered (`true`) or exited (`false`) DOM fullscreen mode.
@@ -312,6 +316,12 @@ impl WebPageGuest {
         self.images.set_waker(waker.clone());
         self.media.broker.set_waker(Some(waker.clone()));
         self.media.backend.set_waker(Some(waker));
+    }
+
+    /// Grants sticky media autoplay activation for a user-initiated navigation without granting
+    /// transient activation (clipboard/popup/file-picker restrictions remain enforced).
+    pub fn grant_media_activation(&mut self) {
+        self.document.grant_media_activation();
     }
 
     /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).

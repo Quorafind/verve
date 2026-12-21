@@ -126,7 +126,7 @@ fn tab_session_ignores_disallowed_scheme_window_open_requests() {
     while Instant::now() < deadline && opened.is_empty() {
         let (_, actions) = tab.poll();
         for action in actions {
-            if let TabAction::OpenTab(url) = action {
+            if let TabAction::OpenTab { url, .. } = action {
                 opened.push(url);
             }
         }

@@ -124,7 +124,8 @@ impl BrowserWindow {
             initial_urls
         };
         for (i, url) in urls.into_iter().enumerate() {
-            browser.open_tab(url, i == 0, window, cx);
+            let activate = i == 0;
+            browser.open_tab_with_activation(url, activate, activate, window, cx);
         }
         browser.sync_window_meta(window);
         browser
@@ -133,7 +134,7 @@ impl BrowserWindow {
     /// Pumps views, hover URL updates, and events from every live tab isolate onto GPUI.
     pub fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
-        let mut to_open: Vec<String> = Vec::new();
+        let mut to_open: Vec<(String, bool)> = Vec::new();
         for idx in 0..self.tabs.len() {
             let is_active = idx == self.active;
             let current_hover = self.tabs[idx].hover_url.borrow().clone();
@@ -177,8 +178,8 @@ impl BrowserWindow {
                 verve_page::allocator::purge();
             }
         }
-        for url in to_open {
-            self.open_tab(url, true, window, cx);
+        for (url, user_activated) in to_open {
+            self.open_tab_with_activation(url, true, user_activated, window, cx);
             changed = true;
         }
         changed |= self.discard_background_tabs(window, cx);
@@ -200,7 +201,7 @@ impl BrowserWindow {
         idx: usize,
         is_active: bool,
         action: TabAction,
-        to_open: &mut Vec<String>,
+        to_open: &mut Vec<(String, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -223,8 +224,11 @@ impl BrowserWindow {
                 });
                 true
             }
-            TabAction::OpenTab(url) => {
-                to_open.push(url);
+            TabAction::OpenTab {
+                url,
+                user_activated,
+            } => {
+                to_open.push((url, user_activated));
                 false
             }
             TabAction::WriteClipboard(text) => {
@@ -554,23 +558,37 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_with_activation(url, activate, false, window, cx);
+    }
+
+    fn open_tab_with_activation(
+        &mut self,
+        url: String,
+        activate: bool,
+        user_activated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let vp = self.current_viewport(window);
         let wake_tx = self.wake_tx.clone();
-        let session = Rc::new(RefCell::new(TabSession::new(TabInit {
-            id,
-            url,
-            viewport: (vp.0, vp.1, self.scale),
-            dark: self.dark,
-            visible: activate,
-            measurer: Arc::clone(&self.measurer),
-            cookies: self.cookies.clone(),
-            remote_fonts: true,
-            wake: Arc::new(move || {
-                let _ = wake_tx.try_send(());
-            }),
-        })));
+        let session = Rc::new(RefCell::new(TabSession::new_with_activation(
+            TabInit {
+                id,
+                url,
+                viewport: (vp.0, vp.1, self.scale),
+                dark: self.dark,
+                visible: activate,
+                measurer: Arc::clone(&self.measurer),
+                cookies: self.cookies.clone(),
+                remote_fonts: true,
+                wake: Arc::new(move || {
+                    let _ = wake_tx.try_send(());
+                }),
+            },
+            activate && user_activated,
+        )));
         let hover_url = Rc::new(RefCell::new(String::new()));
         let jobs = Rc::new(Cell::new(0u64));
         let view = self.make_dom_view(Rc::clone(&session), Rc::clone(&hover_url), jobs, cx);
@@ -738,7 +756,7 @@ impl BrowserWindow {
         tab.rendered_hover_url.clear();
         let generation = {
             let mut session = tab.session.borrow_mut();
-            session.navigate(target.clone(), false);
+            session.navigate_with_activation(target.clone(), false, true);
             session.generation()
         };
         tab.view.update(cx, |v, cx| {

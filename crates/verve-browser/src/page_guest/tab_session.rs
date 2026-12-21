@@ -59,6 +59,12 @@ pub struct TabInit {
 impl TabSession {
     /// Creates a new tab session and immediately begins loading `init.url`.
     pub fn new(init: TabInit) -> Self {
+        Self::new_with_activation(init, false)
+    }
+
+    /// Creates a new tab session, optionally granting sticky media autoplay activation when
+    /// opened directly by a user gesture (address bar, startup URL, or clicked link).
+    pub fn new_with_activation(init: TabInit, user_activated: bool) -> Self {
         let initial_url = init.url;
         let mut session = Self {
             id: init.id,
@@ -79,7 +85,7 @@ impl TabSession {
             typed: Cell::new(false),
             keep_alive: false,
         };
-        session.spawn_and_load(initial_url);
+        session.spawn_and_load(initial_url, user_activated);
         session
     }
 
@@ -117,12 +123,18 @@ impl TabSession {
 
     /// Navigates to `url`, pushing onto the history stack (or replacing when `replace` is true).
     pub fn navigate(&mut self, url: String, replace: bool) {
+        self.navigate_with_activation(url, replace, false);
+    }
+
+    /// Navigates to `url`, optionally inheriting sticky media autoplay activation for
+    /// user-initiated navigations (address bar submission or clicked links).
+    pub fn navigate_with_activation(&mut self, url: String, replace: bool, user_activated: bool) {
         if replace {
             self.history.replace(url.clone());
         } else {
             self.history.push(url.clone());
         }
-        self.spawn_and_load(url);
+        self.spawn_and_load(url, user_activated);
     }
 
     /// Navigates one step backward in history if possible.
@@ -130,7 +142,7 @@ impl TabSession {
         let Some(url) = self.history.back() else {
             return false;
         };
-        self.spawn_and_load(url);
+        self.spawn_and_load(url, true);
         true
     }
 
@@ -139,14 +151,18 @@ impl TabSession {
         let Some(url) = self.history.forward() else {
             return false;
         };
-        self.spawn_and_load(url);
+        self.spawn_and_load(url, true);
         true
     }
 
-    /// Reloads the current URL in a fresh isolate.
+    /// Reloads the current URL in a fresh isolate (user-initiated browser reload).
     pub fn reload(&mut self) {
+        self.reload_with_activation(true);
+    }
+
+    fn reload_with_activation(&mut self, user_activated: bool) {
         let url = self.url().to_owned();
-        self.spawn_and_load(url);
+        self.spawn_and_load(url, user_activated);
     }
 
     /// Stops an in-flight load and interrupts any running script.
@@ -183,7 +199,7 @@ impl TabSession {
         self.visible = visible;
         if visible && self.discarded {
             let url = self.url().to_owned();
-            self.spawn_and_load(url);
+            self.spawn_and_load(url, false);
             return;
         }
         let _ = self.send_input(PageInput::Visibility(visible));
@@ -343,58 +359,18 @@ impl TabSession {
             self.loading = false;
             meta_dirty = true;
         }
-        let mut pending_nav: Option<(String, bool)> = None;
-        let mut pending_reload = false;
+        let mut pending_nav: Option<(String, bool, bool)> = None;
+        let mut pending_reload: Option<bool> = None;
         for event in events {
-            match event {
-                TabEvent::LoadStarted => {
-                    self.loading = true;
-                    meta_dirty = true;
-                }
-                TabEvent::Committed { url } | TabEvent::InPageUrl { url } => {
-                    self.history.update_url(url);
-                    meta_dirty = true;
-                }
-                TabEvent::LoadFinished => {
-                    self.loading = false;
-                    meta_dirty = true;
-                }
-                TabEvent::LoadFailed { url, .. } => {
-                    self.history.update_url(url);
-                    self.loading = false;
-                    meta_dirty = true;
-                }
-                TabEvent::TitleChanged(title) => {
-                    self.history.update_title(title);
-                    meta_dirty = true;
-                }
-                TabEvent::NavigateRequest { url, replace } => {
-                    if is_allowed_navigation(&url) {
-                        pending_nav = Some((url, replace));
-                    }
-                }
-                TabEvent::ReloadRequest => pending_reload = true,
-                TabEvent::OpenTab { url } => {
-                    if is_allowed_navigation(&url) {
-                        actions.push(TabAction::OpenTab(url));
-                    }
-                }
-                TabEvent::WriteClipboard { text } => {
-                    actions.push(TabAction::WriteClipboard(text));
-                }
-                TabEvent::ZoomDelta { .. } => {}
-                TabEvent::KeepAlive(on) => self.keep_alive = on,
-                TabEvent::FullscreenChanged(on) => {
-                    actions.push(TabAction::FullscreenChanged(on));
-                }
-            }
+            meta_dirty |=
+                self.apply_event(event, &mut actions, &mut pending_nav, &mut pending_reload);
         }
-        if let Some((url, replace)) = pending_nav {
-            self.navigate(url, replace);
+        if let Some((url, replace, user_activated)) = pending_nav {
+            self.navigate_with_activation(url, replace, user_activated);
             actions.push(TabAction::DocumentChanged(self.generation));
             meta_dirty = true;
-        } else if pending_reload {
-            self.reload();
+        } else if let Some(user_activated) = pending_reload {
+            self.reload_with_activation(user_activated);
             actions.push(TabAction::DocumentChanged(self.generation));
             meta_dirty = true;
         }
@@ -404,7 +380,78 @@ impl TabSession {
         (view, actions)
     }
 
-    fn spawn_and_load(&mut self, url: String) {
+    fn apply_event(
+        &mut self,
+        event: TabEvent,
+        actions: &mut Vec<TabAction>,
+        pending_nav: &mut Option<(String, bool, bool)>,
+        pending_reload: &mut Option<bool>,
+    ) -> bool {
+        match event {
+            TabEvent::LoadStarted => {
+                self.loading = true;
+                true
+            }
+            TabEvent::Committed { url } | TabEvent::InPageUrl { url } => {
+                self.history.update_url(url);
+                true
+            }
+            TabEvent::LoadFinished => {
+                self.loading = false;
+                true
+            }
+            TabEvent::LoadFailed { url, .. } => {
+                self.history.update_url(url);
+                self.loading = false;
+                true
+            }
+            TabEvent::TitleChanged(title) => {
+                self.history.update_title(title);
+                true
+            }
+            TabEvent::NavigateRequest {
+                url,
+                replace,
+                user_activated,
+            } => {
+                if is_allowed_navigation(&url) {
+                    *pending_nav = Some((url, replace, user_activated));
+                }
+                false
+            }
+            TabEvent::ReloadRequest { user_activated } => {
+                *pending_reload = Some(user_activated);
+                false
+            }
+            TabEvent::OpenTab {
+                url,
+                user_activated,
+            } => {
+                if is_allowed_navigation(&url) {
+                    actions.push(TabAction::OpenTab {
+                        url,
+                        user_activated,
+                    });
+                }
+                false
+            }
+            TabEvent::WriteClipboard { text } => {
+                actions.push(TabAction::WriteClipboard(text));
+                false
+            }
+            TabEvent::ZoomDelta { .. } => false,
+            TabEvent::KeepAlive(on) => {
+                self.keep_alive = on;
+                false
+            }
+            TabEvent::FullscreenChanged(on) => {
+                actions.push(TabAction::FullscreenChanged(on));
+                false
+            }
+        }
+    }
+
+    fn spawn_and_load(&mut self, url: String, user_activated: bool) {
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
@@ -412,8 +459,9 @@ impl TabSession {
         self.typed.set(false);
         self.keep_alive = false;
         self.generation += 1;
-        self.loading =
-            !url.eq_ignore_ascii_case(START_URL) && !url.eq_ignore_ascii_case("about:blank");
+        let is_builtin =
+            url.eq_ignore_ascii_case(START_URL) || url.eq_ignore_ascii_case("about:blank");
+        self.loading = !is_builtin;
         if let Some(entry) = self.history.current()
             && entry.title.is_empty()
         {
@@ -439,12 +487,16 @@ impl TabSession {
             stack_size: TAB_STACK_SIZE,
             idle: Duration::from_millis(250),
         };
+        let grant_media = user_activated && !is_builtin;
         if let Ok(isolate) =
             Isolate::spawn(options, move || WebPageGuest::new(config), move || wake())
         {
             let poker = isolate.poker();
             let _ = isolate.send(move |guest, _| {
                 guest.attach_waker(poker);
+                if grant_media {
+                    guest.grant_media_activation();
+                }
                 guest.load_url(&url);
             });
             self.isolate = Some(isolate);

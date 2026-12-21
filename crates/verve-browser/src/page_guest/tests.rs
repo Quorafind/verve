@@ -110,7 +110,15 @@ fn loads_http_enforces_zero_trust_sandbox_and_navigates_history() {
     while Instant::now() < deadline && opened.is_none() {
         let (_, actions) = tab.poll();
         for action in actions {
-            if let TabAction::OpenTab(url) = action {
+            if let TabAction::OpenTab {
+                url,
+                user_activated,
+            } = action
+            {
+                assert!(
+                    !user_activated,
+                    "script window.open without gesture must not carry activation"
+                );
                 opened = Some(url);
             }
         }
@@ -980,5 +988,123 @@ fn hibernation_flushes_js_caches_and_rebuilds_styles_on_foreground() {
             "sum(10) + '|' + document.getElementById('box').offsetWidth + '|' + getComputedStyle(document.getElementById('box')).width"
         ),
         "45|120|120px"
+    );
+}
+
+#[test]
+fn clicked_link_propagates_user_activation_to_open_tab_while_script_popup_does_not() {
+    // 1. 用户真实点击带 target=_blank 的链接 -> TabEvent::OpenTab 应携带 user_activated: true。
+    let mut clicked = headless_guest(true);
+    clicked.document.load_html(
+        &mut clicked.runtime,
+        "https://site.test/",
+        "<!doctype html><body style='margin:0'><a id='card' href='https://site.test/watch' target='_blank' style='display:block;width:200px;height:80px'>Watch</a></body>",
+    );
+    clicked.tick();
+    let _ = clicked.publish(1, true);
+    let ptr = verve_dom::Pointer {
+        x: 40.,
+        y: 40.,
+        button: 0,
+        buttons: 1,
+        modifiers: verve_dom::Modifiers::default(),
+        count: 1,
+    };
+    clicked.apply_input(PageInput::Pointer {
+        kind: verve_page::PointerKind::Down,
+        pointer: ptr,
+        target: None,
+    });
+    clicked.apply_input(PageInput::Pointer {
+        kind: verve_page::PointerKind::Up,
+        pointer: verve_dom::Pointer { buttons: 0, ..ptr },
+        target: None,
+    });
+    clicked.collect_requests();
+    let opened_by_click = clicked.pending_events.iter().find_map(|ev| match ev {
+        TabEvent::OpenTab {
+            url,
+            user_activated,
+        } => Some((url.clone(), *user_activated)),
+        _ => None,
+    });
+    assert_eq!(
+        opened_by_click,
+        Some(("https://site.test/watch".to_owned(), true))
+    );
+
+    // 2. 未交互脚本私自弹窗 -> TabEvent::OpenTab 必须为 user_activated: false。
+    let mut unactivated = headless_guest(true);
+    unactivated.document.load_html(
+        &mut unactivated.runtime,
+        "https://ad.test/",
+        "<!doctype html><script>window.open('https://ad.test/popup', '_blank');</script>",
+    );
+    unactivated.collect_requests();
+    let opened_by_script = unactivated.pending_events.iter().find_map(|ev| match ev {
+        TabEvent::OpenTab {
+            url,
+            user_activated,
+        } => Some((url.clone(), *user_activated)),
+        _ => None,
+    });
+    assert_eq!(
+        opened_by_script,
+        Some(("https://ad.test/popup".to_owned(), false))
+    );
+}
+
+#[test]
+fn user_activated_guest_allows_unmuted_play_without_granting_transient_activation() {
+    let make_guest = |activated: bool| {
+        let mock = verve_page::MockMediaBackend::new().with_source(
+            "https://media.test/clip.mp4",
+            verve_page::MockSource::Ready {
+                duration: 10.0,
+                width: 640,
+                height: 360,
+                seekable: true,
+                bgra: [0, 128, 255, 255],
+            },
+        );
+        let mut guest = WebPageGuest::new_with_media(test_config((800., 600.)), Box::new(mock));
+        if activated {
+            guest.grant_media_activation();
+        }
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://media.test/watch",
+            "<!doctype html><video id='v' src='https://media.test/clip.mp4'></video>",
+        );
+        for _ in 0..4 {
+            guest.serve_media();
+        }
+        guest
+    };
+
+    // 未激活页面在 AllowMuted 下拒绝有声 play()
+    let mut blocked = make_guest(false);
+    let _ = eval(
+        &mut blocked,
+        "globalThis.res = 'pending'; document.getElementById('v').play().then(() => res = 'ok', e => res = e.name);",
+    );
+    blocked.runtime.run_microtasks();
+    assert_eq!(eval(&mut blocked, "res"), "NotAllowedError");
+
+    // 继承用户导航激活的页面允许有声 play()，且仍不授予瞬时激活
+    let mut allowed = make_guest(true);
+    assert!(!allowed.document.has_user_activation());
+    let _ = eval(
+        &mut allowed,
+        "globalThis.res = 'pending'; document.getElementById('v').play().then(() => res = 'ok', e => res = e.name);",
+    );
+    for _ in 0..4 {
+        allowed.serve_media();
+        allowed.runtime.run_microtasks();
+    }
+    assert_eq!(eval(&mut allowed, "res"), "ok");
+    assert_eq!(
+        eval(&mut allowed, "String(document.getElementById('v').muted)"),
+        "false"
     );
 }

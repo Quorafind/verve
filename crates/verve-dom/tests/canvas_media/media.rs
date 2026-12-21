@@ -1135,3 +1135,87 @@ fn media_controls_activate_on_uncanceled_click_and_ignore_modified_keys() {
         );
     });
 }
+
+#[test]
+fn setting_muted_volume_and_rate_queues_spec_events_only_on_change() {
+    on_page(|| {
+        let mut page = video();
+        let source = load(&mut page);
+        ready(&mut page, &source);
+        page.eval(
+            r#"
+            globalThis.events = [];
+            v.addEventListener('volumechange', () => events.push('vol:' + v.muted + ':' + v.volume));
+            v.addEventListener('ratechange', () => events.push('rate:' + v.playbackRate));
+            // 同值赋值不触发事件
+            v.muted = false;
+            v.volume = 1;
+            v.playbackRate = 1;
+            // 变化后应在微任务中触发（赋值瞬间尚未同步重入）
+            v.muted = true;
+            globalThis.syncLen = events.length;
+            "#,
+        );
+        assert_eq!(page.eval("String(syncLen)"), "0");
+        page.runtime.run_microtasks();
+        assert_eq!(page.eval("events.join('|')"), "vol:true:1");
+
+        page.eval(
+            r#"
+            v.volume = 0.5;
+            v.muted = false;
+            v.playbackRate = 1.5;
+            v.playbackRate = 1.5;
+            "#,
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("events.join('|')"),
+            "vol:true:1|vol:false:0.5|vol:false:0.5|rate:1.5"
+        );
+    });
+}
+
+#[test]
+fn navigation_media_activation_allows_unmuted_play_without_granting_transient_activation() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "https://pet.test/video".into(),
+            autoplay_policy: AutoplayPolicy::AllowMuted,
+            ..Options::default()
+        });
+        assert!(!page.document.has_user_activation());
+        page.document.grant_media_activation();
+        // 仅授予粘性媒体激活，不授予瞬时激活（剪贴板/弹窗等仍受保护）。
+        assert!(!page.document.has_user_activation());
+
+        page.eval(
+            r#"
+            globalThis.v = document.createElement('video');
+            v.src = 'clip.mp4';
+            document.body.append(v);
+            globalThis.playResult = 'pending';
+            "#,
+        );
+        let load_cmd = page.document.take_media_commands().pop().unwrap();
+        ready(&mut page, &load_cmd);
+        page.eval("v.play().then(() => playResult = 'ok', e => playResult = e.name);");
+        let cmds = page.document.take_media_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, Command::Play)),
+            "粘性媒体激活应允许有声 play()，命令队列: {cmds:?}"
+        );
+        let play_cmd = cmds
+            .into_iter()
+            .find(|c| matches!(c.kind, Command::Play))
+            .unwrap();
+        update(
+            &mut page,
+            &play_cmd,
+            Update::Playing {
+                request_id: play_cmd.request_id,
+            },
+        );
+        assert_eq!(page.eval("playResult"), "ok");
+    });
+}
