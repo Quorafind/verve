@@ -18,6 +18,7 @@ use taffy::{
 
 use crate::inline::{Atom, Fragment, Ifc, RoomFit};
 use crate::layout_tree::LayoutTree;
+use crate::measure::TextMeasurer;
 use crate::props::{BaselineRule, Display, Follow, default_svg_box};
 use crate::tree::BoxTree;
 
@@ -169,25 +170,25 @@ const SAME: f32 = 0.01;
 
 impl BoxTree {
     /// Lays the tree out in the viewport.
-    pub(crate) fn compute(&mut self) {
+    pub(crate) fn compute(&mut self, measurer: &dyn TextMeasurer) {
         // The min- and max-content widths of an atom that has no percentages and no atoms in
         // it do not depend on the room it is offered: they are worked out in the first round.
         let mut known: Vec<Option<(f32, f32)>> = vec![None; self.atoms.len()];
         for round in 0..ROUNDS {
-            let atoms_changed = self.size_atoms(&mut known);
+            let atoms_changed = self.size_atoms(&mut known, measurer);
             if round > 0 && !atoms_changed {
                 break;
             }
-            self.compute_page();
+            self.compute_page(measurer);
             if !self.retarget_atoms() {
                 break;
             }
         }
-        self.settle_inline();
+        self.settle_inline(measurer);
     }
 
     /// Lays out the tree from its root.
-    fn compute_page(&mut self) {
+    fn compute_page(&mut self, measurer: &dyn TextMeasurer) {
         // What a layout from scratch would place, float by float, is not what a cache hit gives
         // (see `BoxTree::floats`): dirty only the boxes participating in BFCs that hold floats.
         if self.laid_once && !self.skip_float_dirty && !self.float_bfc_nodes.is_empty() {
@@ -209,17 +210,22 @@ impl BoxTree {
             |known, available, _, context, _| {
                 context.map_or(Size::ZERO, |ifc| {
                     let fit = fits
-                        .get(ifc.box_index)
+                        .get(ifc.box_index as usize)
                         .copied()
                         .unwrap_or(RoomFit::ShrinkBoth);
-                    ifc.measure(known, available, fit)
+                    ifc.measure(known, available, fit, measurer)
                 })
             },
         );
     }
 
     /// Lays out the box `index` as a tree of its own, `width` wide (or as wide as it wants).
-    pub(crate) fn layout_alone(&mut self, index: usize, width: AvailableSpace) {
+    pub(crate) fn layout_alone(
+        &mut self,
+        index: usize,
+        width: AvailableSpace,
+        measurer: &dyn TextMeasurer,
+    ) {
         let space = Size {
             width,
             height: AvailableSpace::MaxContent,
@@ -250,7 +256,9 @@ impl BoxTree {
                 node,
                 space,
                 |known, available, _, context, _| {
-                    context.map_or(Size::ZERO, |ifc| ifc.measure(known, available, solo_fit))
+                    context.map_or(Size::ZERO, |ifc| {
+                        ifc.measure(known, available, solo_fit, measurer)
+                    })
                 },
             );
             return;
@@ -262,10 +270,10 @@ impl BoxTree {
             |known, available, _, context, _| {
                 context.map_or(Size::ZERO, |ifc| {
                     let fit = fits
-                        .get(&ifc.box_index)
+                        .get(&(ifc.box_index as usize))
                         .copied()
                         .unwrap_or(RoomFit::ShrinkBoth);
-                    ifc.measure(known, available, fit)
+                    ifc.measure(known, available, fit, measurer)
                 })
             },
         );
@@ -373,7 +381,11 @@ impl BoxTree {
 
     /// Sizes every atomic inline for the width its block has now, the deepest first.
     /// Answers whether any atom's resolved metrics changed.
-    fn size_atoms(&mut self, known: &mut [Option<(f32, f32)>]) -> bool {
+    fn size_atoms(
+        &mut self,
+        known: &mut [Option<(f32, f32)>],
+        measurer: &dyn TextMeasurer,
+    ) -> bool {
         let mut any_changed = false;
         let mut order: Vec<usize> = (0..self.atoms.len()).collect();
         order.sort_by_key(|at| std::cmp::Reverse(self.atoms[*at].depth));
@@ -398,7 +410,7 @@ impl BoxTree {
             if clean && self.atom_sized[at] == Some((before.avail, before.avail_h)) {
                 continue;
             }
-            let sized = self.size_atom(node, box_index, before.clone(), &mut known[at]);
+            let sized = self.size_atom(node, box_index, before.clone(), &mut known[at], measurer);
             self.atom_sized[at] = Some((before.avail, before.avail_h));
             let changed = self
                 .taffy
@@ -424,6 +436,7 @@ impl BoxTree {
         box_index: usize,
         atom: Atom,
         known: &mut Option<(f32, f32)>,
+        measurer: &dyn TextMeasurer,
     ) -> Atom {
         let original = self.taffy.style_rc(node).ok().cloned();
         let follow = self.boxes[box_index].props.follow;
@@ -464,7 +477,7 @@ impl BoxTree {
         if let Some(resolved) = resolved {
             let _ = self.taffy.set_style(node, resolved);
         }
-        let sized = self.fit_atom(node, box_index, atom, known, fixed);
+        let sized = self.fit_atom(node, box_index, atom, known, fixed, measurer);
         if changed && let Some(style) = original {
             let _ = self.taffy.set_style_rc(node, style);
         }
@@ -478,6 +491,7 @@ impl BoxTree {
         mut atom: Atom,
         known: &mut Option<(f32, f32)>,
         fixed: bool,
+        measurer: &dyn TextMeasurer,
     ) -> Atom {
         let before = atom.size;
         // The box's layout in taffy is the one of its last `layout_alone`: only when none ran in
@@ -487,9 +501,9 @@ impl BoxTree {
             Some((min, max)) if fixed => (atom.min_width, atom.max_width) = (min, max),
             _ => {
                 laid_alone = true;
-                self.layout_alone(box_index, AvailableSpace::MinContent);
+                self.layout_alone(box_index, AvailableSpace::MinContent, measurer);
                 atom.min_width = self.border_width(node);
-                self.layout_alone(box_index, AvailableSpace::MaxContent);
+                self.layout_alone(box_index, AvailableSpace::MaxContent, measurer);
                 atom.max_width = self.border_width(node);
                 *known = fixed.then_some((atom.min_width, atom.max_width));
             }
@@ -502,12 +516,12 @@ impl BoxTree {
             // The same width as the round before, and the box is as that round laid it out.
             return atom;
         }
-        self.layout_alone(box_index, AvailableSpace::Definite(fit + margins));
+        self.layout_alone(box_index, AvailableSpace::Definite(fit + margins), measurer);
         atom.size = self
             .taffy
             .layout(node)
             .map_or([0.; 2], |layout| [layout.size.width, layout.size.height]);
-        atom.baseline = self.baseline_of(box_index);
+        atom.baseline = self.baseline_of(box_index, measurer);
         atom
     }
 
@@ -570,7 +584,7 @@ impl BoxTree {
     /// The distance from the top of a box's border box to the baseline of its last line: an
     /// atomic inline sits on it. `None` for a box with no line in flow, and for one that clips
     /// (its bottom margin edge is its baseline then).
-    fn baseline_of(&mut self, index: usize) -> Option<f32> {
+    fn baseline_of(&mut self, index: usize, measurer: &dyn TextMeasurer) -> Option<f32> {
         let rule = self.boxes[index].props.baseline;
         if let BaselineRule::FromBottom(up) = rule {
             return self
@@ -592,7 +606,7 @@ impl BoxTree {
         let node = self.boxes[index].taffy;
         let width = self.content_width(index);
         if let Some(ifc) = self.taffy.get_node_context_mut(node) {
-            let layout = ifc.layout(width);
+            let layout = ifc.layout(width, measurer);
             // A field with no text stands on the baseline its text would have.
             let baseline = match layout.lines.last() {
                 Some(line) => line.baseline,
@@ -612,7 +626,7 @@ impl BoxTree {
             if b.atomic || b.props.float || b.props.position.is_out_of_flow() {
                 continue;
             }
-            if let Some(found) = self.baseline_of(child) {
+            if let Some(found) = self.baseline_of(child, measurer) {
                 let top = self
                     .taffy
                     .layout(self.boxes[child].taffy)
@@ -655,21 +669,21 @@ impl BoxTree {
 
     /// Takes the lines of every block as laid out at the width it ended up with, and where each
     /// atomic inline is in its block.
-    fn settle_inline(&mut self) {
+    fn settle_inline(&mut self, measurer: &dyn TextMeasurer) {
         for index in self.holders.clone() {
             let width = self.content_width(index);
             let node = self.boxes[index].taffy;
             let Some(ifc) = self.taffy.get_node_context_mut(node) else {
                 continue;
             };
-            let layout = ifc.layout(width);
+            let layout = ifc.layout(width, measurer);
             ifc.compact_after_layout();
             for line in &layout.lines {
                 for fragment in &line.fragments {
                     if let Fragment::Atomic { node, rect } = fragment
                         && let Some(atom) = self.box_of(*node)
                     {
-                        self.atom_at[atom] = Some([rect.x, rect.y]);
+                        self.atom_at.insert(atom as u32, [rect.x, rect.y]);
                     }
                 }
             }

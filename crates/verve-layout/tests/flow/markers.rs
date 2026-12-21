@@ -44,7 +44,7 @@ fn dots_of(page: &Laid, id: &str) -> Vec<(f32, f32, f32, f32)> {
     page.items_of(id)
         .into_iter()
         .filter_map(|item| match item {
-            PaintItem::Box(b) if !b.background.is_empty() => {
+            PaintItem::Box(b) if b.has_background() => {
                 Some((b.bounds.x, b.bounds.y, b.bounds.width, b.radii[0]))
             }
             _ => None,
@@ -82,8 +82,8 @@ fn the_bullets_are_dots_drawn_from_the_font_and_not_glyphs() {
             panic!("a box: {circle:?}");
         };
         assert_eq!((b.bounds.x, b.bounds.y, b.bounds.width), (27.5, 13.5, 4.));
-        assert!(b.background.is_empty());
-        assert_eq!(b.border.widths, [1.; 4]);
+        assert!(!b.has_background());
+        assert_eq!(b.border().widths, [1.; 4]);
         assert_eq!(dots_of(&page, "s")[0].3, 0., "a square has no rounding");
         assert!(glyphs_of(&page, "a").is_empty());
     });
@@ -335,7 +335,7 @@ fn a_closed_details_shows_only_its_summary_so_the_open_one_below_it_has_a_triang
         let rows = |id: &str| {
             page.items_of(id)
                 .iter()
-                .filter(|item| matches!(item, PaintItem::Box(b) if !b.background.is_empty()))
+                .filter(|item| matches!(item, PaintItem::Box(b) if b.has_background()))
                 .count()
         };
         assert_eq!(rows("c"), 8, "the closed triangle's rows");

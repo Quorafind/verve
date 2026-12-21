@@ -94,9 +94,10 @@ fn picture_fill(page: &Laid, id: &str) -> Fill {
         .into_iter()
         .find_map(|item| match item {
             PaintItem::Box(b) => b
-                .background
-                .into_iter()
-                .find(|fill| matches!(fill, Fill::Picture { .. })),
+                .extra_fills()
+                .iter()
+                .find(|fill| matches!(fill, Fill::Picture { .. }))
+                .cloned(),
             _ => None,
         })
         .expect("a picture layer")

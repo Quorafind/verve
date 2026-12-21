@@ -87,8 +87,8 @@ fn an_inline_element_has_a_box_for_its_background_and_border() {
         };
         // "ab " is 15 wide; the border and the padding add 3 on each side of the 10 of "cd".
         assert_eq!((b.bounds.x, b.bounds.width), (15., 16.));
-        assert_eq!(&b.background, &vec![Fill::Color([1., 1., 0., 1.])]);
-        assert_eq!(b.border.widths, [1.; 4]);
+        assert_eq!(b.fills_vec(), vec![Fill::Color([1., 1., 0., 1.])]);
+        assert_eq!(b.border().widths, [1.; 4]);
     });
 }
 
@@ -101,7 +101,7 @@ fn an_inline_element_over_two_lines_keeps_its_border_on_the_outer_sides() {
         let boxes = page.items_of("s");
         assert_eq!(boxes.len(), 2, "one box on each line, got {boxes:?}");
         let sides = |item: &PaintItem| match item {
-            PaintItem::Box(b) => (b.border.widths[3], b.border.widths[1]),
+            PaintItem::Box(b) => (b.border().widths[3], b.border().widths[1]),
             _ => panic!("a box"),
         };
         assert_eq!(sides(&boxes[0]), (1., 0.));

@@ -226,7 +226,7 @@ impl LayoutEngine {
                 let rect = located.placed.rect[index];
                 [rect.x, rect.y]
             }
-            None => place::screen_of(&state.tree, &state.laid, &state.offsets, index)?,
+            None => place::screen_of(&state.tree, &state.laid, &state.scroller_offsets, index)?,
         };
         edit::placement(&state.tree, &state.laid, index, at)
     }
@@ -246,9 +246,9 @@ impl LayoutEngine {
         let index = state.tree.box_of(node)?;
         Some(if place::scrolls(&state.tree, index) {
             if state.placed_fresh {
-                state.painted.content[index]
+                state.painted.content_of(index)
             } else {
-                state.located().placed.content[index]
+                state.located().placed.content_of(index)
             }
         } else {
             state.laid.scroll_size(index)
@@ -259,7 +259,7 @@ impl LayoutEngine {
     pub fn scroll_offset(&self, node: NodeId) -> [f32; 2] {
         self.state
             .as_ref()
-            .and_then(|state| Some(state.offsets[state.tree.box_of(node)?]))
+            .and_then(|state| Some(state.offset_of(state.tree.box_of(node)?)))
             .unwrap_or([0.; 2])
     }
 
@@ -267,7 +267,7 @@ impl LayoutEngine {
     pub fn scroll_offsets(&self) -> HashMap<NodeId, [f32; 2]> {
         self.state
             .as_ref()
-            .map(|state| place::offsets(&state.tree, &state.scrollers, &state.offsets))
+            .map(|state| place::offsets(&state.tree, &state.scrollers, &state.scroller_offsets))
             .unwrap_or_default()
     }
 
@@ -281,7 +281,7 @@ impl LayoutEngine {
         let rect = state.located().placed.rect[index];
         let [top, _, _, left] = state.laid.border[index];
         let [pad_top, _, _, pad_left] = state.laid.padding[index];
-        let offset = state.offsets[index];
+        let offset = state.offset_of(index);
         let at = (
             x - (rect.x + left + pad_left) + offset[0],
             y - (rect.y + top + pad_top) + offset[1],
@@ -322,7 +322,7 @@ impl LayoutEngine {
         };
         let [pad_top, pad_right, _, pad_left] = state.laid.padding[index];
         let client = state.laid.client(index);
-        let current = state.offsets[index];
+        let current = state.offset_of(index);
         let multiline = state.snapshot.dom.get(node).and_then(|n| n.tag()) == Some("textarea");
         let mut wanted = current;
         if multiline {
@@ -377,7 +377,7 @@ impl LayoutEngine {
         let Some(before) = self
             .state
             .as_ref()
-            .map(|state| place::offsets(&state.tree, &state.scrollers, &state.offsets))
+            .map(|state| place::offsets(&state.tree, &state.scrollers, &state.scroller_offsets))
         else {
             return Vec::new();
         };
@@ -423,7 +423,8 @@ impl LayoutEngine {
         self.scroll(defer);
         // What is kept is where the box came to rest, not where it was asked to go.
         if let Some(state) = &mut self.state {
-            state.scroll.insert(node, state.offsets[index]);
+            let offset = state.offset_of(index);
+            state.scroll.insert(node, offset);
         }
     }
 
@@ -464,7 +465,7 @@ impl LayoutEngine {
                 .0
             };
             let shown = state.located().placed.rect[target];
-            let current = state.offsets[index];
+            let current = state.offset_of(index);
             let wanted = [
                 aligned(
                     inline,
@@ -493,7 +494,7 @@ impl LayoutEngine {
         if !place::scrolls(&state.tree, index) {
             return None;
         }
-        let here = state.offsets[index];
+        let here = state.offset_of(index);
         let (clamped, _, _) =
             place::clamp_scroll_offset(&state.tree, &state.laid, &state.scrollers, index, wanted);
         Some((here, clamped))
@@ -537,7 +538,7 @@ impl LayoutEngine {
             } else {
                 padding_box(tree, &state.laid, placed.rect[index], index).0
             };
-            let current = state.offsets[index];
+            let current = state.offset_of(index);
             let wanted = [
                 aligned(
                     inline,

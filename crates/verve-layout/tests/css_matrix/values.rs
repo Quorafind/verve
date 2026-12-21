@@ -157,7 +157,7 @@ fn probe_modern_colors() -> Result<(), String> {
     );
     let bg_of = |id: &str| {
         laid.items_of(id).into_iter().find_map(|item| match item {
-            PaintItem::Box(b) => b.background.into_iter().find_map(|f| match f {
+            PaintItem::Box(b) => b.fills_vec().into_iter().find_map(|f| match f {
                 Fill::Color(c) => Some(c),
                 _ => None,
             }),
@@ -237,7 +237,7 @@ fn probe_relative_color_calc() -> Result<(), String> {
         r#"<div id="t"></div>"#,
     );
     let fill = laid.items_of("t").into_iter().find_map(|item| match item {
-        PaintItem::Box(b) => b.background.into_iter().find_map(|f| match f {
+        PaintItem::Box(b) => b.fills_vec().into_iter().find_map(|f| match f {
             Fill::Color(c) => Some(c),
             _ => None,
         }),
@@ -261,7 +261,7 @@ fn probe_light_dark() -> Result<(), String> {
         r#"<div id="t"></div>"#,
     );
     let has_green = laid.items_of("t").into_iter().any(|item| match item {
-        PaintItem::Box(b) => b.background.iter().any(|f| match f {
+        PaintItem::Box(b) => b.fills_vec().iter().any(|f| match f {
             Fill::Color(c) => c[1] > 0.4 && c[0] < 0.1,
             _ => false,
         }),

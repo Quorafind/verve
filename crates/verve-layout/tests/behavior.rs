@@ -84,14 +84,14 @@ fn a_box_paints_its_background_border_radius_and_shadow() {
         };
         assert_eq!(b.bounds, Rect::new(0., 0., 104., 54.));
         assert_eq!(b.radii, [10.; 4]);
-        assert_eq!(b.background, vec![Fill::Color([1., 0., 0., 1.])]);
-        assert_eq!(b.border.widths, [2.; 4]);
-        assert_eq!(b.border.colors, [[0., 0., 1., 1.]; 4]);
-        assert_eq!(b.border.styles, [BorderLine::Solid; 4]);
-        assert_eq!(b.shadows.len(), 1);
-        assert_eq!(b.shadows[0].offset, [0., 2.]);
-        assert_eq!(b.shadows[0].blur, 4.);
-        assert_eq!(b.shadows[0].color, [0., 0., 0., 0.5]);
+        assert_eq!(b.fills_vec(), vec![Fill::Color([1., 0., 0., 1.])]);
+        assert_eq!(b.border().widths, [2.; 4]);
+        assert_eq!(b.border().colors, [[0., 0., 1., 1.]; 4]);
+        assert_eq!(b.border().styles, [BorderLine::Solid; 4]);
+        assert_eq!(b.shadows().len(), 1);
+        assert_eq!(b.shadows()[0].offset, [0., 2.]);
+        assert_eq!(b.shadows()[0].blur, 4.);
+        assert_eq!(b.shadows()[0].color, [0., 0., 0., 0.5]);
     });
 }
 
@@ -109,7 +109,7 @@ fn the_canvas_takes_the_bodys_background_when_the_root_has_none() {
         };
         assert_eq!(b.node, body);
         assert_eq!(b.bounds, Rect::new(0., 0., 800., 600.));
-        assert_eq!(b.background, vec![Fill::Color([0., 1., 0., 1.])]);
+        assert_eq!(b.fills_vec(), vec![Fill::Color([0., 1., 0., 1.])]);
         let for_body = items
             .iter()
             .filter(|item| matches!(item, PaintItem::Box(b) if b.node == body))
@@ -566,7 +566,7 @@ fn gradients_the_shell_can_paint_stay_linear_and_the_rest_are_rasterised() {
                <div id="rad" style="width:100px;height:50px;background-image:radial-gradient(circle, red, blue)"></div>"#,
         );
         let fills = |id: &str| match boxes_of(&page, id).as_slice() {
-            [PaintItem::Box(b)] => b.background.clone(),
+            [PaintItem::Box(b)] => b.fills_vec(),
             other => panic!("{id}: {other:?}"),
         };
         assert_eq!(
@@ -601,8 +601,8 @@ fn an_outline_is_a_box_outside_the_border_box_that_takes_no_room() {
             panic!("the outline is the only box item: {outline:?}");
         };
         assert_eq!(b.bounds, Rect::new(-5., -5., 110., 60.));
-        assert_eq!(b.border.widths, [3.; 4]);
-        assert_eq!(b.border.colors[0], [1., 0., 0., 1.]);
+        assert_eq!(b.border().widths, [3.; 4]);
+        assert_eq!(b.border().colors[0], [1., 0., 0., 1.]);
     });
 }
 
@@ -770,7 +770,7 @@ fn cached_props_invalidate_on_viewport_root_font_and_respect_container_direction
         let pill_boxes = list
             .items
             .iter()
-            .filter(|item| matches!(item, PaintItem::Box(b) if b.border.widths == [2.; 4]))
+            .filter(|item| matches!(item, PaintItem::Box(b) if b.border().widths == [2.; 4]))
             .count();
         assert_eq!(pill_boxes, 1);
     });

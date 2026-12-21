@@ -133,10 +133,6 @@ pub(crate) struct TextStyle {
     pub ellipsis: bool,
     /// `-webkit-line-clamp`.
     pub line_clamp: Option<u32>,
-    /// What the element's own `text-decoration` adds; the ancestors' are added when its text is
-    /// collected.
-    pub decorations: Vec<TextDecoration>,
-    pub shadows: Vec<TextShadow>,
     /// Shared default paint (`color` + own `decorations` + own `shadows`), reused directly by text
     /// items that have no decorations inherited from ancestor inline/block elements.
     pub default_paint: Arc<TextPaint>,
@@ -145,14 +141,20 @@ pub(crate) struct TextStyle {
 }
 
 impl TextStyle {
+    /// Own `text-decoration` lines declared on this element.
+    #[inline]
+    pub(crate) fn decorations(&self) -> &[TextDecoration] {
+        &self.default_paint.decorations
+    }
+
     /// How the text is painted, given the decorations that come down from the ancestors.
     pub(crate) fn paint(&self, inherited: &[TextDecoration]) -> TextPaint {
         let mut decorations = inherited.to_vec();
-        decorations.extend(self.decorations.iter().cloned());
+        decorations.extend(self.default_paint.decorations.iter().cloned());
         TextPaint {
             color: self.color,
             decorations,
-            shadows: self.shadows.clone(),
+            shadows: self.default_paint.shadows.clone(),
         }
     }
 
@@ -392,12 +394,10 @@ fn from_reader(
         word_break = "normal";
     }
     let font = reader.env.measurer.resolve(&families, request);
-    let own_decorations = decorations(reader, color);
-    let own_shadows = text_shadows(reader, color);
     let default_paint = Arc::new(TextPaint {
         color,
-        decorations: own_decorations.clone(),
-        shadows: own_shadows.clone(),
+        decorations: decorations(reader, color),
+        shadows: text_shadows(reader, color),
     });
     TextStyle {
         size,
@@ -429,8 +429,6 @@ fn from_reader(
             .text("-webkit-line-clamp")
             .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|lines| *lines > 0),
-        decorations: own_decorations,
-        shadows: own_shadows,
         default_paint,
         select_none: matches!(
             reader

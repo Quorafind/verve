@@ -523,22 +523,13 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
     let PaintItem::Box(item) = placed.item else {
         return;
     };
-    let verve_layout::BoxItem {
-        bounds,
-        radii,
-        radii_y,
-        background,
-        background_blend,
-        border,
-        shadows,
-        ..
-    } = &**item;
-    let bounds = placed.in_window(*bounds);
+    let bounds = placed.in_window(item.bounds);
     if bounds.width <= 0. || bounds.height <= 0. {
         return;
     }
+    let radii = item.radii;
     let opacity = placed.opacity;
-    let elliptical = radii_y.filter(|ry| ry != radii);
+    let elliptical = item.radii_y().filter(|ry| *ry != radii);
     let mut push = |shape: Shape| {
         let shape = match (elliptical, shape) {
             (
@@ -561,22 +552,44 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
             shape,
         });
     };
+    let extra_fills = item.extra_fills();
+    let shadows = item.shadows();
     let opaque_box = opacity >= 0.999
-        && background.iter().any(|fill| match fill {
-            Fill::Color(c) => c[3] >= 0.999,
-            Fill::Linear { stops, .. } => {
-                !stops.is_empty() && stops.iter().all(|(c, _)| c[3] >= 0.999)
-            }
-            _ => false,
-        });
+        && (item.background_color[3] >= 0.999
+            || extra_fills.iter().any(|fill| match fill {
+                Fill::Color(c) => c[3] >= 0.999,
+                Fill::Linear { stops, .. } => {
+                    !stops.is_empty() && stops.iter().all(|(c, _)| c[3] >= 0.999)
+                }
+                _ => false,
+            }));
     // The first shadow is on top, so the last is drawn first.
     for shadow in shadows.iter().rev().filter(|shadow| !shadow.inset) {
-        push(shadow_of(shadow, bounds, *radii, opacity, !opaque_box));
+        push(shadow_of(shadow, bounds, radii, opacity, !opaque_box));
     }
+    lower_box_backgrounds(item, bounds, radii, opacity, &mut push);
+    for shadow in shadows.iter().rev().filter(|shadow| shadow.inset) {
+        push(shadow_of(shadow, bounds, radii, opacity, false));
+    }
+    let border = item.border();
+    if border.is_visible() {
+        lower_border(border, bounds, radii, opacity, &mut push);
+    }
+}
+
+fn lower_box_backgrounds(
+    item: &verve_layout::BoxItem,
+    bounds: Rect,
+    radii: [f32; 4],
+    opacity: f32,
+    push: &mut impl FnMut(Shape),
+) {
+    let extra_fills = item.extra_fills();
+    let background_blend = item.background_blend();
     let has_bg_blend = background_blend.iter().any(|m| *m != BlendMode::Normal);
     if has_bg_blend {
         push(Shape::OpacityBegin(opacity));
-        for (idx, fill) in background.iter().enumerate() {
+        for (idx, fill) in extra_fills.iter().enumerate() {
             let mode = background_blend
                 .get(idx)
                 .copied()
@@ -584,22 +597,25 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
             if mode != BlendMode::Normal {
                 push(Shape::BlendBegin(mode));
             }
-            lower_fill(fill, bounds, *radii, 1., &mut push);
+            lower_fill(fill, bounds, radii, 1., push);
             if mode != BlendMode::Normal {
                 push(Shape::BlendEnd);
             }
         }
         push(Shape::OpacityEnd);
-    } else {
-        for fill in background {
-            lower_fill(fill, bounds, *radii, opacity, &mut push);
-        }
+        return;
     }
-    for shadow in shadows.iter().rev().filter(|shadow| shadow.inset) {
-        push(shadow_of(shadow, bounds, *radii, opacity, false));
+    if item.background_color[3] > 0. {
+        lower_fill(
+            &Fill::Color(item.background_color),
+            bounds,
+            radii,
+            opacity,
+            push,
+        );
     }
-    if border.is_visible() {
-        lower_border(border, bounds, *radii, opacity, &mut push);
+    for fill in extra_fills {
+        lower_fill(fill, bounds, radii, opacity, push);
     }
 }
 

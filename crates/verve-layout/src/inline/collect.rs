@@ -201,9 +201,15 @@ impl<'a> Collector<'a> {
         if self.stack.is_empty() {
             return passed;
         }
-        passed.extend(self.root.decorations.iter().cloned());
+        passed.extend(self.root.decorations().iter().cloned());
         for &span in &self.stack[..self.stack.len() - 1] {
-            passed.extend(self.spans[span as usize].style.decorations.iter().cloned());
+            passed.extend(
+                self.spans[span as usize]
+                    .style
+                    .decorations()
+                    .iter()
+                    .cloned(),
+            );
         }
         passed
     }
@@ -213,10 +219,10 @@ impl<'a> Collector<'a> {
     fn paint_for(&self, style: &TextStyle) -> Arc<TextPaint> {
         let has_passed = !self.inherited.is_empty()
             || (!self.stack.is_empty()
-                && (!self.root.decorations.is_empty()
+                && (!self.root.decorations().is_empty()
                     || self.stack[..self.stack.len() - 1]
                         .iter()
-                        .any(|&span| !self.spans[span as usize].style.decorations.is_empty())));
+                        .any(|&span| !self.spans[span as usize].style.decorations().is_empty())));
         if !has_passed {
             return Arc::clone(&style.default_paint);
         }

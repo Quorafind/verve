@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use verve_dom::{Align, NodeId, Rect, Snapshot};
 
-use crate::chunks;
 use crate::controls;
 use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
@@ -105,22 +104,22 @@ pub(crate) fn list_for(
     let _span = trace::span("layout", "display_list");
     let paint::Painted {
         items,
+        chunks,
+        rebuilt,
+        reused,
         rasters,
         vectors,
-        marks,
-    } = paint::build(tree, laid, placed, text, drawings);
+    } = paint::build(tree, laid, placed, text, drawings, before);
     let root = tree
         .html
-        .filter(|html| placed.frame[*html])
+        .filter(|html| placed.is_frame(*html))
         .map(|html| tree.boxes[html].node);
-    let first = tree.html.map_or(0, |html| tree.boxes[html].node);
-    let (items, chunks, rebuilt, reused) = chunks::assemble(items, &marks, first, before);
     let scrolls = scroll_table(
         tree,
         scrollers
             .boxes
             .iter()
-            .map(|&index| (index, placed.offset[index], placed.frame[index])),
+            .map(|&index| (index, placed.offset_of(index), placed.is_frame(index))),
     );
     let sticky_scrolls = sticky_scrollers(tree, placed);
     let list = DisplayList {
@@ -141,7 +140,7 @@ fn sticky_scrollers(tree: &BoxTree, placed: &Placed) -> Vec<NodeId> {
     let mut out = Vec::new();
     for (index, node) in tree.boxes.iter().enumerate() {
         if node.props.position != crate::props::Position::Sticky
-            || placed.dynamic_sticky[index].is_some()
+            || placed.dynamic_sticky_of(index).is_some()
         {
             continue;
         }
@@ -149,7 +148,7 @@ fn sticky_scrollers(tree: &BoxTree, placed: &Placed) -> Vec<NodeId> {
         let mut found = None;
         while let Some(cur) = at {
             if Some(cur) != tree.html && tree.boxes[cur].props.is_scroll_container() {
-                if placed.frame[cur] {
+                if placed.is_frame(cur) {
                     found = Some(tree.boxes[cur].node);
                 }
                 break;
@@ -158,7 +157,7 @@ fn sticky_scrollers(tree: &BoxTree, placed: &Placed) -> Vec<NodeId> {
         }
         if found.is_none()
             && let Some(html) = tree.html
-            && placed.frame[html]
+            && placed.is_frame(html)
         {
             found = Some(tree.boxes[html].node);
         }

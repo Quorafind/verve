@@ -355,8 +355,8 @@ pub(crate) struct BoxTree {
     pub holders: Vec<usize>,
     /// The lines of each holder, once laid out (see `atoms.rs`).
     pub inline: Vec<Option<Arc<InlineLayout>>>,
-    /// Where each atomic inline is in its holder's content box.
-    pub atom_at: Vec<Option<[f32; 2]>>,
+    /// Where each atomic inline is in its holder's content box (sparse; empty when there are none).
+    pub atom_at: HashMap<u32, [f32; 2]>,
     /// Whether any box floats. Taffy's cache is keyed by a node's inputs and not by the float
     /// context it is laid out in, so a hit skips placing the floats inside it: boxes participating
     /// in a BFC that contains a float (`float_bfc_nodes`) are dirtied before re-running layout.
@@ -1072,6 +1072,10 @@ impl Builder<'_> {
         // Room for every node at once (a box, a ghost for the ones that follow one, the root):
         // the tree's tables grow by doubling otherwise, which leaves up to half of each unused and
         // holds the old and the new table together while one grows.
+        // Flatten and drop per-box child vectors before allocating the Taffy node table so both
+        // do not overlap at peak memory.
+        let child_pool = flatten_children(&mut self.boxes, &self.box_children);
+        self.box_children = Vec::new();
         let (ghosts, floats, features) = scan_box_features(&self.boxes);
         let mut taffy: LayoutTree<Ifc> = {
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
@@ -1087,34 +1091,27 @@ impl Builder<'_> {
         }
         let mut style_pool = StylePool::default();
         let (atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool);
-        join_children(
-            &mut self.boxes,
-            &self.box_children,
-            &mut taffy,
-            &mut style_pool,
-        );
+        join_children(&mut self.boxes, &child_pool, &mut taffy, &mut style_pool);
         drop(style_pool);
         for node in &mut self.boxes {
             node.shed_style();
         }
         let root = Self::create_taffy_root(&mut taffy, &self.boxes, viewport);
         taffy.shrink_to_fit();
-        let by_node: HashMap<NodeId, u32> = self
-            .boxes
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| !b.anonymous)
-            .map(|(i, b)| (b.node, i as u32))
-            .collect();
+        let mut by_node: HashMap<NodeId, u32> = HashMap::with_capacity(self.boxes.len());
+        for (i, b) in self.boxes.iter().enumerate() {
+            if !b.anonymous {
+                by_node.insert(b.node, i as u32);
+            }
+        }
         let body = self
             .boxes
             .iter()
             .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
-        let child_pool = flatten_children(&mut self.boxes, &self.box_children);
         self.boxes.shrink_to_fit();
         let count = self.boxes.len();
         let float_bfc_nodes = if floats {
-            collect_float_bfc_nodes(&self.boxes, &self.box_children, html)
+            collect_float_bfc_nodes(&self.boxes, &child_pool, html)
         } else {
             Vec::new()
         };
@@ -1140,7 +1137,7 @@ impl Builder<'_> {
             atoms,
             holders,
             inline: vec![None; count],
-            atom_at: vec![None; count],
+            atom_at: HashMap::new(),
             floats,
             float_bfc_nodes,
             skip_float_dirty: false,
@@ -1186,8 +1183,9 @@ impl Builder<'_> {
         style_pool: &mut StylePool,
     ) -> (Vec<AtomRef>, Vec<usize>) {
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
-        let mut contents: HashMap<usize, Parts> =
-            std::mem::take(&mut self.ifcs).into_iter().collect();
+        let mut raw_ifcs = std::mem::take(&mut self.ifcs);
+        raw_ifcs.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut ifcs_iter = raw_ifcs.into_iter().peekable();
         let mut atoms = Vec::new();
         let mut holders = Vec::new();
         for index in 0..self.boxes.len() {
@@ -1197,7 +1195,8 @@ impl Builder<'_> {
                 self.boxes[index].props.calcs(),
                 style_pool,
             );
-            let node = match contents.remove(&index) {
+            let parts = ifcs_iter.next_if(|(idx, _)| *idx == index).map(|(_, p)| p);
+            let node = match parts {
                 Some(parts) => {
                     for (slot, atom) in parts.atoms.iter().enumerate() {
                         atoms.push(AtomRef {
@@ -1210,10 +1209,10 @@ impl Builder<'_> {
                     holders.push(index);
                     let mut ifc = {
                         let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
-                        Ifc::new(self.measurer.clone(), parts)
+                        Ifc::new(parts)
                     };
-                    ifc.box_index = index;
-                    ifc.intrinsic = self.boxes[index].props.intrinsic;
+                    ifc.box_index = index as u32;
+                    ifc.set_intrinsic(self.boxes[index].props.intrinsic);
                     taffy.new_leaf_with_context(style, ifc)
                 }
                 None => taffy.new_leaf(style),
@@ -1241,7 +1240,7 @@ impl Builder<'_> {
 /// the absolute boxes hung under it from elsewhere. A hung box's ghost stays in its flat parent.
 fn join_children(
     boxes: &mut [BoxNode],
-    box_children: &[Vec<usize>],
+    child_pool: &[u32],
     taffy: &mut LayoutTree<Ifc>,
     style_pool: &mut StylePool,
 ) {
@@ -1256,29 +1255,34 @@ fn join_children(
             node.set_ghost(taffy.new_leaf(style).ok());
         }
     }
-    let mut lists: Vec<Vec<taffy::NodeId>> = vec![Vec::new(); boxes.len()];
-    for (index, children) in box_children.iter().enumerate() {
-        for &child in children {
-            let child = &boxes[child];
-            // An atomic inline is placed by its line, not by taffy: it is no child of the leaf.
-            if child.parent() == Some(index) && !child.atomic {
-                lists[index].push(child.taffy);
-            }
-            if let Some(ghost) = child.ghost() {
-                lists[index].push(ghost);
-            }
-        }
-    }
+    let mut reparented: HashMap<usize, Vec<taffy::NodeId>> = HashMap::new();
     for node in boxes.iter() {
         if let Some(parent) = node.parent()
             && node.flat_parent() != Some(parent)
         {
-            lists[parent].push(node.taffy);
+            reparented.entry(parent).or_default().push(node.taffy);
         }
     }
-    for (node, list) in boxes.iter().zip(lists) {
-        if !list.is_empty() {
-            let _ = taffy.set_children(node.taffy, &list);
+    let mut scratch: Vec<taffy::NodeId> = Vec::new();
+    for index in 0..boxes.len() {
+        scratch.clear();
+        let start = boxes[index].children_start as usize;
+        let end = start + boxes[index].children_len as usize;
+        for &raw_child in &child_pool[start..end] {
+            let child = &boxes[raw_child as usize];
+            // An atomic inline is placed by its line, not by taffy: it is no child of the leaf.
+            if child.parent() == Some(index) && !child.atomic {
+                scratch.push(child.taffy);
+            }
+            if let Some(ghost) = child.ghost() {
+                scratch.push(ghost);
+            }
+        }
+        if let Some(extra) = reparented.remove(&index) {
+            scratch.extend(extra);
+        }
+        if !scratch.is_empty() {
+            let _ = taffy.set_children(boxes[index].taffy, &scratch);
         }
     }
 }
@@ -1314,7 +1318,7 @@ fn establishes_bfc(boxes: &[BoxNode], html: Option<usize>, index: usize) -> bool
 /// child-BFC boundaries that must avoid sibling floats, without descending inside unrelated BFCs).
 fn collect_float_bfc_nodes(
     boxes: &[BoxNode],
-    box_children: &[Vec<usize>],
+    child_pool: &[u32],
     html: Option<usize>,
 ) -> Vec<usize> {
     let mut bfc_roots: Vec<Option<usize>> = Vec::new();
@@ -1358,7 +1362,10 @@ fn collect_float_bfc_nodes(
             }
         }
         while let Some(cur) = stack.pop() {
-            for &child in &box_children[cur] {
+            let start = boxes[cur].children_start as usize;
+            let end = start + boxes[cur].children_len as usize;
+            for &raw_child in &child_pool[start..end] {
+                let child = raw_child as usize;
                 let c = &boxes[child];
                 if c.parent() != Some(cur) || c.atomic || c.props.position.is_out_of_flow() {
                     continue;
@@ -1441,12 +1448,12 @@ mod tests {
             std::mem::size_of::<BoxNode>()
         );
         assert!(
-            std::mem::size_of::<Paint>() <= 128,
+            std::mem::size_of::<Paint>() <= 32,
             "Paint grew to {} bytes",
             std::mem::size_of::<Paint>()
         );
         assert!(
-            std::mem::size_of::<BoxProps>() <= 256,
+            std::mem::size_of::<BoxProps>() <= 176,
             "BoxProps grew to {} bytes",
             std::mem::size_of::<BoxProps>()
         );

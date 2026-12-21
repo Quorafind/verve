@@ -15,7 +15,7 @@ use super::space::WhiteSpace;
 use super::style::TextAlign;
 use super::vertical::{self, Solved};
 use super::{Fragment, FragmentExtras, InlineLayout, LineBox, SpanBox, Stop, TextFragment};
-use crate::measure::{Glyphs, PlacedGlyph, ShapedRun};
+use crate::measure::{Glyphs, PlacedGlyph, ShapedRun, TextMeasurer};
 
 const EPSILON: f32 = 0.01;
 
@@ -41,7 +41,13 @@ struct Align {
 
 /// The lines of an inline formatting context, laid out. Without `geometry` the lines have their
 /// boxes and baselines but no fragments or span boxes: enough to tell how big they are.
-pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32, geometry: bool) -> InlineLayout {
+pub(super) fn all(
+    ifc: &Ifc,
+    measurer: &dyn TextMeasurer,
+    mut lines: Vec<Acc>,
+    width: f32,
+    geometry: bool,
+) -> InlineLayout {
     let clamped = clamp(ifc, &mut lines);
     let count = lines.len();
     let mut out: Vec<LineBox> = Vec::with_capacity(count);
@@ -50,7 +56,7 @@ pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32, geometry: bool) ->
     for (at, acc) in lines.into_iter().enumerate() {
         let last = at + 1 == count;
         let ellipsis = clamped && last;
-        let (line, end) = one(ifc, acc, width, y, (last, ellipsis), geometry);
+        let (line, end) = one(ifc, measurer, acc, width, y, (last, ellipsis), geometry);
         y += line.rect.height;
         reach = reach.max(end);
         out.push(line);
@@ -79,6 +85,7 @@ fn clamp(ifc: &Ifc, lines: &mut Vec<Acc>) -> bool {
 /// One line as a box, and how far its content reaches.
 fn one(
     ifc: &Ifc,
+    measurer: &dyn TextMeasurer,
     mut acc: Acc,
     width: f32,
     y: f32,
@@ -89,7 +96,7 @@ fn one(
     trim(ifc, &mut acc, start, width);
     let overflow = acc.x > width + EPSILON && width.is_finite();
     if clamped || (overflow && ifc.clips && ifc.root.ellipsis) {
-        ellipsize(ifc, &mut acc, width, start, clamped);
+        ellipsize(ifc, measurer, &mut acc, width, start, clamped);
     }
     let end = acc.x;
     let align = align_of(ifc, &acc, width, last);
@@ -206,9 +213,16 @@ fn reflow(placed: &mut [Placed], start: f32) {
 
 /// Ends the line with an `…` when its content overflows (or `force`, for the last line of a
 /// clamped block), cutting what does not leave room for it.
-fn ellipsize(ifc: &Ifc, acc: &mut Acc, limit: f32, start: f32, force: bool) {
+fn ellipsize(
+    ifc: &Ifc,
+    measurer: &dyn TextMeasurer,
+    acc: &mut Acc,
+    limit: f32,
+    start: f32,
+    force: bool,
+) {
     let root = &ifc.root;
-    let run = ifc.measurer.shape("\u{2026}", root.font, root.size);
+    let run = measurer.shape("\u{2026}", root.font, root.size);
     if acc.x + run.width <= limit + EPSILON {
         if force {
             acc.ellipsis = Some((acc.x, run));

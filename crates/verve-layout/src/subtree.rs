@@ -512,7 +512,7 @@ fn free_old_subtree_taffy(tree: &mut BoxTree, container: usize, old_start: usize
 
 fn build_new_taffy_nodes(
     tree: &mut BoxTree,
-    measurer: &Arc<dyn TextMeasurer>,
+    _measurer: &Arc<dyn TextMeasurer>,
     prepared: &mut PreparedSubtree,
 ) -> (Vec<AtomRef>, Vec<usize>) {
     let container = prepared.container;
@@ -536,9 +536,9 @@ fn build_new_taffy_nodes(
             });
         }
         new_holders.push(container);
-        let mut ifc = Ifc::new(measurer.clone(), parts);
-        ifc.box_index = container;
-        ifc.intrinsic = tree.boxes[container].props.intrinsic;
+        let mut ifc = Ifc::new(parts);
+        ifc.box_index = container as u32;
+        ifc.set_intrinsic(tree.boxes[container].props.intrinsic);
         let _ = tree.taffy.set_node_context(container_taffy, Some(ifc));
     }
 
@@ -562,9 +562,9 @@ fn build_new_taffy_nodes(
                     });
                 }
                 new_holders.push(global);
-                let mut ifc = Ifc::new(measurer.clone(), parts);
-                ifc.box_index = global;
-                ifc.intrinsic = prepared.boxes[local].props.intrinsic;
+                let mut ifc = Ifc::new(parts);
+                ifc.box_index = global as u32;
+                ifc.set_intrinsic(prepared.boxes[local].props.intrinsic);
                 tree.taffy.new_leaf_with_context(style, ifc)
             }
             None => tree.taffy.new_leaf(style),
@@ -646,7 +646,7 @@ fn splice_box_tree(
             }
             let taffy_id = tree.boxes[h].taffy;
             if let Some(ifc) = tree.taffy.get_node_context_mut(taffy_id) {
-                ifc.box_index = remap_old(ifc.box_index, old_end, delta);
+                ifc.box_index = remap_old(ifc.box_index as usize, old_end, delta) as u32;
                 for atom in &mut ifc.atoms {
                     atom.box_index = remap_old(atom.box_index, old_end, delta);
                 }
@@ -824,10 +824,46 @@ fn update_tree_metadata(
     tree.inline[container] = None;
     tree.inline
         .splice(old_start..old_end, std::iter::repeat_n(None, new_len));
-    tree.atom_at
-        .splice(old_start..old_end, std::iter::repeat_n(None, new_len));
+    remap_atom_at(&mut tree.atom_at, old_start, old_end, delta);
+    remap_markers(
+        &mut tree.markers,
+        container,
+        old_start,
+        old_end,
+        delta,
+        new_markers,
+    );
+}
 
-    let old_markers = std::mem::take(&mut tree.markers);
+fn remap_atom_at(
+    atom_at: &mut HashMap<u32, [f32; 2]>,
+    old_start: usize,
+    old_end: usize,
+    delta: isize,
+) {
+    if atom_at.is_empty() {
+        return;
+    }
+    let old = std::mem::take(atom_at);
+    *atom_at = old
+        .into_iter()
+        .filter_map(|(idx, pos)| {
+            let idx = idx as usize;
+            (!(old_start..old_end).contains(&idx))
+                .then(|| (remap_old(idx, old_end, delta) as u32, pos))
+        })
+        .collect();
+}
+
+fn remap_markers(
+    markers: &mut HashMap<usize, Marker>,
+    container: usize,
+    old_start: usize,
+    old_end: usize,
+    delta: isize,
+    new_markers: Vec<(usize, Marker)>,
+) {
+    let old_markers = std::mem::take(markers);
     let mut next_markers = HashMap::with_capacity(old_markers.len() + new_markers.len());
     for (idx, marker) in old_markers {
         if (old_start..old_end).contains(&idx) {
@@ -840,7 +876,7 @@ fn update_tree_metadata(
             next_markers.insert(container + local, marker);
         }
     }
-    tree.markers = next_markers;
+    *markers = next_markers;
 }
 
 #[inline]

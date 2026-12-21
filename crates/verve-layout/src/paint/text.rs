@@ -10,7 +10,7 @@ use verve_dom::{NodeId, Rect};
 
 use super::{Effect, Painter};
 use crate::controls::{self, ControlKind, ControlLook, shifted};
-use crate::display_list::{Border, BoxItem, ControlItem, DecorationKind, Fill, PaintItem, Rgba};
+use crate::display_list::{BoxItem, ControlItem, DecorationKind, PaintItem, Rgba};
 use crate::inline::{Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
 use crate::measure::{Glyphs, TextMeasurer};
 use crate::place::{Around, clips_in_frame, padding_box};
@@ -183,13 +183,13 @@ impl Painter<'_> {
             return around;
         }
         if Some(index) == tree.html {
-            if self.placed.frame[index] {
+            if self.placed.is_frame(index) {
                 around.push(Around::Scroll(node.node));
             }
         } else if node.props.clips() {
             let (inner, radii) = padding_box(tree, self.laid, self.placed.paint_rect[index], index);
             around.push(Around::Clip(inner, radii));
-            if self.placed.frame[index] {
+            if self.placed.is_frame(index) {
                 around.push(Around::Scroll(node.node));
             }
         }
@@ -211,16 +211,9 @@ impl Painter<'_> {
         if bounds.width <= 0. || bounds.height <= 0. {
             return;
         }
-        self.items.push(PaintItem::Box(Box::new(BoxItem {
-            node: 0,
-            bounds,
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![Fill::Color(SELECTION)],
-            background_blend: Vec::new(),
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })));
+        self.items.push(PaintItem::Box(Box::new(BoxItem::solid(
+            0, bounds, [0.; 4], SELECTION,
+        ))));
     }
 
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
@@ -354,19 +347,20 @@ fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
         radii[1] = 0.;
         radii[2] = 0.;
     }
-    let background = if paint.background[3] > 0. {
-        vec![Fill::Color(paint.background)]
+    let background_color = if paint.background[3] > 0. {
+        paint.background
     } else {
-        Vec::new()
+        [0.; 4]
     };
-    PaintItem::Box(Box::new(BoxItem {
-        node: span.node,
-        bounds: shifted(span.rect, origin),
+    PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
+        span.node,
+        shifted(span.rect, origin),
         radii,
-        radii_y: None,
-        background,
-        background_blend: Vec::new(),
+        None,
+        background_color,
+        Vec::new(),
+        Vec::new(),
         border,
-        shadows: Vec::new(),
-    }))
+        Vec::new(),
+    )))
 }

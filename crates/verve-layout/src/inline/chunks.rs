@@ -419,8 +419,6 @@ mod tests {
             tab_size: 8,
             ellipsis: false,
             line_clamp: None,
-            decorations: Vec::new(),
-            shadows: Vec::new(),
             default_paint: Arc::new(TextPaint {
                 color: [0., 0., 0., 1.],
                 decorations: Vec::new(),

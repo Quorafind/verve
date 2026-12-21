@@ -8,16 +8,16 @@ const RED: Rgba = [1., 0., 0., 1.];
 const BLUE: Rgba = [0., 0., 1., 1.];
 
 fn boxed(background: Vec<Fill>, border: Border, shadows: Vec<Shadow>) -> PaintItem {
-    PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 1,
-        bounds: Rect::new(10., 20., 100., 50.),
-        radii: [4.; 4],
-        radii_y: None,
+    PaintItem::Box(Box::new(verve_layout::BoxItem::from_parts(
+        1,
+        Rect::new(10., 20., 100., 50.),
+        [4.; 4],
+        None,
         background,
-        background_blend: Vec::new(),
+        Vec::new(),
         border,
         shadows,
-    }))
+    )))
 }
 
 fn list(items: Vec<PaintItem>) -> DisplayList {

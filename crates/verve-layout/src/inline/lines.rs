@@ -11,7 +11,7 @@ use super::chunks::{Chunk, ChunkRef, Piece};
 use super::finish;
 use super::ifc::{Ifc, TextItem};
 use super::space::WhiteSpace;
-use crate::measure::ShapedRun;
+use crate::measure::{ShapedRun, TextMeasurer};
 use std::sync::Arc;
 
 /// How much a chunk may overhang a line and still fit (floating point's, not the page's).
@@ -56,6 +56,7 @@ pub(super) struct Acc {
 /// The lines so far.
 struct Filler<'a> {
     ifc: &'a Ifc,
+    measurer: &'a dyn TextMeasurer,
     width: f32,
     lines: Vec<Acc>,
     current: Acc,
@@ -65,10 +66,16 @@ struct Filler<'a> {
 
 /// The lines of `ifc` at a content width of `width`; without `geometry`, only their boxes (see
 /// [`finish::all`]).
-pub(super) fn build(ifc: &Ifc, width: f32, geometry: bool) -> InlineLayout {
+pub(super) fn build(
+    ifc: &Ifc,
+    measurer: &dyn TextMeasurer,
+    width: f32,
+    geometry: bool,
+) -> InlineLayout {
     let indent = ifc.root.indent.resolve(width);
     let mut filler = Filler {
         ifc,
+        measurer,
         width,
         lines: Vec::new(),
         current: Acc {
@@ -90,7 +97,7 @@ pub(super) fn build(ifc: &Ifc, width: f32, geometry: bool) -> InlineLayout {
         filler.place(chunk, next_fit);
     }
     let lines = filler.close();
-    finish::all(ifc, lines, width, geometry)
+    finish::all(ifc, measurer, lines, width, geometry)
 }
 
 impl Filler<'_> {
@@ -105,7 +112,7 @@ impl Filler<'_> {
             let hyphen_reserve =
                 if chunk.soft_hyphen && next_fit.is_some_and(|nf| fit + nf > room + EPSILON) {
                     let root = &self.ifc.root;
-                    self.ifc.measurer.shape("-", root.font, root.size).width
+                    self.measurer.shape("-", root.font, root.size).width
                 } else {
                     0.
                 };
@@ -198,7 +205,7 @@ impl Filler<'_> {
         let mut done = std::mem::replace(&mut self.current, next);
         if !forced && done.soft_hyphen {
             let root = &self.ifc.root;
-            let run = self.ifc.measurer.shape("-", root.font, root.size);
+            let run = self.measurer.shape("-", root.font, root.size);
             done.trailing_hyphen = Some((done.x, run.clone()));
             done.x += run.width;
         }

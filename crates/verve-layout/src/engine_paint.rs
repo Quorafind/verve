@@ -16,7 +16,7 @@ use crate::engine_helpers::{
 use crate::inline::query::{self, Placement, View};
 use crate::layout::Laid;
 use crate::paint::{self, Text};
-use crate::place::{self, Placed, place};
+use crate::place::{self, Placed, ScrollMap, place};
 use crate::svg::{self, Drawing};
 use crate::trace;
 use crate::tree::BoxTree;
@@ -24,8 +24,7 @@ use crate::tree::BoxTree;
 /// Placement output computed when materializing a deferred display list.
 struct ResolvedPlacement {
     placed: Arc<Placed>,
-    offsets: Vec<[f32; 2]>,
-    frames: Vec<bool>,
+    scroller_offsets: ScrollMap,
     blocks: Option<Vec<Placement>>,
     located: Option<OnceLock<Located>>,
 }
@@ -249,7 +248,7 @@ impl LayoutEngine {
         if moved {
             let now = place::scrolling(&state.tree, &state.laid, &state.scrollers, &state.scroll);
             if now.iter().any(|at| {
-                at.offset != state.offsets[at.index] || at.frame != state.frames[at.index]
+                at.offset != state.offset_of(at.index) || at.frame != state.is_frame(at.index)
             }) {
                 return None;
             }
@@ -306,13 +305,12 @@ impl LayoutEngine {
             &state.scrollers,
             &state.scroll,
         ));
-        let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
+        let scroller_offsets = placed.scroll_map();
         state.located = OnceLock::new();
         state.painted = placed;
         state.painted_stale = false;
         state.placed_fresh = true;
-        state.offsets = offsets;
-        state.frames = frames;
+        state.scroller_offsets = scroller_offsets;
         true
     }
 
@@ -330,8 +328,14 @@ impl LayoutEngine {
             &state.scrollers,
             &state.scroll,
         ));
-        let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
-        let selection = self.selection_boxes(&state.snapshot, &blocks, &state.ranks);
+        let blocks = self
+            .selection
+            .is_some()
+            .then(|| placements(&state.tree, &state.laid, |index| placed.rect[index]));
+        let selection = match blocks.as_deref() {
+            Some(blocks) => self.selection_boxes(&state.snapshot, blocks, &state.ranks),
+            None => HashMap::new(),
+        };
         let caret = editable_caret(
             &state.snapshot,
             &*self.measurer,
@@ -368,26 +372,20 @@ impl LayoutEngine {
         } else {
             before.expect("unchanged list came from before")
         };
-        let spans = query::span_rects(&blocks);
-        let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
+        let scroller_offsets = placed.scroll_map();
+        let located = build_located(
+            &state.tree,
+            &state.laid,
+            &placed,
+            blocks,
+            state.drawings.as_ref(),
+        );
         self.state = Some(State {
-            located: OnceLock::from(Located {
-                rects: rects_of(
-                    &state.tree,
-                    &state.laid,
-                    &placed,
-                    &spans,
-                    state.drawings.as_ref(),
-                ),
-                placed: placed.clone(),
-                blocks,
-                spans,
-            }),
+            located,
             painted: placed,
             painted_stale: false,
             placed_fresh: true,
-            offsets,
-            frames,
+            scroller_offsets,
             list: Some(list),
             caret_box: caret.map(|c| c.box_index),
             ..state
@@ -423,10 +421,10 @@ impl LayoutEngine {
         }
         // Only the boxes that scroll can differ: the rest are at zero and are no frames.
         let now = place::scrolling(&state.tree, &state.laid, &state.scrollers, &state.scroll);
-        let moved = |at: &place::Scrolled| at.offset != state.offsets[at.index];
+        let moved = |at: &place::Scrolled| at.offset != state.offset_of(at.index);
         if now
             .iter()
-            .any(|at| at.frame != state.frames[at.index] || (moved(at) && !at.frame))
+            .any(|at| at.frame != state.is_frame(at.index) || (moved(at) && !at.frame))
         {
             let changed = if defer_paint || no_list {
                 if let Some(state) = &mut self.state {
@@ -448,7 +446,7 @@ impl LayoutEngine {
         if no_list {
             if let Some(state) = &mut self.state {
                 for at in &now {
-                    state.offsets[at.index] = at.offset;
+                    state.set_offset(at.index, at.offset);
                 }
                 state.located = OnceLock::new();
                 state.painted_stale = true;
@@ -470,7 +468,7 @@ impl LayoutEngine {
         if let Some(state) = &mut self.state {
             state.list = Some(list);
             for at in &now {
-                state.offsets[at.index] = at.offset;
+                state.set_offset(at.index, at.offset);
             }
             state.located = OnceLock::new();
             state.placed_fresh = false;
@@ -512,12 +510,12 @@ impl LayoutEngine {
             } else {
                 state.laid.client(sidx)
             };
-            let content = state.painted.content[sidx];
+            let content = state.painted.content_of(sidx);
             let max = [
                 (content[0] - port[0]).max(0.),
                 (content[1] - port[1]).max(0.),
             ];
-            let offset = state.offsets[sidx];
+            let offset = state.offset_of(sidx);
             let axis = match spec.timeline.axis {
                 ScrollAxis::Inline | ScrollAxis::X => 0,
                 ScrollAxis::Block | ScrollAxis::Y => 1,
@@ -555,7 +553,7 @@ impl LayoutEngine {
         let before_list = prev.list.or_else(|| self.prior_list.take());
         let driven = prev.snapshot.with_style_overrides(&overrides);
         let mut tree = crate::tree::build(&driven, &self.measurer, &self.fonts, &mut self.cache);
-        let laid = settled(&mut tree);
+        let laid = settled(&mut tree, &*self.measurer);
         self.lay_out(
             &driven,
             saved_key,
@@ -574,8 +572,7 @@ impl LayoutEngine {
                     &state.scrollers,
                     &state.scroll,
                 ));
-                state.offsets = placed.offset.clone();
-                state.frames = placed.frame.clone();
+                state.scroller_offsets = placed.scroll_map();
                 state.painted = placed;
                 state.located = OnceLock::new();
                 state.placed_fresh = true;
@@ -801,8 +798,7 @@ impl LayoutEngine {
             painted: resolved.placed,
             painted_stale: false,
             placed_fresh,
-            offsets: resolved.offsets,
-            frames: resolved.frames,
+            scroller_offsets: resolved.scroller_offsets,
             list: Some(list.clone()),
             caret_box: caret.map(|c| c.box_index),
             pending_paint: None,
@@ -821,7 +817,7 @@ impl LayoutEngine {
                 &state.scrollers,
                 &state.scroll,
             ));
-            let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
+            let scroller_offsets = placed.scroll_map();
             let (blocks, located) = if need_blocks {
                 let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
                 let spans = query::span_rects(&blocks);
@@ -843,8 +839,7 @@ impl LayoutEngine {
             };
             ResolvedPlacement {
                 placed,
-                offsets,
-                frames,
+                scroller_offsets,
                 blocks,
                 located,
             }
@@ -861,8 +856,7 @@ impl LayoutEngine {
             });
             ResolvedPlacement {
                 placed,
-                offsets: state.offsets.clone(),
-                frames: state.frames.clone(),
+                scroller_offsets: state.scroller_offsets.clone(),
                 blocks,
                 located: None,
             }
@@ -956,7 +950,9 @@ pub(crate) fn scroll_steady(state: &State, laid: &Laid, snapshot: &Snapshot) -> 
                 &snapshot.scroll_offsets,
             )
             .iter()
-            .all(|at| at.offset == state.offsets[at.index] && at.frame == state.frames[at.index]))
+            .all(|at| {
+                at.offset == state.offset_of(at.index) && at.frame == state.is_frame(at.index)
+            }))
 }
 
 /// Builds a pre-populated [`Located`] cell when `blocks` were already placed for a selection, or

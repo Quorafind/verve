@@ -174,7 +174,7 @@ pub(crate) fn reframe(
                 changed = true;
             }
         }
-        PaintItem::Box(item) => item.background.iter_mut().for_each(|fill| {
+        PaintItem::Box(item) => item.extra_fills_mut().iter_mut().for_each(|fill| {
             if let crate::display_list::Fill::Picture { image, frame, .. } = fill
                 && let Some(at) = frame_of(*image)
                 && *frame != at
@@ -194,7 +194,7 @@ pub(crate) fn segment_needs_reframe(
 ) -> bool {
     seg.iter().any(|item| match item {
         PaintItem::Image { image, frame, .. } => frames.get(image).is_some_and(|&at| at != *frame),
-        PaintItem::Box(item) => item.background.iter().any(|fill| {
+        PaintItem::Box(item) => item.extra_fills().iter().any(|fill| {
             matches!(
                 fill,
                 crate::display_list::Fill::Picture { image, frame, .. }

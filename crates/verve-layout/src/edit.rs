@@ -7,7 +7,7 @@
 //! fragments and the extents that changed are handed to whoever keeps tables of them as [`Edits`],
 //! so that nobody works out the boxes of the whole page for a letter.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use verve_dom::{NodeId, Rect};
@@ -118,7 +118,7 @@ pub(crate) fn same_lines(was: &Option<Arc<InlineLayout>>, now: &Option<Arc<Inlin
 pub(crate) fn edits_of(
     tree: &BoxTree,
     laid: &Laid,
-    offsets: &[[f32; 2]],
+    offsets: &HashMap<u32, ([f32; 2], bool)>,
     changed: &Changed,
     (relaid, was): (&[usize], &[Option<Arc<InlineLayout>>]),
 ) -> Option<Edits> {

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use verve_dom::css::{ContentItem, PseudoElement, Style};
 use verve_dom::{NodeId, Rect, Snapshot};
 
-use crate::display_list::{Border, BorderLine, BoxItem, Fill, PaintItem, Rgba};
+use crate::display_list::{Border, BorderLine, BoxItem, PaintItem, Rgba};
 use crate::fonts::Platform;
 use crate::inline::style::{self, Env};
 use crate::inline::vertical;
@@ -275,16 +275,12 @@ impl Bullet {
                 } else {
                     x + (shift * scale).round()
                 };
-                PaintItem::Box(Box::new(BoxItem {
+                PaintItem::Box(Box::new(BoxItem::solid(
                     node,
-                    bounds: Rect::new(left, top + row as f32, width, 1.),
-                    radii: [0.; 4],
-                    radii_y: None,
-                    background: vec![Fill::Color(color)],
-                    background_blend: Vec::new(),
-                    border: Border::NONE,
-                    shadows: Vec::new(),
-                }))
+                    Rect::new(left, top + row as f32, width, 1.),
+                    [0.; 4],
+                    color,
+                )))
             })
             .collect()
     }
@@ -293,34 +289,31 @@ impl Bullet {
         let side = self.side();
         let rect = Rect::new(x, top, side, side);
         match self.symbol {
-            Symbol::Circle => PaintItem::Box(Box::new(BoxItem {
+            Symbol::Circle => PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
                 node,
-                bounds: Rect::new(x - 0.5, top - 0.5, side + 1., side + 1.),
-                radii: [side / 2. + 0.5; 4],
-                radii_y: None,
-                background: Vec::new(),
-                background_blend: Vec::new(),
-                border: Border {
+                Rect::new(x - 0.5, top - 0.5, side + 1., side + 1.),
+                [side / 2. + 0.5; 4],
+                None,
+                [0.; 4],
+                Vec::new(),
+                Vec::new(),
+                Border {
                     widths: [1.; 4],
                     colors: [color; 4],
                     styles: [BorderLine::Solid; 4],
                 },
-                shadows: Vec::new(),
-            })),
-            symbol => PaintItem::Box(Box::new(BoxItem {
+                Vec::new(),
+            ))),
+            symbol => PaintItem::Box(Box::new(BoxItem::solid(
                 node,
-                bounds: rect,
-                radii: [if symbol == Symbol::Disc {
+                rect,
+                [if symbol == Symbol::Disc {
                     side / 2.
                 } else {
                     0.
                 }; 4],
-                radii_y: None,
-                background: vec![Fill::Color(color)],
-                background_blend: Vec::new(),
-                border: Border::NONE,
-                shadows: Vec::new(),
-            })),
+                color,
+            ))),
         }
     }
 }

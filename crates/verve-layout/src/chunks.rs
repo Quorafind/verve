@@ -12,57 +12,106 @@ use verve_dom::{NodeId, Rect};
 
 use crate::display_list::{Chunk, ChunkId, DisplayList, PaintItem, PaintItems};
 use crate::engine::next_revision;
-use crate::paint::{Effect, Mark};
+use crate::paint::Effect;
 
-/// The chunks of `items`, cut at `marks` (in order of item), with the revisions of those of
-/// `before` that are the same; and how many got a new revision and how many kept theirs. `root`
-/// names the chunk before the first mark. Unchanged chunks share their `Arc<[PaintItem]>` slice
-/// directly with `before`.
-pub(crate) fn assemble(
-    items: Vec<PaintItem>,
-    marks: &[Mark],
-    root: NodeId,
-    before: Option<&DisplayList>,
-) -> (PaintItems, Vec<Chunk>, usize, usize) {
-    let old: &[Chunk] = before.map_or(&[], DisplayList::chunks);
-    let old_segs = before.map_or(&[][..], |b| b.items.segments());
-    let old_aligned = !old.is_empty() && old.len() == old_segs.len();
-    // A list made again after a change that moved nothing in it has its chunks in the order it
-    // had them, so each is found where it was; the map is for what is not.
-    let mut known: Option<HashMap<ChunkId, usize>> = None;
-    let nothing: Arc<Vec<Effect>> = Arc::default();
-    let mut starts = vec![(0, root, 255, &nothing)];
-    starts.extend(
-        marks
-            .iter()
-            .map(|mark| (mark.at, mark.node, mark.phase, &mark.open)),
-    );
-    let total_items = items.len();
-    let mut named: HashMap<(NodeId, u8), u32> = HashMap::with_capacity(starts.len());
-    let mut chunks = Vec::with_capacity(starts.len());
-    let mut segments: Vec<Arc<[PaintItem]>> = Vec::with_capacity(starts.len());
-    let mut drain = items.into_iter();
-    let (mut rebuilt, mut reused) = (0, 0);
-    for (n, &(from, node, phase, open)) in starts.iter().enumerate() {
-        let to = starts.get(n + 1).map_or(total_items, |next| next.0);
-        // A mark with nothing after it before the next is no chunk.
-        if from >= to {
-            continue;
+/// Streaming chunk assembler invoked at every painter chunk boundary so only one chunk's
+/// `PaintItem`s live in a mutable `Vec` at a time instead of duplicating the whole display list.
+pub(crate) struct ChunkAssembler<'a> {
+    before: Option<&'a DisplayList>,
+    old: &'a [Chunk],
+    old_segs: &'a [Arc<[PaintItem]>],
+    old_aligned: bool,
+    known: Option<HashMap<ChunkId, usize>>,
+    named: HashMap<(NodeId, u8), u32>,
+    segments: Vec<Arc<[PaintItem]>>,
+    chunks: Vec<Chunk>,
+    offset: usize,
+    rebuilt: usize,
+    reused: usize,
+    cur_node: NodeId,
+    cur_phase: u8,
+    cur_open: Arc<Vec<Effect>>,
+}
+
+impl<'a> ChunkAssembler<'a> {
+    pub(crate) fn new(root: NodeId, before: Option<&'a DisplayList>) -> Self {
+        let old = before.map_or(&[][..], DisplayList::chunks);
+        let old_segs = before.map_or(&[][..], |b| b.items.segments());
+        let old_aligned = !old.is_empty() && old.len() == old_segs.len();
+        let cap = old.len();
+        Self {
+            before,
+            old,
+            old_segs,
+            old_aligned,
+            known: None,
+            named: HashMap::with_capacity(cap),
+            segments: Vec::with_capacity(cap),
+            chunks: Vec::with_capacity(cap),
+            offset: 0,
+            rebuilt: 0,
+            reused: 0,
+            cur_node: root,
+            cur_phase: 255,
+            cur_open: Arc::default(),
         }
-        let body: Vec<PaintItem> = drain.by_ref().take(to - from).collect();
-        let ordinal = named.entry((node, phase)).or_insert(0);
+    }
+
+    /// Seals the items accumulated since the previous mark (if non-empty) and begins a new chunk.
+    pub(crate) fn mark(
+        &mut self,
+        items: &mut Vec<PaintItem>,
+        next_node: NodeId,
+        next_phase: u8,
+        next_open: Arc<Vec<Effect>>,
+    ) {
+        self.seal(items, false);
+        self.cur_node = next_node;
+        self.cur_phase = next_phase;
+        self.cur_open = next_open;
+    }
+
+    /// Seals the trailing chunk and returns the assembled segmented [`PaintItems`] and chunks.
+    pub(crate) fn finish(
+        mut self,
+        items: &mut Vec<PaintItem>,
+    ) -> (PaintItems, Vec<Chunk>, usize, usize) {
+        self.seal(items, true);
+        (
+            PaintItems::from_segments(self.segments),
+            self.chunks,
+            self.rebuilt,
+            self.reused,
+        )
+    }
+
+    fn seal(&mut self, items: &mut Vec<PaintItem>, is_final: bool) {
+        if items.is_empty() {
+            return;
+        }
+        let from = self.offset;
+        let to = from + items.len();
+        self.offset = to;
+
+        let ordinal = self
+            .named
+            .entry((self.cur_node, self.cur_phase))
+            .or_insert(0);
         let id = ChunkId {
-            node,
-            phase,
+            node: self.cur_node,
+            phase: self.cur_phase,
             ordinal: *ordinal,
         };
         *ordinal += 1;
-        let found_idx = old
-            .get(chunks.len())
+
+        let found_idx = self
+            .old
+            .get(self.chunks.len())
             .filter(|chunk| chunk.id == id)
-            .map(|_| chunks.len())
+            .map(|_| self.chunks.len())
             .or_else(|| {
-                known
+                let old = self.old;
+                self.known
                     .get_or_insert_with(|| {
                         old.iter()
                             .enumerate()
@@ -73,38 +122,51 @@ pub(crate) fn assemble(
                     .copied()
             });
         let matched = found_idx.and_then(|idx| {
-            let old_slice = before?.chunk_items(idx)?;
-            (old_slice == body.as_slice()).then_some(idx)
+            let old_slice = self.before?.chunk_items(idx)?;
+            (old_slice == items.as_slice()).then_some(idx)
         });
-        // The items are the same, so are the revision, bounds and Arc slice.
         let (revision, bounds, cullable, seg) = match matched {
             Some(idx) => {
-                reused += 1;
-                let prev = &old[idx];
-                let seg = if old_aligned {
-                    Arc::clone(&old_segs[idx])
+                self.reused += 1;
+                let prev = &self.old[idx];
+                let seg = if self.old_aligned {
+                    if is_final {
+                        *items = Vec::new();
+                    } else {
+                        items.clear();
+                    }
+                    Arc::clone(&self.old_segs[idx])
+                } else if is_final {
+                    Arc::from(std::mem::take(items))
                 } else {
-                    Arc::from(body)
+                    Arc::from_iter(items.drain(..))
                 };
                 (prev.revision, prev.bounds, prev.cullable, seg)
             }
             None => {
-                rebuilt += 1;
-                let (bounds, cullable) = measure(&body);
-                (next_revision(), bounds, cullable, Arc::from(body))
+                self.rebuilt += 1;
+                let (bounds, cullable) = measure(items);
+                let seg = if is_final {
+                    Arc::from(std::mem::take(items))
+                } else {
+                    Arc::from_iter(items.drain(..))
+                };
+                (next_revision(), bounds, cullable, seg)
             }
         };
-        segments.push(seg);
-        chunks.push(Chunk {
+        if !is_final && items.capacity() > 4096 {
+            items.shrink_to_fit();
+        }
+        self.segments.push(seg);
+        self.chunks.push(Chunk {
             id,
             revision,
             range: from..to,
             bounds,
             cullable,
-            entry: Arc::clone(open),
+            entry: Arc::clone(&self.cur_open),
         });
     }
-    (PaintItems::from_segments(segments), chunks, rebuilt, reused)
 }
 
 /// `before`, with the chunks `changed` names (by place, with the items they have now) made again

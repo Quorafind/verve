@@ -20,6 +20,17 @@ use crate::props::{Clip, Position};
 use crate::transform::Affine2D;
 use crate::tree::BoxTree;
 
+/// Per-scroller clamped offset, scrollable content size, and whether it is a scroll frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ScrollerState {
+    pub offset: [f32; 2],
+    pub content: [f32; 2],
+    pub frame: bool,
+}
+
+/// Sparse scroll offsets and frame flags for scroll containers (`index -> (offset, is_frame)`).
+pub(crate) type ScrollMap = HashMap<u32, ([f32; 2], bool)>;
+
 /// Where every box is on the screen, and how far each scroll container is scrolled.
 pub(crate) struct Placed {
     /// The border box of each box, in viewport coordinates.
@@ -27,20 +38,14 @@ pub(crate) struct Placed {
     /// The border box of each box as the display list has it: in the space of the frames it is
     /// inside, each taken at offset zero.
     pub paint_rect: Vec<Rect>,
-    /// Non-translation 2D affine transform of each box in its scroll frame's space, if any.
-    pub transform: Vec<Option<[f32; 6]>>,
-    /// Whether the box is a frame: a scroll container the display list lets the shell scroll.
-    pub frame: Vec<bool>,
-    /// How far each box is scrolled (`[0, 0]` for one that does not scroll), after clamping.
-    pub offset: Vec<[f32; 2]>,
-    /// The size of the scrolled content of each box.
-    pub content: Vec<[f32; 2]>,
-    /// How far each sticky box is pushed from where its place in the flow puts it (`[0, 0]` for
-    /// the others).
-    pub sticky: Vec<[f32; 2]>,
-    /// Dynamic sticky constraint for boxes whose sticky shift is evaluated on replay via
-    /// [`crate::display_list::PaintItem::PushSticky`] rather than baked into `paint_rect`.
-    pub dynamic_sticky: Vec<Option<StickyItem>>,
+    /// Non-translation 2D affine transform of each box in its scroll frame's space (sparse).
+    pub transforms: HashMap<u32, [f32; 6]>,
+    /// Clamped scroll offset, content extent, and frame flag for each scrolling box (sparse).
+    pub scrollers: HashMap<u32, ScrollerState>,
+    /// Non-zero sticky shifts (sparse; empty when no sticky boxes exist).
+    pub sticky: HashMap<u32, [f32; 2]>,
+    /// Dynamic sticky constraints evaluated on replay via [`crate::display_list::PaintItem::PushSticky`].
+    pub dynamic_sticky: HashMap<u32, StickyItem>,
     /// Whether any sticky box fell back to static baking into `paint_rect`.
     pub has_static_sticky: bool,
 }
@@ -49,6 +54,55 @@ impl Placed {
     /// Whether the box has a scroll offset of its own: a clipping box, or the page.
     pub(crate) fn scrolls(&self, tree: &BoxTree, index: usize) -> bool {
         scrolls(tree, index)
+    }
+
+    #[inline]
+    pub(crate) fn is_frame(&self, index: usize) -> bool {
+        self.scrollers
+            .get(&(index as u32))
+            .is_some_and(|state| state.frame)
+    }
+
+    #[inline]
+    pub(crate) fn offset_of(&self, index: usize) -> [f32; 2] {
+        self.scrollers
+            .get(&(index as u32))
+            .map_or([0.; 2], |state| state.offset)
+    }
+
+    #[inline]
+    pub(crate) fn content_of(&self, index: usize) -> [f32; 2] {
+        self.scrollers
+            .get(&(index as u32))
+            .map_or([0.; 2], |state| state.content)
+    }
+
+    #[inline]
+    pub(crate) fn transform_of(&self, index: usize) -> Option<[f32; 6]> {
+        self.transforms.get(&(index as u32)).copied()
+    }
+
+    #[inline]
+    pub(crate) fn dynamic_sticky_of(&self, index: usize) -> Option<&StickyItem> {
+        self.dynamic_sticky.get(&(index as u32))
+    }
+
+    /// Snapshots per-scroller `(offset, is_frame)` pairs for [`crate::engine::State`].
+    pub(crate) fn scroll_map(&self) -> ScrollMap {
+        self.scrollers
+            .iter()
+            .map(|(&idx, state)| (idx, (state.offset, state.frame)))
+            .collect()
+    }
+
+    /// Whether the set of scroll frames matches `other`.
+    pub(crate) fn same_frames(&self, other: &ScrollMap) -> bool {
+        self.scrollers
+            .iter()
+            .all(|(&idx, state)| state.frame == other.get(&idx).is_some_and(|&(_, frame)| frame))
+            && other.iter().all(|(&idx, &(_, frame))| {
+                !frame || self.scrollers.get(&idx).is_some_and(|state| state.frame)
+            })
     }
 }
 
@@ -95,16 +149,21 @@ impl Scrollers {
     }
 }
 
-/// The scroll offsets in effect, by node, for the scroll containers: `offset` is each box's.
+/// The scroll offsets in effect, by node, for the scroll containers: `offset` is each scroller's.
 pub(crate) fn offsets(
     tree: &BoxTree,
     scrollers: &Scrollers,
-    offset: &[[f32; 2]],
+    scroll_map: &ScrollMap,
 ) -> HashMap<NodeId, [f32; 2]> {
     scrollers
         .boxes
         .iter()
-        .map(|&index| (tree.boxes[index].node, offset[index]))
+        .map(|&index| {
+            let off = scroll_map
+                .get(&(index as u32))
+                .map_or([0.; 2], |&(offset, _)| offset);
+            (tree.boxes[index].node, off)
+        })
         .collect()
 }
 
@@ -114,13 +173,18 @@ pub(crate) fn offsets(
 pub(crate) fn screen_of(
     tree: &BoxTree,
     laid: &Laid,
-    offset: &[[f32; 2]],
+    scroll_map: &ScrollMap,
     index: usize,
 ) -> Option<[f32; 2]> {
     let mut chain = vec![index];
     while let Some(parent) = tree.boxes[*chain.last()?].parent() {
         chain.push(parent);
     }
+    let offset_of = |i: usize| {
+        scroll_map
+            .get(&(i as u32))
+            .map_or([0.; 2], |&(offset, _)| offset)
+    };
     // From the root down, as `place` goes.
     let mut screen = [0.; 2];
     for &at in chain.iter().rev() {
@@ -135,7 +199,7 @@ pub(crate) fn screen_of(
                 let moved = if Some(parent) == tree.html {
                     [0.; 2]
                 } else {
-                    offset[parent]
+                    offset_of(parent)
                 };
                 [
                     screen[0] + origin[0] - p[0] - moved[0],
@@ -144,7 +208,7 @@ pub(crate) fn screen_of(
             }
             None if node.props.position == Position::Fixed => origin,
             None => {
-                let page = tree.html.map_or([0.; 2], |html| offset[html]);
+                let page = tree.html.map_or([0.; 2], offset_of);
                 [origin[0] - page[0], origin[1] - page[1]]
             }
         };
@@ -195,7 +259,7 @@ fn natural_origin(
     tree: &BoxTree,
     laid: &Laid,
     placed: &Placed,
-    screen: &[[f32; 2]],
+    parent_screen: Option<[f32; 2]>,
     index: usize,
 ) -> ([f32; 2], [f32; 2]) {
     let node = &tree.boxes[index];
@@ -203,21 +267,19 @@ fn natural_origin(
     match node.parent() {
         Some(parent) => {
             let p = laid.origin[parent];
+            let ps = parent_screen.unwrap_or([placed.rect[parent].x, placed.rect[parent].y]);
             // The page's scroll is already in where the root element is.
             let moved = if Some(parent) == tree.html {
                 [0.; 2]
             } else {
-                placed.offset[parent]
+                placed.offset_of(parent)
             };
             let rel = [origin[0] - p[0] - moved[0], origin[1] - p[1] - moved[1]];
-            (
-                [screen[parent][0] + rel[0], screen[parent][1] + rel[1]],
-                rel,
-            )
+            ([ps[0] + rel[0], ps[1] + rel[1]], rel)
         }
         None if node.props.position == Position::Fixed => (origin, origin),
         None => {
-            let page = tree.html.map_or([0.; 2], |html| placed.offset[html]);
+            let page = tree.html.map_or([0.; 2], |html| placed.offset_of(html));
             let pos = [origin[0] - page[0], origin[1] - page[1]];
             (pos, pos)
         }
@@ -226,6 +288,7 @@ fn natural_origin(
 
 /// Places the boxes with the scroll offsets `wanted` (by node, clamped to what each box can
 /// scroll to).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn place(
     tree: &BoxTree,
     laid: &Laid,
@@ -233,65 +296,150 @@ pub(crate) fn place(
     wanted: &HashMap<NodeId, [f32; 2]>,
 ) -> Placed {
     let count = tree.boxes.len();
-    let ScrollState {
-        offset,
-        max_offset,
-        content,
-    } = scroll_state(tree, laid, scrollers, wanted);
-    let frame: Vec<bool> = (0..count)
-        .map(|index| is_frame(tree, index, max_offset[index]))
-        .collect();
+    let mut scroller_states = HashMap::with_capacity(scrollers.boxes.len());
+    let mut any_scrolled_frame = false;
+    for &index in &scrollers.boxes {
+        let (offset, most, content) = scroll_of(tree, laid, scrollers, wanted, index);
+        let frame = is_frame(tree, index, most);
+        if frame && offset != [0.; 2] {
+            any_scrolled_frame = true;
+        }
+        scroller_states.insert(
+            index as u32,
+            ScrollerState {
+                offset,
+                content,
+                frame,
+            },
+        );
+    }
     let mut placed = Placed {
         rect: Vec::with_capacity(count),
         paint_rect: Vec::with_capacity(count),
-        transform: Vec::with_capacity(count),
-        frame,
-        offset,
-        content,
-        sticky: Vec::with_capacity(count),
-        dynamic_sticky: Vec::with_capacity(count),
+        transforms: HashMap::new(),
+        scrollers: scroller_states,
+        sticky: HashMap::new(),
+        dynamic_sticky: HashMap::new(),
         has_static_sticky: false,
     };
-    // Dynamic sticky boxes cannot yet wrap `MaskItem` (whose scroll chain is separate); mark any
-    // subtree containing a mask or clip-path shape in a single O(N) bottom-up pass.
-    let mut subtree_has_mask = vec![false; count];
-    for i in (0..count).rev() {
-        let paint = &tree.boxes[i].props.paint;
-        if paint.mask().is_some() || paint.clip_shape().is_some() {
-            subtree_has_mask[i] = true;
+
+    let any_sticky = tree
+        .boxes
+        .iter()
+        .any(|node| node.props.position == Position::Sticky);
+    let any_transform = tree
+        .boxes
+        .iter()
+        .any(|node| node.props.transform().is_some());
+
+    // Fast path for the 99% case: no sticky boxes and no transforms. Avoids allocating all 7
+    // transient per-box vectors (`subtree_has_mask`, `world`, `screen`, `dynamic_shift`, etc.).
+    if !any_sticky && !any_transform {
+        let mut inside: Vec<[f32; 2]> = if any_scrolled_frame {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
+        for index in 0..count {
+            let (at, _) = natural_origin(tree, laid, &placed, None, index);
+            let size = laid.size[index];
+            let within = if any_scrolled_frame {
+                let w = frames_within(tree, &placed, &inside, index);
+                inside.push(w);
+                w
+            } else {
+                [0.; 2]
+            };
+            placed.rect.push(Rect::new(at[0], at[1], size[0], size[1]));
+            placed.paint_rect.push(Rect::new(
+                at[0] + within[0],
+                at[1] + within[1],
+                size[0],
+                size[1],
+            ));
         }
-        if subtree_has_mask[i]
-            && let Some(parent) = tree.boxes[i].parent()
-        {
-            subtree_has_mask[parent] = true;
-        }
+        return placed;
     }
-    let mut inside: Vec<[f32; 2]> = Vec::with_capacity(count);
+
+    // Full path when sticky boxes or CSS transforms are present.
+    let mut subtree_has_mask = if any_sticky {
+        let mut flags = vec![false; count];
+        for i in (0..count).rev() {
+            let paint = &tree.boxes[i].props.paint;
+            if paint.mask().is_some() || paint.clip_shape().is_some() {
+                flags[i] = true;
+            }
+            if flags[i]
+                && let Some(parent) = tree.boxes[i].parent()
+            {
+                flags[parent] = true;
+            }
+        }
+        flags
+    } else {
+        Vec::new()
+    };
+    let mut inside: Vec<[f32; 2]> = if any_scrolled_frame {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
     let mut screen: Vec<[f32; 2]> = Vec::with_capacity(count);
-    let mut world: Vec<Affine2D> = Vec::with_capacity(count);
-    let mut dynamic_shift: Vec<[f32; 2]> = Vec::with_capacity(count);
-    let mut in_dynamic_sticky: Vec<bool> = Vec::with_capacity(count);
-    let mut non_trans_ancestor: Vec<bool> = Vec::with_capacity(count);
+    let mut world: Vec<Affine2D> = if any_transform {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut dynamic_shift: Vec<[f32; 2]> = if any_sticky {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut in_dynamic_sticky: Vec<bool> = if any_sticky {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut non_trans_ancestor: Vec<bool> = if any_transform {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let _ = &mut subtree_has_mask;
     for (index, node) in tree.boxes.iter().enumerate() {
-        let (natural, rel_offset) = natural_origin(tree, laid, &placed, &screen, index);
+        let parent_screen = node.parent().map(|p| screen[p]);
+        let (natural, rel_offset) = natural_origin(tree, laid, &placed, parent_screen, index);
         let mut at = natural;
         let size = laid.size[index];
-        let parent_dyn_shift = node.parent().map_or([0.; 2], |p| dynamic_shift[p]);
-        let parent_in_dyn = node.parent().is_some_and(|p| in_dynamic_sticky[p]);
-        let parent_non_trans = node.parent().is_some_and(|p| non_trans_ancestor[p]);
+        let parent_dyn_shift = if any_sticky {
+            node.parent().map_or([0.; 2], |p| dynamic_shift[p])
+        } else {
+            [0.; 2]
+        };
+        let parent_in_dyn = any_sticky && node.parent().is_some_and(|p| in_dynamic_sticky[p]);
+        let parent_non_trans =
+            any_transform && node.parent().is_some_and(|p| non_trans_ancestor[p]);
         let mut shift = [0.; 2];
-        let mut my_dyn_spec = None;
+        let mut has_dyn_spec = false;
         if node.props.position == Position::Sticky {
             shift = sticky_shift(tree, laid, &placed, &screen, index, natural);
             at = [at[0] + shift[0], at[1] + shift[1]];
-            if !parent_in_dyn && !parent_non_trans && !subtree_has_mask[index] {
-                my_dyn_spec = try_dynamic_sticky(tree, laid, &placed, &screen, index, natural);
+            let my_dyn_spec = if !parent_in_dyn && !parent_non_trans && !subtree_has_mask[index] {
+                try_dynamic_sticky(tree, laid, &placed, &screen, index, natural)
+            } else {
+                None
+            };
+            if shift != [0.; 2] {
+                placed.sticky.insert(index as u32, shift);
             }
-            if my_dyn_spec.is_none() {
+            if let Some(spec) = my_dyn_spec {
+                placed.dynamic_sticky.insert(index as u32, spec);
+                has_dyn_spec = true;
+            } else {
                 placed.has_static_sticky = true;
             }
         }
-        let my_dyn_shift = if my_dyn_spec.is_some() {
+        let my_dyn_shift = if has_dyn_spec {
             [
                 parent_dyn_shift[0] + shift[0],
                 parent_dyn_shift[1] + shift[1],
@@ -299,42 +447,51 @@ pub(crate) fn place(
         } else {
             parent_dyn_shift
         };
-        dynamic_shift.push(my_dyn_shift);
-        in_dynamic_sticky.push(parent_in_dyn || my_dyn_spec.is_some());
-        placed.sticky.push(shift);
-        placed.dynamic_sticky.push(my_dyn_spec);
-        let parent_world = node.parent().map_or(Affine2D::IDENTITY, |p| world[p]);
-        let pre_world =
-            parent_world * Affine2D::translate(rel_offset[0] + shift[0], rel_offset[1] + shift[1]);
-        let local_affine = node
-            .props
-            .transform()
-            .map(|t| t.resolve_affine(size[0], size[1]))
-            .unwrap_or(Affine2D::IDENTITY);
-        let box_world = pre_world * local_affine;
-        world.push(box_world);
-        let within = frames_within(tree, &placed, &inside, index);
-        inside.push(within);
-        let pure_trans = local_affine.is_pure_translation();
-        non_trans_ancestor.push(parent_non_trans || !pure_trans);
-        if pure_trans {
-            at = [at[0] + local_affine.m[4], at[1] + local_affine.m[5]];
-            placed.transform.push(None);
-        } else {
-            let paint_origin = [
-                at[0] + within[0] - my_dyn_shift[0],
-                at[1] + within[1] - my_dyn_shift[1],
-            ];
-            placed.transform.push(Some(
-                local_affine.around(paint_origin[0], paint_origin[1]).m,
-            ));
+        if any_sticky {
+            dynamic_shift.push(my_dyn_shift);
+            in_dynamic_sticky.push(parent_in_dyn || has_dyn_spec);
         }
-        screen.push(at);
-        let visual_rect = if box_world.is_pure_translation() {
-            Rect::new(box_world.m[4], box_world.m[5], size[0], size[1])
+        let within = if any_scrolled_frame {
+            let w = frames_within(tree, &placed, &inside, index);
+            inside.push(w);
+            w
         } else {
-            box_world.map_rect(Rect::new(0., 0., size[0], size[1]))
+            [0.; 2]
         };
+        let visual_rect = if any_transform {
+            let parent_world = node.parent().map_or(Affine2D::IDENTITY, |p| world[p]);
+            let pre_world = parent_world
+                * Affine2D::translate(rel_offset[0] + shift[0], rel_offset[1] + shift[1]);
+            let local_affine = node
+                .props
+                .transform()
+                .map(|t| t.resolve_affine(size[0], size[1]))
+                .unwrap_or(Affine2D::IDENTITY);
+            let box_world = pre_world * local_affine;
+            world.push(box_world);
+            let pure_trans = local_affine.is_pure_translation();
+            non_trans_ancestor.push(parent_non_trans || !pure_trans);
+            if pure_trans {
+                at = [at[0] + local_affine.m[4], at[1] + local_affine.m[5]];
+            } else {
+                let paint_origin = [
+                    at[0] + within[0] - my_dyn_shift[0],
+                    at[1] + within[1] - my_dyn_shift[1],
+                ];
+                placed.transforms.insert(
+                    index as u32,
+                    local_affine.around(paint_origin[0], paint_origin[1]).m,
+                );
+            }
+            if box_world.is_pure_translation() {
+                Rect::new(box_world.m[4], box_world.m[5], size[0], size[1])
+            } else {
+                box_world.map_rect(Rect::new(0., 0., size[0], size[1]))
+            }
+        } else {
+            Rect::new(at[0], at[1], size[0], size[1])
+        };
+        screen.push(at);
         placed.rect.push(visual_rect);
         placed.paint_rect.push(Rect::new(
             at[0] + within[0] - my_dyn_shift[0],
@@ -344,31 +501,6 @@ pub(crate) fn place(
         ));
     }
     placed
-}
-
-/// How far each scroll container is scrolled (the wanted offset clamped to what it can reach), how
-/// far it can scroll, and how big its content is.
-fn scroll_state(
-    tree: &BoxTree,
-    laid: &Laid,
-    scrollers: &Scrollers,
-    wanted: &HashMap<NodeId, [f32; 2]>,
-) -> ScrollState {
-    let count = tree.boxes.len();
-    let (mut offset, mut max_offset, mut content) = (
-        vec![[0.; 2]; count],
-        vec![[0.; 2]; count],
-        vec![[0.; 2]; count],
-    );
-    for &index in &scrollers.boxes {
-        (offset[index], max_offset[index], content[index]) =
-            scroll_of(tree, laid, scrollers, wanted, index);
-    }
-    ScrollState {
-        offset,
-        max_offset,
-        content,
-    }
 }
 
 /// Clamps a wanted scroll offset `[x, y]` for box `index` to its valid scrollable range.
@@ -421,13 +553,6 @@ fn scroll_of(
     clamp_scroll_offset(tree, laid, scrollers, index, wants)
 }
 
-/// Per box: how far it is scrolled, how far it can scroll, and how big its content is.
-struct ScrollState {
-    offset: Vec<[f32; 2]>,
-    max_offset: Vec<[f32; 2]>,
-    content: Vec<[f32; 2]>,
-}
-
 /// Whether a box is a frame: a container with `overflow: auto` or `scroll` that has something to
 /// scroll to (or always shows its scrollbar), or the page unless the root element clips it.
 fn is_frame(tree: &BoxTree, index: usize, most: [f32; 2]) -> bool {
@@ -457,11 +582,9 @@ fn frames_within(tree: &BoxTree, placed: &Placed, inside: &[[f32; 2]], index: us
             None => return [0.; 2],
         },
     };
-    if placed.frame[frame] {
-        [
-            base[0] + placed.offset[frame][0],
-            base[1] + placed.offset[frame][1],
-        ]
+    if placed.is_frame(frame) {
+        let off = placed.offset_of(frame);
+        [base[0] + off[0], base[1] + off[1]]
     } else {
         base
     }
@@ -501,7 +624,7 @@ fn sticky_shift(
     let scrolled = if Some(parent) == tree.html {
         [0.; 2]
     } else {
-        placed.offset[parent]
+        placed.offset_of(parent)
     };
     let start = [
         screen[parent][0] + bl + pl - scrolled[0],
@@ -509,10 +632,8 @@ fn sticky_shift(
     ];
     // What the parent holds: all of its scrollable content when it scrolls, else its content box.
     let span = if placed.scrolls(tree, parent) && Some(parent) != tree.html {
-        [
-            placed.content[parent][0] - pl - pr,
-            placed.content[parent][1] - pt - pb,
-        ]
+        let parent_content = placed.content_of(parent);
+        [parent_content[0] - pl - pr, parent_content[1] - pt - pb]
     } else {
         [outer[0] - bl - br - pl - pr, outer[1] - bt - bb - pt - pb]
     };
@@ -546,7 +667,7 @@ fn try_dynamic_sticky(
     natural: [f32; 2],
 ) -> Option<StickyItem> {
     let html = tree.html?;
-    if !placed.frame[html] {
+    if !placed.is_frame(html) {
         return None;
     }
     let parent = tree.boxes[index].parent()?;
@@ -586,7 +707,7 @@ fn try_dynamic_sticky(
     let start = [screen[parent][0] + bl + pl, screen[parent][1] + bt + pt];
     let span = [outer[0] - bl - br - pl - pr, outer[1] - bt - bb - pt - pb];
     let size = laid.size[index];
-    let html_scroll = placed.offset[html];
+    let html_scroll = placed.offset_of(html);
     let lim_x = [start[0], start[0] + span[0].max(0.)];
     let lim_y = [start[1], start[1] + span[1].max(0.)];
     Some(StickyItem {
@@ -662,7 +783,7 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
         let (rect, radii) = clip.clip_rect(placed.paint_rect[index]);
         list.push(Around::Clip(rect, radii));
     }
-    if let Some(spec) = &placed.dynamic_sticky[index] {
+    if let Some(spec) = placed.dynamic_sticky_of(index) {
         list.push(Around::Sticky(Box::new(spec.clone())));
     }
     let mut root = index;
@@ -673,11 +794,11 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
         let node = &tree.boxes[ancestor];
         if Some(ancestor) == tree.html {
             reached_page = true;
-            if placed.frame[ancestor] {
+            if placed.is_frame(ancestor) {
                 list.push(Around::Scroll(node.node));
             }
         } else if node.props.clips() {
-            if placed.frame[ancestor] {
+            if placed.is_frame(ancestor) {
                 list.push(Around::Scroll(node.node));
             }
             let (inner, radii) = padding_box(tree, laid, placed.paint_rect[ancestor], ancestor);
@@ -687,7 +808,7 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
             let (rect, radii) = clip.clip_rect(placed.paint_rect[ancestor]);
             list.push(Around::Clip(rect, radii));
         }
-        if let Some(spec) = &placed.dynamic_sticky[ancestor] {
+        if let Some(spec) = placed.dynamic_sticky_of(ancestor) {
             list.push(Around::Sticky(Box::new(spec.clone())));
         }
         at = node.parent();
@@ -696,7 +817,7 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
     if !reached_page
         && Some(index) != tree.html
         && !fixed_to_viewport
-        && let Some(html) = tree.html.filter(|html| placed.frame[*html])
+        && let Some(html) = tree.html.filter(|html| placed.is_frame(*html))
     {
         list.push(Around::Scroll(tree.boxes[html].node));
     }

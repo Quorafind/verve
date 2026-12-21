@@ -417,33 +417,80 @@ pub(crate) enum RoomFit {
     ShrinkBoth,
 }
 
-/// An inline formatting context.
+/// Compact probe-width size cache (16 bytes): avoids heap allocation when an IFC is measured at
+/// 0 or 1 width during layout, spilling to a boxed `HashMap` only on multi-width probes.
+enum SizeCache {
+    Empty,
+    One(u32, [f32; 2]),
+    // Boxed deliberately to keep `SizeCache` at 16 bytes (and `Ifc <= 144` bytes) for the 95%+
+    // `Empty`/`One` cases rather than inlining a 48-byte `HashMap`.
+    #[allow(clippy::box_collection)]
+    Many(Box<HashMap<u32, [f32; 2]>>),
+}
+
+impl SizeCache {
+    #[inline]
+    fn get(&self, key: u32) -> Option<[f32; 2]> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, size) => (*k == key).then_some(*size),
+            Self::Many(map) => map.get(&key).copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, size: [f32; 2]) {
+        match self {
+            Self::Empty => *self = Self::One(key, size),
+            Self::One(k, prev) if *k == key => *prev = size,
+            Self::One(prev_k, prev_s) => {
+                let mut map = HashMap::new();
+                map.insert(*prev_k, *prev_s);
+                map.insert(key, size);
+                *self = Self::Many(Box::new(map));
+            }
+            Self::Many(map) => {
+                if map.len() >= 64 {
+                    map.clear();
+                }
+                map.insert(key, size);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+}
+
+/// An inline formatting context (<= 144 bytes).
 pub(crate) struct Ifc {
     pub node: NodeId,
     /// Index of the box in `BoxTree::boxes` that owns this formatting context.
-    pub(crate) box_index: usize,
+    pub(crate) box_index: u32,
     pub root: Arc<TextStyle>,
-    pub items: Vec<Item>,
-    pub texts: Vec<TextItem>,
-    pub spans: Vec<Span>,
-    pub atoms: Vec<Atom>,
+    pub items: Box<[Item]>,
+    pub texts: Box<[TextItem]>,
+    pub spans: Box<[Span]>,
+    pub atoms: Box<[Atom]>,
     /// The block clips its overflow, so `text-overflow` and `-webkit-line-clamp` apply.
     pub clips: bool,
     /// The block is `display: -webkit-box`.
     pub webkit_box: bool,
-    pub measurer: Arc<dyn TextMeasurer>,
     /// Flattened line-breaking chunks, built on demand and dropped after layout settles.
-    chunks: Option<ChunkPool>,
-    /// The content size of a form control, which it measures as whatever its text is.
-    pub(crate) intrinsic: [Option<f32>; 2],
-    /// The width and height of the lines at each content width measured, by the width's bits.
-    /// Taffy asks for many widths while it sizes columns and tracks, and wants only the size.
-    sizes: HashMap<u32, [f32; 2]>,
+    chunks: Option<Box<ChunkPool>>,
+    /// The content size of a form control (`f32::NAN` encodes `None`), which it measures as
+    /// whatever its text is.
+    intrinsic: [f32; 2],
+    /// Probe-width size cache (inline for 0-1 widths, boxed map for >1 widths).
+    sizes: SizeCache,
     /// The lines last laid out in full, with their glyphs, and the bits of the width they were
     /// laid out at: the block's own, which the box tree keeps.
     laid: Option<(u32, Arc<InlineLayout>)>,
-    min: Option<f32>,
-    max: Option<f32>,
+    /// Cached min-content / max-content widths (`f32::NAN` when uncomputed).
+    min: f32,
+    max: f32,
 }
 
 /// What an [`Ifc`] is made from.
@@ -459,43 +506,56 @@ pub(crate) struct Parts {
 }
 
 impl Ifc {
-    pub(crate) fn new(measurer: Arc<dyn TextMeasurer>, parts: Parts) -> Self {
+    pub(crate) fn new(parts: Parts) -> Self {
         Self {
             node: parts.node,
             box_index: 0,
             root: parts.root,
-            items: parts.items,
-            texts: parts.texts,
-            spans: parts.spans,
-            atoms: parts.atoms,
+            items: parts.items.into_boxed_slice(),
+            texts: parts.texts.into_boxed_slice(),
+            spans: parts.spans.into_boxed_slice(),
+            atoms: parts.atoms.into_boxed_slice(),
             clips: parts.clips,
             webkit_box: parts.webkit_box,
-            measurer,
             chunks: None,
-            intrinsic: [None; 2],
-            sizes: HashMap::new(),
+            intrinsic: [f32::NAN; 2],
+            sizes: SizeCache::Empty,
             laid: None,
-            min: None,
-            max: None,
+            min: f32::NAN,
+            max: f32::NAN,
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_intrinsic(&mut self, intrinsic: [Option<f32>; 2]) {
+        self.intrinsic = [
+            intrinsic[0].unwrap_or(f32::NAN),
+            intrinsic[1].unwrap_or(f32::NAN),
+        ];
+    }
+
+    #[inline]
+    fn intrinsic_at(&self, axis: usize) -> Option<f32> {
+        let value = self.intrinsic[axis];
+        (!value.is_nan()).then_some(value)
     }
 
     /// Builds [`Self::chunks`] on demand if it has not been built yet or was dropped after layout.
     fn ensure_chunks(&mut self) {
         if self.chunks.is_none() {
-            self.chunks = Some(chunks::build(
+            self.chunks = Some(Box::new(chunks::build(
                 &self.items,
                 &self.texts,
                 &self.spans,
                 &self.root,
-            ));
+            )));
         }
     }
 
     /// Returns the built [`ChunkPool`]. Callers must ensure [`Self::ensure_chunks`] was invoked.
     pub(super) fn chunks(&self) -> &ChunkPool {
         self.chunks
-            .as_ref()
+            .as_deref()
             .expect("ensure_chunks called before reading chunks")
     }
 
@@ -503,20 +563,20 @@ impl Ifc {
     /// If the IFC is later re-measured or re-laid out, chunks are rebuilt on demand.
     pub(crate) fn compact_after_layout(&mut self) {
         self.chunks = None;
-        self.sizes = HashMap::new();
+        self.sizes.clear();
     }
 
     /// Where the baseline of a control with no text is: its text's, were it centred in the
     /// control's height. `None` for a box that is not a control.
     pub(crate) fn empty_baseline(&self) -> Option<f32> {
-        let height = self.intrinsic[1]?;
+        let height = self.intrinsic_at(1)?;
         let metrics = self.root.metrics;
         let content = metrics.ascent + metrics.descent;
         Some((height - content) / 2. + metrics.ascent)
     }
 
     /// The lines at a content width of `width`; `f32::INFINITY` lays out without wrapping.
-    pub(crate) fn layout(&mut self, width: f32) -> Arc<InlineLayout> {
+    pub(crate) fn layout(&mut self, width: f32, measurer: &dyn TextMeasurer) -> Arc<InlineLayout> {
         let key = width.to_bits();
         if let Some((at, found)) = &self.laid
             && *at == key
@@ -524,8 +584,8 @@ impl Ifc {
             return found.clone();
         }
         self.ensure_chunks();
-        let made = Arc::new(super::lines::build(self, width, true));
-        self.note_size(key, &made);
+        let made = Arc::new(super::lines::build(self, measurer, width, true));
+        self.sizes.insert(key, [made.width, made.height]);
         self.laid = Some((key, made.clone()));
         made
     }
@@ -533,43 +593,36 @@ impl Ifc {
     /// How wide and high the lines are at a content width of `width`. Only the lines laid out
     /// last keep their glyphs: on a long page the ones of every width a table tried took
     /// several times what the page shows.
-    fn size(&mut self, width: f32) -> [f32; 2] {
+    fn size(&mut self, width: f32, measurer: &dyn TextMeasurer) -> [f32; 2] {
         let key = width.to_bits();
-        if let Some(found) = self.sizes.get(&key) {
-            return *found;
+        if let Some(found) = self.sizes.get(key) {
+            return found;
         }
         self.ensure_chunks();
-        let made = super::lines::build(self, width, false);
-        self.note_size(key, &made)
-    }
-
-    fn note_size(&mut self, key: u32, made: &InlineLayout) -> [f32; 2] {
-        if self.sizes.len() >= 64 {
-            self.sizes.clear();
-        }
+        let made = super::lines::build(self, measurer, width, false);
         let size = [made.width, made.height];
         self.sizes.insert(key, size);
         size
     }
 
     /// The width of the longest line when nothing wraps but forced breaks.
-    pub(crate) fn max_content(&mut self) -> f32 {
-        if let Some(width) = self.max {
-            return width;
+    pub(crate) fn max_content(&mut self, measurer: &dyn TextMeasurer) -> f32 {
+        if !self.max.is_nan() {
+            return self.max;
         }
-        let width = self.size(f32::INFINITY)[0];
-        self.max = Some(width);
+        let width = self.size(f32::INFINITY, measurer)[0];
+        self.max = width;
         width
     }
 
     /// The width of the longest thing that cannot be broken.
     pub(crate) fn min_content(&mut self) -> f32 {
-        if let Some(width) = self.min {
-            return width;
+        if !self.min.is_nan() {
+            return self.min;
         }
         self.ensure_chunks();
         let width = super::lines::min_content(self);
-        self.min = Some(width);
+        self.min = width;
         width
     }
 
@@ -587,8 +640,8 @@ impl Ifc {
         }
         self.sizes.clear();
         self.laid = None;
-        self.min = None;
-        self.max = None;
+        self.min = f32::NAN;
+        self.max = f32::NAN;
         true
     }
 
@@ -600,8 +653,9 @@ impl Ifc {
         known: Size<Option<f32>>,
         available: Size<AvailableSpace>,
         fit: RoomFit,
+        measurer: &dyn TextMeasurer,
     ) -> Size<f32> {
-        let (width, layout_width) = match known.width.or(self.intrinsic[0]) {
+        let (width, layout_width) = match known.width.or_else(|| self.intrinsic_at(0)) {
             Some(width) => (width, width),
             None => match available.width {
                 AvailableSpace::MinContent => {
@@ -609,7 +663,7 @@ impl Ifc {
                     (width, width)
                 }
                 AvailableSpace::MaxContent => {
-                    let width = self.max_content();
+                    let width = self.max_content(measurer);
                     (width, width)
                 }
                 // A box that fills the room takes all of it, even when a word is wider (it breaks
@@ -618,21 +672,24 @@ impl Ifc {
                 AvailableSpace::Definite(room) => match fit {
                     RoomFit::Fill => (room, room),
                     RoomFit::ShrinkWidthWrapRoom => {
-                        let width = self.max_content().min(room).max(self.min_content());
+                        let width = self.max_content(measurer).min(room).max(self.min_content());
                         (width, room)
                     }
                     RoomFit::ShrinkBoth => {
-                        let width = self.max_content().min(room).max(self.min_content());
+                        let width = self.max_content(measurer).min(room).max(self.min_content());
                         (width, width)
                     }
                 },
             },
         };
-        let height = known.height.or(self.intrinsic[1]).unwrap_or_else(|| {
-            // A line box wider than the room is still laid out as wide as it is: only an
-            // unbounded width makes the lines not wrap.
-            self.size(layout_width)[1]
-        });
+        let height = known
+            .height
+            .or_else(|| self.intrinsic_at(1))
+            .unwrap_or_else(|| {
+                // A line box wider than the room is still laid out as wide as it is: only an
+                // unbounded width makes the lines not wrap.
+                self.size(layout_width, measurer)[1]
+            });
         Size { width, height }
     }
 }
@@ -813,5 +870,15 @@ mod tests {
         assert!(std::mem::size_of::<Item>() <= 8);
         assert!(std::mem::size_of::<super::chunks::Piece>() <= 16);
         assert!(std::mem::size_of::<Span>() <= 40);
+        assert!(
+            std::mem::size_of::<Ifc>() <= 144,
+            "Ifc grew to {} bytes",
+            std::mem::size_of::<Ifc>()
+        );
+        assert!(
+            std::mem::size_of::<TextStyle>() <= 128,
+            "TextStyle grew to {} bytes",
+            std::mem::size_of::<TextStyle>()
+        );
     }
 }

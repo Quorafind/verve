@@ -15,6 +15,7 @@ use verve_dom::Rect;
 
 use crate::inline::Ifc;
 use crate::layout_tree::LayoutTree;
+use crate::measure::TextMeasurer;
 use crate::props::{
     AnchorSide, Display, Follow, IntrinsicSize, Position, VerticalPadding, default_svg_box,
 };
@@ -52,7 +53,7 @@ impl Laid {
 
 /// Lays the tree out, puts right what taffy gets wrong (a percentage `padding-top`), places the
 /// boxes that follow a ghost where it stood, and reads the result.
-pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
+pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
     let features = tree.features;
     if features.has(TreeFeatures::SUBGRID) {
         let _ = resolve_subgrids(tree);
@@ -60,7 +61,7 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
     if features.has(TreeFeatures::INTRINSIC_HEIGHT) {
         resolve_intrinsic_height_alignment(tree);
     }
-    tree.compute();
+    tree.compute(measurer);
     let count = tree.boxes.len();
     let mut laid = Laid {
         origin: Vec::with_capacity(count),
@@ -71,45 +72,45 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
     };
     read_into(tree, &mut laid);
     if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, &laid) {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::PERCENT_PADDING) && resolve_percent_padding(tree, &laid) {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
-    if features.has(TreeFeatures::INTRINSIC_WIDTH) && size_intrinsic_widths(tree, &laid) {
-        tree.compute();
+    if features.has(TreeFeatures::INTRINSIC_WIDTH) && size_intrinsic_widths(tree, &laid, measurer) {
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::OUT_OF_FLOW)
         && features.has(TreeFeatures::ROW_FLEX_AUTO_W)
-        && size_shrink_to_fit_flex(tree, &laid)
+        && size_shrink_to_fit_flex(tree, &laid, measurer)
     {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::ANCHOR)
         && features.has(TreeFeatures::OUT_OF_FLOW)
         && resolve_anchor_positions(tree, &laid)
     {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, &laid) {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::FOLLOW) && scale_ratio_heights(tree, &laid) {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::GHOSTS) && follow_ghosts(tree, &laid) {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if tree.floats && !tree.skip_float_dirty && hoist_floats(tree, &laid) {
-        tree.compute();
+        tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     laid
@@ -233,7 +234,7 @@ fn read_into(tree: &BoxTree, laid: &mut Laid) {
             laid.extent.push([0.; 2]);
             continue;
         };
-        let at = match (tree.atom_at[index], node.parent()) {
+        let at = match (tree.atom_at.get(&(index as u32)).copied(), node.parent()) {
             // An atomic inline is where its line put it, in the content box of its block, moved
             // by its `left`/`top` when it is relative (taffy laid it out alone, so it did not).
             (Some(inside), Some(parent)) => {
@@ -494,7 +495,7 @@ fn resolve_intrinsic_height_alignment(tree: &mut BoxTree) {
 
 /// Resolves CSS Sizing Level 3 intrinsic width keywords (`min-content`, `max-content`,
 /// `fit-content`) bottom-up so nested intrinsic-width boxes measure accurately.
-fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid) -> bool {
+fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextMeasurer) -> bool {
     let targets: Vec<usize> = (0..tree.boxes.len())
         .rev()
         .filter(|&i| tree.boxes[i].props.intrinsic_width.is_some())
@@ -504,7 +505,7 @@ fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid) -> bool {
     }
     let mut changed = false;
     for index in targets {
-        let Some(target) = measure_intrinsic_width(tree, laid, index) else {
+        let Some(target) = measure_intrinsic_width(tree, laid, index, measurer) else {
             continue;
         };
         let taffy_node = tree.boxes[index].taffy;
@@ -518,7 +519,12 @@ fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid) -> bool {
     changed
 }
 
-fn measure_intrinsic_width(tree: &mut BoxTree, laid: &Laid, index: usize) -> Option<f32> {
+fn measure_intrinsic_width(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    index: usize,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
     let kind = tree.boxes[index].props.intrinsic_width?;
     let taffy_node = tree.boxes[index].taffy;
     let current = tree.taffy.style(taffy_node).ok()?.clone();
@@ -548,7 +554,7 @@ fn measure_intrinsic_width(tree: &mut BoxTree, laid: &Laid, index: usize) -> Opt
     let [_, pr, _, pl] = laid.padding[index];
     let around_h = bl + br + pl + pr;
     let measure_at = |tree: &mut BoxTree, space: taffy::AvailableSpace| -> f32 {
-        tree.layout_alone(index, space);
+        tree.layout_alone(index, space, measurer);
         tree.taffy.layout(taffy_node).map_or(around_h, |l| {
             let measured_around = l.border.left + l.border.right + l.padding.left + l.padding.right;
             (l.size.width - measured_around).max(0.) + around_h
@@ -639,7 +645,7 @@ fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
 /// collapsing shrink-to-fit out-of-flow menus/popovers whose row flex items use `flex: 1 0 0`.
 /// Re-measure such shrink-to-fit out-of-flow containers under `MinContent`/`MaxContent` (where
 /// taffy runs §9.9.1) and apply the CSS 2.1 §10.3.7 shrink-to-fit width.
-fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
+fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextMeasurer) -> bool {
     let roots = shrink_to_fit_flex_roots(tree);
     if roots.is_empty() {
         return false;
@@ -659,9 +665,9 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
             + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
         let avail = (cb_w - left_in - right_in - margin_h).max(0.);
 
-        tree.layout_alone(root, taffy::AvailableSpace::MinContent);
+        tree.layout_alone(root, taffy::AvailableSpace::MinContent, measurer);
         let min_w = tree.border_width(taffy_node);
-        tree.layout_alone(root, taffy::AvailableSpace::MaxContent);
+        tree.layout_alone(root, taffy::AvailableSpace::MaxContent, measurer);
         let max_w = tree.border_width(taffy_node);
         let mut fit = max_w.min(avail).max(min_w);
 

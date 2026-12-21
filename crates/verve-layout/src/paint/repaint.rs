@@ -90,7 +90,7 @@ fn pictured(items: &[PaintItem]) -> bool {
         | PaintItem::BorderImage(_)
         | PaintItem::PushTextClip { .. } => true,
         PaintItem::Box(item) => item
-            .background
+            .extra_fills()
             .iter()
             .any(|fill| matches!(fill, Fill::Raster(_) | Fill::Picture { .. })),
         PaintItem::PushMask(mask) => mask.layers.iter().any(|layer| {
@@ -143,7 +143,7 @@ pub(crate) fn repaint(
             && painter.outlines.is_empty()
             && painter.rasters.is_empty()
             && painter.vectors.is_empty()
-            && painter.marks.is_empty()
+            && !painter.saw_mark
             && painter.open == *next.entry
             && !painter.items.is_empty()
             && !pictured(&painter.items);
@@ -189,7 +189,7 @@ impl Painter<'_> {
         let items = std::mem::take(&mut self.items);
         let alone = self.rasters.is_empty()
             && self.vectors.is_empty()
-            && self.marks.is_empty()
+            && !self.saw_mark
             && self.outlines.is_empty()
             && !pictured(&items);
         match found {

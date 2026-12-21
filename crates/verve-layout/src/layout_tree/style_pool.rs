@@ -141,6 +141,7 @@ impl Hasher for FnvHasher {
 /// Computes a deterministic hash covering every field of [`taffy::Style`].
 ///
 /// Destructures `Style` exhaustively so upgrading `taffy` cannot silently omit a field.
+#[allow(clippy::too_many_lines)]
 fn hash_style(style: &Style) -> u64 {
     let Style {
         dummy: _,

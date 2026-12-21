@@ -28,16 +28,12 @@ fn mask_page(layers: Vec<verve_layout::MaskLayer>) -> DisplayList {
             layers,
             clip_shape: None,
         })),
-        PaintItem::Box(Box::new(verve_layout::BoxItem {
-            node: 1,
-            bounds: Rect::new(0., 0., 40., 10.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![ListFill::Color([0., 0., 0., 1.])],
-            background_blend: Vec::new(),
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })),
+        PaintItem::Box(Box::new(verve_layout::BoxItem::solid(
+            1,
+            Rect::new(0., 0., 40., 10.),
+            [0.; 4],
+            [0., 0., 0., 1.],
+        ))),
         PaintItem::PopMask,
     ])
 }
@@ -184,24 +180,26 @@ fn background_tiles_are_painted_where_they_are_and_not_over_the_gaps() {
     // A 1x1 green picture as 5x5 tiles every 10px, 2x2 of them, in a 20x20 area.
     let key = ImageKey(7);
     let table = table_of(key, 1, &[0, 255, 0, 255]);
-    let page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 1,
-        bounds: Rect::new(0., 0., 20., 20.),
-        radii: [0.; 4],
-        radii_y: None,
-        background: vec![ListFill::Picture {
-            image: key,
-            area: Rect::new(0., 0., 20., 20.),
-            tile: Rect::new(0., 0., 5., 5.),
-            step: [10., 10.],
-            count: [2, 2],
-            frame: 0,
-            fixed: false,
-        }],
-        background_blend: Vec::new(),
-        border: Border::NONE,
-        shadows: Vec::new(),
-    }))]);
+    let page = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            1,
+            Rect::new(0., 0., 20., 20.),
+            [0.; 4],
+            None,
+            vec![ListFill::Picture {
+                image: key,
+                area: Rect::new(0., 0., 20., 20.),
+                tile: Rect::new(0., 0., 5., 5.),
+                step: [10., 10.],
+                count: [2, 2],
+                frame: 0,
+                fixed: false,
+            }],
+            Vec::new(),
+            Border::NONE,
+            Vec::new(),
+        ),
+    ))]);
     let picture = render_with(&page, &table, (20, 20), Some([1.; 4]), &|_| None).unwrap();
     for (x, y) in [(2, 2), (12, 2), (2, 12), (12, 12)] {
         assert_eq!(pixel(&picture, x, y), [0, 255, 0, 255], "tile at {x},{y}");
@@ -221,16 +219,18 @@ fn a_box_with_a_border_is_drawn_where_the_list_says() {
     border.widths = [2.; 4];
     border.colors = [[0., 0., 1., 1.]; 4];
     border.styles = [BorderLine::Solid; 4];
-    let page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 1,
-        bounds: Rect::new(10., 10., 30., 20.),
-        radii: [0.; 4],
-        radii_y: None,
-        background: vec![ListFill::Color([1., 0., 0., 1.])],
-        background_blend: Vec::new(),
-        border,
-        shadows: Vec::new(),
-    }))]);
+    let page = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            1,
+            Rect::new(10., 10., 30., 20.),
+            [0.; 4],
+            None,
+            vec![ListFill::Color([1., 0., 0., 1.])],
+            Vec::new(),
+            border,
+            Vec::new(),
+        ),
+    ))]);
     let picture = render(&page, (60, 40), Some([1.; 4]), &|_| None).unwrap();
     assert_eq!(pixel(&picture, 5, 5), [255, 255, 255, 255]);
     assert_eq!(pixel(&picture, 11, 20), [0, 0, 255, 255]);
@@ -247,16 +247,12 @@ fn a_clip_keeps_a_scrolled_box_inside_its_container() {
             radii: [0.; 4],
         },
         PaintItem::PushScroll { node: 9 },
-        PaintItem::Box(Box::new(verve_layout::BoxItem {
-            node: 2,
-            bounds: Rect::new(0., 30., 40., 40.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![ListFill::Color([0., 0., 0., 1.])],
-            background_blend: Vec::new(),
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })),
+        PaintItem::Box(Box::new(verve_layout::BoxItem::solid(
+            2,
+            Rect::new(0., 30., 40., 40.),
+            [0.; 4],
+            [0., 0., 0., 1.],
+        ))),
         PaintItem::PopScroll,
         PaintItem::PopClip,
         PaintItem::Scroller {
@@ -350,16 +346,9 @@ fn a_video_frame_is_drawn_from_video_table_without_changing_the_list() {
 }
 
 fn simple_box(bounds: Rect, color: [f32; 4]) -> PaintItem {
-    PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 1,
-        bounds,
-        radii: [0.; 4],
-        radii_y: None,
-        background: vec![ListFill::Color(color)],
-        background_blend: Vec::new(),
-        border: Border::NONE,
-        shadows: Vec::new(),
-    }))
+    PaintItem::Box(Box::new(verve_layout::BoxItem::solid(
+        1, bounds, [0.; 4], color,
+    )))
 }
 
 #[test]
@@ -412,16 +401,18 @@ fn styled_border_renders_css_triangle_dotted_and_groove() {
         BorderLine::None,
         BorderLine::Solid,
     ];
-    let tri_page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 1,
-        bounds: Rect::new(0., 0., 40., 20.),
-        radii: [0.; 4],
-        radii_y: None,
-        background: Vec::new(),
-        background_blend: Vec::new(),
-        border: tri,
-        shadows: Vec::new(),
-    }))]);
+    let tri_page = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            1,
+            Rect::new(0., 0., 40., 20.),
+            [0.; 4],
+            None,
+            Vec::new(),
+            Vec::new(),
+            tri,
+            Vec::new(),
+        ),
+    ))]);
     let tri_pic = render(&tri_page, (40, 20), None, &|_| None).expect("triangle");
     assert_eq!(pixel(&tri_pic, 20, 5), [255, 0, 0, 255]);
     assert_eq!(pixel(&tri_pic, 2, 15)[3], 0);
@@ -432,16 +423,18 @@ fn styled_border_renders_css_triangle_dotted_and_groove() {
     dotted.widths = [4.; 4];
     dotted.colors = [[0., 0., 0., 1.]; 4];
     dotted.styles = [BorderLine::Dotted; 4];
-    let dot_page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 2,
-        bounds: Rect::new(0., 0., 60., 20.),
-        radii: [0.; 4],
-        radii_y: None,
-        background: Vec::new(),
-        background_blend: Vec::new(),
-        border: dotted,
-        shadows: Vec::new(),
-    }))]);
+    let dot_page = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            2,
+            Rect::new(0., 0., 60., 20.),
+            [0.; 4],
+            None,
+            Vec::new(),
+            Vec::new(),
+            dotted,
+            Vec::new(),
+        ),
+    ))]);
     let dot_pic = render(&dot_page, (60, 20), None, &|_| None).expect("dotted");
     let lit = (4..56).filter(|&x| pixel(&dot_pic, x, 2)[3] > 128).count();
     let gaps = (4..56).filter(|&x| pixel(&dot_pic, x, 2)[3] < 32).count();
@@ -455,16 +448,18 @@ fn styled_border_renders_css_triangle_dotted_and_groove() {
     groove.widths = [8.; 4];
     groove.colors = [[0.5, 0.5, 0.5, 1.]; 4];
     groove.styles = [BorderLine::Groove; 4];
-    let gr_page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 3,
-        bounds: Rect::new(0., 0., 40., 40.),
-        radii: [0.; 4],
-        radii_y: None,
-        background: Vec::new(),
-        background_blend: Vec::new(),
-        border: groove,
-        shadows: Vec::new(),
-    }))]);
+    let gr_page = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            3,
+            Rect::new(0., 0., 40., 40.),
+            [0.; 4],
+            None,
+            Vec::new(),
+            Vec::new(),
+            groove,
+            Vec::new(),
+        ),
+    ))]);
     let gr_pic = render(&gr_page, (40, 40), None, &|_| None).expect("groove");
     assert!(pixel(&gr_pic, 20, 1)[0] < pixel(&gr_pic, 20, 6)[0]);
 }
@@ -521,16 +516,18 @@ fn translucent_box_outer_shadow_punches_out_interior() {
         color: [0., 0., 0., 1.],
         inset: false,
     };
-    let page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 1,
-        bounds: Rect::new(15., 15., 20., 20.),
-        radii: [0.; 4],
-        radii_y: None,
-        background: Vec::new(),
-        background_blend: Vec::new(),
-        border: Border::NONE,
-        shadows: vec![shadow],
-    }))]);
+    let page = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            1,
+            Rect::new(15., 15., 20., 20.),
+            [0.; 4],
+            None,
+            Vec::new(),
+            Vec::new(),
+            Border::NONE,
+            vec![shadow],
+        ),
+    ))]);
     let pic = render(&page, (50, 50), Some([1.; 4]), &|_| None).expect("cutout shadow");
     // Outside ring (spread=6): black shadow.
     assert_eq!(pixel(&pic, 11, 25), [0, 0, 0, 255]);
@@ -545,37 +542,39 @@ fn background_blend_mode_blends_inside_box_without_bleeding_behind() {
     // the underlying red page backdrop (so interior stays green, not black).
     let isolated = list(vec![
         simple_box(Rect::new(0., 0., 40., 40.), [1., 0., 0., 1.]),
-        PaintItem::Box(Box::new(verve_layout::BoxItem {
-            node: 2,
-            bounds: Rect::new(10., 10., 20., 20.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![ListFill::Color([0., 1., 0., 1.])],
-            background_blend: vec![verve_layout::BlendMode::Multiply],
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })),
+        PaintItem::Box(Box::new(verve_layout::BoxItem::from_parts(
+            2,
+            Rect::new(10., 10., 20., 20.),
+            [0.; 4],
+            None,
+            vec![ListFill::Color([0., 1., 0., 1.])],
+            vec![verve_layout::BlendMode::Multiply],
+            Border::NONE,
+            Vec::new(),
+        ))),
     ]);
     let pic = render(&isolated, (40, 40), None, &|_| None).expect("isolated bg blend");
     assert_eq!(pixel(&pic, 20, 20), [0, 255, 0, 255]);
 
     // Inside the same box, white-red (1,0.5,0.5) * green-ish (0.5,1,0.5) mixes to (0.5,0.5,0.25).
-    let mixed = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 3,
-        bounds: Rect::new(0., 0., 20., 20.),
-        radii: [0.; 4],
-        radii_y: None,
-        background: vec![
-            ListFill::Color([1., 0.5, 0.5, 1.]),
-            ListFill::Color([0.5, 1., 0.5, 1.]),
-        ],
-        background_blend: vec![
-            verve_layout::BlendMode::Normal,
-            verve_layout::BlendMode::Multiply,
-        ],
-        border: Border::NONE,
-        shadows: Vec::new(),
-    }))]);
+    let mixed = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            3,
+            Rect::new(0., 0., 20., 20.),
+            [0.; 4],
+            None,
+            vec![
+                ListFill::Color([1., 0.5, 0.5, 1.]),
+                ListFill::Color([0.5, 1., 0.5, 1.]),
+            ],
+            vec![
+                verve_layout::BlendMode::Normal,
+                verve_layout::BlendMode::Multiply,
+            ],
+            Border::NONE,
+            Vec::new(),
+        ),
+    ))]);
     let pic2 = render(&mixed, (20, 20), None, &|_| None).expect("multi-layer bg blend");
     let p = pixel(&pic2, 10, 10);
     assert!(
@@ -593,12 +592,12 @@ fn background_attachment_fixed_stays_anchored_to_viewport_while_scrolling() {
     let table = table_of(key, 1, &[0, 0, 255, 255, 255, 0, 0, 255]);
     let page = list(vec![
         PaintItem::PushScroll { node: 9 },
-        PaintItem::Box(Box::new(verve_layout::BoxItem {
-            node: 1,
-            bounds: Rect::new(0., 0., 40., 60.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![ListFill::Picture {
+        PaintItem::Box(Box::new(verve_layout::BoxItem::from_parts(
+            1,
+            Rect::new(0., 0., 40., 60.),
+            [0.; 4],
+            None,
+            vec![ListFill::Picture {
                 image: key,
                 area: Rect::new(0., 0., 40., 60.),
                 tile: Rect::new(0., 0., 40., 40.),
@@ -607,10 +606,10 @@ fn background_attachment_fixed_stays_anchored_to_viewport_while_scrolling() {
                 frame: 0,
                 fixed: true,
             }],
-            background_blend: Vec::new(),
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })),
+            Vec::new(),
+            Border::NONE,
+            Vec::new(),
+        ))),
         PaintItem::PopScroll,
     ]);
     let at_zero = render_with(&page, &table, (40, 40), None, &|_| None).expect("scroll 0");
@@ -659,20 +658,22 @@ fn zero_dimensions_clamp_to_1px_and_transparent_png_encodes_cleanly() {
 
 #[test]
 fn rounded_box_and_border_rasterize_distinct_interior_border_and_outer_pixels() {
-    let page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
-        node: 1,
-        bounds: Rect::new(4., 4., 32., 32.),
-        radii: [8.; 4],
-        radii_y: None,
-        background: vec![ListFill::Color([0., 0., 1., 1.])],
-        background_blend: Vec::new(),
-        border: Border {
-            widths: [4.; 4],
-            colors: [[1., 0., 0., 1.]; 4],
-            styles: [BorderLine::Solid; 4],
-        },
-        shadows: Vec::new(),
-    }))]);
+    let page = list(vec![PaintItem::Box(Box::new(
+        verve_layout::BoxItem::from_parts(
+            1,
+            Rect::new(4., 4., 32., 32.),
+            [8.; 4],
+            None,
+            vec![ListFill::Color([0., 0., 1., 1.])],
+            Vec::new(),
+            Border {
+                widths: [4.; 4],
+                colors: [[1., 0., 0., 1.]; 4],
+                styles: [BorderLine::Solid; 4],
+            },
+            Vec::new(),
+        ),
+    ))]);
     let pic = render(&page, (40, 40), Some([1.; 4]), &|_| None).expect("pixmap");
     // Outside box -> white background.
     assert_eq!(pixel(&pic, 1, 1), [255, 255, 255, 255]);
@@ -695,16 +696,12 @@ fn push_clip_and_opacity_layer_bound_and_blend_painted_content() {
             node: 1,
             opacity: 0.5,
         },
-        PaintItem::Box(Box::new(verve_layout::BoxItem {
-            node: 1,
-            bounds: Rect::new(0., 0., 30., 20.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![ListFill::Color([1., 0., 0., 1.])],
-            background_blend: Vec::new(),
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })),
+        PaintItem::Box(Box::new(verve_layout::BoxItem::solid(
+            1,
+            Rect::new(0., 0., 30., 20.),
+            [0.; 4],
+            [1., 0., 0., 1.],
+        ))),
         PaintItem::PopOpacity,
         PaintItem::PopClip,
     ]);

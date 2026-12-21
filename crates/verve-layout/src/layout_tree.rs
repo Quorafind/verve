@@ -245,6 +245,51 @@ struct MeasureEntry {
     size: Size<f32>,
 }
 
+/// Compact per-node preliminary measure cache (32 bytes vs. 252 bytes for an inline 9-slot array).
+/// Most nodes are measured in only 1 slot during a layout pass; additional slots spill to a boxed
+/// 9-slot table on demand.
+enum MeasureSlots {
+    One(u8, MeasureEntry),
+    Many(Box<[Option<MeasureEntry>; MEASURE_CACHE_SIZE]>),
+}
+
+impl MeasureSlots {
+    #[inline]
+    fn get(&self, key: &CacheKey) -> Option<Size<f32>> {
+        match self {
+            Self::One(_, entry) => entry.key.matches_measure(key).then_some(entry.size),
+            Self::Many(slots) => {
+                for entry in slots.iter().flatten() {
+                    if entry.key.matches_measure(key) {
+                        return Some(entry.size);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: usize, entry: MeasureEntry) {
+        let slot_u8 = slot as u8;
+        match self {
+            Self::One(existing_slot, existing_entry) => {
+                if *existing_slot == slot_u8 {
+                    *existing_entry = entry;
+                } else {
+                    let mut table = Box::new([None; MEASURE_CACHE_SIZE]);
+                    table[*existing_slot as usize] = Some(*existing_entry);
+                    table[slot] = Some(entry);
+                    *self = Self::Many(table);
+                }
+            }
+            Self::Many(slots) => {
+                slots[slot] = Some(entry);
+            }
+        }
+    }
+}
+
 /// Layout storage for a single node in [`LayoutTree`].
 struct NodeData {
     style: Rc<Style>,
@@ -877,7 +922,7 @@ where
 {
     tree: &'t mut LayoutTree<NodeContext>,
     measure_function: MeasureFunction,
-    measures: HashMap<u32, [Option<MeasureEntry>; MEASURE_CACHE_SIZE]>,
+    measures: HashMap<u32, MeasureSlots>,
 }
 
 impl<NodeContext, MeasureFunction> LayoutView<'_, NodeContext, MeasureFunction>
@@ -989,13 +1034,8 @@ where
             RunMode::PerformLayout => self.tree.nodes[usize::from(node_id)].cache.get(key),
             RunMode::ComputeSize => {
                 let idx = usize::from(node_id) as u32;
-                let slots = self.measures.get(&idx)?;
-                for entry in slots.iter().flatten() {
-                    if entry.key.matches_measure(&key) {
-                        return Some(LayoutOutput::from_outer_size(entry.size));
-                    }
-                }
-                None
+                let size = self.measures.get(&idx)?.get(&key)?;
+                Some(LayoutOutput::from_outer_size(size))
             }
             RunMode::PerformHiddenLayout => None,
         }
@@ -1013,14 +1053,17 @@ where
             RunMode::ComputeSize => {
                 let idx = usize::from(node_id) as u32;
                 let slot = compute_measure_slot(input.known_dimensions, input.available_space);
-                let slots = self
-                    .measures
-                    .entry(idx)
-                    .or_insert([None; MEASURE_CACHE_SIZE]);
-                slots[slot] = Some(MeasureEntry {
+                let entry = MeasureEntry {
                     key,
                     size: layout_output.size,
-                });
+                };
+                match self.measures.get_mut(&idx) {
+                    Some(slots) => slots.insert(slot, entry),
+                    None => {
+                        self.measures
+                            .insert(idx, MeasureSlots::One(slot as u8, entry));
+                    }
+                }
             }
             RunMode::PerformHiddenLayout => {}
         }

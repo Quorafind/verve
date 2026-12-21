@@ -151,6 +151,7 @@ const ZERO_RADII: [(Dim, Dim); 4] = [(Dim::Px(0.), Dim::Px(0.)); 4];
 /// Rarely-set visual effects boxed out of [`Paint`] so ordinary boxes stay compact.
 #[derive(Clone)]
 pub(crate) struct PaintExtras {
+    pub border: Border,
     /// The gradients and pictures of `background-image`, the first layer on top.
     pub layers: Vec<Layer>,
     /// Per-layer `background-blend-mode` aligned with `layers` (empty when all `Normal`).
@@ -173,16 +174,16 @@ pub(crate) struct PaintExtras {
     pub border_image: Option<BorderImageSpec>,
 }
 
-/// The look of one box.
+/// The look of one box (32 bytes).
 #[derive(Clone)]
 pub(crate) struct Paint {
     pub background_color: Rgba,
-    pub border: Border,
     /// CSS `mix-blend-mode`.
     pub blend_mode: BlendMode,
     /// Whether `background-clip: text` clips backgrounds to the element's text glyphs.
     pub clip_text: bool,
-    /// Rarely-set paint attributes (radii, shadows, layers, filters, outline, mask, clip-path).
+    /// Rarely-set paint attributes (border, radii, shadows, layers, filters, outline, mask,
+    /// clip-path).
     pub extras: Option<Box<PaintExtras>>,
 }
 
@@ -191,11 +192,15 @@ impl Paint {
     pub(crate) fn none() -> Paint {
         Paint {
             background_color: [0.; 4],
-            border: Border::NONE,
             blend_mode: BlendMode::Normal,
             clip_text: false,
             extras: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn border(&self) -> &Border {
+        self.extras.as_deref().map_or(&Border::NONE, |e| &e.border)
     }
 
     #[inline]
@@ -300,7 +305,9 @@ impl Paint {
         let border_image = BorderImageSpec::read(snapshot, style, color, units);
         let outline = outline(&text, units, color);
         let mask = MaskStyle::read(snapshot, Some(style), color, units);
-        let has_extras = !layers.is_empty()
+        let has_border = border.is_visible() || border.widths.iter().any(|&w| w > 0.);
+        let has_extras = has_border
+            || !layers.is_empty()
             || !background_blend.is_empty()
             || radii != ZERO_RADII
             || !shadows.is_empty()
@@ -313,6 +320,7 @@ impl Paint {
             || border_image.is_some();
         let extras = has_extras.then(|| {
             Box::new(PaintExtras {
+                border,
                 layers,
                 background_blend,
                 radii,
@@ -328,7 +336,6 @@ impl Paint {
         });
         Paint {
             background_color,
-            border,
             blend_mode,
             clip_text,
             extras,
@@ -478,7 +485,7 @@ impl Paint {
                     }
                 }
                 Layer::Picture(picture) => {
-                    let [top, right, bottom, left] = self.border.widths;
+                    let [top, right, bottom, left] = self.border().widths;
                     if let Some(fill) =
                         picture.fill(size, [top, right, bottom, left], padding, viewport)
                     {
@@ -672,6 +679,7 @@ mod tests {
     fn paint_with_radii(radii: [(Dim, Dim); 4]) -> Paint {
         Paint {
             extras: Some(Box::new(PaintExtras {
+                border: Border::NONE,
                 layers: Vec::new(),
                 background_blend: Vec::new(),
                 radii,

@@ -22,9 +22,10 @@ mod text;
 
 pub(crate) use text::{EditableCaret, Text};
 
+use crate::chunks::ChunkAssembler;
 use crate::display_list::{
-    Border, BorderImageItem, BoxItem, DisplayList, Fill, FilterItem, ObjectFit, PaintItem,
-    RasterSpec, StickyItem, TransformItem, VectorSpec,
+    Border, BorderImageItem, BoxItem, Chunk, DisplayList, Fill, FilterItem, ObjectFit, PaintItem,
+    PaintItems, RasterSpec, StickyItem, TransformItem, VectorSpec,
 };
 use crate::effects::{BlendMode, FilterOp};
 use crate::layout::Laid;
@@ -94,49 +95,53 @@ struct Painter<'a> {
     outlines: Vec<usize>,
     /// The box whose background was given to the canvas.
     canvas_from: Option<usize>,
-    /// Where the chunks of the list begin.
-    marks: Vec<Mark>,
+    /// Streaming chunk assembler for full builds (`None` during single-chunk repaints).
+    stream: Option<ChunkAssembler<'a>>,
+    /// Whether any chunk boundary mark was seen during a single-chunk repaint.
+    saw_mark: bool,
     /// What was open at the last mark: shared by the marks that have the same, which are most.
     entry: Arc<Vec<Effect>>,
 }
 
-/// Where a chunk of the list begins: before the item at `at`, for the box `node`, in part `phase`
-/// of the paint (0: the backgrounds of a block, 1: what follows the blocks, 2: the text of a
-/// block, 3: what follows the text).
-pub(crate) struct Mark {
-    pub at: usize,
-    pub node: verve_dom::NodeId,
-    pub phase: u8,
-    /// The effects that are open where the chunk begins.
-    pub open: Arc<Vec<Effect>>,
-}
-
-/// What a page paints: the items back to front, the gradients they ask the renderer to
-/// rasterise and the SVG text the shell draws.
+/// What a page paints: the chunk-segmented items back to front, chunk metadata, reuse counters,
+/// and the gradients/SVGs they ask the renderer to rasterise.
 pub(crate) struct Painted {
-    pub items: Vec<PaintItem>,
+    pub items: PaintItems,
+    pub chunks: Vec<Chunk>,
+    pub rebuilt: usize,
+    pub reused: usize,
     pub rasters: Vec<RasterSpec>,
     pub vectors: Vec<VectorSpec>,
-    pub marks: Vec<Mark>,
 }
 
-/// The items for the page, back to front, and what they ask of the shell.
+/// The chunk-segmented items for the page, back to front, and what they ask of the shell.
 pub(crate) fn build(
     tree: &BoxTree,
     laid: &Laid,
     placed: &Placed,
     text: &Text,
     drawings: &std::collections::HashMap<usize, Drawing>,
+    before: Option<&DisplayList>,
 ) -> Painted {
     let Some(html) = tree.html else {
         return Painted {
-            items: Vec::new(),
+            items: PaintItems::default(),
+            chunks: Vec::new(),
+            rebuilt: 0,
+            reused: 0,
             rasters: Vec::new(),
             vectors: Vec::new(),
-            marks: Vec::new(),
         };
     };
-    let mut painter = Painter::new(tree, laid, placed, text, drawings);
+    let root = tree.boxes[html].node;
+    let mut painter = Painter::new(
+        tree,
+        laid,
+        placed,
+        text,
+        drawings,
+        Some(ChunkAssembler::new(root, before)),
+    );
     painter.canvas(html);
     painter.context(html);
     painter.enter(&[]);
@@ -145,11 +150,15 @@ pub(crate) fn build(
         painter.context(top_idx);
         painter.enter(&[]);
     }
+    let assembler = painter.stream.take().expect("full build uses stream");
+    let (items, chunks, rebuilt, reused) = assembler.finish(&mut painter.items);
     Painted {
-        items: painter.items,
+        items,
+        chunks,
+        rebuilt,
+        reused,
         rasters: painter.rasters,
         vectors: painter.vectors,
-        marks: painter.marks,
     }
 }
 
@@ -164,7 +173,7 @@ pub(crate) fn repaint_chunks(
     before: &DisplayList,
 ) -> Option<Vec<(usize, Vec<PaintItem>)>> {
     repaint::repaint(
-        Painter::new(tree, laid, placed, text, drawings),
+        Painter::new(tree, laid, placed, text, drawings, None),
         looks,
         before,
         with_text,
@@ -178,6 +187,7 @@ impl<'a> Painter<'a> {
         placed: &'a Placed,
         text: &'a Text<'a>,
         drawings: &'a std::collections::HashMap<usize, Drawing>,
+        stream: Option<ChunkAssembler<'a>>,
     ) -> Self {
         Painter {
             text,
@@ -192,7 +202,8 @@ impl<'a> Painter<'a> {
             groups: Vec::new(),
             outlines: Vec::new(),
             canvas_from: None,
-            marks: Vec::new(),
+            stream,
+            saw_mark: false,
             entry: Arc::default(),
         }
     }
@@ -209,23 +220,34 @@ impl Painter<'_> {
         });
         let Some(source) = source else { return };
         let (width, height) = tree.viewport;
-        let (background, background_blend) = tree.boxes[source].props.paint.fills_and_blends(
-            [width, height],
-            self.laid.padding[source],
-            tree.viewport,
-            &mut self.rasters,
-        );
+        let paint = &tree.boxes[source].props.paint;
+        let item = if paint.layers().is_empty() {
+            BoxItem::solid(
+                tree.boxes[source].node,
+                Rect::new(0., 0., width, height),
+                [0.; 4],
+                paint.background_color,
+            )
+        } else {
+            let (background, background_blend) = paint.fills_and_blends(
+                [width, height],
+                self.laid.padding[source],
+                tree.viewport,
+                &mut self.rasters,
+            );
+            BoxItem::from_parts(
+                tree.boxes[source].node,
+                Rect::new(0., 0., width, height),
+                [0.; 4],
+                None,
+                background,
+                background_blend,
+                Border::NONE,
+                Vec::new(),
+            )
+        };
         self.canvas_from = Some(source);
-        self.items.push(PaintItem::Box(Box::new(BoxItem {
-            node: tree.boxes[source].node,
-            bounds: Rect::new(0., 0., width, height),
-            radii: [0.; 4],
-            radii_y: None,
-            background,
-            background_blend,
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })));
+        self.items.push(PaintItem::Box(Box::new(item)));
     }
 
     /// Paints the full-viewport `::backdrop` behind a Top Layer element (e.g. `<dialog showModal>`).
@@ -263,16 +285,16 @@ impl Painter<'_> {
         } else {
             (vec![Fill::Color(fallback_color)], Vec::new())
         };
-        self.items.push(PaintItem::Box(Box::new(BoxItem {
+        self.items.push(PaintItem::Box(Box::new(BoxItem::from_parts(
             node,
-            bounds: Rect::new(0., 0., width, height),
-            radii: [0.; 4],
-            radii_y: None,
+            Rect::new(0., 0., width, height),
+            [0.; 4],
+            None,
             background,
             background_blend,
-            border: Border::NONE,
-            shadows: Vec::new(),
-        })));
+            Border::NONE,
+            Vec::new(),
+        ))));
     }
 
     fn kind(&self, index: usize) -> Kind {
@@ -304,7 +326,7 @@ impl Painter<'_> {
         if let Some(mask) = self.mask_of(index) {
             self.groups.push(Effect::Mask(mask, index));
         }
-        if let Some(matrix) = self.placed.transform[index] {
+        if let Some(matrix) = self.placed.transform_of(index) {
             let (scrolls, sticky) = self.scrolls_and_sticky_of(index);
             self.groups
                 .push(Effect::Transform(matrix, scrolls, sticky, index));
@@ -393,7 +415,7 @@ impl Painter<'_> {
         let scrolls = self.scrolls_of(index);
         Some(Arc::new(style.item(
             ([rect.x, rect.y], [rect.width, rect.height]),
-            (node.props.paint.border.widths, self.laid.padding[index]),
+            (node.props.paint.border().widths, self.laid.padding[index]),
             scrolls,
             &mut self.rasters,
         )))
@@ -466,8 +488,38 @@ impl Painter<'_> {
 
     /// Whether the blocks inside `index` are chunks of their own: the content of a scroll
     /// container or the page is a long list of them, and one of them changes at a time.
+    /// Also unwraps single-child normal-flow wrapper chains (e.g. `<div id="root">`) up to 8
+    /// levels deep when they lead to a multi-child list container, preventing an entire page from
+    /// collapsing into one giant chunk.
     fn is_chunk_parent(&self, index: usize) -> bool {
-        self.placed.frame[index] || Some(index) == self.tree.body
+        if self.placed.is_frame(index) || Some(index) == self.tree.body {
+            return true;
+        }
+        if self.tree.boxes[index].anonymous
+            || self.tree.boxes[index].props.float
+            || self.kind(index) != Kind::Flow
+            || self.tree.children(index).len() < 2
+        {
+            return false;
+        }
+        let mut cur = index;
+        for _ in 0..8 {
+            let Some(parent) = self.tree.boxes[cur].flat_parent() else {
+                return false;
+            };
+            if self.tree.children(parent).len() != 1 {
+                return false;
+            }
+            if self.placed.is_frame(parent) || Some(parent) == self.tree.body {
+                return true;
+            }
+            let p = &self.tree.boxes[parent];
+            if p.anonymous || p.props.float || self.kind(parent) != Kind::Flow {
+                return false;
+            }
+            cur = parent;
+        }
+        false
     }
 
     /// The block inside a chunk parent that holds `index`, if it is inside one.
@@ -487,12 +539,12 @@ impl Painter<'_> {
         if *self.entry != self.open {
             self.entry = Arc::new(self.open.clone());
         }
-        self.marks.push(Mark {
-            at: self.items.len(),
-            node: self.tree.boxes[index].node,
-            phase,
-            open: Arc::clone(&self.entry),
-        });
+        let node = self.tree.boxes[index].node;
+        if let Some(stream) = &mut self.stream {
+            stream.mark(&mut self.items, node, phase, Arc::clone(&self.entry));
+        } else {
+            self.saw_mark = true;
+        }
     }
 
     /// Sorts the stacked descendants of `parent` into the layers of the context above them.
@@ -538,21 +590,26 @@ impl Painter<'_> {
                 filters: paint.backdrop_filters().to_vec(),
             });
         }
-        let (background, background_blend) = if self.canvas_from == Some(index) || paint.clip_text {
-            (Vec::new(), Vec::new())
-        } else {
-            paint.fills_and_blends(
-                [rect.width, rect.height],
-                self.laid.padding[index],
-                self.tree.viewport,
-                &mut self.rasters,
-            )
-        };
+        let (background_color, background, background_blend) =
+            if self.canvas_from == Some(index) || paint.clip_text {
+                ([0.; 4], Vec::new(), Vec::new())
+            } else if paint.layers().is_empty() {
+                (paint.background_color, Vec::new(), Vec::new())
+            } else {
+                let (fills, blends) = paint.fills_and_blends(
+                    [rect.width, rect.height],
+                    self.laid.padding[index],
+                    self.tree.viewport,
+                    &mut self.rasters,
+                );
+                ([0.; 4], fills, blends)
+            };
         let has_border_img = self.push_box_and_border_image(
             index,
             rect,
             radii,
             radii_y,
+            background_color,
             background,
             background_blend,
         );
@@ -575,20 +632,23 @@ impl Painter<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_box_and_border_image(
         &mut self,
         index: usize,
         rect: Rect,
         radii: [f32; 4],
         radii_y: Option<[f32; 4]>,
+        background_color: [f32; 4],
         background: Vec<Fill>,
         background_blend: Vec<BlendMode>,
     ) -> bool {
         let node = &self.tree.boxes[index];
         let paint = &node.props.paint;
+        let border = paint.border();
         let border_img = paint
             .border_image()
-            .filter(|_| paint.border.widths.iter().any(|w| *w > 0.))
+            .filter(|_| border.widths.iter().any(|w| *w > 0.))
             .and_then(|spec| {
                 let (fill, slice) =
                     spec.resolve_fill([rect.width, rect.height], &mut self.rasters)?;
@@ -597,26 +657,45 @@ impl Painter<'_> {
         let box_border = if border_img.is_some() {
             Border::NONE
         } else {
-            paint.border.clone()
+            border.clone()
         };
-        if !background.is_empty() || box_border.is_visible() || !paint.shadows().is_empty() {
-            self.items.push(PaintItem::Box(Box::new(BoxItem {
-                node: node.node,
-                bounds: rect,
-                radii,
-                radii_y,
-                background,
-                background_blend,
-                border: box_border,
-                shadows: paint.shadows().to_vec(),
-            })));
+        if background_color[3] > 0.
+            || !background.is_empty()
+            || box_border.is_visible()
+            || !paint.shadows().is_empty()
+        {
+            let item = if background.is_empty() {
+                BoxItem::from_solid_and_parts(
+                    node.node,
+                    rect,
+                    radii,
+                    radii_y,
+                    background_color,
+                    background,
+                    background_blend,
+                    box_border,
+                    paint.shadows().to_vec(),
+                )
+            } else {
+                BoxItem::from_parts(
+                    node.node,
+                    rect,
+                    radii,
+                    radii_y,
+                    background,
+                    background_blend,
+                    box_border,
+                    paint.shadows().to_vec(),
+                )
+            };
+            self.items.push(PaintItem::Box(Box::new(item)));
         }
         if let Some((fill, slice, fill_center, repeat)) = border_img {
             self.items
                 .push(PaintItem::BorderImage(Box::new(BorderImageItem {
                     node: node.node,
                     bounds: rect,
-                    widths: paint.border.widths,
+                    widths: border.widths,
                     fill,
                     slice,
                     fill_center,
@@ -775,25 +854,27 @@ impl Painter<'_> {
                 .paint
                 .radii(rect.width, rect.height)
                 .map(|radius| if radius > 0. { radius + grow } else { 0. });
-            self.items.push(PaintItem::Box(Box::new(BoxItem {
-                node: node.node,
-                bounds: Rect::new(
-                    rect.x - grow,
-                    rect.y - grow,
-                    rect.width + 2. * grow,
-                    rect.height + 2. * grow,
-                ),
-                radii,
-                radii_y: None,
-                background: Vec::<Fill>::new(),
-                background_blend: Vec::new(),
-                border: Border {
-                    widths: [outline.width; 4],
-                    colors: [outline.color; 4],
-                    styles: [line; 4],
-                },
-                shadows: Vec::new(),
-            })));
+            self.items
+                .push(PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
+                    node.node,
+                    Rect::new(
+                        rect.x - grow,
+                        rect.y - grow,
+                        rect.width + 2. * grow,
+                        rect.height + 2. * grow,
+                    ),
+                    radii,
+                    None,
+                    [0.; 4],
+                    Vec::new(),
+                    Vec::new(),
+                    Border {
+                        widths: [outline.width; 4],
+                        colors: [outline.color; 4],
+                        styles: [line; 4],
+                    },
+                    Vec::new(),
+                ))));
         }
     }
 
@@ -801,7 +882,7 @@ impl Painter<'_> {
     fn scroller(&mut self, index: usize) {
         let tree = self.tree;
         let node = &tree.boxes[index];
-        if !self.placed.frame[index] || !node.props.input.visible {
+        if !self.placed.is_frame(index) || !node.props.input.visible {
             return;
         }
         let around = around(tree, self.laid, self.placed, index);
@@ -814,7 +895,7 @@ impl Painter<'_> {
         self.items.push(PaintItem::Scroller {
             node: node.node,
             viewport,
-            content: self.placed.content[index],
+            content: self.placed.content_of(index),
             scrollbar: node.props.input.scrollbar,
         });
     }

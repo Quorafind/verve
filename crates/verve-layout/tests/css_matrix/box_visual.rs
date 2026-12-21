@@ -168,7 +168,7 @@ fn probe_gradients_shadow_opacity() -> Result<(), String> {
         return Err("缺少 PushOpacity(0.5)".into());
     }
     let a_box = laid.items_of("a").into_iter().find_map(|i| match i {
-        PaintItem::Box(b) => Some((b.background, b.shadows)),
+        PaintItem::Box(b) => Some((b.fills_vec(), b.shadows().to_vec())),
         _ => None,
     });
     let Some((bg, shadows)) = a_box else {
@@ -410,7 +410,7 @@ fn probe_background_blend_mode() -> Result<(), String> {
     );
     let has_blend = laid.items_of("t").into_iter().any(|item| match item {
         PaintItem::Box(b) => b
-            .background_blend
+            .background_blend()
             .contains(&verve_layout::BlendMode::Multiply),
         _ => false,
     });
@@ -430,7 +430,7 @@ fn probe_background_attachment_fixed() -> Result<(), String> {
     let laid = page(&css, r#"<div id="t"></div>"#);
     let has_fixed = laid.items_of("t").into_iter().any(|item| match item {
         PaintItem::Box(b) => b
-            .background
+            .extra_fills()
             .iter()
             .any(|fill| matches!(fill, Fill::Picture { fixed: true, .. })),
         _ => false,

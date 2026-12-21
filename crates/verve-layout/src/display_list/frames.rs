@@ -40,4 +40,9 @@ fn with_bounds(list: &DisplayList) -> DisplayList {
 #[test]
 fn paint_item_stays_compact() {
     assert!(std::mem::size_of::<PaintItem>() <= 72);
+    assert!(
+        std::mem::size_of::<BoxItem>() <= 64,
+        "BoxItem grew to {} bytes",
+        std::mem::size_of::<BoxItem>()
+    );
 }

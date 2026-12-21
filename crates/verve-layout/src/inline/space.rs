@@ -112,7 +112,7 @@ impl Flow {
     }
 }
 
-/// Maps processed UTF-8 byte offsets back to byte offsets in the source text node.
+/// Maps processed UTF-8 byte offsets back to byte offsets in the source text node (16 bytes).
 ///
 /// Most text has a single constant offset (e.g. `0` for unchanged text, or `+k` when leading
 /// whitespace was dropped), stored inline with zero heap allocation. Only text with internal
@@ -123,7 +123,8 @@ pub(crate) enum ByteMap {
     /// Every byte maps by the same signed offset: `source = byte.wrapping_add_signed(delta)`.
     Shift(i32),
     /// Sorted by `processed_byte` (strictly ascending), at least 2 entries, first starts at `0`.
-    Runs(Box<[(u32, i32)]>),
+    /// Double-boxed so the enum stays 16 bytes instead of 24 bytes for the 99% `Shift` case.
+    Runs(Box<Box<[(u32, i32)]>>),
 }
 
 impl Default for ByteMap {
@@ -133,25 +134,6 @@ impl Default for ByteMap {
 }
 
 impl ByteMap {
-    /// Compresses per-character `(processed_byte, source_byte)` pairs into a `ByteMap`.
-    fn from_pairs(pairs: &[(u32, u32)]) -> Self {
-        if pairs.is_empty() {
-            return Self::Shift(0);
-        }
-        let mut runs: Vec<(u32, i32)> = Vec::new();
-        for &(byte, source) in pairs {
-            let delta = source.wrapping_sub(byte) as i32;
-            if runs.last().is_none_or(|&(_, prev)| prev != delta) {
-                runs.push((byte, delta));
-            }
-        }
-        if runs.len() == 1 {
-            Self::Shift(runs[0].1)
-        } else {
-            Self::Runs(runs.into_boxed_slice())
-        }
-    }
-
     /// Maps a processed UTF-8 byte offset `< text.len()` to its source byte offset.
     pub(crate) fn source_of(&self, byte: u32) -> u32 {
         match self {
@@ -183,7 +165,7 @@ impl ByteMap {
                     let rel = if i == 0 { 0 } else { start - lo };
                     out.push((rel, delta.wrapping_add(shift)));
                 }
-                Self::Runs(out.into_boxed_slice())
+                Self::Runs(Box::new(out.into_boxed_slice()))
             }
         }
     }
@@ -193,7 +175,7 @@ impl ByteMap {
     pub(crate) fn slice_runs(&self, lo: u32, hi: u32) -> Option<Box<[(u32, i32)]>> {
         match self.slice(lo, hi) {
             Self::Shift(_) => None,
-            Self::Runs(runs) => Some(runs),
+            Self::Runs(runs) => Some(*runs),
         }
     }
 }
@@ -209,12 +191,29 @@ pub(crate) struct Processed {
 #[derive(Default)]
 struct ProcessedBuilder {
     text: String,
-    pairs: Vec<(u32, u32)>,
+    first_delta: Option<i32>,
+    last_delta: i32,
+    runs: Vec<(u32, i32)>,
 }
 
 impl ProcessedBuilder {
     fn push(&mut self, ch: char, source: usize) {
-        self.pairs.push((self.text.len() as u32, source as u32));
+        let byte = self.text.len() as u32;
+        let delta = (source as u32).wrapping_sub(byte) as i32;
+        match self.first_delta {
+            None => {
+                self.first_delta = Some(delta);
+                self.last_delta = delta;
+            }
+            Some(first) if delta != self.last_delta => {
+                if self.runs.is_empty() {
+                    self.runs.push((0, first));
+                }
+                self.runs.push((byte, delta));
+                self.last_delta = delta;
+            }
+            Some(_) => {}
+        }
         self.text.push(ch);
     }
 
@@ -222,7 +221,22 @@ impl ProcessedBuilder {
     fn pop_space(&mut self) -> bool {
         if self.text.ends_with(' ') {
             self.text.pop();
-            self.pairs.pop();
+            let len = self.text.len() as u32;
+            if let Some(&(start, _)) = self.runs.last()
+                && start >= len
+            {
+                self.runs.pop();
+                if self.runs.len() <= 1 {
+                    self.runs.clear();
+                    self.last_delta = self.first_delta.unwrap_or(0);
+                } else if let Some(&(_, d)) = self.runs.last() {
+                    self.last_delta = d;
+                }
+            }
+            if len == 0 {
+                self.first_delta = None;
+                self.last_delta = 0;
+            }
             true
         } else {
             false
@@ -231,8 +245,13 @@ impl ProcessedBuilder {
 
     fn take_processed(&mut self) -> Processed {
         let text = std::mem::take(&mut self.text).into_boxed_str();
-        let map = ByteMap::from_pairs(&self.pairs);
-        self.pairs.clear();
+        let map = if self.runs.is_empty() {
+            ByteMap::Shift(self.first_delta.unwrap_or(0))
+        } else {
+            ByteMap::Runs(Box::new(std::mem::take(&mut self.runs).into_boxed_slice()))
+        };
+        self.first_delta = None;
+        self.last_delta = 0;
         Processed { text, map }
     }
 }
@@ -245,17 +264,45 @@ pub(crate) enum Segment {
     Newline(u32),
 }
 
-/// What `text-transform` does to one character.
-fn transformed(ch: char, transform: Transform, after_letter: bool, out: &mut Vec<char>) {
-    match transform {
-        Transform::None => out.push(ch),
-        Transform::Uppercase => out.extend(ch.to_uppercase()),
-        Transform::Lowercase => out.extend(ch.to_lowercase()),
-        Transform::Capitalize if !after_letter && ch.is_alphanumeric() => {
-            out.extend(ch.to_uppercase())
-        }
-        Transform::Capitalize => out.push(ch),
+/// Fast check for collapsible text that needs no whitespace collapse, no newline/tab handling,
+/// and no `text-transform`: avoids all scratch allocations and copies `source` directly.
+fn try_unchanged_collapsible(
+    source: &str,
+    mode: WhiteSpace,
+    transform: Transform,
+    flow: &mut Flow,
+) -> Option<Vec<Segment>> {
+    if !mode.collapses() || transform != Transform::None {
+        return None;
     }
+    if source.is_empty() {
+        return Some(Vec::new());
+    }
+    let bytes = source.as_bytes();
+    let mut prev_space = flow.at_line_start || flow.after_space;
+    for &b in bytes {
+        match b {
+            b' ' => {
+                if prev_space {
+                    return None;
+                }
+                prev_space = true;
+            }
+            b'\n' | b'\r' | b'\t' | 0x0C => return None,
+            _ => prev_space = false,
+        }
+    }
+    let last_char = source.chars().next_back()?;
+    let trailing_space = last_char == ' ';
+    flow.at_line_start = false;
+    flow.after_space = trailing_space;
+    flow.after_letter = !trailing_space && (last_char.is_alphanumeric() || last_char == '\'');
+    flow.column += source.chars().count();
+    flow.last = Some(last_char);
+    Some(vec![Segment::Text(Processed {
+        text: source.into(),
+        map: ByteMap::Shift(0),
+    })])
 }
 
 /// How a text node's text is laid out in `mode`: spaces collapsed or kept, newlines made forced
@@ -268,17 +315,16 @@ pub(crate) fn process(
     tab_size: usize,
     flow: &mut Flow,
 ) -> Vec<Segment> {
+    if let Some(fast) = try_unchanged_collapsible(source, mode, transform, flow) {
+        return fast;
+    }
     let mut out: Vec<Segment> = Vec::new();
     let mut line = ProcessedBuilder::default();
-    let chars: Vec<(usize, char)> = source.char_indices().collect();
-    let mut at = 0;
-    let mut scratch: Vec<char> = Vec::new();
-    while at < chars.len() {
-        let (byte, ch) = chars[at];
-        at += 1;
+    let mut iter = source.char_indices().peekable();
+    while let Some((byte, ch)) = iter.next() {
         let newline = ch == '\n' || ch == '\r';
-        if ch == '\r' && chars.get(at).is_some_and(|(_, next)| *next == '\n') {
-            at += 1;
+        if ch == '\r' && iter.peek().is_some_and(|&(_, next)| next == '\n') {
+            iter.next();
         }
         if newline && mode.keeps_newlines() {
             if mode == WhiteSpace::PreLine && line.pop_space() {
@@ -294,9 +340,12 @@ pub(crate) fn process(
         if newline || ch == ' ' || ch == '\t' || ch == '\u{000C}' {
             flow.after_letter = false;
             if mode.collapses() {
+                let rest = iter
+                    .peek()
+                    .map_or("", |&(next_byte, _)| &source[next_byte..]);
                 let drop = flow.after_space
                     || flow.at_line_start
-                    || (newline && joins_wide(flow.last, &chars[at..]));
+                    || (newline && joins_wide(flow.last, rest));
                 if !drop {
                     line.push(' ', byte);
                     flow.after_space = true;
@@ -316,10 +365,24 @@ pub(crate) fn process(
             }
             continue;
         }
-        scratch.clear();
-        transformed(ch, transform, flow.after_letter, &mut scratch);
-        for made in &scratch {
-            line.push(*made, byte);
+        match transform {
+            Transform::None => line.push(ch, byte),
+            Transform::Uppercase => {
+                for made in ch.to_uppercase() {
+                    line.push(made, byte);
+                }
+            }
+            Transform::Lowercase => {
+                for made in ch.to_lowercase() {
+                    line.push(made, byte);
+                }
+            }
+            Transform::Capitalize if !flow.after_letter && ch.is_alphanumeric() => {
+                for made in ch.to_uppercase() {
+                    line.push(made, byte);
+                }
+            }
+            Transform::Capitalize => line.push(ch, byte),
         }
         flow.after_letter = ch.is_alphanumeric() || ch == '\'';
         flow.at_line_start = false;
@@ -334,10 +397,9 @@ pub(crate) fn process(
 }
 
 /// A segment break between two wide characters (not Hangul) is no space at all.
-fn joins_wide(before: Option<char>, rest: &[(usize, char)]) -> bool {
+fn joins_wide(before: Option<char>, rest: &str) -> bool {
     let after = rest
-        .iter()
-        .map(|(_, ch)| *ch)
+        .chars()
         .find(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r'));
     match (before, after) {
         (Some(a), Some(b)) => is_cjk(a) && is_cjk(b) && !is_hangul(a) && !is_hangul(b),

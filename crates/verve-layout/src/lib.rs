@@ -56,10 +56,10 @@ pub use controls::{
     BULLET, ControlKind, ControlLook, DateKind, MediaBarState, PLACEHOLDER, SelectOption,
 };
 pub use display_list::{
-    AppRegionKind, Border, BorderImageItem, BorderLine, BoxItem, Chunk, ChunkId, ControlItem,
-    Cursor, DecorationKind, DisplayList, Fill, FilterItem, ImageKey, ObjectFit, PaintItem,
-    PaintItems, Placed, PlacedMask, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba, Shadow,
-    TransformItem, VectorSpec,
+    AppRegionKind, Border, BorderImageItem, BorderLine, BoxItem, BoxItemExtras, Chunk, ChunkId,
+    ControlItem, Cursor, DecorationKind, DisplayList, Fill, FilterItem, ImageKey, ObjectFit,
+    PaintItem, PaintItems, Placed, PlacedMask, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba,
+    Shadow, TransformItem, VectorSpec,
 };
 pub use edit::Edits;
 pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};

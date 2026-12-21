@@ -26,7 +26,7 @@ use crate::inline::query::{self, Placement};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, Text};
-use crate::place::{self, Placed, Scrollers, place};
+use crate::place::{self, Placed, ScrollMap, Scrollers, place};
 use crate::props::Position;
 use crate::shaping::CachedMeasurer;
 use crate::subtree::{PreparedSubtree, find_subtree_root, install_subtree, prepare_subtree};
@@ -105,10 +105,8 @@ pub(crate) struct State {
     /// frame-only scroll until re-placed), allowing `located()` and geometry/scroll queries to
     /// reuse `painted` directly without re-running `place()`.
     pub(crate) placed_fresh: bool,
-    /// How far each box was scrolled (clamped) when the list was made, by box; and which boxes
-    /// are frames. A scroll that moves frames only is a new table of offsets over the same items.
-    pub(crate) offsets: Vec<[f32; 2]>,
-    pub(crate) frames: Vec<bool>,
+    /// Sparse clamped scroll offsets and frame flags for scroll containers (`box_idx -> (offset, frame)`).
+    pub(crate) scroller_offsets: ScrollMap,
     /// Whether any box is sticky: where it sticks depends on the offsets, so it is in the items.
     pub(crate) sticky: bool,
     /// The same in layout coordinates (neither scrolled nor moved by a `transform`), worked out
@@ -139,8 +137,7 @@ struct Before<'a> {
     was: &'a Laid,
     scrollers: &'a Scrollers,
     painted: &'a Arc<Placed>,
-    offsets: &'a [[f32; 2]],
-    frames: &'a [bool],
+    scroller_offsets: &'a ScrollMap,
     drawings: Option<&'a HashMap<usize, Drawing>>,
     list: Option<&'a Arc<DisplayList>>,
     sticky: bool,
@@ -162,10 +159,10 @@ struct InPlace {
 }
 
 /// Lays the tree out, as the span `settle` says.
-pub(crate) fn settled(tree: &mut BoxTree) -> Laid {
+pub(crate) fn settled(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
     let _span = trace::span("layout", "settle");
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::SETTLE);
-    settle(tree)
+    settle(tree, measurer)
 }
 
 /// The boxes of a layout where the offsets put them.
@@ -179,6 +176,28 @@ pub(crate) struct Located {
 }
 
 impl State {
+    #[inline]
+    pub(crate) fn offset_of(&self, index: usize) -> [f32; 2] {
+        self.scroller_offsets
+            .get(&(index as u32))
+            .map_or([0.; 2], |&(offset, _)| offset)
+    }
+
+    #[inline]
+    pub(crate) fn is_frame(&self, index: usize) -> bool {
+        self.scroller_offsets
+            .get(&(index as u32))
+            .is_some_and(|&(_, frame)| frame)
+    }
+
+    #[inline]
+    pub(crate) fn set_offset(&mut self, index: usize, offset: [f32; 2]) {
+        self.scroller_offsets
+            .entry(index as u32)
+            .and_modify(|(off, _)| *off = offset)
+            .or_insert((offset, false));
+    }
+
     pub(crate) fn located(&self) -> &Located {
         self.located.get_or_init(|| {
             let placed = if self.placed_fresh {
@@ -352,19 +371,30 @@ impl LayoutEngine {
         let _layout = trace::span("layout", "layout");
         // A whole new tree is made from the snapshot alone: the old state is of use only for the
         // list it drew (chunks that did not change are kept from it). Letting the rest go first
-        // keeps the peak at one tree and its tables, not two.
-        let before = self
+        // keeps the peak at one tree and its tables, not two. When viewport width or font faces
+        // changed, almost every chunk's geometry/glyphs change too, so dropping the old display
+        // list upfront avoids holding two full display lists simultaneously during relayout.
+        let reuse_before = self
             .state
-            .take()
-            .and_then(|state| state.list)
-            .or_else(|| self.prior_list.take());
+            .as_ref()
+            .is_none_or(|state| state.key.1[0] == key.1[0] && state.key.2 == key.2);
+        let old_state = self.state.take();
+        let before = if reuse_before {
+            old_state
+                .and_then(|state| state.list)
+                .or_else(|| self.prior_list.take())
+        } else {
+            drop(old_state);
+            self.prior_list = None;
+            None
+        };
         let mut tree = {
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TREE);
             build(snapshot, &self.measurer, &self.fonts, &mut self.cache)
         };
         self.stats.relayout_nodes = tree.boxes.len();
         self.stats.full = true;
-        let laid = settled(&mut tree);
+        let laid = settled(&mut tree, &*self.measurer);
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
         let changed = self.lay_out(snapshot, key, (tree, laid), before, None, defer_paint);
         if !snapshot.scroll_animations.is_empty() && !snapshot.scroll_offsets.is_empty() {
@@ -528,7 +558,7 @@ impl LayoutEngine {
     ) -> bool {
         self.stats.relayout_nodes = install_subtree(&mut state.tree, &self.measurer, prepared);
         state.tree.skip_float_dirty = true;
-        let laid = settled(&mut state.tree);
+        let laid = settled(&mut state.tree, &*self.measurer);
         state.tree.skip_float_dirty = false;
         let before = state.list.or_else(|| self.prior_list.take());
         self.lay_out(snapshot, key, (state.tree, laid), before, None, defer_paint)
@@ -678,7 +708,7 @@ impl LayoutEngine {
                     && calm(&state.tree.boxes[read.index].props, &read.props)
             });
         self.stats.relayout_nodes = install(&mut state.tree, &self.measurer, rereads);
-        let laid = settled(&mut state.tree);
+        let laid = settled(&mut state.tree, &*self.measurer);
         let steady = quiet && scroll_steady(&state, &laid, snapshot);
         if steady {
             state.snapshot_offsets.clone_from(&snapshot.scroll_offsets);
@@ -690,8 +720,7 @@ impl LayoutEngine {
                     was: &state.laid,
                     scrollers: &state.scrollers,
                     painted: &state.painted,
-                    offsets: &state.offsets,
-                    frames: &state.frames,
+                    scroller_offsets: &state.scroller_offsets,
                     drawings: state.drawings.as_ref(),
                     list: state.list.as_ref(),
                     sticky: state.sticky,
@@ -768,7 +797,7 @@ impl LayoutEngine {
         }
         self.stats.relayout_nodes = dirty;
         state.tree.skip_float_dirty = out_of_flow_only;
-        let laid = settled(&mut state.tree);
+        let laid = settled(&mut state.tree, &*self.measurer);
         state.tree.skip_float_dirty = false;
         let same_styles = Some((state.sticky, state.scrollers));
         let before = state.list.or_else(|| self.prior_list.take());
@@ -815,7 +844,9 @@ impl LayoutEngine {
             return None;
         } else {
             let placed = Arc::new(place(tree, laid, before.scrollers, before.scroll));
-            (placed.frame == before.frames).then_some(placed)?
+            placed
+                .same_frames(before.scroller_offsets)
+                .then_some(placed)?
         };
         // The blocks that have other lines than they had, which are the ones read again (their
         // looks may be new too) and any that was laid out to other lines without being read.
@@ -826,7 +857,7 @@ impl LayoutEngine {
         let edits = edit::edits_of(
             tree,
             laid,
-            before.offsets,
+            before.scroller_offsets,
             &changed,
             (&relaid, before.lines),
         )?;
@@ -942,7 +973,7 @@ impl LayoutEngine {
             );
             (Some(drawings), Some(list), caret_box)
         };
-        let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
+        let scroller_offsets = placed.scroll_map();
         let located = build_located(&tree, &laid, &placed, blocks, drawings.as_ref());
         self.state = Some(State {
             key,
@@ -951,8 +982,7 @@ impl LayoutEngine {
             painted: placed,
             painted_stale: false,
             placed_fresh: true,
-            offsets,
-            frames,
+            scroller_offsets,
             sticky,
             lines: OnceLock::new(),
             drawings,

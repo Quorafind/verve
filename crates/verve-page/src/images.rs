@@ -380,7 +380,7 @@ impl PageImages {
                     keys.insert(*image);
                 }
                 PaintItem::Box(item) => {
-                    keys.extend(item.background.iter().filter_map(picture_of));
+                    keys.extend(item.extra_fills().iter().filter_map(picture_of));
                 }
                 PaintItem::PushMask(mask) => {
                     for layer in &mask.layers {
@@ -907,7 +907,7 @@ fn names_and_sizes_in(
                 if near.is_some_and(|near| near.intersection(&at).is_none()) {
                     continue;
                 }
-                for fill in &item.background {
+                for fill in item.extra_fills() {
                     if let Fill::Picture {
                         image, area, tile, ..
                     } = fill

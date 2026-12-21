@@ -781,15 +781,15 @@ fn mark_dirty_ancestors(tree: &BoxTree, index: usize, dirty: &mut HashSet<usize>
 
 fn install_one_reread(
     tree: &mut BoxTree,
-    measurer: &Arc<dyn TextMeasurer>,
+    _measurer: &Arc<dyn TextMeasurer>,
     index: usize,
     parts: Parts,
     props: Rc<BoxProps>,
     dirty: &mut HashSet<usize>,
 ) {
-    let mut ifc = Ifc::new(measurer.clone(), parts);
-    ifc.box_index = index;
-    ifc.intrinsic = props.intrinsic;
+    let mut ifc = Ifc::new(parts);
+    ifc.box_index = index as u32;
+    ifc.set_intrinsic(props.intrinsic);
     let taffy = tree.boxes[index].taffy;
     if let Some(old) = tree.taffy.get_node_context(taffy)
         && old.atoms.len() == ifc.atoms.len()

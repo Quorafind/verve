@@ -24,7 +24,7 @@ pub(crate) struct Geometry<'a> {
     pub snapshot: &'a Snapshot,
     pub tree: &'a BoxTree,
     pub laid: &'a Laid,
-    pub sticky: &'a [[f32; 2]],
+    pub sticky: &'a HashMap<u32, [f32; 2]>,
     /// The lines of each inline element in layout coordinates, worked out by `fill` when first
     /// wanted: most reads are of boxes.
     pub lines: &'a OnceLock<HashMap<NodeId, Vec<Rect>>>,
@@ -193,7 +193,7 @@ impl Geometry<'_> {
                 rect: Rect::new(0., 0., width, height),
             };
         }
-        let pushed = self.sticky[index];
+        let pushed = self.sticky.get(&(index as u32)).copied().unwrap_or([0.; 2]);
         let rect = Rect::new(at[0] + pushed[0], at[1] + pushed[1], width, height);
         let parent = if node.props.position == Position::Fixed {
             self.fixed_parent(node.node, node.parent())

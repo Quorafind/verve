@@ -4,7 +4,7 @@
 
 use crate::common::{Laid, lay_out, on_page};
 use verve_dom::Rect;
-use verve_layout::{ControlKind, Fill, PaintItem};
+use verve_layout::{ControlKind, PaintItem};
 
 const BASE: &str = "<style>html,body{margin:0}</style>";
 
@@ -38,11 +38,7 @@ fn highlights(page: &Laid) -> Vec<Rect> {
         .items
         .iter()
         .filter_map(|item| match item {
-            PaintItem::Box(b)
-                if b.node == 0 && matches!(b.background.first(), Some(Fill::Color(_))) =>
-            {
-                Some(b.bounds)
-            }
+            PaintItem::Box(b) if b.node == 0 && b.background_color[3] > 0. => Some(b.bounds),
             _ => None,
         })
         .collect()

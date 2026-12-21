@@ -182,10 +182,10 @@ fn words_of(snapshot: &Snapshot, node: NodeId, edge: Edge) -> Sides<String> {
 fn painted_border(list: &DisplayList, node: NodeId) -> Option<Edges> {
     list.items.iter().find_map(|item| match item {
         PaintItem::Box(b) if b.node == node => Some(Sides {
-            top: Some(b.border.widths[0]),
-            right: Some(b.border.widths[1]),
-            bottom: Some(b.border.widths[2]),
-            left: Some(b.border.widths[3]),
+            top: Some(b.border().widths[0]),
+            right: Some(b.border().widths[1]),
+            bottom: Some(b.border().widths[2]),
+            left: Some(b.border().widths[3]),
         }),
         _ => None,
     })
@@ -268,16 +268,16 @@ mod tests {
             widths: [2.; 4],
             ..Border::NONE
         };
-        let painted = PaintItem::Box(Box::new(verve_layout::BoxItem {
-            node: div,
-            bounds: Rect::new(28., 18., 100., 50.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: Vec::new(),
-            background_blend: Vec::new(),
+        let painted = PaintItem::Box(Box::new(verve_layout::BoxItem::from_parts(
+            div,
+            Rect::new(28., 18., 100., 50.),
+            [0.; 4],
+            None,
+            Vec::new(),
+            Vec::new(),
             border,
-            shadows: Vec::new(),
-        }));
+            Vec::new(),
+        )));
         let model = of(&snapshot, &list_with(vec![painted]), div, &nothing).expect("a box");
         let edges = |top, right, bottom, left| Sides {
             top: Some(top),
