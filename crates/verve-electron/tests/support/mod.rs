@@ -517,22 +517,20 @@ pub fn try_compile_test_addon(dir: &Path, name: &str, c_source: &str) -> Option<
     let compiler = ["clang", "gcc", "cc"]
         .into_iter()
         .find(|c| Command::new(c).arg("--version").output().is_ok())
-        .map(|c| Cc::GnuLike(PathBuf::from(c)))
-        .or_else(|| {
-            #[cfg(windows)]
-            {
-                if Command::new("cl").arg("/?").output().is_ok() {
-                    return Some(Cc::Msvc(PathBuf::from("cl")));
-                }
-                if let Ok(vc) = std::env::var("VCToolsInstallDir") {
-                    let cl = PathBuf::from(vc).join("bin/Hostx64/x64/cl.exe");
-                    if cl.is_file() {
-                        return Some(Cc::Msvc(cl));
-                    }
-                }
+        .map(|c| Cc::GnuLike(PathBuf::from(c)));
+    #[cfg(windows)]
+    let compiler = compiler.or_else(|| {
+        if Command::new("cl").arg("/?").output().is_ok() {
+            return Some(Cc::Msvc(PathBuf::from("cl")));
+        }
+        if let Ok(vc) = std::env::var("VCToolsInstallDir") {
+            let cl = PathBuf::from(vc).join("bin/Hostx64/x64/cl.exe");
+            if cl.is_file() {
+                return Some(Cc::Msvc(cl));
             }
-            None
-        });
+        }
+        None
+    });
     let Some(compiler) = compiler else {
         eprintln!(
             "[skip] no C compiler (clang, gcc, cc, or MSVC cl.exe) found; \
