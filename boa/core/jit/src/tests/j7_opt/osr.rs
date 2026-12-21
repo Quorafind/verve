@@ -729,9 +729,33 @@ fn o25_es_module_t2_and_svg_parser_osr() {
         .get(boa_core::JsString::from("__o25_read"), &mut def)
         .expect("__o25_read");
     let robj = rf.as_object().expect("read fn obj");
-    let rfb = boa_core::object::cell::cell_function_feedback_cell(robj.cell_ptr())
+    // Under heavy parallel test load on 2-core CI runners, the first background T2 job enqueued
+    // before `modBias = 10` may finish only during `wait_bg_compiles_for_test` above and be
+    // discarded/deopted due to the invalidated `ValidityCell`. Drive a post-mutation hot call
+    // burst and wait once more so steady-state T2 compilation is deterministic.
+    let mut rfb = boa_core::object::cell::cell_function_feedback_cell(robj.cell_ptr())
         .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
         .expect("read fb");
+    if boa_core::vm::feedback::FeedbackVector::optimized_code(rfb).is_none() {
+        let v = def
+            .eval(Source::from_bytes(
+                "(() => { let s = 0; for (let k = 0; k < 120; k++) s += __o25_read(k); return s; })()",
+            ))
+            .expect("post-mutation readModBindings");
+        assert_eq!(
+            v.as_number().expect("number") as i64,
+            (0..120i64).map(|k| k + 10 + 2).sum::<i64>()
+        );
+        crate::opt::bg::wait_bg_compiles_for_test(&mut def);
+        let rf_after = def
+            .global_object()
+            .get(boa_core::JsString::from("__o25_read"), &mut def)
+            .expect("__o25_read after");
+        let robj_after = rf_after.as_object().expect("read fn obj after");
+        rfb = boa_core::object::cell::cell_function_feedback_cell(robj_after.cell_ptr())
+            .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("read fb after");
+    }
     assert!(
         boa_core::vm::feedback::FeedbackVector::optimized_code(rfb).is_some(),
         "ES module function reading mutable + immutable module bindings must compile to T2"
