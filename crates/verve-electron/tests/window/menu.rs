@@ -6,6 +6,7 @@
 //! and a global shortcut is a record in it, never a registration with the system.
 #![allow(clippy::unwrap_used)]
 
+#[cfg(windows)]
 use crate::support;
 use std::time::Duration;
 

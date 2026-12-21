@@ -80,7 +80,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev pkg-config
       - name: Install Rosetta (macOS x64 on arm64 runner)
         if: matrix.platform == 'darwin' && matrix.arch == 'x64'
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
