@@ -56,13 +56,15 @@ fn binary_and_compare_feedback_collects_monotonically_including_int32_overflow()
                 if (a < b) return 1;
                 return a === b ? 0 : -1;
             }
-            add(10, 20);
-            cmp(1, 2);
+            for (let i = 0; i < 8; i++) {
+                add(10, 20);
+                cmp(1, 2);
+            }
         "#},
     );
 
     let add_fb = function_feedback_vector(context, "add");
-    assert_eq!(FeedbackVector::invocation_count(add_fb), 1);
+    assert_eq!(FeedbackVector::invocation_count(add_fb), 8);
     assert_eq!(FeedbackVector::slot_count(add_fb), 1);
     assert_eq!(
         FeedbackVector::slot_bits(add_fb, 0),
@@ -74,7 +76,7 @@ fn binary_and_compare_feedback_collects_monotonically_including_int32_overflow()
     let overflowed = eval(context, "add(2147483647, 1)");
     assert_eq!(overflowed.as_number(), Some(2_147_483_648.0));
     let add_fb = function_feedback_vector(context, "add");
-    assert_eq!(FeedbackVector::invocation_count(add_fb), 2);
+    assert_eq!(FeedbackVector::invocation_count(add_fb), 9);
     assert_eq!(
         FeedbackVector::slot_bits(add_fb, 0),
         type_bits::INT32 | type_bits::DOUBLE | type_bits::INT32_OVERFLOWED
@@ -120,8 +122,12 @@ fn closures_from_same_site_share_feedback_cell_and_vector_across_moving_gc() {
             function makeAdder(base) {
                 return (x) => base + x;
             }
+            // Warm up `makeAdder` to allocate its FeedbackVector so its `GetFunction` slot shares
+            // one `FeedbackCell` across subsequent closures created at the same site.
+            for (let i = 0; i < 8; i++) makeAdder(i);
             const a1 = makeAdder(10);
             const a2 = makeAdder(20);
+            for (let i = 0; i < 7; i++) a1(5);
             const r1 = a1(5);
             const r2 = a2(1.5);
         "#},
@@ -149,7 +155,7 @@ fn closures_from_same_site_share_feedback_cell_and_vector_across_moving_gc() {
     let vec = FeedbackCell::from_cell(fc1)
         .vector()
         .expect("shared FeedbackVector");
-    assert_eq!(FeedbackVector::invocation_count(vec), 2);
+    assert_eq!(FeedbackVector::invocation_count(vec), 9);
     assert_eq!(
         FeedbackVector::slot_bits(vec, 0),
         type_bits::INT32 | type_bits::DOUBLE
@@ -165,7 +171,7 @@ fn closures_from_same_site_share_feedback_cell_and_vector_across_moving_gc() {
     let vec_after = FeedbackCell::from_cell(fc1_after)
         .vector()
         .expect("vector after gc");
-    assert_eq!(FeedbackVector::invocation_count(vec_after), 2);
+    assert_eq!(FeedbackVector::invocation_count(vec_after), 9);
     assert_eq!(
         FeedbackVector::sfi_cell(vec_after),
         cell_function_sfi(a1_after.cell_ptr())
@@ -188,6 +194,7 @@ fn call_feedback_transitions_monomorphic_fn_to_sfi_to_megamorphic_and_clears_wea
             const f2 = makeInc(2);
             function other(v) { return v * 3; }
 
+            for (let i = 0; i < 7; i++) invoke(f1, 10);
             invoke(f1, 10);
             invoke(f1, 20);
         "#},
@@ -222,7 +229,10 @@ fn call_feedback_transitions_monomorphic_fn_to_sfi_to_megamorphic_and_clears_wea
         context,
         indoc! {r#"
             function callOnce(fn) { return fn(); }
-            callOnce(() => 42);
+            (() => {
+                const ephemeral = () => 42;
+                for (let i = 0; i < 8; i++) callOnce(ephemeral);
+            })();
         "#},
     );
     let fb_before = function_feedback_vector(context, "callOnce");

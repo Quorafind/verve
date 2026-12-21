@@ -291,10 +291,12 @@ fn end_to_end_named_proto_accessor_add_and_megamorphic_ics() {
             { x: 6, a6: 0 },
         ];
         let sum = 0;
-        for (let i = 0; i < 6; i++) {
-            writeX(objs[i], i + 10);
-            sum += readX(objs[i]);
-            sum += readX(objs[i]);
+        for (let r = 0; r < 2; r++) {
+            for (let i = 0; i < 6; i++) {
+                writeX(objs[i], i + 10);
+                sum += readX(objs[i]);
+                sum += readX(objs[i]);
+            }
         }
 
         // 2. Prototype chain load + invalidation + prototype getter/setter
@@ -330,7 +332,7 @@ fn end_to_end_named_proto_accessor_add_and_megamorphic_ics() {
     );
     assert_eq!(
         res.as_string().expect("string").to_std_string_escaped(),
-        "150,200,400,32,108,44"
+        "300,200,400,32,108,44"
     );
     assert!(
         context.vm.megamorphic_cache.stats().0 > 0,
