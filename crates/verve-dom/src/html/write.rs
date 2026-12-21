@@ -47,6 +47,7 @@ pub fn outer_xml(dom: &Dom, id: NodeId) -> String {
 /// Electron 39.8.10 (a hidden window, probe `SCRATCH\probe-svg`): `innerHTML` is
 /// `<svg><circle></circle></svg><math><mi></mi></math>`, and `new XMLSerializer()` writes
 /// `<svg xmlns="http://www.w3.org/2000/svg"><circle/></svg>`.
+#[allow(clippy::too_many_lines)]
 fn write(dom: &Dom, id: NodeId, out: &mut String, raw: bool, xml: bool) {
     // 结束标签也放入显式栈，树的深度不再占用原生调用栈。
     let mut stack = vec![(id, raw, false)];

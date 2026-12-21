@@ -588,6 +588,7 @@ fn can_play_type_delegates_to_host_capability_checker() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn source_elements_filter_by_type_and_fall_back_on_error() {
     on_page(|| {
         let mut page = Page::new(Options {

@@ -2,6 +2,9 @@
 
 mod common;
 
+#[path = "support/tls.rs"]
+mod tls;
+
 #[path = "net/browser_net.rs"]
 mod browser_net;
 #[path = "net/fetch.rs"]

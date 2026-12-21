@@ -179,6 +179,7 @@ fn window_post_message_validation_undefined_data_and_cross_origin_port_transfer(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn broadcast_channel_origin_cross_frame_detached_and_data_blob_worker() {
     let answer = on_page(|| {
         let mut page = open(

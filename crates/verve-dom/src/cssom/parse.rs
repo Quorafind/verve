@@ -493,6 +493,7 @@ pub(super) fn parse_rule(store: &mut Cssom, text: &str, place: Place) -> Result<
 }
 
 /// Checks a rule read, and puts it in the store when it is one that may stand at `place`.
+#[allow(clippy::too_many_lines)]
 fn build(store: &mut Cssom, raw: Raw, place: Place) -> Option<Id> {
     let children = if place == Place::Nested {
         Place::Nested

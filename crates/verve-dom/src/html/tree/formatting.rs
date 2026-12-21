@@ -69,6 +69,7 @@ impl TreeBuilder {
 
     /// The adoption agency algorithm, for an end tag (or `<a>`, `<nobr>`) named `subject`.
     /// Answers whether the tag is to be treated as any other end tag instead.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn adoption(&mut self, dom: &mut Dom, subject: &str) -> bool {
         if self.current().is(subject) {
             let id = self.current().id;

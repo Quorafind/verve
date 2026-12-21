@@ -98,6 +98,7 @@ fn name(chars: &[char], at: &mut usize) -> String {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn token_list(chars: &[char], at: &mut usize, close: Option<char>) -> Option<Vec<Token>> {
     let mut out = Vec::new();
     while *at < chars.len() {

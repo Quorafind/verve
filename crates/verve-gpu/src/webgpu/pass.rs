@@ -623,6 +623,7 @@ mod tests {
     use crate::surface::SurfaceAlpha;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn compute_shader_doubles_storage_buffer_and_reads_back() {
         let mut engine = WebGpuEngine::new();
         let adapter = engine
@@ -744,6 +745,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn render_pipeline_draws_fullscreen_triangle_to_canvas_context() {
         let mut engine = WebGpuEngine::new();
         let adapter = engine

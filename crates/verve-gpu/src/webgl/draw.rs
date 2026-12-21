@@ -331,6 +331,7 @@ impl WebGlContext {
         );
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_draw(&mut self, mode: u32, kind: DrawKind, instance_count: u32) {
         let prog_id = self.state.current_program;
         if prog_id == 0 {
@@ -696,6 +697,7 @@ impl WebGlContext {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn get_or_create_pipeline(
         &mut self,
         key: &PipelineKey,
@@ -1045,6 +1047,7 @@ impl WebGlContext {
     }
 
     /// Reads RGBA8 pixels from the currently bound read framebuffer (OpenGL bottom-left origin).
+    #[allow(clippy::too_many_lines)]
     pub fn read_pixels(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
         self.flush_pending();
         if width <= 0 || height <= 0 {

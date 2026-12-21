@@ -435,6 +435,7 @@ fn type_selector(tokens: &[Tok], at: usize) -> Option<(String, bool, usize)> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn compound(tokens: &[Tok], mut at: usize) -> (String, usize) {
     let mut kind = String::new();
     let mut universal = false;

@@ -329,6 +329,7 @@ impl TreeBuilder {
             .is_some_and(|context| context.is("select"))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn body_end(&mut self, dom: &mut Dom, tag: Tag) -> Flow {
         let name = tag.name.as_str();
         match name {

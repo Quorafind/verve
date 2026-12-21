@@ -332,6 +332,7 @@ fn ms_active_source_buffers(this: &JsValue, _: &[JsValue], cx: &mut Context) -> 
     Ok(list.into())
 }
 
+#[allow(clippy::too_many_lines)]
 fn ms_add_source_buffer(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let source_id = require_ms(this)?;
     let mime = arg_text(args, 0, cx)?;

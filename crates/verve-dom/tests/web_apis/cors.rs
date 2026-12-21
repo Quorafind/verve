@@ -18,6 +18,7 @@ const OTHER: &str = "cors.verve-test.invalid";
 /// A preflight of `/put` allows `PUT` with `x-custom` for a minute, one of `/deny` allows
 /// nothing; `/preflights` counts the preflights. `/cookie` answers the request's `Cookie` and
 /// `/set?<v>` sets `s=<v>`, both allowing the request's origin with credentials.
+#[allow(clippy::too_many_lines)]
 fn serve() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port");
     let port = listener.local_addr().expect("its address").port();

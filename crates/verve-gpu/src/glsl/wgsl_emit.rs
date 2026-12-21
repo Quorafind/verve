@@ -38,6 +38,7 @@ pub fn emit_stage(
     Ok(out)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_emit_ctx<'a>(
     stage: ShaderStage,
     unit: &TranslationUnit,
@@ -389,6 +390,7 @@ fn emit_uniforms_and_samplers(refl: &ProgramReflection, out: &mut String) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_private_globals(
     ctx: &EmitCtx<'_>,
     unit: &TranslationUnit,
@@ -607,6 +609,7 @@ fn emit_function(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_stmt(
     ctx: &mut EmitCtx<'_>,
     stmt: &Stmt,

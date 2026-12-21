@@ -307,6 +307,7 @@ fn invalid_state(cx: &mut Context, message: &str) -> boa_engine::JsError {
 
 // ─── open() and what comes before send() ────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_lines)]
 fn open(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let data = data_of(this, cx)?;
     required(args, 2, "open")?;

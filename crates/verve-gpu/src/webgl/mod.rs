@@ -54,6 +54,7 @@ pub(crate) fn gpu_trace_enabled() -> bool {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
     let res = SHARED_WEBGL_DEVICE.get_or_init(|| {
         let t0 = std::time::Instant::now();
@@ -1191,6 +1192,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn webgl2_draws_indexed_textured_quad_and_fbo_pingpong() {
         let mut ctx = WebGlContext::new(true, 16, 16, WebGlAttributes::default()).expect("ctx");
         let prog = link_test_program(

@@ -558,6 +558,7 @@ impl WebGpuEngine {
     }
 
     /// Creates a `GPURenderPipeline`.
+    #[allow(clippy::too_many_lines)]
     pub fn create_render_pipeline(
         &mut self,
         device_id: DeviceId,
@@ -1066,6 +1067,7 @@ impl WebGpuEngine {
     }
 
     /// Exposes a map of device limits as `(camelCaseName, value)` pairs for `GPUSupportedLimits`.
+    #[allow(clippy::too_many_lines)]
     pub fn limits_entries(limits: &wgpu::Limits) -> HashMap<&'static str, u64> {
         HashMap::from([
             (

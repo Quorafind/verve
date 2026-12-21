@@ -503,6 +503,7 @@ fn fmp4_elst_aligns_bframe_pts_to_zero_and_keeps_negative_dts_keyframe() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn audio_track_waits_for_underrunning_video_and_resumes_after_append() {
     let session = MseSession::new(8);
     session.add_source_buffer(10, "video/mp4");

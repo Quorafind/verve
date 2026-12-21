@@ -351,6 +351,7 @@ fn missing_font_stack_resolves_same_as_first_installed_family() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn faces_are_matched_by_their_descriptors_and_draw_only_their_characters() {
     on_thread(|| {
         let (measurer, _platform) = measurer();

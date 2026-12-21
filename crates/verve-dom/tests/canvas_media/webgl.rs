@@ -73,6 +73,7 @@ fn webgl_context_creation_constants_and_mode_locking() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn webgl1_shader_triangle_uniforms_readpixels_and_export() {
     on_page(|| {
         let mut p = page(
@@ -164,6 +165,7 @@ fn webgl1_shader_triangle_uniforms_readpixels_and_export() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn webgl2_vao_indexed_instanced_and_ubo() {
     on_page(|| {
         let mut p =
@@ -263,6 +265,7 @@ fn webgl2_vao_indexed_instanced_and_ubo() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn webgl2_texture_canvas_upload_fbo_depth_and_blend() {
     on_page(|| {
         let mut p = page(

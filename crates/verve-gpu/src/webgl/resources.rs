@@ -90,7 +90,7 @@ impl WebGlContext {
     }
 
     /// Uploads a 2D texture or cubemap face (`gl.texImage2D`).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn tex_image_2d(
         &mut self,
         target: u32,

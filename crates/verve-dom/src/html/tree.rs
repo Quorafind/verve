@@ -284,6 +284,7 @@ fn same_formatting(a: &Tag, b: &Tag) -> bool {
 
 /// The document mode a doctype puts the document in (the standard's lists of public and
 /// system identifiers of old).
+#[allow(clippy::too_many_lines)]
 pub(super) fn quirks_of(doctype: &Doctype) -> Quirks {
     const PREFIXES: &[&str] = &[
         "+//silmaril//dtd html pro v0r11 19970101//",

@@ -79,6 +79,7 @@ fn direction(dom: &Dom, id: NodeId) -> &'static str {
 
 /// The entries of `form`'s submittable controls, in tree order, as HTML's "constructing the
 /// entry list" makes them before its `formdata` event.
+#[allow(clippy::too_many_lines)]
 fn entries(dom: &Dom, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     for field in dom.form_listed(form) {

@@ -564,6 +564,7 @@ struct Subject<'a> {
 impl Pseudo {
     /// Whether the pseudo-class holds for the element `subject`, `aside` being the pseudo that
     /// sent the match here.
+    #[allow(clippy::too_many_lines)]
     fn matches_element(
         &self,
         dom: &Dom,

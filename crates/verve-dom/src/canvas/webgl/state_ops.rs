@@ -141,6 +141,7 @@ fn get_supported_extensions(
     Ok(native::array(context, list))
 }
 
+#[allow(clippy::too_many_lines)]
 fn get_extension(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let id = gl_id(this)?;
     let name = arg_text(args, 0, context)?;
@@ -309,6 +310,7 @@ fn get_shader_precision_format(
     Ok(obj.into())
 }
 
+#[allow(clippy::too_many_lines)]
 fn get_parameter(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let id = gl_id(this)?;
     let pname = arg(args, 0).to_u32(context)?;

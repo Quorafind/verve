@@ -53,6 +53,7 @@ enum Piece {
     Literal(char),
 }
 
+#[allow(clippy::too_many_lines)]
 fn pieces(text: &str) -> Vec<Piece> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();

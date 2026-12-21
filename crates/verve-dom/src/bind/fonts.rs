@@ -352,6 +352,7 @@ fn css_face(context: &mut Context, rule: Arc<FontFaceRule>, base: Url) -> CssFac
 ///
 /// It takes the sheets as the last style pass read them: the page's beat runs it. What a script
 /// asks of the set reads the `<style>` elements again first ([`read_css_faces`]).
+#[allow(clippy::too_many_lines)]
 pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
     let rules: Vec<(Arc<FontFaceRule>, Url)> = {
         let state = shared(context);

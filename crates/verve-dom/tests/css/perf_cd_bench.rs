@@ -22,6 +22,7 @@ fn best_ms(runs: usize, mut work: impl FnMut()) -> f64 {
 
 #[test]
 #[ignore = "perf microbenchmark: run in release"]
+#[allow(clippy::too_many_lines)]
 fn bench_c1_revert_and_sibling_cards() {
     on_page(|| {
         // 1) Global `revert` rule degradation benchmark: 1 unused `revert` rule in sheet,

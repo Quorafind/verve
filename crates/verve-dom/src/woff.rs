@@ -300,6 +300,7 @@ struct Entry {
     stored: usize,
 }
 
+#[allow(clippy::too_many_lines)]
 fn woff2(data: &[u8]) -> Result<Vec<u8>> {
     let mut header = Reader::new(data);
     header.take(4)?;
@@ -401,6 +402,7 @@ fn bit(bits: &[u8], at: usize) -> bool {
         .is_some_and(|byte| byte & (0x80 >> (at % 8)) != 0)
 }
 
+#[allow(clippy::too_many_lines)]
 fn rebuild_glyf(data: &[u8]) -> Result<Glyphs> {
     let mut header = Reader::new(data);
     header.u16()?; // reserved

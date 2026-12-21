@@ -23,6 +23,7 @@ use verve_dom::Options;
 ///   cut short by the connection's end (`cut`), or with a NUL in a value (`nul`).
 /// - `/slow`: `late` after two seconds.
 /// - `/headers`: headers to combine and sort.
+#[allow(clippy::too_many_lines)]
 fn answer(stream: TcpStream) {
     let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
     let mut first = String::new();

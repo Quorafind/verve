@@ -26,6 +26,7 @@ impl Document {
     }
 
     /// Styles and partitions brought up to date with what the document says changed.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn absorb(&self) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;

@@ -8,6 +8,7 @@ use crate::dom::Dom;
 use crate::html::tokenizer::Token;
 
 impl TreeBuilder {
+    #[allow(clippy::too_many_lines)]
     pub(super) fn in_table(&mut self, dom: &mut Dom, token: Token) -> Flow {
         match token {
             Token::Text(_)

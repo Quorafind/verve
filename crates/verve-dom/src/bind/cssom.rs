@@ -400,6 +400,7 @@ fn install_page_descriptors(context: &mut Context) -> JsResult<()> {
 }
 
 /// Makes the CSSOM's interfaces.
+#[allow(clippy::too_many_lines)]
 pub(super) fn install(context: &mut Context) -> JsResult<()> {
     install_page_descriptors(context)?;
     cssom_interface(context, "StyleSheet", None, &[], STYLE_SHEET_ACCESSORS)?;

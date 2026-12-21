@@ -778,6 +778,7 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn emit_texture_call(
         &mut self,
         name: &str,
@@ -912,6 +913,7 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn emit_builtin_math(
         &mut self,
         name: &str,
@@ -1251,6 +1253,7 @@ fn change_scalar(ty: &GlType, s: Scalar) -> GlType {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn align_binary_operands(
     op: BinOp,
     l_code: &str,

@@ -15,6 +15,7 @@ pub struct TexFormatInfo {
 ///
 /// Formats unsupported natively by `wgpu` (such as 3-channel `RGB8` / `RGB16F` / `RGB32F`,
 /// `LUMINANCE`, `LUMINANCE_ALPHA`, `ALPHA`) are transparently promoted to 4-channel RGBA formats.
+#[allow(clippy::too_many_lines)]
 pub fn resolve_texture_format(internal_format: u32, format: u32, pixel_type: u32) -> TexFormatInfo {
     use wgpu::TextureFormat as Tf;
     match internal_format {
@@ -346,6 +347,7 @@ pub fn unpack_pixels(
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn convert_row(
     src: &[u8],
     dst: &mut [u8],

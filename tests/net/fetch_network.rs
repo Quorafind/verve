@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 use verve::isolate::{Guest, Isolate, Options, Outbox};
 use verve::{ListenPermission, NetworkRule, Permissions, Runtime};
 
-#[path = "../support/tls.rs"]
-mod tls;
+use super::tls;
 
 /// Connecting to 127.0.0.1 and serving on the loopback; nothing else.
 fn loopback() -> Permissions {

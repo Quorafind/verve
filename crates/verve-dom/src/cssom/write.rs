@@ -59,6 +59,7 @@ fn name_text(name: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn rule_text(store: &Cssom, id: Id) -> String {
     let Some(rule) = store.rule(id) else {
         return String::new();

@@ -3,8 +3,7 @@
 use std::time::{Duration, Instant};
 use verve::{ListenPermission, NetworkRule, Permissions, ProxyEnv, Runtime};
 
-#[path = "../support/tls.rs"]
-mod tls;
+use super::tls;
 
 fn granted() -> Permissions {
     Permissions {

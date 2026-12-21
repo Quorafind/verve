@@ -22,6 +22,7 @@ pub(super) enum Token {
 
 /// The arguments split into tokens; `None` for text that is not one (an unclosed function, a
 /// stray character).
+#[allow(clippy::too_many_lines)]
 pub(super) fn tokens(text: &str) -> Option<Vec<Token>> {
     let mut out = Vec::new();
     let chars: Vec<char> = text.chars().collect();

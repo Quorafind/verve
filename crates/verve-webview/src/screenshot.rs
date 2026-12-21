@@ -566,6 +566,7 @@ impl<'a> Painter<'a> {
         );
     }
 
+    #[allow(clippy::too_many_lines)]
     fn draw_text_clip(&mut self, plan: &TextClipPlan, group: &[Command]) {
         let Some((left, top, width, height)) = masked::device_rect(plan.bounds, 1.) else {
             return;

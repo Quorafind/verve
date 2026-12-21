@@ -343,6 +343,7 @@ impl MockMediaBackend {
         );
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_mse_command(
         &mut self,
         node: NodeId,

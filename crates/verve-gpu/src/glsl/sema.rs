@@ -646,6 +646,7 @@ fn collect_frag_outputs(
     (out, uses_frag_color, uses_frag_data)
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_uniforms(
     vs: &TranslationUnit,
     fs: &TranslationUnit,
@@ -919,6 +920,7 @@ fn expr_mentions(expr: &Expr, target: &str) -> bool {
 }
 
 /// Escapes identifiers that collide with WGSL keywords or reserved words.
+#[allow(clippy::too_many_lines)]
 pub fn escape_ident(name: &str) -> String {
     const RESERVED: &[&str] = &[
         "alias",

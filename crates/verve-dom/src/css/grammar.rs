@@ -420,6 +420,7 @@ fn grammar_of(name: &str, property: bool) -> Option<&'static Node> {
 }
 
 /// Every position the grammar can take the tokens from `at` up to.
+#[allow(clippy::too_many_lines)]
 fn ends(node: &Node, tokens: &[Token], at: usize) -> Vec<usize> {
     let mut out = match node {
         Node::Keyword(word) => match tokens.get(at) {

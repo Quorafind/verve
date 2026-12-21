@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 
 use verve::{ListenPermission, NetworkRule, Permissions, ProxyEnv, Runtime};
 
-#[path = "../support/tls.rs"]
-mod tls;
+use super::tls;
 
 const VERVE: &str = env!("CARGO_BIN_EXE_verve");
 
