@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use taffy::{
     AlignContent, AlignItems, BoxSizing, Clear, CompactLength, Dimension, Direction, Display,
@@ -15,7 +15,10 @@ use taffy::{
 /// Content-deduplicating pool for `Rc<Style>`, used transiently while building a [`LayoutTree`].
 #[derive(Default)]
 pub(crate) struct StylePool {
-    by_ptr: HashMap<usize, Rc<Style>>,
+    /// Fast pointer-identity memo for externally shared `Rc<Style>` handles; each entry holds a
+    /// [`Weak<Style>`] keeping the original `RcBox` allocation pinned until the pool drops so
+    /// allocator address reuse (ABA) can never alias a freed temporary `Rc` onto a newer style.
+    by_ptr: HashMap<usize, (Weak<Style>, Rc<Style>)>,
     by_hash: HashMap<u64, Vec<Rc<Style>>>,
 }
 
@@ -33,25 +36,50 @@ impl StylePool {
         rc
     }
 
-    /// Interns an already-allocated `Rc<Style>`, skipping hashing when the same `Rc` pointer
-    /// was already seen.
-    pub(crate) fn intern_rc(&mut self, style: Rc<Style>) -> Rc<Style> {
-        let ptr = Rc::as_ptr(&style) as usize;
-        if let Some(existing) = self.by_ptr.get(&ptr) {
+    /// Interns an owned freshly-materialized `Style` by value without allocating a throwaway `Rc`
+    /// when an identical canonical style already exists in the pool.
+    pub(crate) fn intern_owned(&mut self, style: Style) -> Rc<Style> {
+        let h = hash_style(&style);
+        let bucket = self.by_hash.entry(h).or_default();
+        if let Some(existing) = bucket.iter().find(|candidate| candidate.as_ref() == &style) {
             return Rc::clone(existing);
+        }
+        let rc = Rc::new(style);
+        bucket.push(Rc::clone(&rc));
+        rc
+    }
+
+    /// Interns an already-allocated `Rc<Style>`, skipping hashing when the same externally shared
+    /// `Rc` pointer was already seen.
+    pub(crate) fn intern_rc(&mut self, style: Rc<Style>) -> Rc<Style> {
+        let shared_input = Rc::strong_count(&style) > 1;
+        let raw_ptr = Rc::as_ptr(&style);
+        let ptr = raw_ptr as usize;
+        if shared_input
+            && let Some((weak, canonical)) = self.by_ptr.get(&ptr)
+            && Weak::as_ptr(weak) == raw_ptr
+            && weak.strong_count() > 0
+        {
+            return Rc::clone(canonical);
         }
         let h = hash_style(&style);
         let bucket = self.by_hash.entry(h).or_default();
-        let canonical = if let Some(existing) = bucket
+        let (canonical, input_weak) = if let Some(existing) = bucket
             .iter()
             .find(|candidate| candidate.as_ref() == &*style)
         {
-            Rc::clone(existing)
+            (
+                Rc::clone(existing),
+                shared_input.then(|| Rc::downgrade(&style)),
+            )
         } else {
+            let weak = shared_input.then(|| Rc::downgrade(&style));
             bucket.push(Rc::clone(&style));
-            style
+            (style, weak)
         };
-        self.by_ptr.insert(ptr, Rc::clone(&canonical));
+        if let Some(weak) = input_weak {
+            self.by_ptr.insert(ptr, (weak, Rc::clone(&canonical)));
+        }
         canonical
     }
 }
