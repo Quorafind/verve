@@ -177,6 +177,21 @@ impl CellHeader {
     }
 }
 
+/// Returns `true` when two static [`CellShape`] references describe the same cell type `T`.
+///
+/// Falls back to [`CellKind::type_id`] so promoted generic shapes (such as [`managed_shape`])
+/// still match across codegen units and crates where static pointer addresses may differ.
+#[inline]
+#[must_use]
+pub(crate) fn shapes_match<T: 'static>(
+    actual: &'static CellShape,
+    expected: &'static CellShape,
+) -> bool {
+    ptr::eq(actual, expected)
+        || ((actual.kind.type_id)() == TypeId::of::<T>()
+            && (expected.kind.type_id)() == TypeId::of::<T>())
+}
+
 /// Static descriptor referenced by every cell's leading [`CellHeader`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -408,9 +423,7 @@ impl<'a> CellRef<'a> {
             return None;
         }
         let shape = self.shape();
-        let same_type = ptr::eq(shape, expected_shape)
-            || ((shape.kind.type_id)() == TypeId::of::<T>()
-                && (expected_shape.kind.type_id)() == TypeId::of::<T>());
+        let same_type = shapes_match::<T>(shape, expected_shape);
         let ok = same_type && align_of::<T>() <= CELL_ALIGN && size_of::<T>() <= self.byte_size();
         // SAFETY: Shape or `TypeId` identity, alignment <= `CELL_ALIGN`, and bounds were verified.
         ok.then(|| unsafe { &*self.0.0.as_ptr().cast::<T>() })
@@ -1257,10 +1270,17 @@ impl RawRegion {
         assert!(size_of::<T>() >= CELL_ALIGN && align_of::<T>() <= CELL_ALIGN);
         let head_ptr = ptr::from_ref(&val).cast::<*const CellShape>();
         // SAFETY: `size_of::<T>() >= size_of::<*const CellShape>()`; raw read preserves provenance.
-        assert!(
-            ptr::eq(unsafe { head_ptr.read_unaligned() }, shape),
-            "mismatched CellHeader"
-        );
+        let raw_shape = unsafe { head_ptr.read_unaligned() };
+        let same_shape = if ptr::eq(raw_shape, shape) {
+            true
+        } else {
+            let addr = raw_shape as usize;
+            let valid_static_ptr = addr != 0 && (addr & HEADER_FLAGS_MASK) == 0;
+            // SAFETY: When non-null and flag-free, `val`'s leading `CellHeader` holds a static
+            // `&'static CellShape` created via `CellHeader::new`.
+            valid_static_ptr && shapes_match::<T>(unsafe { &*raw_shape }, shape)
+        };
+        assert!(same_shape, "mismatched CellHeader");
         let dst = self.zero_slot(off, align_up(size_of::<T>(), CELL_ALIGN));
         // SAFETY: `dst` is 8-byte aligned, zeroed, and sized for `T`.
         unsafe {

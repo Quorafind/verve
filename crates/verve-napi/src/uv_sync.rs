@@ -8,7 +8,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_int, c_uint, c_void};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -43,6 +42,7 @@ pub type UvOnceCallback = unsafe extern "C" fn();
 #[cfg(windows)]
 mod platform_sync {
     use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::AtomicU8;
 
     const ERROR_TIMEOUT: u32 = 1460;
@@ -212,7 +212,15 @@ mod platform_sync {
             return;
         }
         // SAFETY: on Unix `uv_once_t` is `pthread_once_t` initialized with `PTHREAD_ONCE_INIT`.
-        let _ = unsafe { libc::pthread_once(guard.cast(), cb) };
+        #[cfg(target_vendor = "apple")]
+        let _ = unsafe { libc::pthread_once(guard.cast(), Some(cb)) };
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = unsafe {
+            // SAFETY: non-Apple Unix `libc::pthread_once` takes `extern "C" fn()`, which shares
+            // the same C ABI as `unsafe extern "C" fn()` (`UvOnceCallback`).
+            let init: extern "C" fn() = std::mem::transmute(cb);
+            libc::pthread_once(guard.cast(), init)
+        };
     }
 
     #[unsafe(no_mangle)]

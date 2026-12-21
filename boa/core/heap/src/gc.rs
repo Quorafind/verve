@@ -27,6 +27,7 @@ use crate::raw::{
     CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD,
     LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef,
     align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell, read_shape_instance_kind,
+    shapes_match,
 };
 use crate::scope::{Local, Scope};
 use crate::stats::{DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES, HeapConfig, HeapStats};
@@ -684,7 +685,7 @@ impl Heap {
     ) -> Local<'s, T> {
         assert_eq!(scope.heap_id(), self.id, "Scope belongs to another Heap");
         assert!(
-            core::ptr::eq(init.cell_header().shape(), shape),
+            shapes_match::<T>(init.cell_header().shape(), shape),
             "header shape mismatch"
         );
         let ptr = self.alloc_fixed(shape, init);

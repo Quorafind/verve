@@ -282,6 +282,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Software Vulkan ICD (Lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@1.95
       - run: bash scripts/test.sh gpu
 
@@ -305,7 +309,7 @@ jobs:
       - name: GPUI system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers pkg-config
       - uses: dtolnay/rust-toolchain@1.95
       - run: bash scripts/test.sh webview
 
@@ -319,7 +323,7 @@ jobs:
       - name: GPUI system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers pkg-config
       - uses: dtolnay/rust-toolchain@1.95
       - run: bash scripts/test.sh browser
 

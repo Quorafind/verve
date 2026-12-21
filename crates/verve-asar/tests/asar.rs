@@ -331,15 +331,16 @@ fn original_fs_and_no_asar_see_the_archive_as_the_file_it_is() {
         log.push('back:' + fs.readFileSync(inside('hello.txt'), 'utf8').length);
         "#,
     );
+    let inside_err = if cfg!(windows) { "ENOENT" } else { "ENOTDIR" };
     assert_eq!(
         result,
         [
             "same:false",
             "archive:true,false",
-            "inside:ENOENT",
+            &format!("inside:{inside_err}"),
             "fs:true",
             "noAsar:true,true",
-            "noAsar inside:ENOENT",
+            &format!("noAsar inside:{inside_err}"),
             "back:22",
         ]
     );

@@ -325,7 +325,7 @@ fn origin_from_page_workers_data_and_blob() {
                 break;
             }
         }
-        page.eval("JSON.stringify(out)")
+        page.eval("JSON.stringify({ data: out.data, blob: out.blob })")
     });
     assert_eq!(
         answer,
