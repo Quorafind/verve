@@ -42,7 +42,13 @@ fn a_prevented_close_keeps_the_window_and_the_next_one_closes_it() {
 
     app.eval_main("allow()");
     app.shell.user_close(window.id);
-    assert!(app.run_until(|app| app.window("kept").is_some_and(|w| w.closed), TIMEOUT));
+    assert!(app.run_until(
+        |app| {
+            app.window("kept").is_some_and(|w| w.closed)
+                && log(app).iter().any(|line| line == "window-all-closed")
+        },
+        TIMEOUT
+    ));
     let lines = log(&app);
     let order: Vec<_> = lines
         .iter()

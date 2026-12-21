@@ -53,6 +53,7 @@ fn cached_system_proxy(
 ///
 /// Accepts either a single host (`"127.0.0.1:7890"`) or semicolon-separated scheme mappings
 /// (`"http=127.0.0.1:7890;https=127.0.0.1:7891"`), ignoring unsupported schemes such as `socks=`.
+#[cfg(any(windows, test))]
 pub(crate) fn parse_system_proxy(proxy_rules: &str, bypass_rules: &str) -> Option<ProxyEnv> {
     let rules = proxy_rules.trim();
     if rules.is_empty() {
@@ -92,6 +93,7 @@ pub(crate) fn parse_system_proxy(proxy_rules: &str, bypass_rules: &str) -> Optio
 
 /// Converts a semicolon- or comma-separated OS proxy bypass list (including Windows wildcards like
 /// `127.*`, `192.168.*`, and `<local>`) into a comma-separated `NO_PROXY` string.
+#[cfg(any(windows, test))]
 fn convert_bypass_list(raw: &str) -> Option<String> {
     let mut entries: Vec<String> = Vec::new();
     for item in raw.split([';', ',']) {
@@ -115,6 +117,7 @@ fn convert_bypass_list(raw: &str) -> Option<String> {
 }
 
 /// Translates Windows IPv4 prefix wildcards (`127.*`, `192.168.*`, `10.0.1.*`) into CIDR blocks.
+#[cfg(any(windows, test))]
 fn ipv4_wildcard_to_cidr(entry: &str) -> Option<String> {
     let prefix = entry.strip_suffix(".*")?;
     let octets: Vec<u8> = prefix

@@ -194,7 +194,7 @@ async fn serve<T>(
     };
     // A stream that is to say `GOAWAY` asks the connection to, and answers once it is said.
     let (go_away, mut asked) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
-    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<()>();
+    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
     let mut said = Vec::new();
     loop {
         tokio::select! {
@@ -211,7 +211,13 @@ async fn serve<T>(
                 _ => return,
             },
             Some(done) = asked.recv() => said.push(done),
-            Some(()) = abort_rx.recv() => return,
+            Some(dropped) = abort_rx.recv() => {
+                // Close the underlying TLS/TCP transport before the requesting stream drops its
+                // `SendResponse`, so `h2` cannot flush an implicit `RST_STREAM(CANCEL)` first.
+                drop(connection);
+                let _ = dropped.send(());
+                return;
+            }
         }
         for done in said.drain(..) {
             // `GOAWAY` naming the last stream there may be, then, a round trip later, the last
@@ -229,7 +235,7 @@ async fn stream(
     handler: Arc<Handler>,
     counts: Arc<Counts>,
     go_away: mpsc::UnboundedSender<oneshot::Sender<()>>,
-    abort_tx: mpsc::UnboundedSender<()>,
+    abort_tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
 ) {
     let (parts, mut body) = request.into_parts();
     let mut bytes = Vec::new();
@@ -275,7 +281,11 @@ async fn stream(
         tokio::time::sleep(answer.delay).await;
     }
     if answer.drop_connection {
-        let _ = abort_tx.send(());
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        if abort_tx.send(dropped_tx).is_ok() {
+            let _ = dropped_rx.await;
+        }
+        drop(respond);
         counts.open.fetch_sub(1, Ordering::SeqCst);
         return;
     }
