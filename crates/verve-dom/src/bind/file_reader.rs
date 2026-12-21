@@ -51,7 +51,8 @@ fn data_of(this: &JsValue, cx: &mut Context) -> JsResult<JsObject> {
 }
 
 fn with<R>(data: &JsObject, f: impl FnOnce(&mut Reader) -> R) -> R {
-    let data = data.downcast_ref::<ReaderData>().expect("a FileReader");
+    // `downcast_mut` triggers the generational write barrier for `HeapVal` fields inside `Reader`.
+    let data = data.downcast_mut::<ReaderData>().expect("a FileReader");
     f(&mut data.0.borrow_mut())
 }
 

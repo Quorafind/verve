@@ -71,7 +71,7 @@ use crate::{
         ArrayLiteralElement, ArrayLiteralSite, CodeBlock, CodeBlockFlags, Constant,
         GlobalFunctionBinding, Handler, LazyCode, ObjectLiteralSite,
         opcode::{Address, Bytecode, Opcode, Operand},
-        source_info::{Entry, SourceInfo, SourceMap, SourcePath},
+        source_info::{SourceInfo, SourceMap, SourcePath},
     },
 };
 
@@ -195,11 +195,6 @@ fn write_digest_string(hash: &mut Fnv, string: &JsString) {
             hash.write_u16s(units);
         }
     }
-}
-
-#[inline]
-const fn zigzag_encode(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
 }
 
 #[inline]
@@ -694,35 +689,10 @@ impl<'a> Writer<'a> {
             }
         }
 
-        // Delta + zigzag encoded source map.
-        let entries = code.source_info.map().entries();
-        write_u32(out, entries.len() as u32);
-        let mut prev_pc: u32 = 0;
-        let mut prev_line: i64 = 1;
-        let mut prev_col: i64 = 1;
-        for entry in entries {
-            let delta_pc = entry.pc.checked_sub(prev_pc)?;
-            prev_pc = entry.pc;
-            match entry.position {
-                None => write_u64(out, u64::from(delta_pc) << 2),
-                Some(position) => {
-                    let line = i64::from(position.line_number());
-                    let col = i64::from(position.column_number());
-                    let dl = line - prev_line;
-                    let dc = col - prev_col;
-                    if dl == 0 {
-                        write_u64(out, (u64::from(delta_pc) << 2) | 1);
-                        write_u64(out, zigzag_encode(dc));
-                    } else {
-                        write_u64(out, (u64::from(delta_pc) << 2) | 2);
-                        write_u64(out, zigzag_encode(dl));
-                        write_u64(out, zigzag_encode(dc));
-                    }
-                    prev_line = line;
-                    prev_col = col;
-                }
-            }
-        }
+        // Delta + zigzag encoded source map (stored natively in wire format on `SourceMap`).
+        let map = code.source_info.map();
+        write_u32(out, map.entry_count());
+        out.extend_from_slice(map.encoded_bytes());
 
         write_u32(out, code.global_lexs.len() as u32);
         for index in &code.global_lexs {
@@ -1343,7 +1313,8 @@ struct RawCode {
     ic: Box<[JsString]>,
     object_literals: Box<[ObjectLiteralSite]>,
     array_literals: Box<[ArrayLiteralSite]>,
-    entries: Box<[Entry]>,
+    source_map_count: u32,
+    source_map_encoded: Box<[u8]>,
     global_lexs: Box<[u32]>,
     global_fns: Box<[GlobalFunctionBinding]>,
     global_vars: Box<[u32]>,
@@ -1472,7 +1443,7 @@ impl CachedModule {
         code.parameter_length = meta.parameter_length;
         code.expected_properties = meta.expected_properties;
         code.source_info = SourceInfo::new(
-            SourceMap::new(Box::default(), self.path.clone()),
+            SourceMap::empty(self.path.clone()),
             meta.name,
             SpannedSourceText::new(self.source_text.clone(), meta.span),
         );
@@ -1538,7 +1509,11 @@ impl CachedModule {
             object_literals: raw.object_literals,
             array_literals: raw.array_literals,
             source_info: SourceInfo::new(
-                SourceMap::new(raw.entries, self.path.clone()),
+                SourceMap::from_encoded(
+                    raw.source_map_count,
+                    raw.source_map_encoded,
+                    self.path.clone(),
+                ),
                 raw.stub.name,
                 SpannedSourceText::new(self.source_text.clone(), raw.stub.span),
             ),
@@ -2028,13 +2003,10 @@ fn check_register_count(flags: CodeBlockFlags, register_count: u32) -> Read<()> 
     Ok(())
 }
 
-fn read_source_map(reader: &mut Reader<'_>, collect: bool) -> Read<Vec<Entry>> {
+fn read_source_map(reader: &mut Reader<'_>, collect: bool) -> Read<(u32, Box<[u8]>)> {
     let count = reader.count(1)?;
-    let mut entries = if collect {
-        Vec::with_capacity(count)
-    } else {
-        Vec::new()
-    };
+    let count_u32 = u32::try_from(count).map_err(|_| "source map too large")?;
+    let payload_start = reader.pos;
     let mut prev_pc: u32 = 0;
     let mut prev_line: i64 = 1;
     let mut prev_col: i64 = 1;
@@ -2046,8 +2018,8 @@ fn read_source_map(reader: &mut Reader<'_>, collect: bool) -> Read<Vec<Entry>> {
             .checked_add(delta_pc)
             .ok_or("source map pc overflows")?;
         prev_pc = pc;
-        let position = match tag {
-            0 => None,
+        match tag {
+            0 => {}
             1 => {
                 let dc = zigzag_decode(reader.u64()?);
                 let col = prev_col
@@ -2059,7 +2031,6 @@ fn read_source_map(reader: &mut Reader<'_>, collect: bool) -> Read<Vec<Entry>> {
                     return Err("position at line or column 0");
                 }
                 prev_col = col;
-                Some(Position::new(line_u32, col_u32))
             }
             2 => {
                 let dl = zigzag_decode(reader.u64()?);
@@ -2077,15 +2048,18 @@ fn read_source_map(reader: &mut Reader<'_>, collect: bool) -> Read<Vec<Entry>> {
                 }
                 prev_line = line;
                 prev_col = col;
-                Some(Position::new(line_u32, col_u32))
             }
             _ => return Err("unknown source map tag"),
-        };
-        if collect {
-            entries.push(Entry { pc, position });
         }
     }
-    Ok(entries)
+    let encoded = if collect && count > 0 {
+        reader.bytes[payload_start..reader.pos]
+            .to_vec()
+            .into_boxed_slice()
+    } else {
+        Box::default()
+    };
+    Ok((count_u32, encoded))
 }
 
 struct SkimCtx<'a> {
@@ -2641,7 +2615,7 @@ fn read_code(
     let object_literals = decode_object_literals(reader, usize::MAX, Some(get_string))?.1;
     let array_literals = decode_array_literals(reader, usize::MAX, Some(get_string))?.1;
 
-    let entries = read_source_map(reader, true)?;
+    let (source_map_count, source_map_encoded) = read_source_map(reader, true)?;
 
     let n = reader.count(1)?;
     let mut global_lexs = Vec::with_capacity(n);
@@ -2699,7 +2673,8 @@ fn read_code(
         ic: ic.into_boxed_slice(),
         object_literals,
         array_literals,
-        entries: entries.into_boxed_slice(),
+        source_map_count,
+        source_map_encoded,
         global_lexs: global_lexs.into_boxed_slice(),
         global_fns: global_fns.into_boxed_slice(),
         global_vars: global_vars.into_boxed_slice(),

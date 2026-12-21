@@ -92,6 +92,7 @@ pub(crate) struct FunctionCompiler {
     spanned_source_text: SpannedSourceText,
     source_path: SourcePath,
     lazy: bool,
+    lazy_nested: bool,
 }
 
 /// What compiling a function's body needs once it is first called: the function as the
@@ -168,6 +169,7 @@ impl FunctionCompiler {
             spanned_source_text,
             source_path: SourcePath::None,
             lazy: false,
+            lazy_nested: false,
         }
     }
 
@@ -175,6 +177,13 @@ impl FunctionCompiler {
     /// functions nested in it the same way.
     pub(crate) const fn lazy(mut self, lazy: bool) -> Self {
         self.lazy = lazy;
+        self
+    }
+
+    /// Keep functions nested inside this eagerly-compiled function lazy until first call
+    /// (used for `new Function(...)` so dynamic bundles do not eagerly compile cold helpers).
+    pub(crate) const fn lazy_nested(mut self, lazy_nested: bool) -> Self {
+        self.lazy_nested = lazy_nested;
         self
     }
 
@@ -273,6 +282,7 @@ impl FunctionCompiler {
                 heap,
             );
         }
+        let lazy_nested = self.lazy_nested;
         self.compile_now(
             parameters,
             body,
@@ -280,7 +290,7 @@ impl FunctionCompiler {
             lexical_environment,
             scopes,
             contains_direct_eval,
-            false,
+            lazy_nested,
             interner,
             heap,
         )
@@ -323,7 +333,7 @@ impl FunctionCompiler {
         }
         code.parameter_length = parameters.as_ref().len() as u32;
         code.source_info = SourceInfo::new(
-            SourceMap::new(Box::default(), self.source_path.clone()),
+            SourceMap::empty(self.source_path.clone()),
             self.name.clone(),
             self.spanned_source_text.clone(),
         );
@@ -382,6 +392,7 @@ impl FunctionCompiler {
                 self.strict,
                 self.generator,
                 self.r#async,
+                lazy_nested,
                 0,
                 interner,
             )
@@ -429,7 +440,10 @@ impl FunctionCompiler {
 
         compiler.length = length;
         compiler.expected_properties = expected_properties;
-        compiler.lazy_functions = lazy_nested && !contains_direct_eval;
+        // Nested functions stay lazy even when a deep descendant contains `eval`: `ByteCompiler::finish`
+        // compiles direct children eagerly only if *this* function itself emits `Opcode::CallEval`,
+        // while `fork_scope_if_shared` isolates non-strict direct `eval` inside inner functions.
+        compiler.lazy_functions = lazy_nested;
         compiler.code_block_flags.set(
             CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
             !self.arrow && !self.method && !self.r#async && !self.generator,

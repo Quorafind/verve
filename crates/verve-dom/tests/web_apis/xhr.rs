@@ -1257,3 +1257,53 @@ fn redirected_worker_updates_referer_and_imports_cross_origin_and_blob_scripts()
         );
     });
 }
+
+#[test]
+fn xhr_upload_and_arraybuffer_response_keep_heap_clean_under_gc() {
+    on_page(|| {
+        let (mut page, port) = page();
+        let fallback_before = boa_engine::object::fallback_heap_allocated_bytes();
+        page.eval(&format!(
+            r#"
+            globalThis.__xhr = new XMLHttpRequest();
+            globalThis.__xhr.open('GET', 'http://127.0.0.1:{port}/echo?hello', true);
+            globalThis.__xhr.responseType = 'arraybuffer';
+            globalThis.__xhr.onload = () => {{
+                out.push(String(globalThis.__xhr.upload instanceof XMLHttpRequestUpload));
+                out.push(String(globalThis.__xhr.response instanceof ArrayBuffer));
+                out.push(String(globalThis.__xhr.response.byteLength));
+                done = true;
+            }};
+            "#
+        ));
+        assert_eq!(
+            boa_engine::object::fallback_heap_allocated_bytes(),
+            fallback_before,
+            "XMLHttpRequest construction must allocate shapes in the Context heap, not the fallback heap"
+        );
+        // Promote `XMLHttpRequest` and its `XhrData` cell into the old generation before
+        // storing a freshly allocated nursery `ArrayBuffer` into `Xhr::object`.
+        page.runtime.context().collect_gc();
+        page.eval("globalThis.__xhr.send();");
+        let got = run(&mut page);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], "true");
+        assert_eq!(got[1], "true");
+        let byte_len: usize = got[2].parse().expect("numeric byteLength");
+        assert!(byte_len > 0, "expected non-empty ArrayBuffer response");
+        assert!(
+            page.runtime.context().heap_mut().verify(&[]).is_ok(),
+            "heap verification must pass after writing nursery ArrayBuffer into old-gen XhrData"
+        );
+        page.runtime.context().collect_heap_auto();
+        page.runtime.context().collect_gc();
+        assert!(
+            page.runtime.context().heap_mut().verify(&[]).is_ok(),
+            "heap verification must pass after minor and full GC"
+        );
+        assert_eq!(
+            page.eval("String(globalThis.__xhr.response.byteLength)"),
+            byte_len.to_string()
+        );
+    });
+}

@@ -1343,7 +1343,9 @@ fn finalize_opt_code(
     let output = compiled.output;
     let code_b = output.compiled.code.len();
     let has_fast_reg = output.fast_reg_offset.is_some();
-    let live = Rc::clone(jit_state(context).baseline.live_code());
+    let baseline = &jit_state(context).baseline;
+    baseline.sync_limits(&context.vm.jit_options);
+    let live = Rc::clone(baseline.live_code());
     let region = ExecRegion::new(&output.compiled.code, &live, None).ok()?;
 
     let mut const_cells = Vec::with_capacity(output.compiled.constants.len());

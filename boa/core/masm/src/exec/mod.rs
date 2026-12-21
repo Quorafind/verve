@@ -43,7 +43,7 @@ impl Default for CodeLimits {
 /// Per-context executable code memory accounting and ceiling enforcement.
 #[derive(Debug)]
 pub struct LiveCode {
-    limits: CodeLimits,
+    limits: Cell<CodeLimits>,
     live_bytes: Cell<usize>,
     total_bytes: Cell<usize>,
     regions: Cell<usize>,
@@ -60,11 +60,16 @@ impl LiveCode {
     #[must_use]
     pub const fn new(limits: CodeLimits) -> Self {
         Self {
-            limits,
+            limits: Cell::new(limits),
             live_bytes: Cell::new(0),
             total_bytes: Cell::new(0),
             regions: Cell::new(0),
         }
+    }
+
+    /// Updates the live and cumulative mapped-byte ceilings enforced on subsequent allocations.
+    pub fn set_limits(&self, limits: CodeLimits) {
+        self.limits.set(limits);
     }
 
     /// Creates a new tracker with no memory ceilings ([`CodeLimits::UNLIMITED`]).
@@ -92,13 +97,14 @@ impl LiveCode {
     }
 
     fn can_commit(&self, mapped_bytes: usize) -> bool {
+        let limits = self.limits.get();
         let Some(next_live) = self.live_bytes.get().checked_add(mapped_bytes) else {
             return false;
         };
         let Some(next_total) = self.total_bytes.get().checked_add(mapped_bytes) else {
             return false;
         };
-        next_live <= self.limits.max_live_bytes && next_total <= self.limits.max_total_bytes
+        next_live <= limits.max_live_bytes && next_total <= limits.max_total_bytes
     }
 
     fn record_alloc(&self, mapped_bytes: usize) {

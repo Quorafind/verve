@@ -49,7 +49,8 @@ pub use boa_jit_abi::{
 pub use boa_macros::HeapTrace as Trace;
 pub use gc::{
     CellSpace, FinalizationToken, GcKind, Heap, Visitor, collection_epoch, collection_epoch_ptr,
-    record_external_alloc, record_external_free, thread_external_bytes,
+    purge_thread_allocator, record_external_alloc, record_external_free, register_thread_purge,
+    thread_external_bytes,
 };
 pub use global::{Global, GlobalTable, GlobalValue};
 pub use handle::{Gc, HeapCell, NoGc, Value};

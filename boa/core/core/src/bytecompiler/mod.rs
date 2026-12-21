@@ -48,7 +48,7 @@ use crate::{
         ArrayLiteralSite, CallFrame, CodeBlock, CodeBlockFlags, Constant, GeneratorResumeKind,
         GlobalFunctionBinding, Handler, ObjectLiteralSite,
         opcode::{Address, BindingOpcode, BytecodeEmitter, IndexOperand, RegisterOperand},
-        source_info::{SourceInfo, SourceMap, SourceMapBuilder, SourcePath},
+        source_info::{SourceInfo, SourceMapBuilder, SourcePath},
     },
 };
 use boa_ast::{
@@ -3023,17 +3023,37 @@ impl<'ctx> ByteCompiler<'ctx> {
         let register_count = self.register_allocator.finish();
 
         if self.emitted_direct_eval {
-            // The functions nested here are compiled before the `eval` can declare anything.
+            // The functions nested here are compiled before the `eval` can declare anything,
+            // including lazy functions tucked inside eager class/field initializer code blocks.
+            fn compile_nested_lazy(
+                code: &HeapBox<CodeBlock>,
+                interner: &mut Interner,
+                heap: &mut boa_heap::Heap,
+            ) {
+                if code.is_lazy() {
+                    let _ = CodeBlock::compiled_eagerly(code, interner, heap);
+                    return;
+                }
+                for c in &code.constants {
+                    if let Constant::Function(child) = c {
+                        compile_nested_lazy(child, interner, heap);
+                    }
+                }
+            }
             for constant in &mut self.constants {
-                if let Constant::Function(code) = constant
-                    && code.is_lazy()
-                {
-                    *code = CodeBlock::compiled_eagerly(code, self.interner, self.heap);
+                if let Constant::Function(code) = constant {
+                    if code.is_lazy() {
+                        *code = CodeBlock::compiled_eagerly(code, self.interner, self.heap);
+                    } else {
+                        compile_nested_lazy(code, self.interner, self.heap);
+                    }
                 }
             }
         }
 
-        let source_map_entries = self.source_map_builder.build(final_bytecode_len.as_u32());
+        let source_map = self
+            .source_map_builder
+            .build(final_bytecode_len.as_u32(), self.source_path);
 
         CodeBlock {
             length: self.length,
@@ -3050,11 +3070,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             expected_properties: self.expected_properties,
             object_literals: self.object_literals.into_boxed_slice(),
             array_literals: self.array_literals.into_boxed_slice(),
-            source_info: SourceInfo::new(
-                SourceMap::new(source_map_entries, self.source_path),
-                self.function_name,
-                self.spanned_source_text,
-            ),
+            source_info: SourceInfo::new(source_map, self.function_name, self.spanned_source_text),
             global_lexs: self.global_lexs.into_boxed_slice(),
             global_fns: self.global_fns.into_boxed_slice(),
             global_vars: self.global_vars.into_boxed_slice(),

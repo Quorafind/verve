@@ -823,6 +823,7 @@ impl BuiltInFunctionObject {
             Some(span),
         );
 
+        let lazy_nested = context.lazy_compile();
         let realm_scope = context.realm().scope().clone();
         let (interner, heap) = context.interner_and_heap_mut();
         let code = FunctionCompiler::new(spanned_source_text)
@@ -831,6 +832,7 @@ impl BuiltInFunctionObject {
             .r#async(r#async)
             .in_with(in_with)
             .force_function_scope(true)
+            .lazy_nested(lazy_nested)
             .compile(
                 function.parameters(),
                 function.body(),

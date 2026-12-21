@@ -166,11 +166,26 @@ where
         // of `head` is not deallocated until the whole interner deallocates,
         // which we can do by moving it inside the interner itself, specifically
         // on the `full` vector, where every other old `head` also lives.
+        /// Cap growth chunks at 256 KiB so large JS bundles do not retain multi-megabyte mostly
+        /// empty tail slabs (e.g. 8–16 MiB), and store oversized literals in dedicated `full`
+        /// entries without abandoning a partially filled `head` slab.
+        const MAX_CHUNK_BYTES: usize = 256 * 1024;
+        let max_chunk_elems = (MAX_CHUNK_BYTES / size_of::<Char>()).max(1);
+
         let interned_str = unsafe {
             self.head.push(string).unwrap_or_else(|| {
-                let new_cap =
-                    (usize::max(self.head.capacity(), string.len()) + 1).next_power_of_two();
-                let new_head = FixedString::new(new_cap);
+                if string.len() > max_chunk_elems {
+                    let mut dedicated = FixedString::new(string.len());
+                    let interned = dedicated.push_unchecked(string);
+                    self.full.push(dedicated);
+                    return interned;
+                }
+                let next_cap = (self.head.capacity().saturating_mul(2))
+                    .max(string.len() + 1)
+                    .next_power_of_two()
+                    .min(max_chunk_elems)
+                    .max(string.len());
+                let new_head = FixedString::new(next_cap);
                 let old_head = core::mem::replace(&mut self.head, new_head);
 
                 // If the user creates an `Interner`

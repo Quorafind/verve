@@ -29,6 +29,10 @@ const SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(6);
 /// pages back to the OS.
 const UI_IDLE_TRIM_DELAY: Duration = Duration::from_secs(2);
 
+/// Periodic UI-thread allocator purge cadence during continuous foreground activity (such as live
+/// video playback where frames keep arriving faster than [`UI_IDLE_TRIM_DELAY`]).
+const UI_ACTIVE_PURGE_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Maximum time to hold back intermediate viewport resizes while the OS window settles into or
 /// out of fullscreen (avoids reflowing once for hidden chrome and a second time for monitor size).
 const FULLSCREEN_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -72,6 +76,7 @@ pub struct BrowserWindow {
     discard_wake_at: Option<Instant>,
     /// Foreground UI idle trim tracking (releases retired/idle GPU & allocator memory when quiet).
     last_ui_activity: Instant,
+    last_ui_purge: Instant,
     ui_idle_trimmed: bool,
     idle_trim_wake_at: Option<Instant>,
 }
@@ -109,6 +114,7 @@ impl BrowserWindow {
             discard: Policy::default(),
             discard_wake_at: None,
             last_ui_activity: Instant::now(),
+            last_ui_purge: Instant::now(),
             ui_idle_trimmed: false,
             idle_trim_wake_at: None,
         };
@@ -325,15 +331,24 @@ impl BrowserWindow {
     }
 
     /// Reclaims undrawn/retired sprite textures and UI-thread allocator pages once foreground
-    /// activity has been quiet for [`UI_IDLE_TRIM_DELAY`].
+    /// activity has been quiet for [`UI_IDLE_TRIM_DELAY`], and still purges UI-thread allocator
+    /// pages periodically during continuous media/animation playback.
     fn trim_ui_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui_idle_trimmed || self.last_ui_activity.elapsed() < UI_IDLE_TRIM_DELAY {
+        if self.ui_idle_trimmed {
+            return;
+        }
+        if self.last_ui_activity.elapsed() < UI_IDLE_TRIM_DELAY {
+            if self.last_ui_purge.elapsed() >= UI_ACTIVE_PURGE_INTERVAL {
+                verve_page::allocator::purge();
+                self.last_ui_purge = Instant::now();
+            }
             return;
         }
         if let Some(tab) = self.tabs.get(self.active) {
             tab.view.update(cx, |v, _| v.trim_idle_caches(window));
         }
         verve_page::allocator::purge();
+        self.last_ui_purge = Instant::now();
         self.ui_idle_trimmed = true;
     }
 

@@ -17,7 +17,7 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use boa_heap::{CellPtr, RawValue, Trace, Visitor, cell_ptr_from_raw_value, raw_value_slot_ref};
 use boa_mir::lower::LowerOptions;
@@ -142,8 +142,18 @@ impl BgWorkerPool {
     }
 }
 
+/// Idle timeout after which a background T2 worker drops its peak-sized Cranelift/regalloc2
+/// scratch arenas (`CLIF_CTX_CACHE` / `BUILDER_CTX_CACHE`) so compilation bursts never pin
+/// tens of megabytes permanently on global worker threads.
+const BG_CACHE_IDLE_RELEASE: Duration = Duration::from_millis(200);
+
+/// MIR instruction count above which a single T2 compile immediately releases thread-local
+/// Cranelift/regalloc2 scratch buffers so outlier large functions do not retain peak arenas.
+const LARGE_MIR_CACHE_RESET_INSTS: usize = 512;
+
 fn worker_loop(queue: &(Mutex<VecDeque<BgCompileRequest>>, Condvar)) {
     let (lock, cv) = queue;
+    let mut caches_dirty = false;
     loop {
         let req = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,9 +161,24 @@ fn worker_loop(queue: &(Mutex<VecDeque<BgCompileRequest>>, Condvar)) {
                 if let Some(item) = guard.pop_front() {
                     break item;
                 }
-                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                if caches_dirty {
+                    let (next_guard, wait_res) = cv
+                        .wait_timeout(guard, BG_CACHE_IDLE_RELEASE)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() && guard.is_empty() {
+                        drop(guard);
+                        boa_mir::lower::clear_thread_caches();
+                        boa_heap::purge_thread_allocator();
+                        caches_dirty = false;
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                } else {
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
             }
         };
+        let mir_insts = req.func.insts.len();
         let start = Instant::now();
         let compiled = catch_unwind(AssertUnwindSafe(|| {
             optimize_and_lower_mir(req.func, req.lower_opts)
@@ -161,6 +186,13 @@ fn worker_loop(queue: &(Mutex<VecDeque<BgCompileRequest>>, Condvar)) {
         .ok()
         .flatten();
         let bg_us = start.elapsed().as_micros();
+        if mir_insts >= LARGE_MIR_CACHE_RESET_INSTS {
+            boa_mir::lower::clear_thread_caches();
+            boa_heap::purge_thread_allocator();
+            caches_dirty = false;
+        } else {
+            caches_dirty = true;
+        }
         let res = BgCompileResult {
             job_id: req.job_id,
             compiled,
@@ -302,12 +334,12 @@ fn poll_bg_compiles_slow(context: &mut Context) {
 /// Blocks until all in-flight background T2 jobs for `context` complete and installs them.
 #[cfg(test)]
 pub(crate) fn wait_bg_compiles_for_test(context: &mut Context) {
-    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !jit_state(context).bg_opt.in_flight.is_empty() && Instant::now() < deadline {
         if jit_state(context).bg_opt.has_ready() {
             poll_bg_compiles_slow(context);
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     poll_bg_compiles(context);

@@ -8,6 +8,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use boa_jit_abi::{Bump, CELL_ALIGN, FORWARDING_BIT, HEAP_SHAPE_BIT, RawValue};
@@ -35,6 +36,22 @@ use crate::trace::Trace;
 use crate::verify::{VerifyError, verify_heap, verify_heap_with_visitor};
 
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
+static THREAD_PURGE: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a process-wide callback invoked by long-lived worker threads (such as background JIT
+/// compilers) after dropping thread-local caches so freed allocator segments are returned promptly
+/// to the operating system. Subsequent registrations are ignored.
+pub fn register_thread_purge(purge: fn()) {
+    let _ = THREAD_PURGE.set(purge);
+}
+
+/// Invokes the registered thread-local allocator purge hook, if any.
+#[inline]
+pub fn purge_thread_allocator() {
+    if let Some(purge) = THREAD_PURGE.get() {
+        purge();
+    }
+}
 
 thread_local! {
     static GLOBAL_COLLECTION_EPOCH: Cell<u64> = const { Cell::new(0) };

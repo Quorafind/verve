@@ -197,7 +197,8 @@ fn data_of(this: &JsValue, cx: &mut Context) -> JsResult<JsObject> {
 }
 
 fn with<R>(data: &JsObject, f: impl FnOnce(&mut Xhr) -> R) -> R {
-    let data = data.downcast_ref::<XhrData>().expect("an XMLHttpRequest");
+    // `downcast_mut` triggers the generational write barrier for `HeapVal` fields inside `Xhr`.
+    let data = data.downcast_mut::<XhrData>().expect("an XMLHttpRequest");
     f(&mut data.0.borrow_mut())
 }
 
@@ -206,7 +207,7 @@ fn construct(new_target: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<
     let object = target.construct(&[], new_target.as_object().as_ref(), cx)?;
     let upload = target.construct(&[], None, cx)?;
     if let Some((_, prototype)) = crate::state::class_of(cx, "XMLHttpRequestUpload") {
-        upload.set_prototype(Some(prototype));
+        upload.set_prototype_in(Some(prototype), cx.heap_mut());
     }
     let xhr = Xhr {
         state: State::Unsent,

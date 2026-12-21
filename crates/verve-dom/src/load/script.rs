@@ -316,13 +316,13 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
         if !module && !parser {
             // A script put in the page runs as it is put in.
             let name = inline_name(context, node);
-            let keep = kept(false, &prepared.text);
+            let keep = kept(false);
             return run_classic(context, node, &prepared.text, &name, false, keep);
         }
         if !module && parser && sheets_waited_for(context, node) == 0 {
             // The parser runs an inline script where it stands.
             let name = inline_name(context, node);
-            let keep = kept(false, &prepared.text);
+            let keep = kept(false);
             return run_classic(context, node, &prepared.text, &name, true, keep);
         }
         let flow = match (module, prepared.is_async) {
@@ -456,7 +456,7 @@ pub(super) fn execute(doc: &Document, runtime: &mut verve::Runtime, script: Scri
             .map_or_else(|| inline_name(context, script.node), |url| url.to_string());
         let parser = script.flow == Flow::Blocking;
         let apart = std::mem::replace(&mut shared(context).borrow_mut().load.apart, !parser);
-        let keep = kept(script.url.is_some(), &script.text);
+        let keep = kept(script.url.is_some());
         run_classic(context, script.node, &script.text, &name, parser, keep);
         shared(context).borrow_mut().load.apart = apart;
         // Its microtasks are done before `load` is heard.
@@ -469,14 +469,10 @@ pub(super) fn execute(doc: &Document, runtime: &mut verve::Runtime, script: Scri
     runtime.run_microtasks();
 }
 
-/// How long an inline script must be for the code cache to keep it: a shorter one compiles in
-/// less time than the cache takes to look it up.
-const INLINE_KEPT: usize = 4096;
-
-/// Whether the code cache keeps a classic script: one with a `src` always, an inline one when it
-/// is large.
-fn kept(external: bool, text: &str) -> bool {
-    external || text.len() >= INLINE_KEPT
+/// Whether the code cache keeps a classic script: only external scripts with a `src`, since large
+/// inline scripts (such as per-navigation SSR state blobs) vary across loads and are not reused.
+fn kept(external: bool) -> bool {
+    external
 }
 
 /// The name an inline script's errors give: its document's address.

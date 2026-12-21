@@ -32,6 +32,7 @@ fn init_allocator() {
     const MI_OPTION_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
     const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
     const MI_OPTION_ARENA_PURGE_MULT: std::ffi::c_int = 24;
+    const MI_OPTION_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
 
     unsafe extern "C" {
         fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
@@ -50,12 +51,15 @@ fn init_allocator() {
     unsafe {
         mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
         mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
-        // Brief purge delay prevents per-frame offscreen Pixmap / video buffer churn from
-        // triggering constant OS decommit + page faults while still returning idle memory quickly.
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        // Keep purge delay short (10 ms) and disable extending the delay on new frees so active
+        // 60 fps video/canvas pages do not starve purging and retain hundreds of megabytes of
+        // already-freed segments.
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 10);
         mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
+        mi_option_set_default(MI_OPTION_PURGE_EXTEND_DELAY, 0);
     }
     verve_page::allocator::register_purge(purge);
+    verve::boa_engine::heap::register_thread_purge(purge);
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -70,6 +74,7 @@ fn init_allocator() {
         }
     }
     verve_page::allocator::register_purge(purge);
+    verve::boa_engine::heap::register_thread_purge(purge);
 }
 
 #[cfg(not(any(

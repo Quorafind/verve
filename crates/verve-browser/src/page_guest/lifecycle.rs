@@ -21,7 +21,7 @@ const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
 /// Active pages with ongoing animations, `rAF`, or media playback still run a periodic GC +
 /// detached-DOM sweep at this cadence so transient buffers and detached nodes never accumulate
 /// unboundedly without introducing frequent frame hitches.
-const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Hidden background tabs hibernate (release layout tree, decoded images, and transient caches)
 /// once idle in the background for this duration.
@@ -77,7 +77,7 @@ impl WebPageGuest {
     }
 
     fn periodic_sweep_due(&self) -> Option<Duration> {
-        if self.document.is_loading() || self.can_idle_sweep() || self.lifecycle.idle_swept {
+        if self.can_idle_sweep() || self.lifecycle.idle_swept {
             return None;
         }
         Some(ACTIVE_SWEEP_INTERVAL.saturating_sub(self.lifecycle.last_sweep.elapsed()))
@@ -109,9 +109,7 @@ impl WebPageGuest {
             self.lifecycle.idle_swept = true;
             return;
         }
-        if !self.document.is_loading()
-            && self.lifecycle.last_sweep.elapsed() >= ACTIVE_SWEEP_INTERVAL
-        {
+        if self.lifecycle.last_sweep.elapsed() >= ACTIVE_SWEEP_INTERVAL {
             self.document.sweep(&mut self.runtime);
             verve_page::allocator::purge();
             self.lifecycle.last_sweep = Instant::now();

@@ -3,7 +3,7 @@ use std::{cmp::Ordering, ops::Range};
 use boa_ast::Position;
 use itertools::Itertools;
 
-use crate::vm::source_info::Entry;
+use crate::vm::source_info::{Entry, SourceMap, SourcePath, encode_entries};
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +32,7 @@ pub struct SourceMapBuilder {
 }
 
 impl SourceMapBuilder {
-    pub fn build(self, final_pc: u32) -> Box<[Entry]> {
+    pub fn build(self, final_pc: u32, path: SourcePath) -> SourceMap {
         assert!(self.stack.is_empty(), "forgot to pop source scope");
         let end_entry = self
             .entries
@@ -45,16 +45,18 @@ impl SourceMapBuilder {
             })
             .unwrap_or_default();
 
-        self.entries
-            .into_iter()
-            .chain(std::iter::once(end_entry))
-            .filter(|entry| !entry.is_empty())
-            .dedup_by(|a, b| a.position == b.position)
-            .map(|entry| Entry {
-                pc: entry.start,
-                position: entry.position,
-            })
-            .collect::<Box<[_]>>()
+        let (count, encoded) = encode_entries(
+            self.entries
+                .into_iter()
+                .chain(std::iter::once(end_entry))
+                .filter(|entry| !entry.is_empty())
+                .dedup_by(|a, b| a.position == b.position)
+                .map(|entry| Entry {
+                    pc: entry.start,
+                    position: entry.position,
+                }),
+        );
+        SourceMap::from_encoded(count, encoded, path)
     }
 
     pub fn push_source_position(&mut self, start_pc: u32, position: Option<Position>) {

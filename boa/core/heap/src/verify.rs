@@ -380,3 +380,40 @@ impl VerifyCtx<'_> {
         }
     }
 }
+
+impl Heap {
+    /// Returns live cell counts and aligned byte totals grouped by `CellKind::name`, sorted by
+    /// descending byte total.
+    #[must_use]
+    pub fn live_cell_histogram(&self) -> Vec<(&'static str, usize, usize)> {
+        let mut by_kind: std::collections::HashMap<&'static str, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut tally = |cell: CellPtr| {
+            let r = cell.as_cell_ref();
+            let name = r.kind().name;
+            let bytes = align_up(r.raw_byte_size(), CELL_ALIGN);
+            let entry = by_kind.entry(name).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += bytes;
+        };
+        for block in self.immix.blocks.values() {
+            for off in block.side.iter_allocated_offsets() {
+                tally(block.mem.cell_at(off));
+            }
+        }
+        for entry in self.large.cells.values() {
+            tally(entry.cell);
+        }
+        for &addr in &self.perm.cells {
+            if let Some(cell) = CellPtr::from_addr(addr) {
+                tally(cell);
+            }
+        }
+        let mut rows: Vec<_> = by_kind
+            .into_iter()
+            .map(|(name, (cnt, bytes))| (name, cnt, bytes))
+            .collect();
+        rows.sort_by(|a, b| b.2.cmp(&a.2));
+        rows
+    }
+}

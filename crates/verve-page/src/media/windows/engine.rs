@@ -309,6 +309,7 @@ struct EngineWorker {
     frame_seq: u64,
     idle_timeout: Duration,
     idle_since: Option<Instant>,
+    last_purge: Instant,
 }
 
 impl EngineWorker {
@@ -347,6 +348,7 @@ impl EngineWorker {
             frame_seq: 0,
             idle_timeout,
             idle_since: None,
+            last_purge: Instant::now(),
         })
     }
 
@@ -375,6 +377,10 @@ impl EngineWorker {
                 }
             }
             self.pump_playback();
+            if self.last_purge.elapsed() >= Duration::from_secs(5) {
+                crate::allocator::purge();
+                self.last_purge = Instant::now();
+            }
             if self.try_idle_exit(rx) {
                 break;
             }
@@ -466,6 +472,7 @@ impl EngineWorker {
             entry.shutdown();
             self.bridge.remove_frame(node);
         }
+        crate::allocator::purge();
     }
 
     fn handle_command(&mut self, cmd: MediaCommand, source: Option<MediaByteSource>) {
@@ -514,6 +521,7 @@ impl EngineWorker {
                     old.shutdown();
                 }
                 self.bridge.remove_frame(node);
+                crate::allocator::purge();
             }
             other => self.handle_mse_command(node, generation, req, other),
         }

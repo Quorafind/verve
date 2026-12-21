@@ -369,23 +369,32 @@ impl Script {
     ///
     /// This is a no-op if this has been called previously.
     pub fn codeblock(&self, context: &mut Context) -> JsResult<HeapBox<CodeBlock>> {
-        self.compiled(context, context.lazy_compile())
+        self.compiled(context, context.lazy_compile(), true)
     }
 
     /// Compiles the codeblock of this script, with every function it declares, so that it can
     /// be written down: a function compiled when first called is compiled later.
+    ///
+    /// When lazy compilation is enabled on `context`, the eager codeblock is not cached into
+    /// `self.inner.phase` so subsequent [`Self::evaluate`] compiles lazily and lets the thousands
+    /// of cold nested functions be collected rather than pinned in the live heap.
     fn codeblock_eager(&self, context: &mut Context) -> JsResult<HeapBox<CodeBlock>> {
-        self.compiled(context, false)
+        self.compiled(context, false, !context.lazy_compile())
     }
 
-    fn compiled(&self, context: &mut Context, lazy: bool) -> JsResult<HeapBox<CodeBlock>> {
+    fn compiled(
+        &self,
+        context: &mut Context,
+        lazy: bool,
+        store_phase: bool,
+    ) -> JsResult<HeapBox<CodeBlock>> {
         // The script's own code finds its global lexical declarations while it compiles; other
         // code only once they are instantiated.
         let declared = self.inner.declared.get();
         if !declared {
             self.declare_global_lexicals()?;
         }
-        let compiled = self.compile(context, lazy);
+        let compiled = self.compile(context, lazy, store_phase);
         if !declared {
             self.inner
                 .global_scope
@@ -410,7 +419,13 @@ impl Script {
             })
     }
 
-    fn compile(&self, context: &mut Context, lazy: bool) -> JsResult<HeapBox<CodeBlock>> {
+    fn compile(
+        &self,
+        context: &mut Context,
+        lazy: bool,
+        store_phase: bool,
+    ) -> JsResult<HeapBox<CodeBlock>> {
+        let mut had_annex_b = false;
         let cb = {
             let phase = self.inner.phase.borrow();
             let source = match &*phase {
@@ -429,6 +444,7 @@ impl Script {
             // Each of these made a global var binding as it was found.
             if !annex_b_function_names.is_empty() {
                 self.inner.annex_b_binding.set(true);
+                had_annex_b = true;
             }
 
             let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
@@ -461,8 +477,10 @@ impl Script {
             HeapBox::new_in(compiler.finish(), &mut context.heap)
         };
 
-        *self.inner.phase.borrow_mut() = ScriptPhase::Codeblock(cb.clone());
-        self.inner.mark_dirty();
+        if store_phase || had_annex_b {
+            *self.inner.phase.borrow_mut() = ScriptPhase::Codeblock(cb.clone());
+            self.inner.mark_dirty();
+        }
 
         Ok(cb)
     }
@@ -656,5 +674,114 @@ mod lazy_preparse_tests {
             "#,
         );
         assert_eq!(val.to_i32(&mut Context::default()).unwrap(), 120 + 999);
+    }
+
+    #[test]
+    fn code_cache_preserves_lazy_compilation_for_evaluate() {
+        let mut ctx = Context::default();
+        ctx.set_lazy_compile(true);
+        let src = r#"
+            function cold() { return 40 + 2; }
+            function hot() { return 7; }
+            hot();
+        "#;
+        let script = super::Script::parse(Source::from_bytes(src), None, &mut ctx).unwrap();
+        let bytes = script
+            .code_cache(&mut ctx)
+            .unwrap()
+            .expect("classic script should serialize to code cache");
+        assert!(!bytes.is_empty());
+
+        // Subsequent `codeblock()` must still compile lazily so cold functions stay uncompiled.
+        let top = script.codeblock(&mut ctx).unwrap();
+        let mut lazy_count = 0usize;
+        for constant in &top.constants {
+            if let crate::vm::Constant::Function(func_cb) = constant
+                && func_cb.lazy.as_ref().is_some_and(|l| l.get().is_none())
+            {
+                lazy_count += 1;
+            }
+        }
+        assert_eq!(
+            lazy_count, 2,
+            "both nested functions should stay lazy before call"
+        );
+
+        let val = script.evaluate(&mut ctx).unwrap();
+        assert_eq!(val.to_i32(&mut ctx).unwrap(), 7);
+        assert_eq!(
+            ctx.eval(Source::from_bytes("cold()"))
+                .unwrap()
+                .to_i32(&mut ctx)
+                .unwrap(),
+            42
+        );
+    }
+
+    #[test]
+    fn nested_lazy_functions_stay_preparsed_when_outer_compiles() {
+        let mut ctx = Context::default();
+        ctx.set_lazy_compile(true);
+        let src = r#"
+            function outer(base) {
+                const factor = 10;
+                function innerCold(x) {
+                    const deep = (y) => base + factor * x + y;
+                    return deep(3);
+                }
+                return { run: innerCold };
+            }
+            const obj = outer(2);
+            obj.run(4);
+        "#;
+        let script = super::Script::parse(Source::from_bytes(src), None, &mut ctx).unwrap();
+        let val = script.evaluate(&mut ctx).unwrap();
+        assert_eq!(val.to_i32(&mut ctx).unwrap(), 45);
+    }
+
+    #[test]
+    fn nested_direct_eval_does_not_force_eager_sibling_compilation() {
+        let mut ctx = Context::default();
+        ctx.set_lazy_compile(true);
+        let src = r#"
+            (function bundle() {
+                let outer = 10;
+                function usesEval(code) {
+                    return eval(code) + outer;
+                }
+                function coldSibling() {
+                    return outer * 3;
+                }
+                globalThis.__usesEval = usesEval;
+                globalThis.__coldSibling = coldSibling;
+            })();
+        "#;
+        let script = super::Script::parse(Source::from_bytes(src), None, &mut ctx).unwrap();
+        script.evaluate(&mut ctx).unwrap();
+
+        let cold_fn = ctx
+            .global_object()
+            .get(crate::js_string!("__coldSibling"), &mut ctx)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let cold_cb = cold_fn
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .unwrap()
+            .codeblock()
+            .clone();
+        assert!(
+            cold_cb.lazy.as_ref().is_some_and(|l| l.get().is_none()),
+            "sibling of a function containing direct eval must stay uncompiled until called"
+        );
+
+        let eval_res = ctx
+            .eval(Source::from_bytes(
+                "__usesEval('var localV = 7; localV') + __coldSibling()",
+            ))
+            .unwrap()
+            .to_i32(&mut ctx)
+            .unwrap();
+        assert_eq!(eval_res, 17 + 30);
     }
 }

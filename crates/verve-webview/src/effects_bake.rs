@@ -708,8 +708,11 @@ pub(crate) fn bake_shadow_cutout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::glyph_raster::GlyphRasterizer;
-    use verve_layout::{DisplayList, FontKey, Glyphs, ImageTable, PlacedGlyph};
+    use verve_layout::{DisplayList, ImageTable};
+    #[cfg(windows)]
+    use verve_layout::{FontKey, Glyphs, PlacedGlyph};
     use verve_page::VideoFrameTable;
 
     fn test_surface<'a>(

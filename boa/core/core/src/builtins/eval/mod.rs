@@ -290,6 +290,7 @@ impl Eval {
         let source_text = SourceText::new(source);
         let spanned_source_text = SpannedSourceText::new_source_only(source_text);
 
+        let lazy_functions = context.lazy_compile();
         let (interner, heap) = context.interner_and_heap_mut();
         let mut compiler = ByteCompiler::new(
             js_string!("<eval>"),
@@ -306,6 +307,7 @@ impl Eval {
             // TODO: Could give more information from previous shadow stack.
             SourcePath::Eval,
         );
+        compiler.lazy_functions = lazy_functions;
 
         // Increments the number of open environments to
         // account for the environment scope pushed to

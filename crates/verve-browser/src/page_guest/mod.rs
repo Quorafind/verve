@@ -343,10 +343,15 @@ impl WebPageGuest {
         let gc = self.runtime.heap_stats();
         let mut out = vec![
             ("gc_bytes", gc.live_bytes as u64),
+            ("gc_old_bytes", gc.old_live_bytes as u64),
             ("gc_allocated", gc.allocated_bytes as u64),
             ("gc_collections", gc.collections),
+            ("gc_minor", gc.minor_collections),
+            ("gc_full", gc.full_collections),
             ("gc_reclaimed", gc.reclaimed_bytes as u64),
             ("gc_moved", gc.moved_objects),
+            ("gc_immix_blocks", gc.immix_blocks as u64),
+            ("is_loading", u64::from(self.document.is_loading())),
             ("hibernated", u64::from(self.lifecycle.hibernated)),
         ];
         out.extend(self.layout.memory());
@@ -359,6 +364,13 @@ impl WebPageGuest {
             ]);
         }
         out
+    }
+
+    /// Runs a full document GC sweep and returns the live JS heap cell histogram by kind.
+    pub fn sweep_and_heap_histogram(&mut self) -> Vec<(&'static str, usize, usize)> {
+        self.document.sweep(&mut self.runtime);
+        verve_page::allocator::purge();
+        self.runtime.context().heap().live_cell_histogram()
     }
 
     /// Flushes persistent code-cache entries and prints `[trace]` diagnostics when enabled.

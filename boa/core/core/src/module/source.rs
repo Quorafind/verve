@@ -1813,41 +1813,49 @@ impl SourceTextModule {
     }
 
     /// Compiles the module now, with every function it declares, if it has not been compiled
-    /// or linked yet: the code a code cache writes down. Answers whether it is compiled so.
+    /// or linked yet: the code a code cache writes down.
+    ///
+    /// When `context.lazy_compile()` is enabled, the eager compilation result is returned for
+    /// serialization without overwriting `ModuleSource::Ast`, so subsequent linking compiles
+    /// lazily and avoids pinning unexecuted nested functions in the heap.
     pub(crate) fn compile_for_cache(
         &self,
         module_self: &Module,
         context: &mut Context,
-    ) -> JsResult<bool> {
-        let compiled = {
+    ) -> JsResult<Option<(CompiledModule, SourceText)>> {
+        let (compiled, source_text, cache_in_status) = {
             let status = self.status.borrow();
             match &*status {
                 ModuleStatus::Unlinked {
                     source: ModuleSource::Ast(source),
                     source_text,
-                } => self.compile(source, source_text, false, context)?,
+                } => (
+                    self.compile(source, source_text, false, context)?,
+                    source_text.clone(),
+                    !context.lazy_compile(),
+                ),
                 ModuleStatus::Unlinked {
                     source: ModuleSource::Compiled(compiled),
-                    ..
-                } => return Ok(compiled.eager),
-                _ => return Ok(false),
+                    source_text,
+                } if compiled.eager => {
+                    return Ok(Some(((**compiled).clone(), source_text.clone())));
+                }
+                _ => return Ok(None),
             }
         };
-        if let ModuleStatus::Unlinked { source, .. } = &mut *self.status.borrow_mut() {
-            *source = ModuleSource::Compiled(Box::new(compiled));
+        if cache_in_status
+            && let ModuleStatus::Unlinked { source, .. } = &mut *self.status.borrow_mut()
+        {
+            *source = ModuleSource::Compiled(Box::new(compiled.clone()));
             module_self.mark_dirty();
         }
-        Ok(true)
+        Ok(Some((compiled, source_text)))
     }
 
-    /// The module's compiled code and what a code cache writes down with it, once
-    /// [`SourceTextModule::compile_for_cache`] has compiled it.
-    pub(crate) fn cacheable(&self) -> Option<(CompiledModule, SourceText)> {
+    /// The source text of an unlinked module, if available.
+    pub(crate) fn unlinked_source_text(&self) -> Option<SourceText> {
         match &*self.status.borrow() {
-            ModuleStatus::Unlinked {
-                source: ModuleSource::Compiled(compiled),
-                source_text,
-            } if compiled.eager => Some(((**compiled).clone(), source_text.clone())),
+            ModuleStatus::Unlinked { source_text, .. } => Some(source_text.clone()),
             _ => None,
         }
     }

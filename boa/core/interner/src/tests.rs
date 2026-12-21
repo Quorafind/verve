@@ -164,3 +164,38 @@ fn check_is_latin1() {
     let static_sym = interner.get_or_intern_static(STATIC_STR, STATIC_UTF16);
     assert!(interner.is_latin1(static_sym));
 }
+
+#[test]
+fn check_capped_chunks_and_oversized_strings() {
+    let mut interner = Interner::default();
+    let mut syms = alloc::vec::Vec::new();
+    for i in 0..4000usize {
+        let s = alloc::format!("key_{i:06}_payload_data_chunk_test");
+        let sym = interner.get_or_intern(s.as_str());
+        syms.push((sym, s));
+    }
+    let big_ascii = "a".repeat(300_000);
+    let big_sym = interner.get_or_intern(big_ascii.as_str());
+    let big_wide: alloc::vec::Vec<u16> = alloc::vec![0x4E2Du16; 150_000];
+    let big_wide_sym = interner.get_or_intern(big_wide.as_slice());
+    let after_sym = interner.get_or_intern("after_oversized_literal");
+
+    assert_eq!(
+        interner.resolve_expect(big_sym).utf8(),
+        Some(big_ascii.as_str())
+    );
+    assert_eq!(
+        interner.resolve_expect(big_wide_sym).utf16(),
+        big_wide.as_slice()
+    );
+    assert_eq!(
+        interner.resolve_expect(after_sym).utf8(),
+        Some("after_oversized_literal")
+    );
+    for (sym, expected) in &syms {
+        assert_eq!(
+            interner.resolve_expect(*sym).utf8(),
+            Some(expected.as_str())
+        );
+    }
+}

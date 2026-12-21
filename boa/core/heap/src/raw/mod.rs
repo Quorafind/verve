@@ -22,12 +22,15 @@ use crate::managed::{ManagedCell, managed_shape};
 use crate::trace::Trace;
 
 mod global_slab;
+mod immix_pool;
 mod scope_arena;
 pub(crate) use global_slab::{GlobalSlab, GlobalSlabPtr};
 pub use global_slab::{
     GlobalSlot, GlobalSlotHeader, RawGlobalSlot, RawWeakSlot, clone_raw_global, clone_raw_weak,
     drop_raw_global, drop_raw_weak, raw_global_equals, raw_global_value, raw_weak_cell_ptr,
 };
+pub(crate) use immix_pool::ImmixBlockPool;
+use immix_pool::ImmixSlotLease;
 pub(crate) use scope_arena::{RawScopeSlot, ScopeArena, ScopeArenaInner};
 
 /// Size and alignment in bytes of every `ImmixSpace` block (32 `KiB`).
@@ -1115,6 +1118,7 @@ pub unsafe fn cell_payload_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
 pub(crate) struct RawRegion {
     ptr: NonNull<u64>,
     pub(crate) layout: Layout,
+    immix_lease: Option<ImmixSlotLease>,
 }
 
 impl RawRegion {
@@ -1128,7 +1132,22 @@ impl RawRegion {
         let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
         let _ = ptr.as_ptr().expose_provenance();
         debug_assert!((ptr.as_ptr() as usize).is_multiple_of(align));
-        Self { ptr, layout }
+        Self {
+            ptr,
+            layout,
+            immix_lease: None,
+        }
+    }
+
+    fn from_immix_slot(ptr: NonNull<u8>, lease: ImmixSlotLease) -> Self {
+        let layout =
+            Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).expect("valid Immix block layout");
+        debug_assert!((ptr.as_ptr() as usize).is_multiple_of(BLOCK_SIZE));
+        Self {
+            ptr: ptr.cast::<u64>(),
+            layout,
+            immix_lease: Some(lease),
+        }
     }
 
     pub(crate) fn base_addr(&self) -> usize {
@@ -1351,8 +1370,12 @@ impl RawRegion {
 
 impl Drop for RawRegion {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated with `self.layout` in `RawRegion::new_aligned`.
-        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) }
+        if let Some(lease) = self.immix_lease.take() {
+            drop(lease);
+        } else {
+            // SAFETY: `self.ptr` was allocated with `self.layout` in `RawRegion::new_aligned`.
+            unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) }
+        }
     }
 }
 

@@ -249,3 +249,23 @@ fn map_jit_icache_and_prologue_execution_a64() {
         assert_eq!(live.regions(), 0);
     }
 }
+
+#[test]
+fn set_limits_tightens_budget_after_construction() {
+    let live = Rc::new(LiveCode::unlimited());
+    let first = ExecRegion::new(&[0xC3], &live, None).unwrap();
+    let page = live.live_bytes();
+    assert!(page > 0);
+    live.set_limits(CodeLimits {
+        max_live_bytes: page,
+        max_total_bytes: page * 4,
+    });
+    assert_eq!(
+        ExecRegion::new(&[0xC3], &live, None).unwrap_err(),
+        ExecError::LimitExceeded
+    );
+    drop(first);
+    let second = ExecRegion::new(&[0xC3], &live, None).unwrap();
+    assert_eq!(live.live_bytes(), page);
+    drop(second);
+}

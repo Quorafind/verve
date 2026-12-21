@@ -171,3 +171,34 @@ fn find_with_single_entry() {
     assert_eq!(find_entry(entries, 33), None);
     assert_eq!(find_entry(entries, u32::MAX), None);
 }
+
+#[test]
+fn compact_source_map_roundtrips_and_shrinks_footprint() {
+    use super::{SourceMap, SourcePath};
+
+    let entries: Vec<Entry> = (0..128u32)
+        .map(|i| Entry {
+            pc: i * 5,
+            position: if i % 17 == 16 {
+                None
+            } else {
+                Some((1 + i / 8, 1 + (i % 8) * 12).into())
+            },
+        })
+        .collect();
+    let map = SourceMap::new(entries.clone().into_boxed_slice(), SourcePath::None);
+    assert_eq!(map.entry_count() as usize, entries.len());
+    assert_eq!(map.decode_entries(), entries);
+    for (idx, entry) in entries.iter().enumerate() {
+        assert_eq!(map.find(entry.pc), entry.position, "at pc={}", entry.pc);
+        if idx + 1 < entries.len() && entry.pc + 1 < entries[idx + 1].pc {
+            assert_eq!(map.find(entry.pc + 1), entry.position);
+        }
+    }
+    assert!(
+        map.encoded_bytes().len() * 3 < entries.len() * size_of::<Entry>(),
+        "expected >3x compression, got {} bytes vs {} unpacked bytes",
+        map.encoded_bytes().len(),
+        entries.len() * size_of::<Entry>(),
+    );
+}

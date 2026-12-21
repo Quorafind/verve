@@ -20,9 +20,9 @@ pub use boa_heap::{
     HeapWeakMap, Local, LocalValue, ManagedCell, Member, NoGc, RawGlobalSlot, RawValue,
     RawWeakSlot, Scope, SizeRule, Trace, Value, ValueTag, VerifyError, Visitor, WeakMember,
     WeakSlot, WeakSlotRef, clone_raw_global, clone_raw_weak, collection_epoch, drop_raw_global,
-    drop_raw_weak, managed_shape, mark_dirty_cell, raw_global_value, raw_weak_cell_ptr,
-    raw_weak_from_cell, record_external_alloc, record_external_free, thread_external_bytes,
-    trace_cell,
+    drop_raw_weak, managed_shape, mark_dirty_cell, purge_thread_allocator, raw_global_value,
+    raw_weak_cell_ptr, raw_weak_from_cell, record_external_alloc, record_external_free,
+    register_thread_purge, thread_external_bytes, trace_cell,
 };
 pub use facade::{FacadeObject, FacadeValue};
 #[cfg(feature = "jit")]

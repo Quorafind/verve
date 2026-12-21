@@ -443,7 +443,7 @@ impl CodeBlock {
             object_literals: Box::default(),
             array_literals: Box::default(),
             source_info: SourceInfo::new(
-                SourceMap::new(Box::default(), SourcePath::None),
+                SourceMap::empty(SourcePath::None),
                 name,
                 SpannedSourceText::new_empty(),
             ),
@@ -1633,13 +1633,14 @@ impl Display for CodeBlock {
             }
         }
         f.write_str("Source Map:")?;
-        if self.source_info().map().entries().is_empty() {
+        let source_entries = self.source_info().map().decode_entries();
+        if source_entries.is_empty() {
             f.write_str(" <empty>\n")?;
         } else {
             f.write_char('\n')?;
 
             let bytecode_len = self.bytecode.bytes.len() as u32;
-            for (i, handler) in self.source_info().map().entries().windows(2).enumerate() {
+            for (i, handler) in source_entries.windows(2).enumerate() {
                 let current = handler[0];
                 let next = handler.get(1);
 

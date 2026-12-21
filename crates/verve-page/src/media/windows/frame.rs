@@ -137,11 +137,11 @@ fn map_bgra_opaque(
     let pitch = mapped.RowPitch as usize;
     let mut out = if pitch >= row_bytes && !mapped.pData.is_null() {
         let total = row_bytes * height as usize;
-        let mut buf = vec![0u8; total];
+        let mut buf = Vec::with_capacity(total);
         if pitch == row_bytes {
             // SAFETY: D3D11 保证 `pData` 指向至少 `height * RowPitch` 字节可读内存。
             let src = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total) };
-            buf.copy_from_slice(src);
+            buf.extend_from_slice(src);
         } else {
             for y in 0..height as usize {
                 // SAFETY: D3D11 保证 `pData` 指向至少 `height * RowPitch` 字节可读内存。
@@ -151,7 +151,7 @@ fn map_bgra_opaque(
                         row_bytes,
                     )
                 };
-                buf[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+                buf.extend_from_slice(src);
             }
         }
         // Media Foundation 视频处理器经常将 BGRA alpha 通道置 0；按 32-bit 字向量化强制置 255。

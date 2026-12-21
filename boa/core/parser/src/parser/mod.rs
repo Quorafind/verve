@@ -383,7 +383,7 @@ impl Parser<'static, UTF8SliceInput<'static>> {
     ///
     /// # Errors
     /// Returns a parse error if the slice fails to parse as a `FunctionBody`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub fn parse_lazy_function_body(
         slice: &str,
         start_pos: Position,
@@ -391,6 +391,7 @@ impl Parser<'static, UTF8SliceInput<'static>> {
         strict: bool,
         allow_yield: bool,
         allow_await: bool,
+        lazy_preparse: bool,
         identifier: u32,
         interner: &mut Interner,
     ) -> ParseResult<FunctionBody> {
@@ -401,6 +402,7 @@ impl Parser<'static, UTF8SliceInput<'static>> {
         );
         cursor.set_strict(strict);
         cursor.set_identifier(identifier);
+        cursor.set_lazy_preparse(lazy_preparse);
         let mut parser = FunctionStatementList::new(allow_yield, allow_await, "function body");
         parser.parse_full_input(true);
         let body = parser.parse(&mut cursor, interner)?;

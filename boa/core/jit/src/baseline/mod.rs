@@ -192,6 +192,17 @@ impl BaselineEngine {
         &self.live
     }
 
+    /// Synchronizes [`LiveCode`] ceilings with mutable runtime [`JitOptions`] (for embedders that
+    /// clamp budgets via `Context::jit_options_mut` after `Context::new`).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline]
+    pub(crate) fn sync_limits(&self, options: &JitOptions) {
+        self.live.set_limits(CodeLimits {
+            max_live_bytes: options.max_live_code_bytes,
+            max_total_bytes: options.max_total_code_bytes,
+        });
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     pub(crate) fn record_t2_entry(&mut self, is_osr: bool) {
@@ -360,6 +371,7 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
     // Materialize SFI if this top-level script or function did not allocate one yet.
     let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
     let sfi_root = TempRoot::new(sfi_cell);
+    jit_state(context).baseline.sync_limits(opts);
     let live = Rc::clone(&jit_state(context).baseline.live);
 
     let start = Instant::now();

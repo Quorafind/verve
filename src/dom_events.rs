@@ -914,9 +914,9 @@ pub(crate) fn set_event_trusted(event: &JsObject, trusted: bool) {
     }
 }
 
-/// Directly sets a derived event field (preserving `undefined`, unlike `EventInit` defaults).
+/// Directly sets a derived event field (`downcast_mut` records the write barrier for `HeapVal`).
 pub(crate) fn set_event_field(event: &JsObject, name: &str, value: JsValue) {
-    if let Some(data) = event.downcast_ref::<EventData>() {
+    if let Some(data) = event.downcast_mut::<EventData>() {
         set_field(&mut data.0.borrow_mut(), name, value);
     }
 }

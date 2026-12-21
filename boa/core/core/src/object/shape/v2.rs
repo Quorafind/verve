@@ -14,9 +14,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use boa_heap::{
     CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, Heap, HeapCell, RawGlobalSlot,
-    RawValue, SHAPE_INSTANCE_KIND_OFFSET, SizeRule, Trace, Visitor, WeakSlot, cell_prefix_ref,
-    cell_ptr_from_raw_value, collection_epoch, drop_raw_global, managed_payload_ref,
-    mark_dirty_cell, raw_global_cell_ptr, raw_global_from_cell, raw_value_slot_ref, weak_slot_ref,
+    RawValue, SHAPE_INSTANCE_KIND_OFFSET, SizeRule, Trace, Visitor, cell_prefix_ref,
+    cell_ptr_from_raw_value, drop_raw_global, managed_payload_ref, mark_dirty_cell,
+    raw_global_cell_ptr, raw_global_from_cell, raw_value_slot_ref,
 };
 use boa_jit_abi::{ElementsKind, InstanceType, ShapeFlags};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::JsString;
 use crate::object::cell::{
     ARRAY_OBJECT_CELL_KIND, FUNCTION_OBJECT_CELL_KIND, ORDINARY_INOBJECT_START_WORDS,
-    ORDINARY_OBJECT_CELL_KIND, cell_header,
+    ORDINARY_OBJECT_CELL_KIND,
 };
 use crate::object::dictionary::NameDictionary;
 use crate::object::prototype::ensure_prototype_object;
@@ -33,7 +33,13 @@ use crate::property::PropertyKey;
 
 use super::slot::{Slot, SlotAttributes};
 
-const LINEAR_LOOKUP_LIMIT: usize = 8;
+#[path = "transitions.rs"]
+mod transitions;
+
+pub use transitions::ProtoOverride;
+use transitions::{TransitionKey, TransitionsData};
+
+const LINEAR_LOOKUP_LIMIT: usize = 24;
 const INITIAL_SLACK_COUNT: u8 = 7;
 
 /// Maximum shared transition depth or property count before switching an object to dictionary mode.
@@ -204,249 +210,6 @@ impl DescriptorArrayData {
     #[inline]
     pub fn borrow_entries(&self, count: u32) -> core::cell::Ref<'_, [DescriptorEntry]> {
         core::cell::Ref::map(self.entries.borrow(), |v| &v[..count as usize])
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TransitionKey {
-    AddProperty(PropertyKey, SlotAttributes),
-    ChangeAttributes(PropertyKey, SlotAttributes),
-    ElementsKind(ElementsKind),
-}
-
-/// Controls whether a shape transition preserves or replaces the parent prototype.
-#[derive(Debug, Clone, Copy)]
-pub enum ProtoOverride {
-    Keep,
-    Set(Option<CellPtr>),
-}
-
-#[derive(Debug, Default)]
-struct PropertyTransitions {
-    map: FxHashMap<TransitionKey, WeakSlot>,
-    insertions_since_prune: u8,
-}
-
-impl PropertyTransitions {
-    fn insert(&mut self, key: TransitionKey, target: CellPtr) {
-        let prev = self.insertions_since_prune;
-        self.insertions_since_prune = prev.wrapping_add(1);
-        if prev == u8::MAX {
-            self.map.retain(|_, v| v.get().is_some());
-        }
-        self.map.insert(key, WeakSlot::new(Some(target)));
-    }
-}
-
-#[derive(Debug)]
-struct ProtoEntry {
-    weak_proto: WeakSlot,
-    target: WeakSlot,
-}
-
-impl ProtoEntry {
-    #[inline]
-    fn is_alive(&self) -> bool {
-        self.weak_proto.get().is_some() && self.target.get().is_some()
-    }
-}
-
-#[derive(Debug)]
-struct ProtoTransitions {
-    null_target: Option<WeakSlot>,
-    buckets: FxHashMap<u32, Vec<ProtoEntry>>,
-    insertions_since_prune: u8,
-    last_prune_epoch: u64,
-}
-
-impl Default for ProtoTransitions {
-    fn default() -> Self {
-        Self {
-            null_target: None,
-            buckets: FxHashMap::default(),
-            insertions_since_prune: 0,
-            last_prune_epoch: collection_epoch(),
-        }
-    }
-}
-
-impl ProtoTransitions {
-    fn retain_live(&mut self, epoch: u64) {
-        self.last_prune_epoch = epoch;
-        if self.null_target.as_ref().is_some_and(|s| s.get().is_none()) {
-            self.null_target = None;
-        }
-        self.buckets.retain(|_, bucket| {
-            bucket.retain(ProtoEntry::is_alive);
-            !bucket.is_empty()
-        });
-    }
-
-    fn lookup(&mut self, proto: Option<CellPtr>) -> Option<CellPtr> {
-        let epoch = collection_epoch();
-        if self.last_prune_epoch != epoch {
-            self.retain_live(epoch);
-        }
-        let Some(target_proto) = proto else {
-            let hit = self.null_target.as_ref().and_then(WeakSlot::get);
-            if hit.is_none() {
-                self.null_target = None;
-            }
-            return hit;
-        };
-        let hash = cell_header(target_proto).identity_hash();
-        let bucket = self.buckets.get_mut(&hash)?;
-        let mut saw_dead = false;
-        let mut found = None;
-        for entry in bucket.iter() {
-            match (entry.weak_proto.get(), entry.target.get()) {
-                (Some(p), Some(shape)) if p == target_proto => {
-                    found = Some(shape);
-                    break;
-                }
-                (Some(_), Some(_)) => {}
-                _ => saw_dead = true,
-            }
-        }
-        if saw_dead {
-            bucket.retain(ProtoEntry::is_alive);
-            if bucket.is_empty() {
-                self.buckets.remove(&hash);
-            }
-        }
-        found
-    }
-
-    fn insert(&mut self, proto: Option<CellPtr>, target: CellPtr) {
-        let epoch = collection_epoch();
-        let prev = self.insertions_since_prune;
-        self.insertions_since_prune = prev.wrapping_add(1);
-        if prev == u8::MAX || self.last_prune_epoch != epoch {
-            self.retain_live(epoch);
-        }
-        let weak_target = WeakSlot::new(Some(target));
-        let Some(proto_cell) = proto else {
-            self.null_target = Some(weak_target);
-            return;
-        };
-        let hash = cell_header(proto_cell).identity_hash();
-        let bucket = self.buckets.entry(hash).or_default();
-        bucket.retain(ProtoEntry::is_alive);
-        if let Some(existing) = bucket
-            .iter_mut()
-            .find(|entry| entry.weak_proto.get() == Some(proto_cell))
-        {
-            existing.target = weak_target;
-        } else {
-            bucket.push(ProtoEntry {
-                weak_proto: WeakSlot::new(Some(proto_cell)),
-                target: weak_target,
-            });
-        }
-    }
-
-    fn entry_count(&self) -> usize {
-        let null_count = usize::from(self.null_target.is_some());
-        let bucket_count: usize = self.buckets.values().map(Vec::len).sum();
-        null_count + bucket_count
-    }
-}
-
-#[derive(Debug, Default)]
-struct TransitionsInner {
-    properties: Option<Box<PropertyTransitions>>,
-    prototypes: Option<Box<ProtoTransitions>>,
-}
-
-#[derive(Debug, Default)]
-struct TransitionsData(RefCell<TransitionsInner>);
-
-impl Trace for TransitionsData {
-    fn trace(&self, visitor: &mut Visitor) {
-        visitor.note_weak_container();
-        let inner = self.0.borrow();
-        if let Some(ref props) = inner.properties {
-            for slot in props.map.values() {
-                visitor.visit_weak_slot(weak_slot_ref(slot));
-            }
-        }
-        if let Some(ref protos) = inner.prototypes {
-            if let Some(ref null_slot) = protos.null_target {
-                visitor.visit_weak_slot(weak_slot_ref(null_slot));
-            }
-            for bucket in protos.buckets.values() {
-                for entry in bucket {
-                    visitor.visit_weak_slot(weak_slot_ref(&entry.weak_proto));
-                    visitor.visit_weak_slot(weak_slot_ref(&entry.target));
-                }
-            }
-        }
-    }
-}
-
-impl TransitionsData {
-    fn alloc_in(heap: &mut Heap) -> CellPtr {
-        heap.alloc_managed_raw(Self::default())
-    }
-
-    fn lookup_property(&self, key: &TransitionKey) -> Option<CellPtr> {
-        let mut inner = self.0.borrow_mut();
-        let props = inner.properties.as_mut()?;
-        let hit = props.map.get(key).and_then(WeakSlot::get);
-        if hit.is_none() && props.map.contains_key(key) {
-            props.insertions_since_prune = 0;
-            props.map.retain(|_, v| v.get().is_some());
-        }
-        hit
-    }
-
-    fn insert_property(&self, key: TransitionKey, target: CellPtr) {
-        let mut inner = self.0.borrow_mut();
-        inner
-            .properties
-            .get_or_insert_with(Box::default)
-            .insert(key, target);
-    }
-
-    fn lookup_prototype(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
-        let mut inner = self.0.borrow_mut();
-        inner.prototypes.as_mut()?.lookup(proto)
-    }
-
-    fn insert_prototype(&self, proto: Option<CellPtr>, target: CellPtr) {
-        let mut inner = self.0.borrow_mut();
-        inner
-            .prototypes
-            .get_or_insert_with(Box::default)
-            .insert(proto, target);
-    }
-
-    fn live_property_branch_count(&self) -> usize {
-        let mut inner = self.0.borrow_mut();
-        let Some(props) = inner.properties.as_mut() else {
-            return 0;
-        };
-        if props.map.len() >= MAX_SHAPE_BRANCHES {
-            props.map.retain(|_, v| v.get().is_some());
-        }
-        props.map.len()
-    }
-
-    fn collect_live_targets(&self, out: &mut Vec<CellPtr>) {
-        let inner = self.0.borrow();
-        if let Some(ref props) = inner.properties {
-            out.extend(props.map.values().filter_map(WeakSlot::get));
-        }
-        if let Some(ref protos) = inner.prototypes {
-            out.extend(protos.null_target.as_ref().and_then(WeakSlot::get));
-            out.extend(
-                protos
-                    .buckets
-                    .values()
-                    .flatten()
-                    .filter_map(|e| e.target.get()),
-            );
-        }
     }
 }
 
@@ -1424,11 +1187,7 @@ impl ShapeCell {
         let Some(ptr) = cell_ptr_from_raw_value(self.transitions.get()) else {
             return (0, 0);
         };
-        let inner = borrow_transitions(ptr).0.borrow();
-        inner
-            .properties
-            .as_ref()
-            .map_or((0, 0), |p| (p.map.len(), p.insertions_since_prune))
+        borrow_transitions(ptr).property_counts()
     }
 
     #[doc(hidden)]
@@ -1438,11 +1197,7 @@ impl ShapeCell {
         let Some(ptr) = cell_ptr_from_raw_value(self.transitions.get()) else {
             return (0, 0);
         };
-        let inner = borrow_transitions(ptr).0.borrow();
-        inner
-            .prototypes
-            .as_ref()
-            .map_or((0, 0), |p| (p.entry_count(), p.insertions_since_prune))
+        borrow_transitions(ptr).prototype_counts()
     }
 
     #[doc(hidden)]

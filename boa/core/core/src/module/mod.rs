@@ -387,7 +387,7 @@ impl Module {
         let ModuleKind::SourceText(module) = self.kind() else {
             return Ok(self);
         };
-        let Some((_, source_text)) = module.cacheable() else {
+        let Some(source_text) = module.unlinked_source_text() else {
             return Ok(self);
         };
         let path = self.inner.path.clone();
@@ -410,10 +410,7 @@ impl Module {
         let ModuleKind::SourceText(module) = self.kind() else {
             return Ok(None);
         };
-        if !module.compile_for_cache(self, context)? {
-            return Ok(None);
-        }
-        let Some((compiled, source_text)) = module.cacheable() else {
+        let Some((compiled, source_text)) = module.compile_for_cache(self, context)? else {
             return Ok(None);
         };
         let (interner, heap) = context.interner_and_heap_mut();

@@ -289,12 +289,7 @@ fn code_label(info: &SourceInfo, tier: FrameTier) -> Box<str> {
     };
     label.push_str(" (");
     label.push_str(&file_name(info.map().path()));
-    if let Some(at) = info
-        .map()
-        .entries()
-        .iter()
-        .find_map(super::source_info::Entry::position)
-    {
+    if let Some(at) = info.map().first_position() {
         let _ = write!(label, ":{}:{}", at.line_number(), at.column_number());
     }
     label.push(')');

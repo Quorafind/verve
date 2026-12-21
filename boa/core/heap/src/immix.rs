@@ -58,8 +58,8 @@ use boa_jit_abi::{
 };
 
 use crate::raw::{
-    BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellPtr, GlobalSlabPtr, IMMIX_HEADER_BYTES, LINE_SIZE,
-    LINES_PER_BLOCK, RawRegion,
+    BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellPtr, GlobalSlabPtr, IMMIX_HEADER_BYTES,
+    ImmixBlockPool, LINE_SIZE, LINES_PER_BLOCK, RawRegion,
 };
 
 const LINE_FREE: u8 = 0;
@@ -517,6 +517,7 @@ pub(crate) struct ImmixSpace {
     recyclable_blocks: Vec<BlockAddr>,
     free_blocks: Vec<BlockAddr>,
     young_blocks: Vec<BlockAddr>,
+    pool: ImmixBlockPool,
 }
 
 impl ImmixSpace {
@@ -531,7 +532,7 @@ impl ImmixSpace {
             );
             return id;
         }
-        let mut mem = RawRegion::new_aligned(BLOCK_SIZE, BLOCK_SIZE);
+        let mut mem = self.pool.alloc_block();
         let side: Box<BlockSideTable> = Box::default();
         mem.write_slab_ptr(0, owner_slab);
         mem.write_side_table_ptr(CELL_ALIGN, core::ptr::from_ref(&*side));
