@@ -95,12 +95,32 @@ pub(crate) trait ToJsString {
 }
 
 thread_local! {
-    /// The strings made of one interner's symbols, by symbol: every function compiled with that
-    /// interner shares one [`JsString`] per name or literal, instead of each code block holding
-    /// its own copy of `length`, `prototype` or a string literal. It follows the interner last
-    /// compiled with; a symbol of another interner starts it afresh.
+    /// Short strings made of one interner's symbols, by symbol: every function compiled with that
+    /// interner shares one [`JsString`] per identifier/property name or short literal, instead of
+    /// each code block holding its own copy of `length`, `prototype`, etc.
+    ///
+    /// Long string literals (> 128 code units, e.g. embedded HTML/CSS/SVG/JSON blobs) bypass this
+    /// cache so they are reclaimed as soon as their enclosing `CodeBlock` is collected, and
+    /// [`clear_sym_string_cache_for`] drains the cache on major GC / hibernation / context drop.
     static SYM_STRINGS: RefCell<(usize, Vec<Option<JsString>>)> =
         const { RefCell::new((0, Vec::new())) };
+}
+
+/// Maximum string length (in UTF-16 code units) retained in the thread-local `SYM_STRINGS`
+/// deduplication cache.
+const MAX_CACHED_SYM_STRING_LEN: usize = 128;
+
+/// Clears the thread-local `SYM_STRINGS` cache if it currently belongs to `interner_id`.
+pub(crate) fn clear_sym_string_cache_for(interner_id: usize) {
+    let _ = SYM_STRINGS.try_with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut()
+            && cache.0 == interner_id
+        {
+            cache.0 = 0;
+            cache.1.clear();
+            cache.1.shrink_to_fit();
+        }
+    });
 }
 
 impl ToJsString for Sym {
@@ -118,10 +138,12 @@ impl ToJsString for Sym {
                 return string.clone();
             }
             let string = sym_to_js_string(*self, interner);
-            if strings.len() <= index {
-                strings.resize(index + 1, None);
+            if string.len() <= MAX_CACHED_SYM_STRING_LEN {
+                if strings.len() <= index {
+                    strings.resize(index + 1, None);
+                }
+                strings[index] = Some(string.clone());
             }
-            strings[index] = Some(string.clone());
             string
         })
     }
@@ -129,13 +151,20 @@ impl ToJsString for Sym {
 
 #[allow(clippy::cast_possible_truncation)]
 fn sym_to_js_string(sym: Sym, interner: &Interner) -> JsString {
-    let utf16 = interner.resolve_expect(sym).utf16();
-    if interner.is_latin1(sym) {
-        let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
-        js_string!(JsStr::latin1(&bytes))
-    } else {
-        js_string!(utf16)
+    let resolved = interner.resolve_expect(sym);
+    if let Some(utf8) = resolved.utf8() {
+        if utf8.is_ascii() {
+            return js_string!(JsStr::latin1(utf8.as_bytes()));
+        }
+        if interner.is_latin1(sym) {
+            let bytes: Vec<u8> = utf8.chars().map(|c| c as u8).collect();
+            return js_string!(JsStr::latin1(&bytes));
+        }
+        let utf16: Vec<u16> = utf8.encode_utf16().collect();
+        return js_string!(utf16.as_slice());
     }
+    let utf16 = resolved.to_utf16();
+    js_string!(utf16.as_ref())
 }
 
 impl ToJsString for Identifier {

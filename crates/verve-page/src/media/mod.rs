@@ -11,7 +11,8 @@ mod unsupported;
 pub mod windows;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use verve_dom::{Document, NodeId};
@@ -84,6 +85,105 @@ impl VideoFrameTable {
     }
 }
 
+/// 跨线程实时视频帧直通通道：解码线程写入最新帧并直接唤醒宿主 UI 线程拉取上屏，
+/// 彻底绕过页面 Isolate 的 JS/Layout 主循环阻塞。
+pub struct LiveVideoFrames {
+    frames: RwLock<HashMap<NodeId, Arc<VideoFrame>>>,
+    revision: AtomicU64,
+    frame_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Default for LiveVideoFrames {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveVideoFrames {
+    /// 创建一个空的实时视频帧直通通道。
+    pub fn new() -> Self {
+        Self {
+            frames: RwLock::new(HashMap::new()),
+            revision: AtomicU64::new(0),
+            frame_waker: Mutex::new(None),
+        }
+    }
+
+    /// 返回当前帧表版本号（无变化时宿主 UI 线程可 O(1) 无锁跳过快照）。
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// 注册或清除宿主 UI 线程的视频帧直通唤醒回调。
+    pub fn set_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.frame_waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
+    }
+
+    /// 写入指定节点的最新解码帧并递增版本号；若已注册直通唤醒器则立即唤醒并返回 `true`。
+    pub fn set_frame(&self, node: NodeId, frame: Arc<VideoFrame>) -> bool {
+        {
+            let mut guard = self.frames.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(node, frame);
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        self.notify_waker()
+    }
+
+    /// 移除指定节点的视频帧；返回 `(是否实际移除, 是否已通过直通唤醒器唤醒 UI)`。
+    pub fn remove_frame(&self, node: NodeId) -> (bool, bool) {
+        let removed = {
+            let mut guard = self.frames.write().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.remove(&node).is_some();
+            if removed {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            removed
+        };
+        let woke_direct = removed && self.notify_waker();
+        (removed, woke_direct)
+    }
+
+    /// 读取指定节点当前最新解码帧。
+    pub fn frame_of(&self, node: NodeId) -> Option<Arc<VideoFrame>> {
+        self.frames
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node)
+            .cloned()
+    }
+
+    /// 获取当前完整视频帧快照表。
+    pub fn snapshot(&self) -> VideoFrameTable {
+        let guard = self.frames.read().unwrap_or_else(|e| e.into_inner());
+        VideoFrameTable::new(guard.clone())
+    }
+
+    /// 若自 `last_rev` 以来帧表发生过更新，则拍摄最新快照并推进 `last_rev`；否则无锁返回 `None`。
+    pub fn snapshot_if_changed(&self, last_rev: &mut u64) -> Option<VideoFrameTable> {
+        let rev = self.revision.load(Ordering::Acquire);
+        if rev == *last_rev {
+            return None;
+        }
+        let guard = self.frames.read().unwrap_or_else(|e| e.into_inner());
+        *last_rev = self.revision.load(Ordering::Acquire);
+        Some(VideoFrameTable::new(guard.clone()))
+    }
+
+    fn notify_waker(&self) -> bool {
+        let waker = self
+            .frame_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// 跨端异步媒体后端接口。
 ///
 /// 约定：
@@ -94,6 +194,14 @@ impl VideoFrameTable {
 pub trait MediaBackend: Send {
     /// 绑定页面 isolate 唤醒器，供后台解码/回调线程有新回执或新视频帧时立即唤醒页面线程。
     fn set_waker(&mut self, _waker: Option<verve::Waker>) {}
+
+    /// 返回可供宿主 UI 线程直接拉取最新视频帧的共享通道（支持帧直通上屏的后端返回 `Some`）。
+    fn live_video_frames(&self) -> Option<Arc<LiveVideoFrames>> {
+        None
+    }
+
+    /// 绑定宿主 UI 线程的视频帧直通唤醒器（与页面 isolate 的 [`Self::set_waker`] 解耦）。
+    fn set_frame_waker(&mut self, _waker: Option<Arc<dyn Fn() + Send + Sync>>) {}
 
     /// 同步查询后端对 `mime`（如 `video/mp4; codecs="avc1.42E01E"`）的解码支持级别。
     fn can_play_type(&self, mime: &str) -> CanPlay;
@@ -203,4 +311,56 @@ fn coalesce_updates(updates: Vec<(NodeId, u64, MediaUpdate)>) -> Vec<(NodeId, u6
         out.push((node, generation, update));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn live_video_frames_tracks_revisions_and_invokes_direct_waker() {
+        let live = LiveVideoFrames::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = Arc::clone(&wakes);
+        live.set_waker(Some(Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        let mut cursor = 0u64;
+        assert!(live.snapshot_if_changed(&mut cursor).is_none());
+
+        let frame1 = Arc::new(VideoFrame {
+            seq: 1,
+            width: 2,
+            height: 2,
+            pixels: Arc::new(vec![255; 16]),
+        });
+        assert!(live.set_frame(7, Arc::clone(&frame1)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(live.revision(), 1);
+
+        let snap1 = live
+            .snapshot_if_changed(&mut cursor)
+            .expect("first snapshot");
+        assert_eq!(cursor, 1);
+        assert_eq!(snap1.get(7).expect("frame 7").seq, 1);
+        assert!(
+            live.snapshot_if_changed(&mut cursor).is_none(),
+            "unchanged revision must skip snapshot"
+        );
+
+        let (removed, woke) = live.remove_frame(7);
+        assert!(removed && woke);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        let snap2 = live
+            .snapshot_if_changed(&mut cursor)
+            .expect("removal snapshot");
+        assert!(snap2.is_empty());
+        assert_eq!(cursor, 2);
+
+        // Removing a non-existent node is a no-op and does not wake UI.
+        assert_eq!(live.remove_frame(7), (false, false));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
 }

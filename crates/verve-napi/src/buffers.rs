@@ -148,7 +148,7 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
 /// An external buffer made over no memory, as Node's `CallbackInfo::CreateTrackedArrayBuffer`
 /// makes it: detached at once, and its finalizer called on a later turn all the same.
 fn no_memory(e: &NapiEnv, ab: &JsArrayBuffer, finalize_cb: napi_finalize, hint: *mut c_void) {
-    let _ = ab.detach(&JsValue::undefined());
+    let _ = ab.detach_discard(&JsValue::undefined());
     if finalize_cb.is_some() {
         e.posted_finalizers
             .borrow_mut()
@@ -236,7 +236,7 @@ pub unsafe extern "C" fn napi_detach_arraybuffer(
         if ab.data().is_none() {
             return Ok(());
         }
-        e.check_js(ab.detach(&JsValue::undefined()), cx)?;
+        e.check_js(ab.detach_discard(&JsValue::undefined()), cx)?;
         Ok(())
     })
 }

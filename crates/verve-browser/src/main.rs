@@ -178,7 +178,12 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
                 latest_list = Some(list);
             }
             latest_images = v.images;
-            latest_videos = v.videos;
+            if !tab.has_live_videos() {
+                latest_videos = v.videos;
+            }
+        }
+        if let Some(videos) = tab.poll_live_videos() {
+            latest_videos = videos;
         }
         if !tab.is_loading() && latest_list.is_some() {
             let since = *settled_at.get_or_insert_with(Instant::now);

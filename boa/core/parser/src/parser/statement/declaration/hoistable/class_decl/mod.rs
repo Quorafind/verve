@@ -1101,11 +1101,9 @@ where
                                 .parse(cursor, interner)?;
                         cursor.expect_semicolon("expected semicolon", interner)?;
                         cursor.set_strict(strict);
-                        let function_name = interner.get_or_intern(
-                            [utf16!("#"), interner.resolve_expect(name).utf16()]
-                                .concat()
-                                .as_slice(),
-                        );
+                        let name_u16 = interner.resolve_expect(name).to_utf16();
+                        let function_name = interner
+                            .get_or_intern([utf16!("#"), name_u16.as_ref()].concat().as_slice());
                         rhs.set_anonymous_function_definition_name(&Identifier::new(
                             function_name,
                             Span::new((1234, 1234), (1234, 1234)),

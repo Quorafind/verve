@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use verve_dom::{MediaCommand, MediaCommandKind, MediaSettings, MediaUpdate, NodeId};
@@ -37,7 +37,7 @@ use super::frame::FrameGrabber;
 use super::loader::MfLibrary;
 use super::mse_source::{MSE_URL_PREFIX, MseMediaEngineExtension};
 use crate::media::mse::MseSession;
-use crate::media::{MediaByteSource, VideoFrame, VideoFrameTable};
+use crate::media::{LiveVideoFrames, MediaByteSource, VideoFrame, VideoFrameTable};
 
 // 8ms 轮询克服 Windows 默认 15.6ms 时钟粒度把 16ms 拉长至 31.25ms 的掉帧问题；
 // 无新解码帧时 `OnVideoStreamTick` 仅耗时数微秒返回 `S_FALSE`，零 GPU 回读开销。
@@ -61,10 +61,10 @@ pub(crate) enum WorkerMsg {
     Shutdown,
 }
 
-/// 跨线程共享状态（页面线程轮询更新/读取视频帧，后台引擎线程写入并唤醒页面线程）。
+/// 跨线程共享状态（页面线程轮询更新、宿主 UI 直通拉取视频帧，后台引擎线程写入并唤醒对应线程）。
 pub(crate) struct SharedBridge {
     pub(crate) updates: Mutex<Vec<(NodeId, u64, MediaUpdate)>>,
-    pub(crate) frames: RwLock<HashMap<NodeId, Arc<VideoFrame>>>,
+    pub(crate) live_frames: Arc<LiveVideoFrames>,
     pub(crate) waker: Mutex<Option<verve::Waker>>,
     /// 当前存活 worker 的命令发送端；与 worker 空闲退出加同一把锁协调，杜绝“刚发命令线程正好退出”的竞态。
     pub(crate) active_tx: Mutex<Option<Sender<WorkerMsg>>>,
@@ -74,7 +74,7 @@ impl SharedBridge {
     pub(crate) fn new() -> Self {
         Self {
             updates: Mutex::new(Vec::new()),
-            frames: RwLock::new(HashMap::new()),
+            live_frames: Arc::new(LiveVideoFrames::new()),
             waker: Mutex::new(None),
             active_tx: Mutex::new(None),
         }
@@ -105,36 +105,24 @@ impl SharedBridge {
     }
 
     pub(crate) fn set_frame(&self, node: NodeId, frame: Arc<VideoFrame>) {
-        self.frames
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(node, frame);
-        self.wake();
+        if !self.live_frames.set_frame(node, frame) {
+            self.wake();
+        }
     }
 
     pub(crate) fn remove_frame(&self, node: NodeId) {
-        if self
-            .frames
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&node)
-            .is_some()
-        {
+        let (removed, woke_direct) = self.live_frames.remove_frame(node);
+        if removed && !woke_direct {
             self.wake();
         }
     }
 
     pub(crate) fn snapshot_frames(&self) -> VideoFrameTable {
-        let guard = self.frames.read().unwrap_or_else(|e| e.into_inner());
-        VideoFrameTable::new(guard.clone())
+        self.live_frames.snapshot()
     }
 
     pub(crate) fn frame_of(&self, node: NodeId) -> Option<Arc<VideoFrame>> {
-        self.frames
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&node)
-            .cloned()
+        self.live_frames.frame_of(node)
     }
 
     fn wake(&self) {
@@ -432,10 +420,15 @@ impl EngineWorker {
         }
         let mut any_audio_playing = false;
         for player in self.players.values() {
-            let need_video_tick = player.playing
-                || player.pending_seek.is_some()
-                || (player.metadata_sent && !player.frame_ready_sent);
-            if need_video_tick && player.has_video && !self.hidden {
+            if should_poll_video_tick(
+                player.playing,
+                player.pending_play.is_some(),
+                player.pending_seek.is_some(),
+                player.metadata_sent,
+                player.frame_ready_sent,
+                player.has_video,
+                self.hidden,
+            ) {
                 return Some(VIDEO_TICK_INTERVAL);
             }
             if player.playing {
@@ -458,7 +451,13 @@ impl EngineWorker {
             WorkerMsg::SetHidden(hidden) => {
                 let was_hidden = self.hidden;
                 self.hidden = hidden;
-                if was_hidden && !hidden {
+                if hidden && !was_hidden {
+                    for (&node, entry) in &mut self.players {
+                        entry.grabber = FrameGrabber::default();
+                        self.bridge.remove_frame(node);
+                    }
+                    crate::allocator::purge();
+                } else if was_hidden && !hidden {
                     self.pump_playback();
                 }
             }
@@ -929,6 +928,7 @@ impl EngineWorker {
             return;
         };
         player.playing = false;
+        player.pending_play = None;
         player.pending_pause = Some(request_id);
         // SAFETY: 在所属 MTA 线程调用 `Pause`。
         unsafe {
@@ -1013,6 +1013,7 @@ impl EngineWorker {
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => {
                 player.playing = false;
+                player.pending_play = None;
                 let code = map_mf_error(param1 as i32, &player.engine);
                 self.bridge.push_update(
                     node,
@@ -1305,6 +1306,22 @@ fn map_mf_error(param1: i32, engine: &IMFMediaEngine) -> u16 {
         MF_MEDIA_ENGINE_ERR_DECODE => 3,
         _ => 4,
     }
+}
+
+/// 判断当前播放器状态是否需要维持 8ms 视频帧轮询（覆盖开播 `pending_play`、寻址
+/// `pending_seek` 及首帧尚未就绪阶段，避免起播后前两帧睡死等待外部事件）。
+pub(super) fn should_poll_video_tick(
+    playing: bool,
+    pending_play: bool,
+    pending_seek: bool,
+    metadata_sent: bool,
+    frame_ready_sent: bool,
+    has_video: bool,
+    hidden: bool,
+) -> bool {
+    let need_video_tick =
+        playing || pending_play || pending_seek || (metadata_sent && !frame_ready_sent);
+    need_video_tick && has_video && !hidden
 }
 
 /// 构造绝不可联网的虚拟 URL 提示（仅保留容器扩展名供 Media Foundation 辅助识别）。

@@ -25,7 +25,7 @@ use boa_core::vm::cache_ir::{
 use super::backend::ActiveIcStubBackend;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const MAX_CACHED_STUBS: usize = 512;
+const MAX_CACHED_STUBS: usize = 128;
 
 /// Computes the byte displacement of field `field_idx` plus `extra` inside `CacheIrStub::fields`.
 #[inline]
@@ -92,6 +92,12 @@ impl IcStubCache {
         let entry = region.as_ptr() as usize;
         self.entries.insert(key, region);
         entry
+    }
+
+    /// Drops all compiled shared IC stub executable mappings so idle contexts release RX pages.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
     }
 }
 

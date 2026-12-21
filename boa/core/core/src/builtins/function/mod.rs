@@ -1738,8 +1738,50 @@ fn function_construct(
     Ok(CallValue::Ready)
 }
 
-/// Ensures `function_object` owns a `FeedbackCell` with a matching `FeedbackVector`, binds it to
-/// the newly pushed current frame, and increments the vector's invocation counter.
+/// Minimum function invocations before allocating a per-closure [`FeedbackVector`] under default
+/// tiering (matches V8's deferred feedback-vector budget so one-shot module/init functions avoid
+/// allocating hundreds of bytes of feedback slots and `CacheIR` stubs).
+const FEEDBACK_VECTOR_ALLOC_THRESHOLD: u32 = 8;
+
+/// Returns whether the current VM tiering options require eager feedback-vector allocation on the
+/// very first call or script run.
+#[inline]
+pub(crate) fn eager_feedback_allocation(context: &Context) -> bool {
+    #[cfg(feature = "jit")]
+    {
+        let opts = context.vm.jit_options;
+        opts.threshold == 0
+            || matches!(
+                opts.tier,
+                crate::vm::TierMode::T1Eager | crate::vm::TierMode::T2Eager
+            )
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = context;
+        false
+    }
+}
+
+/// Returns the invocation count at which a deferred [`FeedbackVector`] should be materialized.
+#[inline]
+fn feedback_alloc_threshold(context: &Context) -> u32 {
+    if eager_feedback_allocation(context) {
+        return 1;
+    }
+    #[cfg(feature = "jit")]
+    {
+        let opts = context.vm.jit_options;
+        if opts.enabled {
+            return FEEDBACK_VECTOR_ALLOC_THRESHOLD.min(opts.threshold).max(1);
+        }
+    }
+    FEEDBACK_VECTOR_ALLOC_THRESHOLD
+}
+
+/// Ensures `function_object` owns a `FeedbackCell`, lazily materializing its `FeedbackVector`
+/// once the function warms up (or immediately in eager JIT modes), and binds any live vector to
+/// the newly pushed current frame.
 fn attach_function_feedback(function_object: &JsObject, context: &mut Context) {
     let target_cell = function_object.cell_ptr();
     let feedback_cell = if let Some(existing) = cell_function_feedback_cell(target_cell) {
@@ -1753,17 +1795,74 @@ fn attach_function_feedback(function_object: &JsObject, context: &mut Context) {
     let existing_vec = FeedbackCell::from_cell(feedback_cell)
         .vector()
         .filter(|&v| FeedbackVector::slot_count(v) as usize == expected_slots);
-    let vec_cell = if let Some(v) = existing_vec {
-        v
-    } else {
-        let fc_root = crate::object::shape::v2::TempRoot::new(feedback_cell);
-        let sfi = cell_function_sfi(function_object.cell_ptr());
-        let metadata = context.vm.frame().code_block.feedback_metadata.clone();
-        let allocated =
-            FeedbackVector::alloc_in(sfi, &metadata, INITIAL_TIERING_BUDGET, &mut context.heap);
-        FeedbackCell::set_vector(fc_root.cell_ptr(), allocated);
-        allocated
-    };
-    FeedbackVector::increment_invocations(vec_cell);
-    context.vm.frame_mut().feedback.set(vec_cell);
+    if let Some(vec_cell) = existing_vec {
+        FeedbackVector::increment_invocations(vec_cell);
+        context.vm.frame_mut().feedback.set(vec_cell);
+        return;
+    }
+
+    let calls = FeedbackCell::from_cell(feedback_cell).record_deferred_call();
+    if calls < feedback_alloc_threshold(context) {
+        return;
+    }
+
+    let fc_root = crate::object::shape::v2::TempRoot::new(feedback_cell);
+    let sfi = cell_function_sfi(function_object.cell_ptr());
+    let metadata = context.vm.frame().code_block.feedback_metadata.clone();
+    let allocated =
+        FeedbackVector::alloc_in(sfi, &metadata, INITIAL_TIERING_BUDGET, &mut context.heap);
+    FeedbackVector::set_invocations(allocated, calls);
+    FeedbackCell::set_vector(fc_root.cell_ptr(), allocated);
+    context.vm.frame_mut().feedback.set(allocated);
+}
+
+/// Materializes a [`FeedbackVector`] for the active frame when a hot loop expires the VM tiering
+/// budget before the enclosing function reached [`FEEDBACK_VECTOR_ALLOC_THRESHOLD`] calls (or for
+/// a top-level script with a hot loop), enabling inline caches and OSR tier-up without delay.
+#[cold]
+#[inline(never)]
+pub(crate) fn materialize_frame_feedback_on_loop_hot(context: &mut Context) {
+    if context.vm.frame().feedback.get().is_some() {
+        return;
+    }
+    let metadata = context.vm.frame().code_block.feedback_metadata.clone();
+    let callee = context.vm.stack.get_function(context.vm.frame());
+    if let Some(function_object) = callee
+        && crate::object::cell::cell_is_function(function_object.cell_ptr())
+    {
+        let target_cell = function_object.cell_ptr();
+        let feedback_cell = if let Some(existing) = cell_function_feedback_cell(target_cell) {
+            existing
+        } else {
+            let allocated = FeedbackCell::alloc_in(&mut context.heap);
+            cell_function_set_feedback_cell(function_object.cell_ptr(), allocated);
+            allocated
+        };
+        let expected_slots = metadata.len();
+        let existing_vec = FeedbackCell::from_cell(feedback_cell)
+            .vector()
+            .filter(|&v| FeedbackVector::slot_count(v) as usize == expected_slots);
+        let vec_cell = if let Some(v) = existing_vec {
+            v
+        } else {
+            let fc_root = crate::object::shape::v2::TempRoot::new(feedback_cell);
+            let prior_calls = FeedbackCell::from_cell(feedback_cell)
+                .deferred_calls()
+                .max(1);
+            let sfi = cell_function_sfi(function_object.cell_ptr());
+            let allocated =
+                FeedbackVector::alloc_in(sfi, &metadata, INITIAL_TIERING_BUDGET, &mut context.heap);
+            FeedbackVector::set_invocations(allocated, prior_calls);
+            FeedbackCell::set_vector(fc_root.cell_ptr(), allocated);
+            allocated
+        };
+        FeedbackVector::increment_ticks(vec_cell);
+        context.vm.frame_mut().feedback.set(vec_cell);
+        return;
+    }
+
+    let script_fb =
+        FeedbackVector::alloc_in(None, &metadata, INITIAL_TIERING_BUDGET, &mut context.heap);
+    FeedbackVector::increment_ticks(script_fb);
+    context.vm.frame_mut().feedback.set(script_fb);
 }

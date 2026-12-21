@@ -33,10 +33,10 @@ const RELEASE_AFTER: Duration = Duration::from_secs(8);
 /// How many bytes of decoded pixels are kept for pictures the display list does not name now
 /// (hidden, or swapped by a `:hover`), so that showing them again is not blank. The least
 /// recently named go first.
-const IDLE_BUDGET: usize = 24 << 20;
+const IDLE_BUDGET: usize = 6 << 20;
 
 /// Hard upper bound on all currently decoded bitmap pixels in one page, evicted LRU when exceeded.
-const ACTIVE_BUDGET: usize = 64 << 20;
+const ACTIVE_BUDGET: usize = 32 << 20;
 
 /// Upper bound on parallel decode workers per tab (bounded so multi-tab windows avoid thread bloat).
 const MAX_DECODE_WORKERS: usize = 4;

@@ -48,7 +48,7 @@ impl DeclarativeEnvironment {
     /// Creates a new global `DeclarativeEnvironment`.
     pub fn global() -> Self {
         Self {
-            kind: DeclarativeEnvironmentKind::Global(GlobalEnvironment::new()),
+            kind: DeclarativeEnvironmentKind::Global(Box::new(GlobalEnvironment::new())),
             poisoned: Cell::new(false),
             with: false,
         }
@@ -261,11 +261,11 @@ pub enum DeclarativeEnvironmentKind {
     /// Only stores lexical bindings.
     Lexical(LexicalEnvironment),
     /// Stores lexical bindings, global var bindings and the global this.
-    Global(GlobalEnvironment),
+    Global(Box<GlobalEnvironment>),
     /// Stores lexical bindings, var bindings and the `FunctionSlots` of the function environment.
-    Function(FunctionEnvironment),
+    Function(Box<FunctionEnvironment>),
     /// Stores module bindings, which include references to bindings on other environments.
-    Module(ModuleEnvironment),
+    Module(Box<ModuleEnvironment>),
 }
 
 impl DeclarativeEnvironmentKind {
@@ -291,7 +291,7 @@ impl DeclarativeEnvironmentKind {
     }
 
     /// Unwraps the inner function environment if possible. Returns `None` otherwise.
-    pub const fn as_function(&self) -> Option<&FunctionEnvironment> {
+    pub fn as_function(&self) -> Option<&FunctionEnvironment> {
         if let Self::Function(fun) = &self {
             Some(fun)
         } else {
@@ -300,7 +300,7 @@ impl DeclarativeEnvironmentKind {
     }
 
     /// Unwraps the inner global environment if possible. Returns `None` otherwise.
-    pub const fn as_global(&self) -> Option<&GlobalEnvironment> {
+    pub fn as_global(&self) -> Option<&GlobalEnvironment> {
         if let Self::Global(fun) = &self {
             Some(fun)
         } else {
@@ -309,7 +309,7 @@ impl DeclarativeEnvironmentKind {
     }
 
     /// Unwraps the inner module environment if possible. Returns `None` otherwise.
-    pub const fn as_module(&self) -> Option<&ModuleEnvironment> {
+    pub fn as_module(&self) -> Option<&ModuleEnvironment> {
         if let Self::Module(module) = &self {
             Some(module)
         } else {

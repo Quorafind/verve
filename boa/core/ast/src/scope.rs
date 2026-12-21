@@ -6,7 +6,7 @@ use crate::ToJsString;
 use bitflags::bitflags;
 use boa_interner::{Interner, Sym};
 use boa_string::JsString;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::{
     cell::{Cell, RefCell},
     fmt::Debug,
@@ -110,15 +110,20 @@ impl<'a> arbitrary::Arbitrary<'a> for Scope {
     }
 }
 
+/// 非全局作用域在绑定数量低于此阈值时直接线性扫描 `bindings`，免去为每个小型函数/块级
+/// 作用域分配 `FxHashMap<JsString, u32>` 与重复克隆 `JsString` 键。
+const SCOPE_MAP_THRESHOLD: usize = 16;
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Inner {
     unique_id: u32,
     outer: Option<Scope>,
     index: Cell<u32>,
     bindings: RefCell<Vec<Binding>>,
-    // Where each binding is in `bindings`, by name: a scope can hold thousands of bindings (the
-    // top level of a bundle) and every identifier is looked up in it.
-    positions: RefCell<FxHashMap<JsString, u32>>,
+    // Where each binding is in `bindings`, by name: always populated for global scopes (which
+    // support `withdraw_bindings`), and lazily materialized for non-global scopes once their
+    // binding count reaches `SCOPE_MAP_THRESHOLD`.
+    positions: RefCell<Option<FxHashMap<JsString, u32>>>,
     // Transient Sym -> binding position index populated during scope analysis on freshly-created
     // non-global scopes so escape analysis avoids millions of `to_js_string` allocations.
     sym_positions: Transient<RefCell<Option<FxHashMap<Sym, u32>>>>,
@@ -144,7 +149,7 @@ impl Scope {
                 outer: None,
                 index: Cell::default(),
                 bindings: RefCell::default(),
-                positions: RefCell::default(),
+                positions: RefCell::new(Some(FxHashMap::default())),
                 sym_positions: Transient(RefCell::new(None)),
                 function: true,
                 arrow: Cell::new(false),
@@ -163,7 +168,7 @@ impl Scope {
                 unique_id: parent.inner.context.next_unique_id(),
                 index: Cell::new(parent.inner.index.get() + 1),
                 bindings: RefCell::default(),
-                positions: RefCell::default(),
+                positions: RefCell::new(None),
                 sym_positions: Transient(RefCell::new(Some(FxHashMap::default()))),
                 function,
                 arrow: Cell::new(false),
@@ -206,9 +211,25 @@ impl Scope {
         }
     }
 
+    /// Looks up the index of `name` inside `self.inner.bindings`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn position_of(&self, name: &JsString) -> Option<u32> {
+        let positions = self.inner.positions.borrow();
+        if let Some(map) = positions.as_ref() {
+            return map.get(name).copied();
+        }
+        drop(positions);
+        self.inner
+            .bindings
+            .borrow()
+            .iter()
+            .position(|binding| &binding.name == name)
+            .map(|pos| pos as u32)
+    }
+
     /// The binding with the given name in this scope.
     fn binding(&self, name: &JsString) -> Option<Binding> {
-        let position = *self.inner.positions.borrow().get(name)?;
+        let position = self.position_of(name)?;
         Some(self.inner.bindings.borrow()[position as usize].clone())
     }
 
@@ -217,10 +238,21 @@ impl Scope {
         let mut bindings = self.inner.bindings.borrow_mut();
         #[allow(clippy::cast_possible_truncation)]
         let pos = bindings.len() as u32;
-        self.inner
-            .positions
-            .borrow_mut()
-            .insert(binding.name.clone(), pos);
+        {
+            let mut positions = self.inner.positions.borrow_mut();
+            if let Some(map) = positions.as_mut() {
+                map.insert(binding.name.clone(), pos);
+            } else if bindings.len() + 1 >= SCOPE_MAP_THRESHOLD {
+                let mut map =
+                    FxHashMap::with_capacity_and_hasher(bindings.len() + 1, FxBuildHasher);
+                for (idx, existing) in bindings.iter().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    map.insert(existing.name.clone(), idx as u32);
+                }
+                map.insert(binding.name.clone(), pos);
+                *positions = Some(map);
+            }
+        }
         let mut sym_positions = self.inner.sym_positions.0.borrow_mut();
         match (sym, &mut *sym_positions) {
             (Some(sym), Some(sym_map)) => {
@@ -267,7 +299,7 @@ impl Scope {
     /// Check if the scope has a binding with the given name.
     #[must_use]
     pub fn has_binding(&self, name: &JsString) -> bool {
-        self.inner.positions.borrow().contains_key(name)
+        self.position_of(name).is_some()
     }
 
     /// Get the binding locator for a binding with the given name.
@@ -403,7 +435,7 @@ impl Scope {
         let mut crossed_function_border = false;
         let mut current = self;
         loop {
-            let position = current.inner.positions.borrow().get(name).copied();
+            let position = current.position_of(name);
             if let Some(position) = position {
                 let binding = &mut current.inner.bindings.borrow_mut()[position as usize];
                 binding.flags.insert(BindingFlags::ACCESSED);
@@ -553,10 +585,10 @@ impl Scope {
                 sym_map.get(&sym).copied()
             } else {
                 drop(guard);
-                self.inner.positions.borrow().get(&name).copied()
+                self.position_of(&name)
             }
         } else {
-            self.inner.positions.borrow().get(&name).copied()
+            self.position_of(&name)
         };
         if let Some(position) = existing_pos {
             let index = self.inner.bindings.borrow()[position as usize].index;
@@ -738,6 +770,16 @@ impl Scope {
     pub fn withdraw_bindings(&self, range: std::ops::Range<u32>) {
         let bindings = self.inner.bindings.borrow();
         let mut positions = self.inner.positions.borrow_mut();
+        let positions = positions.get_or_insert_with(|| {
+            bindings
+                .iter()
+                .enumerate()
+                .map(|(idx, b)| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    (b.name.clone(), idx as u32)
+                })
+                .collect()
+        });
         for position in range {
             if let Some(binding) = bindings.get(position as usize)
                 && positions.get(&binding.name) == Some(&position)
@@ -759,6 +801,13 @@ impl Scope {
     pub fn declare_withdrawn(&self, range: std::ops::Range<u32>) -> Result<(), JsString> {
         let bindings = self.inner.bindings.borrow();
         let mut positions = self.inner.positions.borrow_mut();
+        let positions = positions.get_or_insert_with(|| {
+            bindings
+                .iter()
+                .enumerate()
+                .map(|(idx, b)| (b.name.clone(), idx as u32))
+                .collect()
+        });
         let range = range.start as usize..(range.end as usize).min(bindings.len());
         for (position, binding) in bindings[range.clone()].iter().enumerate() {
             let position = (range.start + position) as u32;
@@ -858,17 +907,26 @@ impl Scope {
             .iter()
             .filter(|b| b.flags & BindingFlags::ESCAPES.bits() != 0)
             .count();
-        let mut positions = FxHashMap::default();
+        let use_map = parts.bindings.len() >= SCOPE_MAP_THRESHOLD;
+        let mut positions = use_map
+            .then(|| FxHashMap::with_capacity_and_hasher(parts.bindings.len(), FxBuildHasher));
         let mut bindings = Vec::with_capacity(parts.bindings.len());
         for binding in parts.bindings {
             let flags = BindingFlags::from_bits(binding.flags).ok_or("unknown binding flags")?;
             if flags.escapes() && binding.index as usize >= escaping {
                 return Err("binding index out of its scope");
             }
-            #[allow(clippy::cast_possible_truncation)]
-            if positions
-                .insert(binding.name.clone(), bindings.len() as u32)
-                .is_some()
+            if let Some(map) = positions.as_mut() {
+                #[allow(clippy::cast_possible_truncation)]
+                if map
+                    .insert(binding.name.clone(), bindings.len() as u32)
+                    .is_some()
+                {
+                    return Err("a name bound twice in one scope");
+                }
+            } else if bindings
+                .iter()
+                .any(|existing: &Binding| existing.name == binding.name)
             {
                 return Err("a name bound twice in one scope");
             }
@@ -1272,5 +1330,43 @@ impl<'a> arbitrary::Arbitrary<'a> for FunctionScopes {
             mapped_arguments_object: false,
             requires_function_scope: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_non_global_scope_avoids_hashmap_and_upgrades_at_threshold() {
+        let global = Scope::new_global();
+        assert!(global.inner.positions.borrow().is_some());
+
+        let small = Scope::new(global.clone(), true);
+        assert!(small.inner.positions.borrow().is_none());
+
+        for i in 0..(SCOPE_MAP_THRESHOLD - 1) {
+            let name = JsString::from(format!("v{i}"));
+            drop(small.create_mutable_binding(name.clone(), true));
+            assert!(small.has_binding(&name));
+        }
+        assert!(
+            small.inner.positions.borrow().is_none(),
+            "scopes below threshold should stay linear without HashMap allocation"
+        );
+
+        // Round-tripping through `parts`/`from_parts` preserves linear representation.
+        let parts = small.parts();
+        let restored = Scope::from_parts(global, parts).expect("from_parts");
+        assert!(restored.inner.positions.borrow().is_none());
+        assert!(restored.has_binding(&JsString::from("v0")));
+        assert!(restored.has_binding(&JsString::from(format!("v{}", SCOPE_MAP_THRESHOLD - 2))));
+
+        // Crossing `SCOPE_MAP_THRESHOLD` lazily promotes to `FxHashMap`.
+        let trigger = JsString::from(format!("v{}", SCOPE_MAP_THRESHOLD - 1));
+        drop(small.create_mutable_binding(trigger.clone(), true));
+        assert!(small.inner.positions.borrow().is_some());
+        assert!(small.has_binding(&trigger));
+        assert!(small.has_binding(&JsString::from("v0")));
     }
 }

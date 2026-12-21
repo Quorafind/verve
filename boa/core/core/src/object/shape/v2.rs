@@ -305,7 +305,7 @@ fn trace_shape_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
     visitor.visit_raw_value_slot(raw_value_slot_ref(&shape.proto_info));
 }
 
-static SHAPE_CELL_KIND: CellKind = CellKind {
+pub(crate) static SHAPE_CELL_KIND: CellKind = CellKind {
     name: "ShapeCell",
     size: SizeRule::Fixed(size_of::<ShapeCell>()),
     trace: trace_shape_cell,
@@ -346,6 +346,19 @@ impl ShapeCell {
     pub unsafe fn from_cell<'a>(cell: CellPtr) -> &'a Self {
         // SAFETY: Forwarded from caller; `cell_prefix_ref` validates header, alignment, and size.
         unsafe { cell_prefix_ref::<Self>(cell) }
+    }
+
+    /// 清空共享 `ShapeCell` 所持 `DescriptorArrayData` 的懒建哈希索引缓存；
+    /// 下次大属性集查询会自动重建，不影响任何对象属性语义。
+    pub(crate) fn clear_descriptor_index_cache(cell: CellPtr) {
+        // SAFETY: 仅由空闲 safepoint 在存活 `ShapeCell` 上调用，期间不会触发 GC。
+        let shape = unsafe { Self::from_cell(cell) };
+        if shape.flags.get().contains(ShapeFlags::DICTIONARY) {
+            return;
+        }
+        if let Some(desc_cell) = cell_ptr_from_raw_value(shape.descriptors.get()) {
+            *borrow_descriptors(desc_cell).index.borrow_mut() = None;
+        }
     }
 
     #[must_use]

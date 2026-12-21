@@ -278,7 +278,7 @@ impl EnvironmentStack {
         self.push_env(
             Environment::Declarative(HeapBox::new_in(
                 DeclarativeEnvironment::new(
-                    DeclarativeEnvironmentKind::Function(func_env),
+                    DeclarativeEnvironmentKind::Function(Box::new(func_env)),
                     poisoned,
                     with,
                 ),
@@ -294,7 +294,10 @@ impl EnvironmentStack {
         self.push_env(
             Environment::Declarative(HeapBox::new_in(
                 DeclarativeEnvironment::new(
-                    DeclarativeEnvironmentKind::Module(ModuleEnvironment::new(num_bindings, scope)),
+                    DeclarativeEnvironmentKind::Module(Box::new(ModuleEnvironment::new(
+                        num_bindings,
+                        scope,
+                    ))),
                     false,
                     false,
                 ),

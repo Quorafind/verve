@@ -43,7 +43,7 @@ impl TemplateString {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-static-semantics-templatestrings
     fn as_raw(raw: Sym, interner: &mut Interner) -> Sym {
-        let string = interner.resolve_expect(raw).utf16();
+        let string = interner.resolve_expect(raw).to_utf16();
         let mut iter = string.iter().peekable();
         let mut buf: Vec<u16> = Vec::new();
         loop {
@@ -80,7 +80,7 @@ impl TemplateString {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-static-semantics-templatestrings
     fn as_cooked(raw: Sym, interner: &mut Interner) -> Option<Sym> {
-        let string = interner.resolve_expect(raw).utf16();
+        let string = interner.resolve_expect(raw).to_utf16();
         let mut iter = string.iter().peekable();
         let mut buf: Vec<u16> = Vec::new();
 

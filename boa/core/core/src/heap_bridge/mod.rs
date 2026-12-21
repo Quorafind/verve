@@ -182,10 +182,49 @@ impl Context {
 
     /// Runs garbage collection on [`Context::heap`] and trims idle allocator/compiler caches.
     pub fn collect_gc(&mut self) {
+        crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
         self.collect_heap();
         self.heap.trim_free_pools(16);
         #[cfg(feature = "jit")]
         (crate::vm::jit::hooks().clear_thread_caches)();
+    }
+
+    /// Releases compiled JIT machine code, `FeedbackVector` / `CacheIR` caches, and thread-local
+    /// compiler caches when this context is idle (e.g. a hibernated background tab), preserving
+    /// all live JavaScript objects, closures, and bytecode.
+    ///
+    /// No-op if any JavaScript frame is currently active on the call stack (beyond the permanent
+    /// sentinel dummy frame at index 0).
+    pub fn release_idle_caches(&mut self) {
+        if self.vm.frames.len() > 1 {
+            return;
+        }
+        #[cfg(feature = "jit")]
+        self.vm.jit_state.flush_code_caches();
+
+        self.heap.for_each_live_cell(|cell, kind| {
+            #[cfg(feature = "jit")]
+            if core::ptr::eq(kind, &raw const crate::vm::sfi::SFI_CELL_KIND) {
+                crate::vm::sfi::SharedFunctionInfo::clear_baseline_code(cell);
+                return;
+            }
+            if core::ptr::eq(kind, &raw const crate::vm::feedback::FEEDBACK_CELL_KIND) {
+                crate::vm::feedback::FeedbackCell::clear_vector(cell);
+                return;
+            }
+            if core::ptr::eq(kind, &raw const crate::vm::feedback::FEEDBACK_VECTOR_KIND) {
+                crate::vm::feedback::FeedbackVector::clear_caches_for_idle(cell);
+                return;
+            }
+            if core::ptr::eq(kind, &raw const crate::object::shape::v2::SHAPE_CELL_KIND) {
+                crate::object::shape::v2::ShapeCell::clear_descriptor_index_cache(cell);
+            }
+        });
+
+        crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
+        self.collect_gc();
+        self.heap.trim_free_pools(0);
+        purge_thread_allocator();
     }
 
     /// Verifies structural integrity of [`Context::heap`] against all active roots.

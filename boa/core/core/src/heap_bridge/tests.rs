@@ -634,3 +634,113 @@ fn sparse_properties_and_job_callback_survive_move_all() {
     );
     assert!(context.verify_heap().is_ok());
 }
+
+#[test]
+fn deferred_feedback_vector_and_release_idle_caches_preserve_js_and_generators() {
+    let mut ctx = Context::default();
+    ctx.eval(Source::from_bytes(
+        r#"
+        function coldOnce(x) { return x + 1; }
+        function warmCalls(x) { return x * 2 + 1; }
+        function hotLoopOnce(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += i;
+            return s;
+        }
+        function* suspendedGen(base) {
+            let acc = base;
+            for (let i = 0; i < 40; i++) {
+                acc += i;
+                if (i === 35) yield acc;
+            }
+            return acc;
+        }
+        globalThis.__cold = coldOnce;
+        globalThis.__warm = warmCalls;
+        globalThis.__loop = hotLoopOnce;
+        globalThis.__gen = suspendedGen(10);
+        globalThis.__coldRes = coldOnce(41);
+        for (let i = 0; i < 7; i++) warmCalls(i);
+        globalThis.__genStep1 = globalThis.__gen.next().value;
+        "#,
+    ))
+    .expect("setup");
+
+    let fb_of = |ctx: &mut Context, name: &str| {
+        let f = ctx
+            .global_object()
+            .get(js_string!(name), ctx)
+            .expect("get fn");
+        let obj = f.as_object().expect("fn obj");
+        crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+    };
+
+    assert!(
+        fb_of(&mut ctx, "__cold").is_none(),
+        "single-call cold function must defer FeedbackVector allocation"
+    );
+    assert!(
+        fb_of(&mut ctx, "__warm").is_none(),
+        "7 calls must remain below deferred FeedbackVector threshold"
+    );
+
+    // 8th call materializes FeedbackVector and preserves prior invocation count.
+    ctx.eval(Source::from_bytes("warmCalls(7)"))
+        .expect("8th call");
+    let warm_fb = fb_of(&mut ctx, "__warm").expect("8th call materializes FeedbackVector");
+    assert_eq!(
+        crate::vm::feedback::FeedbackVector::invocation_count(warm_fb),
+        8
+    );
+
+    // Single call with a hot loop materializes FeedbackVector via JumpLoop.
+    let loop_res = ctx
+        .eval(Source::from_bytes("hotLoopOnce(100)"))
+        .expect("loop");
+    assert_eq!(loop_res.as_i32(), Some(4950));
+    assert!(
+        fb_of(&mut ctx, "__loop").is_some(),
+        "hot loop in single-call function must materialize FeedbackVector for OSR"
+    );
+
+    // Releasing idle caches detaches FeedbackVectors while keeping closures & suspended generators intact.
+    ctx.release_idle_caches();
+    assert!(ctx.verify_heap().is_ok());
+    assert!(
+        fb_of(&mut ctx, "__warm").is_none(),
+        "release_idle_caches must detach FeedbackVector"
+    );
+    assert!(
+        fb_of(&mut ctx, "__loop").is_none(),
+        "release_idle_caches must detach loop FeedbackVector"
+    );
+
+    let cold_val = ctx.eval(Source::from_bytes("__coldRes")).expect("coldRes");
+    assert_eq!(cold_val.as_i32(), Some(42));
+    let warm_val = ctx
+        .eval(Source::from_bytes("warmCalls(10)"))
+        .expect("warmCalls");
+    assert_eq!(warm_val.as_i32(), Some(21));
+    let gen_step1 = ctx
+        .eval(Source::from_bytes("__genStep1"))
+        .expect("genStep1");
+    assert_eq!(gen_step1.as_i32(), Some(640));
+    let gen_step2 = ctx
+        .eval(Source::from_bytes("__gen.next().value"))
+        .expect("gen.next");
+    assert_eq!(gen_step2.as_i32(), Some(790));
+    let combined = ctx
+        .eval(Source::from_bytes(
+            "`${__coldRes},${warmCalls(10)},${__genStep1},790`",
+        ))
+        .expect("template after idle");
+    assert_eq!(
+        combined
+            .to_string(&mut ctx)
+            .expect("str")
+            .to_std_string_escaped(),
+        "42,21,640,790"
+    );
+    assert!(ctx.verify_heap().is_ok());
+}

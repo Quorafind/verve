@@ -13,7 +13,7 @@ mod tab_session;
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use verve::boa_engine::JsString;
@@ -23,8 +23,8 @@ use verve::{FsAccess, NetworkRule, Permissions, Runtime};
 use verve_dom::{AutoplayPolicy, Document, FrameClock, Options as DomOptions};
 use verve_layout::TextMeasurer;
 use verve_page::{
-    MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout, VideoFrameTable,
-    default_media_backend,
+    LiveVideoFrames, MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout,
+    VideoFrameTable, default_media_backend,
 };
 
 #[cfg(test)]
@@ -37,17 +37,17 @@ pub use self::tab_session::{TabInit, TabSession};
 /// Standard desktop browser User-Agent sent to web servers.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
-/// Maximum live JIT-compiled machine code bytes per browser tab isolate (16 MiB).
+/// Maximum live JIT-compiled machine code bytes per browser tab isolate (8 MiB).
 #[cfg(feature = "jit")]
-const TAB_JIT_MAX_LIVE_BYTES: usize = 16 * 1024 * 1024;
+const TAB_JIT_MAX_LIVE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum cumulative JIT-compiled machine code bytes over a tab's lifetime (64 MiB).
+/// Maximum cumulative JIT-compiled machine code bytes over a tab's lifetime (32 MiB).
 #[cfg(feature = "jit")]
-const TAB_JIT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const TAB_JIT_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum number of JIT-compiled functions over a tab's lifetime.
 #[cfg(feature = "jit")]
-const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 4_000;
+const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 1_500;
 
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]
@@ -62,6 +62,12 @@ pub struct PageConfig {
     /// the interactive browser now that `GpuiMeasurer` registers page-scoped fonts under isolated
     /// names and unloads them via reference counting when the page navigates, hibernates, or closes.
     pub remote_fonts: bool,
+    /// Optional UI-thread direct waker invoked when a decoded video frame lands, decoupling video
+    /// presentation from page JS/Layout congestion.
+    pub frame_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional shared slot populated with the backend's [`LiveVideoFrames`] handle so the UI
+    /// thread can pull fresh video frames directly without round-tripping through the isolate.
+    pub live_videos: Option<Arc<Mutex<Option<Arc<LiveVideoFrames>>>>>,
 }
 
 /// Low-level events emitted by [`WebPageGuest`] to its owning [`TabSession`].
@@ -123,16 +129,20 @@ struct MediaState {
     broker: MediaFetchBroker,
     next_due: Option<Duration>,
     published_videos: Arc<VideoFrameTable>,
+    /// True when the host UI pulls decoded video frames directly via [`LiveVideoFrames`], so
+    /// isolate `publish()` does not need to emit redundant `PageView` snapshots for video ticks.
+    direct_video: bool,
     said_keep_alive: bool,
 }
 
 impl MediaState {
-    fn new(backend: Box<dyn MediaBackend>) -> Self {
+    fn new(backend: Box<dyn MediaBackend>, direct_video: bool) -> Self {
         Self {
             backend,
             broker: MediaFetchBroker::new(),
             next_due: None,
             published_videos: Arc::new(VideoFrameTable::default()),
+            direct_video,
             said_keep_alive: false,
         }
     }
@@ -261,6 +271,14 @@ impl WebPageGuest {
             document.set_visibility(&mut runtime, true);
             media.set_hidden(true);
         }
+        let live_frames = media.live_video_frames();
+        let direct_video = config.frame_waker.is_some() && live_frames.is_some();
+        if let Some(frame_waker) = config.frame_waker {
+            media.set_frame_waker(Some(frame_waker));
+        }
+        if let Some(slot) = config.live_videos {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = live_frames;
+        }
         // Keep remote `@font-face` binaries out of GPUI's process-global TextSystem until
         // per-page font unloading exists, avoiding cross-site leakage across tabs.
         let layout = PageLayout::install_with_fonts(
@@ -278,7 +296,7 @@ impl WebPageGuest {
             document,
             layout,
             images,
-            media: MediaState::new(media),
+            media: MediaState::new(media, direct_video),
             lifecycle: LifecycleState::new(config.visible),
             publish: PublishState::new(config.visible),
             url: String::new(),

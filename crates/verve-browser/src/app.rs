@@ -149,6 +149,17 @@ impl BrowserWindow {
                 self.note_ui_activity(cx);
                 self.apply_page_view(idx, page_view, window, cx);
             }
+            let live_videos = is_active
+                .then(|| self.tabs[idx].session.borrow_mut().poll_live_videos())
+                .flatten();
+            if let Some(videos) = live_videos {
+                self.note_ui_activity(cx);
+                self.tabs[idx].view.update(cx, |dom, cx| {
+                    if dom.show_videos(videos) {
+                        cx.notify();
+                    }
+                });
+            }
             for action in actions {
                 changed |= self.apply_tab_action(idx, is_active, action, &mut to_open, window, cx);
             }
@@ -381,6 +392,7 @@ impl BrowserWindow {
         let vp = self.current_viewport(window);
         let scale = window.scale_factor();
         let tab = &mut self.tabs[index];
+        let was_released = tab.surface_released;
         tab.hidden_since = None;
         tab.surface_released = false;
         let (url, reloaded) = {
@@ -388,6 +400,10 @@ impl BrowserWindow {
             let before = session.generation();
             session.set_viewport(vp.0, vp.1, scale);
             session.set_visible(true);
+            if was_released {
+                session.reset_live_video_cursor();
+                let _ = self.wake_tx.try_send(());
+            }
             let generation = session.generation();
             (
                 session.url().to_owned(),
@@ -416,6 +432,7 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let tab = &mut self.tabs[idx];
+        let direct_videos = tab.session.borrow().has_live_videos();
         tab.wants_frame = page_view.wants_frame;
         if tab
             .in_flight_frame
@@ -453,7 +470,7 @@ impl BrowserWindow {
             if imgs_chg {
                 redraw = true;
             }
-            if dom.show_videos(page_view.videos) {
+            if !direct_videos && dom.show_videos(page_view.videos) {
                 redraw = true;
             }
             if let Some(select) = page_view.open_select

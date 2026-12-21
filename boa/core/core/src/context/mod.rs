@@ -229,6 +229,7 @@ impl std::fmt::Debug for Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        crate::bytecompiler::clear_sym_string_cache_for(self.interner.id());
         if !self.services.can_block {
             CANNOT_BLOCK_COUNTER.set(CANNOT_BLOCK_COUNTER.get() - 1);
         }
@@ -349,7 +350,10 @@ impl Context {
     /// on the context or [`JobExecutor::run_jobs`] on the provided queue to run them.
     #[allow(clippy::unit_arg, dropping_copy_types)]
     pub fn eval<R: ReadChar>(&mut self, src: Source<'_, R>) -> JsResult<JsValue> {
-        Script::parse(src, None, self)?.evaluate(self)
+        let script = Script::parse(src, None, self)?;
+        let res = script.evaluate(self);
+        script.release_codeblock();
+        res
     }
 
     /// Applies optimizations to the [`StatementList`] inplace.

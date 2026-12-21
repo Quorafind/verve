@@ -34,7 +34,7 @@ mod sym;
 #[cfg(test)]
 mod tests;
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, vec::Vec};
 use raw::RawInterner;
 
 pub use sym::*;
@@ -70,21 +70,20 @@ impl<'a, const N: usize> From<&'a [u16; N]> for JStrRef<'a> {
     }
 }
 
-/// A double reference to an interned string inside [`Interner`].
+/// A reference to an interned string inside [`Interner`].
 ///
-/// [`JSInternedStrRef::utf8`] returns an [`Option`], since not every `UTF-16` string is fully
-/// representable as a `UTF-8` string (because of unpaired surrogates). However, every `UTF-8`
-/// string is representable as a `UTF-16` string, so `JSInternedStrRef::utf8` returns a
-/// [<code>&\[u16\]</code>][core::slice].
+/// Valid UTF-8 strings (the common case) are stored once as UTF-8 bytes and converted to UTF-16
+/// only on demand via [`JSInternedStrRef::to_utf16`]; strings containing unpaired UTF-16
+/// surrogates are stored in UTF-16 and report [`JSInternedStrRef::utf8`] as [`None`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JSInternedStrRef<'a, 'b> {
     utf8: Option<&'a str>,
-    utf16: &'b [u16],
+    utf16: Option<&'b [u16]>,
 }
 
 impl<'a, 'b> JSInternedStrRef<'a, 'b> {
     /// Returns the inner reference to the interned string in `UTF-8` encoding.
-    /// if the string is not representable in `UTF-8`, returns [`None`]
+    /// If the string is not representable in `UTF-8`, returns [`None`].
     ///
     /// # Examples
     ///
@@ -102,7 +101,12 @@ impl<'a, 'b> JSInternedStrRef<'a, 'b> {
         self.utf8
     }
 
-    /// Returns the inner reference to the interned string in `UTF-16` encoding.
+    /// Returns the interned string in `UTF-16` encoding, borrowing directly for static or
+    /// unpaired-surrogate entries and encoding on demand for dynamic UTF-8 entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the interned string holds neither a UTF-8 nor a UTF-16 slice (invariant broken).
     ///
     /// # Examples
     ///
@@ -113,12 +117,24 @@ impl<'a, 'b> JSInternedStrRef<'a, 'b> {
     /// let sym = interner.get_or_intern("hello");
     /// let interned = interner.resolve_expect(sym);
     /// let utf16: Vec<u16> = "hello".encode_utf16().collect();
-    /// assert_eq!(interned.utf16(), utf16.as_slice());
+    /// assert_eq!(interned.to_utf16().as_ref(), utf16.as_slice());
     /// ```
     #[inline]
     #[must_use]
-    pub const fn utf16(&self) -> &'b [u16] {
-        self.utf16
+    pub fn to_utf16(&self) -> Cow<'b, [u16]> {
+        if let Some(utf16) = self.utf16 {
+            return Cow::Borrowed(utf16);
+        }
+        let s = self
+            .utf8
+            .expect("interned string must hold UTF-8 or UTF-16");
+        let mut buf = Vec::with_capacity(s.len());
+        if s.is_ascii() {
+            buf.extend(s.as_bytes().iter().map(|&b| u16::from(b)));
+        } else {
+            buf.extend(s.encode_utf16());
+        }
+        Cow::Owned(buf)
     }
 
     /// Joins the result of both possible strings into a common type.
@@ -145,12 +161,16 @@ impl<'a, 'b> JSInternedStrRef<'a, 'b> {
     pub fn join<F, G, T>(self, f: F, g: G, prioritize_utf8: bool) -> T
     where
         F: FnOnce(&'a str) -> T,
-        G: FnOnce(&'b [u16]) -> T,
+        G: for<'u> FnOnce(&'u [u16]) -> T,
     {
         if prioritize_utf8 && let Some(str) = self.utf8 {
             return f(str);
         }
-        g(self.utf16)
+        if let Some(utf16) = self.utf16 {
+            return g(utf16);
+        }
+        let owned = self.to_utf16();
+        g(owned.as_ref())
     }
 
     /// Same as [`join`][`JSInternedStrRef::join`], but where you can pass an additional context.
@@ -178,12 +198,16 @@ impl<'a, 'b> JSInternedStrRef<'a, 'b> {
     pub fn join_with_context<C, F, G, T>(self, f: F, g: G, ctx: C, prioritize_utf8: bool) -> T
     where
         F: FnOnce(&'a str, C) -> T,
-        G: FnOnce(&'b [u16], C) -> T,
+        G: for<'u> FnOnce(&'u [u16], C) -> T,
     {
         if prioritize_utf8 && let Some(str) = self.utf8 {
             return f(str, ctx);
         }
-        g(self.utf16, ctx)
+        if let Some(utf16) = self.utf16 {
+            return g(utf16, ctx);
+        }
+        let owned = self.to_utf16();
+        g(owned.as_ref(), ctx)
     }
 
     /// Converts both string types into a common type `C`.
@@ -198,34 +222,34 @@ impl<'a, 'b> JSInternedStrRef<'a, 'b> {
     /// ```
     /// use boa_interner::Interner;
     ///
-    /// enum JsString<'a> {
-    ///     Utf8(&'a str),
-    ///     Utf16(&'a [u16]),
+    /// enum OwnedJsString {
+    ///     Utf8(String),
+    ///     Utf16(Vec<u16>),
     /// }
     ///
-    /// impl<'a> From<&'a str> for JsString<'a> {
-    ///     fn from(s: &'a str) -> Self {
-    ///         JsString::Utf8(s)
+    /// impl From<&str> for OwnedJsString {
+    ///     fn from(s: &str) -> Self {
+    ///         Self::Utf8(s.to_owned())
     ///     }
     /// }
     ///
-    /// impl<'a> From<&'a [u16]> for JsString<'a> {
-    ///     fn from(s: &'a [u16]) -> Self {
-    ///         JsString::Utf16(s)
+    /// impl From<&[u16]> for OwnedJsString {
+    ///     fn from(s: &[u16]) -> Self {
+    ///         Self::Utf16(s.to_vec())
     ///     }
     /// }
     ///
     /// let mut interner = Interner::new();
     /// let sym = interner.get_or_intern("hello");
     /// let interned = interner.resolve_expect(sym);
-    /// let result: JsString<'_> = interned.into_common(true);
-    /// assert!(matches!(result, JsString::Utf8("hello")));
+    /// let result: OwnedJsString = interned.into_common(true);
+    /// assert!(matches!(result, OwnedJsString::Utf8(ref s) if s == "hello"));
     /// ```
     pub fn into_common<C>(self, prioritize_utf8: bool) -> C
     where
-        C: From<&'a str> + From<&'b [u16]>,
+        C: From<&'a str> + for<'u> From<&'u [u16]>,
     {
-        self.join(Into::into, Into::into, prioritize_utf8)
+        self.join(C::from, |u| C::from(u), prioritize_utf8)
     }
 }
 
@@ -248,13 +272,33 @@ impl core::fmt::Display for JSInternedStrRef<'_, '_> {
     }
 }
 
-/// The string interner for Boa.
+/// Packed dynamic entry metadata:
+/// - bit 31: string is Latin-1 encodable (every UTF-16 code unit <= 0xFF)
+/// - bit 30: string is stored in `utf16_interner` (contains unpaired UTF-16 surrogates)
+/// - bits 0..30: local index inside `utf8_interner` or `utf16_interner`
+const ENTRY_LATIN1_BIT: u32 = 1 << 31;
+const ENTRY_UTF16_ONLY_BIT: u32 = 1 << 30;
+const ENTRY_INDEX_MASK: u32 = (1 << 30) - 1;
+
+#[inline]
+fn pack_entry(local_index: usize, is_latin1: bool, utf16_only: bool) -> u32 {
+    let idx = u32::try_from(local_index).expect("interner index overflow");
+    assert!(idx <= ENTRY_INDEX_MASK, "interner index overflow");
+    idx | if is_latin1 { ENTRY_LATIN1_BIT } else { 0 }
+        | if utf16_only { ENTRY_UTF16_ONLY_BIT } else { 0 }
+}
+
+/// The string interner for the Bushtit engine.
+///
+/// Stores valid UTF-8 strings once in `utf8_interner` (1 byte/char for ASCII) instead of
+/// duplicating every string in UTF-16; `utf16_interner` is populated only for strings containing
+/// unpaired UTF-16 surrogates.
 #[derive(Debug)]
 pub struct Interner {
     utf8_interner: RawInterner<u8>,
     utf16_interner: RawInterner<u16>,
-    /// Latin1-encodability cache for dynamically-interned strings (all code units ≤ 0xFF).
-    latin1_flags: Vec<bool>,
+    /// Packed metadata and local storage index for each dynamically-interned symbol.
+    entries: Vec<u32>,
     /// Which interner this is: a symbol means something only to the interner that made it.
     id: usize,
 }
@@ -264,7 +308,7 @@ impl Default for Interner {
         Self {
             utf8_interner: RawInterner::default(),
             utf16_interner: RawInterner::default(),
-            latin1_flags: Vec::new(),
+            entries: Vec::new(),
             id: NEXT_INTERNER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -307,8 +351,8 @@ impl Interner {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             utf8_interner: RawInterner::with_capacity(capacity),
-            utf16_interner: RawInterner::with_capacity(capacity),
-            latin1_flags: Vec::with_capacity(capacity),
+            utf16_interner: RawInterner::default(),
+            entries: Vec::with_capacity(capacity),
             id: NEXT_INTERNER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -336,9 +380,7 @@ impl Interner {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        // `utf16_interner.len()` == `utf8_interner.len()`,
-        // so we can use any of them.
-        COMMON_STRINGS_UTF8.len() + self.utf16_interner.len()
+        COMMON_STRINGS_UTF8.len() + self.entries.len()
     }
 
     /// Returns `true` if the [`Interner`] contains no interned strings.
@@ -354,7 +396,7 @@ impl Interner {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        COMMON_STRINGS_UTF8.is_empty() && self.utf16_interner.is_empty()
+        COMMON_STRINGS_UTF8.is_empty() && self.entries.is_empty()
     }
 
     /// Returns the symbol for the given string if any.
@@ -379,7 +421,25 @@ impl Interner {
         Self::get_common(string).or_else(|| {
             let index = match string {
                 JStrRef::Utf8(s) => self.utf8_interner.get(s.as_bytes()),
-                JStrRef::Utf16(s) => self.utf16_interner.get(s),
+                JStrRef::Utf16(s) => {
+                    if s.iter().all(|&c| c < 0x80) {
+                        #[allow(clippy::cast_possible_truncation)]
+                        if s.len() <= 128 {
+                            let mut stack = [0u8; 128];
+                            for (dst, &src) in stack[..s.len()].iter_mut().zip(s) {
+                                *dst = src as u8;
+                            }
+                            self.utf8_interner.get(&stack[..s.len()])
+                        } else {
+                            let buf: Vec<u8> = s.iter().map(|&c| c as u8).collect();
+                            self.utf8_interner.get(&buf)
+                        }
+                    } else if let Ok(utf8) = String::from_utf16(s) {
+                        self.utf8_interner.get(utf8.as_bytes())
+                    } else {
+                        self.utf16_interner.get(s)
+                    }
+                }
             };
             // SAFETY:
             // `get_or_intern/get_or_intern_static` already have checks to avoid returning indices
@@ -415,55 +475,44 @@ impl Interner {
     {
         let string = string.into();
         self.get(string).unwrap_or_else(|| {
-            let (index, utf16_index, is_latin1) = match string {
+            let dyn_index = self.entries.len();
+            let entry = match string {
                 JStrRef::Utf8(s) => {
-                    let index = self.utf8_interner.intern(s.as_bytes());
-                    if s.is_ascii() {
-                        // Fast path: ASCII UTF-8 widens 1:1 to UTF-16 and is always Latin-1.
-                        let bytes = s.as_bytes();
-                        let utf16_index = if bytes.len() <= 64 {
-                            let mut stack = [0u16; 64];
-                            for (dst, &src) in stack[..bytes.len()].iter_mut().zip(bytes) {
-                                *dst = u16::from(src);
-                            }
-                            self.utf16_interner.intern(&stack[..bytes.len()])
-                        } else {
-                            let mut buf = Vec::with_capacity(bytes.len());
-                            buf.extend(bytes.iter().map(|&b| u16::from(b)));
-                            self.utf16_interner.intern(&buf)
-                        };
-                        (index, utf16_index, true)
-                    } else {
-                        let utf16: Vec<u16> = s.encode_utf16().collect();
-                        let is_latin1 = utf16.iter().all(|&c| c <= 0xFF);
-                        let utf16_index = self.utf16_interner.intern(&utf16);
-                        (index, utf16_index, is_latin1)
-                    }
+                    let is_latin1 = s.is_ascii() || s.chars().all(|c| (c as u32) <= 0xFF);
+                    let local_index = self.utf8_interner.intern_with_id(s.as_bytes(), dyn_index);
+                    pack_entry(local_index, is_latin1, false)
                 }
                 JStrRef::Utf16(s) => {
-                    // We need a way to check for the strings that can be interned by `utf16_interner` but
-                    // not by `utf8_interner` (since there are some UTF-16 strings with surrogates that are
-                    // not representable in UTF-8), so we use the sentinel value `""` as a marker indicating
-                    // that the `Sym` corresponding to that string is only available in `utf16_interner`.
-                    //
-                    // We don't need to worry about matches with `""` inside `get`, because
-                    // `COMMON_STRINGS_UTF8` filters all the empty strings before interning.
-                    let index = if let Ok(utf8) = String::from_utf16(s) {
-                        self.utf8_interner.intern(utf8.as_bytes())
+                    if s.iter().all(|&c| c < 0x80) {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let local_index = if s.len() <= 128 {
+                            let mut stack = [0u8; 128];
+                            for (dst, &src) in stack[..s.len()].iter_mut().zip(s) {
+                                *dst = src as u8;
+                            }
+                            self.utf8_interner
+                                .intern_with_id(&stack[..s.len()], dyn_index)
+                        } else {
+                            let buf: Vec<u8> = s.iter().map(|&c| c as u8).collect();
+                            self.utf8_interner.intern_with_id(&buf, dyn_index)
+                        };
+                        pack_entry(local_index, true, false)
+                    } else if let Ok(utf8) = String::from_utf16(s) {
+                        let is_latin1 = s.iter().all(|&c| c <= 0xFF);
+                        let local_index = self
+                            .utf8_interner
+                            .intern_with_id(utf8.as_bytes(), dyn_index);
+                        pack_entry(local_index, is_latin1, false)
                     } else {
-                        self.utf8_interner.intern_static(b"")
-                    };
-                    let utf16_index = self.utf16_interner.intern(s);
-                    let is_latin1 = s.iter().all(|&c| c <= 0xFF);
-                    (index, utf16_index, is_latin1)
+                        let local_index = self.utf16_interner.intern_with_id(s, dyn_index);
+                        pack_entry(local_index, false, true)
+                    }
                 }
             };
 
-            assert_eq!(index, utf16_index);
+            self.entries.push(entry);
 
-            self.latin1_flags.push(is_latin1);
-
-            index
+            dyn_index
                 .checked_add(1 + COMMON_STRINGS_UTF8.len())
                 .and_then(Sym::new)
                 .expect("Cannot intern new string: integer overflow")
@@ -477,8 +526,7 @@ impl Interner {
     /// # Note
     ///
     /// This is more efficient than [`Interner::get_or_intern`], since it avoids allocating space
-    /// for one `string` inside the [`Interner`], with the disadvantage that you need to provide
-    /// both the `UTF-8` and the `UTF-16` representation of the string.
+    /// for one `string` inside the [`Interner`].
     ///
     /// # Panics
     ///
@@ -501,14 +549,14 @@ impl Interner {
         // (which is a perfect hash set) than to check inside `COMMON_STRINGS_UTF16`
         // (which is a lazy static hash set).
         self.get(utf8).unwrap_or_else(|| {
-            let index = self.utf8_interner.intern(utf8.as_bytes());
-            let utf16_index = self.utf16_interner.intern(utf16);
+            let dyn_index = self.entries.len();
+            let local_index = self
+                .utf8_interner
+                .intern_static_with_id(utf8.as_bytes(), dyn_index);
+            let is_latin1 = utf16.iter().all(|&c| c <= 0xFF);
+            self.entries.push(pack_entry(local_index, is_latin1, false));
 
-            debug_assert_eq!(index, utf16_index);
-
-            self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
-
-            index
+            dyn_index
                 .checked_add(1 + COMMON_STRINGS_UTF8.len())
                 .and_then(Sym::new)
                 .expect("Cannot intern new string: integer overflow")
@@ -519,8 +567,7 @@ impl Interner {
     ///
     /// # Panics
     ///
-    /// Panics if the size of both statics is not equal or the interners do
-    /// not have the same size
+    /// Panics if the size of both statics is not equal or internal tables are inconsistent.
     ///
     /// # Examples
     ///
@@ -544,31 +591,37 @@ impl Interner {
                 .expect("The sizes of both statics must be equal");
             return Some(JSInternedStrRef {
                 utf8: Some(utf8),
-                utf16,
+                utf16: Some(utf16),
             });
         }
 
-        let index = index - COMMON_STRINGS_UTF8.len();
-
-        if let Some(utf16) = self.utf16_interner.index(index) {
-            let index = index - (self.utf16_interner.len() - self.utf8_interner.len());
+        let dyn_index = index - COMMON_STRINGS_UTF8.len();
+        let entry = *self.entries.get(dyn_index)?;
+        let local_index = (entry & ENTRY_INDEX_MASK) as usize;
+        if (entry & ENTRY_UTF16_ONLY_BIT) != 0 {
+            let utf16 = self
+                .utf16_interner
+                .index(local_index)
+                .expect("utf16 entry must exist");
+            Some(JSInternedStrRef {
+                utf8: None,
+                utf16: Some(utf16),
+            })
+        } else {
             // SAFETY:
-            // We only manipulate valid UTF-8 `str`s and convert them to `[u8]` for convenience,
-            // so converting back to a `str` is safe.
+            // We only store valid UTF-8 `str`s in `utf8_interner`.
             let utf8 = unsafe {
                 core::str::from_utf8_unchecked(
                     self.utf8_interner
-                        .index(index)
-                        .expect("both interners must have the same size"),
+                        .index(local_index)
+                        .expect("utf8 entry must exist"),
                 )
             };
-            return Some(JSInternedStrRef {
-                utf8: if utf8.is_empty() { None } else { Some(utf8) },
-                utf16,
-            });
+            Some(JSInternedStrRef {
+                utf8: Some(utf8),
+                utf16: None,
+            })
         }
-
-        None
     }
 
     /// Returns the string for the given symbol.
@@ -620,10 +673,16 @@ impl Interner {
             return true;
         }
         let dynamic_index = index - COMMON_STRINGS_UTF8.len();
-        self.latin1_flags
+        self.entries
             .get(dynamic_index)
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|&entry| (entry & ENTRY_LATIN1_BIT) != 0)
+    }
+
+    /// Number of unpaired-surrogate strings stored in the sparse UTF-16 fallback table.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn utf16_only_len(&self) -> usize {
+        self.utf16_interner.len()
     }
 
     fn get_common(string: JStrRef<'_>) -> Option<Sym> {

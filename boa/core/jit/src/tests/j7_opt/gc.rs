@@ -747,3 +747,82 @@ fn o27_bg_t2_compilation_moving_gc_safe() {
         }
     }
 }
+
+#[test]
+fn release_idle_caches_reclaims_jit_code_and_recompiles_cleanly() {
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::Default);
+    ctx.jit_options_mut().t2_sync = true;
+    ctx.jit_options_mut().background = false;
+
+    let res1 = ctx
+        .eval(Source::from_bytes(
+            r#"
+            function hotCalc(obj, n) {
+                let acc = obj.base;
+                for (let i = 0; i < n; i++) {
+                    acc += obj.step;
+                }
+                return acc;
+            }
+            function* pauseGen(obj) {
+                let acc = obj.base;
+                for (let i = 0; i < 60; i++) {
+                    acc += obj.step;
+                    if (i === 40) yield acc;
+                }
+                return acc;
+            }
+            globalThis.__obj = { base: 10, step: 3 };
+            globalThis.__hotCalc = hotCalc;
+            globalThis.__g = pauseGen(globalThis.__obj);
+            let total = 0;
+            for (let r = 0; r < 60; r++) total += hotCalc(globalThis.__obj, 20);
+            globalThis.__y1 = globalThis.__g.next().value;
+            total;
+            "#,
+        ))
+        .expect("warmup");
+    assert_eq!(res1.as_i32(), Some(60 * 70));
+
+    let before = ctx.jit_stats();
+    assert!(
+        before.live_functions > 0 && before.live_code_bytes > 0,
+        "expected live JIT code before release_idle_caches: {before:?}"
+    );
+
+    ctx.release_idle_caches();
+    assert!(ctx.verify_heap().is_ok());
+    let flushed = ctx.jit_stats();
+    assert_eq!(
+        flushed.live_functions, 0,
+        "release_idle_caches must unmap all live JIT code regions: {flushed:?}"
+    );
+    assert_eq!(
+        flushed.live_code_bytes, 0,
+        "release_idle_caches must reclaim all live JIT bytes: {flushed:?}"
+    );
+
+    // Re-running the hot function and resuming the suspended generator must work and re-tier cleanly.
+    let res2 = ctx
+        .eval(Source::from_bytes(
+            r#"
+            let total2 = 0;
+            for (let r = 0; r < 60; r++) total2 += __hotCalc(__obj, 20);
+            `${total2}|${__y1}|${__g.next().value}`;
+            "#,
+        ))
+        .expect("post-flush run");
+    assert_eq!(
+        res2.to_string(&mut ctx)
+            .expect("str")
+            .to_std_string_escaped(),
+        "4200|133|190"
+    );
+    let after = ctx.jit_stats();
+    assert!(
+        after.live_functions > 0 && after.live_code_bytes > 0,
+        "expected hot function to recompile after idle cache flush: {after:?}"
+    );
+    assert!(ctx.verify_heap().is_ok());
+}

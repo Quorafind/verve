@@ -2555,7 +2555,7 @@ pub(crate) fn eval_declaration_instantiation_scope(
             //    declaration so it doesn't need to be checked for var/let hoisting conflicts.
             // 2. For each element name of varNames, do
             for name in &var_names {
-                let name = interner.resolve_expect(*name).utf16().into();
+                let name = name.to_js_string(interner);
 
                 // a. If ! thisEnv.HasBinding(name) is true, then
                 if this_env.has_binding(&name) {

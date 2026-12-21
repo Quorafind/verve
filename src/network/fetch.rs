@@ -1313,6 +1313,9 @@ fn end_with(fetch: &JsObject, reason: JsValue, cx: &mut Context) {
 fn finish(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
     let (signal, listener) = with(fetch, |f| {
         f.hop.done = true;
+        // 响应体读完或取消后立即释放 gzip/deflate/brotli 解码器及其 512 KiB 环状缓冲，
+        // 避免响应对象尚未被 GC 回收期间长久占压堆内存。
+        f.hop.decoders = Vec::new();
         (
             f.signal.to_js_value(),
             std::mem::take(&mut f.on_abort).into_js_value(),

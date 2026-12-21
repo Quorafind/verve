@@ -186,6 +186,7 @@ impl CellHeader {
 /// still match across codegen units and crates where static pointer addresses may differ.
 #[inline]
 #[must_use]
+#[allow(clippy::trivially_copy_pass_by_ref)]
 pub(crate) fn shapes_match<T: 'static>(
     actual: &'static CellShape,
     expected: &'static CellShape,

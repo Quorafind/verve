@@ -11,6 +11,7 @@ use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{ValueTag, compare_bits, type_bits};
 
 pub use metadata::{FeedbackMetadata, FeedbackMetadataBuilder};
+pub(crate) use vector::{FEEDBACK_CELL_KIND, FEEDBACK_VECTOR_KIND};
 pub use vector::{FeedbackCell, FeedbackVector};
 
 /// Classifies a NaN-boxed [`RawValue`] into a single [`type_bits`] bit for binary arithmetic.

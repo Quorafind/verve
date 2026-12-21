@@ -614,6 +614,32 @@ impl ArrayBuffer {
         Ok(detached)
     }
 
+    /// Detaches this `ArrayBuffer` without reading or copying its backing storage.
+    ///
+    /// Safe to call after the host has already relocated or freed external backing memory (for
+    /// example after a WebAssembly `memory.grow` reallocates linear memory).
+    ///
+    /// # Errors
+    ///
+    /// Throws an error if the provided detach key is invalid.
+    pub fn detach_discard(&mut self, key: &JsValue) -> JsResult<()> {
+        let matches = match self.owner {
+            Some(owner) => {
+                JsValue::same_value(&cell_array_buffer_detach_key(owner).to_js_value(), key)
+            }
+            None => JsValue::same_value(&self.init_detach_key, key),
+        };
+        if !matches {
+            return Err(JsNativeError::typ()
+                .with_message("Cannot detach array buffer with different key")
+                .into());
+        }
+
+        self.data = None;
+        self.sync_flat_fields();
+        Ok(())
+    }
+
     /// `IsDetachedBuffer ( arrayBuffer )`
     ///
     /// More information:

@@ -131,6 +131,8 @@ fn background_hibernation_releases_layout_and_preserves_js_state() {
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
         remote_fonts: false,
+        frame_waker: None,
+        live_videos: None,
     });
     guest.load_url(START_URL);
     guest.tick();
@@ -185,6 +187,8 @@ fn test_config(viewport: (f32, f32)) -> PageConfig {
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
         remote_fonts: false,
+        frame_waker: None,
+        live_videos: None,
     }
 }
 
@@ -316,6 +320,8 @@ fn native_media_backend_decodes_data_wav_in_browser_guest() {
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
         remote_fonts: false,
+        frame_waker: None,
+        live_videos: None,
     });
     let can_mp4 = guest
         .eval_string("document.createElement('video').canPlayType('video/mp4')")
@@ -935,4 +941,44 @@ fn browser_code_cache_dir_honors_env_and_platform_defaults() {
     )
     .expect("default browser code cache path");
     assert!(resolved.ends_with("browser-code-cache"));
+}
+
+#[test]
+fn hibernation_flushes_js_caches_and_rebuilds_styles_on_foreground() {
+    let mut guest = headless_guest(true);
+    guest.document.load_html(
+        &mut guest.runtime,
+        "https://page.test/",
+        "<!doctype html><style>#box { width: 120px; height: 40px; }</style><div id=box></div>",
+    );
+    guest.tick();
+    assert!(guest.publish(1, true).is_some());
+
+    // Warm up a hot JS function and confirm initial computed layout/style work.
+    assert_eq!(
+        eval(
+            &mut guest,
+            "function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s;} let r=0; for(let k=0;k<40;k++) r=sum(10); r + '|' + getComputedStyle(document.getElementById('box')).width"
+        ),
+        "45|120px"
+    );
+
+    // Hide past hibernation delay and tick so layout, CSS styler, and JIT/feedback caches flush.
+    guest.apply_input(PageInput::Visibility(false));
+    guest.lifecycle.hidden_since = Some(Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1));
+    guest.tick();
+    assert!(guest.lifecycle.hibernated);
+    assert!(!guest.layout.holds_layout());
+
+    // Return to foreground: styles, layout, and JS functions must continue seamlessly.
+    guest.apply_input(PageInput::Visibility(true));
+    assert!(!guest.lifecycle.hibernated);
+    assert!(guest.publish(2, false).is_some());
+    assert_eq!(
+        eval(
+            &mut guest,
+            "sum(10) + '|' + document.getElementById('box').offsetWidth + '|' + getComputedStyle(document.getElementById('box')).width"
+        ),
+        "45|120|120px"
+    );
 }

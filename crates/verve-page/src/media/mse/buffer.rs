@@ -10,10 +10,10 @@ use super::types::{
     EncodedSample, HNS_PER_SEC, RawSample, TrackConfig, TrackKind, hns_to_secs, secs_to_hns,
 };
 
-/// 单条视频轨默认内存缓冲上限（64 MiB，足以容纳数分钟 1080p 码流同时控制多标签页峰值内存）。
-pub const DEFAULT_VIDEO_QUOTA_BYTES: usize = 64 * 1024 * 1024;
-/// 单条音频轨默认内存缓冲上限（16 MiB）。
-pub const DEFAULT_AUDIO_QUOTA_BYTES: usize = 16 * 1024 * 1024;
+/// 单条视频轨默认内存缓冲上限（24 MiB，足以容纳 30–50 秒高码率 1080p 码流同时控制峰值内存）。
+pub const DEFAULT_VIDEO_QUOTA_BYTES: usize = 24 * 1024 * 1024;
+/// 单条音频轨默认内存缓冲上限（4 MiB，足以容纳 2.5 分钟以上 AAC 音频）。
+pub const DEFAULT_AUDIO_QUOTA_BYTES: usize = 4 * 1024 * 1024;
 /// 合并相邻帧进同一连续 `buffered` 区间的最大空隙容差（150ms）。
 const RANGE_MERGE_TOLERANCE_HNS: i64 = HNS_PER_SEC * 150 / 1000;
 

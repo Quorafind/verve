@@ -382,38 +382,47 @@ impl VerifyCtx<'_> {
 }
 
 impl Heap {
+    /// Invokes `f` with `(cell, kind)` for every currently live cell across `ImmixSpace`,
+    /// `LargeSpace`, and `PermSpace`.
+    ///
+    /// Callers must not allocate into the heap or trigger GC from inside `f`.
+    pub fn for_each_live_cell(&self, mut f: impl FnMut(CellPtr, &'static crate::CellKind)) {
+        for block in self.immix.blocks.values() {
+            if block.in_free_pool {
+                continue;
+            }
+            for off in block.side.iter_allocated_offsets() {
+                let cell = block.mem.cell_at(off);
+                f(cell, cell.as_cell_ref().kind());
+            }
+        }
+        for entry in self.large.cells.values() {
+            f(entry.cell, entry.cell.as_cell_ref().kind());
+        }
+        for &addr in &self.perm.cells {
+            if let Some(cell) = CellPtr::from_addr(addr) {
+                f(cell, cell.as_cell_ref().kind());
+            }
+        }
+    }
+
     /// Returns live cell counts and aligned byte totals grouped by `CellKind::name`, sorted by
     /// descending byte total.
     #[must_use]
     pub fn live_cell_histogram(&self) -> Vec<(&'static str, usize, usize)> {
         let mut by_kind: std::collections::HashMap<&'static str, (usize, usize)> =
             std::collections::HashMap::new();
-        let mut tally = |cell: CellPtr| {
-            let r = cell.as_cell_ref();
-            let name = r.kind().name;
-            let bytes = align_up(r.raw_byte_size(), CELL_ALIGN);
-            let entry = by_kind.entry(name).or_insert((0, 0));
+        self.for_each_live_cell(|cell, kind| {
+            let bytes = align_up(cell.as_cell_ref().raw_byte_size(), CELL_ALIGN);
+            let entry = by_kind.entry(kind.name).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += bytes;
-        };
-        for block in self.immix.blocks.values() {
-            for off in block.side.iter_allocated_offsets() {
-                tally(block.mem.cell_at(off));
-            }
-        }
-        for entry in self.large.cells.values() {
-            tally(entry.cell);
-        }
-        for &addr in &self.perm.cells {
-            if let Some(cell) = CellPtr::from_addr(addr) {
-                tally(cell);
-            }
-        }
+        });
         let mut rows: Vec<_> = by_kind
             .into_iter()
             .map(|(name, (cnt, bytes))| (name, cnt, bytes))
             .collect();
-        rows.sort_by(|a, b| b.2.cmp(&a.2));
+        rows.sort_by_key(|row| core::cmp::Reverse(row.2));
         rows
     }
 }

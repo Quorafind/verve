@@ -132,6 +132,28 @@ fn binary_builtins_fixed_layout_and_sync_under_moving_gc() {
     assert_eq!(detached_ext.as_slice(), &[1, 2, 3, 4]);
     assert!(!ext.is_external());
     context.verify_heap().expect("heap valid after detach");
+
+    // `detach_discard` must detach an external ArrayBuffer without reading its backing pointer
+    // (critical after host memory reallocation such as WebAssembly `memory.grow`).
+    let mut temp_mem = vec![9u8; 64];
+    let raw_ptr = temp_mem.as_mut_ptr();
+    let raw_len = temp_mem.len();
+    // SAFETY: `ext_discard` is never read after `temp_mem` is dropped; only `detach_discard` runs.
+    let ext_discard = unsafe { JsArrayBuffer::from_external(raw_ptr, raw_len, context) }
+        .expect("from_external discard");
+    drop(temp_mem);
+    ext_discard
+        .detach_discard(&JsValue::undefined())
+        .expect("detach_discard must not dereference freed external memory");
+    assert!(!ext_discard.is_external());
+    assert!(ext_discard.data().is_none());
+    let disc_ref = cell_array_buffer_ref(ext_discard.cell_ptr());
+    assert_eq!(disc_ref.byte_length.get(), 0);
+    assert!(disc_ref.data_ptr.get().is_null());
+    assert_ne!(disc_ref.ab_flags.get() & ARRAY_BUFFER_FLAG_DETACHED, 0);
+    context
+        .verify_heap()
+        .expect("heap valid after detach_discard");
 }
 
 #[test]

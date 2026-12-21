@@ -76,6 +76,9 @@ impl std::fmt::Debug for Script {
 enum ScriptPhase {
     Ast(#[boa_heap(ignore)] boa_ast::Script),
     Codeblock(HeapBox<CodeBlock>),
+    /// 顶层一次性 `<main>` 字节码已执行完毕并释放；仍保留 `realm`、`loaded_modules`、
+    /// `host_defined`、`path` 与 `source_text` 以供闭包调用、动态 `import()` 与堆栈/源码查询。
+    Released,
 }
 #[derive(Trace)]
 struct Inner {
@@ -222,8 +225,10 @@ impl Script {
     #[must_use]
     pub fn can_be_written_down(&self) -> bool {
         let phase = self.inner.phase.borrow();
-        let ScriptPhase::Ast(source) = &*phase else {
-            return !self.inner.annex_b_binding.get();
+        let source = match &*phase {
+            ScriptPhase::Ast(source) => source,
+            ScriptPhase::Codeblock(_) => return !self.inner.annex_b_binding.get(),
+            ScriptPhase::Released => return false,
         };
         #[cfg(feature = "annex-b")]
         if !source.strict()
@@ -431,6 +436,11 @@ impl Script {
             let source = match &*phase {
                 ScriptPhase::Codeblock(codeblock) => return Ok(codeblock.clone()),
                 ScriptPhase::Ast(source) => source,
+                ScriptPhase::Released => {
+                    return Err(crate::JsNativeError::error()
+                        .with_message("script codeblock has already been released")
+                        .into());
+                }
             };
 
             let mut annex_b_function_names = Vec::new();
@@ -500,6 +510,16 @@ impl Script {
         record.consume()
     }
 
+    /// 释放已执行完毕的顶层 `<main>` [`CodeBlock`]（连同其常驻 `FeedbackMetadata`、一次性
+    /// 顶层常量池与未逃逸子函数存根），同时保留 `realm`、`loaded_modules`、`host_defined`、
+    /// `path` 与 `source_text`，使脚本创建的闭包可继续正常执行、动态 `import()` 与查询源码。
+    pub fn release_codeblock(&self) {
+        let mut phase = self.inner.phase.borrow_mut();
+        if matches!(&*phase, ScriptPhase::Codeblock(_)) {
+            *phase = ScriptPhase::Released;
+        }
+    }
+
     /// Evaluates this script and returns its result, periodically yielding to the executor
     /// in order to avoid blocking the current thread.
     ///
@@ -565,13 +585,15 @@ impl Script {
             JsValue::undefined(),
             JsValue::null(),
         );
-        let script_fb = crate::vm::feedback::FeedbackVector::alloc_in(
-            None,
-            &codeblock.feedback_metadata,
-            crate::vm::interp::INITIAL_TIERING_BUDGET,
-            &mut context.heap,
-        );
-        context.vm.frame_mut().feedback.set(script_fb);
+        if crate::builtins::function::eager_feedback_allocation(context) {
+            let script_fb = crate::vm::feedback::FeedbackVector::alloc_in(
+                None,
+                &codeblock.feedback_metadata,
+                crate::vm::interp::INITIAL_TIERING_BUDGET,
+                &mut context.heap,
+            );
+            context.vm.frame_mut().feedback.set(script_fb);
+        }
 
         self.realm().resize_global_env();
 
@@ -783,5 +805,48 @@ mod lazy_preparse_tests {
             .to_i32(&mut ctx)
             .unwrap();
         assert_eq!(eval_res, 17 + 30);
+    }
+
+    #[test]
+    fn release_codeblock_frees_top_level_while_preserving_closures_and_to_string() {
+        let mut ctx = Context::default();
+        ctx.set_lazy_compile(true);
+        let src = r#"
+            (function init() {
+                const factor = 6;
+                globalThis.__releasedClosure = function mul(x) { return x * factor; };
+            })();
+            42;
+        "#;
+        let script = super::Script::parse(Source::from_bytes(src), None, &mut ctx).unwrap();
+        let val = script.evaluate(&mut ctx).unwrap();
+        assert_eq!(val.to_i32(&mut ctx).unwrap(), 42);
+
+        script.release_codeblock();
+        assert!(!script.can_be_written_down());
+        assert!(
+            script.evaluate(&mut ctx).is_err(),
+            "released script must reject re-evaluation"
+        );
+
+        // Full GC must keep exported closures, lazy compilation, and Function.prototype.toString intact.
+        ctx.collect_gc();
+        let got = ctx
+            .eval(Source::from_bytes("__releasedClosure(7)"))
+            .unwrap()
+            .to_i32(&mut ctx)
+            .unwrap();
+        assert_eq!(got, 42);
+
+        let fn_src = ctx
+            .eval(Source::from_bytes("__releasedClosure.toString()"))
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_std_string_escaped();
+        assert!(
+            fn_src.contains("return x * factor"),
+            "toString should retain original source: {fn_src}"
+        );
     }
 }

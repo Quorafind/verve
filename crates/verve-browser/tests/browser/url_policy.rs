@@ -77,6 +77,8 @@ fn guest_blocks_disallowed_schemes_with_err_disallowed_url_scheme_error_page() {
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
         remote_fonts: false,
+        frame_waker: None,
+        live_videos: None,
     });
 
     for bad_url in [

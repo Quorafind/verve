@@ -40,7 +40,7 @@ fn check_resolve() {
 
         let sym = interner.get_or_intern(s16);
         let resolved = interner.resolve(sym).unwrap();
-        assert_eq!(s16, resolved.utf16());
+        assert_eq!(s16, resolved.to_utf16().as_ref());
         let new_sym = interner.get_or_intern(s16);
         assert_eq!(sym, new_sym);
     }
@@ -63,7 +63,7 @@ fn check_static_resolve() {
         let sym = interner.get_or_intern_static(utf8, utf16);
         let resolved = interner.resolve(sym).unwrap();
         assert_eq!(Some(utf8), resolved.utf8());
-        assert_eq!(utf16, resolved.utf16());
+        assert_eq!(utf16, resolved.to_utf16().as_ref());
 
         let new_sym = interner.get_or_intern(utf8);
 
@@ -92,22 +92,37 @@ fn check_unpaired_surrogates() {
     let sym6 = interner.get_or_intern("jkl");
 
     assert_eq!(interner.resolve_expect(sym).utf8(), Some("abc"));
-    assert_eq!(interner.resolve_expect(sym).utf16(), utf16!("abc"));
+    assert_eq!(
+        interner.resolve_expect(sym).to_utf16().as_ref(),
+        utf16!("abc")
+    );
 
     assert_eq!(interner.resolve_expect(sym2).utf8(), Some("def"));
-    assert_eq!(interner.resolve_expect(sym2).utf16(), utf16!("def"));
+    assert_eq!(
+        interner.resolve_expect(sym2).to_utf16().as_ref(),
+        utf16!("def")
+    );
 
     assert!(interner.resolve_expect(sym3).utf8().is_none());
-    assert_eq!(interner.resolve_expect(sym3).utf16(), unp);
+    assert_eq!(interner.resolve_expect(sym3).to_utf16().as_ref(), unp);
 
     assert_eq!(interner.resolve_expect(sym4).utf8(), Some("ghi"));
-    assert_eq!(interner.resolve_expect(sym4).utf16(), utf16!("ghi"));
+    assert_eq!(
+        interner.resolve_expect(sym4).to_utf16().as_ref(),
+        utf16!("ghi")
+    );
 
     assert!(interner.resolve_expect(sym5).utf8().is_none());
-    assert_eq!(interner.resolve_expect(sym5).utf16(), unp2);
+    assert_eq!(interner.resolve_expect(sym5).to_utf16().as_ref(), unp2);
 
     assert_eq!(interner.resolve_expect(sym6).utf8(), Some("jkl"));
-    assert_eq!(interner.resolve_expect(sym6).utf16(), utf16!("jkl"));
+    assert_eq!(
+        interner.resolve_expect(sym6).to_utf16().as_ref(),
+        utf16!("jkl")
+    );
+
+    // Only the two unpaired-surrogate strings should inhabit the UTF-16 fallback table.
+    assert_eq!(interner.utf16_only_len(), 2);
 }
 
 #[test]
@@ -185,9 +200,10 @@ fn check_capped_chunks_and_oversized_strings() {
         Some(big_ascii.as_str())
     );
     assert_eq!(
-        interner.resolve_expect(big_wide_sym).utf16(),
+        interner.resolve_expect(big_wide_sym).to_utf16().as_ref(),
         big_wide.as_slice()
     );
+    assert_eq!(interner.utf16_only_len(), 0);
     assert_eq!(
         interner.resolve_expect(after_sym).utf8(),
         Some("after_oversized_literal")

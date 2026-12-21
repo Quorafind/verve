@@ -33,7 +33,7 @@ use windows::core::{BSTR, Result as WinResult, implement};
 use engine::{DEFAULT_IDLE_TIMEOUT, SharedBridge, WorkerMsg, run_worker};
 use loader::MfLibrary;
 
-use crate::media::{MediaBackend, MediaByteSource, VideoFrame, VideoFrameTable};
+use crate::media::{LiveVideoFrames, MediaBackend, MediaByteSource, VideoFrame, VideoFrameTable};
 
 /// Windows Media Foundation 异步媒体后端实现。
 pub struct WindowsMediaBackend {
@@ -135,6 +135,14 @@ impl Drop for WindowsMediaBackend {
 impl MediaBackend for WindowsMediaBackend {
     fn set_waker(&mut self, waker: Option<verve::Waker>) {
         *self.bridge.waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
+    }
+
+    fn live_video_frames(&self) -> Option<Arc<LiveVideoFrames>> {
+        Some(Arc::clone(&self.bridge.live_frames))
+    }
+
+    fn set_frame_waker(&mut self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.bridge.live_frames.set_waker(waker);
     }
 
     fn can_play_type(&self, mime: &str) -> CanPlay {
@@ -729,5 +737,32 @@ mod tests {
         }
         assert!(!backend.has_active_worker(), "空闲超时后后台线程应自动回收");
         assert!(load_once(&mut backend, 2), "空闲回收后再加载应自动重建");
+    }
+
+    #[test]
+    fn should_poll_video_tick_keeps_polling_while_play_is_pending() {
+        // 首帧已发出且 MF 尚未回调 PLAYING 期间，只要处于 pending_play 就必须维持 8ms 轮询，
+        // 避免视频前两帧睡死在 rx.recv()。
+        assert!(engine::should_poll_video_tick(
+            false, true, false, true, true, true, false
+        ));
+        // 后台隐藏标签页停止视频帧轮询。
+        assert!(!engine::should_poll_video_tick(
+            true, true, false, true, true, true, true
+        ));
+        // 纯音频或静止已暂停且无 pending 命令时停止视频帧轮询。
+        assert!(!engine::should_poll_video_tick(
+            false, false, false, true, true, true, false
+        ));
+        assert!(!engine::should_poll_video_tick(
+            true, false, false, true, true, false, false
+        ));
+        // 首帧尚未就绪（metadata 已发、frame_ready 未发）或正在 seek 时维持轮询。
+        assert!(engine::should_poll_video_tick(
+            false, false, false, true, false, true, false
+        ));
+        assert!(engine::should_poll_video_tick(
+            false, false, true, true, true, true, false
+        ));
     }
 }

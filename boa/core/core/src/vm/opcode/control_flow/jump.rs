@@ -56,8 +56,13 @@ impl JumpLoop {
                 context.tiering_safepoint()?;
             }
         } else {
+            // Materialize a per-function/script FeedbackVector once a single activation runs a
+            // real loop (>= 32 back-edges), using the frame-local counter so inner hot callees
+            // resetting `vm.tiering_budget` can never starve outer OSR tier-up.
+            const LOOP_FEEDBACK_MATERIALIZE_ITERS: u64 = 32;
             let remaining = context.vm.tiering_budget.get() - back_dist;
-            if remaining <= 0 {
+            if prev >= LOOP_FEEDBACK_MATERIALIZE_ITERS || remaining <= 0 {
+                crate::builtins::function::materialize_frame_feedback_on_loop_hot(context);
                 context.tiering_safepoint()?;
             } else {
                 context.vm.tiering_budget.set(remaining);

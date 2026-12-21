@@ -121,13 +121,20 @@ pub(crate) trait ToJsString {
 impl ToJsString for Sym {
     #[allow(clippy::cast_possible_truncation)]
     fn to_js_string(&self, interner: &Interner) -> JsString {
-        let utf16 = interner.resolve_expect(*self).utf16();
-        if interner.is_latin1(*self) {
-            let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
-            JsString::from(JsStr::latin1(&bytes))
-        } else {
-            JsString::from(utf16)
+        let resolved = interner.resolve_expect(*self);
+        if let Some(utf8) = resolved.utf8() {
+            if utf8.is_ascii() {
+                return JsString::from(JsStr::latin1(utf8.as_bytes()));
+            }
+            if interner.is_latin1(*self) {
+                let bytes: Vec<u8> = utf8.chars().map(|c| c as u8).collect();
+                return JsString::from(JsStr::latin1(&bytes));
+            }
+            let utf16: Vec<u16> = utf8.encode_utf16().collect();
+            return JsString::from(utf16.as_slice());
         }
+        let utf16 = resolved.to_utf16();
+        JsString::from(utf16.as_ref())
     }
 }
 

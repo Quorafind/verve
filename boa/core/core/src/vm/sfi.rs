@@ -168,6 +168,18 @@ impl SharedFunctionInfo {
         mark_dirty_cell(sfi_cell);
     }
 
+    /// Detaches compiled baseline/optimized code from `sfi_cell` so idle executable pages can be
+    /// reclaimed by GC and re-compiled on demand if the function runs again.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn clear_baseline_code(sfi_cell: CellPtr) {
+        let sfi = Self::from_cell(sfi_cell);
+        sfi.baseline_code.set(RawValue::NULL);
+        if matches!(sfi.tier.get(), TierState::Baseline | TierState::Optimized) {
+            sfi.tier.set(TierState::Interpreted);
+        }
+    }
+
     #[cfg(feature = "jit")]
     #[inline]
     #[must_use]

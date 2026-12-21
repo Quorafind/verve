@@ -19,9 +19,9 @@ pub use input::{
 };
 pub use layout::{PageLayout, split_scrolls};
 pub use media::{
-    AutoplayPolicy, CanPlay, MediaBackend, MediaByteSource, MediaFetchBroker, MockMediaBackend,
-    MockSource, StreamMeta, UnsupportedMedia, VideoFrame, VideoFrameTable, default_media_backend,
-    pump_media,
+    AutoplayPolicy, CanPlay, LiveVideoFrames, MediaBackend, MediaByteSource, MediaFetchBroker,
+    MockMediaBackend, MockSource, StreamMeta, UnsupportedMedia, VideoFrame, VideoFrameTable,
+    default_media_backend, pump_media,
 };
 
 /// Key-value telemetry fields reported by page subsystems (`PageLayout::memory`, `PageImages::memory`).

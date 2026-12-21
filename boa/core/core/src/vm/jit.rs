@@ -340,6 +340,7 @@ pub trait JitState: fmt::Debug + Any {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn compile_ic_stub(&mut self, stub: &CacheIrStub, char_table_ptr: usize) -> usize;
     fn trace_roots(&self, visitor: &mut Visitor);
+    fn flush_code_caches(&mut self) {}
 }
 
 /// Static hook table bridging the VM core to `boa_jit`.

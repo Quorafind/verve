@@ -27,6 +27,8 @@ fn new_guest() -> WebPageGuest {
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
         remote_fonts: false,
+        frame_waker: None,
+        live_videos: None,
     })
 }
 

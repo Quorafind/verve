@@ -371,32 +371,49 @@ impl FunctionCompiler {
         let (parameters, body, scopes) = if let Some(lazy) = body.lazy() {
             let body_span =
                 boa_ast::LinearSpan::new(lazy.start_linear_pos, lazy.body_linear_pos_end);
-            let source_js =
-                SpannedSourceText::new(self.spanned_source_text.source_text(), Some(body_span))
+            let body_source =
+                SpannedSourceText::new(self.spanned_source_text.source_text(), Some(body_span));
+            let mut parsed_body = if let Some(parsed) = body_source.with_utf8_slice(|body_str| {
+                boa_parser::Parser::parse_lazy_function_body(
+                    body_str,
+                    lazy.start_pos,
+                    lazy.start_linear_pos,
+                    self.strict,
+                    self.generator,
+                    self.r#async,
+                    lazy_nested,
+                    0,
+                    interner,
+                )
+            }) {
+                parsed.expect("pre-parsed function body must re-parse cleanly")
+            } else {
+                let source_js = body_source
                     .to_js_string()
                     .expect("lazy function body source text must be available");
-            let owned_utf8;
-            let body_str = match source_js.as_str().variant() {
-                crate::string::JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
-                    std::str::from_utf8(bytes).expect("ASCII is valid UTF-8")
-                }
-                _ => {
-                    owned_utf8 = source_js.to_std_string_lossy();
-                    owned_utf8.as_str()
-                }
+                let owned_utf8;
+                let body_str = match source_js.as_str().variant() {
+                    crate::string::JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
+                        std::str::from_utf8(bytes).expect("ASCII is valid UTF-8")
+                    }
+                    _ => {
+                        owned_utf8 = source_js.to_std_string_lossy();
+                        owned_utf8.as_str()
+                    }
+                };
+                boa_parser::Parser::parse_lazy_function_body(
+                    body_str,
+                    lazy.start_pos,
+                    lazy.start_linear_pos,
+                    self.strict,
+                    self.generator,
+                    self.r#async,
+                    lazy_nested,
+                    0,
+                    interner,
+                )
+                .expect("pre-parsed function body must re-parse cleanly")
             };
-            let mut parsed_body = boa_parser::Parser::parse_lazy_function_body(
-                body_str,
-                lazy.start_pos,
-                lazy.start_linear_pos,
-                self.strict,
-                self.generator,
-                self.r#async,
-                lazy_nested,
-                0,
-                interner,
-            )
-            .expect("pre-parsed function body must re-parse cleanly");
             let mut cloned_params = parameters.clone();
             let parent_scope = self.name_scope.as_ref().unwrap_or(&lexical_environment);
             let body_strict = self.strict || parsed_body.strict();

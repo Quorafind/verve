@@ -105,6 +105,31 @@ impl FeedbackCell {
         mark_dirty_cell(cell);
     }
 
+    /// Detaches any [`FeedbackVector`] from `cell` and resets its deferred-call counter so idle
+    /// code/feedback caches can be reclaimed by GC.
+    #[inline]
+    pub fn clear_vector(cell: CellPtr) {
+        let fc = Self::from_cell(cell);
+        fc.vector.set(RawValue::NULL);
+        fc.flags.set(0);
+    }
+
+    /// Saturating-increments the deferred invocation count stored in `flags` while no
+    /// [`FeedbackVector`] is allocated yet, returning the updated call count.
+    #[inline]
+    pub fn record_deferred_call(&self) -> u32 {
+        let next = self.flags.get().saturating_add(1);
+        self.flags.set(next);
+        next
+    }
+
+    /// Returns the deferred invocation count accumulated before a [`FeedbackVector`] was attached.
+    #[inline]
+    #[must_use]
+    pub fn deferred_calls(&self) -> u32 {
+        self.flags.get()
+    }
+
     #[inline]
     pub fn increment_closures(&self) {
         self.closure_count
@@ -336,6 +361,30 @@ impl FeedbackVector {
         let next = hdr.invocation_count.get().saturating_add(1);
         hdr.invocation_count.set(next);
         next
+    }
+
+    /// Sets the invocation counter of `cell` (used when materializing a deferred vector).
+    #[inline]
+    pub fn set_invocations(cell: CellPtr, count: u32) {
+        Self::header(cell).invocation_count.set(count);
+    }
+
+    /// Clears optimized-code weak links and `CacheIR` stub chains on `cell` before flushing
+    /// shared JIT stub executable memory, ensuring even suspended generator/async frames cannot
+    /// retain stale native stub pointers.
+    pub fn clear_caches_for_idle(cell: CellPtr) {
+        let hdr = Self::header(cell);
+        hdr.optimized_code.set(None);
+        hdr.osr_code.set(None);
+        hdr.flags
+            .set(hdr.flags.get() & !boa_jit_abi::feedback_flags::T2_QUEUED);
+        for slot in Self::slots(cell) {
+            if slot.kind == FeedbackSlotKind::Ic as u8 {
+                slot.strong.set(RawValue::NULL);
+                slot.weak.set(None);
+                slot.bits.set(FeedbackIcState::Uninitialized as u8);
+            }
+        }
     }
 
     #[cfg(feature = "jit")]

@@ -17,17 +17,24 @@ use boa_heap::RawValue;
 #[cfg(feature = "jit")]
 use super::DeclarativeEnvironment;
 
+/// 冷字段扩展表：仅在函数环境发生变量覆写、`eval` 动态增删绑定或 T2 常量折叠时按需懒分配，
+/// 避免每个闭包环境创建时急切分配多个 `Vec<bool>` 并膨胀 `DeclarativeEnvironment` 体积。
+#[derive(Debug, Default, Trace)]
+struct FunctionEnvExtra {
+    #[boa_heap(ignore)]
+    deletable_bindings: Vec<bool>,
+    #[boa_heap(ignore)]
+    deleted_bindings: Vec<bool>,
+    #[boa_heap(ignore)]
+    mutated: Vec<bool>,
+    slot_validities: Vec<Option<HeapValidityCell>>,
+}
+
 #[derive(Debug, Trace)]
 pub struct FunctionEnvironment {
     bindings: ContextCellHandle,
-    #[boa_heap(ignore)]
-    deletable_bindings: RefCell<Vec<bool>>,
-    #[boa_heap(ignore)]
-    deleted_bindings: RefCell<Vec<bool>>,
-    #[boa_heap(ignore)]
-    mutated: RefCell<Vec<bool>>,
-    slot_validities: HeapRefCell<Vec<Option<HeapValidityCell>>>,
-    slots: Box<FunctionSlots>,
+    extra: HeapRefCell<Option<Box<FunctionEnvExtra>>>,
+    slots: FunctionSlots,
 
     // Safety: Nothing in `Scope` needs tracing.
     #[boa_heap(ignore)]
@@ -45,11 +52,8 @@ impl FunctionEnvironment {
     ) -> Self {
         Self {
             bindings: ContextCellHandle::alloc_in(parent, bindings_count, heap),
-            deletable_bindings: RefCell::new(vec![false; bindings_count as usize]),
-            deleted_bindings: RefCell::new(vec![false; bindings_count as usize]),
-            mutated: RefCell::new(Vec::new()),
-            slot_validities: HeapRefCell::new(Vec::new()),
-            slots: Box::new(slots),
+            extra: HeapRefCell::new(None),
+            slots,
             scope: RefCell::new(scope),
         }
     }
@@ -76,21 +80,22 @@ impl FunctionEnvironment {
     }
 
     fn mark_slot_mutated(&self, idx: usize) {
-        let mut mutated = self.mutated.borrow_mut();
-        if mutated.len() <= idx {
-            mutated.resize(idx + 1, false);
+        let mut extra_opt = self.extra.borrow_mut();
+        let extra = extra_opt.get_or_insert_with(Box::default);
+        if extra.mutated.len() <= idx {
+            extra.mutated.resize(idx + 1, false);
         }
-        mutated[idx] = true;
-        drop(mutated);
-        if let Some(Some(vc)) = self.slot_validities.borrow().get(idx) {
+        extra.mutated[idx] = true;
+        if let Some(Some(vc)) = extra.slot_validities.get(idx) {
             vc.invalidate();
         }
     }
 
     fn invalidate_all_const_validities(&self) {
-        let validities = self.slot_validities.borrow();
-        for vc in validities.iter().flatten() {
-            vc.invalidate();
+        if let Some(extra) = self.extra.borrow().as_deref() {
+            for vc in extra.slot_validities.iter().flatten() {
+                vc.invalidate();
+            }
         }
     }
 
@@ -109,13 +114,13 @@ impl FunctionEnvironment {
                 return;
             }
             let len = func.bindings.len() as usize;
-            let mutated = func.mutated.borrow();
-            let validities = func.slot_validities.borrow();
-            let deleted = func.deleted_bindings.borrow();
+            let extra_ref = func.extra.borrow();
+            let extra = extra_ref.as_deref();
             let mut out = Vec::new();
             for idx in 0..len {
-                if deleted.get(idx).copied().unwrap_or(false)
-                    || mutated.get(idx).copied().unwrap_or(false)
+                if let Some(ex) = extra
+                    && (ex.deleted_bindings.get(idx).copied().unwrap_or(false)
+                        || ex.mutated.get(idx).copied().unwrap_or(false))
                 {
                     continue;
                 }
@@ -123,11 +128,13 @@ impl FunctionEnvironment {
                 if raw.is_hole() {
                     continue;
                 }
-                if !validities
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .is_some_and(HeapValidityCell::is_valid)
-                {
+                let has_valid = extra.is_some_and(|ex| {
+                    ex.slot_validities
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(HeapValidityCell::is_valid)
+                });
+                if !has_valid {
                     out.push(idx);
                 }
             }
@@ -145,22 +152,20 @@ impl FunctionEnvironment {
             let Some(func) = owner.kind().as_function() else {
                 return;
             };
-            if func.bindings.is_poisoned()
-                || func.mutated.borrow().get(idx).copied().unwrap_or(false)
-                || func
-                    .deleted_bindings
-                    .borrow()
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(false)
+            if func.bindings.is_poisoned() {
+                continue;
+            }
+            let mut extra_opt = func.extra.borrow_mut();
+            let extra = extra_opt.get_or_insert_with(Box::default);
+            if extra.mutated.get(idx).copied().unwrap_or(false)
+                || extra.deleted_bindings.get(idx).copied().unwrap_or(false)
             {
                 continue;
             }
-            let mut validities = func.slot_validities.borrow_mut();
-            if validities.len() <= idx {
-                validities.resize(idx + 1, None);
+            if extra.slot_validities.len() <= idx {
+                extra.slot_validities.resize(idx + 1, None);
             }
-            validities[idx] = Some(HeapValidityCell::from_cell_ptr(vc));
+            extra.slot_validities[idx] = Some(HeapValidityCell::from_cell_ptr(vc));
             touched = true;
         }
         if touched {
@@ -172,34 +177,29 @@ impl FunctionEnvironment {
     #[cfg(feature = "jit")]
     #[inline]
     pub fn is_slot_mutated(&self, index: u32) -> bool {
-        self.mutated
+        self.extra
             .borrow()
-            .get(index as usize)
-            .copied()
+            .as_deref()
+            .and_then(|ex| ex.mutated.get(index as usize).copied())
             .unwrap_or(false)
     }
 
     /// Zero-GC snapshot of an initialized, never-overwritten function environment slot.
     #[cfg(feature = "jit")]
     pub fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
-        if self.bindings.is_poisoned() {
+        if self.bindings.is_poisoned() || index >= self.bindings.len() {
             return None;
         }
         let idx = index as usize;
-        if index >= self.bindings.len()
-            || self.mutated.borrow().get(idx).copied().unwrap_or(false)
-            || self
-                .deleted_bindings
-                .borrow()
-                .get(idx)
-                .copied()
-                .unwrap_or(false)
+        let extra_ref = self.extra.borrow();
+        let extra = extra_ref.as_deref()?;
+        if extra.mutated.get(idx).copied().unwrap_or(false)
+            || extra.deleted_bindings.get(idx).copied().unwrap_or(false)
         {
             return None;
         }
-        let vc = self
+        let vc = extra
             .slot_validities
-            .borrow()
             .get(idx)
             .and_then(Option::as_ref)
             .filter(|v| v.is_valid())
@@ -264,25 +264,27 @@ impl FunctionEnvironment {
         self.bindings.replace_cell_ptr(new_ctx);
         self.invalidate_all_const_validities();
 
-        let mut deletable_bindings = self.deletable_bindings.borrow_mut();
-        deletable_bindings.resize(new_len, false);
-        deletable_bindings[old_len..].fill(true);
-
-        self.deleted_bindings.borrow_mut().resize(new_len, false);
+        let mut extra_opt = self.extra.borrow_mut();
+        let extra = extra_opt.get_or_insert_with(Box::default);
+        extra.deletable_bindings.resize(new_len, false);
+        extra.deletable_bindings[old_len..].fill(true);
+        extra.deleted_bindings.resize(new_len, false);
     }
 
     pub fn is_deleted_binding(&self, index: u32) -> bool {
-        self.deleted_bindings
+        self.extra
             .borrow()
-            .get(index as usize)
-            .copied()
+            .as_deref()
+            .and_then(|ex| ex.deleted_bindings.get(index as usize).copied())
             .unwrap_or_default()
     }
 
     #[track_caller]
     pub fn restore_deleted_binding(&self, index: u32) {
         let index = index as usize;
-        if let Some(deleted) = self.deleted_bindings.borrow_mut().get_mut(index) {
+        if let Some(extra) = self.extra.borrow_mut().as_deref_mut()
+            && let Some(deleted) = extra.deleted_bindings.get_mut(index)
+        {
             *deleted = false;
         }
     }
@@ -290,29 +292,38 @@ impl FunctionEnvironment {
     #[track_caller]
     pub fn delete_binding(&self, index: u32) -> bool {
         let index = index as usize;
-
-        if self
-            .deleted_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
         {
-            return true;
-        }
-
-        if !self
-            .deletable_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-        {
-            return false;
+            let extra_ref = self.extra.borrow();
+            let Some(extra) = extra_ref.as_deref() else {
+                return false;
+            };
+            if extra
+                .deleted_bindings
+                .get(index)
+                .copied()
+                .unwrap_or_default()
+            {
+                return true;
+            }
+            if !extra
+                .deletable_bindings
+                .get(index)
+                .copied()
+                .unwrap_or_default()
+            {
+                return false;
+            }
         }
 
         self.bindings.clear_slot(index as u32);
-        self.deleted_bindings.borrow_mut()[index] = true;
+        {
+            let mut extra_opt = self.extra.borrow_mut();
+            let extra = extra_opt.get_or_insert_with(Box::default);
+            if extra.deleted_bindings.len() <= index {
+                extra.deleted_bindings.resize(index + 1, false);
+            }
+            extra.deleted_bindings[index] = true;
+        }
         self.mark_slot_mutated(index);
         true
     }

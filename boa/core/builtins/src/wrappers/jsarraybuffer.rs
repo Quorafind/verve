@@ -274,6 +274,18 @@ impl JsArrayBuffer {
             })
     }
 
+    /// Detaches this [`JsArrayBuffer`] without reading or copying its backing storage.
+    ///
+    /// Unlike [`Self::detach`], this never dereferences external host pointers that may have
+    /// already been moved or freed (for example after a WebAssembly `memory.grow`).
+    #[inline]
+    pub fn detach_discard(&self, detach_key: &JsValue) -> JsResult<()> {
+        self.inner
+            .borrow_mut()
+            .data_mut()
+            .detach_discard(detach_key)
+    }
+
     /// Get an immutable reference to the [`JsArrayBuffer`]'s data.
     ///
     /// Returns `None` if detached.

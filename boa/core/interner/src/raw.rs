@@ -53,11 +53,6 @@ impl<Char> RawInterner<Char> {
     pub(super) fn len(&self) -> usize {
         self.spans.len()
     }
-
-    /// Returns `true` if the interner contains no interned strings.
-    pub(super) fn is_empty(&self) -> bool {
-        self.spans.is_empty()
-    }
 }
 
 impl<Char> RawInterner<Char>
@@ -78,20 +73,19 @@ where
         }
     }
 
-    /// Interns the given `'static` string.
+    /// Interns the given `'static` string, associating it with `sym_id` in the lookup cache.
     ///
-    /// Returns the index of `string` within the interner.
+    /// Returns the local slice index of `string` within this raw interner.
     ///
     /// # Note
     ///
-    /// This is more efficient than [`RawInterner::intern`], since it
+    /// This is more efficient than [`RawInterner::intern_with_id`], since it
     /// avoids storing `string` inside the interner.
-    ///
-    /// # Panics
-    ///
-    /// If the interner already interns the maximum number of strings possible
-    /// by the chosen symbol type.
-    pub(super) fn intern_static(&mut self, string: &'static [Char]) -> usize {
+    pub(super) fn intern_static_with_id(
+        &mut self,
+        string: &'static [Char],
+        sym_id: usize,
+    ) -> usize {
         // SAFETY:
         // A static string reference is always valid, meaning it cannot outlive
         // the lifetime of the created `InternedStr`. This makes this
@@ -102,10 +96,10 @@ where
         // A `InternedStr` created from a static reference
         // cannot be invalidated by allocations and deallocations,
         // so this is safe.
-        unsafe { self.next_index(string) }
+        unsafe { self.next_index(string, sym_id) }
     }
 
-    /// Returns the string for the given index if any.
+    /// Returns the string for the given local index if any.
     pub(super) fn index(&self, index: usize) -> Option<&[Char]> {
         self.spans.get(index).map(|ptr|
             // SAFETY: We always ensure the stored `InternedStr`s always
@@ -113,18 +107,19 @@ where
             unsafe {ptr.as_ref()})
     }
 
-    /// Inserts a new string pointer into `spans` and returns its index.
+    /// Inserts a new string pointer into `spans`, records `sym_id` in `symbol_cache`,
+    /// and returns its local index in `spans`.
     ///
     /// # Safety
     ///
     /// The caller must ensure `string` points to a valid
     /// memory inside `head` (or only valid in the case of statics)
     /// and that it won't be invalidated by allocations and deallocations.
-    unsafe fn next_index(&mut self, string: InternedStr<Char>) -> usize {
-        let next = self.len();
+    unsafe fn next_index(&mut self, string: InternedStr<Char>, sym_id: usize) -> usize {
+        let local = self.len();
         self.spans.push(string);
-        self.symbol_cache.insert(string, next);
-        next
+        self.symbol_cache.insert(string, sym_id);
+        local
     }
 }
 
@@ -132,14 +127,10 @@ impl<Char> RawInterner<Char>
 where
     Char: Hash + Eq + Clone,
 {
-    /// Interns the given string.
+    /// Interns the given string, associating it with `sym_id` in the lookup cache.
     ///
-    /// Returns the index of `string` within the interner.
-    ///
-    /// # Panics
-    ///
-    /// If the interner already interns the maximum number of strings possible by the chosen symbol type.
-    pub(super) fn intern(&mut self, string: &[Char]) -> usize {
+    /// Returns the local slice index of `string` within this raw interner.
+    pub(super) fn intern_with_id(&mut self, string: &[Char], sym_id: usize) -> usize {
         // SAFETY:
         //
         // Firstly, this interner works on the assumption that the allocated
@@ -166,8 +157,8 @@ where
         // of `head` is not deallocated until the whole interner deallocates,
         // which we can do by moving it inside the interner itself, specifically
         // on the `full` vector, where every other old `head` also lives.
-        /// Cap growth chunks at 256 KiB so large JS bundles do not retain multi-megabyte mostly
-        /// empty tail slabs (e.g. 8–16 MiB), and store oversized literals in dedicated `full`
+        /// Cap growth chunks at 256 `KiB` so large JS bundles do not retain multi-megabyte mostly
+        /// empty tail slabs (e.g. 8–16 `MiB`), and store oversized literals in dedicated `full`
         /// entries without abandoning a partially filled `head` slab.
         const MAX_CHUNK_BYTES: usize = 256 * 1024;
         let max_chunk_elems = (MAX_CHUNK_BYTES / size_of::<Char>()).max(1);
@@ -204,6 +195,6 @@ where
         // SAFETY: We are obtaining a pointer to the internal memory of
         // `head`, which is alive through the whole life of the interner, so
         // this is safe.
-        unsafe { self.next_index(interned_str) }
+        unsafe { self.next_index(interned_str, sym_id) }
     }
 }

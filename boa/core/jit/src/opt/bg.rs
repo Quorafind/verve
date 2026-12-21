@@ -307,6 +307,23 @@ impl BgOptState {
         }
         ready
     }
+
+    /// Drops all pending background compilation roots and drains any unconsumed results so an
+    /// idle/hibernated context can reclaim JIT and feedback heap memory without installing stale
+    /// code later.
+    pub(crate) fn clear_in_flight(&mut self) {
+        for job in self.in_flight.drain(..) {
+            if let Some(fb) = PendingBgJob::cell_of(&job.fb_cell) {
+                boa_core::vm::feedback::FeedbackVector::clear_flags(
+                    fb,
+                    boa_jit_abi::feedback_flags::T2_QUEUED,
+                );
+            }
+        }
+        self.in_flight.shrink_to_fit();
+        while self.result_rx.try_recv().is_ok() {}
+        self.ready_count.store(0, Ordering::Release);
+    }
 }
 
 use crate::baseline::state::{jit_state, jit_state_mut};

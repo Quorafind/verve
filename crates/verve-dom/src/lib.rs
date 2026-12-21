@@ -524,16 +524,24 @@ impl Document {
     }
 
     /// Releases transient caches held by a hibernated background document (decoded canvas pixmaps,
-    /// completed ES module source buffers, and unreachable JS/DOM garbage) without losing DOM or
-    /// live script state.
+    /// completed ES module source buffers, CSS selector index, cached geometry tables, JIT code,
+    /// feedback vectors, and unreachable JS/DOM garbage) without losing DOM or live script state.
     pub fn release_transient_caches(&self, runtime: &mut verve::Runtime) {
         {
             let mut state = self.state.borrow_mut();
             state.images.clear_decoded();
             state.load.clear_idle_module_sources();
+            state.styler = None;
+            state.laid = None;
+            state.rects_stale = true;
+            state.rects.clear();
+            state.rects.shrink_to_fit();
+            state.scroll_extents.clear();
+            state.scroll_extents.shrink_to_fit();
         }
         self.view.borrow_mut().cached_snapshot = None;
         let _ = self.sweep(runtime);
+        runtime.release_idle_caches();
     }
 }
 

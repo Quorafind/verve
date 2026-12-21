@@ -373,19 +373,40 @@ impl SpannedSourceText {
             span.end().pos(),
         ))
     }
+
+    /// 以零拷贝方式向闭包暴露当前 span 对应的 UTF-8 切片（仅当底层为惰性 UTF-8 源码且边界
+    /// 不切分 UTF-16 代理对时返回 `Some`），供懒编译路径直接解析函数体而避免构造临时字符串拷贝。
+    pub(crate) fn with_utf8_slice<R>(&self, f: impl FnOnce(&str) -> R) -> Option<R> {
+        let span = self.span?;
+        let inner = self.source_text.source_text.as_deref()?;
+        if inner.utf16.get().is_some() {
+            return None;
+        }
+        let utf8_guard = inner.utf8.borrow();
+        let utf8 = utf8_guard.as_deref()?;
+        let seek = inner.seek.get_or_init(|| Utf16Seek::new(utf8));
+        let (slice, _) =
+            utf8_slice_by_utf16_span(utf8, seek, span.start().pos(), span.end().pos())?;
+        Some(f(slice))
+    }
 }
 
-/// Extracts the UTF-16 code-unit range `[start, end)` from a UTF-8 string without allocating
-/// a full UTF-16 copy of `text`, scanning from the mark of `seek` (built over `text`) before it.
-fn slice_utf8_by_utf16_span(text: &str, seek: &Utf16Seek, start: usize, end: usize) -> JsString {
+/// 定位 UTF-8 字符串中对应 UTF-16 码元区间 `[start, end)` 的子切片及其是否纯 ASCII；
+/// 当 `start` 或 `end` 切分了 UTF-16 代理对时返回 `None`，由调用方回退到按 UTF-16 码元拼接。
+fn utf8_slice_by_utf16_span<'a>(
+    text: &'a str,
+    seek: &Utf16Seek,
+    start: usize,
+    end: usize,
+) -> Option<(&'a str, bool)> {
     if start >= end {
-        return JsString::default();
+        return Some(("", true));
     }
     let bytes = text.as_bytes();
     if seek.ascii {
         let end = end.min(bytes.len());
         let start = start.min(end);
-        return JsString::from(JsStr::latin1(&bytes[start..end]));
+        return Some((&text[start..end], true));
     }
     let (mut byte_idx, mut u16_pos) = seek.before(start);
     let len = bytes.len();
@@ -416,15 +437,14 @@ fn slice_utf8_by_utf16_span(text: &str, seek: &Utf16Seek, start: usize, end: usi
             let ch = text[byte_idx..].chars().next().expect("valid UTF-8");
             let u16_len = ch.len_utf16();
             if u16_pos + u16_len > start {
-                // `start` splits a surrogate pair; collect UTF-16 code units for the slice.
-                return slice_utf8_by_utf16_units(text, byte_idx, u16_pos, start, end);
+                return None;
             }
             byte_idx += ch.len_utf8();
             u16_pos += u16_len;
         }
     }
     if byte_idx >= len {
-        return JsString::default();
+        return Some(("", true));
     }
     let slice_start = byte_idx;
     let mut ascii_only = true;
@@ -455,18 +475,29 @@ fn slice_utf8_by_utf16_span(text: &str, seek: &Utf16Seek, start: usize, end: usi
             let ch = text[byte_idx..].chars().next().expect("valid UTF-8");
             let u16_len = ch.len_utf16();
             if u16_pos + u16_len > end {
-                return slice_utf8_by_utf16_units(text, slice_start, start, start, end);
+                return None;
             }
             byte_idx += ch.len_utf8();
             u16_pos += u16_len;
         }
     }
-    let slice = &text[slice_start..byte_idx];
-    if ascii_only {
-        JsString::from(JsStr::latin1(slice.as_bytes()))
-    } else {
-        JsString::from(slice)
+    Some((&text[slice_start..byte_idx], ascii_only))
+}
+
+/// Extracts the UTF-16 code-unit range `[start, end)` from a UTF-8 string without allocating
+/// a full UTF-16 copy of `text`, scanning from the mark of `seek` (built over `text`) before it.
+fn slice_utf8_by_utf16_span(text: &str, seek: &Utf16Seek, start: usize, end: usize) -> JsString {
+    if let Some((slice, ascii_only)) = utf8_slice_by_utf16_span(text, seek, start, end) {
+        return if slice.is_empty() {
+            JsString::default()
+        } else if ascii_only {
+            JsString::from(JsStr::latin1(slice.as_bytes()))
+        } else {
+            JsString::from(slice)
+        };
     }
+    let (byte_idx, u16_pos) = seek.before(start);
+    slice_utf8_by_utf16_units(text, byte_idx, u16_pos, start, end)
 }
 
 fn slice_utf8_by_utf16_units(
@@ -601,5 +632,49 @@ mod tests {
         let spanned = SpannedSourceText::new(source_text, Some(span));
         let got: Vec<u16> = spanned.to_js_string().expect("js string").iter().collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn with_utf8_slice_borrows_ascii_cjk_and_falls_back_on_split_surrogate() {
+        let src = "const tag = '你好😀世界'; function body(x) { return x + 1; }";
+        let expected_u16: Vec<u16> = src.encode_utf16().collect();
+        let source_text = SourceText::from_utf8(src);
+
+        // Pure ASCII slice and CJK + whole surrogate pair slice borrow directly from UTF-8.
+        let body_start = src.find("function").unwrap();
+        let body_start_u16 = src[..body_start].encode_utf16().count();
+        let body_span = LinearSpan::new(
+            LinearPosition::new(body_start_u16),
+            LinearPosition::new(expected_u16.len()),
+        );
+        let body_got = SpannedSourceText::new(source_text.clone(), Some(body_span))
+            .with_utf8_slice(str::to_owned)
+            .expect("whole UTF-8 slice");
+        assert_eq!(body_got, "function body(x) { return x + 1; }");
+
+        let cjk_span = LinearSpan::new(LinearPosition::new(13), LinearPosition::new(19));
+        let cjk_got = SpannedSourceText::new(source_text.clone(), Some(cjk_span))
+            .with_utf8_slice(str::to_owned)
+            .expect("CJK + emoji slice");
+        assert_eq!(cjk_got, "你好😀世界");
+
+        // Splitting a surrogate pair returns `None` so callers fall back to UTF-16 slicing.
+        let split_span = LinearSpan::new(LinearPosition::new(15), LinearPosition::new(16));
+        assert!(
+            SpannedSourceText::new(source_text.clone(), Some(split_span))
+                .with_utf8_slice(str::to_owned)
+                .is_none()
+        );
+
+        // Still backed lazily by UTF-8 (no UTF-16 materialization happened).
+        assert!(
+            source_text
+                .source_text
+                .as_deref()
+                .expect("inner")
+                .utf16
+                .get()
+                .is_none()
+        );
     }
 }

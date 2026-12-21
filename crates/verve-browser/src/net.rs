@@ -6,7 +6,7 @@
 //! `VERVE_NET_SERVICE=0` leaves the tabs on their realm's own client, one pool per page, as
 //! before the service: to tell a fault of the service from one of the page.
 //!
-//! The service's HTTP cache (step 5) keeps 64 MB in memory, each tab's responses under the site of
+//! The service's HTTP cache (step 5) keeps 8 MB in memory, each tab's responses under the site of
 //! its top-level document. `VERVE_CACHE_DIR` names a folder for it to keep up to 512 MB on disk
 //! too; the browser has no profile folder to put one in. `VERVE_HTTP_CACHE=0` turns it off.
 
@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use verve::origin::OriginValue;
 use verve::transport::{CacheMode, Transport, TransportReply, TransportRequest, TransportRoute};
 use verve_net::{CacheConfig, NetConfig, NetService, Request, Resolve, Route, Sink};
+
+/// 浏览器纯内存 HTTP 缓存上限（8 MiB，单条上限同步收敛至 1 MiB），避免大体积 JS 包与媒体/大图
+/// 在无磁盘缓存目录下长期钉死在常驻内存中。
+const BROWSER_MEMORY_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The site of a tab's top-level document (`https://example.com`): its requests carry it, those of
 /// its frames and workers too, and the cache keeps each site's responses apart, as Chromium's
@@ -63,7 +67,7 @@ fn start() -> Option<Arc<NetService>> {
     let off = std::env::var_os("VERVE_HTTP_CACHE").is_some_and(|value| value == "0");
     let defaults = CacheConfig::default();
     let cache = CacheConfig {
-        memory: if off { 0 } else { defaults.memory },
+        memory: if off { 0 } else { BROWSER_MEMORY_CACHE_BYTES },
         folder: std::env::var_os("VERVE_CACHE_DIR").map(PathBuf::from),
         ..defaults
     };

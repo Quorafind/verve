@@ -533,7 +533,13 @@ fn run_classic(
         if let Some(timed) = timed.as_mut() {
             timed.compiled_last();
         }
-        let result = parsed.and_then(|script| script.evaluate(context));
+        let result = parsed.and_then(|script| {
+            let outcome = script.evaluate(context);
+            // 经典 `<script>` 顶层只会执行一次；完成后立即释放 `<main>` 字节码与 `FeedbackMetadata`，
+            // 防止页面长寿命闭包借 `script_or_module` 把一次性顶层代码块永久钉死在堆中。
+            script.release_codeblock();
+            outcome
+        });
         if let Some(timed) = timed {
             timed.finish();
         }

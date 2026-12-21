@@ -88,7 +88,7 @@ impl Drop for Wasm {
     fn drop(&mut self) {
         for view in self.views.get_mut().iter_mut().flatten() {
             if let View::External { buffer, .. } = view {
-                let _ = buffer.detach(&JsValue::undefined());
+                let _ = buffer.detach_discard(&JsValue::undefined());
             }
         }
     }
@@ -270,7 +270,9 @@ fn sync_out(
             }
             old => {
                 if let Some(View::External { buffer: old, .. } | View::Copy(old)) = old {
-                    let _ = old.detach(&JsValue::undefined());
+                    // `wasmi::Memory::grow` 可能已经重分配并释放了旧线性内存地址，
+                    // 必须使用 `detach_discard` 避免回读已释放的外部指针触发 UAF。
+                    let _ = old.detach_discard(&JsValue::undefined());
                 }
                 // SAFETY: `WasmState` keeps this `Rc<Wasm>` (and thus `wasmi::Store`) alive for
                 // the realm's lifetime, `Wasm::drop` detaches all `View::External` buffers before

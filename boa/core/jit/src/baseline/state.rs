@@ -93,6 +93,17 @@ impl JitState for BoaJitState {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = visitor;
     }
+
+    fn flush_code_caches(&mut self) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            self.baseline.ic_stubs.clear();
+            self.bg_opt.clear_in_flight();
+            self.t2_rc_pin_pool.clear();
+            self.t2_rc_pin_pool.shrink_to_fit();
+        }
+        boa_mir::lower::clear_thread_caches();
+    }
 }
 
 /// Returns an immutable reference to the concrete [`BoaJitState`] installed on `context.vm`.

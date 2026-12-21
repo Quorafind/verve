@@ -27,6 +27,10 @@ const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 /// once idle in the background for this duration.
 pub(super) const HIBERNATE_DELAY: Duration = Duration::from_secs(6);
 
+/// Maximum duration a hidden tab may defer hibernation while long-tail subresources or background
+/// requests keep `Document::is_loading()` true.
+const HIBERNATE_LOADING_CAP: Duration = Duration::from_secs(20);
+
 /// Maximum duration to hold back paint while render-blocking `<head>` stylesheets load (or the
 /// document is still being read: `Document::holds_paint`), preventing FOUC while guaranteeing
 /// prompt progress when a third-party stylesheet server stalls.
@@ -59,15 +63,18 @@ impl WebPageGuest {
     /// once hibernated, again when a script has laid it out since (by reading geometry) and the
     /// layout has then gone unused for as long. `None` when there is nothing to release.
     pub(super) fn hibernate_due(&self) -> Option<Duration> {
-        if !self.document.is_hidden() || self.document.is_loading() {
+        if !self.document.is_hidden() {
             return None;
         }
+        let delay = if self.document.is_loading() {
+            HIBERNATE_LOADING_CAP
+        } else {
+            HIBERNATE_DELAY
+        };
         let hidden = self
             .lifecycle
             .hidden_since
-            .map_or(HIBERNATE_DELAY, |since| {
-                HIBERNATE_DELAY.saturating_sub(since.elapsed())
-            });
+            .map_or(delay, |since| delay.saturating_sub(since.elapsed()));
         if !self.lifecycle.hibernated {
             return Some(hidden);
         }
@@ -174,6 +181,18 @@ impl WebPageGuest {
         } else if self.images.pending() > 0 || self.images.release_due() {
             self.images.poll_decoded();
         }
+    }
+
+    fn sync_published_videos(&mut self) -> bool {
+        if self.media.direct_video {
+            return false;
+        }
+        let latest_videos = self.media.backend.snapshot_frames();
+        let changed = !self.media.published_videos.same_seqs(&latest_videos);
+        if changed {
+            self.media.published_videos = Arc::new(latest_videos);
+        }
+        changed
     }
 }
 
@@ -304,11 +323,7 @@ impl Guest for WebPageGuest {
             );
         }
         let (list, moved) = self.images.animate(&list, Instant::now());
-        let latest_videos = self.media.backend.snapshot_frames();
-        let new_videos = !self.media.published_videos.same_seqs(&latest_videos);
-        if new_videos {
-            self.media.published_videos = Arc::new(latest_videos);
-        }
+        let new_videos = self.sync_published_videos();
         let open_select = self.document.take_open_select();
         let gliding = self.layout.gliding();
         let wants_frame = self.document.wants_frame() || !gliding.is_empty();

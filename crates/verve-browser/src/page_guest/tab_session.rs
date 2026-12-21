@@ -1,12 +1,12 @@
 //! Per-tab navigation session (`TabSession`) and isolate lifecycle controller.
 
 use std::cell::Cell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use verve::isolate::{Isolate, Options as IsolateOptions};
 use verve_layout::TextMeasurer;
-use verve_page::{PageInput, PageView};
+use verve_page::{LiveVideoFrames, PageInput, PageView, VideoFrameTable};
 
 use super::{PageConfig, TabAction, TabEvent, WebPageGuest};
 use crate::cookies::BrowserCookies;
@@ -30,6 +30,9 @@ pub struct TabSession {
     remote_fonts: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
     isolate: Option<Isolate<WebPageGuest>>,
+    /// Direct UI-thread video frame channel populated when the active media backend supports it.
+    live_videos: Arc<Mutex<Option<Arc<LiveVideoFrames>>>>,
+    last_live_video_rev: u64,
     /// The page was let go in the background ([`TabSession::discard`]); showing the tab loads
     /// its current history entry again.
     discarded: bool,
@@ -70,6 +73,8 @@ impl TabSession {
             remote_fonts: init.remote_fonts,
             wake: init.wake,
             isolate: None,
+            live_videos: Arc::new(Mutex::new(None)),
+            last_live_video_rev: 0,
             discarded: false,
             typed: Cell::new(false),
             keep_alive: false,
@@ -204,6 +209,8 @@ impl TabSession {
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
+        self.live_videos = Arc::new(Mutex::new(None));
+        self.last_live_video_rev = 0;
         self.discarded = true;
         self.loading = false;
         true
@@ -214,7 +221,34 @@ impl TabSession {
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
+        self.live_videos = Arc::new(Mutex::new(None));
+        self.last_live_video_rev = 0;
         self.loading = false;
+    }
+
+    /// Returns whether the active tab has a direct UI-thread video frame channel.
+    pub fn has_live_videos(&self) -> bool {
+        self.live_videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Pulls a fresh [`VideoFrameTable`] directly from the media backend when its revision changed.
+    pub fn poll_live_videos(&mut self) -> Option<Arc<VideoFrameTable>> {
+        let live = self
+            .live_videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        live.snapshot_if_changed(&mut self.last_live_video_rev)
+            .map(Arc::new)
+    }
+
+    /// Forces the next [`Self::poll_live_videos`] call to re-emit the current video frame table
+    /// (for example after a background tab released its GPU surface and returned to foreground).
+    pub fn reset_live_video_cursor(&mut self) {
+        self.last_live_video_rev = u64::MAX;
     }
 
     /// Whether the tab's page was discarded and has not been loaded again yet.
@@ -385,6 +419,9 @@ impl TabSession {
         {
             self.history.update_title(fallback_title(&url));
         }
+        let live_videos = Arc::new(Mutex::new(None));
+        self.live_videos = Arc::clone(&live_videos);
+        self.last_live_video_rev = 0;
         let config = PageConfig {
             viewport: (self.viewport.0, self.viewport.1),
             scale: self.viewport.2,
@@ -393,6 +430,8 @@ impl TabSession {
             measurer: Arc::clone(&self.measurer),
             cookies: self.cookies.clone(),
             remote_fonts: self.remote_fonts,
+            frame_waker: Some(Arc::clone(&self.wake)),
+            live_videos: Some(live_videos),
         };
         let wake = Arc::clone(&self.wake);
         let options = IsolateOptions {
