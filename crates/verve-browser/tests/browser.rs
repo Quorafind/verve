@@ -4,6 +4,8 @@
 
 #[path = "browser/discard_history.rs"]
 mod discard_history;
+#[path = "browser/remote_fonts.rs"]
+mod remote_fonts;
 #[path = "browser/sandbox.rs"]
 mod sandbox;
 #[path = "browser/tabs_lifecycle.rs"]

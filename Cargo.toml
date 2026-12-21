@@ -31,12 +31,11 @@ members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates
 exclude = ["boa", "patches/taffy"]
 
 [workspace.dependencies]
-# GPUI is Rebon's fork of Zed's, at the revision Rebon itself locks (rebon/app/Cargo.toml,
-# `[patch."https://github.com/zed-industries/zed"]`): one copy of the patches both projects
-# carry. P30 moves this revision when it patches `TextSystem::layout_line` and
-# `Window::with_element_opacity` for the renderer's text shaping.
-gpui = { git = "https://github.com/Quorafind/zed-c", rev = "3672759c89d2ce53c9e691cbdc8a825894bb642c", version = "=0.2.2" }
-gpui_platform = { git = "https://github.com/Quorafind/zed-c", rev = "3672759c89d2ce53c9e691cbdc8a825894bb642c", features = ["font-kit"] }
+# GPUI is Verve's fork of Zed's standalone `zed-industries/gpui` repository (0.3.0), carrying
+# Rust 1.95 compatibility, Windows D3D11 off-thread shader warm-up / internal driver thread
+# tuning, scoped unloadable custom font batches, and public `WindowTextSystem::finish_frame`.
+gpui = { git = "https://github.com/Quorafind/gpui", rev = "156ab9d44f90f732703f4a99cee0c07a3ac12875", version = "=0.3.0" }
+gpui_platform = { git = "https://github.com/Quorafind/gpui", rev = "156ab9d44f90f732703f4a99cee0c07a3ac12875", features = ["font-kit", "wayland", "x11"] }
 # Image decoding and encoding, once for `verve-dom` (`<img>`, canvas) and `verve-electron` (`nativeImage`): the
 # codecs the browser needs and no more.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }

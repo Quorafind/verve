@@ -5,11 +5,9 @@
 //! `Window::paint_glyph` as it is. Nothing in here needs the main thread. Resolving a family list
 //! and shaping a run are cached, because layout asks again for the same ones after every change.
 //!
-//! `WindowTextSystem` keeps a cache of the lines it laid out that its owner clears once a frame
-//! (`finish_frame`, which is `pub(crate)` in GPUI). Nobody does that for the one kept here, so it
-//! is made anew, when a layout ends, once it has shaped [`SHAPED_BUDGET`] bytes: the runs layout keeps are in the
-//! measurer's own cache and are not lost. Once GPUI makes `WindowTextSystem::finish_frame`
-//! public, call it from `TextMeasurer::finish_layout` instead of replacing the system.
+//! `WindowTextSystem` keeps a cache of the lines it laid out; `TextMeasurer::finish_layout` calls
+//! `WindowTextSystem::finish_frame` after each layout pass so unused entries are evicted promptly
+//! without rebuilding the shaper.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::{
-    Font, FontFallbacks, FontId, FontStyle, FontWeight, Hsla, TextRun, TextSystem,
+    CustomFontBatch, Font, FontFallbacks, FontId, FontStyle, FontWeight, Hsla, TextRun, TextSystem,
     WindowTextSystem, px,
 };
 use verve_layout::{
@@ -28,8 +26,6 @@ use verve_layout::{
 
 use crate::font_name;
 
-/// How many bytes of text and glyphs the shaping system shapes before it is replaced.
-const SHAPED_BUDGET: usize = 4 << 20;
 /// How many bytes of text and glyphs the kept runs hold before the cache starts over.
 const RUNS_BUDGET: usize = 8 << 20;
 /// How many font sizes are kept measured before the cache starts over.
@@ -56,11 +52,11 @@ const LINE_GAPS: &[(&str, f32)] = &[
 /// declare is not one it sees. Which of a family's faces text takes is CSS's font matching
 /// ([`verve_layout::fonts::matching`]) over what the faces' descriptors say, and a face with a
 /// `unicode-range` draws only those characters. What is shared is the text system and what is
-/// derived from it (which fonts a stack resolves to, shaped runs). The fonts' bytes are another
-/// matter: `TextSystem::add_fonts` is global and cannot be undone, so a face stays in the app's
-/// collection once any page has declared it. It goes in under a family name of its own
-/// (`verve-face-…`, see [`font_name::renamed`]): no installed family is shadowed by it, and two
-/// faces with the same name inside are two fonts.
+/// derived from it (which fonts a stack resolves to, shaped runs). Page-scoped faces go into the
+/// text system via [`TextSystem::add_fonts_scoped`] under a family name of their own
+/// (`verve-face-…`, see [`font_name::renamed`]) and are reference-counted across live pages: when
+/// the last page referencing a face is dropped (or replaces it), [`TextSystem::remove_fonts`]
+/// unloads its backing font data and evicts the derived caches.
 pub struct GpuiMeasurer {
     core: Arc<Core>,
     page: Mutex<Page>,
@@ -69,13 +65,15 @@ pub struct GpuiMeasurer {
 /// What the pages share.
 struct Core {
     system: Arc<TextSystem>,
-    /// Bumped whenever fonts are added to the system, checked lock-free on `resolve` hits.
+    /// Bumped whenever fonts are added to or removed from the system, checked lock-free on
+    /// `resolve` hits.
     generation: AtomicU64,
     inner: Mutex<Inner>,
 }
 
-/// A face the page registered: what it is for, and the GPUI font that draws it.
+/// A face the page registered: its content hash, CSS descriptors, and the GPUI font that draws it.
 struct Face {
+    hash: u64,
     descriptors: FaceDescriptors,
     font: Added,
 }
@@ -89,6 +87,15 @@ struct Added {
     /// Whether the family is the font's alone (renamed): then the system is asked for the weight
     /// text wants, which picks a variable font's instance and finds no other font.
     alone: bool,
+}
+
+/// Reference-counted entry in [`Inner::added`].
+struct AddedEntry {
+    font: Added,
+    /// `Some` for page-scoped `@font-face` fonts unloadable when `refcount` reaches 0;
+    /// `None` for permanent fonts installed via [`GpuiMeasurer::install_font`].
+    batch: Option<CustomFontBatch>,
+    refcount: usize,
 }
 
 /// One font of a resolved stack, in the order they are tried.
@@ -126,6 +133,8 @@ struct Page {
     /// The faces of `@font-face`/`FontFace`, by the family the page calls them, in lower case,
     /// in the order they came.
     faces: HashMap<String, Vec<Face>>,
+    /// Content hashes of scoped custom fonts currently referenced by this page.
+    owned_hashes: HashSet<u64>,
     /// What this page's family lists resolved to, as of `generation`.
     resolved: HashMap<ResolveKey, FontKey>,
     generation: u64,
@@ -229,7 +238,7 @@ struct Inner {
     #[cfg(windows)]
     system_fonts: Option<Option<crate::dwrite_fonts::SystemFontSet>>,
     /// The fonts added to the system, by a hash of their bytes.
-    added: HashMap<u64, Added>,
+    added: HashMap<u64, AddedEntry>,
     /// What stacks of fonts the system was asked for resolved to.
     resolved: HashMap<Vec<Candidate>, FontKey>,
     /// Next high-32-bit variant tag for a `primary_id` when multiple fallback chains share it.
@@ -425,38 +434,69 @@ impl GpuiMeasurer {
 
     /// Registers the bytes of a face the page declared, as the page's `family`, for what its
     /// descriptors say. A face with the same descriptors as one before takes its place. Bytes the
-    /// system already has are not added again.
+    /// system already has are not added again; their page reference count is incremented instead.
     fn register(&self, family: &str, face: &FaceDescriptors, bytes: &[u8]) -> bool {
         let mut page = self.page();
         let mut inner = self.lock();
         let hash = hash_of(bytes);
-        let font = match inner.added.get(&hash) {
-            Some(added) => added.clone(),
+        let font = match inner.added.get_mut(&hash) {
+            Some(entry) => {
+                if entry.batch.is_some() && page.owned_hashes.insert(hash) {
+                    entry.refcount += 1;
+                }
+                entry.font.clone()
+            }
             None => match self.add_to_system(&mut inner, hash, bytes) {
-                Some(added) => added,
+                Some(added) => {
+                    page.owned_hashes.insert(hash);
+                    added
+                }
                 // The face stays as it was: a working face is not replaced by a font nothing has.
                 None => return false,
             },
         };
-        let entry = page.faces.entry(family.to_lowercase()).or_default();
-        entry.retain(|known| known.descriptors != *face);
-        entry.push(Face {
-            descriptors: face.clone(),
-            font,
-        });
+        let mut replaced_hashes = Vec::new();
+        {
+            let entry = page.faces.entry(family.to_lowercase()).or_default();
+            entry.retain(|known| {
+                if known.descriptors == *face {
+                    if known.hash != hash {
+                        replaced_hashes.push(known.hash);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            entry.push(Face {
+                hash,
+                descriptors: face.clone(),
+                font,
+            });
+        }
+        for old_hash in replaced_hashes {
+            let still_used = page
+                .faces
+                .values()
+                .any(|faces| faces.iter().any(|f| f.hash == old_hash));
+            if !still_used && page.owned_hashes.remove(&old_hash) {
+                self.release_hash_locked(&mut inner, old_hash);
+            }
+        }
         page.resolved.clear();
         true
     }
 
-    /// Adds a page's face to the system under a family of its own; a font whose names cannot be
-    /// rewritten (a collection) goes in under the first of its own names the system resolves.
+    /// Adds a page's face to the system under a family of its own via scoped font loading; a font
+    /// whose names cannot be rewritten (a collection) goes in under the first of its own names
+    /// the system resolves.
     fn add_to_system(&self, inner: &mut Inner, hash: u64, bytes: &[u8]) -> Option<Added> {
         let system = &self.core.system;
         let (weight, italic) = font_name::own_style(bytes);
         let own = format!("verve-face-{hash:016x}");
-        let (family, alone) = match font_name::renamed(bytes, &own) {
+        let (family, alone, batch) = match font_name::renamed(bytes, &own) {
             Some(renamed) => {
-                Self::add_fonts(system, &self.core.generation, inner, renamed)?;
+                let batch = Self::add_fonts_scoped(system, &self.core.generation, inner, renamed)?;
                 let family = if inner.is_installed_in_gpui(system, &own) {
                     own
                 } else {
@@ -464,23 +504,32 @@ impl GpuiMeasurer {
                     // size) is families of instances to DirectWrite, the axis in their names
                     // ("verve-face-… Text"): the first it lists.
                     let prefix = format!("{own} ");
-                    system.all_font_names().into_iter().find(|name| {
+                    let Some(found) = system.all_font_names().into_iter().find(|name| {
                         name.starts_with(&prefix) && inner.is_installed_in_gpui(system, name)
-                    })?
+                    }) else {
+                        let _ = system.remove_fonts(batch);
+                        return None;
+                    };
+                    found
                 };
-                (family, true)
+                (family, true, batch)
             }
             None => {
                 let names = font_name::family_names(bytes);
                 if names.is_empty() {
                     return None;
                 }
-                Self::add_fonts(system, &self.core.generation, inner, bytes.to_vec())?;
-                let found = names
+                let batch =
+                    Self::add_fonts_scoped(system, &self.core.generation, inner, bytes.to_vec())?;
+                let Some(found) = names
                     .into_iter()
-                    .find(|name| inner.is_installed_in_gpui(system, name))?;
+                    .find(|name| inner.is_installed_in_gpui(system, name))
+                else {
+                    let _ = system.remove_fonts(batch);
+                    return None;
+                };
                 inner.added_names.insert(found.to_lowercase());
-                (found, false)
+                (found, false, batch)
             }
         };
         let added = Added {
@@ -489,18 +538,42 @@ impl GpuiMeasurer {
             italic,
             alone,
         };
-        inner.added.insert(hash, added.clone());
+        inner.added.insert(
+            hash,
+            AddedEntry {
+                font: added.clone(),
+                batch: Some(batch),
+                refcount: 1,
+            },
+        );
         Some(added)
     }
 
-    /// Hands `bytes` to the system, and forgets what may resolve otherwise now.
-    fn add_fonts(
+    /// Hands `bytes` to the system as an unloadable batch, and forgets stale resolution caches.
+    fn add_fonts_scoped(
+        system: &TextSystem,
+        generation: &AtomicU64,
+        inner: &mut Inner,
+        bytes: Vec<u8>,
+    ) -> Option<CustomFontBatch> {
+        let batch = system.add_fonts_scoped(vec![Cow::Owned(bytes)]).ok()?;
+        Self::on_system_fonts_changed(generation, inner);
+        Some(batch)
+    }
+
+    /// Hands `bytes` to the system permanently, and forgets stale resolution caches.
+    fn add_fonts_permanent(
         system: &TextSystem,
         generation: &AtomicU64,
         inner: &mut Inner,
         bytes: Vec<u8>,
     ) -> Option<()> {
         system.add_fonts(vec![Cow::Owned(bytes)]).ok()?;
+        Self::on_system_fonts_changed(generation, inner);
+        Some(())
+    }
+
+    fn on_system_fonts_changed(generation: &AtomicU64, inner: &mut Inner) {
         // Names that did not resolve may now, and what resolved to a fallback may not.
         // Already-installed system families remain installed; only drop negative probes.
         generation.fetch_add(1, Ordering::Release);
@@ -509,7 +582,55 @@ impl GpuiMeasurer {
         inner.resolved.clear();
         inner.metrics.clear();
         inner.metrics_order.clear();
-        Some(())
+    }
+
+    /// Decrements the reference count for a scoped custom font `hash`, unloading its batch from
+    /// GPUI and evicting derived caches when the last referencing page releases it.
+    fn release_hash_locked(&self, inner: &mut Inner, hash: u64) {
+        let should_unload = match inner.added.get_mut(&hash) {
+            Some(entry) if entry.batch.is_some() => {
+                entry.refcount = entry.refcount.saturating_sub(1);
+                entry.refcount == 0
+            }
+            _ => false,
+        };
+        if !should_unload {
+            return;
+        }
+        let Some(entry) = inner.added.remove(&hash) else {
+            return;
+        };
+        let Some(batch) = entry.batch else {
+            return;
+        };
+        let removed_ids = self.core.system.remove_fonts(batch).unwrap_or_default();
+        self.core.generation.fetch_add(1, Ordering::Release);
+
+        let family = &entry.font.family;
+        let family_lower = family.to_lowercase();
+        if !entry.font.alone {
+            let still_added = inner
+                .added
+                .values()
+                .any(|other| !other.font.alone && other.font.family.eq_ignore_ascii_case(family));
+            if !still_added {
+                inner.added_names.remove(&family_lower);
+            }
+        }
+        inner.installed.remove(&family_lower);
+        if entry.font.alone {
+            let own = format!("verve-face-{hash:016x}");
+            let prefix = format!("{own} ");
+            inner
+                .installed
+                .retain(|name, _| name != &own && !name.starts_with(&prefix));
+        }
+        inner.missing_font = None;
+        inner.resolved.clear();
+        evict_unloaded_font_caches(inner, family, &removed_ids);
+        // Evict previous- and current-frame entries in `WindowTextSystem`'s line cache.
+        inner.shaper.finish_frame();
+        inner.shaper.finish_frame();
     }
 
     /// Installs the font in `bytes` for every page under the family names it gives itself, as if
@@ -519,12 +640,17 @@ impl GpuiMeasurer {
         let system = &self.core.system;
         let mut inner = self.lock();
         let hash = hash_of(bytes);
-        if inner.added.contains_key(&hash) {
+        if inner
+            .added
+            .get(&hash)
+            .is_some_and(|entry| entry.batch.is_none())
+        {
             return true;
         }
         let names = font_name::family_names(bytes);
         if names.is_empty()
-            || Self::add_fonts(system, &self.core.generation, &mut inner, bytes.to_vec()).is_none()
+            || Self::add_fonts_permanent(system, &self.core.generation, &mut inner, bytes.to_vec())
+                .is_none()
         {
             return false;
         }
@@ -538,14 +664,36 @@ impl GpuiMeasurer {
         let (weight, italic) = font_name::own_style(bytes);
         inner.added.insert(
             hash,
-            Added {
-                family: own,
-                weight,
-                italic,
-                alone: false,
+            AddedEntry {
+                font: Added {
+                    family: own,
+                    weight,
+                    italic,
+                    alone: false,
+                },
+                batch: None,
+                refcount: 0,
             },
         );
         true
+    }
+}
+
+impl Drop for GpuiMeasurer {
+    fn drop(&mut self) {
+        let hashes: Vec<u64> = {
+            let mut page = self.page();
+            if page.owned_hashes.is_empty() {
+                return;
+            }
+            page.faces.clear();
+            page.resolved.clear();
+            page.owned_hashes.drain().collect()
+        };
+        let mut inner = self.lock();
+        for hash in hashes {
+            self.release_hash_locked(&mut inner, hash);
+        }
     }
 }
 
@@ -665,7 +813,6 @@ fn text_run(len: usize, font: Font) -> TextRun {
         font,
         color: Hsla::default(),
         background_color: None,
-        background_radius: None,
         underline: None,
         strikethrough: None,
     }
@@ -869,6 +1016,7 @@ impl TextMeasurer for GpuiMeasurer {
         metrics
     }
 
+    #[allow(clippy::too_many_lines)]
     fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun> {
         let mut inner = self.lock();
         let at = (font, size.to_bits());
@@ -980,10 +1128,8 @@ impl TextMeasurer for GpuiMeasurer {
     fn finish_layout(&self) {
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::LayoutFinished);
         let mut inner = self.lock();
-        if inner.shaped_bytes >= SHAPED_BUDGET {
-            inner.shaper = WindowTextSystem::new(Arc::clone(&self.core.system));
-            inner.shaped_bytes = 0;
-        }
+        inner.shaper.finish_frame();
+        inner.shaped_bytes = 0;
     }
 
     fn add_face(&self, family: &str, face: &FaceDescriptors, bytes: Arc<[u8]>) -> bool {
@@ -991,84 +1137,55 @@ impl TextMeasurer for GpuiMeasurer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn evict_unloaded_font_caches(inner: &mut Inner, family: &str, removed_ids: &[FontId]) {
+    let removed_set: HashSet<FontId> = removed_ids.iter().copied().collect();
+    let dead_keys: HashSet<FontKey> = inner
+        .fonts
+        .iter()
+        .filter_map(|(&key, resolved)| {
+            let uses_removed_id = removed_set.contains(&resolved.primary_id)
+                || resolved
+                    .fallbacks_id
+                    .is_some_and(|id| removed_set.contains(&id));
+            let uses_removed_family = resolved.base.family.eq_ignore_ascii_case(family)
+                || resolved
+                    .fallbacks
+                    .iter()
+                    .any(|fb| fb.eq_ignore_ascii_case(family))
+                || resolved.ranged.as_ref().is_some_and(|(stack, _)| {
+                    stack
+                        .iter()
+                        .any(|cand| cand.family.eq_ignore_ascii_case(family))
+                });
+            (uses_removed_id || uses_removed_family).then_some(key)
+        })
+        .collect();
 
-    #[test]
-    fn alloc_font_key_separates_fallback_variants_while_preserving_font_id() {
-        let mut variants = HashMap::new();
-        let primary = FontId(42);
-        let first = alloc_font_key(&mut variants, primary);
-        let second = alloc_font_key(&mut variants, primary);
-        assert_eq!(first, FontKey(42));
-        assert_ne!(first, second);
-        assert_eq!(GpuiMeasurer::font_id(first), primary);
-        assert_eq!(GpuiMeasurer::font_id(second), primary);
+    if !dead_keys.is_empty() {
+        inner.fonts.retain(|key, _| !dead_keys.contains(key));
+        inner.metrics.retain(|(key, _), _| !dead_keys.contains(key));
+        inner
+            .metrics_order
+            .retain(|(key, _)| !dead_keys.contains(key));
+        inner.runs.retain(|(key, _), _| !dead_keys.contains(key));
+        inner.run_order.retain(|((key, _), _, cost)| {
+            if dead_keys.contains(key) {
+                inner.run_bytes = inner.run_bytes.saturating_sub(*cost);
+                false
+            } else {
+                true
+            }
+        });
     }
-
-    #[test]
-    fn resolve_lookup_matches_owned_key_without_cloning() {
-        let mut map = HashMap::new();
-        let families = vec!["Segoe UI".to_owned(), "Microsoft YaHei UI".to_owned()];
-        map.insert(
-            ResolveKey {
-                families: families.clone(),
-                request: FontRequest::default().bits(),
-            },
-            FontKey(7),
-        );
-        let probe = ResolveLookup {
-            families: &families,
-            request: FontRequest::default().bits(),
-        };
-        assert_eq!(map.get(&probe as &dyn ResolveKeyRef), Some(&FontKey(7)));
-        let miss = ResolveLookup {
-            families: &families,
-            request: FontRequest::weight(700.).bits(),
-        };
-        assert_eq!(map.get(&miss as &dyn ResolveKeyRef), None);
-    }
-
-    #[test]
-    fn needs_fallback_detects_foreign_font_and_notdef_only() {
-        let primary = FontId(3);
-        let make = |runs: Vec<gpui::ShapedRun>| gpui::LineLayout {
-            runs,
-            ..Default::default()
-        };
-        let ok = make(vec![gpui::ShapedRun {
-            font_id: primary,
-            glyphs: vec![gpui::ShapedGlyph {
-                id: gpui::GlyphId(10),
-                position: gpui::Point::default(),
-                index: 0,
-                is_emoji: false,
-            }],
-        }]);
-        assert!(!needs_fallback(&ok, primary));
-        assert!(!needs_fallback(&make(vec![]), primary));
-
-        let foreign = make(vec![gpui::ShapedRun {
-            font_id: FontId(9),
-            glyphs: vec![gpui::ShapedGlyph {
-                id: gpui::GlyphId(10),
-                position: gpui::Point::default(),
-                index: 0,
-                is_emoji: false,
-            }],
-        }]);
-        assert!(needs_fallback(&foreign, primary));
-
-        let notdef = make(vec![gpui::ShapedRun {
-            font_id: primary,
-            glyphs: vec![gpui::ShapedGlyph {
-                id: gpui::GlyphId(0),
-                position: gpui::Point::default(),
-                index: 0,
-                is_emoji: false,
-            }],
-        }]);
-        assert!(needs_fallback(&notdef, primary));
+    if !removed_ids.is_empty() {
+        for id in removed_ids {
+            inner.primary_variants.remove(id);
+            inner.recorded_fallbacks.remove(id);
+        }
+        crate::glyph_raster::unregister_fallback_hints(removed_ids);
     }
 }
+
+#[cfg(test)]
+#[path = "text_measurer_tests.rs"]
+mod tests;

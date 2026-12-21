@@ -193,7 +193,7 @@ fn run_inner(
         cx.spawn(async move |cx| {
             let mut cx = cx.clone();
             while woken.recv().await.is_ok() {
-                shell.process(&mut cx);
+                shell.process(&mut cx).await;
             }
         })
         .detach();

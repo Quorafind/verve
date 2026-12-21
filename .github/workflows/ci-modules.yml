@@ -309,7 +309,7 @@ jobs:
       - name: GPUI system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers pkg-config
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libvulkan1 mesa-vulkan-drivers pkg-config
       - uses: dtolnay/rust-toolchain@1.95
       - run: bash scripts/test.sh webview
 
@@ -323,7 +323,7 @@ jobs:
       - name: GPUI system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers pkg-config
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libvulkan1 mesa-vulkan-drivers pkg-config
       - uses: dtolnay/rust-toolchain@1.95
       - run: bash scripts/test.sh browser
 

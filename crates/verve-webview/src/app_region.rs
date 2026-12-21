@@ -125,7 +125,7 @@ pub(crate) fn layer(regions: &[AppRegion], hole: Option<Rect>) -> impl IntoEleme
         },
         move |_, hitboxes, window, _| {
             for hitbox in &hitboxes {
-                window.insert_window_control_hitbox(WindowControlArea::Drag, hitbox.clone());
+                window.insert_window_control_hitbox(WindowControlArea::Drag, hitbox.id);
             }
             move_by_mouse(hitboxes, window);
         },

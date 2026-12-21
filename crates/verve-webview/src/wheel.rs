@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{Pixels, Point, ScrollWheelEvent, Window, px};
+use gpui::{Pixels, Point, ScrollEvent, Window, px};
 use verve_dom::Pointer;
 use verve_page::PageInput as ToRendererInput;
 
@@ -32,7 +32,7 @@ const LINE: f32 = if cfg!(target_os = "macos") {
 /// far the content moves and the page's is how far the view does. GPUI's Windows backend has
 /// already turned a Shift-wheel into a horizontal one, which is turned back: the page hears
 /// `deltaY` and the shift key.
-pub(crate) fn page_delta(event: &ScrollWheelEvent) -> [f32; 2] {
+pub(crate) fn page_delta(event: &ScrollEvent) -> [f32; 2] {
     let moved = event.delta.pixel_delta(px(LINE));
     let (x, y) = (-f32::from(moved.x), -f32::from(moved.y));
     let lines = matches!(event.delta, gpui::ScrollDelta::Lines(_));
@@ -54,7 +54,7 @@ pub(crate) fn scroll_by(shift: bool, [dx, dy]: [f32; 2]) -> [f32; 2] {
 
 /// The wheel input for `event` over `target`, with the position in the page.
 pub(crate) fn wheel_input(
-    event: &ScrollWheelEvent,
+    event: &ScrollEvent,
     origin: Point<Pixels>,
     target: Option<verve_dom::NodeId>,
     smooth: Option<std::time::Instant>,
@@ -78,7 +78,7 @@ pub(crate) fn wheel_input(
 /// The wheel turned over the page, whose top left corner is at `origin` in the window.
 pub(crate) fn turned(
     state: &Rc<RefCell<DomState>>,
-    event: &ScrollWheelEvent,
+    event: &ScrollEvent,
     origin: Point<Pixels>,
     window: &mut Window,
 ) {
@@ -144,8 +144,8 @@ mod tests {
 
     use super::*;
 
-    fn event(delta: ScrollDelta, shift: bool) -> ScrollWheelEvent {
-        ScrollWheelEvent {
+    fn event(delta: ScrollDelta, shift: bool) -> ScrollEvent {
+        ScrollEvent {
             position: point(px(30.), px(40.)),
             delta,
             modifiers: gpui::Modifiers {
@@ -153,6 +153,7 @@ mod tests {
                 ..gpui::Modifiers::default()
             },
             touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         }
     }
 

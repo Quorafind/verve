@@ -167,7 +167,7 @@ impl Shell {
 
     /// Does what the main process asked since the last wake, hands each window what its page
     /// published, and ends the app when the main process says it is ending.
-    pub fn process(&mut self, cx: &mut AsyncApp) {
+    pub async fn process(&mut self, cx: &mut AsyncApp) {
         let _timed =
             verve_webview::frame_stats::Timer::start(verve_webview::frame_stats::Busy::Pump);
         let items = self.messages.take();
@@ -175,7 +175,7 @@ impl Shell {
         verve_electron::memtrace::SHELL_ITEMS.fetch_add(items.len() as u64, order);
         verve_electron::memtrace::SHELL_PROCESSES.fetch_add(1, order);
         for item in items {
-            self.apply(item, cx);
+            self.apply(item, cx).await;
         }
         self.draw(cx);
         self.inspectors.pump(cx);
@@ -191,9 +191,9 @@ impl Shell {
         }
     }
 
-    fn apply(&mut self, item: Item, cx: &mut AsyncApp) {
+    async fn apply(&mut self, item: Item, cx: &mut AsyncApp) {
         match item {
-            Item::Msg(msg) => self.message(msg, cx),
+            Item::Msg(msg) => self.message(msg, cx).await,
             Item::Theme(dark) => self.theme(dark),
             // The system destroyed it: letting go of what it held (a modal block) and of GPUI's
             // window is `destroy`'s, and saying `Closed` again is a no-op.
@@ -244,13 +244,13 @@ impl Shell {
         }
     }
 
-    fn message(&mut self, msg: ToShell, cx: &mut AsyncApp) {
+    async fn message(&mut self, msg: ToShell, cx: &mut AsyncApp) {
         match msg {
             ToShell::CreateWindow {
                 window,
                 contents,
                 options,
-            } => self.create(window, contents, &options, cx),
+            } => self.create(window, contents, &options, cx).await,
             ToShell::Window { window, op } => self.window_op(window, op, cx),
             ToShell::Menu(op) => self.native.op(&op, &self.windows, &self.hub),
             ToShell::ErrorBox { title, content } => {
@@ -278,7 +278,9 @@ impl Shell {
                 contents,
                 open: true,
             } => {
-                self.inspectors.open(contents, &self.hub, &self.inbox, cx);
+                self.inspectors
+                    .open(contents, &self.hub, &self.inbox, cx)
+                    .await;
             }
             ToShell::Inspector {
                 contents,
@@ -347,7 +349,7 @@ impl Shell {
         self.hub.input(contents, input);
     }
 
-    fn create(
+    async fn create(
         &mut self,
         id: WindowId,
         contents: verve_electron::ids::ContentsId,
@@ -364,7 +366,10 @@ impl Shell {
             options,
             owner,
         };
-        let opened = window::primary(cx).and_then(|display| window::open(opening, &display, cx));
+        let opened = match window::primary(cx) {
+            Some(display) => window::open(opening, &display, cx).await,
+            None => None,
+        };
         match opened {
             Some(window) => {
                 // Pull any display list the renderer already published while the window/GPU was

@@ -10,9 +10,9 @@ use std::time::Instant;
 use gpui::{
     App, Background, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, Edges, Element,
     ElementId, ElementInputHandler, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, RenderImage, ScrollWheelEvent, StrikethroughStyle, Style, UnderlineStyle,
-    Window, linear_color_stop, linear_gradient, point, px, size,
+    InspectorElementId, LayoutId, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, RenderImage, ScrollEvent, StrikethroughStyle, Style, UnderlineStyle, Window,
+    linear_color_stop, linear_gradient, point, px, size,
 };
 use verve_dom::{NodeId, Rect};
 use verve_layout::{DecorationStyle, DisplayList, ImageKey, Rgba, VectorSpec, trace};
@@ -59,7 +59,7 @@ impl DomElement {
             }
         });
         let state = Rc::clone(&self.state);
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, _| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, _| {
             if phase.bubble() && bounds.contains(&event.position) {
                 wheel::turned(&state, event, origin, window);
             }
@@ -106,14 +106,6 @@ impl DomElement {
 impl DomElement {
     pub(crate) fn new(state: Rc<RefCell<DomState>>) -> Self {
         Self { state }
-    }
-}
-
-impl IntoElement for DomElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
     }
 }
 

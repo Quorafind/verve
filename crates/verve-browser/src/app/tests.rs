@@ -1,5 +1,6 @@
 use gpui::{
-    MouseButton, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px,
+    MouseButton, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, VisualTestContext, point,
+    px,
 };
 
 use super::*;
@@ -27,11 +28,12 @@ fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(in_page, None, gpui::Modifiers::default());
     cx.simulate_mouse_down(in_page, MouseButton::Left, gpui::Modifiers::default());
     cx.simulate_mouse_up(in_page, MouseButton::Left, gpui::Modifiers::default());
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: in_page,
         delta: ScrollDelta::Lines(point(0., -3.)),
         modifiers: gpui::Modifiers::default(),
         touch_phase: gpui::TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
 
     // 2. Typing while the page has focus routes through `DomView::on_keys`.

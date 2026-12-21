@@ -58,9 +58,9 @@ pub struct PageConfig {
     pub visible: bool,
     pub measurer: Arc<dyn TextMeasurer>,
     pub cookies: BrowserCookies,
-    /// Whether the page's `@font-face` fonts are loaded. Off in the browser: the faces go into
-    /// the process-wide text system, where another site could see them, until a page's fonts
-    /// can be let go with it. On for conformance runs (`verve-wpt --web-fonts`).
+    /// Whether the page's `@font-face` fonts are loaded into the shared text system. Enabled in
+    /// the interactive browser now that `GpuiMeasurer` registers page-scoped fonts under isolated
+    /// names and unloads them via reference counting when the page navigates, hibernates, or closes.
     pub remote_fonts: bool,
 }
 

@@ -257,13 +257,14 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
             inactive_frame_interval: None,
             ..WindowOptions::default()
         };
-        let Ok(handle) = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| BrowserWindow::new(urls, measurer, cookies, wake_tx, window, cx))
-        }) else {
-            cx.quit();
-            return;
-        };
+        });
         cx.spawn(async move |cx| {
+            let Ok(handle) = open_task.await else {
+                cx.update(|cx| cx.quit());
+                return;
+            };
             let mut cx = cx.clone();
             while wake_rx.recv().await.is_ok() {
                 let ok = handle.update(&mut cx, |view, window, cx| {

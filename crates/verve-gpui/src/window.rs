@@ -171,7 +171,11 @@ pub(crate) fn gpui_options(options: &WindowOptions, bounds: Rect) -> GpuiOptions
 
 /// Opens the window `opening` asks for, hidden, gives it its frame, place and limits, then shows
 /// it as `options.show` says. `None` when the system would not make one.
-pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Option<Window> {
+pub(crate) async fn open(
+    opening: Opening<'_>,
+    display: &Display,
+    cx: &mut AsyncApp,
+) -> Option<Window> {
     let Opening {
         hub,
         inbox,
@@ -182,13 +186,15 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
     } = opening;
     let bounds = opening_bounds(options, display);
     let color = background(options);
-    let opened = cx.open_window(gpui_options(options, bounds), |_, cx| {
-        cx.new(|cx| {
-            let mut view = DomView::new(color);
-            view.attach(cx);
-            view
+    let opened = cx
+        .open_window(gpui_options(options, bounds), move |_, cx| {
+            cx.new(|cx| {
+                let mut view = DomView::new(color);
+                view.attach(cx);
+                view
+            })
         })
-    });
+        .await;
     verve_electron::trace::mark(verve_electron::trace::Point::WindowOpened);
     let handle = match opened {
         Ok(handle) => handle,

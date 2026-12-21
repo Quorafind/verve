@@ -106,7 +106,13 @@ impl Inspectors {
     }
 
     /// Opens the inspector window of page `contents`, with what the page last published.
-    pub fn open(&mut self, contents: ContentsId, hub: &Arc<Hub>, inbox: &Inbox, cx: &mut AsyncApp) {
+    pub async fn open(
+        &mut self,
+        contents: ContentsId,
+        hub: &Arc<Hub>,
+        inbox: &Inbox,
+        cx: &mut AsyncApp,
+    ) {
         if self.open.contains_key(&contents) {
             return;
         }
@@ -128,9 +134,11 @@ impl Inspectors {
             ..WindowOptions::default()
         };
         let (view_hub, view_inbox) = (Arc::clone(hub), inbox.clone());
-        let opened = cx.open_window(options, move |_, cx| {
-            cx.new(|cx| InspectorView::new(contents, view_hub, view_inbox, title, cx))
-        });
+        let opened = cx
+            .open_window(options, move |_, cx| {
+                cx.new(|cx| InspectorView::new(contents, view_hub, view_inbox, title, cx))
+            })
+            .await;
         let handle = match opened {
             Ok(handle) => handle,
             Err(error) => {

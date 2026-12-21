@@ -35,6 +35,14 @@ pub(crate) fn register_fallback_hint(font_id: FontId, hint: FallbackFontHint) {
     let _ = (font_id, hint);
 }
 
+/// Drops cached fallback shaping hints for unloaded [`FontId`]s.
+pub(crate) fn unregister_fallback_hints(font_ids: &[FontId]) {
+    #[cfg(windows)]
+    win::unregister_fallback_hints(font_ids);
+    #[cfg(not(windows))]
+    let _ = font_ids;
+}
+
 /// A single rasterized glyph as 8-bit coverage alpha, positioned relative to the baseline origin.
 pub(crate) struct GlyphBitmap {
     /// Horizontal offset from the glyph origin in device pixels.
@@ -145,6 +153,18 @@ mod win {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.entry(font_id).or_insert(hint);
+    }
+
+    pub(super) fn unregister_fallback_hints(font_ids: &[FontId]) {
+        if font_ids.is_empty() {
+            return;
+        }
+        let mut map = fallback_hints()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for font_id in font_ids {
+            map.remove(font_id);
+        }
     }
 
     fn lookup_fallback_hint(font_id: FontId) -> Option<FallbackFontHint> {
