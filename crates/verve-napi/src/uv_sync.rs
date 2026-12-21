@@ -284,7 +284,8 @@ mod platform_sync {
         }
         let add_sec = timeout / 1_000_000_000;
         let add_nsec = (timeout % 1_000_000_000) as i64;
-        let mut total_nsec = ts.tv_nsec as i64 + add_nsec;
+        #[allow(clippy::unnecessary_cast)]
+        let mut total_nsec = (ts.tv_nsec as i64) + add_nsec;
         let carry = (total_nsec / 1_000_000_000) as u64;
         total_nsec %= 1_000_000_000;
         let delta_sec =
