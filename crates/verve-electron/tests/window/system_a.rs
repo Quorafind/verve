@@ -507,27 +507,49 @@ fn shell_fails_as_electron_does_on_a_path_that_is_not_there_and_opens_nothing() 
 fn safe_storage_round_trips_in_the_profile_and_says_what_electron_says_of_bad_input() {
     let app = launch();
     assert!(app.run_until(|app| ask(app, "electron.app.isReady()") == true, TIMEOUT));
-    let got = ask(
-        &app,
-        "(() => { const { safeStorage } = electron; const cipher = safeStorage.encryptString('héllo ✓'); \
-         const message = (call) => { try { call(); } catch (e) { return e.message; } }; \
-         return { available: safeStorage.isEncryptionAvailable(), prefix: cipher.subarray(0, 3).toString(), length: cipher.length, \
-                  plain: safeStorage.decryptString(cipher), \
-                  garbage: message(() => safeStorage.decryptString(Buffer.from('plain text, not encrypted at all'))), \
-                  short: message(() => safeStorage.decryptString(Buffer.from('v10abc'))), \
-                  notBuffer: message(() => safeStorage.decryptString('x')) }; })()",
-    );
     let want = expected("safe-storage");
-    assert_eq!(got["available"], true);
-    assert_eq!(got["prefix"], "v10");
-    assert_eq!(got["length"], 3 + 12 + "héllo ✓".len() + 16);
-    assert_eq!(got["plain"], "héllo ✓");
-    assert_eq!(got["garbage"], want["decryptGarbage"]["message"]);
-    assert_eq!(
-        got["short"],
-        "Error while decrypting the ciphertext provided to safeStorage.decryptString."
-    );
-    assert_eq!(got["notBuffer"], want["decryptBad"]["message"]);
+    if cfg!(windows) {
+        let got = ask(
+            &app,
+            "(() => { const { safeStorage } = electron; const cipher = safeStorage.encryptString('héllo ✓'); \
+             const message = (call) => { try { call(); } catch (e) { return e.message; } }; \
+             return { available: safeStorage.isEncryptionAvailable(), prefix: cipher.subarray(0, 3).toString(), length: cipher.length, \
+                      plain: safeStorage.decryptString(cipher), \
+                      garbage: message(() => safeStorage.decryptString(Buffer.from('plain text, not encrypted at all'))), \
+                      short: message(() => safeStorage.decryptString(Buffer.from('v10abc'))), \
+                      notBuffer: message(() => safeStorage.decryptString('x')) }; })()",
+        );
+        assert_eq!(got["available"], true);
+        assert_eq!(got["prefix"], "v10");
+        assert_eq!(got["length"], 3 + 12 + "héllo ✓".len() + 16);
+        assert_eq!(got["plain"], "héllo ✓");
+        assert_eq!(got["garbage"], want["decryptGarbage"]["message"]);
+        assert_eq!(
+            got["short"],
+            "Error while decrypting the ciphertext provided to safeStorage.decryptString."
+        );
+        assert_eq!(got["notBuffer"], want["decryptBad"]["message"]);
+    } else {
+        let got = ask(
+            &app,
+            "(() => { const { safeStorage } = electron; \
+             const message = (call) => { try { call(); } catch (e) { return e.message; } }; \
+             return { available: safeStorage.isEncryptionAvailable(), \
+                      encrypt: message(() => safeStorage.encryptString('héllo ✓')), \
+                      decrypt: message(() => safeStorage.decryptString(Buffer.from('v10abc'))), \
+                      notBuffer: message(() => safeStorage.decryptString('x')) }; })()",
+        );
+        assert_eq!(got["available"], false);
+        assert_eq!(
+            got["encrypt"],
+            "Error while encrypting the text provided to safeStorage.encryptString. Encryption is not available."
+        );
+        assert_eq!(
+            got["decrypt"],
+            "Error while decrypting the ciphertext provided to safeStorage.decryptString. Decryption is not available."
+        );
+        assert_eq!(got["notBuffer"], want["decryptBad"]["message"]);
+    }
 }
 
 #[test]
@@ -596,7 +618,7 @@ fn power_blockers_start_and_stop_and_the_monitor_and_preferences_answer_electron
     assert_eq!(got["badThreshold"], pair(&want["power"]["badThreshold"]));
     assert_eq!(
         (&got["accent"], &got["window"]),
-        (&true.into(), &true.into())
+        (&cfg!(windows).into(), &true.into())
     );
     assert_eq!(got["badColor"], pair(&want["prefs"]["badColor"]));
     assert_eq!(

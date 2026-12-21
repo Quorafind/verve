@@ -870,14 +870,15 @@ fn modules_that_cannot_load_fail_as_in_node() {
         "ERR_DLOPEN_FAILED|Module did not self-register: '<path>'."
     );
     let too_new = load_error("too-new", TOO_NEW_C);
-    assert!(
+    let suffix = " requires Node-API version 11, but this version of Node.js only supports \
+                  version 10 add-ons.";
+    let too_new_ok = if cfg!(windows) {
         too_new.starts_with("undefined|file:///")
-            && too_new.ends_with(
-                "/broken.node requires Node-API version 11, but this version of Node.js only \
-                 supports version 10 add-ons."
-            ),
-        "{too_new}"
-    );
+            && too_new.ends_with(&format!("/broken.node{suffix}"))
+    } else {
+        too_new == format!("undefined|file://<path>{suffix}")
+    };
+    assert!(too_new_ok, "{too_new}");
 }
 
 /// The child side of [`run_child`]: a scenario that ends the process, or whose finalizers write
