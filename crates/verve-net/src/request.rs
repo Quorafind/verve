@@ -55,6 +55,7 @@ pub(crate) async fn run(
         Ok(()) => sink.end(),
         Err(failure) => sink.fail(&failure.code, failure.message),
     }
+    cache.purge_worker_thread();
 }
 
 /// Answers `request` from the cache, or from the network with what the cache wants of the answer:
@@ -144,7 +145,8 @@ async fn through_cache(
     read.ended
 }
 
-/// Answers the reader with a stored response, and with `extra` headers after its own.
+/// Answers the reader with a stored response incrementally (without duplicating the full body
+/// into an upfront queue of chunks), appending `extra` headers after its own.
 async fn serve(
     entry: &Entry,
     extra: Vec<(String, String)>,
@@ -154,11 +156,21 @@ async fn serve(
     let mut headers = entry.headers.clone();
     headers.extend(extra);
     sink.head(entry.status, entry.reason.clone(), headers);
-    let mut body = Body::new();
+    let mut free = PUSHED;
+    let mut credit = 0usize;
     for piece in entry.body.chunks(CHUNK) {
-        body.keep(piece.to_vec());
+        while credit == 0 && free == 0 {
+            pulls.recv().await.ok_or_else(Failure::stopped)?;
+            credit += 1;
+        }
+        if credit > 0 {
+            credit -= 1;
+        } else {
+            free = free.saturating_sub(piece.len());
+        }
+        sink.chunk(piece.to_vec());
     }
-    body.drain(sink, pulls).await
+    Ok(())
 }
 
 /// What the cache wants of a response from the network.
@@ -217,6 +229,7 @@ impl Keeping {
             received,
         };
         if let Some(limit) = self.limit
+            && !skip_streaming_record(&headers, limit)
             && rules::storable(&self.asked, status, &headers, times)
         {
             body.record = Some((Vec::new(), limit));
@@ -229,6 +242,22 @@ impl Keeping {
         }
         sink.head(status, reason, headers);
     }
+}
+
+/// Avoids buffering uncacheable oversized payloads (known via `Content-Length`) or streaming
+/// `video/*` / `audio/*` responses into an extra in-memory copy while reading the body.
+fn skip_streaming_record(headers: &[(String, String)], limit: usize) -> bool {
+    if let Some(len) =
+        rules::header(headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok())
+        && len > limit
+    {
+        return true;
+    }
+    rules::header(headers, "content-type").is_some_and(|ct| {
+        let ct = ct.trim();
+        ct.get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("video/") || p.eq_ignore_ascii_case("audio/"))
+    })
 }
 
 /// Why an attempt on a connection stopped.

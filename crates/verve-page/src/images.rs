@@ -38,6 +38,9 @@ const IDLE_BUDGET: usize = 2 << 20;
 /// Hard upper bound on all currently decoded bitmap pixels in one page, evicted LRU when exceeded.
 const ACTIVE_BUDGET: usize = 16 << 20;
 
+/// Idle timeout after which a decode worker returns unused thread-local allocator pages to the OS.
+const DECODE_IDLE_PURGE: Duration = Duration::from_millis(200);
+
 /// Upper bound on parallel decode workers per tab (bounded so multi-tab windows avoid thread bloat).
 const MAX_DECODE_WORKERS: usize = 4;
 
@@ -73,19 +76,34 @@ impl DecodePool {
         true
     }
 
-    fn pop(&self) -> Option<Job> {
+    fn pop(&self, dirty: &mut bool) -> Option<Job> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(job) = guard.jobs.pop_front() {
+                *dirty = true;
                 return Some(job);
             }
             if guard.closed {
                 return None;
             }
-            guard = self
-                .ready
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
+            if *dirty {
+                let (next_guard, waited) = self
+                    .ready
+                    .wait_timeout(guard, DECODE_IDLE_PURGE)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+                if waited.timed_out() && guard.jobs.is_empty() && !guard.closed {
+                    drop(guard);
+                    crate::allocator::purge();
+                    *dirty = false;
+                    guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                }
+            } else {
+                guard = self
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
     }
 
@@ -618,7 +636,8 @@ impl PageImages {
             let started = std::thread::Builder::new()
                 .name(format!("verve-image-decoder-{index}"))
                 .spawn(move || {
-                    while let Some(job) = pool.pop() {
+                    let mut dirty = false;
+                    while let Some(job) = pool.pop(&mut dirty) {
                         // A decoder that panics on a picture is that picture's loss, not the page's.
                         let frames = catch_unwind(AssertUnwindSafe(|| still(&job))).unwrap_or(None);
                         let answer = Done {

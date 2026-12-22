@@ -531,6 +531,10 @@ impl GraphCtx {
         if self.perm_str_vals.contains(&lv) && self.perm_str_vals.contains(&rv) {
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
         }
+        if let Some((other, len, packed)) = self.short_latin1_const_pair(lv, rv) {
+            let fs = self.frame_state(pc)?;
+            return Some(self.emit_short_latin1_strict_eq(lv, rv, other, len, packed, fs));
+        }
         if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
         }
@@ -609,6 +613,87 @@ impl GraphCtx {
             .b
             .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
         Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None))
+    }
+
+    fn short_latin1_const_pair(&self, lv: ValueId, rv: ValueId) -> Option<(ValueId, u8, u64)> {
+        let pack = |val: ValueId| -> Option<(u8, u64)> {
+            let s = self.const_str_vals.get(&val)?;
+            let js = s.as_str();
+            let bytes = js.as_latin1()?;
+            if bytes.len() > 8 {
+                return None;
+            }
+            let mut packed = 0u64;
+            for (i, &b) in bytes.iter().enumerate() {
+                packed |= u64::from(b) << (i * 8);
+            }
+            Some((bytes.len() as u8, packed))
+        };
+        if let Some((len, packed)) = pack(rv) {
+            return Some((lv, len, packed));
+        }
+        if let Some((len, packed)) = pack(lv) {
+            return Some((rv, len, packed));
+        }
+        None
+    }
+
+    fn emit_short_latin1_strict_eq(
+        &mut self,
+        lv: ValueId,
+        rv: ValueId,
+        other: ValueId,
+        len: u8,
+        packed: u64,
+        fs: FsId,
+    ) -> ValueId {
+        let same = self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None);
+        let eq_bb = self.b.create_block();
+        let check_bb = self.b.create_block();
+        let fast_bb = self.b.create_block();
+        let slow_bb = self.b.create_block();
+        let merge_bb = self.b.create_block();
+        let out = self.b.add_block_param(merge_bb, Repr::Bool, TypeSet::BOOL);
+
+        self.b.br(same, eq_bb, check_bb);
+
+        self.b.switch_to_block(eq_bb);
+        let t_bool = self.c_val(ConstVal::Bool(true));
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![t_bool],
+        });
+
+        self.b.switch_to_block(check_bb);
+        let code = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::StringEqShortLatin1(other, len, packed)),
+            None,
+        );
+        let c2 = self.c_i32(2);
+        let is_fast = self.b.emit_val(Op::CmpI32(IntCmp::Lt, code, c2), None);
+        self.b.br(is_fast, fast_bb, slow_bb);
+
+        self.b.switch_to_block(fast_bb);
+        let c0 = self.c_i32(0);
+        let fast_eq = self.b.emit_val(Op::CmpI32(IntCmp::Ne, code, c0), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![fast_eq],
+        });
+
+        self.b.switch_to_block(slow_bb);
+        let t_raw = self.c_val(ConstVal::Raw(RawValue::TRUE));
+        let raw_eq = self
+            .b
+            .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
+        let slow_eq = self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![slow_eq],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        out
     }
 
     pub(super) fn emit_abstract_eq_bool(

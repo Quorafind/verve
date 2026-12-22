@@ -2323,3 +2323,57 @@ fn o31_typeof_fusion_dce_eliminates_unused_runtime_typeof_and_lowers() {
     .expect("TestTypeTag and TestObjKind must lower to valid verified CLIF");
     assert!(!clif.is_empty());
 }
+
+#[test]
+fn string_eq_short_latin1_lowers_all_lengths_to_verified_clif() {
+    use crate::lower::{LowerOptions, lower_to_clif_text};
+
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let mut acc = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    for (len, packed) in [
+        (0u8, 0u64),
+        (1, u64::from(b'e')),
+        (2, u64::from(u16::from_le_bytes(*b"ok"))),
+        (
+            3,
+            u64::from(u16::from_le_bytes(*b"di")) | (u64::from(b'v') << 16),
+        ),
+        (4, u64::from(u32::from_le_bytes(*b"LINK"))),
+        (
+            5,
+            u64::from(u32::from_le_bytes(*b"chil")) | (u64::from(b'd') << 32),
+        ),
+        (
+            6,
+            u64::from(u32::from_le_bytes(*b"stri")) | (u64::from(u16::from_le_bytes(*b"ng")) << 32),
+        ),
+        (
+            7,
+            u64::from(u32::from_le_bytes(*b"bool"))
+                | (u64::from(u16::from_le_bytes(*b"ea")) << 32)
+                | (u64::from(b'n') << 48),
+        ),
+        (8, u64::from_le_bytes(*b"function")),
+    ] {
+        let code = b.emit_val(
+            Op::Intrinsic(IntrinsicOp::StringEqShortLatin1(p0, len, packed)),
+            None,
+        );
+        acc = b.emit_val(Op::AddI32(acc, code, OnOverflow::Wrap), None);
+    }
+    let boxed = b.emit_val(Op::BoxInt32(acc), None);
+    b.terminate(Terminator::Return(boxed));
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("pipeline must stay valid");
+    let clif = lower_to_clif_text(
+        &func,
+        &LowerOptions {
+            verify_clif: true,
+            ..LowerOptions::default()
+        },
+    )
+    .expect("StringEqShortLatin1 must lower to valid verified CLIF for lengths 0..=8");
+    assert!(!clif.is_empty());
+}

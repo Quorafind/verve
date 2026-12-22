@@ -692,43 +692,140 @@ const FRAME_FUNCTIONS: &[Method] = &[
         }
         Ok(JsValue::undefined())
     }),
-    // Idle time is a task later, with a deadline of a frame's worth.
+    // Cooperative background tasks (`requestIdleCallback`): defer while initial document loading
+    // is in progress so background analytics/fingerprinting never preempt first paint or `load`,
+    // honoring explicit `{ timeout }` deadlines per W3C Cooperative Scheduling of Background Tasks.
     ("requestIdleCallback", 2, |_, args, cx| {
         let callback = arg(args, 0);
-        let run = closure(
-            cx,
-            "idle",
-            0,
-            |_, _, callback: &HeapVal, cx| {
-                let deadline = native::object(cx);
-                let start = verve::now(cx);
-                set(&deadline, "didTimeout", false, cx)?;
-                let remaining = closure(
-                    cx,
-                    "timeRemaining",
-                    0,
-                    |_, _, start: &f64, cx| Ok((50. - (verve::now(cx) - start)).max(0.).into()),
-                    start,
-                );
-                set(&deadline, "timeRemaining", remaining, cx)?;
-                verve::call(
-                    cx,
-                    &callback.to_js_value(),
-                    &JsValue::undefined(),
-                    &[deadline.into()],
-                )
-            },
-            HeapVal::from_js_value(callback),
-        );
-        Ok(verve::set_timeout(cx, run.into(), 1., false, Vec::new()).into())
+        let timeout_ms = parse_idle_timeout(&arg(args, 1), cx);
+        let (id, loading) = {
+            let state = shared(cx);
+            let mut state = state.borrow_mut();
+            let id = state.id();
+            let loading = state.load.active && state.load.ready != crate::Ready::Complete;
+            (id, loading)
+        };
+        if loading {
+            let timer = timeout_ms.map(|ms| schedule_deferred_idle_timeout(cx, id, ms));
+            shared(cx)
+                .borrow_mut()
+                .idle_callbacks
+                .push(crate::state::IdleCallback {
+                    id,
+                    callback,
+                    timer,
+                });
+        } else {
+            let timer = schedule_idle_timer(cx, id, callback, 1., false);
+            shared(cx).borrow_mut().idle_timers.insert(id, timer);
+        }
+        Ok(f64::from(id).into())
     }),
     ("cancelIdleCallback", 1, |_, args, cx| {
-        if let Some(id) = arg(args, 0).as_number() {
-            verve::clear_timer(cx, id as u32);
+        if let Some(raw) = arg(args, 0).as_number() {
+            let id = raw as u32;
+            let timer = {
+                let state = shared(cx);
+                let mut state = state.borrow_mut();
+                let queued = state
+                    .idle_callbacks
+                    .iter()
+                    .position(|entry| entry.id == id)
+                    .and_then(|pos| state.idle_callbacks.remove(pos).timer);
+                queued.or_else(|| state.idle_timers.remove(&id))
+            };
+            if let Some(timer) = timer {
+                verve::clear_timer(cx, timer);
+            }
         }
         Ok(JsValue::undefined())
     }),
 ];
+
+fn parse_idle_timeout(options: &JsValue, cx: &mut Context) -> Option<f64> {
+    let obj = options.as_object()?;
+    let val = obj.get(js_string!("timeout"), cx).ok()?;
+    let ms = val.as_number()?;
+    (ms.is_finite() && ms >= 0.).then_some(ms)
+}
+
+fn invoke_idle_callback(
+    cx: &mut Context,
+    callback: &JsValue,
+    did_timeout: bool,
+) -> JsResult<JsValue> {
+    let deadline = native::object(cx);
+    let start = verve::now(cx);
+    set(&deadline, "didTimeout", did_timeout, cx)?;
+    let remaining = closure(
+        cx,
+        "timeRemaining",
+        0,
+        |_, _, start: &f64, cx| Ok((50. - (verve::now(cx) - start)).max(0.).into()),
+        start,
+    );
+    set(&deadline, "timeRemaining", remaining, cx)?;
+    verve::call(cx, callback, &JsValue::undefined(), &[deadline.into()])
+}
+
+fn schedule_idle_timer(
+    cx: &mut Context,
+    id: u32,
+    callback: JsValue,
+    delay_ms: f64,
+    did_timeout: bool,
+) -> u32 {
+    let run = closure(
+        cx,
+        "idle",
+        0,
+        |_, _, (id, did_timeout, callback): &(u32, bool, HeapVal), cx| {
+            shared(cx).borrow_mut().idle_timers.remove(id);
+            invoke_idle_callback(cx, &callback.to_js_value(), *did_timeout)
+        },
+        (id, did_timeout, HeapVal::from_js_value(callback)),
+    );
+    verve::set_timeout(cx, run.into(), delay_ms, false, Vec::new())
+}
+
+fn schedule_deferred_idle_timeout(cx: &mut Context, id: u32, timeout_ms: f64) -> u32 {
+    let run = closure(
+        cx,
+        "idle",
+        0,
+        |_, _, id: &u32, cx| {
+            let entry = {
+                let state = shared(cx);
+                let mut state = state.borrow_mut();
+                state
+                    .idle_callbacks
+                    .iter()
+                    .position(|item| item.id == *id)
+                    .map(|pos| state.idle_callbacks.remove(pos))
+            };
+            if let Some(entry) = entry {
+                invoke_idle_callback(cx, &entry.callback, true)?;
+            }
+            Ok(JsValue::undefined())
+        },
+        id,
+    );
+    verve::set_timeout(cx, run.into(), timeout_ms.max(1.), false, Vec::new())
+}
+
+/// Schedules any `requestIdleCallback` callbacks queued during initial document load once the
+/// document reaches `Ready::Complete`, staggered gently past the initial post-load paint.
+pub(crate) fn flush_idle_callbacks(cx: &mut Context) {
+    let queued = std::mem::take(&mut shared(cx).borrow_mut().idle_callbacks);
+    for (idx, entry) in queued.into_iter().enumerate() {
+        if let Some(timeout_timer) = entry.timer {
+            verve::clear_timer(cx, timeout_timer);
+        }
+        let delay = 16. + (idx as f64) * 4.;
+        let timer = schedule_idle_timer(cx, entry.id, entry.callback, delay, false);
+        shared(cx).borrow_mut().idle_timers.insert(entry.id, timer);
+    }
+}
 
 // ─── matchMedia ─────────────────────────────────────────────────────────────────────────────
 

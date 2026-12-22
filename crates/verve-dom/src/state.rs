@@ -99,6 +99,14 @@ pub struct MutationOptions {
     pub attribute_filter: Option<Vec<String>>,
 }
 
+/// One queued `window.requestIdleCallback` entry awaiting document completion or its timeout.
+pub struct IdleCallback {
+    pub id: u32,
+    pub callback: JsValue,
+    /// Optional `set_timeout` handle scheduled for `options.timeout` or post-load delivery.
+    pub timer: Option<u32>,
+}
+
 /// How `requestAnimationFrame` is paced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameClock {
@@ -259,6 +267,10 @@ pub struct State {
     pub observer_delivered: Option<ObserverLayoutMark>,
     pub frame_clock: FrameClock,
     pub frames: Vec<(u32, JsValue)>,
+    /// Deferred `requestIdleCallback` entries held until initial document load completes.
+    pub idle_callbacks: Vec<IdleCallback>,
+    /// Active post-load `requestIdleCallback` `(handle_id, timer_id)` pairs for `cancelIdleCallback`.
+    pub idle_timers: HashMap<u32, u32>,
     /// The `XMLHttpRequest`s whose asynchronous fetch is under way, with their documents:
     /// `window.stop()` aborts a document's. Those done since are let go at the next `send()`.
     pub xhrs: Vec<(crate::NodeId, JsValue)>,
@@ -429,6 +441,8 @@ impl State {
             observer_delivered: None,
             frame_clock: FrameClock::Timer,
             frames: Vec::new(),
+            idle_callbacks: Vec::new(),
+            idle_timers: HashMap::new(),
             xhrs: Vec::new(),
             forms_constructing: Vec::new(),
             frame_timer: None,

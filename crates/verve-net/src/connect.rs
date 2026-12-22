@@ -10,8 +10,8 @@ use rustls::pki_types::ServerName;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::OnceCell;
-use tokio::task::spawn_blocking;
-use tokio::time::timeout;
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsConnector;
 use verve_http1::{Action, Parser};
 
@@ -20,6 +20,9 @@ use crate::pool::PoolKey;
 use crate::service::{NetConfig, Resolve};
 use crate::stream::{Stream, fill};
 use crate::{Route, tls};
+
+/// Happy Eyeballs (RFC 8305) stagger delay before racing the next resolved IP address.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 
 /// Opens connections for the pools. One per service: it holds what they share.
 pub(crate) struct Dialer {
@@ -38,6 +41,15 @@ impl Dialer {
             connect_timeout: config.connect_timeout,
             tls: OnceCell::new(),
         }
+    }
+
+    /// Starts loading Mozilla + OS root certificates off the worker threads so the first HTTPS
+    /// handshake does not wait for Windows/OS certificate-store enumeration.
+    pub(crate) fn prewarm_tls(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let dialer = Arc::clone(self);
+        runtime.spawn(async move {
+            let _ = dialer.tls_config().await;
+        });
     }
 
     /// A connection to `key`'s origin, tunnelled and secured as its route and scheme say. Each
@@ -68,25 +80,20 @@ impl Dialer {
         }
     }
 
-    /// A socket to `host`, the first of its addresses that answers within the connect timeout.
+    /// A socket to `host`, racing resolved addresses with Happy Eyeballs (RFC 8305) so an
+    /// unreachable IPv6/secondary address never stalls initial page connection behind a full timeout.
     async fn tcp(&self, host: &str, port: u16) -> Result<TcpStream, Failure> {
         let addresses = timeout(self.connect_timeout, self.addresses(host, port))
             .await
             .unwrap_or_else(|_| Err(Failure::timed_out(&format!("{host}:{port}"))))?;
-        let mut refused = None;
-        for address in addresses {
-            match timeout(self.connect_timeout, TcpStream::connect(address)).await {
-                Ok(Ok(stream)) => {
-                    // Without TCP_NODELAY a small request waits for an acknowledgement; the
-                    // connection works as well when the option is refused.
-                    let _ = stream.set_nodelay(true);
-                    return Ok(stream);
-                }
-                Ok(Err(error)) => refused = Some(Failure::connect(&error, address)),
-                Err(_) => refused = Some(Failure::timed_out(&address.to_string())),
-            }
+        let addresses = interleave_addresses(addresses);
+        if addresses.is_empty() {
+            return Err(Failure::not_found(host));
         }
-        Err(refused.unwrap_or_else(|| Failure::not_found(host)))
+        if addresses.len() == 1 {
+            return connect_one(addresses[0], self.connect_timeout).await;
+        }
+        race_tcp(addresses, self.connect_timeout).await
     }
 
     /// Where `host` is: an address as it stands, the embedder's mapping (`NetConfig::resolve`),
@@ -171,5 +178,115 @@ async fn tunnel(
             },
             Err(code) => return Err(Failure::parse(&code)),
         }
+    }
+}
+
+async fn connect_one(address: SocketAddr, limit: Duration) -> Result<TcpStream, Failure> {
+    match timeout(limit, TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
+        Ok(Err(error)) => Err(Failure::connect(&error, address)),
+        Err(_) => Err(Failure::timed_out(&address.to_string())),
+    }
+}
+
+/// Alternates IPv6 and IPv4 addresses (preserving first-family preference) per RFC 8305 §4.
+fn interleave_addresses(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if addresses.len() <= 1 {
+        return addresses;
+    }
+    let first_v6 = addresses[0].is_ipv6();
+    let (mut primary, mut secondary): (Vec<_>, Vec<_>) =
+        addresses.into_iter().partition(|a| a.is_ipv6() == first_v6);
+    if secondary.is_empty() {
+        return primary;
+    }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let (mut p, mut s) = (primary.drain(..), secondary.drain(..));
+    loop {
+        let a = p.next();
+        let b = s.next();
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        if let Some(addr) = a {
+            out.push(addr);
+        }
+        if let Some(addr) = b {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+async fn race_tcp(addresses: Vec<SocketAddr>, limit: Duration) -> Result<TcpStream, Failure> {
+    let mut pending = addresses.into_iter();
+    let mut attempts = JoinSet::new();
+    let mut last_err = None;
+    if let Some(first) = pending.next() {
+        attempts.spawn(connect_one(first, limit));
+    }
+    let mut next_launch = Instant::now() + HAPPY_EYEBALLS_DELAY;
+    loop {
+        let has_more = pending.len() > 0;
+        let outcome = if has_more {
+            tokio::select! {
+                res = attempts.join_next() => res,
+                () = sleep_until(next_launch) => {
+                    if let Some(addr) = pending.next() {
+                        attempts.spawn(connect_one(addr, limit));
+                        next_launch = Instant::now() + HAPPY_EYEBALLS_DELAY;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            attempts.join_next().await
+        };
+        match outcome {
+            Some(Ok(Ok(stream))) => {
+                attempts.abort_all();
+                return Ok(stream);
+            }
+            Some(Ok(Err(err))) => {
+                last_err = Some(err);
+                if let Some(addr) = pending.next() {
+                    attempts.spawn(connect_one(addr, limit));
+                    next_launch = Instant::now() + HAPPY_EYEBALLS_DELAY;
+                }
+            }
+            Some(Err(_)) => {}
+            None => {
+                if let Some(addr) = pending.next() {
+                    attempts.spawn(connect_one(addr, limit));
+                    next_launch = Instant::now() + HAPPY_EYEBALLS_DELAY;
+                } else {
+                    return Err(last_err.unwrap_or_else(|| Failure::not_found("host")));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleave_alternates_families_for_happy_eyeballs() {
+        let v6a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v4a: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v4b: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        assert_eq!(
+            interleave_addresses(vec![v6a, v6b, v4a, v4b]),
+            vec![v6a, v4a, v6b, v4b]
+        );
+        assert_eq!(
+            interleave_addresses(vec![v4a, v6a, v4b]),
+            vec![v4a, v6a, v4b]
+        );
     }
 }

@@ -598,6 +598,13 @@ impl Document {
     }
 }
 
+/// Starts enumerating the shared WebGL `wgpu::Adapter` on a background thread without creating
+/// a logical GPU device, overlapping cold DX12/DXGI driver scans with page network fetches.
+pub fn prewarm_webgl_adapter() {
+    #[cfg(feature = "gpu")]
+    verve_gpu::webgl::prewarm_shared_webgl_adapter();
+}
+
 /// What an embedder that extends the document builds with: its own methods on the DOM's
 /// classes — su-editor's `createEl` and `setText`, say — reading and changing the same arena.
 pub mod host;

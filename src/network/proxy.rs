@@ -90,6 +90,24 @@ impl ProxyEnv {
             )
         }))
     }
+
+    /// Resolves the outgoing transport route (direct or HTTP proxy with `NO_PROXY` bypass) for
+    /// `url`, matching the exact routing rules used by `fetch`.
+    pub fn resolve_route(&self, url: &url::Url) -> crate::transport::TransportRoute {
+        let secure = url.scheme() == "https";
+        let Some(host) = url.host_str() else {
+            return crate::transport::TransportRoute::Direct;
+        };
+        let port = url.port().unwrap_or(if secure { 443 } else { 80 });
+        match Config::parse(self).route(secure, true, host, port) {
+            Some(Ok(proxy)) => crate::transport::TransportRoute::Proxy {
+                host: proxy.host,
+                port: proxy.port,
+                authorization: proxy.authorization,
+            },
+            _ => crate::transport::TransportRoute::Direct,
+        }
+    }
 }
 
 /// One proxy, as a connection is routed through it.

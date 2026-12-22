@@ -25,6 +25,10 @@ const MAGIC: &[u8; 8] = b"VRVCACH1";
 /// The ending of a file being written.
 const PARTIAL: &str = ".partial";
 
+/// Hard per-entry cap for on-disk HTTP cache files (2 MiB) so large media segments or binary
+/// downloads are never buffered whole in RAM for disk serialization.
+const MAX_DISK_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
 pub(crate) struct Disk {
     folder: PathBuf,
     limit: u64,
@@ -32,6 +36,8 @@ pub(crate) struct Disk {
     index: Mutex<Option<Index>>,
     /// Names the files being written, so that two writes of one key do not share one.
     writes: AtomicU64,
+    /// Optional per-thread allocator purge hook invoked after large disk I/O buffers drop.
+    purge: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -56,22 +62,45 @@ impl Index {
 }
 
 impl Disk {
-    pub(crate) fn new(folder: PathBuf, limit: u64) -> Self {
+    pub(crate) fn new(
+        folder: PathBuf,
+        limit: u64,
+        purge: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         Self {
             folder,
             limit,
             index: Mutex::new(None),
             writes: AtomicU64::new(0),
+            purge,
         }
     }
 
-    /// The most one entry may take: an eighth of the folder.
+    fn purge_if_large(&self, bytes: usize) {
+        if bytes >= 16 * 1024
+            && let Some(purge) = &self.purge
+        {
+            purge();
+        }
+    }
+
+    /// The most one entry may take: an eighth of the folder, capped at [`MAX_DISK_ENTRY_BYTES`].
     pub(crate) fn entry_limit(&self) -> usize {
-        usize::try_from(self.limit / 8).unwrap_or(usize::MAX)
+        usize::try_from(self.limit / 8)
+            .unwrap_or(usize::MAX)
+            .min(MAX_DISK_ENTRY_BYTES)
     }
 
     /// The entry stored for `key`, if there is one and it reads whole.
     pub(crate) async fn read(self: &Arc<Self>, key: Key) -> Option<Entry> {
+        // Fast path once the directory index is loaded: skip `spawn_blocking` and filesystem I/O
+        // completely on cache misses.
+        let name = name_of(&key);
+        if let Some(index) = self.index().as_ref()
+            && !index.files.contains_key(&name)
+        {
+            return None;
+        }
         let disk = Arc::clone(self);
         spawn_blocking(move || disk.read_now(&key))
             .await
@@ -134,10 +163,15 @@ impl Disk {
 
     fn read_now(&self, key: &Key) -> Option<Entry> {
         let name = name_of(key);
+        if !self.with_index(|index| index.files.contains_key(&name)) {
+            return None;
+        }
         let path = self.folder.join(&name);
         let bytes = fs::read(&path).ok()?;
-        let (stored, entry) = decode(&bytes)?;
+        let raw_len = bytes.len();
+        let (stored, entry) = decode(bytes)?;
         if stored != *key {
+            self.purge_if_large(raw_len);
             return None;
         }
         self.with_index(|index| {
@@ -150,12 +184,20 @@ impl Disk {
         if let Ok(file) = fs::File::options().write(true).open(&path) {
             let _ = file.set_modified(SystemTime::now());
         }
+        self.purge_if_large(raw_len);
         Some(entry)
     }
 
     fn write_now(&self, key: &Key, entry: &Entry) {
+        let limit = self.entry_limit();
+        if entry.size() > limit {
+            return;
+        }
         let bytes = encode(key, entry);
-        if bytes.len() > self.entry_limit() || fs::create_dir_all(&self.folder).is_err() {
+        let written_len = bytes.len();
+        if written_len > limit || fs::create_dir_all(&self.folder).is_err() {
+            drop(bytes);
+            self.purge_if_large(written_len);
             return;
         }
         // Finish the startup scan before creating any new `.partial` file so a concurrent writer
@@ -166,13 +208,17 @@ impl Disk {
         let partial = self.folder.join(format!("{name}.{write}{PARTIAL}"));
         if fs::write(&partial, &bytes).is_err() {
             let _ = fs::remove_file(&partial);
+            drop(bytes);
+            self.purge_if_large(written_len);
             return;
         }
+        drop(bytes);
         if fs::rename(&partial, self.folder.join(&name)).is_err() {
             let _ = fs::remove_file(&partial);
+            self.purge_if_large(written_len);
             return;
         }
-        let size = bytes.len() as u64;
+        let size = written_len as u64;
         let gone = self.with_index(|index| {
             let file = File {
                 size,
@@ -200,6 +246,7 @@ impl Disk {
         for name in gone {
             let _ = fs::remove_file(self.folder.join(name));
         }
+        self.purge_if_large(written_len);
     }
 
     fn remove_now(&self, key: &Key) {
@@ -267,34 +314,53 @@ fn encode(key: &Key, entry: &Entry) -> Vec<u8> {
     out.0
 }
 
-fn decode(bytes: &[u8]) -> Option<(Key, Entry)> {
-    let mut input = Reader(bytes.strip_prefix(MAGIC)?);
-    let key = Key {
-        partition: input.text()?,
-        credentials: input.byte()? == 1,
-        url: input.text()?,
-    };
-    let status = u16::from_le_bytes(input.take(2)?.try_into().ok()?);
-    let reason = input.text()?;
-    let times = Times {
-        requested: time(input.number()?),
-        received: time(input.number()?),
-    };
-    let mut headers = Vec::new();
-    for _ in 0..input.number()? {
-        headers.push((input.text()?, input.text()?));
-    }
-    let mut vary = Vec::new();
-    for _ in 0..input.number()? {
-        let name = input.text()?;
-        let value = match input.byte()? {
-            1 => Some(input.text()?),
-            _ => None,
+fn decode(mut bytes: Vec<u8>) -> Option<(Key, Entry)> {
+    let (key, status, reason, times, headers, vary, body_offset, body_len) = {
+        let total = bytes.len();
+        let mut input = Reader(bytes.strip_prefix(MAGIC)?);
+        let key = Key {
+            partition: input.text()?,
+            credentials: input.byte()? == 1,
+            url: input.text()?,
         };
-        vary.push((name, value));
-    }
-    let length = usize::try_from(input.number()?).ok()?;
-    let body = input.take(length)?.to_vec();
+        let status = u16::from_le_bytes(input.take(2)?.try_into().ok()?);
+        let reason = input.text()?;
+        let times = Times {
+            requested: time(input.number()?),
+            received: time(input.number()?),
+        };
+        let mut headers = Vec::new();
+        for _ in 0..input.number()? {
+            headers.push((input.text()?, input.text()?));
+        }
+        let mut vary = Vec::new();
+        for _ in 0..input.number()? {
+            let name = input.text()?;
+            let value = match input.byte()? {
+                1 => Some(input.text()?),
+                _ => None,
+            };
+            vary.push((name, value));
+        }
+        let length = usize::try_from(input.number()?).ok()?;
+        let body_offset = total - input.0.len();
+        if input.0.len() < length {
+            return None;
+        }
+        (
+            key,
+            status,
+            reason,
+            times,
+            headers,
+            vary,
+            body_offset,
+            length,
+        )
+    };
+    let mut body = bytes.split_off(body_offset);
+    body.truncate(body_len);
+    drop(bytes);
     let entry = Entry {
         status,
         reason,
@@ -377,7 +443,7 @@ mod tests {
     #[test]
     fn an_entry_reads_back_as_it_was_written() {
         let bytes = encode(&key("https://a.test/x"), &entry(b"body"));
-        let (read, decoded) = decode(&bytes).unwrap_or_else(|| panic!("it decodes"));
+        let (read, decoded) = decode(bytes.clone()).unwrap_or_else(|| panic!("it decodes"));
         assert_eq!(read, key("https://a.test/x"));
         assert_eq!(
             (decoded.status, decoded.body.as_slice(), decoded.vary.len()),
@@ -386,7 +452,7 @@ mod tests {
         assert_eq!(decoded.headers, entry(b"").headers);
         assert_eq!(millis(decoded.times.received), 2_000);
         assert!(
-            decode(&bytes[..bytes.len() - 1]).is_none(),
+            decode(bytes[..bytes.len() - 1].to_vec()).is_none(),
             "a short file is not read"
         );
     }
@@ -404,7 +470,7 @@ mod tests {
         };
         let one = encode(&key(&url(1)), &entry(&[1; 1000])).len() as u64;
         // An entry may take an eighth of the folder: eight fit, and a ninth makes one go.
-        let disk = Disk::new(folder.clone(), one * 8 + one / 2);
+        let disk = Disk::new(folder.clone(), one * 8 + one / 2, None);
         for number in 1..=8 {
             write(&disk, number);
         }
@@ -422,7 +488,7 @@ mod tests {
             disk.read_now(&other).is_none(),
             "another key has another file"
         );
-        let reopened = Disk::new(folder.clone(), one * 16);
+        let reopened = Disk::new(folder.clone(), one * 16, None);
         assert!(reopened.read_now(&key(&url(9))).is_some());
         assert!(reopened.read_now(&key(&url(2))).is_none());
         let _ = fs::remove_dir_all(folder);

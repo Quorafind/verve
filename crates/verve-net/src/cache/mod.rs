@@ -140,6 +140,7 @@ pub(crate) struct Cache {
     memory: Mutex<Memory>,
     disk: Option<Arc<Disk>>,
     limit: usize,
+    purge: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -156,15 +157,39 @@ struct Kept {
 }
 
 impl Cache {
-    pub(crate) fn new(config: &CacheConfig) -> Self {
+    pub(crate) fn new(config: &CacheConfig, purge: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
             memory: Mutex::default(),
             disk: config
                 .folder
                 .clone()
                 .filter(|_| config.memory > 0)
-                .map(|folder| Arc::new(Disk::new(folder, config.disk))),
+                .map(|folder| Arc::new(Disk::new(folder, config.disk, purge.clone()))),
             limit: config.memory,
+            purge,
+        }
+    }
+
+    /// Reclaims idle allocator pages on the current `verve-net` worker thread (rate-limited).
+    pub(crate) fn purge_worker_thread(&self) {
+        let Some(purge) = &self.purge else {
+            return;
+        };
+        thread_local! {
+            static LAST_PURGE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        }
+        let due = LAST_PURGE.with(|cell| {
+            let now = std::time::Instant::now();
+            match cell.get() {
+                Some(prev) if now.duration_since(prev) < std::time::Duration::from_secs(2) => false,
+                _ => {
+                    cell.set(Some(now));
+                    true
+                }
+            }
+        });
+        if due {
+            purge();
         }
     }
 

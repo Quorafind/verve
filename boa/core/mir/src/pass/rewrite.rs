@@ -116,6 +116,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
             | IntrinsicOp::ArrayLength(v)
             | IntrinsicOp::StringLength(v)
             | IntrinsicOp::Latin1CharByte(v)
+            | IntrinsicOp::StringEqShortLatin1(v, _, _)
             | IntrinsicOp::TestTypeTag(v, _)
             | IntrinsicOp::TestObjKind(v, _) => *v = map(*v),
             IntrinsicOp::StringConcat(a, b)

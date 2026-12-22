@@ -736,3 +736,115 @@ fn t2_o21_fast_reg_sort_closure_regex_split_join_hash_and_map_entry_for_of() {
         .expect("stress o21 proto");
     assert_eq!(got_stress_proto, expected_proto);
 }
+
+#[test]
+fn t2_string_eq_short_latin1_fast_path_and_fallbacks() {
+    let script = r#"
+        function classify(v) {
+            if (v === "") return 1;
+            if (v === "e") return 2;
+            if ("ab" === v) return 3;
+            if (v === "M20") return 4;
+            if (v === "LINK") return 5;
+            if ("child" === v) return 6;
+            if (v === "abcdef") return 7;
+            if (v === "abcdefg") return 8;
+            if ("function" === v) return 9;
+            if (v !== "z") return 10;
+            return 11;
+        }
+        // Build dynamically allocated StringCells & sliced Ropes that match every length 0..=8
+        // without sharing the literal's pointer, plus UTF-16, long strings, and non-strings.
+        let rope = "";
+        for (let i = 0; i < 40; i++) rope += "abcdefg_";
+        const inputs = [
+            "" + "",
+            String.fromCharCode(101),
+            "a" + "b",
+            "M" + 20,
+            "LI" + "NK",
+            "chi" + "ld",
+            "abc" + "def",
+            rope.slice(0, 7),
+            "func" + "tion",
+            "z" + "",
+            "Z",
+            "LIN",
+            "LINK!",
+            "functionX",
+            "123456789",
+            "α",
+            "αβ",
+            null,
+            undefined,
+            0,
+            1,
+            true,
+            false,
+            {},
+            Symbol("x"),
+        ];
+        let acc = 0;
+        for (let round = 0; round < 60; round++) {
+            for (let i = 0; i < inputs.length; i++) {
+                acc = (acc * 31 + classify(inputs[i]) + i) | 0;
+            }
+        }
+        globalThis.__short_latin1_classify = classify;
+        acc;
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 short latin1 eq");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    def.jit_options_mut().threshold = 10;
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("def short latin1 eq");
+    crate::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    let fval = def
+        .global_object()
+        .get(boa_core::js_string!("__short_latin1_classify"), &mut def)
+        .expect("global classify");
+    let fobj = fval.as_object().expect("fn obj");
+    let fb = boa_core::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("fn fb");
+    let flags = boa_core::vm::feedback::FeedbackVector::flags(fb);
+    assert_eq!(
+        flags & boa_jit_abi::feedback_flags::T2_FAILED,
+        0,
+        "classify must not fail T2 compilation (flags={flags:#x})"
+    );
+    assert!(
+        boa_core::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+        "classify must install T2 OptCode (flags={flags:#x})"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc short latin1 eq");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = boa_core::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress short latin1 eq");
+    assert_eq!(got_stress, expected);
+}

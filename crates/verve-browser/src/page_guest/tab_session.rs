@@ -537,6 +537,7 @@ impl TabSession {
     }
 
     fn spawn_and_load(&mut self, url: String, user_activated: bool) {
+        crate::net::preconnect_url(&url);
         if let Some(old) = self.isolate.take() {
             old.retire();
         }

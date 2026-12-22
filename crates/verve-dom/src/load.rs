@@ -1407,6 +1407,7 @@ impl Document {
         script::fire_on_document(context, "readystatechange", false);
         script::fire_on_window(context, "load");
         script::fire_on_window(context, "pageshow");
+        crate::bind::window::flush_idle_callbacks(context);
         self.state.borrow_mut().load.events.push(LoadEvent::Loaded);
         true
     }

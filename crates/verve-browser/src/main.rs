@@ -186,6 +186,7 @@ fn disable_jit_for_process() {
 
 fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duration) -> ExitCode {
     let start = Instant::now();
+    verve_browser::net::prewarm(std::slice::from_ref(&url));
     let mut tab = TabSession::new(TabInit {
         id: 1,
         url: url.clone(),
@@ -268,17 +269,21 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
 }
 
 fn run_gui(initial_urls: Vec<String>) -> ExitCode {
+    let urls = if initial_urls.is_empty() {
+        vec![START_URL.to_owned()]
+    } else {
+        initial_urls
+    };
+    // Overlap network service/TLS root-cert/preconnect, GPUI GPU warm-up, and Bushtit realm
+    // snapshot prewarm in parallel before the window opens. WebGL initializes lazily on first
+    // WebGL context so non-WebGL pages (such as video playback) avoid DX12 adapter overhead.
+    verve_browser::net::prewarm(&urls);
     verve_webview::prewarm_gpu();
     let _ = std::thread::Builder::new()
         .name("realm-prewarm".into())
         .spawn(|| {
             let _ = verve::warm_realm_snapshot();
         });
-    let urls = if initial_urls.is_empty() {
-        vec![START_URL.to_owned()]
-    } else {
-        initial_urls
-    };
     let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     application.run(move |cx: &mut App| {
         verve_webview::finish_gpu_prewarm();

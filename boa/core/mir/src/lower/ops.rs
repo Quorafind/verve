@@ -4,12 +4,12 @@ use boa_jit_abi::{
     CANONICAL_NAN, HEAP_STRING_TAG, HOLE_BITS, INT32_TAG, JS_STRING_KIND_LATIN1_SEQ,
     JS_STRING_KIND_OFFSET, JS_STRING_LEN_OFFSET, JS_STRING_SEQ_DATA_OFFSET, NULL_BITS, OBJECT_TAG,
     POINTER_MASK, RuntimeFn, STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16,
-    STRING_CELL_FLAGS_OFFSET, STRING_CELL_LEN_OFFSET, TAG_MASK, UNDEFINED_BITS,
+    STRING_CELL_FLAGS_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG, TAG_MASK, UNDEFINED_BITS,
     jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
-use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::types::{F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
 
 use crate::index::{FsId, InstId, ValueId};
@@ -453,6 +453,9 @@ impl Lowerer<'_, '_> {
                 Ok(self.b.ins().uextend(I32, byte))
             }
             IntrinsicOp::StringChar(s, idx) => self.lower_string_char(s, idx, req_fs(fs)?),
+            IntrinsicOp::StringEqShortLatin1(v, len, packed) => {
+                self.lower_string_eq_short_latin1(v, len, packed)
+            }
             IntrinsicOp::TestTypeTag(v, tag) => self.lower_test_type_tag(v, tag),
             IntrinsicOp::TestObjKind(v, kind) => self.lower_test_obj_kind(v, kind),
         }
@@ -568,6 +571,163 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(done_bb);
         Ok(self.b.block_params(done_bb)[0])
+    }
+
+    fn lower_string_eq_short_latin1(&mut self, v: ValueId, len: u8, packed: u64) -> ValRes {
+        let raw = self.clif_val(v)?;
+        let ptr = self.untag_pointer(raw);
+        let top16 = self.b.ins().ushr_imm_s(raw, 48);
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+        #[allow(clippy::cast_possible_truncation)]
+        let ext_hi = i64::from((STRING_TAG >> 48) as u16);
+        let c0 = self.b.ins().iconst(I32, 0);
+        let c1 = self.b.ins().iconst(I32, 1);
+        let c2 = self.b.ins().iconst(I32, 2);
+
+        let hs_bb = self.b.create_block();
+        let hs_chk_bb = self.b.create_block();
+        let ext_chk_bb = self.b.create_block();
+        let ext_bb = self.b.create_block();
+        let ext_kind_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.append_block_param(done_bb, I32);
+
+        let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top16, hs_hi);
+        self.b.ins().brif(is_hs, hs_bb, &[], ext_chk_bb, &[]);
+
+        // Heap StringCell path.
+        self.b.switch_to_block(hs_bb);
+        let hs_len = self.load_t(I32, ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let hs_len_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, hs_len, i64::from(len));
+        self.b
+            .ins()
+            .brif(hs_len_ok, hs_chk_bb, &[], done_bb, &[BlockArg::Value(c0)]);
+
+        self.b.switch_to_block(hs_chk_bb);
+        if len == 0 {
+            self.b.ins().jump(done_bb, &[BlockArg::Value(c1)]);
+        } else {
+            let hs_cmp_bb = self.b.create_block();
+            let flags = self.load_t(I32, ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+            let is_utf16 = self
+                .b
+                .ins()
+                .band_imm_s(flags, i64::from(STRING_CELL_FLAG_UTF16));
+            self.b
+                .ins()
+                .brif(is_utf16, done_bb, &[BlockArg::Value(c2)], hs_cmp_bb, &[]);
+
+            self.b.switch_to_block(hs_cmp_bb);
+            let eq =
+                self.emit_latin1_bytes_eq(ptr, jcx_offset(STRING_CELL_DATA_OFFSET), len, packed);
+            let res = self.b.ins().uextend(I32, eq);
+            self.b.ins().jump(done_bb, &[BlockArg::Value(res)]);
+        }
+
+        // External JsString tag check; all non-string tags immediately return 0 (false).
+        self.b.switch_to_block(ext_chk_bb);
+        let is_ext = self.b.ins().icmp_imm_s(IntCC::Equal, top16, ext_hi);
+        self.b
+            .ins()
+            .brif(is_ext, ext_bb, &[], done_bb, &[BlockArg::Value(c0)]);
+
+        self.b.switch_to_block(ext_bb);
+        let ext_len = self.load_t(I64, ptr, STRING_LENGTH_OFFSET);
+        let ext_len_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, ext_len, i64::from(len));
+        self.b.ins().brif(
+            ext_len_ok,
+            ext_kind_bb,
+            &[],
+            done_bb,
+            &[BlockArg::Value(c0)],
+        );
+
+        self.b.switch_to_block(ext_kind_bb);
+        if len == 0 {
+            self.b.ins().jump(done_bb, &[BlockArg::Value(c1)]);
+        } else {
+            let ext_cmp_bb = self.b.create_block();
+            let kind = self.load_t(I8, ptr, jcx_offset(JS_STRING_KIND_OFFSET));
+            let is_l1 =
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, kind, i64::from(JS_STRING_KIND_LATIN1_SEQ));
+            self.b
+                .ins()
+                .brif(is_l1, ext_cmp_bb, &[], done_bb, &[BlockArg::Value(c2)]);
+
+            self.b.switch_to_block(ext_cmp_bb);
+            let eq =
+                self.emit_latin1_bytes_eq(ptr, jcx_offset(JS_STRING_SEQ_DATA_OFFSET), len, packed);
+            let res = self.b.ins().uextend(I32, eq);
+            self.b.ins().jump(done_bb, &[BlockArg::Value(res)]);
+        }
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
+    /// Emits naturally-aligned inline byte comparisons for `len` in `1..=8` at `ptr + base_off`.
+    fn emit_latin1_bytes_eq(&mut self, ptr: Value, base_off: i32, len: u8, packed: u64) -> Value {
+        let eq_i8 = |this: &mut Self, off: i32, shift: u32| {
+            let v = this.load_t(I8, ptr, base_off + off);
+            this.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, v, ((packed >> shift) & 0xff).cast_signed())
+        };
+        let eq_i16 = |this: &mut Self, off: i32, shift: u32| {
+            let v = this.load_t(I16, ptr, base_off + off);
+            this.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, v, ((packed >> shift) & 0xffff).cast_signed())
+        };
+        let eq_i32 = |this: &mut Self, off: i32, shift: u32| {
+            let v = this.load_t(I32, ptr, base_off + off);
+            this.b.ins().icmp_imm_s(
+                IntCC::Equal,
+                v,
+                ((packed >> shift) & 0xffff_ffff).cast_signed(),
+            )
+        };
+        match len {
+            1 => eq_i8(self, 0, 0),
+            2 => eq_i16(self, 0, 0),
+            3 => {
+                let a = eq_i16(self, 0, 0);
+                let b = eq_i8(self, 2, 16);
+                self.b.ins().band(a, b)
+            }
+            4 => eq_i32(self, 0, 0),
+            5 => {
+                let a = eq_i32(self, 0, 0);
+                let b = eq_i8(self, 4, 32);
+                self.b.ins().band(a, b)
+            }
+            6 => {
+                let a = eq_i32(self, 0, 0);
+                let b = eq_i16(self, 4, 32);
+                self.b.ins().band(a, b)
+            }
+            7 => {
+                let a = eq_i32(self, 0, 0);
+                let b = eq_i16(self, 4, 32);
+                let c = eq_i8(self, 6, 48);
+                let ab = self.b.ins().band(a, b);
+                self.b.ins().band(ab, c)
+            }
+            _ => {
+                let v = self.load_t(I64, ptr, base_off);
+                let exp = self.iconst64(packed);
+                self.b.ins().icmp(IntCC::Equal, v, exp)
+            }
+        }
     }
     pub(super) fn untag_pointer(&mut self, tagged: Value) -> Value {
         let mask = self.iconst64(POINTER_MASK);

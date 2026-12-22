@@ -19,21 +19,21 @@ const FOREGROUND_TIMER_BUDGET: Duration = Duration::from_millis(12);
 const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
 
 /// Active pages with ongoing animations, `rAF`, or media playback still run a periodic GC +
-/// detached-DOM sweep at this cadence so transient buffers and detached nodes never accumulate
-/// unboundedly without introducing frequent frame hitches.
-const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(12);
+/// detached-DOM sweep at this cadence so transient buffers, deserialized code-cache entries, and
+/// detached nodes never accumulate into multi-dozen-megabyte sawtooth spikes.
+const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(6);
 
 /// First post-load cleanup delay: flushes startup bundles to the persistent code cache and marks
 /// initialization-only `CodeBlock`s for aging.
-const POST_LOAD_SWEEP_1: Duration = Duration::from_secs(3);
+const POST_LOAD_SWEEP_1: Duration = Duration::from_secs(2);
 
 /// Second post-load cleanup delay: flushes asynchronous player/comment bundles and reclaims cold
 /// startup `CodeBlock`s + `FeedbackVector`s before post-navigation memory plateaus.
-const POST_LOAD_SWEEP_2: Duration = Duration::from_secs(8);
+const POST_LOAD_SWEEP_2: Duration = Duration::from_secs(6);
 
 /// Third post-load cleanup delay: reclaims late-loading player/danmaku/recommendation chunks that
-/// arrive 8–14 seconds after initial document load.
-const POST_LOAD_SWEEP_3: Duration = Duration::from_secs(14);
+/// arrive 6–11 seconds after initial document load.
+const POST_LOAD_SWEEP_3: Duration = Duration::from_secs(11);
 
 /// Lightweight polling interval for releasing idle offscreen WebGL contexts (e.g. fingerprinting
 /// canvases) so graphics driver heaps do not linger until the next full GC sweep.

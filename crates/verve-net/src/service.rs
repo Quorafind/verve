@@ -46,6 +46,9 @@ pub struct NetConfig {
     pub session_wait: Duration,
     /// The HTTP cache: 64 MB in memory, and no folder on disk.
     pub cache: CacheConfig,
+    /// Optional per-thread allocator purge callback (e.g. `mi_collect(true)`) invoked on
+    /// `verve-net` worker and blocking threads so freed HTTP cache buffers return to the OS.
+    pub purge: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for NetConfig {
@@ -60,6 +63,7 @@ impl Default for NetConfig {
             connect_timeout: Duration::from_secs(30),
             session_wait: Duration::from_millis(300),
             cache: CacheConfig::default(),
+            purge: None,
         }
     }
 }
@@ -114,6 +118,8 @@ impl NetService {
         static THREADS: AtomicUsize = AtomicUsize::new(0);
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(2)
+            .thread_keep_alive(Duration::from_secs(5))
             .thread_name_fn(|| format!("verve-net-{}", THREADS.fetch_add(1, Ordering::Relaxed)))
             .enable_all()
             .build()?;
@@ -123,9 +129,18 @@ impl NetService {
             runtime: Some(runtime),
             handle,
             pools,
-            cache: Arc::new(Cache::new(&config.cache)),
+            cache: Arc::new(Cache::new(&config.cache, config.purge)),
             jobs: Arc::default(),
         })
+    }
+
+    /// Speculatively warms one TCP + TLS/HTTP2 connection for `url` into the connection pool so
+    /// the initial page navigation can reuse it immediately instead of serializing behind window
+    /// and JS realm startup. Unused warmed connections expire automatically after `idle_unused`.
+    pub fn preconnect(&self, url: &url::Url, route: crate::Route, credentials: bool) {
+        if let Ok(key) = pool::PoolKey::for_url(url, route, credentials) {
+            self.pools.preconnect(key);
+        }
     }
 
     /// Sends `request` and answers `sink`. The first 512 KB of the body reach the sink as they are

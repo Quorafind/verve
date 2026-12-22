@@ -352,18 +352,26 @@ fn hear(
     mutation: &Mutation,
     path: &[NodeId],
 ) -> Option<(u32, Option<JsObject>, Vec<NodeId>)> {
-    let options: Vec<MutationOptions> = registrations(observer)
-        .filter(|(target, options)| hears(path, *target, options, mutation))
-        .map(|(_, options)| options.clone())
-        .collect();
+    let mut matched = false;
+    let mut want_attr_old = false;
+    let mut want_char_old = false;
+    for (target, options) in registrations(observer) {
+        if hears(path, target, options, mutation) {
+            matched = true;
+            want_attr_old |= options.attribute_old_value;
+            want_char_old |= options.character_data_old_value;
+        }
+    }
     // 移除后的子树在本次交付前仍受原 subtree 注册观察，不要求观察 childList。
-    if let Mutation::ChildList { removed, .. } = mutation {
+    if let Mutation::ChildList { removed, .. } = mutation
+        && !removed.is_empty()
+    {
         observe_removed(observer, removed, path);
     }
-    if options.is_empty() {
+    if !matched {
         return None;
     }
-    let kept = record_for(mutation, &options);
+    let kept = record_for(mutation, want_attr_old, want_char_old);
     let nodes = record_nodes(&kept);
     observer.records.push(kept);
     Some((observer.id, observer.object.upgrade(), nodes))
@@ -389,17 +397,11 @@ fn observe_removed(observer: &mut ObserverRecord, removed: &[NodeId], path: &[No
 }
 
 /// `mutation` as the observer's `options` ask for it: an old value only when one of them wants it.
-fn record_for(mutation: &Mutation, options: &[MutationOptions]) -> Mutation {
+fn record_for(mutation: &Mutation, want_attr_old: bool, want_char_old: bool) -> Mutation {
     let mut kept = mutation.clone();
     match &mut kept {
-        Mutation::Attributes { old, .. } if !options.iter().any(|o| o.attribute_old_value) => {
-            *old = None
-        }
-        Mutation::CharacterData { old, .. }
-            if !options.iter().any(|o| o.character_data_old_value) =>
-        {
-            old.clear()
-        }
+        Mutation::Attributes { old, .. } if !want_attr_old => *old = None,
+        Mutation::CharacterData { old, .. } if !want_char_old => old.clear(),
         _ => {}
     }
     kept
@@ -428,7 +430,6 @@ fn mutation_record(context: &mut Context, mutation: &Mutation) -> JsResult<JsVal
     record.set_prototype_in(Some(prototype), context.heap_mut());
     let target = wrap(context, mutation.target());
     set(&record, "target", target, context)?;
-    let empty = node_list(Vec::new(), context);
     match mutation {
         Mutation::ChildList {
             added,
@@ -450,6 +451,7 @@ fn mutation_record(context: &mut Context, mutation: &Mutation) -> JsResult<JsVal
             set(&record, "oldValue", JsValue::null(), context)?;
         }
         Mutation::Attributes { name, old, .. } => {
+            let empty = node_list(Vec::new(), context);
             set(&record, "type", js_text("attributes"), context)?;
             set(&record, "addedNodes", empty.clone(), context)?;
             set(&record, "removedNodes", empty, context)?;
@@ -464,6 +466,7 @@ fn mutation_record(context: &mut Context, mutation: &Mutation) -> JsResult<JsVal
             )?;
         }
         Mutation::CharacterData { old, .. } => {
+            let empty = node_list(Vec::new(), context);
             set(&record, "type", js_text("characterData"), context)?;
             set(&record, "addedNodes", empty.clone(), context)?;
             set(&record, "removedNodes", empty, context)?;

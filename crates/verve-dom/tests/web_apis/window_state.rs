@@ -205,3 +205,75 @@ fn fullscreen_updates_top_layer_pseudo_class_and_events() {
         );
     });
 }
+
+#[test]
+fn request_idle_callback_defers_until_load_and_respects_cancel_and_timeout() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use verve_dom::{LoadRequest, LoadResult, Loader};
+
+    type PendingLoad = (url::Url, Box<dyn FnOnce(LoadResult)>);
+
+    #[derive(Clone, Default)]
+    struct HoldLoader(Rc<RefCell<Vec<PendingLoad>>>);
+
+    impl Loader for HoldLoader {
+        fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+            self.0.borrow_mut().push((request.url, done));
+        }
+        fn handles(&self, scheme: &str) -> bool {
+            scheme == "app"
+        }
+    }
+
+    on_page(|| {
+        let hold = HoldLoader::default();
+        let mut page = Page::new(Options {
+            loader: Some(Box::new(hold.clone())),
+            ..Options::default()
+        });
+        let html = r#"
+            <script>
+              window.__log = [];
+              requestIdleCallback((d) => __log.push('deferred:' + d.didTimeout));
+              const dropped = requestIdleCallback(() => __log.push('canceled'));
+              cancelIdleCallback(dropped);
+              requestIdleCallback((d) => __log.push('timed:' + d.didTimeout), { timeout: 10 });
+              document.addEventListener('DOMContentLoaded', () => __log.push('dcl'));
+              window.addEventListener('load', () => __log.push('load'));
+            </script>
+            <script src="app://page/hold.js"></script>
+        "#;
+        page.document
+            .load_html(&mut page.runtime, "app://page/index.html", html);
+        // Document is blocked on `hold.js`: advancing 50ms fires the explicit timeout(10ms),
+        // while the normal idle callback stays deferred and the canceled one never runs.
+        page.settle_for(50.);
+        assert_eq!(page.eval("__log.join(',')"), "timed:true");
+
+        // Release `hold.js` and finish loading.
+        for (url, done) in hold.0.borrow_mut().drain(..) {
+            done(LoadResult {
+                status: 200,
+                url,
+                mime: Some("text/javascript".into()),
+                headers: Vec::new(),
+                body: Ok(b"__log.push('hold');".to_vec()),
+            });
+        }
+        while page.document.pump_loads(&mut page.runtime) {}
+        page.settle();
+        assert_eq!(
+            page.eval("__log.join(',')"),
+            "timed:true,hold,dcl,load,deferred:false"
+        );
+
+        // Once Complete, new idle callbacks run immediately on a 1ms timer.
+        page.eval("requestIdleCallback((d) => __log.push('post:' + d.didTimeout));");
+        page.settle_for(5.);
+        assert_eq!(
+            page.eval("__log.join(',')"),
+            "timed:true,hold,dcl,load,deferred:false,post:false"
+        );
+    });
+}

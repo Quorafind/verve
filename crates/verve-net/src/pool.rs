@@ -50,7 +50,15 @@ pub(crate) struct PoolKey {
 impl PoolKey {
     /// The pool `request` belongs to; a failure for a URL that is not `http:` or `https:`.
     pub(crate) fn of(request: &Request) -> Result<Self, Failure> {
-        let url = &request.url;
+        Self::for_url(&request.url, request.route.clone(), request.credentials)
+    }
+
+    /// The pool for `url`, `route`, and `credentials`; fails for schemes other than `http`/`https`.
+    pub(crate) fn for_url(
+        url: &url::Url,
+        route: Route,
+        credentials: bool,
+    ) -> Result<Self, Failure> {
         let secure = match url.scheme() {
             "https" => true,
             "http" => false,
@@ -71,8 +79,8 @@ impl PoolKey {
             secure,
             host: host.to_owned(),
             port: url.port().unwrap_or(if secure { 443 } else { 80 }),
-            route: request.route.clone(),
-            credentials: request.credentials,
+            route,
+            credentials,
         })
     }
 
@@ -194,6 +202,8 @@ enum Message {
         fresh: bool,
         reply: Reply,
     },
+    /// Speculatively warms one connection/HTTP2 session for `key` if none is open or opening.
+    Preconnect(Arc<PoolKey>),
     /// A connection is free again.
     Release(Connection),
     /// A connect job is over.
@@ -235,11 +245,18 @@ impl Handle {
         // A service that has stopped drops the connection with the message.
         let _ = self.manager.send(Message::Release(connection));
     }
+
+    /// Speculatively opens one connection (DNS + TCP + TLS/H2) into `key`'s pool if it has none.
+    pub(crate) fn preconnect(&self, key: PoolKey) {
+        let _ = self.manager.send(Message::Preconnect(Arc::new(key)));
+    }
 }
 
 /// Starts the task that owns the pools, on `runtime`.
 pub(crate) fn spawn(runtime: &runtime::Handle, config: &NetConfig) -> Handle {
     let (sender, inbox) = mpsc::unbounded_channel();
+    let dialer = Arc::new(Dialer::new(config));
+    dialer.prewarm_tls(runtime);
     let manager = Manager {
         pools: HashMap::new(),
         total: Arc::default(),
@@ -250,7 +267,7 @@ pub(crate) fn spawn(runtime: &runtime::Handle, config: &NetConfig) -> Handle {
             idle_unused: config.idle_unused,
             session_wait: config.session_wait,
         },
-        dialer: Arc::new(Dialer::new(config)),
+        dialer,
         sender: sender.clone(),
         protocols: HashMap::new(),
         jobs: 0,
@@ -486,6 +503,7 @@ impl Manager {
             let Some(message) = message else { return };
             match message {
                 Message::Acquire { key, fresh, reply } => self.acquire(&key, fresh, reply),
+                Message::Preconnect(key) => self.preconnect(&key),
                 Message::Release(connection) => self.keep(connection),
                 Message::Connected { key, job, outcome } => self.connected(&key, job, outcome),
                 Message::Freed => self.settle_all(),
@@ -501,6 +519,17 @@ impl Manager {
         pool.waiters.push_back(Waiter { reply, fresh });
         pool.dispatch(full, &self.sender);
         self.settle(key);
+    }
+
+    fn preconnect(&mut self, key: &Arc<PoolKey>) {
+        let needs_open = {
+            let pool = self.pools.entry(Arc::clone(key)).or_default();
+            pool.prune();
+            pool.session.is_none() && pool.idle.is_empty() && pool.connecting.is_empty()
+        };
+        if needs_open && self.make_room(key) {
+            self.open(key);
+        }
     }
 
     fn keep(&mut self, connection: Connection) {

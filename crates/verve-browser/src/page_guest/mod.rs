@@ -38,10 +38,11 @@ pub use self::tab_session::{TabInit, TabSession};
 /// Standard desktop browser User-Agent sent to web servers.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
-/// Maximum live JIT-compiled machine code bytes per browser tab isolate (8 MiB, packed via
-/// W^X code slabs so typical heavy video sites stay compact while covering all hot functions).
+/// Maximum live JIT-compiled machine code bytes per browser tab isolate (12 MiB, packed via
+/// W^X code slabs so heavy modern SPA/video bundles compile hot functions without falling back
+/// to the T0 interpreter, while post-load cold-code sweeps reclaim startup functions afterward).
 #[cfg(feature = "jit")]
-const TAB_JIT_MAX_LIVE_BYTES: usize = 8 * 1024 * 1024;
+const TAB_JIT_MAX_LIVE_BYTES: usize = 12 * 1024 * 1024;
 
 /// Maximum cumulative JIT-compiled machine code bytes over a tab's lifetime (64 MiB).
 #[cfg(feature = "jit")]
@@ -49,7 +50,7 @@ const TAB_JIT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of JIT-compiled functions over a tab's lifetime.
 #[cfg(feature = "jit")]
-const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 4_000;
+const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 8_000;
 
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]

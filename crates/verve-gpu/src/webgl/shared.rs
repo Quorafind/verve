@@ -38,9 +38,13 @@ struct SharedDeviceSlot {
     /// Short-lived strong ref created by [`prewarm_shared_webgl_device`] until the first active
     /// context claims it or [`reclaim_idle_shared_webgl_device`] drops it.
     prewarm_hold: Option<(Arc<SharedWebGlDevice>, Instant)>,
-    /// Cached `wgpu::Adapter` released together with the last idle logical device so transient
-    /// WebGL usage (e.g. fingerprint canvases) does not pin graphics adapter objects forever.
-    adapter: Option<wgpu::Adapter>,
+    /// Cached `wgpu::Adapter` handle (no logical device memory) plus last-use timestamp populated
+    /// during startup prewarm so first-draw fingerprint or canvas calls never stall the JS thread
+    /// for 400+ ms DX12 scans, while still reclaiming cleanly after prolonged inactivity.
+    adapter: Option<(wgpu::Adapter, Instant)>,
+    /// True while a thread is enumerating [`shared_webgl_adapter`], preventing concurrent
+    /// main-thread + prewarm-thread calls from paying two 400+ ms DX12 adapter scans at once.
+    adapter_building: bool,
     /// True while a thread is running [`build_shared_webgl_device`], preventing concurrent
     /// main-thread + prewarm-thread calls from constructing two DX12 logical devices at once.
     building: bool,
@@ -107,9 +111,15 @@ pub fn reclaim_idle_shared_webgl_device(max_idle: Duration) -> bool {
         } else {
             None
         };
-        let idle_no_device =
-            guard.prewarm_hold.is_none() && guard.weak.strong_count() == 0 && !guard.building;
-        let dropped_adapter = if idle_no_device {
+        let idle_no_device = guard.prewarm_hold.is_none()
+            && guard.weak.strong_count() == 0
+            && !guard.building
+            && !guard.adapter_building;
+        let adapter_expired = guard
+            .adapter
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= max_idle.max(Duration::from_secs(4)));
+        let dropped_adapter = if idle_no_device && adapter_expired {
             ADAPTER_PREWARM_STARTED.store(false, Ordering::Release);
             guard.adapter.take()
         } else {
@@ -141,16 +151,34 @@ fn webgl_power_preference() -> wgpu::PowerPreference {
     }
 }
 
-fn shared_webgl_adapter() -> Result<wgpu::Adapter, GpuError> {
-    let (lock, _) = device_slot();
-    if let Some(adapter) = lock
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .adapter
-        .clone()
-    {
-        return Ok(adapter);
+struct AdapterBuildGuard;
+
+impl Drop for AdapterBuildGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = device_slot();
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.adapter_building = false;
+        cv.notify_all();
     }
+}
+
+fn shared_webgl_adapter() -> Result<wgpu::Adapter, GpuError> {
+    let (lock, cv) = device_slot();
+    {
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some((adapter, touched)) = guard.adapter.as_mut() {
+                *touched = Instant::now();
+                return Ok(adapter.clone());
+            }
+            if !guard.adapter_building {
+                guard.adapter_building = true;
+                break;
+            }
+            guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    let _guard = AdapterBuildGuard;
     let t0 = Instant::now();
     let _ = crate::shared_instance();
     let inst_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -167,10 +195,7 @@ fn shared_webgl_adapter() -> Result<wgpu::Adapter, GpuError> {
         );
     }
     let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(existing) = guard.adapter.clone() {
-        return Ok(existing);
-    }
-    guard.adapter = Some(adapter.clone());
+    guard.adapter = Some((adapter.clone(), Instant::now()));
     Ok(adapter)
 }
 

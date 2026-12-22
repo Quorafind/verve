@@ -37,7 +37,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [features]
 default = ["devtools"]
-devtools = []
+devtools = ["verve/diagnostics"]
 jit = ["verve/jit"]
 alloc-trace = []
 
