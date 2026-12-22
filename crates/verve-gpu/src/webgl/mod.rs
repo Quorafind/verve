@@ -11,6 +11,7 @@ pub mod texture;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::GpuError;
 use crate::glsl::{self, GlType, ProgramReflection, SamplerKind, ShaderStage, UniformInfo};
@@ -19,8 +20,11 @@ use crate::surface::{OffscreenSurface, SurfaceAlpha};
 use batch::{Bg0Key, Bg1Key, PendingPass, UniformRingPool};
 use constants as gl;
 pub(crate) use shared::gpu_trace_enabled;
-pub use shared::{SharedWebGlDevice, prewarm_shared_webgl_adapter, prewarm_shared_webgl_device};
-use shared::{cached_shared_webgl_device, shared_webgl_device};
+pub use shared::{
+    SharedWebGlDevice, has_live_shared_webgl_device, prewarm_shared_webgl_adapter,
+    prewarm_shared_webgl_device, reclaim_idle_shared_webgl_device,
+};
+use shared::{cached_webgl_adapter_names, shared_webgl_device};
 use state::*;
 
 /// Lazily initialized per-context `wgpu` handles for a [`WebGlContext`].
@@ -83,6 +87,7 @@ pub struct WebGlContext {
     pub(crate) bg1_cache: HashMap<Bg1Key, Arc<wgpu::BindGroup>>,
     pub(crate) generic_attribs_dirty: bool,
     pub(crate) pending: Option<PendingPass>,
+    last_gpu_use: Option<Instant>,
 }
 
 impl WebGlContext {
@@ -136,6 +141,7 @@ impl WebGlContext {
             bg1_cache: HashMap::new(),
             generic_attribs_dirty: false,
             pending: None,
+            last_gpu_use: None,
         })
     }
 
@@ -147,12 +153,14 @@ impl WebGlContext {
     /// Ensures the underlying `wgpu` backend is initialized, returning `false` if GPU creation fails.
     pub(crate) fn ensure_backend(&mut self) -> bool {
         if self.backend.is_some() {
+            self.last_gpu_use = Some(Instant::now());
             return true;
         }
         match WebGlBackend::create(&self.state.generic_attribs) {
             Ok(backend) => {
                 self.generic_attribs_dirty = false;
                 self.backend = Some(backend);
+                self.last_gpu_use = Some(Instant::now());
                 true
             }
             Err(_) => {
@@ -160,6 +168,61 @@ impl WebGlContext {
                 false
             }
         }
+    }
+
+    /// Whether releasing all `wgpu::Device`-owned handles from this context is completely lossless
+    /// (every live buffer/shader/program can be recreated on demand from CPU mirrors, and no GPU
+    /// textures, renderbuffers, framebuffers, or unreadback draws hold unrecoverable VRAM state).
+    pub fn can_release_gpu_losslessly(&self) -> bool {
+        self.backend.is_some()
+            && self.pending.as_ref().is_none_or(PendingPass::is_empty)
+            && !self.surface.is_dirty()
+            && self.textures.values().all(|t| t.texture.is_none())
+            && self.rbos.values().all(|r| r.texture.is_none())
+            && self.fbos.is_empty()
+    }
+
+    /// Releases all `wgpu::Device` handles held by this context when it has been idle for at least
+    /// `max_idle` and [`Self::can_release_gpu_losslessly`] holds, allowing one-shot fingerprint
+    /// canvases to drop their reference to the shared DX12/Metal/Vulkan device.
+    pub fn release_gpu_if_idle(&mut self, max_idle: Duration) -> bool {
+        if !self.can_release_gpu_losslessly() {
+            return false;
+        }
+        if !max_idle.is_zero()
+            && self
+                .last_gpu_use
+                .is_some_and(|since| since.elapsed() < max_idle)
+        {
+            return false;
+        }
+        self.backend = None;
+        self.last_gpu_use = None;
+        self.surface.unconfigure();
+        self.default_depth = None;
+        self.default_depth_size = (0, 0);
+        self.pipelines.clear();
+        self.pipelines.shrink_to_fit();
+        self.bg0_cache.clear();
+        self.bg0_cache.shrink_to_fit();
+        self.bg1_cache.clear();
+        self.bg1_cache.shrink_to_fit();
+        for buf in self.buffers.values_mut() {
+            buf.gpu_buffer = None;
+            buf.gpu_capacity = 0;
+            buf.gpu_dirty = true;
+        }
+        for sampler in self.samplers.values_mut() {
+            sampler.sampler = None;
+        }
+        for prog in self.programs.values_mut() {
+            prog.vs_module = None;
+            prog.fs_module = None;
+            prog.bgl0 = None;
+            prog.bgl1 = None;
+            prog.pipeline_layout = None;
+        }
+        true
     }
 
     /// Returns a cloned handle to the shared GPU device, initializing the backend on first use.
@@ -187,8 +250,8 @@ impl WebGlContext {
         if let Some(backend) = &self.backend {
             return &backend.gpu.adapter_name;
         }
-        if let Some(gpu) = cached_shared_webgl_device() {
-            return &gpu.adapter_name;
+        if let Some((name, _)) = cached_webgl_adapter_names() {
+            return name;
         }
         if cfg!(target_os = "windows") {
             "Direct3D12 (Verve)"
@@ -203,8 +266,8 @@ impl WebGlContext {
         if let Some(backend) = &self.backend {
             return backend.gpu.adapter_vendor.as_str();
         }
-        if let Some(gpu) = cached_shared_webgl_device() {
-            return gpu.adapter_vendor.as_str();
+        if let Some((_, vendor)) = cached_webgl_adapter_names() {
+            return vendor;
         }
         "Verve"
     }
@@ -370,6 +433,7 @@ impl WebGlContext {
             buf.cpu_data[offset..end].copy_from_slice(data);
             if let Some(backend) = &self.backend {
                 buf.sync_sub_range(&backend.gpu.device, &backend.gpu.queue, offset, data.len());
+                self.last_gpu_use = Some(Instant::now());
             } else {
                 buf.gpu_dirty = true;
             }
@@ -649,8 +713,6 @@ impl WebGlContext {
             p.bgl0 = Some(bgl0);
             p.bgl1 = bgl1;
             p.pipeline_layout = Some(pipeline_layout);
-            p.vertex_wgsl = None;
-            p.fragment_wgsl = None;
             true
         } else {
             false
@@ -1235,9 +1297,17 @@ mod tests {
         ctx.draw_arrays_instanced(gl::TRIANGLES, 0, 6, 1);
         assert!(ctx.is_gpu_initialized());
         assert!(ctx.programs[&prog].vs_module.is_some());
-        assert!(ctx.programs[&prog].vertex_wgsl.is_none());
         let (_, _, px) = ctx.readback(false).expect("readback").expect("dirty");
         assert_eq!(&px[0..4], &[0, 0, 255, 255]);
+
+        // Idle GPU reclamation drops the backend & device handles cleanly and redraws identically.
+        assert!(ctx.release_gpu_if_idle(Duration::ZERO));
+        assert!(!ctx.is_gpu_initialized());
+        assert!(ctx.programs[&prog].vs_module.is_none());
+        ctx.draw_arrays_instanced(gl::TRIANGLES, 0, 6, 1);
+        assert!(ctx.is_gpu_initialized());
+        let (_, _, px_rebuilt) = ctx.readback(false).expect("readback").expect("dirty");
+        assert_eq!(&px_rebuilt[0..4], &[0, 0, 255, 255]);
 
         // Relinking the program invalidates cached modules and re-materializes on next draw.
         ctx.shader_source(

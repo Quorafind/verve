@@ -603,6 +603,13 @@ define_u32_flags! {
         const HAS_FUNCTION_SCOPE = 1 << 8;
         const IS_LAZY = 1 << 9;
         const LEXICAL_THIS = 1 << 10;
+        // Set whenever compiled T1/T2 code for this SFI runs; cleared on GC aging.
+        const JIT_USED_RECENTLY = 1 << 11;
+        // Set after one idle GC cycle without execution; a second idle cycle flushes JIT code.
+        const JIT_AGE_OLD = 1 << 12;
+        // Baseline compilation was deferred solely by a full executable-memory budget and may
+        // retry once cold-code flushing frees slab capacity.
+        const JIT_BUDGET_DEFERRED = 1 << 13;
     }
 }
 

@@ -519,6 +519,14 @@ impl Document {
             state.prune_dead_cssom();
             #[cfg(feature = "canvas")]
             state.canvas.prune_dead();
+            #[cfg(feature = "gpu")]
+            {
+                let crate::state::State { dom, canvas, .. } = &mut *state;
+                canvas.gpu.release_idle_webgl(
+                    |node| dom.is_connected(node),
+                    std::time::Duration::from_secs(5),
+                );
+            }
         }
         freed_all.len()
     }
@@ -531,6 +539,13 @@ impl Document {
             let mut state = self.state.borrow_mut();
             state.images.clear_decoded();
             state.load.clear_idle_module_sources();
+            #[cfg(feature = "gpu")]
+            {
+                let crate::state::State { dom, canvas, .. } = &mut *state;
+                canvas
+                    .gpu
+                    .release_idle_webgl(|node| dom.is_connected(node), std::time::Duration::ZERO);
+            }
             state.styler = None;
             state.laid = None;
             state.rects_stale = true;

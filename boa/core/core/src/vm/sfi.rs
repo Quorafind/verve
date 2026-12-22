@@ -165,7 +165,77 @@ impl SharedFunctionInfo {
         let sfi = Self::from_cell(sfi_cell);
         sfi.baseline_code.set(raw);
         sfi.tier.set(TierState::Baseline);
+        let flags = sfi
+            .flags
+            .get()
+            .difference(SfiFlags::JIT_AGE_OLD | SfiFlags::JIT_BUDGET_DEFERRED)
+            | SfiFlags::JIT_USED_RECENTLY;
+        sfi.flags.set(flags);
         mark_dirty_cell(sfi_cell);
+    }
+
+    /// Marks `sfi_cell`'s compiled machine code as executed in the current GC epoch.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn mark_jit_used(sfi_cell: CellPtr) {
+        let sfi = Self::from_cell(sfi_cell);
+        let flags = sfi.flags.get();
+        if !flags.contains(SfiFlags::JIT_USED_RECENTLY) || flags.contains(SfiFlags::JIT_AGE_OLD) {
+            sfi.flags.set(
+                flags.difference(SfiFlags::JIT_AGE_OLD | SfiFlags::JIT_BUDGET_DEFERRED)
+                    | SfiFlags::JIT_USED_RECENTLY,
+            );
+        }
+    }
+
+    /// Marks `sfi_cell` as temporarily rejected due to executable-code budget exhaustion so it can
+    /// retry compilation once cold JIT code is flushed.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn mark_jit_budget_deferred(sfi_cell: CellPtr) {
+        let sfi = Self::from_cell(sfi_cell);
+        sfi.flags
+            .set(sfi.flags.get() | SfiFlags::JIT_BUDGET_DEFERRED);
+    }
+
+    /// Re-enables compilation on an SFI that was previously deferred solely by a full code budget.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn retry_budget_deferred(sfi_cell: CellPtr) {
+        let sfi = Self::from_cell(sfi_cell);
+        let flags = sfi.flags.get();
+        if flags.contains(SfiFlags::JIT_BUDGET_DEFERRED)
+            && sfi.tier.get() == TierState::BaselineFailed
+        {
+            sfi.tier.set(TierState::Interpreted);
+            sfi.flags
+                .set(flags.difference(SfiFlags::JIT_BUDGET_DEFERRED));
+        }
+    }
+
+    /// Advances the two-epoch code-aging state on `sfi_cell`, detaching its compiled T1/T2 code
+    /// when it has gone unexecuted across two GC aging cycles (or one idle cycle under code-budget
+    /// pressure). Returns `true` if compiled code was detached.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub fn age_jit_code(sfi_cell: CellPtr, high_pressure: bool) -> bool {
+        let sfi = Self::from_cell(sfi_cell);
+        if sfi.baseline_code_cell().is_none() {
+            return false;
+        }
+        let flags = sfi.flags.get();
+        if flags.contains(SfiFlags::JIT_USED_RECENTLY) {
+            sfi.flags
+                .set(flags.difference(SfiFlags::JIT_USED_RECENTLY) | SfiFlags::JIT_AGE_OLD);
+            return false;
+        }
+        if flags.contains(SfiFlags::JIT_AGE_OLD) || high_pressure {
+            Self::clear_baseline_code(sfi_cell);
+            return true;
+        }
+        sfi.flags.set(flags | SfiFlags::JIT_AGE_OLD);
+        false
     }
 
     /// Detaches compiled baseline/optimized code from `sfi_cell` so idle executable pages can be
@@ -178,6 +248,11 @@ impl SharedFunctionInfo {
         if matches!(sfi.tier.get(), TierState::Baseline | TierState::Optimized) {
             sfi.tier.set(TierState::Interpreted);
         }
+        sfi.flags.set(
+            sfi.flags
+                .get()
+                .difference(SfiFlags::JIT_USED_RECENTLY | SfiFlags::JIT_AGE_OLD),
+        );
     }
 
     #[cfg(feature = "jit")]

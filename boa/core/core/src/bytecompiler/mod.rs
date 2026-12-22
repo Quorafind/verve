@@ -3084,6 +3084,19 @@ impl<'ctx> ByteCompiler<'ctx> {
             .source_map_builder
             .build(final_bytecode_len.as_u32(), self.source_path);
 
+        let has_lazy_child = self
+            .constants
+            .iter()
+            .any(|c| matches!(c, Constant::Function(code) if code.is_lazy()));
+        let drop_non_escaping = !self.emitted_direct_eval && !has_lazy_child;
+        for constant in &self.constants {
+            if let Constant::Scope(scope) = constant {
+                scope.compact_for_runtime(drop_non_escaping);
+            }
+        }
+        self.constants.shrink_to_fit();
+        self.handlers.shrink_to_fit();
+
         CodeBlock {
             length: self.length,
             register_count,

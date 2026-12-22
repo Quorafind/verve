@@ -826,3 +826,198 @@ fn release_idle_caches_reclaims_jit_code_and_recompiles_cleanly() {
     );
     assert!(ctx.verify_heap().is_ok());
 }
+
+#[test]
+fn cold_jit_code_ages_out_across_gc_and_recompiles_on_reuse() {
+    fn fn_jit_state(ctx: &mut Context, name: &str) -> (bool, bool) {
+        let f = ctx
+            .global_object()
+            .get(boa_core::JsString::from(name), ctx)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let sfi = boa_core::object::cell::cell_function_sfi(fobj.cell_ptr()).expect("sfi");
+        let has_baseline = boa_core::vm::sfi::SharedFunctionInfo::from_cell(sfi)
+            .baseline_code_cell()
+            .is_some();
+        let has_opt = boa_core::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .and_then(boa_core::vm::feedback::FeedbackVector::optimized_code)
+            .is_some();
+        (has_baseline, has_opt)
+    }
+
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::Default);
+    ctx.jit_options_mut().t2_sync = true;
+    ctx.jit_options_mut().background = false;
+
+    let warm = ctx
+        .eval(Source::from_bytes(
+            r#"
+            function stayHot(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i + 1;
+                return s;
+            }
+            function goCold(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += (i * 3) ^ 1;
+                return s;
+            }
+            globalThis.__stayHot = stayHot;
+            globalThis.__goCold = goCold;
+            let acc = 0;
+            for (let r = 0; r < 60; r++) {
+                acc += stayHot(20) + goCold(20);
+            }
+            acc;
+            "#,
+        ))
+        .expect("warmup");
+    assert!(warm.as_number().is_some_and(|v| v > 0.0));
+
+    assert_eq!(fn_jit_state(&mut ctx, "__stayHot"), (true, true));
+    assert_eq!(fn_jit_state(&mut ctx, "__goCold"), (true, true));
+
+    // Cycle 1: both were recently used, so aging marks them old without reclaiming yet
+    // (the one-shot top-level eval script itself is unreachable and collected normally).
+    ctx.collect_gc();
+    let after_first = ctx.jit_stats();
+    assert_eq!(fn_jit_state(&mut ctx, "__stayHot"), (true, true));
+    assert_eq!(fn_jit_state(&mut ctx, "__goCold"), (true, true));
+
+    // Refresh only `stayHot`, leaving `goCold` untouched.
+    let hot_res = ctx
+        .eval(Source::from_bytes("__stayHot(20)"))
+        .expect("refresh stayHot");
+    assert_eq!(hot_res.as_i32(), Some(210));
+
+    // Cycle 2: `goCold` ages out and loses both T1 and T2 while `stayHot` remains compiled.
+    ctx.collect_gc();
+    let after_second = ctx.jit_stats();
+    assert_eq!(fn_jit_state(&mut ctx, "__stayHot"), (true, true));
+    assert_eq!(fn_jit_state(&mut ctx, "__goCold"), (false, false));
+    assert!(
+        after_second.live_functions < after_first.live_functions && after_second.live_functions > 0,
+        "expected goCold reclaimed while stayHot stays live: first={after_first:?} second={after_second:?}"
+    );
+
+    // Two further idle cycles reclaim all remaining cold JIT code cleanly.
+    ctx.collect_gc();
+    ctx.collect_gc();
+    let after_idle = ctx.jit_stats();
+    assert_eq!(fn_jit_state(&mut ctx, "__stayHot"), (false, false));
+    assert_eq!(
+        after_idle.live_functions, 0,
+        "all unexecuted JIT code must reclaim after two idle GC cycles: {after_idle:?}"
+    );
+    assert_eq!(after_idle.live_code_bytes, 0);
+    assert!(ctx.verify_heap().is_ok());
+
+    // Calling both functions again produces exact results and recompiles them on demand.
+    let rerun = ctx
+        .eval(Source::from_bytes(
+            "let t = 0; for (let i = 0; i < 60; i++) t += __stayHot(20) + __goCold(20); t;",
+        ))
+        .expect("rerun after aging");
+    assert_eq!(rerun, warm);
+    assert_eq!(fn_jit_state(&mut ctx, "__stayHot"), (true, true));
+    assert_eq!(fn_jit_state(&mut ctx, "__goCold"), (true, true));
+    assert!(ctx.verify_heap().is_ok());
+}
+
+#[test]
+fn budget_deferred_jit_function_retries_after_cold_eviction() {
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::T1Eager);
+    ctx.jit_options_mut().background = false;
+    // Cap executable code at exactly one 64 KiB slab so filling it forces subsequent compiles to
+    // hit `ExecError::LimitExceeded` and defer until cold functions age out.
+    ctx.jit_options_mut().max_live_code_bytes = 64 * 1024;
+
+    let mut filler_src = String::new();
+    for i in 0..120 {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            filler_src,
+            "function filler_{i}(x) {{ let a = x + {i}; a = (a * 3) ^ (x + 1); a += (a >> 1) + {i}; return a + x; }}"
+        );
+    }
+    filler_src.push_str(
+        r#"
+        function deferredTarget(a, b) {
+            let s = a * 3 + b;
+            for (let i = 0; i < 8; i++) {
+                s += i * 5;
+                s = (s ^ (i + a)) + (b * 2);
+                s += (s >> 2) ^ (i * 7);
+                s = (s + a * 3) - (b ^ i);
+                s += (s & 1023) + (i * 11);
+                s = (s ^ (a + 13)) + (b + 17);
+                s += (s >> 1) + (i * 19);
+                s = (s + 23) ^ (i + 29);
+            }
+            return s;
+        }
+        globalThis.__deferredTarget = deferredTarget;
+        let acc = 0;
+        "#,
+    );
+    for i in 0..120 {
+        use core::fmt::Write as _;
+        let _ = writeln!(filler_src, "acc += filler_{i}({i});");
+    }
+    filler_src.push_str("acc;");
+
+    drop(
+        ctx.eval(Source::from_bytes(filler_src.as_str()))
+            .expect("fill 64 KiB slab"),
+    );
+    let expected_res = ctx
+        .eval(Source::from_bytes("__deferredTarget(3, 4)"))
+        .expect("deferredTarget under tight budget");
+    let full = ctx.jit_stats();
+    assert!(
+        full.rejected > 0 && full.live_code_bytes == 64 * 1024,
+        "expected 64 KiB slab cap to reject overflow compiles: {full:?}"
+    );
+    let target_obj = ctx
+        .global_object()
+        .get(boa_core::JsString::from("__deferredTarget"), &mut ctx)
+        .expect("target")
+        .as_object()
+        .expect("fn obj");
+    let target_sfi = boa_core::object::cell::cell_function_sfi(target_obj.cell_ptr()).expect("sfi");
+    assert!(
+        boa_core::vm::sfi::SharedFunctionInfo::from_cell(target_sfi)
+            .baseline_code_cell()
+            .is_none(),
+        "deferredTarget should have been deferred when the 64 KiB slab filled"
+    );
+
+    // Two idle GC cycles evict cold fillers, reclaim the 64 KiB slab, and un-defer rejected SFIs.
+    ctx.collect_gc();
+    ctx.collect_gc();
+    assert_eq!(ctx.jit_stats().live_functions, 0);
+    assert_eq!(ctx.jit_stats().live_code_bytes, 0);
+
+    // Under the exact same 64 KiB budget ceiling, `deferredTarget` now compiles on next call.
+    let res = ctx
+        .eval(Source::from_bytes("__deferredTarget(3, 4)"))
+        .expect("deferredTarget retries after eviction");
+    assert_eq!(res, expected_res);
+    let target_obj = ctx
+        .global_object()
+        .get(boa_core::JsString::from("__deferredTarget"), &mut ctx)
+        .expect("target")
+        .as_object()
+        .expect("fn obj");
+    let target_sfi = boa_core::object::cell::cell_function_sfi(target_obj.cell_ptr()).expect("sfi");
+    assert!(
+        boa_core::vm::sfi::SharedFunctionInfo::from_cell(target_sfi)
+            .baseline_code_cell()
+            .is_some(),
+        "expected budget-deferred function to compile after cold eviction"
+    );
+    assert!(ctx.verify_heap().is_ok());
+}

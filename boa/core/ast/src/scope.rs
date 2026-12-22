@@ -358,6 +358,26 @@ impl Scope {
         *self.inner.sym_positions.0.borrow_mut() = None;
     }
 
+    /// Releases compile-time lookup maps and excess binding capacity on a non-global scope once
+    /// bytecode compilation of its owning function finishes.
+    ///
+    /// When `drop_non_escaping` is `true` (the owning function has no direct `eval` and no
+    /// uncompiled lazy nested functions that could still resolve outer locals by name), all
+    /// non-escaping local bindings are pruned since runtime environments only allocate slots for
+    /// escaping bindings.
+    pub fn compact_for_runtime(&self, drop_non_escaping: bool) {
+        if self.is_global() {
+            return;
+        }
+        *self.inner.positions.borrow_mut() = None;
+        *self.inner.sym_positions.0.borrow_mut() = None;
+        let mut bindings = self.inner.bindings.borrow_mut();
+        if drop_non_escaping {
+            bindings.retain(Binding::escapes);
+        }
+        bindings.shrink_to_fit();
+    }
+
     /// Returns the index of this scope.
     #[must_use]
     pub fn scope_index(&self) -> u32 {
@@ -908,7 +928,7 @@ impl Scope {
             .filter(|b| b.flags & BindingFlags::ESCAPES.bits() != 0)
             .count();
         let use_map = parts.bindings.len() >= SCOPE_MAP_THRESHOLD;
-        let mut positions = use_map
+        let mut seen = use_map
             .then(|| FxHashMap::with_capacity_and_hasher(parts.bindings.len(), FxBuildHasher));
         let mut bindings = Vec::with_capacity(parts.bindings.len());
         for binding in parts.bindings {
@@ -916,7 +936,7 @@ impl Scope {
             if flags.escapes() && binding.index as usize >= escaping {
                 return Err("binding index out of its scope");
             }
-            if let Some(map) = positions.as_mut() {
+            if let Some(map) = seen.as_mut() {
                 #[allow(clippy::cast_possible_truncation)]
                 if map
                     .insert(binding.name.clone(), bindings.len() as u32)
@@ -936,12 +956,14 @@ impl Scope {
                 flags,
             });
         }
+        drop(seen);
+        bindings.shrink_to_fit();
         Ok(Self {
             inner: Rc::new(Inner {
                 unique_id: outer.inner.context.next_unique_id(),
                 index: Cell::new(parts.index),
                 bindings: RefCell::new(bindings),
-                positions: RefCell::new(positions),
+                positions: RefCell::new(None),
                 sym_positions: Transient(RefCell::new(None)),
                 function: parts.function,
                 arrow: Cell::new(parts.arrow),

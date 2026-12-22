@@ -344,17 +344,30 @@ pub fn read_canvas<R>(
     Ok(state.canvas.canvases.get(&id).map(look))
 }
 
-/// Every canvas whose pixels moved since the last frame: the nodes the drawer must repaint.
+/// Every connected canvas whose pixels moved since the last frame: the nodes the drawer must
+/// repaint. Disconnected `<canvas>` elements drop any stale committed `CanvasFrame` so offscreen
+/// scratch canvases never duplicate pixel buffers.
 pub fn commit(state: &mut State) -> Vec<NodeId> {
+    let dom = &state.dom;
     #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
     let mut nodes: Vec<NodeId> = state
         .canvas
         .canvases
         .values_mut()
-        .filter_map(Canvas2d::commit)
+        .filter_map(|canvas| match canvas.owner {
+            CanvasOwner::Element(node) if dom.is_connected(node) => canvas.commit(),
+            CanvasOwner::Element(_) => {
+                canvas.drop_frame();
+                None
+            }
+            CanvasOwner::Offscreen => {
+                canvas.dirty = false;
+                None
+            }
+        })
         .collect();
     #[cfg(feature = "gpu")]
-    nodes.extend(state.canvas.gpu.commit());
+    nodes.extend(state.canvas.gpu.commit(|node| dom.is_connected(node)));
     nodes
 }
 

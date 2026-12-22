@@ -350,6 +350,7 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
     if let Some(sfi_cell) = existing_sfi {
         let sfi = SharedFunctionInfo::from_cell(sfi_cell);
         if let Some(code_cell) = sfi.baseline_code_cell() {
+            SharedFunctionInfo::mark_jit_used(sfi_cell);
             let _ = jit_state_mut(context).baseline.ensure_trampoline()?;
             return Some(code_cell);
         }
@@ -395,18 +396,27 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
     let elapsed = start.elapsed();
 
     let live_sfi = sfi_root.cell_ptr();
-    if let Ok(boxed) = compiled {
-        let code_ptr = boxed.cell_ptr();
-        SharedFunctionInfo::set_baseline_code(live_sfi, code_ptr);
-        let base = &mut jit_state_mut(context).baseline;
-        base.compiled += 1;
-        base.t1_compiled += 1;
-        base.compile_time += elapsed;
-        Some(code_ptr)
-    } else {
-        SharedFunctionInfo::set_tier(live_sfi, TierState::BaselineFailed);
-        jit_state_mut(context).baseline.rejected += 1;
-        None
+    match compiled {
+        Ok(boxed) => {
+            let code_ptr = boxed.cell_ptr();
+            SharedFunctionInfo::set_baseline_code(live_sfi, code_ptr);
+            let base = &mut jit_state_mut(context).baseline;
+            base.compiled += 1;
+            base.t1_compiled += 1;
+            base.compile_time += elapsed;
+            Some(code_ptr)
+        }
+        Err(err) => {
+            SharedFunctionInfo::set_tier(live_sfi, TierState::BaselineFailed);
+            if matches!(
+                err,
+                ops::CompileError::Exec(boa_masm::exec::ExecError::LimitExceeded)
+            ) {
+                SharedFunctionInfo::mark_jit_budget_deferred(live_sfi);
+            }
+            jit_state_mut(context).baseline.rejected += 1;
+            None
+        }
     }
 }
 

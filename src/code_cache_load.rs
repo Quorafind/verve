@@ -16,7 +16,7 @@ use crate::timing;
 /// stalls initial page load or first-paint script execution.
 const DEFER_SETTLE: Duration = Duration::from_millis(800);
 /// Maximum cumulative source bytes queued for deferred classic script serialization.
-const DEFER_SOURCE_CAP: usize = 16 * 1024 * 1024;
+const DEFER_SOURCE_CAP: usize = 8 * 1024 * 1024;
 
 /// A classic `<script>` queued for off-critical-path code-cache compilation once loading settles.
 struct DeferredClassic {
@@ -57,7 +57,7 @@ impl CodeCache {
             source: source.to_owned(),
             global,
         });
-        state.deferred.since = Some(Instant::now());
+        state.deferred.since.get_or_insert_with(Instant::now);
     }
 
     /// Compiles and queues deferred classic scripts into `pending`. When `settled` is `false`,

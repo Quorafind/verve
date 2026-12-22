@@ -544,6 +544,20 @@ impl CodeBlock {
         code.shared_function_info(owner_cell, heap)
     }
 
+    /// Compresses the backing UTF-8 source buffer of a live `ManagedCell<CodeBlock>` when large
+    /// and idle.
+    pub(crate) fn compress_source_if_idle_for_cell(
+        owner_cell: CellPtr,
+        gc_epoch: u64,
+        force: bool,
+    ) {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        code.source_info()
+            .text_spanned()
+            .compress_if_idle(gc_epoch, force);
+    }
+
     /// Whether this is the code block of a function whose body is compiled when it is first
     /// called (whether or not it has been).
     #[inline]

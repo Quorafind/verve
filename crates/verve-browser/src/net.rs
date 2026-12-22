@@ -19,7 +19,10 @@ use verve_net::{CacheConfig, NetConfig, NetService, Request, Resolve, Route, Sin
 
 /// 浏览器纯内存 HTTP 缓存上限（8 MiB，单条上限同步收敛至 1 MiB），避免大体积 JS 包与媒体/大图
 /// 在无磁盘缓存目录下长期钉死在常驻内存中。
-const BROWSER_MEMORY_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// In-memory HTTP cache budget shared across tabs in the browser process (4 MiB).
+/// Large JS bundles are already persisted via the bytecode `code_cache`, so keeping the raw HTTP
+/// memory cache compact avoids duplicating megabytes of script source text in RAM.
+const BROWSER_MEMORY_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The site of a tab's top-level document (`https://example.com`): its requests carry it, those of
 /// its frames and workers too, and the cache keeps each site's responses apart, as Chromium's

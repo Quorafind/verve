@@ -1,8 +1,9 @@
-//! Shared logical WebGL GPU adapter/device lifecycle, background prewarming, and fallback
-//! placeholder textures reused across [`super::WebGlContext`] instances.
+//! Shared logical WebGL GPU adapter/device lifecycle, background prewarming, idle reclamation,
+//! and fallback placeholder textures reused across [`super::WebGlContext`] instances.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use super::state::SamplerParams;
 use crate::{GpuError, UncapturedErrors, request_adapter, request_device};
@@ -31,10 +32,37 @@ pub struct SharedWebGlDevice {
 /// near 8.5k views; this leaves room for fifteen such contexts across every tab, for 4 MB.
 pub(super) const WEBGL_VIEW_DESCRIPTORS: u32 = 131_072;
 
+#[derive(Default)]
+struct SharedDeviceSlot {
+    weak: Weak<SharedWebGlDevice>,
+    /// Short-lived strong ref created by [`prewarm_shared_webgl_device`] until the first active
+    /// context claims it or [`reclaim_idle_shared_webgl_device`] drops it.
+    prewarm_hold: Option<(Arc<SharedWebGlDevice>, Instant)>,
+    /// True while a thread is running [`build_shared_webgl_device`], preventing concurrent
+    /// main-thread + prewarm-thread calls from constructing two DX12 logical devices at once.
+    building: bool,
+}
+
 static SHARED_WEBGL_ADAPTER: OnceLock<Result<wgpu::Adapter, String>> = OnceLock::new();
 static ADAPTER_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
-static SHARED_WEBGL_DEVICE: OnceLock<Result<Arc<SharedWebGlDevice>, String>> = OnceLock::new();
-static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static SHARED_WEBGL_ADAPTER_NAMES: OnceLock<(String, String)> = OnceLock::new();
+static SHARED_WEBGL_DEVICE: OnceLock<(Mutex<SharedDeviceSlot>, Condvar)> = OnceLock::new();
+static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn device_slot() -> &'static (Mutex<SharedDeviceSlot>, Condvar) {
+    SHARED_WEBGL_DEVICE.get_or_init(|| (Mutex::new(SharedDeviceSlot::default()), Condvar::new()))
+}
+
+struct BuildGuard;
+
+impl Drop for BuildGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = device_slot();
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.building = false;
+        cv.notify_all();
+    }
+}
 
 pub(crate) fn gpu_trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -43,23 +71,60 @@ pub(crate) fn gpu_trace_enabled() -> bool {
     })
 }
 
-pub(super) fn cached_shared_webgl_device() -> Option<&'static Arc<SharedWebGlDevice>> {
-    SHARED_WEBGL_DEVICE.get().and_then(|res| res.as_ref().ok())
+/// Returns cached `(adapter_name, adapter_vendor)` once any WebGL adapter/device has been probed,
+/// without holding a strong reference to `wgpu::Device`.
+pub(super) fn cached_webgl_adapter_names() -> Option<(&'static str, &'static str)> {
+    SHARED_WEBGL_ADAPTER_NAMES
+        .get()
+        .map(|(name, vendor)| (name.as_str(), vendor.as_str()))
+}
+
+/// Returns whether a shared logical `wgpu::Device` is currently live in this process.
+pub fn has_live_shared_webgl_device() -> bool {
+    let Some((lock, _)) = SHARED_WEBGL_DEVICE.get() else {
+        return false;
+    };
+    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.prewarm_hold.is_some() || guard.weak.strong_count() > 0
+}
+
+/// Drops any unclaimed prewarmed strong handle older than `max_idle` so an unused logical DX12/
+/// Metal/Vulkan device (and its driver upload/descriptor heaps) returns memory to the OS once all
+/// active WebGL contexts have released their backends.
+pub fn reclaim_idle_shared_webgl_device(max_idle: Duration) -> bool {
+    let Some((lock, _)) = SHARED_WEBGL_DEVICE.get() else {
+        return false;
+    };
+    let dropped = {
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let expired = guard
+            .prewarm_hold
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= max_idle);
+        if expired {
+            guard.prewarm_hold.take()
+        } else {
+            None
+        }
+    };
+    // Drop outside the lock so graphics driver teardown never blocks concurrent lookups.
+    dropped.is_some()
 }
 
 fn shared_webgl_adapter() -> Result<&'static wgpu::Adapter, GpuError> {
     let res = SHARED_WEBGL_ADAPTER.get_or_init(|| {
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let _ = crate::shared_instance();
         let inst_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let t1 = std::time::Instant::now();
+        let t1 = Instant::now();
         // Prefer low-power integrated adapters on hybrid laptops to save ~50 MB of driver private
         // memory and shorten device creation; discrete-only machines still return their hardware GPU.
         let adapter = request_adapter(wgpu::PowerPreference::LowPower, false)
             .ok_or_else(|| "No GPU adapter available for WebGL".to_owned())?;
         let adapter_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let info = adapter.get_info();
+        let _ = SHARED_WEBGL_ADAPTER_NAMES.set((info.name.clone(), format!("0x{:x}", info.vendor)));
         if gpu_trace_enabled() {
-            let info = adapter.get_info();
             eprintln!(
                 "[gpu] shared_webgl_adapter: inst={inst_ms:.1}ms adapter={adapter_ms:.1}ms name={:?} type={:?} backend={:?}",
                 info.name, info.device_type, info.backend
@@ -97,129 +162,172 @@ pub fn prewarm_shared_webgl_adapter() {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
-    let res = SHARED_WEBGL_DEVICE.get_or_init(|| {
-        let t0 = std::time::Instant::now();
-        let adapter = shared_webgl_adapter().map_err(|e| e.message)?;
-        let adapter_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let info = adapter.get_info();
-        let views = WEBGL_VIEW_DESCRIPTORS.min(adapter.limits().max_non_sampler_bindings);
-        let t2 = std::time::Instant::now();
-        let (device, queue, errors) = request_device(
-            adapter,
-            &wgpu::DeviceDescriptor {
-                label: Some("verve-webgl-shared"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits {
-                    max_non_sampler_bindings: views,
-                    ..wgpu::Limits::default()
-                },
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                trace: wgpu::Trace::Off,
+fn build_shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
+    let t0 = Instant::now();
+    let adapter = shared_webgl_adapter()?;
+    let adapter_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let info = adapter.get_info();
+    let views = WEBGL_VIEW_DESCRIPTORS.min(adapter.limits().max_non_sampler_bindings);
+    let t2 = Instant::now();
+    let (device, queue, errors) = request_device(
+        adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("verve-webgl-shared"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits {
+                max_non_sampler_bindings: views,
+                ..wgpu::Limits::default()
             },
-        )
-        .map_err(|e| e.message)?;
-        let dev_ms = t2.elapsed().as_secs_f64() * 1000.0;
-        let t3 = std::time::Instant::now();
-        let fallback_2d_view = make_fallback_tex(
-            &device,
-            &queue,
-            wgpu::TextureDimension::D2,
-            1,
-            wgpu::TextureViewDimension::D2,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        let fallback_cube_view = make_fallback_tex(
-            &device,
-            &queue,
-            wgpu::TextureDimension::D2,
-            6,
-            wgpu::TextureViewDimension::Cube,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        let fallback_3d_view = make_fallback_tex(
-            &device,
-            &queue,
-            wgpu::TextureDimension::D3,
-            1,
-            wgpu::TextureViewDimension::D3,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        let fallback_2d_array_view = make_fallback_tex(
-            &device,
-            &queue,
-            wgpu::TextureDimension::D2,
-            1,
-            wgpu::TextureViewDimension::D2Array,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        let fallback_depth_view = make_fallback_tex(
-            &device,
-            &queue,
-            wgpu::TextureDimension::D2,
-            1,
-            wgpu::TextureViewDimension::D2,
-            wgpu::TextureFormat::Depth32Float,
-        );
-        let fallback_sampler = SamplerParams::default().build_wgpu(&device, false);
-        let fallback_cmp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("webgl-fallback-cmp"),
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
-        let fallback_ms = t3.elapsed().as_secs_f64() * 1000.0;
-        if gpu_trace_enabled() {
-            eprintln!(
-                "[gpu] shared_webgl_device: adapter_wait={adapter_ms:.1}ms device={dev_ms:.1}ms fallback={fallback_ms:.1}ms total={:.1}ms name={:?} type={:?} backend={:?}",
-                t0.elapsed().as_secs_f64() * 1000.0,
-                info.name,
-                info.device_type,
-                info.backend
-            );
-        }
-        Ok(Arc::new(SharedWebGlDevice {
-            adapter_name: info.name,
-            adapter_vendor: format!("0x{:x}", info.vendor),
-            device,
-            queue,
-            _errors: errors,
-            fallback_2d_view,
-            fallback_cube_view,
-            fallback_3d_view,
-            fallback_2d_array_view,
-            fallback_depth_view,
-            fallback_sampler,
-            fallback_cmp_sampler,
-        }))
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+        },
+    )?;
+    let dev_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    let t3 = Instant::now();
+    let fallback_2d_view = make_fallback_tex(
+        &device,
+        &queue,
+        wgpu::TextureDimension::D2,
+        1,
+        wgpu::TextureViewDimension::D2,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let fallback_cube_view = make_fallback_tex(
+        &device,
+        &queue,
+        wgpu::TextureDimension::D2,
+        6,
+        wgpu::TextureViewDimension::Cube,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let fallback_3d_view = make_fallback_tex(
+        &device,
+        &queue,
+        wgpu::TextureDimension::D3,
+        1,
+        wgpu::TextureViewDimension::D3,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let fallback_2d_array_view = make_fallback_tex(
+        &device,
+        &queue,
+        wgpu::TextureDimension::D2,
+        1,
+        wgpu::TextureViewDimension::D2Array,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let fallback_depth_view = make_fallback_tex(
+        &device,
+        &queue,
+        wgpu::TextureDimension::D2,
+        1,
+        wgpu::TextureViewDimension::D2,
+        wgpu::TextureFormat::Depth32Float,
+    );
+    let fallback_sampler = SamplerParams::default().build_wgpu(&device, false);
+    let fallback_cmp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("webgl-fallback-cmp"),
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
     });
-    res.clone().map_err(GpuError::internal)
+    let fallback_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    if gpu_trace_enabled() {
+        eprintln!(
+            "[gpu] shared_webgl_device: adapter_wait={adapter_ms:.1}ms device={dev_ms:.1}ms fallback={fallback_ms:.1}ms total={:.1}ms name={:?} type={:?} backend={:?}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            info.name,
+            info.device_type,
+            info.backend
+        );
+    }
+    Ok(Arc::new(SharedWebGlDevice {
+        adapter_name: info.name,
+        adapter_vendor: format!("0x{:x}", info.vendor),
+        device,
+        queue,
+        _errors: errors,
+        fallback_2d_view,
+        fallback_cube_view,
+        fallback_3d_view,
+        fallback_2d_array_view,
+        fallback_depth_view,
+        fallback_sampler,
+        fallback_cmp_sampler,
+    }))
 }
 
-/// Starts enumerating the shared WebGL adapter/device on a short-lived background thread so
+/// Returns the process-shared logical WebGL device, reusing an already-live instance or waiting
+/// for an in-flight prewarm build so two logical GPU devices are never created concurrently.
+pub(super) fn shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
+    let (lock, cv) = device_slot();
+    {
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some((gpu, _)) = guard.prewarm_hold.take() {
+                return Ok(gpu);
+            }
+            if let Some(gpu) = guard.weak.upgrade() {
+                return Ok(gpu);
+            }
+            if !guard.building {
+                guard.building = true;
+                break;
+            }
+            guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    let _build_guard = BuildGuard;
+    let created = build_shared_webgl_device()?;
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.weak = Arc::downgrade(&created);
+    Ok(created)
+}
+
+/// Starts initializing the shared WebGL logical device on a short-lived background thread so
 /// resource setup, shader compilation, program linking, and page JS overlap with graphics driver
 /// initialization.
 ///
-/// Only triggered once a page actually creates WebGL buffers/textures/shaders/programs (not on
-/// pure `getContext('webgl')` + `getParameter` capability probes), so non-WebGL pages pay zero
-/// GPU driver memory overhead. Set `VERVE_GPU_PREWARM=0` to disable background prewarm.
+/// The prewarmed device is held only briefly until the first context claims it (or until
+/// [`reclaim_idle_shared_webgl_device`] expires it), so idle/fingerprint-only pages never pin a
+/// permanent ~30–95 MB graphics device for the lifetime of the process.
 pub fn prewarm_shared_webgl_device() {
-    if SHARED_WEBGL_DEVICE.get().is_some() {
+    if has_live_shared_webgl_device() {
         return;
     }
     if std::env::var_os("VERVE_GPU_PREWARM").is_some_and(|v| v == "0") {
         return;
     }
-    if PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+    if PREWARM_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("webgl-gpu-init".into())
         .spawn(|| {
-            let _ = shared_webgl_device();
+            let (lock, _) = device_slot();
+            let should_build = {
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.prewarm_hold.is_some() || guard.weak.strong_count() > 0 || guard.building {
+                    false
+                } else {
+                    guard.building = true;
+                    true
+                }
+            };
+            if should_build {
+                let _build_guard = BuildGuard;
+                if let Ok(gpu) = build_shared_webgl_device() {
+                    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.weak.upgrade().is_none() && guard.prewarm_hold.is_none() {
+                        guard.weak = Arc::downgrade(&gpu);
+                        guard.prewarm_hold = Some((gpu, Instant::now()));
+                    }
+                }
+            }
+            PREWARM_IN_FLIGHT.store(false, Ordering::Release);
         });
     if spawned.is_err() {
-        PREWARM_STARTED.store(false, Ordering::Release);
+        PREWARM_IN_FLIGHT.store(false, Ordering::Release);
     }
 }
 

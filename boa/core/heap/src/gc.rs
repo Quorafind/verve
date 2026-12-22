@@ -1544,7 +1544,7 @@ impl Heap {
         work: &mut MarkWork,
         root_visitor: Option<&Visitor>,
     ) -> EvacSummary {
-        let candidates = select_full_candidates(&self.immix, self.move_all());
+        let candidates = select_full_candidates(&self.immix, &work.live_immix, self.move_all());
         let owner_slab = self.global_slab.owner_ptr();
         let summary = evacuate_immix_cells(
             &mut self.immix,

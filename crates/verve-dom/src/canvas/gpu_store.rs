@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use boa_engine::JsObject;
 use tiny_skia::Pixmap;
@@ -163,19 +164,38 @@ impl GpuStore {
         Some((entry.to_pixmap(), entry.tainted))
     }
 
-    /// Commits every dirty GPU canvas into a fresh `CanvasFrame`, returning the element nodes to
-    /// repaint.
-    pub fn commit(&mut self) -> Vec<NodeId> {
+    /// Commits every dirty GPU canvas that is currently connected to the DOM into a fresh
+    /// `CanvasFrame`, dropping stale frames for disconnected elements to avoid duplicating
+    /// offscreen pixel buffers.
+    pub fn commit(&mut self, connected: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
         let mut repaints = Vec::new();
         for (id, w, h, pixels) in self.webgpu.commit_dirty_canvases() {
-            if let Some(entry) = self.entries.get_mut(&id)
-                && let Some(node) = entry.publish_pixels(w, h, pixels)
-            {
-                repaints.push(node);
+            if let Some(entry) = self.entries.get_mut(&id) {
+                match entry.owner {
+                    CanvasOwner::Element(node) if connected(node) => {
+                        if let Some(node) = entry.publish_pixels(w, h, pixels) {
+                            repaints.push(node);
+                        }
+                    }
+                    CanvasOwner::Element(_) => {
+                        entry.frame = None;
+                    }
+                    CanvasOwner::Offscreen => {}
+                }
             }
         }
         let gl_ids: Vec<CanvasId> = self.webgl.keys().copied().collect();
         for id in gl_ids {
+            let is_connected_elem = self
+                .entries
+                .get(&id)
+                .is_some_and(|e| matches!(e.owner, CanvasOwner::Element(n) if connected(n)));
+            if !is_connected_elem {
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.frame = None;
+                }
+                continue;
+            }
             if let Some(gl) = self.webgl.get_mut(&id)
                 && let Ok(Some((w, h, pixels))) = gl.readback(false)
                 && let Some(entry) = self.entries.get_mut(&id)
@@ -185,6 +205,43 @@ impl GpuStore {
             }
         }
         repaints
+    }
+
+    /// Releases `wgpu::Device` handles held by idle WebGL contexts (preserving committed frames
+    /// for connected canvases) and drops any expired process-wide prewarmed device handle.
+    pub fn release_idle_webgl(
+        &mut self,
+        connected: impl Fn(NodeId) -> bool,
+        max_idle: Duration,
+    ) -> usize {
+        let mut released = 0usize;
+        let gl_ids: Vec<CanvasId> = self.webgl.keys().copied().collect();
+        for id in gl_ids {
+            let is_connected_elem = self
+                .entries
+                .get(&id)
+                .is_some_and(|e| matches!(e.owner, CanvasOwner::Element(n) if connected(n)));
+            if let Some(gl) = self.webgl.get_mut(&id) {
+                if is_connected_elem {
+                    if let Ok(Some((w, h, pixels))) = gl.readback(false)
+                        && let Some(entry) = self.entries.get_mut(&id)
+                    {
+                        entry.publish_pixels(w, h, pixels);
+                    }
+                } else {
+                    gl.flush_pending();
+                    gl.surface.clear_dirty();
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.frame = None;
+                    }
+                }
+                if gl.release_gpu_if_idle(max_idle) {
+                    released += 1;
+                }
+            }
+        }
+        verve_gpu::webgl::reclaim_idle_shared_webgl_device(max_idle);
+        released
     }
 
     /// Collects committed frames for every connected GPU `<canvas>` element into `out`.

@@ -176,7 +176,11 @@ pub(crate) fn snapshot_young_blocks(immix: &ImmixSpace) -> BlockMap<YoungBlockSn
     out
 }
 
-pub(crate) fn select_full_candidates(immix: &ImmixSpace, move_all: bool) -> BlockSet {
+pub(crate) fn select_full_candidates(
+    immix: &ImmixSpace,
+    live_immix: &[CellPtr],
+    move_all: bool,
+) -> BlockSet {
     if move_all {
         return immix
             .blocks
@@ -185,6 +189,18 @@ pub(crate) fn select_full_candidates(immix: &ImmixSpace, move_all: bool) -> Bloc
             .map(|(&id, _)| id)
             .collect();
     }
+    // Count true live payload bytes per block so honeycomb fragmentation (many 256-byte lines
+    // each pinned by a single small surviving object, inflating `live_lines` past 75% while true
+    // occupancy sits around 35–55%) is still compacted during full GC.
+    let mut live_bytes_by_block: BlockMap<usize> =
+        BlockMap::with_capacity_and_hasher(immix.blocks.len(), crate::immix::BlockAddrBuildHasher);
+    for &cell in live_immix {
+        let id = BlockAddr::from_addr(cell.addr());
+        *live_bytes_by_block.entry(id).or_insert(0) += cell.as_cell_ref().byte_size();
+    }
+    let usable_block_bytes = BLOCK_SIZE - IMMIX_HEADER_BYTES;
+    let sparse_byte_limit = usable_block_bytes * 5 / 8;
+
     let mut live_blocks = 0usize;
     let mut frag = Vec::new();
     for (&id, block) in &immix.blocks {
@@ -196,9 +212,11 @@ pub(crate) fn select_full_candidates(immix: &ImmixSpace, move_all: bool) -> Bloc
             continue;
         }
         live_blocks += 1;
-        if live_lines <= LINES_PER_BLOCK * 3 / 4
-            && (holes >= 1 || live_lines <= LINES_PER_BLOCK / 2)
-        {
+        let block_live_bytes = live_bytes_by_block.get(&id).copied().unwrap_or(0);
+        let sparse_lines = live_lines <= LINES_PER_BLOCK * 3 / 4
+            && (holes >= 1 || live_lines <= LINES_PER_BLOCK / 2);
+        let sparse_bytes = block_live_bytes > 0 && block_live_bytes <= sparse_byte_limit;
+        if sparse_lines || sparse_bytes {
             frag.push((id, live_lines, holes));
         }
     }

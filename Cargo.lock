@@ -858,6 +858,7 @@ dependencies = [
  "indexmap",
  "intrusive-collections",
  "itertools 0.15.0",
+ "miniz_oxide 0.8.9",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",

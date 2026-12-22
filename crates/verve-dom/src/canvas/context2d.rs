@@ -140,7 +140,7 @@ impl Canvas2d {
             self.dirty = false;
             return None;
         };
-        if !self.dirty {
+        if !self.dirty && self.frame.is_some() {
             return None;
         }
         self.dirty = false;
@@ -154,6 +154,15 @@ impl Canvas2d {
         });
         self.sync_external_bytes();
         Some(node)
+    }
+
+    /// Releases the committed frame copy held for a disconnected `<canvas>` without discarding
+    /// its live drawing `Pixmap` (if re-attached later, the next `commit` regenerates `frame`).
+    pub fn drop_frame(&mut self) {
+        if self.frame.take().is_some() {
+            self.dirty = true;
+            self.sync_external_bytes();
+        }
     }
 
     /// `save()`: pushes the drawing state.

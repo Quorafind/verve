@@ -110,6 +110,7 @@ impl WebPageGuest {
             {
                 return;
             }
+            self.runtime.flush_code_cache();
             self.document.sweep(&mut self.runtime);
             verve_page::allocator::purge();
             self.lifecycle.last_sweep = Instant::now();
@@ -117,6 +118,7 @@ impl WebPageGuest {
             return;
         }
         if self.lifecycle.last_sweep.elapsed() >= ACTIVE_SWEEP_INTERVAL {
+            self.runtime.flush_code_cache();
             self.document.sweep(&mut self.runtime);
             verve_page::allocator::purge();
             self.lifecycle.last_sweep = Instant::now();

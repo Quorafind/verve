@@ -180,11 +180,56 @@ impl Context {
         self.process_pending_finalizations();
     }
 
+    /// Ages compiled JIT code across idle GC cycles when no JS frame is active, detaching
+    /// unexecuted cold functions so the immediately following heap collection reclaims their
+    /// executable slabs and T2 metadata.
+    #[cfg(feature = "jit")]
+    fn age_cold_jit_code(&mut self) {
+        if self.vm.frames.len() > 1 {
+            return;
+        }
+        let stats = self.vm.jit_state.stats();
+        if stats.live_functions == 0 {
+            return;
+        }
+        let max_live = self.vm.jit_options.max_live_code_bytes;
+        let high_pressure = max_live > 0 && stats.live_code_bytes >= max_live.saturating_mul(3) / 4;
+        let mut flushed = 0usize;
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, &raw const crate::vm::sfi::SFI_CELL_KIND)
+                && crate::vm::sfi::SharedFunctionInfo::age_jit_code(cell, high_pressure)
+            {
+                flushed += 1;
+            }
+        });
+        if flushed > 0 {
+            self.heap.for_each_live_cell(|cell, kind| {
+                if core::ptr::eq(kind, &raw const crate::vm::sfi::SFI_CELL_KIND) {
+                    crate::vm::sfi::SharedFunctionInfo::retry_budget_deferred(cell);
+                }
+            });
+        }
+    }
+
+    /// Compresses large idle UTF-8 script source buffers held by live `CodeBlock` cells.
+    fn compress_idle_sources(&self, force: bool) {
+        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
+        let gc_epoch = self.heap.stats().collections.wrapping_add(1).max(1);
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, code_block_kind) {
+                crate::vm::CodeBlock::compress_source_if_idle_for_cell(cell, gc_epoch, force);
+            }
+        });
+    }
+
     /// Runs garbage collection on [`Context::heap`] and trims idle allocator/compiler caches.
     pub fn collect_gc(&mut self) {
         crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
+        #[cfg(feature = "jit")]
+        self.age_cold_jit_code();
         self.collect_heap();
-        self.heap.trim_free_pools(16);
+        self.compress_idle_sources(false);
+        self.heap.trim_free_pools(4);
         #[cfg(feature = "jit")]
         (crate::vm::jit::hooks().clear_thread_caches)();
     }
@@ -223,6 +268,7 @@ impl Context {
 
         crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
         self.collect_gc();
+        self.compress_idle_sources(true);
         self.heap.trim_free_pools(0);
         purge_thread_allocator();
     }

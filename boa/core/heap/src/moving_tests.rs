@@ -1815,3 +1815,74 @@ fn lazy_finalizer_survives_moving_gc_and_skips_unregistered_cells() {
     heap.collect_with_verify(&[]);
     assert_eq!(LAZY_FIN_COUNT.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn full_gc_compacts_honeycomb_sparse_byte_blocks() {
+    const PAIRS: usize = 520;
+
+    #[derive(boa_heap::Trace)]
+    struct TinySurvivor {
+        id: u64,
+    }
+
+    #[derive(boa_heap::Trace)]
+    struct LineFiller {
+        #[boa_heap(ignore)]
+        _pad: [u8; 224],
+    }
+
+    let mut heap = Heap::with_config(HeapConfig {
+        gc_threshold_bytes: 1024 * 1024,
+        max_pooled_blocks: 4,
+        growth_factor_percent: 200,
+    });
+    heap.set_move_all(false);
+    heap.set_verify_on_gc(true);
+
+    // Pair one 16-byte survivor with one ~240-byte filler per 256-byte line across >= 4 blocks
+    // (~128 lines per 32 KiB block), promote everything to the old generation, then drop only
+    // the fillers so every line stays marked (> 75% live lines, zero holes) while true live bytes
+    // per block sit below 10% of usable block capacity.
+    let mut survivors = Vec::with_capacity(PAIRS);
+    let mut fillers = Vec::with_capacity(PAIRS);
+    for i in 0..PAIRS {
+        let (s, f) = heap.scope(|heap, scope| {
+            let s = heap.alloc_managed(scope, TinySurvivor { id: i as u64 });
+            let f = heap.alloc_managed(scope, LineFiller { _pad: [0u8; 224] });
+            let ng = heap.no_gc();
+            (heap.make_global(s.get(ng)), heap.make_global(f.get(ng)))
+        });
+        survivors.push(s);
+        fillers.push(f);
+    }
+
+    // Promote survivors + fillers together into old-generation blocks.
+    heap.collect_minor_with_verify(&[]);
+    let blocks_before = heap.stats().immix_blocks;
+    assert!(
+        blocks_before >= 4,
+        "expected honeycomb fixture to span >= 4 blocks, got {blocks_before}"
+    );
+
+    // Kill all fillers while leaving one TinySurvivor pinned in every 256-byte line.
+    drop(fillers);
+
+    let moved_before = heap.stats().moved_objects;
+    heap.collect_with_verify(&[]);
+    heap.trim_free_pools(0);
+    let stats_after = heap.stats();
+    assert!(
+        stats_after.moved_objects > moved_before,
+        "full GC must compact honeycomb-fragmented blocks: {stats_after:?}"
+    );
+    assert!(
+        stats_after.immix_blocks <= 2 && stats_after.immix_blocks < blocks_before,
+        "expected honeycomb blocks ({blocks_before}) compacted into <= 2 blocks, got {}",
+        stats_after.immix_blocks
+    );
+
+    let ng = heap.no_gc();
+    for (i, g) in survivors.iter().enumerate() {
+        assert_eq!(g.get(ng).as_ref().value().id, i as u64);
+    }
+}

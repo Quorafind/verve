@@ -1,5 +1,5 @@
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     rc::Rc,
 };
 
@@ -173,29 +173,96 @@ impl Utf16Seek {
     }
 }
 
+/// Minimum UTF-8 source length eligible for idle deflate compression (`64 KiB`).
+/// Smaller inline/eval scripts stay uncompressed so cold-start and lookup overhead remain zero.
+const SOURCE_COMPRESS_MIN_BYTES: usize = 64 * 1024;
+
+enum Utf8Backing {
+    Empty,
+    Raw(Box<str>),
+    Compressed { data: Box<[u8]>, raw_len: usize },
+}
+
 struct Inner {
     /// Original UTF-8 source text when constructed lazily (e.g. from code cache),
-    /// converted to UTF-16 only on demand and released once UTF-16 is materialized.
-    utf8: RefCell<Option<Box<str>>>,
+    /// compressed transparently during idle GC when large and converted to UTF-16 only on demand.
+    utf8: RefCell<Utf8Backing>,
     utf16: OnceCell<boa_ast::SourceText>,
     /// Built on the first slice of `utf8`.
     seek: OnceCell<Utf16Seek>,
+    /// Cached `(utf16_len, digest)` so digest queries never force decompression.
+    digest: OnceCell<(usize, u64)>,
+    /// Set whenever `utf8` is actively read/decompressed; cleared on GC epoch scan to avoid
+    /// compress/decompress thrashing on hot `Function.prototype.toString` or lazy compilation.
+    touched: Cell<bool>,
+    /// Monotonic GC epoch tag ensuring shared `Rc<Inner>` instances are visited at most once per GC.
+    last_gc_epoch: Cell<u64>,
 }
 
 impl Inner {
     fn new(source_text: boa_ast::SourceText) -> Self {
         Self {
-            utf8: RefCell::new(None),
+            utf8: RefCell::new(Utf8Backing::Empty),
             utf16: OnceCell::from(source_text),
             seek: OnceCell::new(),
+            digest: OnceCell::new(),
+            touched: Cell::new(false),
+            last_gc_epoch: Cell::new(0),
         }
     }
 
     fn from_utf8(source: &str) -> Self {
         Self {
-            utf8: RefCell::new(Some(Box::from(source))),
+            utf8: RefCell::new(Utf8Backing::Raw(Box::from(source))),
             utf16: OnceCell::new(),
             seek: OnceCell::new(),
+            digest: OnceCell::new(),
+            touched: Cell::new(false),
+            last_gc_epoch: Cell::new(0),
+        }
+    }
+
+    /// Ensures the UTF-8 backing is inflated to `Utf8Backing::Raw` if currently compressed.
+    fn ensure_raw(&self) {
+        self.touched.set(true);
+        let mut backing = self.utf8.borrow_mut();
+        if let Utf8Backing::Compressed { data, raw_len } = &*backing {
+            let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(data, *raw_len)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map_or_else(|| Box::<str>::from(""), String::into_boxed_str);
+            *backing = Utf8Backing::Raw(inflated);
+        }
+    }
+
+    /// Compresses a large idle UTF-8 source buffer in place using fast deflate (level 1),
+    /// releasing the raw text immediately. Deduplicated per GC epoch across shared `Rc<Inner>`.
+    fn compress_if_idle(&self, gc_epoch: u64, force: bool) {
+        if !force && gc_epoch != 0 && self.last_gc_epoch.get() == gc_epoch {
+            return;
+        }
+        self.last_gc_epoch.set(gc_epoch);
+        if self.utf16.get().is_some() {
+            return;
+        }
+        if !force && self.touched.replace(false) {
+            return;
+        }
+        let mut backing = self.utf8.borrow_mut();
+        let Utf8Backing::Raw(raw) = &*backing else {
+            return;
+        };
+        if raw.len() < SOURCE_COMPRESS_MIN_BYTES {
+            return;
+        }
+        let _ = self.digest.get_or_init(|| source_digest_utf8(raw));
+        let compressed = miniz_oxide::deflate::compress_to_vec(raw.as_bytes(), 1);
+        if compressed.len().saturating_add(64) < raw.len() {
+            let raw_len = raw.len();
+            *backing = Utf8Backing::Compressed {
+                data: compressed.into_boxed_slice(),
+                raw_len,
+            };
         }
     }
 
@@ -204,11 +271,12 @@ impl Inner {
         self.utf16.get_or_init(|| {
             // Release the UTF-8 copy as soon as UTF-16 is materialized so both encodings never
             // stay resident simultaneously.
-            let units = self
-                .utf8
-                .borrow_mut()
-                .take()
-                .map_or_else(Vec::new, |s| s.encode_utf16().collect());
+            self.ensure_raw();
+            let prev = std::mem::replace(&mut *self.utf8.borrow_mut(), Utf8Backing::Empty);
+            let units = match prev {
+                Utf8Backing::Raw(s) => s.encode_utf16().collect(),
+                Utf8Backing::Empty | Utf8Backing::Compressed { .. } => Vec::new(),
+            };
             boa_ast::SourceText::from_code_units(units)
         })
     }
@@ -255,17 +323,33 @@ impl SourceText {
             .map(|text| text.get_code_points_from_pos(boa_ast::LinearPosition::new(0)))
     }
 
-    /// Computes `(utf16_len, digest)` without forcing UTF-16 materialization when backed by UTF-8.
+    /// Computes `(utf16_len, digest)` without forcing UTF-16 materialization or decompression.
     pub(crate) fn len_and_digest(&self) -> (usize, u64) {
         let Some(inner) = self.source_text.as_deref() else {
             return source_digest_u16(&[]);
         };
+        if let Some(&cached) = inner.digest.get() {
+            return cached;
+        }
         if let Some(utf16) = inner.utf16.get() {
             let units = utf16.get_code_points_from_pos(boa_ast::LinearPosition::new(0));
-            return source_digest_u16(units);
+            return *inner.digest.get_or_init(|| source_digest_u16(units));
         }
+        // Fast path: compute digest directly from Raw UTF-8 without marking `touched` so code-cache
+        // hashing does not delay idle compression.
+        {
+            let utf8 = inner.utf8.borrow();
+            if let Utf8Backing::Raw(s) = &*utf8 {
+                return *inner.digest.get_or_init(|| source_digest_utf8(s));
+            }
+        }
+        inner.ensure_raw();
         let utf8 = inner.utf8.borrow();
-        source_digest_utf8(utf8.as_deref().unwrap_or(""))
+        let text = match &*utf8 {
+            Utf8Backing::Raw(s) => s.as_ref(),
+            Utf8Backing::Empty | Utf8Backing::Compressed { .. } => "",
+        };
+        *inner.digest.get_or_init(|| source_digest_utf8(text))
     }
 
     /// Returns the full source text as an owned UTF-8 string without forcing UTF-16
@@ -278,12 +362,19 @@ impl SourceText {
             let units = utf16.get_code_points_from_pos(boa_ast::LinearPosition::new(0));
             return String::from_utf16_lossy(units);
         }
-        inner
-            .utf8
-            .borrow()
-            .as_deref()
-            .map(str::to_owned)
-            .unwrap_or_default()
+        inner.ensure_raw();
+        match &*inner.utf8.borrow() {
+            Utf8Backing::Raw(s) => s.as_ref().to_owned(),
+            Utf8Backing::Empty | Utf8Backing::Compressed { .. } => String::new(),
+        }
+    }
+
+    /// Compresses this source buffer in place during idle GC when it exceeds
+    /// [`SOURCE_COMPRESS_MIN_BYTES`] and has not been touched since the previous epoch.
+    pub(crate) fn compress_if_idle(&self, gc_epoch: u64, force: bool) {
+        if let Some(inner) = self.source_text.as_deref() {
+            inner.compress_if_idle(gc_epoch, force);
+        }
     }
 }
 
@@ -354,6 +445,11 @@ impl SpannedSourceText {
         }
     }
 
+    /// Compresses the backing UTF-8 source buffer when large and idle.
+    pub(crate) fn compress_if_idle(&self, gc_epoch: u64, force: bool) {
+        self.source_text.compress_if_idle(gc_epoch, force);
+    }
+
     /// Returns the spanned source text as a [`JsString`] without forcing UTF-16 materialization
     /// of the whole source file when backed lazily by UTF-8.
     #[must_use]
@@ -363,8 +459,11 @@ impl SpannedSourceText {
         if let Some(utf16) = inner.utf16.get() {
             return Some(JsString::from(utf16.get_code_points_from_span(span)));
         }
+        inner.ensure_raw();
         let utf8_guard = inner.utf8.borrow();
-        let utf8 = utf8_guard.as_deref()?;
+        let Utf8Backing::Raw(utf8) = &*utf8_guard else {
+            return None;
+        };
         let seek = inner.seek.get_or_init(|| Utf16Seek::new(utf8));
         Some(slice_utf8_by_utf16_span(
             utf8,
@@ -382,8 +481,11 @@ impl SpannedSourceText {
         if inner.utf16.get().is_some() {
             return None;
         }
+        inner.ensure_raw();
         let utf8_guard = inner.utf8.borrow();
-        let utf8 = utf8_guard.as_deref()?;
+        let Utf8Backing::Raw(utf8) = &*utf8_guard else {
+            return None;
+        };
         let seek = inner.seek.get_or_init(|| Utf16Seek::new(utf8));
         let (slice, _) =
             utf8_slice_by_utf16_span(utf8, seek, span.start().pos(), span.end().pos())?;
@@ -615,14 +717,14 @@ mod tests {
         assert_eq!(source_text.to_utf8_string(), src);
         let inner = source_text.source_text.as_deref().expect("inner");
         assert!(inner.utf16.get().is_none());
-        assert!(inner.utf8.borrow().is_some());
+        assert!(matches!(&*inner.utf8.borrow(), super::Utf8Backing::Raw(_)));
 
         // Materializing UTF-16 must immediately release the UTF-8 copy.
         let units = source_text.code_points().expect("utf16 units");
         let expected: Vec<u16> = src.encode_utf16().collect();
         assert_eq!(units, expected.as_slice());
         assert!(
-            inner.utf8.borrow().is_none(),
+            matches!(&*inner.utf8.borrow(), super::Utf8Backing::Empty),
             "UTF-8 buffer must be dropped once UTF-16 is materialized"
         );
         assert_eq!(source_text.len_and_digest(), digest_before);
@@ -676,5 +778,64 @@ mod tests {
                 .get()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn large_idle_utf8_source_compresses_and_inflates_transparently() {
+        use core::fmt::Write as _;
+
+        let mut src = String::with_capacity(128 * 1024);
+        for i in 0..2400 {
+            let _ = writeln!(
+                src,
+                "function handler_{i}(x) {{ return '内容_{i}😀' + x; }}"
+            );
+        }
+        assert!(src.len() >= super::SOURCE_COMPRESS_MIN_BYTES);
+        let expected_u16: Vec<u16> = src.encode_utf16().collect();
+        let source_text = SourceText::from_utf8(&src);
+        let digest_before = source_text.len_and_digest();
+
+        // First idle GC compresses the large untouched UTF-8 source.
+        source_text.compress_if_idle(1, false);
+        let inner = source_text.source_text.as_deref().expect("inner");
+        let compressed_len = match &*inner.utf8.borrow() {
+            super::Utf8Backing::Compressed { data, raw_len } => {
+                assert_eq!(*raw_len, src.len());
+                data.len()
+            }
+            _ => panic!("expected large idle source to be compressed"),
+        };
+        assert!(
+            compressed_len * 3 < src.len(),
+            "JS source should compress by >3x: raw={}, compressed={compressed_len}",
+            src.len()
+        );
+
+        // Digest query hits cache without inflating.
+        assert_eq!(source_text.len_and_digest(), digest_before);
+        assert!(matches!(
+            &*inner.utf8.borrow(),
+            super::Utf8Backing::Compressed { .. }
+        ));
+
+        // Slicing inflates transparently and returns exact UTF-16 code units.
+        let span = LinearSpan::new(LinearPosition::new(0), LinearPosition::new(64));
+        let spanned = SpannedSourceText::new(source_text.clone(), Some(span));
+        let slice = spanned.to_js_string().expect("slice");
+        let slice_u16: Vec<u16> = slice.iter().collect();
+        assert_eq!(slice_u16, &expected_u16[..64]);
+        assert!(matches!(&*inner.utf8.borrow(), super::Utf8Backing::Raw(_)));
+
+        // Because the source was just touched, the next non-forced GC keeps it raw,
+        // and the following idle GC re-compresses it.
+        source_text.compress_if_idle(2, false);
+        assert!(matches!(&*inner.utf8.borrow(), super::Utf8Backing::Raw(_)));
+        source_text.compress_if_idle(3, false);
+        assert!(matches!(
+            &*inner.utf8.borrow(),
+            super::Utf8Backing::Compressed { .. }
+        ));
+        assert_eq!(source_text.to_utf8_string(), src);
     }
 }
