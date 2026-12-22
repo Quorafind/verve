@@ -594,8 +594,22 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let callable = callback
             .as_callable()
             .ok_or_else(|| type_error("URLSearchParams.forEach: callback is not a function"))?;
-        for (k, v) in read_pairs(this)? {
-            callable.call(&arg(args, 1), &[js_text(&v), js_text(&k), this.clone()], cx)?;
+        let this_arg = arg(args, 1);
+        let object = params(this)?;
+        // Per WebIDL value/pair iterator semantics, read each entry live by index so deletions or
+        // insertions performed inside the callback take effect on subsequent iterations (required
+        // by `core-js` `USE_NATIVE_URL` feature detection).
+        let mut index = 0usize;
+        loop {
+            let entry = {
+                let data = object.downcast_ref::<ParamsData>().expect("checked");
+                data.pairs.borrow().get(index).cloned()
+            };
+            let Some((k, v)) = entry else {
+                break;
+            };
+            callable.call(&this_arg, &[js_text(&v), js_text(&k), this.clone()], cx)?;
+            index += 1;
         }
         Ok(JsValue::undefined())
     }),
@@ -677,4 +691,51 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         context,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Runtime;
+
+    #[test]
+    fn url_passes_core_js_use_native_url_checks() {
+        let mut rt = Runtime::new();
+        let passed = rt
+            .eval(
+                r##"(() => {
+                    const t = new URL("b?a=1&b=2&c=3", "https://a");
+                    const e = t.searchParams;
+                    const n = new URLSearchParams("a=1&a=2&b=3");
+                    let r = "";
+                    t.pathname = "c%20d";
+                    e.forEach(function(val, key) {
+                        e.delete("b");
+                        r += key + val;
+                    });
+                    n.delete("a", 2);
+                    n.delete("b", void 0);
+                    return Boolean(
+                        t.toJSON &&
+                        n.has("a", 1) &&
+                        !n.has("a", 2) &&
+                        n.has("a", void 0) &&
+                        !n.has("b") &&
+                        e.size === 2 &&
+                        e.sort &&
+                        t.href === "https://a/c%20d?a=1&c=3" &&
+                        e.get("c") === "3" &&
+                        String(new URLSearchParams("?a=1")) === "a=1" &&
+                        e[Symbol.iterator] &&
+                        new URL("https://a@b").username === "a" &&
+                        new URLSearchParams(new URLSearchParams("a=b")).get("a") === "b" &&
+                        new URL("https://\u0442\u0435\u0441\u0442").host === "xn--e1aybc" &&
+                        new URL("https://a#\u0431").hash === "#%D0%B1" &&
+                        r === "a1c3" &&
+                        new URL("https://x", void 0).host === "x"
+                    );
+                })()"##,
+            )
+            .expect("eval USE_NATIVE_URL");
+        assert_eq!(crate::print(&passed), "true");
+    }
 }

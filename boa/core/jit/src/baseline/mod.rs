@@ -339,8 +339,23 @@ fn should_compile_frame(context: &Context, opts: &JitOptions) -> bool {
     };
     let ticks = u32::from(FeedbackVector::profiler_ticks(fb));
     let invocs = FeedbackVector::invocation_count(fb);
-    let score = invocs.saturating_add(ticks.saturating_mul(256));
-    score >= opts.threshold
+    if invocs >= opts.threshold {
+        return true;
+    }
+    // Scale loop/return tick requirements by bytecode size and the configured invocation
+    // threshold so large one-shot init functions cannot bypass `opts.threshold` via
+    // `handle_return` ticks and saturate executable code slabs, while genuine loops still
+    // tier up within fractions of a millisecond via `JumpLoop` ticks.
+    let bc_len = context.vm.frame().code_block.bytecode.bytes.len();
+    let size_min_ticks = if bc_len > 4096 {
+        12
+    } else if bc_len > 1024 {
+        8
+    } else {
+        4
+    };
+    let min_ticks = size_min_ticks.max(opts.threshold / 8);
+    ticks >= min_ticks
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

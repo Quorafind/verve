@@ -118,7 +118,7 @@ pub fn reclaim_idle_shared_webgl_device(max_idle: Duration) -> bool {
         let adapter_expired = guard
             .adapter
             .as_ref()
-            .is_some_and(|(_, since)| since.elapsed() >= max_idle.max(Duration::from_secs(4)));
+            .is_some_and(|(_, since)| since.elapsed() >= max_idle.max(Duration::from_secs(30)));
         let dropped_adapter = if idle_no_device && adapter_expired {
             ADAPTER_PREWARM_STARTED.store(false, Ordering::Release);
             guard.adapter.take()

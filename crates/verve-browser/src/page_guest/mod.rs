@@ -39,8 +39,8 @@ pub use self::tab_session::{TabInit, TabSession};
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
 /// Maximum live JIT-compiled machine code bytes per browser tab isolate (12 MiB, packed via
-/// W^X code slabs so heavy modern SPA/video bundles compile hot functions without falling back
-/// to the T0 interpreter, while post-load cold-code sweeps reclaim startup functions afterward).
+/// W^X code slabs; size-scaled T1 admission keeps one-shot init blobs from saturating the budget
+/// so hot SPA/video loops compile cleanly while post-load sweeps reclaim startup functions).
 #[cfg(feature = "jit")]
 const TAB_JIT_MAX_LIVE_BYTES: usize = 12 * 1024 * 1024;
 
@@ -50,7 +50,13 @@ const TAB_JIT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of JIT-compiled functions over a tab's lifetime.
 #[cfg(feature = "jit")]
-const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 8_000;
+const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 12_000;
+
+/// T1 baseline compilation threshold for browser tab isolates: filters out one-shot SPA/module
+/// init helpers (< 192 calls) so the 12 MiB live code budget stays headroom-rich for late-loading
+/// player/UI bundles, while genuine hot loops still tier up within ~0.3 ms via `JumpLoop` ticks.
+#[cfg(feature = "jit")]
+const TAB_JIT_THRESHOLD: u32 = 192;
 
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]
@@ -532,13 +538,13 @@ impl WebPageGuest {
 /// the global object.
 fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
     let mut runtime = Runtime::new();
-    // Tighten browser-tab GC initial threshold (8 MiB), growth factor (125%), and external
-    // off-heap GC threshold (8 MiB) so discarded DASH video segment `ArrayBuffer`s, transient
-    // closures, and Immix blocks stay compact without hurting throughput.
+    // Balance GC responsiveness and memory compactness for browser tabs: 10 MiB initial budget,
+    // 130% heap growth factor, and 10 MiB external off-heap budget avoid startup GC churn while
+    // keeping discarded DASH `ArrayBuffer`s compact so single-video RAM stays well under 500 MB.
     runtime
         .context()
         .heap_mut()
-        .configure_memory_tuning(8 * 1024 * 1024, 125, 8 * 1024 * 1024);
+        .configure_memory_tuning(10 * 1024 * 1024, 130, 10 * 1024 * 1024);
     // Discard unconsumed page `console.*` lines so noisy sites/players cannot grow `Shared.console`
     // without bound inside `verve-browser`.
     runtime.set_console_sink(Some(Box::new(|_, _, _| {})));
@@ -549,6 +555,9 @@ fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
         opts.max_live_code_bytes = opts.max_live_code_bytes.min(TAB_JIT_MAX_LIVE_BYTES);
         opts.max_total_code_bytes = opts.max_total_code_bytes.min(TAB_JIT_MAX_TOTAL_BYTES);
         opts.max_compiled_functions = opts.max_compiled_functions.min(TAB_JIT_MAX_COMPILED_FUNCS);
+        if opts.threshold > 0 {
+            opts.threshold = opts.threshold.max(TAB_JIT_THRESHOLD);
+        }
     }
     let permissions = Permissions {
         outbound: vec![NetworkRule {

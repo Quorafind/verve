@@ -851,6 +851,7 @@ fn sandbox_runtime_clamps_per_tab_jit_budgets() {
     assert!(opts.max_live_code_bytes <= TAB_JIT_MAX_LIVE_BYTES);
     assert!(opts.max_total_code_bytes <= TAB_JIT_MAX_TOTAL_BYTES);
     assert!(opts.max_compiled_functions <= TAB_JIT_MAX_COMPILED_FUNCS);
+    assert!(opts.threshold == 0 || opts.threshold >= TAB_JIT_THRESHOLD);
 }
 
 #[test]

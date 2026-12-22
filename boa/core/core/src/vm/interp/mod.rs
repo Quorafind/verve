@@ -227,9 +227,9 @@ impl Context {
         let frame = self.vm.frames.last().expect("frame must exist");
         let exit_early = frame.exit_early();
         let ret_dst = frame.ret_dst;
-        let bytecode_len = frame.code_block.bytecode.bytes.len().max(1) as i32;
+        let return_cost = frame.code_block.bytecode.bytes.len().clamp(1, 256) as i32;
         let budget_expired = if let Some(fb) = frame.feedback.get() {
-            if crate::vm::feedback::FeedbackVector::deduct_budget(fb, bytecode_len) {
+            if crate::vm::feedback::FeedbackVector::deduct_budget(fb, return_cost) {
                 crate::vm::feedback::FeedbackVector::increment_ticks(fb);
                 crate::vm::feedback::FeedbackVector::reset_budget(fb, INITIAL_TIERING_BUDGET);
                 true
@@ -237,7 +237,7 @@ impl Context {
                 false
             }
         } else {
-            let remaining = self.vm.tiering_budget.get() - bytecode_len;
+            let remaining = self.vm.tiering_budget.get() - return_cost;
             if remaining <= 0 {
                 true
             } else {
