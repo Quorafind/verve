@@ -21,9 +21,20 @@ use verve_browser::url_bar::{START_URL, normalize_input};
 use verve_layout::HeadlessMeasurer;
 use verve_webview::GpuiMeasurer;
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(all(
+    not(feature = "alloc-trace"),
+    any(target_os = "windows", target_os = "macos")
+))]
 #[global_allocator]
 static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
+#[cfg(all(
+    feature = "alloc-trace",
+    any(target_os = "windows", target_os = "macos")
+))]
+#[global_allocator]
+static ALLOCATOR: verve_browser::alloc_trace::TracingMiMalloc =
+    verve_browser::alloc_trace::TracingMiMalloc;
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn init_allocator() {
@@ -90,17 +101,22 @@ enum Mode {
     Gui {
         urls: Vec<String>,
         jitless: bool,
+        console: bool,
+        control_file: Option<PathBuf>,
+        enable_control: bool,
     },
     Check {
         url: String,
         screenshot: Option<PathBuf>,
         timeout: Duration,
         jitless: bool,
+        console: bool,
     },
 }
 
-const USAGE: &str = "usage: verve-browser [--jitless] [url ...]
-       verve-browser --check <url> [--screenshot <path>] [--timeout <secs>] [--jitless]
+const USAGE: &str =
+    "usage: verve-browser [--console] [--control] [--control-file <path>] [--jitless] [url ...]
+       verve-browser --check <url> [--screenshot <path>] [--timeout <secs>] [--console] [--jitless]
        verve-browser --version";
 
 fn parse_args() -> Mode {
@@ -110,12 +126,21 @@ fn parse_args() -> Mode {
     let mut screenshot: Option<PathBuf> = None;
     let mut timeout = Duration::from_secs(15);
     let mut jitless = false;
+    let mut console = false;
+    let mut enable_control = false;
+    let mut control_file: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" | "-v" => return Mode::Version,
             "--help" | "-h" => return Mode::Help,
             "--jitless" => jitless = true,
+            "--console" => console = true,
+            "--control" => enable_control = true,
+            "--control-file" => {
+                enable_control = true;
+                control_file = args.next().map(PathBuf::from);
+            }
             "--check" => {
                 check_url = args.next();
             }
@@ -139,9 +164,16 @@ fn parse_args() -> Mode {
             screenshot,
             timeout,
             jitless,
+            console,
         }
     } else {
-        Mode::Gui { urls, jitless }
+        Mode::Gui {
+            urls,
+            jitless,
+            console,
+            control_file,
+            enable_control,
+        }
     }
 }
 
@@ -153,8 +185,6 @@ fn disable_jit_for_process() {
 }
 
 fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duration) -> ExitCode {
-    verve_dom::canvas::prewarm_system_font_database();
-    verve_dom::canvas::prewarm_webgl_adapter();
     let start = Instant::now();
     let mut tab = TabSession::new(TabInit {
         id: 1,
@@ -239,8 +269,6 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
 
 fn run_gui(initial_urls: Vec<String>) -> ExitCode {
     verve_webview::prewarm_gpu();
-    verve_dom::canvas::prewarm_webgl_adapter();
-    verve_dom::canvas::prewarm_system_font_database();
     let _ = std::thread::Builder::new()
         .name("realm-prewarm".into())
         .spawn(|| {
@@ -258,13 +286,14 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
         let cookies = BrowserCookies::new();
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let focus = !std::env::var_os("VERVE_NO_FOCUS").is_some_and(|v| !v.is_empty() && v != "0");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Verve Browser".into()),
                 ..TitlebarOptions::default()
             }),
-            focus: true,
+            focus,
             show: true,
             inactive_frame_interval: None,
             ..WindowOptions::default()
@@ -289,6 +318,18 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
         })
         .detach();
     });
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if std::env::var_os("VERVE_MEM_DUMP").is_some_and(|v| !v.is_empty() && v != "0") {
+        #[cfg(feature = "alloc-trace")]
+        verve_browser::alloc_trace::dump_summary();
+        unsafe extern "C" {
+            fn mi_stats_print(out: *mut std::ffi::c_void);
+        }
+        // SAFETY: `mi_stats_print(NULL)` is mimalloc's thread-safe stderr stats dump.
+        unsafe {
+            mi_stats_print(std::ptr::null_mut());
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -340,18 +381,46 @@ fn main() -> ExitCode {
             screenshot,
             timeout,
             jitless,
+            console,
         } => {
             if jitless {
                 disable_jit_for_process();
             }
+            let _ = init_console_diag(console, None);
             attach_parent_console();
             run_headless_check(url, screenshot, timeout)
         }
-        Mode::Gui { urls, jitless } => {
+        Mode::Gui {
+            urls,
+            jitless,
+            console,
+            control_file,
+            enable_control,
+        } => {
             if jitless {
                 disable_jit_for_process();
             }
-            run_gui(urls)
+            let ctl = if enable_control || console {
+                let path =
+                    control_file.or_else(|| Some(verve_browser::ctl::default_control_path()));
+                verve_browser::ctl::init(path)
+            } else {
+                verve_browser::ctl::init(None)
+            };
+            let _ = init_console_diag(console, ctl.as_deref());
+            let code = run_gui(urls);
+            verve_browser::ctl::cleanup();
+            code
         }
+    }
+}
+
+fn init_console_diag(spawn_helper: bool, ctl_path: Option<&std::path::Path>) -> Option<PathBuf> {
+    if spawn_helper {
+        let log = verve_browser::diag::init(Some(verve_browser::diag::default_log_path()))?;
+        let _ = verve_browser::diag::spawn_console_helper(&log, ctl_path);
+        Some(log)
+    } else {
+        verve_browser::diag::init(None)
     }
 }

@@ -29,6 +29,7 @@ use verve_page::{
 
 #[cfg(test)]
 use self::lifecycle::HIBERNATE_DELAY;
+pub(crate) use self::lifecycle::mem_dump_enabled;
 use crate::cookies::BrowserCookies;
 use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
 
@@ -37,10 +38,10 @@ pub use self::tab_session::{TabInit, TabSession};
 /// Standard desktop browser User-Agent sent to web servers.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
-/// Maximum live JIT-compiled machine code bytes per browser tab isolate (16 MiB, packed via
-/// W^X code slabs so typical heavy sites use ~6–8 MiB with zero per-function page fragmentation).
+/// Maximum live JIT-compiled machine code bytes per browser tab isolate (8 MiB, packed via
+/// W^X code slabs so typical heavy video sites stay compact while covering all hot functions).
 #[cfg(feature = "jit")]
-const TAB_JIT_MAX_LIVE_BYTES: usize = 16 * 1024 * 1024;
+const TAB_JIT_MAX_LIVE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum cumulative JIT-compiled machine code bytes over a tab's lifetime (64 MiB).
 #[cfg(feature = "jit")]
@@ -164,6 +165,11 @@ struct LifecycleState {
     /// The layout's use count when this guest last looked, and when it last saw it move.
     layout_uses: u64,
     layout_used_at: Instant,
+    last_mem_dump: Instant,
+    last_webgl_check: Instant,
+    load_finished_at: Option<Instant>,
+    /// Post-load progressive cleanup stage (`0`: pending, `1`: +3s sweep done, `2`: +8s sweep done).
+    post_load_stage: u8,
     trace_dumped: bool,
 }
 
@@ -179,6 +185,10 @@ impl LifecycleState {
             hibernated: false,
             layout_uses: 0,
             layout_used_at: now,
+            last_mem_dump: now,
+            last_webgl_check: now,
+            load_finished_at: None,
+            post_load_stage: 0,
             trace_dumped: false,
         }
     }
@@ -227,8 +237,19 @@ pub struct WebPageGuest {
     url: String,
     /// The site of the top-level document, which the page's requests carry for the HTTP cache.
     partition: crate::net::Partition,
+    /// Optional lock-free diagnostics watchdog slot active only when `verve-console` is attached.
+    diag: Option<Arc<crate::diag::TabWatch>>,
+    diag_tab_id: u64,
     pending_events: Vec<TabEvent>,
     stopped: bool,
+}
+
+impl Drop for WebPageGuest {
+    fn drop(&mut self) {
+        if let Some(diag) = &self.diag {
+            diag.retire();
+        }
+    }
 }
 
 impl WebPageGuest {
@@ -306,8 +327,25 @@ impl WebPageGuest {
             publish: PublishState::new(config.visible),
             url: String::new(),
             partition,
+            diag: None,
+            diag_tab_id: 0,
             pending_events: Vec::new(),
             stopped: false,
+        }
+    }
+
+    /// Attaches this isolate to the opt-in `verve-console` diagnostics watchdog and forwards page
+    /// `console.*` / uncaught error lines when diagnostics are enabled.
+    pub fn attach_diag(&mut self, tab_id: u64) {
+        self.diag_tab_id = tab_id;
+        if let Some(watch) = crate::diag::register_tab(tab_id, &self.url, &mut self.runtime) {
+            let watch_for_sink = Arc::clone(&watch);
+            self.runtime
+                .set_console_sink(Some(Box::new(move |level, message, pos| {
+                    let url = watch_for_sink.url_snapshot_public();
+                    crate::diag::emit_console(tab_id, &url, level, message, pos);
+                })));
+            self.diag = Some(watch);
         }
     }
 
@@ -328,6 +366,8 @@ impl WebPageGuest {
     /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).
     pub fn load_url(&mut self, url: &str) {
         self.note_activity();
+        self.lifecycle.load_finished_at = None;
+        self.lifecycle.post_load_stage = 0;
         self.stopped = false;
         self.publish.blocking_since = None;
         if url.eq_ignore_ascii_case(START_URL) {
@@ -351,7 +391,11 @@ impl WebPageGuest {
             self.show_error_page(url, -301, "ERR_DISALLOWED_URL_SCHEME");
             return;
         }
+        if let Some(diag) = &self.diag {
+            diag.set_url(url);
+        }
         self.partition.set(url);
+        let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
         self.document.navigate_initial(&mut self.runtime, url);
         self.collect_load_events();
     }
@@ -484,6 +528,13 @@ impl WebPageGuest {
 /// the global object.
 fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
     let mut runtime = Runtime::new();
+    // Tighten browser-tab GC initial threshold (8 MiB), growth factor (125%), and external
+    // off-heap GC threshold (8 MiB) so discarded DASH video segment `ArrayBuffer`s, transient
+    // closures, and Immix blocks stay compact without hurting throughput.
+    runtime
+        .context()
+        .heap_mut()
+        .configure_memory_tuning(8 * 1024 * 1024, 125, 8 * 1024 * 1024);
     // Discard unconsumed page `console.*` lines so noisy sites/players cannot grow `Shared.console`
     // without bound inside `verve-browser`.
     runtime.set_console_sink(Some(Box::new(|_, _, _| {})));

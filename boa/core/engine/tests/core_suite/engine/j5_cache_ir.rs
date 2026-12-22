@@ -372,3 +372,71 @@ fn end_to_end_keyed_length_global_ics_and_code_cache_v9_roundtrip() {
     assert_eq!(actual, expected);
     assert_eq!(actual.to_number(ctx2).expect("num"), 880.0);
 }
+
+#[test]
+fn cache_ir_getter_setter_and_add_slot_survive_moving_gc_relocation() {
+    let context = &mut Context::default();
+    context.heap_mut().set_verify_on_gc(true);
+    context.heap_mut().set_move_all(true);
+
+    // Expose a host callback that forces a full moving GC (relocating live CacheIrStub cells
+    // and decommitting vacated Immix blocks) right inside CacheIR CallGetter / CallSetter.
+    let gc_fn = crate::NativeFunction::from_fn_ptr(|_, _, ctx| {
+        ctx.collect_heap();
+        Ok(JsValue::undefined())
+    });
+    context
+        .register_global_builtin_callable(js_string!("__forceGc"), 0, gc_fn)
+        .expect("register __forceGc");
+
+    let res = eval(
+        context,
+        r#"
+        const proto = {
+            _n: 0,
+            get val() {
+                // Allocate garbage then force moving GC while run_ic_chain_get is on the stack.
+                let tmp = [];
+                for (let i = 0; i < 64; i++) tmp.push({ k: i, s: "x" + i });
+                __forceGc();
+                return this._n + tmp.length;
+            },
+            set val(v) {
+                let tmp = [];
+                for (let i = 0; i < 64; i++) tmp.push({ k: i });
+                __forceGc();
+                this._n = v + tmp.length;
+            },
+        };
+        const a = Object.create(proto);
+        a.tagA = 1;
+        const b = Object.create(proto);
+        b.tagB = 2;
+
+        function readVal(o) { return o.val; }
+        function writeVal(o, v) { o.val = v; }
+        function addExtra(o, v) { o.extra = v; }
+
+        let total = 0;
+        for (let i = 0; i < 12; i++) {
+            const target = (i & 1) === 0 ? a : b;
+            writeVal(target, i);
+            total += readVal(target);
+        }
+
+        // Exercise AddSlotAndChangeShape under move-all GC as well.
+        let extraSum = 0;
+        for (let i = 0; i < 32; i++) {
+            const obj = { base: i };
+            addExtra(obj, i * 2);
+            if ((i & 3) === 0) __forceGc();
+            extraSum += obj.extra;
+        }
+        total + extraSum
+        "#,
+    );
+    // For i in 0..12: target._n = i + 64, readVal = (i + 64) + 64 = i + 128.
+    // sum(0..12) = 66, 12 * 128 = 1536 => total = 1602.
+    // extraSum = sum(0..32) * 2 = 496 * 2 = 992 => total + extraSum = 2594.
+    assert_eq!(res.to_number(context).expect("num"), 2594.0);
+}

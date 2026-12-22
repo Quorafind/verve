@@ -19,7 +19,9 @@ use gpui::{
 };
 use verve_dom::{NodeId, Rect, Snapshot};
 use verve_layout::{Cursor, DisplayList, Glides, ImageTable, TextMeasurer};
-use verve_page::{HoverNotice, PageInput as ToRendererInput, PointerKind, VideoFrameTable};
+use verve_page::{
+    HoverNotice, LiveVideoFrames, PageInput as ToRendererInput, PointerKind, VideoFrameTable,
+};
 
 use crate::app_region::{self, AppRegion};
 use crate::dom_element::DomElement;
@@ -147,6 +149,9 @@ pub(crate) struct DomState {
     echo_stamp: Cell<u64>,
     /// Shapes the text the echo draws.
     pub measurer: Option<Arc<dyn TextMeasurer>>,
+    /// Direct media backend handle used to report physical `<video>` display sizes so hardware
+    /// frame grabbers avoid oversampling 1080p/4K frames when playing in a smaller window.
+    pub live_videos: Option<Arc<LiveVideoFrames>>,
 }
 
 impl DomState {
@@ -493,6 +498,7 @@ impl DomView {
         if echoed {
             state.echo_stamp.set(state.echo_stamp.get() + 1);
         }
+        state.live_videos = None;
         state.pick.take().is_some() | state.popup.take().is_some() | echoed
     }
 
@@ -507,6 +513,11 @@ impl DomView {
     pub fn close_popup(&mut self) -> bool {
         let mut state = self.state.borrow_mut();
         state.pick.take().is_some() | state.popup.take().is_some()
+    }
+
+    /// Reports the GPU/CPU picture caches currently held by this view.
+    pub fn memory(&self) -> Vec<(&'static str, u64)> {
+        self.state.borrow().pictures.memory()
     }
 
     /// Releases undrawn (`idle > 0`) and retired sprite-atlas textures plus the thread-local SVG
@@ -637,6 +648,28 @@ impl DomView {
     /// paint plan. Returns `true` when any frame changed and the window should repaint.
     pub fn show_videos(&mut self, table: Arc<VideoFrameTable>) -> bool {
         self.state.borrow_mut().pictures.set_videos(table)
+    }
+
+    /// Applies an incremental direct-channel video update with zero-copy frame transfer.
+    pub fn show_live_videos(&mut self, table: VideoFrameTable, removed: &[NodeId]) -> bool {
+        self.state
+            .borrow_mut()
+            .pictures
+            .apply_live_videos(table, removed)
+    }
+
+    /// Attaches the current document's [`LiveVideoFrames`] channel so painted `<video>` elements
+    /// report their physical display box to the hardware frame grabber.
+    pub fn set_live_video_sink(&mut self, sink: Option<Arc<LiveVideoFrames>>) {
+        let mut state = self.state.borrow_mut();
+        let same = match (&state.live_videos, &sink) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            state.live_videos = sink;
+        }
     }
 
     /// The pictures the window draws.

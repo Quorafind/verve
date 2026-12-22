@@ -10,6 +10,10 @@ publish = false
 name = "verve-browser"
 path = "src/main.rs"
 
+[[bin]]
+name = "verve-console"
+path = "src/bin/verve-console.rs"
+
 [dependencies]
 verve = { path = "../..", default-features = false, features = ["wasm"] }
 verve-dom = { path = "../verve-dom", features = ["gpu"] }
@@ -32,6 +36,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [features]
 jit = ["verve/jit"]
+alloc-trace = []
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

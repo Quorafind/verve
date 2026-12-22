@@ -301,10 +301,15 @@ impl Running {
 
     fn iteration_at(&self, now: f64) -> f64 {
         let active = self.time(now) - self.timing.delay;
-        if active <= 0. || self.timing.duration <= 0. {
+        if active <= 0.
+            || !active.is_finite()
+            || self.timing.duration <= 0.
+            || !self.timing.duration.is_finite()
+        {
             return 0.;
         }
-        (active / self.timing.duration).floor()
+        let raw = (active / self.timing.duration).floor();
+        if raw.is_finite() { raw.max(0.) } else { 0. }
     }
 
     /// The properties it sets at `now`.
@@ -770,6 +775,9 @@ impl AnimationStore {
             }
             if !r.announced && r.time(now) >= r.timing.delay {
                 r.announced = true;
+                // Anchor the starting iteration on first active entry so negative delays do not
+                // synthesize historical `animationiteration` events before the animation started.
+                r.iteration = r.iteration_at(now);
                 let kind = if r.is_transition() {
                     EventKind::TransitionStart
                 } else {
@@ -782,10 +790,13 @@ impl AnimationStore {
             if r.is_over(now) {
                 ended.push(r.id);
             } else if !r.is_transition() && !r.is_script() {
+                // Per CSS Animations §6.2, advancing across multiple iterations within a single
+                // frame emits at most one `animationiteration` event for the latest reached
+                // iteration (also preventing OOM/infinite loops on sub-millisecond durations).
                 let at = r.iteration_at(now);
-                while r.iteration < at {
-                    r.iteration += 1.;
-                    let elapsed = r.iteration * r.timing.duration;
+                if at > r.iteration {
+                    r.iteration = at;
+                    let elapsed = at * r.timing.duration;
                     self.events
                         .push(r.event(EventKind::AnimationIteration, elapsed, now));
                 }

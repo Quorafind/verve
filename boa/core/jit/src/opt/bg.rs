@@ -28,9 +28,10 @@ use boa_core::vm::CodeBlock;
 
 use super::{CompiledMirData, OptCompileMeta, optimize_and_lower_mir};
 
-/// Default worker thread cap for shared background T2 compilation (scaled to available cores).
-const MIN_BG_WORKER_THREADS: usize = 2;
-const MAX_BG_WORKER_THREADS: usize = 4;
+/// Default worker thread cap for shared background T2 compilation (bounded to 2 workers so
+/// bursty page loads do not stack 4 concurrent Cranelift scratch arenas in private memory).
+const MIN_BG_WORKER_THREADS: usize = 1;
+const MAX_BG_WORKER_THREADS: usize = 2;
 
 /// Maximum concurrent in-flight background T2 jobs per VM to bound memory under bursty loads.
 const MAX_IN_FLIGHT_PER_VM: usize = 32;

@@ -173,9 +173,9 @@ impl Utf16Seek {
     }
 }
 
-/// Minimum UTF-8 source length eligible for idle deflate compression (`64 KiB`).
+/// Minimum UTF-8 source length eligible for idle deflate compression (`16 KiB`).
 /// Smaller inline/eval scripts stay uncompressed so cold-start and lookup overhead remain zero.
-const SOURCE_COMPRESS_MIN_BYTES: usize = 64 * 1024;
+const SOURCE_COMPRESS_MIN_BYTES: usize = 16 * 1024;
 
 enum Utf8Backing {
     Empty,
@@ -376,6 +376,27 @@ impl SourceText {
             inner.compress_if_idle(gc_epoch, force);
         }
     }
+
+    /// Returns `(rc_ptr, raw_utf8_bytes, raw_utf16_bytes, compressed_bytes, seek_bytes)`.
+    pub(crate) fn memory_info(&self) -> Option<(usize, usize, usize, usize, usize)> {
+        let rc = self.source_text.as_ref()?;
+        let ptr = Rc::as_ptr(rc).addr();
+        let (u8_raw, comp) = match &*rc.utf8.borrow() {
+            Utf8Backing::Empty => (0, 0),
+            Utf8Backing::Raw(s) => (s.len(), 0),
+            Utf8Backing::Compressed { data, .. } => (0, data.len()),
+        };
+        let u16_raw = rc.utf16.get().map_or(0, |s| {
+            s.get_code_points_from_pos(boa_ast::LinearPosition::new(0))
+                .len()
+                * 2
+        });
+        let seek = rc
+            .seek
+            .get()
+            .map_or(0, |s| s.marks.capacity() * size_of::<(usize, usize)>());
+        Some((ptr, u8_raw, u16_raw, comp, seek))
+    }
 }
 
 /// Contains pointer to source code and span of the object.
@@ -448,6 +469,11 @@ impl SpannedSourceText {
     /// Compresses the backing UTF-8 source buffer when large and idle.
     pub(crate) fn compress_if_idle(&self, gc_epoch: u64, force: bool) {
         self.source_text.compress_if_idle(gc_epoch, force);
+    }
+
+    /// Returns backing source buffer memory telemetry `(rc_ptr, raw_u8, raw_u16, comp, seek)`.
+    pub(crate) fn source_memory_info(&self) -> Option<(usize, usize, usize, usize, usize)> {
+        self.source_text.memory_info()
     }
 
     /// Returns the spanned source text as a [`JsString`] without forcing UTF-16 materialization

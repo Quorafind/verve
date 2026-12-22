@@ -100,18 +100,18 @@ struct PagePicture {
 /// recently drawn going first: scrolling a picture out of the window and back must not make the
 /// window copy and upload its pixels again, but a page of hundreds of pictures must not be held
 /// whole.
-const IDLE_BYTES: usize = 12 << 20;
+const IDLE_BYTES: usize = 4 << 20;
 
 /// Maximum bytes of idle rasterized SVG pictures kept across scroll frames.
-const VECTOR_IDLE_BYTES: usize = 8 << 20;
+const VECTOR_IDLE_BYTES: usize = 3 << 20;
 
 /// Hard upper bound on total offscreen effect bakes (`by_mask`) retained across frames.
-const MASK_BUDGET: usize = 24 << 20;
+const MASK_BUDGET: usize = 12 << 20;
 
 /// How many consecutive frames an undrawn offscreen effect bake stays cached before retiring,
 /// balancing hover/scroll cache reuse against transient animation/video bake buildup (also capped
 /// by [`IDLE_BYTES`]).
-const MASK_IDLE_FRAMES: u32 = 30;
+const MASK_IDLE_FRAMES: u32 = 15;
 
 /// How many consecutive frames an undrawn rasterized SVG stays cached so scrolling icons slightly
 /// past the viewport does not re-run CPU `resvg` rasterization on the way back.
@@ -709,28 +709,82 @@ impl Pictures {
         true
     }
 
+    /// Applies an incremental direct-channel video update, moving uniquely owned frame pixel
+    /// buffers directly into GPU sprite images without retaining a duplicate `VideoFrameTable`
+    /// copy in CPU RAM.
+    pub(crate) fn apply_live_videos(
+        &mut self,
+        mut table: VideoFrameTable,
+        removed: &[NodeId],
+    ) -> bool {
+        let mut changed = false;
+        for &node in removed {
+            if let Some((_, mut old)) = self.by_video.remove(&node) {
+                old.give_up(&mut self.retired);
+                changed = true;
+            }
+        }
+        let nodes: Vec<NodeId> = table.iter().map(|(&node, _)| node).collect();
+        for node in nodes {
+            let Some(frame) = table.take(node) else {
+                continue;
+            };
+            let seq = frame.seq;
+            if self
+                .by_video
+                .get(&node)
+                .is_some_and(|(seen_seq, _)| *seen_seq == seq)
+            {
+                continue;
+            }
+            if let Some((_, mut old)) = self.by_video.remove(&node) {
+                old.give_up(&mut self.retired);
+            }
+            if let Some(plain) = video_picture(frame).map(Arc::new) {
+                self.by_video.insert(
+                    node,
+                    (
+                        seq,
+                        Picture {
+                            plain,
+                            faded: None,
+                            drawn: false,
+                            idle: 0,
+                        },
+                    ),
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Returns the GPU sprite image for the latest video frame of `node` at `opacity`.
     pub(crate) fn video(&mut self, node: NodeId, opacity: f32) -> Option<Arc<RenderImage>> {
-        let seq = self.videos.get(node)?.seq;
-        if let Some((seen_seq, picture)) = self.by_video.get_mut(&node)
-            && *seen_seq == seq
-        {
+        if let Some(frame) = self.videos.get(node) {
+            let seq = frame.seq;
+            if let Some((seen_seq, picture)) = self.by_video.get_mut(&node)
+                && *seen_seq == seq
+            {
+                return shown(picture, opacity, &mut self.retired);
+            }
+            if let Some((_, mut old)) = self.by_video.remove(&node) {
+                old.give_up(&mut self.retired);
+            }
+            let frame = Arc::clone(frame);
+            let plain = Arc::new(video_picture(frame)?);
+            let (_, picture) = self.by_video.entry(node).or_insert((
+                seq,
+                Picture {
+                    plain,
+                    faded: None,
+                    drawn: false,
+                    idle: 0,
+                },
+            ));
             return shown(picture, opacity, &mut self.retired);
         }
-        if let Some((_, mut old)) = self.by_video.remove(&node) {
-            old.give_up(&mut self.retired);
-        }
-        let frame = Arc::clone(self.videos.get(node)?);
-        let plain = Arc::new(video_picture(frame)?);
-        let (_, picture) = self.by_video.entry(node).or_insert((
-            seq,
-            Picture {
-                plain,
-                faded: None,
-                drawn: false,
-                idle: 0,
-            },
-        ));
+        let (_, picture) = self.by_video.get_mut(&node)?;
         shown(picture, opacity, &mut self.retired)
     }
 
@@ -860,7 +914,7 @@ impl Pictures {
         self.by_vector
             .retain(|_, picture| picture.keep(retired, VECTOR_IDLE_FRAMES));
         self.by_video
-            .retain(|_, (_, picture)| picture.keep(retired, 0));
+            .retain(|_, (_, picture)| picture.keep(retired, u32::MAX));
         self.by_page
             .retain(|_, entry| entry.picture.keep(retired, u32::MAX));
         self.trim_idle_vectors();
@@ -958,6 +1012,43 @@ impl Pictures {
         }
     }
 
+    /// Reports the CPU/GPU picture caches held by this window, in bytes and counts.
+    pub(crate) fn memory(&self) -> Vec<(&'static str, u64)> {
+        let sum = |all: &mut dyn Iterator<Item = &Picture>| -> (u64, u64) {
+            all.fold((0, 0), |(n, bytes), picture| {
+                (n + 1, bytes + weight(picture) as u64)
+            })
+        };
+        let (gradients, gradient_bytes) = sum(&mut self.by_gradient.values());
+        let (pages, page_bytes) = sum(&mut self.by_page.values().map(|entry| &entry.picture));
+        let (vectors, vector_bytes) = sum(&mut self.by_vector.values());
+        let (videos, video_bytes) = sum(&mut self.by_video.values().map(|(_, picture)| picture));
+        let (masks, mask_bytes) = self.by_mask.values().fold((0u64, 0u64), |(n, b), entry| {
+            entry
+                .baked
+                .as_ref()
+                .map_or((n, b), |baked| (n + 1, b + bytes_of(&baked.image) as u64))
+        });
+        let retired: u64 = self
+            .retired
+            .iter()
+            .map(|image| bytes_of(image) as u64)
+            .sum();
+        vec![
+            ("gradients", gradients),
+            ("gradient_bytes", gradient_bytes),
+            ("pages", pages),
+            ("page_bytes", page_bytes),
+            ("vectors", vectors),
+            ("vector_bytes", vector_bytes),
+            ("videos", videos),
+            ("video_bytes", video_bytes),
+            ("masks", masks),
+            ("mask_bytes", mask_bytes),
+            ("retired_bytes", retired),
+        ]
+    }
+
     /// Says what the pictures hold to the memory trace, if it is on and a second has gone: the
     /// pixels this window keeps for GPUI (each a copy of what the page decoded) by kind.
     fn say_memory(&mut self) {
@@ -970,34 +1061,13 @@ impl Pictures {
             let n = WINDOWS.fetch_add(1, Ordering::Relaxed);
             self.mem = crate::hooks::make_memory_source(format!("pictures {n}"));
         }
-        let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
+        if !self.mem.as_ref().is_some_and(|source| source.due()) {
             return;
-        };
-        let sum = |all: &mut dyn Iterator<Item = &Picture>| -> (u64, u64) {
-            all.fold((0, 0), |(n, bytes), picture| {
-                (n + 1, bytes + weight(picture) as u64)
-            })
-        };
-        let (gradients, gradient_bytes) = sum(&mut self.by_gradient.values());
-        let (pages, page_bytes) = sum(&mut self.by_page.values().map(|entry| &entry.picture));
-        let (vectors, vector_bytes) = sum(&mut self.by_vector.values());
-        let (videos, video_bytes) = sum(&mut self.by_video.values().map(|(_, picture)| picture));
-        let retired: u64 = self
-            .retired
-            .iter()
-            .map(|image| bytes_of(image) as u64)
-            .sum();
-        source.set(vec![
-            ("gradients", gradients),
-            ("gradient_bytes", gradient_bytes),
-            ("pages", pages),
-            ("page_bytes", page_bytes),
-            ("vectors", vectors),
-            ("vector_bytes", vector_bytes),
-            ("videos", videos),
-            ("video_bytes", video_bytes),
-            ("retired_bytes", retired),
-        ]);
+        }
+        let fields = self.memory();
+        if let Some(source) = self.mem.as_ref() {
+            source.set(fields);
+        }
     }
 
     /// The pictures given up before this frame, for it to give back to GPUI.

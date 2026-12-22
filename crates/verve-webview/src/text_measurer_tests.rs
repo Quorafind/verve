@@ -316,3 +316,45 @@ fn scoped_page_fonts_are_refcounted_isolated_and_unloaded_on_drop() {
     let _ = root.metrics(key1, 20.);
     let _ = root.shape("mm", key1, 20.);
 }
+
+fn font_table_count(measurer: &GpuiMeasurer) -> u64 {
+    measurer
+        .memory()
+        .into_iter()
+        .find_map(|(k, v)| (k == "fonts").then_some(v))
+        .unwrap_or(0)
+}
+
+#[test]
+fn repeated_scoped_page_font_cycles_do_not_grow_font_table() {
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    let root = Arc::new(GpuiMeasurer::new(Arc::clone(&system)));
+    let bytes: Arc<[u8]> = minimal_ttf("VerveCycleFont", 600).into();
+    let face = FaceDescriptors::default();
+    let sys_family = ["sans-serif".to_owned()];
+    let page_family = ["CycleBrand".to_owned()];
+    let req = FontRequest::default();
+
+    // Warm up system font resolution once before page cycling.
+    let warm_page = Arc::clone(&root).for_page();
+    let _ = warm_page.resolve(&sys_family, req);
+    drop(warm_page);
+
+    let mut counts = Vec::new();
+    for _ in 0..5 {
+        let page = Arc::clone(&root).for_page();
+        assert!(page.add_face("CycleBrand", &face, Arc::clone(&bytes)));
+        let _ = page.resolve(&sys_family, req);
+        let k_page = page.resolve(&page_family, req);
+        let _ = page.shape("mm", k_page, 16.);
+        page.finish_layout();
+        drop(page);
+        assert_eq!(added_font_count(&root), 0);
+        counts.push(font_table_count(&root));
+    }
+    assert_eq!(
+        counts.first(),
+        counts.last(),
+        "repeated page font cycles must not leak fonts entries: {counts:?}"
+    );
+}

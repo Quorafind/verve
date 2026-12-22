@@ -183,14 +183,17 @@ impl Context {
     /// Ages compiled JIT code across idle GC cycles when no JS frame is active, detaching
     /// unexecuted cold functions so the immediately following heap collection reclaims their
     /// executable slabs and T2 metadata.
+    ///
+    /// Caller must run a full GC immediately beforehand so `for_each_live_cell` visits only live,
+    /// accurately relocated heap cells.
     #[cfg(feature = "jit")]
-    fn age_cold_jit_code(&mut self) {
+    fn age_cold_jit_code(&mut self) -> bool {
         if self.vm.frames.len() > 1 {
-            return;
+            return false;
         }
         let stats = self.vm.jit_state.stats();
         if stats.live_functions == 0 {
-            return;
+            return false;
         }
         let max_live = self.vm.jit_options.max_live_code_bytes;
         let high_pressure = max_live > 0 && stats.live_code_bytes >= max_live.saturating_mul(3) / 4;
@@ -209,6 +212,61 @@ impl Context {
                 }
             });
         }
+        flushed > 0
+    }
+
+    /// Advances two-epoch bytecode and feedback-vector aging when no JS frame is active, flushing
+    /// cold mmap-backed `CodeBlock`s back to their lazy stubs and detaching cold `FeedbackVector`s
+    /// so a follow-up full GC reclaims their off-heap bytecode, constant pools, and scopes.
+    ///
+    /// Caller must run a full GC immediately beforehand so `for_each_live_cell` visits only live,
+    /// accurately relocated heap cells (preventing dead old-gen cells from chasing relocated or
+    /// freed young-gen `stub`/`sfi` pointers).
+    fn age_cold_bytecode_and_feedback(&mut self, force: bool) -> bool {
+        if self.vm.frames.len() > 1 {
+            return false;
+        }
+        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
+        let mut flushed_codes = rustc_hash::FxHashMap::<usize, CellPtr>::default();
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, code_block_kind)
+                && let Some(stub_cell) = crate::vm::CodeBlock::age_for_flush_cell(cell, force)
+            {
+                flushed_codes.insert(cell.addr(), stub_cell);
+            }
+        });
+        let mut detached_any = !flushed_codes.is_empty();
+        let fn_kind = &raw const crate::object::cell::FUNCTION_OBJECT_CELL_KIND;
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, fn_kind)
+                && crate::object::cell::cell_function_flush_if_cold(cell, &flushed_codes)
+            {
+                detached_any = true;
+            }
+        });
+        detached_any
+    }
+
+    /// Trims descriptor lookup hash caches and dead weak shape transition tables after full GC.
+    fn trim_shape_caches(&self) {
+        let shape_kind = &raw const crate::object::shape::v2::SHAPE_CELL_KIND;
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, shape_kind) {
+                crate::object::shape::v2::ShapeCell::trim_idle_caches(cell);
+            }
+        });
+    }
+
+    /// Releases transient decoded string/scope caches retained by live mmap-backed `CachedModule`
+    /// instances after full GC.
+    fn trim_cached_modules(&self) {
+        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
+        let gc_epoch = self.heap.stats().collections.wrapping_add(1).max(1);
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, code_block_kind) {
+                crate::vm::CodeBlock::trim_cached_module_for_cell(cell, gc_epoch);
+            }
+        });
     }
 
     /// Compresses large idle UTF-8 script source buffers held by live `CodeBlock` cells.
@@ -225,18 +283,28 @@ impl Context {
     /// Runs garbage collection on [`Context::heap`] and trims idle allocator/compiler caches.
     pub fn collect_gc(&mut self) {
         crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
-        #[cfg(feature = "jit")]
-        self.age_cold_jit_code();
+        // Run full GC first so every allocated cell visited below is guaranteed live and all
+        // cross-cell pointers (`cached_stub`, `sfi`, `transitions`, etc.) have been relocated.
         self.collect_heap();
+        #[cfg(feature = "jit")]
+        let jit_flushed = self.age_cold_jit_code();
+        #[cfg(not(feature = "jit"))]
+        let jit_flushed = false;
+        let bc_flushed = self.age_cold_bytecode_and_feedback(false);
+        if jit_flushed || bc_flushed {
+            self.collect_heap();
+        }
+        self.trim_shape_caches();
+        self.trim_cached_modules();
         self.compress_idle_sources(false);
         self.heap.trim_free_pools(4);
         #[cfg(feature = "jit")]
         (crate::vm::jit::hooks().clear_thread_caches)();
     }
 
-    /// Releases compiled JIT machine code, `FeedbackVector` / `CacheIR` caches, and thread-local
-    /// compiler caches when this context is idle (e.g. a hibernated background tab), preserving
-    /// all live JavaScript objects, closures, and bytecode.
+    /// Releases compiled JIT machine code, `FeedbackVector` / `CacheIR` caches, mmap-backed
+    /// `CodeBlock` caches, and thread-local compiler caches when this context is idle (e.g. a
+    /// hibernated background tab), preserving all live JavaScript objects and closures.
     ///
     /// No-op if any JavaScript frame is currently active on the call stack (beyond the permanent
     /// sentinel dummy frame at index 0).
@@ -246,6 +314,10 @@ impl Context {
         }
         #[cfg(feature = "jit")]
         self.vm.jit_state.flush_code_caches();
+        crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
+
+        // Collect dead cells first so cross-cell cache eviction only inspects live cells.
+        self.collect_heap();
 
         self.heap.for_each_live_cell(|cell, kind| {
             #[cfg(feature = "jit")]
@@ -262,14 +334,18 @@ impl Context {
                 return;
             }
             if core::ptr::eq(kind, &raw const crate::object::shape::v2::SHAPE_CELL_KIND) {
-                crate::object::shape::v2::ShapeCell::clear_descriptor_index_cache(cell);
+                crate::object::shape::v2::ShapeCell::trim_idle_caches(cell);
             }
         });
 
-        crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
-        self.collect_gc();
+        let _ = self.age_cold_bytecode_and_feedback(true);
+        self.collect_heap();
+        self.trim_shape_caches();
+        self.trim_cached_modules();
         self.compress_idle_sources(true);
         self.heap.trim_free_pools(0);
+        #[cfg(feature = "jit")]
+        (crate::vm::jit::hooks().clear_thread_caches)();
         purge_thread_allocator();
     }
 
@@ -278,6 +354,132 @@ impl Context {
         let mut visitor = Visitor::new();
         self.trace_heap_roots(&mut visitor);
         self.heap.verify_with_visitor(&visitor)
+    }
+
+    /// Returns `(compiled_blocks, lazy_stubs, direct_offheap_bytes)` across all live `CodeBlock`
+    /// cells on this context's heap (for memory telemetry).
+    #[must_use]
+    pub fn code_block_memory_summary(&self) -> (usize, usize, usize) {
+        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
+        let (mut compiled, mut lazy, mut bytes) = (0usize, 0usize, 0usize);
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, code_block_kind) {
+                let (is_compiled, sz) = crate::vm::CodeBlock::offheap_summary_for_cell(cell);
+                if is_compiled {
+                    compiled += 1;
+                } else {
+                    lazy += 1;
+                }
+                bytes = bytes.saturating_add(sz);
+            }
+        });
+        (compiled, lazy, bytes)
+    }
+
+    /// Returns a formatted one-line breakdown of off-heap Bushtit metadata (`CodeBlock` buckets,
+    /// source text buffers, `CachedModule` backings, and `DescriptorArrayData` tables).
+    #[must_use]
+    pub fn detailed_offheap_summary(&self) -> String {
+        let cb_k = managed_shape::<crate::vm::CodeBlock>().kind;
+        let desc_k = managed_shape::<crate::object::shape::v2::DescriptorArrayData>().kind;
+        let mut seen_src = rustc_hash::FxHashSet::default();
+        let mut seen_mod = rustc_hash::FxHashSet::default();
+        let mut seen_sinfo = rustc_hash::FxHashSet::default();
+        let mut acc = crate::vm::code_block::CodeBlockOffheapAcc::default();
+        let mut desc_cnt = 0usize;
+        let mut desc_bytes = 0usize;
+        self.heap.for_each_live_cell(|cell, kind| {
+            if core::ptr::eq(kind, cb_k) {
+                crate::vm::CodeBlock::inspect_offheap_for_cell(
+                    cell,
+                    &mut seen_src,
+                    &mut seen_mod,
+                    &mut seen_sinfo,
+                    &mut acc,
+                );
+            } else if core::ptr::eq(kind, desc_k) {
+                desc_cnt += 1;
+                desc_bytes +=
+                    crate::object::shape::v2::DescriptorArrayData::estimated_offheap_bytes_for_cell(
+                        cell,
+                    );
+            }
+        });
+        let mb = |b: usize| b as f64 / 1_048_576.0;
+        format!(
+            "cb_comp(stub={} nostub={} async={} jit={}) lazy(cc={} ast={}) bc={:.1}MB tbl={:.1}MB smap={:.1}MB({}) src(n={} u8={:.1}MB u16={:.1}MB comp={:.1}MB seek={:.1}MB) mod(n={} own={:.1}MB mmap={:.1}MB cache={}) scopes={} desc={:.1}MB({})",
+            acc.comp_with_stub,
+            acc.comp_no_stub,
+            acc.comp_async,
+            acc.comp_jit,
+            acc.lazy_cached,
+            acc.lazy_ast,
+            mb(acc.bytecode_bytes),
+            mb(acc.table_bytes),
+            mb(acc.smap_bytes),
+            acc.sinfo_count,
+            acc.src_count,
+            mb(acc.src_raw_u8),
+            mb(acc.src_raw_u16),
+            mb(acc.src_comp),
+            mb(acc.src_seek),
+            acc.mod_count,
+            mb(acc.mod_owned_bytes),
+            mb(acc.mod_shared_bytes),
+            acc.mod_cache_entries,
+            acc.scope_refs,
+            mb(desc_bytes),
+            desc_cnt,
+        )
+    }
+
+    /// Detailed live-cell histogram distinguishing major `ManagedCell<T>` payloads by type name.
+    #[must_use]
+    pub fn detailed_cell_histogram(&self) -> Vec<(&'static str, usize, usize)> {
+        let cb_k = managed_shape::<crate::vm::CodeBlock>().kind;
+        let decl_k = managed_shape::<crate::environments::DeclarativeEnvironment>().kind;
+        let env_node_k = managed_shape::<crate::environments::EnvironmentNode>().kind;
+        let desc_k = managed_shape::<crate::object::shape::v2::DescriptorArrayData>().kind;
+        let proto_k = managed_shape::<crate::object::prototype::ProtoInfo>().kind;
+        let mut by_kind: rustc_hash::FxHashMap<&'static str, (usize, usize)> =
+            rustc_hash::FxHashMap::default();
+        for (name, cnt, bytes) in self.heap.live_cell_histogram() {
+            if name != "ManagedCell" {
+                by_kind.insert(name, (cnt, bytes));
+            }
+        }
+        self.heap.for_each_live_cell(|_cell, kind| {
+            if kind.name != "ManagedCell" {
+                return;
+            }
+            let label = if core::ptr::eq(kind, cb_k) {
+                "CodeBlock"
+            } else if core::ptr::eq(kind, decl_k) {
+                "DeclEnv"
+            } else if core::ptr::eq(kind, env_node_k) {
+                "EnvNode"
+            } else if core::ptr::eq(kind, desc_k) {
+                "DescArray"
+            } else if core::ptr::eq(kind, proto_k) {
+                "ProtoInfo"
+            } else {
+                "ManagedOther"
+            };
+            let raw = match kind.size {
+                SizeRule::Fixed(n) => n,
+                _ => 0,
+            };
+            let bytes = (raw + CELL_ALIGN - 1) & !(CELL_ALIGN - 1);
+            let entry = by_kind.entry(label).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += bytes;
+        });
+        let mut rows: Vec<_> = by_kind
+            .into_iter()
+            .map(|(name, (cnt, bytes))| (name, cnt, bytes))
+            .collect();
+        rows.sort_by_key(|row| core::cmp::Reverse(row.2));
+        rows
     }
 
     /// Returns a snapshot of runtime statistics for [`Context::heap`].

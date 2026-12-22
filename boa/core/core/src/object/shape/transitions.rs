@@ -380,6 +380,37 @@ impl TransitionsData {
         inner.properties.len()
     }
 
+    /// Drops dead weak transition entries and shrinks excess `Vec`/`FxHashMap` backing capacity.
+    pub(super) fn prune_and_shrink(&self) {
+        let Ok(mut inner) = self.0.try_borrow_mut() else {
+            return;
+        };
+        inner.properties.retain_live();
+        match &mut inner.properties.storage {
+            PropertyTransitionStorage::Small(entries) => entries.shrink_to_fit(),
+            PropertyTransitionStorage::Map(map) => map.shrink_to_fit(),
+            PropertyTransitionStorage::Empty | PropertyTransitionStorage::Single(..) => {}
+        }
+        if let Some(ref mut protos) = inner.prototypes {
+            if protos
+                .null_target
+                .as_ref()
+                .is_some_and(|slot| slot.get().is_none())
+            {
+                protos.null_target = None;
+            }
+            protos.buckets.retain(|_, list| {
+                list.retain(|e| e.weak_proto.get().is_some() && e.target.get().is_some());
+                list.shrink_to_fit();
+                !list.is_empty()
+            });
+            protos.buckets.shrink_to_fit();
+            if protos.null_target.is_none() && protos.buckets.is_empty() {
+                inner.prototypes = None;
+            }
+        }
+    }
+
     pub(super) fn collect_live_targets(&self, out: &mut Vec<CellPtr>) {
         let inner = self.0.borrow();
         inner.properties.collect_live_targets(out);

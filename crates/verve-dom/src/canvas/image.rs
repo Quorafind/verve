@@ -20,7 +20,7 @@ use crate::dom::NodeId;
 /// How many bytes of decoded pixels are kept for `drawImage` before the least recently drawn
 /// images are dropped.
 #[cfg(feature = "canvas")]
-const DECODE_BUDGET: usize = 24 << 20;
+const DECODE_BUDGET: usize = 8 << 20;
 
 /// The size of a drawing with no intrinsic size, as CSS gives an `<img>` of an SVG with none.
 const DEFAULT_OBJECT_SIZE: (u32, u32) = (300, 150);

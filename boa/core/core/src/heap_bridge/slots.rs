@@ -800,7 +800,7 @@ impl<T: Trace + 'static> Trace for HeapBox<T> {
 impl<T: Trace + 'static> HeapBox<T> {
     #[inline]
     #[must_use]
-    fn from_cell_ptr(cell: CellPtr) -> Self {
+    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
         Self {
             slot: Cell::new(
                 cell.to_raw_value()

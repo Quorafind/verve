@@ -3121,6 +3121,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             traced: Cell::new(false),
             lazy: None,
             sfi: crate::heap::HeapOptCell::none(),
+            cached_stub: crate::heap::HeapOptCell::none(),
             feedback_metadata: self.feedback.build(),
             osr_rejected_pcs: Cell::new([0; 4]),
         }

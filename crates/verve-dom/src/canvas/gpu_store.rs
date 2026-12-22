@@ -209,10 +209,13 @@ impl GpuStore {
 
     /// Releases `wgpu::Device` handles held by idle WebGL contexts (preserving committed frames
     /// for connected canvases) and drops any expired process-wide prewarmed device handle.
+    /// Disconnected/offscreen canvases (such as one-shot fingerprinting canvases) use the shorter
+    /// `unconnected_idle` threshold so transient GPU drivers are torn down promptly.
     pub fn release_idle_webgl(
         &mut self,
         connected: impl Fn(NodeId) -> bool,
-        max_idle: Duration,
+        unconnected_idle: Duration,
+        connected_idle: Duration,
     ) -> usize {
         let mut released = 0usize;
         let gl_ids: Vec<CanvasId> = self.webgl.keys().copied().collect();
@@ -221,6 +224,11 @@ impl GpuStore {
                 .entries
                 .get(&id)
                 .is_some_and(|e| matches!(e.owner, CanvasOwner::Element(n) if connected(n)));
+            let max_idle = if is_connected_elem {
+                connected_idle
+            } else {
+                unconnected_idle
+            };
             if let Some(gl) = self.webgl.get_mut(&id) {
                 if is_connected_elem {
                     if let Ok(Some((w, h, pixels))) = gl.readback(false)
@@ -240,8 +248,18 @@ impl GpuStore {
                 }
             }
         }
-        verve_gpu::webgl::reclaim_idle_shared_webgl_device(max_idle);
+        verve_gpu::webgl::reclaim_idle_shared_webgl_device(unconnected_idle.min(connected_idle));
         released
+    }
+
+    /// Drops every WebGL context owned by this document and triggers immediate reclamation of the
+    /// shared WebGL device/adapter if no other tab still uses WebGL.
+    pub fn shutdown_webgl(&mut self) {
+        let gl_ids: Vec<CanvasId> = self.webgl.keys().copied().collect();
+        for id in gl_ids {
+            self.forget(id);
+        }
+        verve_gpu::webgl::reclaim_idle_shared_webgl_device(Duration::ZERO);
     }
 
     /// Collects committed frames for every connected GPU `<canvas>` element into `out`.

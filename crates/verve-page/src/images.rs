@@ -28,15 +28,15 @@ use crate::frames::{animated, frame_at};
 const MOST_PIXELS: u64 = 64 << 20;
 
 /// How long the list is still before the pictures far from the window are let go of.
-const RELEASE_AFTER: Duration = Duration::from_secs(8);
+const RELEASE_AFTER: Duration = Duration::from_secs(4);
 
 /// How many bytes of decoded pixels are kept for pictures the display list does not name now
 /// (hidden, or swapped by a `:hover`), so that showing them again is not blank. The least
 /// recently named go first.
-const IDLE_BUDGET: usize = 6 << 20;
+const IDLE_BUDGET: usize = 2 << 20;
 
 /// Hard upper bound on all currently decoded bitmap pixels in one page, evicted LRU when exceeded.
-const ACTIVE_BUDGET: usize = 32 << 20;
+const ACTIVE_BUDGET: usize = 16 << 20;
 
 /// Upper bound on parallel decode workers per tab (bounded so multi-tab windows avoid thread bloat).
 const MAX_DECODE_WORKERS: usize = 4;

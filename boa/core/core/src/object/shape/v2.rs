@@ -207,6 +207,26 @@ impl DescriptorArrayData {
         self.entries.borrow()[..count as usize].to_vec()
     }
 
+    /// Estimates direct off-heap memory owned by a live `ManagedCell<DescriptorArrayData>`.
+    pub(crate) fn estimated_offheap_bytes_for_cell(cell: CellPtr) -> usize {
+        // SAFETY: Caller passes a live `ManagedCell<DescriptorArrayData>`.
+        let data = unsafe { managed_payload_ref::<Self>(cell) };
+        let entries_bytes = data
+            .entries
+            .try_borrow()
+            .map_or(0, |v| v.capacity() * size_of::<DescriptorEntry>());
+        let index_bytes = data
+            .index
+            .try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|m| m.capacity() * (size_of::<PropertyKey>() + 8))
+            })
+            .unwrap_or(0);
+        entries_bytes + index_bytes
+    }
+
     #[inline]
     pub fn borrow_entries(&self, count: u32) -> core::cell::Ref<'_, [DescriptorEntry]> {
         core::cell::Ref::map(self.entries.borrow(), |v| &v[..count as usize])
@@ -1193,6 +1213,17 @@ impl ShapeCell {
             .set(raw_from_opt_cell(Some(trans_cell)));
         mark_dirty_cell(live_parent);
         trans_cell
+    }
+
+    /// Drops dead weak transitions and excess descriptor/transition map capacity on a live
+    /// `ShapeCell` during idle full GC without altering observable object semantics.
+    pub(crate) fn trim_idle_caches(cell: CellPtr) {
+        Self::clear_descriptor_index_cache(cell);
+        // SAFETY: Caller passes a live, non-forwarded `ShapeCell`.
+        let shape = unsafe { Self::from_cell(cell) };
+        if let Some(trans_ptr) = cell_ptr_from_raw_value(shape.transitions.get()) {
+            borrow_transitions(trans_ptr).prune_and_shrink();
+        }
     }
 
     #[cfg(test)]

@@ -338,7 +338,7 @@ fn run<G: Guest>(
     shared.busy_since.store(0, Ordering::SeqCst);
     // Given up while it was being made: the interrupt had no handle to stop it with.
     if shared.retired.load(Ordering::SeqCst) {
-        return retired(guest);
+        return retired(guest, shared);
     }
     let mut out = Outbox::default();
     // What the guest said while it was being made — a script's first output, before its first
@@ -434,12 +434,26 @@ fn run<G: Guest>(
             (shared.wake)();
         }
     }
-    retired(guest);
+    retired(guest, shared);
 }
 
-/// The isolate ends: the guest's last words, and nothing after them.
-fn retired<G: Guest>(mut guest: G) {
+/// The isolate ends: run shutdown, release shared snapshots/events, drop the guest while still on
+/// its owning thread, and purge the thread's allocator pages back to the OS before thread exit.
+fn retired<G: Guest>(mut guest: G, shared: &Shared<G>) {
     if catch_unwind(AssertUnwindSafe(|| guest.shutdown())).is_err() {
         std::mem::forget(guest);
+    } else {
+        drop(guest);
     }
+    if let Ok(mut slot) = shared.view.lock() {
+        *slot = None;
+    }
+    if let Ok(mut events) = shared.events.lock() {
+        events.clear();
+        events.shrink_to_fit();
+    }
+    if let Ok(mut slot) = shared.interrupt.lock() {
+        *slot = None;
+    }
+    boa_engine::heap::purge_thread_allocator();
 }

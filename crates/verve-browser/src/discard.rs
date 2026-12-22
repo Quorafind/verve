@@ -13,13 +13,23 @@
 use std::time::Duration;
 
 /// How many background tabs keep their page live, the most recently hidden first.
-pub const LIVE_HIDDEN_TABS: usize = 2;
+pub const LIVE_HIDDEN_TABS: usize = 1;
+
+/// Hard upper bound on simultaneously live background tabs regardless of [`DISCARD_GRACE`]:
+/// when a person flips rapidly across 10+ tabs, excess older background tabs are discarded at
+/// once instead of piling up in RAM for 20 seconds.
+pub const MAX_LIVE_HIDDEN_TABS: usize = 2;
+
+/// Maximum distinct background tabs kept alive solely for active audio playback; older excess
+/// background video/audio tabs yield once [`DISCARD_GRACE`] elapses so multiple unpaused video
+/// tabs cannot pin gigabytes of RAM and GPU contexts forever.
+pub const MAX_BACKGROUND_AUDIBLE_TABS: usize = 1;
 
 /// How long a background tab beyond the [`LIVE_HIDDEN_TABS`] stays live once hidden.
-pub const DISCARD_GRACE: Duration = Duration::from_secs(60);
+pub const DISCARD_GRACE: Duration = Duration::from_secs(20);
 
 /// How long any background tab stays live once hidden.
-pub const DISCARD_IDLE: Duration = Duration::from_secs(15 * 60);
+pub const DISCARD_IDLE: Duration = Duration::from_secs(3 * 60);
 
 /// A background tab whose page could be discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +89,18 @@ impl Policy {
             .collect()
     }
 
+    /// Like [`Self::pick`], but also immediately discards any background tab ranked at or beyond
+    /// `hard_cap` (0-based from most recently hidden) so rapid switching across 10+ tabs bounds
+    /// live isolates immediately without waiting for [`Self::grace`].
+    pub fn pick_capped(&self, tabs: &[Background], hard_cap: usize) -> Vec<usize> {
+        Self::ranked(tabs)
+            .into_iter()
+            .enumerate()
+            .filter(|(rank, tab)| *rank >= hard_cap || tab.hidden_for >= self.allowance(*rank))
+            .map(|(_, tab)| tab.index)
+            .collect()
+    }
+
     /// How long until the next tab among `tabs` is due to be discarded, if any is: when the
     /// window should look again.
     pub fn next_due(&self, tabs: &[Background]) -> Option<Duration> {
@@ -114,14 +136,14 @@ mod tests {
         ];
         let mut picked = policy.pick(&tabs);
         picked.sort_unstable();
-        // Tabs 5 and 4 are the two most recent; of the others, those past the grace go.
-        assert_eq!(picked, vec![1, 2, 3]);
+        // Tab 5 is the single most recent background tab kept live; others past grace go.
+        assert_eq!(picked, vec![1, 2, 3, 4]);
     }
 
     #[test]
     fn waits_for_the_grace_before_discarding() {
         let policy = Policy::default();
-        let tabs = [tab(1, 59), tab(2, 20), tab(3, 10)];
+        let tabs = [tab(1, 19), tab(2, 10)];
         assert!(policy.pick(&tabs).is_empty());
         assert_eq!(policy.next_due(&tabs), Some(Duration::from_secs(1)));
     }
@@ -129,7 +151,7 @@ mod tests {
     #[test]
     fn discards_even_recent_tabs_after_the_idle_time() {
         let policy = Policy::default();
-        let tabs = [tab(1, 16 * 60), tab(2, 10)];
+        let tabs = [tab(1, 4 * 60), tab(2, 10)];
         assert_eq!(policy.pick(&tabs), vec![1]);
         assert_eq!(
             policy.next_due(&[tab(2, 10)]),
@@ -141,10 +163,10 @@ mod tests {
     fn tabs_hidden_together_keep_the_later_ones() {
         let policy = Policy::default();
         // Tabs opened in the background at start-up are hidden for about as long.
-        let tabs = [tab(1, 61), tab(2, 61), tab(3, 61), tab(4, 61)];
+        let tabs = [tab(1, 21), tab(2, 21), tab(3, 21), tab(4, 21)];
         let mut picked = policy.pick(&tabs);
         picked.sort_unstable();
-        assert_eq!(picked, vec![1, 2]);
+        assert_eq!(picked, vec![1, 2, 3]);
     }
 
     #[test]
@@ -152,5 +174,16 @@ mod tests {
         let policy = Policy::default();
         assert!(policy.pick(&[]).is_empty());
         assert_eq!(policy.next_due(&[]), None);
+    }
+
+    #[test]
+    fn hard_cap_discards_excess_tabs_immediately_on_rapid_switching() {
+        let policy = Policy::default();
+        // 5 tabs all hidden within the last 10s (well under DISCARD_GRACE=20s).
+        let tabs = [tab(1, 10), tab(2, 8), tab(3, 6), tab(4, 4), tab(5, 2)];
+        let mut picked = policy.pick_capped(&tabs, MAX_LIVE_HIDDEN_TABS);
+        picked.sort_unstable();
+        // Only the 2 most recently hidden tabs (4 and 5) survive; older excess tabs go at once.
+        assert_eq!(picked, vec![1, 2, 3]);
     }
 }

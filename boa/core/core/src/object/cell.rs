@@ -788,6 +788,52 @@ pub fn cell_function_set_feedback_cell(cell: CellPtr, feedback_cell: CellPtr) {
     // SAFETY: `FUNCTION_FEEDBACK_CELL_OFFSET` (`+48`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_write_ptr(cell, FUNCTION_FEEDBACK_CELL_OFFSET, feedback_cell) };
 }
+
+/// Resets an idle `FunctionObjectCell` back to its lazy mmap code-cache stub when its decoded
+/// `CodeBlock` was selected for bytecode flushing, and detaches cold `FeedbackVector`s on idle
+/// non-JIT functions.
+pub(crate) fn cell_function_flush_if_cold(
+    cell: CellPtr,
+    flushed_codes: &rustc_hash::FxHashMap<usize, CellPtr>,
+) -> bool {
+    if !cell_is_function(cell) {
+        return false;
+    }
+    let data = cell_function_data_ref(cell);
+    let Ok(mut func) = data.try_borrow_mut() else {
+        return false;
+    };
+    let code_ptr = func.code.cell_ptr();
+    if let Some(&stub_cell) = flushed_codes.get(&code_ptr.addr()) {
+        func.code = crate::heap::HeapBox::from_cell_ptr(stub_cell);
+        mark_dirty_cell(cell);
+        if let Some(sfi_cell) = cell_function_sfi(cell) {
+            SharedFunctionInfo::reset_to_lazy_stub(sfi_cell, stub_cell);
+        }
+        if let Some(fc_cell) = cell_function_feedback_cell(cell) {
+            crate::vm::feedback::FeedbackCell::clear_vector(fc_cell);
+        }
+        return true;
+    }
+    #[cfg(feature = "jit")]
+    if let Some(sfi_cell) = cell_function_sfi(cell)
+        && SharedFunctionInfo::from_cell(sfi_cell)
+            .baseline_code_cell()
+            .is_some()
+    {
+        return false;
+    }
+    if CodeBlock::is_cold_for_feedback_cell(code_ptr)
+        && let Some(fc_cell) = cell_function_feedback_cell(cell)
+        && crate::vm::feedback::FeedbackCell::from_cell(fc_cell)
+            .vector()
+            .is_some()
+    {
+        crate::vm::feedback::FeedbackCell::clear_vector(fc_cell);
+        return true;
+    }
+    false
+}
 #[inline]
 #[must_use]
 #[cfg_attr(not(test), allow(dead_code))]

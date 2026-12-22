@@ -61,6 +61,13 @@ bitflags! {
         /// If the function requires a function scope.
         const HAS_FUNCTION_SCOPE = 0b1_0000_0000;
 
+        /// Runtime-only: set whenever this `CodeBlock` executes; cleared during GC aging.
+        const EXECUTED_RECENTLY = 1 << 9;
+
+        /// Runtime-only: set after one idle GC cycle without execution; a second idle cycle
+        /// allows bytecode flushing (for mmap code-cache functions) and feedback-vector eviction.
+        const BYTECODE_AGE_OLD = 1 << 10;
+
         /// Trace instruction execution to `stdout`.
         #[cfg(feature = "trace")]
         const TRACEABLE = 0b1000_0000_0000_0000;
@@ -68,6 +75,9 @@ bitflags! {
 }
 
 impl CodeBlockFlags {
+    /// Transient runtime aging bits excluded from persistent code-cache serialization.
+    pub const TRANSIENT_RUNTIME: Self = Self::EXECUTED_RECENTLY.union(Self::BYTECODE_AGE_OLD);
+
     /// Check if the [`CodeBlock`] has a function scope.
     #[must_use]
     pub fn has_function_scope(self) -> bool {
@@ -247,6 +257,31 @@ impl ArrayLiteralSite {
     }
 }
 
+/// Aggregated off-heap telemetry across live `CodeBlock` cells (`VERVE_MEM_DUMP=1`).
+#[derive(Default)]
+pub(crate) struct CodeBlockOffheapAcc {
+    pub comp_with_stub: usize,
+    pub comp_no_stub: usize,
+    pub comp_async: usize,
+    pub comp_jit: usize,
+    pub lazy_cached: usize,
+    pub lazy_ast: usize,
+    pub bytecode_bytes: usize,
+    pub table_bytes: usize,
+    pub scope_refs: usize,
+    pub sinfo_count: usize,
+    pub smap_bytes: usize,
+    pub src_count: usize,
+    pub src_raw_u8: usize,
+    pub src_raw_u16: usize,
+    pub src_comp: usize,
+    pub src_seek: usize,
+    pub mod_count: usize,
+    pub mod_owned_bytes: usize,
+    pub mod_shared_bytes: usize,
+    pub mod_cache_entries: usize,
+}
+
 /// The internal representation of a JavaScript function.
 ///
 /// A `CodeBlock` is generated for each function compiled by the
@@ -319,6 +354,10 @@ pub struct CodeBlock {
     /// Lazily allocated [`SharedFunctionInfo`] cell shared by all closures of this `CodeBlock`.
     pub sfi: HeapOptCell,
 
+    /// Back-reference to the lightweight mmap code-cache stub that decoded this `CodeBlock`,
+    /// enabling V8-style bytecode flushing when this function stays idle across GC cycles.
+    pub(crate) cached_stub: HeapOptCell,
+
     /// Feedback slot kinds registered by the bytecode compiler (JIT v2 J5-1).
     #[boa_heap(ignore)]
     pub feedback_metadata: super::feedback::FeedbackMetadata,
@@ -387,28 +426,42 @@ impl LazyCode {
             return Ok(code);
         }
         // Compiling runs no JavaScript, so nothing can ask for this code while it compiles.
-        let pending = {
+        let (code, is_cached) = {
             let mut pending = self.pending.borrow_mut();
-            if let Some(Pending::Ast(function)) = pending.as_ref()
-                && !function.parsed_with(interner)
-            {
-                return Err(
-                    "a lazily compiled function cannot be first called from another \
+            match pending.as_ref() {
+                Some(Pending::Ast(function)) => {
+                    if !function.parsed_with(interner) {
+                        return Err(
+                            "a lazily compiled function cannot be first called from another \
                             context; turn lazy compilation off in the context that declares it",
-                );
+                        );
+                    }
+                    let Some(Pending::Ast(function)) = pending.take() else {
+                        return Err("a function's code is being made already");
+                    };
+                    drop(pending);
+                    (function.compile(eager, interner, heap), false)
+                }
+                Some(Pending::Cached(module, index)) => {
+                    let module = std::rc::Rc::clone(module);
+                    let index = *index;
+                    // Retain `Pending::Cached` so idle GC bytecode flushing can discard the
+                    // decoded `CodeBlock` and transparently re-materialize it from the read-only
+                    // mmap pack if called again later.
+                    drop(pending);
+                    (HeapBox::new_in(module.code(index, heap)?, heap), true)
+                }
+                None => return Err("a function's code is being made already"),
             }
-            pending
-                .take()
-                .ok_or("a function's code is being made already")?
-        };
-        let code = match pending {
-            Pending::Ast(function) => function.compile(eager, interner, heap),
-            Pending::Cached(module, index) => HeapBox::new_in(module.code(index, heap)?, heap),
         };
         debug_assert!(
             stub.agrees_with(&code),
             "a lazily compiled function must be what its stub said it would be"
         );
+        if is_cached {
+            code.cached_stub.set(stub.cell_ptr());
+            code.mark_dirty();
+        }
         *self.compiled.borrow_mut() = Some(code.clone());
         stub.mark_dirty();
         if let Some(sfi_cell) = stub.sfi.get() {
@@ -417,6 +470,36 @@ impl LazyCode {
             code.mark_dirty();
         }
         Ok(code)
+    }
+
+    /// Clears the decoded `CodeBlock` cache on a mmap-backed lazy stub so GC can reclaim it.
+    pub(crate) fn flush_cached(&self) -> bool {
+        if !matches!(&*self.pending.borrow(), Some(Pending::Cached(..))) {
+            return false;
+        }
+        self.compiled.borrow_mut().take().is_some()
+    }
+
+    /// Returns `true` when this lazy stub is backed by a mmap `CachedModule`.
+    pub(crate) fn is_cached(&self) -> bool {
+        matches!(&*self.pending.borrow(), Some(Pending::Cached(..)))
+    }
+
+    /// Returns the backing `CachedModule` telemetry `(ptr, owned_bytes, shared_bytes, cache_entries)`.
+    pub(crate) fn cached_module_memory(&self) -> Option<(usize, usize, usize, usize)> {
+        if let Some(Pending::Cached(module, _)) = &*self.pending.borrow() {
+            Some(module.memory_info())
+        } else {
+            None
+        }
+    }
+
+    /// Releases transient `OnceCell`-style decoded string/scope caches on the backing
+    /// [`CachedModule`], deduplicated per GC epoch.
+    pub(crate) fn trim_cached_module(&self, epoch: u64) {
+        if let Some(Pending::Cached(module, _)) = &*self.pending.borrow() {
+            module.trim_caches(epoch);
+        }
     }
 }
 
@@ -455,6 +538,7 @@ impl CodeBlock {
             traced: Cell::new(false),
             lazy: None,
             sfi: HeapOptCell::none(),
+            cached_stub: HeapOptCell::none(),
             feedback_metadata: super::feedback::FeedbackMetadata::default(),
             osr_rejected_pcs: Cell::new([0; 4]),
         }
@@ -542,6 +626,199 @@ impl CodeBlock {
         // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
         let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
         code.shared_function_info(owner_cell, heap)
+    }
+
+    /// Marks this [`CodeBlock`] as executed in the current GC epoch (zero-write fast path when
+    /// already marked recent).
+    #[inline]
+    pub fn mark_executed(&self) {
+        let flags = self.flags.get();
+        if !flags.contains(CodeBlockFlags::EXECUTED_RECENTLY)
+            || flags.contains(CodeBlockFlags::BYTECODE_AGE_OLD)
+        {
+            self.flags.set(
+                flags.difference(CodeBlockFlags::BYTECODE_AGE_OLD)
+                    | CodeBlockFlags::EXECUTED_RECENTLY,
+            );
+        }
+    }
+
+    /// Advances two-epoch bytecode aging on a live `ManagedCell<CodeBlock>`.
+    ///
+    /// Returns `Some(stub_cell)` when an idle synchronous function backed by a read-only mmap
+    /// code-cache stub has gone unexecuted for two GC cycles without active JIT code (or
+    /// immediately when `force` is `true`, e.g. on background tab hibernation), after clearing
+    /// the stub's cached `compiled` pointer.
+    pub(crate) fn age_for_flush_cell(owner_cell: CellPtr, force: bool) -> Option<CellPtr> {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        if code.is_lazy() || code.is_async() || code.is_generator() {
+            return None;
+        }
+        #[cfg(feature = "jit")]
+        if !force && let Some(sfi_cell) = code.sfi.get() {
+            let sfi = SharedFunctionInfo::from_cell(sfi_cell);
+            if sfi.baseline_code_cell().is_some()
+                || matches!(
+                    sfi.tier(),
+                    boa_jit_abi::TierState::Baseline | boa_jit_abi::TierState::Optimized
+                )
+            {
+                code.mark_executed();
+                return None;
+            }
+        }
+        let flags = code.flags.get();
+        if !force && flags.contains(CodeBlockFlags::EXECUTED_RECENTLY) {
+            code.flags.set(
+                flags.difference(CodeBlockFlags::EXECUTED_RECENTLY)
+                    | CodeBlockFlags::BYTECODE_AGE_OLD,
+            );
+            return None;
+        }
+        if force || flags.contains(CodeBlockFlags::BYTECODE_AGE_OLD) {
+            let stub_cell = code.cached_stub.get()?;
+            // SAFETY: Caller ran a full GC immediately prior, so `stub_cell` is a live, relocated
+            // `ManagedCell<CodeBlock>` traced via `cached_stub`.
+            let stub = unsafe { managed_payload_ref::<Self>(stub_cell) };
+            if let Some(lazy) = &stub.lazy
+                && lazy.is_cached()
+            {
+                let matches_stub = lazy
+                    .get()
+                    .is_none_or(|compiled| compiled.cell_ptr() == owner_cell);
+                if matches_stub {
+                    if lazy.flush_cached() {
+                        mark_dirty_cell(stub_cell);
+                    }
+                    if let Some(sfi_cell) = stub.sfi.get() {
+                        SharedFunctionInfo::reset_to_lazy_stub(sfi_cell, stub_cell);
+                    }
+                    if let Some(sfi_cell) = code.sfi.get() {
+                        SharedFunctionInfo::reset_to_lazy_stub(sfi_cell, stub_cell);
+                    }
+                }
+                return Some(stub_cell);
+            }
+            return None;
+        }
+        code.flags.set(flags | CodeBlockFlags::BYTECODE_AGE_OLD);
+        None
+    }
+
+    /// Returns `true` when `owner_cell` is a cold non-lazy `CodeBlock` that has remained
+    /// unexecuted across two GC aging cycles (eligible for cold `FeedbackVector` eviction).
+    pub(crate) fn is_cold_for_feedback_cell(owner_cell: CellPtr) -> bool {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        if code.is_lazy() {
+            return false;
+        }
+        let flags = code.flags.get();
+        !flags.contains(CodeBlockFlags::EXECUTED_RECENTLY)
+            && flags.contains(CodeBlockFlags::BYTECODE_AGE_OLD)
+    }
+
+    /// Releases transient decoded string/scope caches held by any `CachedModule` referenced by
+    /// this live `CodeBlock` stub (deduplicated per GC epoch).
+    pub(crate) fn trim_cached_module_for_cell(owner_cell: CellPtr, epoch: u64) {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        if let Some(lazy) = &code.lazy {
+            lazy.trim_cached_module(epoch);
+        }
+    }
+
+    /// Estimates the direct off-heap memory owned by a live `ManagedCell<CodeBlock>` (bytecode,
+    /// constants, bindings, handlers, inline-cache names, literals, feedback metadata, and lazy
+    /// box) and reports whether it is a compiled block or a lazy stub.
+    pub(crate) fn offheap_summary_for_cell(owner_cell: CellPtr) -> (bool, usize) {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        let bytes = code.bytecode.bytes.len()
+            + code.constants.len() * size_of::<Constant>()
+            + code.bindings.len() * size_of::<BindingLocator>()
+            + code.handlers.len() * size_of::<Handler>()
+            + code.ic.len() * size_of::<JsString>()
+            + code.object_literals.len() * size_of::<ObjectLiteralSite>()
+            + code.array_literals.len() * size_of::<ArrayLiteralSite>()
+            + code.global_lexs.len() * 4
+            + code.global_fns.len() * size_of::<GlobalFunctionBinding>()
+            + code.global_vars.len() * 4
+            + code.mapped_arguments_binding_indices.len() * size_of::<Option<u32>>()
+            + code.feedback_metadata.len()
+            + usize::from(code.lazy.is_some()) * size_of::<LazyCode>();
+        (!code.is_lazy(), bytes)
+    }
+
+    /// Detailed off-heap breakdown for one live `ManagedCell<CodeBlock>` cell (diagnostic only).
+    pub(crate) fn inspect_offheap_for_cell(
+        owner_cell: CellPtr,
+        seen_src: &mut rustc_hash::FxHashSet<usize>,
+        seen_mod: &mut rustc_hash::FxHashSet<usize>,
+        seen_sinfo: &mut rustc_hash::FxHashSet<usize>,
+        acc: &mut CodeBlockOffheapAcc,
+    ) {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        if let Some(lazy) = &code.lazy {
+            if let Some((ptr, owned, shared, entries)) = lazy.cached_module_memory() {
+                acc.lazy_cached += 1;
+                if seen_mod.insert(ptr) {
+                    acc.mod_count += 1;
+                    acc.mod_owned_bytes += owned;
+                    acc.mod_shared_bytes += shared;
+                    acc.mod_cache_entries += entries;
+                }
+            } else {
+                acc.lazy_ast += 1;
+            }
+        } else {
+            if code.is_async() || code.is_generator() {
+                acc.comp_async += 1;
+            } else if code.cached_stub.get().is_some() {
+                acc.comp_with_stub += 1;
+            } else {
+                acc.comp_no_stub += 1;
+            }
+            // Note: do not dereference `code.sfi` here because telemetry may run between GCs
+            // when uncollected cells exist in `alloc_bitmap`.
+            if code.sfi.get().is_some() {
+                acc.comp_jit += 1;
+            }
+            acc.bytecode_bytes += code.bytecode.bytes.len();
+            acc.table_bytes += code.constants.len() * size_of::<Constant>()
+                + code.bindings.len() * size_of::<BindingLocator>()
+                + code.handlers.len() * size_of::<Handler>()
+                + code.ic.len() * size_of::<JsString>()
+                + code.object_literals.len() * size_of::<ObjectLiteralSite>()
+                + code.array_literals.len() * size_of::<ArrayLiteralSite>()
+                + code.global_lexs.len() * 4
+                + code.global_fns.len() * size_of::<GlobalFunctionBinding>()
+                + code.global_vars.len() * 4
+                + code.mapped_arguments_binding_indices.len() * size_of::<Option<u32>>()
+                + code.feedback_metadata.len();
+            for c in &code.constants {
+                if matches!(c, Constant::Scope(_)) {
+                    acc.scope_refs += 1;
+                }
+            }
+        }
+        let sinfo_addr = code.source_info.address();
+        if seen_sinfo.insert(sinfo_addr) {
+            acc.sinfo_count += 1;
+            acc.smap_bytes += code.source_info.map().encoded_bytes().len() + 96;
+        }
+        if let Some((ptr, u8_raw, u16_raw, comp, seek)) =
+            code.source_info.text_spanned().source_memory_info()
+            && seen_src.insert(ptr)
+        {
+            acc.src_count += 1;
+            acc.src_raw_u8 += u8_raw;
+            acc.src_raw_u16 += u16_raw;
+            acc.src_comp += comp;
+            acc.src_seek += seek;
+        }
     }
 
     /// Compresses the backing UTF-8 source buffer of a live `ManagedCell<CodeBlock>` when large

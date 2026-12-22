@@ -350,6 +350,7 @@ pub struct Heap {
     stats: HeapStats,
     young_budget: usize,
     next_gc_threshold: usize,
+    external_gc_threshold_bytes: usize,
     next_external_gc_threshold: usize,
     zeal_every: Option<u32>,
     zeal_counter: u32,
@@ -392,6 +393,7 @@ impl Heap {
             pin_table: Rc::new(RefCell::new(PinTable::default())),
             young_budget: config.young_budget_bytes(),
             next_gc_threshold: config.gc_threshold_bytes,
+            external_gc_threshold_bytes: DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES,
             next_external_gc_threshold: thread_external_bytes()
                 .saturating_add(DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES),
             config,
@@ -403,6 +405,24 @@ impl Heap {
             finalization_regs: Vec::new(),
             pending_cleanups: Vec::new(),
         }
+    }
+
+    /// Adjusts the young allocation budget, post-GC heap growth factor percentage, and off-heap
+    /// external-byte GC trigger threshold for memory-constrained embedders (such as browser tab
+    /// isolates).
+    pub fn configure_memory_tuning(
+        &mut self,
+        gc_threshold_bytes: usize,
+        growth_factor_percent: usize,
+        external_gc_threshold_bytes: usize,
+    ) {
+        self.config.gc_threshold_bytes = gc_threshold_bytes.max(2 * 1024 * 1024);
+        self.config.growth_factor_percent = growth_factor_percent.max(110);
+        self.external_gc_threshold_bytes = external_gc_threshold_bytes.max(1024 * 1024);
+        self.young_budget = self.config.young_budget_bytes();
+        self.next_gc_threshold = self.config.next_threshold(self.stats.old_live_bytes);
+        self.next_external_gc_threshold =
+            thread_external_bytes().saturating_add(self.external_gc_threshold_bytes);
     }
 
     pub(crate) const fn id(&self) -> u64 {
@@ -1741,7 +1761,7 @@ impl Heap {
         self.zeal_counter = 0;
         self.next_gc_threshold = self.config.next_threshold(marked_bytes);
         self.next_external_gc_threshold =
-            thread_external_bytes().saturating_add(DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES);
+            thread_external_bytes().saturating_add(self.external_gc_threshold_bytes.max(1));
         bump_collection_epoch();
     }
 

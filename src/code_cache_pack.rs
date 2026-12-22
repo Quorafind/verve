@@ -160,8 +160,9 @@ pub(super) fn replace_pack(temp: &Path, path: &Path) -> io::Result<()> {
 pub(super) const MAGIC: &[u8; 8] = b"VERVEPK\x02";
 
 /// The most a pack holds; past it, the entries no run has read lately go first. A larger file
-/// is not a pack this build wrote, and is not read.
-pub(super) const MAX_PACK: usize = 64 << 20;
+/// is not a pack this build wrote, and is not read. Sized to 256 MiB so 10+ heavy multi-bundle
+/// sites (which read only touched pages via read-only mmap) are not evicted mid-session.
+pub(super) const MAX_PACK: usize = 256 << 20;
 
 pub(super) const KEY_LEN: usize = 32;
 pub(super) const TAG_LEN: usize = 32;

@@ -46,3 +46,78 @@ fn fractional_iterations_end_part_way_and_a_delay_obeys_the_direction() {
     };
     assert_eq!(backwards.progress(10.), Some(1.));
 }
+
+#[test]
+fn rapid_or_negative_delay_iterations_emit_at_most_one_event_per_frame() {
+    let mut store = AnimationStore::default();
+    let node: NodeId = 1;
+    let keyframes = Arc::new(Keyframes::parse("from { opacity: 0 } to { opacity: 1 }"));
+    // Sub-millisecond infinite animation with large negative delay (as seen on prefers-reduced-motion
+    // rules or synthetic timers): must stay O(1) and emit at most one iteration event per frame.
+    let timing = Timing {
+        duration: 0.001,
+        delay: -100_000.,
+        iterations: f64::INFINITY,
+        ..Timing::default()
+    };
+    store.push(
+        node,
+        None,
+        Drives::Animation {
+            name: "spin".into(),
+            keyframes: Arc::clone(&keyframes),
+            interval: Easing::Linear,
+            timeline: None,
+        },
+        timing,
+        Arc::default(),
+    );
+    // Extreme subnormal duration where active/duration overflows f64 (> 2^53 or +inf).
+    let tiny = Timing {
+        duration: 1e-300,
+        iterations: f64::INFINITY,
+        ..Timing::default()
+    };
+    store.push(
+        node,
+        None,
+        Drives::Animation {
+            name: "tiny".into(),
+            keyframes,
+            interval: Easing::Linear,
+            timeline: None,
+        },
+        tiny,
+        Arc::default(),
+    );
+
+    // Frame 1: first active entry emits only AnimationStart (no historical iteration burst).
+    store.advance(1000., |_| true);
+    let first = store.take_events();
+    assert_eq!(
+        first
+            .iter()
+            .filter(|e| e.kind == EventKind::AnimationStart)
+            .count(),
+        2
+    );
+    assert_eq!(
+        first
+            .iter()
+            .filter(|e| e.kind == EventKind::AnimationIteration)
+            .count(),
+        0
+    );
+
+    // Frame 2 (+16ms = 16,000 iterations of `spin` and 1.6e301 iterations of `tiny`):
+    // emits at most one AnimationIteration per animation and never hangs or explodes memory.
+    store.advance(1016., |_| true);
+    let second = store.take_events();
+    let iters: Vec<&Event> = second
+        .iter()
+        .filter(|e| e.kind == EventKind::AnimationIteration)
+        .collect();
+    assert_eq!(iters.len(), 2);
+    assert!(iters.iter().any(|e| e.name == "spin"));
+    assert!(iters.iter().any(|e| e.name == "tiny"));
+}

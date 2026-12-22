@@ -12,8 +12,59 @@ pub mod windows;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+const MAX_RECYCLED_VIDEO_BUFS: usize = 2;
+
+fn video_buf_pool() -> &'static Mutex<Vec<Vec<u8>>> {
+    static POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_RECYCLED_VIDEO_BUFS)))
+}
+
+/// Acquires a recycled video frame pixel buffer of capacity `>= len` (preferring an exact match)
+/// so 60 fps hardware frame readbacks reuse memory instead of churning mimalloc segments.
+#[cfg(all(windows, feature = "media"))]
+pub(crate) fn take_video_pixel_buf(len: usize) -> Vec<u8> {
+    if let Ok(mut pool) = video_buf_pool().lock() {
+        if let Some(pos) = pool.iter().position(|b| b.capacity() == len) {
+            let mut buf = pool.swap_remove(pos);
+            buf.clear();
+            return buf;
+        }
+        if let Some(pos) = pool
+            .iter()
+            .position(|b| b.capacity() >= len && b.capacity() <= len.saturating_add(len / 4))
+        {
+            let mut buf = pool.swap_remove(pos);
+            buf.clear();
+            return buf;
+        }
+    }
+    Vec::with_capacity(len)
+}
+
+/// Returns an exclusively owned video frame pixel buffer back to the bounded reuse pool.
+pub(crate) fn recycle_video_pixel_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > 16 * 1024 * 1024 {
+        return;
+    }
+    buf.clear();
+    if let Ok(mut pool) = video_buf_pool().lock() {
+        if pool.len() >= MAX_RECYCLED_VIDEO_BUFS {
+            pool.remove(0);
+        }
+        pool.push(buf);
+    }
+}
+
+/// Clears any recycled video frame buffers (called when a media tab hides or retires).
+#[cfg(all(windows, feature = "media"))]
+pub(crate) fn clear_video_pixel_buf_pool() {
+    if let Ok(mut pool) = video_buf_pool().lock() {
+        pool.clear();
+    }
+}
 
 use verve_dom::{Document, NodeId};
 
@@ -71,6 +122,11 @@ impl VideoFrameTable {
         self.frames.get(&node)
     }
 
+    /// Removes and returns the video frame for `node`, transferring unique ownership when possible.
+    pub fn take(&mut self, node: NodeId) -> Option<Arc<VideoFrame>> {
+        self.frames.remove(&node)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &Arc<VideoFrame>)> {
         self.frames.iter()
     }
@@ -89,6 +145,12 @@ impl VideoFrameTable {
 /// 彻底绕过页面 Isolate 的 JS/Layout 主循环阻塞。
 pub struct LiveVideoFrames {
     frames: RwLock<HashMap<NodeId, Arc<VideoFrame>>>,
+    /// 当前仍有视频帧存活（含已被直通消费走但尚未移除）的节点集合。
+    live_nodes: Mutex<std::collections::HashSet<NodeId>>,
+    /// 自上次直通消费以来被移除的视频节点集合，供单消费者增量同步精准卸载旧纹理。
+    removed: Mutex<Vec<NodeId>>,
+    /// UI 渲染侧上报的 `<video>` 目标显示物理像素尺寸，供硬件视频处理器按需输出、避免无意义超采样回读。
+    display_sizes: RwLock<HashMap<NodeId, (u32, u32)>>,
     revision: AtomicU64,
     frame_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -104,6 +166,9 @@ impl LiveVideoFrames {
     pub fn new() -> Self {
         Self {
             frames: RwLock::new(HashMap::new()),
+            live_nodes: Mutex::new(std::collections::HashSet::new()),
+            removed: Mutex::new(Vec::new()),
+            display_sizes: RwLock::new(HashMap::new()),
             revision: AtomicU64::new(0),
             frame_waker: Mutex::new(None),
         }
@@ -114,6 +179,33 @@ impl LiveVideoFrames {
         self.revision.load(Ordering::Acquire)
     }
 
+    /// 上报 `node` 当前在屏幕上实际绘制的物理像素尺寸（按 16px 量化防抖，无变化不取写锁）。
+    pub fn set_display_size(&self, node: NodeId, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let qw = ((width + 15) & !15).max(16);
+        let qh = ((height + 15) & !15).max(16);
+        if let Ok(guard) = self.display_sizes.read()
+            && guard.get(&node).copied() == Some((qw, qh))
+        {
+            return;
+        }
+        self.display_sizes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(node, (qw, qh));
+    }
+
+    /// 读取 `node` 最近一次上报的屏幕绘制物理像素尺寸。
+    pub fn display_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.display_sizes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node)
+            .copied()
+    }
+
     /// 注册或清除宿主 UI 线程的视频帧直通唤醒回调。
     pub fn set_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.frame_waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
@@ -121,10 +213,23 @@ impl LiveVideoFrames {
 
     /// 写入指定节点的最新解码帧并递增版本号；若已注册直通唤醒器则立即唤醒并返回 `true`。
     pub fn set_frame(&self, node: NodeId, frame: Arc<VideoFrame>) -> bool {
-        {
+        let displaced = {
             let mut guard = self.frames.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(node, frame);
+            let prev = guard.insert(node, frame);
+            self.live_nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(node);
+            let mut removed = self.removed.lock().unwrap_or_else(|e| e.into_inner());
+            removed.retain(|&n| n != node);
             self.revision.fetch_add(1, Ordering::Release);
+            prev
+        };
+        if let Some(prev) = displaced
+            && let Ok(owned) = Arc::try_unwrap(prev)
+            && let Ok(pixels) = Arc::try_unwrap(owned.pixels)
+        {
+            recycle_video_pixel_buf(pixels);
         }
         self.notify_waker()
     }
@@ -133,11 +238,22 @@ impl LiveVideoFrames {
     pub fn remove_frame(&self, node: NodeId) -> (bool, bool) {
         let removed = {
             let mut guard = self.frames.write().unwrap_or_else(|e| e.into_inner());
-            let removed = guard.remove(&node).is_some();
-            if removed {
+            let had_frame = guard.remove(&node).is_some();
+            let was_live = self
+                .live_nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&node);
+            if had_frame || was_live {
+                let mut rem = self.removed.lock().unwrap_or_else(|e| e.into_inner());
+                if !rem.contains(&node) {
+                    rem.push(node);
+                }
                 self.revision.fetch_add(1, Ordering::Release);
+                true
+            } else {
+                false
             }
-            removed
         };
         let woke_direct = removed && self.notify_waker();
         (removed, woke_direct)
@@ -169,6 +285,22 @@ impl LiveVideoFrames {
         Some(VideoFrameTable::new(guard.clone()))
     }
 
+    /// 若自 `last_rev` 以来帧表发生过更新，则取出当前所有新到达帧与被移除节点列表并移交唯一所有权
+    ///（单消费者直通模式），避免通道与渲染侧同时长期持有同一份多兆字节帧缓冲导致二次克隆。
+    pub fn take_if_changed(&self, last_rev: &mut u64) -> Option<(VideoFrameTable, Vec<NodeId>)> {
+        let rev = self.revision.load(Ordering::Acquire);
+        if rev == *last_rev {
+            return None;
+        }
+        let mut guard = self.frames.write().unwrap_or_else(|e| e.into_inner());
+        let removed = {
+            let mut rem = self.removed.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *rem)
+        };
+        *last_rev = self.revision.load(Ordering::Acquire);
+        Some((VideoFrameTable::new(std::mem::take(&mut *guard)), removed))
+    }
+
     fn notify_waker(&self) -> bool {
         let waker = self
             .frame_waker
@@ -182,6 +314,42 @@ impl LiveVideoFrames {
             false
         }
     }
+}
+
+/// 根据源视频原生尺寸与屏幕绘制物理尺寸计算硬件视频处理器输出分辨率：
+/// 保持源宽高比、永不放大超过原生尺寸、偶数对齐且保留清晰度下限（320×180）。
+#[must_use]
+pub fn target_video_grab_size(
+    src_w: u32,
+    src_h: u32,
+    display_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let Some((disp_w, disp_h)) = display_size else {
+        return (src_w, src_h);
+    };
+    if src_w == 0 || src_h == 0 || disp_w == 0 || disp_h == 0 {
+        return (src_w, src_h);
+    }
+    if disp_w >= src_w && disp_h >= src_h {
+        return (src_w, src_h);
+    }
+    // 按显示盒长宽比例等比贴合（取 max 以完整覆盖 `object-fit: cover` / 清晰度需求）。
+    let sx = f64::from(disp_w) / f64::from(src_w);
+    let sy = f64::from(disp_h) / f64::from(src_h);
+    let scale = sx.max(sy).min(1.0);
+    let min_w = src_w.min(320);
+    let min_h = src_h.min(180);
+    let align_even = |v: u32, lo: u32, hi: u32| -> u32 {
+        let clamped = v.clamp(lo, hi);
+        if clamped < hi && !clamped.is_multiple_of(2) {
+            (clamped + 1).min(hi)
+        } else {
+            clamped
+        }
+    };
+    let w = align_even((f64::from(src_w) * scale).ceil() as u32, min_w, src_w);
+    let h = align_even((f64::from(src_h) * scale).ceil() as u32, min_h, src_h);
+    (w, h)
 }
 
 /// 跨端异步媒体后端接口。
@@ -362,5 +530,48 @@ mod tests {
         // Removing a non-existent node is a no-op and does not wake UI.
         assert_eq!(live.remove_frame(7), (false, false));
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn live_video_frames_take_transfers_unique_ownership_and_tracks_removal() {
+        let live = LiveVideoFrames::new();
+        let mut cursor = 0u64;
+        let frame = Arc::new(VideoFrame {
+            seq: 10,
+            width: 4,
+            height: 4,
+            pixels: Arc::new(vec![42; 64]),
+        });
+        live.set_frame(3, frame);
+        let (mut taken, removed) = live.take_if_changed(&mut cursor).expect("first delta");
+        assert!(removed.is_empty());
+        let owned = taken.take(3).expect("frame 3 transferred");
+        assert_eq!(Arc::strong_count(&owned), 1);
+        assert_eq!(Arc::strong_count(&owned.pixels), 1);
+        assert!(live.take_if_changed(&mut cursor).is_none());
+
+        // Removing a previously consumed live node must report it in `removed`.
+        assert_eq!(live.remove_frame(3), (true, false));
+        let (empty, removed) = live.take_if_changed(&mut cursor).expect("removal delta");
+        assert!(empty.is_empty());
+        assert_eq!(removed, vec![3]);
+        assert_eq!(live.remove_frame(3), (false, false));
+    }
+
+    #[test]
+    fn target_video_grab_size_scales_down_proportionally_without_upscaling() {
+        assert_eq!(target_video_grab_size(1920, 1080, None), (1920, 1080));
+        assert_eq!(
+            target_video_grab_size(1920, 1080, Some((2560, 1440))),
+            (1920, 1080)
+        );
+        assert_eq!(
+            target_video_grab_size(1920, 1080, Some((960, 540))),
+            (960, 540)
+        );
+        assert_eq!(
+            target_video_grab_size(1920, 1080, Some((100, 50))),
+            (320, 180)
+        );
     }
 }

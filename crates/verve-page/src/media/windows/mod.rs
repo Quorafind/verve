@@ -12,6 +12,7 @@ mod frame;
 mod loader;
 mod mse_source;
 mod mse_types;
+mod shared_gpu;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};

@@ -524,11 +524,47 @@ impl Document {
                 let crate::state::State { dom, canvas, .. } = &mut *state;
                 canvas.gpu.release_idle_webgl(
                     |node| dom.is_connected(node),
+                    std::time::Duration::from_millis(1500),
                     std::time::Duration::from_secs(5),
                 );
             }
         }
         freed_all.len()
+    }
+
+    /// Lightweight pass that releases idle WebGL GPU devices without running GC. Disconnected
+    /// offscreen canvases (e.g. fingerprinting probes) use `unconnected_idle` while visible DOM
+    /// canvases use `connected_idle`.
+    pub fn release_idle_webgl(
+        &self,
+        unconnected_idle: std::time::Duration,
+        connected_idle: std::time::Duration,
+    ) -> usize {
+        #[cfg(feature = "gpu")]
+        {
+            let mut state = self.state.borrow_mut();
+            let crate::state::State { dom, canvas, .. } = &mut *state;
+            canvas.gpu.release_idle_webgl(
+                |node| dom.is_connected(node),
+                unconnected_idle,
+                connected_idle,
+            )
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (unconnected_idle, connected_idle);
+            0
+        }
+    }
+
+    /// Immediately drops every WebGL context owned by this document and reclaims the shared GPU
+    /// device/adapter when no other document still holds WebGL state.
+    pub fn shutdown_webgl(&self) {
+        #[cfg(feature = "gpu")]
+        {
+            let mut state = self.state.borrow_mut();
+            state.canvas.gpu.shutdown_webgl();
+        }
     }
 
     /// Releases transient caches held by a hibernated background document (decoded canvas pixmaps,
@@ -542,9 +578,11 @@ impl Document {
             #[cfg(feature = "gpu")]
             {
                 let crate::state::State { dom, canvas, .. } = &mut *state;
-                canvas
-                    .gpu
-                    .release_idle_webgl(|node| dom.is_connected(node), std::time::Duration::ZERO);
+                canvas.gpu.release_idle_webgl(
+                    |node| dom.is_connected(node),
+                    std::time::Duration::ZERO,
+                    std::time::Duration::ZERO,
+                );
             }
             state.styler = None;
             state.laid = None;

@@ -44,8 +44,8 @@ mod runtime;
 pub use context_cell::ContextCellHandle;
 #[doc(hidden)]
 pub use runtime::{
-    DeclarativeEnvironment, Environment, EnvironmentStack, FunctionSlots, PrivateEnvironment,
-    SavedEnvironments, ThisBindingStatus,
+    DeclarativeEnvironment, Environment, EnvironmentNode, EnvironmentStack, FunctionSlots,
+    PrivateEnvironment, SavedEnvironments, ThisBindingStatus,
 };
 
 #[cfg(test)]

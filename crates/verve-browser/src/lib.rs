@@ -2,9 +2,16 @@
 //! pure web engine stack (`verve` -> `verve-dom` -> `verve-layout` -> `verve-page` -> `verve-webview`).
 
 pub mod address_bar;
+#[cfg(all(
+    feature = "alloc-trace",
+    any(target_os = "windows", target_os = "macos")
+))]
+pub mod alloc_trace;
 pub mod app;
 pub mod chrome;
 pub mod cookies;
+pub mod ctl;
+pub mod diag;
 pub mod discard;
 pub mod history;
 pub mod net;

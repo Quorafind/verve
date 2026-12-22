@@ -499,6 +499,18 @@ impl<'a> CacheIrDecoder<'a> {
     }
 
     #[inline]
+    #[must_use]
+    pub const fn new_at(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
     fn read_u8(&mut self) -> Option<u8> {
         let b = *self.bytes.get(self.pos)?;
         self.pos += 1;

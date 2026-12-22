@@ -85,13 +85,13 @@ fn a_page_picture_is_made_once_remade_when_replaced_and_given_up_when_not_drawn(
     assert!(pictures.by_page.is_empty());
     assert_eq!(pictures.take_retired().len(), 1);
     // Pictures not drawn that do not fit the budget: the least recently drawn goes first.
-    // Each 2048x1280 BGRA image is 10 MiB: one fits within `IDLE_BYTES` (16 MiB), two do not.
+    // Each 1024x768 BGRA image is 3 MiB: one fits within `IDLE_BYTES` (4 MiB), two do not.
     let big = |_| {
         Arc::new(ImageFrames {
-            width: 2048,
-            height: 1280,
+            width: 1024,
+            height: 768,
             frames: vec![(
-                Arc::from(vec![0u8; 2048 * 1280 * 4]),
+                Arc::from(vec![0u8; 1024 * 768 * 4]),
                 std::time::Duration::ZERO,
             )],
             loops: 1,

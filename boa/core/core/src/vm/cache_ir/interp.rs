@@ -15,7 +15,7 @@ use crate::object::cell::{
 };
 use crate::object::protectors::ProtectorKind;
 use crate::object::prototype::ValidityCell;
-use crate::object::shape::v2::ShapeCell;
+use crate::object::shape::v2::{ShapeCell, TempRoot};
 use crate::object::slots::SlotArray;
 use crate::object::{cell_to_js_object, cell_vtable};
 use crate::vm::feedback::FeedbackVector;
@@ -93,7 +93,7 @@ pub fn write_cell_slot(cell: CellPtr, index: u32, in_object: bool, val: &JsValue
 
 /// Evaluates the IC stub chain at `(fb_cell, slot)` for a load.
 pub fn run_ic_chain_get(
-    fb_cell: CellPtr,
+    mut fb_cell: CellPtr,
     slot: u32,
     receiver: &JsValue,
     key: Option<&JsValue>,
@@ -102,14 +102,29 @@ pub fn run_ic_chain_get(
     let mut cursor = FeedbackVector::ic_stub_head(fb_cell, slot);
     let mut saw_stale = false;
     while let Some(stub_cell) = cursor {
-        // SAFETY: `stub_cell` is live and reachable from `fb_cell`; GC-capable ops return at once.
-        let (next, outcome) = unsafe {
-            let stub = CacheIrStub::from_cell(stub_cell);
-            let out = match stub.fast {
-                FastStub::None => run_stub_linear(stub, receiver, key, None, context),
-                fast => fast_run_get(fast, &stub.fields, receiver, key),
-            };
-            (stub.next.get(), out)
+        // SAFETY: `stub_cell` is live and reachable from `fb_cell` while no GC has run yet.
+        let fast = unsafe { CacheIrStub::from_cell(stub_cell).fast };
+        let (outcome, next) = match fast {
+            FastStub::None => {
+                // Linear stubs may invoke JS (`CallGetter`), which can trigger moving GC and
+                // decommit the stub's previous Immix block. Root both cells across the call so
+                // `fb_cell` and `stub.next` stay valid if execution continues along the chain.
+                let fb_root = TempRoot::new(fb_cell);
+                let stub_root = TempRoot::new(stub_cell);
+                let outcome = run_stub_linear_cell(stub_cell, receiver, key, None, context);
+                fb_cell = fb_root.cell_ptr();
+                // SAFETY: `stub_root` kept the stub live and holds its relocated address.
+                let next = unsafe { CacheIrStub::from_cell(stub_root.cell_ptr()).next.get() };
+                (outcome, next)
+            }
+            // SAFETY: `fast_run_get` never executes JS or triggers GC.
+            fast => unsafe {
+                let stub = CacheIrStub::from_cell(stub_cell);
+                (
+                    fast_run_get(fast, &stub.fields, receiver, key),
+                    stub.next.get(),
+                )
+            },
         };
         match outcome {
             StubOutcome::Hit(v) => return Ok(Some(v)),
@@ -130,7 +145,7 @@ pub fn run_ic_chain_get(
 
 /// Evaluates the IC stub chain at `(fb_cell, slot)` for a store.
 pub fn run_ic_chain_set(
-    fb_cell: CellPtr,
+    mut fb_cell: CellPtr,
     slot: u32,
     receiver: &JsValue,
     key: Option<&JsValue>,
@@ -140,14 +155,39 @@ pub fn run_ic_chain_set(
     let mut cursor = FeedbackVector::ic_stub_head(fb_cell, slot);
     let mut saw_stale = false;
     while let Some(stub_cell) = cursor {
-        // SAFETY: `stub_cell` is live and reachable from `fb_cell`; GC-capable ops return at once.
-        let (next, outcome) = unsafe {
-            let stub = CacheIrStub::from_cell(stub_cell);
-            let out = match stub.fast {
-                FastStub::None => run_stub_linear(stub, receiver, key, Some(value), context),
-                fast => fast_run_set(fast, &stub.fields, receiver, key, value, context),
-            };
-            (stub.next.get(), out)
+        // SAFETY: `stub_cell` is live and reachable from `fb_cell` while no GC has run yet.
+        let fast = unsafe { CacheIrStub::from_cell(stub_cell).fast };
+        let (outcome, next) = match fast {
+            FastStub::None => {
+                // Linear store stubs may allocate (`AddSlotAndChangeShape`, `StoreDenseElement`)
+                // or invoke JS (`CallSetter`, `StoreTypedElement`), so root across the call.
+                let fb_root = TempRoot::new(fb_cell);
+                let stub_root = TempRoot::new(stub_cell);
+                let outcome = run_stub_linear_cell(stub_cell, receiver, key, Some(value), context);
+                fb_cell = fb_root.cell_ptr();
+                // SAFETY: `stub_root` kept the stub live and holds its relocated address.
+                let next = unsafe { CacheIrStub::from_cell(stub_root.cell_ptr()).next.get() };
+                (outcome, next)
+            }
+            FastStub::DenseElementStore | FastStub::TypedElementStore => {
+                // Element stores may allocate or invoke user coercion (`valueOf`); avoid holding
+                // any `&CacheIrStub` reference across them and refresh cell pointers afterwards.
+                let fb_root = TempRoot::new(fb_cell);
+                let stub_root = TempRoot::new(stub_cell);
+                let outcome = fast_run_set(fast, &[], receiver, key, value, context);
+                fb_cell = fb_root.cell_ptr();
+                // SAFETY: `stub_root` kept the stub live and holds its relocated address.
+                let next = unsafe { CacheIrStub::from_cell(stub_root.cell_ptr()).next.get() };
+                (outcome, next)
+            }
+            // SAFETY: `OwnFixedStore` and `OwnDynamicStore` never allocate or invoke JS.
+            fast => unsafe {
+                let stub = CacheIrStub::from_cell(stub_cell);
+                (
+                    fast_run_set(fast, &stub.fields, receiver, key, value, context),
+                    stub.next.get(),
+                )
+            },
         };
         match outcome {
             StubOutcome::HitUnit | StubOutcome::Hit(_) => return Ok(true),
@@ -377,6 +417,371 @@ fn fast_own_store(
         StubOutcome::HitUnit
     } else {
         StubOutcome::Miss
+    }
+}
+
+/// Moving-GC-safe linear `CacheIR` interpreter operating on an in-heap [`CacheIrStub`] cell.
+///
+/// Drops all raw `&CacheIrStub` borrows before invoking arbitrary JS (`CallGetter`/`CallSetter`),
+/// rooting `stub_cell` with [`TempRoot`] if additional instructions follow the call.
+fn run_stub_linear_cell(
+    mut stub_cell: CellPtr,
+    receiver: &JsValue,
+    key: Option<&JsValue>,
+    value: Option<&JsValue>,
+    context: &mut Context,
+) -> StubOutcome {
+    let mut regs: [JsValue; MAX_STUB_OPERANDS] = std::array::from_fn(|_| JsValue::undefined());
+    regs[0] = receiver.clone();
+    match (key, value) {
+        (Some(k), Some(v)) => {
+            regs[1] = k.clone();
+            regs[2] = v.clone();
+        }
+        (Some(k), None) => regs[1] = k.clone(),
+        (None, Some(v)) => regs[1] = v.clone(),
+        (None, None) => {}
+    }
+
+    let mut pos = 0usize;
+    loop {
+        enum Step {
+            Done(StubOutcome),
+            CallGetter {
+                callee: crate::JsObject,
+                recv: JsValue,
+                dst: u8,
+                next_pos: usize,
+                returns_dst: bool,
+            },
+            CallSetter {
+                callee: crate::JsObject,
+                recv: JsValue,
+                val: JsValue,
+                next_pos: usize,
+                returns_unit: bool,
+            },
+            AddSlot {
+                obj: crate::JsObject,
+                new_shape: CellPtr,
+                expected: u32,
+                val: JsValue,
+                next_pos: usize,
+                returns_unit: bool,
+            },
+            StoreDense {
+                obj: crate::JsObject,
+                idx: u32,
+                val: JsValue,
+                next_pos: usize,
+                returns_unit: bool,
+            },
+            StoreTyped {
+                obj: crate::JsObject,
+                idx: u32,
+                val: JsValue,
+                next_pos: usize,
+                returns_unit: bool,
+            },
+        }
+
+        let step = {
+            // SAFETY: `stub_cell` is live and no GC executes inside this block.
+            let stub = unsafe { CacheIrStub::from_cell(stub_cell) };
+            let mut dec = CacheIrDecoder::new_at(&stub.ops, pos);
+            loop {
+                let Ok(Some(instr)) = dec.next_instr() else {
+                    break Step::Done(StubOutcome::Miss);
+                };
+                match instr {
+                    CacheIrInstr::ReturnValue { val } => {
+                        break Step::Done(StubOutcome::Hit(regs[val as usize].clone()));
+                    }
+                    CacheIrInstr::ReturnUndefined {} => {
+                        break Step::Done(StubOutcome::Hit(JsValue::undefined()));
+                    }
+                    CacheIrInstr::ReturnUnit {} => break Step::Done(StubOutcome::HitUnit),
+                    CacheIrInstr::CallGetter {
+                        receiver,
+                        getter_field,
+                        dst,
+                    } => {
+                        let Some(cell) = field_cell(&stub.fields, getter_field) else {
+                            break Step::Done(StubOutcome::Stale);
+                        };
+                        let next_pos = dec.position();
+                        let returns_dst = matches!(
+                            dec.next_instr(),
+                            Ok(Some(CacheIrInstr::ReturnValue { val })) if val == dst
+                        );
+                        break Step::CallGetter {
+                            callee: cell_to_js_object(cell),
+                            recv: regs[receiver as usize].clone(),
+                            dst,
+                            next_pos,
+                            returns_dst,
+                        };
+                    }
+                    CacheIrInstr::CallSetter {
+                        receiver,
+                        setter_field,
+                        val,
+                    } => {
+                        let Some(cell) = field_cell(&stub.fields, setter_field) else {
+                            break Step::Done(StubOutcome::Stale);
+                        };
+                        let next_pos = dec.position();
+                        let returns_unit =
+                            matches!(dec.next_instr(), Ok(Some(CacheIrInstr::ReturnUnit {})));
+                        break Step::CallSetter {
+                            callee: cell_to_js_object(cell),
+                            recv: regs[receiver as usize].clone(),
+                            val: regs[val as usize].clone(),
+                            next_pos,
+                            returns_unit,
+                        };
+                    }
+                    CacheIrInstr::AddSlotAndChangeShape {
+                        obj,
+                        new_shape_field,
+                        slot_field,
+                        val,
+                    } => {
+                        let Some(o) = regs[obj as usize].as_object() else {
+                            break Step::Done(StubOutcome::Miss);
+                        };
+                        let Some(new_shape) = field_cell(&stub.fields, new_shape_field) else {
+                            break Step::Done(StubOutcome::Stale);
+                        };
+                        let Some(expected) = field_off(&stub.fields, slot_field) else {
+                            break Step::Done(StubOutcome::Miss);
+                        };
+                        let next_pos = dec.position();
+                        let returns_unit =
+                            matches!(dec.next_instr(), Ok(Some(CacheIrInstr::ReturnUnit {})));
+                        break Step::AddSlot {
+                            obj: o,
+                            new_shape,
+                            expected,
+                            val: regs[val as usize].clone(),
+                            next_pos,
+                            returns_unit,
+                        };
+                    }
+                    CacheIrInstr::StoreDenseElement { obj, index, val } => {
+                        let Some(o) = regs[obj as usize].as_object() else {
+                            break Step::Done(StubOutcome::Miss);
+                        };
+                        let Some(idx) = regs[index as usize]
+                            .as_i32()
+                            .and_then(|i| u32::try_from(i).ok())
+                        else {
+                            break Step::Done(StubOutcome::Miss);
+                        };
+                        let next_pos = dec.position();
+                        let returns_unit =
+                            matches!(dec.next_instr(), Ok(Some(CacheIrInstr::ReturnUnit {})));
+                        break Step::StoreDense {
+                            obj: o,
+                            idx,
+                            val: regs[val as usize].clone(),
+                            next_pos,
+                            returns_unit,
+                        };
+                    }
+                    CacheIrInstr::StoreTypedElement { obj, index, val } => {
+                        let Some(o) = regs[obj as usize].as_object() else {
+                            break Step::Done(StubOutcome::Miss);
+                        };
+                        let Some(idx) = regs[index as usize]
+                            .as_i32()
+                            .and_then(|i| u32::try_from(i).ok())
+                        else {
+                            break Step::Done(StubOutcome::Miss);
+                        };
+                        let next_pos = dec.position();
+                        let returns_unit =
+                            matches!(dec.next_instr(), Ok(Some(CacheIrInstr::ReturnUnit {})));
+                        break Step::StoreTyped {
+                            obj: o,
+                            idx,
+                            val: regs[val as usize].clone(),
+                            next_pos,
+                            returns_unit,
+                        };
+                    }
+                    CacheIrInstr::GuardToObject { .. }
+                    | CacheIrInstr::GuardIsInt32 { .. }
+                    | CacheIrInstr::GuardIsString { .. }
+                    | CacheIrInstr::GuardIsNullOrUndefined { .. }
+                    | CacheIrInstr::GuardShape { .. }
+                    | CacheIrInstr::GuardInstanceType { .. }
+                    | CacheIrInstr::GuardIsArray { .. }
+                    | CacheIrInstr::GuardValidity { .. }
+                    | CacheIrInstr::GuardProtector { .. }
+                    | CacheIrInstr::GuardElementsKind { .. }
+                    | CacheIrInstr::GuardNotDetached { .. }
+                    | CacheIrInstr::GuardNotPrototypeOrWatched { .. } => {
+                        if let Some(out) = exec_guard(instr, &stub.fields, &mut regs, context) {
+                            break Step::Done(out);
+                        }
+                    }
+                    CacheIrInstr::LoadFixedSlot { .. }
+                    | CacheIrInstr::LoadDynamicSlot { .. }
+                    | CacheIrInstr::LoadProtoFixedSlot { .. }
+                    | CacheIrInstr::LoadProtoDynamicSlot { .. }
+                    | CacheIrInstr::LoadDenseElement { .. }
+                    | CacheIrInstr::LoadTypedElement { .. }
+                    | CacheIrInstr::LoadArrayLength { .. }
+                    | CacheIrInstr::LoadTypedLength { .. }
+                    | CacheIrInstr::LoadStringLength { .. }
+                    | CacheIrInstr::LoadStringChar { .. }
+                    | CacheIrInstr::LoadUndefined { .. }
+                    | CacheIrInstr::MegamorphicLoad { .. } => {
+                        if let Some(out) = exec_load(instr, &stub.fields, &mut regs, context) {
+                            break Step::Done(out);
+                        }
+                    }
+                    other => {
+                        if let Some(out) =
+                            exec_store_or_call(other, &stub.fields, &mut regs, context)
+                        {
+                            break Step::Done(out);
+                        }
+                    }
+                }
+            }
+        };
+
+        match step {
+            Step::Done(out) => return out,
+            Step::CallGetter {
+                callee,
+                recv,
+                dst,
+                next_pos,
+                returns_dst,
+            } => {
+                if returns_dst {
+                    return match callee.call(&recv, &[], context) {
+                        Ok(v) => StubOutcome::Hit(v),
+                        Err(e) => StubOutcome::Err(e),
+                    };
+                }
+                let root = TempRoot::new(stub_cell);
+                match callee.call(&recv, &[], context) {
+                    Ok(v) => regs[dst as usize] = v,
+                    Err(e) => return StubOutcome::Err(e),
+                }
+                stub_cell = root.cell_ptr();
+                pos = next_pos;
+            }
+            Step::CallSetter {
+                callee,
+                recv,
+                val,
+                next_pos,
+                returns_unit,
+            } => {
+                if returns_unit {
+                    return match callee.call(&recv, std::slice::from_ref(&val), context) {
+                        Ok(_) => StubOutcome::HitUnit,
+                        Err(e) => StubOutcome::Err(e),
+                    };
+                }
+                let root = TempRoot::new(stub_cell);
+                if let Err(e) = callee.call(&recv, std::slice::from_ref(&val), context) {
+                    return StubOutcome::Err(e);
+                }
+                stub_cell = root.cell_ptr();
+                pos = next_pos;
+            }
+            Step::AddSlot {
+                obj,
+                new_shape,
+                expected,
+                val,
+                next_pos,
+                returns_unit,
+            } => {
+                if !super::attach::has_ordinary_property_methods(cell_vtable(obj.cell_ptr())) {
+                    return StubOutcome::Miss;
+                }
+                let Ok(mut b) = obj.try_borrow_mut() else {
+                    return StubOutcome::Miss;
+                };
+                if !b.extensible() || b.properties().slot_count() != expected as usize {
+                    return StubOutcome::Miss;
+                }
+                if returns_unit {
+                    b.properties_mut()
+                        .push_shared_slot_in(new_shape, val, &mut context.heap);
+                    return StubOutcome::HitUnit;
+                }
+                let root = TempRoot::new(stub_cell);
+                b.properties_mut()
+                    .push_shared_slot_in(new_shape, val, &mut context.heap);
+                stub_cell = root.cell_ptr();
+                pos = next_pos;
+            }
+            Step::StoreDense {
+                obj,
+                idx,
+                val,
+                next_pos,
+                returns_unit,
+            } => {
+                if obj.is_prototype_or_watched() {
+                    return StubOutcome::Miss;
+                }
+                let Ok(mut b) = obj.try_borrow_mut() else {
+                    return StubOutcome::Miss;
+                };
+                if returns_unit {
+                    return if b.extensible()
+                        && b.properties_mut()
+                            .set_dense_existing_in(idx, &val, &mut context.heap)
+                    {
+                        StubOutcome::HitUnit
+                    } else {
+                        StubOutcome::Miss
+                    };
+                }
+                let root = TempRoot::new(stub_cell);
+                if !b.extensible()
+                    || !b
+                        .properties_mut()
+                        .set_dense_existing_in(idx, &val, &mut context.heap)
+                {
+                    return StubOutcome::Miss;
+                }
+                stub_cell = root.cell_ptr();
+                pos = next_pos;
+            }
+            Step::StoreTyped {
+                obj,
+                idx,
+                val,
+                next_pos,
+                returns_unit,
+            } => {
+                if returns_unit {
+                    return match typed_array_element_set_shortcut(&obj, idx, &val, context) {
+                        Some(Ok(())) => StubOutcome::HitUnit,
+                        Some(Err(e)) => StubOutcome::Err(e),
+                        None => StubOutcome::Miss,
+                    };
+                }
+                let root = TempRoot::new(stub_cell);
+                match typed_array_element_set_shortcut(&obj, idx, &val, context) {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => return StubOutcome::Err(e),
+                    None => return StubOutcome::Miss,
+                }
+                stub_cell = root.cell_ptr();
+                pos = next_pos;
+            }
+        }
     }
 }
 

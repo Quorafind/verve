@@ -804,6 +804,83 @@ mod lazy_preparse_tests {
     }
 
     #[test]
+    fn code_cache_bytecode_flushing_reclaims_cold_functions_and_recompiles_on_call() {
+        let src = r#"
+            function makeCounter(seed) {
+                let acc = seed;
+                return function step(delta) {
+                    acc += delta;
+                    return acc;
+                };
+            }
+            function coldHelper(a, b) {
+                return a * 10 + b;
+            }
+            globalThis.__coldHelper = coldHelper;
+            globalThis.__counter = makeCounter(5);
+            coldHelper(2, 3) + globalThis.__counter(4);
+        "#;
+
+        let mut producer = Context::default();
+        let prod_script =
+            super::Script::parse(Source::from_bytes(src), None, &mut producer).unwrap();
+        let bytes = prod_script
+            .code_cache(&mut producer)
+            .unwrap()
+            .expect("script code cache");
+
+        let mut ctx = Context::default();
+        let cached = super::Script::from_code_cache(&bytes, src, None, None, &mut ctx)
+            .expect("script loads from code cache");
+        let first = cached.evaluate(&mut ctx).unwrap();
+        assert_eq!(first.to_i32(&mut ctx).unwrap(), 32);
+
+        let helper_obj = ctx
+            .global_object()
+            .get(crate::js_string!("__coldHelper"), &mut ctx)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(
+            !helper_obj
+                .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+                .unwrap()
+                .codeblock()
+                .is_lazy(),
+            "helper should be compiled after initial execution"
+        );
+
+        // Run idle GC cycles to age out JIT (if any) and flush cold bytecode back to lazy stub.
+        for _ in 0..4 {
+            ctx.collect_gc();
+        }
+        assert!(
+            helper_obj
+                .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+                .unwrap()
+                .codeblock()
+                .is_lazy(),
+            "cold mmap-cached function must flush back to its lazy stub after idle GC cycles"
+        );
+
+        // Function.prototype.toString() and subsequent re-execution must remain exact.
+        let src_str = ctx
+            .eval(Source::from_bytes("globalThis.__coldHelper.toString()"))
+            .unwrap()
+            .to_string(&mut ctx)
+            .unwrap()
+            .to_std_string_escaped();
+        assert!(src_str.contains("return a * 10 + b"));
+
+        let second = ctx
+            .eval(Source::from_bytes(
+                "globalThis.__coldHelper(7, 8) + globalThis.__counter(6)",
+            ))
+            .unwrap();
+        assert_eq!(second.to_i32(&mut ctx).unwrap(), 78 + 15);
+    }
+
+    #[test]
     fn nested_lazy_functions_stay_preparsed_when_outer_compiles() {
         let mut ctx = Context::default();
         ctx.set_lazy_compile(true);

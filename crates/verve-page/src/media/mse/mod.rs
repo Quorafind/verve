@@ -26,6 +26,13 @@ use self::types::{
 /// 防止视频轨欠载时音频主时钟独自狂奔数秒导致画面定格与后续视频帧被当作迟到丢弃。
 const AUDIO_LEAD_TOLERANCE_HNS: i64 = HNS_PER_SEC / 2;
 
+/// 播放推进后保留的已播放历史 GOP 时长（4 秒）：满足小幅回拖的同时避免老分片长期滞留内存。
+const PLAYED_HISTORY_RETENTION_HNS: i64 = 4 * HNS_PER_SEC;
+
+/// 后台隐藏标签页下仅保留播放点前 1 秒历史 GOP，并将视频轨配额收紧至 4 MiB（保留音频不断流与快速切回）。
+const HIDDEN_HISTORY_RETENTION_HNS: i64 = HNS_PER_SEC;
+const HIDDEN_VIDEO_QUOTA_BYTES: usize = 4 * 1024 * 1024;
+
 /// 分配给每条已解析轨道的会话内唯一流编号（与下游 `IMFStreamDescriptor` 一一对应）。
 pub type StreamId = u32;
 
@@ -155,6 +162,7 @@ struct MseSessionInner {
     ended: bool,
     end_error: Option<EndOfStreamError>,
     shutdown: bool,
+    hidden: bool,
     playback_pos_100ns: i64,
     on_change: Option<NotifyCallback>,
 }
@@ -178,6 +186,7 @@ impl MseSession {
                 ended: false,
                 end_error: None,
                 shutdown: false,
+                hidden: false,
                 playback_pos_100ns: 0,
                 on_change: None,
             }),
@@ -349,11 +358,59 @@ impl MseSession {
         self.notify(cb);
     }
 
-    /// 更新当前播放进度（秒），供内存配额驱逐策略避开当前活跃 GOP。
+    /// 更新当前播放进度（秒），供内存配额驱逐策略避开当前活跃 GOP，并主动回收远早于播放点的已播历史 GOP。
     pub fn set_playback_time(&self, secs: f64) {
         if secs.is_finite() && secs >= 0.0 {
-            self.lock().playback_pos_100ns = secs_to_hns(secs);
+            let pos = secs_to_hns(secs);
+            let mut inner = self.lock();
+            inner.playback_pos_100ns = pos;
+            let retention = if inner.hidden {
+                HIDDEN_HISTORY_RETENTION_HNS
+            } else {
+                PLAYED_HISTORY_RETENTION_HNS
+            };
+            let cutoff = pos.saturating_sub(retention);
+            if cutoff > 0 {
+                for (_, track) in inner.streams.values_mut() {
+                    track.evict_played_before(cutoff);
+                }
+            }
         }
+    }
+
+    /// 切换页面隐藏态：隐藏时将视频轨配额收紧至 4 MiB 并立即清理播放点 1 秒前的旧 GOP（保留后台音频不断流），
+    /// 返回前台后恢复默认 12 MiB 配额。
+    pub fn set_hidden(&self, hidden: bool) {
+        let mut inner = self.lock();
+        if inner.hidden == hidden {
+            return;
+        }
+        inner.hidden = hidden;
+        let video_quota = if hidden {
+            HIDDEN_VIDEO_QUOTA_BYTES
+        } else {
+            buffer::DEFAULT_VIDEO_QUOTA_BYTES
+        };
+        let cutoff = inner
+            .playback_pos_100ns
+            .saturating_sub(HIDDEN_HISTORY_RETENTION_HNS);
+        for (_, track) in inner.streams.values_mut() {
+            if track.config().kind == TrackKind::Video {
+                track.set_quota_bytes(video_quota);
+                if hidden && cutoff > 0 {
+                    track.evict_played_before(cutoff);
+                }
+            }
+        }
+    }
+
+    /// 返回当前会话所有轨道占用的编码帧缓冲总字节数（用于内存诊断）。
+    pub fn total_buffered_bytes(&self) -> usize {
+        self.lock()
+            .streams
+            .values()
+            .map(|(_, track)| track.total_bytes())
+            .sum()
     }
 
     /// 彻底关闭会话，释放全部轨道编码缓冲，并唤醒和解除一切等待中的下游阻塞。

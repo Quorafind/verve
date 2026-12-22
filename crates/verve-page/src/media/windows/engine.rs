@@ -11,16 +11,15 @@ use std::time::{Duration, Instant};
 
 use verve_dom::{MediaCommand, MediaCommandKind, MediaSettings, MediaUpdate, NodeId};
 use windows::Win32::Foundation::S_OK;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Multithread};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MFMediaEngineClassFactory, IMFDXGIDeviceManager, IMFMediaEngine,
-    IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
-    MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_ERR,
-    MF_MEDIA_ENGINE_ERR_ABORTED, MF_MEDIA_ENGINE_ERR_DECODE, MF_MEDIA_ENGINE_ERR_NETWORK,
-    MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED, MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_CANPLAY,
-    MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH, MF_MEDIA_ENGINE_EVENT_DOWNLOADCOMPLETE,
-    MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE, MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
+    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
+    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
+    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_ERR, MF_MEDIA_ENGINE_ERR_ABORTED,
+    MF_MEDIA_ENGINE_ERR_DECODE, MF_MEDIA_ENGINE_ERR_NETWORK, MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED,
+    MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH,
+    MF_MEDIA_ENGINE_EVENT_DOWNLOADCOMPLETE, MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE,
+    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
     MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
     MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
     MF_MEDIA_ENGINE_EVENT_PAUSE, MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_PROGRESS,
@@ -36,6 +35,7 @@ use super::byte_stream::ManagedByteStream;
 use super::frame::FrameGrabber;
 use super::loader::MfLibrary;
 use super::mse_source::{MSE_URL_PREFIX, MseMediaEngineExtension};
+use super::shared_gpu::{SharedD3d11Media, acquire_shared_d3d11, release_shared_d3d11};
 use crate::media::mse::MseSession;
 use crate::media::{LiveVideoFrames, MediaByteSource, VideoFrame, VideoFrameTable};
 
@@ -169,6 +169,8 @@ struct PlayerEntry {
     height: u32,
     has_video: bool,
     playing: bool,
+    /// 因标签页隐藏而自动暂停的静音视频（恢复前台时无缝续播；若期间脚本显式 pause 则清零）。
+    paused_for_hidden: bool,
     metadata_sent: bool,
     mf_ready: bool,
     frame_ready_sent: bool,
@@ -286,9 +288,7 @@ fn drain_with_error(rx: &Receiver<WorkerMsg>, bridge: &SharedBridge, msg: &str) 
 
 struct EngineWorker {
     mf: Arc<MfLibrary>,
-    device: ID3D11Device,
-    ctx: ID3D11DeviceContext,
-    dxgi_manager: IMFDXGIDeviceManager,
+    shared_gpu: Option<Arc<SharedD3d11Media>>,
     factory: IMFMediaEngineClassFactory,
     tx_self: Sender<WorkerMsg>,
     bridge: Arc<SharedBridge>,
@@ -307,27 +307,14 @@ impl EngineWorker {
         bridge: Arc<SharedBridge>,
         idle_timeout: Duration,
     ) -> WinResult<Self> {
-        let (device, ctx) = mf.create_d3d11_device()?;
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            // SAFETY: 开启 D3D11 多线程保护，供 MF 内部硬件解码线程并发安全访问设备。
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-        }
-        let (reset_token, dxgi_manager) = mf.create_dxgi_device_manager()?;
-        // SAFETY: 将本线程创建的 D3D11 设备绑定到 `IMFDXGIDeviceManager`。
-        unsafe {
-            dxgi_manager.ResetDevice(&device, reset_token)?;
-        }
+        let shared_gpu = acquire_shared_d3d11(&mf)?;
         // SAFETY: COM 已在本线程以 MTA 模式初始化。
         let factory: IMFMediaEngineClassFactory = unsafe {
             CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)
         }?;
         Ok(Self {
             mf,
-            device,
-            ctx,
-            dxgi_manager,
+            shared_gpu: Some(shared_gpu),
             factory,
             tx_self,
             bridge,
@@ -338,6 +325,12 @@ impl EngineWorker {
             idle_since: None,
             last_purge: Instant::now(),
         })
+    }
+
+    fn gpu(&self) -> &SharedD3d11Media {
+        self.shared_gpu
+            .as_ref()
+            .expect("SharedD3d11Media alive while EngineWorker runs")
     }
 
     fn run_loop(&mut self, rx: &Receiver<WorkerMsg>) {
@@ -378,6 +371,9 @@ impl EngineWorker {
 
     fn finish_loop(&mut self) {
         self.shutdown_all();
+        if let Some(shared) = self.shared_gpu.take() {
+            release_shared_d3d11(shared);
+        }
         *self
             .bridge
             .active_tx
@@ -455,9 +451,42 @@ impl EngineWorker {
                     for (&node, entry) in &mut self.players {
                         entry.grabber = FrameGrabber::default();
                         self.bridge.remove_frame(node);
+                        if let Some(mse) = &entry.mse {
+                            mse.set_hidden(true);
+                        }
+                        // 无声/静音后台视频无需继续硬解：自动暂停释放解码压力，恢复可见时无缝续播。
+                        if entry.playing && entry.has_video {
+                            // SAFETY: 在所属 MTA 线程查询静音与音量状态并在静音时暂停。
+                            let muted = unsafe {
+                                entry.engine.GetMuted().as_bool()
+                                    || entry.engine.GetVolume() <= 0.001
+                            };
+                            if muted {
+                                // SAFETY: 在所属 MTA 线程自动暂停隐藏态静音视频以释放解码压力。
+                                unsafe {
+                                    let _ = entry.engine.Pause();
+                                }
+                                entry.playing = false;
+                                entry.paused_for_hidden = true;
+                            }
+                        }
                     }
+                    crate::media::clear_video_pixel_buf_pool();
                     crate::allocator::purge();
                 } else if was_hidden && !hidden {
+                    for entry in self.players.values_mut() {
+                        entry.last_pts = None;
+                        if let Some(mse) = &entry.mse {
+                            mse.set_hidden(false);
+                        }
+                        if entry.paused_for_hidden {
+                            entry.paused_for_hidden = false;
+                            // SAFETY: 恢复之前因隐藏自动暂停的静音视频。
+                            unsafe {
+                                let _ = entry.engine.Play();
+                            }
+                        }
+                    }
                     self.pump_playback();
                 }
             }
@@ -591,7 +620,7 @@ impl EngineWorker {
         // SAFETY: 为 `IMFMediaEngineClassFactory::CreateInstance` 配置回调、DXGI 管理器与 BGRA 输出格式。
         unsafe {
             attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.dxgi_manager)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.gpu().dxgi_manager)?;
             attrs.SetUINT32(
                 &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
                 DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
@@ -632,6 +661,7 @@ impl EngineWorker {
             height: 0,
             has_video: false,
             playing: false,
+            paused_for_hidden: false,
             metadata_sent: false,
             mf_ready: false,
             frame_ready_sent: false,
@@ -691,7 +721,7 @@ impl EngineWorker {
         // SAFETY: 为 MSE 播放器注册自定义 `MF_MEDIA_ENGINE_EXTENSION` 与 DXGI / BGRA 渲染参数。
         unsafe {
             attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.dxgi_manager)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.gpu().dxgi_manager)?;
             attrs.SetUnknown(&MF_MEDIA_ENGINE_EXTENSION, &extension)?;
             attrs.SetUINT32(
                 &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
@@ -732,6 +762,7 @@ impl EngineWorker {
             height: 0,
             has_video: false,
             playing: false,
+            paused_for_hidden: false,
             metadata_sent: false,
             mf_ready: false,
             frame_ready_sent: false,
@@ -872,15 +903,11 @@ impl EngineWorker {
         if player.has_video && !self.hidden {
             self.frame_seq += 1;
             let seq = self.frame_seq;
-            try_grab_frame(
-                node,
-                player,
-                &self.device,
-                &self.ctx,
-                seq,
-                &self.bridge,
-                true,
-            );
+            let gpu = self
+                .shared_gpu
+                .as_ref()
+                .expect("SharedD3d11Media alive while EngineWorker runs");
+            try_grab_frame(node, player, gpu, seq, &self.bridge, true);
         }
         player.frame_ready_sent = true;
         self.bridge
@@ -908,6 +935,7 @@ impl EngineWorker {
         else {
             return;
         };
+        player.paused_for_hidden = false;
         player.pending_play = Some(request_id);
         // SAFETY: 在所属 MTA 线程调用 `Play`。
         if let Err(err) = unsafe { player.engine.Play() } {
@@ -928,6 +956,7 @@ impl EngineWorker {
             return;
         };
         player.playing = false;
+        player.paused_for_hidden = false;
         player.pending_play = None;
         player.pending_pause = Some(request_id);
         // SAFETY: 在所属 MTA 线程调用 `Pause`。
@@ -995,9 +1024,14 @@ impl EngineWorker {
             }
             MF_MEDIA_ENGINE_EVENT_PAUSE => {
                 player.playing = false;
-                let req = player.pending_pause.take().unwrap_or(0);
-                self.bridge
-                    .push_update(node, generation, MediaUpdate::Paused { request_id: req });
+                if !player.paused_for_hidden {
+                    let req = player.pending_pause.take().unwrap_or(0);
+                    self.bridge.push_update(
+                        node,
+                        generation,
+                        MediaUpdate::Paused { request_id: req },
+                    );
+                }
             }
             MF_MEDIA_ENGINE_EVENT_TIMEUPDATE => emit_time(node, generation, player, &self.bridge),
             MF_MEDIA_ENGINE_EVENT_SEEKED => self.handle_seeked_event(node, generation),
@@ -1052,15 +1086,11 @@ impl EngineWorker {
         if player.has_video && !self.hidden {
             self.frame_seq += 1;
             let seq = self.frame_seq;
-            try_grab_frame(
-                node,
-                player,
-                &self.device,
-                &self.ctx,
-                seq,
-                &self.bridge,
-                true,
-            );
+            let gpu = self
+                .shared_gpu
+                .as_ref()
+                .expect("SharedD3d11Media alive while EngineWorker runs");
+            try_grab_frame(node, player, gpu, seq, &self.bridge, true);
         }
         if !player.frame_ready_sent {
             player.frame_ready_sent = true;
@@ -1082,15 +1112,11 @@ impl EngineWorker {
         if player.has_video && !self.hidden {
             self.frame_seq += 1;
             let seq = self.frame_seq;
-            try_grab_frame(
-                node,
-                player,
-                &self.device,
-                &self.ctx,
-                seq,
-                &self.bridge,
-                true,
-            );
+            let gpu = self
+                .shared_gpu
+                .as_ref()
+                .expect("SharedD3d11Media alive while EngineWorker runs");
+            try_grab_frame(node, player, gpu, seq, &self.bridge, true);
         }
         let req = player.pending_seek.take().unwrap_or(0);
         player.last_pushed_time = Some(current_time);
@@ -1106,19 +1132,15 @@ impl EngineWorker {
 
     fn pump_playback(&mut self) {
         let now = Instant::now();
+        let gpu = self
+            .shared_gpu
+            .as_ref()
+            .expect("SharedD3d11Media alive while EngineWorker runs");
         for (&node, player) in &mut self.players {
             if player.has_video && !self.hidden && player.width > 0 && player.height > 0 {
                 self.frame_seq += 1;
                 let seq = self.frame_seq;
-                let grabbed = try_grab_frame(
-                    node,
-                    player,
-                    &self.device,
-                    &self.ctx,
-                    seq,
-                    &self.bridge,
-                    false,
-                );
+                let grabbed = try_grab_frame(node, player, gpu, seq, &self.bridge, false);
                 if grabbed && player.metadata_sent && !player.frame_ready_sent {
                     let playable = player.mse.as_ref().is_none_or(|s| s.has_playable_buffer());
                     if playable {
@@ -1248,8 +1270,7 @@ fn emit_buffered(node: NodeId, generation: u64, engine: &IMFMediaEngine, bridge:
 fn try_grab_frame(
     node: NodeId,
     player: &mut PlayerEntry,
-    device: &ID3D11Device,
-    ctx: &ID3D11DeviceContext,
+    gpu: &SharedD3d11Media,
     seq: u64,
     bridge: &SharedBridge,
     force: bool,
@@ -1273,12 +1294,18 @@ fn try_grab_frame(
     if !should_grab {
         return false;
     }
-    if let Some(frame) = player.grabber.grab(
-        device,
-        ctx,
-        &player.engine,
+    let (grab_w, grab_h) = crate::media::target_video_grab_size(
         player.width,
         player.height,
+        bridge.live_frames.display_size(node),
+    );
+    if let Some(frame) = player.grabber.grab(
+        &gpu.device,
+        &gpu.ctx,
+        &gpu.ctx_lock,
+        &player.engine,
+        grab_w,
+        grab_h,
         seq,
     ) {
         bridge.set_frame(node, frame);

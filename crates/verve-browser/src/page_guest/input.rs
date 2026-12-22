@@ -128,6 +128,7 @@ impl WebPageGuest {
 
     fn handle_frame(&mut self) {
         if !self.document.is_hidden() {
+            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::Frame);
             self.layout
                 .glide(&mut self.runtime, &self.document, Instant::now());
             let now = verve::now(self.runtime.context());
@@ -154,6 +155,7 @@ impl WebPageGuest {
     }
 
     fn handle_person_input(&mut self, input: PageInput) {
+        let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::Input);
         let moves_caret = matches!(
             input,
             PageInput::Key { down: true, .. }
@@ -176,6 +178,9 @@ impl WebPageGuest {
                 LoadEvent::Committed(url) => {
                     self.partition.set(&url);
                     self.url.clone_from(&url);
+                    if let Some(diag) = &self.diag {
+                        diag.set_url(&url);
+                    }
                     self.pending_events.push(TabEvent::Committed { url });
                 }
                 LoadEvent::Loaded => self.pending_events.push(TabEvent::LoadFinished),
@@ -198,6 +203,7 @@ impl WebPageGuest {
             }
         }
         if let Some((url, code, description)) = failed {
+            crate::diag::emit_load_failed(self.diag_tab_id, &url, code, &description);
             self.pending_events.push(TabEvent::LoadFailed {
                 url: url.clone(),
                 code,
@@ -216,6 +222,7 @@ impl WebPageGuest {
     }
 
     pub(super) fn serve_media(&mut self) {
+        let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserMedia);
         self.media.next_due = self.media.backend.tick(Instant::now());
         let (activity, _) = pump_media(
             &self.document,

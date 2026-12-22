@@ -89,6 +89,33 @@ impl TabSession {
         session
     }
 
+    /// Creates a lazy background tab session that stays discarded (zero isolate/JS memory) until
+    /// first shown via [`Self::set_visible(true)`], preserving its URL and fallback title.
+    pub fn new_discarded(init: TabInit) -> Self {
+        let initial_url = init.url;
+        let mut history = History::new(initial_url.clone());
+        history.update_title(fallback_title(&initial_url));
+        Self {
+            id: init.id,
+            generation: 0,
+            history,
+            loading: false,
+            viewport: init.viewport,
+            dark: init.dark,
+            visible: false,
+            measurer: init.measurer,
+            cookies: init.cookies,
+            remote_fonts: init.remote_fonts,
+            wake: init.wake,
+            isolate: None,
+            live_videos: Arc::new(Mutex::new(None)),
+            last_live_video_rev: 0,
+            discarded: true,
+            typed: Cell::new(false),
+            keep_alive: false,
+        }
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -199,7 +226,7 @@ impl TabSession {
         self.visible = visible;
         if visible && self.discarded {
             let url = self.url().to_owned();
-            self.spawn_and_load(url, false);
+            self.spawn_and_load(url, true);
             return;
         }
         let _ = self.send_input(PageInput::Visibility(visible));
@@ -215,6 +242,13 @@ impl TabSession {
             && !self.keep_alive
     }
 
+    /// Whether a duplicate background tab sharing the exact URL of a newer/active tab can be
+    /// discarded (allows reclaiming duplicate auto-playing video tabs while preserving unique
+    /// background audio tabs such as music players).
+    pub fn can_discard_duplicate(&self) -> bool {
+        !self.visible && !self.discarded && self.isolate.is_some() && !self.typed.get()
+    }
+
     /// Lets a background tab's page go: its isolate, and with it the script state, document,
     /// layout and all the memory they hold, is retired; the tab keeps its history and title.
     /// Showing the tab again loads its current entry afresh. Answers whether it did.
@@ -222,6 +256,18 @@ impl TabSession {
         if !self.can_discard() {
             return false;
         }
+        self.discard_unchecked()
+    }
+
+    /// Discards a duplicate background tab sharing the same URL as a newer/active tab.
+    pub fn discard_duplicate(&mut self) -> bool {
+        if !self.can_discard_duplicate() {
+            return false;
+        }
+        self.discard_unchecked()
+    }
+
+    fn discard_unchecked(&mut self) -> bool {
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
@@ -250,6 +296,15 @@ impl TabSession {
             .is_some()
     }
 
+    /// Returns the shared [`LiveVideoFrames`] handle for this tab, if its media backend supports
+    /// direct UI-thread video presentation.
+    pub fn live_videos_handle(&self) -> Option<Arc<LiveVideoFrames>> {
+        self.live_videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Pulls a fresh [`VideoFrameTable`] directly from the media backend when its revision changed.
     pub fn poll_live_videos(&mut self) -> Option<Arc<VideoFrameTable>> {
         let live = self
@@ -261,6 +316,17 @@ impl TabSession {
             .map(Arc::new)
     }
 
+    /// Pulls and takes ownership of newly arrived direct-channel video frames and removed nodes
+    /// (single-consumer UI path), avoiding duplicate multi-megabyte CPU frame copies.
+    pub fn poll_live_videos_delta(&mut self) -> Option<(VideoFrameTable, Vec<verve_dom::NodeId>)> {
+        let live = self
+            .live_videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        live.take_if_changed(&mut self.last_live_video_rev)
+    }
+
     /// Forces the next [`Self::poll_live_videos`] call to re-emit the current video frame table
     /// (for example after a background tab released its GPU surface and returned to foreground).
     pub fn reset_live_video_cursor(&mut self) {
@@ -270,6 +336,11 @@ impl TabSession {
     /// Whether the tab's page was discarded and has not been loaded again yet.
     pub fn is_discarded(&self) -> bool {
         self.discarded
+    }
+
+    /// Whether the tab currently reports active audible media keeping it alive in the background.
+    pub fn is_keep_alive(&self) -> bool {
+        self.keep_alive
     }
 
     /// Updates dark mode preference (`prefers-color-scheme`).
@@ -488,12 +559,14 @@ impl TabSession {
             idle: Duration::from_millis(250),
         };
         let grant_media = user_activated && !is_builtin;
+        let tab_id = self.id;
         if let Ok(isolate) =
             Isolate::spawn(options, move || WebPageGuest::new(config), move || wake())
         {
             let poker = isolate.poker();
             let _ = isolate.send(move |guest, _| {
                 guest.attach_waker(poker);
+                guest.attach_diag(tab_id);
                 if grant_media {
                     guest.grant_media_activation();
                 }

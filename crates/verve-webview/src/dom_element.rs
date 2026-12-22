@@ -907,7 +907,20 @@ impl DomElement {
         origin: gpui::Point<Pixels>,
         window: &mut Window,
     ) {
-        let Some(picture) = self.state.borrow_mut().pictures.video(node, alpha) else {
+        let scale = window.scale_factor().max(1.0);
+        let phys_w = (bounds.width * scale).ceil().max(0.0) as u32;
+        let phys_h = (bounds.height * scale).ceil().max(0.0) as u32;
+        let picture = {
+            let mut state = self.state.borrow_mut();
+            if let Some(sink) = &state.live_videos
+                && phys_w > 0
+                && phys_h > 0
+            {
+                sink.set_display_size(node, phys_w, phys_h);
+            }
+            state.pictures.video(node, alpha)
+        };
+        let Some(picture) = picture else {
             return;
         };
         let _ = window.paint_image(

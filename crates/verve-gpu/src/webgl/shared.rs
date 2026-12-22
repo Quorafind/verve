@@ -28,9 +28,9 @@ pub struct SharedWebGlDevice {
 /// The shader-visible view descriptors the shared device reserves (`max_non_sampler_bindings`,
 /// which only D3D12 reads). wgpu's default of 1,000,000 is allocated up front: 31 MB of private
 /// memory on an NVIDIA card and 92 MB on an AMD iGPU, for contexts that use a few dozen. One
-/// context's bind-group caches hold at most 257 groups each, of up to 32 textures, so it peaks
-/// near 8.5k views; this leaves room for fifteen such contexts across every tab, for 4 MB.
-pub(super) const WEBGL_VIEW_DESCRIPTORS: u32 = 131_072;
+/// context's bind-group caches peak near 8.5k views; reserving 16k covers active WebGL pages
+/// while keeping D3D12 descriptor heap memory around 0.5 MB.
+pub(super) const WEBGL_VIEW_DESCRIPTORS: u32 = 16_384;
 
 #[derive(Default)]
 struct SharedDeviceSlot {
@@ -38,12 +38,14 @@ struct SharedDeviceSlot {
     /// Short-lived strong ref created by [`prewarm_shared_webgl_device`] until the first active
     /// context claims it or [`reclaim_idle_shared_webgl_device`] drops it.
     prewarm_hold: Option<(Arc<SharedWebGlDevice>, Instant)>,
+    /// Cached `wgpu::Adapter` released together with the last idle logical device so transient
+    /// WebGL usage (e.g. fingerprint canvases) does not pin graphics adapter objects forever.
+    adapter: Option<wgpu::Adapter>,
     /// True while a thread is running [`build_shared_webgl_device`], preventing concurrent
     /// main-thread + prewarm-thread calls from constructing two DX12 logical devices at once.
     building: bool,
 }
 
-static SHARED_WEBGL_ADAPTER: OnceLock<Result<wgpu::Adapter, String>> = OnceLock::new();
 static ADAPTER_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
 static SHARED_WEBGL_ADAPTER_NAMES: OnceLock<(String, String)> = OnceLock::new();
 static SHARED_WEBGL_DEVICE: OnceLock<(Mutex<SharedDeviceSlot>, Condvar)> = OnceLock::new();
@@ -88,51 +90,88 @@ pub fn has_live_shared_webgl_device() -> bool {
     guard.prewarm_hold.is_some() || guard.weak.strong_count() > 0
 }
 
-/// Drops any unclaimed prewarmed strong handle older than `max_idle` so an unused logical DX12/
-/// Metal/Vulkan device (and its driver upload/descriptor heaps) returns memory to the OS once all
-/// active WebGL contexts have released their backends.
+/// Drops any unclaimed prewarmed strong handle older than `max_idle` and releases the cached
+/// `wgpu::Adapter` once no logical WebGL device remains live, returning driver heaps to the OS.
 pub fn reclaim_idle_shared_webgl_device(max_idle: Duration) -> bool {
     let Some((lock, _)) = SHARED_WEBGL_DEVICE.get() else {
         return false;
     };
-    let dropped = {
+    let (dropped_dev, dropped_adapter) = {
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let expired = guard
             .prewarm_hold
             .as_ref()
             .is_some_and(|(_, since)| since.elapsed() >= max_idle);
-        if expired {
+        let dropped_dev = if expired {
             guard.prewarm_hold.take()
         } else {
             None
-        }
+        };
+        let idle_no_device =
+            guard.prewarm_hold.is_none() && guard.weak.strong_count() == 0 && !guard.building;
+        let dropped_adapter = if idle_no_device {
+            ADAPTER_PREWARM_STARTED.store(false, Ordering::Release);
+            guard.adapter.take()
+        } else {
+            None
+        };
+        (dropped_dev, dropped_adapter)
     };
     // Drop outside the lock so graphics driver teardown never blocks concurrent lookups.
-    dropped.is_some()
+    let reclaimed = dropped_dev.is_some() || dropped_adapter.is_some();
+    drop(dropped_dev);
+    drop(dropped_adapter);
+    reclaimed
 }
 
-fn shared_webgl_adapter() -> Result<&'static wgpu::Adapter, GpuError> {
-    let res = SHARED_WEBGL_ADAPTER.get_or_init(|| {
-        let t0 = Instant::now();
-        let _ = crate::shared_instance();
-        let inst_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let t1 = Instant::now();
-        // Prefer low-power integrated adapters on hybrid laptops to save ~50 MB of driver private
-        // memory and shorten device creation; discrete-only machines still return their hardware GPU.
-        let adapter = request_adapter(wgpu::PowerPreference::LowPower, false)
-            .ok_or_else(|| "No GPU adapter available for WebGL".to_owned())?;
-        let adapter_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        let info = adapter.get_info();
-        let _ = SHARED_WEBGL_ADAPTER_NAMES.set((info.name.clone(), format!("0x{:x}", info.vendor)));
-        if gpu_trace_enabled() {
-            eprintln!(
-                "[gpu] shared_webgl_adapter: inst={inst_ms:.1}ms adapter={adapter_ms:.1}ms name={:?} type={:?} backend={:?}",
-                info.name, info.device_type, info.backend
-            );
-        }
-        Ok(adapter)
-    });
-    res.as_ref().map_err(|e| GpuError::internal(e.clone()))
+/// Selects the WebGL power preference.
+///
+/// On Windows hybrid-GPU laptops, GPUI and Media Foundation both pick the default DXGI adapter
+/// (`D3D11CreateDevice(NULL, ...)`). Requesting `PowerPreference::LowPower` on DX12 forces a
+/// second vendor's graphics driver (e.g. AMD iGPU alongside NVIDIA dGPU) into the same process,
+/// adding ~70–100 MB of duplicate driver private heaps. Using `PowerPreference::None` aligns
+/// WebGL with the system's default GPU adapter unless `VERVE_WEBGL_LOW_POWER=1` opts in.
+fn webgl_power_preference() -> wgpu::PowerPreference {
+    if cfg!(target_os = "windows")
+        && !std::env::var_os("VERVE_WEBGL_LOW_POWER").is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        wgpu::PowerPreference::None
+    } else {
+        wgpu::PowerPreference::LowPower
+    }
+}
+
+fn shared_webgl_adapter() -> Result<wgpu::Adapter, GpuError> {
+    let (lock, _) = device_slot();
+    if let Some(adapter) = lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .adapter
+        .clone()
+    {
+        return Ok(adapter);
+    }
+    let t0 = Instant::now();
+    let _ = crate::shared_instance();
+    let inst_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let adapter = request_adapter(webgl_power_preference(), false)
+        .ok_or_else(|| GpuError::internal("No GPU adapter available for WebGL"))?;
+    let adapter_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let info = adapter.get_info();
+    let _ = SHARED_WEBGL_ADAPTER_NAMES.set((info.name.clone(), format!("0x{:x}", info.vendor)));
+    if gpu_trace_enabled() {
+        eprintln!(
+            "[gpu] shared_webgl_adapter: inst={inst_ms:.1}ms adapter={adapter_ms:.1}ms name={:?} type={:?} backend={:?}",
+            info.name, info.device_type, info.backend
+        );
+    }
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = guard.adapter.clone() {
+        return Ok(existing);
+    }
+    guard.adapter = Some(adapter.clone());
+    Ok(adapter)
 }
 
 /// Enumerates the shared WebGL `wgpu::Adapter` on a background thread without creating a logical
@@ -142,7 +181,13 @@ fn shared_webgl_adapter() -> Result<&'static wgpu::Adapter, GpuError> {
 /// the main thread during browser startup / network fetches overlaps driver enumeration with page
 /// loading so first-draw fingerprint or canvas calls no longer stall the JS thread.
 pub fn prewarm_shared_webgl_adapter() {
-    if SHARED_WEBGL_ADAPTER.get().is_some() {
+    if let Some((lock, _)) = SHARED_WEBGL_DEVICE.get()
+        && lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .adapter
+            .is_some()
+    {
         return;
     }
     if std::env::var_os("VERVE_GPU_PREWARM").is_some_and(|v| v == "0") {
@@ -170,7 +215,7 @@ fn build_shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
     let views = WEBGL_VIEW_DESCRIPTORS.min(adapter.limits().max_non_sampler_bindings);
     let t2 = Instant::now();
     let (device, queue, errors) = request_device(
-        adapter,
+        &adapter,
         &wgpu::DeviceDescriptor {
             label: Some("verve-webgl-shared"),
             required_features: wgpu::Features::empty(),

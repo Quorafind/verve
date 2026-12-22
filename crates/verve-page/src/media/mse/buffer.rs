@@ -10,10 +10,10 @@ use super::types::{
     EncodedSample, HNS_PER_SEC, RawSample, TrackConfig, TrackKind, hns_to_secs, secs_to_hns,
 };
 
-/// 单条视频轨默认内存缓冲上限（24 MiB，足以容纳 30–50 秒高码率 1080p 码流同时控制峰值内存）。
-pub const DEFAULT_VIDEO_QUOTA_BYTES: usize = 24 * 1024 * 1024;
-/// 单条音频轨默认内存缓冲上限（4 MiB，足以容纳 2.5 分钟以上 AAC 音频）。
-pub const DEFAULT_AUDIO_QUOTA_BYTES: usize = 4 * 1024 * 1024;
+/// 单条视频轨默认内存缓冲上限（12 MiB，足以容纳 ~20–30 秒高码率 1080p 码流同时控制峰值内存）。
+pub const DEFAULT_VIDEO_QUOTA_BYTES: usize = 12 * 1024 * 1024;
+/// 单条音频轨默认内存缓冲上限（2 MiB，足以容纳 ~80 秒以上 AAC 音频）。
+pub const DEFAULT_AUDIO_QUOTA_BYTES: usize = 2 * 1024 * 1024;
 /// 合并相邻帧进同一连续 `buffered` 区间的最大空隙容差（150ms）。
 const RANGE_MERGE_TOLERANCE_HNS: i64 = HNS_PER_SEC * 150 / 1000;
 
@@ -308,6 +308,42 @@ impl TrackBuffer {
             }
         }
         Ok(())
+    }
+
+    /// 主动淘汰已播放完毕且早于 `cutoff_100ns` 的历史 GOP，同时严格保护当前读游标及其后续
+    /// 与正在追加的 GOP，避免已播视频分片长期占满轨道配额。返回本次释放的字节数。
+    pub fn evict_played_before(&mut self, cutoff_100ns: i64) -> usize {
+        if cutoff_100ns <= 0 || self.gops.len() <= 1 {
+            return 0;
+        }
+        let cursor_key = self.cursor.gop_key;
+        let append_key = self.current_append_gop;
+        let victims: Vec<i64> = self
+            .gops
+            .iter()
+            .filter_map(|(&key, g)| {
+                if g.end_pts > cutoff_100ns {
+                    return None;
+                }
+                if Some(key) == append_key {
+                    return None;
+                }
+                if let Some(ck) = cursor_key
+                    && key >= ck
+                {
+                    return None;
+                }
+                Some(key)
+            })
+            .collect();
+        let mut freed = 0usize;
+        for key in victims {
+            if let Some(removed) = self.gops.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                freed = freed.saturating_add(removed.bytes);
+            }
+        }
+        freed
     }
 
     fn pick_eviction_victim(&self, playback_pos: i64) -> Option<i64> {

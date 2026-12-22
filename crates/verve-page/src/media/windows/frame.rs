@@ -1,7 +1,7 @@
 //! D3D11 视频帧回读器：复用渲染目标纹理与 Staging 纹理，将 `IMFMediaEngine::TransferVideoFrame`
 //! 产出的 BGRA 表面拷出为 straight-alpha BGRA [`VideoFrame`]（强制不透明 alpha = 255）。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
@@ -26,10 +26,12 @@ pub(crate) struct FrameGrabber {
 
 impl FrameGrabber {
     /// 将 `engine` 当前最新视频帧转出为 `width × height` 的 straight-alpha BGRA [`VideoFrame`]。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn grab(
         &mut self,
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
+        ctx_lock: &Mutex<()>,
         engine: &IMFMediaEngine,
         width: u32,
         height: u32,
@@ -64,9 +66,15 @@ impl FrameGrabber {
             engine
                 .TransferVideoFrame(render, Some(&src), &dst, Some(&border))
                 .ok()?;
-            ctx.CopyResource(staging, render);
         }
-        let pixels = map_bgra_opaque(ctx, staging, width, height)?;
+        let pixels = {
+            let _guard = ctx_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: 同一进程共享的 immediate `ID3D11DeviceContext` 由 `ctx_lock` 串行保护。
+            unsafe {
+                ctx.CopyResource(staging, render);
+            }
+            map_bgra_opaque(ctx, staging, width, height)?
+        };
         Some(Arc::new(VideoFrame {
             seq,
             width,
@@ -137,7 +145,7 @@ fn map_bgra_opaque(
     let pitch = mapped.RowPitch as usize;
     let mut out = if pitch >= row_bytes && !mapped.pData.is_null() {
         let total = row_bytes * height as usize;
-        let mut buf = Vec::with_capacity(total);
+        let mut buf = crate::media::take_video_pixel_buf(total);
         if pitch == row_bytes {
             // SAFETY: D3D11 保证 `pData` 指向至少 `height * RowPitch` 字节可读内存。
             let src = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total) };

@@ -1,8 +1,11 @@
 //! Root GPUI multi-tab browser window (`BrowserWindow`).
 
+mod control;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -17,13 +20,17 @@ use crate::chrome::{
     render_tab_strip,
 };
 use crate::cookies::BrowserCookies;
-use crate::discard::{Background, Policy};
+use crate::discard::{Background, MAX_BACKGROUND_AUDIBLE_TABS, MAX_LIVE_HIDDEN_TABS, Policy};
 use crate::page_guest::{TabAction, TabInit, TabSession};
 use crate::url_bar::{START_URL, normalize_input};
 
 /// Background tabs release their GPUI sprite-atlas textures and cached paint/snapshot trees after
 /// this duration; returning to foreground rebuilds them on the next frame.
-const SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(6);
+const SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(3);
+
+/// Deferred allocator purge delay after retiring a tab isolate so abandoned mimalloc segments from
+/// the exiting thread are reclaimed back to the OS once teardown completes.
+const DEFERRED_PURGE_DELAY: Duration = Duration::from_millis(350);
 
 /// Foreground idle delay before returning undrawn/retired sprite-atlas textures and UI allocator
 /// pages back to the OS.
@@ -63,6 +70,7 @@ pub struct BrowserWindow {
     address_focus: FocusHandle,
     url_editor: UrlEditor,
     measurer: Arc<dyn TextMeasurer>,
+    gpui_measurer: Arc<GpuiMeasurer>,
     cookies: BrowserCookies,
     wake_tx: async_channel::Sender<()>,
     dark: bool,
@@ -79,6 +87,11 @@ pub struct BrowserWindow {
     last_ui_purge: Instant,
     ui_idle_trimmed: bool,
     idle_trim_wake_at: Option<Instant>,
+    /// Set by deferred timers after closing/discarding/navigating a tab so the UI thread runs an
+    /// extra `allocator::purge()` once the retired isolate thread has exited.
+    pending_allocator_purge: Arc<AtomicBool>,
+    /// Optional loopback CLI control channel receiver attached when `--control` / `--console` is active.
+    ctl_rx: Option<async_channel::Receiver<crate::ctl::ControlRequest>>,
 }
 
 impl BrowserWindow {
@@ -97,12 +110,14 @@ impl BrowserWindow {
         );
         let scale = window.scale_factor();
         let address_focus = cx.focus_handle();
+        let ctl_rx = crate::ctl::attach_window(wake_tx.clone());
         let mut browser = Self {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
             address_focus,
             url_editor: UrlEditor::new(START_URL),
+            gpui_measurer: Arc::clone(&measurer),
             measurer: measurer as Arc<dyn TextMeasurer>,
             cookies,
             wake_tx,
@@ -117,6 +132,8 @@ impl BrowserWindow {
             last_ui_purge: Instant::now(),
             ui_idle_trimmed: false,
             idle_trim_wake_at: None,
+            pending_allocator_purge: Arc::new(AtomicBool::new(false)),
+            ctl_rx,
         };
         let urls = if initial_urls.is_empty() {
             vec![START_URL.to_owned()]
@@ -133,7 +150,10 @@ impl BrowserWindow {
 
     /// Pumps views, hover URL updates, and events from every live tab isolate onto GPUI.
     pub fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut changed = false;
+        let mut changed = self.drain_control_requests(window, cx);
+        if self.tabs.is_empty() {
+            return;
+        }
         let mut to_open: Vec<(String, bool)> = Vec::new();
         for idx in 0..self.tabs.len() {
             let is_active = idx == self.active;
@@ -150,13 +170,21 @@ impl BrowserWindow {
                 self.note_ui_activity(cx);
                 self.apply_page_view(idx, page_view, window, cx);
             }
-            let live_videos = is_active
-                .then(|| self.tabs[idx].session.borrow_mut().poll_live_videos())
+            let live_sink = is_active
+                .then(|| self.tabs[idx].session.borrow().live_videos_handle())
                 .flatten();
-            if let Some(videos) = live_videos {
+            if live_sink.is_some() {
+                self.tabs[idx].view.update(cx, |dom, _| {
+                    dom.set_live_video_sink(live_sink);
+                });
+            }
+            let live_videos = is_active
+                .then(|| self.tabs[idx].session.borrow_mut().poll_live_videos_delta())
+                .flatten();
+            if let Some((videos, removed)) = live_videos {
                 self.note_ui_activity(cx);
                 self.tabs[idx].view.update(cx, |dom, cx| {
-                    if dom.show_videos(videos) {
+                    if dom.show_live_videos(videos, &removed) {
                         cx.notify();
                     }
                 });
@@ -181,6 +209,9 @@ impl BrowserWindow {
         for (url, user_activated) in to_open {
             self.open_tab_with_activation(url, true, user_activated, window, cx);
             changed = true;
+        }
+        if self.pending_allocator_purge.swap(false, Ordering::AcqRel) {
+            verve_page::allocator::purge();
         }
         changed |= self.discard_background_tabs(window, cx);
         self.trim_ui_if_idle(window, cx);
@@ -222,6 +253,7 @@ impl BrowserWindow {
                         cx.notify();
                     }
                 });
+                self.schedule_deferred_purge(cx);
                 true
             }
             TabAction::OpenTab {
@@ -283,26 +315,137 @@ impl BrowserWindow {
         self.sync_fullscreen(false, window, cx);
     }
 
+    fn is_duplicate_background_url(
+        &self,
+        index: usize,
+        hidden_for: Duration,
+        url: &str,
+        active_url: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if active_url == Some(url) {
+            return true;
+        }
+        self.tabs.iter().enumerate().any(|(other_idx, other)| {
+            other_idx != index
+                && other_idx != self.active
+                && !other.session.borrow().is_discarded()
+                && other.session.borrow().url() == url
+                && other.hidden_since.is_some_and(|s| {
+                    let other_hidden = now.saturating_duration_since(s);
+                    other_hidden < hidden_for || (other_hidden == hidden_for && other_idx > index)
+                })
+        })
+    }
+
+    fn collect_discard_candidates(&self, now: Instant) -> Vec<(Background, bool)> {
+        let active_url = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.session.borrow().url().to_owned());
+        // Cap distinct background audible tabs to `MAX_BACKGROUND_AUDIBLE_TABS` so auto-playing
+        // media tabs left in the background cannot pin gigabytes of RAM/GPU contexts indefinitely.
+        let mut audible_bg: Vec<(usize, Duration)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                if index == self.active {
+                    return None;
+                }
+                let since = tab.hidden_since?;
+                let session = tab.session.borrow();
+                if !session.is_discarded() && session.is_keep_alive() {
+                    let hidden_for = now.saturating_duration_since(since);
+                    if !self.is_duplicate_background_url(
+                        index,
+                        hidden_for,
+                        session.url(),
+                        active_url.as_deref(),
+                        now,
+                    ) {
+                        return Some((index, hidden_for));
+                    }
+                }
+                None
+            })
+            .collect();
+        audible_bg.sort_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
+        let excess_audible: Vec<usize> = audible_bg
+            .into_iter()
+            .skip(MAX_BACKGROUND_AUDIBLE_TABS)
+            .map(|(index, _)| index)
+            .collect();
+
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                if index == self.active {
+                    return None;
+                }
+                let since = tab.hidden_since?;
+                let hidden_for = now.saturating_duration_since(since);
+                let session = tab.session.borrow();
+                let dup_or_excess_media = self.is_duplicate_background_url(
+                    index,
+                    hidden_for,
+                    session.url(),
+                    active_url.as_deref(),
+                    now,
+                ) || excess_audible.contains(&index);
+                let eligible = if dup_or_excess_media {
+                    session.can_discard_duplicate()
+                } else {
+                    session.can_discard()
+                };
+                eligible.then_some((Background { index, hidden_for }, dup_or_excess_media))
+            })
+            .collect()
+    }
+
     /// Discards the background tabs the [`Policy`] picks, and sets a wake-up for when the next
     /// one is due. Answers whether it discarded any.
     fn discard_background_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
-        let background: Vec<Background> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(index, tab)| *index != self.active && tab.session.borrow().can_discard())
-            .filter_map(|(index, tab)| {
-                tab.hidden_since.map(|since| Background {
-                    index,
-                    hidden_for: now.saturating_duration_since(since),
-                })
-            })
-            .collect();
+        let background = self.collect_discard_candidates(now);
+        let policy_tabs: Vec<Background> = background.iter().map(|(bg, _)| *bg).collect();
+        let mut to_discard = self.discard.pick_capped(&policy_tabs, MAX_LIVE_HIDDEN_TABS);
+        // Duplicate URL and excess background audible tabs do not consume the `LIVE_HIDDEN_TABS`
+        // allowance; discard them once the grace period elapses.
+        let dup_grace = self.discard.grace.min(self.discard.idle);
+        for &(bg, force_media) in &background {
+            if force_media && bg.hidden_for >= dup_grace && !to_discard.contains(&bg.index) {
+                to_discard.push(bg.index);
+            }
+        }
         let mut discarded = false;
-        for index in self.discard.pick(&background) {
+        for index in to_discard {
+            let force_media = background
+                .iter()
+                .find_map(|(bg, force)| (bg.index == index).then_some(*force))
+                .unwrap_or(false);
             let tab = &mut self.tabs[index];
-            if tab.session.borrow_mut().discard() {
+            let did = if force_media {
+                tab.session.borrow_mut().discard_duplicate()
+            } else {
+                tab.session.borrow_mut().discard()
+            };
+            if did {
+                let (tab_id, tab_url) = {
+                    let s = tab.session.borrow();
+                    (s.id(), s.url().to_owned())
+                };
+                crate::diag::emit_lifecycle(
+                    tab_id,
+                    &tab_url,
+                    "tab_discarded",
+                    if force_media {
+                        "discarded duplicate/excess background media tab"
+                    } else {
+                        "discarded background tab to bound memory"
+                    },
+                );
                 tab.surface_released = true;
                 tab.view.update(cx, |v, _| v.release_surface(window));
                 discarded = true;
@@ -310,12 +453,21 @@ impl BrowserWindow {
         }
         if discarded {
             verve_page::allocator::purge();
+            self.schedule_deferred_purge(cx);
         }
-        let rest: Vec<Background> = background
+        let rest: Vec<Background> = policy_tabs
             .into_iter()
             .filter(|tab| !self.tabs[tab.index].session.borrow().is_discarded())
             .collect();
-        if let Some(due) = self.discard.next_due(&rest) {
+        let dup_due = background
+            .iter()
+            .filter(|(bg, dup)| *dup && !self.tabs[bg.index].session.borrow().is_discarded())
+            .map(|(bg, _)| dup_grace.saturating_sub(bg.hidden_for))
+            .min();
+        if let Some(due) = match (self.discard.next_due(&rest), dup_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        } {
             self.wake_discard_after(due, cx);
         }
         discarded
@@ -355,6 +507,7 @@ impl BrowserWindow {
         if self.last_ui_activity.elapsed() < UI_IDLE_TRIM_DELAY {
             if self.last_ui_purge.elapsed() >= UI_ACTIVE_PURGE_INTERVAL {
                 verve_page::allocator::purge();
+                self.dump_ui_memory_if_enabled(cx);
                 self.last_ui_purge = Instant::now();
             }
             return;
@@ -363,8 +516,48 @@ impl BrowserWindow {
             tab.view.update(cx, |v, _| v.trim_idle_caches(window));
         }
         verve_page::allocator::purge();
+        self.dump_ui_memory_if_enabled(cx);
         self.last_ui_purge = Instant::now();
         self.ui_idle_trimmed = true;
+    }
+
+    fn dump_ui_memory_if_enabled(&self, cx: &Context<Self>) {
+        if !crate::page_guest::mem_dump_enabled() {
+            return;
+        }
+        let pic = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.view.read(cx).memory())
+            .unwrap_or_default();
+        let txt = self.gpui_measurer.memory();
+        let get = |list: &[(&str, u64)], key: &str| -> u64 {
+            list.iter()
+                .find_map(|(k, v)| (*k == key).then_some(*v))
+                .unwrap_or(0)
+        };
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[mem-ui] tabs={} pic_page={:.1}MB({}) pic_video={:.1}MB({}) pic_mask={:.1}MB({}) pic_vec={:.1}MB retired={:.1}MB txt_runs={:.1}MB txt_shaped={:.1}MB fonts={}/{}",
+            self.tabs.len(),
+            mb(get(&pic, "page_bytes")),
+            get(&pic, "pages"),
+            mb(get(&pic, "video_bytes")),
+            get(&pic, "videos"),
+            mb(get(&pic, "mask_bytes")),
+            get(&pic, "masks"),
+            mb(get(&pic, "vector_bytes")),
+            mb(get(&pic, "retired_bytes")),
+            mb(get(&txt, "run_bytes")),
+            mb(get(&txt, "shaped_bytes")),
+            get(&txt, "fonts"),
+            get(&txt, "added_fonts"),
+        );
+        #[cfg(all(
+            feature = "alloc-trace",
+            any(target_os = "windows", target_os = "macos")
+        ))]
+        crate::alloc_trace::dump_summary();
     }
 
     /// Wakes the window `due` from now to look at the background tabs again, unless an earlier
@@ -573,22 +766,37 @@ impl BrowserWindow {
         self.next_tab_id += 1;
         let vp = self.current_viewport(window);
         let wake_tx = self.wake_tx.clone();
-        let session = Rc::new(RefCell::new(TabSession::new_with_activation(
-            TabInit {
-                id,
-                url,
-                viewport: (vp.0, vp.1, self.scale),
-                dark: self.dark,
-                visible: activate,
-                measurer: Arc::clone(&self.measurer),
-                cookies: self.cookies.clone(),
-                remote_fonts: true,
-                wake: Arc::new(move || {
-                    let _ = wake_tx.try_send(());
-                }),
-            },
-            activate && user_activated,
-        )));
+        // When opening background tabs beyond `discard.live` or duplicating an already-open URL
+        // (e.g. opening multiple copies of the same heavy video page), create a lightweight
+        // discarded placeholder that loads on demand when the user selects it.
+        let defer_background = !activate && {
+            let live_hidden = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i != self.active && !t.session.borrow().is_discarded())
+                .count();
+            let duplicate_url = self.tabs.iter().any(|t| t.session.borrow().url() == url);
+            live_hidden >= self.discard.live || duplicate_url
+        };
+        let init = TabInit {
+            id,
+            url,
+            viewport: (vp.0, vp.1, self.scale),
+            dark: self.dark,
+            visible: activate,
+            measurer: Arc::clone(&self.measurer),
+            cookies: self.cookies.clone(),
+            remote_fonts: true,
+            wake: Arc::new(move || {
+                let _ = wake_tx.try_send(());
+            }),
+        };
+        let session = Rc::new(RefCell::new(if defer_background {
+            TabSession::new_discarded(init)
+        } else {
+            TabSession::new_with_activation(init, activate && user_activated)
+        }));
         let hover_url = Rc::new(RefCell::new(String::new()));
         let jobs = Rc::new(Cell::new(0u64));
         let view = self.make_dom_view(Rc::clone(&session), Rc::clone(&hover_url), jobs, cx);
@@ -707,11 +915,35 @@ impl BrowserWindow {
         self.mark_tab_hidden(self.active, cx);
         self.active = index;
         let url = self.show_tab(self.active, window, cx);
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.view.update(cx, |v, _| v.trim_idle_caches(window));
+        }
         self.url_editor.reset_to(&url);
         self.focus_active_page(window, cx);
         self.sync_window_meta(window);
         self.schedule_frame_if_needed(self.active, window, cx);
+        // Enforce `MAX_LIVE_HIDDEN_TABS` immediately on tab switch so rapidly flipping across
+        // 10+ tabs never lets excess hidden isolates pile up for `DISCARD_GRACE`.
+        self.discard_background_tabs(window, cx);
         cx.notify();
+    }
+
+    /// Schedules delayed allocator purges after retiring a tab isolate so abandoned mimalloc
+    /// segments from the exiting isolate and its media/GPU worker threads return promptly to the OS.
+    fn schedule_deferred_purge(&self, cx: &mut Context<Self>) {
+        for delay in [DEFERRED_PURGE_DELAY, Duration::from_millis(1200)] {
+            let flag = Arc::clone(&self.pending_allocator_purge);
+            let wake = self.wake_tx.clone();
+            let timer = cx.background_executor().timer(delay);
+            cx.background_executor()
+                .spawn(async move {
+                    timer.await;
+                    verve_page::allocator::purge();
+                    flag.store(true, Ordering::Release);
+                    let _ = wake.try_send(());
+                })
+                .detach();
+        }
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -722,21 +954,35 @@ impl BrowserWindow {
             self.sync_fullscreen(false, window, cx);
         }
         let closing = self.tabs.remove(index);
+        let (closed_id, closed_url) = {
+            let s = closing.session.borrow();
+            (s.id(), s.url().to_owned())
+        };
         closing.session.borrow_mut().close();
         closing.view.update(cx, |v, _| v.release_surface(window));
         drop(closing);
         verve_page::allocator::purge();
+        crate::diag::emit_lifecycle(
+            closed_id,
+            &closed_url,
+            "tab_closed",
+            "tab closed and isolate retired",
+        );
         if self.tabs.is_empty() {
             window.remove_window();
             cx.quit();
             return;
         }
+        self.schedule_deferred_purge(cx);
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if index < self.active {
             self.active -= 1;
         }
         let url = self.show_tab(self.active, window, cx);
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.view.update(cx, |v, _| v.trim_idle_caches(window));
+        }
         self.url_editor.reset_to(&url);
         self.focus_active_page(window, cx);
         self.sync_window_meta(window);
@@ -767,6 +1013,7 @@ impl BrowserWindow {
         self.url_editor.reset_to(&target);
         self.focus_active_page(window, cx);
         self.sync_window_meta(window);
+        self.schedule_deferred_purge(cx);
         cx.notify();
     }
 
@@ -792,6 +1039,7 @@ impl BrowserWindow {
             }
             self.url_editor.reset_to(&url);
             self.sync_window_meta(window);
+            self.schedule_deferred_purge(cx);
             cx.notify();
         }
     }
@@ -818,6 +1066,7 @@ impl BrowserWindow {
             }
             self.url_editor.reset_to(&url);
             self.sync_window_meta(window);
+            self.schedule_deferred_purge(cx);
             cx.notify();
         }
     }
@@ -846,6 +1095,7 @@ impl BrowserWindow {
             if self.dom_fullscreen {
                 self.sync_fullscreen(false, window, cx);
             }
+            self.schedule_deferred_purge(cx);
         }
         self.sync_window_meta(window);
         cx.notify();
@@ -1225,6 +1475,16 @@ impl Render for BrowserWindow {
                 .child(render_loading_bar(loading));
         }
         root.child(content)
+    }
+}
+
+impl Drop for BrowserWindow {
+    fn drop(&mut self) {
+        crate::ctl::cleanup();
+        for tab in self.tabs.drain(..) {
+            tab.session.borrow_mut().close();
+        }
+        verve_page::allocator::purge();
     }
 }
 

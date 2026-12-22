@@ -43,7 +43,13 @@
 //! must come from a writer the embedder trusts, as it trusts the source text itself; an embedder
 //! that keeps them on disk must authenticate them (Verve signs them with a key of its own).
 
-use std::{cell::OnceCell, ops::Deref, path::Path, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Deref,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+};
 
 use boa_ast::{
     LinearPosition, LinearSpan, Position, Span,
@@ -588,7 +594,15 @@ impl<'a> Writer<'a> {
 
     fn write_code(&mut self, out: &mut Vec<u8>, code: &CodeBlock) -> Option<()> {
         // Stub header first so `CachedModule::stub` only reads the leading bytes.
-        write_u32(out, u32::from(code.flags.get().bits()));
+        write_u32(
+            out,
+            u32::from(
+                code.flags
+                    .get()
+                    .difference(CodeBlockFlags::TRANSIENT_RUNTIME)
+                    .bits(),
+            ),
+        );
         write_u32(out, code.length);
         write_u32(out, code.parameter_length);
         write_u8(
@@ -1337,8 +1351,9 @@ pub struct CachedModule {
     strings_sec: Section,
     scopes_sec: Section,
     codes_sec: Section,
-    strings: Box<[OnceCell<JsString>]>,
-    scopes: Box<[OnceCell<Scope>]>,
+    strings: RefCell<FxHashMap<u32, JsString>>,
+    scopes: RefCell<FxHashMap<u32, Scope>>,
+    last_trim_epoch: Cell<u64>,
     global: Scope,
     /// Number of bindings in `global` right after this module/script was loaded
     /// (including `pending_lexicals`).
@@ -1361,15 +1376,46 @@ impl std::fmt::Debug for CachedModule {
 }
 
 impl CachedModule {
+    /// Returns `(ptr, owned_heap_bytes, shared_mmap_bytes, cached_entries)` for telemetry.
+    pub(crate) fn memory_info(&self) -> (usize, usize, usize, usize) {
+        let ptr = std::ptr::from_ref(self).addr();
+        let (owned, shared) = match &self.bytes.inner {
+            CodeCacheBufferInner::Owned(b) => (b.len(), 0),
+            CodeCacheBufferInner::Shared { range, .. } => (0, range.len()),
+        };
+        let entries = self.strings.try_borrow().map_or(0, |s| s.len())
+            + self.scopes.try_borrow().map_or(0, |s| s.len());
+        (ptr, owned, shared, entries)
+    }
+
+    /// Clears cached decoded `JsString` and `Scope` maps once per GC epoch and shrinks their
+    /// backing tables back to zero so idle modules retain zero heap overhead beyond the mmap view.
+    pub(crate) fn trim_caches(&self, epoch: u64) {
+        if epoch != 0 && self.last_trim_epoch.get() == epoch {
+            return;
+        }
+        self.last_trim_epoch.set(epoch);
+        if let Ok(mut strings) = self.strings.try_borrow_mut() {
+            strings.clear();
+            strings.shrink_to_fit();
+        }
+        if let Ok(mut scopes) = self.scopes.try_borrow_mut() {
+            scopes.clear();
+            scopes.shrink_to_fit();
+        }
+    }
+
     fn string(&self, id: u32) -> Read<JsString> {
         let index = id as usize;
-        let cell = self.strings.get(index).ok_or("no such string")?;
-        if let Some(string) = cell.get() {
+        if index >= self.strings_sec.count {
+            return Err("no such string");
+        }
+        if let Some(string) = self.strings.borrow().get(&id) {
             return Ok(string.clone());
         }
         let slice = self.strings_sec.item(&self.bytes, index)?;
         let string = decode_string_record(slice)?;
-        drop(cell.set(string.clone()));
+        self.strings.borrow_mut().insert(id, string.clone());
         Ok(string)
     }
 
@@ -1377,20 +1423,20 @@ impl CachedModule {
         if id == 0 {
             return Ok(self.global.clone());
         }
-        let target_idx = (id - 1) as usize;
-        let cell = self.scopes.get(target_idx).ok_or("no such scope")?;
-        if let Some(scope) = cell.get() {
+        if (id as usize) > self.scopes_sec.count {
+            return Err("no such scope");
+        }
+        if let Some(scope) = self.scopes.borrow().get(&id) {
             return Ok(scope.clone());
         }
         // Iteratively collect unmaterialized ancestors. Strict `outer_id < cur_id` guarantees acyclicity.
         let mut chain = Vec::new();
         let mut cur_id = id;
         while cur_id != 0 {
-            let cur_idx = (cur_id - 1) as usize;
-            let cur_cell = self.scopes.get(cur_idx).ok_or("no such scope")?;
-            if cur_cell.get().is_some() {
+            if self.scopes.borrow().contains_key(&cur_id) {
                 break;
             }
+            let cur_idx = (cur_id - 1) as usize;
             let slice = self.scopes_sec.item(&self.bytes, cur_idx)?;
             let mut reader = Reader {
                 bytes: slice,
@@ -1400,15 +1446,16 @@ impl CachedModule {
             if outer_id >= cur_id {
                 return Err("scope inside one not read yet");
             }
-            chain.push((cur_idx, outer_id, slice, reader.pos));
+            chain.push((cur_id, outer_id, slice, reader.pos));
             cur_id = outer_id;
         }
-        for (cur_idx, outer_id, slice, body_pos) in chain.into_iter().rev() {
+        for (cur_id, outer_id, slice, body_pos) in chain.into_iter().rev() {
             let outer = if outer_id == 0 {
                 self.global.clone()
             } else {
-                self.scopes[(outer_id - 1) as usize]
-                    .get()
+                self.scopes
+                    .borrow()
+                    .get(&outer_id)
                     .cloned()
                     .ok_or("no such scope")?
             };
@@ -1420,10 +1467,11 @@ impl CachedModule {
             if reader.remaining() != 0 {
                 return Err("bytes after scope");
             }
-            drop(self.scopes[cur_idx].set(scope));
+            self.scopes.borrow_mut().insert(cur_id, scope);
         }
-        self.scopes[target_idx]
-            .get()
+        self.scopes
+            .borrow()
+            .get(&id)
             .cloned()
             .ok_or("no such scope")
     }
@@ -1492,7 +1540,7 @@ impl CachedModule {
             });
         }
         Ok(CodeBlock {
-            flags: std::cell::Cell::new(raw.stub.flags),
+            flags: Cell::new(raw.stub.flags),
             length: raw.stub.length,
             parameter_length: raw.stub.parameter_length,
             register_count: raw.register_count,
@@ -1525,8 +1573,9 @@ impl CachedModule {
             traced: std::cell::Cell::new(false),
             lazy: None,
             sfi: crate::heap::HeapOptCell::none(),
+            cached_stub: crate::heap::HeapOptCell::none(),
             feedback_metadata: raw.feedback_metadata,
-            osr_rejected_pcs: std::cell::Cell::new([0; 4]),
+            osr_rejected_pcs: Cell::new([0; 4]),
         })
     }
 }
@@ -1672,22 +1721,21 @@ struct CachedBuild<'a> {
 }
 
 fn make_cached(build: CachedBuild<'_>) -> Rc<CachedModule> {
-    let strings = vec![OnceCell::new(); build.strings_sec.count].into_boxed_slice();
-    let scopes = match build.preloaded_scopes {
-        Some(loaded) => loaded
-            .into_iter()
-            .map(OnceCell::from)
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-        None => vec![OnceCell::new(); build.scopes_sec.count].into_boxed_slice(),
-    };
+    let mut scopes_map = FxHashMap::default();
+    if let Some(loaded) = build.preloaded_scopes {
+        scopes_map.reserve(loaded.len());
+        for (idx, scope) in loaded.into_iter().enumerate() {
+            scopes_map.insert((idx + 1) as u32, scope);
+        }
+    }
     Rc::new(CachedModule {
         bytes: build.bytes.into_buffer(),
         strings_sec: build.strings_sec,
         scopes_sec: build.scopes_sec,
         codes_sec: build.codes_sec,
-        strings,
-        scopes,
+        strings: RefCell::new(FxHashMap::default()),
+        scopes: RefCell::new(scopes_map),
+        last_trim_epoch: Cell::new(0),
         global: build.global,
         global_bindings_at_load: build.global_bindings_at_load,
         pending_lexicals: build.pending_lexicals.into_boxed_slice(),

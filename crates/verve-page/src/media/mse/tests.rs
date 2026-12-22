@@ -614,3 +614,54 @@ fn audio_track_waits_for_underrunning_video_and_resumes_after_append() {
     assert!(session.streams_snapshot().is_empty());
     assert!(!session.has_playable_buffer());
 }
+
+#[test]
+fn set_playback_time_evicts_old_played_gops_while_protecting_cursor() {
+    let session = MseSession::new(2);
+    session.add_source_buffer(1, "video/mp4");
+    let v_init = video_init_segment(1, 1_000, 640, 360, 20_000);
+    session
+        .append_buffer(1, AppendMode::Segments, 0., 0., f64::INFINITY, &v_init)
+        .expect("v init");
+
+    let payload = vec![0u8, 0, 0, 12, 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    // 追加 12 个 1 秒独立关键帧 GOP ([0..1s] .. [11..12s])。
+    for sec in 0..12u64 {
+        let seg = media_segment(
+            sec as u32 + 1,
+            1,
+            sec * 1_000,
+            &[TestSample {
+                duration: 1_000,
+                is_keyframe: true,
+                cto: 0,
+                data: &payload,
+            }],
+        );
+        session
+            .append_buffer(1, AppendMode::Segments, 0., 0., f64::INFINITY, &seg)
+            .expect("append gop");
+    }
+    let before_bytes = session.total_buffered_bytes();
+    assert!(before_bytes > 0);
+
+    let v_sid = session.streams_snapshot()[0].stream_id;
+    // 将读游标消费推进到 10s 处，再推进播放时钟到 11s（8s 保留窗口截断线 = 3s）。
+    for _ in 0..11 {
+        assert!(matches!(
+            session.pull_sample(v_sid),
+            SamplePull::Sample { .. }
+        ));
+    }
+    session.set_playback_time(11.0);
+    let after_bytes = session.total_buffered_bytes();
+    assert!(
+        after_bytes < before_bytes,
+        "played GOPs older than 8s retention window must be evicted ({after_bytes} vs {before_bytes})"
+    );
+    // 游标之后的最后 1 帧 (pts=11s) 必须完整保留且可继续拉取。
+    match session.pull_sample(v_sid) {
+        SamplePull::Sample { sample, .. } => assert_eq!(sample.pts_100ns, 11 * HNS_PER_SEC),
+        other => panic!("expected final sample after eviction, got {other:?}"),
+    }
+}

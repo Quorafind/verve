@@ -1355,6 +1355,7 @@ pub fn enter_ordinary_function(
 
     // `push_frame` has set the return value to `undefined`.
     context.vm.push_frame(frame);
+    context.vm.frame().code_block.mark_executed();
     attach_function_feedback(function_object, context);
 
     let lexical_this_mode = context.vm.frame().code_block.this_mode == ThisMode::Lexical;
@@ -1725,6 +1726,7 @@ fn function_construct(
     }
 
     context.vm.push_frame(frame);
+    context.vm.frame().code_block.mark_executed();
     attach_function_feedback(this_function_object, context.context());
 
     push_construct_scopes(this_function_object, &new_target, this.as_ref(), context)?;

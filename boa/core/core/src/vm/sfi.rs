@@ -316,6 +316,22 @@ impl SharedFunctionInfo {
         sfi.expected_properties.set(compiled.expected_properties);
         live_sfi
     }
+
+    /// Resets `sfi_cell` back to its lazy mmap code-cache stub when bytecode flushing evicts
+    /// an idle compiled [`CodeBlock`], detaching feedback metadata and any compiled code.
+    #[inline]
+    pub fn reset_to_lazy_stub(sfi_cell: CellPtr, stub_cell: CellPtr) {
+        Self::set_bytecode(sfi_cell, stub_cell);
+        let sfi = Self::from_cell(sfi_cell);
+        sfi.feedback_metadata.set(RawValue::NULL);
+        sfi.baseline_code.set(RawValue::NULL);
+        sfi.tier.set(TierState::Interpreted);
+        sfi.flags.set(
+            sfi.flags.get().difference(
+                SfiFlags::JIT_USED_RECENTLY | SfiFlags::JIT_AGE_OLD | SfiFlags::JIT_BUDGET_DEFERRED,
+            ) | SfiFlags::IS_LAZY,
+        );
+    }
 }
 
 /// Derives the [`FunctionKind`] classification for `code`.

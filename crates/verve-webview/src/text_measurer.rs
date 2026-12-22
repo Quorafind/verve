@@ -27,7 +27,7 @@ use verve_layout::{
 use crate::font_name;
 
 /// How many bytes of text and glyphs the kept runs hold before the cache starts over.
-const RUNS_BUDGET: usize = 8 << 20;
+const RUNS_BUDGET: usize = 4 << 20;
 /// How many font sizes are kept measured before the cache starts over.
 const KEPT_METRICS: usize = 8192;
 
@@ -496,7 +496,8 @@ impl GpuiMeasurer {
         let own = format!("verve-face-{hash:016x}");
         let (family, alone, batch) = match font_name::renamed(bytes, &own) {
             Some(renamed) => {
-                let batch = Self::add_fonts_scoped(system, &self.core.generation, inner, renamed)?;
+                let batch =
+                    Self::add_fonts_scoped(system, &self.core.generation, inner, renamed, true)?;
                 let family = if inner.is_installed_in_gpui(system, &own) {
                     own
                 } else {
@@ -519,8 +520,13 @@ impl GpuiMeasurer {
                 if names.is_empty() {
                     return None;
                 }
-                let batch =
-                    Self::add_fonts_scoped(system, &self.core.generation, inner, bytes.to_vec())?;
+                let batch = Self::add_fonts_scoped(
+                    system,
+                    &self.core.generation,
+                    inner,
+                    bytes.to_vec(),
+                    false,
+                )?;
                 let Some(found) = names
                     .into_iter()
                     .find(|name| inner.is_installed_in_gpui(system, name))
@@ -555,9 +561,10 @@ impl GpuiMeasurer {
         generation: &AtomicU64,
         inner: &mut Inner,
         bytes: Vec<u8>,
+        isolated_family: bool,
     ) -> Option<CustomFontBatch> {
         let batch = system.add_fonts_scoped(vec![Cow::Owned(bytes)]).ok()?;
-        Self::on_system_fonts_changed(generation, inner);
+        Self::on_system_fonts_changed(generation, inner, isolated_family);
         Some(batch)
     }
 
@@ -569,19 +576,22 @@ impl GpuiMeasurer {
         bytes: Vec<u8>,
     ) -> Option<()> {
         system.add_fonts(vec![Cow::Owned(bytes)]).ok()?;
-        Self::on_system_fonts_changed(generation, inner);
+        Self::on_system_fonts_changed(generation, inner, false);
         Some(())
     }
 
-    fn on_system_fonts_changed(generation: &AtomicU64, inner: &mut Inner) {
-        // Names that did not resolve may now, and what resolved to a fallback may not.
-        // Already-installed system families remain installed; only drop negative probes.
+    fn on_system_fonts_changed(generation: &AtomicU64, inner: &mut Inner, isolated_family: bool) {
+        // Page-scoped fonts renamed to unique `verve-face-<hash>` families cannot shadow any
+        // existing system or page font stack, so keep shared resolved font caches intact to avoid
+        // duplicating `inner.fonts` entries across repeated opens of the same site.
         generation.fetch_add(1, Ordering::Release);
-        inner.installed.retain(|_, &mut known| known);
         inner.missing_font = None;
-        inner.resolved.clear();
-        inner.metrics.clear();
-        inner.metrics_order.clear();
+        if !isolated_family {
+            inner.installed.retain(|_, &mut known| known);
+            inner.resolved.clear();
+            inner.metrics.clear();
+            inner.metrics_order.clear();
+        }
     }
 
     /// Decrements the reference count for a scoped custom font `hash`, unloading its batch from
@@ -626,7 +636,6 @@ impl GpuiMeasurer {
                 .retain(|name, _| name != &own && !name.starts_with(&prefix));
         }
         inner.missing_font = None;
-        inner.resolved.clear();
         evict_unloaded_font_caches(inner, family, &removed_ids);
         // Evict previous- and current-frame entries in `WindowTextSystem`'s line cache.
         inner.shaper.finish_frame();
@@ -1161,6 +1170,12 @@ fn evict_unloaded_font_caches(inner: &mut Inner, family: &str, removed_ids: &[Fo
         })
         .collect();
 
+    inner.resolved.retain(|stack, key| {
+        !dead_keys.contains(key)
+            && !stack
+                .iter()
+                .any(|cand| cand.family.eq_ignore_ascii_case(family))
+    });
     if !dead_keys.is_empty() {
         inner.fonts.retain(|key, _| !dead_keys.contains(key));
         inner.metrics.retain(|(key, _), _| !dead_keys.contains(key));
