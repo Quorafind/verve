@@ -162,6 +162,14 @@ impl<R: ReadChar> Cursor<R> {
         }
     }
 
+    /// Peeks a single ASCII byte at `offset` bytes ahead without populating `self.peeked`,
+    /// preserving the zero-copy UTF-8 fast path for subsequent tokens.
+    #[inline]
+    pub(super) fn peek_ascii_byte(&self, offset: usize) -> Option<u8> {
+        let b = *self.peek_ascii_slice()?.get(offset)?;
+        (b < 128).then_some(b)
+    }
+
     /// Advances `n` pure-ASCII single-line bytes (containing no `\r`, `\n`, or non-ASCII bytes).
     #[inline]
     pub(super) fn advance_ascii_same_line(&mut self, n: usize) {
@@ -172,6 +180,68 @@ impl<R: ReadChar> Cursor<R> {
         #[allow(clippy::cast_possible_truncation)]
         let col = self.pos.column_number() + n as u32;
         self.pos = Position::new(line, col);
+    }
+
+    /// Advances a single ASCII `\n` line terminator on the UTF-8 fast path.
+    #[inline]
+    pub(super) fn advance_ascii_lf(&mut self) {
+        debug_assert!(!self.collect_source && self.peeked[0].is_none());
+        self.iter.advance_utf8_bytes(1);
+        self.linear_pos += 1;
+        self.next_line();
+    }
+
+    /// Fast zero-allocation UTF-8 string skip (including multi-byte non-ASCII characters such as
+    /// CJK text) when no escapes or line terminators appear before the closing `quote`. Used by
+    /// the pre-parser once past directive prologues to avoid allocating/interning discarded strings.
+    #[inline]
+    pub(super) fn skip_utf8_string_no_escape(&mut self, quote: u8) -> bool {
+        let Some(rest) = self.peek_ascii_slice() else {
+            return false;
+        };
+        let mut i = 0;
+        let mut utf16_units = 0usize;
+        let mut cols = 0u32;
+        while i < rest.len() {
+            let b = rest[i];
+            if b < 128 {
+                if b == quote {
+                    self.iter.advance_utf8_bytes(i + 1);
+                    self.linear_pos += utf16_units + 1;
+                    let line = self.pos.line_number();
+                    self.pos = Position::new(line, self.pos.column_number() + cols + 1);
+                    return true;
+                }
+                if b == b'\\' || b == b'\n' || b == b'\r' {
+                    return false;
+                }
+                i += 1;
+                utf16_units += 1;
+                cols += 1;
+            } else {
+                // Decode UTF-8 scalar length from leading byte; reject U+2028/U+2029 (E2 80 A8/A9).
+                let width = if b < 0xE0 {
+                    2
+                } else if b < 0xF0 {
+                    if b == 0xE2
+                        && rest.get(i + 1) == Some(&0x80)
+                        && matches!(rest.get(i + 2), Some(0xA8 | 0xA9))
+                    {
+                        return false;
+                    }
+                    3
+                } else {
+                    4
+                };
+                if i + width > rest.len() {
+                    return false;
+                }
+                i += width;
+                utf16_units += if width == 4 { 2 } else { 1 };
+                cols += 1;
+            }
+        }
+        false
     }
 
     /// Skips any contiguous ASCII horizontal whitespace (` `, `\t`, `\x0B`, `\x0C`).

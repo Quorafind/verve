@@ -512,9 +512,11 @@ fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextMea
         let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
             continue;
         };
-        let mut style = current;
+        let mut style = current.clone();
         style.size.width = length(target);
-        changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+        if style != current {
+            changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+        }
     }
     changed
 }
@@ -527,7 +529,7 @@ fn measure_intrinsic_width(
 ) -> Option<f32> {
     let kind = tree.boxes[index].props.intrinsic_width?;
     let taffy_node = tree.boxes[index].taffy;
-    let current = tree.taffy.style(taffy_node).ok()?.clone();
+    let current = tree.style_of(index)?.clone();
     let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
     let cb_w = tree.boxes[index]
         .parent()
@@ -650,19 +652,21 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextM
     if roots.is_empty() {
         return false;
     }
+    let mut changed = false;
     for root in roots {
         let taffy_node = tree.boxes[root].taffy;
         let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
             continue;
         };
+        let orig = tree.style_of(root).unwrap_or(&current);
         let cb_w = tree.boxes[root].parent().map_or(tree.viewport.0, |parent| {
             let [_, br, _, bl] = laid.border[parent];
             (laid.size[parent][0] - bl - br).max(0.)
         });
-        let left_in = resolve_lpa(&tree.taffy, current.inset.left, cb_w);
-        let right_in = resolve_lpa(&tree.taffy, current.inset.right, cb_w);
-        let margin_h = resolve_lpa(&tree.taffy, current.margin.left, cb_w)
-            + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
+        let left_in = resolve_lpa(&tree.taffy, orig.inset.left, cb_w);
+        let right_in = resolve_lpa(&tree.taffy, orig.inset.right, cb_w);
+        let margin_h = resolve_lpa(&tree.taffy, orig.margin.left, cb_w)
+            + resolve_lpa(&tree.taffy, orig.margin.right, cb_w);
         let avail = (cb_w - left_in - right_in - margin_h).max(0.);
 
         tree.layout_alone(root, taffy::AvailableSpace::MinContent, measurer);
@@ -689,11 +693,13 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextM
         } else {
             (fit - bl - br - pl - pr).max(0.)
         };
-        let mut style = current;
+        let mut style = current.clone();
         style.size.width = length(target);
-        let _ = tree.taffy.set_style(taffy_node, style);
+        if style != current {
+            changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+        }
     }
-    true
+    changed
 }
 
 /// Resolves `grid-template-columns: subgrid` / `grid-template-rows: subgrid` by slicing the

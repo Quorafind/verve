@@ -467,27 +467,7 @@ impl LayoutEngine {
                 Some(self.apply_paint_step(snapshot, key, patches, defer_paint))
             }
             Step::Holders(holders) => {
-                let Some(rereads) = reread(
-                    snapshot,
-                    &state.tree,
-                    &self.measurer,
-                    &self.fonts,
-                    &mut self.cache,
-                    &holders,
-                ) else {
-                    return self.try_subtree_fallback(snapshot, changes, key, defer_paint);
-                };
-                let _layout = trace::span("layout", "layout");
-                if !defer_paint
-                    && self
-                        .state
-                        .as_ref()
-                        .is_some_and(|s| s.pending_paint.is_some())
-                {
-                    let _ = self.ensure_display_list();
-                }
-                let state = self.state.take().expect("the state was just read");
-                Some(self.reread_blocks(snapshot, key, state, rereads, defer_paint))
+                self.run_holders_step(snapshot, changes, key, &holders, defer_paint)
             }
             Step::Patch {
                 looks,
@@ -513,6 +493,53 @@ impl LayoutEngine {
             }
             Step::Full => None,
         }
+    }
+
+    fn run_holders_step(
+        &mut self,
+        snapshot: &Snapshot,
+        changes: &Changes,
+        key: (u64, [u32; 2], u64),
+        holders: &[usize],
+        defer_paint: bool,
+    ) -> Option<bool> {
+        let state = self.state.as_ref()?;
+        if let Some(rereads) = reread(
+            snapshot,
+            &state.tree,
+            &self.measurer,
+            &self.fonts,
+            &mut self.cache,
+            holders,
+        ) {
+            let _layout = trace::span("layout", "layout");
+            if !defer_paint
+                && self
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.pending_paint.is_some())
+            {
+                let _ = self.ensure_display_list();
+            }
+            let state = self.state.take().expect("the state was just read");
+            return Some(self.reread_blocks(snapshot, key, state, rereads, defer_paint));
+        }
+        // A text-bearing block whose own box dimensions/margins changed (`height`, `width`, etc.)
+        // cannot use `edit_in_place` (`allow_restyle = false`), but can still patch its Taffy
+        // style in place via `Step::Patch` instead of rebuilding `BoxTree`.
+        if let Some(patch) = prepare_patch(
+            snapshot,
+            &state.tree,
+            &self.measurer,
+            &self.fonts,
+            &mut self.cache,
+            (&[], holders, &[]),
+        ) {
+            let _layout = trace::span("layout", "layout");
+            let state = self.state.take().expect("the state was just read");
+            return Some(self.apply_patch_step(snapshot, key, state, patch, defer_paint));
+        }
+        self.try_subtree_fallback(snapshot, changes, key, defer_paint)
     }
 
     fn try_subtree_fallback(

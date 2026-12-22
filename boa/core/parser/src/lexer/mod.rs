@@ -67,9 +67,16 @@ trait Tokenizer<R> {
 pub struct Lexer<R> {
     cursor: Cursor<R>,
     goal_symbol: InputElement,
+    skip_string_intern: bool,
 }
 
 impl<R> Lexer<R> {
+    /// Sets whether string literals skip interning/decoding (for pre-parsing past directives).
+    #[inline]
+    pub(crate) fn set_skip_string_intern(&mut self, skip: bool) {
+        self.skip_string_intern = skip;
+    }
+
     /// Sets the goal symbol for the lexer.
     pub(crate) fn set_goal(&mut self, elm: InputElement) {
         self.goal_symbol = elm;
@@ -108,6 +115,7 @@ impl<R> Lexer<R> {
         Self {
             cursor: Cursor::new(reader),
             goal_symbol: InputElement::default(),
+            skip_string_intern: false,
         }
     }
 
@@ -123,6 +131,7 @@ impl<R> Lexer<R> {
         Self {
             cursor: Cursor::new_at(reader, pos, linear_pos),
             goal_symbol: InputElement::default(),
+            skip_string_intern: false,
         }
     }
 
@@ -247,6 +256,214 @@ impl<R> Lexer<R> {
     {
         if self.get_goal() != InputElement::HashbangOrRegExp {
             self.cursor.skip_ascii_whitespace();
+            // Zero-overhead ASCII fast path for UTF-8 slice inputs (covers >99% of JS tokens
+            // without going through `next_char()` lookahead rotation / UTF-8 decoding).
+            if let Some(rest) = self.cursor.peek_ascii_slice() {
+                let Some(&b0) = rest.first() else {
+                    return Ok(None);
+                };
+                if b0 < 128 && !matches!(b0, b' ' | b'\t' | 0x0B | 0x0C) {
+                    let start = self.cursor.pos_group();
+                    let simple_punc = match b0 {
+                        b';' => Some(Punctuator::Semicolon),
+                        b':' => Some(Punctuator::Colon),
+                        b'(' => Some(Punctuator::OpenParen),
+                        b')' => Some(Punctuator::CloseParen),
+                        b',' => Some(Punctuator::Comma),
+                        b'{' => Some(Punctuator::OpenBlock),
+                        b'}' => Some(Punctuator::CloseBlock),
+                        b'[' => Some(Punctuator::OpenBracket),
+                        b']' => Some(Punctuator::CloseBracket),
+                        b'~' => Some(Punctuator::Neg),
+                        _ => None,
+                    };
+                    if let Some(punc) = simple_punc {
+                        self.cursor.advance_ascii_same_line(1);
+                        return Ok(Some(Token::new_by_position_group(
+                            punc.into(),
+                            start,
+                            self.cursor.pos_group(),
+                        )));
+                    }
+                    match b0 {
+                        b'\n' => {
+                            self.cursor.advance_ascii_lf();
+                            return Ok(Some(Token::new_by_position_group(
+                                TokenKind::LineTerminator,
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
+                            self.cursor.advance_ascii_same_line(1);
+                            return Ok(Some(Identifier::new(char::from(b0)).lex(
+                                &mut self.cursor,
+                                start,
+                                interner,
+                            )?));
+                        }
+                        b'"' | b'\'' => {
+                            self.cursor.advance_ascii_same_line(1);
+                            return Ok(Some(StringLiteral::new(char::from(b0)).lex_with_intern(
+                                &mut self.cursor,
+                                start,
+                                interner,
+                                self.skip_string_intern,
+                            )?));
+                        }
+                        b'0'..=b'9' => {
+                            self.cursor.advance_ascii_same_line(1);
+                            return Ok(Some(NumberLiteral::new(b0).lex(
+                                &mut self.cursor,
+                                start,
+                                interner,
+                            )?));
+                        }
+                        b'.' => {
+                            let b1 = rest.get(1).copied();
+                            if !matches!(b1, Some(b'.' | b'0'..=b'9')) {
+                                self.cursor.advance_ascii_same_line(1);
+                                return Ok(Some(Token::new_by_position_group(
+                                    Punctuator::Dot.into(),
+                                    start,
+                                    self.cursor.pos_group(),
+                                )));
+                            }
+                        }
+                        b'=' => {
+                            let (punc, len) = match (rest.get(1), rest.get(2)) {
+                                (Some(b'='), Some(b'=')) => (Punctuator::StrictEq, 3),
+                                (Some(b'='), _) => (Punctuator::Eq, 2),
+                                (Some(b'>'), _) => (Punctuator::Arrow, 2),
+                                _ => (Punctuator::Assign, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'!' => {
+                            let (punc, len) = match (rest.get(1), rest.get(2)) {
+                                (Some(b'='), Some(b'=')) => (Punctuator::StrictNotEq, 3),
+                                (Some(b'='), _) => (Punctuator::NotEq, 2),
+                                _ => (Punctuator::Not, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'&' => {
+                            let (punc, len) = match (rest.get(1), rest.get(2)) {
+                                (Some(b'&'), Some(b'=')) => (Punctuator::AssignBoolAnd, 3),
+                                (Some(b'&'), _) => (Punctuator::BoolAnd, 2),
+                                (Some(b'='), _) => (Punctuator::AssignAnd, 2),
+                                _ => (Punctuator::And, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'|' => {
+                            let (punc, len) = match (rest.get(1), rest.get(2)) {
+                                (Some(b'|'), Some(b'=')) => (Punctuator::AssignBoolOr, 3),
+                                (Some(b'|'), _) => (Punctuator::BoolOr, 2),
+                                (Some(b'='), _) => (Punctuator::AssignOr, 2),
+                                _ => (Punctuator::Or, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'+' => {
+                            let (punc, len) = match rest.get(1) {
+                                Some(b'+') => (Punctuator::Inc, 2),
+                                Some(b'=') => (Punctuator::AssignAdd, 2),
+                                _ => (Punctuator::Add, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'-' => {
+                            let (punc, len) = match rest.get(1) {
+                                Some(b'-') => (Punctuator::Dec, 2),
+                                Some(b'=') => (Punctuator::AssignSub, 2),
+                                _ => (Punctuator::Sub, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'?' => {
+                            let (punc, len) = match (rest.get(1), rest.get(2)) {
+                                (Some(b'?'), Some(b'=')) => (Punctuator::AssignCoalesce, 3),
+                                (Some(b'?'), _) => (Punctuator::Coalesce, 2),
+                                (Some(b'.'), Some(b2)) if !b2.is_ascii_digit() => {
+                                    (Punctuator::Optional, 2)
+                                }
+                                (Some(b'.'), None) => (Punctuator::Optional, 2),
+                                _ => (Punctuator::Question, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'<' if rest.get(1) != Some(&b'!') => {
+                            let (punc, len) = match (rest.get(1), rest.get(2)) {
+                                (Some(b'='), _) => (Punctuator::LessThanOrEq, 2),
+                                (Some(b'<'), Some(b'=')) => (Punctuator::AssignLeftSh, 3),
+                                (Some(b'<'), _) => (Punctuator::LeftSh, 2),
+                                _ => (Punctuator::LessThan, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        b'>' => {
+                            let (punc, len) = match (rest.get(1), rest.get(2), rest.get(3)) {
+                                (Some(b'='), _, _) => (Punctuator::GreaterThanOrEq, 2),
+                                (Some(b'>'), Some(b'>'), Some(b'=')) => {
+                                    (Punctuator::AssignURightSh, 4)
+                                }
+                                (Some(b'>'), Some(b'>'), _) => (Punctuator::URightSh, 3),
+                                (Some(b'>'), Some(b'='), _) => (Punctuator::AssignRightSh, 3),
+                                (Some(b'>'), _, _) => (Punctuator::RightSh, 2),
+                                _ => (Punctuator::GreaterThan, 1),
+                            };
+                            self.cursor.advance_ascii_same_line(len);
+                            return Ok(Some(Token::new_by_position_group(
+                                punc.into(),
+                                start,
+                                self.cursor.pos_group(),
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         let mut start = self.cursor.pos_group();
@@ -286,7 +503,12 @@ impl<R> Lexer<R> {
                     start,
                     self.cursor.pos_group(),
                 )),
-                '"' | '\'' => StringLiteral::new(c).lex(&mut self.cursor, start, interner),
+                '"' | '\'' => StringLiteral::new(c).lex_with_intern(
+                    &mut self.cursor,
+                    start,
+                    interner,
+                    self.skip_string_intern,
+                ),
                 '`' => TemplateLiteral.lex(&mut self.cursor, start, interner),
                 ';' => Ok(Token::new_by_position_group(
                     Punctuator::Semicolon.into(),

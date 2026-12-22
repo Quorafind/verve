@@ -145,26 +145,28 @@ fn exec_region_limits_and_errors() {
     assert_eq!(live.total_bytes(), 0);
     assert_eq!(live.regions(), 0);
 
-    // First mapping succeeds and consumes 1 page.
-    let r1 = ExecRegion::new(&[0xC3], &live, None).unwrap();
-    assert_eq!(r1.code_len(), 1);
+    // First mapping succeeds and consumes 1 page (clamped from slab default to `max_live_bytes`).
+    let half_page = vec![0x90u8; page / 2 + 16];
+    let r1 = ExecRegion::new(&half_page, &live, None).unwrap();
+    assert_eq!(r1.code_len(), half_page.len());
     assert_eq!(live.live_bytes(), page);
     assert_eq!(live.total_bytes(), page);
     assert_eq!(live.regions(), 1);
 
-    // Second concurrent mapping exceeds `max_live_bytes`.
+    // Second concurrent mapping that does not fit in the remaining half-page exceeds `max_live_bytes`.
     assert_eq!(
-        ExecRegion::new(&[0xC3], &live, None).unwrap_err(),
+        ExecRegion::new(&half_page, &live, None).unwrap_err(),
         ExecError::LimitExceeded
     );
 
-    // Dropping `r1` restores live budget, allowing a second mapping within `max_total_bytes`.
+    // Dropping `r1` frees the empty slab and restores live budget, allowing another mapping within
+    // `max_total_bytes`.
     drop(r1);
     assert_eq!(live.live_bytes(), 0);
     assert_eq!(live.total_bytes(), page);
     assert_eq!(live.regions(), 0);
 
-    let r2 = ExecRegion::new(&[0xC3], &live, None).unwrap();
+    let r2 = ExecRegion::new(&half_page, &live, None).unwrap();
     assert_eq!(live.live_bytes(), page);
     assert_eq!(live.total_bytes(), page * 2);
     drop(r2);
@@ -173,9 +175,45 @@ fn exec_region_limits_and_errors() {
 
     // Third mapping exceeds cumulative `max_total_bytes`.
     assert_eq!(
-        ExecRegion::new(&[0xC3], &live, None).unwrap_err(),
+        ExecRegion::new(&half_page, &live, None).unwrap_err(),
         ExecError::LimitExceeded
     );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn slab_packing_shares_pages_and_reclaims_cleanly_x64() {
+    use crate::Assembler;
+    use crate::x64::{Gpr, X64};
+
+    let live = Rc::new(LiveCode::unlimited());
+    let mut regions = Vec::new();
+    for i in 0_u64..64 {
+        let mut asm = Assembler::<X64>::new();
+        asm.push_r(Gpr::Rbp);
+        asm.mov_rr(Gpr::Rbp, Gpr::Rsp);
+        asm.mov_ri64(Gpr::Rax, 1000 + i);
+        asm.pop_r(Gpr::Rbp);
+        asm.ret();
+        let code = asm.finish().unwrap();
+        let spec = UnwindSpec::for_fixed_prologue(0);
+        regions.push(ExecRegion::new(&code, &live, Some(spec)).unwrap());
+    }
+    // 64 tiny functions must pack into a single 64 KiB slab instead of 64 separate OS pages.
+    assert_eq!(live.regions(), 64);
+    assert_eq!(live.live_bytes(), 64 * 1024);
+
+    for (i, region) in regions.iter().enumerate() {
+        #[cfg(windows)]
+        assert!(region.has_unwind());
+        // SAFETY: `region` contains a valid C-ABI function `() -> u64`.
+        let func: extern "C" fn() -> u64 = unsafe { core::mem::transmute(region.as_ptr()) };
+        assert_eq!(func(), 1000 + i as u64);
+    }
+
+    drop(regions);
+    assert_eq!(live.regions(), 0);
+    assert_eq!(live.live_bytes(), 0);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -254,18 +292,23 @@ fn map_jit_icache_and_prologue_execution_a64() {
 fn set_limits_tightens_budget_after_construction() {
     let live = Rc::new(LiveCode::unlimited());
     let first = ExecRegion::new(&[0xC3], &live, None).unwrap();
-    let page = live.live_bytes();
-    assert!(page > 0);
+    let slab = live.live_bytes();
+    assert!(slab > 0);
+    // Tightening `max_live_bytes` below the already-mapped slab rejects further allocations
+    // until existing regions drop and release the slab.
+    let tighter = region::page::size();
+    assert!(tighter < slab);
     live.set_limits(CodeLimits {
-        max_live_bytes: page,
-        max_total_bytes: page * 4,
+        max_live_bytes: tighter,
+        max_total_bytes: slab + tighter * 2,
     });
     assert_eq!(
         ExecRegion::new(&[0xC3], &live, None).unwrap_err(),
         ExecError::LimitExceeded
     );
     drop(first);
+    assert_eq!(live.live_bytes(), 0);
     let second = ExecRegion::new(&[0xC3], &live, None).unwrap();
-    assert_eq!(live.live_bytes(), page);
+    assert_eq!(live.live_bytes(), tighter);
     drop(second);
 }

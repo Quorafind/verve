@@ -49,6 +49,9 @@ impl WindowsMediaBackend {
     ///（例如未安装 Media Feature Pack 的 Windows N/KN），返回 `None`。
     pub fn try_new() -> Option<Self> {
         let mf = MfLibrary::load()?;
+        // 后台异步预热进程级只读 `canPlayType` 探针线程（零阻塞），避免首次 `MediaSource.isTypeSupported`
+        // 同步等待 `MFStartup` + `IMFMediaEngine` 初始化（~15 ms）。
+        prewarm_can_play_probe(&mf);
         Some(Self {
             mf,
             bridge: Arc::new(SharedBridge::new()),
@@ -224,9 +227,64 @@ impl IMFMediaEngineNotify_Impl for NoopNotify_Impl {
     }
 }
 
+fn prewarm_can_play_probe(mf: &Arc<MfLibrary>) {
+    let _ = PROBE.get_or_init(|| spawn_probe_thread(Arc::clone(mf)));
+}
+
+/// 规范化 `canPlayType` / `MediaSource.isTypeSupported` 缓存键：
+/// - 统一小写并折叠 `codecs` 逗号后的多余空白；
+/// - 剥离 Windows `IMFMediaEngine::CanPlayType` 不敏感的纯分辨率/码率建议参数
+///   （`width`、`height`、`framerate`、`bitrate`、`channels`、`spatialrendering`），
+///   让播放器遍历多档清晰度时直接命中进程缓存，避免重复跨线程 COM 探测。
+fn normalize_probe_mime(mime: &str) -> String {
+    let mut parts = mime.split(';');
+    let Some(essence) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let mut out = essence.to_ascii_lowercase();
+    for raw_param in parts {
+        let param = raw_param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = param.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            if matches!(
+                key.as_str(),
+                "width" | "height" | "framerate" | "bitrate" | "channels" | "spatialrendering"
+            ) {
+                continue;
+            }
+            out.push_str("; ");
+            out.push_str(&key);
+            out.push('=');
+            if key == "codecs" {
+                let mut first = true;
+                for piece in v.trim().split(',') {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push_str(&piece.trim().to_ascii_lowercase());
+                }
+            } else {
+                out.push_str(&v.trim().to_ascii_lowercase());
+            }
+        } else {
+            out.push_str("; ");
+            out.push_str(&param.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 fn probe_can_play_type(mf: &Arc<MfLibrary>, mime: &str) -> CanPlay {
-    let key = mime.trim().to_ascii_lowercase();
-    if key.is_empty() || key.len() > MAX_PROBE_TYPE_LEN {
+    let raw = mime.trim();
+    if raw.is_empty() || raw.len() > MAX_PROBE_TYPE_LEN {
+        return CanPlay::No;
+    }
+    let key = normalize_probe_mime(raw);
+    if key.is_empty() {
         return CanPlay::No;
     }
     let Some(probe) = PROBE.get_or_init(|| spawn_probe_thread(Arc::clone(mf))) else {

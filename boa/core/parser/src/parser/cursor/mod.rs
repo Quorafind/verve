@@ -111,8 +111,14 @@ where
         self.buffered_lexer.module()
     }
 
+    #[inline]
     pub(super) fn set_goal(&mut self, elm: InputElement) {
         self.buffered_lexer.set_goal(elm);
+    }
+
+    #[inline]
+    pub(super) fn set_skip_string_intern(&mut self, skip: bool) {
+        self.buffered_lexer.set_skip_string_intern(skip);
     }
 
     /// Lexes the next tokens as a regex assuming that the starting '/' has already been consumed.
@@ -135,6 +141,7 @@ where
     }
 
     /// Advances the cursor and returns the next token.
+    #[inline]
     pub(super) fn next(&mut self, interner: &mut Interner) -> ParseResult<Option<Token>> {
         self.buffered_lexer.next(true, interner)
     }
@@ -144,6 +151,7 @@ where
     /// # Panics
     ///
     /// This function will panic if there is no further token in the cursor.
+    #[inline]
     #[track_caller]
     pub(super) fn advance(&mut self, interner: &mut Interner) {
         self.next(interner)
@@ -154,6 +162,7 @@ where
     /// This peeking **skips** line terminators.
     ///
     /// You can skip some tokens with the `skip_n` option.
+    #[inline]
     pub(super) fn peek(
         &mut self,
         skip_n: usize,
@@ -166,6 +175,7 @@ where
     /// This peeking **does not skips** line terminators.
     ///
     /// You can skip some tokens with the `skip_n` option.
+    #[inline]
     pub(super) fn peek_no_skip_line_term(
         &mut self,
         skip_n: usize,

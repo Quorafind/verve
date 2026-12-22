@@ -2,13 +2,121 @@
 //! Node's own wrapper is a classic script that declares nothing in the global scope, so it is
 //! kept between runs as a module's code is (`docs/startup.md`).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use boa_engine::{Context, JsResult, Module, Source, script::Script};
 
 use crate::code_cache::CodeCache;
 use crate::timing;
+
+/// How long deferred classic script serialization waits so eager code-cache compilation never
+/// stalls initial page load or first-paint script execution.
+const DEFER_SETTLE: Duration = Duration::from_millis(800);
+/// Maximum cumulative source bytes queued for deferred classic script serialization.
+const DEFER_SOURCE_CAP: usize = 16 * 1024 * 1024;
+
+/// A classic `<script>` queued for off-critical-path code-cache compilation once loading settles.
+struct DeferredClassic {
+    name: String,
+    source: String,
+    global: u64,
+}
+
+/// Queue of classic `<script>` sources deferred from synchronous eager code-cache compilation.
+#[derive(Default)]
+pub(crate) struct DeferredQueue {
+    items: VecDeque<DeferredClassic>,
+    bytes: usize,
+    since: Option<Instant>,
+}
+
+impl DeferredQueue {
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl CodeCache {
+    /// Defers eager code-cache compilation for a cold classic `<script>` until the page settles
+    /// or `flush_now` runs, avoiding ~200–350 ms of synchronous cold-load compilation stalls.
+    pub(crate) fn defer_classic(&self, name: &str, source: &str, global: u64) {
+        let mut state = self.state.borrow_mut();
+        if state.deferred.bytes.saturating_add(source.len()) > DEFER_SOURCE_CAP {
+            return;
+        }
+        state.deferred.bytes += source.len();
+        state.deferred.items.push_back(DeferredClassic {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            global,
+        });
+        state.deferred.since = Some(Instant::now());
+    }
+
+    /// Compiles and queues deferred classic scripts into `pending`. When `settled` is `false`,
+    /// waits until [`DEFER_SETTLE`] after the last script enqueue and encodes at most one script
+    /// per idle turn to avoid long main-thread stalls; when `settled` is `true`, drains all.
+    pub(crate) fn drain_deferred(&self, context: &mut Context, settled: bool) {
+        loop {
+            let entry = {
+                let mut state = self.state.borrow_mut();
+                if state.deferred.items.is_empty() {
+                    state.deferred.since = None;
+                    return;
+                }
+                if !settled
+                    && state
+                        .deferred
+                        .since
+                        .is_some_and(|since| since.elapsed() < DEFER_SETTLE)
+                {
+                    return;
+                }
+                let item = state.deferred.items.pop_front();
+                if let Some(ref e) = item {
+                    state.deferred.bytes = state.deferred.bytes.saturating_sub(e.source.len());
+                }
+                if state.deferred.items.is_empty() {
+                    state.deferred.since = None;
+                }
+                item
+            };
+            let Some(entry) = entry else {
+                return;
+            };
+            // Only serialize when the realm's global lexical scope still matches the snapshot
+            // captured at load time so stored global binding slots remain exact.
+            if boa_engine::code_cache::global_scope_fingerprint(context) == entry.global
+                && let Ok(script) = Script::parse(
+                    Source::from_bytes(entry.source.as_str()).with_path(Path::new(&entry.name)),
+                    None,
+                    context,
+                )
+                && script.can_be_written_down()
+                && let Ok(Some(bytes)) = script.code_cache(context)
+            {
+                self.store(
+                    Kind::Classic,
+                    &entry.name,
+                    &entry.source,
+                    entry.global,
+                    bytes,
+                );
+                self.count(|stats| stats.script_stored += 1);
+            }
+            if !settled {
+                return;
+            }
+        }
+    }
+}
 
 /// What an entry's code is: a module's, or a script's — a CommonJS module's wrapper.
 #[derive(Clone, Copy)]
@@ -226,10 +334,19 @@ fn classic_cached(source: &str, name: &str, keep: bool, context: &mut Context) -
         cache.count(|stats| stats.script_misses += 1);
         timing::note_cache("miss");
     }
-    // A script that fails to compile fails when it runs, as without the cache.
-    if let Ok(Some(bytes)) = script.code_cache(context) {
-        cache.store(Kind::Classic, name, source, global, bytes);
-        cache.count(|stats| stats.script_stored += 1);
+    // Scripts with top-level lexical declarations (`let`/`const`/`class`) will change the realm's
+    // global scope fingerprint as soon as they evaluate; drain any queued scripts under the old
+    // fingerprint first and serialize this script synchronously while the snapshot matches.
+    // All other scripts (e.g. IIFE/UMD/Webpack bundles) leave the global lexical scope unchanged
+    // and defer eager full-file compilation until idle or flush.
+    if script.has_global_lexicals() {
+        cache.drain_deferred(context, true);
+        if let Ok(Some(bytes)) = script.code_cache(context) {
+            cache.store(Kind::Classic, name, source, global, bytes);
+            cache.count(|stats| stats.script_stored += 1);
+        }
+    } else {
+        cache.defer_classic(name, source, global);
     }
     Ok(script)
 }

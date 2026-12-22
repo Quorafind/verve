@@ -11,11 +11,20 @@ mod unwind;
 mod tests;
 
 use core::fmt;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
 
 pub use unwind::{UnwindSpec, aarch64_fixed_prologue_size, fixed_prologue_size};
+
+/// Default executable slab size (64 KB, matching Windows virtual allocation granularity and an
+/// integer multiple of both 4 KB and 16 KB OS pages).
+const SLAB_DEFAULT_BYTES: usize = 64 * 1024;
+/// Allocations larger than this threshold get a dedicated mapping to avoid leaving large holes
+/// inside shared slabs and to return their memory promptly when collected.
+const SLAB_MAX_ALLOC_BYTES: usize = 32 * 1024;
+/// Alignment for individual function entries packed inside a shared [`CodeSlab`].
+const CODE_ENTRY_ALIGN: usize = 16;
 
 /// Byte ceilings enforced by [`LiveCode`] across executable code mappings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,13 +49,25 @@ impl Default for CodeLimits {
     }
 }
 
-/// Per-context executable code memory accounting and ceiling enforcement.
-#[derive(Debug)]
+/// Per-context executable code memory accounting, ceiling enforcement, and slab pooling.
 pub struct LiveCode {
     limits: Cell<CodeLimits>,
     live_bytes: Cell<usize>,
     total_bytes: Cell<usize>,
     regions: Cell<usize>,
+    /// Active bump-allocated W^X slab shared by small/medium functions in this context.
+    current_slab: RefCell<Option<Rc<CodeSlab>>>,
+}
+
+impl fmt::Debug for LiveCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveCode")
+            .field("limits", &self.limits.get())
+            .field("live_bytes", &self.live_bytes.get())
+            .field("total_bytes", &self.total_bytes.get())
+            .field("regions", &self.regions.get())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LiveCode {
@@ -64,6 +85,7 @@ impl LiveCode {
             live_bytes: Cell::new(0),
             total_bytes: Cell::new(0),
             regions: Cell::new(0),
+            current_slab: RefCell::new(None),
         }
     }
 
@@ -96,6 +118,15 @@ impl LiveCode {
         self.regions.get()
     }
 
+    fn remaining_budget(&self) -> usize {
+        let limits = self.limits.get();
+        let rem_live = limits.max_live_bytes.saturating_sub(self.live_bytes.get());
+        let rem_total = limits
+            .max_total_bytes
+            .saturating_sub(self.total_bytes.get());
+        rem_live.min(rem_total)
+    }
+
     fn can_commit(&self, mapped_bytes: usize) -> bool {
         let limits = self.limits.get();
         let Some(next_live) = self.live_bytes.get().checked_add(mapped_bytes) else {
@@ -107,16 +138,29 @@ impl LiveCode {
         next_live <= limits.max_live_bytes && next_total <= limits.max_total_bytes
     }
 
-    fn record_alloc(&self, mapped_bytes: usize) {
+    fn record_bytes_alloc(&self, mapped_bytes: usize) {
         self.live_bytes.set(self.live_bytes.get() + mapped_bytes);
         self.total_bytes.set(self.total_bytes.get() + mapped_bytes);
+    }
+
+    fn record_bytes_free(&self, mapped_bytes: usize) {
+        self.live_bytes
+            .set(self.live_bytes.get().saturating_sub(mapped_bytes));
+    }
+
+    fn record_region_alloc(&self) {
         self.regions.set(self.regions.get() + 1);
     }
 
-    fn record_free(&self, mapped_bytes: usize) {
-        self.live_bytes
-            .set(self.live_bytes.get().saturating_sub(mapped_bytes));
+    fn record_region_free(&self) {
         self.regions.set(self.regions.get().saturating_sub(1));
+    }
+
+    fn clear_current_slab_if(&self, slab: &Rc<CodeSlab>) {
+        let mut slot = self.current_slab.borrow_mut();
+        if slot.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, slab)) {
+            *slot = None;
+        }
     }
 }
 
@@ -163,8 +207,8 @@ enum Pages {
     MapJit(macos::JitPages),
 }
 
-// SAFETY: `Pages` owns an immutable read-execute memory mapping after construction; concurrent
-// read/execute access across threads has no mutable aliasing or thread affinity.
+// SAFETY: `Pages` owns an executable memory mapping; after a single-threaded write finishes,
+// pages are read-execute with no mutable aliasing across threads.
 unsafe impl Send for Pages {}
 // SAFETY: See `Send` impl above; `Pages` exposes no interior mutability.
 unsafe impl Sync for Pages {}
@@ -185,6 +229,83 @@ impl Pages {
             Self::MapJit(pages) => pages.len,
         }
     }
+}
+
+/// Shared bump-allocated W^X slab packing small and medium JIT functions densely into contiguous
+/// OS pages to eliminate per-function page fragmentation and system-call overhead.
+struct CodeSlab {
+    pages: Pages,
+    base: *mut u8,
+    cursor: Cell<usize>,
+    /// Page-aligned upper bound of pages already transitioned to `READ_EXECUTE`.
+    rx_end: Cell<usize>,
+    /// Number of live [`ExecRegion`] handles referencing ranges inside this slab.
+    active: Cell<usize>,
+    live: Rc<LiveCode>,
+}
+
+impl CodeSlab {
+    fn new(size: usize, live: &Rc<LiveCode>) -> Result<Rc<Self>, ExecError> {
+        let (pages, base) = alloc_rw_pages(size)?;
+        let mapped_len = pages.len();
+        if !live.can_commit(mapped_len) {
+            return Err(ExecError::LimitExceeded);
+        }
+        live.record_bytes_alloc(mapped_len);
+        Ok(Rc::new(Self {
+            pages,
+            base,
+            cursor: Cell::new(0),
+            rx_end: Cell::new(0),
+            active: Cell::new(0),
+            live: Rc::clone(live),
+        }))
+    }
+
+    fn remaining(&self) -> usize {
+        self.pages.len().saturating_sub(self.cursor.get())
+    }
+
+    /// Writes `image` at the current 16-byte-aligned cursor, transitions touched pages to RX
+    /// (preserving strict W^X), flushes icache for `code_len`, and returns the starting offset.
+    fn append(&self, image: &[u8], code_len: usize) -> Result<usize, ExecError> {
+        let start = self.cursor.get();
+        let end = start
+            .checked_add(image.len())
+            .filter(|&e| e <= self.pages.len())
+            .ok_or(ExecError::LimitExceeded)?;
+
+        write_and_protect_slab_range(&self.pages, self.base, start, image, self.rx_end.get())?;
+        let page = page_size();
+        let last_page_end = end
+            .checked_next_multiple_of(page)
+            .ok_or(ExecError::LimitExceeded)?
+            .min(self.pages.len());
+        if last_page_end > self.rx_end.get() {
+            self.rx_end.set(last_page_end);
+        }
+        // SAFETY: `start + code_len <= end <= self.pages.len()`.
+        let entry_ptr = unsafe { self.base.add(start).cast_const() };
+        flush_icache_range(entry_ptr, code_len)?;
+
+        let next = end
+            .checked_next_multiple_of(CODE_ENTRY_ALIGN)
+            .unwrap_or(self.pages.len())
+            .min(self.pages.len());
+        self.cursor.set(next);
+        Ok(start)
+    }
+}
+
+impl Drop for CodeSlab {
+    fn drop(&mut self) {
+        self.live.record_bytes_free(self.pages.len());
+    }
+}
+
+enum RegionBacking {
+    Standalone(Pages),
+    Slab { slab: Rc<CodeSlab>, offset: usize },
 }
 
 /// Process-shared read-execute machine-code mapping without per-context [`LiveCode`] tracking.
@@ -224,7 +345,7 @@ impl StaticExecRegion {
         }
 
         let pages = map_executable_pages(code)?;
-        flush_icache(&pages, code.len())?;
+        flush_icache_range(pages.as_ptr(), code.len())?;
         Ok(Self {
             pages,
             code_len: code.len(),
@@ -255,7 +376,7 @@ impl StaticExecRegion {
 
 /// Owned read-execute machine-code mapping tracked by [`LiveCode`].
 pub struct ExecRegion {
-    pages: Pages,
+    backing: RegionBacking,
     code_len: usize,
     live: Rc<LiveCode>,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -264,18 +385,23 @@ pub struct ExecRegion {
 
 impl fmt::Debug for ExecRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mapped_len = match &self.backing {
+            RegionBacking::Standalone(pages) => pages.len(),
+            RegionBacking::Slab { slab, .. } => slab.pages.len(),
+        };
         f.debug_struct("ExecRegion")
-            .field("ptr", &self.pages.as_ptr())
+            .field("ptr", &self.as_ptr())
             .field("code_len", &self.code_len)
-            .field("mapped_len", &self.pages.len())
+            .field("mapped_len", &mapped_len)
             .field("has_unwind", &self.has_unwind())
             .finish_non_exhaustive()
     }
 }
 
 impl ExecRegion {
-    /// Copies `code` into fresh W^X read-execute pages, tracks them in `live`, and optionally
-    /// registers platform unwind metadata described by `unwind`.
+    /// Copies `code` into W^X read-execute memory (packing small/medium functions into a shared
+    /// [`CodeSlab`] and mapping oversized functions individually), tracks mapped pages in `live`,
+    /// and optionally registers platform unwind metadata described by `unwind`.
     ///
     /// # Errors
     ///
@@ -291,9 +417,106 @@ impl ExecRegion {
         }
         let (owned_image, rt_fn_offset) = prepare_image(code, unwind)?;
         let image = owned_image.as_deref().unwrap_or(code);
+
+        if image.len() <= SLAB_MAX_ALLOC_BYTES {
+            Self::alloc_in_slab(image, code.len(), rt_fn_offset, live)
+        } else {
+            Self::alloc_standalone(image, code.len(), rt_fn_offset, live)
+        }
+    }
+
+    fn alloc_in_slab(
+        image: &[u8],
+        code_len: usize,
+        rt_fn_offset: Option<usize>,
+        live: &Rc<LiveCode>,
+    ) -> Result<Self, ExecError> {
+        if !live.can_commit(0) {
+            return Err(ExecError::LimitExceeded);
+        }
+        let existing = {
+            let slot = live.current_slab.borrow();
+            slot.as_ref()
+                .filter(|slab| slab.remaining() >= image.len())
+                .cloned()
+        };
+        let slab = if let Some(slab) = existing {
+            slab
+        } else {
+            let page = page_size();
+            let min_bytes = image
+                .len()
+                .checked_next_multiple_of(page)
+                .ok_or(ExecError::LimitExceeded)?;
+            if !live.can_commit(min_bytes) {
+                return Err(ExecError::LimitExceeded);
+            }
+            let budget_cap = (live.remaining_budget() / page) * page;
+            let slab_bytes = SLAB_DEFAULT_BYTES
+                .checked_next_multiple_of(page)
+                .unwrap_or(SLAB_DEFAULT_BYTES)
+                .min(budget_cap)
+                .max(min_bytes);
+            #[cfg(test)]
+            if FAIL_NEXT_MAP.with(|flag| flag.replace(false)) {
+                return Err(ExecError::MapFailed(
+                    "executable memory refused (test)".into(),
+                ));
+            }
+            let fresh = CodeSlab::new(slab_bytes, live)?;
+            *live.current_slab.borrow_mut() = Some(Rc::clone(&fresh));
+            fresh
+        };
+
+        let offset = match slab.append(image, code_len) {
+            Ok(off) => off,
+            Err(err) => {
+                if slab.active.get() == 0 {
+                    live.clear_current_slab_if(&slab);
+                }
+                return Err(err);
+            }
+        };
+
+        // SAFETY: `offset + image.len() <= slab.pages.len()`.
+        let entry_ptr = unsafe { slab.pages.as_ptr().add(offset) };
+
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let unwind_reg = match rt_fn_offset {
+            Some(off) => match unwind::UnwindRegistration::register(entry_ptr, image.len(), off) {
+                Ok(reg) => Some(reg),
+                Err(err) => {
+                    if slab.active.get() == 0 {
+                        live.clear_current_slab_if(&slab);
+                    }
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        let _ = (rt_fn_offset, entry_ptr);
+
+        slab.active.set(slab.active.get() + 1);
+        live.record_region_alloc();
+        Ok(Self {
+            backing: RegionBacking::Slab { slab, offset },
+            code_len,
+            live: Rc::clone(live),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            unwind: unwind_reg,
+        })
+    }
+
+    fn alloc_standalone(
+        image: &[u8],
+        code_len: usize,
+        rt_fn_offset: Option<usize>,
+        live: &Rc<LiveCode>,
+    ) -> Result<Self, ExecError> {
         let estimated = image
             .len()
-            .checked_next_multiple_of(region::page::size())
+            .checked_next_multiple_of(page_size())
             .ok_or(ExecError::LimitExceeded)?;
         if !live.can_commit(estimated) {
             return Err(ExecError::LimitExceeded);
@@ -307,7 +530,7 @@ impl ExecRegion {
         }
 
         let pages = map_executable_pages(image)?;
-        flush_icache(&pages, code.len())?;
+        flush_icache_range(pages.as_ptr(), code_len)?;
         let mapped_len = pages.len();
         if !live.can_commit(mapped_len) {
             return Err(ExecError::LimitExceeded);
@@ -325,10 +548,11 @@ impl ExecRegion {
         #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
         let _ = rt_fn_offset;
 
-        live.record_alloc(mapped_len);
+        live.record_bytes_alloc(mapped_len);
+        live.record_region_alloc();
         Ok(Self {
-            pages,
-            code_len: code.len(),
+            backing: RegionBacking::Standalone(pages),
+            code_len,
             live: Rc::clone(live),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             unwind: unwind_reg,
@@ -338,7 +562,11 @@ impl ExecRegion {
     /// Returns a pointer to the first byte of executable machine code.
     #[must_use]
     pub fn as_ptr(&self) -> *const u8 {
-        self.pages.as_ptr()
+        match &self.backing {
+            RegionBacking::Standalone(pages) => pages.as_ptr(),
+            // SAFETY: `offset < slab.pages.len()` was validated at allocation time.
+            RegionBacking::Slab { slab, offset } => unsafe { slab.pages.as_ptr().add(*offset) },
+        }
     }
 
     /// Returns the exact byte length of the machine code copied into this region.
@@ -367,8 +595,26 @@ impl Drop for ExecRegion {
         if let Some(reg) = self.unwind.take() {
             reg.unregister();
         }
-        self.live.record_free(self.pages.len());
+        self.live.record_region_free();
+        match &self.backing {
+            RegionBacking::Standalone(pages) => {
+                self.live.record_bytes_free(pages.len());
+            }
+            RegionBacking::Slab { slab, .. } => {
+                let remaining = slab.active.get().saturating_sub(1);
+                slab.active.set(remaining);
+                if remaining == 0 {
+                    // Release the `LiveCode` reference so an empty active slab unmaps immediately
+                    // and returns its pages to the OS and live budget.
+                    self.live.clear_current_slab_if(slab);
+                }
+            }
+        }
     }
+}
+
+fn page_size() -> usize {
+    region::page::size().max(4096)
 }
 
 fn prepare_image(
@@ -389,6 +635,70 @@ fn prepare_image(
         spec.validate()?;
         Ok((None, None))
     }
+}
+
+fn alloc_rw_pages(size: usize) -> Result<(Pages, *mut u8), ExecError> {
+    #[cfg(target_os = "macos")]
+    if let Ok(pages) = macos::JitPages::alloc(size) {
+        let base = pages.ptr;
+        return Ok((Pages::MapJit(pages), base));
+    }
+    let mut allocation = region::alloc(size, region::Protection::READ_WRITE)
+        .map_err(|err| ExecError::MapFailed(format!("cannot allocate code pages: {err}")))?;
+    let base = allocation.as_mut_ptr::<u8>();
+    Ok((Pages::Region(allocation), base))
+}
+
+fn write_and_protect_slab_range(
+    pages: &Pages,
+    base: *mut u8,
+    offset: usize,
+    image: &[u8],
+    rx_end: usize,
+) -> Result<(), ExecError> {
+    #[cfg(target_os = "macos")]
+    if let Pages::MapJit(jit) = pages {
+        return jit
+            .write_range(offset, image, rx_end)
+            .map_err(ExecError::MapFailed);
+    }
+
+    let page = page_size();
+    let first_page = offset & !(page - 1);
+    let end = offset + image.len();
+    let last_page_end = end.next_multiple_of(page).min(pages.len());
+
+    // Only flip the single trailing page that was previously protected RX back to RW for the
+    // duration of this single-threaded copy; untouched pages in the slab start RW.
+    if first_page < rx_end {
+        let rw_len = rx_end.min(last_page_end) - first_page;
+        // SAFETY: `first_page..first_page + rw_len` is a page-aligned subrange inside `pages`,
+        // owned by this single-threaded isolate while Rust code (not JIT code) is executing.
+        unsafe {
+            region::protect(
+                base.add(first_page).cast_const(),
+                rw_len,
+                region::Protection::READ_WRITE,
+            )
+        }
+        .map_err(|err| ExecError::MapFailed(format!("cannot unprotect slab page RW: {err}")))?;
+    }
+
+    // SAFETY: `offset + image.len() <= pages.len()` and `[first_page..last_page_end]` is RW.
+    unsafe {
+        std::ptr::copy_nonoverlapping(image.as_ptr(), base.add(offset), image.len());
+    }
+
+    // SAFETY: `[first_page..last_page_end]` is page-aligned inside `pages`; restore RX (W^X).
+    unsafe {
+        region::protect(
+            base.add(first_page).cast_const(),
+            last_page_end - first_page,
+            region::Protection::READ_EXECUTE,
+        )
+    }
+    .map_err(|err| ExecError::MapFailed(format!("cannot protect slab pages RX: {err}")))?;
+    Ok(())
 }
 
 fn map_executable_pages(image: &[u8]) -> Result<Pages, ExecError> {
@@ -423,14 +733,14 @@ fn region_pages(image: &[u8]) -> Result<region::Allocation, ExecError> {
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::unnecessary_wraps)]
-fn flush_icache(_pages: &Pages, _code_len: usize) -> Result<(), ExecError> {
+fn flush_icache_range(_ptr: *const u8, _code_len: usize) -> Result<(), ExecError> {
     Ok(())
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn flush_icache(pages: &Pages, code_len: usize) -> Result<(), ExecError> {
-    // SAFETY: `pages.as_ptr()..pages.as_ptr() + code_len` is the freshly written code range.
-    unsafe { wasmtime_internal_jit_icache_coherence::clear_cache(pages.as_ptr().cast(), code_len) }
+fn flush_icache_range(ptr: *const u8, code_len: usize) -> Result<(), ExecError> {
+    // SAFETY: `ptr..ptr + code_len` is the freshly written code range inside a live mapping.
+    unsafe { wasmtime_internal_jit_icache_coherence::clear_cache(ptr.cast(), code_len) }
         .map_err(|err| ExecError::MapFailed(format!("cannot clear instruction cache: {err}")))?;
     wasmtime_internal_jit_icache_coherence::pipeline_flush_mt()
         .map_err(|err| ExecError::MapFailed(format!("cannot flush instruction pipeline: {err}")))?;
@@ -444,17 +754,17 @@ mod macos {
     pub(super) struct JitPages {
         pub(super) ptr: *mut u8,
         pub(super) len: usize,
+        pub(super) page: usize,
     }
 
     impl JitPages {
-        pub(super) fn new(image: &[u8]) -> Result<Self, String> {
+        pub(super) fn alloc(size: usize) -> Result<Self, String> {
             // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory safety preconditions.
             let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
                 .ok()
                 .filter(|p| p.is_power_of_two())
                 .ok_or("unavailable page size")?;
-            let len = image
-                .len()
+            let len = size
                 .checked_next_multiple_of(page)
                 .ok_or("image size overflow")?;
             let prot = if cfg!(target_arch = "aarch64") {
@@ -479,33 +789,78 @@ mod macos {
                     std::io::Error::last_os_error()
                 ));
             }
-            let pages = Self {
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: keep `MAP_JIT` execute-only by default outside write sections.
+                unsafe { libc::pthread_jit_write_protect_np(1) };
+            }
+            Ok(Self {
                 ptr: mapped.cast(),
                 len,
-            };
-            pages.write(image)?;
+                page,
+            })
+        }
+
+        pub(super) fn new(image: &[u8]) -> Result<Self, String> {
+            let pages = Self::alloc(image.len())?;
+            pages.write_range(0, image, 0)?;
             Ok(pages)
         }
 
         #[cfg(target_arch = "aarch64")]
         #[allow(clippy::unnecessary_wraps)]
-        fn write(&self, image: &[u8]) -> Result<(), String> {
+        pub(super) fn write_range(
+            &self,
+            offset: usize,
+            image: &[u8],
+            _rx_end: usize,
+        ) -> Result<(), String> {
             // SAFETY: enables per-thread `MAP_JIT` writes solely during copy on this thread.
             unsafe { libc::pthread_jit_write_protect_np(0) };
-            // SAFETY: `self.ptr` is uniquely owned, writable on this thread, and `len >= image.len()`.
-            unsafe { ptr::copy_nonoverlapping(image.as_ptr(), self.ptr, image.len()) };
+            // SAFETY: `offset + image.len() <= self.len` and writable on this thread.
+            unsafe { ptr::copy_nonoverlapping(image.as_ptr(), self.ptr.add(offset), image.len()) };
             // SAFETY: restores execute-only protection before returning the mapping.
             unsafe { libc::pthread_jit_write_protect_np(1) };
             Ok(())
         }
 
         #[cfg(not(target_arch = "aarch64"))]
-        fn write(&self, image: &[u8]) -> Result<(), String> {
-            // SAFETY: `self.ptr` is newly mapped read-write and `self.len >= image.len()`.
-            unsafe { ptr::copy_nonoverlapping(image.as_ptr(), self.ptr, image.len()) };
-            // SAFETY: transitions the uniquely owned mapping to RX (W^X).
+        pub(super) fn write_range(
+            &self,
+            offset: usize,
+            image: &[u8],
+            rx_end: usize,
+        ) -> Result<(), String> {
+            let first_page = offset & !(self.page - 1);
+            let last_page_end = (offset + image.len())
+                .next_multiple_of(self.page)
+                .min(self.len);
+            if first_page < rx_end {
+                let rw_len = rx_end.min(last_page_end) - first_page;
+                // SAFETY: page-aligned subrange inside `self.ptr..self.ptr + self.len`.
+                let rc = unsafe {
+                    libc::mprotect(
+                        self.ptr.add(first_page).cast(),
+                        rw_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                };
+                if rc != 0 {
+                    return Err(format!(
+                        "mprotect RW failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+            // SAFETY: `[first_page..last_page_end]` is read-write and within `self.len`.
+            unsafe { ptr::copy_nonoverlapping(image.as_ptr(), self.ptr.add(offset), image.len()) };
+            // SAFETY: transitions touched pages to RX (W^X).
             let rc = unsafe {
-                libc::mprotect(self.ptr.cast(), self.len, libc::PROT_READ | libc::PROT_EXEC)
+                libc::mprotect(
+                    self.ptr.add(first_page).cast(),
+                    last_page_end - first_page,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                )
             };
             if rc != 0 {
                 return Err(format!(

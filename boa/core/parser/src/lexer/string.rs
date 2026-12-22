@@ -66,12 +66,15 @@ impl UTF16CodeUnitsBuffer for Vec<u16> {
     }
 }
 
-impl<R> Tokenizer<R> for StringLiteral {
-    fn lex(
+impl StringLiteral {
+    /// Lexes a string literal, optionally skipping string content interning and UTF-16 buffer
+    /// construction when the pre-parser only needs syntax/early-error validation.
+    pub(super) fn lex_with_intern<R>(
         &mut self,
         cursor: &mut Cursor<R>,
         start_pos: PositionGroup,
         interner: &mut Interner,
+        skip_intern: bool,
     ) -> Result<Token, Error>
     where
         R: ReadChar,
@@ -80,6 +83,30 @@ impl<R> Tokenizer<R> for StringLiteral {
             StringTerminator::SingleQuote => b'\'',
             StringTerminator::DoubleQuote => b'"',
         };
+        if skip_intern {
+            if cursor.skip_utf8_string_no_escape(quote) {
+                return Ok(Token::new(
+                    TokenKind::string_literal(
+                        boa_interner::Sym::EMPTY_STRING,
+                        EscapeSequence::empty(),
+                    ),
+                    Span::new(start_pos.position(), cursor.pos()),
+                    LinearSpan::new(start_pos.linear_position(), cursor.linear_pos()),
+                ));
+            }
+            let (span, escape_sequence) = Self::skip_string_characters(
+                cursor,
+                start_pos.position(),
+                self.terminator,
+                cursor.strict(),
+            )?;
+            return Ok(Token::new(
+                TokenKind::string_literal(boa_interner::Sym::EMPTY_STRING, escape_sequence),
+                span,
+                LinearSpan::new(start_pos.linear_position(), cursor.linear_pos()),
+            ));
+        }
+
         if let Some(sym) = cursor
             .take_ascii_string_slice(quote)
             .map(|s| interner.get_or_intern(s))
@@ -103,6 +130,58 @@ impl<R> Tokenizer<R> for StringLiteral {
             span,
             LinearSpan::new(start_pos.linear_position(), cursor.linear_pos()),
         ))
+    }
+
+    fn skip_string_characters<R>(
+        cursor: &mut Cursor<R>,
+        start_pos: Position,
+        terminator: StringTerminator,
+        strict: bool,
+    ) -> Result<(Span, EscapeSequence), Error>
+    where
+        R: ReadChar,
+    {
+        let mut escape_sequence = EscapeSequence::empty();
+        loop {
+            let ch_start_pos = cursor.pos();
+            let ch = cursor.next_char()?;
+            match ch {
+                Some(0x0027 /* ' */) if terminator == StringTerminator::SingleQuote => break,
+                Some(0x0022 /* " */) if terminator == StringTerminator::DoubleQuote => break,
+                Some(0x005C /* \ */) => {
+                    let (_, escape) = Self::take_escape_sequence_or_line_continuation(
+                        cursor,
+                        ch_start_pos,
+                        strict,
+                        false,
+                    )?;
+                    escape_sequence |= escape;
+                }
+                Some(0x2028 | 0x2029) => {}
+                Some(ch) if !Self::is_line_terminator(ch) => {}
+                _ => {
+                    return Err(Error::from(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "unterminated string literal",
+                    )));
+                }
+            }
+        }
+        Ok((Span::new(start_pos, cursor.pos()), escape_sequence))
+    }
+}
+
+impl<R> Tokenizer<R> for StringLiteral {
+    fn lex(
+        &mut self,
+        cursor: &mut Cursor<R>,
+        start_pos: PositionGroup,
+        interner: &mut Interner,
+    ) -> Result<Token, Error>
+    where
+        R: ReadChar,
+    {
+        self.lex_with_intern(cursor, start_pos, interner, false)
     }
 }
 

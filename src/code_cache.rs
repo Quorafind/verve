@@ -42,8 +42,9 @@ use boa_engine::{Context, code_cache::CodeCacheBuffer};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::code_cache_load::Kind;
+use crate::code_cache_load::{DeferredQueue, Kind};
 pub use crate::code_cache_stats::CodeCacheStats;
+pub(crate) use crate::code_cache_stats::stats;
 use crate::code_cache_sweep;
 use crate::encoding::hex;
 
@@ -75,6 +76,8 @@ pub(crate) struct Pack {
     pub(crate) pending: Vec<(Key, Vec<u8>, Tag)>,
     /// When the first pending entry came.
     pending_since: Option<Instant>,
+    /// Classic scripts deferred from synchronous eager compilation until idle or flush.
+    pub(crate) deferred: DeferredQueue,
 }
 
 /// A directory of compiled modules, and the secret its entries are signed with.
@@ -312,6 +315,7 @@ impl CodeCache {
         };
         *state = Pack {
             used: std::mem::take(&mut state.used),
+            deferred: std::mem::take(&mut state.deferred),
             ..Pack::default()
         };
         drop(state);
@@ -906,9 +910,10 @@ pub(crate) fn protects(context: &Context, path: &Path, follow: bool, subtree: bo
 /// Writes what the runtime's cache has to write: everything if `settled` (the process is
 /// ending), or what has waited long enough for more modules to join it. Called after each
 /// round of jobs, so a burst of loading is written once it settles.
-pub(crate) fn flush(context: &Context, settled: bool) {
+pub(crate) fn flush(context: &mut Context, settled: bool) {
     let cache = crate::shared(context).code_cache.borrow().clone();
     if let Some(cache) = cache {
+        cache.drain_deferred(context, settled);
         cache.write(settled);
     }
 }
@@ -917,17 +922,8 @@ pub(crate) fn flush(context: &Context, settled: bool) {
 pub(crate) type Shared = Option<Rc<CodeCache>>;
 
 /// Writes what the runtime's cache has to write now, whether or not its loading has settled.
-pub(crate) fn flush_now(context: &Context) {
+pub(crate) fn flush_now(context: &mut Context) {
     flush(context, true);
-}
-
-/// What the runtime's cache has done, if it keeps one.
-pub(crate) fn stats(context: &Context) -> Option<CodeCacheStats> {
-    crate::shared(context)
-        .code_cache
-        .borrow()
-        .as_ref()
-        .map(|cache| cache.stats())
 }
 
 #[cfg(test)]

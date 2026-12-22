@@ -25,6 +25,13 @@ mod fonts;
 pub use self::fonts::prewarm_system_font_database;
 #[cfg(not(feature = "canvas"))]
 pub fn prewarm_system_font_database() {}
+
+/// Starts background enumeration of the shared WebGL GPU adapter without creating a logical
+/// device or allocating VRAM, overlapping cold graphics driver enumeration with page loading.
+pub fn prewarm_webgl_adapter() {
+    #[cfg(feature = "gpu")]
+    verve_gpu::webgl::prewarm_shared_webgl_adapter();
+}
 #[cfg(feature = "gpu")]
 pub(crate) mod gpu_store;
 mod image;

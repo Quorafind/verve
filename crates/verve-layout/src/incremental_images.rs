@@ -27,6 +27,41 @@ pub(crate) struct ImageChanges {
     pub restyles: Vec<usize>,
 }
 
+/// Returns every DOM node whose rendered image (`<img>`, `<video poster>`, or CSS
+/// `background-image` / `mask-image` / `border-image-source`) changed between `old` and `new`.
+pub(crate) fn image_affected_nodes(
+    (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
+) -> Vec<NodeId> {
+    if same_images(old, new) {
+        return Vec::new();
+    }
+    let changed_urls = diff_image_urls(old, new);
+    let mut nodes = collect_replaced_nodes(old, new, &changed_urls);
+    if !changed_urls.is_empty() {
+        for box_node in &tree.boxes {
+            if box_node.anonymous {
+                continue;
+            }
+            let node = box_node.node;
+            if let Some(dom_node) = new.dom.get(node)
+                && dom_node.tag() == Some("video")
+                && let Some(poster) = dom_node.attr("poster")
+                && let Some(resolved) = resolve_against(&new.base_url, poster)
+                && changed_urls.contains(resolved.as_str())
+            {
+                nodes.insert(node);
+            }
+            if style_references_any(old, node, &changed_urls)
+                || style_references_any(new, node, &changed_urls)
+            {
+                nodes.insert(node);
+            }
+        }
+    }
+    nodes.into_iter().collect()
+}
+
 /// Whether both snapshots hold identical image byte tables and `<img>` source resolutions.
 pub(crate) fn same_images(old: &Snapshot, new: &Snapshot) -> bool {
     old.images.len() == new.images.len()

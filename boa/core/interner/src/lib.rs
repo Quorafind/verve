@@ -299,6 +299,9 @@ pub struct Interner {
     utf16_interner: RawInterner<u16>,
     /// Packed metadata and local storage index for each dynamically-interned symbol.
     entries: Vec<u32>,
+    /// O(1) direct cache for single-byte ASCII strings (dominant in minified JS identifiers),
+    /// bypassing both static `COMMON_STRINGS` lookup and hash-table probing.
+    ascii_single: [Option<Sym>; 128],
     /// Which interner this is: a symbol means something only to the interner that made it.
     id: usize,
 }
@@ -309,6 +312,7 @@ impl Default for Interner {
             utf8_interner: RawInterner::default(),
             utf16_interner: RawInterner::default(),
             entries: Vec::new(),
+            ascii_single: [None; 128],
             id: NEXT_INTERNER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -353,6 +357,7 @@ impl Interner {
             utf8_interner: RawInterner::with_capacity(capacity),
             utf16_interner: RawInterner::default(),
             entries: Vec::with_capacity(capacity),
+            ascii_single: [None; 128],
             id: NEXT_INTERNER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -474,7 +479,17 @@ impl Interner {
         T: Into<JStrRef<'a>>,
     {
         let string = string.into();
-        self.get(string).unwrap_or_else(|| {
+        let single_ascii = match string {
+            JStrRef::Utf8(s) if s.len() == 1 && s.as_bytes()[0] < 128 => {
+                let idx = usize::from(s.as_bytes()[0]);
+                if let Some(sym) = self.ascii_single[idx] {
+                    return sym;
+                }
+                Some(idx)
+            }
+            _ => None,
+        };
+        let sym = self.get(string).unwrap_or_else(|| {
             let dyn_index = self.entries.len();
             let entry = match string {
                 JStrRef::Utf8(s) => {
@@ -516,7 +531,11 @@ impl Interner {
                 .checked_add(1 + COMMON_STRINGS_UTF8.len())
                 .and_then(Sym::new)
                 .expect("Cannot intern new string: integer overflow")
-        })
+        });
+        if let Some(idx) = single_ascii {
+            self.ascii_single[idx] = Some(sym);
+        }
+        sym
     }
 
     /// Interns the given `'static` string.

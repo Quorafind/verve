@@ -674,7 +674,7 @@ impl Runtime {
     /// once a burst of loading settles, when the process exits and when the runtime is
     /// dropped; a host about to be stopped without either can call this first.
     pub fn flush_code_cache(&mut self) {
-        code_cache::flush_now(&self.context);
+        code_cache::flush_now(&mut self.context);
     }
 
     /// Whether functions are compiled when first called; see [`Runtime::set_lazy_compile`].
@@ -891,7 +891,7 @@ impl Runtime {
     pub fn run_microtasks(&mut self) {
         let _timed = timing::span(timing::Account::Micro);
         let _ = self.context.run_jobs();
-        code_cache::flush(&self.context, false);
+        code_cache::flush(&mut self.context, false);
     }
 
     /// Where IndexedDB keeps its databases — one JSON file each. With none, they live in memory

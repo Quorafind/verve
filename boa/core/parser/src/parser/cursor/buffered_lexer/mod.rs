@@ -68,8 +68,14 @@ where
     R: ReadChar,
 {
     /// Sets the goal symbol for the lexer.
+    #[inline]
     pub(super) fn set_goal(&mut self, elm: InputElement) {
         self.lexer.set_goal(elm);
+    }
+
+    #[inline]
+    pub(super) fn set_skip_string_intern(&mut self, skip: bool) {
+        self.lexer.set_skip_string_intern(skip);
     }
 
     /// Lexes the next tokens as a regex assuming that the starting '/' has already been consumed.
@@ -169,6 +175,7 @@ where
     /// This follows iterator semantics in that a `peek(0, false)` followed by a `next(false)` will
     /// return the same value. Note that because a `peek(n, false)` may return a line terminator a
     /// subsequent `next(true)` may not return the same value.
+    #[inline]
     pub(super) fn next(
         &mut self,
         skip_line_terminators: bool,
@@ -218,6 +225,7 @@ where
     ///  - `peek(1, false) == \n`
     ///  - `peek(2, true) == None` (End of stream)
     ///  - `peek(2, false) == B`
+    #[inline]
     pub(super) fn peek(
         &mut self,
         skip_n: usize,

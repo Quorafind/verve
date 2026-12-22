@@ -61,7 +61,7 @@ pub(crate) fn find_subtree_root(
     if !global_subtree_preconditions((old, new), tree, changes) {
         return None;
     }
-    let requirements = collect_requirements((old, new), changes)?;
+    let requirements = collect_requirements((old, new), tree, changes)?;
     let anchor = requirements.first()?;
     let mut cur = if anchor.strict {
         new.dom
@@ -91,7 +91,6 @@ fn global_subtree_preconditions(
     changes: &Changes,
 ) -> bool {
     same_inputs(old, new, changes, tree)
-        && crate::incremental_images::same_images(old, new)
         && !tree.features.has(TreeFeatures::ANCHOR)
         && !tree.features.has(TreeFeatures::SUBGRID)
         && old.dom.top_layer() == new.dom.top_layer()
@@ -113,6 +112,7 @@ fn has_quote_content(snapshot: &Snapshot) -> bool {
 
 fn collect_requirements(
     (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
     changes: &Changes,
 ) -> Option<Vec<Requirement>> {
     let mut shown = Shown::new(old, new);
@@ -166,15 +166,21 @@ fn collect_requirements(
         }
         push(node, true);
     }
-    collect_aux_requirements((old, new), &mut shown, &mut push)?;
+    collect_aux_requirements((old, new), tree, &mut shown, &mut push)?;
     (!reqs.is_empty()).then_some(reqs)
 }
 
 fn collect_aux_requirements(
     (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
     shown: &mut Shown<'_>,
     push: &mut impl FnMut(NodeId, bool),
 ) -> Option<()> {
+    for node in crate::incremental_images::image_affected_nodes((old, new), tree) {
+        if shown.is_shown(node) {
+            push(node, true);
+        }
+    }
     if !Arc::ptr_eq(&old.pseudo, &new.pseudo) {
         let keys: BTreeSet<(NodeId, PseudoElement)> = old
             .pseudo
@@ -295,9 +301,100 @@ fn has_select_ancestor(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
     false
 }
 
+/// Whether every grid column track template in `tracks` is content-independent (`px`, `%`, `fr`,
+/// or `repeat(N, ...)` of them), so a clipping grid item's inline track width never depends on its
+/// descendants.
+fn grid_columns_definite(style: &taffy::Style) -> bool {
+    use taffy::GridTemplateComponent;
+    if style.grid_template_columns.is_empty() {
+        return false;
+    }
+    let track_ok = |t: taffy::TrackSizingFunction| {
+        let min_tag = t.min.into_raw().tag();
+        let max_tag = t.max.into_raw().tag();
+        let definite_min = matches!(
+            min_tag,
+            CompactLength::LENGTH_TAG | CompactLength::PERCENT_TAG
+        );
+        // CSS Grid `1fr` expands to `minmax(auto, 1fr)`; for a clipping grid item (`overflow !=
+        // visible`), its automatic minimum size contribution is 0, so its descendants can never
+        // grow an `fr` track.
+        let fr_track = max_tag == CompactLength::FR_TAG
+            && (definite_min || min_tag == CompactLength::AUTO_TAG);
+        let definite_max = matches!(
+            max_tag,
+            CompactLength::LENGTH_TAG | CompactLength::PERCENT_TAG
+        );
+        fr_track || (definite_min && definite_max)
+    };
+    style.grid_template_columns.iter().all(|comp| match comp {
+        GridTemplateComponent::Single(t) => track_ok(*t),
+        GridTemplateComponent::Repeat(rep) => {
+            matches!(rep.count, taffy::RepetitionCount::Count(_))
+                && rep.tracks.iter().copied().all(track_ok)
+        }
+    })
+}
+
+/// Whether box `c`'s containing block width is completely independent of `c`'s own descendants
+/// (no shrink-to-fit / intrinsic-width / auto-flex / auto-grid ancestor along the chain).
+fn has_definite_containing_width(tree: &BoxTree, c: usize) -> bool {
+    let is_px = |d: taffy::Dimension| d.into_raw().tag() == CompactLength::LENGTH_TAG;
+    let is_pct = |d: taffy::Dimension| d.into_raw().tag() == CompactLength::PERCENT_TAG;
+    let mut child = c;
+    while let Some(parent) = tree.boxes[child].parent() {
+        let pnode = &tree.boxes[parent];
+        if Some(parent) == tree.html || Some(parent) == tree.body {
+            return true;
+        }
+        let Some(pstyle) = tree.style_of(parent) else {
+            return false;
+        };
+        if pnode.props.intrinsic_width.is_some()
+            || pnode.props.float
+            || pnode.props.multicol().is_some()
+            || pnode.props.subgrid != [false; 2]
+        {
+            return false;
+        }
+        // Check if parent imposes a content-dependent width on `child`.
+        match pnode.props.display {
+            Display::Block | Display::FlowRoot => {}
+            Display::Grid => {
+                if !grid_columns_definite(pstyle) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        // If `parent` itself has an explicit pixel width, its inline size is fixed regardless of
+        // higher ancestors.
+        if is_px(pstyle.size.width)
+            && (pstyle.min_size.width.is_auto() || is_px(pstyle.min_size.width))
+            && (pstyle.max_size.width.is_auto() || is_px(pstyle.max_size.width))
+        {
+            return true;
+        }
+        // An absolute/fixed parent with explicit left+right or px/pct width inherits definiteness
+        // from its own containing block; an auto-width OOF parent is shrink-to-fit.
+        if pnode.props.position.is_out_of_flow() {
+            let oof_w = is_pct(pstyle.size.width)
+                || (!pstyle.inset.left.is_auto() && !pstyle.inset.right.is_auto());
+            if !oof_w {
+                return false;
+            }
+        } else if !pstyle.size.width.is_auto() && !is_pct(pstyle.size.width) {
+            return false;
+        }
+        child = parent;
+    }
+    true
+}
+
 fn has_fixed_clip_isolation(tree: &BoxTree, c: usize) -> bool {
-    let props = &tree.boxes[c].props;
-    if !props.clips() || !container_props_clean(props) {
+    let node = &tree.boxes[c];
+    let props = &node.props;
+    if !props.clips() || !container_props_clean_for_clip(props) {
         return false;
     }
     let Some(style) = tree.style_of(c) else {
@@ -305,30 +402,66 @@ fn has_fixed_clip_isolation(tree: &BoxTree, c: usize) -> bool {
     };
     let is_px = |d: taffy::Dimension| d.into_raw().tag() == CompactLength::LENGTH_TAG;
     let is_pct = |d: taffy::Dimension| d.into_raw().tag() == CompactLength::PERCENT_TAG;
-    if matches!(props.position, Position::Absolute | Position::Fixed)
-        && style.aspect_ratio.is_none()
-    {
-        let bound_clean = |d: taffy::Dimension| d.is_auto() || is_px(d) || is_pct(d);
+    let bound_px_pct = |d: taffy::Dimension| d.is_auto() || is_px(d) || is_pct(d);
+    let bound_px = |d: taffy::Dimension| d.is_auto() || is_px(d);
+    if matches!(props.position, Position::Absolute | Position::Fixed) {
         let width_fixed = is_px(style.size.width)
             || is_pct(style.size.width)
             || (!style.inset.left.is_auto() && !style.inset.right.is_auto());
-        let height_fixed = is_px(style.size.height)
-            || is_pct(style.size.height)
-            || (!style.inset.top.is_auto() && !style.inset.bottom.is_auto());
+        let height_fixed = if style.aspect_ratio.is_some() {
+            style.size.height.is_auto() || is_px(style.size.height) || is_pct(style.size.height)
+        } else {
+            is_px(style.size.height)
+                || is_pct(style.size.height)
+                || (!style.inset.top.is_auto() && !style.inset.bottom.is_auto())
+        };
         return width_fixed
             && height_fixed
-            && bound_clean(style.min_size.width)
-            && bound_clean(style.min_size.height)
-            && bound_clean(style.max_size.width)
-            && bound_clean(style.max_size.height);
+            && bound_px_pct(style.min_size.width)
+            && bound_px_pct(style.min_size.height)
+            && bound_px_pct(style.max_size.width)
+            && bound_px_pct(style.max_size.height);
     }
-    let bound_clean = |d: taffy::Dimension| d.is_auto() || is_px(d);
-    is_px(style.size.width)
+    // Pure pixel width + pixel height (with no percentage padding) needs no ancestor walk.
+    if props.padding_percent == [None; 2]
+        && style.aspect_ratio.is_none()
+        && is_px(style.size.width)
         && is_px(style.size.height)
-        && bound_clean(style.min_size.width)
-        && bound_clean(style.min_size.height)
-        && bound_clean(style.max_size.width)
-        && bound_clean(style.max_size.height)
+        && bound_px(style.min_size.width)
+        && bound_px(style.min_size.height)
+        && bound_px(style.max_size.width)
+        && bound_px(style.max_size.height)
+    {
+        return true;
+    }
+    // Responsive clipped containers inside a definite-width ancestor chain (e.g. `width: 100%;
+    // height: 0; padding-top: 56.25%` 16:9 card covers, `aspect-ratio` boxes, or fixed-height
+    // items inside definite-track grids/blocks).
+    let width_definite = is_px(style.size.width)
+        || ((is_pct(style.size.width) || style.size.width.is_auto())
+            && has_definite_containing_width(tree, c));
+    if !width_definite {
+        return false;
+    }
+    if props.padding_percent != [None; 2] && !has_definite_containing_width(tree, c) {
+        return false;
+    }
+    let height_fixed =
+        is_px(style.size.height) || (style.aspect_ratio.is_some() && style.size.height.is_auto());
+    height_fixed
+        && bound_px_pct(style.min_size.width)
+        && bound_px_pct(style.max_size.width)
+        && bound_px(style.min_size.height)
+        && bound_px(style.max_size.height)
+}
+
+fn container_props_clean_for_clip(props: &BoxProps) -> bool {
+    props.intrinsic_width.is_none()
+        && !props.has_calcs()
+        && props.follow == Follow::Nothing
+        && props.multicol().is_none()
+        && props.subgrid == [false; 2]
+        && props.anchor().is_none()
 }
 
 fn has_contain_layout_size(snapshot: &Snapshot, tree: &BoxTree, c: usize) -> bool {

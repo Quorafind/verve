@@ -1,5 +1,7 @@
 //! What a runtime's code cache has done, as the host reads it.
 
+use boa_engine::Context;
+
 /// What a runtime's code cache has done since it was set: see
 /// [`crate::Runtime::code_cache_stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,4 +42,13 @@ pub struct CodeCacheStats {
     /// Runs on the default folder that found a loaded file in the mark, and so enabled the cache,
     /// compiled and wrote the pack.
     pub mark_hits: u64,
+}
+
+/// What the runtime's cache has done, if it keeps one.
+pub(crate) fn stats(context: &Context) -> Option<CodeCacheStats> {
+    crate::shared(context)
+        .code_cache
+        .borrow()
+        .as_ref()
+        .map(|cache| cache.stats())
 }

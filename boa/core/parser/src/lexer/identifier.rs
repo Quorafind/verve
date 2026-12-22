@@ -81,6 +81,107 @@ impl Identifier {
     }
 }
 
+/// Fast inline keyword / `true` / `false` / `null` classifier for unescaped ASCII identifiers,
+/// avoiding cross-crate `Keyword::from_str` calls on every identifier token.
+#[inline]
+fn classify_ascii_keyword_or_literal(ident: &str) -> Option<TokenKind> {
+    use boa_ast::Keyword;
+    let bytes = ident.as_bytes();
+    let len = bytes.len();
+    if !(2..=10).contains(&len) || !bytes[0].is_ascii_lowercase() {
+        return None;
+    }
+    let kw = match bytes[0] {
+        b'a' => match ident {
+            "async" => Keyword::Async,
+            "await" => Keyword::Await,
+            _ => return None,
+        },
+        b'b' if ident == "break" => Keyword::Break,
+        b'c' => match ident {
+            "case" => Keyword::Case,
+            "catch" => Keyword::Catch,
+            "class" => Keyword::Class,
+            "const" => Keyword::Const,
+            "continue" => Keyword::Continue,
+            _ => return None,
+        },
+        b'd' => match ident {
+            "do" => Keyword::Do,
+            "default" => Keyword::Default,
+            "delete" => Keyword::Delete,
+            "debugger" => Keyword::Debugger,
+            _ => return None,
+        },
+        b'e' => match ident {
+            "else" => Keyword::Else,
+            "enum" => Keyword::Enum,
+            "export" => Keyword::Export,
+            "extends" => Keyword::Extends,
+            _ => return None,
+        },
+        b'f' => match ident {
+            "false" => {
+                return Some(TokenKind::BooleanLiteral((
+                    false,
+                    ContainsEscapeSequence(false),
+                )));
+            }
+            "for" => Keyword::For,
+            "function" => Keyword::Function,
+            "finally" => Keyword::Finally,
+            _ => return None,
+        },
+        b'i' => match ident {
+            "if" => Keyword::If,
+            "in" => Keyword::In,
+            "import" => Keyword::Import,
+            "instanceof" => Keyword::InstanceOf,
+            _ => return None,
+        },
+        b'l' if ident == "let" => Keyword::Let,
+        b'n' => match ident {
+            "new" => Keyword::New,
+            "null" => return Some(TokenKind::NullLiteral(ContainsEscapeSequence(false))),
+            _ => return None,
+        },
+        b'o' if ident == "of" => Keyword::Of,
+        b'r' if ident == "return" => Keyword::Return,
+        b's' => match ident {
+            "super" => Keyword::Super,
+            "switch" => Keyword::Switch,
+            _ => return None,
+        },
+        b't' => match ident {
+            "this" => Keyword::This,
+            "true" => {
+                return Some(TokenKind::BooleanLiteral((
+                    true,
+                    ContainsEscapeSequence(false),
+                )));
+            }
+            "try" => Keyword::Try,
+            "throw" => Keyword::Throw,
+            "typeof" => Keyword::TypeOf,
+            _ => return None,
+        },
+        b'u' if ident == "using" => Keyword::Using,
+        b'v' => match ident {
+            "var" => Keyword::Var,
+            "void" => Keyword::Void,
+            _ => return None,
+        },
+        b'w' => match ident {
+            "while" => Keyword::While,
+            "with" => Keyword::With,
+            _ => return None,
+        },
+        b'y' if ident == "yield" => Keyword::Yield,
+        _ => return None,
+    };
+    Some(TokenKind::Keyword((kw, false)))
+}
+
 impl<R> Tokenizer<R> for Identifier {
     fn lex(
         &mut self,
@@ -92,24 +193,14 @@ impl<R> Tokenizer<R> for Identifier {
         R: ReadChar,
     {
         if self.init.is_ascii() && self.init != '\\' {
-            let fast_kind = cursor
-                .take_ascii_ident_slice(self.init as u8)
-                .map(|ident| match ident.parse() {
-                    Ok(keyword) => TokenKind::Keyword((keyword, false)),
-                    Err(_) if ident == "true" => {
-                        TokenKind::BooleanLiteral((true, ContainsEscapeSequence(false)))
-                    }
-                    Err(_) if ident == "false" => {
-                        TokenKind::BooleanLiteral((false, ContainsEscapeSequence(false)))
-                    }
-                    Err(_) if ident == "null" => {
-                        TokenKind::NullLiteral(ContainsEscapeSequence(false))
-                    }
-                    Err(_) => TokenKind::IdentifierName((
+            let fast_kind = cursor.take_ascii_ident_slice(self.init as u8).map(|ident| {
+                classify_ascii_keyword_or_literal(ident).unwrap_or_else(|| {
+                    TokenKind::IdentifierName((
                         interner.get_or_intern(ident),
                         ContainsEscapeSequence(false),
-                    )),
-                });
+                    ))
+                })
+            });
             if let Some(token_kind) = fast_kind {
                 return Ok(Token::new_by_position_group(
                     token_kind,

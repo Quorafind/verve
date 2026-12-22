@@ -154,6 +154,7 @@ fn disable_jit_for_process() {
 
 fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duration) -> ExitCode {
     verve_dom::canvas::prewarm_system_font_database();
+    verve_dom::canvas::prewarm_webgl_adapter();
     let start = Instant::now();
     let mut tab = TabSession::new(TabInit {
         id: 1,
@@ -238,6 +239,7 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
 
 fn run_gui(initial_urls: Vec<String>) -> ExitCode {
     verve_webview::prewarm_gpu();
+    verve_dom::canvas::prewarm_webgl_adapter();
     verve_dom::canvas::prewarm_system_font_database();
     let _ = std::thread::Builder::new()
         .name("realm-prewarm".into())

@@ -18,6 +18,11 @@ use crate::atoms::has_percentages;
 use crate::cache::LayoutCache;
 use crate::fonts::FontRegistry;
 use crate::impact::Impact;
+pub(crate) use crate::incremental_svg::reaches_a_drawing;
+use crate::incremental_svg::{
+    drawing_root_of, has_reachable_svg_ancestor, holds_identified_svg, in_a_drawing,
+    svg_graphic_repaint_root,
+};
 use crate::inline::{Ifc, Parts};
 use crate::measure::TextMeasurer;
 use crate::props::{BoxProps, Display, Position};
@@ -79,8 +84,8 @@ pub(crate) enum Step {
 pub(crate) struct Shown<'a> {
     old: &'a Snapshot,
     new: &'a Snapshot,
-    old_seen: HashMap<NodeId, bool>,
-    new_seen: HashMap<NodeId, bool>,
+    pub(crate) old_seen: HashMap<NodeId, bool>,
+    pub(crate) new_seen: HashMap<NodeId, bool>,
 }
 
 impl<'a> Shown<'a> {
@@ -93,7 +98,11 @@ impl<'a> Shown<'a> {
         }
     }
 
-    fn is_rendered(snapshot: &Snapshot, seen: &mut HashMap<NodeId, bool>, node: NodeId) -> bool {
+    pub(crate) fn is_rendered(
+        snapshot: &Snapshot,
+        seen: &mut HashMap<NodeId, bool>,
+        node: NodeId,
+    ) -> bool {
         if let Some(&known) = seen.get(&node) {
             return known;
         }
@@ -142,6 +151,39 @@ pub(crate) fn classify(
     crate::subtree::find_subtree_root((old, new), tree, changes).map_or(Step::Full, Step::Subtree)
 }
 
+fn classify_changed_nodes(
+    (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
+    nodes: &[NodeId],
+    shown: &mut Shown<'_>,
+    holders: &mut BTreeSet<usize>,
+    svg_looks: &mut Vec<usize>,
+) -> Option<()> {
+    for &node in nodes {
+        if !shown.is_shown(node) {
+            if reaches_a_drawing(old, new, node, shown) {
+                return None;
+            }
+            continue;
+        }
+        if same_but_style(old, new, node)
+            || same_visible_children(old, new, node, shown)
+            || is_comment(old, node)
+            || is_comment(new, node)
+        {
+            continue;
+        }
+        if let Some(root) = svg_graphic_repaint_root((old, new), tree, node) {
+            svg_looks.push(root);
+            continue;
+        }
+        for anchor in content_anchors(old, new, node)? {
+            holders.insert(holder_of((old, new), tree, anchor)?);
+        }
+    }
+    Some(())
+}
+
 fn classify_fast(
     (old, new): (&Snapshot, &Snapshot),
     tree: &BoxTree,
@@ -163,29 +205,14 @@ fn classify_fast(
     // Outer `<svg>` roots whose inner SVG graphics changed attributes/children without affecting
     // HTML layout or any externally referenced `#id`.
     let mut svg_looks: Vec<usize> = Vec::new();
-    // A changed node that is on show may be a new child, a new text, a new attribute. One whose
-    // class or inline style changed only is in `changes.nodes` too, and its new look is in
-    // `changes.restyled`. One that is not on show changes nothing that is, unless a drawing
-    // copies from it.
-    for &node in &changes.nodes {
-        if !shown.is_shown(node) {
-            if reaches_a_drawing(old, new, node, &mut shown) {
-                return None;
-            }
-            continue;
-        }
-        if same_but_style(old, new, node) || is_comment(old, node) || is_comment(new, node) {
-            continue;
-        }
-        if let Some(root) = svg_graphic_repaint_root((old, new), tree, node) {
-            svg_looks.push(root);
-            continue;
-        }
-        let anchors = content_anchors(old, new, node)?;
-        for anchor in anchors {
-            holders.insert(holder_of((old, new), tree, anchor)?);
-        }
-    }
+    classify_changed_nodes(
+        (old, new),
+        tree,
+        &changes.nodes,
+        &mut shown,
+        &mut holders,
+        &mut svg_looks,
+    )?;
     let bars = surface_changes(old, new, &mut |node| shown.is_shown(node))?;
     for &anchor in &generated.anchors {
         holders.insert(holder_of((old, new), tree, anchor)?);
@@ -731,6 +758,35 @@ fn oof_subtree_span(tree: &BoxTree, root: usize) -> Option<(usize, usize)> {
     Some((root, end))
 }
 
+/// Whether `current` differs from `original` *solely* in fields that `settle` overwrites
+/// unconditionally from fresh layout geometry (`follows_ghost` `inset.left`/`inset.top` and
+/// `padding_percent` `padding.top`/`padding.bottom`), meaning resetting `current` back to
+/// `original` before an incremental `settle` would needlessly dirty unchanged boxes and force
+/// redundant full-tree compute passes.
+fn only_self_overwriting_settled_diff(
+    node: &crate::tree::BoxNode,
+    current: &taffy::Style,
+    original: &taffy::Style,
+) -> bool {
+    if node.follows_ghost == [false; 2] && node.props.padding_percent == [None; 2] {
+        return false;
+    }
+    let mut restored = current.clone();
+    if node.follows_ghost[0] {
+        restored.inset.left = original.inset.left;
+    }
+    if node.follows_ghost[1] {
+        restored.inset.top = original.inset.top;
+    }
+    if node.props.padding_percent[0].is_some() {
+        restored.padding.top = original.padding.top;
+    }
+    if node.props.padding_percent[1].is_some() {
+        restored.padding.bottom = original.padding.bottom;
+    }
+    restored == *original
+}
+
 fn restore_settled_styles_in_ranges(tree: &mut BoxTree, ranges: &[(usize, usize)]) {
     for &(start, end) in ranges {
         for node in &tree.boxes[start..end] {
@@ -740,11 +796,10 @@ fn restore_settled_styles_in_ranges(tree: &mut BoxTree, ranges: &[(usize, usize)
             let materialized = tree
                 .taffy
                 .materialize_style_rc(original, node.props.calcs());
-            if tree
-                .taffy
-                .style(node.taffy)
-                .is_ok_and(|style| *style != *materialized)
-            {
+            if tree.taffy.style(node.taffy).is_ok_and(|style| {
+                *style != *materialized
+                    && !only_self_overwriting_settled_diff(node, style, &materialized)
+            }) {
                 let _ = tree.taffy.set_style_rc(node.taffy, materialized);
             }
         }
@@ -759,11 +814,10 @@ pub(crate) fn restore_settled_styles(tree: &mut BoxTree) {
         let materialized = tree
             .taffy
             .materialize_style_rc(original, node.props.calcs());
-        if tree
-            .taffy
-            .style(node.taffy)
-            .is_ok_and(|style| *style != *materialized)
-        {
+        if tree.taffy.style(node.taffy).is_ok_and(|style| {
+            *style != *materialized
+                && !only_self_overwriting_settled_diff(node, style, &materialized)
+        }) {
             let _ = tree.taffy.set_style_rc(node.taffy, materialized);
         }
     }
@@ -994,6 +1048,67 @@ pub(crate) fn install(
 
 /// Whether the node is what it was but for its classes and inline style, which reach layout and
 /// painting only as the computed style they make.
+/// Whether `id` is an ordinary HTML element whose own attributes/state did not change and whose
+/// *rendered* (non-comment, non-`display: none`) child sequence is identical between `old` and
+/// `new`, and no added/removed hidden child carries an identified SVG drawing definition.
+///
+/// Inserting or removing `<script>`, `<style>`, `<link>`, `<meta>`, comments, or `display: none`
+/// elements under `<head>` or `<body>` changes the parent's raw DOM `children()` without altering
+/// any layout box; filtering those out avoids needless full-page `Step::Full` rebuilds.
+fn same_visible_children(
+    old: &Snapshot,
+    new: &Snapshot,
+    id: NodeId,
+    shown: &mut Shown<'_>,
+) -> bool {
+    let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
+        return false;
+    };
+    if !before.is_element()
+        || !after.is_element()
+        || before.namespace != Namespace::Html
+        || before.namespace != after.namespace
+        || before.tag() != after.tag()
+        || matches!(
+            before.tag(),
+            Some("select" | "optgroup" | "datalist" | "svg")
+        )
+        || !same_but_children(old, new, id)
+        || !ordinary(old, id)
+        || !ordinary(new, id)
+    {
+        return false;
+    }
+    let old_vis: Vec<NodeId> = before
+        .children()
+        .iter()
+        .copied()
+        .filter(|&c| !is_comment(old, c) && Shown::is_rendered(old, &mut shown.old_seen, c))
+        .collect();
+    let new_vis: Vec<NodeId> = after
+        .children()
+        .iter()
+        .copied()
+        .filter(|&c| !is_comment(new, c) && Shown::is_rendered(new, &mut shown.new_seen, c))
+        .collect();
+    if old_vis != new_vis {
+        return false;
+    }
+    // Any added or removed hidden child carrying an identified `<svg>` (e.g. a hidden icon sprite
+    // referenced by `<use href="#id">`) still requires a full layout/drawing refresh.
+    for &c in before.children() {
+        if !after.children().contains(&c) && holds_identified_svg(old, c) {
+            return false;
+        }
+    }
+    for &c in after.children() {
+        if !before.children().contains(&c) && holds_identified_svg(new, c) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn same_but_style(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
     let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
         return false;
@@ -1052,144 +1167,6 @@ fn plain_attrs(attrs: &[(Arc<str>, Box<str>)]) -> impl Iterator<Item = &(Arc<str
                     | "fetchpriority"
             )
     })
-}
-
-/// When `id` is an inner SVG graphic node (not an outer `<svg>` box itself) whose attributes or
-/// un-identified children changed without affecting any `#id` target that another `<svg>` could
-/// reference via `<use>`/`url(#...)`, returns the enclosing `<svg>` root box index so only that
-/// drawing repaints with zero layout work.
-fn svg_graphic_repaint_root(
-    (old, new): (&Snapshot, &Snapshot),
-    tree: &BoxTree,
-    id: NodeId,
-) -> Option<usize> {
-    if !in_a_drawing(old, new, id) || tree.box_of(id).is_some() {
-        return None;
-    }
-    let root = drawing_root_of((old, new), tree, id)?;
-    let (before, after) = (old.dom.get(id), new.dom.get(id));
-    if before.and_then(|n| n.attr("id")).is_some() || after.and_then(|n| n.attr("id")).is_some() {
-        return None;
-    }
-    let children_changed = match (before, after) {
-        (Some(b), Some(a)) => b.children() != a.children(),
-        _ => true,
-    };
-    if children_changed && (holds_identified_svg(old, id) || holds_identified_svg(new, id)) {
-        return None;
-    }
-    Some(root)
-}
-
-/// Whether a node of an SVG namespace is `id` in either document.
-fn in_a_drawing(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
-    [old, new].iter().any(|snapshot| {
-        snapshot
-            .dom
-            .get(id)
-            .is_some_and(|node| node.namespace == Namespace::Svg)
-    })
-}
-
-/// The box index of the outermost `<svg>` drawing containing SVG child `id`, if both snapshots
-/// keep `id` inside that same root box.
-fn drawing_root_of(
-    (old, new): (&Snapshot, &Snapshot),
-    tree: &BoxTree,
-    id: NodeId,
-) -> Option<usize> {
-    let mut at = new.dom.parent(id).or_else(|| old.dom.parent(id));
-    while let Some(cur) = at {
-        if let Some(index) = tree.box_of(cur) {
-            return (crate::svg::is_root(old, cur) && crate::svg::is_root(new, cur))
-                .then_some(index);
-        }
-        let parent = new.dom.parent(cur).or_else(|| old.dom.parent(cur));
-        if !in_a_drawing(old, new, cur) {
-            return None;
-        }
-        at = parent;
-    }
-    None
-}
-
-/// Whether `id` or any of its SVG ancestors either carries an `id` attribute (so an external
-/// `<use>` / `url(#...)` can reference it via `svg::find_id`) or is itself rendered (so it lives
-/// inside a visible `<svg>`).
-fn has_reachable_svg_ancestor(
-    snapshot: &Snapshot,
-    id: NodeId,
-    seen: &mut HashMap<NodeId, bool>,
-) -> bool {
-    let mut at = Some(id);
-    while let Some(cur) = at {
-        let Some(node) = snapshot.dom.get(cur) else {
-            break;
-        };
-        if node.namespace == Namespace::Svg
-            && (node.attr("id").is_some() || Shown::is_rendered(snapshot, seen, cur))
-        {
-            return true;
-        }
-        at = node.parent();
-    }
-    false
-}
-
-/// Whether a change to the node `id`, which is not on show, can still change what is. A drawing
-/// copies what its `<use>`, gradients and patterns point at from anywhere in the document (an
-/// icon sprite in a hidden `<svg>`), by the first element with that `id`; so a node inside an
-/// identified or visible SVG ancestor, an `id` that came or went, or a subtree carrying an
-/// identified SVG element put in or taken out, can reach visible drawings. Plain un-identified
-/// `<svg>` icons inside `display: none` subtrees cannot be referenced externally.
-pub(crate) fn reaches_a_drawing(
-    old: &Snapshot,
-    new: &Snapshot,
-    id: NodeId,
-    shown: &mut Shown<'_>,
-) -> bool {
-    if has_reachable_svg_ancestor(old, id, &mut shown.old_seen)
-        || has_reachable_svg_ancestor(new, id, &mut shown.new_seen)
-    {
-        return true;
-    }
-    let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
-        // It is not in one of the two: it came or went with its subtree.
-        return [(old, id), (new, id)]
-            .iter()
-            .any(|(snapshot, id)| holds_identified_svg(snapshot, *id));
-    };
-    if before.attr("id") != after.attr("id") {
-        return true;
-    }
-    let came = after
-        .children()
-        .iter()
-        .filter(|child| !before.children().contains(child));
-    let went = before
-        .children()
-        .iter()
-        .filter(|child| !after.children().contains(child));
-    came.into_iter()
-        .any(|child| holds_identified_svg(new, *child))
-        || went
-            .into_iter()
-            .any(|child| holds_identified_svg(old, *child))
-}
-
-/// Whether `id` or anything below it is an SVG element with an `id` attribute.
-fn holds_identified_svg(snapshot: &Snapshot, id: NodeId) -> bool {
-    let mut stack = vec![id];
-    while let Some(node) = stack.pop() {
-        let Some(found) = snapshot.dom.get(node) else {
-            continue;
-        };
-        if found.namespace == Namespace::Svg && found.attr("id").is_some() {
-            return true;
-        }
-        stack.extend(found.children().iter().copied());
-    }
-    false
 }
 
 /// Whether moving the keyboard focus between the two snapshots changes nothing but styles: only a

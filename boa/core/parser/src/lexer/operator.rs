@@ -104,31 +104,77 @@ impl<R> Tokenizer<R> for Operator {
                 Some(0x26 /* & */) => vop!(cursor, Punctuator::AssignBoolAnd, Punctuator::BoolAnd)
             }),
             b'?' => {
-                let (first, second) = (cursor.peek_char()?, cursor.peek_n(2)?[1]);
-                match first {
-                    Some(0x3F /* ? */) => {
-                        cursor.next_char()?.expect("? vanished");
-                        op!(
-                            cursor,
-                            start_pos,
-                            Punctuator::AssignCoalesce,
-                            Punctuator::Coalesce
-                        )
-                    }
-                    Some(0x2E /* . */) if !matches!(second, Some(second) if (0x30..=0x39 /* 0..=9 */).contains(&second)) =>
-                    {
-                        cursor.next_char()?.expect(". vanished");
-                        Token::new_by_position_group(
-                            TokenKind::Punctuator(Punctuator::Optional),
+                if let Some(first_b) = cursor.peek_ascii_byte(0) {
+                    match first_b {
+                        b'?' => {
+                            cursor.advance_ascii_same_line(1);
+                            if cursor.peek_ascii_byte(0) == Some(b'=') {
+                                cursor.advance_ascii_same_line(1);
+                                Token::new_by_position_group(
+                                    Punctuator::AssignCoalesce.into(),
+                                    start_pos,
+                                    cursor.pos_group(),
+                                )
+                            } else {
+                                Token::new_by_position_group(
+                                    Punctuator::Coalesce.into(),
+                                    start_pos,
+                                    cursor.pos_group(),
+                                )
+                            }
+                        }
+                        b'.' => {
+                            let next_is_digit = cursor
+                                .peek_ascii_byte(1)
+                                .is_some_and(|b| b.is_ascii_digit());
+                            if next_is_digit {
+                                Token::new_by_position_group(
+                                    TokenKind::Punctuator(Punctuator::Question),
+                                    start_pos,
+                                    cursor.pos_group(),
+                                )
+                            } else {
+                                cursor.advance_ascii_same_line(1);
+                                Token::new_by_position_group(
+                                    TokenKind::Punctuator(Punctuator::Optional),
+                                    start_pos,
+                                    cursor.pos_group(),
+                                )
+                            }
+                        }
+                        _ => Token::new_by_position_group(
+                            TokenKind::Punctuator(Punctuator::Question),
                             start_pos,
                             cursor.pos_group(),
-                        )
+                        ),
                     }
-                    _ => Token::new_by_position_group(
-                        TokenKind::Punctuator(Punctuator::Question),
-                        start_pos,
-                        cursor.pos_group(),
-                    ),
+                } else {
+                    let first = cursor.peek_char()?;
+                    match first {
+                        Some(0x3F /* ? */) => {
+                            cursor.next_char()?.expect("? vanished");
+                            op!(
+                                cursor,
+                                start_pos,
+                                Punctuator::AssignCoalesce,
+                                Punctuator::Coalesce
+                            )
+                        }
+                        Some(0x2E /* . */) if !matches!(cursor.peek_n(2)?[1], Some(second) if (0x30..=0x39 /* 0..=9 */).contains(&second)) =>
+                        {
+                            cursor.next_char()?.expect(". vanished");
+                            Token::new_by_position_group(
+                                TokenKind::Punctuator(Punctuator::Optional),
+                                start_pos,
+                                cursor.pos_group(),
+                            )
+                        }
+                        _ => Token::new_by_position_group(
+                            TokenKind::Punctuator(Punctuator::Question),
+                            start_pos,
+                            cursor.pos_group(),
+                        ),
+                    }
                 }
             }
             b'^' => op!(cursor, start_pos, Punctuator::AssignXor, Punctuator::Xor),

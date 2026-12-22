@@ -452,3 +452,107 @@ fn bench_d1_d2_subtree_and_hit_test() {
         );
     });
 }
+
+#[test]
+fn hidden_child_mutations_skip_full_relayout() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r##"<style>
+            html, body { margin: 0; font: 14px sans-serif; }
+            .card { width: 200px; height: 40px; }
+            .hidden { display: none; }
+            </style>
+            <div class="card">Hello</div>
+            <div id="h" class="hidden">secret</div>"##,
+        );
+        // Appending a `<script>` or `display: none` node under `<head>` or `<body>` must not
+        // rebuild the whole box tree.
+        let s1 = page.edit(
+            "const s = document.createElement('script'); s.type = 'application/json'; s.textContent = '{}'; document.head.appendChild(s);",
+        );
+        assert!(
+            !s1.full && s1.relayout_nodes == 0,
+            "inserting <script> into <head> must skip relayout: {s1:?}"
+        );
+
+        let s2 = page.edit(
+            "const d = document.createElement('div'); d.style.display = 'none'; d.textContent = 'x'; document.body.appendChild(d);",
+        );
+        assert!(
+            !s2.full && s2.relayout_nodes == 0,
+            "inserting display:none node into <body> must skip relayout: {s2:?}"
+        );
+
+        let s3 = page.edit("document.getElementById('h').remove();");
+        assert!(
+            !s3.full && s3.relayout_nodes == 0,
+            "removing display:none node from <body> must skip relayout: {s3:?}"
+        );
+    });
+}
+
+#[test]
+fn responsive_grid_and_padding_percent_cards_take_subtree_path() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r##"<style>
+            html, body { margin: 0; font: 14px sans-serif; }
+            .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; width: 800px; }
+            .cover-pad { position: relative; width: 100%; height: 0; padding-top: 56.25%; overflow: hidden; }
+            .cover-ar { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; }
+            .badge { position: absolute; right: 4px; bottom: 4px; background: #000; color: #fff; }
+            </style>
+            <div class="grid">
+              <div id="c1" class="cover-pad"><div class="badge">01:23</div></div>
+              <div id="c2" class="cover-ar"><div class="badge">04:56</div></div>
+            </div>"##,
+        );
+
+        let s1 = page.edit(
+            "const b = document.createElement('div'); b.className = 'badge'; b.textContent = 'HD'; document.getElementById('c1').appendChild(b);",
+        );
+        assert!(
+            !s1.full,
+            "16:9 padding-top percent card inside definite grid must take subtree path: {s1:?}"
+        );
+
+        let s2 = page.edit(
+            "const b = document.createElement('div'); b.className = 'badge'; b.textContent = '4K'; document.getElementById('c2').appendChild(b);",
+        );
+        assert!(
+            !s2.full,
+            "aspect-ratio clipped card inside definite grid must take subtree path: {s2:?}"
+        );
+    });
+}
+
+#[test]
+fn ghost_followed_oof_keeps_incremental_patch_exact() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r##"<style>
+            html, body { margin: 0; font: 14px sans-serif; }
+            .wrap { position: relative; width: 400px; }
+            #box { width: 120px; height: 24px; }
+            .ghost { position: absolute; width: 50px; height: 20px; background: #ccf; }
+            </style>
+            <div class="wrap">
+              <div id="box">hello</div>
+              <div class="ghost">tip</div>
+            </div>"##,
+        );
+        // Same-height text edit leaves the ghost position unchanged.
+        let s1 = page.edit("document.getElementById('box').textContent = 'world';");
+        assert!(
+            !s1.full,
+            "inline edit with unchanged ghost must stay incremental: {s1:?}"
+        );
+
+        // Changing flow height moves the ghost; incremental update must match fresh full layout.
+        let s2 = page.edit("document.getElementById('box').style.height = '60px';");
+        assert!(
+            !s2.full,
+            "height restyle moving ghost must stay incremental and exact: {s2:?}"
+        );
+    });
+}

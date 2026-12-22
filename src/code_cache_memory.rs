@@ -25,11 +25,12 @@ pub(crate) fn memory(context: &Context) -> Option<CodeCacheMemory> {
     Some(CodeCacheMemory {
         index_entries: state.index.len() as u64,
         used_entries: state.used.len() as u64,
-        pending_entries: state.pending.len() as u64,
+        pending_entries: (state.pending.len() + state.deferred.len()) as u64,
         pending_bytes: state
             .pending
             .iter()
             .map(|(_, code, _)| code.len() as u64)
-            .sum(),
+            .sum::<u64>()
+            + state.deferred.bytes() as u64,
     })
 }

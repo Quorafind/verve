@@ -184,6 +184,7 @@ pub(in crate::parser) fn try_preparse_function_body(
         allow_yield: false,
         in_loop: false,
         in_switch: false,
+        skip_string_intern: false,
         nested_non_arrow_depth: 0,
         depth: 0,
         contains_this: false,
@@ -219,6 +220,7 @@ struct PreParser<'src, 'int> {
     allow_yield: bool,
     in_loop: bool,
     in_switch: bool,
+    skip_string_intern: bool,
     /// Number of enclosing non-arrow function bodies inside the root pre-parsed function.
     nested_non_arrow_depth: u32,
     depth: u16,
@@ -351,60 +353,74 @@ impl PreParser<'_, '_> {
         let mut directive_prologue = true;
         let mut saw_legacy_octal_or_escape = false;
         let mut has_use_strict_directive = false;
+        let prev_skip_strings = self.skip_string_intern;
+        self.skip_string_intern = false;
+        self.cursor.set_skip_string_intern(false);
 
-        loop {
-            self.cursor.set_goal(InputElement::RegExp);
-            let Some(tok) = self.cursor.peek(0, self.interner)? else {
-                return Err(PreParseError::Syntax(Error::AbruptEnd));
-            };
-            if matches!(tok.kind(), TokenKind::Punctuator(Punctuator::CloseBlock)) {
-                break;
-            }
-            if directive_prologue && let TokenKind::StringLiteral((sym, escape)) = *tok.kind() {
-                // Peek ahead to verify this string literal is a standalone directive statement
-                // (`"use strict";` or `"use strict"\n` or `"use strict"}`).
-                // Switch to `Div` so `"str" / 2` is not lexed as a RegExp.
-                self.cursor.set_goal(InputElement::Div);
-                let skip = self.skip_past_first()?;
-                let is_standalone = match self.cursor.peek_no_skip_line_term(skip, self.interner)? {
-                    None => true,
-                    Some(next) => matches!(
-                        next.kind(),
-                        TokenKind::Punctuator(Punctuator::Semicolon | Punctuator::CloseBlock)
-                            | TokenKind::LineTerminator
-                    ),
+        let res = (|| -> PResult<bool> {
+            loop {
+                self.cursor.set_goal(InputElement::RegExp);
+                let Some(tok) = self.cursor.peek(0, self.interner)? else {
+                    return Err(PreParseError::Syntax(Error::AbruptEnd));
                 };
-                if is_standalone {
-                    self.cursor.advance(self.interner);
-                    self.cursor
-                        .expect_semicolon("directive prologue", self.interner)?;
-                    if !escape.is_empty() {
-                        saw_legacy_octal_or_escape = true;
-                    } else if is_use_strict_directive(sym, self.interner) {
-                        has_use_strict_directive = true;
-                        if !self.strict {
-                            if saw_legacy_octal_or_escape {
-                                return Err(PreParseError::Bailout);
-                            }
-                            self.strict = true;
-                            self.cursor.set_strict(true);
-                        }
-                    }
-                    continue;
+                if matches!(tok.kind(), TokenKind::Punctuator(Punctuator::CloseBlock)) {
+                    break;
                 }
+                if directive_prologue && let TokenKind::StringLiteral((sym, escape)) = *tok.kind() {
+                    // Peek ahead to verify this string literal is a standalone directive statement
+                    // (`"use strict";` or `"use strict"\n` or `"use strict"}`).
+                    // Switch to `Div` so `"str" / 2` is not lexed as a RegExp.
+                    self.cursor.set_goal(InputElement::Div);
+                    let skip = self.skip_past_first()?;
+                    let is_standalone =
+                        match self.cursor.peek_no_skip_line_term(skip, self.interner)? {
+                            None => true,
+                            Some(next) => matches!(
+                                next.kind(),
+                                TokenKind::Punctuator(
+                                    Punctuator::Semicolon | Punctuator::CloseBlock
+                                ) | TokenKind::LineTerminator
+                            ),
+                        };
+                    if is_standalone {
+                        self.cursor.advance(self.interner);
+                        self.cursor
+                            .expect_semicolon("directive prologue", self.interner)?;
+                        if !escape.is_empty() {
+                            saw_legacy_octal_or_escape = true;
+                        } else if is_use_strict_directive(sym, self.interner) {
+                            has_use_strict_directive = true;
+                            if !self.strict {
+                                if saw_legacy_octal_or_escape {
+                                    return Err(PreParseError::Bailout);
+                                }
+                                self.strict = true;
+                                self.cursor.set_strict(true);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if directive_prologue {
+                    directive_prologue = false;
+                    self.skip_string_intern = true;
+                    self.cursor.set_skip_string_intern(true);
+                }
+                self.parse_statement_list_item(lex_mark, true)?;
             }
-            directive_prologue = false;
-            self.parse_statement_list_item(lex_mark, true)?;
-        }
 
-        // Check top-level lexical names against all function-scoped var names.
-        self.check_lex_var_conflict(lex_mark, var_mark, Position::new(1, 1))?;
+            // Check top-level lexical names against all function-scoped var names.
+            self.check_lex_var_conflict(lex_mark, var_mark, Position::new(1, 1))?;
+            Ok(has_use_strict_directive)
+        })();
 
+        self.skip_string_intern = prev_skip_strings;
+        self.cursor.set_skip_string_intern(prev_skip_strings);
         if !keep_top_stacks {
             self.lex_stack.truncate(lex_mark);
             self.var_stack.truncate(var_mark);
         }
-        Ok(has_use_strict_directive)
+        res
     }
 
     fn declare_lex(

@@ -219,6 +219,13 @@ impl Script {
         Self::from_code_cache(&bytes, &source, path.as_deref(), Some(realm), context).or(Ok(self))
     }
 
+    /// Whether this script declares any top-level lexical bindings (`let`, `const`, `class`)
+    /// that will modify the realm's global scope fingerprint upon instantiation.
+    #[must_use]
+    pub fn has_global_lexicals(&self) -> bool {
+        !self.inner.global_lexicals.is_empty()
+    }
+
     /// Whether [`Script::code_cache`] can write this script down: true for any classic script
     /// except non-strict scripts with Annex B.3.2.2 block-level function declarations, which
     /// create global `var` bindings during compilation rather than instantiation.
