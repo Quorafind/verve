@@ -1086,6 +1086,111 @@ pub fn cell_array_buffer_data_mut<'a>(cell: CellPtr) -> Option<RefMut<'a, [u8]>>
     .ok()
 }
 
+/// Resolves `(backing_ab_cell, byte_offset, byte_length_opt, elem_size)` for a non-shared
+/// `ArrayBuffer`, `TypedArray`, or `DataView` cell without invoking JS property getters.
+#[inline]
+fn cell_view_parts(cell: CellPtr) -> Option<(CellPtr, usize, Option<usize>, usize)> {
+    if cell_is_array_buffer(cell) {
+        return Some((cell, 0, None, 1));
+    }
+    if cell_is_typed_array(cell) {
+        let ta = cell_typed_array_ref(cell);
+        if (ta.ta_flags & TYPED_ARRAY_FLAG_SHARED_BUFFER) != 0 {
+            return None;
+        }
+        let buf_cell = cell_ptr_from_raw_value(ta.buffer.get())?;
+        if !cell_is_array_buffer(buf_cell) {
+            return None;
+        }
+        let offset = usize::try_from(ta.byte_offset.get()).unwrap_or(usize::MAX);
+        let elem_size = ta.kind.element_size() as usize;
+        let len = if (ta.ta_flags & TYPED_ARRAY_FLAG_AUTO_LENGTH) != 0 {
+            None
+        } else {
+            Some(
+                usize::try_from(ta.array_length.get().saturating_mul(elem_size as u64))
+                    .unwrap_or(usize::MAX),
+            )
+        };
+        return Some((buf_cell, offset, len, elem_size));
+    }
+    if cell_is_data_view(cell) {
+        // SAFETY: Verified `DataViewObjectCell` via `cell_is_data_view`.
+        let dv = unsafe { cell_prefix_ref::<DataViewObjectCell>(cell) };
+        if (dv.dv_flags & DATA_VIEW_FLAG_SHARED_BUFFER) != 0 {
+            return None;
+        }
+        let buf_cell = cell_ptr_from_raw_value(dv.buffer.get())?;
+        if !cell_is_array_buffer(buf_cell) {
+            return None;
+        }
+        let offset = usize::try_from(dv.byte_offset.get()).unwrap_or(usize::MAX);
+        let len = if (dv.dv_flags & DATA_VIEW_FLAG_AUTO_LENGTH) != 0 {
+            None
+        } else {
+            Some(usize::try_from(dv.byte_length.get()).unwrap_or(usize::MAX))
+        };
+        return Some((buf_cell, offset, len, 1));
+    }
+    None
+}
+
+#[inline]
+fn clamp_view_range(
+    total_len: usize,
+    offset: usize,
+    fixed_len: Option<usize>,
+    elem_size: usize,
+) -> (usize, usize) {
+    if offset > total_len {
+        return (0, 0);
+    }
+    match fixed_len {
+        None => {
+            let avail = total_len - offset;
+            let byte_len = if elem_size <= 1 {
+                avail
+            } else {
+                (avail / elem_size) * elem_size
+            };
+            (offset, offset + byte_len)
+        }
+        Some(len) => match offset.checked_add(len) {
+            Some(end) if end <= total_len => (offset, end),
+            _ => (0, 0),
+        },
+    }
+}
+
+/// Borrows the live byte slice of an `ArrayBuffer`, `TypedArray`, or `DataView` cell directly
+/// without allocating or invoking JavaScript getters. Returns `None` for non-views or views backed
+/// by a `SharedArrayBuffer`.
+#[inline]
+pub fn cell_view_byte_slice_with<R>(cell: CellPtr, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let (buf_cell, offset, fixed_len, elem_size) = cell_view_parts(cell)?;
+    let Some(all) = cell_array_buffer_data(buf_cell) else {
+        return Some(f(&[]));
+    };
+    let (start, end) = clamp_view_range(all.len(), offset, fixed_len, elem_size);
+    Some(f(&all[start..end]))
+}
+
+/// Mutably borrows the live byte slice of an `ArrayBuffer`, `TypedArray`, or `DataView` cell
+/// directly without allocating or invoking JavaScript getters. Returns `None` for non-views or
+/// views backed by a `SharedArrayBuffer`.
+#[inline]
+pub fn cell_view_byte_slice_mut_with<R>(
+    cell: CellPtr,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> Option<R> {
+    let (buf_cell, offset, fixed_len, elem_size) = cell_view_parts(cell)?;
+    let Some(mut all) = cell_array_buffer_data_mut(buf_cell) else {
+        return Some(f(&mut []));
+    };
+    let (start, end) = clamp_view_range(all.len(), offset, fixed_len, elem_size);
+    Some(f(&mut all[start..end]))
+}
+
 #[inline]
 pub fn cell_typed_array_snapshot(cell: CellPtr) -> Option<TypedArray> {
     if !cell_is_typed_array(cell) {

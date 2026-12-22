@@ -188,6 +188,33 @@ mod x64_backend {
     };
     use super::{ElemWidth, uses_inline_scan};
 
+    /// Extracts up to 3 ASCII bytes from a sparse `AsciiStartBitmap` for 16-byte SSE2 vector
+    /// scanning (`Xmm0..Xmm2` hold splatted targets; `Xmm3..Xmm5` are scratch — all 6 are
+    /// volatile on both Win64 and SysV ABIs).
+    fn small_ascii_bitmap_bytes(bits: [u64; 2]) -> Option<([u8; 3], usize)> {
+        let total = bits[0].count_ones() + bits[1].count_ones();
+        if total == 0 || total > 3 {
+            return None;
+        }
+        let mut out = [0u8; 3];
+        let mut n = 0usize;
+        let mut lo = bits[0];
+        while lo != 0 {
+            let tz = lo.trailing_zeros() as u8;
+            out[n] = tz;
+            n += 1;
+            lo &= lo - 1;
+        }
+        let mut hi = bits[1];
+        while hi != 0 {
+            let tz = hi.trailing_zeros() as u8;
+            out[n] = 64 + tz;
+            n += 1;
+            hi &= hi - 1;
+        }
+        Some((out, n))
+    }
+
     const TAG_CHOICE: u32 = 0;
     const TAG_RANGE: u32 = 1;
     const TAG_UNDO_CAP: u32 = 2;
@@ -409,32 +436,51 @@ mod x64_backend {
             self.asm.xor32_rr(BT_SP, BT_SP);
             self.asm.mov_rm(STEPS, Mem::disp(STATE, off::STEPS_LEFT));
 
-            // Pre-splat the SSE2 search byte once per invocation (XMM0 is volatile and untouched
-            // everywhere else in compiled regex code).
-            if self.inline_scan
-                && matches!(self.width, ElemWidth::Latin1)
-                && let Prefilter::InnerByteAfterClass { byte, .. } = self.prog.prefilter
-            {
-                self.asm.mov_ri64(Gpr::R10, u64::from_ne_bytes([byte; 8]));
-                self.asm.movq_xg(Xmm::Xmm0, Gpr::R10);
-                self.asm.punpcklqdq(Xmm::Xmm0, Xmm::Xmm0);
+            // Pre-splat SSE2 search bytes once per invocation (`Xmm0..Xmm5` are volatile on both
+            // Win64 and SysV ABIs and untouched everywhere else in compiled regex code).
+            if self.inline_scan && matches!(self.width, ElemWidth::Latin1) {
+                match self.prog.prefilter {
+                    Prefilter::InnerByteAfterClass { byte, .. } => {
+                        self.asm.mov_ri64(Gpr::R10, u64::from_ne_bytes([byte; 8]));
+                        self.asm.movq_xg(Xmm::Xmm0, Gpr::R10);
+                        self.asm.punpcklqdq(Xmm::Xmm0, Xmm::Xmm0);
+                    }
+                    Prefilter::AsciiStartBitmap(bits) => {
+                        if let Some((bytes, count)) = small_ascii_bitmap_bytes(bits) {
+                            const TARGET_XMMS: [Xmm; 3] = [Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2];
+                            for (&byte, &reg) in bytes[..count].iter().zip(&TARGET_XMMS) {
+                                self.asm.mov_ri64(Gpr::R10, u64::from_ne_bytes([byte; 8]));
+                                self.asm.movq_xg(reg, Gpr::R10);
+                                self.asm.punpcklqdq(reg, reg);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
 
             self.asm.bind(self.lbl_scan_entry)?;
             if self.inline_scan {
                 match self.prog.prefilter {
                     Prefilter::AsciiStartBitmap(bits) => {
-                        let (scan_skip, scan_hit) = (self.asm.new_label(), self.asm.new_label());
-                        self.asm.cmp_rr(POS, LEN);
-                        self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
-                        self.load_unit(Gpr::Rax, 0);
-                        self.asm.cmp32_ri(Gpr::Rax, 128);
-                        self.asm.jcc(Cond::Ae, scan_skip);
-                        self.test_ascii_bitmap(Gpr::Rax, bits, scan_hit, scan_skip);
-                        self.asm.bind(scan_skip)?;
-                        self.asm.add_ri(POS, 1);
-                        self.asm.jmp(self.lbl_scan_entry);
-                        self.asm.bind(scan_hit)?;
+                        if matches!(self.width, ElemWidth::Latin1)
+                            && let Some((_, count)) = small_ascii_bitmap_bytes(bits)
+                        {
+                            self.emit_sse2_ascii_set_scan(bits, count)?;
+                        } else {
+                            let (scan_skip, scan_hit) =
+                                (self.asm.new_label(), self.asm.new_label());
+                            self.asm.cmp_rr(POS, LEN);
+                            self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
+                            self.load_unit(Gpr::Rax, 0);
+                            self.asm.cmp32_ri(Gpr::Rax, 128);
+                            self.asm.jcc(Cond::Ae, scan_skip);
+                            self.test_ascii_bitmap(Gpr::Rax, bits, scan_hit, scan_skip);
+                            self.asm.bind(scan_skip)?;
+                            self.asm.add_ri(POS, 1);
+                            self.asm.jmp(self.lbl_scan_entry);
+                            self.asm.bind(scan_hit)?;
+                        }
                     }
                     Prefilter::InnerByteAfterClass {
                         byte,
@@ -552,6 +598,78 @@ mod x64_backend {
             self.asm.add_ri(Gpr::R8, 1);
             self.asm.jmp(find_start);
             self.asm.bind(hit)
+        }
+
+        fn emit_sse2_ascii_set_scan(
+            &mut self,
+            bits: [u64; 2],
+            count: usize,
+        ) -> Result<(), AsmError> {
+            let (sse2_loop, sse2_hit, scalar_loop, scalar_skip, scan_hit) = (
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+            );
+            self.asm.cmp_rr(POS, LEN);
+            self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
+            self.asm.cmp_ri(LEN, 16);
+            self.asm.jcc(Cond::B, scalar_loop);
+            self.asm.lea(Gpr::R9, Mem::disp(LEN, -16));
+            self.asm.cmp_rr(POS, Gpr::R9);
+            self.asm.jcc(Cond::A, scalar_loop);
+
+            self.asm.bind(sse2_loop)?;
+            self.asm
+                .movdqu_rm(Xmm::Xmm3, Mem::indexed(INPUT, POS, Scale::X1, 0));
+            match count {
+                1 => {
+                    self.asm.pcmpeqb(Xmm::Xmm3, Xmm::Xmm0);
+                    self.asm.pmovmskb(Gpr::Rax, Xmm::Xmm3);
+                }
+                2 => {
+                    self.asm.movdqa_rr(Xmm::Xmm4, Xmm::Xmm3);
+                    self.asm.pcmpeqb(Xmm::Xmm4, Xmm::Xmm0);
+                    self.asm.pcmpeqb(Xmm::Xmm3, Xmm::Xmm1);
+                    self.asm.por(Xmm::Xmm4, Xmm::Xmm3);
+                    self.asm.pmovmskb(Gpr::Rax, Xmm::Xmm4);
+                }
+                _ => {
+                    self.asm.movdqa_rr(Xmm::Xmm4, Xmm::Xmm3);
+                    self.asm.pcmpeqb(Xmm::Xmm4, Xmm::Xmm0);
+                    self.asm.movdqa_rr(Xmm::Xmm5, Xmm::Xmm3);
+                    self.asm.pcmpeqb(Xmm::Xmm5, Xmm::Xmm1);
+                    self.asm.por(Xmm::Xmm4, Xmm::Xmm5);
+                    self.asm.pcmpeqb(Xmm::Xmm3, Xmm::Xmm2);
+                    self.asm.por(Xmm::Xmm4, Xmm::Xmm3);
+                    self.asm.pmovmskb(Gpr::Rax, Xmm::Xmm4);
+                }
+            }
+            self.asm.test32_rr(Gpr::Rax, Gpr::Rax);
+            self.asm.jcc(Cond::Ne, sse2_hit);
+            self.asm.add_ri(POS, 16);
+            self.asm.cmp_rr(POS, Gpr::R9);
+            self.asm.jcc(Cond::Be, sse2_loop);
+            self.asm.jmp(scalar_loop);
+
+            self.asm.bind(sse2_hit)?;
+            self.asm.bsf32_rr(Gpr::Rax, Gpr::Rax);
+            self.asm.add_rr(POS, Gpr::Rax);
+            self.asm.jmp(scan_hit);
+
+            self.asm.bind(scalar_loop)?;
+            self.asm.cmp_rr(POS, LEN);
+            self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
+            self.load_unit(Gpr::Rax, 0);
+            self.asm.cmp32_ri(Gpr::Rax, 128);
+            self.asm.jcc(Cond::Ae, scalar_skip);
+            self.test_ascii_bitmap(Gpr::Rax, bits, scan_hit, scalar_skip);
+            self.asm.bind(scalar_skip)?;
+            self.asm.add_ri(POS, 1);
+            self.asm.jmp(scalar_loop);
+
+            self.asm.bind(scan_hit)
         }
 
         fn emit_sse2_byte_scan(

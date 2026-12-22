@@ -341,6 +341,20 @@ struct Shared {
     /// The `Buffer` class the runtime made, which its own streams, files and network make
     /// buffers with whatever the global `Buffer` is later: see [`native::buffer_class`].
     buffer_class: RefCell<Option<JsObject>>,
+    /// Cached `Buffer.prototype` paired with `buffer_class` for fast `Buffer` creation & checks.
+    buffer_proto: RefCell<Option<JsObject>>,
+    /// Shared no-op callback reused by `Writable.write` when no callback is passed (enables
+    /// `afterWriteTickInfo` batching instead of allocating a fresh `nop` function per write).
+    stream_nop: RefCell<Option<JsObject>>,
+    /// Cached built-in `PassThrough.prototype`, `PassThrough.prototype._transform`, and
+    /// `Readable.prototype.push` so `PassThrough` writes can take the direct streaming fast path.
+    stream_pass_through_proto: RefCell<Option<JsObject>>,
+    stream_pass_through_transform: RefCell<Option<JsObject>>,
+    stream_readable_push: RefCell<Option<JsObject>>,
+    /// Per-realm shape-slot inline cache for `PassThrough` fast-path state validation.
+    stream_pass_through_ic: RefCell<stream::PassThroughFastIc>,
+    /// Cached `fs.Stats.prototype` to avoid repeated `node_module("fs")` lookups on `statSync`.
+    fs_stats_proto: RefCell<Option<JsObject>>,
 }
 
 /// The runtime: one JavaScript realm, its module loader, its timers and its console.
@@ -389,6 +403,7 @@ impl Runtime {
             || net.permissions.fs_write != permissions.fs_write
         {
             net.grants = Rc::new(permission::Grants::of(&permissions));
+            state.esm.clear_manifest_cache();
         }
         net.permissions = permissions;
     }
@@ -578,6 +593,13 @@ impl Runtime {
             code_cache_protection: RefCell::new(code_cache_protection),
             code_cache_deferred: RefCell::default(),
             buffer_class: RefCell::default(),
+            buffer_proto: RefCell::default(),
+            stream_nop: RefCell::default(),
+            stream_pass_through_proto: RefCell::default(),
+            stream_pass_through_transform: RefCell::default(),
+            stream_readable_push: RefCell::default(),
+            stream_pass_through_ic: RefCell::default(),
+            fs_stats_proto: RefCell::default(),
         }));
         let t_globals = trace_init.then(web_time::Instant::now);
         globals::install(&mut context).expect("the globals install");

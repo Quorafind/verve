@@ -387,19 +387,19 @@ fn open_with(path: &str, flags: Flags) -> std::io::Result<File> {
 
 fn read_file(view: &View, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let target = arg(args, 0);
-    let options = arg(args, 1);
-    let encoding = encoding_of(&options, context)?;
+    let encoding = encoding_of(&arg(args, 1), context)?;
     let bytes = if target.is_number() {
         let fd = fd_of(&target, context)?;
         with_fd(context, fd, "read", |open| open.handle.read_to_end())?
     } else {
         let path = path_of(&target, "path", context)?;
         crate::permission::read(context, &path)?;
-        if sys::is_dir(view, Path::new(&path)) {
-            return Err(fs_error(context, "EISDIR", "read", None, None));
-        }
-        sys::read(view, Path::new(&path))
-            .map_err(|e| io_error(view, context, e, "open", &path, None))?
+        sys::read(view, Path::new(&path)).map_err(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound && sys::is_dir(view, Path::new(&path)) {
+                return fs_error(context, "EISDIR", "read", None, None);
+            }
+            io_error(view, context, e, "open", &path, None)
+        })?
     };
     bytes_out(bytes, encoding.as_deref(), context)
 }

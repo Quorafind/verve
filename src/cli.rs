@@ -616,14 +616,9 @@ fn script(options: Options, argv0: String, embedder: Setup) -> i32 {
         argv0,
         exec_path,
         exec_argv: options.exec_argv.clone(),
-        env: std::env::vars_os()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.to_string_lossy().into_owned(),
-                )
-            })
-            .collect(),
+        // Keep the lazy `process.env` installed by `process::install` so scripts that never touch
+        // `process.env` skip copying the full OS environment table at startup.
+        env: None,
         no_warnings: options.no_warnings,
         electron: options.node,
         waker,

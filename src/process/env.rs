@@ -1,14 +1,47 @@
 //! Lazy `process.env` materialisation and Windows case-insensitive native `Proxy` traps.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    Context, JsData, JsObject, JsResult, JsString, JsValue, NativeFunction,
     heap::HeapObj,
     js_string,
     object::{FunctionObjectBuilder, builtins::JsProxy},
     property::{PropertyDescriptor, PropertyKey},
+    string::JsStrVariant,
 };
+use boa_heap::Trace;
 
 use crate::native::{arg, js_text, object, text_of};
+
+/// O(1) case-insensitive key index backing Windows `process.env` `Proxy` traps.
+#[derive(Trace, JsData)]
+struct EnvIndex {
+    #[boa_heap(ignore)]
+    upper_to_key: RefCell<HashMap<String, PropertyKey>>,
+}
+
+#[inline]
+fn upper_env_key(key: &JsString) -> String {
+    match key.as_str().variant() {
+        JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
+            let mut out = Vec::with_capacity(bytes.len());
+            out.extend(bytes.iter().map(u8::to_ascii_uppercase));
+            String::from_utf8(out).unwrap_or_default()
+        }
+        _ => key.to_std_string_lossy().to_uppercase(),
+    }
+}
+
+#[inline]
+fn upper_str_key(key: &str) -> String {
+    if key.is_ascii() {
+        key.to_ascii_uppercase()
+    } else {
+        key.to_uppercase()
+    }
+}
 
 /// Defines `process.env` as an enumerable, configurable lazy accessor so realms that never touch
 /// `process.env` skip copying the OS environment table at startup while preserving `Object.keys`
@@ -85,12 +118,29 @@ pub(super) fn install_lazy_env(context: &mut Context, process: &JsObject) -> JsR
 /// variable set as `https_proxy` answers `HTTPS_PROXY` — while the names list
 /// as they were given. A value set is kept as a string, as Node keeps it.
 pub(crate) fn env_object(context: &mut Context, vars: &[(String, String)]) -> JsResult<JsObject> {
-    let target = object(context);
-    for (key, value) in vars {
-        target.set(JsString::from(key.as_str()), js_text(value), false, context)?;
-    }
     if !cfg!(windows) {
+        let target = object(context);
+        for (key, value) in vars {
+            target.set(JsString::from(key.as_str()), js_text(value), false, context)?;
+        }
         return Ok(target);
+    }
+    let proto = context.intrinsics().constructors().object().prototype();
+    let mut index = HashMap::with_capacity(vars.len());
+    let target = JsObject::from_proto_and_data_in(
+        proto,
+        EnvIndex {
+            upper_to_key: RefCell::new(HashMap::new()),
+        },
+        context.heap_mut(),
+    );
+    for (key, value) in vars {
+        let js_key = JsString::from(key.as_str());
+        target.set(js_key.clone(), js_text(value), false, context)?;
+        index.insert(upper_str_key(key), PropertyKey::String(js_key));
+    }
+    if let Some(data) = target.downcast_ref::<EnvIndex>() {
+        *data.upper_to_key.borrow_mut() = index;
     }
     let proxy = JsProxy::builder(target)
         .get(env_trap_get)
@@ -103,7 +153,7 @@ pub(crate) fn env_object(context: &mut Context, vars: &[(String, String)]) -> Js
     Ok(proxy.into())
 }
 
-/// Resolves `key` on `target` case-insensitively (for string keys) on Windows.
+/// Resolves `key` on `target` case-insensitively (for string keys) on Windows in O(1).
 fn find_env_string_key(
     target: &JsObject,
     key: &JsString,
@@ -113,14 +163,17 @@ fn find_env_string_key(
     if target.has_own_property(exact.clone(), context)? {
         return Ok(Some(exact));
     }
-    let upper = key.to_std_string_lossy().to_uppercase();
+    let upper = upper_env_key(key);
+    if let Some(index) = target.downcast_ref::<EnvIndex>() {
+        return Ok(index.upper_to_key.borrow().get(&upper).cloned());
+    }
     for own in target.own_property_keys(context)? {
         let candidate = match &own {
-            PropertyKey::String(s) => s.to_std_string_lossy(),
+            PropertyKey::String(s) => upper_env_key(s),
             PropertyKey::Index(i) => i.get().to_string(),
             PropertyKey::Symbol(_) => continue,
         };
-        if candidate.to_uppercase() == upper {
+        if candidate == upper {
             return Ok(Some(own));
         }
     }
@@ -149,9 +202,17 @@ fn env_trap_set(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     let key = arg(args, 1);
     let value = arg(args, 2);
     if let Some(s) = key.as_string() {
-        let prop_key = find_env_string_key(&target, &s, context)?.unwrap_or_else(|| s.into());
+        let existing = find_env_string_key(&target, &s, context)?;
+        let is_new = existing.is_none();
+        let prop_key = existing.unwrap_or_else(|| s.clone().into());
         let text = text_of(&value, context)?;
-        target.set(prop_key, js_text(&text), false, context)?;
+        target.set(prop_key.clone(), js_text(&text), false, context)?;
+        if is_new && let Some(index) = target.downcast_ref::<EnvIndex>() {
+            index
+                .upper_to_key
+                .borrow_mut()
+                .insert(upper_env_key(&s), prop_key);
+        }
         return Ok(true.into());
     }
     let prop_key = key.to_property_key(context)?;
@@ -177,7 +238,10 @@ fn env_trap_delete(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     let key = arg(args, 1);
     if let Some(s) = key.as_string() {
         if let Some(real) = find_env_string_key(&target, &s, context)? {
-            let _ = target.delete_property(real, context)?;
+            let deleted = target.delete_property(real, context)?;
+            if deleted && let Some(index) = target.downcast_ref::<EnvIndex>() {
+                index.upper_to_key.borrow_mut().remove(&upper_env_key(&s));
+            }
         }
         return Ok(true.into());
     }
@@ -245,7 +309,22 @@ fn env_trap_define_property(
         .ok_or_else(|| crate::native::type_error("Property description must be an object"))?;
     let desc = desc_obj.to_property_descriptor(context)?;
     let prop_key = if let Some(s) = key.as_string() {
-        find_env_string_key(&target, &s, context)?.unwrap_or_else(|| s.into())
+        let existing = find_env_string_key(&target, &s, context)?;
+        let is_new = existing.is_none();
+        let prop_key = existing.unwrap_or_else(|| s.clone().into());
+        let ok = target
+            .define_property_or_throw(prop_key.clone(), desc, context)
+            .is_ok();
+        if ok
+            && is_new
+            && let Some(index) = target.downcast_ref::<EnvIndex>()
+        {
+            index
+                .upper_to_key
+                .borrow_mut()
+                .insert(upper_env_key(&s), prop_key);
+        }
+        return Ok(ok.into());
     } else {
         key.to_property_key(context)?
     };

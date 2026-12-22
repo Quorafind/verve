@@ -1036,3 +1036,98 @@ fn j7_fast_top_ctx_fast_reg_this_and_string_regexp_direct_paths() {
     let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc eval");
     assert_eq!(got_gc, expected);
 }
+
+#[test]
+fn t2_osr_nested_for_of_and_post_deopt_string_proto_fast_path() {
+    let script = r###"
+        // 1. Nested `for (const [k, v] of map)` inside an outer hot loop (`stateDiff` shape):
+        //    must enter OSR cleanly on the outer loop without handler rejection or `needs_fb` spin.
+        function runStateDiffMini() {
+            const prev = new Map();
+            for (let i = 0; i < 400; i++) {
+                prev.set("id_" + i, {
+                    id: i,
+                    group: i % 16,
+                    active: (i & 1) === 0,
+                    score: (i * 17) % 1000,
+                });
+            }
+            let changed = 0;
+            let totalScore = 0;
+            for (let round = 0; round < 20; round++) {
+                const next = new Map();
+                const byGroup = new Array(16);
+                for (let g = 0; g < 16; g++) byGroup[g] = 0;
+                for (const [k, item] of prev) {
+                    let cur = item;
+                    if ((item.id + round) % 7 === 0) {
+                        cur = {
+                            id: item.id,
+                            group: item.group,
+                            active: !item.active,
+                            score: (item.score + round * 3) % 1000,
+                        };
+                        changed++;
+                    }
+                    next.set(k, cur);
+                    if (cur.active) byGroup[cur.group] += cur.score;
+                }
+                for (let g = 0; g < 16; g++) totalScore += byGroup[g];
+            }
+            return changed + totalScore;
+        }
+
+        // 2. Function with an unrelated deopt (`deopt_count >= 1`) followed by hot
+        //    `String.prototype.startsWith` / `.slice` calls + post-loop `blocks.length` OSR tail.
+        function parseAfterDeopt(lines, flip) {
+            const blocks = [];
+            let bonus = 0;
+            if (flip) bonus += flip.x;
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                if (line.length === 0) continue;
+                if (line.startsWith("## ")) {
+                    blocks.push(line.slice(3));
+                } else if (line.startsWith("- ")) {
+                    blocks.push(line.slice(2));
+                } else {
+                    blocks.push(line);
+                }
+            }
+            return blocks.length + bonus;
+        }
+        const lines = [];
+        for (let i = 0; i < 300; i++) {
+            lines.push(i % 3 === 0 ? "## Head " + i : (i % 3 === 1 ? "- item " + i : "body " + i));
+        }
+        let pSum = 0;
+        for (let r = 0; r < 12; r++) {
+            // Trigger one ShapeMismatch on `flip.x` mid-run to exercise `can_generic_miss` + `string_slot`.
+            pSum += parseAfterDeopt(lines, r < 6 ? { x: 1 } : { y: 2, x: 3 });
+        }
+
+        `${runStateDiffMini()}|${runStateDiffMini()}|${pSum}`;
+    "###;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 eval");
+
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::Default);
+    ctx.jit_options_mut().t2_sync = true;
+    let got = ctx.eval(Source::from_bytes(script)).expect("t2 eval");
+    assert_eq!(got, expected);
+
+    // Moving-GC + heap verification across OSR nested `for-of` and post-deopt `TestTypeTag(String)`.
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.jit_options_mut().t2_sync = true;
+    {
+        let mut heap_opts = gc_ctx.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc eval");
+    assert_eq!(got_gc, expected);
+}

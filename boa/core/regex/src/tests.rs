@@ -299,6 +299,15 @@ fn latin1_utf16_parity_and_unicode_surrogates() {
         (r"\d{4}-\d\d-\d+", "date: 2024-01-19 ok"),
         (r"(?:ab|cd)+", "zzabcdabqq"),
         (r"(?<=foo)\d+", "foo123"),
+        (
+            r"\*\*([^*]+)\*\*|\*([^*]+)\*|`([^`]+)`|\[\[([^\]|]+)(?:\|([^\]]+))?\]\]|\[([^\]]+)\]\(([^)]+)\)",
+            "Plain prose longer than thirty-two bytes before **bold**, *em*, `code()`, and [lnk](https://x.io) tail",
+        ),
+        (
+            r"alpha|beta",
+            "0123456789012345678901234567890123456789beta_tail",
+        ),
+        (r"foo", "0123456789012345678901234567890123456789FOO_tail"),
     ];
     for (pat, text) in cases {
         let re = CompiledRegex::compile(pat, Flags::empty()).unwrap();
@@ -307,6 +316,31 @@ fn latin1_utf16_parity_and_unicode_surrogates() {
         let m_str = re.find_str(text, 0);
         assert_eq!(m_l1, m_u16, "pattern {pat}");
         assert_eq!(m_l1, m_str, "pattern {pat}");
+    }
+    // Exercise 1-, 2-, and 3-byte SSE2 `AsciiStartBitmap` prefilter paths across all alignments
+    // (0..40 bytes before hit), including false-positive start bytes that backtrack and resume.
+    let md_re = CompiledRegex::compile(
+        r"\*\*([^*]+)\*\*|\*([^*]+)\*|`([^`]+)`|\[\[([^\]|]+)(?:\|([^\]]+))?\]\]|\[([^\]]+)\]\(([^)]+)\)",
+        Flags::empty(),
+    )
+    .unwrap();
+    for pad in 0..40 {
+        let mut s = "x".repeat(pad);
+        s.push_str(" *orphan [bad `ok` end");
+        let m_l1 = md_re.find_latin1(s.as_bytes(), 0);
+        let m_u16 = md_re.find_utf16(&to_utf16(&s), 0);
+        assert_eq!(m_l1, m_u16, "md pad={pad}");
+        assert_eq!(m_l1.unwrap().range, (pad + 14, pad + 18));
+    }
+    let ic_re = CompiledRegex::compile("hello", Flags::IGNORE_CASE).unwrap();
+    for pad in 0..40 {
+        let mut s = "z".repeat(pad);
+        s.push_str("hX HeLLo!");
+        assert_eq!(
+            ic_re.find_latin1(s.as_bytes(), 0),
+            ic_re.find_utf16(&to_utf16(&s), 0),
+            "ic pad={pad}"
+        );
     }
 
     let cjk = CompiledRegex::compile(r"[\u4e00-\u9fff]+", Flags::empty()).unwrap();

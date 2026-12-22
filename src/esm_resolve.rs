@@ -1,6 +1,7 @@
 //! Node 22's shared package resolution rules. ESM never probes extensions or directory indexes.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use url::Url;
 
@@ -68,24 +69,40 @@ pub(crate) fn file_path(url: &Url) -> Result<PathBuf> {
     })
 }
 
-pub(crate) fn manifest(view: &View, dir: &Path) -> Result<Option<Value>> {
+pub(crate) fn manifest(view: &View, dir: &Path) -> Result<Option<Rc<Value>>> {
+    if let Some(Some(cached)) =
+        crate::permission::with_manifest_cache(|cache| cache.get(dir).cloned())
+    {
+        return Ok(cached);
+    }
     let path = dir.join("package.json");
     if !crate::permission::resolution_may_read(&path) {
+        crate::permission::with_manifest_cache(|cache| {
+            cache.insert(dir.to_path_buf(), None);
+        });
         return Ok(None);
     }
-    match crate::fs::sys::read_to_string(view, &path) {
-        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|err| {
-            error(
+    let parsed = match crate::fs::sys::read_to_string(view, &path) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .map(|v| Some(Rc::new(v)))
+            .map_err(|err| {
+                error(
+                    "ERR_INVALID_PACKAGE_CONFIG",
+                    format!("Invalid package config {}: {err}", path.display()),
+                )
+            })?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(error(
                 "ERR_INVALID_PACKAGE_CONFIG",
-                format!("Invalid package config {}: {err}", path.display()),
-            )
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(error(
-            "ERR_INVALID_PACKAGE_CONFIG",
-            format!("{}: {err}", path.display()),
-        )),
-    }
+                format!("{}: {err}", path.display()),
+            ));
+        }
+    };
+    crate::permission::with_manifest_cache(|cache| {
+        cache.insert(dir.to_path_buf(), parsed.clone());
+    });
+    Ok(parsed)
 }
 
 /// Refuses a `package.json` of the package at `root`, a folder that exists, that the realm may not
@@ -102,7 +119,7 @@ fn ensure_package_readable(root: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn scope(view: &View, path: &Path) -> Result<Option<(PathBuf, Value)>> {
+pub(crate) fn scope(view: &View, path: &Path) -> Result<Option<(PathBuf, Rc<Value>)>> {
     let mut dir = path.parent();
     while let Some(at) = dir {
         if at.file_name().is_some_and(|s| s == "node_modules") {

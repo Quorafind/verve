@@ -5,8 +5,8 @@
 use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{OBJECT_SLOTS_OFFSET, RuntimeFn, SLOT_ARRAY_USED_OFFSET};
 use boa_mir::{
-    ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, Op, ProtectorId, Repr, Terminator,
-    TypeSet, ValueId,
+    ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, JsTypeTag, Op, ProtectorId, Repr,
+    Terminator, TypeSet, ValueId,
 };
 
 use boa_core::object::dictionary::NAME_DICT_VERSION_OFFSET;
@@ -232,17 +232,34 @@ impl GraphCtx {
                 self.b.br(cond, hit_bb, miss_bb);
                 self.b.switch_to_block(miss_bb);
             }
-            if let Some(sslot) = string_slot
-                && !can_generic_miss
-            {
-                self.b.emit_void(Op::GuardString(obj), Some(fs));
-                let proto_ref = self.consts.intern(self.frame.snap.string_proto);
-                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
-                let val = self.emit_dict_slot_load(proto_val, sslot, fs);
-                self.b.terminate(Terminator::Jump {
-                    target: merge_bb,
-                    args: vec![val],
-                });
+            if let Some(sslot) = string_slot {
+                if !can_generic_miss {
+                    self.b.emit_void(Op::GuardString(obj), Some(fs));
+                    let proto_ref = self.consts.intern(self.frame.snap.string_proto);
+                    let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                    let val = self.emit_dict_slot_load(proto_val, sslot, fs);
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: vec![val],
+                    });
+                } else {
+                    let is_str = self.b.emit_val(
+                        Op::Intrinsic(IntrinsicOp::TestTypeTag(obj, JsTypeTag::String)),
+                        None,
+                    );
+                    let (str_hit_bb, str_miss_bb) = (self.b.create_block(), self.b.create_block());
+                    self.b.br(is_str, str_hit_bb, str_miss_bb);
+                    self.b.switch_to_block(str_hit_bb);
+                    let proto_ref = self.consts.intern(self.frame.snap.string_proto);
+                    let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                    let val = self.emit_dict_slot_load(proto_val, sslot, fs);
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: vec![val],
+                    });
+                    self.b.switch_to_block(str_miss_bb);
+                    need_miss_terminator = true;
+                }
             } else {
                 need_miss_terminator = true;
             }
@@ -260,6 +277,21 @@ impl GraphCtx {
             });
         } else if let Some(sslot) = string_slot {
             if can_generic_miss {
+                let is_str = self.b.emit_val(
+                    Op::Intrinsic(IntrinsicOp::TestTypeTag(obj, JsTypeTag::String)),
+                    None,
+                );
+                let (str_hit_bb, str_miss_bb) = (self.b.create_block(), self.b.create_block());
+                self.b.br(is_str, str_hit_bb, str_miss_bb);
+                self.b.switch_to_block(str_hit_bb);
+                let proto_ref = self.consts.intern(self.frame.snap.string_proto);
+                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                let val = self.emit_dict_slot_load(proto_val, sslot, fs);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![val],
+                });
+                self.b.switch_to_block(str_miss_bb);
                 need_miss_terminator = true;
             } else {
                 self.b.emit_void(Op::GuardString(obj), Some(fs));
@@ -329,6 +361,9 @@ impl GraphCtx {
         let plan = self.ic_plan(slot);
         let ic_fb = Some((ic_index, next_pc));
         if matches!(plan, IcPlan::Mono(MonoIc::Uninitialized)) {
+            if self.in_osr_tail {
+                return Err(BuildFailure::NeedsFeedback);
+            }
             if let Some(fb_ic) = self
                 .frame
                 .snap
@@ -435,7 +470,9 @@ impl GraphCtx {
         };
         match plan {
             IcPlan::Mono(MonoIc::Uninitialized) => {
-                if (self.frame.snap.deopt_count >= 1 || self.frame.snap.invocation_count >= 64)
+                if (self.frame.snap.deopt_count >= 1
+                    || self.frame.snap.invocation_count >= 64
+                    || (self.frame.snap.profiler_ticks >= 2048 && !self.can_soft_deopt_cold()))
                     && !self.in_osr_tail
                     && let Some((ic_index, next_pc)) = ic_fb
                     && !self.in_inline_ctor()
@@ -769,6 +806,7 @@ impl GraphCtx {
         let wb = self.may_be_object(value);
         let mut plan = self.ic_plan(slot);
         if matches!(plan, IcPlan::Mono(MonoIc::Uninitialized))
+            && !self.in_osr_tail
             && !self.frame.snap.is_length_ic(ic_index)
             && let Some(fb_ic) = self
                 .frame
@@ -794,7 +832,9 @@ impl GraphCtx {
                 Ok(false)
             }
             IcPlan::Mono(MonoIc::Uninitialized) => {
-                if (self.frame.snap.deopt_count >= 1 || self.frame.snap.invocation_count >= 64)
+                if (self.frame.snap.deopt_count >= 1
+                    || self.frame.snap.invocation_count >= 64
+                    || (self.frame.snap.profiler_ticks >= 2048 && !self.can_soft_deopt_cold()))
                     && !self.in_osr_tail
                     && !self.in_inline_ctor()
                     && self.frame.cur_strict == self.outer_strict

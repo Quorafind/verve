@@ -511,6 +511,51 @@ impl<'a> PropertiesView<'a> {
         ShapeView::from_cell(cell_shape_ptr(self.cell_ptr()))
     }
 
+    /// Returns the raw `ShapeCell` address for fast non-unique shape identity checks, or `0`
+    /// when the object uses a unique dictionary shape.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn shape_addr(self) -> usize {
+        let ptr = cell_shape_ptr(self.cell_ptr());
+        if ShapeView::from_cell(ptr).is_unique() {
+            0
+        } else {
+            ptr.addr()
+        }
+    }
+
+    /// Looks up a non-unique own data property's logical slot index (returns `None` for missing,
+    /// accessor, or unique-shape properties).
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn lookup_data_slot(self, key: &PropertyKey) -> Option<u32> {
+        let shape = self.shape();
+        if shape.is_unique() {
+            return None;
+        }
+        let slot = shape.lookup(key)?;
+        (!slot.attributes.is_accessor_descriptor()).then_some(slot.index)
+    }
+
+    /// Reads the raw NaN-boxed [`boa_heap::RawValue`] from a previously resolved data slot index
+    /// without constructing a [`PropertyDescriptor`] or cloning managed values.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn read_slot_bits(self, logical_idx: u32) -> RawValue {
+        RawValue::from_bits(self.read_slot_raw(logical_idx).to_bits())
+    }
+
+    /// Reads a [`JsValue`] from a previously resolved data slot index.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn get_slot_value_fast(self, logical_idx: u32) -> JsValue {
+        self.get_slot_value(logical_idx)
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn slot_count(self) -> usize {
@@ -846,6 +891,14 @@ impl PropertiesViewMut<'_> {
         let cell = self.cell.cell_ptr();
         let shape = ShapeView::from_cell(cell_shape_ptr(cell));
         write_slot_raw_inner(cell, shape, logical_idx, TracedValue::from_js_value(value));
+    }
+
+    /// Writes `value` directly to a previously resolved writable data slot index on a non-unique
+    /// ordinary object.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_slot_value_fast(&mut self, logical_idx: u32, value: JsValue) {
+        self.set_slot_value(logical_idx, value);
     }
 
     /// Inserts a property using the fallback heap (prefer [`Self::insert_in`]).

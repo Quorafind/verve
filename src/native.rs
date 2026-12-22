@@ -104,6 +104,64 @@ pub fn text_of(value: &JsValue, context: &mut Context) -> JsResult<String> {
     Ok(value.to_string(context)?.to_std_string_lossy())
 }
 
+/// Zero-copy UTF-8 text view for an ASCII Latin-1 `JsString`, falling back to an owned `String`
+/// for non-ASCII or non-string values. Avoids heap allocation on hot paths without holding a
+/// mutable borrow of `Context`.
+pub(crate) enum FastText {
+    Ascii(JsString),
+    Owned(String),
+}
+
+impl FastText {
+    #[inline]
+    pub(crate) fn from_value(value: &JsValue, context: &mut Context) -> JsResult<Self> {
+        if let Some(s) = value.as_string()
+            && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+            && bytes.is_ascii()
+        {
+            return Ok(Self::Ascii(s));
+        }
+        let js = value.to_string(context)?;
+        if let boa_engine::string::JsStrVariant::Latin1(bytes) = js.as_str().variant()
+            && bytes.is_ascii()
+        {
+            return Ok(Self::Ascii(js));
+        }
+        Ok(Self::Owned(js.to_std_string_lossy()))
+    }
+
+    #[inline]
+    pub(crate) fn from_arg(args: &[JsValue], at: usize, context: &mut Context) -> JsResult<Self> {
+        match args.get(at) {
+            Some(v) => Self::from_value(v, context),
+            None => Ok(Self::Ascii(js_string!("undefined"))),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_js_string(s: JsString) -> Self {
+        if let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+            && bytes.is_ascii()
+        {
+            return Self::Ascii(s);
+        }
+        Self::Owned(s.to_std_string_lossy())
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Ascii(s) => match s.as_str().variant() {
+                boa_engine::string::JsStrVariant::Latin1(bytes) => {
+                    std::str::from_utf8(bytes).unwrap_or("")
+                }
+                boa_engine::string::JsStrVariant::Utf16(_) => "",
+            },
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
 /// The argument at `at` converted to a string as `String(value)` does: [`text_of`] of [`arg`].
 pub fn arg_text(args: &[JsValue], at: usize, context: &mut Context) -> JsResult<String> {
     text_of(&arg(args, at), context)
@@ -225,10 +283,25 @@ pub(crate) fn received(value: &JsValue, context: &mut Context) -> String {
     format!("type {} ({})", value.type_of(), crate::print(value))
 }
 
-/// A new empty object on `Object.prototype`.
+/// A new empty object on `Object.prototype` (backed by a shared shape with in-object slots).
 pub fn object(context: &mut Context) -> JsObject {
     let proto = context.intrinsics().constructors().object().prototype();
-    JsObject::with_object_proto_in(proto, context.heap_mut())
+    object_with_proto(context, Some(proto))
+}
+
+/// A new empty ordinary object with `proto` (`None` for a `null`-prototype object) backed by
+/// the realm's shared shape tree and in-object property slots.
+pub(crate) fn object_with_proto(
+    context: &mut Context,
+    proto: impl Into<Option<JsObject>>,
+) -> JsObject {
+    JsObject::from_proto_and_data_with_shared_shape_in(
+        &context.root_shape,
+        proto,
+        boa_engine::builtins::OrdinaryObject,
+        &mut context.heap,
+    )
+    .upcast()
 }
 
 /// A native function `name` of `length` parameters, running `f`.
@@ -506,10 +579,16 @@ pub fn global(context: &mut Context, name: &str) -> JsResult<JsValue> {
     context.global_object().get(intern_key(name), context)
 }
 
-/// Remembers the global `Buffer` as the class the runtime makes its buffers with.
+/// Remembers the global `Buffer` and its `prototype` as what the runtime makes buffers with.
 pub(crate) fn keep_buffer_class(context: &mut Context) -> JsResult<()> {
     let class = global(context, "Buffer")?.as_object();
-    *crate::shared(context).buffer_class.borrow_mut() = class;
+    let proto = match &class {
+        Some(c) => c.get(js_string!("prototype"), context)?.as_object(),
+        None => None,
+    };
+    let state = crate::shared(context);
+    *state.buffer_class.borrow_mut() = class;
+    *state.buffer_proto.borrow_mut() = proto;
     Ok(())
 }
 
@@ -524,6 +603,19 @@ pub(crate) fn buffer_class(context: &mut Context) -> JsResult<JsObject> {
             .as_object()
             .ok_or_else(|| type_error("Buffer is not installed")),
     }
+}
+
+/// Cached `Buffer.prototype` matching [`buffer_class`].
+pub(crate) fn buffer_proto(context: &mut Context) -> JsResult<JsObject> {
+    if let Some(proto) = crate::shared(context).buffer_proto.borrow().clone() {
+        return Ok(proto);
+    }
+    let proto = buffer_class(context)?
+        .get(js_string!("prototype"), context)?
+        .as_object()
+        .ok_or_else(|| type_error("Buffer is not installed"))?;
+    *crate::shared(context).buffer_proto.borrow_mut() = Some(proto.clone());
+    Ok(proto)
 }
 
 /// `new Name(...args)`, for the global class `Name`.
@@ -571,12 +663,10 @@ fn instance(this: &JsValue, prototype: &JsObject, context: &mut Context) -> JsRe
                 .as_object(),
             None => None,
         };
-        let made = object(context);
-        made.set_prototype_in(
-            Some(own.unwrap_or_else(|| prototype.clone())),
-            context.heap_mut(),
-        );
-        return Ok(made);
+        return Ok(object_with_proto(
+            context,
+            own.unwrap_or_else(|| prototype.clone()),
+        ));
     }
     if let Some(target) = this.as_object() {
         let global = context.global_object();
@@ -584,9 +674,7 @@ fn instance(this: &JsValue, prototype: &JsObject, context: &mut Context) -> JsRe
             return Ok(target);
         }
     }
-    let made = object(context);
-    made.set_prototype_in(Some(prototype.clone()), context.heap_mut());
-    Ok(made)
+    Ok(object_with_proto(context, prototype.clone()))
 }
 
 /// How a class sets up an object made by, or handed to, its constructor.
@@ -670,14 +758,13 @@ impl boa_heap::Trace for InitBox {
 /// Makes a native class: answers its constructor and prototype (no `Proxy` wrapper).
 /// It is not made a global; see [`define_global`].
 pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, JsObject)> {
-    let prototype = object(context);
     let parent_prototype = match spec.parent {
         Some(parent) => parent.get(js_string!("prototype"), context)?.as_object(),
         None => None,
     };
-    if let Some(parent_prototype) = parent_prototype {
-        prototype.set_prototype_in(Some(parent_prototype), context.heap_mut());
-    }
+    let proto_base = parent_prototype
+        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+    let prototype = JsObject::with_object_proto_in(proto_base, context.heap_mut());
     let call_behavior = match spec.new_only {
         None => NativeCallBehavior::ForwardThis,
         Some(NewOnly::Class) => NativeCallBehavior::RejectClass,
@@ -765,10 +852,10 @@ pub struct PlainClass<'a> {
 /// somewhere (a global, a namespace) is the caller's.
 pub fn plain_class(context: &mut Context, spec: PlainClass<'_>) -> JsResult<(JsObject, JsObject)> {
     let class = constructor(context, spec.name, spec.length, spec.construct);
-    let prototype = object(context);
-    if let Some(parent) = spec.parent {
-        prototype.set_prototype_in(Some(parent), context.heap_mut());
-    }
+    let proto_base = spec
+        .parent
+        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+    let prototype = JsObject::with_object_proto_in(proto_base, context.heap_mut());
     methods(context, &prototype, spec.methods)?;
     for (name, f) in spec.getters {
         let getter = function(context, &format!("get {name}"), 0, *f);

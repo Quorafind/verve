@@ -10,16 +10,19 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use boa_heap::CellPtr;
-use boa_mir::{BlockId, DeoptReason, FuncBuilder, Op, Reg, Repr, Terminator, TypeSet, ValueId};
+use boa_mir::{
+    BlockId, ConstVal, DeoptReason, FuncBuilder, Op, Reg, Repr, Terminator, TypeSet, ValueId,
+};
 use rustc_hash::FxHashMap;
 
 use boa_core::Context;
 use boa_core::vm::CodeBlock;
 use boa_core::vm::opcode::{Bytecode, Instruction};
 
+use super::for_of::{ForOfPlan, analyze_for_of_handlers};
 use super::graph::{
     BuildFailure, BuiltMir, DecodedInst, GraphCtx, MAX_T2_ARGS, MAX_T2_BYTECODE_LEN,
-    MAX_T2_REGISTERS, branch_target, compute_reg_liveness, is_supported_instr,
+    MAX_T2_REGISTERS, branch_target, compute_reg_liveness_with_for_of, is_supported_instr,
 };
 use super::snapshot::OptSnapshot;
 
@@ -58,10 +61,42 @@ pub(crate) fn build_osr_mir_from_bytecode(
         return Err(BuildFailure::Unsupported);
     }
 
-    let (decoded, all_leaders) = decode_all_instructions(bytes);
+    let (decoded, mut all_leaders) = decode_all_instructions(bytes);
     if !all_leaders.contains(&loop_header_pc) {
         return Err(BuildFailure::Unsupported);
     }
+    let for_of = if code.handlers.is_empty() {
+        ForOfPlan::default()
+    } else if code.is_generator() || code.is_async() || code.is_async_generator() {
+        ForOfPlan::default()
+    } else if let Some(plan) = analyze_for_of_handlers(&decoded, &code.handlers) {
+        // OSR enters with empty virtual iterator slots, so only allow verified `for-of` loops
+        // whose iterator lifetime starts at or after `loop_header_pc` (nested inside the OSR loop).
+        let enters_mid_iter = plan.by_get_iter.iter().any(|(&get_iter_pc, &loop_id)| {
+            let spec = plan.loops[loop_id];
+            loop_header_pc > get_iter_pc && loop_header_pc <= spec.continue_pc
+        });
+        if enters_mid_iter {
+            ForOfPlan::default()
+        } else {
+            let mut leader_set: BTreeSet<u32> = all_leaders.into_iter().collect();
+            for spec in &plan.loops {
+                leader_set.insert(spec.loop_pc);
+                if let Some(entry) = spec.entry {
+                    leader_set.insert(entry.after_if_pc);
+                } else {
+                    leader_set.insert(spec.iter_val_pc);
+                }
+                if (spec.after_exit_pc as usize) < bytes.len() {
+                    leader_set.insert(spec.after_exit_pc);
+                }
+            }
+            all_leaders = leader_set.into_iter().collect();
+            plan
+        }
+    } else {
+        ForOfPlan::default()
+    };
     let max_backedge_pc = decoded
         .iter()
         .filter_map(|d| match d.instr {
@@ -71,10 +106,26 @@ pub(crate) fn build_osr_mir_from_bytecode(
         .max()
         .filter(|&p| p >= loop_header_pc)
         .ok_or(BuildFailure::Unsupported)?;
-    let (reachable, max_arg_count) =
-        collect_osr_region(&decoded, &all_leaders, loop_header_pc, max_backedge_pc)
-            .ok_or(BuildFailure::Unsupported)?;
-    if !code.handlers.is_empty()
+    let (reachable, max_arg_count) = collect_osr_region(
+        &decoded,
+        &all_leaders,
+        loop_header_pc,
+        max_backedge_pc,
+        &for_of,
+    )
+    .ok_or(BuildFailure::Unsupported)?;
+    let has_for_of = !for_of.loops.is_empty();
+    if has_for_of {
+        // Ensure every reached `for-of` loop is strictly nested within the OSR loop body.
+        for (&get_iter_pc, &loop_id) in &for_of.by_get_iter {
+            let spec = for_of.loops[loop_id];
+            let loop_reached = reachable.contains(&spec.loop_pc);
+            if loop_reached && (get_iter_pc < loop_header_pc || spec.continue_pc > max_backedge_pc)
+            {
+                return Err(BuildFailure::Unsupported);
+            }
+        }
+    } else if !code.handlers.is_empty()
         && code.handlers.iter().any(|h| {
             let h_start = u32::from(h.start);
             let h_end = u32::from(h.end);
@@ -87,7 +138,12 @@ pub(crate) fn build_osr_mir_from_bytecode(
         return Err(BuildFailure::Unsupported);
     }
 
-    let live_in = compute_reg_liveness(&decoded, &all_leaders, code.register_count as usize);
+    let live_in = compute_reg_liveness_with_for_of(
+        &decoded,
+        &all_leaders,
+        code.register_count as usize,
+        &for_of,
+    );
     let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
     let mut ctx = build_osr_ctx(
         code.register_count as usize,
@@ -98,6 +154,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
         loop_header_pc,
         warm_for_cold_deopt,
         live_in,
+        for_of,
     );
     ctx.owned_str_append_pcs = super::graph::find_owned_string_append_pcs(
         &decoded,
@@ -133,7 +190,8 @@ pub(crate) fn build_osr_mir_from_bytecode(
                     ctx.uses_non_stack_env,
                 )
                 .with(super::OptMetaFlags::USES_PARENT_ENV, ctx.uses_parent_env)
-                .with(super::OptMetaFlags::PURE_READ_ONLY, ctx.is_pure_read_only),
+                .with(super::OptMetaFlags::PURE_READ_ONLY, ctx.is_pure_read_only)
+                .with(super::OptMetaFlags::FOR_OF_HANDLERS, has_for_of),
             env_stack_idx: ctx.frame.env_stack_idx,
             global_env_len: ctx.global_env_len,
             string_consts: ctx.string_consts,
@@ -205,6 +263,7 @@ fn collect_osr_region(
     all_leaders: &[u32],
     loop_header_pc: u32,
     max_backedge_pc: u32,
+    for_of: &ForOfPlan,
 ) -> Option<(Vec<u32>, u32)> {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -217,7 +276,21 @@ fn collect_osr_region(
         let mut terminated = false;
         for item in insts {
             let in_tail = item.pc > max_backedge_pc;
-            if !is_supported_instr(&item.instr)
+            if !in_tail && let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
+                let spec = for_of.loops[loop_id];
+                let body_target = spec.entry.map_or(spec.iter_val_pc, |e| e.after_if_pc);
+                if visited.insert(body_target) {
+                    queue.push_back(body_target);
+                }
+                if all_leaders.binary_search(&spec.after_exit_pc).is_ok()
+                    && visited.insert(spec.after_exit_pc)
+                {
+                    queue.push_back(spec.after_exit_pc);
+                }
+                terminated = true;
+                break;
+            }
+            if !(is_supported_instr(&item.instr) || (!in_tail && for_of.is_managed_pc(item.pc)))
                 || matches!(item.instr, Instruction::JumpTable { .. })
                 || (in_tail
                     && matches!(
@@ -289,12 +362,15 @@ fn build_osr_ctx(
     loop_header_pc: u32,
     warm_for_cold_deopt: bool,
     live_in: FxHashMap<u32, u128>,
+    for_of: ForOfPlan,
 ) -> GraphCtx {
     let mut b = FuncBuilder::new();
     let entry_block = b.entry_block();
     let mut pc_to_block = FxHashMap::default();
     let mut block_params = FxHashMap::default();
-    let slot_count = reg_count + 1;
+    let base_slots = reg_count + 1;
+    let extra_slots = for_of.extra_slots();
+    let slot_count = base_slots + extra_slots;
 
     for &pc in reachable_leaders {
         let bb = b.create_block();
@@ -308,18 +384,24 @@ fn build_osr_ctx(
 
     b.switch_to_block(entry_block);
     let mut loaded_state = Vec::with_capacity(slot_count);
-    for i in 0..slot_count {
+    for i in 0..base_slots {
         #[allow(clippy::cast_possible_truncation)]
         loaded_state.push(b.emit_val(Op::LoadFrameReg(Reg::new(i as u16)), None));
     }
+    if extra_slots > 0 {
+        let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
+        for _ in 0..extra_slots {
+            loaded_state.push(undef);
+        }
+    }
     #[allow(clippy::cast_possible_truncation)]
-    let this_param = b.emit_val(Op::LoadFrameReg(Reg::new(slot_count as u16)), None);
+    let this_param = b.emit_val(Op::LoadFrameReg(Reg::new(base_slots as u16)), None);
     #[allow(clippy::cast_possible_truncation)]
-    let env_param = b.emit_val(Op::LoadFrameReg(Reg::new((slot_count + 1) as u16)), None);
+    let env_param = b.emit_val(Op::LoadFrameReg(Reg::new((base_slots + 1) as u16)), None);
     let mut params = Vec::with_capacity(max_arg_count as usize);
     for i in 0..max_arg_count as usize {
         #[allow(clippy::cast_possible_truncation)]
-        let r = Reg::new((slot_count + 2 + i) as u16);
+        let r = Reg::new((base_slots + 2 + i) as u16);
         params.push(b.emit_val(Op::LoadFrameReg(r), None));
     }
 
@@ -344,6 +426,7 @@ fn build_osr_ctx(
         env_param,
         warm_for_cold_deopt,
         live_in,
+        for_of,
     )
 }
 
@@ -382,7 +465,8 @@ fn emit_osr_blocks(
                     Instruction::JumpLoop { address }
                         if !ctx.frame.pc_to_block.contains_key(&u32::from(address))
                 );
-            let force_tail_deopt = !is_supported_instr(&item.instr)
+            let force_tail_deopt = !(is_supported_instr(&item.instr)
+                || (!in_tail && ctx.for_of.is_managed_pc(item.pc)))
                 || matches!(item.instr, Instruction::JumpTable { .. })
                 || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
                 || unfollowed_tail_loop;

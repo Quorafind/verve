@@ -6,11 +6,11 @@ use std::fs::Metadata;
 use std::path::Path;
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, js_string,
-    native_function::NativeFunctionPointer, object::builtins::JsDate,
+    Context, JsObject, JsResult, JsValue, js_string, native_function::NativeFunctionPointer,
+    object::builtins::JsDate, property::PropertyDescriptor,
 };
 
-use crate::native::{get, hidden, js_text, object};
+use crate::native::{get, hidden, intern_key, js_text, object};
 
 use super::sys::Meta;
 
@@ -137,11 +137,39 @@ pub(crate) fn fill_stats(
     bigint: bool,
     context: &mut Context,
 ) -> JsResult<()> {
+    fill_stats_inner(target, n, bigint, false, context)
+}
+
+fn fill_stats_inner(
+    target: &JsObject,
+    n: &StatNumbers,
+    bigint: bool,
+    fresh_ordinary: bool,
+    context: &mut Context,
+) -> JsResult<()> {
     let number = |value: f64| -> JsValue {
         if bigint {
             boa_engine::JsBigInt::new(value.floor() as i64).into()
         } else {
             value.into()
+        }
+    };
+    let put = |key: &str, val: JsValue, cx: &mut Context| -> JsResult<()> {
+        let k = intern_key(key);
+        if fresh_ordinary {
+            target.borrow_mut().insert_in(
+                k,
+                PropertyDescriptor::builder()
+                    .value(val)
+                    .writable(true)
+                    .enumerable(true)
+                    .configurable(true),
+                cx.heap_mut(),
+            );
+            Ok(())
+        } else {
+            target.set(k, val, false, cx)?;
+            Ok(())
         }
     };
     for (key, value) in [
@@ -160,7 +188,7 @@ pub(crate) fn fill_stats(
         ("ctimeMs", n.ctime),
         ("birthtimeMs", n.birthtime),
     ] {
-        target.set(JsString::from(key), number(value), false, context)?;
+        put(key, number(value), context)?;
     }
     if bigint {
         for (key, value) in [
@@ -169,10 +197,9 @@ pub(crate) fn fill_stats(
             ("ctimeNs", n.ctime),
             ("birthtimeNs", n.birthtime),
         ] {
-            target.set(
-                JsString::from(key),
-                boa_engine::JsBigInt::new((value * 1e6) as i64),
-                false,
+            put(
+                key,
+                boa_engine::JsBigInt::new((value * 1e6) as i64).into(),
                 context,
             )?;
         }
@@ -184,7 +211,7 @@ pub(crate) fn fill_stats(
         ("birthtime", n.birthtime),
     ] {
         let date = date(value, context)?;
-        target.set(JsString::from(key), date, false, context)?;
+        put(key, date, context)?;
     }
     Ok(())
 }
@@ -198,11 +225,19 @@ pub(crate) fn prototype_of(class_name: &str, context: &mut Context) -> JsResult<
         .ok_or_else(|| crate::native::type_error(format!("fs.{class_name} is not a class")))
 }
 
-pub(crate) fn stats_object(meta: &Meta, bigint: bool, context: &mut Context) -> JsResult<JsValue> {
-    let stats = object(context);
+fn stats_proto(context: &mut Context) -> JsResult<JsObject> {
+    if let Some(proto) = crate::shared(context).fs_stats_proto.borrow().clone() {
+        return Ok(proto);
+    }
     let proto = prototype_of("Stats", context)?;
-    stats.set_prototype_in(Some(proto), context.heap_mut());
-    fill_stats(&stats, &meta.numbers(), bigint, context)?;
+    *crate::shared(context).fs_stats_proto.borrow_mut() = Some(proto.clone());
+    Ok(proto)
+}
+
+pub(crate) fn stats_object(meta: &Meta, bigint: bool, context: &mut Context) -> JsResult<JsValue> {
+    let proto = stats_proto(context)?;
+    let stats = JsObject::with_object_proto_in(proto, context.heap_mut());
+    fill_stats_inner(&stats, &meta.numbers(), bigint, true, context)?;
     Ok(stats.into())
 }
 

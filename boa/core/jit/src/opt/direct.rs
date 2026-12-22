@@ -8,21 +8,23 @@ use core::ptr;
 
 use boa_heap::{Bump, CellPtr, RawValue};
 use boa_jit_abi::{
-    HOLE_BITS, JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags,
+    CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, FUNCTION_CONTEXT_OFFSET, HOLE_BITS, JitContext,
+    MAX_T2_SELF_RECURSION, RuntimeFn, Status, UNDEFINED_BITS, feedback_flags,
 };
 
 use crate::baseline::state::{jit_state, jit_state_mut};
 use boa_core::Context;
 use boa_core::object::JsObject;
 use boa_core::object::cell::{
-    cell_function_direct_info, cell_function_feedback_cell, cell_is_function,
+    cell_function_direct_info, cell_function_feedback_cell, cell_function_sfi, cell_is_function,
 };
 use boa_core::value::JsValue;
 use boa_core::vm::feedback::{FeedbackCell, FeedbackVector};
 use boa_core::vm::jit::{DirectT2Batch, DirectT2Callback, T2FastRegFn};
+use boa_core::vm::sfi::SharedFunctionInfo;
 use boa_core::vm::{DeoptStress, TierMode};
 
-use super::code::OptCode;
+use super::code::{OPT_FAST_REG, OPT_FAST_REG_ENV, OPT_FAST_REG_THIS, OPT_FAST_TOP_CTX, OptCode};
 use super::deopt::resume_deopted_direct_t2;
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{rt_direct_add_generic, rt_direct_concat_slice};
@@ -356,6 +358,7 @@ impl DirectT2CallbackImpl {
             fast_call_depth: 0,
             fast_call_limit: 0,
             iter_entry_val: Cell::new(RawValue::UNDEFINED),
+            rc_pin_bytes: 0,
         };
         Some(Box::new(DirectT2BatchImpl {
             entry_ptr: target.entry_ptr,
@@ -562,6 +565,7 @@ fn invoke_direct(
         fast_call_depth: 0,
         fast_call_limit: 0,
         iter_entry_val: Cell::new(RawValue::UNDEFINED),
+        rc_pin_bytes: 0,
     };
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();
@@ -576,19 +580,40 @@ fn invoke_direct(
 
 #[inline]
 fn js_value_fresh_bits(val: &JsValue) -> u64 {
-    if let Some(obj) = val.as_object() {
-        return obj
-            .cell_ptr()
-            .to_raw_value()
-            .map_or(boa_jit_abi::UNDEFINED_BITS, RawValue::to_bits);
+    if let Some(raw) = boa_core::vm::jit::js_value_to_raw_fast(val) {
+        return raw.to_bits();
     }
     boa_core::heap::TracedValue::from_js_value(val.clone()).to_bits()
+}
+
+/// Reads a closure's own top `ContextCell` raw bits directly from `FUNCTION_CONTEXT_OFFSET`
+/// without `RefCell` borrowing or write-barrier cache churn when `OPT_FAST_TOP_CTX` holds.
+#[inline]
+pub(super) fn read_top_context_bits(callee_cell: CellPtr) -> Option<u64> {
+    // SAFETY: `callee_cell` is a live `FunctionObjectCell` (`cell_is_function` checked);
+    // `FUNCTION_CONTEXT_OFFSET` holds its `RawValue` top `ContextCell`.
+    let raw = unsafe {
+        let ptr = (callee_cell.addr() + FUNCTION_CONTEXT_OFFSET) as *const u64;
+        RawValue::from_bits(ptr.read())
+    };
+    let ctx_cell = boa_heap::cell_ptr_from_raw_value(raw)?;
+    // SAFETY: `ctx_cell` is a live `ContextCell`; `CONTEXT_FLAGS_OFFSET` holds its `u32` flags.
+    let flags = unsafe {
+        let ptr = (ctx_cell.addr() + CONTEXT_FLAGS_OFFSET) as *const u32;
+        ptr.read()
+    };
+    if (flags & CONTEXT_FLAG_POISONED) != 0 {
+        return None;
+    }
+    Some(raw.to_bits())
 }
 
 #[derive(Clone, Copy)]
 struct StatefulT2Meta {
     opt_cell: CellPtr,
     entry_ptr: *const u8,
+    fast_reg_entry: usize,
+    fast_flags: u32,
     const_pool_ptr: usize,
     inv_ptr: usize,
     env_bits: u64,
@@ -609,10 +634,25 @@ fn resolve_stateful_t2_meta(
     }
     let fb_cell = cell_function_feedback_cell(callee_cell)?;
     let fb = FeedbackCell::from_cell(fb_cell).vector()?;
-    let opt_cell = FeedbackVector::optimized_code(fb)?;
+    let opt_cell = match FeedbackVector::optimized_code(fb) {
+        Some(opt) => opt,
+        None => {
+            if (FeedbackVector::flags(fb) & feedback_flags::NO_SPECULATION) != 0 {
+                return None;
+            }
+            let sfi = cell_function_sfi(callee_cell)?;
+            let base = SharedFunctionInfo::from_cell(sfi).baseline_code_cell()?;
+            let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+            let shared = super::try_reuse_shared_opt_code(base, cur_global)?;
+            FeedbackVector::set_optimized_code(fb, Some(shared));
+            shared
+        }
+    };
     // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`; read-only checks never GC.
     let (
         entry_ptr,
+        fast_reg_entry,
+        fast_flags,
         const_pool_ptr,
         inv_ptr,
         max_args,
@@ -652,6 +692,8 @@ fn resolve_stateful_t2_meta(
         }
         (
             opt.entry_ptr(),
+            opt.fast_reg_entry,
+            opt.fast.flags,
             opt.const_pool_ptr(),
             opt.invalidated_ptr(),
             opt.max_arg_count as usize,
@@ -676,13 +718,22 @@ fn resolve_stateful_t2_meta(
         if realm_global_raw.as_pointer_addr() != Some(cur_global.addr()) {
             return None;
         }
-        boa_jit_abi::UNDEFINED_BITS
+        UNDEFINED_BITS
     } else if global_env_len.is_none()
         && realm_global_raw.as_pointer_addr() == Some(cur_global.addr())
-        && cached_env_fn_raw.as_pointer_addr() == Some(callee_cell.addr())
         && !context.vm.frame().realm.environment().poisoned()
     {
-        cached_env_ctx_raw.to_bits()
+        if cached_env_fn_raw.as_pointer_addr() == Some(callee_cell.addr()) {
+            cached_env_ctx_raw.to_bits()
+        } else if (fast_flags & OPT_FAST_TOP_CTX) != 0 {
+            read_top_context_bits(callee_cell)?
+        } else {
+            let (fn_global, env_clean, bits) = cell_function_direct_info(callee_cell, env_idx)?;
+            if fn_global != cur_global || !env_clean {
+                return None;
+            }
+            bits
+        }
     } else {
         let (fn_global, env_clean, bits) = cell_function_direct_info(callee_cell, env_idx)?;
         if fn_global != cur_global || !env_clean {
@@ -703,6 +754,8 @@ fn resolve_stateful_t2_meta(
     Some(StatefulT2Meta {
         opt_cell,
         entry_ptr,
+        fast_reg_entry,
+        fast_flags,
         const_pool_ptr,
         inv_ptr,
         env_bits,
@@ -828,11 +881,11 @@ pub(crate) fn try_for_each_dense_t2(
     let rc_base = jit_state(context).t2_rc_pin_pool.len();
 
     let mut deopt_buf = [0u64; MAX_DEOPT_SLOTS];
-    let mut args_buf = [boa_jit_abi::UNDEFINED_BITS; ARGS_BUF_LEN];
+    let mut args_buf = [UNDEFINED_BITS; ARGS_BUF_LEN];
     let mut o_bits = o
         .cell_ptr()
         .to_raw_value()
-        .map_or(boa_jit_abi::UNDEFINED_BITS, RawValue::to_bits);
+        .map_or(UNDEFINED_BITS, RawValue::to_bits);
     let mut this_bits = js_value_fresh_bits(this_arg);
     args_buf[usize::from(THIS_PARAM_IDX)] = this_bits;
     args_buf[usize::from(ENV_PARAM_IDX)] = meta.env_bits;
@@ -871,6 +924,7 @@ pub(crate) fn try_for_each_dense_t2(
         fast_call_depth: 0,
         fast_call_limit,
         iter_entry_val: Cell::new(RawValue::UNDEFINED),
+        rc_pin_bytes: 0,
     };
     if meta.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);
@@ -901,7 +955,7 @@ pub(crate) fn try_for_each_dense_t2(
             o_bits = o
                 .cell_ptr()
                 .to_raw_value()
-                .map_or(boa_jit_abi::UNDEFINED_BITS, RawValue::to_bits);
+                .map_or(UNDEFINED_BITS, RawValue::to_bits);
             this_bits = js_value_fresh_bits(this_arg);
             args_buf[usize::from(THIS_PARAM_IDX)] = this_bits;
             args_buf[usize::from(ENV_PARAM_IDX)] = meta.env_bits;
@@ -941,7 +995,7 @@ pub(crate) fn try_for_each_dense_t2(
             refresh_jit_bump(&mut exec_ctx, &context.heap);
         }
 
-        let mut out_ret = boa_jit_abi::UNDEFINED_BITS;
+        let mut out_ret = UNDEFINED_BITS;
         // SAFETY: `meta.entry_ptr` points to verified T2 code; `exec_ctx` is registered in
         // `active_t2_execs` pinning `opt_cell` & `const_pool`, and `args_buf`/`out_ret` live here.
         let status = unsafe {
@@ -1022,4 +1076,242 @@ pub(crate) fn try_for_each_dense_t2(
         return Ok(k + 1);
     }
     Ok(completed)
+}
+
+/// Zero-`CallFrame` direct T2 invocation for arbitrary native-to-JS callbacks (`JsObject::call`),
+/// eliminating `vm.stack` push/pop, `CallFrame` setup, and `context.run()` dispatch overhead for
+/// hot T2-compiled callbacks (e.g. `EventEmitter.emit`, stream `'data'` handlers, host callbacks).
+pub(crate) fn try_call_js_fast(
+    callee: &JsObject,
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Option<boa_core::JsResult<JsValue>> {
+    let opts = context.vm.jit_options;
+    if !opts.enabled
+        || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
+        || opts.deopt_stress != DeoptStress::Off
+        || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+    {
+        return None;
+    }
+    if context
+        .vm
+        .requests
+        .as_deref()
+        .is_some_and(|r| r.flags.load(core::sync::atomic::Ordering::Relaxed) != 0)
+    {
+        return None;
+    }
+    let (active_sp, active_execs, has_bg_ready) = {
+        let st = jit_state(context);
+        (
+            st.active_t2_safepoints.len(),
+            st.active_t2_execs.len(),
+            st.bg_opt.has_ready(),
+        )
+    };
+    let native_depth = active_sp.max(active_execs).max(context.vm.host_call_depth);
+    if native_depth >= MAX_T2_NATIVE_DEPTH {
+        return None;
+    }
+    let total_depth = context.vm.frames.len().saturating_add(native_depth);
+    let avail = context
+        .runtime_limits()
+        .recursion_limit()
+        .saturating_sub(total_depth);
+    if avail <= usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) + 1 {
+        return None;
+    }
+    if has_bg_ready {
+        super::bg::poll_bg_compiles(context);
+    }
+
+    let meta = resolve_stateful_t2_meta(callee, this.is_object(), context)?;
+
+    // Fast lane 1: register-passed pure read-only leaf (`OPT_FAST_REG`). Zero `DirectShadowGuard`,
+    // zero `T2ActiveExecGuard`, zero bump sync; returns `None` on `HOLE_BITS` so standard call retries.
+    if (meta.fast_flags & OPT_FAST_REG) != 0 && meta.fast_reg_entry != 0 {
+        let a0 = args.first().map_or(UNDEFINED_BITS, js_value_fresh_bits);
+        let a1 = args.get(1).map_or(UNDEFINED_BITS, js_value_fresh_bits);
+        let a2 = if (meta.fast_flags & OPT_FAST_REG_ENV) != 0 {
+            meta.env_bits
+        } else if (meta.fast_flags & OPT_FAST_REG_THIS) != 0 {
+            js_value_fresh_bits(this)
+        } else {
+            args.get(2).map_or(UNDEFINED_BITS, js_value_fresh_bits)
+        };
+        let mut leaf_jcx = JitContext {
+            side_table_base: 1,
+            block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
+            const_pool: meta.const_pool_ptr,
+            code_invalidated: meta.inv_ptr,
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
+            ..JitContext::default()
+        };
+        // SAFETY: `meta.fast_reg_entry` is a verified pure read-only `T2FastRegFn` entry point;
+        // it performs no GC, allocation, or host calls and signals deopt via `HOLE_BITS`.
+        let ret_bits = unsafe {
+            let func: T2FastRegFn = core::mem::transmute(meta.fast_reg_entry);
+            func(&raw mut leaf_jcx, a0, a1, a2)
+        };
+        if ret_bits != HOLE_BITS {
+            let val = boa_core::heap::TracedValue::clone_from_raw(RawValue::from_bits(ret_bits))
+                .into_js_value();
+            return Some(Ok(val));
+        }
+        return None;
+    }
+
+    // Fast lane 2: general stateful/closure/allocating T2 direct call without VM `CallFrame`.
+    let (table_ptr, deopt_buf_ptr, rc_base) = {
+        let st = jit_state_mut(context);
+        let table = st.baseline.ensure_t2_runtime_table_ptr();
+        let dbuf = st.t2_shared_deopt_buf.as_mut_ptr() as usize;
+        let rc = st.t2_rc_pin_pool.len();
+        (table, dbuf, rc)
+    };
+    let init_self_depth =
+        MAX_T2_SELF_RECURSION.saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
+    let cur_global_raw = context
+        .vm
+        .frame()
+        .realm
+        .global_object()
+        .cell_ptr()
+        .to_raw_value()
+        .unwrap_or(RawValue::UNDEFINED);
+    let prot_mask_ptr = context.protectors().intact_mask_ptr();
+    let env_poison_ptr = context
+        .vm
+        .frame()
+        .realm
+        .environment()
+        .global_poisoned_flag_ptr()
+        .unwrap_or(ptr::null());
+    let fast_call_limit = compute_fast_call_limit(context, native_depth);
+
+    let mut args_uninit = core::mem::MaybeUninit::<[u64; ARGS_BUF_LEN]>::uninit();
+    let args_base = args_uninit.as_mut_ptr().cast::<u64>();
+    let needed_args = meta.max_args.min(MAX_T2_ARGS as usize);
+    let copy_len = args.len().min(needed_args);
+    // SAFETY: `needed_args <= MAX_T2_ARGS < ENV_PARAM_IDX < THIS_PARAM_IDX < ARGS_BUF_LEN`;
+    // compiled T2 code only reads `0..needed_args`, `THIS_PARAM_IDX`, and `ENV_PARAM_IDX`.
+    unsafe {
+        for (i, val) in args[..copy_len].iter().enumerate() {
+            args_base.add(i).write(js_value_fresh_bits(val));
+        }
+        for i in copy_len..needed_args {
+            args_base.add(i).write(UNDEFINED_BITS);
+        }
+        args_base
+            .add(usize::from(THIS_PARAM_IDX))
+            .write(js_value_fresh_bits(this));
+        args_base
+            .add(usize::from(ENV_PARAM_IDX))
+            .write(meta.env_bits);
+    }
+
+    let mut exec_ctx = T2ExecCtx {
+        jcx: JitContext {
+            side_table_base: 1,
+            block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
+            runtime_table: table_ptr,
+            deopt_buf: deopt_buf_ptr,
+            const_pool: meta.const_pool_ptr,
+            code_invalidated: meta.inv_ptr,
+            self_depth: init_self_depth,
+            self_entry: meta.entry_ptr as usize,
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
+            ..JitContext::default()
+        },
+        context: ptr::from_mut(context),
+        opt_cell: meta.opt_cell.addr(),
+        bump_start: 0,
+        safepoint_ret_pc: 0,
+        safepoint_caller_sp: 0,
+        last_deopt_id: u32::MAX,
+        rc_pin_spill: false,
+        rc_pin_base: rc_base,
+        active_generic_iters: 0,
+        native_sp_head: ptr::null(),
+        shadow_synced_head: ptr::null(),
+        cur_global_bits: Cell::new(cur_global_raw),
+        protectors_mask_ptr: prot_mask_ptr,
+        global_env_poisoned_ptr: env_poison_ptr,
+        fast_call_depth: 0,
+        fast_call_limit,
+        iter_entry_val: Cell::new(RawValue::UNDEFINED),
+        rc_pin_bytes: 0,
+    };
+    if meta.has_alloc {
+        refresh_jit_bump(&mut exec_ctx, &context.heap);
+    }
+
+    let shadow_guard = DirectShadowGuard::push(context, meta.source_info_ptr);
+    let exec_guard = T2ActiveExecGuard::push(context, &raw const exec_ctx);
+
+    let mut out_ret = UNDEFINED_BITS;
+    // SAFETY: `meta.entry_ptr` points to verified T2 code; `exec_ctx` is registered in
+    // `active_t2_execs` pinning `opt_cell` & `const_pool`, and `args_base`/`out_ret` live here.
+    let status = unsafe {
+        let func: T2EntryFn = core::mem::transmute(meta.entry_ptr);
+        func(&raw mut exec_ctx.jcx, args_base, &raw mut out_ret)
+    };
+
+    drop(exec_guard);
+    drop(shadow_guard);
+    if meta.has_alloc || exec_ctx.bump_start != 0 {
+        sync_jit_bump(&mut exec_ctx, &mut context.heap);
+    }
+
+    if status == Status::Ok as u32 {
+        let val = boa_core::heap::TracedValue::clone_from_raw(RawValue::from_bits(out_ret))
+            .into_js_value();
+        let rc_pool = &mut jit_state_mut(context).t2_rc_pin_pool;
+        if rc_pool.len() != rc_base {
+            rc_pool.truncate(rc_base);
+        }
+        return Some(Ok(val));
+    }
+
+    let rc_pool = &mut jit_state_mut(context).t2_rc_pin_pool;
+    if rc_pool.len() != rc_base {
+        rc_pool.truncate(rc_base);
+    }
+
+    if status == Status::Exception as u32 {
+        let err = context
+            .vm
+            .pending_exception
+            .take()
+            .unwrap_or_else(|| boa_core::JsNativeError::error().into());
+        return Some(Err(err));
+    }
+
+    // Cold `Status::Deopt`: snapshot the shared deopt buffer and refresh potentially relocated
+    // `callee`/`this`/`args` from the rooted caller references before resuming in VM.
+    let deopt_copy: [u64; MAX_DEOPT_SLOTS] = *jit_state(context).t2_shared_deopt_buf;
+    let live_opt = cell_function_feedback_cell(callee.cell_ptr())
+        .and_then(|fc| FeedbackCell::from_cell(fc).vector())
+        .and_then(FeedbackVector::optimized_code)
+        .unwrap_or(meta.opt_cell);
+    let opt_root = boa_core::object::shape::v2::TempRoot::new(live_opt);
+    let fresh_this = js_value_fresh_bits(this);
+    let mut fresh_args = Vec::with_capacity(args.len());
+    for a in args {
+        fresh_args.push(js_value_fresh_bits(a));
+    }
+    Some(resume_deopted_direct_t2(
+        context,
+        callee.cell_ptr(),
+        fresh_this,
+        &fresh_args,
+        &opt_root,
+        exec_ctx.last_deopt_id,
+        &deopt_copy,
+        exec_ctx.rc_pin_spill,
+    ))
 }

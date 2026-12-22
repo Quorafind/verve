@@ -7,18 +7,20 @@
 use std::cell::RefCell;
 
 use boa_engine::{
-    Context, JsData, JsObject, JsResult, JsString, JsValue,
+    Context, JsData, JsObject, JsResult, JsStr, JsString, JsValue, NativeFunction,
     heap::{HeapObj, HeapRefCell},
     js_string,
     native_function::NativeFunctionPointer,
-    object::builtins::JsArray,
+    object::{FunctionObjectBuilder, builtins::JsArray},
     property::{PropertyDescriptor, PropertyKey},
 };
 use boa_heap::Trace;
 
 use crate::native::{
-    PlainClass, arg, arg_text, define_global, function, js_text, plain_class, text_of, type_error,
+    FastText, arg, define_global, function, hidden, intern_key, js_text, methods, object,
+    type_error,
 };
+
 #[derive(Trace, JsData)]
 struct UrlData {
     #[boa_heap(ignore)]
@@ -26,12 +28,104 @@ struct UrlData {
     /// Its `searchParams`, made once.
     params: HeapRefCell<Option<HeapObj>>,
 }
+
+/// Compact inline-or-heap UTF-8 text (24 bytes, same size as `String`) so typical URL query
+/// keys and values (`<= 22` bytes) require zero heap allocations.
+#[derive(Clone)]
+enum ParamText {
+    Inline { len: u8, buf: [u8; 22] },
+    Heap(String),
+}
+
+impl ParamText {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 22 {
+            let mut buf = [0u8; 22];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.to_owned())
+        }
+    }
+
+    #[inline]
+    fn from_string(s: String) -> Self {
+        if s.len() <= 22 {
+            Self::from_str(&s)
+        } else {
+            Self::Heap(s)
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or("")
+            }
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+#[inline]
+fn is_form_safe(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_')
+}
+
+/// Parses an `application/x-www-form-urlencoded` query string (without leading `?`).
+/// Fast-paths inputs containing neither `%` nor `+` directly without percent-decoding state.
+fn parse_query_pairs(raw: &str) -> Vec<(ParamText, ParamText)> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+        let count = bytes.iter().filter(|&&b| b == b'&').count() + 1;
+        let mut pairs = Vec::with_capacity(count);
+        for part in raw.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('=') {
+                Some((k, v)) => pairs.push((ParamText::from_str(k), ParamText::from_str(v))),
+                None => pairs.push((ParamText::from_str(part), ParamText::from_str(""))),
+            }
+        }
+        return pairs;
+    }
+    form_urlencoded::parse(bytes)
+        .map(|(k, v)| (ParamText::from_str(&k), ParamText::from_str(&v)))
+        .collect()
+}
+
 #[derive(Trace, JsData)]
 struct ParamsData {
     #[boa_heap(ignore)]
-    pairs: RefCell<Vec<(String, String)>>,
+    pairs: RefCell<Vec<(ParamText, ParamText)>>,
     /// The URL these are the query of, if they are one's.
     owner: HeapRefCell<Option<HeapObj>>,
+}
+
+/// Per-realm cached `(constructor, prototype)` pair so `new URL(...)` and
+/// `new URLSearchParams(...)` skip `new_target.get("prototype")` on the common non-subclass path.
+#[derive(Clone, Trace)]
+struct ClassProto {
+    class: HeapRefCell<Option<HeapObj>>,
+    proto: HeapObj,
 }
 
 /// The prototype `new_target` names, or `fallback`'s.
@@ -40,7 +134,7 @@ fn prototype_of(new_target: &JsValue, fallback: &str, context: &mut Context) -> 
         Some(target) => target.get(js_string!("prototype"), context)?,
         None => context
             .global_object()
-            .get(JsString::from(fallback), context)?
+            .get(intern_key(fallback), context)?
             .as_object()
             .map(|c| c.get(js_string!("prototype"), context))
             .transpose()?
@@ -49,6 +143,27 @@ fn prototype_of(new_target: &JsValue, fallback: &str, context: &mut Context) -> 
     Ok(from
         .as_object()
         .unwrap_or_else(|| context.intrinsics().constructors().object().prototype()))
+}
+
+#[inline]
+fn fast_prototype_of(
+    new_target: &JsValue,
+    own: &ClassProto,
+    fallback: &str,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    if let Some(target) = new_target.as_object()
+        && let Some(own_class) = own.class.borrow().as_ref()
+        && JsObject::equals(&target, &own_class.to_js_object())
+    {
+        return Ok(own.proto.to_js_object());
+    }
+    prototype_of(new_target, fallback, context)
+}
+
+#[inline]
+fn js_ascii_bytes(bytes: &[u8]) -> JsValue {
+    JsString::from(JsStr::latin1(bytes)).into()
 }
 
 // ─── URL ────────────────────────────────────────────────────────────────────────────────────
@@ -61,9 +176,19 @@ fn parse(input: &str, base: Option<&str>) -> Result<url::Url, String> {
     parsed.map_err(|_| format!("Invalid URL: {input}"))
 }
 
+fn parse_url_args(args: &[JsValue], context: &mut Context) -> JsResult<Result<url::Url, String>> {
+    let input = FastText::from_arg(args, 0, context)?;
+    let base = match args.get(1) {
+        Some(b) if !b.is_undefined() => Some(FastText::from_value(b, context)?),
+        _ => None,
+    };
+    Ok(parse(input.as_str(), base.as_ref().map(FastText::as_str)))
+}
+
 fn construct_url(
     new_target: &JsValue,
     args: &[JsValue],
+    own: &ClassProto,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if new_target.is_undefined() {
@@ -71,13 +196,8 @@ fn construct_url(
             "Class constructor URL cannot be invoked without 'new'",
         ));
     }
-    let input = arg_text(args, 0, context)?;
-    let base = match arg(args, 1) {
-        b if b.is_undefined() => None,
-        b => Some(text_of(&b, context)?),
-    };
-    let url = parse(&input, base.as_deref()).map_err(type_error)?;
-    let prototype = prototype_of(new_target, "URL", context)?;
+    let url = parse_url_args(args, context)?.map_err(type_error)?;
+    let prototype = fast_prototype_of(new_target, own, "URL", context)?;
     let object = JsObject::from_proto_and_data_in(
         prototype,
         UrlData {
@@ -89,6 +209,7 @@ fn construct_url(
     Ok(object.into())
 }
 
+#[inline]
 fn with_url<R>(this: &JsValue, f: impl FnOnce(&url::Url) -> R) -> JsResult<R> {
     let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
     let data = object
@@ -104,165 +225,269 @@ pub(crate) fn url_of(value: &JsValue) -> Option<url::Url> {
     Some(data.url.borrow().clone())
 }
 
-/// Changes the URL, and — when its query may have changed — the pairs of its `searchParams`.
-fn change_url(this: &JsValue, f: impl FnOnce(&mut url::Url)) -> JsResult<()> {
+/// Changes the URL, and — when `sync_query` is true and `searchParams` exists — refreshes its pairs.
+fn change_url(this: &JsValue, sync_query: bool, f: impl FnOnce(&mut url::Url)) -> JsResult<()> {
     let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
     let params = {
         let data = object
             .downcast_ref::<UrlData>()
             .ok_or_else(|| type_error("not a URL"))?;
         f(&mut data.url.borrow_mut());
-        data.params.borrow().as_ref().map(HeapObj::to_js_object)
+        if sync_query {
+            data.params.borrow().as_ref().map(HeapObj::to_js_object)
+        } else {
+            None
+        }
     };
     if let Some(params) = params
         && let Some(params) = params.downcast_ref::<ParamsData>()
     {
-        let pairs = with_url(this, |u| u.query_pairs().into_owned().collect())?;
+        let pairs = with_url(this, |u| u.query().map_or_else(Vec::new, parse_query_pairs))?;
         *params.pairs.borrow_mut() = pairs;
     }
     Ok(())
 }
 
-type Getter = fn(&url::Url) -> String;
-type Setter = fn(&mut url::Url, &str);
+fn get_href(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| js_text(u.as_str()))
+}
 
-/// What a URL part reads as, by the standard's rules (`search` is `?…` or nothing, `port` is
-/// empty when it is the scheme's own).
-const PARTS: &[(&str, Getter, Option<Setter>)] = &[
-    ("href", |u| u.as_str().to_owned(), None),
-    ("origin", |u| u.origin().ascii_serialization(), None),
-    (
-        "protocol",
-        |u| format!("{}:", u.scheme()),
-        Some(|u, v| {
-            let _ = u.set_scheme(v.trim_end_matches(':'));
-        }),
-    ),
-    (
-        "username",
-        |u| u.username().to_owned(),
-        Some(|u, v| {
-            let _ = u.set_username(v);
-        }),
-    ),
-    (
-        "password",
-        |u| u.password().unwrap_or("").to_owned(),
-        Some(|u, v| {
-            let _ = u.set_password(Some(v).filter(|v| !v.is_empty()));
-        }),
-    ),
-    (
-        "host",
-        |u| match (u.host_str(), u.port()) {
-            (Some(h), Some(p)) => format!("{h}:{p}"),
-            (Some(h), None) => h.to_owned(),
-            _ => String::new(),
-        },
-        Some(|u, v| {
-            let (host, port) = match v.rsplit_once(':') {
-                Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().ok()),
-                _ => (v, None),
-            };
-            if u.set_host(Some(host)).is_ok() {
-                let _ = u.set_port(port);
+fn set_href(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let value = FastText::from_arg(args, 0, cx)?;
+    let url = parse(value.as_str(), None).map_err(type_error)?;
+    change_url(this, true, |u| *u = url)?;
+    Ok(JsValue::undefined())
+}
+
+fn get_origin(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| js_text(&u.origin().ascii_serialization()))
+}
+
+fn get_protocol(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| {
+        let scheme = u.scheme().as_bytes();
+        if scheme.len() < 64 && scheme.is_ascii() {
+            let mut buf = [0u8; 64];
+            buf[..scheme.len()].copy_from_slice(scheme);
+            buf[scheme.len()] = b':';
+            js_ascii_bytes(&buf[..=scheme.len()])
+        } else {
+            js_text(&format!("{}:", u.scheme()))
+        }
+    })
+}
+
+fn set_protocol(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    change_url(this, false, |u| {
+        let _ = u.set_scheme(v.as_str().trim_end_matches(':'));
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn get_username(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| js_text(u.username()))
+}
+
+fn set_username(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    change_url(this, false, |u| {
+        let _ = u.set_username(v.as_str());
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn get_password(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| match u.password() {
+        Some(p) if !p.is_empty() => js_text(p),
+        _ => js_string!("").into(),
+    })
+}
+
+fn set_password(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    let s = v.as_str();
+    change_url(this, false, |u| {
+        let _ = u.set_password(Some(s).filter(|v| !v.is_empty()));
+    })?;
+    Ok(JsValue::undefined())
+}
+
+#[inline]
+fn format_u16_ascii(mut n: u16, buf: &mut [u8; 5]) -> &[u8] {
+    let mut i = 5;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+fn get_host(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| match (u.host_str(), u.port()) {
+        (Some(h), None) => js_text(h),
+        (Some(h), Some(p)) => {
+            let hb = h.as_bytes();
+            let mut pbuf = [0u8; 5];
+            let pb = format_u16_ascii(p, &mut pbuf);
+            if hb.len() + 1 + pb.len() <= 128 && hb.is_ascii() {
+                let mut buf = [0u8; 128];
+                buf[..hb.len()].copy_from_slice(hb);
+                buf[hb.len()] = b':';
+                buf[hb.len() + 1..hb.len() + 1 + pb.len()].copy_from_slice(pb);
+                js_ascii_bytes(&buf[..hb.len() + 1 + pb.len()])
+            } else {
+                js_text(&format!("{h}:{p}"))
             }
-        }),
-    ),
-    (
-        "hostname",
-        |u| u.host_str().unwrap_or("").to_owned(),
-        Some(|u, v| {
-            let _ = u.set_host(Some(v));
-        }),
-    ),
-    (
-        "port",
-        |u| u.port().map(|p| p.to_string()).unwrap_or_default(),
-        Some(|u, v| {
-            let _ = u.set_port(if v.is_empty() { None } else { v.parse().ok() });
-        }),
-    ),
-    (
-        "pathname",
-        |u| u.path().to_owned(),
-        Some(|u, v| u.set_path(v)),
-    ),
-    (
-        "search",
-        |u| match u.query() {
-            Some(q) if !q.is_empty() => format!("?{q}"),
-            _ => String::new(),
-        },
-        Some(|u, v| {
-            let v = v.strip_prefix('?').unwrap_or(v);
-            u.set_query(if v.is_empty() { None } else { Some(v) });
-        }),
-    ),
-    (
-        "hash",
-        |u| match u.fragment() {
-            Some(f) if !f.is_empty() => format!("#{f}"),
-            _ => String::new(),
-        },
-        Some(|u, v| {
-            let v = v.strip_prefix('#').unwrap_or(v);
-            u.set_fragment(if v.is_empty() { None } else { Some(v) });
-        }),
-    ),
+        }
+        _ => js_string!("").into(),
+    })
+}
+
+fn set_host(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    let s = v.as_str();
+    change_url(this, false, |u| {
+        let (host, port) = match s.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().ok()),
+            _ => (s, None),
+        };
+        if u.set_host(Some(host)).is_ok() {
+            let _ = u.set_port(port);
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn get_hostname(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| match u.host_str() {
+        Some(h) if !h.is_empty() => js_text(h),
+        _ => js_string!("").into(),
+    })
+}
+
+fn set_hostname(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    change_url(this, false, |u| {
+        let _ = u.set_host(Some(v.as_str()));
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn get_port(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| match u.port() {
+        Some(p) => {
+            let mut buf = [0u8; 5];
+            js_ascii_bytes(format_u16_ascii(p, &mut buf))
+        }
+        None => js_string!("").into(),
+    })
+}
+
+fn set_port(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    let s = v.as_str();
+    change_url(this, false, |u| {
+        let _ = u.set_port(if s.is_empty() { None } else { s.parse().ok() });
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn get_pathname(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| js_text(u.path()))
+}
+
+fn set_pathname(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    change_url(this, false, |u| u.set_path(v.as_str()))?;
+    Ok(JsValue::undefined())
+}
+
+#[inline]
+fn js_prefixed(prefix: u8, text: &str) -> JsValue {
+    let bytes = text.as_bytes();
+    if bytes.len() < 128 && bytes.is_ascii() {
+        let mut buf = [0u8; 128];
+        buf[0] = prefix;
+        buf[1..=bytes.len()].copy_from_slice(bytes);
+        js_ascii_bytes(&buf[..=bytes.len()])
+    } else {
+        let mut out = String::with_capacity(bytes.len() + 1);
+        out.push(prefix as char);
+        out.push_str(text);
+        js_text(&out)
+    }
+}
+
+fn get_search(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| match u.query() {
+        Some(q) if !q.is_empty() => js_prefixed(b'?', q),
+        _ => js_string!("").into(),
+    })
+}
+
+fn set_search(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    let s = v.as_str().strip_prefix('?').unwrap_or(v.as_str());
+    change_url(this, true, |u| {
+        u.set_query(if s.is_empty() { None } else { Some(s) });
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn get_hash(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_url(this, |u| match u.fragment() {
+        Some(f) if !f.is_empty() => js_prefixed(b'#', f),
+        _ => js_string!("").into(),
+    })
+}
+
+fn set_hash(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let v = FastText::from_arg(args, 0, cx)?;
+    let s = v.as_str().strip_prefix('#').unwrap_or(v.as_str());
+    change_url(this, false, |u| {
+        u.set_fragment(if s.is_empty() { None } else { Some(s) });
+    })?;
+    Ok(JsValue::undefined())
+}
+
+const URL_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPointer>)] = &[
+    ("href", get_href, Some(set_href)),
+    ("origin", get_origin, None),
+    ("protocol", get_protocol, Some(set_protocol)),
+    ("username", get_username, Some(set_username)),
+    ("password", get_password, Some(set_password)),
+    ("host", get_host, Some(set_host)),
+    ("hostname", get_hostname, Some(set_hostname)),
+    ("port", get_port, Some(set_port)),
+    ("pathname", get_pathname, Some(set_pathname)),
+    ("search", get_search, Some(set_search)),
+    ("hash", get_hash, Some(set_hash)),
 ];
 
-fn url_part_get(this: &JsValue, name: &str) -> JsResult<JsValue> {
-    let (_, get, _) = PARTS.iter().find(|(n, ..)| *n == name).expect("a URL part");
-    with_url(this, |u| js_text(&get(u)))
-}
-
-fn url_part_set(this: &JsValue, name: &str, value: &str) -> JsResult<()> {
-    if name == "href" {
-        let url = parse(value, None).map_err(type_error)?;
-        return change_url(this, |u| *u = url);
-    }
-    let (_, _, set) = PARTS.iter().find(|(n, ..)| *n == name).expect("a URL part");
-    if let Some(set) = set {
-        change_url(this, |u| set(u, value))?;
-    }
-    Ok(())
-}
-
-macro_rules! part_accessors {
-    ($($name:literal),*) => {
-        &[$(($name,
-            (|this, _, _| url_part_get(this, $name)) as NativeFunctionPointer,
-            (|this, args, cx| {
-                let value = arg_text(args, 0, cx)?;
-                url_part_set(this, $name, &value)?;
-                Ok(JsValue::undefined())
-            }) as NativeFunctionPointer,
-        )),*]
-    };
-}
-
-const URL_ACCESSORS: &[(&str, NativeFunctionPointer, NativeFunctionPointer)] = part_accessors!(
-    "href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname",
-    "search", "hash"
-);
-
-fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+fn search_params(
+    this: &JsValue,
+    _: &[JsValue],
+    params_proto: &HeapObj,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
-    let existing = object
-        .downcast_ref::<UrlData>()
-        .ok_or_else(|| type_error("not a URL"))?
-        .params
-        .borrow()
-        .as_ref()
-        .map(HeapObj::to_js_object);
-    if let Some(params) = existing {
-        return Ok(params.into());
-    }
-    let pairs = with_url(this, |u| u.query_pairs().into_owned().collect())?;
-    let prototype = prototype_of(&JsValue::undefined(), "URLSearchParams", context)?;
+    let pairs = {
+        let data = object
+            .downcast_ref::<UrlData>()
+            .ok_or_else(|| type_error("not a URL"))?;
+        if let Some(existing) = data.params.borrow().as_ref() {
+            return Ok(existing.to_js_object().into());
+        }
+        let u = data.url.borrow();
+        u.query().map_or_else(Vec::new, parse_query_pairs)
+    };
     let params = JsObject::from_proto_and_data_in(
-        prototype,
+        params_proto.to_js_object(),
         ParamsData {
             pairs: RefCell::new(pairs),
             owner: HeapRefCell::new(Some(HeapObj::from_js_object(object.clone()))),
@@ -275,42 +500,35 @@ fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResu
     Ok(params.into())
 }
 
-const URL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
-    ("toString", 0, |this, _, _| url_part_get(this, "href")),
-    ("toJSON", 0, |this, _, _| url_part_get(this, "href")),
-];
+const URL_METHODS: &[(&str, usize, NativeFunctionPointer)] =
+    &[("toString", 0, get_href), ("toJSON", 0, get_href)];
+
+fn url_parse(
+    _: &JsValue,
+    args: &[JsValue],
+    url_proto: &HeapObj,
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    if args.is_empty() {
+        return Err(type_error("The \"url\" argument must be specified"));
+    }
+    let Ok(url) = parse_url_args(args, cx)? else {
+        return Ok(JsValue::null());
+    };
+    let object = JsObject::from_proto_and_data_in(
+        url_proto.to_js_object(),
+        UrlData {
+            url: RefCell::new(url),
+            params: HeapRefCell::new(None),
+        },
+        cx.heap_mut(),
+    );
+    Ok(object.into())
+}
 
 const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
-    ("parse", 1, |_, args, cx| {
-        if args.is_empty() {
-            return Err(type_error("The \"url\" argument must be specified"));
-        }
-        let input = arg_text(args, 0, cx)?;
-        let base = match arg(args, 1) {
-            b if b.is_undefined() => None,
-            b => Some(text_of(&b, cx)?),
-        };
-        let Ok(url) = parse(&input, base.as_deref()) else {
-            return Ok(JsValue::null());
-        };
-        let prototype = prototype_of(&JsValue::undefined(), "URL", cx)?;
-        let object = JsObject::from_proto_and_data_in(
-            prototype,
-            UrlData {
-                url: RefCell::new(url),
-                params: HeapRefCell::new(None),
-            },
-            cx.heap_mut(),
-        );
-        Ok(object.into())
-    }),
     ("canParse", 2, |_, args, cx| {
-        let input = arg_text(args, 0, cx)?;
-        let base = match arg(args, 1) {
-            b if b.is_undefined() => None,
-            b => Some(text_of(&b, cx)?),
-        };
-        Ok(parse(&input, base.as_deref()).is_ok().into())
+        Ok(parse_url_args(args, cx)?.is_ok().into())
     }),
     // A Blob's URL: `blob:<origin>/<uuid>` per WHATWG File API, falling back to `null` when
     // there is no document origin (Node/Worker without a tuple origin).
@@ -342,8 +560,8 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(js_text(&url))
     }),
     ("revokeObjectURL", 1, |_, args, cx| {
-        let url = arg_text(args, 0, cx)?;
-        crate::shared(cx).blobs.borrow().remove(&url);
+        let url = FastText::from_arg(args, 0, cx)?;
+        crate::shared(cx).blobs.borrow().remove(url.as_str());
         Ok(JsValue::undefined())
     }),
 ];
@@ -401,6 +619,7 @@ fn blob_uuid() -> String {
 fn construct_params(
     new_target: &JsValue,
     args: &[JsValue],
+    own: &ClassProto,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if new_target.is_undefined() {
@@ -408,41 +627,50 @@ fn construct_params(
             "Class constructor URLSearchParams cannot be invoked without 'new'",
         ));
     }
-    let init = arg(args, 0);
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    if let Some(object) = init.as_object().filter(|_| !init.is_string()) {
-        if let Some(other) = object.downcast_ref::<ParamsData>() {
-            pairs = other.pairs.borrow().clone();
-        } else if let Ok(list) = JsArray::from_object(object.clone()) {
-            for at in 0..list.length(context)? {
-                let pair = list.get(at, context)?;
-                let pair = pair
-                    .as_object()
-                    .and_then(|p| JsArray::from_object(p.clone()).ok())
-                    .ok_or_else(|| {
-                        type_error("URLSearchParams: each pair must be [name, value]")
-                    })?;
-                let name = text_of(&pair.get(0, context)?, context)?;
-                let value = text_of(&pair.get(1, context)?, context)?;
-                pairs.push((name, value));
+    let init = args.first();
+    let mut pairs: Vec<(ParamText, ParamText)> = Vec::new();
+    if let Some(init) = init {
+        if let Some(object) = init.as_object().filter(|_| !init.is_string()) {
+            if let Some(other) = object.downcast_ref::<ParamsData>() {
+                pairs = other.pairs.borrow().clone();
+            } else if let Ok(list) = JsArray::from_object(object.clone()) {
+                for at in 0..list.length(context)? {
+                    let pair = list.get(at, context)?;
+                    let pair = pair
+                        .as_object()
+                        .and_then(|p| JsArray::from_object(p.clone()).ok())
+                        .ok_or_else(|| {
+                            type_error("URLSearchParams: each pair must be [name, value]")
+                        })?;
+                    let name = FastText::from_value(&pair.get(0, context)?, context)?;
+                    let value = FastText::from_value(&pair.get(1, context)?, context)?;
+                    pairs.push((
+                        ParamText::from_str(name.as_str()),
+                        ParamText::from_str(value.as_str()),
+                    ));
+                }
+            } else {
+                for key in object.own_property_keys(context)? {
+                    let PropertyKey::String(name) = &key else {
+                        continue;
+                    };
+                    let value = object.get(key.clone(), context)?;
+                    let val_text = FastText::from_value(&value, context)?;
+                    pairs.push((
+                        ParamText::from_string(name.to_std_string_escaped()),
+                        ParamText::from_str(val_text.as_str()),
+                    ));
+                }
             }
-        } else {
-            for key in object.own_property_keys(context)? {
-                let PropertyKey::String(name) = &key else {
-                    continue;
-                };
-                let value = object.get(key.clone(), context)?;
-                pairs.push((name.to_std_string_escaped(), text_of(&value, context)?));
+        } else if !init.is_undefined() {
+            let text = FastText::from_value(init, context)?;
+            let raw = text.as_str().strip_prefix('?').unwrap_or(text.as_str());
+            if !raw.is_empty() {
+                pairs = parse_query_pairs(raw);
             }
         }
-    } else if !init.is_undefined() {
-        let text = text_of(&init, context)?;
-        let text = text.strip_prefix('?').unwrap_or(&text);
-        pairs = form_urlencoded::parse(text.as_bytes())
-            .into_owned()
-            .collect();
     }
-    let prototype = prototype_of(new_target, "URLSearchParams", context)?;
+    let prototype = fast_prototype_of(new_target, own, "URLSearchParams", context)?;
     Ok(JsObject::from_proto_and_data_in(
         prototype,
         ParamsData {
@@ -454,10 +682,88 @@ fn construct_params(
     .into())
 }
 
-fn serialize(pairs: &[(String, String)]) -> String {
-    form_urlencoded::Serializer::new(String::new())
+fn serialize(pairs: &[(ParamText, ParamText)]) -> String {
+    if pairs.is_empty() {
+        return String::new();
+    }
+    let mut cap = 0usize;
+    let mut all_safe = true;
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        cap += kb.len() + vb.len() + 1 + usize::from(idx > 0);
+        if all_safe
+            && (!kb.iter().all(|&b| is_form_safe(b)) || !vb.iter().all(|&b| is_form_safe(b)))
+        {
+            all_safe = false;
+        }
+    }
+    if all_safe {
+        let mut out = String::with_capacity(cap);
+        for (idx, (k, v)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            out.push_str(k.as_str());
+            out.push('=');
+            out.push_str(v.as_str());
+        }
+        return out;
+    }
+    form_urlencoded::Serializer::new(String::with_capacity(cap))
         .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .finish()
+}
+
+fn serialize_to_js(pairs: &[(ParamText, ParamText)]) -> JsValue {
+    if pairs.is_empty() {
+        return js_string!("").into();
+    }
+    let mut total = 0usize;
+    let mut stack_safe = true;
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        total += kb.len() + vb.len() + 1 + usize::from(idx > 0);
+        if total > 512
+            || !kb.iter().all(|&b| is_form_safe(b))
+            || !vb.iter().all(|&b| is_form_safe(b))
+        {
+            stack_safe = false;
+            break;
+        }
+    }
+    if stack_safe {
+        let mut buf = [0u8; 512];
+        let mut pos = 0usize;
+        for (idx, (k, v)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                buf[pos] = b'&';
+                pos += 1;
+            }
+            let kb = k.as_bytes();
+            buf[pos..pos + kb.len()].copy_from_slice(kb);
+            pos += kb.len();
+            buf[pos] = b'=';
+            pos += 1;
+            let vb = v.as_bytes();
+            buf[pos..pos + vb.len()].copy_from_slice(vb);
+            pos += vb.len();
+        }
+        return js_ascii_bytes(&buf[..pos]);
+    }
+    js_text(&serialize(pairs))
+}
+
+#[inline]
+fn with_params<R>(this: &JsValue, f: impl FnOnce(&[(ParamText, ParamText)]) -> R) -> JsResult<R> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error("not a URLSearchParams"))?;
+    let data = object
+        .downcast_ref::<ParamsData>()
+        .ok_or_else(|| type_error("not a URLSearchParams"))?;
+    Ok(f(&data.pairs.borrow()))
 }
 
 fn params(this: &JsValue) -> JsResult<JsObject> {
@@ -470,24 +776,22 @@ fn params(this: &JsValue) -> JsResult<JsObject> {
     Ok(object.clone())
 }
 
-fn read_pairs(this: &JsValue) -> JsResult<Vec<(String, String)>> {
-    let object = params(this)?;
-    let data = object.downcast_ref::<ParamsData>().expect("checked");
-    Ok(data.pairs.borrow().clone())
-}
-
-/// Changes the pairs, and the query of the URL they belong to.
-fn change_pairs(this: &JsValue, f: impl FnOnce(&mut Vec<(String, String)>)) -> JsResult<()> {
-    let object = params(this)?;
-    let (query, owner) = {
-        let data = object.downcast_ref::<ParamsData>().expect("checked");
+/// Changes the pairs, and — only if attached to a URL — updates its query string.
+fn change_pairs(this: &JsValue, f: impl FnOnce(&mut Vec<(ParamText, ParamText)>)) -> JsResult<()> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error("not a URLSearchParams"))?;
+    let owner_update = {
+        let data = object
+            .downcast_ref::<ParamsData>()
+            .ok_or_else(|| type_error("not a URLSearchParams"))?;
         f(&mut data.pairs.borrow_mut());
-        (
-            serialize(&data.pairs.borrow()),
-            data.owner.borrow().as_ref().map(HeapObj::to_js_object),
-        )
+        data.owner
+            .borrow()
+            .as_ref()
+            .map(|o| (serialize(&data.pairs.borrow()), o.to_js_object()))
     };
-    if let Some(owner) = owner
+    if let Some((query, owner)) = owner_update
         && let Some(url) = owner.downcast_ref::<UrlData>()
     {
         url.url
@@ -497,13 +801,13 @@ fn change_pairs(this: &JsValue, f: impl FnOnce(&mut Vec<(String, String)>)) -> J
     Ok(())
 }
 
-fn pair_list(context: &mut Context, pairs: Vec<(String, String)>, which: u8) -> JsValue {
+fn pair_list(context: &mut Context, pairs: &[(ParamText, ParamText)], which: u8) -> JsValue {
     let values: Vec<JsValue> = pairs
-        .into_iter()
+        .iter()
         .map(|(k, v)| match which {
-            0 => js_text(&k),
-            1 => js_text(&v),
-            _ => JsArray::from_iter([js_text(&k), js_text(&v)], context).into(),
+            0 => js_text(k.as_str()),
+            1 => js_text(v.as_str()),
+            _ => JsArray::from_iter([js_text(k.as_str()), js_text(v.as_str())], context).into(),
         })
         .collect();
     let list = JsArray::from_iter(values, context);
@@ -514,80 +818,104 @@ fn pair_list(context: &mut Context, pairs: Vec<(String, String)>, which: u8) -> 
 
 const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("append", 2, |this, args, cx| {
-        let (name, value) = (arg_text(args, 0, cx)?, arg_text(args, 1, cx)?);
-        change_pairs(this, |p| p.push((name, value)))?;
+        let name = FastText::from_arg(args, 0, cx)?;
+        let value = FastText::from_arg(args, 1, cx)?;
+        let (k, v) = (
+            ParamText::from_str(name.as_str()),
+            ParamText::from_str(value.as_str()),
+        );
+        change_pairs(this, |p| p.push((k, v)))?;
         Ok(JsValue::undefined())
     }),
     ("set", 2, |this, args, cx| {
-        let (name, value) = (arg_text(args, 0, cx)?, arg_text(args, 1, cx)?);
-        change_pairs(this, |p| match p.iter().position(|(k, _)| *k == name) {
-            Some(first) => {
-                p[first].1 = value;
-                let mut at = 0;
-                p.retain(|(k, _)| {
-                    at += 1;
-                    at - 1 == first || *k != name
-                });
+        let name = FastText::from_arg(args, 0, cx)?;
+        let value = FastText::from_arg(args, 1, cx)?;
+        let name_str = name.as_str();
+        let val = ParamText::from_str(value.as_str());
+        change_pairs(this, |p| {
+            match p.iter().position(|(k, _)| k.as_str() == name_str) {
+                Some(first) => {
+                    p[first].1 = val;
+                    let mut write = first + 1;
+                    for read in (first + 1)..p.len() {
+                        if p[read].0.as_str() != name_str {
+                            if write != read {
+                                p.swap(write, read);
+                            }
+                            write += 1;
+                        }
+                    }
+                    p.truncate(write);
+                }
+                None => p.push((ParamText::from_str(name_str), val)),
             }
-            None => p.push((name, value)),
         })?;
         Ok(JsValue::undefined())
     }),
     ("delete", 2, |this, args, cx| {
-        let name = arg_text(args, 0, cx)?;
-        let value = match arg(args, 1) {
-            v if v.is_undefined() => None,
-            v => Some(text_of(&v, cx)?),
+        let name = FastText::from_arg(args, 0, cx)?;
+        let value = match args.get(1) {
+            Some(v) if !v.is_undefined() => Some(FastText::from_value(v, cx)?),
+            _ => None,
         };
+        let name = name.as_str();
+        let want = value.as_ref().map(FastText::as_str);
         change_pairs(this, |p| {
-            p.retain(|(k, v)| !(*k == name && value.as_ref().is_none_or(|want| want == v)))
+            p.retain(|(k, v)| !(k.as_str() == name && want.is_none_or(|w| w == v.as_str())))
         })?;
         Ok(JsValue::undefined())
     }),
     ("get", 1, |this, args, cx| {
-        let name = arg_text(args, 0, cx)?;
-        Ok(read_pairs(this)?
-            .into_iter()
-            .find(|(k, _)| *k == name)
-            .map_or(JsValue::null(), |(_, v)| js_text(&v)))
+        let name = FastText::from_arg(args, 0, cx)?;
+        let name = name.as_str();
+        with_params(this, |p| {
+            p.iter()
+                .find(|(k, _)| k.as_str() == name)
+                .map_or(JsValue::null(), |(_, v)| js_text(v.as_str()))
+        })
     }),
     ("getAll", 1, |this, args, cx| {
-        let name = arg_text(args, 0, cx)?;
-        let values: Vec<JsValue> = read_pairs(this)?
-            .into_iter()
-            .filter(|(k, _)| *k == name)
-            .map(|(_, v)| js_text(&v))
-            .collect();
+        let name = FastText::from_arg(args, 0, cx)?;
+        let name = name.as_str();
+        let values = with_params(this, |p| {
+            p.iter()
+                .filter(|(k, _)| k.as_str() == name)
+                .map(|(_, v)| js_text(v.as_str()))
+                .collect::<Vec<_>>()
+        })?;
         Ok(JsArray::from_iter(values, cx).into())
     }),
     ("has", 2, |this, args, cx| {
-        let name = arg_text(args, 0, cx)?;
-        let value = match arg(args, 1) {
-            v if v.is_undefined() => None,
-            v => Some(text_of(&v, cx)?),
+        let name = FastText::from_arg(args, 0, cx)?;
+        let value = match args.get(1) {
+            Some(v) if !v.is_undefined() => Some(FastText::from_value(v, cx)?),
+            _ => None,
         };
-        Ok(read_pairs(this)?
-            .iter()
-            .any(|(k, v)| *k == name && value.as_ref().is_none_or(|want| want == v))
-            .into())
+        let name = name.as_str();
+        let want = value.as_ref().map(FastText::as_str);
+        let found = with_params(this, |p| {
+            p.iter()
+                .any(|(k, v)| k.as_str() == name && want.is_none_or(|w| w == v.as_str()))
+        })?;
+        Ok(found.into())
     }),
     ("sort", 0, |this, _, _| {
         change_pairs(this, |p| {
-            p.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()))
+            p.sort_by(|a, b| a.0.as_str().encode_utf16().cmp(b.0.as_str().encode_utf16()))
         })?;
         Ok(JsValue::undefined())
     }),
     ("toString", 0, |this, _, _| {
-        Ok(js_text(&serialize(&read_pairs(this)?)))
+        with_params(this, serialize_to_js)
     }),
     ("keys", 0, |this, _, cx| {
-        Ok(pair_list(cx, read_pairs(this)?, 0))
+        with_params(this, |p| pair_list(cx, p, 0))
     }),
     ("values", 0, |this, _, cx| {
-        Ok(pair_list(cx, read_pairs(this)?, 1))
+        with_params(this, |p| pair_list(cx, p, 1))
     }),
     ("entries", 0, |this, _, cx| {
-        Ok(pair_list(cx, read_pairs(this)?, 2))
+        with_params(this, |p| pair_list(cx, p, 2))
     }),
     ("forEach", 2, |this, args, cx| {
         let callback = arg(args, 0);
@@ -608,7 +936,11 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let Some((k, v)) = entry else {
                 break;
             };
-            callable.call(&this_arg, &[js_text(&v), js_text(&k), this.clone()], cx)?;
+            callable.call(
+                &this_arg,
+                &[js_text(v.as_str()), js_text(k.as_str()), this.clone()],
+                cx,
+            )?;
             index += 1;
         }
         Ok(JsValue::undefined())
@@ -617,57 +949,101 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 
 // ─── Installing them ────────────────────────────────────────────────────────────────────────
 
-/// A global class of one parameter's constructor, with `methods` and no getters yet.
-fn global_class(
+/// Builds a realm-local global class whose constructor captures its own `(class, prototype)` pair.
+fn install_cached_global_class(
     context: &mut Context,
     name: &str,
-    construct: NativeFunctionPointer,
-    methods: &[(&str, usize, NativeFunctionPointer)],
+    construct: fn(&JsValue, &[JsValue], &ClassProto, &mut Context) -> JsResult<JsValue>,
+    list: &[(&str, usize, NativeFunctionPointer)],
 ) -> JsResult<(JsObject, JsObject)> {
-    let (class, prototype) = plain_class(
+    let prototype = object(context);
+    let own = ClassProto {
+        class: HeapRefCell::new(None),
+        proto: HeapObj::from_js_object(prototype.clone()),
+    };
+    let realm = context.realm().clone();
+    let class: JsObject = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_copy_closure_with_captures(construct, own.clone()),
+    )
+    .name(intern_key(name))
+    .length(1)
+    .constructor(true)
+    .build_in(context.heap_mut())
+    .into();
+    *own.class.borrow_mut() = Some(HeapObj::from_js_object(class.clone()));
+    methods(context, &prototype, list)?;
+    hidden(
+        &prototype,
+        js_string!("constructor"),
+        class.clone(),
         context,
-        PlainClass {
-            name,
-            construct,
-            length: 1,
-            parent: None,
-            methods,
-            getters: &[],
-        },
+    )?;
+    class.define_property_or_throw(
+        js_string!("prototype"),
+        PropertyDescriptor::builder()
+            .value(prototype.clone())
+            .writable(false)
+            .enumerable(false)
+            .configurable(false),
+        context,
     )?;
     define_global(context, name, class.clone())?;
     Ok((class, prototype))
 }
+
 pub fn install(context: &mut Context) -> JsResult<()> {
-    let (url_class, url_proto) = global_class(context, "URL", construct_url, URL_METHODS)?;
+    let (url_class, url_proto) =
+        install_cached_global_class(context, "URL", construct_url, URL_METHODS)?;
+    let (_, params_proto) =
+        install_cached_global_class(context, "URLSearchParams", construct_params, PARAMS_METHODS)?;
     for (name, get, set) in URL_ACCESSORS {
         let getter = function(context, &format!("get {name}"), 0, *get);
-        let setter = (!matches!(*name, "origin"))
-            .then(|| function(context, &format!("set {name}"), 1, *set));
         let mut descriptor = PropertyDescriptor::builder()
             .get(getter)
             .enumerable(true)
             .configurable(true);
-        if let Some(setter) = setter {
-            descriptor = descriptor.set(setter);
+        if let Some(set) = set {
+            descriptor = descriptor.set(function(context, &format!("set {name}"), 1, *set));
         }
-        url_proto.define_property_or_throw(JsString::from(*name), descriptor, context)?;
+        url_proto.define_property_or_throw(intern_key(name), descriptor, context)?;
     }
-    let getter = function(context, "get searchParams", 0, search_params);
+    let realm = context.realm().clone();
+    let sp_getter: JsObject = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_copy_closure_with_captures(
+            search_params,
+            HeapObj::from_js_object(params_proto.clone()),
+        ),
+    )
+    .name(intern_key("get searchParams"))
+    .length(0)
+    .build_in(context.heap_mut())
+    .into();
     url_proto.define_property_or_throw(
         js_string!("searchParams"),
         PropertyDescriptor::builder()
-            .get(getter)
+            .get(sp_getter)
             .enumerable(true)
             .configurable(true),
         context,
     )?;
+    let parse_static: JsObject = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_copy_closure_with_captures(
+            url_parse,
+            HeapObj::from_js_object(url_proto),
+        ),
+    )
+    .name(intern_key("parse"))
+    .length(1)
+    .build_in(context.heap_mut())
+    .into();
+    url_class.set(js_string!("parse"), parse_static, false, context)?;
     for (name, length, f) in URL_STATICS {
         let method = function(context, name, *length, *f);
-        url_class.set(JsString::from(*name), method, false, context)?;
+        url_class.set(intern_key(name), method, false, context)?;
     }
-    let (_, params_proto) =
-        global_class(context, "URLSearchParams", construct_params, PARAMS_METHODS)?;
     // `for (const [k, v] of params)`, and `params.size`.
     let entries = params_proto.get(js_string!("entries"), context)?;
     params_proto.define_property_or_throw(
@@ -680,7 +1056,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         context,
     )?;
     let size = function(context, "get size", 0, |this, _, _| {
-        Ok(read_pairs(this)?.len().into())
+        with_params(this, |p| p.len().into())
     });
     params_proto.define_property_or_throw(
         js_string!("size"),

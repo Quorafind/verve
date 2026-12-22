@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 use crate::object::cell::cell_header;
 use crate::property::PropertyKey;
 
-use super::{MAX_SHAPE_BRANCHES, SlotAttributes};
+use super::SlotAttributes;
 
 const SMALL_TRANSITION_LIMIT: usize = 8;
 
@@ -372,9 +372,9 @@ impl TransitionsData {
             .insert(proto, target);
     }
 
-    pub(super) fn live_property_branch_count(&self) -> usize {
+    pub(super) fn live_property_branch_count(&self, limit: usize) -> usize {
         let mut inner = self.0.borrow_mut();
-        if inner.properties.len() >= MAX_SHAPE_BRANCHES {
+        if inner.properties.len() >= limit {
             inner.properties.retain_live();
         }
         inner.properties.len()

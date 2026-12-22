@@ -5,17 +5,17 @@ use std::ffi::{CStr, CString, c_int, c_void};
 use std::rc::Rc;
 
 use boa_engine::object::builtins::JsArray;
-use boa_engine::property::PropertyKey;
+use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::{
-    Context, JsBigInt, JsData, JsObject, JsResult, JsString, JsValue, js_string,
+    Context, JsBigInt, JsData, JsObject, JsResult, JsStr, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
 };
 use boa_heap::Trace;
 use libsqlite3_sys as ffi;
 
 use crate::native::{
-    ClassSpec, NewOnly, arg, class, coded_error, coded_type_error, hidden, invalid_arg_type,
-    js_text, object, range_error, type_error,
+    ClassSpec, FastText, NewOnly, arg, class, coded_error, coded_type_error, hidden, intern_key,
+    invalid_arg_type, js_text, object, range_error, type_error,
 };
 
 use super::functions::{ActiveContextGuard, take_pending_error};
@@ -29,6 +29,9 @@ const MIN_SAFE_INT: i64 = -MAX_SAFE_INT;
 pub(super) struct StmtInner {
     db: DbHandle,
     stmt: *mut ffi::sqlite3_stmt,
+    col_names: Rc<[PropertyKey]>,
+    param_count: c_int,
+    all_positional: bool,
     read_bigints: bool,
     return_arrays: bool,
     allow_bare_named: bool,
@@ -44,14 +47,38 @@ impl StmtInner {
         allow_bare_named: bool,
         allow_unknown_named: bool,
     ) -> Self {
+        let col_names = column_keys(stmt);
+        // SAFETY: `stmt` is freshly prepared and live.
+        let param_count = unsafe { ffi::sqlite3_bind_parameter_count(stmt) };
+        let mut all_positional = true;
+        for i in 1..=param_count {
+            // SAFETY: `stmt` is live and `1 <= i <= param_count`.
+            if !unsafe { ffi::sqlite3_bind_parameter_name(stmt, i) }.is_null() {
+                all_positional = false;
+                break;
+            }
+        }
         Self {
             db,
             stmt,
+            col_names,
+            param_count,
+            all_positional,
             read_bigints,
             return_arrays,
             allow_bare_named,
             allow_unknown_named,
         }
+    }
+
+    #[inline]
+    fn refresh_col_names_if_needed(&mut self) -> Rc<[PropertyKey]> {
+        // SAFETY: `self.stmt` is live when called on an active row/query.
+        let count = usize::try_from(unsafe { ffi::sqlite3_column_count(self.stmt) }).unwrap_or(0);
+        if count != self.col_names.len() {
+            self.col_names = column_keys(self.stmt);
+        }
+        Rc::clone(&self.col_names)
     }
 
     /// Finalizes the underlying `sqlite3_stmt` if still live. Called both on `Drop` and when
@@ -134,15 +161,12 @@ const STMT_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPoint
     ("expandedSQL", stmt_expanded_sql, None),
 ];
 
-fn stmt_inner_of(this: &JsValue, cx: &mut Context) -> JsResult<Rc<RefCell<StmtInner>>> {
+#[inline]
+fn stmt_inner_of(this: &JsValue) -> JsResult<Rc<RefCell<StmtInner>>> {
     let Some(obj) = this.as_object() else {
         return Err(type_error("receiver is not a StatementSync"));
     };
-    let handle = obj.get(js_string!("__stmt"), cx)?;
-    let Some(holder) = handle.as_object() else {
-        return Err(type_error("receiver is not a StatementSync"));
-    };
-    let data = holder
+    let data = obj
         .downcast_ref::<StmtData>()
         .ok_or_else(|| type_error("receiver is not a StatementSync"))?;
     Ok(Rc::clone(&data.inner))
@@ -156,13 +180,13 @@ fn require_bool_arg(args: &[JsValue], cx: &mut Context) -> JsResult<bool> {
 
 fn stmt_set_read_bigints(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let enabled = require_bool_arg(args, cx)?;
-    stmt_inner_of(this, cx)?.borrow_mut().read_bigints = enabled;
+    stmt_inner_of(this)?.borrow_mut().read_bigints = enabled;
     Ok(JsValue::undefined())
 }
 
 fn stmt_set_return_arrays(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let enabled = require_bool_arg(args, cx)?;
-    stmt_inner_of(this, cx)?.borrow_mut().return_arrays = enabled;
+    stmt_inner_of(this)?.borrow_mut().return_arrays = enabled;
     Ok(JsValue::undefined())
 }
 
@@ -172,7 +196,7 @@ fn stmt_set_allow_bare_named(
     cx: &mut Context,
 ) -> JsResult<JsValue> {
     let enabled = require_bool_arg(args, cx)?;
-    stmt_inner_of(this, cx)?.borrow_mut().allow_bare_named = enabled;
+    stmt_inner_of(this)?.borrow_mut().allow_bare_named = enabled;
     Ok(JsValue::undefined())
 }
 
@@ -182,12 +206,12 @@ fn stmt_set_allow_unknown_named(
     cx: &mut Context,
 ) -> JsResult<JsValue> {
     let enabled = require_bool_arg(args, cx)?;
-    stmt_inner_of(this, cx)?.borrow_mut().allow_unknown_named = enabled;
+    stmt_inner_of(this)?.borrow_mut().allow_unknown_named = enabled;
     Ok(JsValue::undefined())
 }
 
 fn stmt_source_sql(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let inner = stmt_inner_of(this, cx)?;
+    let inner = stmt_inner_of(this)?;
     let (_, stmt) = inner.borrow().ptr(cx)?;
     // SAFETY: `stmt` is live.
     let raw = unsafe { ffi::sqlite3_sql(stmt) };
@@ -200,7 +224,7 @@ fn stmt_source_sql(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<
 }
 
 fn stmt_expanded_sql(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let inner = stmt_inner_of(this, cx)?;
+    let inner = stmt_inner_of(this)?;
     let (_, stmt) = inner.borrow().ptr(cx)?;
     // SAFETY: `stmt` is live; returned buffer must be freed with `sqlite3_free`.
     let raw = unsafe { ffi::sqlite3_expanded_sql(stmt) };
@@ -227,7 +251,7 @@ fn cstr_or_null(ptr: *const std::ffi::c_char) -> JsValue {
 }
 
 fn stmt_columns(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let inner = stmt_inner_of(this, cx)?;
+    let inner = stmt_inner_of(this)?;
     let (_, stmt) = inner.borrow().ptr(cx)?;
     // SAFETY: `stmt` is live.
     let count = unsafe { ffi::sqlite3_column_count(stmt) };
@@ -290,6 +314,9 @@ fn bind_one_param(
     let rc = if val.is_null() {
         // SAFETY: `stmt` is live and `idx` is 1-based.
         unsafe { ffi::sqlite3_bind_null(stmt, idx) }
+    } else if let Some(i) = val.as_i32() {
+        // SAFETY: `stmt` is live.
+        unsafe { ffi::sqlite3_bind_int64(stmt, idx, i64::from(i)) }
     } else if let Some(n) = val.as_number() {
         // SAFETY: `stmt` is live.
         unsafe { ffi::sqlite3_bind_double(stmt, idx, n) }
@@ -302,20 +329,21 @@ fn bind_one_param(
         // SAFETY: `stmt` is live.
         unsafe { ffi::sqlite3_bind_int64(stmt, idx, v) }
     } else if let Some(s) = val.as_string() {
-        let utf8 = s.to_std_string_lossy();
-        let len = c_int::try_from(utf8.len())
+        let text = FastText::from_js_string(s);
+        let bytes = text.as_str().as_bytes();
+        let len = c_int::try_from(bytes.len())
             .map_err(|_| range_error("SQLite text parameter exceeds i32 length"))?;
-        // SAFETY: `SQLITE_TRANSIENT` copies bytes immediately before `utf8` drops.
+        // SAFETY: `SQLITE_TRANSIENT` copies bytes immediately before `text` drops.
         unsafe {
             ffi::sqlite3_bind_text(
                 stmt,
                 idx,
-                utf8.as_ptr().cast(),
+                bytes.as_ptr().cast(),
                 len,
                 ffi::SQLITE_TRANSIENT(),
             )
         }
-    } else if let Some(bytes) = crate::encoding::bytes_of(val, cx)? {
+    } else if let Some(rc) = crate::encoding::with_bytes_of(val, cx, |bytes| -> JsResult<c_int> {
         let len = c_int::try_from(bytes.len())
             .map_err(|_| range_error("SQLite blob parameter exceeds i32 length"))?;
         let ptr = if bytes.is_empty() {
@@ -325,7 +353,9 @@ fn bind_one_param(
             bytes.as_ptr().cast::<c_void>()
         };
         // SAFETY: `SQLITE_TRANSIENT` copies bytes immediately.
-        unsafe { ffi::sqlite3_bind_blob(stmt, idx, ptr, len, ffi::SQLITE_TRANSIENT()) }
+        Ok(unsafe { ffi::sqlite3_bind_blob(stmt, idx, ptr, len, ffi::SQLITE_TRANSIENT()) })
+    })? {
+        rc?
     } else {
         return Err(coded_type_error(
             cx,
@@ -346,10 +376,13 @@ fn bigint_to_i64(bi: &JsBigInt) -> Option<i64> {
     bi.to_string().parse::<i64>().ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_params(
     db: *mut ffi::sqlite3,
     stmt: *mut ffi::sqlite3_stmt,
     args: &[JsValue],
+    param_count: c_int,
+    all_positional: bool,
     allow_bare_named: bool,
     allow_unknown_named: bool,
     cx: &mut Context,
@@ -359,13 +392,20 @@ fn bind_params(
         return Ok(());
     }
 
+    // Fast path: statement only uses anonymous `?` placeholders and first arg is not a named bag.
+    if all_positional && !args[0].is_object() {
+        let count = usize::try_from(param_count).unwrap_or(0).min(args.len());
+        for (i, val) in args[..count].iter().enumerate() {
+            bind_one_param(db, stmt, (i + 1) as c_int, val, cx)?;
+        }
+        return Ok(());
+    }
+
     let mut arg_start = 0usize;
     if is_named_param_bag(&args[0], cx)? {
         arg_start = 1;
         let bag = args[0].as_object().expect("checked object");
         let keys = bag.own_property_keys(cx)?;
-        // SAFETY: `stmt` is live.
-        let param_count = unsafe { ffi::sqlite3_bind_parameter_count(stmt) };
 
         let mut bare_map: Option<std::collections::HashMap<String, Vec<c_int>>> = None;
         if allow_bare_named {
@@ -433,8 +473,6 @@ fn bind_params(
 
     // Bind remaining positional parameters into anonymous slots (`sqlite3_bind_parameter_name == NULL`).
     if arg_start < args.len() {
-        // SAFETY: `stmt` is live.
-        let param_count = unsafe { ffi::sqlite3_bind_parameter_count(stmt) };
         let mut slot = 1;
         for val in &args[arg_start..] {
             while slot <= param_count {
@@ -457,9 +495,13 @@ fn bind_params(
 
 // ─── Value Reading & Result Conversion ──────────────────────────────────────────────────────
 
+#[inline]
 fn int64_to_js(v: i64, read_bigints: bool) -> JsResult<JsValue> {
     if read_bigints {
         return Ok(JsValue::from(JsBigInt::from(v)));
+    }
+    if let Ok(i) = i32::try_from(v) {
+        return Ok(JsValue::from(i));
     }
     if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&v) {
         return Err(range_error(format!(
@@ -469,6 +511,7 @@ fn int64_to_js(v: i64, read_bigints: bool) -> JsResult<JsValue> {
     Ok(JsValue::from(v as f64))
 }
 
+#[inline]
 fn read_column(
     stmt: *mut ffi::sqlite3_stmt,
     col: c_int,
@@ -494,10 +537,13 @@ fn read_column(
             let ptr = unsafe { ffi::sqlite3_column_text(stmt, col) };
             let len = unsafe { ffi::sqlite3_column_bytes(stmt, col) } as usize;
             if ptr.is_null() || len == 0 {
-                return Ok(js_text(""));
+                return Ok(js_string!("").into());
             }
             // SAFETY: `ptr` valid for `len` bytes until next step/reset.
             let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            if slice.is_ascii() {
+                return Ok(JsString::from(JsStr::latin1(slice)).into());
+            }
             let s = String::from_utf8_lossy(slice);
             Ok(js_text(&s))
         }
@@ -613,72 +659,105 @@ pub(super) fn bind_value_to_result(
     Ok(())
 }
 
+#[inline]
+fn data_desc(value: JsValue) -> PropertyDescriptor {
+    PropertyDescriptor::builder()
+        .value(value)
+        .writable(true)
+        .enumerable(true)
+        .configurable(true)
+        .build()
+}
+
 fn read_row(
     stmt: *mut ffi::sqlite3_stmt,
-    col_names: &[JsString],
+    col_names: &[PropertyKey],
     read_bigints: bool,
     return_arrays: bool,
     cx: &mut Context,
 ) -> JsResult<JsValue> {
     if return_arrays {
-        let arr = JsArray::new(cx)?;
+        let mut vals = Vec::with_capacity(col_names.len());
         for i in 0..col_names.len() {
-            let v = read_column(stmt, i as c_int, read_bigints, cx)?;
-            arr.push(v, cx)?;
+            vals.push(read_column(stmt, i as c_int, read_bigints, cx)?);
         }
-        return Ok(arr.into());
+        return Ok(JsArray::from_iter(vals, cx).into());
     }
     // Node 22 `node:sqlite` returns null-prototype objects so column names like `__proto__` are safe.
-    let row = JsObject::with_null_proto_in(cx.heap_mut());
-    for (i, name) in col_names.iter().enumerate() {
+    let row = crate::native::object_with_proto(cx, None);
+    for (i, key) in col_names.iter().enumerate() {
         let v = read_column(stmt, i as c_int, read_bigints, cx)?;
-        row.set(name.clone(), v, false, cx)?;
+        row.borrow_mut()
+            .insert_in(key.clone(), data_desc(v), cx.heap_mut());
     }
     Ok(row.into())
 }
 
-fn column_names(stmt: *mut ffi::sqlite3_stmt) -> Vec<JsString> {
+fn column_keys(stmt: *mut ffi::sqlite3_stmt) -> Rc<[PropertyKey]> {
     // SAFETY: `stmt` is live.
     let count = unsafe { ffi::sqlite3_column_count(stmt) };
     let mut names = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for i in 0..count {
         // SAFETY: `stmt` is live and `0 <= i < count`.
         let raw = unsafe { ffi::sqlite3_column_name(stmt, i) };
-        let name = if raw.is_null() {
-            String::new()
+        let key = if raw.is_null() {
+            PropertyKey::from(js_string!(""))
         } else {
             // SAFETY: NUL-terminated UTF-8 string owned by `stmt`.
-            unsafe { CStr::from_ptr(raw) }
-                .to_string_lossy()
-                .into_owned()
+            let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+            if bytes.is_ascii() {
+                PropertyKey::from(JsString::from(JsStr::latin1(bytes)))
+            } else {
+                PropertyKey::from(JsString::from(String::from_utf8_lossy(bytes).into_owned()))
+            }
         };
-        names.push(JsString::from(name));
+        names.push(key);
     }
-    names
+    Rc::from(names)
+}
+
+#[inline]
+fn step_stmt(stmt: *mut ffi::sqlite3_stmt, has_callbacks: bool, cx: &mut Context) -> c_int {
+    if has_callbacks {
+        let _guard = ActiveContextGuard::enter(cx);
+        // SAFETY: `stmt` is live and bound.
+        unsafe { ffi::sqlite3_step(stmt) }
+    } else {
+        // SAFETY: `stmt` is live and bound; no user SQL callbacks are registered.
+        unsafe { ffi::sqlite3_step(stmt) }
+    }
 }
 
 // ─── Statement Execution Methods ────────────────────────────────────────────────────────────
 
 fn stmt_run(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let inner = stmt_inner_of(this, cx)?;
-    let (db, stmt, read_bigints, allow_bare, allow_unknown) = {
+    let inner = stmt_inner_of(this)?;
+    let (db, stmt, param_count, all_positional, read_bigints, allow_bare, allow_unknown, has_cb) = {
         let b = inner.borrow();
         let (db, stmt) = b.ptr(cx)?;
         (
             db,
             stmt,
+            b.param_count,
+            b.all_positional,
             b.read_bigints,
             b.allow_bare_named,
             b.allow_unknown_named,
+            b.db.has_callbacks(),
         )
     };
-    bind_params(db, stmt, args, allow_bare, allow_unknown, cx)?;
-    let rc = {
-        let _guard = ActiveContextGuard::enter(cx);
-        // SAFETY: `stmt` is live and bound.
-        unsafe { ffi::sqlite3_step(stmt) }
-    };
-    let pending = take_pending_error();
+    bind_params(
+        db,
+        stmt,
+        args,
+        param_count,
+        all_positional,
+        allow_bare,
+        allow_unknown,
+        cx,
+    )?;
+    let rc = step_stmt(stmt, has_cb, cx);
+    let pending = if has_cb { take_pending_error() } else { None };
     reset_stmt(stmt);
     if let Some(err) = pending {
         return Err(err);
@@ -689,50 +768,66 @@ fn stmt_run(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
     // SAFETY: `db` is open.
     let changes = unsafe { ffi::sqlite3_changes64(db) };
     let last_rowid = unsafe { ffi::sqlite3_last_insert_rowid(db) };
+    let changes_js = int64_to_js(changes, read_bigints)?;
+    let last_rowid_js = int64_to_js(last_rowid, read_bigints)?;
     let out = object(cx);
-    out.set(
-        js_string!("changes"),
-        int64_to_js(changes, read_bigints)?,
-        false,
-        cx,
-    )?;
-    out.set(
-        js_string!("lastInsertRowid"),
-        int64_to_js(last_rowid, read_bigints)?,
-        false,
-        cx,
-    )?;
+    {
+        let mut guard = out.borrow_mut();
+        guard.insert_in(intern_key("changes"), data_desc(changes_js), cx.heap_mut());
+        guard.insert_in(
+            intern_key("lastInsertRowid"),
+            data_desc(last_rowid_js),
+            cx.heap_mut(),
+        );
+    }
     Ok(out.into())
 }
 
 fn stmt_get(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let inner = stmt_inner_of(this, cx)?;
-    let (db, stmt, read_bigints, return_arrays, allow_bare, allow_unknown) = {
+    let inner = stmt_inner_of(this)?;
+    let (
+        db,
+        stmt,
+        param_count,
+        all_positional,
+        read_bigints,
+        return_arrays,
+        allow_bare,
+        allow_unknown,
+        has_cb,
+    ) = {
         let b = inner.borrow();
         let (db, stmt) = b.ptr(cx)?;
         (
             db,
             stmt,
+            b.param_count,
+            b.all_positional,
             b.read_bigints,
             b.return_arrays,
             b.allow_bare_named,
             b.allow_unknown_named,
+            b.db.has_callbacks(),
         )
     };
-    bind_params(db, stmt, args, allow_bare, allow_unknown, cx)?;
-    let rc = {
-        let _guard = ActiveContextGuard::enter(cx);
-        // SAFETY: `stmt` is live and bound.
-        unsafe { ffi::sqlite3_step(stmt) }
-    };
-    let pending = take_pending_error();
-    if let Some(err) = pending {
+    bind_params(
+        db,
+        stmt,
+        args,
+        param_count,
+        all_positional,
+        allow_bare,
+        allow_unknown,
+        cx,
+    )?;
+    let rc = step_stmt(stmt, has_cb, cx);
+    if has_cb && let Some(err) = take_pending_error() {
         reset_stmt(stmt);
         return Err(err);
     }
     let result = match rc {
         ffi::SQLITE_ROW => {
-            let names = column_names(stmt);
+            let names = inner.borrow_mut().refresh_col_names_if_needed();
             read_row(stmt, &names, read_bigints, return_arrays, cx)
         }
         ffi::SQLITE_DONE => Ok(JsValue::undefined()),
@@ -743,37 +838,53 @@ fn stmt_get(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
 }
 
 fn stmt_all(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let inner = stmt_inner_of(this, cx)?;
-    let (db, stmt, read_bigints, return_arrays, allow_bare, allow_unknown) = {
+    let inner = stmt_inner_of(this)?;
+    let (
+        db,
+        stmt,
+        param_count,
+        all_positional,
+        read_bigints,
+        return_arrays,
+        allow_bare,
+        allow_unknown,
+        has_cb,
+    ) = {
         let b = inner.borrow();
         let (db, stmt) = b.ptr(cx)?;
         (
             db,
             stmt,
+            b.param_count,
+            b.all_positional,
             b.read_bigints,
             b.return_arrays,
             b.allow_bare_named,
             b.allow_unknown_named,
+            b.db.has_callbacks(),
         )
     };
-    bind_params(db, stmt, args, allow_bare, allow_unknown, cx)?;
-    let names = column_names(stmt);
-    let rows = JsArray::new(cx)?;
+    bind_params(
+        db,
+        stmt,
+        args,
+        param_count,
+        all_positional,
+        allow_bare,
+        allow_unknown,
+        cx,
+    )?;
+    let names = inner.borrow_mut().refresh_col_names_if_needed();
+    let mut rows = Vec::new();
     loop {
-        let rc = {
-            let _guard = ActiveContextGuard::enter(cx);
-            // SAFETY: `stmt` is live and bound.
-            unsafe { ffi::sqlite3_step(stmt) }
-        };
-        if let Some(err) = take_pending_error() {
+        let rc = step_stmt(stmt, has_cb, cx);
+        if has_cb && let Some(err) = take_pending_error() {
             reset_stmt(stmt);
             return Err(err);
         }
         match rc {
             ffi::SQLITE_ROW => match read_row(stmt, &names, read_bigints, return_arrays, cx) {
-                Ok(row) => {
-                    rows.push(row, cx)?;
-                }
+                Ok(row) => rows.push(row),
                 Err(err) => {
                     reset_stmt(stmt);
                     return Err(err);
@@ -787,7 +898,7 @@ fn stmt_all(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
         }
     }
     reset_stmt(stmt);
-    Ok(rows.into())
+    Ok(JsArray::from_iter(rows, cx).into())
 }
 
 #[derive(Trace, JsData)]
@@ -795,7 +906,7 @@ struct IterState {
     #[boa_heap(ignore)]
     inner: Rc<RefCell<StmtInner>>,
     #[boa_heap(ignore)]
-    col_names: Vec<JsString>,
+    col_names: Rc<[PropertyKey]>,
     #[boa_heap(ignore)]
     read_bigints: bool,
     #[boa_heap(ignore)]
@@ -806,27 +917,54 @@ struct IterState {
 
 fn iter_result(value: JsValue, done: bool, cx: &mut Context) -> JsResult<JsValue> {
     let out = object(cx);
-    out.set(js_string!("value"), value, false, cx)?;
-    out.set(js_string!("done"), done, false, cx)?;
+    {
+        let mut guard = out.borrow_mut();
+        guard.insert_in(intern_key("value"), data_desc(value), cx.heap_mut());
+        guard.insert_in(
+            intern_key("done"),
+            data_desc(JsValue::from(done)),
+            cx.heap_mut(),
+        );
+    }
     Ok(out.into())
 }
 
 fn stmt_iterate(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let inner = stmt_inner_of(this, cx)?;
-    let (db, stmt, read_bigints, return_arrays, allow_bare, allow_unknown) = {
+    let inner = stmt_inner_of(this)?;
+    let (
+        db,
+        stmt,
+        param_count,
+        all_positional,
+        read_bigints,
+        return_arrays,
+        allow_bare,
+        allow_unknown,
+    ) = {
         let b = inner.borrow();
         let (db, stmt) = b.ptr(cx)?;
         (
             db,
             stmt,
+            b.param_count,
+            b.all_positional,
             b.read_bigints,
             b.return_arrays,
             b.allow_bare_named,
             b.allow_unknown_named,
         )
     };
-    bind_params(db, stmt, args, allow_bare, allow_unknown, cx)?;
-    let col_names = column_names(stmt);
+    bind_params(
+        db,
+        stmt,
+        args,
+        param_count,
+        all_positional,
+        allow_bare,
+        allow_unknown,
+        cx,
+    )?;
+    let col_names = inner.borrow_mut().refresh_col_names_if_needed();
     let state_obj = JsObject::from_proto_and_data_in(
         None,
         IterState {
@@ -854,7 +992,7 @@ fn stmt_iterate(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<
                 .ok_or_else(|| type_error("not an iterator"))?;
             (
                 Rc::clone(&st.inner),
-                st.col_names.clone(),
+                Rc::clone(&st.col_names),
                 st.read_bigints,
                 st.return_arrays,
                 *st.done.borrow(),
@@ -863,13 +1001,13 @@ fn stmt_iterate(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<
         if already_done {
             return iter_result(JsValue::undefined(), true, cx);
         }
-        let (db, stmt) = inner.borrow().ptr(cx)?;
-        let rc = {
-            let _guard = ActiveContextGuard::enter(cx);
-            // SAFETY: `stmt` is live and active for this iterator.
-            unsafe { ffi::sqlite3_step(stmt) }
+        let (db, stmt, has_cb) = {
+            let b = inner.borrow();
+            let (db, stmt) = b.ptr(cx)?;
+            (db, stmt, b.db.has_callbacks())
         };
-        if let Some(err) = take_pending_error() {
+        let rc = step_stmt(stmt, has_cb, cx);
+        if has_cb && let Some(err) = take_pending_error() {
             reset_stmt(stmt);
             if let Some(st) = holder.downcast_ref::<IterState>() {
                 *st.done.borrow_mut() = true;

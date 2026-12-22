@@ -10,11 +10,15 @@
 //! a file that does not exist; Windows itself takes `/` in a file path as well as `\`. A plugin
 //! that wants Node's exact Windows behaviour has it as `path.win32`.
 
+mod win32;
+
 use boa_engine::{
-    Context, JsResult, JsString, JsValue, js_string, native_function::NativeFunctionPointer,
+    Context, JsResult, JsStr, JsString, JsValue, js_string, native_function::NativeFunctionPointer,
 };
 
-use crate::native::{arg, coded_error, function, get, js_text, object, text_of};
+pub(crate) use self::win32::win32_resolve;
+use self::win32::*;
+use crate::native::{FastText, arg, coded_error, function, get, js_text, object, text_of};
 
 /// The flavours, as the constant each function is made for.
 pub(crate) const POSIX: u8 = 0;
@@ -38,15 +42,140 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Resolves `.` and `..` in a path with no root, Node's `normalizeString`: `allow_above_root`
-/// keeps a `..` that climbs out of it, as a relative path may.
-fn normalize_string(
+const STACK_PATH_CAP: usize = 512;
+
+/// Inline stack byte buffer with seamless heap fallback for paths longer than 512 bytes.
+enum PathBytes {
+    Stack {
+        buf: [u8; STACK_PATH_CAP],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl PathBytes {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= STACK_PATH_CAP {
+            Self::Stack {
+                buf: [0u8; STACK_PATH_CAP],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn from_slice(s: &[u8]) -> Self {
+        let mut out = Self::with_capacity(s.len());
+        out.extend_from_slice(s);
+        out
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Stack { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Stack { buf, len } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, b: u8) {
+        match self {
+            Self::Stack { buf, len } if *len < STACK_PATH_CAP => {
+                buf[*len] = b;
+                *len += 1;
+            }
+            Self::Stack { buf, len } => {
+                let mut v = Vec::with_capacity(*len + 64);
+                v.extend_from_slice(&buf[..*len]);
+                v.push(b);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(b),
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        match self {
+            Self::Stack { buf, len } if *len + s.len() <= STACK_PATH_CAP => {
+                buf[*len..*len + s.len()].copy_from_slice(s);
+                *len += s.len();
+            }
+            Self::Stack { buf, len } => {
+                let mut v = Vec::with_capacity((*len + s.len()).max(STACK_PATH_CAP * 2));
+                v.extend_from_slice(&buf[..*len]);
+                v.extend_from_slice(s);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.extend_from_slice(s),
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Stack { len, .. } => {
+                if new_len < *len {
+                    *len = new_len;
+                }
+            }
+            Self::Heap(v) => v.truncate(new_len),
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Stack { buf, len } => String::from_utf8_lossy(&buf[..len]).into_owned(),
+            Self::Heap(v) => String::from_utf8(v)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        }
+    }
+}
+
+#[inline]
+fn js_bytes(bytes: &[u8]) -> JsValue {
+    if bytes.is_ascii() {
+        JsString::from(JsStr::latin1(bytes)).into()
+    } else {
+        js_text(&String::from_utf8_lossy(bytes))
+    }
+}
+
+/// Resolves `.` and `..` in a path with no root into `res`, appending after `res`'s existing
+/// prefix (e.g. `/` or `C:/`), following Node's `normalizeString`.
+fn normalize_string_into(
     path: &[u8],
     allow_above_root: bool,
     separator: u8,
     is_separator: fn(u8) -> bool,
-) -> Vec<u8> {
-    let mut res: Vec<u8> = Vec::new();
+    res: &mut PathBytes,
+) {
+    let base = res.len();
     let mut last_segment_length = 0usize;
     let mut last_slash: isize = -1;
     let mut dots: i32 = 0;
@@ -64,24 +193,27 @@ fn normalize_string(
             if last_slash == i as isize - 1 || dots == 1 {
                 // Nothing: an empty segment or `.`.
             } else if dots == 2 {
-                let ends_in_dots = res.len() >= 2
+                let slice = res.as_slice();
+                let cur_len = slice.len() - base;
+                let ends_in_dots = cur_len >= 2
                     && last_segment_length == 2
-                    && res[res.len() - 1] == b'.'
-                    && res[res.len() - 2] == b'.';
+                    && slice[slice.len() - 1] == b'.'
+                    && slice[slice.len() - 2] == b'.';
                 if !ends_in_dots {
-                    if res.len() > 2 {
-                        match res.iter().rposition(|&c| c == separator) {
+                    if cur_len > 2 {
+                        match slice[base..].iter().rposition(|&c| c == separator) {
                             None => {
-                                res.clear();
+                                res.truncate(base);
                                 last_segment_length = 0;
                             }
                             Some(at) => {
-                                res.truncate(at);
+                                res.truncate(base + at);
+                                let after = res.as_slice();
                                 // `lastIndexOf` answers -1 when there is none.
                                 last_segment_length =
-                                    match res.iter().rposition(|&c| c == separator) {
-                                        Some(p) => res.len() - 1 - p,
-                                        None => res.len(),
+                                    match after[base..].iter().rposition(|&c| c == separator) {
+                                        Some(p) => (after.len() - base) - 1 - p,
+                                        None => after.len() - base,
                                     };
                             }
                         }
@@ -89,8 +221,8 @@ fn normalize_string(
                         dots = 0;
                         i += 1;
                         continue;
-                    } else if !res.is_empty() {
-                        res.clear();
+                    } else if cur_len > 0 {
+                        res.truncate(base);
                         last_segment_length = 0;
                         last_slash = i as isize;
                         dots = 0;
@@ -99,7 +231,7 @@ fn normalize_string(
                     }
                 }
                 if allow_above_root {
-                    if !res.is_empty() {
+                    if res.len() > base {
                         res.push(separator);
                     }
                     res.extend_from_slice(b"..");
@@ -107,11 +239,11 @@ fn normalize_string(
                 }
             } else {
                 let segment = &path[(last_slash + 1) as usize..i];
-                if !res.is_empty() {
+                if res.len() > base {
                     res.push(separator);
                 }
                 res.extend_from_slice(segment);
-                last_segment_length = i - (last_slash + 1) as usize;
+                last_segment_length = segment.len();
             }
             last_slash = i as isize;
             dots = 0;
@@ -122,7 +254,6 @@ fn normalize_string(
         }
         i += 1;
     }
-    res
 }
 
 /// The working folder, as `path.resolve` starts from it, in a flavour's terms.
@@ -144,70 +275,133 @@ pub(crate) fn cwd(context: &Context, flavour: u8) -> String {
 
 // ─── posix ──────────────────────────────────────────────────────────────────────────────────
 
-pub(crate) fn posix_resolve(paths: &[String], cwd: &str) -> String {
-    let mut resolved: Vec<u8> = Vec::new();
+fn posix_resolve_bytes(paths: &[&str], get_cwd: impl FnOnce() -> PathBytes) -> PathBytes {
+    let mut start_idx = 0usize;
     let mut absolute = false;
-    let mut i = paths.len() as isize - 1;
-    while i >= -1 && !absolute {
-        let path = if i >= 0 {
-            paths[i as usize].as_bytes()
-        } else {
-            cwd.as_bytes()
-        };
-        i -= 1;
-        if path.is_empty() {
+    for (idx, p) in paths.iter().enumerate().rev() {
+        let b = p.as_bytes();
+        if b.is_empty() {
             continue;
         }
-        let mut next = path.to_vec();
-        next.push(b'/');
-        next.extend_from_slice(&resolved);
-        resolved = next;
-        absolute = path[0] == b'/';
+        if b[0] == b'/' {
+            start_idx = idx;
+            absolute = true;
+            break;
+        }
     }
-    let tail = normalize_string(&resolved, !absolute, b'/', is_posix_sep);
-    if absolute {
-        format!("/{}", text(&tail))
-    } else if tail.is_empty() {
-        ".".into()
+    let cwd_owned = if !absolute {
+        let c = get_cwd();
+        if c.as_slice().first() == Some(&b'/') {
+            absolute = true;
+        }
+        Some(c)
     } else {
-        text(&tail)
+        None
+    };
+    let slice = &paths[start_idx..];
+    let mut total = cwd_owned
+        .as_ref()
+        .map_or(0, |c| if c.is_empty() { 0 } else { c.len() + 1 });
+    for p in slice {
+        if !p.is_empty() {
+            total += p.len() + 1;
+        }
     }
+    let mut joined = PathBytes::with_capacity(total);
+    if let Some(ref c) = cwd_owned
+        && !c.is_empty()
+    {
+        joined.extend_from_slice(c.as_slice());
+        joined.push(b'/');
+    }
+    for p in slice {
+        if !p.is_empty() {
+            joined.extend_from_slice(p.as_bytes());
+            joined.push(b'/');
+        }
+    }
+    let mut out = PathBytes::with_capacity(joined.len() + 1);
+    if absolute {
+        out.push(b'/');
+    }
+    normalize_string_into(joined.as_slice(), !absolute, b'/', is_posix_sep, &mut out);
+    if !absolute && out.is_empty() {
+        out.push(b'.');
+    }
+    out
 }
 
-fn posix_normalize(path: &str) -> String {
-    let bytes = path.as_bytes();
+pub(crate) fn posix_resolve(paths: &[String], cwd: &str) -> String {
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    posix_resolve_bytes(&refs, || PathBytes::from_slice(cwd.as_bytes())).into_string()
+}
+
+fn posix_normalize_bytes(bytes: &[u8]) -> PathBytes {
     if bytes.is_empty() {
-        return ".".into();
+        return PathBytes::from_slice(b".");
     }
     let absolute = bytes[0] == b'/';
     let trailing = bytes[bytes.len() - 1] == b'/';
-    let mut out = normalize_string(bytes, !absolute, b'/', is_posix_sep);
-    if out.is_empty() {
+    let mut out = PathBytes::with_capacity(bytes.len() + 1);
+    if absolute {
+        out.push(b'/');
+    }
+    let base = out.len();
+    normalize_string_into(bytes, !absolute, b'/', is_posix_sep, &mut out);
+    if out.len() == base {
         if absolute {
-            return "/".into();
+            return out;
         }
-        return if trailing { "./".into() } else { ".".into() };
+        return if trailing {
+            PathBytes::from_slice(b"./")
+        } else {
+            PathBytes::from_slice(b".")
+        };
     }
     if trailing {
         out.push(b'/');
     }
-    if absolute {
-        format!("/{}", text(&out))
-    } else {
-        text(&out)
-    }
+    out
 }
 
-fn posix_join(paths: &[String]) -> String {
-    let parts: Vec<&str> = paths
-        .iter()
-        .map(String::as_str)
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return ".".into();
+#[cfg(test)]
+fn posix_normalize(path: &str) -> String {
+    posix_normalize_bytes(path.as_bytes()).into_string()
+}
+
+fn posix_join_bytes(paths: &[&str]) -> PathBytes {
+    let mut total = 0usize;
+    let mut non_empty = 0usize;
+    let mut only = "";
+    for &p in paths {
+        if !p.is_empty() {
+            total += p.len();
+            non_empty += 1;
+            only = p;
+        }
     }
-    posix_normalize(&parts.join("/"))
+    if non_empty == 0 {
+        return PathBytes::from_slice(b".");
+    }
+    if non_empty == 1 {
+        return posix_normalize_bytes(only.as_bytes());
+    }
+    let mut joined = PathBytes::with_capacity(total + non_empty - 1);
+    for &p in paths {
+        if !p.is_empty() {
+            if !joined.is_empty() {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(p.as_bytes());
+        }
+    }
+    posix_normalize_bytes(joined.as_slice())
+}
+
+#[cfg(test)]
+fn posix_join(paths: &[String]) -> String {
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    posix_join_bytes(&refs).into_string()
 }
 
 /// `path.posix.relative` of two paths already resolved.
@@ -472,492 +666,6 @@ fn posix_parse(path: &str) -> Parsed {
     out
 }
 
-// ─── win32 ──────────────────────────────────────────────────────────────────────────────────
-
-/// The root of a Windows path: a UNC share (`\\server\share`), a drive (`C:`, `C:\`), or a lone
-/// separator. Answers the device (`C:`, `\\server\share`, or empty), where the root ends, and
-/// whether it is absolute. `unc_needs_tail` is `normalize`'s rule: `\\server\share` with nothing
-/// after it is only a device when something follows.
-fn win32_root(path: &[u8]) -> (Vec<u8>, usize, bool, bool) {
-    let len = path.len();
-    let mut device = Vec::new();
-    let mut root_end = 0;
-    let mut absolute = false;
-    let mut whole_unc = false;
-    if len == 0 {
-        return (device, root_end, absolute, whole_unc);
-    }
-    let code = path[0];
-    if len == 1 {
-        if is_sep(code) {
-            return (device, 1, true, false);
-        }
-        return (device, 0, false, false);
-    }
-    if is_sep(code) {
-        absolute = true;
-        if is_sep(path[1]) {
-            let mut j = 2;
-            let mut last = j;
-            while j < len && !is_sep(path[j]) {
-                j += 1;
-            }
-            if j < len && j != last {
-                let first = path[last..j].to_vec();
-                last = j;
-                while j < len && is_sep(path[j]) {
-                    j += 1;
-                }
-                if j < len && j != last {
-                    last = j;
-                    while j < len && !is_sep(path[j]) {
-                        j += 1;
-                    }
-                    if j == len || j != last {
-                        whole_unc = j == len;
-                        device = [b"\\\\".as_slice(), &first, b"\\", &path[last..j]].concat();
-                        root_end = j;
-                    }
-                }
-            }
-        } else {
-            root_end = 1;
-        }
-    } else if is_drive_letter(code) && path[1] == b':' {
-        device = path[..2].to_vec();
-        root_end = 2;
-        if len > 2 && is_sep(path[2]) {
-            absolute = true;
-            root_end = 3;
-        }
-    }
-    (device, root_end, absolute, whole_unc)
-}
-
-fn win32_normalize(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let len = bytes.len();
-    if len == 0 {
-        return ".".into();
-    }
-    if len == 1 {
-        return if is_posix_sep(bytes[0]) {
-            "\\".into()
-        } else {
-            path.to_owned()
-        };
-    }
-    let (device, root_end, absolute, whole_unc) = win32_root(bytes);
-    if whole_unc {
-        return format!("{}\\", text(&device));
-    }
-    let mut tail = if root_end < len {
-        normalize_string(&bytes[root_end..], !absolute, b'\\', is_sep)
-    } else {
-        Vec::new()
-    };
-    if tail.is_empty() && !absolute {
-        tail = b".".to_vec();
-    }
-    if !tail.is_empty() && is_sep(bytes[len - 1]) {
-        tail.push(b'\\');
-    }
-    let tail = text(&tail);
-    if device.is_empty() {
-        return if absolute { format!("\\{tail}") } else { tail };
-    }
-    let device = text(&device);
-    if absolute {
-        format!("{device}\\{tail}")
-    } else {
-        format!("{device}{tail}")
-    }
-}
-
-fn win32_is_absolute(path: &str) -> bool {
-    let b = path.as_bytes();
-    match b.len() {
-        0 => false,
-        _ if is_sep(b[0]) => true,
-        n => n > 2 && is_drive_letter(b[0]) && b[1] == b':' && is_sep(b[2]),
-    }
-}
-
-fn win32_join(paths: &[String]) -> String {
-    let parts: Vec<&str> = paths
-        .iter()
-        .map(String::as_str)
-        .filter(|p| !p.is_empty())
-        .collect();
-    let Some(first) = parts.first() else {
-        return ".".into();
-    };
-    let mut joined = parts.join("\\");
-    // A UNC root is kept only when the first part was one; `\\\\x` from joining is collapsed.
-    let first = first.as_bytes();
-    let mut needs_replace = true;
-    let mut slash_count = 0;
-    if is_sep(first[0]) {
-        slash_count += 1;
-        if first.len() > 1 && is_sep(first[1]) {
-            slash_count += 1;
-            if first.len() > 2 {
-                if is_sep(first[2]) {
-                    slash_count += 1;
-                } else {
-                    needs_replace = false;
-                }
-            }
-        }
-    }
-    if needs_replace {
-        let bytes = joined.as_bytes();
-        while slash_count < bytes.len() && is_sep(bytes[slash_count]) {
-            slash_count += 1;
-        }
-        if slash_count >= 2 {
-            joined = format!("\\{}", &joined[slash_count..]);
-        }
-    }
-    win32_normalize(&joined)
-}
-
-pub(crate) fn win32_resolve(paths: &[String], cwd: &str) -> String {
-    let mut resolved_device: Vec<u8> = Vec::new();
-    let mut resolved_tail: Vec<u8> = Vec::new();
-    let mut resolved_absolute = false;
-    let mut i = paths.len() as isize - 1;
-    while i >= -1 {
-        let path: Vec<u8> = if i >= 0 {
-            let p = paths[i as usize].as_bytes().to_vec();
-            if p.is_empty() {
-                i -= 1;
-                continue;
-            }
-            p
-        } else if resolved_device.is_empty() {
-            cwd.as_bytes().to_vec()
-        } else {
-            // The working folder of that drive; Node reads `=C:` from the environment, which
-            // only `cmd.exe` keeps — the working folder itself, when it is on that drive.
-            let c = cwd.as_bytes();
-            if c.len() >= 3 && c[..2].eq_ignore_ascii_case(&resolved_device) && c[2] == b'\\' {
-                c.to_vec()
-            } else {
-                [resolved_device.as_slice(), b"\\"].concat()
-            }
-        };
-        i -= 1;
-        let (device, root_end, absolute, _) = win32_root(&path);
-        if !device.is_empty() {
-            if !resolved_device.is_empty() {
-                if !device.eq_ignore_ascii_case(&resolved_device) {
-                    continue;
-                }
-            } else {
-                resolved_device = device;
-            }
-        }
-        if resolved_absolute {
-            if !resolved_device.is_empty() {
-                break;
-            }
-        } else {
-            let mut next = path[root_end..].to_vec();
-            next.push(b'\\');
-            next.extend_from_slice(&resolved_tail);
-            resolved_tail = next;
-            resolved_absolute = absolute;
-            if absolute && !resolved_device.is_empty() {
-                break;
-            }
-        }
-    }
-    let tail = text(&normalize_string(
-        &resolved_tail,
-        !resolved_absolute,
-        b'\\',
-        is_sep,
-    ));
-    let device = text(&resolved_device);
-    if resolved_absolute {
-        format!("{device}\\{tail}")
-    } else {
-        let out = format!("{device}{tail}");
-        if out.is_empty() { ".".into() } else { out }
-    }
-}
-
-fn win32_relative(from: &str, to: &str, cwd: &str) -> String {
-    if from == to {
-        return String::new();
-    }
-    let from_orig = win32_resolve(&[from.to_owned()], cwd);
-    let to_orig = win32_resolve(&[to.to_owned()], cwd);
-    if from_orig == to_orig {
-        return String::new();
-    }
-    let from = from_orig.to_ascii_lowercase();
-    let to = to_orig.to_ascii_lowercase();
-    if from == to {
-        return String::new();
-    }
-    let (fb, tb, to_orig_b) = (from.as_bytes(), to.as_bytes(), to_orig.as_bytes());
-    let mut from_start = 0;
-    while from_start < fb.len() && fb[from_start] == b'\\' {
-        from_start += 1;
-    }
-    let mut from_end = fb.len();
-    while from_end - 1 > from_start && fb[from_end - 1] == b'\\' {
-        from_end -= 1;
-    }
-    let from_len = from_end - from_start;
-    let mut to_start = 0;
-    while to_start < tb.len() && tb[to_start] == b'\\' {
-        to_start += 1;
-    }
-    let mut to_end = tb.len();
-    while to_end - 1 > to_start && tb[to_end - 1] == b'\\' {
-        to_end -= 1;
-    }
-    let to_len = to_end - to_start;
-    let length = from_len.min(to_len);
-    let mut last_common: isize = -1;
-    let mut i = 0;
-    while i < length {
-        let c = fb[from_start + i];
-        if c != tb[to_start + i] {
-            break;
-        } else if c == b'\\' {
-            last_common = i as isize;
-        }
-        i += 1;
-    }
-    if i != length {
-        if last_common == -1 {
-            return to_orig;
-        }
-    } else {
-        if to_len > length {
-            if tb[to_start + i] == b'\\' {
-                return text(&to_orig_b[to_start + i + 1..]);
-            }
-            if i == 2 {
-                return text(&to_orig_b[to_start + i..]);
-            }
-        }
-        if from_len > length {
-            if fb[from_start + i] == b'\\' {
-                last_common = i as isize;
-            } else if i == 2 {
-                last_common = 3;
-            }
-        }
-        if last_common == -1 {
-            last_common = 0;
-        }
-    }
-    let mut out = String::new();
-    let mut j = (from_start as isize + last_common + 1) as usize;
-    while j <= from_end {
-        if j == from_end || fb[j] == b'\\' {
-            out.push_str(if out.is_empty() { ".." } else { "\\.." });
-        }
-        j += 1;
-    }
-    let mut to_start = (to_start as isize + last_common) as usize;
-    if !out.is_empty() {
-        return format!("{out}{}", text(&to_orig_b[to_start.min(to_end)..to_end]));
-    }
-    if to_orig_b.get(to_start) == Some(&b'\\') {
-        to_start += 1;
-    }
-    text(&to_orig_b[to_start.min(to_end)..to_end])
-}
-
-fn win32_to_namespaced(path: &str, cwd: &str) -> String {
-    if path.is_empty() {
-        return String::new();
-    }
-    let resolved = win32_resolve(&[path.to_owned()], cwd);
-    let r = resolved.as_bytes();
-    if r.len() <= 2 {
-        return path.to_owned();
-    }
-    if r[0] == b'\\' {
-        if r[1] == b'\\' && r[2] != b'?' && r[2] != b'.' {
-            return format!("\\\\?\\UNC\\{}", &resolved[2..]);
-        }
-    } else if is_drive_letter(r[0]) && r[1] == b':' && r[2] == b'\\' {
-        return format!("\\\\?\\{resolved}");
-    }
-    path.to_owned()
-}
-
-fn win32_dirname(path: &str) -> String {
-    let b = path.as_bytes();
-    let len = b.len();
-    if len == 0 {
-        return ".".into();
-    }
-    if len == 1 {
-        return if is_sep(b[0]) {
-            path.to_owned()
-        } else {
-            ".".into()
-        };
-    }
-    let mut root_end: isize = -1;
-    let mut offset = 0;
-    if is_sep(b[0]) {
-        root_end = 1;
-        offset = 1;
-        if is_sep(b[1]) {
-            let mut j = 2;
-            let mut last = j;
-            while j < len && !is_sep(b[j]) {
-                j += 1;
-            }
-            if j < len && j != last {
-                last = j;
-                while j < len && is_sep(b[j]) {
-                    j += 1;
-                }
-                if j < len && j != last {
-                    last = j;
-                    while j < len && !is_sep(b[j]) {
-                        j += 1;
-                    }
-                    if j == len {
-                        return path.to_owned();
-                    }
-                    if j != last {
-                        root_end = j as isize + 1;
-                        offset = j + 1;
-                    }
-                }
-            }
-        }
-    } else if is_drive_letter(b[0]) && b[1] == b':' {
-        root_end = if len > 2 && is_sep(b[2]) { 3 } else { 2 };
-        offset = root_end as usize;
-    }
-    let mut end: isize = -1;
-    let mut matched_slash = true;
-    let mut i = len as isize - 1;
-    while i >= offset as isize {
-        if is_sep(b[i as usize]) {
-            if !matched_slash {
-                end = i;
-                break;
-            }
-        } else {
-            matched_slash = false;
-        }
-        i -= 1;
-    }
-    if end == -1 {
-        if root_end == -1 {
-            return ".".into();
-        }
-        end = root_end;
-    }
-    text(&b[..end as usize])
-}
-
-fn drive_start(path: &str) -> usize {
-    let b = path.as_bytes();
-    if b.len() >= 2 && is_drive_letter(b[0]) && b[1] == b':' {
-        2
-    } else {
-        0
-    }
-}
-
-fn win32_parse(path: &str) -> Parsed {
-    let mut out = Parsed::default();
-    let b = path.as_bytes();
-    let len = b.len();
-    if len == 0 {
-        return out;
-    }
-    if len == 1 {
-        if is_sep(b[0]) {
-            out.root = path.to_owned();
-            out.dir = path.to_owned();
-        } else {
-            out.base = path.to_owned();
-            out.name = path.to_owned();
-        }
-        return out;
-    }
-    let mut root_end = 0;
-    if is_sep(b[0]) {
-        root_end = 1;
-        if is_sep(b[1]) {
-            let mut j = 2;
-            let mut last = j;
-            while j < len && !is_sep(b[j]) {
-                j += 1;
-            }
-            if j < len && j != last {
-                last = j;
-                while j < len && is_sep(b[j]) {
-                    j += 1;
-                }
-                if j < len && j != last {
-                    last = j;
-                    while j < len && !is_sep(b[j]) {
-                        j += 1;
-                    }
-                    if j == len {
-                        root_end = j;
-                    } else if j != last {
-                        root_end = j + 1;
-                    }
-                }
-            }
-        }
-    } else if is_drive_letter(b[0]) && b[1] == b':' {
-        if len <= 2 {
-            out.root = path.to_owned();
-            out.dir = path.to_owned();
-            return out;
-        }
-        root_end = 2;
-        if is_sep(b[2]) {
-            if len == 3 {
-                out.root = path.to_owned();
-                out.dir = path.to_owned();
-                return out;
-            }
-            root_end = 3;
-        }
-    }
-    if root_end > 0 {
-        out.root = text(&b[..root_end]);
-    }
-    let (start_part, start_dot, end, pre) = find_ext(b, root_end, is_sep);
-    if end != -1 {
-        let end = end as usize;
-        if no_ext(start_part, start_dot, end as isize, pre) {
-            out.base = text(&b[start_part..end]);
-            out.name = out.base.clone();
-        } else {
-            let dot = start_dot as usize;
-            out.name = text(&b[start_part..dot]);
-            out.base = text(&b[start_part..end]);
-            out.ext = text(&b[dot..end]);
-        }
-    }
-    if start_part > 0 && start_part != root_end {
-        out.dir = text(&b[..start_part - 1]);
-    } else {
-        out.dir = out.root.clone();
-    }
-    out
-}
-
 // ─── The mixed flavour ──────────────────────────────────────────────────────────────────────
 
 /// A path's drive (`C:`) and the rest, `\` made `/`.
@@ -968,61 +676,149 @@ fn mixed_split(path: &str) -> (String, String) {
 }
 
 fn mixed_is_absolute(path: &str) -> bool {
-    let (drive, rest) = mixed_split(path);
-    !drive.is_empty() || rest.starts_with('/')
+    let b = path.as_bytes();
+    !b.is_empty() && (is_sep(b[0]) || (b.len() >= 2 && is_drive_letter(b[0]) && b[1] == b':'))
 }
 
-fn mixed_normalize(path: &str) -> String {
-    let (drive, rest) = mixed_split(path);
-    if drive.is_empty() {
-        return posix_normalize(&rest);
+fn mixed_normalize_bytes(bytes: &[u8], strip_trailing_slash: bool) -> PathBytes {
+    if bytes.is_empty() {
+        return PathBytes::from_slice(b".");
     }
-    // A drive's path is read from its root: `C:x` as `C:/x`.
-    let rooted = format!("/{}", rest.trim_start_matches('/'));
-    format!("{drive}{}", posix_normalize(&rooted))
-}
-
-fn mixed_join(paths: &[String]) -> String {
-    let parts: Vec<&str> = paths
-        .iter()
-        .map(String::as_str)
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return ".".into();
+    let has_drive = bytes.len() >= 2 && is_drive_letter(bytes[0]) && bytes[1] == b':';
+    if has_drive {
+        let rest = &bytes[2..];
+        let mut out = PathBytes::with_capacity(bytes.len() + 2);
+        out.push(bytes[0]);
+        out.push(b':');
+        out.push(b'/');
+        let base = out.len();
+        normalize_string_into(rest, false, b'/', is_sep, &mut out);
+        if !strip_trailing_slash
+            && out.len() > base
+            && !rest.is_empty()
+            && is_sep(rest[rest.len() - 1])
+        {
+            out.push(b'/');
+        }
+        return out;
     }
-    mixed_normalize(&parts.join("/"))
-}
-
-fn mixed_resolve(paths: &[String], cwd: &str) -> String {
-    let mut out = String::new();
-    let mut absolute = false;
-    for part in paths.iter().rev().filter(|p| !p.is_empty()) {
-        out = if out.is_empty() {
-            part.clone()
+    let absolute = is_sep(bytes[0]);
+    let trailing = !strip_trailing_slash && is_sep(bytes[bytes.len() - 1]);
+    let mut out = PathBytes::with_capacity(bytes.len() + 1);
+    if absolute {
+        out.push(b'/');
+    }
+    let base = out.len();
+    normalize_string_into(bytes, !absolute, b'/', is_sep, &mut out);
+    if out.len() == base {
+        if absolute {
+            return out;
+        }
+        return if trailing {
+            PathBytes::from_slice(b"./")
         } else {
-            format!("{part}/{out}")
+            PathBytes::from_slice(b".")
         };
+    }
+    if trailing {
+        out.push(b'/');
+    }
+    out
+}
+
+#[cfg(test)]
+fn mixed_normalize(path: &str) -> String {
+    mixed_normalize_bytes(path.as_bytes(), false).into_string()
+}
+
+fn mixed_join_bytes(paths: &[&str]) -> PathBytes {
+    let mut total = 0usize;
+    let mut non_empty = 0usize;
+    let mut only = "";
+    for &p in paths {
+        if !p.is_empty() {
+            total += p.len();
+            non_empty += 1;
+            only = p;
+        }
+    }
+    if non_empty == 0 {
+        return PathBytes::from_slice(b".");
+    }
+    if non_empty == 1 {
+        return mixed_normalize_bytes(only.as_bytes(), false);
+    }
+    let mut joined = PathBytes::with_capacity(total + non_empty - 1);
+    for &p in paths {
+        if !p.is_empty() {
+            if !joined.is_empty() {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(p.as_bytes());
+        }
+    }
+    mixed_normalize_bytes(joined.as_slice(), false)
+}
+
+#[cfg(test)]
+fn mixed_join(paths: &[String]) -> String {
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    mixed_join_bytes(&refs).into_string()
+}
+
+fn mixed_resolve_bytes(paths: &[&str], get_cwd: impl FnOnce() -> PathBytes) -> PathBytes {
+    let mut start_idx = 0usize;
+    let mut absolute = false;
+    for (idx, &part) in paths.iter().enumerate().rev() {
+        if part.is_empty() {
+            continue;
+        }
         if mixed_is_absolute(part) {
+            start_idx = idx;
             absolute = true;
             break;
         }
     }
-    if !absolute {
-        out = if out.is_empty() {
-            cwd.to_owned()
-        } else {
-            format!("{cwd}/{out}")
-        };
+    let cwd_owned = if !absolute { Some(get_cwd()) } else { None };
+    let slice = &paths[start_idx..];
+    let mut total = cwd_owned
+        .as_ref()
+        .map_or(0, |c| if c.is_empty() { 0 } else { c.len() + 1 });
+    let mut non_empty = usize::from(cwd_owned.as_ref().is_some_and(|c| !c.is_empty()));
+    let mut only_slice: &[u8] = cwd_owned.as_ref().map_or(&[], PathBytes::as_slice);
+    for &p in slice {
+        if !p.is_empty() {
+            total += p.len() + 1;
+            non_empty += 1;
+            only_slice = p.as_bytes();
+        }
     }
-    let normalized = mixed_normalize(&out);
-    let (drive, rest) = mixed_split(&normalized);
-    let trimmed = rest.trim_end_matches('/');
-    if trimmed.is_empty() {
-        format!("{drive}/")
-    } else {
-        format!("{drive}{trimmed}")
+    if non_empty == 0 {
+        return PathBytes::from_slice(b"/");
     }
+    if non_empty == 1 {
+        return mixed_normalize_bytes(only_slice, true);
+    }
+    let mut joined = PathBytes::with_capacity(total);
+    if let Some(ref c) = cwd_owned
+        && !c.is_empty()
+    {
+        joined.extend_from_slice(c.as_slice());
+    }
+    for &p in slice {
+        if !p.is_empty() {
+            if !joined.is_empty() {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(p.as_bytes());
+        }
+    }
+    mixed_normalize_bytes(joined.as_slice(), true)
+}
+
+fn mixed_resolve(paths: &[String], cwd: &str) -> String {
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    mixed_resolve_bytes(&refs, || PathBytes::from_slice(cwd.as_bytes())).into_string()
 }
 
 fn mixed_relative(from: &str, to: &str, cwd: &str) -> String {
@@ -1059,27 +855,49 @@ fn mixed_parse(path: &str) -> Parsed {
 
 // ─── The functions ──────────────────────────────────────────────────────────────────────────
 
-/// Every argument, each required to be a string, as Node requires.
-fn strings(args: &[JsValue], name: &str, context: &mut Context) -> JsResult<Vec<String>> {
-    args.iter()
-        .map(|value| string(value, name, context))
-        .collect()
+fn fast_string(value: &JsValue, name: &str, context: &mut Context) -> JsResult<FastText> {
+    if let Some(s) = value.as_string() {
+        return Ok(FastText::from_js_string(s));
+    }
+    let received = if value.is_undefined() {
+        "undefined".to_owned()
+    } else {
+        format!("type {}", value.type_of())
+    };
+    Err(coded_error(
+        context,
+        &format!("The \"{name}\" argument must be of type string. Received {received}"),
+        "ERR_INVALID_ARG_TYPE",
+    ))
 }
 
-fn string(value: &JsValue, name: &str, context: &mut Context) -> JsResult<String> {
-    if !value.is_string() {
-        let received = if value.is_undefined() {
-            "undefined".to_owned()
-        } else {
-            format!("type {}", value.type_of())
-        };
-        return Err(coded_error(
-            context,
-            &format!("The \"{name}\" argument must be of type string. Received {received}"),
-            "ERR_INVALID_ARG_TYPE",
-        ));
+/// Calls `f` with every argument validated as a JS string and borrowed as `&[&str]`, avoiding
+/// heap allocations for up to 8 ASCII string arguments.
+fn with_string_args<R>(
+    args: &[JsValue],
+    name: &str,
+    context: &mut Context,
+    f: impl FnOnce(&[&str], &Context) -> R,
+) -> JsResult<R> {
+    if args.len() <= 8 {
+        let mut texts: [Option<FastText>; 8] = Default::default();
+        for (slot, value) in texts.iter_mut().zip(args.iter()) {
+            *slot = Some(fast_string(value, name, context)?);
+        }
+        let mut refs = [""; 8];
+        for i in 0..args.len() {
+            if let Some(ref t) = texts[i] {
+                refs[i] = t.as_str();
+            }
+        }
+        return Ok(f(&refs[..args.len()], context));
     }
-    text_of(value, context)
+    let mut texts = Vec::with_capacity(args.len());
+    for value in args {
+        texts.push(fast_string(value, name, context)?);
+    }
+    let refs: Vec<&str> = texts.iter().map(FastText::as_str).collect();
+    Ok(f(&refs, context))
 }
 
 fn parsed_object(parsed: Parsed, context: &mut Context) -> JsResult<JsValue> {
@@ -1091,102 +909,141 @@ fn parsed_object(parsed: Parsed, context: &mut Context) -> JsResult<JsValue> {
         ("ext", parsed.ext),
         ("name", parsed.name),
     ] {
-        out.set(JsString::from(key), js_text(&value), false, context)?;
+        out.set(
+            crate::native::intern_key(key),
+            js_text(&value),
+            false,
+            context,
+        )?;
     }
     Ok(out.into())
 }
 
+/// Reads `cwd` into a stack-allocated [`PathBytes`] in the given flavour with zero heap allocations
+/// for paths up to 512 bytes.
+fn cwd_bytes(context: &Context, flavour: u8) -> PathBytes {
+    let shared = crate::shared(context);
+    let raw = shared.cwd.borrow();
+    let bytes = raw.as_bytes();
+    match flavour {
+        POSIX if cfg!(windows) => match bytes.iter().position(|&b| is_sep(b)) {
+            Some(at) => {
+                let tail = &bytes[at..];
+                let mut out = PathBytes::with_capacity(tail.len());
+                for &b in tail {
+                    out.push(if b == b'\\' { b'/' } else { b });
+                }
+                out
+            }
+            None => PathBytes::from_slice(b"/"),
+        },
+        // `mixed_normalize_bytes` already treats both `\` and `/` as separators and writes `/`.
+        _ => PathBytes::from_slice(bytes),
+    }
+}
+
 fn join<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let parts = strings(args, "path", cx)?;
-    Ok(js_text(&match F {
-        POSIX => posix_join(&parts),
-        WIN32 => win32_join(&parts),
-        _ => mixed_join(&parts),
-    }))
+    let out = with_string_args(args, "path", cx, |parts, _| match F {
+        POSIX => posix_join_bytes(parts),
+        WIN32 => win32_join_bytes(parts),
+        _ => mixed_join_bytes(parts),
+    })?;
+    Ok(js_bytes(out.as_slice()))
 }
 
 fn resolve<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let parts = strings(args, "paths[0]", cx)?;
-    let cwd = cwd(cx, F);
-    Ok(js_text(&match F {
-        POSIX => posix_resolve(&parts, &cwd),
-        WIN32 => win32_resolve(&parts, &cwd),
-        _ => mixed_resolve(&parts, &cwd),
-    }))
+    let out = with_string_args(args, "paths[0]", cx, |parts, cx| match F {
+        POSIX => posix_resolve_bytes(parts, || cwd_bytes(cx, F)),
+        WIN32 => win32_resolve_bytes(parts, || cwd_bytes(cx, F)),
+        _ => mixed_resolve_bytes(parts, || cwd_bytes(cx, F)),
+    })?;
+    Ok(js_bytes(out.as_slice()))
 }
 
 fn normalize<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let path = string(&arg(args, 0), "path", cx)?;
-    Ok(js_text(&match F {
-        POSIX => posix_normalize(&path),
-        WIN32 => win32_normalize(&path),
-        _ => mixed_normalize(&path),
-    }))
+    let path = fast_string(&arg(args, 0), "path", cx)?;
+    let out = match F {
+        POSIX => posix_normalize_bytes(path.as_str().as_bytes()),
+        WIN32 => win32_normalize_bytes(path.as_str().as_bytes()),
+        _ => mixed_normalize_bytes(path.as_str().as_bytes(), false),
+    };
+    Ok(js_bytes(out.as_slice()))
 }
 
 fn is_absolute<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let path = string(&arg(args, 0), "path", cx)?;
+    let path = fast_string(&arg(args, 0), "path", cx)?;
+    let p = path.as_str();
     Ok(match F {
-        POSIX => path.starts_with('/'),
-        WIN32 => win32_is_absolute(&path),
-        _ => mixed_is_absolute(&path),
+        POSIX => p.starts_with('/'),
+        WIN32 => win32_is_absolute(p),
+        _ => mixed_is_absolute(p),
     }
     .into())
 }
 
 fn relative<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let from = string(&arg(args, 0), "from", cx)?;
-    let to = string(&arg(args, 1), "to", cx)?;
+    let from = fast_string(&arg(args, 0), "from", cx)?;
+    let to = fast_string(&arg(args, 1), "to", cx)?;
+    let (from_s, to_s) = (from.as_str(), to.as_str());
     let cwd = cwd(cx, F);
     Ok(js_text(&match F {
         POSIX => {
-            if from == to {
+            if from_s == to_s {
                 String::new()
             } else {
-                posix_relative_resolved(&posix_resolve(&[from], &cwd), &posix_resolve(&[to], &cwd))
+                let f = posix_resolve_bytes(&[from_s], || PathBytes::from_slice(cwd.as_bytes()))
+                    .into_string();
+                let t = posix_resolve_bytes(&[to_s], || PathBytes::from_slice(cwd.as_bytes()))
+                    .into_string();
+                posix_relative_resolved(&f, &t)
             }
         }
-        WIN32 => win32_relative(&from, &to, &cwd),
-        _ => mixed_relative(&from, &to, &cwd),
+        WIN32 => win32_relative(from_s, to_s, &cwd),
+        _ => mixed_relative(from_s, to_s, &cwd),
     }))
 }
 
 fn dirname<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let path = string(&arg(args, 0), "path", cx)?;
+    let path = fast_string(&arg(args, 0), "path", cx)?;
+    let p = path.as_str();
     Ok(js_text(&match F {
-        POSIX => posix_dirname(&path),
-        WIN32 => win32_dirname(&path),
-        _ => mixed_dirname(&path),
+        POSIX => posix_dirname(p),
+        WIN32 => win32_dirname(p),
+        _ => mixed_dirname(p),
     }))
 }
 
 fn basename<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let path = string(&arg(args, 0), "path", cx)?;
-    let suffix = match arg(args, 1) {
-        s if s.is_undefined() => None,
-        s => Some(string(&s, "suffix", cx)?),
+    let path = fast_string(&arg(args, 0), "path", cx)?;
+    let suffix = match args.get(1) {
+        Some(s) if !s.is_undefined() => Some(fast_string(s, "suffix", cx)?),
+        _ => None,
     };
+    let p = path.as_str();
+    let suf = suffix.as_ref().map(FastText::as_str);
     Ok(js_text(&match F {
-        POSIX => basename_with(&path, suffix.as_deref(), 0, is_posix_sep),
-        WIN32 => basename_with(&path, suffix.as_deref(), drive_start(&path), is_sep),
-        _ => basename_with(&path, suffix.as_deref(), drive_start(&path), is_sep),
+        POSIX => basename_with(p, suf, 0, is_posix_sep),
+        WIN32 => basename_with(p, suf, drive_start(p), is_sep),
+        _ => basename_with(p, suf, drive_start(p), is_sep),
     }))
 }
 
 fn extname<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let path = string(&arg(args, 0), "path", cx)?;
+    let path = fast_string(&arg(args, 0), "path", cx)?;
+    let p = path.as_str();
     Ok(js_text(&match F {
-        POSIX => extname_with(&path, 0, is_posix_sep),
-        _ => extname_with(&path, drive_start(&path), is_sep),
+        POSIX => extname_with(p, 0, is_posix_sep),
+        _ => extname_with(p, drive_start(p), is_sep),
     }))
 }
 
 fn parse<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let path = string(&arg(args, 0), "path", cx)?;
+    let path = fast_string(&arg(args, 0), "path", cx)?;
+    let p = path.as_str();
     let parsed = match F {
-        POSIX => posix_parse(&path),
-        WIN32 => win32_parse(&path),
-        _ => mixed_parse(&path),
+        POSIX => posix_parse(p),
+        WIN32 => win32_parse(p),
+        _ => mixed_parse(p),
     };
     parsed_object(parsed, cx)
 }
@@ -1254,14 +1111,15 @@ fn to_namespaced<const F: u8>(
 
 /// `path.matchesGlob(path, pattern)`: `*`, `**`, `?` and `[…]`, separators in the flavour's.
 fn matches_glob<const F: u8>(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let path = string(&arg(args, 0), "path", cx)?;
-    let pattern = string(&arg(args, 1), "pattern", cx)?;
-    let (path, pattern) = if F == POSIX {
-        (path, pattern)
+    let path = fast_string(&arg(args, 0), "path", cx)?;
+    let pattern = fast_string(&arg(args, 1), "pattern", cx)?;
+    if F == POSIX {
+        Ok(glob(pattern.as_str().as_bytes(), path.as_str().as_bytes()).into())
     } else {
-        (path.replace('\\', "/"), pattern.replace('\\', "/"))
-    };
-    Ok(glob(pattern.as_bytes(), path.as_bytes()).into())
+        let p = path.as_str().replace('\\', "/");
+        let pat = pattern.as_str().replace('\\', "/");
+        Ok(glob(pat.as_bytes(), p.as_bytes()).into())
+    }
 }
 
 fn glob(pattern: &[u8], text: &[u8]) -> bool {

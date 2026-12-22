@@ -30,7 +30,7 @@ use boa_core::heap::TracedValue;
 use boa_core::native_function::NativeFunctionObject;
 use boa_core::object::cell::{
     alloc_array_cell_in, alloc_map_cell_in, alloc_ordinary_cell_in, cell_function_direct_info,
-    cell_function_feedback_cell, cell_is_function, cell_try_downcast_ref,
+    cell_function_feedback_cell, cell_function_sfi, cell_is_function, cell_try_downcast_ref,
 };
 use boa_core::object::protectors::ProtectorKind;
 use boa_core::object::shape::v2::{ShapeCell, TempRoot};
@@ -38,11 +38,14 @@ use boa_core::object::{ErasedObjectData, cell_to_js_object};
 use boa_core::value::JsValue;
 use boa_core::vm::DeoptStress;
 use boa_core::vm::feedback::{FeedbackCell, FeedbackVector};
+use boa_core::vm::sfi::SharedFunctionInfo;
 use boa_core::vm::source_info::SourceInfo;
 use boa_core::vm::{CompletionRecord, Lent};
+use boa_jit_abi::feedback_flags;
 
-use super::code::OptCode;
+use super::code::{OPT_FAST_TOP_CTX, OptCode};
 use super::deopt::{handle_t2_deopt, handle_t2_try_exception, resume_deopted_direct_t2};
+use super::direct::read_top_context_bits;
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
     rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
@@ -62,12 +65,16 @@ use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
-pub(super) const MAX_DEOPT_SLOTS: usize = 512;
+pub(crate) const MAX_DEOPT_SLOTS: usize = 512;
 /// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
 pub(super) const MAX_T2_NATIVE_DEPTH: usize = 48;
 /// Maximum external RC leaves pinned per active T2 frame before soft-deoptimizing to drain them.
 const MAX_RC_PIN_POOL: usize = 16384;
+/// Maximum cumulative bytes of pinned external RC strings per active T2 frame before triggering a
+/// lightweight `rc_pin_spill` drain so large temporary buffers (e.g. 4KB/64KB `TextDecoder` or
+/// `Buffer.toString`) stay L2/L3 cache-resident instead of accumulating tens of megabytes.
+const MAX_RC_PIN_BYTES: usize = 512 * 1024;
 
 /// Uniform C ABI entry signature emitted by `boa_mir::lower`.
 pub(super) type T2EntryFn = unsafe extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32;
@@ -114,6 +121,8 @@ pub(crate) struct T2ExecCtx {
     /// Scratch slot passing the `value` half of a `[key, value]` `MapIterator` entry between
     /// `ITER_STEP_MODE_ENTRY_BOTH` and the immediately following `ITER_STEP_MODE_TAKE_VAL`.
     pub(super) iter_entry_val: core::cell::Cell<RawValue>,
+    /// Cumulative byte estimate of external RC strings pinned in `t2_rc_pin_pool` by this frame.
+    pub(super) rc_pin_bytes: usize,
 }
 
 const T2_SF_PC_OFFSET: i32 = offset_of!(T2ExecCtx, safepoint_ret_pc) as i32;
@@ -249,10 +258,32 @@ pub(super) const fn is_external_rc_bits(bits: u64) -> bool {
     )
 }
 
+#[inline]
+fn external_rc_string_bytes(raw: RawValue) -> usize {
+    if raw.tag() == ValueTag::String
+        && let Some(addr) = raw.as_pointer_addr()
+        && let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
+    {
+        // SAFETY: `raw` is a live `STRING_TAG` `JsString` owned by the `TracedValue` being pinned.
+        let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
+        let len = s.len();
+        return if matches!(s.as_str().variant(), boa_string::JsStrVariant::Latin1(_)) {
+            len
+        } else {
+            len.saturating_mul(2)
+        };
+    }
+    0
+}
+
 pub(super) fn pin_rc_return(exec: &mut T2ExecCtx, context: &mut Context, traced: TracedValue) {
+    let added_bytes = external_rc_string_bytes(RawValue::from_bits(traced.to_bits()));
+    exec.rc_pin_bytes = exec.rc_pin_bytes.saturating_add(added_bytes);
     let rc_pool = &mut crate::baseline::state::jit_state_mut(context).t2_rc_pin_pool;
     rc_pool.push(traced);
-    if rc_pool.len().saturating_sub(exec.rc_pin_base) >= MAX_RC_PIN_POOL {
+    if rc_pool.len().saturating_sub(exec.rc_pin_base) >= MAX_RC_PIN_POOL
+        || exec.rc_pin_bytes >= MAX_RC_PIN_BYTES
+    {
         exec.rc_pin_spill = true;
         let inv_ptr = exec.jcx.code_invalidated as *mut u8;
         if !inv_ptr.is_null() {
@@ -478,29 +509,53 @@ extern "C" fn rt_t2_call_generic(
         unsafe { core::slice::from_raw_parts(args_ptr, argc) }
     };
 
-    // Fast path 0 & 1: zero-CallFrame direct T2-to-T2 call for already-compiled hot targets.
-    // Pure leaf callees (no allocations, no safepoints) skip both TLAB bump sync and safepoint
-    // stack push; allocating callees relay the caller's live TLAB bump window directly.
-    if let Some(res_bits) =
-        try_direct_t2_call(exec, context, callee_bits, this_bits, args_ptr, args_slice)
-    {
-        return res_bits;
-    }
+    let callee_raw = RawValue::from_bits(callee_bits);
+    let callee_cell = boa_heap::cell_ptr_from_raw_value(callee_raw);
+    let mut is_regexp_exec = false;
 
-    // Fast path 1b: zero-safepoint `String.prototype.{startsWith, endsWith, slice}` operating
-    // directly on `HeapString`/`JsString` slices and active nursery TLAB.
-    if let Some(res_bits) =
-        try_direct_string_builtin(exec, context, callee_bits, this_bits, args_slice)
-    {
-        return res_bits;
-    }
-
-    // Fast path 1c: zero-`Match`/zero-`RawGlobalSlot` `RegExp.prototype.exec(str)` via R2 JIT
-    // stack capture buffers (`NoMatch` takes zero bump sync and zero safepoint overhead).
-    if let Some(res_bits) =
-        try_direct_regexp_exec_fast(exec, context, callee_bits, this_bits, args_ptr, args_slice)
-    {
-        return res_bits;
+    if let Some(cell) = callee_cell {
+        if cell_is_function(cell) {
+            // Fast path 0 & 1: zero-CallFrame direct T2-to-T2 call for already-compiled JS targets.
+            if let Some(res_bits) =
+                try_direct_t2_call(exec, context, callee_bits, this_bits, args_ptr, args_slice)
+            {
+                return res_bits;
+            }
+        } else if let Some(fp) =
+            cell_try_downcast_ref::<NativeFunctionObject>(cell).and_then(|nf| nf.f.as_fn_ptr())
+        {
+            let fast_fns = &boa_core::builtins::hooks::hooks().fast_builtin_fns;
+            if fast_fns
+                .string_starts_with
+                .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+                || fast_fns
+                    .string_ends_with
+                    .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+                || fast_fns
+                    .string_slice
+                    .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+            {
+                // Fast path 1b: zero-safepoint `String.prototype.{startsWith, endsWith, slice}`.
+                if let Some(res_bits) =
+                    try_direct_string_builtin(exec, context, callee_bits, this_bits, args_slice)
+                {
+                    return res_bits;
+                }
+            } else if fast_fns.regexp_exec.is_some_and(|f| ptr::fn_addr_eq(fp, f)) {
+                is_regexp_exec = true;
+                // Fast path 1c: zero-`Match`/zero-`RawGlobalSlot` `RegExp.prototype.exec(str)`.
+                if let Some(res_bits) = try_direct_regexp_exec_fast(
+                    exec,
+                    context,
+                    callee_bits,
+                    this_bits,
+                    args_ptr,
+                    args_slice,
+                ) {
+                    return res_bits;
+                }
+            }
+        }
     }
 
     // Commit inline-allocated nursery objects before entering any nested call or GC.
@@ -535,15 +590,15 @@ extern "C" fn rt_t2_call_generic(
     }
 
     // Fast path 2: direct `RegExp.prototype.exec(string)` avoiding `JsObject::call` and string clone.
-    if let Some(res_bits) =
-        try_direct_regexp_exec(exec, context, callee_bits, this_bits, args_slice)
+    if is_regexp_exec
+        && let Some(res_bits) =
+            try_direct_regexp_exec(exec, context, callee_bits, this_bits, args_slice)
     {
         return res_bits;
     }
 
     // Standard fallback: call any JS/native/bound/proxy callable through the VM.
-    let callee_raw = RawValue::from_bits(callee_bits);
-    let Some(callee_cell) = boa_heap::cell_ptr_from_raw_value(callee_raw) else {
+    let Some(callee_cell) = callee_cell else {
         context.vm.pending_exception = Some(
             JsNativeError::typ()
                 .with_message("not a callable function")
@@ -579,6 +634,23 @@ extern "C" fn rt_t2_call_generic(
 
     match call_res {
         Ok(val) => {
+            // Promote short Latin-1 native return strings into GC-managed nursery `StringCell`s
+            // (`HEAP_STRING_TAG`) to avoid `t2_rc_pin_pool` growth and periodic `rc_pin_spill`
+            // drains in tight loops (e.g. `path.resolve`, `URLSearchParams`, `URL.pathname`).
+            if let Some(s) = val.as_string()
+                && s.len() <= boa_core::object::string_cell::MAX_HEAP_STRING_BYTES
+                && let boa_string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+            {
+                let cell = boa_core::object::string_cell::alloc_latin1_string_cell_in(
+                    bytes.len(),
+                    &mut context.heap,
+                    |dst| dst.copy_from_slice(bytes),
+                );
+                if let Some(raw) = cell.to_raw_value() {
+                    return boa_jit_abi::HEAP_STRING_TAG
+                        | (raw.to_bits() & boa_jit_abi::POINTER_MASK);
+                }
+            }
             let traced = TracedValue::from_js_value(val);
             let bits = traced.to_bits();
             if is_external_rc_bits(bits) {
@@ -900,7 +972,20 @@ fn try_direct_t2_call(
     }
     let fc = cell_function_feedback_cell(callee_cell)?;
     let fb = FeedbackCell::from_cell(fc).vector()?;
-    let opt_cell = FeedbackVector::optimized_code(fb)?;
+    let opt_cell = match FeedbackVector::optimized_code(fb) {
+        Some(opt) => opt,
+        None => {
+            if (FeedbackVector::flags(fb) & feedback_flags::NO_SPECULATION) != 0 {
+                return None;
+            }
+            let sfi = cell_function_sfi(callee_cell)?;
+            let base = SharedFunctionInfo::from_cell(sfi).baseline_code_cell()?;
+            let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+            let shared = super::try_reuse_shared_opt_code(base, cur_global)?;
+            FeedbackVector::set_optimized_code(fb, Some(shared));
+            shared
+        }
+    };
 
     let total_depth = context
         .vm
@@ -931,6 +1016,7 @@ fn try_direct_t2_call(
         env_idx,
         uses_env_chain,
         global_env_len,
+        fast_flags,
         realm_global_raw,
         cached_env_fn_raw,
         cached_env_ctx_raw,
@@ -968,6 +1054,7 @@ fn try_direct_t2_call(
             opt.env_stack_idx,
             opt.uses_env_chain,
             opt.global_env_len,
+            opt.fast.flags,
             opt.fast.realm_global.get(),
             opt.fast.cached_env_fn.get(),
             opt.fast.cached_env_ctx.get(),
@@ -986,10 +1073,18 @@ fn try_direct_t2_call(
         UNDEFINED_BITS
     } else if global_env_len.is_none()
         && realm_global_raw.as_pointer_addr() == Some(cur_global.addr())
-        && cached_env_fn_raw.as_pointer_addr() == Some(callee_cell.addr())
         && !context.vm.frame().realm.environment().poisoned()
+        && cached_env_fn_raw.as_pointer_addr() == Some(callee_cell.addr())
     {
         cached_env_ctx_raw.to_bits()
+    } else if global_env_len.is_none()
+        && realm_global_raw.as_pointer_addr() == Some(cur_global.addr())
+        && (fast_flags & OPT_FAST_TOP_CTX) != 0
+        && !context.vm.frame().realm.environment().poisoned()
+    {
+        // Multi-closure fast path: load each closure's own top `ContextCell` directly without
+        // overwriting `cached_env_fn` or triggering `mark_dirty_cell(opt_cell)` write barriers.
+        read_top_context_bits(callee_cell)?
     } else {
         let (fn_global, env_clean, bits) = cell_function_direct_info(callee_cell, env_idx)?;
         if fn_global != cur_global || !env_clean {
@@ -1102,6 +1197,7 @@ fn try_direct_t2_call(
         fast_call_depth: 0,
         fast_call_limit: child_fast_limit,
         iter_entry_val: core::cell::Cell::new(RawValue::UNDEFINED),
+        rc_pin_bytes: 0,
     };
 
     // Relay live TLAB bump window directly from caller to callee to avoid double sync/refresh on
@@ -1646,6 +1742,7 @@ fn invoke_opt_code(
         fast_call_depth: 0,
         fast_call_limit,
         iter_entry_val: core::cell::Cell::new(RawValue::UNDEFINED),
+        rc_pin_bytes: 0,
     };
     if launch.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);

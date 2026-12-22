@@ -11,14 +11,18 @@
 //! Errors are Node's: an offset out of range is a `RangeError` with `code: 'ERR_OUT_OF_RANGE'`
 //! and Node's message, and so on.
 
+mod codec;
+
 use boa_engine::{
     Context, JsBigInt, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
-    object::builtins::{JsArray, JsArrayBuffer, JsTypedArray},
+    object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray},
     property::PropertyDescriptor,
 };
 
-use crate::encoding::{base64, bytes_of};
+pub(crate) use self::codec::{bytes_string, encoding_name, string_bytes};
+use self::codec::{encoding_arg, js_string_arg, string_to_aligned};
+use crate::encoding::{bytes_of, with_bytes_of};
 use crate::native::{arg, arg_text, constructor, get, hidden, js_text, object, text_of};
 
 // ─── Errors as Node words them ───────────────────────────────────────────────────────────────
@@ -89,124 +93,6 @@ fn describe_received(value: &JsValue) -> String {
     format!("type {}", value.type_of())
 }
 
-// ─── Encodings ───────────────────────────────────────────────────────────────────────────────
-
-/// An encoding's one name: `utf8`, `ucs2`, `latin1`, `ascii`, `hex`, `base64`, `base64url`.
-pub(crate) fn encoding_name(name: &str) -> Option<&'static str> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "utf8" | "utf-8" => "utf8",
-        "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => "ucs2",
-        "latin1" | "binary" => "latin1",
-        "ascii" => "ascii",
-        "hex" => "hex",
-        "base64" => "base64",
-        "base64url" => "base64url",
-        _ => return None,
-    })
-}
-
-/// The encoding an argument names: `utf8` when it is left out.
-fn encoding_arg(value: &JsValue, context: &mut Context) -> JsResult<&'static str> {
-    if value.is_null_or_undefined() {
-        return Ok("utf8");
-    }
-    let name = text_of(value, context)?;
-    encoding_name(&name).ok_or_else(|| {
-        coded(
-            JsNativeError::typ(),
-            format!("Unknown encoding: {name}"),
-            "ERR_UNKNOWN_ENCODING",
-            context,
-        )
-    })
-}
-
-/// Base64 as Node reads it: either alphabet, padding or none, anything else skipped.
-fn unbase64_lenient(text: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut buffer = 0u32;
-    let mut bits = 0;
-    for &unit in text {
-        let value = match unit {
-            0x41..=0x5a => unit - 0x41,
-            0x61..=0x7a => unit - 0x61 + 26,
-            0x30..=0x39 => unit - 0x30 + 52,
-            0x2b | 0x2d => 62,
-            0x2f | 0x5f => 63,
-            0x3d => break,
-            _ => continue,
-        };
-        buffer = (buffer << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    out
-}
-
-/// Hex as Node reads it: pairs of digits, up to the first pair that is not one.
-fn unhex(text: &[u16]) -> Vec<u8> {
-    let digit = |u: u16| char::from_u32(u32::from(u)).and_then(|c| c.to_digit(16));
-    text.chunks_exact(2)
-        .map_while(|pair| Some((digit(pair[0])? * 16 + digit(pair[1])?) as u8))
-        .collect()
-}
-
-/// What a string is in `encoding`. UTF-8 writes a lone surrogate as U+FFFD, as Node does;
-/// `latin1` and `ascii` keep each UTF-16 unit's low byte.
-pub(crate) fn string_bytes(text: &JsString, encoding: &str) -> Vec<u8> {
-    match encoding {
-        "ucs2" => text.iter().flat_map(u16::to_le_bytes).collect(),
-        "latin1" | "ascii" => text.iter().map(|u| u as u8).collect(),
-        "hex" => unhex(&text.to_vec()),
-        "base64" | "base64url" => unbase64_lenient(&text.to_vec()),
-        _ => text.to_std_string_lossy().into_bytes(),
-    }
-}
-
-/// The bytes read as text in `encoding`.
-pub(crate) fn bytes_string(data: &[u8], encoding: &str) -> JsString {
-    use boa_engine::string::JsStr;
-
-    match encoding {
-        "ucs2" => {
-            let units: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect();
-            JsString::from(units.as_slice())
-        }
-        "latin1" => JsString::from(JsStr::latin1(data)),
-        "ascii" => {
-            if data.is_ascii() {
-                JsString::from(JsStr::latin1(data))
-            } else {
-                let masked: Vec<u8> = data.iter().map(|b| b & 0x7f).collect();
-                JsString::from(JsStr::latin1(&masked))
-            }
-        }
-        "hex" => {
-            let hex = crate::encoding::hex_bytes(data);
-            JsString::from(JsStr::latin1(&hex))
-        }
-        "base64" => JsString::from(base64(data, false).as_str()),
-        "base64url" => JsString::from(base64(data, true).as_str()),
-        _ => {
-            if data.is_ascii() {
-                JsString::from(JsStr::latin1(data))
-            } else {
-                JsString::from(String::from_utf8_lossy(data).as_ref())
-            }
-        }
-    }
-}
-
-fn js_string_arg(value: &JsValue, context: &mut Context) -> JsResult<JsString> {
-    value.to_string(context)
-}
-
 // ─── The bytes under a view ──────────────────────────────────────────────────────────────────
 
 /// Where a view's bytes are: its `ArrayBuffer`, and the range of it the view sees.
@@ -220,13 +106,51 @@ fn view_of(value: &JsValue, context: &mut Context) -> JsResult<Option<View>> {
     let Some(object) = value.as_object() else {
         return Ok(None);
     };
-    if let Ok(buffer) = JsArrayBuffer::from_object(object.clone()) {
+    let cell = object.cell_ptr();
+    if boa_engine::object::cell::cell_is_array_buffer(cell)
+        && let Ok(buffer) = JsArrayBuffer::from_object(object.clone())
+    {
         let length = buffer.byte_length();
         return Ok(Some(View {
             buffer,
             offset: 0,
             length,
         }));
+    }
+    if boa_engine::object::cell::cell_is_typed_array(cell) {
+        let ta = boa_engine::object::cell::cell_typed_array_ref(cell);
+        if (ta.ta_flags & 1) == 0
+            && let Some(buf_cell) = boa_heap::cell_ptr_from_raw_value(ta.buffer.get())
+            && boa_engine::object::cell::cell_is_array_buffer(buf_cell)
+        {
+            let buf_obj = boa_engine::object::cell_to_js_object::<
+                boa_engine::object::ErasedObjectData,
+            >(buf_cell);
+            if let Ok(buffer) = JsArrayBuffer::from_object(buf_obj) {
+                let total = buffer.byte_length();
+                let offset = usize::try_from(ta.byte_offset.get()).unwrap_or(usize::MAX);
+                let elem_size = ta.kind.element_size() as usize;
+                let length = if offset > total {
+                    0
+                } else if (ta.ta_flags & 2) != 0 {
+                    ((total - offset) / elem_size) * elem_size
+                } else {
+                    let fixed =
+                        usize::try_from(ta.array_length.get().saturating_mul(elem_size as u64))
+                            .unwrap_or(usize::MAX);
+                    if offset.checked_add(fixed).is_some_and(|e| e <= total) {
+                        fixed
+                    } else {
+                        0
+                    }
+                };
+                return Ok(Some(View {
+                    buffer,
+                    offset: offset.min(total),
+                    length,
+                }));
+            }
+        }
     }
     let Ok(typed) = JsTypedArray::from_object(object.clone()) else {
         return Ok(None);
@@ -297,21 +221,19 @@ pub(crate) fn fast_bytes(value: &JsValue, context: &mut Context) -> JsResult<Opt
 // ─── Making Buffers ──────────────────────────────────────────────────────────────────────────
 
 fn buffer_prototype(context: &mut Context) -> JsResult<JsObject> {
-    crate::native::buffer_class(context)?
-        .get(js_string!("prototype"), context)?
-        .as_object()
-        .ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("Buffer is not installed")
-                .into()
-        })
+    crate::native::buffer_proto(context)
+}
+
+/// A `Uint8Array` backed directly by `block`, made a `Buffer` without extra copy.
+fn make_aligned(context: &mut Context, block: AlignedVec<u8>) -> JsResult<JsValue> {
+    let array: JsObject = crate::encoding::uint8_array_from_aligned(context, block)?.into();
+    as_buffer(context, &array)?;
+    Ok(array.into())
 }
 
 /// A `Uint8Array` of `bytes`, made a `Buffer`.
 pub(crate) fn make(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
-    let array: JsObject = crate::encoding::uint8_array_from_slice(context, &bytes)?.into();
-    as_buffer(context, &array)?;
-    Ok(array.into())
+    make_aligned(context, AlignedVec::from_slice(0, &bytes))
 }
 
 pub(crate) fn as_buffer(context: &mut Context, array: &JsObject) -> JsResult<()> {
@@ -378,7 +300,7 @@ fn buffer_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     let value = arg(args, 0);
     if let Some(text) = value.as_string() {
         let encoding = encoding_arg(&arg(args, 1), context)?;
-        return make(context, string_bytes(&text, encoding));
+        return make_aligned(context, string_to_aligned(&text, encoding));
     }
     if value.is_number() {
         return Err(invalid_type(
@@ -586,7 +508,7 @@ const STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             ));
         }
         let items = crate::native::list_of(&list, cx)?;
-        let mut bytes = Vec::new();
+        let mut total_len = 0usize;
         for (at, item) in items.iter().enumerate() {
             if !is_uint8(item) {
                 let received = describe_received(item);
@@ -597,13 +519,32 @@ const STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
                     ),
                 ));
             }
-            bytes.extend(fast_bytes(item, cx)?.unwrap_or_default());
+            if let Some(len) = with_bytes_of(item, cx, <[u8]>::len)? {
+                total_len = total_len.saturating_add(len);
+            }
         }
         let total = arg(args, 1);
-        if !total.is_undefined() {
-            bytes.resize(total.to_number(cx)?.max(0.) as usize, 0);
+        let out_len = if !total.is_undefined() {
+            total.to_number(cx)?.max(0.) as usize
+        } else {
+            total_len
+        };
+        let mut bytes = AlignedVec::<u8>::with_capacity(0, out_len);
+        let mut remaining = out_len;
+        for item in &items {
+            if remaining == 0 {
+                break;
+            }
+            let _ = with_bytes_of(item, cx, |slice| {
+                let take = slice.len().min(remaining);
+                bytes.extend_from_slice(&slice[..take]);
+                remaining -= take;
+            })?;
         }
-        make(cx, bytes)
+        if bytes.len() < out_len {
+            bytes.resize(out_len, 0);
+        }
+        make_aligned(cx, bytes)
     }),
     ("compare", 2, |_, args, cx| {
         let (a, b) = (arg(args, 0), arg(args, 1));
@@ -1706,20 +1647,5 @@ fn view_bytes_arg(value: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
                 ),
             ))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_and_base64_read_as_node_reads_them() {
-        let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-        assert_eq!(unhex(&units("abc")), [0xab]);
-        assert_eq!(unhex(&units("abzz12")), [0xab]);
-        assert_eq!(unbase64_lenient(&units("aGVs bG8=\n")), b"hello");
-        assert_eq!(unbase64_lenient(&units("aGVsbG8")), b"hello");
-        assert_eq!(unbase64_lenient(&units("-_8")), [0xfb, 0xff]);
     }
 }

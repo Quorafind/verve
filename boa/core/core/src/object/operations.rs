@@ -10,7 +10,10 @@ use crate::{
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
-    native_function::{NativeFunctionObject, call_native_direct, is_native_function_call},
+    native_function::{
+        NativeFunctionObject, call_native_direct, construct_native_direct, is_native_function_call,
+        is_native_function_construct,
+    },
     object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName, StoredPrivateElement},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
@@ -483,6 +486,11 @@ impl JsObject {
             );
         }
 
+        #[cfg(feature = "jit")]
+        if let Some(res) = (crate::vm::jit::hooks().try_call_js_fast)(self, this, args, context) {
+            return res;
+        }
+
         context.vm.stack.push(this.clone()); // this
         context.vm.stack.push(self.clone()); // func
         let argument_count = args.len();
@@ -531,6 +539,16 @@ impl JsObject {
     ) -> JsResult<Self> {
         // 1. If newTarget is not present, set newTarget to F.
         let new_target = new_target.unwrap_or(self);
+
+        if is_native_function_construct(self.vtable()) {
+            return construct_native_direct(
+                self,
+                args,
+                new_target,
+                crate::vm::NativeSourceInfo::caller(),
+                context,
+            );
+        }
 
         context.vm.stack.push(JsValue::undefined());
         context.vm.stack.push(self.clone()); // func

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use boa_engine::{
     Context, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
-    native_function::NativeFunctionPointer, property::PropertyDescriptor,
+    native_function::NativeFunctionPointer, property::PropertyDescriptor, string::JsStr,
 };
 use boa_heap::Trace;
 use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding};
@@ -49,6 +49,24 @@ impl TextDecoding {
 
     pub(crate) fn ignore_bom(&self) -> bool {
         self.ignore_bom
+    }
+
+    /// Zero-copy fast decode directly to [`JsString`]: handles non-streaming pure-ASCII UTF-8
+    /// without instantiating an `encoding_rs::Decoder` or allocating an intermediate `String`.
+    pub(crate) fn decode_js(&mut self, bytes: &[u8], stream: bool) -> Result<JsString, ()> {
+        if !stream && !self.do_not_flush && std::ptr::eq(self.encoding, encoding_rs::UTF_8) {
+            let slice = if !self.ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                &bytes[3..]
+            } else {
+                bytes
+            };
+            if slice.is_ascii() {
+                self.decoder = None;
+                return Ok(JsString::from(JsStr::latin1(slice)));
+            }
+        }
+        let text = self.decode(bytes, stream)?;
+        Ok(JsString::from(text.as_str()))
     }
 
     /// Decodes `bytes` after what earlier streaming calls left. With `stream`, a character split
@@ -183,13 +201,6 @@ fn with_state<R>(
 pub(super) fn decoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> {
     let decode = function(context, "decode", 0, |this, args, cx| {
         let input = arg(args, 0);
-        let bytes = if input.is_undefined() {
-            Vec::new()
-        } else {
-            super::bytes_of(&input, cx)?.ok_or_else(|| {
-                type_error("TextDecoder.decode: not an ArrayBuffer or a view of one")
-            })?
-        };
         let options = arg(args, 1);
         let stream = match options.as_object() {
             Some(options) => options.get(js_string!("stream"), cx)?.to_boolean(),
@@ -200,9 +211,19 @@ pub(super) fn decoder_methods(context: &mut Context, prototype: &JsObject) -> Js
                 ));
             }
         };
-        let text = with_state(this, "decode", |state| state.decode(&bytes, stream))?
+        let decoded = if input.is_undefined() {
+            with_state(this, "decode", |state| state.decode_js(&[], stream))?
+        } else {
+            super::with_bytes_of(&input, cx, |bytes| {
+                with_state(this, "decode", |state| state.decode_js(bytes, stream))
+            })?
+            .ok_or_else(|| {
+                type_error("TextDecoder.decode: not an ArrayBuffer or a view of one")
+            })??
+        };
+        let text = decoded
             .map_err(|()| type_error("TextDecoder.decode: The encoded data was not valid."))?;
-        Ok(JsString::from(text.as_str()).into())
+        Ok(text.into())
     });
     prototype.set(js_string!("decode"), decode, false, context)?;
     let getters: [(&str, NativeFunctionPointer); 3] = [

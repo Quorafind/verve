@@ -170,6 +170,16 @@ pub(crate) fn try_enter_t2(
     }
 
     let flags = FeedbackVector::flags(fb_cell);
+    if (flags & feedback_flags::NO_SPECULATION) == 0
+        && let Some(base) = base_code_cell
+    {
+        let cur_global = frame.realm.global_object().cell_ptr();
+        if let Some(shared_opt) = try_reuse_shared_opt_code(base, cur_global) {
+            FeedbackVector::set_optimized_code(fb_cell, Some(shared_opt));
+            jit_state_mut(context).baseline.record_t2_entry(false);
+            return runtime::execute_opt_frame(context, shared_opt);
+        }
+    }
     if (flags
         & (feedback_flags::T2_QUEUED | feedback_flags::T2_FAILED | feedback_flags::NO_SPECULATION))
         != 0
@@ -186,6 +196,32 @@ pub(crate) fn try_enter_t2(
     let opt_cell = compile_and_install_t2(context, fb_cell, base_code_cell)?;
     jit_state_mut(context).baseline.record_t2_entry(false);
     runtime::execute_opt_frame(context, opt_cell)
+}
+
+/// Returns a shareable whole-function `OptCode` anchored on `base_code_cell` if it is valid for
+/// another closure instance of the same `SharedFunctionInfo` in `cur_global`'s realm.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+pub(super) fn try_reuse_shared_opt_code(
+    base_code_cell: CellPtr,
+    cur_global: CellPtr,
+) -> Option<CellPtr> {
+    let opt_cell = CodeCell::opt_code(base_code_cell)?;
+    // SAFETY: `opt_cell` is strongly anchored in `CodeCell::opt_code`.
+    let shareable = unsafe {
+        let opt = OptCode::from_cell(opt_cell);
+        !opt.is_invalidated()
+            && opt.osr_pc.is_none()
+            && opt.direct_call_ok
+            && opt.global_env_len.is_none()
+            && boa_heap::cell_ptr_from_raw_value(opt.expected_fn.get()).is_none()
+            && (opt.fast.flags & code::OPT_FAST_OK) != 0
+            && (opt.fast.flags & code::OPT_FAST_PIN_FN) == 0
+            && opt.fast.realm_global.get().as_pointer_addr() == Some(cur_global.addr())
+            && ((opt.env_stack_idx.is_none() && !opt.uses_env_chain)
+                || (opt.fast.flags & code::OPT_FAST_TOP_CTX) != 0)
+    };
+    shareable.then_some(opt_cell)
 }
 
 /// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
@@ -281,9 +317,12 @@ pub(crate) fn try_enter_osr(
             && !opts.t2_sync
             && opts.background
             && bg::bg_jit_enabled();
+        let invocs = FeedbackVector::invocation_count(fb_cell);
+        let retry_after = FeedbackVector::t2_retry_after_invoc(fb_cell);
         if from_backedge
             && use_bg
             && FeedbackVector::profiler_ticks(fb_cell) >= 2048
+            && (retry_after == 0 || invocs >= retry_after)
             && FeedbackVector::optimized_code(fb_cell).is_none()
             && (flags
                 & (feedback_flags::T2_QUEUED

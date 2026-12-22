@@ -222,12 +222,18 @@ impl Trace for DbData {
 
 trait DbHandleExt {
     fn open_ptr(&self, cx: &mut Context) -> JsResult<*mut ffi::sqlite3>;
+    fn has_callbacks(&self) -> bool;
     fn push_callback(&self, cb: RegisteredFn);
 }
 
 impl DbHandleExt for DbHandle {
     fn open_ptr(&self, cx: &mut Context) -> JsResult<*mut ffi::sqlite3> {
         self.borrow().open_ptr(cx)
+    }
+
+    #[inline]
+    fn has_callbacks(&self) -> bool {
+        !self.borrow().callbacks.is_empty()
     }
 
     fn push_callback(&self, cb: RegisteredFn) {
@@ -436,11 +442,11 @@ pub(super) fn prepare_statement_object(
         b.sync_external_memory();
     }
 
-    let stmt_obj = JsObject::from_proto_and_data_in(None, StmtData::new(inner), cx.heap_mut());
-    let wrapper = object(cx);
-    wrapper.set_prototype_in(Some(stmt_proto), cx.heap_mut());
-    hidden(&wrapper, js_string!("__stmt"), stmt_obj, cx)?;
-    Ok(wrapper)
+    Ok(JsObject::from_proto_and_data_in(
+        stmt_proto,
+        StmtData::new(inner),
+        cx.heap_mut(),
+    ))
 }
 
 fn opt_bool(opts: &JsValue, key: &str, default: bool, cx: &mut Context) -> JsResult<bool> {

@@ -24,7 +24,16 @@ use super::writable_finish::{finish_maybe, need_finish};
 // ─── Small things ────────────────────────────────────────────────────────────────────────────
 
 pub(super) fn sget(state: &JsObject, key: &str, context: &mut Context) -> JsResult<JsValue> {
-    state.get(JsString::from(key), context)
+    let key = crate::native::intern_key(key);
+    if state.is_ordinary() {
+        let pkey = boa_engine::property::PropertyKey::String(key.clone());
+        if let Some(desc) = state.borrow().properties().get(&pkey)
+            && desc.is_data_descriptor()
+        {
+            return Ok(desc.value().cloned().unwrap_or_default());
+        }
+    }
+    state.get(key, context)
 }
 
 pub(super) fn flag(state: &JsObject, key: &str, context: &mut Context) -> JsResult<bool> {
@@ -46,18 +55,24 @@ pub(super) fn put(
     value: impl Into<JsValue>,
     context: &mut Context,
 ) -> JsResult<()> {
-    state.set(JsString::from(key), value, false, context)?;
+    state.set(crate::native::intern_key(key), value, false, context)?;
     Ok(())
 }
 
 /// A stream's `_readableState`, when it has one.
 pub(super) fn rstate(stream: &JsValue, context: &mut Context) -> JsResult<Option<JsObject>> {
-    Ok(get(stream, "_readableState", context)?.as_object())
+    let Some(obj) = stream.as_object() else {
+        return Ok(None);
+    };
+    Ok(sget(&obj, "_readableState", context)?.as_object())
 }
 
 /// A stream's `_writableState`, when it has one.
 pub(super) fn wstate(stream: &JsValue, context: &mut Context) -> JsResult<Option<JsObject>> {
-    Ok(get(stream, "_writableState", context)?.as_object())
+    let Some(obj) = stream.as_object() else {
+        return Ok(None);
+    };
+    Ok(sget(&obj, "_writableState", context)?.as_object())
 }
 
 pub(super) fn emit(stream: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -65,10 +80,17 @@ pub(super) fn emit(stream: &JsValue, args: &[JsValue], context: &mut Context) ->
 }
 
 pub(super) fn listener_count(stream: &JsValue, name: &str, context: &mut Context) -> JsResult<f64> {
-    if !get(stream, "listenerCount", context)?.is_callable() {
+    let lc = get(stream, "listenerCount", context)?;
+    if !lc.is_callable() {
         return Ok(0.);
     }
-    invoke(stream, "listenerCount", &[js_text(name)], context)?.to_number(context)
+    crate::call(
+        context,
+        &lc,
+        stream,
+        &[crate::native::intern_key(name).into()],
+    )?
+    .to_number(context)
 }
 
 /// `f` with `args` a tick from now, as Node's `process.nextTick`.
@@ -128,6 +150,27 @@ pub(super) fn nop() -> NativeFunctionPointer {
     |_, _, _| Ok(JsValue::undefined())
 }
 
+/// Realm-shared no-op callback reused by `Writable.write` when no callback is passed.
+pub(super) fn shared_nop(context: &mut Context) -> JsObject {
+    if let Some(cached) = crate::shared(context).stream_nop.borrow().clone() {
+        return cached;
+    }
+    let f = function(context, "nop", 0, nop());
+    *crate::shared(context).stream_nop.borrow_mut() = Some(f.clone());
+    f
+}
+
+/// Whether `value` is the realm-shared `nop` callback.
+pub(super) fn is_shared_nop(value: &JsValue, context: &Context) -> bool {
+    value.as_object().is_some_and(|obj| {
+        crate::shared(context)
+            .stream_nop
+            .borrow()
+            .as_ref()
+            .is_some_and(|nop_fn| JsObject::equals(&obj, nop_fn))
+    })
+}
+
 /// Whether `value` is a `Uint8Array` — a `Buffer` is one.
 pub(super) fn is_bytes(value: &JsValue) -> bool {
     value
@@ -140,11 +183,7 @@ pub(super) fn buffer_class(context: &mut Context) -> JsResult<JsValue> {
 }
 
 pub(super) fn is_buffer(value: &JsValue, context: &mut Context) -> JsResult<bool> {
-    if !is_bytes(value) {
-        return Ok(false);
-    }
-    let class = buffer_class(context)?;
-    value.instance_of(&class, context)
+    crate::buffer::is_buffer(value, context)
 }
 
 /// `Buffer.from(value, encoding)`.

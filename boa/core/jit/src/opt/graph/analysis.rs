@@ -26,7 +26,7 @@ pub(in crate::opt) fn compute_reg_liveness(
     compute_reg_liveness_with_for_of(decoded, all_leaders, reg_count, &ForOfPlan::default())
 }
 
-pub(super) fn compute_reg_liveness_with_for_of(
+pub(in crate::opt) fn compute_reg_liveness_with_for_of(
     decoded: &[DecodedInst],
     all_leaders: &[u32],
     reg_count: usize,

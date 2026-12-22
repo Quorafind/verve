@@ -73,11 +73,14 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ExtractError + '_ {
 /// Unpacks `tarball` into `dest` (which must not exist yet), answering the bytes written.
 pub fn extract(tarball: &[u8], dest: &Path) -> Result<u64, ExtractError> {
     std::fs::create_dir_all(dest).map_err(io(dest))?;
+    let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    created_dirs.insert(dest.to_path_buf());
     let mut archive = tar::Archive::new(GzDecoder::new(tarball));
     let entries = archive
         .entries()
         .map_err(|error| ExtractError::Corrupt(error.to_string()))?;
     let mut written = 0u64;
+    let mut bytes = Vec::new();
     for (count, entry) in entries.enumerate() {
         let mut entry = entry.map_err(|error| ExtractError::Corrupt(error.to_string()))?;
         let raw = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
@@ -95,7 +98,9 @@ pub fn extract(tarball: &[u8], dest: &Path) -> Result<u64, ExtractError> {
         let Some(relative) = relative else { continue };
         let path = dest.join(&relative);
         if kind.is_dir() {
-            std::fs::create_dir_all(&path).map_err(io(&path))?;
+            if created_dirs.insert(path.clone()) {
+                std::fs::create_dir_all(&path).map_err(io(&path))?;
+            }
             continue;
         }
         if !(kind.is_file() || kind == tar::EntryType::Continuous) {
@@ -110,13 +115,26 @@ pub fn extract(tarball: &[u8], dest: &Path) -> Result<u64, ExtractError> {
                 reason: format!("unpacks past {MAX_UNPACKED} bytes"),
             });
         }
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !created_dirs.contains(parent)
+        {
             std::fs::create_dir_all(parent).map_err(io(parent))?;
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if !created_dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
+                cur = dir.parent();
+            }
         }
-        if path.is_dir() {
+        if created_dirs.remove(&path) {
             std::fs::remove_dir_all(&path).map_err(io(&path))?;
         }
-        let mut bytes = Vec::with_capacity(size.min(64 * 1024 * 1024) as usize);
+        bytes.clear();
+        let reserve = size.min(64 * 1024 * 1024) as usize;
+        if bytes.capacity() < reserve {
+            bytes.reserve(reserve - bytes.len());
+        }
         entry
             .read_to_end(&mut bytes)
             .map_err(|error| ExtractError::Corrupt(error.to_string()))?;

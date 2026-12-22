@@ -73,7 +73,7 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !(self.frame.snap.invocation_count >= 64
+            if !((self.frame.snap.invocation_count >= 64 || self.frame.snap.profiler_ticks >= 2048)
                 && !self.in_osr_tail
                 && !self.in_inline_ctor())
             {
@@ -1173,7 +1173,7 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !(self.frame.snap.invocation_count >= 64
+            if !((self.frame.snap.invocation_count >= 64 || self.frame.snap.profiler_ticks >= 2048)
                 && !self.in_osr_tail
                 && !self.in_inline_ctor())
             {

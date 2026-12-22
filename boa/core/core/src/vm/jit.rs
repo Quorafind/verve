@@ -355,6 +355,8 @@ pub struct JitHooks {
     pub create_direct_callback: fn(JsObject) -> Option<Box<dyn DirectT2Callback>>,
     pub try_for_each_dense_t2:
         fn(&JsObject, u64, &JsObject, &JsValue, &mut Context) -> JsResult<u64>,
+    pub try_call_js_fast:
+        fn(&JsObject, &JsValue, &[JsValue], &mut Context) -> Option<JsResult<JsValue>>,
 }
 
 impl fmt::Debug for JitHooks {
@@ -413,6 +415,14 @@ pub const fn noop_hooks() -> JitHooks {
     ) -> JsResult<u64> {
         Ok(0)
     }
+    fn try_call_js_fast(
+        _: &JsObject,
+        _: &JsValue,
+        _: &[JsValue],
+        _: &mut Context,
+    ) -> Option<JsResult<JsValue>> {
+        None
+    }
     JitHooks {
         create_state,
         try_enter_t1,
@@ -420,6 +430,7 @@ pub const fn noop_hooks() -> JitHooks {
         clear_thread_caches,
         create_direct_callback,
         try_for_each_dense_t2,
+        try_call_js_fast,
     }
 }
 

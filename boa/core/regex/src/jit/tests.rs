@@ -800,3 +800,56 @@ mod a64_offline_tests {
         }
     }
 }
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn sse2_small_ascii_start_bitmap_parity() {
+    let live = Rc::new(LiveCode::unlimited());
+    let patterns = [
+        // 3-byte start set: `{ '*', '`', '[' }` (Markdown inline parser)
+        (
+            r"\*\*([^*]+)\*\*|\*([^*]+)\*|`([^`]+)`|\[\[([^\]|]+)(?:\|([^\]]+))?\]\]|\[([^\]]+)\]\(([^)]+)\)",
+            Flags::empty(),
+            " *orphan [bad [[Note-1|Alias]] **bold** `code()` [link](https://x.io) tail",
+        ),
+        // 2-byte start set: `{ 'a', 'b' }`
+        (r"alpha|beta", Flags::empty(), "a0 b1 alpha and beta end"),
+        // 2-byte ignore-case start set: `{ 'H', 'h' }`
+        (r"hello", Flags::IGNORE_CASE, "hx H0 HeLLo world"),
+        // 1-byte start set via single-char class `[#]`
+        (r"[#]\w+", Flags::empty(), "plain # #tag42 tail"),
+    ];
+    for (pat, flags, body) in patterns {
+        let re = CompiledRegex::compile(pat, flags).unwrap();
+        let jit = re
+            .compile_jit(&live)
+            .unwrap_or_else(|| panic!("expected JIT for /{pat}/"));
+        for pad in 0..48 {
+            let mut text = "p".repeat(pad);
+            text.push_str(body);
+            let u16_buf: Vec<u16> = text.encode_utf16().collect();
+            let mut pos = 0usize;
+            loop {
+                let vm_m = re.find_latin1(text.as_bytes(), pos);
+                let jit_l1 = jit.find_latin1(text.as_bytes(), pos);
+                let jit_u16 = jit.find_utf16(&u16_buf, pos);
+                assert_eq!(jit_l1, vm_m, "l1 mismatch pat={pat} pad={pad} pos={pos}");
+                assert_eq!(jit_u16, vm_m, "u16 mismatch pat={pat} pad={pad} pos={pos}");
+                match vm_m {
+                    Some(m) if m.range.1 > pos => pos = m.range.1,
+                    _ => break,
+                }
+            }
+        }
+        // Also verify no-match over long plain prose across alignments.
+        for len in 0..48 {
+            let plain = "plain text ".repeat(1 + len / 10);
+            let bytes = &plain.as_bytes()[..len.min(plain.len())];
+            assert_eq!(
+                jit.find_latin1(bytes, 0),
+                None,
+                "no-match pat={pat} len={len}"
+            );
+        }
+    }
+}

@@ -707,7 +707,7 @@ fn run_worker_thread(launch: Launch, inbox: Receiver<ToWorker>, out: Sender<From
             argv0: launch.argv0,
             exec_path: launch.exec_path,
             exec_argv: launch.exec_argv,
-            env: launch.env,
+            env: Some(launch.env),
             no_warnings: launch.no_warnings,
             electron: launch.electron,
             waker,

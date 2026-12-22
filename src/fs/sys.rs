@@ -65,6 +65,8 @@ pub(crate) fn may_write_all(
             return Err(io_error(view, context, error, syscall, path, None));
         }
     }
+    // Any disk mutation may create, edit, rename, or remove a `package.json`.
+    crate::shared(context).esm.clear_manifest_cache();
     Ok(())
 }
 

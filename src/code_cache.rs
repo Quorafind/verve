@@ -898,13 +898,16 @@ pub(crate) fn build_fingerprint() -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// 判断路径是否受保护；移动或删除目录树时，也保护其祖先路径。
-/// 常规未启用缓存且无继承保护规则的场景无需解析路径。
-pub(crate) fn protects(context: &Context, path: &Path, follow: bool, subtree: bool) -> bool {
-    let state = crate::shared(context);
-    let protection = state.code_cache_protection.borrow();
-    !protection.roots.is_empty()
-        && protection.protects(&crate::permission::real(path, follow), subtree)
+pub(crate) fn has_protection(context: &Context) -> bool {
+    let s = crate::shared(context);
+    let p = s.code_cache_protection.borrow();
+    !p.roots.is_empty()
+}
+
+pub(crate) fn protects_resolved(context: &Context, resolved: &Path, subtree: bool) -> bool {
+    let s = crate::shared(context);
+    let p = s.code_cache_protection.borrow();
+    !p.roots.is_empty() && p.protects(resolved, subtree)
 }
 
 /// Writes what the runtime's cache has to write: everything if `settled` (the process is

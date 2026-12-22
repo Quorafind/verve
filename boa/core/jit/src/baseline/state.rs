@@ -13,7 +13,7 @@ use boa_core::{
 use {
     crate::opt::{
         bg::BgOptState,
-        runtime::{ActiveT2Safepoint, T2ExecCtx},
+        runtime::{ActiveT2Safepoint, MAX_DEOPT_SLOTS, T2ExecCtx},
     },
     boa_core::heap::TracedValue,
     boa_core::vm::cache_ir::CacheIrStub,
@@ -33,6 +33,8 @@ pub(crate) struct BoaJitState {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) t2_rc_pin_pool: Vec<TracedValue>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) t2_shared_deopt_buf: Box<[u64; MAX_DEOPT_SLOTS]>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) bg_opt: BgOptState,
 }
 
@@ -47,6 +49,8 @@ impl BoaJitState {
             active_t2_execs: Vec::new(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_rc_pin_pool: Vec::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            t2_shared_deopt_buf: Box::new([0u64; MAX_DEOPT_SLOTS]),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             bg_opt: BgOptState::new(),
         }
@@ -177,6 +181,23 @@ fn try_for_each_dense_t2(
     }
 }
 
+fn try_call_js_fast(
+    callee: &JsObject,
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Option<JsResult<JsValue>> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        crate::opt::direct::try_call_js_fast(callee, this, args, context)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (callee, this, args, context);
+        None
+    }
+}
+
 /// Builds the concrete [`JitHooks`] table backed by the T1/T2 JIT implementation.
 #[must_use]
 pub(crate) const fn boa_jit_hooks() -> JitHooks {
@@ -187,5 +208,6 @@ pub(crate) const fn boa_jit_hooks() -> JitHooks {
         clear_thread_caches,
         create_direct_callback,
         try_for_each_dense_t2,
+        try_call_js_fast,
     }
 }

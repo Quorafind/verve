@@ -45,8 +45,12 @@ const INITIAL_SLACK_COUNT: u8 = 7;
 /// Maximum shared transition depth or property count before switching an object to dictionary mode.
 pub const TRANSITION_COUNT_MAX: u16 = 1024;
 pub const SHARED_PROPERTY_LIMIT: u32 = 1020;
-/// Maximum outgoing property branches from a single shared shape before switching to dictionary mode.
+/// Maximum outgoing property branches from a single non-empty shared shape before switching to
+/// dictionary mode.
 pub const MAX_SHAPE_BRANCHES: usize = 64;
+/// Maximum outgoing property branches from an empty root shape (`property_count == 0`, e.g.
+/// `Object.prototype` / `null`-proto roots shared by every distinct object layout in a realm).
+pub const MAX_ROOT_SHAPE_BRANCHES: usize = 1024;
 
 static NEXT_SHAPE_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -762,8 +766,12 @@ impl ShapeCell {
         } else {
             TransitionKey::ChangeAttributes(key.clone(), attributes)
         };
-        trans.lookup_property(&tkey).is_none()
-            && trans.live_property_branch_count() >= MAX_SHAPE_BRANCHES
+        let limit = if self.property_count.get() == 0 {
+            MAX_ROOT_SHAPE_BRANCHES
+        } else {
+            MAX_SHAPE_BRANCHES
+        };
+        trans.lookup_property(&tkey).is_none() && trans.live_property_branch_count(limit) >= limit
     }
 
     #[inline]

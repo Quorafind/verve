@@ -604,6 +604,46 @@ fn transform_write(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let r = rstate(this, context)?
         .ok_or_else(|| crate::native::type_error("not a transform stream"))?;
     let length = num(&r, "length", context)?;
+    let transform_fn = get(this, "_transform", context)?;
+    let is_pass_through = transform_fn.as_object().is_some_and(|obj| {
+        crate::shared(context)
+            .stream_pass_through_transform
+            .borrow()
+            .as_ref()
+            .is_some_and(|pt| JsObject::equals(&obj, pt))
+    });
+    if is_pass_through {
+        if !chunk.is_null_or_undefined() {
+            let push_fn = get(this, "push", context)?;
+            let is_default_push = push_fn.as_object().is_some_and(|obj| {
+                crate::shared(context)
+                    .stream_readable_push
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|rp| JsObject::equals(&obj, rp))
+            });
+            if is_default_push {
+                readable_add_chunk(this, chunk, JsValue::undefined(), false, context)?;
+            } else {
+                crate::call(context, &push_fn, this, &[chunk])?;
+            }
+        }
+        let Some(r) = rstate(this, context)? else {
+            return Ok(JsValue::undefined());
+        };
+        let w = wstate(this, context)?;
+        let w_ended = match &w {
+            Some(w) => flag(w, "ended", context)?,
+            None => false,
+        };
+        let r_len = num(&r, "length", context)?;
+        if w_ended || length == r_len || r_len < num(&r, "highWaterMark", context)? {
+            crate::call(context, &callback, &JsValue::undefined(), &[])?;
+        } else if let Some(target) = this.as_object() {
+            target.set(js_string!("__transformCallback"), callback, false, context)?;
+        }
+        return Ok(JsValue::undefined());
+    }
     let done = closure(
         context,
         "afterTransform",
@@ -638,7 +678,12 @@ fn transform_write(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
         },
         (HeapVal::from(this.clone()), HeapVal::from(callback), length),
     );
-    invoke(this, "_transform", &[chunk, encoding, done.into()], context)?;
+    crate::call(
+        context,
+        &transform_fn,
+        this,
+        &[chunk, encoding, done.into()],
+    )?;
     Ok(JsValue::undefined())
 }
 

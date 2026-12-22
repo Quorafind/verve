@@ -27,10 +27,9 @@ use super::for_of::ForOfPlan;
 use super::snapshot::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 use super::{OptCompileMeta, OptMetaFlags};
 
-use analysis::compute_reg_liveness_with_for_of;
 pub(in crate::opt) use analysis::{
-    compute_latin1_char_regs, compute_reg_liveness, find_owned_string_append_pcs, instr_reg_rw,
-    reg_bit,
+    compute_latin1_char_regs, compute_reg_liveness, compute_reg_liveness_with_for_of,
+    find_owned_string_append_pcs, instr_reg_rw, reg_bit,
 };
 pub(in crate::opt) use scan::{branch_target, is_supported_instr, scan_ctor_bytecode, scan_for_t2};
 
@@ -563,8 +562,9 @@ impl GraphCtx {
         env_param: ValueId,
         warm_for_cold_deopt: bool,
         live_in: FxHashMap<u32, u128>,
+        for_of: ForOfPlan,
     ) -> Self {
-        let slot_count = reg_count + 1;
+        let slot_count = state.len();
         let frame = LoweringFrame {
             reg_count,
             max_arg_count,
@@ -597,7 +597,7 @@ impl GraphCtx {
             ctor_store_slots: None,
             ctor_chain: None,
         };
-        Self::from_frame(b, frame, is_strict, true, ForOfPlan::default(), Vec::new())
+        Self::from_frame(b, frame, is_strict, true, for_of, Vec::new())
     }
 
     pub(super) fn slot_bits(&self, slot: IndexOperand) -> u8 {

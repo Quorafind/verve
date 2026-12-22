@@ -158,7 +158,9 @@ impl Runtime {
     /// open stay as they are. See [`vfs::Overlay`].
     pub fn set_vfs(&mut self, overlay: Option<std::sync::Arc<dyn vfs::Overlay>>) {
         let holds = overlay.is_some();
-        shared(&self.context).vfs.borrow_mut().overlay = overlay;
+        let state = shared(&self.context);
+        state.vfs.borrow_mut().overlay = overlay;
+        state.esm.clear_manifest_cache();
         // `process.noAsar` exists where there is something for it to put aside. Only a
         // `process` that cannot be changed refuses, and then the embedder still has
         // `set_no_asar`.
@@ -173,7 +175,9 @@ impl Runtime {
     /// realm that has an overlay): what is read from now on comes from the disk alone, whatever
     /// [`Runtime::set_vfs`] set.
     pub fn set_no_asar(&mut self, on: bool) {
-        shared(&self.context).vfs.borrow_mut().no_asar = on;
+        let state = shared(&self.context);
+        state.vfs.borrow_mut().no_asar = on;
+        state.esm.clear_manifest_cache();
     }
 
     /// Where a file only the virtual filesystem holds can be read by something that is not this

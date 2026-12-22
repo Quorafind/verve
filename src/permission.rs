@@ -174,10 +174,15 @@ fn below(grant: &Path, path: &Path) -> bool {
             return false;
         };
         let same = if cfg!(windows) {
-            part.as_os_str()
-                .to_string_lossy()
-                .to_lowercase()
-                .eq(&other.as_os_str().to_string_lossy().to_lowercase())
+            match (part.as_os_str().to_str(), other.as_os_str().to_str()) {
+                (Some(a), Some(b)) if a.is_ascii() && b.is_ascii() => a.eq_ignore_ascii_case(b),
+                (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+                _ => part
+                    .as_os_str()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .eq(&other.as_os_str().to_string_lossy().to_lowercase()),
+            }
         } else {
             part == other
         };
@@ -350,7 +355,14 @@ fn check(
     // The code cache's directory and secret are the runtime's: what JavaScript could write there
     // would run as the code of the modules it loads, whatever else it is granted.
     // 访问拒绝规则独立于普通授权，也不取决于当前执行环境是否启用缓存。
-    if crate::code_cache::protects(context, path, follow, subtree) {
+    let has_cc_protection = crate::code_cache::has_protection(context);
+    let grants = grants(context);
+    let need_grant_check = !((writing && grants.writes_all()) || (!writing && grants.reads_all()));
+    if !has_cc_protection && !need_grant_check {
+        return Ok(());
+    }
+    let resolved = real(path, follow);
+    if has_cc_protection && crate::code_cache::protects_resolved(context, &resolved, subtree) {
         let permission = if writing {
             "FileSystemWrite"
         } else {
@@ -359,11 +371,9 @@ fn check(
         let shown = unverbatim(lexical(&absolute(path)));
         return Err(denied(context, permission, &shown.to_string_lossy()));
     }
-    let grants = grants(context);
-    if (writing && grants.writes_all()) || (!writing && grants.reads_all()) {
+    if !need_grant_check {
         return Ok(());
     }
-    let resolved = real(path, follow);
     let allowed = if writing {
         grants.may_write(&resolved)
     } else {
@@ -408,9 +418,11 @@ pub(crate) fn worker(context: &mut Context) -> JsResult<()> {
     Err(denied(context, "WorkerThreads", ""))
 }
 
+type ManifestMap = std::collections::HashMap<PathBuf, Option<Rc<crate::package_json::Json>>>;
+
 thread_local! {
-    /// The grants of the realm resolving a module now; see [`Resolving`].
-    static RESOLVING: RefCell<Vec<Rc<Grants>>> = const { RefCell::new(Vec::new()) };
+    /// The grants and per-realm `package.json` cache of the realm resolving a module now; see [`Resolving`].
+    static RESOLVING: RefCell<Vec<(Rc<Grants>, Rc<RefCell<ManifestMap>>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Module resolution reads `package.json` files deep in code that has no realm to ask. While
@@ -425,7 +437,8 @@ pub(crate) struct Resolving;
 impl Resolving {
     pub(crate) fn enter(context: &Context) -> Self {
         let grants = grants(context);
-        RESOLVING.with(|stack| stack.borrow_mut().push(grants));
+        let manifests = crate::shared(context).esm.manifest_cache();
+        RESOLVING.with(|stack| stack.borrow_mut().push((grants, manifests)));
         Self
     }
 }
@@ -439,9 +452,15 @@ impl Drop for Resolving {
 /// Whether module resolution may read `path`, under the realm resolving now.
 pub(crate) fn resolution_may_read(path: &Path) -> bool {
     RESOLVING.with(|stack| match stack.borrow().last() {
-        Some(grants) if !grants.reads_all() => grants.may_read(&real(path, true)),
+        Some((grants, _)) if !grants.reads_all() => grants.may_read(&real(path, true)),
         _ => true,
     })
+}
+
+/// Runs `f` with the active realm's `package.json` manifest cache when inside a [`Resolving`] scope.
+pub(crate) fn with_manifest_cache<R>(f: impl FnOnce(&mut ManifestMap) -> R) -> Option<R> {
+    let cache = RESOLVING.with(|stack| stack.borrow().last().map(|(_, m)| Rc::clone(m)));
+    cache.map(|m| f(&mut m.borrow_mut()))
 }
 
 /// `process.permission`: `has(scope, reference)`, as Node answers it.

@@ -229,6 +229,7 @@ pub(crate) type AllocShape = (CellPtr, u16);
 pub(crate) struct OptSnapshot {
     pub(crate) deopt_count: u16,
     pub(crate) invocation_count: u32,
+    pub(crate) profiler_ticks: u16,
     pub(crate) fb_bits: Vec<u8>,
     pub(crate) ic_entries: Vec<IcPlan>,
     /// Unambiguous monomorphic named-load IC per `ic_index`, reused by unvisited cold sites.
@@ -324,6 +325,7 @@ impl OptSnapshot {
         let mut ic_entries = Vec::new();
         let mut call_entries = Vec::new();
         let invocation_count = fb_cell.map_or(0, FeedbackVector::invocation_count);
+        let profiler_ticks = fb_cell.map_or(0, FeedbackVector::profiler_ticks);
         if let Some(fb) = fb_cell {
             let slots = FeedbackVector::slots(fb);
             fb_bits.reserve(slots.len());
@@ -512,6 +514,7 @@ impl OptSnapshot {
         Self {
             deopt_count,
             invocation_count,
+            profiler_ticks,
             fb_bits,
             ic_entries,
             fallback_named_get_ic,

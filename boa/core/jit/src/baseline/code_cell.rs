@@ -44,6 +44,14 @@ impl CodeCell {
         }
     }
 
+    /// Returns the strongly anchored whole-function T2 `OptCode` cell, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn opt_code(code_cell: CellPtr) -> Option<CellPtr> {
+        // SAFETY: Caller passes a live `ManagedCell<CodeCell>`.
+        unsafe { Self::from_cell(code_cell) }.opt_code.get()
+    }
+
     /// Strongly anchors `opt_cell` to `code_cell` so moving GC preserves the T2 code while live.
     #[inline]
     pub(crate) fn set_opt_code(code_cell: CellPtr, opt_cell: Option<CellPtr>) {

@@ -35,6 +35,7 @@ mod writable;
 mod writable_finish;
 
 pub(crate) use file::{create_read_stream, create_write_stream};
+pub(crate) use writable::PassThroughFastIc;
 
 use classes::{
     COMMON_ACCESSORS, READABLE_ACCESSORS, READABLE_METHODS, STREAM_METHODS, TRANSFORM_METHODS,
@@ -158,6 +159,12 @@ pub(crate) fn stream_module(context: &mut Context, _: &str) -> JsResult<JsValue>
         },
     )?;
     crate::native::exports(context, &readable_prototype, READABLE_METHODS)?;
+    if let Some(push_fn) = readable_prototype
+        .get(js_string!("push"), context)?
+        .as_object()
+    {
+        *crate::shared(context).stream_readable_push.borrow_mut() = Some(push_fn);
+    }
     crate::native::accessors(context, &readable_prototype, COMMON_ACCESSORS)?;
     let iterator = function(context, "[Symbol.asyncIterator]", 0, async_iterator);
     hidden(
@@ -283,6 +290,12 @@ pub(crate) fn stream_module(context: &mut Context, _: &str) -> JsResult<JsValue>
             &[JsValue::null(), arg(args, 0)],
         )
     });
+    *crate::shared(context)
+        .stream_pass_through_proto
+        .borrow_mut() = Some(pass_through_prototype.clone());
+    *crate::shared(context)
+        .stream_pass_through_transform
+        .borrow_mut() = Some(pass.clone());
     pass_through_prototype.set(js_string!("_transform"), pass, false, context)?;
 
     web::install(context, &readable, &writable, &duplex)?;

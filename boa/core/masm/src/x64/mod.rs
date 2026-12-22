@@ -431,6 +431,16 @@ impl Assembler<X64> {
         emit_sse_rm(self, 0xF3, &[0x0F, 0x6F], false, dst.code(), src);
     }
 
+    /// Emits `movdqa dst, src` (128-bit XMM register-to-register move).
+    pub fn movdqa_rr(&mut self, dst: Xmm, src: Xmm) {
+        emit_sse_rr(self, 0x66, &[0x0F, 0x6F], false, dst.code(), src.code());
+    }
+
+    /// Emits `por dst, src` (bitwise OR of 128-bit XMM registers).
+    pub fn por(&mut self, dst: Xmm, src: Xmm) {
+        emit_sse_rr(self, 0x66, &[0x0F, 0xEB], false, dst.code(), src.code());
+    }
+
     /// Emits `pcmpeqb dst, src` (compare packed bytes for equality, setting matching lanes to `0xFF`).
     pub fn pcmpeqb(&mut self, dst: Xmm, src: Xmm) {
         emit_sse_rr(self, 0x66, &[0x0F, 0x74], false, dst.code(), src.code());

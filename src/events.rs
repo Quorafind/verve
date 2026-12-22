@@ -17,6 +17,7 @@ use boa_engine::{
     native_function::NativeFunctionPointer,
     object::builtins::{JsArray, JsPromise},
     property::PropertyKey,
+    string::JsStrVariant,
 };
 
 use crate::native::{
@@ -76,17 +77,60 @@ fn count_of(target: &JsObject, context: &mut Context) -> JsResult<f64> {
     })
 }
 
+/// Fast conversion of an event name into a [`PropertyKey`], skipping array-index parsing for
+/// ordinary non-digit Latin-1 event names (`"data"`, `"tick"`, `"end"`, ...).
+#[inline]
+fn event_property_key(name: &JsValue, context: &mut Context) -> JsResult<PropertyKey> {
+    if let Some(s) = name.as_string() {
+        if let JsStrVariant::Latin1(bytes) = s.as_str().variant()
+            && bytes.first().is_none_or(|b| !b.is_ascii_digit())
+        {
+            return Ok(PropertyKey::String(s));
+        }
+        return name.to_property_key(context);
+    }
+    if let Some(sym) = name.as_symbol() {
+        return Ok(PropertyKey::Symbol(sym));
+    }
+    name.to_property_key(context)
+}
+
+/// Fast own-data property read on an ordinary object, falling back to full `[[Get]]` if absent or
+/// an accessor / proxy.
+#[inline]
+fn fast_own_data_prop(
+    obj: &JsObject,
+    key: &PropertyKey,
+    null_proto: bool,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if obj.is_ordinary() {
+        let found = obj.borrow().properties().get(key);
+        match found {
+            Some(desc) if desc.is_data_descriptor() => {
+                return Ok(desc.value().cloned().unwrap_or_default());
+            }
+            None if null_proto && obj.prototype().is_none() => {
+                return Ok(JsValue::undefined());
+            }
+            _ => {}
+        }
+    }
+    obj.get(key.clone(), context)
+}
+
 /// What is kept for `name`: nothing, one listener, or an array of them.
 fn kept(target: &JsValue, name: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let Some(target) = target.as_object() else {
         return Ok(JsValue::undefined());
     };
-    let events = target.get(js_string!("_events"), context)?;
+    let events_key = PropertyKey::String(js_string!("_events"));
+    let events = fast_own_data_prop(&target, &events_key, false, context)?;
     let Some(events) = events.as_object() else {
         return Ok(JsValue::undefined());
     };
-    let key = name.to_property_key(context)?;
-    events.get(key, context)
+    let key = event_property_key(name, context)?;
+    fast_own_data_prop(&events, &key, true, context)
 }
 
 /// The listeners of `name`, as they are kept (once-wrappers and all).
@@ -451,6 +495,83 @@ pub fn emit_event(
     emit(target, &all, context)
 }
 
+/// Fast lookup of `_events[key]` directly from an already-fetched `_events` object.
+#[inline]
+pub(crate) fn kept_event_from_events_obj(
+    events_obj: &JsObject,
+    key: &PropertyKey,
+) -> Option<JsValue> {
+    if !events_obj.is_ordinary() || events_obj.prototype().is_some() {
+        return None;
+    }
+    let guard = events_obj.borrow();
+    match guard.properties().get(key) {
+        Some(desc) if desc.is_data_descriptor() => Some(desc.value().cloned().unwrap_or_default()),
+        None => Some(JsValue::undefined()),
+        _ => None,
+    }
+}
+
+/// Invokes a single listener or listener array snapshot from `_events[name]` in registration order.
+pub(crate) fn invoke_listeners(
+    this: &JsValue,
+    handler: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<()> {
+    if let Some(callable) = handler.as_callable() {
+        callable.call(this, args, context)?;
+        return Ok(());
+    }
+    // Zero-allocation stack snapshot for the common packed-Array case (up to 8 listeners).
+    if let Some(arr) = handler.as_object()
+        && arr.is_array()
+    {
+        const STACK_CAP: usize = 8;
+        let mut stack_buf: [JsValue; STACK_CAP] = Default::default();
+        let stack_len = {
+            let len = arr.array_length() as usize;
+            let guard = arr.borrow();
+            let props = guard.properties();
+            if len <= STACK_CAP
+                && props.elements_kind().is_packed()
+                && let Some(elems) = props.dense_elements()
+            {
+                let mut ok = true;
+                for (i, slot) in stack_buf.iter_mut().take(len).enumerate() {
+                    if let Some(v) = elems.get_js_value(i as u32) {
+                        *slot = v;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok.then_some(len)
+            } else {
+                None
+            }
+        };
+        if let Some(len) = stack_len {
+            for listener in &stack_buf[..len] {
+                if let Some(callable) = listener.as_callable() {
+                    callable.call(this, args, context)?;
+                } else {
+                    crate::call(context, listener, this, args)?;
+                }
+            }
+            return Ok(());
+        }
+    }
+    for listener in list_of(handler, context)? {
+        if let Some(callable) = listener.as_callable() {
+            callable.call(this, args, context)?;
+        } else {
+            crate::call(context, &listener, this, args)?;
+        }
+    }
+    Ok(())
+}
+
 /// `emit`: every listener of `name`, in order, on a copy of the list — one added or removed
 /// while they are heard changes the next `emit`, not this one. An `error` nobody hears is
 /// thrown.
@@ -459,12 +580,13 @@ fn emit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     let rest = &args[1.min(args.len())..];
     let is_error = name
         .as_string()
-        .is_some_and(|n| n.to_std_string_escaped() == "error");
+        .is_some_and(|n| matches!(n.as_str().variant(), JsStrVariant::Latin1(b"error")));
     if is_error {
         let monitor = emitter_class(context)?.get(js_string!("errorMonitor"), context)?;
         if !kept(this, &monitor, context)?.is_undefined() {
-            let mut monitored = vec![monitor];
-            monitored.extend(rest.iter().cloned());
+            let mut monitored = Vec::with_capacity(1 + rest.len());
+            monitored.push(monitor);
+            monitored.extend_from_slice(rest);
             emit(this, &monitored, context)?;
         }
     }
@@ -475,13 +597,7 @@ fn emit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
         }
         return Ok(false.into());
     }
-    if handler.is_callable() {
-        crate::call(context, &handler, this, rest)?;
-    } else {
-        for listener in list_of(&handler, context)? {
-            crate::call(context, &listener, this, rest)?;
-        }
-    }
+    invoke_listeners(this, &handler, rest, context)?;
     Ok(true.into())
 }
 
@@ -549,11 +665,23 @@ const EMITTER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(array(cx, list))
     }),
     ("listenerCount", 2, |this, args, cx| {
-        let list = raw_listeners(this, &arg(args, 0), cx)?;
         let listener = arg(args, 1);
         if listener.is_null_or_undefined() {
-            return Ok(list.len().into());
+            let handler = kept(this, &arg(args, 0), cx)?;
+            if handler.is_undefined() {
+                return Ok(0.into());
+            }
+            if handler.is_callable() {
+                return Ok(1.into());
+            }
+            if let Some(arr) = handler.as_object()
+                && arr.is_array()
+            {
+                return Ok(arr.array_length().into());
+            }
+            return Ok(list_of(&handler, cx)?.len().into());
         }
+        let list = raw_listeners(this, &arg(args, 0), cx)?;
         let count = list
             .iter()
             .filter(|l| is_listener_of(l, &listener, cx))

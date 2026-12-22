@@ -16,6 +16,7 @@
 //! `exit` — see [`Profile`].
 
 mod env;
+mod stdio;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ use boa_engine::{
 
 pub(crate) use self::env::env_object;
 use self::env::install_lazy_env;
+use self::stdio::install_lazy_stdio;
 
 use crate::native::{
     arg, arg_text, array, coded_error, exports, function, invoke, js_text, object, text_of,
@@ -779,7 +781,9 @@ pub(crate) fn expose_no_asar(context: &mut Context) -> JsResult<()> {
             "noAsar",
             |_, _, cx| Ok(crate::shared(cx).vfs.borrow().no_asar.into()),
             Some(|_, args, cx| {
-                crate::shared(cx).vfs.borrow_mut().no_asar = arg(args, 0).to_boolean();
+                let state = crate::shared(cx);
+                state.vfs.borrow_mut().no_asar = arg(args, 0).to_boolean();
+                state.esm.clear_manifest_cache();
                 Ok(JsValue::undefined())
             }),
         )],
@@ -826,8 +830,8 @@ pub(crate) struct Setup {
     pub exec_path: String,
     /// `process.execArgv`.
     pub exec_argv: Vec<String>,
-    /// The environment `process.env` starts as.
-    pub env: Vec<(String, String)>,
+    /// The environment `process.env` starts as, or `None` to keep `install_lazy_env`.
+    pub env: Option<Vec<(String, String)>>,
     /// Whether `process.emitWarning` stays quiet (`--no-warnings`).
     pub no_warnings: bool,
     /// Whether Electron's versions stay on `process.versions`: an Electron run as Node.
@@ -905,84 +909,17 @@ pub(crate) fn become_process(context: &mut Context, setup: Setup) -> JsResult<()
     };
     *crate::shared(context).process.borrow_mut() = info.clone();
     apply(context, &process, &info)?;
-    let env = env_object(context, &setup.env)?;
-    process.set(js_string!("env"), env, false, context)?;
+    if let Some(vars) = &setup.env {
+        let env = env_object(context, vars)?;
+        process.set(js_string!("env"), env, false, context)?;
+    }
     if let Some(versions) = process.get(js_string!("versions"), context)?.as_object() {
         let verve = js_text(env!("CARGO_PKG_VERSION"));
         versions.set(js_string!("verve"), verve, false, context)?;
     }
     crate::report::update_process_info(info.electron_fields, true);
 
-    let readable = class_of(context, "stream", "Readable")?;
-    let options = object(context);
-    options.set(js_string!("highWaterMark"), 65536, false, context)?;
-    let stdin = readable.construct(&[options.into()], None, context)?;
-    std_properties(context, &stdin, 0)?;
-    let read = function(context, "_read", 1, |_, _, cx| {
-        start_stdin(cx);
-        Ok(JsValue::undefined())
-    });
-    stdin.set(js_string!("_read"), read, false, context)?;
-    exports(
-        context,
-        &stdin,
-        &[
-            ("setRawMode", 1, |this, _, _| Ok(this.clone())),
-            ("ref", 0, |this, _, cx| {
-                if let Some(stream) = this.as_object() {
-                    crate::native::hidden(&stream, js_string!("__unref"), false, cx)?;
-                }
-                Ok(this.clone())
-            }),
-            ("unref", 0, |this, _, cx| {
-                if let Some(stream) = this.as_object() {
-                    crate::native::hidden(&stream, js_string!("__unref"), true, cx)?;
-                }
-                Ok(this.clone())
-            }),
-        ],
-    )?;
-    process.set(js_string!("stdin"), stdin.clone(), false, context)?;
-    profile.stdin.borrow_mut().stream = Some(stdin);
-
-    let writable = class_of(context, "stream", "Writable")?;
-    for (name, fd) in [("stdout", 1), ("stderr", 2)] {
-        let stream = writable.construct(&[], None, context)?;
-        std_properties(context, &stream, fd)?;
-        let write = function(context, "_write", 3, |this, args, cx| {
-            let fd = crate::native::get(this, "fd", cx)?.as_number() == Some(2.);
-            let chunk = arg(args, 0);
-            let bytes = match crate::encoding::bytes_of(&chunk, cx)? {
-                Some(bytes) => bytes,
-                None => text_of(&chunk, cx)?.into_bytes(),
-            };
-            let outcome = match write_fd(if fd { 2 } else { 1 }, &bytes) {
-                Ok(()) => Vec::new(),
-                Err(error) => {
-                    let code = if error.kind() == std::io::ErrorKind::BrokenPipe {
-                        "EPIPE"
-                    } else {
-                        "EIO"
-                    };
-                    vec![coded_error(cx, &format!("write {code}"), code).into_opaque(cx)?]
-                }
-            };
-            crate::call(cx, &arg(args, 2), &JsValue::undefined(), &outcome)
-        });
-        stream.set(js_string!("_write"), write, false, context)?;
-        exports(
-            context,
-            &stream,
-            &[
-                ("getColorDepth", 0, |_, _, _| Ok(1.into())),
-                ("hasColors", 0, |_, _, _| Ok(false.into())),
-                ("getWindowSize", 0, |_, _, cx| {
-                    Ok(array(cx, vec![80.into(), 24.into()]))
-                }),
-            ],
-        )?;
-        process.set(JsString::from(name), stream, false, context)?;
-    }
+    install_lazy_stdio(context, &process)?;
 
     // Node's own timers: the global `setTimeout` answers a `Timeout`, which `unref()` lets a
     // process end without.
@@ -1000,64 +937,6 @@ pub(crate) fn become_process(context: &mut Context, setup: Setup) -> JsResult<()
     }
     *crate::shared(context).profile.borrow_mut() = Some(profile);
     Ok(())
-}
-
-/// What a standard stream says about itself.
-fn std_properties(context: &mut Context, stream: &JsObject, fd: i32) -> JsResult<()> {
-    use std::io::IsTerminal;
-    let tty = match fd {
-        0 => std::io::stdin().is_terminal(),
-        1 => std::io::stdout().is_terminal(),
-        _ => std::io::stderr().is_terminal(),
-    };
-    crate::native::hidden(stream, js_string!("fd"), fd, context)?;
-    crate::native::hidden(stream, js_string!("_isStdio"), true, context)?;
-    stream.set(js_string!("isTTY"), tty, false, context)?;
-    if tty && fd != 0 {
-        stream.set(js_string!("columns"), 80, false, context)?;
-        stream.set(js_string!("rows"), 24, false, context)?;
-    }
-    Ok(())
-}
-
-/// Starts reading the process's input on a thread of its own, the first time it is asked for.
-fn start_stdin(context: &mut Context) {
-    let Some(profile) = profile(context) else {
-        return;
-    };
-    let mut stdin = profile.stdin.borrow_mut();
-    if stdin.chunks.is_some() || stdin.ended {
-        return;
-    }
-    let (sender, chunks) = std::sync::mpsc::channel();
-    let waker = profile.waker.clone();
-    let started = std::thread::Builder::new()
-        .name("verve-stdin".into())
-        .spawn(move || {
-            use std::io::Read;
-            let mut input = std::io::stdin().lock();
-            let mut buffer = vec![0u8; 65536];
-            loop {
-                let read = match input.read(&mut buffer) {
-                    Ok(0) => None,
-                    Ok(n) => Some(buffer[..n].to_vec()),
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => None,
-                };
-                let done = read.is_none();
-                if sender.send(read).is_err() {
-                    break;
-                }
-                waker();
-                if done {
-                    break;
-                }
-            }
-        });
-    match started {
-        Ok(_) => stdin.chunks = Some(chunks),
-        Err(_) => stdin.ended = true,
-    }
 }
 
 /// What the process's input brought since the last look, pushed into `process.stdin`.

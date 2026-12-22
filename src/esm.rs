@@ -153,6 +153,9 @@ pub(crate) struct Loader {
     /// graph that fails to link leaves the wrapper behind — and a file written since must not
     /// run from it.
     cjs_wrappers: RefCell<HashMap<PathBuf, (u64, Script)>>,
+    /// Per-realm parsed `package.json` cache keyed by directory path (`None` = absent or
+    /// unreadable under current grants). Cleared on permission, VFS, or `fs` write mutations.
+    manifests: Rc<RefCell<HashMap<PathBuf, Option<Rc<crate::package_json::Json>>>>>,
     /// Where the host's own addresses (`app://`, `https://`) get their source, when it set one.
     source_hook: RefCell<Option<crate::ModuleSource>>,
     /// Async host fetcher for hosted dynamic `import()` targets missing from `source_hook`.
@@ -206,6 +209,19 @@ fn in_world(context: &Context, url: &str) -> String {
 const WORLD_KEY: char = '\u{1f}';
 
 impl Loader {
+    pub(crate) fn manifest_cache(
+        &self,
+    ) -> Rc<RefCell<HashMap<PathBuf, Option<Rc<crate::package_json::Json>>>>> {
+        Rc::clone(&self.manifests)
+    }
+
+    pub(crate) fn clear_manifest_cache(&self) {
+        let mut cache = self.manifests.borrow_mut();
+        if !cache.is_empty() {
+            cache.clear();
+        }
+    }
+
     pub(crate) fn is_requiring(&self) -> bool {
         !self.requiring.borrow().is_empty()
     }

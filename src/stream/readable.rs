@@ -5,7 +5,7 @@ use boa_engine::{
     Context, JsObject, JsResult, JsString, JsValue, js_string, object::builtins::JsArray,
 };
 
-use crate::native::{arg, array, get, invoke, js_text, list_of, object, text_of};
+use crate::native::{arg, array, get, invoke, js_text, list_of, text_of};
 
 use super::common::{
     buffer_class, call_method, chunk_length, class_prototype, construct_later, emit,
@@ -19,10 +19,9 @@ use super::compose::add_abort_signal;
 
 /// A readable side's state, Node's `ReadableState`.
 fn readable_state(options: &JsValue, is_duplex: bool, context: &mut Context) -> JsResult<JsObject> {
-    let state = object(context);
-    if let Ok(prototype) = state_prototype(context, "ReadableState") {
-        state.set_prototype_in(Some(prototype), context.heap_mut());
-    }
+    let proto = state_prototype(context, "ReadableState")
+        .unwrap_or_else(|_| context.intrinsics().constructors().object().prototype());
+    let state = crate::native::object_with_proto(context, proto);
     let object_mode = get(options, "objectMode", context)?.to_boolean()
         || (is_duplex && get(options, "readableObjectMode", context)?.to_boolean());
     let hwm = high_water_mark(

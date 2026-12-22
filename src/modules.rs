@@ -237,12 +237,8 @@ fn as_file_or_folder(view: &View, base: &Path) -> Option<PathBuf> {
         }
     }
     if sys::is_dir(view, base) {
-        let manifest = base.join("package.json");
-        if crate::permission::resolution_may_read(&manifest)
-            && let Ok(text) = sys::read_to_string(view, &manifest)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-        {
-            let main = json.get("main").and_then(|m| m.as_str());
+        if let Ok(Some(json)) = crate::esm_resolve::manifest(view, base) {
+            let main = json.get("main").and_then(crate::esm_resolve::Value::as_str);
             if let Some(main) = main {
                 // `main` is written as the package's author wrote it: `./main.js`, `lib/x.js`.
                 let target = clean(&base.join(main));

@@ -25,18 +25,60 @@ use self::decoding::{construct_decoder, decoder_methods};
 
 // ─── Base64 and the rest ────────────────────────────────────────────────────────────────────
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Writes `bytes` as lowercase hexadecimal ASCII bytes into a freshly allocated buffer.
 pub(crate) fn hex_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX_DIGITS[(byte >> 4) as usize]);
-        out.push(HEX_DIGITS[(byte & 0x0f) as usize]);
+    let mut out = vec![0u8; bytes.len() * 2];
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: `ssse3` feature verified above; slices have exact matching bounds.
+        i = unsafe { hex_encode_ssse3(bytes, &mut out) };
+    }
+    for (pair, &byte) in out[i * 2..].chunks_exact_mut(2).zip(&bytes[i..]) {
+        pair[0] = HEX_DIGITS[(byte >> 4) as usize];
+        pair[1] = HEX_DIGITS[(byte & 0x0f) as usize];
     }
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn hex_encode_ssse3(src: &[u8], dst: &mut [u8]) -> usize {
+    use std::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_srli_epi16, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+    let lut = _mm_setr_epi8(
+        b'0' as i8, b'1' as i8, b'2' as i8, b'3' as i8, b'4' as i8, b'5' as i8, b'6' as i8,
+        b'7' as i8, b'8' as i8, b'9' as i8, b'a' as i8, b'b' as i8, b'c' as i8, b'd' as i8,
+        b'e' as i8, b'f' as i8,
+    );
+    let mask = _mm_set1_epi8(0x0f);
+    let mut i = 0usize;
+    let len = src.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= src.len()` and `(i + 16) * 2 <= dst.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            let lo = _mm_and_si128(v, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+            let lo_hex = _mm_shuffle_epi8(lut, lo);
+            let hi_hex = _mm_shuffle_epi8(lut, hi);
+            let out0 = _mm_unpacklo_epi8(hi_hex, lo_hex);
+            let out1 = _mm_unpackhi_epi8(hi_hex, lo_hex);
+            _mm_storeu_si128(dst_ptr.add(i * 2).cast::<__m128i>(), out0);
+            _mm_storeu_si128(dst_ptr.add(i * 2 + 16).cast::<__m128i>(), out1);
+        }
+        i += 16;
+    }
+    i
 }
 
 /// `bytes` as lowercase hexadecimal: the digests and names that are written in hex.
@@ -44,28 +86,206 @@ pub fn hex(bytes: &[u8]) -> String {
     String::from_utf8(hex_bytes(bytes)).unwrap_or_default()
 }
 
-/// Base64 as `btoa` and Node write it; `url` for the URL-safe alphabet without padding.
-pub fn base64(data: &[u8], url: bool) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - i * 8)));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                let c = B64[((n >> (18 - i * 6)) & 63) as usize];
-                out.push(match (url, c) {
-                    (true, b'+') => '-',
-                    (true, b'/') => '_',
-                    _ => c as char,
-                });
-            } else if !url {
-                out.push('=');
+/// Base64 ASCII bytes as `btoa` and Node write them; `url` for the URL-safe alphabet without
+/// padding.
+pub(crate) fn base64_bytes(data: &[u8], url: bool) -> Vec<u8> {
+    let table = if url { B64_URL } else { B64_STD };
+    let full = data.len() / 3;
+    let rem = data.len() % 3;
+    let out_len = full * 4
+        + match rem {
+            0 => 0,
+            1 => {
+                if url {
+                    2
+                } else {
+                    4
+                }
+            }
+            _ => {
+                if url {
+                    3
+                } else {
+                    4
+                }
+            }
+        };
+    let mut out = vec![0u8; out_len];
+    let mut i = 0usize;
+    let mut o = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: `ssse3` feature verified above; output has exact capacity for `data`.
+        let (consumed, written) = unsafe { base64_encode_ssse3(data, &mut out, url) };
+        i = consumed;
+        o = written;
+    }
+    let in_chunks = data[i..].chunks_exact(3);
+    let tail = in_chunks.remainder();
+    let rem_full = (data.len() - i) / 3;
+    let (head_out, tail_out) = out[o..].split_at_mut(rem_full * 4);
+    for (dst, src) in head_out.chunks_exact_mut(4).zip(in_chunks) {
+        let n = (u32::from(src[0]) << 16) | (u32::from(src[1]) << 8) | u32::from(src[2]);
+        dst[0] = table[((n >> 18) & 63) as usize];
+        dst[1] = table[((n >> 12) & 63) as usize];
+        dst[2] = table[((n >> 6) & 63) as usize];
+        dst[3] = table[(n & 63) as usize];
+    }
+    match tail {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            tail_out[0] = table[((n >> 18) & 63) as usize];
+            tail_out[1] = table[((n >> 12) & 63) as usize];
+            if !url {
+                tail_out[2] = b'=';
+                tail_out[3] = b'=';
             }
         }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            tail_out[0] = table[((n >> 18) & 63) as usize];
+            tail_out[1] = table[((n >> 12) & 63) as usize];
+            tail_out[2] = table[((n >> 6) & 63) as usize];
+            if !url {
+                tail_out[3] = b'=';
+            }
+        }
+        _ => {}
     }
     out
+}
+
+/// Vectorized SSSE3 Base64 encoder (Muła–Lemire algorithm, 12B -> 16B per iteration).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn base64_encode_ssse3(src: &[u8], dst: &mut [u8], url: bool) -> (usize, usize) {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_mulhi_epu16,
+        _mm_mullo_epi16, _mm_or_si128, _mm_set1_epi8, _mm_set1_epi32, _mm_setr_epi8,
+        _mm_shuffle_epi8, _mm_storeu_si128, _mm_subs_epu8,
+    };
+    let shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+    let mask0 = _mm_set1_epi32(0x0fc0_fc00_u32 as i32);
+    let mul0 = _mm_set1_epi32(0x0400_0040_u32 as i32);
+    let mask1 = _mm_set1_epi32(0x003f_03f0_u32 as i32);
+    let mul1 = _mm_set1_epi32(0x0100_0010_u32 as i32);
+    let v51 = _mm_set1_epi8(51);
+    let v26 = _mm_set1_epi8(26);
+    let v13 = _mm_set1_epi8(13);
+    let lut = if url {
+        _mm_setr_epi8(
+            71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 65, 0, 0,
+        )
+    } else {
+        _mm_setr_epi8(
+            71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0,
+        )
+    };
+    let mut i = 0usize;
+    let mut o = 0usize;
+    let src_len = src.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    // Require 16 readable bytes in `src` so `_mm_loadu_si128` never over-reads past `src`.
+    while i + 16 <= src_len {
+        // SAFETY: `i + 16 <= src.len()` and `o + 16 <= dst.len()`.
+        unsafe {
+            let input = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            let v = _mm_shuffle_epi8(input, shuf);
+            let t0 = _mm_and_si128(v, mask0);
+            let t1 = _mm_mulhi_epu16(t0, mul0);
+            let t2 = _mm_and_si128(v, mask1);
+            let t3 = _mm_mullo_epi16(t2, mul1);
+            let indices = _mm_or_si128(t1, t3);
+            let hi = _mm_subs_epu8(indices, v51);
+            let less = _mm_cmpgt_epi8(v26, indices);
+            let lut_idx = _mm_or_si128(hi, _mm_and_si128(less, v13));
+            let ascii = _mm_add_epi8(indices, _mm_shuffle_epi8(lut, lut_idx));
+            _mm_storeu_si128(dst_ptr.add(o).cast::<__m128i>(), ascii);
+        }
+        i += 12;
+        o += 16;
+    }
+    (i, o)
+}
+
+/// Vectorized SSSE3 Base64 decoder for both standard (`+/`) and URL-safe (`-_`) alphabets.
+/// Decodes contiguous valid 16-byte chunks into 12-byte outputs directly into `dst`, stopping at
+/// the first chunk containing whitespace, padding `=`, or any non-base64 byte so the caller's
+/// lenient scalar loop handles it identically to Node.js.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+pub(crate) unsafe fn base64_decode_ssse3(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_madd_epi16,
+        _mm_maddubs_epi16, _mm_movemask_epi8, _mm_set1_epi8, _mm_set1_epi32, _mm_setr_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi32, _mm_storeu_si128,
+    };
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let zero = _mm_setzero_si128();
+    // Bitmask validation across all 66 valid chars (`A-Z`, `a-z`, `0-9`, `+`, `-`, `/`, `_`).
+    let lo_lut = _mm_setr_epi8(
+        0x28, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x30, 0x11, 0x10, 0x12, 0x10,
+        0x54,
+    );
+    let hi_lut = _mm_setr_epi8(
+        0x00, 0x00, 0x07, 0x08, 0x10, 0x60, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    );
+    let shift_hi_lut = _mm_setr_epi8(0, 0, 16, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0);
+    let c_plus = _mm_set1_epi8(b'+' as i8);
+    let c_minus = _mm_set1_epi8(b'-' as i8);
+    let c_under = _mm_set1_epi8(b'_' as i8);
+    let v3 = _mm_set1_epi8(3);
+    let v1 = _mm_set1_epi8(1);
+    let v33 = _mm_set1_epi8(33);
+    let merge0 = _mm_set1_epi32(0x0140_0140);
+    let merge1 = _mm_set1_epi32(0x0001_1000);
+    let pack_shuf = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+
+    let mut i = 0usize;
+    let mut o = 0usize;
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    // Require `o + 16 <= dst_len` so `_mm_storeu_si128` never writes past `dst`.
+    while i + 16 <= src_len && o + 16 <= dst_len {
+        // SAFETY: Bounds verified by loop condition above.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            if _mm_movemask_epi8(v) != 0 {
+                break;
+            }
+            let lo = _mm_and_si128(v, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi32(v, 4), mask_0f);
+            let ok = _mm_and_si128(_mm_shuffle_epi8(lo_lut, lo), _mm_shuffle_epi8(hi_lut, hi));
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(ok, zero)) != 0 {
+                break;
+            }
+            let base_shift = _mm_shuffle_epi8(shift_hi_lut, hi);
+            let adj_plus = _mm_and_si128(_mm_cmpeq_epi8(v, c_plus), v3);
+            let adj_minus = _mm_and_si128(_mm_cmpeq_epi8(v, c_minus), v1);
+            let adj_under = _mm_and_si128(_mm_cmpeq_epi8(v, c_under), v33);
+            let shift = _mm_add_epi8(
+                _mm_add_epi8(base_shift, adj_plus),
+                _mm_add_epi8(adj_minus, adj_under),
+            );
+            let vals = _mm_add_epi8(v, shift);
+            let m0 = _mm_maddubs_epi16(vals, merge0);
+            let m1 = _mm_madd_epi16(m0, merge1);
+            let packed = _mm_shuffle_epi8(m1, pack_shuf);
+            _mm_storeu_si128(dst_ptr.add(o).cast::<__m128i>(), packed);
+        }
+        i += 16;
+        o += 12;
+    }
+    (i, o)
+}
+
+/// Base64 as `btoa` and Node write it; `url` for the URL-safe alphabet without padding.
+pub fn base64(data: &[u8], url: bool) -> String {
+    String::from_utf8(base64_bytes(data, url)).unwrap_or_default()
 }
 
 /// Base64 read forgivingly, as `atob` and Node read it: either alphabet, padding or none,
@@ -144,12 +364,15 @@ pub(crate) fn with_bytes_of<R>(
     let Some(object) = value.as_object() else {
         return Ok(None);
     };
-    if let Ok(buffer) = JsArrayBuffer::from_object(object.clone()) {
-        return Ok(Some(match buffer.data() {
-            Some(d) => f(&d),
-            None => f(&[]),
-        }));
+    let mut f = Some(f);
+    if let Some(res) =
+        boa_engine::object::cell::cell_view_byte_slice_with(object.cell_ptr(), |slice| {
+            f.take().expect("called once")(slice)
+        })
+    {
+        return Ok(Some(res));
     }
+    let f = f.expect("not consumed");
     let (buffer_val, offset, length) = if let Ok(typed) = JsTypedArray::from_object(object.clone())
     {
         (
@@ -207,6 +430,20 @@ pub(crate) fn with_bytes_mut_of(
     let Some(object) = value.as_object() else {
         return Ok(false);
     };
+    let mut f = Some(f);
+    if boa_engine::object::cell::cell_view_byte_slice_mut_with(object.cell_ptr(), |slice| {
+        let length = slice.len();
+        let from = sub_offset.unwrap_or(0).min(length);
+        let count = sub_size.unwrap_or(length - from).min(length - from);
+        if count > 0 {
+            f.take().expect("called once")(&mut slice[from..from + count]);
+        }
+    })
+    .is_some()
+    {
+        return Ok(true);
+    }
+    let f = f.expect("not consumed");
     let (buffer_val, start, length) = if let Ok(buffer) = JsArrayBuffer::from_object(object.clone())
     {
         let length = buffer.data().map_or(0, |d| d.len());
@@ -374,14 +611,21 @@ fn btoa(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
 
 // ─── TextEncoder and TextDecoder ────────────────────────────────────────────────────────────
 
+/// Creates a `Uint8Array` backed by an existing `AlignedVec` `ArrayBuffer` without copying.
+pub(crate) fn uint8_array_from_aligned(
+    context: &mut Context,
+    block: AlignedVec<u8>,
+) -> JsResult<JsUint8Array> {
+    let buffer = JsArrayBuffer::from_byte_block(block, context)?;
+    JsUint8Array::from_array_buffer(buffer, context)
+}
+
 /// Creates a `Uint8Array` backed by a single `memcpy` into an `AlignedVec` `ArrayBuffer`.
 pub(crate) fn uint8_array_from_slice(
     context: &mut Context,
     bytes: &[u8],
 ) -> JsResult<JsUint8Array> {
-    let block = AlignedVec::from_slice(0, bytes);
-    let buffer = JsArrayBuffer::from_byte_block(block, context)?;
-    JsUint8Array::from_array_buffer(buffer, context)
+    uint8_array_from_aligned(context, AlignedVec::from_slice(0, bytes))
 }
 
 fn uint8(context: &mut Context, bytes: &[u8]) -> JsResult<JsValue> {
@@ -418,7 +662,7 @@ struct EncodeIntoTemplate(JsObject);
 /// Single-pass SIMD/SWAR UTF-8 encoder for Latin-1 (`0x00..=0xFF`) strings writing directly into
 /// `dst`. Returns `(read_code_units, written_bytes)`.
 #[inline]
-fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
+pub(crate) fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
     let src_len = src.len();
     let dst_len = dst.len();
     let src_ptr = src.as_ptr();
@@ -522,7 +766,7 @@ fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
 /// Single-pass SIMD/SWAR UTF-8 encoder for UTF-16 strings writing directly into `dst` (with WHATWG
 /// lone-surrogate replacement `U+FFFD`). Returns `(read_utf16_units, written_utf8_bytes)`.
 #[inline]
-fn encode_utf16_into(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
+pub(crate) fn encode_utf16_into(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
     let src_len = src.len();
     let dst_len = dst.len();
     let src_ptr = src.as_ptr();
