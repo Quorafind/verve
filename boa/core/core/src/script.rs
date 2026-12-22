@@ -748,6 +748,62 @@ mod lazy_preparse_tests {
     }
 
     #[test]
+    fn code_cache_does_not_prune_non_escaping_vars_needed_by_subsequent_lazy_compile() {
+        let mut ctx = Context::default();
+        ctx.set_lazy_compile(true);
+        // Function has both an escaping binding (`captured`, forcing `HAS_FUNCTION_SCOPE` so its
+        // `Scope` lands in `CodeBlock::constants`) and a non-escaping `var o`. Serializing to
+        // `code_cache` eagerly compiles while keeping the AST alive; subsequent lazy compilation
+        // during `evaluate()` / `Module::load_link_evaluate()` must still see `var o`.
+        let script_src = r#"
+            function makeAdder(captured) {
+                var o = 10;
+                const getCaptured = () => captured;
+                return (x) => getCaptured() + x + o - (o - 10);
+            }
+            function makeNonEscapingVar(captured) {
+                var o = 10;
+                const inner = () => captured;
+                return inner() + o;
+            }
+            makeAdder(5)(7) + makeNonEscapingVar(5);
+        "#;
+        let script = super::Script::parse(Source::from_bytes(script_src), None, &mut ctx).unwrap();
+        let bytes = script
+            .code_cache(&mut ctx)
+            .unwrap()
+            .expect("script code cache");
+        assert!(!bytes.is_empty());
+        let val = script.evaluate(&mut ctx).unwrap();
+        assert_eq!(val.to_i32(&mut ctx).unwrap(), 37);
+
+        let module_src = r#"
+            const run = (captured) => {
+                var o = 100;
+                const inner = () => captured;
+                return inner() + o;
+            };
+            globalThis.__mod_scope_ok = run(23);
+        "#;
+        let module = crate::Module::parse(Source::from_bytes(module_src), None, &mut ctx).unwrap();
+        let mod_bytes = module
+            .code_cache(&mut ctx)
+            .unwrap()
+            .expect("module code cache");
+        assert!(!mod_bytes.is_empty());
+        let promise = module.load_link_evaluate(&mut ctx);
+        ctx.run_jobs().unwrap();
+        assert!(matches!(
+            promise.state(),
+            crate::builtins::promise::PromiseState::Fulfilled(_)
+        ));
+        let got = ctx
+            .eval(Source::from_bytes("globalThis.__mod_scope_ok"))
+            .unwrap();
+        assert_eq!(got.to_i32(&mut ctx).unwrap(), 123);
+    }
+
+    #[test]
     fn nested_lazy_functions_stay_preparsed_when_outer_compiles() {
         let mut ctx = Context::default();
         ctx.set_lazy_compile(true);

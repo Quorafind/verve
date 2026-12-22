@@ -361,10 +361,12 @@ impl Scope {
     /// Releases compile-time lookup maps and excess binding capacity on a non-global scope once
     /// bytecode compilation of its owning function finishes.
     ///
-    /// When `drop_non_escaping` is `true` (the owning function has no direct `eval` and no
-    /// uncompiled lazy nested functions that could still resolve outer locals by name), all
-    /// non-escaping local bindings are pruned since runtime environments only allocate slots for
-    /// escaping bindings.
+    /// Dropping the `positions` / `sym_positions` hash maps is always lossless (`position_of`
+    /// falls back to a linear scan of `bindings`). Non-escaping local bindings are pruned only
+    /// when `drop_non_escaping` is `true` AND this `Scope` is not shared (`!self.is_shared()`):
+    /// `Script::code_cache` and `SourceTextModule::compile_for_cache` compile eagerly while
+    /// retaining `Ast` for subsequent lazy compilation, and child scopes / `PendingFunction`s
+    /// still hold clones of outer `Scope`s.
     pub fn compact_for_runtime(&self, drop_non_escaping: bool) {
         if self.is_global() {
             return;
@@ -372,7 +374,7 @@ impl Scope {
         *self.inner.positions.borrow_mut() = None;
         *self.inner.sym_positions.0.borrow_mut() = None;
         let mut bindings = self.inner.bindings.borrow_mut();
-        if drop_non_escaping {
+        if drop_non_escaping && !self.is_shared() {
             bindings.retain(Binding::escapes);
         }
         bindings.shrink_to_fit();
