@@ -63,6 +63,22 @@ impl UrlEditor {
         self.editing = false;
     }
 
+    /// Replaces the text verbatim without URL normalization (used by the console prompt).
+    pub fn set_raw(&mut self, value: &str) {
+        self.text = value.to_owned();
+        self.caret = self.text.chars().count();
+        self.selected_all = false;
+        self.editing = true;
+    }
+
+    /// Clears the text and resets the caret to column 0.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.caret = 0;
+        self.selected_all = false;
+        self.editing = false;
+    }
+
     /// Enters edit mode with all text selected (standard browser `Ctrl+L` / click behavior).
     pub fn focus_select_all(&mut self, current_url: &str) {
         if !self.editing {

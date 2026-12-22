@@ -17,6 +17,7 @@
 //! When `VERVE_CONSOLE_LOG` is unset, every hook short-circuits on a single relaxed atomic load
 //! with zero heap allocations and zero background threads.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,9 @@ use std::time::{Duration, Instant};
 
 use verve::Level;
 use verve::boa_engine::vm::{JsProfile, SampleHandle};
+
+/// Maximum number of recent diagnostic/console entries kept in memory for the embedded DevTools panel.
+const MAX_RING_ENTRIES: usize = 500;
 
 /// Minimum single-phase dwell time before the watchdog flags a stall.
 const STALL_THRESHOLD_MS: u64 = 250;
@@ -196,11 +200,38 @@ impl Drop for PhaseGuard {
     }
 }
 
+/// One structured diagnostic or console entry stored in the in-memory ring buffer.
+#[derive(Clone, Debug)]
+pub struct DiagEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub verdict: Verdict,
+    pub kind: String,
+    pub tab_id: u64,
+    pub phase: String,
+    pub url: String,
+    pub message: String,
+    pub stack: Vec<String>,
+    pub elapsed_ms: Option<u64>,
+    pub mem_mb: Option<f64>,
+}
+
+#[derive(Default)]
+struct DiagRing {
+    entries: VecDeque<DiagEntry>,
+    next_seq: u64,
+    browser_count: usize,
+    page_count: usize,
+}
+
 struct DiagHub {
     started: Instant,
-    log_path: PathBuf,
-    writer: Mutex<File>,
+    log_path: Option<PathBuf>,
+    writer: Mutex<Option<File>>,
     tabs: Mutex<Vec<Arc<TabWatch>>>,
+    ring: Mutex<DiagRing>,
+    ring_seq: AtomicU64,
+    ui_wake: Mutex<Option<async_channel::Sender<()>>>,
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -212,32 +243,28 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Initializes diagnostics if `VERVE_CONSOLE_LOG` is set (or `explicit_path` is provided).
-/// Returns the active JSONL log path when enabled.
-pub fn init(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
+fn ensure_hub(file: Option<(PathBuf, File)>) -> Arc<DiagHub> {
     if let Some(hub) = HUB.get() {
-        return Some(hub.log_path.clone());
+        if let Some((_path, f)) = file
+            && let Ok(mut guard) = hub.writer.lock()
+            && guard.is_none()
+        {
+            *guard = Some(f);
+        }
+        return Arc::clone(hub);
     }
-    let path = explicit_path.or_else(|| {
-        std::env::var_os("VERVE_CONSOLE_LOG")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    })?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok()?;
+    let (log_path, writer) = match file {
+        Some((p, f)) => (Some(p), Some(f)),
+        None => (None, None),
+    };
     let hub = Arc::new(DiagHub {
         started: Instant::now(),
-        log_path: path.clone(),
-        writer: Mutex::new(file),
+        log_path,
+        writer: Mutex::new(writer),
         tabs: Mutex::new(Vec::new()),
+        ring: Mutex::new(DiagRing::default()),
+        ring_seq: AtomicU64::new(0),
+        ui_wake: Mutex::new(None),
     });
     if HUB.set(Arc::clone(&hub)).is_ok() {
         ENABLED.store(true, Ordering::Release);
@@ -257,7 +284,114 @@ pub fn init(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
             None,
         );
     }
+    HUB.get().map(Arc::clone).unwrap_or(hub)
+}
+
+/// Initializes diagnostics if `VERVE_CONSOLE_LOG` is set (or `explicit_path` is provided).
+/// Returns the active JSONL log path when enabled.
+pub fn init(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(hub) = HUB.get()
+        && let Some(path) = &hub.log_path
+    {
+        return Some(path.clone());
+    }
+    let path = explicit_path.or_else(|| {
+        std::env::var_os("VERVE_CONSOLE_LOG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    let _ = ensure_hub(Some((path.clone(), file)));
     Some(path)
+}
+
+/// Activates in-memory diagnostics on demand (for the `Ctrl+Shift+I` embedded DevTools panel)
+/// without writing any file to disk, and registers the GPUI wake channel for live updates.
+pub fn enable_in_memory(wake: async_channel::Sender<()>) {
+    let hub = ensure_hub(None);
+    if let Ok(mut guard) = hub.ui_wake.lock() {
+        *guard = Some(wake);
+    }
+}
+
+/// Updates or detaches the GPUI wake channel notified when new diagnostic/console entries arrive.
+pub fn set_ui_wake(wake: Option<async_channel::Sender<()>>) {
+    if let Some(hub) = HUB.get()
+        && let Ok(mut guard) = hub.ui_wake.lock()
+    {
+        *guard = wake;
+    }
+}
+
+/// Returns the monotonically increasing sequence number of the in-memory ring buffer.
+#[inline]
+pub fn latest_seq() -> u64 {
+    HUB.get()
+        .map_or(0, |hub| hub.ring_seq.load(Ordering::Acquire))
+}
+
+/// Returns `(latest_seq, browser_verdict_count, page_verdict_count, entries)` from the ring buffer.
+pub fn snapshot() -> (u64, usize, usize, Vec<DiagEntry>) {
+    let Some(hub) = HUB.get() else {
+        return (0, 0, 0, Vec::new());
+    };
+    let Ok(ring) = hub.ring.lock() else {
+        return (0, 0, 0, Vec::new());
+    };
+    (
+        ring.next_seq,
+        ring.browser_count,
+        ring.page_count,
+        ring.entries.iter().cloned().collect(),
+    )
+}
+
+/// Clears the in-memory console/diagnostic ring buffer (does not erase any JSONL file on disk).
+pub fn clear_ring() {
+    let Some(hub) = HUB.get() else {
+        return;
+    };
+    if let Ok(mut ring) = hub.ring.lock() {
+        ring.entries.clear();
+        ring.browser_count = 0;
+        ring.page_count = 0;
+        ring.next_seq = ring.next_seq.wrapping_add(1);
+        hub.ring_seq.store(ring.next_seq, Ordering::Release);
+    }
+    notify_ui(hub);
+}
+
+/// Appends an interactive console input/output record into the live diagnostic stream.
+pub fn emit_repl(verdict: Verdict, kind: &str, tab_id: u64, url: &str, message: &str) {
+    let _ = ensure_hub(None);
+    emit_event(
+        verdict,
+        kind,
+        tab_id,
+        url,
+        "devtools::repl",
+        message,
+        &[],
+        None,
+        None,
+    );
+}
+
+fn notify_ui(hub: &DiagHub) {
+    if let Ok(guard) = hub.ui_wake.lock()
+        && let Some(wake) = guard.as_ref()
+    {
+        let _ = wake.try_send(());
+    }
 }
 
 /// Allocates a fresh log path in the OS temporary directory for `verve-browser --console`.
@@ -406,6 +540,67 @@ fn emit_event(
         return;
     };
     let ts_ms = hub.started.elapsed().as_millis() as u64;
+    if let Ok(mut ring) = hub.ring.lock() {
+        ring.next_seq = ring.next_seq.wrapping_add(1);
+        let seq = ring.next_seq;
+        match verdict {
+            Verdict::Browser => ring.browser_count += 1,
+            Verdict::Page => ring.page_count += 1,
+            Verdict::Info => {}
+        }
+        if ring.entries.len() >= MAX_RING_ENTRIES {
+            ring.entries.pop_front();
+        }
+        ring.entries.push_back(DiagEntry {
+            seq,
+            ts_ms,
+            verdict,
+            kind: kind.to_owned(),
+            tab_id,
+            phase: phase.to_owned(),
+            url: url.to_owned(),
+            message: message.to_owned(),
+            stack: stack.to_vec(),
+            elapsed_ms: elapsed_stall_ms,
+            mem_mb,
+        });
+        hub.ring_seq.store(seq, Ordering::Release);
+    }
+    notify_ui(hub);
+
+    if let Ok(mut guard) = hub.writer.lock()
+        && let Some(file) = guard.as_mut()
+    {
+        let line = format_jsonl_event(
+            ts_ms,
+            verdict,
+            kind,
+            tab_id,
+            url,
+            phase,
+            message,
+            stack,
+            elapsed_stall_ms,
+            mem_mb,
+        );
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_jsonl_event(
+    ts_ms: u64,
+    verdict: Verdict,
+    kind: &str,
+    tab_id: u64,
+    url: &str,
+    phase: &str,
+    message: &str,
+    stack: &[String],
+    elapsed_stall_ms: Option<u64>,
+    mem_mb: Option<f64>,
+) -> String {
     let mut line = String::with_capacity(256 + message.len());
     line.push_str("{\"ts_ms\":");
     line.push_str(&ts_ms.to_string());
@@ -442,11 +637,7 @@ fn emit_event(
         line.push(']');
     }
     line.push_str("}\n");
-
-    if let Ok(mut file) = hub.writer.lock() {
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.flush();
-    }
+    line
 }
 
 fn elapsed_ms() -> u64 {

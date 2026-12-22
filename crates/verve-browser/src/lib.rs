@@ -10,7 +10,11 @@ pub mod alloc_trace;
 pub mod app;
 pub mod chrome;
 pub mod cookies;
+#[cfg_attr(not(feature = "devtools"), path = "ctl_stub.rs")]
 pub mod ctl;
+#[cfg(feature = "devtools")]
+pub mod devtools;
+#[cfg_attr(not(feature = "devtools"), path = "diag_stub.rs")]
 pub mod diag;
 pub mod discard;
 pub mod history;

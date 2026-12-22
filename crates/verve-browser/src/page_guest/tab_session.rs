@@ -203,6 +203,20 @@ impl TabSession {
         }
     }
 
+    /// Hot-attaches diagnostics and `console.*` forwarding to an already-running tab isolate when
+    /// the user opens the embedded `Ctrl+Shift+I` DevTools console mid-session.
+    pub fn ensure_diag_attached(&self) {
+        if !crate::diag::enabled() {
+            return;
+        }
+        let tab_id = self.id;
+        if let Some(isolate) = &self.isolate {
+            let _ = isolate.send(move |guest, _| {
+                guest.attach_diag(tab_id);
+            });
+        }
+    }
+
     /// Updates the viewport size and scale factor, forwarding to the live isolate if changed.
     pub fn set_viewport(&mut self, width: f32, height: f32, scale: f32) {
         let next = (width, height, scale);

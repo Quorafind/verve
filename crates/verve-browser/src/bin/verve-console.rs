@@ -41,6 +41,7 @@ CLI CONTROL COMMANDS:
   discard [idx]              Discard background tab (or run sweep)
   eval <js>                  Evaluate JavaScript in active tab
   mem                        Show live memory breakdown across tabs
+  devtools [on|off|toggle]   Toggle the embedded Ctrl+Shift+I console panel
   quit                       Close browser cleanly";
 
 #[derive(Default)]

@@ -334,10 +334,13 @@ impl WebPageGuest {
         }
     }
 
-    /// Attaches this isolate to the opt-in `verve-console` diagnostics watchdog and forwards page
-    /// `console.*` / uncaught error lines when diagnostics are enabled.
+    /// Attaches this isolate to the opt-in `verve-console` / DevTools diagnostics watchdog and
+    /// forwards page `console.*` / uncaught error lines when diagnostics are enabled. Idempotent.
     pub fn attach_diag(&mut self, tab_id: u64) {
         self.diag_tab_id = tab_id;
+        if self.diag.is_some() {
+            return;
+        }
         if let Some(watch) = crate::diag::register_tab(tab_id, &self.url, &mut self.runtime) {
             let watch_for_sink = Arc::clone(&watch);
             self.runtime

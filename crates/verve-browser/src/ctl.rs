@@ -37,6 +37,8 @@ pub enum ControlCommand {
     Eval(String),
     /// Report process private memory and live tab memory breakdown.
     Mem,
+    /// Toggle or explicitly open/close the embedded `Ctrl+Shift+I` DevTools console panel.
+    DevTools(Option<bool>),
     /// Gracefully close the browser window and exit.
     Quit,
 }
@@ -265,6 +267,12 @@ pub fn parse_command(input: &str) -> Result<ControlCommand, String> {
             require_arg(arg, "usage: eval <javascript>")?.to_owned(),
         )),
         "mem" | "memory" => Ok(ControlCommand::Mem),
+        "devtools" | "console" => match arg.to_ascii_lowercase().as_str() {
+            "" | "toggle" => Ok(ControlCommand::DevTools(None)),
+            "on" | "open" | "show" => Ok(ControlCommand::DevTools(Some(true))),
+            "off" | "close" | "hide" => Ok(ControlCommand::DevTools(Some(false))),
+            _ => Err("usage: devtools [on|off|toggle]".into()),
+        },
         "quit" | "exit" => Ok(ControlCommand::Quit),
         other => Err(format!(
             "unknown command `{other}` (try: tabs, open, open-bg, select, nav, close, reload, back, forward, discard, eval, mem, quit)"
@@ -331,6 +339,18 @@ mod tests {
             Ok(ControlCommand::Eval("document.title".into()))
         );
         assert_eq!(parse_command("mem"), Ok(ControlCommand::Mem));
+        assert_eq!(
+            parse_command("devtools"),
+            Ok(ControlCommand::DevTools(None))
+        );
+        assert_eq!(
+            parse_command("devtools on"),
+            Ok(ControlCommand::DevTools(Some(true)))
+        );
+        assert_eq!(
+            parse_command("devtools off"),
+            Ok(ControlCommand::DevTools(Some(false)))
+        );
         assert_eq!(parse_command("quit"), Ok(ControlCommand::Quit));
         assert!(parse_command("select nope").is_err());
         assert!(parse_command("unknown").is_err());

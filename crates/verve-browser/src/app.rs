@@ -1,6 +1,8 @@
 //! Root GPUI multi-tab browser window (`BrowserWindow`).
 
+#[cfg(feature = "devtools")]
 mod control;
+mod devtools;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -91,7 +93,11 @@ pub struct BrowserWindow {
     /// extra `allocator::purge()` once the retired isolate thread has exited.
     pending_allocator_purge: Arc<AtomicBool>,
     /// Optional loopback CLI control channel receiver attached when `--control` / `--console` is active.
+    #[cfg(feature = "devtools")]
     ctl_rx: Option<async_channel::Receiver<crate::ctl::ControlRequest>>,
+    /// Embedded bottom-docked `Ctrl+Shift+I` / `F12` DevTools console panel.
+    #[cfg(feature = "devtools")]
+    devtools: crate::devtools::DevToolsPanel,
 }
 
 impl BrowserWindow {
@@ -110,7 +116,10 @@ impl BrowserWindow {
         );
         let scale = window.scale_factor();
         let address_focus = cx.focus_handle();
+        #[cfg(feature = "devtools")]
         let ctl_rx = crate::ctl::attach_window(wake_tx.clone());
+        #[cfg(feature = "devtools")]
+        let devtools = crate::devtools::DevToolsPanel::new(cx.focus_handle());
         let mut browser = Self {
             tabs: Vec::new(),
             active: 0,
@@ -133,7 +142,10 @@ impl BrowserWindow {
             ui_idle_trimmed: false,
             idle_trim_wake_at: None,
             pending_allocator_purge: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "devtools")]
             ctl_rx,
+            #[cfg(feature = "devtools")]
+            devtools,
         };
         let urls = if initial_urls.is_empty() {
             vec![START_URL.to_owned()]
@@ -151,6 +163,7 @@ impl BrowserWindow {
     /// Pumps views, hover URL updates, and events from every live tab isolate onto GPUI.
     pub fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.drain_control_requests(window, cx);
+        changed |= self.pump_devtools();
         if self.tabs.is_empty() {
             return;
         }
@@ -521,45 +534,6 @@ impl BrowserWindow {
         self.ui_idle_trimmed = true;
     }
 
-    fn dump_ui_memory_if_enabled(&self, cx: &Context<Self>) {
-        if !crate::page_guest::mem_dump_enabled() {
-            return;
-        }
-        let pic = self
-            .tabs
-            .get(self.active)
-            .map(|t| t.view.read(cx).memory())
-            .unwrap_or_default();
-        let txt = self.gpui_measurer.memory();
-        let get = |list: &[(&str, u64)], key: &str| -> u64 {
-            list.iter()
-                .find_map(|(k, v)| (*k == key).then_some(*v))
-                .unwrap_or(0)
-        };
-        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
-        eprintln!(
-            "[mem-ui] tabs={} pic_page={:.1}MB({}) pic_video={:.1}MB({}) pic_mask={:.1}MB({}) pic_vec={:.1}MB retired={:.1}MB txt_runs={:.1}MB txt_shaped={:.1}MB fonts={}/{}",
-            self.tabs.len(),
-            mb(get(&pic, "page_bytes")),
-            get(&pic, "pages"),
-            mb(get(&pic, "video_bytes")),
-            get(&pic, "videos"),
-            mb(get(&pic, "mask_bytes")),
-            get(&pic, "masks"),
-            mb(get(&pic, "vector_bytes")),
-            mb(get(&pic, "retired_bytes")),
-            mb(get(&txt, "run_bytes")),
-            mb(get(&txt, "shaped_bytes")),
-            get(&txt, "fonts"),
-            get(&txt, "added_fonts"),
-        );
-        #[cfg(all(
-            feature = "alloc-trace",
-            any(target_os = "windows", target_os = "macos")
-        ))]
-        crate::alloc_trace::dump_summary();
-    }
-
     /// Wakes the window `due` from now to look at the background tabs again, unless an earlier
     /// wake-up is already set.
     fn wake_discard_after(&mut self, due: Duration, cx: &mut Context<Self>) {
@@ -884,7 +858,7 @@ impl BrowserWindow {
         let bounds = window.viewport_size();
         let w = f32::from(bounds.width).max(320.);
         let chrome_h = if self.dom_fullscreen { 0. } else { 80. };
-        let h = (f32::from(bounds.height) - chrome_h).max(240.);
+        let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(240.);
         (w, h)
     }
 
@@ -1145,6 +1119,9 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.capture_devtools_key(event, window, cx) {
+            return;
+        }
         let ks = &event.keystroke;
         if ks.key == "escape" && self.dom_fullscreen {
             self.exit_active_fullscreen(window, cx);
@@ -1275,7 +1252,7 @@ impl BrowserWindow {
         } else {
             CHROME_BASE_HEIGHT + 2.
         };
-        let h = (f32::from(bounds.height) - chrome_h).max(0.);
+        let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(0.);
         (w, h)
     }
 
@@ -1474,7 +1451,11 @@ impl Render for BrowserWindow {
                 .child(toolbar)
                 .child(render_loading_bar(loading));
         }
-        root.child(content)
+        root = root.child(content);
+        if let Some(panel) = self.render_devtools(window, cx) {
+            root = root.child(panel);
+        }
+        root
     }
 }
 

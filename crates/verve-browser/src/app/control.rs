@@ -35,7 +35,7 @@ impl BrowserWindow {
         changed
     }
 
-    fn exec_control_command(
+    pub(super) fn exec_control_command(
         &mut self,
         cmd: ControlCommand,
         window: &mut Window,
@@ -73,6 +73,10 @@ impl BrowserWindow {
             ControlCommand::Discard(target) => self.exec_discard_command(target, window, cx),
             ControlCommand::Eval(script) => self.exec_eval_command(script),
             ControlCommand::Mem => (self.format_mem_report(cx), false),
+            ControlCommand::DevTools(target) => {
+                let open = self.set_devtools_open(target, window, cx);
+                (format!("OK devtools open={open}"), true)
+            }
             ControlCommand::Quit => {
                 window.remove_window();
                 cx.quit();

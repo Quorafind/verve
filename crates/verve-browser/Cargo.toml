@@ -13,6 +13,7 @@ path = "src/main.rs"
 [[bin]]
 name = "verve-console"
 path = "src/bin/verve-console.rs"
+required-features = ["devtools"]
 
 [dependencies]
 verve = { path = "../..", default-features = false, features = ["wasm"] }
@@ -35,6 +36,8 @@ mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
 
 [features]
+default = ["devtools"]
+devtools = []
 jit = ["verve/jit"]
 alloc-trace = []
 
