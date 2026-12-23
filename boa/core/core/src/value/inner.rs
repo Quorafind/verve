@@ -117,6 +117,22 @@ pub fn clone_string_leaf(raw: RawValue) -> Option<JsString> {
     Some((*s).clone())
 }
 
+/// Borrows the [`boa_string::JsStr`] stored inside a `STRING_TAG` [`RawValue`] without cloning.
+#[inline]
+pub fn with_string_leaf_str<R>(
+    raw: RawValue,
+    f: impl FnOnce(boa_string::JsStr<'_>) -> R,
+) -> Option<R> {
+    if raw.tag() != ValueTag::String {
+        return None;
+    }
+    let addr = raw.as_pointer_addr()?;
+    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
+    // SAFETY: `raw` was packed by `pack_string_leaf` and remains live for the duration of this borrow.
+    let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
+    Some(f(s.as_str()))
+}
+
 /// Clones out the [`JsSymbol`] stored inside a `SYMBOL_TAG` [`RawValue`].
 #[inline]
 #[must_use]

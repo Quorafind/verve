@@ -2270,7 +2270,8 @@ impl ObjectTemplates {
     /// 2. `"name"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
     /// 3. `"prototype"`: (`WRITABLE`, `PERMANENT`, `NON_ENUMERABLE`)
     /// 4. `__proto__`: `Function.prototype`
-    pub(crate) const fn function_with_prototype(&self) -> &ObjectTemplate {
+    #[doc(hidden)]
+    pub const fn function_with_prototype(&self) -> &ObjectTemplate {
         &self.function_with_prototype
     }
 
@@ -2291,7 +2292,8 @@ impl ObjectTemplates {
     /// 1. `"length"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
     /// 2. `"name"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
     /// 3. `__proto__`: `Function.prototype`
-    pub(crate) const fn function(&self) -> &ObjectTemplate {
+    #[doc(hidden)]
+    pub const fn function(&self) -> &ObjectTemplate {
         &self.function
     }
 
@@ -2302,7 +2304,8 @@ impl ObjectTemplates {
     /// 1. `"length"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
     /// 2. `"name"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
     /// 3. `__proto__`: `Function.prototype`
-    pub(crate) const fn native_function(&self) -> &ObjectTemplate {
+    #[doc(hidden)]
+    pub const fn native_function(&self) -> &ObjectTemplate {
         &self.native_function
     }
 

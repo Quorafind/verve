@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use crate::effects::{AliasKinds, AliasSet};
 use crate::index::{BlockId, HeapRef, ValueId};
-use crate::ir::{BitOp, ConstVal, Def, FloatCmp, Func, IntCmp, Op, Terminator};
+use crate::ir::{
+    BitOp, ConstVal, Def, FloatCmp, Func, IntCmp, IntrinsicOp, ObjKindTest, Op, Terminator,
+};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root, rewrite_op_operands};
 use crate::verify::DomTree;
@@ -309,6 +311,19 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState, added_pure
                 kept.push(iid);
                 continue;
             }
+        }
+        if let Op::Intrinsic(IntrinsicOp::TestObjKind(
+            obj,
+            ObjKindTest::IsArray | ObjKindTest::TypeOfObject,
+        )) = key
+            && state.mem_table.contains_key(&Op::GuardDenseArray(obj))
+        {
+            let inst_mut = &mut func.insts[iid];
+            inst_mut.op = Op::Const(ConstVal::Int32(1));
+            inst_mut.fs = None;
+            state.simplified += 1;
+            kept.push(iid);
+            continue;
         }
         let hit = if eff.reads.is_empty() {
             state.pure_table.get(&key).copied()

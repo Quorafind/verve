@@ -270,6 +270,7 @@ pub(crate) fn try_enter_osr(
     let fb_cell = frame.feedback.get()?;
 
     let mut valid_entries = 0usize;
+    let mut has_enclosing_osr = false;
     let mut cur = FeedbackVector::osr_code(fb_cell);
     let mut new_head = cur;
     let mut head_pruned = false;
@@ -281,9 +282,14 @@ pub(crate) fn try_enter_osr(
         }
         steps += 1;
         // SAFETY: `opt_cell` is reachable from live `FeedbackVector::osr_code`.
-        let (valid, pc, next) = unsafe {
+        let (valid, pc, end_pc, next) = unsafe {
             let opt = OptCode::from_cell(opt_cell);
-            (!opt.is_invalidated(), opt.osr_pc, opt.next_osr_cell())
+            (
+                !opt.is_invalidated(),
+                opt.osr_pc,
+                opt.osr_end_pc,
+                opt.next_osr_cell(),
+            )
         };
         if valid {
             seen_valid = true;
@@ -294,6 +300,12 @@ pub(crate) fn try_enter_osr(
                 jit_state_mut(context).baseline.record_t2_entry(true);
                 return runtime::execute_osr_frame(context, opt_cell);
             }
+            if let Some(outer_pc) = pc
+                && outer_pc < loop_pc
+                && loop_pc <= end_pc
+            {
+                has_enclosing_osr = true;
+            }
             valid_entries += 1;
         } else if !seen_valid {
             new_head = next;
@@ -303,6 +315,12 @@ pub(crate) fn try_enter_osr(
     }
     if head_pruned {
         sync_osr_head(context, fb_cell, new_head);
+    }
+    // An enclosing outer loop already has valid compiled OSR code: skip compiling a redundant
+    // inner OSR and arm the tiering budget so the very next outer back-edge enters it immediately.
+    if has_enclosing_osr {
+        FeedbackVector::reset_budget(fb_cell, 1);
+        return None;
     }
     if valid_entries >= MAX_OSR_ENTRIES {
         return None;
@@ -1054,6 +1072,8 @@ pub(super) struct OptCompileMeta {
     pub(super) env_stack_idx: Option<u32>,
     pub(super) global_env_len: Option<usize>,
     pub(super) string_consts: Vec<boa_string::JsString>,
+    pub(super) osr_end_pc: u32,
+    pub(super) osr_enclosing_pc: Option<u32>,
 }
 
 /// Runs the MIR optimization pipeline and Cranelift lowering on a pure-`Send` [`boa_mir::Func`].
@@ -1063,12 +1083,25 @@ pub(super) fn optimize_and_lower_mir(
     lower_opts: LowerOptions,
 ) -> Option<CompiledMirData> {
     let pipe_start = Instant::now();
-    run_default_pipeline(&mut func).ok()?;
+    if let Err(err) = run_default_pipeline(&mut func) {
+        if opt_trace_enabled() {
+            eprintln!("[t2] pipeline_err={err:?}");
+        }
+        return None;
+    }
     fuse_string_add_chains(&mut func);
     let pipe_us = pipe_start.elapsed().as_micros();
 
     let lower_start = Instant::now();
-    let output = lower_and_compile(&func, &lower_opts).ok()?;
+    let output = match lower_and_compile(&func, &lower_opts) {
+        Ok(out) => out,
+        Err(err) => {
+            if opt_trace_enabled() {
+                eprintln!("[t2] lower_err={err:?}");
+            }
+            return None;
+        }
+    };
     let lower_us = lower_start.elapsed().as_micros();
     if output
         .deopt_layouts
@@ -1570,6 +1603,8 @@ fn finalize_opt_code(
             env_stack_idx: meta.env_stack_idx,
             global_env_len: meta.global_env_len,
             osr_pc,
+            osr_end_pc: meta.osr_end_pc,
+            osr_enclosing_pc: meta.osr_enclosing_pc,
             next_osr: HeapOptCell::none(),
             invalidated,
             source_info,
@@ -1646,6 +1681,7 @@ fn fuse_string_add_chains(func: &mut boa_mir::Func) {
         }
     }
 
+    let mut any_fused = false;
     let block_ids: Vec<_> = func.blocks.iter_enumerated().map(|(bid, _)| bid).collect();
     for bid in block_ids {
         let insts = func.blocks[bid].insts.clone();
@@ -1736,6 +1772,7 @@ fn fuse_string_add_chains(func: &mut boa_mir::Func) {
             }
         }
         if dead.iter().any(|&d| d) {
+            any_fused = true;
             let mut idx = 0usize;
             func.blocks[bid].insts.retain(|_| {
                 let keep = !dead[idx];
@@ -1743,6 +1780,9 @@ fn fuse_string_add_chains(func: &mut boa_mir::Func) {
                 keep
             });
         }
+    }
+    if any_fused {
+        let _ = boa_mir::pass::dce(func);
     }
 }
 

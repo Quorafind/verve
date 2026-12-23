@@ -73,6 +73,23 @@ pub(in crate::opt) fn scan_for_t2(
     bytes: &[u8],
     handlers: &[boa_core::vm::code_block::Handler],
 ) -> Option<ScannedT2> {
+    scan_for_t2_inner(bytes, handlers, false)
+}
+
+/// Decodes bytecode for an inline callee, additionally allowing strict-mode entry-block
+/// `CreateUnmappedArgumentsObject` for read-only `arguments.length` scalar replacement.
+pub(in crate::opt) fn scan_for_inline_callee(
+    bytes: &[u8],
+    allow_virtual_args: bool,
+) -> Option<ScannedT2> {
+    scan_for_t2_inner(bytes, &[], allow_virtual_args)
+}
+
+fn scan_for_t2_inner(
+    bytes: &[u8],
+    handlers: &[boa_core::vm::code_block::Handler],
+    allow_virtual_args: bool,
+) -> Option<ScannedT2> {
     let mut decoded = Vec::new();
     let mut leader_set = BTreeSet::new();
     leader_set.insert(0u32);
@@ -175,7 +192,16 @@ pub(in crate::opt) fn scan_for_t2(
                 terminated = true;
                 break;
             }
-            if !is_supported_instr(&item.instr) && !for_of.is_managed_pc(item.pc) {
+            let virtual_args_entry = allow_virtual_args
+                && lpc == 0
+                && matches!(
+                    item.instr,
+                    Instruction::CreateUnmappedArgumentsObject { .. }
+                );
+            if !is_supported_instr(&item.instr)
+                && !for_of.is_managed_pc(item.pc)
+                && !virtual_args_entry
+            {
                 if lpc == 0 {
                     return None;
                 }

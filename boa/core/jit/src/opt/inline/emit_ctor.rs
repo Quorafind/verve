@@ -263,6 +263,7 @@ impl GraphCtx {
                 return_bb: None,
                 is_ctor: true,
                 store_slots: Some(stage.store_slots),
+                virtual_args: None,
             });
             self.frame.cur_strict = is_strict;
             let res = self.emit_in_place_body(&stage.decoded);
@@ -298,6 +299,7 @@ impl GraphCtx {
                 return_bb: Some(ret_bb),
                 is_ctor: true,
                 store_slots: Some(stage.store_slots),
+                virtual_args: None,
             });
             self.frame.cur_strict = is_strict;
             let res = self.emit_blocks(&stage.decoded, &stage.leaders);

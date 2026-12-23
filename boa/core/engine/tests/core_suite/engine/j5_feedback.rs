@@ -193,6 +193,8 @@ fn call_feedback_transitions_monomorphic_fn_to_sfi_to_megamorphic_and_clears_wea
             const f1 = makeInc(1);
             const f2 = makeInc(2);
             function other(v) { return v * 3; }
+            function third(v) { return v - 1; }
+            function fourth(v) { return v ^ 5; }
 
             for (let i = 0; i < 7; i++) invoke(f1, 10);
             invoke(f1, 10);
@@ -200,28 +202,52 @@ fn call_feedback_transitions_monomorphic_fn_to_sfi_to_megamorphic_and_clears_wea
         "#},
     );
 
-    let invoke_fb = function_feedback_vector(context, "invoke");
-    let f1_cell = eval(context, "f1").as_object().expect("f1").cell_ptr();
+    let invoke_obj = eval(context, "invoke").as_object().expect("invoke");
+    let f1_obj = eval(context, "f1").as_object().expect("f1");
+    let fb_of = |obj: &crate::JsObject| {
+        let fc = cell_function_feedback_cell(obj.cell_ptr()).expect("FeedbackCell attached");
+        FeedbackCell::from_cell(fc)
+            .vector()
+            .expect("FeedbackVector allocated")
+    };
     assert_eq!(
-        FeedbackVector::call_feedback(invoke_fb, 0),
-        (call_state::MONOMORPHIC_FN, Some(f1_cell), 2)
+        FeedbackVector::call_feedback(fb_of(&invoke_obj), 0),
+        (call_state::MONOMORPHIC_FN, Some(f1_obj.cell_ptr()), 2)
     );
 
-    // Calling a second closure of the same SFI promotes MONOMORPHIC_FN -> MONOMORPHIC_SFI.
+    // Calling a second closure of the same SFI promotes MONOMORPHIC_FN -> MONOMORPHIC_SFI,
+    // retaining a live weak example closure sharing `f1`'s `SharedFunctionInfo`.
     eval(context, "invoke(f2, 30)");
-    let invoke_fb = function_feedback_vector(context, "invoke");
-    let f1_sfi = cell_function_sfi(eval(context, "f1").as_object().expect("f1").cell_ptr());
-    assert_eq!(
-        FeedbackVector::call_feedback(invoke_fb, 0),
-        (call_state::MONOMORPHIC_SFI, f1_sfi, 3)
-    );
+    let f1_sfi = cell_function_sfi(f1_obj.cell_ptr());
+    let (sfi_state, sfi_example, sfi_cnt) = FeedbackVector::call_feedback(fb_of(&invoke_obj), 0);
+    assert_eq!(sfi_state, call_state::MONOMORPHIC_SFI);
+    assert_eq!(sfi_cnt, 3);
+    assert_eq!(sfi_example.and_then(cell_function_sfi), f1_sfi);
 
-    // Calling an unrelated function transitions to MEGAMORPHIC and drops the weak target.
+    // Calling a 2nd and 3rd distinct SFI promotes MONOMORPHIC_SFI -> POLYMORPHIC (up to 3 SFIs).
     eval(context, "invoke(other, 5)");
-    let invoke_fb = function_feedback_vector(context, "invoke");
+    let invoke_fb = fb_of(&invoke_obj);
     assert_eq!(
         FeedbackVector::call_feedback(invoke_fb, 0),
-        (call_state::MEGAMORPHIC, None, 4)
+        (call_state::POLYMORPHIC, None, 4)
+    );
+    let targets2 = FeedbackVector::poly_call_targets(invoke_fb, 0);
+    assert_eq!(targets2.iter().flatten().count(), 2);
+
+    eval(context, "invoke(third, 5)");
+    let invoke_fb = fb_of(&invoke_obj);
+    assert_eq!(
+        FeedbackVector::call_feedback(invoke_fb, 0),
+        (call_state::POLYMORPHIC, None, 5)
+    );
+    let targets3 = FeedbackVector::poly_call_targets(invoke_fb, 0);
+    assert_eq!(targets3.iter().flatten().count(), 3);
+
+    // Calling a 4th distinct SFI transitions to MEGAMORPHIC and drops the weak cell.
+    eval(context, "invoke(fourth, 5)");
+    assert_eq!(
+        FeedbackVector::call_feedback(fb_of(&invoke_obj), 0),
+        (call_state::MEGAMORPHIC, None, 6)
     );
 
     // Weak call target is cleared automatically when the callee closure dies during full GC.

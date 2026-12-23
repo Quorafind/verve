@@ -601,11 +601,6 @@ extern "C" fn rt_t2_call_generic(
         },
     );
     let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
-    if let Err(err) = context.check_interrupt() {
-        context.vm.pending_exception = Some(err);
-        exec.jcx.pending_exception = 1;
-        return UNDEFINED_BITS;
-    }
 
     // Fast path 2: direct `RegExp.prototype.exec(string)` avoiding `JsObject::call` and string clone.
     if is_regexp_exec

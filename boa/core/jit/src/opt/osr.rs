@@ -106,6 +106,17 @@ pub(crate) fn build_osr_mir_from_bytecode(
         .max()
         .filter(|&p| p >= loop_header_pc)
         .ok_or(BuildFailure::Unsupported)?;
+    let enclosing_loop_pc = decoded
+        .iter()
+        .filter_map(|d| match d.instr {
+            Instruction::JumpLoop { address }
+                if d.pc > max_backedge_pc && u32::from(address) < loop_header_pc =>
+            {
+                Some(u32::from(address))
+            }
+            _ => None,
+        })
+        .max();
     let (reachable, max_arg_count) = collect_osr_region(
         &decoded,
         &all_leaders,
@@ -195,6 +206,8 @@ pub(crate) fn build_osr_mir_from_bytecode(
             env_stack_idx: ctx.frame.env_stack_idx,
             global_env_len: ctx.global_env_len,
             string_consts: ctx.string_consts,
+            osr_end_pc: max_backedge_pc,
+            osr_enclosing_pc: enclosing_loop_pc,
         },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
@@ -468,7 +481,11 @@ fn emit_osr_blocks(
             let force_tail_deopt = !(is_supported_instr(&item.instr)
                 || (!in_tail && ctx.for_of.is_managed_pc(item.pc)))
                 || matches!(item.instr, Instruction::JumpTable { .. })
-                || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
+                || (in_tail
+                    && matches!(
+                        item.instr,
+                        Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+                    ))
                 || unfollowed_tail_loop;
             if force_tail_deopt {
                 if !in_tail || ctx.frame.pending_poly_method.is_some() {
@@ -483,6 +500,7 @@ fn emit_osr_blocks(
                 break;
             }
             let saved_warm = ctx.frame.warm_for_cold_deopt;
+            let (prev_insts, prev_blocks) = (ctx.b.inst_count(), ctx.b.block_count());
             ctx.in_osr_tail = in_tail;
             if in_tail {
                 // Force uninitialized tail ICs to return `NeedsFeedback` so they emit
@@ -496,6 +514,8 @@ fn emit_osr_blocks(
                 Ok(done) => terminated = done,
                 Err(BuildFailure::Unsupported | BuildFailure::NeedsFeedback)
                     if in_tail
+                        && ctx.b.inst_count() == prev_insts
+                        && ctx.b.block_count() == prev_blocks
                         && ctx.frame.vstack.is_empty()
                         && ctx.frame.pending_poly_method.is_none() =>
                 {

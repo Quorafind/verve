@@ -20,7 +20,7 @@ use crate::heap::TracedValue;
 use crate::property::PropertyKey;
 use crate::value::inner::{
     clone_string_leaf, clone_symbol_leaf, pack_string_leaf, pack_symbol_leaf,
-    release_external_leaf, retain_external_leaf,
+    release_external_leaf, retain_external_leaf, with_string_leaf_str,
 };
 
 use super::shape::slot::{Slot, SlotAttributes};
@@ -176,7 +176,9 @@ fn pack_key(key: PropertyKey) -> RawValue {
 
 fn key_matches(raw: RawValue, target: &PropertyKey) -> bool {
     match (raw.tag(), target) {
-        (ValueTag::String, PropertyKey::String(s)) => clone_string_leaf(raw).as_ref() == Some(s),
+        (ValueTag::String, PropertyKey::String(s)) => {
+            with_string_leaf_str(raw, |k| k == s.as_str()).unwrap_or(false)
+        }
         (ValueTag::Symbol, PropertyKey::Symbol(sym)) => {
             clone_symbol_leaf(raw).as_ref() == Some(sym)
         }
@@ -327,6 +329,48 @@ impl NameDictionary {
             index: idx,
             attributes: attrs_from_u32(entries[idx as usize].attributes.get()),
         })
+    }
+
+    /// Zero-allocation lookup of a non-index string data property directly by borrowed [`boa_string::JsStr`].
+    ///
+    /// Returns:
+    /// - `Some(Some(raw))` when an own data property matches `target`,
+    /// - `Some(None)` when `target` is absent from this dictionary,
+    /// - `None` when a matching entry is an accessor descriptor.
+    #[doc(hidden)]
+    #[inline]
+    pub fn lookup_str_data_raw(self, target: boa_string::JsStr<'_>) -> Option<Option<RawValue>> {
+        // SAFETY: `self.0` is live while probing.
+        let (hdr, buckets, entries) = unsafe { dict_parts(self.0) };
+        if hdr.live_count.get() == 0 {
+            return Some(None);
+        }
+        let mut h = FxHasher::default();
+        target.hash(&mut h);
+        let v = h.finish();
+        #[allow(clippy::cast_possible_truncation)]
+        let hash = (v as u32) ^ ((v >> 32) as u32);
+        let mask = buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            match buckets[slot].get() {
+                BUCKET_EMPTY => return Some(None),
+                BUCKET_TOMBSTONE => {}
+                raw => {
+                    let e = &entries[raw as usize];
+                    if e.hash.get() == hash
+                        && with_string_leaf_str(e.key.get(), |k| k == target).unwrap_or(false)
+                    {
+                        if attrs_from_u32(e.attributes.get()).is_accessor_descriptor() {
+                            return None;
+                        }
+                        let val = e.value.raw();
+                        return Some((!val.is_hole()).then_some(val));
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     fn live_entry(self, idx: u32) -> Option<&'static NameDictEntry> {

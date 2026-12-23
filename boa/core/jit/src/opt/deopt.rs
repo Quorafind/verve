@@ -203,19 +203,37 @@ pub(super) fn handle_t2_deopt(
     base_iter_len: usize,
 ) -> bool {
     // SAFETY: `opt_root` roots the live `OptCode` and no GC runs while reading metadata.
-    let (reason, has_for_of_handlers) = unsafe {
+    let (reason, has_for_of_handlers, osr_enclosing_pc) = unsafe {
         let opt = OptCode::from_cell(opt_root.cell_ptr());
         let layout = &opt.deopt_layouts[deopt_id as usize];
         let reason = layout.reason;
         let has_for_of = opt.has_for_of_handlers;
+        let enclosing = opt.osr_enclosing_pc;
         if rc_pin_spill {
             opt.invalidated.set(0);
         } else if !(is_osr && reason == DeoptReason::Unreached) {
             opt.invalidate();
         }
-        (reason, has_for_of)
+        (reason, has_for_of, enclosing)
     };
     let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf, false);
+
+    // When a nested inner OSR exits cleanly via `Unreached` back to T1, arm the tiering budget
+    // so an eligible enclosing outer loop back-edge can tier up instead of phase-locking on the
+    // inner loop.
+    if is_osr
+        && reason == DeoptReason::Unreached
+        && let Some(outer_pc) = osr_enclosing_pc
+        && !context.vm.frame().code_block.is_osr_rejected(outer_pc)
+        && let Some(fb) = context.vm.frame().feedback.get()
+        && (FeedbackVector::flags(fb)
+            & (feedback_flags::OSR_FAILED
+                | feedback_flags::OSR_QUEUED
+                | feedback_flags::NO_SPECULATION))
+            == 0
+    {
+        FeedbackVector::reset_budget(fb, 1);
+    }
 
     // Clear the invalidated optimized code on the active outer frame BEFORE pushing any
     // inlined callee frames on top of `context.vm.frames`.

@@ -1312,6 +1312,37 @@ impl<T: NativeObject> JsObject<T> {
         alloc_object_in(shape, ObjectFlags::EMPTY, data, heap)
     }
 
+    /// Resolves and roots the shared [`super::shape::Shape`] for native object type `T` with
+    /// `prototype`, suitable for caching and passing to [`Self::from_cached_shape_and_data_in`].
+    #[doc(hidden)]
+    pub fn shared_shape_for_proto_in<O: Into<Option<JsObject>>>(
+        root_shape: &RootShape,
+        prototype: O,
+        heap: &mut boa_heap::Heap,
+    ) -> Option<super::shape::Shape> {
+        debug_assert!(TypeId::of::<T>() != TypeId::of::<TypedArray>());
+        let base_shape = root_shape.for_type::<T>().cell_ptr();
+        if !heap.is_live(base_shape) {
+            return None;
+        }
+        let prototype = prototype.into();
+        let proto_ptr = prototype.as_ref().map(JsObject::cell_ptr);
+        let shape = ShapeCell::transition_change_prototype_in(base_shape, proto_ptr, heap);
+        Some(super::shape::Shape::from_cell_ptr(shape))
+    }
+
+    /// Allocates a typed `JsObject<T>` directly from a cached [`super::shape::Shape`] previously
+    /// resolved by [`Self::shared_shape_for_proto_in`], skipping root-shape and transition lookups.
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_cached_shape_and_data_in(
+        shape: &super::shape::Shape,
+        data: T,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        alloc_object_in(shape.cell_ptr(), ObjectFlags::EMPTY, data, heap)
+    }
+
     /// Creates a new `JsObject` from prototype, and data.
     ///
     /// Note that the returned object will not be erased to be convertible to a

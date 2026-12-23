@@ -97,6 +97,10 @@ pub(crate) struct OptCode {
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,
+    /// Last `JumpLoop` back-edge PC belonging to this OSR loop (`0` for non-OSR code).
+    pub(crate) osr_end_pc: u32,
+    /// Immediate enclosing outer loop header PC when this OSR compiles a nested inner loop.
+    pub(crate) osr_enclosing_pc: Option<u32>,
     /// Next OSR `OptCode` cell for another loop header PC in the same function (linked list).
     pub(crate) next_osr: HeapOptCell,
     pub(crate) invalidated: Box<Cell<u8>>,

@@ -344,10 +344,12 @@ pub mod call_state {
     pub const UNINITIALIZED: u8 = 0;
     /// Single `FunctionObject` target observed (`weak` holds the function cell).
     pub const MONOMORPHIC_FN: u8 = 1;
-    /// Multiple closures of the same `SharedFunctionInfo` observed (`weak` holds the SFI cell).
+    /// Multiple closures of the same `SharedFunctionInfo` observed (`weak` holds an example closure).
     pub const MONOMORPHIC_SFI: u8 = 2;
     /// Multiple unrelated callees or non-JS callees observed.
     pub const MEGAMORPHIC: u8 = 3;
+    /// 2–4 distinct `SharedFunctionInfo` JS closures observed (`strong` holds `PolyCallCell`).
+    pub const POLYMORPHIC: u8 = 4;
 }
 
 /// Kind tag for each slot registered in `FeedbackMetadata` and stored in `FeedbackSlotEntry::kind`.

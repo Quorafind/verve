@@ -146,6 +146,11 @@ impl FuncBuilder {
     pub fn inst_count(&self) -> usize {
         self.0.insts.len()
     }
+    /// Returns the number of MIR basic blocks allocated in the function so far.
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.0.blocks.len()
+    }
     /// Consumes the builder and returns the constructed [`Func`].
     #[must_use]
     pub fn finish(self) -> Func {

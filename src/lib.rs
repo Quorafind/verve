@@ -102,6 +102,7 @@ mod typescript;
 mod uncaught;
 pub use uncaught::{ErrorReporter, report, report_to_console, reporting};
 mod url;
+mod url_fast;
 mod url_pattern;
 mod util;
 pub mod vfs;
@@ -361,8 +362,10 @@ struct Shared {
     /// `URL.parse`, and `URL.prototype.searchParams` stay plain `NativeFunctionPointer`s.
     url_class: RefCell<Option<JsObject>>,
     url_proto: RefCell<Option<JsObject>>,
+    url_instance_shape: RefCell<Option<boa_engine::object::shape::Shape>>,
     url_params_class: RefCell<Option<JsObject>>,
     url_params_proto: RefCell<Option<JsObject>>,
+    url_params_instance_shape: RefCell<Option<boa_engine::object::shape::Shape>>,
 }
 
 /// The runtime: one JavaScript realm, its module loader, its timers and its console.
@@ -611,8 +614,10 @@ impl Runtime {
             fs_stats_proto: RefCell::default(),
             url_class: RefCell::default(),
             url_proto: RefCell::default(),
+            url_instance_shape: RefCell::default(),
             url_params_class: RefCell::default(),
             url_params_proto: RefCell::default(),
+            url_params_instance_shape: RefCell::default(),
         }));
         let t_globals = trace_init.then(web_time::Instant::now);
         globals::install(&mut context).expect("the globals install");

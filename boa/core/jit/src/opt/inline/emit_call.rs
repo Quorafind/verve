@@ -12,7 +12,8 @@ use rustc_hash::FxHashMap;
 
 use crate::opt::emit_mem::fixed_slot_off;
 use crate::opt::graph::{
-    BuildFailure, GraphCtx, InlineFrame, PendingPolyMethod, PolyMethodEntry, branch_target,
+    BuildFailure, GraphCtx, InlineFrame, PendingPolyMethod, PolyMethodEntry, VirtualArgsState,
+    branch_target,
 };
 use crate::opt::runtime::MAX_DEOPT_SLOTS;
 use crate::opt::snapshot::u32_off;
@@ -228,6 +229,237 @@ impl GraphCtx {
             return Ok(InlineOutcome::Terminated);
         };
         self.set_reg(dst, ret_val, ret_ty);
+        Ok(InlineOutcome::Continued)
+    }
+
+    /// Attempts to devirtualize and inline a 2–4 target polymorphic SFI (`call_state::POLYMORPHIC`)
+    /// call site by guarding function shape(s) and dispatching on `SharedFunctionInfo` identity.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::opt) fn try_emit_poly_sfi_inlined_call(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        candidates: &[CellPtr],
+        arg_span: (usize, usize),
+        pc_span: (u32, u32),
+        call_fs: FsId,
+    ) -> Result<InlineOutcome, BuildFailure> {
+        let (args_start, argc) = arg_span;
+        let (_pc, next_pc) = pc_span;
+        if candidates.is_empty()
+            || self.frame.inline_depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
+            || !self.frame.vstack.is_empty()
+            || self.in_inline_ctor()
+            || self.cur_outer_in_try()
+        {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let mut sorted: Vec<CellPtr> = candidates.to_vec();
+        sorted.sort_by(|a, b| {
+            let ha = self
+                .frame
+                .snap
+                .sfi_inline_callees
+                .get(&a.addr())
+                .map_or(0, |c| c.invocation_count);
+            let hb = self
+                .frame
+                .snap
+                .sfi_inline_callees
+                .get(&b.addr())
+                .map_or(0, |c| c.invocation_count);
+            hb.cmp(&ha)
+        });
+        let mut eligible: Vec<(CellPtr, CellPtr, CellPtr)> = Vec::new();
+        let mut seen_sfis: Vec<CellPtr> = Vec::new();
+        let mut needed_budget = 0usize;
+        let mut all_covered = true;
+        for cand in sorted {
+            let Some((bc_len, callee_regs, has_loop, multi_loop, is_small_leaf, fn_shape, sfi)) =
+                self.frame
+                    .snap
+                    .sfi_inline_callees
+                    .get(&cand.addr())
+                    .and_then(|c| {
+                        let (fn_shape, sfi) = c.sfi_guard?;
+                        Some((
+                            c.bytecode_len,
+                            c.reg_count,
+                            c.has_loop(),
+                            c.has_multi_loop(),
+                            c.is_small_leaf(),
+                            fn_shape,
+                            sfi,
+                        ))
+                    })
+            else {
+                all_covered = false;
+                continue;
+            };
+            if seen_sfis.contains(&sfi) {
+                continue;
+            }
+            if self.inline_stack.contains(&sfi.addr())
+                || (!is_small_leaf && self.frame.inline_depth >= MAX_INLINE_DEPTH)
+                || self.skip_loop_callee(has_loop, multi_loop, bc_len)
+                || !self.can_fit_mir_budget(has_loop, bc_len)
+                || !self.can_fit_deopt_slots(callee_regs, argc)
+            {
+                all_covered = false;
+                continue;
+            }
+            let cost = if is_small_leaf { bc_len / 2 } else { bc_len };
+            if needed_budget + cost <= self.inline_budget {
+                needed_budget += cost;
+                seen_sfis.push(sfi);
+                eligible.push((cand, fn_shape, sfi));
+            } else {
+                all_covered = false;
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let Some(outer_fs) = self.after_call_frame_state(next_pc, dst) else {
+            return Ok(InlineOutcome::NotInlined);
+        };
+
+        let callee_val = self.reg_val(func);
+        let this_val = self.reg_val(this_reg);
+        let raw_args: Vec<ValueId> = (0..argc)
+            .map(|i| self.frame.state[args_start + i])
+            .collect();
+        let raw_arg_tys: Vec<TypeSet> = (0..argc)
+            .map(|i| self.frame.state_ty[args_start + i])
+            .collect();
+
+        let shared_shape = eligible
+            .first()
+            .map(|&(_, s, _)| s)
+            .filter(|&first_s| eligible.iter().all(|&(_, s, _)| s == first_s));
+        // When every observed polymorphic SFI target is inlined, deoptimize on an unseen target so
+        // the call feedback slot advances `POLYMORPHIC -> MEGAMORPHIC` (bounded to at most 2
+        // transitions) and no unreachable `Op::CallJs` pollutes enclosing loop LICM / SRA.
+        let deopt_on_miss = all_covered;
+        let preloaded_sfi = if let Some(s) = shared_shape
+            && deopt_on_miss
+        {
+            let sref = self.consts.intern(s);
+            self.b
+                .emit_void(Op::GuardShape(callee_val, sref), Some(call_fs));
+            Some(self.b.emit_val(
+                Op::LoadField(
+                    callee_val,
+                    FieldKind::Fixed,
+                    u32_off(FUNCTION_SFI_OFFSET),
+                    Repr::Tagged,
+                ),
+                None,
+            ))
+        } else {
+            None
+        };
+
+        if !deopt_on_miss {
+            self.is_pure_read_only = false;
+        }
+        let merge_bb = self.b.create_block();
+        let merged_res = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+        let mut merged_ty = TypeSet::empty();
+
+        for (cand, fn_shape, expected_sfi) in eligible {
+            let can_still_fit = self
+                .frame
+                .snap
+                .sfi_inline_callees
+                .get(&cand.addr())
+                .is_some_and(|c| self.can_fit_mir_budget(c.has_loop(), c.bytecode_len));
+            if !can_still_fit {
+                all_covered = false;
+                continue;
+            }
+            let Some(callee) = self.frame.snap.sfi_inline_callees.remove(&cand.addr()) else {
+                continue;
+            };
+            let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
+            if let Some(actual_sfi) = preloaded_sfi {
+                let sfi_ref = self.consts.intern(expected_sfi);
+                let exp_sfi = self.c_val(ConstVal::Heap(sfi_ref));
+                let same_sfi = self
+                    .b
+                    .emit_val(Op::CmpTaggedIdentity(actual_sfi, exp_sfi), None);
+                self.b.br(same_sfi, hit_bb, miss_bb);
+            } else {
+                let sref = self.consts.intern(fn_shape);
+                let shape_ok = self.b.emit_val(Op::TestShape(callee_val, sref), None);
+                let chk_sfi_bb = self.b.create_block();
+                self.b.br(shape_ok, chk_sfi_bb, miss_bb);
+                self.b.switch_to_block(chk_sfi_bb);
+                let actual_sfi = self.b.emit_val(
+                    Op::LoadField(
+                        callee_val,
+                        FieldKind::Fixed,
+                        u32_off(FUNCTION_SFI_OFFSET),
+                        Repr::Tagged,
+                    ),
+                    None,
+                );
+                let sfi_ref = self.consts.intern(expected_sfi);
+                let exp_sfi = self.c_val(ConstVal::Heap(sfi_ref));
+                let same_sfi = self
+                    .b
+                    .emit_val(Op::CmpTaggedIdentity(actual_sfi, exp_sfi), None);
+                self.b.br(same_sfi, hit_bb, miss_bb);
+            }
+            self.b.switch_to_block(hit_bb);
+            let fref = self.consts.intern(cand);
+            if let Some((ret_val, ret_ty)) = self.emit_inlined_callee_body(
+                callee,
+                cand,
+                fref,
+                Some(callee_val),
+                this_val,
+                &raw_args,
+                &raw_arg_tys,
+                call_fs,
+                outer_fs,
+            )? {
+                merged_ty = merged_ty.union(ret_ty);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![ret_val],
+                });
+            }
+            self.b.switch_to_block(miss_bb);
+        }
+
+        if all_covered && deopt_on_miss {
+            self.b.terminate(Terminator::Deopt {
+                fs: call_fs,
+                reason: DeoptReason::GuardFail,
+            });
+        } else {
+            self.is_pure_read_only = false;
+            merged_ty = TypeSet::ANY_JS;
+            let fallback_ret = self.b.emit_val(
+                Op::CallJs(CallTarget::Dynamic(callee_val), this_val, raw_args),
+                Some(outer_fs),
+            );
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![fallback_ret],
+            });
+        }
+        self.b.switch_to_block(merge_bb);
+        let final_ty = if merged_ty.is_empty() {
+            TypeSet::ANY_JS
+        } else {
+            merged_ty
+        };
+        self.set_reg(dst, merged_res, final_ty);
         Ok(InlineOutcome::Continued)
     }
 
@@ -719,7 +951,8 @@ impl GraphCtx {
             self.emit_inline_env_guard(callee.env_cell, call_fs)
         };
 
-        let is_in_place = callee.reachable.len() == 1
+        let is_in_place = callee.virtual_args.is_none()
+            && callee.reachable.len() == 1
             && !callee
                 .decoded
                 .iter()
@@ -768,6 +1001,7 @@ impl GraphCtx {
                 return_bb: None,
                 is_ctor: false,
                 store_slots: None,
+                virtual_args: None,
             });
             self.frame.cur_strict = callee_strict;
             self.frame.warm_for_cold_deopt |= callee_warm;
@@ -816,6 +1050,17 @@ impl GraphCtx {
             args: cfg.init_state.clone(),
         });
 
+        let virtual_args_state = callee.virtual_args.as_ref().map(|(areg, len_pcs, cold)| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let argc = raw_args.len() as i32;
+            VirtualArgsState {
+                args_reg: *areg,
+                argc,
+                entry_fs: call_fs,
+                len_read_pcs: len_pcs.clone(),
+                cold_escape_blocks: cold.clone(),
+            }
+        });
         let saved = self.push_inline_frame(InlineFrameEnter {
             reg_count,
             max_arg_count,
@@ -828,6 +1073,7 @@ impl GraphCtx {
             return_bb: Some(ret_bb),
             is_ctor: false,
             store_slots: None,
+            virtual_args: virtual_args_state,
         });
         self.frame.cur_strict = callee_strict;
         self.frame.warm_for_cold_deopt |= callee_warm;

@@ -68,6 +68,57 @@ pub static FEEDBACK_CELL_SHAPE: CellShape = CellShape {
     kind: &FEEDBACK_CELL_KIND,
 };
 
+/// Fixed 32-byte in-heap cell storing up to 3 weak example JS closures for polymorphic call-site
+/// SFI dispatch (`call_state::POLYMORPHIC`).
+#[repr(C)]
+struct PolyCallCell {
+    header: CellHeader,
+    targets: [WeakSlot; 3],
+}
+
+fn trace_poly_call_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    visitor.note_weak_container();
+    // SAFETY: Invoked by STW GC on a live, initialized `PolyCallCell`.
+    let poly = unsafe { cell_prefix_ref::<PolyCallCell>(cell.cell_ptr()) };
+    for slot in &poly.targets {
+        visitor.visit_weak_slot(weak_slot_ref(slot));
+    }
+}
+
+static POLY_CALL_CELL_KIND: CellKind = CellKind {
+    name: "PolyCallCell",
+    size: SizeRule::Fixed(size_of::<PolyCallCell>()),
+    trace: trace_poly_call_cell,
+    finalize: None,
+    type_id: TypeId::of::<PolyCallCell>,
+};
+
+static POLY_CALL_CELL_SHAPE: CellShape = CellShape {
+    kind: &POLY_CALL_CELL_KIND,
+};
+
+impl PolyCallCell {
+    fn alloc_in(first: CellPtr, second: CellPtr, heap: &mut Heap) -> CellPtr {
+        heap.alloc_fixed(
+            &POLY_CALL_CELL_SHAPE,
+            Self {
+                header: CellHeader::new(&POLY_CALL_CELL_SHAPE),
+                targets: [
+                    WeakSlot::new(Some(first)),
+                    WeakSlot::new(Some(second)),
+                    WeakSlot::new(None),
+                ],
+            },
+        )
+    }
+
+    #[inline]
+    fn from_cell<'a>(cell: CellPtr) -> &'a Self {
+        // SAFETY: Caller passes a live, non-forwarded `PolyCallCell`.
+        unsafe { cell_prefix_ref::<Self>(cell) }
+    }
+}
+
 impl FeedbackCell {
     /// Allocates a fresh 24-byte [`FeedbackCell`] with no vector attached yet.
     #[must_use]
@@ -516,6 +567,7 @@ impl FeedbackVector {
         let Some(callee_cell) = callee else {
             entry.bits.set(call_state::MEGAMORPHIC);
             entry.weak.set(None);
+            entry.strong.set(RawValue::NULL);
             return;
         };
         match state {
@@ -561,9 +613,141 @@ impl FeedbackVector {
                 }
                 entry.bits.set(call_state::MEGAMORPHIC);
                 entry.weak.set(None);
+                entry.strong.set(RawValue::NULL);
             }
             _ => {}
         }
+    }
+
+    /// Heap-capable call-target feedback recording supporting 2–4 distinct JS `SharedFunctionInfo`
+    /// targets (`call_state::POLYMORPHIC`) via a weak-traced `PolyCallCell` in `entry.strong`.
+    #[inline]
+    pub fn record_call_target_in(
+        cell: CellPtr,
+        index: u32,
+        callee: Option<CellPtr>,
+        heap: &mut Heap,
+    ) {
+        let Some(entry) = Self::slot(cell, index) else {
+            return;
+        };
+        entry.count.set(entry.count.get().saturating_add(1));
+        let state = entry.bits.get();
+        if state == call_state::MEGAMORPHIC {
+            return;
+        }
+        let Some(callee_cell) = callee else {
+            entry.bits.set(call_state::MEGAMORPHIC);
+            entry.weak.set(None);
+            entry.strong.set(RawValue::NULL);
+            return;
+        };
+        match state {
+            call_state::UNINITIALIZED => {
+                entry.weak.set(Some(callee_cell));
+                entry.bits.set(call_state::MONOMORPHIC_FN);
+                mark_dirty_cell(cell);
+            }
+            call_state::MONOMORPHIC_FN | call_state::MONOMORPHIC_SFI => {
+                let prev = entry.weak.get();
+                if prev == Some(callee_cell) {
+                    return;
+                }
+                let prev_js = prev.filter(|&c| cell_is_function(c));
+                let prev_sfi = prev_js.and_then(cell_function_sfi);
+                let new_sfi = cell_is_function(callee_cell)
+                    .then(|| cell_function_sfi(callee_cell))
+                    .flatten();
+                if let (Some(ps), Some(ns)) = (prev_sfi, new_sfi) {
+                    if ps == ns {
+                        if state == call_state::MONOMORPHIC_FN {
+                            entry.weak.set(Some(callee_cell));
+                            entry.bits.set(call_state::MONOMORPHIC_SFI);
+                            mark_dirty_cell(cell);
+                        }
+                        return;
+                    }
+                    if let Some(prev_cell) = prev_js {
+                        let fb_root = TempRoot::new(cell);
+                        let prev_root = TempRoot::new(prev_cell);
+                        let new_root = TempRoot::new(callee_cell);
+                        let poly_cell =
+                            PolyCallCell::alloc_in(prev_root.cell_ptr(), new_root.cell_ptr(), heap);
+                        let fb_live = fb_root.cell_ptr();
+                        if let Some(live_entry) = Self::slot(fb_live, index) {
+                            let raw = poly_cell
+                                .to_raw_value()
+                                .expect("PolyCallCell fits in RawValue");
+                            live_entry.strong.set(raw);
+                            live_entry.weak.set(None);
+                            live_entry.bits.set(call_state::POLYMORPHIC);
+                            mark_dirty_cell(fb_live);
+                        }
+                        return;
+                    }
+                }
+                entry.bits.set(call_state::MEGAMORPHIC);
+                entry.weak.set(None);
+                entry.strong.set(RawValue::NULL);
+            }
+            call_state::POLYMORPHIC => {
+                let Some(new_sfi) = cell_is_function(callee_cell)
+                    .then(|| cell_function_sfi(callee_cell))
+                    .flatten()
+                else {
+                    entry.bits.set(call_state::MEGAMORPHIC);
+                    entry.weak.set(None);
+                    entry.strong.set(RawValue::NULL);
+                    return;
+                };
+                let Some(poly_cell) = cell_ptr_from_raw_value(entry.strong.get()) else {
+                    entry.bits.set(call_state::MEGAMORPHIC);
+                    entry.weak.set(None);
+                    return;
+                };
+                let poly = PolyCallCell::from_cell(poly_cell);
+                let mut empty_slot: Option<usize> = None;
+                for (i, slot) in poly.targets.iter().enumerate() {
+                    if let Some(t) = slot.get() {
+                        if cell_is_function(t) && cell_function_sfi(t) == Some(new_sfi) {
+                            return;
+                        }
+                    } else if empty_slot.is_none() {
+                        empty_slot = Some(i);
+                    }
+                }
+                if let Some(idx) = empty_slot {
+                    poly.targets[idx].set(Some(callee_cell));
+                    mark_dirty_cell(poly_cell);
+                } else {
+                    entry.bits.set(call_state::MEGAMORPHIC);
+                    entry.weak.set(None);
+                    entry.strong.set(RawValue::NULL);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads the up-to-3 live weak example closures stored in a `POLYMORPHIC` call slot.
+    #[inline]
+    #[must_use]
+    pub fn poly_call_targets(cell: CellPtr, index: u32) -> [Option<CellPtr>; 3] {
+        let Some(entry) = Self::slot(cell, index) else {
+            return [None; 3];
+        };
+        if entry.bits.get() != call_state::POLYMORPHIC {
+            return [None; 3];
+        }
+        let Some(poly_cell) = cell_ptr_from_raw_value(entry.strong.get()) else {
+            return [None; 3];
+        };
+        let poly = PolyCallCell::from_cell(poly_cell);
+        [
+            poly.targets[0].get(),
+            poly.targets[1].get(),
+            poly.targets[2].get(),
+        ]
     }
 
     /// Reads `(call_state, weak_target, call_count)` for a `Call` slot.

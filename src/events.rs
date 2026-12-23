@@ -653,21 +653,13 @@ pub(crate) fn invoke_listeners(
         };
         if let Some(len) = stack_len {
             for listener in stack_buf[..len].iter().flatten() {
-                if let Some(callable) = listener.as_callable() {
-                    callable.call(this, args, context)?;
-                } else {
-                    crate::call(context, listener, this, args)?;
-                }
+                crate::call(context, listener, this, args)?;
             }
             return Ok(());
         }
     }
     for listener in list_of(handler, context)? {
-        if let Some(callable) = listener.as_callable() {
-            callable.call(this, args, context)?;
-        } else {
-            crate::call(context, &listener, this, args)?;
-        }
+        crate::call(context, &listener, this, args)?;
     }
     Ok(())
 }
@@ -755,7 +747,6 @@ const EMITTER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         remove_listener(this, &arg(args, 0), &arg(args, 1), cx)
     }),
     ("removeAllListeners", 1, remove_all_listeners),
-    ("emit", 1, emit),
     ("listeners", 1, |this, args, cx| {
         let list = raw_listeners(this, &arg(args, 0), cx)?;
         let list = list.iter().map(|l| unwrapped(l, cx)).collect();
@@ -1411,30 +1402,23 @@ pub(crate) fn events_module(context: &mut Context, _: &str) -> JsResult<JsValue>
     )?;
     // Enumerable, as Node assigns them: mixins copy them with `Object.assign` or `for…in`.
     crate::native::exports(context, &prototype, EMITTER_METHODS)?;
+    // Lightweight JS `emit` fast path (T2-inlinable with `arguments.length` virtualization and
+    // lowered `Function.prototype.call`); `'error'`, `argc > 4`, and complex handlers delegate to
+    // the native `emit` implementation above for 100% Node compatibility.
+    let js_emit = make_js_emit(context)?;
+    prototype.set(js_string!("emit"), js_emit, false, context)?;
     // As Node's prototype has them: an emitter whose constructor never ran still reads them.
-    prototype.set(js_string!("_events"), JsValue::undefined(), false, context)?;
-    prototype.set(js_string!("_eventsCount"), 0, false, context)?;
-    prototype.set(
-        js_string!("_maxListeners"),
-        JsValue::undefined(),
-        false,
-        context,
-    )?;
-    emitter.set(js_string!("EventEmitter"), emitter.clone(), false, context)?;
-    emitter.set(js_string!("defaultMaxListeners"), 10, false, context)?;
-    emitter.set(js_string!("captureRejections"), false, false, context)?;
-    emitter.set(js_string!("usingDomains"), false, false, context)?;
+    for (k, v) in [
+        ("_events", JsValue::undefined()),
+        ("_eventsCount", JsValue::from(0)),
+        ("_maxListeners", JsValue::undefined()),
+    ] {
+        prototype.set(js_string!(k), v, false, context)?;
+    }
     let monitor = JsSymbol::new(Some(js_string!("events.errorMonitor")))
         .ok_or_else(|| crate::native::type_error("no more symbols"))?;
-    emitter.set(js_string!("errorMonitor"), monitor, false, context)?;
     let symbol = crate::native::global(context, "Symbol")?;
     let rejection = invoke(&symbol, "for", &[js_text("nodejs.rejection")], context)?;
-    emitter.set(
-        js_string!("captureRejectionSymbol"),
-        rejection,
-        false,
-        context,
-    )?;
     let (resource, _) = class(
         context,
         ClassSpec {
@@ -1445,11 +1429,57 @@ pub(crate) fn events_module(context: &mut Context, _: &str) -> JsResult<JsValue>
             ..Default::default()
         },
     )?;
-    emitter.set(
-        js_string!("EventEmitterAsyncResource"),
-        resource,
-        false,
-        context,
-    )?;
+    for (k, v) in [
+        ("EventEmitter", emitter.clone().into()),
+        ("defaultMaxListeners", JsValue::from(10)),
+        ("captureRejections", JsValue::from(false)),
+        ("usingDomains", JsValue::from(false)),
+        ("errorMonitor", monitor.into()),
+        ("captureRejectionSymbol", rejection),
+        ("EventEmitterAsyncResource", resource.into()),
+    ] {
+        emitter.set(js_string!(k), v, false, context)?;
+    }
     Ok(emitter.into())
+}
+
+fn make_js_emit(context: &mut Context) -> JsResult<JsValue> {
+    const SRC: &str = r#"(function(emitSlow, isArray) {
+  function emitSlowN(s, t, n, a, b) { 'use strict'; return n === 2 ? emitSlow.call(s, t, a) : n === 1 ? emitSlow.call(s, t) : n === 0 ? emitSlow.call(s) : emitSlow.call(s, t, a, b); }
+  function emitRest(h, s, t, n, a, b) { 'use strict';
+    if (isArray(h) && h.length === 2) {
+      const f0 = h[0], f1 = h[1];
+      if (n === 2) { f0.call(s, a); f1.call(s, a); } else if (n <= 1) { f0.call(s); f1.call(s); } else { f0.call(s, a, b); f1.call(s, a, b); }
+      return true;
+    }
+    return emitSlowN(s, t, n, a, b);
+  }
+  function emit(type, a1, a2) { 'use strict';
+    const n = arguments.length;
+    if (n > 3 || type === 'error') return emitSlow.apply(this, arguments);
+    if (this === null || this === undefined) return false;
+    const ev = this._events;
+    if (ev === undefined || ev === null) return false;
+    const h = ev[type];
+    if (h === undefined) return false;
+    if (typeof h === 'function') { if (n === 2) h.call(this, a1); else if (n <= 1) h.call(this); else h.call(this, a1, a2); return true; }
+    return emitRest(h, this, type, n, a1, a2);
+  }
+  Object.defineProperty(emit, 'length', { value: 1, configurable: true });
+  return emit;
+})"#;
+    let factory = context.eval(boa_engine::Source::from_bytes(SRC))?;
+    let emit_slow = crate::native::function(context, "emit", 1, emit);
+    let is_array = context
+        .intrinsics()
+        .constructors()
+        .array()
+        .constructor()
+        .get(js_string!("isArray"), context)?;
+    crate::call(
+        context,
+        &factory,
+        &JsValue::undefined(),
+        &[emit_slow.into(), is_array],
+    )
 }

@@ -319,7 +319,6 @@ impl GraphCtx {
             }
             _ => {
                 if !self.in_inline_ctor()
-                    && self.frame.cur_strict == self.outer_strict
                     && let Some(after_fs) = self.after_call_frame_state(next_pc, dst)
                 {
                     self.is_pure_read_only = false;

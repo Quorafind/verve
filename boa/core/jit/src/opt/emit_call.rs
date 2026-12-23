@@ -256,8 +256,40 @@ impl GraphCtx {
                 return Ok(false);
             }
 
-            // Fast path 1k: inline `Array.isArray(x)` via `TestObjKind(IsArray)`, delegating
-            // `Proxy`/`Host`/`Boxed` objects to a cold `CallJs` so revoked Proxies throw `TypeError`.
+            // Fast path 1l: lower `fn.call(thisArg, ...args)` directly to `Op::CallJs` on
+            // `this_reg`, bypassing `Function.prototype.call`'s native bridge overhead while
+            // preserving `TypeError` on non-callable receivers inside `rt_t2_call_generic`.
+            if self.frame.snap.function_call_fn == Some(target_cell) && !self.in_inline_ctor() {
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                self.emit_guard_fn(callee, target_cell, fs);
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let target_fn = self.reg_val(this_reg);
+                let new_this = if argc > 0 {
+                    self.frame.state[start]
+                } else {
+                    self.c_val(ConstVal::Undefined)
+                };
+                let call_args = if argc > 1 {
+                    self.frame.state[start + 1..start + argc].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let ret = self.b.emit_val(
+                    Op::CallJs(CallTarget::Dynamic(target_fn), new_this, call_args),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 1k: inline `Array.isArray(x)` via `TestObjKind(IsArray)`. When this
+            // function has never deoptimized, deopt on exotic `Proxy`/`Host`/`Boxed` (`kind == 2`)
+            // so no cold `Op::CallJs` pollutes enclosing loop `writes_any` (unblocking LICM for
+            // `Array` dict/fn guards and invariant loads); after any deopt, fall back to a cold
+            // `CallJs` branch so revoked Proxies still throw `TypeError` without deopt loops.
             if self.frame.snap.array_is_array_fn == Some(target_cell) && !self.in_inline_ctor() {
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
@@ -266,13 +298,22 @@ impl GraphCtx {
                     self.set_reg(dst, fval, TypeSet::BOOL);
                     return Ok(false);
                 }
-                self.is_pure_read_only = false;
                 let arg0 = self.frame.state[start];
                 let kind = self.b.emit_val(
                     Op::Intrinsic(IntrinsicOp::TestObjKind(arg0, ObjKindTest::IsArray)),
                     None,
                 );
                 let two = self.c_i32(2);
+                if self.frame.snap.deopt_count == 0 {
+                    let is_fast = self.b.emit_val(Op::CmpI32(IntCmp::Ne, kind, two), None);
+                    self.emit_deopt_if_false(is_fast, fs, boa_mir::DeoptReason::GuardFail);
+                    let one = self.c_i32(1);
+                    let is_arr = self.b.emit_val(Op::CmpI32(IntCmp::Eq, kind, one), None);
+                    let boxed = self.box_bool_inverted(is_arr, false);
+                    self.set_reg(dst, boxed, TypeSet::BOOL);
+                    return Ok(false);
+                }
+                self.is_pure_read_only = false;
                 let is_slow = self.b.emit_val(Op::CmpI32(IntCmp::Eq, kind, two), None);
                 let (fast_bb, slow_bb, merge_bb) = (
                     self.b.create_block(),
@@ -447,13 +488,39 @@ impl GraphCtx {
             }
         }
 
-        // Fast path 4: 1–4 target polymorphic devirtualized inlining from `ProtoLoad` ICs.
+        // Fast path 4: 1–4 target polymorphic devirtualized inlining from `ProtoLoad` / `super` ICs
+        // (preferred over call-slot `POLYMORPHIC` because it reflects current prototype resolution).
         if let Some(candidates) = self.frame.reg_known_fns[usize::from(func)].clone() {
             match self.try_emit_poly_inlined_call(
                 dst,
                 this_reg,
                 func,
                 &candidates,
+                (start, argc),
+                (pc, next_pc),
+                fs,
+            )? {
+                InlineOutcome::Continued => return Ok(false),
+                InlineOutcome::Terminated => return Ok(true),
+                InlineOutcome::NotInlined => {}
+            }
+        }
+
+        // Fast path 4b: 2–3 target polymorphic SFI (`call_state::POLYMORPHIC`) JS callee inlining.
+        if cstate == call_state::POLYMORPHIC
+            && let Some(poly_targets) = self
+                .frame
+                .snap
+                .poly_call_entries
+                .get(usize::from(slot))
+                .cloned()
+            && !poly_targets.is_empty()
+        {
+            match self.try_emit_poly_sfi_inlined_call(
+                dst,
+                this_reg,
+                func,
+                &poly_targets,
                 (start, argc),
                 (pc, next_pc),
                 fs,

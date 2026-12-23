@@ -127,17 +127,69 @@ pub fn dce(func: &mut Func) -> PassStats {
         prune_term_edge_args(&mut func.blocks[bid].term, &keep_params);
     }
 
-    let mut dropped_blocks = false;
+    // Collapse dead boolean-boxing diamonds (`br cond, t_bb(), f_bb()` where both arms are empty
+    // parameterless trampolines jumping with no args to the same merge block) into a direct jump.
+    let mut collapsed_diamond = false;
+    for &bid in dom.rpo() {
+        let collapse_target = match &func.blocks[bid].term {
+            Terminator::Branch {
+                then_target,
+                then_args,
+                else_target,
+                else_args,
+                ..
+            } if *then_target != *else_target && then_args.is_empty() && else_args.is_empty() => {
+                let tb = &func.blocks[*then_target];
+                let eb = &func.blocks[*else_target];
+                match (&tb.term, &eb.term) {
+                    (
+                        Terminator::Jump {
+                            target: tm,
+                            args: ta,
+                        },
+                        Terminator::Jump {
+                            target: em,
+                            args: ea,
+                        },
+                    ) if tb.insts.is_empty()
+                        && tb.params.is_empty()
+                        && eb.insts.is_empty()
+                        && eb.params.is_empty()
+                        && ta.is_empty()
+                        && ea.is_empty()
+                        && *tm == *em =>
+                    {
+                        Some(*tm)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(merge_target) = collapse_target {
+            func.blocks[bid].term = Terminator::Jump {
+                target: merge_target,
+                args: Vec::new(),
+            };
+            stats.simplified += 1;
+            collapsed_diamond = true;
+        }
+    }
+    if collapsed_diamond {
+        let dom2 = DomTree::compute(func);
+        reachable.fill(false);
+        for &bid in dom2.rpo() {
+            reachable[bid.index()] = true;
+        }
+    }
+
     for (bid, blk) in func.blocks.iter_enumerated() {
         if !reachable[bid.index()] {
-            dropped_blocks = true;
             stats.eliminated += 1 + blk.insts.len();
         }
     }
 
-    if stats.eliminated > 0 || dropped_blocks {
-        compact_func(func, Some(&reachable));
-    }
+    compact_func(func, Some(&reachable));
     stats
 }
 

@@ -18,9 +18,11 @@ use boa_mir::{
     BitOp, BlockId, ConstVal, DeoptReason, FieldKind, FsId, HeapRef, IntCmp, Op, Repr, TypeSet,
     ValueId,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::opt::graph::{BuildFailure, DecodedInst, GraphCtx, InlineFrame, LoweringFrame};
+use crate::opt::graph::{
+    BuildFailure, DecodedInst, GraphCtx, InlineFrame, LoweringFrame, VirtualArgsState,
+};
 use crate::opt::snapshot::OptSnapshot;
 
 pub(in crate::opt) use snap_callee::{snapshot_inline_callee, snapshot_inline_callee_sfi};
@@ -166,6 +168,8 @@ pub(super) struct InlineCallee {
     /// Example closure `ShapeCell` and `SharedFunctionInfo` for `MONOMORPHIC_SFI` multi-closure
     /// inlining (`None` for single-closure `MONOMORPHIC_FN` callees).
     pub(super) sfi_guard: Option<(CellPtr, CellPtr)>,
+    /// Virtualized strict-mode `arguments` metadata: `(args_reg, len_read_pcs, cold_escape_blocks)`.
+    pub(super) virtual_args: Option<(u32, FxHashSet<u32>, FxHashSet<u32>)>,
     pub(super) decoded: Vec<DecodedInst>,
     pub(super) all_leaders: Vec<u32>,
     pub(super) reachable: Vec<u32>,
@@ -224,6 +228,7 @@ struct InlineFrameEnter {
     return_bb: Option<BlockId>,
     is_ctor: bool,
     store_slots: Option<FxHashMap<u32, u32>>,
+    virtual_args: Option<VirtualArgsState>,
 }
 
 impl GraphCtx {
@@ -402,6 +407,7 @@ impl GraphCtx {
             inline_is_ctor: enter.is_ctor,
             ctor_store_slots: enter.store_slots,
             ctor_chain,
+            virtual_args: enter.virtual_args,
         };
         core::mem::replace(&mut self.frame, next)
     }

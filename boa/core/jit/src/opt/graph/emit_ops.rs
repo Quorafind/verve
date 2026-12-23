@@ -255,6 +255,12 @@ impl GraphCtx {
     }
 
     pub(super) fn emit_logical_not(&mut self, value: RegisterOperand, pc: u32) -> Option<()> {
+        let cur = self.reg_val(value);
+        if let Some(&(raw_cond, inverted)) = self.bool_conds.get(&cur) {
+            let boxed = self.box_bool_inverted(raw_cond, !inverted);
+            self.set_reg(value, boxed, TypeSet::BOOL);
+            return Some(());
+        }
         let fs = self.frame_state(pc)?;
         let cond = self.emit_to_bool_fast(value, fs);
         let boxed = self.box_bool_inverted(cond, true);
@@ -409,17 +415,23 @@ impl GraphCtx {
         rhs: RegisterOperand,
     ) -> Option<ValueId> {
         let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
-        let (orig_v, lit_val, lit_str) = if let Some(&src) = self.typeof_src_vals.get(&lv)
+        let (ty_res, orig_v, lit_val, lit_str) = if let Some(&src) = self.typeof_src_vals.get(&lv)
             && let Some(s) = self.const_str_vals.get(&rv).cloned()
         {
-            (src, rv, s)
+            (lv, src, rv, s)
         } else if let Some(&src) = self.typeof_src_vals.get(&rv)
             && let Some(s) = self.const_str_vals.get(&lv).cloned()
         {
-            (src, lv, s)
+            (rv, src, lv, s)
         } else {
+            self.recent_typeof_fs = None;
             return None;
         };
+        let pre_fs = self
+            .recent_typeof_fs
+            .take()
+            .filter(|&(r, _)| r == ty_res)
+            .map(|(_, fs)| fs);
         let tag = match lit_str.as_str().as_latin1() {
             Some(b"number") => Some(JsTypeTag::Number),
             Some(b"string") => Some(JsTypeTag::String),
@@ -434,6 +446,7 @@ impl GraphCtx {
                     orig_v,
                     lit_val,
                     ObjKindTest::TypeOfUndefined,
+                    pre_fs,
                 ));
             }
             Some(b"object") => {
@@ -441,6 +454,7 @@ impl GraphCtx {
                     orig_v,
                     lit_val,
                     ObjKindTest::TypeOfObject,
+                    pre_fs,
                 ));
             }
             Some(b"function") => {
@@ -448,6 +462,7 @@ impl GraphCtx {
                     orig_v,
                     lit_val,
                     ObjKindTest::TypeOfFunction,
+                    pre_fs,
                 ));
             }
             _ => return Some(self.c_val(ConstVal::Bool(false))),
@@ -463,11 +478,18 @@ impl GraphCtx {
         orig_v: ValueId,
         lit_val: ValueId,
         kind: ObjKindTest,
+        pre_fs: Option<FsId>,
     ) -> ValueId {
         let k = self
             .b
             .emit_val(Op::Intrinsic(IntrinsicOp::TestObjKind(orig_v, kind)), None);
         let two = self.c_i32(2);
+        if let Some(fs) = pre_fs {
+            let is_fast = self.b.emit_val(Op::CmpI32(IntCmp::Ne, k, two), None);
+            self.emit_deopt_if_false(is_fast, fs, DeoptReason::GuardFail);
+            let one = self.c_i32(1);
+            return self.b.emit_val(Op::CmpI32(IntCmp::Eq, k, one), None);
+        }
         let is_slow = self.b.emit_val(Op::CmpI32(IntCmp::Eq, k, two), None);
         let (fast_bb, slow_bb, merge_bb) = (
             self.b.create_block(),
@@ -813,11 +835,17 @@ impl GraphCtx {
         pc: u32,
         next_pc: u32,
     ) -> Option<bool> {
-        let fs = self.frame_state(pc)?;
-        let cond = self.emit_to_bool_fast(value, fs);
+        let v = self.reg_val(value);
+        let (cond, eff_jump_if_true) = if let Some(&(raw_cond, inverted)) = self.bool_conds.get(&v)
+        {
+            (raw_cond, jump_if_true ^ inverted)
+        } else {
+            let fs = self.frame_state(pc)?;
+            (self.emit_to_bool_fast(value, fs), jump_if_true)
+        };
         let jump_bb = *self.frame.pc_to_block.get(&u32::from(address))?;
         let fall_bb = *self.frame.pc_to_block.get(&next_pc)?;
-        let (then_target, else_target) = if jump_if_true {
+        let (then_target, else_target) = if eff_jump_if_true {
             (jump_bb, fall_bb)
         } else {
             (fall_bb, jump_bb)
@@ -920,6 +948,7 @@ impl GraphCtx {
             });
         }
         self.b.switch_to_block(merge);
+        self.bool_conds.insert(out, (cond, invert));
         out
     }
 

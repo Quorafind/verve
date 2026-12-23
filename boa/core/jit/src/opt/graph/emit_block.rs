@@ -44,6 +44,17 @@ impl GraphCtx {
             }
             self.frame.pending_poly_method = None;
             self.frame.vstack.clear();
+            self.recent_typeof_fs = None;
+
+            if let Some(ref va) = self.frame.virtual_args
+                && va.cold_escape_blocks.contains(&leader_pc)
+            {
+                self.b.terminate(Terminator::Deopt {
+                    fs: va.entry_fs,
+                    reason: DeoptReason::Unreached,
+                });
+                continue;
+            }
 
             let start = decoded.partition_point(|d| d.pc < leader_pc);
             let end =
@@ -64,9 +75,15 @@ impl GraphCtx {
                             | Instruction::SuperCallDerived
                             | Instruction::BindThisValue { .. }
                     );
+                let virtual_args_ok = self.frame.virtual_args.is_some()
+                    && matches!(
+                        item.instr,
+                        Instruction::CreateUnmappedArgumentsObject { .. }
+                    );
                 if !(is_supported_instr(&item.instr)
                     || self.for_of.is_managed_pc(item.pc)
-                    || ctor_special)
+                    || ctor_special
+                    || virtual_args_ok)
                 {
                     if !self.frame.cur_block_is_header
                         && self.frame.vstack.is_empty()
@@ -155,6 +172,55 @@ impl GraphCtx {
         next_pc: u32,
         block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
+        let keep_recent_typeof = matches!(
+            *instr,
+            Instruction::Move { .. }
+                | Instruction::StoreUndefined { .. }
+                | Instruction::StoreNull { .. }
+                | Instruction::StoreTrue { .. }
+                | Instruction::StoreFalse { .. }
+                | Instruction::StoreZero { .. }
+                | Instruction::StoreOne { .. }
+                | Instruction::StoreInt8 { .. }
+                | Instruction::StoreInt16 { .. }
+                | Instruction::StoreInt32 { .. }
+                | Instruction::StoreFloat { .. }
+                | Instruction::StoreDouble { .. }
+                | Instruction::StoreLiteral { .. }
+                | Instruction::GetArgument { .. }
+                | Instruction::This { .. }
+                | Instruction::StrictEq { .. }
+                | Instruction::StrictNotEq { .. }
+                | Instruction::Eq { .. }
+                | Instruction::NotEq { .. }
+                | Instruction::JumpIfNotEqual { .. }
+                | Instruction::Case { .. }
+        );
+        if !keep_recent_typeof {
+            self.recent_typeof_fs = None;
+        }
+        if let Some((argc, is_len_read)) = self
+            .frame
+            .virtual_args
+            .as_ref()
+            .map(|va| (va.argc, va.len_read_pcs.contains(&pc)))
+        {
+            match *instr {
+                Instruction::CreateUnmappedArgumentsObject { dst } => {
+                    let undef = self.c_val(ConstVal::Undefined);
+                    self.set_reg(dst, undef, TypeSet::UNDEFINED);
+                    return Ok(false);
+                }
+                Instruction::GetLengthProperty { dst, .. }
+                | Instruction::GetPropertyByName { dst, .. }
+                    if is_len_read =>
+                {
+                    self.emit_const_i32(dst, argc);
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
         match *instr {
             Instruction::Move { dst, src } => {
                 let s = usize::from(src);
@@ -257,11 +323,15 @@ impl GraphCtx {
                     self.const_str_vals.insert(v, s);
                     v
                 } else {
+                    let pre_fs = (self.frame.snap.deopt_count == 0)
+                        .then(|| self.frame_state(pc))
+                        .flatten();
                     let v = self.reg_val(value);
                     let res = self
                         .b
                         .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), None);
                     self.typeof_src_vals.insert(res, v);
+                    self.recent_typeof_fs = pre_fs.map(|fs| (res, fs));
                     res
                 };
                 self.set_reg(value, res, TypeSet::STRING);

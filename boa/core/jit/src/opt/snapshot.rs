@@ -253,6 +253,8 @@ pub(crate) struct OptSnapshot {
     /// Unambiguous monomorphic named-store IC per `ic_index`, reused by unvisited cold sites.
     pub(crate) fallback_named_set_ic: Vec<Option<MonoIc>>,
     pub(crate) call_entries: Vec<(u8, Option<CellPtr>)>,
+    /// Live example closures for `call_state::POLYMORPHIC` call slots (2–4 distinct SFIs).
+    pub(crate) poly_call_entries: Vec<Vec<CellPtr>>,
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) builtin_dict_slots: Vec<Vec<DictSlot>>,
@@ -269,6 +271,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) array_push_fn: Option<CellPtr>,
     pub(crate) array_pop_fn: Option<CellPtr>,
     pub(crate) array_is_array_fn: Option<CellPtr>,
+    pub(crate) function_call_fn: Option<CellPtr>,
     pub(crate) regexp_exec_fn: Option<CellPtr>,
     pub(crate) regexp_test_fn: Option<CellPtr>,
     pub(crate) parse_float_fn: Option<CellPtr>,
@@ -345,6 +348,7 @@ impl OptSnapshot {
         let mut fb_bits = Vec::new();
         let mut ic_entries = Vec::new();
         let mut call_entries = Vec::new();
+        let mut poly_call_entries = Vec::new();
         let invocation_count = fb_cell.map_or(0, FeedbackVector::invocation_count);
         let profiler_ticks = fb_cell.map_or(0, FeedbackVector::profiler_ticks);
         if let Some(fb) = fb_cell {
@@ -352,6 +356,7 @@ impl OptSnapshot {
             fb_bits.reserve(slots.len());
             ic_entries.reserve(slots.len());
             call_entries.reserve(slots.len());
+            poly_call_entries.reserve(slots.len());
             for (idx, s) in slots.iter().enumerate() {
                 fb_bits.push(s.bits.get());
                 #[allow(clippy::cast_possible_truncation)]
@@ -359,6 +364,15 @@ impl OptSnapshot {
                 ic_entries.push(snapshot_ic_slot(fb, slot_u32));
                 let (cstate, ctarget, _) = FeedbackVector::call_feedback(fb, slot_u32);
                 call_entries.push((cstate, ctarget));
+                if cstate == call_state::POLYMORPHIC {
+                    let targets: Vec<CellPtr> = FeedbackVector::poly_call_targets(fb, slot_u32)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    poly_call_entries.push(targets);
+                } else {
+                    poly_call_entries.push(Vec::new());
+                }
             }
         }
         let self_fn = callee_fn.or_else(|| {
@@ -411,6 +425,7 @@ impl OptSnapshot {
         let (inline_callees, sfi_inline_callees) = snapshot_inline_callees(
             context,
             &call_entries,
+            &poly_call_entries,
             &ic_entries,
             super_meta.as_ref(),
             self_fn,
@@ -520,6 +535,12 @@ impl OptSnapshot {
         let reflect_get_fn = fast_fns
             .reflect_get
             .and_then(|fp| snapshot_builtin_method(&reflect_obj, "get", fp));
+        let function_proto_obj = context.intrinsics().constructors().function().prototype();
+        let function_call_fn = snapshot_builtin_method(
+            &function_proto_obj,
+            "call",
+            boa_core::builtins::function::BuiltInFunctionObject::call,
+        );
         let map_ctor_fn = Some(map_ctor.constructor().cell_ptr());
         let set_ctor_fn = Some(set_ctor.constructor().cell_ptr());
         let math_fns = snapshot_math_fns(context);
@@ -553,6 +574,7 @@ impl OptSnapshot {
             fallback_named_get_ic,
             fallback_named_set_ic,
             call_entries,
+            poly_call_entries,
             global_object,
             global_dict_slots,
             builtin_dict_slots,
@@ -569,6 +591,7 @@ impl OptSnapshot {
             array_push_fn,
             array_pop_fn,
             array_is_array_fn,
+            function_call_fn,
             regexp_exec_fn,
             regexp_test_fn,
             parse_float_fn,
@@ -965,6 +988,7 @@ fn resolve_super_prop_slot(super_proto: CellPtr, name: &JsString) -> Option<Supe
 fn snapshot_inline_callees(
     context: &mut Context,
     call_entries: &[(u8, Option<CellPtr>)],
+    poly_call_entries: &[Vec<CellPtr>],
     ic_entries: &[IcPlan],
     super_meta: Option<&SuperMeta>,
     self_fn: Option<CellPtr>,
@@ -1013,6 +1037,22 @@ fn snapshot_inline_callees(
             )
         {
             sfi_map.insert(example.addr(), callee);
+        }
+    }
+    for targets in poly_call_entries {
+        for &example in targets {
+            if !sfi_map.contains_key(&example.addr())
+                && boa_core::object::cell::cell_function_sfi(example) != self_sfi
+                && let Some(callee) = snapshot_inline_callee_sfi(
+                    context,
+                    example,
+                    global_object,
+                    depth,
+                    warm_for_cold_deopt,
+                )
+            {
+                sfi_map.insert(example.addr(), callee);
+            }
         }
     }
     for plan in ic_entries {
@@ -1301,8 +1341,9 @@ fn snapshot_builtin_proto_dict_slots(
     context: &Context,
     code: &CodeBlock,
 ) -> Vec<Vec<ProtoDictEntry>> {
-    let mut pairs: Vec<(CellPtr, CellPtr)> = Vec::with_capacity(5);
-    let rx_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+    let mut pairs: Vec<(CellPtr, CellPtr)> = Vec::with_capacity(8);
+    let templates = context.intrinsics().templates();
+    let rx_shape = templates.regexp().shape().cell_ptr();
     let rx_proto = context
         .intrinsics()
         .constructors()
@@ -1310,6 +1351,19 @@ fn snapshot_builtin_proto_dict_slots(
         .prototype()
         .cell_ptr();
     pairs.push((rx_shape, rx_proto));
+
+    let fn_proto = context
+        .intrinsics()
+        .constructors()
+        .function()
+        .prototype()
+        .cell_ptr();
+    pairs.push((templates.function().shape().cell_ptr(), fn_proto));
+    pairs.push((
+        templates.function_with_prototype().shape().cell_ptr(),
+        fn_proto,
+    ));
+    pairs.push((templates.native_function().shape().cell_ptr(), fn_proto));
 
     let map_proto = context
         .intrinsics()

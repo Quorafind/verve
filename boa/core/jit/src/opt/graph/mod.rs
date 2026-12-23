@@ -31,7 +31,9 @@ pub(in crate::opt) use analysis::{
     compute_latin1_char_regs, compute_reg_liveness, compute_reg_liveness_with_for_of,
     find_owned_string_append_pcs, instr_reg_rw, reg_bit,
 };
-pub(in crate::opt) use scan::{branch_target, is_supported_instr, scan_ctor_bytecode, scan_for_t2};
+pub(in crate::opt) use scan::{
+    branch_target, is_supported_instr, scan_ctor_bytecode, scan_for_inline_callee, scan_for_t2,
+};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
 pub(in crate::opt) const MAX_T2_REGISTERS: u32 = 120;
@@ -274,10 +276,23 @@ pub(crate) fn build_mir_from_bytecode_with_self(
             env_stack_idx: ctx.frame.env_stack_idx,
             global_env_len: ctx.global_env_len,
             string_consts: ctx.string_consts,
+            osr_end_pc: 0,
+            osr_enclosing_pc: None,
         },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
     })
+}
+
+/// Virtualized strict-mode `arguments` metadata for an inlined callee whose `arguments` binding
+/// is only used for `.length` on the hot path and escaped exclusively inside pure-prologue cold
+/// branches (lowered directly to `Deopt(entry_fs, Unreached)`).
+pub(in crate::opt) struct VirtualArgsState {
+    pub(super) args_reg: u32,
+    pub(super) argc: i32,
+    pub(super) entry_fs: FsId,
+    pub(super) len_read_pcs: FxHashSet<u32>,
+    pub(super) cold_escape_blocks: FxHashSet<u32>,
 }
 
 /// Active inlined frame context inside [`GraphCtx`].
@@ -371,6 +386,8 @@ pub(in crate::opt) struct LoweringFrame {
     pub(super) ctor_store_slots: Option<FxHashMap<u32, u32>>,
     /// Active derived-constructor chain context (`super` stages + optional post-init tail-call switch).
     pub(super) ctor_chain: Option<Box<super::inline::ActiveCtorChain>>,
+    /// Virtualized strict-mode `arguments.length` state for eligible inlined callees.
+    pub(super) virtual_args: Option<VirtualArgsState>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -411,6 +428,13 @@ pub(in crate::opt) struct GraphCtx {
     pub(super) latin1_char_reg_in: FxHashMap<u32, u128>,
     /// Maps dynamic `CallRuntime(RuntimeFn::TypeOf, [v])` results back to `v` for `typeof v === <lit>` fusion.
     pub(super) typeof_src_vals: FxHashMap<ValueId, ValueId>,
+    /// Pre-`TypeOf` `(typeof_res, pre_typeof_fs)` valid within the same block across pure loads
+    /// so `typeof x === "object"` can emit a straight-line `Deopt(pre_typeof_fs)` without retaining
+    /// the dead `CallRuntime(RuntimeFn::TypeOf)` in the deopt frame state.
+    pub(super) recent_typeof_fs: Option<(ValueId, FsId)>,
+    /// Maps boxed boolean results from `box_bool_inverted` back to `(unboxed_bool, inverted)` so
+    /// immediately following `JumpIfTrue`/`JumpIfFalse`/`LogicalNot` bypasses box+unbox diamonds.
+    pub(super) bool_conds: FxHashMap<ValueId, (ValueId, bool)>,
     /// Maps compile-time string-literal SSA values to their `JsString` content for `typeof` fusion.
     pub(super) const_str_vals: FxHashMap<ValueId, JsString>,
     /// Verified synchronous array `for-of` loop lowering plan for the outer function.
@@ -454,6 +478,8 @@ impl GraphCtx {
             latin1_char_vals: FxHashMap::default(),
             latin1_char_reg_in: FxHashMap::default(),
             typeof_src_vals: FxHashMap::default(),
+            recent_typeof_fs: None,
+            bool_conds: FxHashMap::default(),
             const_str_vals: FxHashMap::default(),
             for_of,
             try_handler_ranges,
@@ -546,6 +572,7 @@ impl GraphCtx {
             inline_is_ctor: false,
             ctor_store_slots: None,
             ctor_chain: None,
+            virtual_args: None,
         };
         Self::from_frame(b, frame, is_strict, false, for_of, try_handler_ranges)
     }
@@ -599,6 +626,7 @@ impl GraphCtx {
             inline_is_ctor: false,
             ctor_store_slots: None,
             ctor_chain: None,
+            virtual_args: None,
         };
         Self::from_frame(b, frame, is_strict, true, for_of, Vec::new())
     }
@@ -672,6 +700,12 @@ impl GraphCtx {
     pub(super) fn frame_state(&mut self, pc: u32) -> Option<FsId> {
         if !self.frame.vstack.is_empty() {
             return None;
+        }
+        if let Some(ref va) = self.frame.virtual_args {
+            let live_mask = self.frame.live_in.get(&pc).copied().unwrap_or(u128::MAX);
+            if va.args_reg < 128 && ((live_mask >> va.args_reg) & 1) != 0 {
+                return Some(va.entry_fs);
+            }
         }
         let in_try = self.cur_outer_in_try();
         let (function, outer, this, args, context) = match self.frame.inline_frame.as_ref() {

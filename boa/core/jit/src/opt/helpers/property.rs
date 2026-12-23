@@ -213,6 +213,57 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
         if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits))
             && boa_core::object::cell::cell_is_ordinary(obj_cell)
         {
+            // Fast path A: zero-allocation string key lookup on dictionary-mode ordinary objects
+            // (e.g. `Object.create(null)`, `EventEmitter._events`).
+            let shape = boa_core::object::cell::cell_shape(obj_cell);
+            if shape.is_dictionary()
+                && matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
+            {
+                let mut dict_lookup = |s: boa_string::JsStr<'_>| -> Option<u64> {
+                    let first_is_digit = match s.variant() {
+                        boa_string::JsStrVariant::Latin1(b) => {
+                            b.first().is_some_and(u8::is_ascii_digit)
+                        }
+                        boa_string::JsStrVariant::Utf16(u) => u
+                            .first()
+                            .is_some_and(|&c| c < 128 && (c as u8).is_ascii_digit()),
+                    };
+                    if first_is_digit {
+                        return None;
+                    }
+                    let dict = boa_core::object::cell::cell_header(obj_cell).slots_ptr();
+                    let found = match dict {
+                        Some(d) => boa_core::object::dictionary::NameDictionary::from_cell(d)
+                            .lookup_str_data_raw(s)?,
+                        None => None,
+                    };
+                    match found {
+                        Some(raw) => {
+                            let bits = raw.to_bits();
+                            if is_external_rc_bits(bits) {
+                                pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
+                            }
+                            Some(bits)
+                        }
+                        None if shape.prototype_ptr().is_none() => Some(UNDEFINED_BITS),
+                        None => None,
+                    }
+                };
+                let fast_hit = if key_raw.tag() == ValueTag::HeapString {
+                    boa_heap::heap_string_ptr_from_raw_value(key_raw).and_then(|cell| {
+                        // SAFETY: `cell` is a live `StringCell` under no-GC.
+                        let s =
+                            unsafe { boa_core::object::string_cell::string_cell_as_js_str(cell) };
+                        dict_lookup(s)
+                    })
+                } else {
+                    boa_core::value::inner::with_string_leaf_str(key_raw, dict_lookup).flatten()
+                };
+                if let Some(bits) = fast_hit {
+                    return bits;
+                }
+            }
+
             let fast_key = if let Some(idx_i32) = key_raw.as_i32()
                 && let Ok(idx) = u32::try_from(idx_i32)
             {
@@ -232,6 +283,13 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
                         pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
                     }
                     return bits;
+                }
+                if !shape.is_dictionary()
+                    && shape.prototype_ptr().is_none()
+                    && matches!(pkey, boa_core::property::PropertyKey::String(_))
+                    && shape.lookup(&pkey).is_none()
+                {
+                    return UNDEFINED_BITS;
                 }
                 let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
                 if ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {

@@ -6,8 +6,11 @@ use boa_ast::scope::BindingLocatorScope;
 use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::call_state;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::opt::graph::{
-    ScannedT2, branch_target, compute_reg_liveness, is_supported_instr, scan_for_t2,
+    ScannedT2, branch_target, compute_reg_liveness, instr_reg_rw, is_supported_instr,
+    scan_for_inline_callee,
 };
 use crate::opt::snapshot::{BindingMeta, IcPlan, MonoIc, OptSnapshot};
 use boa_core::Context;
@@ -142,7 +145,7 @@ fn snapshot_inline_callee_inner(
         (None, false)
     };
 
-    let scanned = scan_for_t2(bytes, &[])?;
+    let scanned = scan_for_inline_callee(bytes, code.strict())?;
     let back_edges = scanned
         .decoded
         .iter()
@@ -155,12 +158,21 @@ fn snapshot_inline_callee_inner(
     }
     let fb_cell = cell_function_feedback_cell(target_cell)
         .and_then(|fc| FeedbackCell::from_cell(fc).vector());
-    if fb_cell.is_some_and(|fb| {
-        (boa_core::vm::feedback::FeedbackVector::flags(fb)
-            & (boa_jit_abi::feedback_flags::NO_SPECULATION
-                | boa_jit_abi::feedback_flags::T2_FAILED))
-            != 0
-    }) {
+    let has_virtual_args_cand = code.strict()
+        && scanned
+            .decoded
+            .iter()
+            .any(|d| matches!(d.instr, Instruction::CreateUnmappedArgumentsObject { .. }));
+    let blocked_flags = if has_virtual_args_cand {
+        // Strict functions with `arguments` fail top-level T2 (`T2_FAILED`) solely because
+        // top-level compilation does not virtualize `arguments`; allow inlining unless deopt-banned.
+        boa_jit_abi::feedback_flags::NO_SPECULATION
+    } else {
+        boa_jit_abi::feedback_flags::NO_SPECULATION | boa_jit_abi::feedback_flags::T2_FAILED
+    };
+    if fb_cell
+        .is_some_and(|fb| (boa_core::vm::feedback::FeedbackVector::flags(fb) & blocked_flags) != 0)
+    {
         return None;
     }
     let has_loop = back_edges > 0;
@@ -179,7 +191,13 @@ fn snapshot_inline_callee_inner(
     if uses_this && code.this_mode == ThisMode::Lexical {
         return None;
     }
-    if !check_vstack_balanced(&scanned) {
+    let live_in = compute_reg_liveness(
+        &scanned.decoded,
+        &scanned.all_leaders,
+        code.register_count as usize,
+    );
+    let virtual_args = validate_virtual_args(&code, &scanned, &live_in)?;
+    if !check_vstack_balanced(&scanned, virtual_args.as_ref()) {
         return None;
     }
 
@@ -195,14 +213,15 @@ fn snapshot_inline_callee_inner(
         env_cell,
         (!sfi_mode).then_some(target_cell),
     );
-    if !callee_snapshot_ready(&scanned, code.register_count as usize, &snap, callee_warm) {
+    if !callee_snapshot_ready(
+        &scanned,
+        code.register_count as usize,
+        &snap,
+        callee_warm,
+        virtual_args.as_ref(),
+    ) {
         return None;
     }
-    let live_in = compute_reg_liveness(
-        &scanned.decoded,
-        &scanned.all_leaders,
-        code.register_count as usize,
-    );
     let flags = (u8::from(code.strict()) * CALLEE_FLAG_STRICT)
         | (u8::from(uses_this) * CALLEE_FLAG_USES_THIS)
         | (u8::from(has_loop) * CALLEE_FLAG_HAS_LOOP)
@@ -218,6 +237,7 @@ fn snapshot_inline_callee_inner(
         flags,
         env_cell,
         sfi_guard,
+        virtual_args,
         decoded: scanned.decoded,
         all_leaders: scanned.all_leaders,
         reachable: scanned.reachable,
@@ -266,10 +286,302 @@ pub(super) fn is_fast_builtin_call_site(fb_cell: Option<CellPtr>, slot: u32) -> 
         .any(|&b| core::ptr::fn_addr_eq(fp, b))
 }
 
+/// Validates that a strict-mode inline callee's `CreateUnmappedArgumentsObject` (if present) is
+/// only read via `.length` on hot paths and escaped exclusively inside pure-prologue cold blocks,
+/// returning `Some(Some((args_reg, len_read_pcs, cold_escape_blocks)))` when eligible or `None`.
+fn validate_virtual_args(
+    code: &boa_core::vm::CodeBlock,
+    scanned: &ScannedT2,
+    live_in: &FxHashMap<u32, u128>,
+) -> Option<Option<(u32, FxHashSet<u32>, FxHashSet<u32>)>> {
+    let mut create_info: Option<(usize, u32, u32)> = None;
+    let first_end = scanned.all_leaders.get(1).copied().unwrap_or(u32::MAX);
+    for (idx, d) in scanned.decoded.iter().enumerate() {
+        if let Instruction::CreateUnmappedArgumentsObject { dst } = d.instr {
+            if !code.strict() || d.pc >= first_end || create_info.is_some() {
+                return None;
+            }
+            create_info = Some((idx, d.pc, u32::from(dst)));
+        }
+    }
+    let Some((create_idx, create_pc, tmp_reg)) = create_info else {
+        return Some(None);
+    };
+    // Boa's bytecompiler emits `CreateUnmappedArgumentsObject { dst: tmp }` immediately followed by
+    // `Move { dst: local, src: tmp }` (initializing the local `"arguments"` slot and recycling `tmp`).
+    let (args_reg, init_move_pc) = match scanned.decoded.get(create_idx + 1) {
+        Some(next)
+            if next.pc < first_end
+                && matches!(
+                    next.instr,
+                    Instruction::Move { dst, src }
+                        if u32::from(src) == tmp_reg && u32::from(dst) != tmp_reg
+                ) =>
+        {
+            let Instruction::Move { dst, .. } = next.instr else {
+                unreachable!()
+            };
+            (u32::from(dst), Some(next.pc))
+        }
+        _ => (tmp_reg, None),
+    };
+    let reg_count = code.register_count as usize;
+    if (args_reg as usize) >= reg_count || args_reg >= 128 {
+        return None;
+    }
+    let args_bit = 1u128 << args_reg;
+    let all_live: u128 = if reg_count + 1 >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << (reg_count + 1)) - 1
+    };
+
+    let is_len_read_of = |instr: &Instruction, reg: u32| -> bool {
+        match *instr {
+            Instruction::GetLengthProperty { value, .. } => u32::from(value) == reg,
+            Instruction::GetPropertyByName {
+                value, ic_index, ..
+            } => {
+                u32::from(value) == reg
+                    && code
+                        .ic
+                        .get(usize::from(ic_index))
+                        .is_some_and(|s| s.as_str() == "length")
+            }
+            _ => false,
+        }
+    };
+    let is_pure_prologue = |instr: &Instruction, len_pcs: &FxHashSet<u32>, pc: u32| -> bool {
+        len_pcs.contains(&pc)
+            || matches!(
+                instr,
+                Instruction::CreateUnmappedArgumentsObject { .. }
+                    | Instruction::Move { .. }
+                    | Instruction::StoreUndefined { .. }
+                    | Instruction::StoreNull { .. }
+                    | Instruction::StoreTrue { .. }
+                    | Instruction::StoreFalse { .. }
+                    | Instruction::StoreZero { .. }
+                    | Instruction::StoreOne { .. }
+                    | Instruction::StoreInt8 { .. }
+                    | Instruction::StoreInt16 { .. }
+                    | Instruction::StoreInt32 { .. }
+                    | Instruction::StoreFloat { .. }
+                    | Instruction::StoreDouble { .. }
+                    | Instruction::StoreLiteral { .. }
+                    | Instruction::GetArgument { .. }
+                    | Instruction::This { .. }
+                    | Instruction::StrictEq { .. }
+                    | Instruction::StrictNotEq { .. }
+                    | Instruction::GreaterThan { .. }
+                    | Instruction::GreaterThanOrEq { .. }
+                    | Instruction::LessThan { .. }
+                    | Instruction::LessThanOrEq { .. }
+                    | Instruction::Jump { .. }
+                    | Instruction::JumpIfTrue { .. }
+                    | Instruction::JumpIfFalse { .. }
+                    | Instruction::JumpIfNotUndefined { .. }
+                    | Instruction::JumpIfNullOrUndefined { .. }
+                    | Instruction::JumpIfNotEqual { .. }
+                    | Instruction::JumpIfNotLessThan { .. }
+                    | Instruction::JumpIfNotLessThanOrEqual { .. }
+                    | Instruction::JumpIfNotGreaterThan { .. }
+                    | Instruction::JumpIfNotGreaterThanOrEqual { .. }
+                    | Instruction::LogicalAnd { .. }
+                    | Instruction::LogicalOr { .. }
+                    | Instruction::LogicalNot { .. }
+                    | Instruction::Coalesce { .. }
+                    | Instruction::SetAccumulator { .. }
+                    | Instruction::SetRegisterFromAccumulator { .. }
+                    | Instruction::Return
+            )
+    };
+
+    let mut len_read_pcs: FxHashSet<u32> = FxHashSet::default();
+    let mut blk_preds: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut blk_is_pure: FxHashMap<u32, bool> = FxHashMap::default();
+    let mut blk_escapes_args: FxHashMap<u32, bool> = FxHashMap::default();
+    let mut blk_uses_args_any: FxHashMap<u32, bool> = FxHashMap::default();
+    for &lpc in &scanned.reachable {
+        let pos = scanned.all_leaders.binary_search(&lpc).unwrap_or(0);
+        let next_leader = scanned.all_leaders.get(pos + 1).copied();
+        let next_bound = next_leader.unwrap_or(u32::MAX);
+        let start = scanned.decoded.partition_point(|d| d.pc < lpc);
+        let end = next_leader.map_or(scanned.decoded.len(), |nl| {
+            scanned.decoded.partition_point(|d| d.pc < nl)
+        });
+        let slice = &scanned.decoded[start..end];
+        let mut pure = true;
+        let mut escapes = false;
+        let mut uses_any = false;
+        let mut succs = Vec::new();
+        let mut terminated = false;
+        let mut idx = 0usize;
+        while idx < slice.len() {
+            let item = &slice[idx];
+            if item.pc >= next_bound {
+                break;
+            }
+            let is_init_instr = item.pc == create_pc || Some(item.pc) == init_move_pc;
+            if !is_init_instr {
+                // Recognize `Move { dst: tmp, src: args_reg }; GetLengthProperty { value: tmp }`
+                // (emitted by Boa for every `arguments.length` local binding load) when `tmp` is
+                // immediately overwritten or dead after the `.length` load.
+                if let Instruction::Move { dst: tmp, src } = item.instr
+                    && u32::from(src) == args_reg
+                    && u32::from(tmp) != args_reg
+                    && let Some(next) = slice.get(idx + 1)
+                    && is_len_read_of(&next.instr, u32::from(tmp))
+                {
+                    let tmp_bit = if (u32::from(tmp) as usize) < reg_count && u32::from(tmp) < 128 {
+                        1u128 << u32::from(tmp)
+                    } else {
+                        0
+                    };
+                    let tmp_live_after = slice.get(idx + 2).is_some_and(|after| {
+                        (live_in.get(&after.pc).copied().unwrap_or(u128::MAX) & tmp_bit) != 0
+                    });
+                    if !tmp_live_after {
+                        uses_any = true;
+                        len_read_pcs.insert(next.pc);
+                        idx += 2;
+                        continue;
+                    }
+                }
+                let (reads, writes) = instr_reg_rw(&item.instr, reg_count, all_live);
+                if (writes & args_bit) != 0 {
+                    return None;
+                }
+                if (reads & args_bit) != 0 {
+                    uses_any = true;
+                    if is_len_read_of(&item.instr, args_reg) {
+                        len_read_pcs.insert(item.pc);
+                    } else {
+                        escapes = true;
+                    }
+                }
+            }
+            if !is_pure_prologue(&item.instr, &len_read_pcs, item.pc) {
+                pure = false;
+            }
+            if let Some(target) = branch_target(&item.instr) {
+                succs.push(target);
+                if !matches!(
+                    item.instr,
+                    Instruction::Jump { .. } | Instruction::JumpLoop { .. }
+                ) && let Some(nl) = next_leader
+                {
+                    succs.push(nl);
+                }
+                terminated = true;
+                break;
+            }
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
+                terminated = true;
+                break;
+            }
+            idx += 1;
+        }
+        if !terminated && let Some(nl) = next_leader {
+            succs.push(nl);
+        }
+        for s in succs {
+            blk_preds.entry(s).or_default().push(lpc);
+        }
+        blk_is_pure.insert(lpc, pure);
+        blk_escapes_args.insert(lpc, escapes);
+        blk_uses_args_any.insert(lpc, uses_any);
+    }
+    if *blk_escapes_args.get(&0).unwrap_or(&true) {
+        return None;
+    }
+
+    let mut dirty: FxHashSet<u32> = FxHashSet::default();
+    loop {
+        let mut changed = false;
+        for &lpc in &scanned.reachable {
+            if dirty.contains(&lpc) {
+                continue;
+            }
+            let pred_dirty = blk_preds
+                .get(&lpc)
+                .is_some_and(|ps| ps.iter().any(|p| dirty.contains(p) || !blk_is_pure[p]));
+            if pred_dirty {
+                dirty.insert(lpc);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut cold_escape: FxHashSet<u32> = FxHashSet::default();
+    for &lpc in &scanned.reachable {
+        if lpc != 0 && !dirty.contains(&lpc) && blk_escapes_args[&lpc] {
+            cold_escape.insert(lpc);
+        }
+    }
+
+    for &lpc in &scanned.reachable {
+        if cold_escape.contains(&lpc) {
+            continue;
+        }
+        if blk_escapes_args[&lpc] {
+            return None;
+        }
+        if dirty.contains(&lpc) {
+            if (live_in.get(&lpc).copied().unwrap_or(u128::MAX) & args_bit) != 0
+                || blk_uses_args_any[&lpc]
+            {
+                return None;
+            }
+        } else if !blk_is_pure[&lpc] {
+            let pos = scanned.all_leaders.binary_search(&lpc).unwrap_or(0);
+            let next_bound = scanned
+                .all_leaders
+                .get(pos + 1)
+                .copied()
+                .unwrap_or(u32::MAX);
+            let start = scanned.decoded.partition_point(|d| d.pc < lpc);
+            let mut seen_impure = false;
+            for item in &scanned.decoded[start..] {
+                if item.pc >= next_bound {
+                    break;
+                }
+                if !seen_impure && !is_pure_prologue(&item.instr, &len_read_pcs, item.pc) {
+                    seen_impure = true;
+                }
+                if seen_impure {
+                    if (live_in.get(&item.pc).copied().unwrap_or(u128::MAX) & args_bit) != 0 {
+                        return None;
+                    }
+                    let (reads, _) = instr_reg_rw(&item.instr, reg_count, all_live);
+                    if (reads & args_bit) != 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(Some((args_reg, len_read_pcs, cold_escape)))
+}
+
 /// Verifies every reachable basic block starts and ends with an empty virtual operand stack and
 /// never runs a frame-state-capturing opcode while `vstack` is non-empty.
-fn check_vstack_balanced(scanned: &ScannedT2) -> bool {
+fn check_vstack_balanced(
+    scanned: &ScannedT2,
+    virtual_args: Option<&(u32, FxHashSet<u32>, FxHashSet<u32>)>,
+) -> bool {
     for &leader_pc in &scanned.reachable {
+        if virtual_args.is_some_and(|(_, _, cold)| cold.contains(&leader_pc)) {
+            continue;
+        }
         let pos = scanned.all_leaders.binary_search(&leader_pc).unwrap_or(0);
         let next_bound = scanned
             .all_leaders
@@ -282,7 +594,13 @@ fn check_vstack_balanced(scanned: &ScannedT2) -> bool {
             if item.pc >= next_bound {
                 break;
             }
-            if !is_supported_instr(&item.instr) {
+            let virtual_args_ok = virtual_args.is_some()
+                && leader_pc == 0
+                && matches!(
+                    item.instr,
+                    Instruction::CreateUnmappedArgumentsObject { .. }
+                );
+            if !is_supported_instr(&item.instr) && !virtual_args_ok {
                 if leader_pc == 0 || depth != 0 {
                     return false;
                 }
@@ -339,8 +657,12 @@ fn callee_snapshot_ready(
     reg_count: usize,
     snap: &OptSnapshot,
     warm_for_cold_deopt: bool,
+    virtual_args: Option<&(u32, FxHashSet<u32>, FxHashSet<u32>)>,
 ) -> bool {
     for &leader_pc in &scanned.reachable {
+        if virtual_args.is_some_and(|(_, _, cold)| cold.contains(&leader_pc)) {
+            continue;
+        }
         let pos = scanned.all_leaders.binary_search(&leader_pc).unwrap_or(0);
         let next_bound = scanned
             .all_leaders
@@ -353,7 +675,13 @@ fn callee_snapshot_ready(
             if item.pc >= next_bound {
                 break;
             }
-            if !is_supported_instr(&item.instr) {
+            let virtual_args_ok = virtual_args.is_some()
+                && leader_pc == 0
+                && matches!(
+                    item.instr,
+                    Instruction::CreateUnmappedArgumentsObject { .. }
+                );
+            if !is_supported_instr(&item.instr) && !virtual_args_ok {
                 if leader_pc == 0 {
                     return false;
                 }
@@ -506,6 +834,9 @@ fn callee_snapshot_ready(
                 }
                 Instruction::GetPropertyByName { ic_index, slot, .. }
                 | Instruction::GetLengthProperty { ic_index, slot, .. } => {
+                    if virtual_args.is_some_and(|(_, len_pcs, _)| len_pcs.contains(&item.pc)) {
+                        continue;
+                    }
                     let ready = match snap.ic_entries.get(usize::from(slot)) {
                         Some(IcPlan::Poly(v)) => !v.is_empty(),
                         Some(IcPlan::Mono(MonoIc::Uninitialized)) => {
@@ -572,7 +903,10 @@ fn callee_snapshot_ready(
                     let ready = match snap.ic_entries.get(usize::from(slot)) {
                         Some(IcPlan::Mono(MonoIc::Uninitialized)) => allow_cold_deopt,
                         Some(IcPlan::Mono(
-                            MonoIc::DenseElementLoad | MonoIc::TypedElementLoad(_),
+                            MonoIc::DenseElementLoad
+                            | MonoIc::TypedElementLoad(_)
+                            | MonoIc::StringChar
+                            | MonoIc::Unsupported,
                         )) => true,
                         _ => false,
                     };

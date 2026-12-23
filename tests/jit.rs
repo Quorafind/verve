@@ -707,3 +707,175 @@ fn t2_round4_buffer_length_regexp_sfi_url_and_events_match_t0() {
         .expect("JIT round4 module succeeds");
     assert_eq!(verve::print(&actual), verve::print(&expected));
 }
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn t2_round5_osr_fn_call_poly_sfi_events_url_and_schema_match_t0() {
+    let script = r#"
+        module.exports = (function () {
+            'use strict';
+            const { EventEmitter } = require('events');
+
+            // 1. Nested-loop OSR promotion + post-loop tail with `new Ctor()` (`ConstructReg`).
+            function Box(v) { this.v = v; }
+            function nestedWithTailCtor(outerN, innerN) {
+                let acc = 0;
+                for (let o = 0; o < outerN; o++) {
+                    for (let i = 0; i < innerN; i++) {
+                        acc += (o + i) & 7;
+                    }
+                }
+                const b = new Box(acc);
+                return 'box:' + b.v + ':ok';
+            }
+            const osrTailOut = nestedWithTailCtor(80, 120);
+
+            // 2. Function.prototype.call T2 lowering (ordinary, arrow, native, non-callable, override).
+            function addWithThis(x, y) { return this.base + x + y; }
+            const arrowAdd = (x, y) => x * 2 + y;
+            function callHot(fn, self, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += fn.call(self, i & 7, 1);
+                return s;
+            }
+            const ctxObj = { base: 10 };
+            const callOrd = callHot(addWithThis, ctxObj, 200);
+            const callArrow = callHot(arrowAdd, null, 200);
+            let callNative = 0;
+            for (let i = 0; i < 200; i++) callNative += Math.max.call(null, i & 7, 3);
+            let nonCallableErr = '';
+            try { Function.prototype.call.call(42, null); } catch (e) { nonCallableErr = e.name; }
+            const origCall = Function.prototype.call;
+            let overrideCount = 0;
+            Function.prototype.call = function (thisArg, a, b) {
+                overrideCount++;
+                return Reflect.apply(this, thisArg, [a, b]) + 100;
+            };
+            const callAfterOverride = callHot(addWithThis, ctxObj, 5);
+            Function.prototype.call = origCall;
+            const callRestored = callHot(addWithThis, ctxObj, 10);
+
+            // 3. POLYMORPHIC 2-3 way Call-SFI inlining + 4th-target megamorphic transition + try/catch.
+            function makeAdder(k) { return (o) => { o.v += k; }; }
+            function makeMul(k) { return (o) => { o.v = o.v * k + 1; }; }
+            function makeSub(k) { return (o) => { o.v -= k; }; }
+            function makeXor(k) { return (o) => { o.v ^= k; }; }
+            const polyFns3 = [makeAdder(3), makeMul(2), makeSub(1)];
+            function dispatchPoly(fns, n) {
+                const o = { v: 1 };
+                for (let i = 0; i < n; i++) fns[i % fns.length](o);
+                return o.v;
+            }
+            const poly3 = dispatchPoly(polyFns3, 180);
+            const polyFns4 = [makeAdder(3), makeMul(2), makeSub(1), makeXor(5)];
+            const poly4 = dispatchPoly(polyFns4, 180);
+            const throwFns = [
+                (x) => x + 1,
+                (x) => { if (x === 99) throw new Error('boom'); return x + 2; },
+            ];
+            function dispatchTry(fns, n) {
+                let s = 0, caught = 0;
+                for (let i = 0; i < n; i++) {
+                    try { s += fns[i & 1](i === n - 1 ? 99 : (i & 7)); }
+                    catch (e) { if (e.message === 'boom') caught++; }
+                }
+                return `${s}|${caught}`;
+            }
+            const polyTry = dispatchTry(throwFns, 120);
+
+            // 4. EventEmitter JS emit fast path (0/1/2/3+ listeners, 0/1/2/3/4 args, explicit undefined,
+            // error + errorMonitor, mutation snapshot semantics, emit.length, null receiver).
+            const ee = new EventEmitter();
+            const emitLen = EventEmitter.prototype.emit.length;
+            const nullEmit = EventEmitter.prototype.emit.call(null, 'x');
+            const emptyEmit = ee.emit('none', 1);
+            let argLog = [];
+            const recArgs = function () { argLog.push(arguments.length); };
+            ee.on('a', recArgs);
+            for (let i = 0; i < 60; i++) ee.emit('a', i);
+            argLog.length = 0;
+            ee.emit('a');
+            ee.emit('a', undefined);
+            ee.emit('a', undefined, undefined);
+            ee.emit('a', 1, 2, 3);
+            ee.on('undefined', function () { argLog.push(100 + arguments.length); });
+            ee.emit();
+            let snapSum = 0;
+            const l2a = (v) => { snapSum += v; ee.off('snap', l2b); };
+            const l2b = (v) => { snapSum += v * 10; };
+            ee.on('snap', l2a);
+            ee.on('snap', l2b);
+            ee.emit('snap', 2); // snapshot must still invoke l2b -> +22
+            ee.emit('snap', 2); // now only l2a -> +2
+            let threeSum = 0;
+            ee.on('three', (x, y) => { threeSum += x + y; });
+            ee.on('three', (x, y) => { threeSum += x * 2 + y; });
+            ee.on('three', (x, y) => { threeSum += x * 3 + y; });
+            for (let i = 0; i < 60; i++) ee.emit('three', 1, 2);
+            let monSeen = 0, errSeen = 0;
+            ee.on(EventEmitter.errorMonitor, () => { monSeen++; });
+            ee.on('error', (e) => { if (e.message === 'e1') errSeen++; });
+            ee.emit('error', new Error('e1'));
+
+            // 5. FastAsciiUrl + CompactInlineParams (default ports, IPv4, dot-segments, unicode,
+            // lazy setter upgrade, 8-pair inline vs 9-pair heap spill, URL.canParse).
+            const u1 = new URL('https://Example.COM:443/a/b/c?k1=v1&k2=v2#frag');
+            const u1Snap = `${u1.href}|${u1.host}|${u1.port}|${u1.pathname}|${u1.search}|${u1.hash}`;
+            u1.pathname = '/x/y';
+            const u1After = `${u1.href}|${u1.searchParams.get('k2')}`;
+            const u2 = new URL('http://127.0.0.1:80/a/../b/./c?q=1');
+            const u2Snap = `${u2.href}|${u2.pathname}|${u2.port}`;
+            const u3 = new URL('https://example.com/路径?a=中文');
+            const u3Snap = `${u3.pathname}|${u3.searchParams.get('a')}`;
+            const canParseRes = `${URL.canParse('https://example.com/ok')}|${URL.canParse('not a url')}`;
+            const p8 = new URLSearchParams('a=1&b=2&c=3&d=4&e=5&f=6&g=7');
+            p8.set('h', '8');
+            const p8Snap = `${p8.size}|${p8.get('h')}|${p8.toString()}`;
+            p8.append('i', '9');
+            p8.delete('b');
+            const p9Snap = `${p8.size}|${p8.get('i')}|${p8.toString()}`;
+
+            // 6. typeof / Array.isArray guard-deopt + revoked Proxy TypeError + schema validation.
+            function checkObjAndArr(x) {
+                const isObj = typeof x === 'object' && x !== null;
+                const isFn = typeof x === 'function';
+                const isArr = Array.isArray(x);
+                return (isObj ? 1 : 0) | (isFn ? 2 : 0) | (isArr ? 4 : 0);
+            }
+            let maskSum = 0;
+            const samples = [{ a: 1 }, [1, 2], null, 42, 'hi', () => 1];
+            for (let i = 0; i < 200; i++) maskSum += checkObjAndArr(samples[i % samples.length]);
+            const proxyArr = new Proxy([1, 2], {});
+            const proxyMask = checkObjAndArr(proxyArr);
+            const rev = Proxy.revocable([1], {});
+            rev.revoke();
+            let revokedErr = '';
+            try { checkObjAndArr(rev.proxy); } catch (e) { revokedErr = e.name; }
+
+            return JSON.stringify({
+                osrTailOut,
+                callOrd, callArrow, callNative, nonCallableErr,
+                overrideCount, callAfterOverride, callRestored,
+                poly3, poly4, polyTry,
+                emitLen, nullEmit, emptyEmit,
+                argLog: argLog.join(','), snapSum, threeSum, monSeen, errSeen,
+                u1Snap, u1After, u2Snap, u3Snap, canParseRes, p8Snap, p9Snap,
+                maskSum, proxyMask, revokedErr,
+            });
+        })();
+    "#;
+
+    let path = std::env::temp_dir().join(format!("verve-round5-jit-{}.js", std::process::id()));
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt
+        .load_module(&path, script)
+        .expect("T0 round5 module succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt
+        .load_module(&path, script)
+        .expect("JIT round5 module succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+}

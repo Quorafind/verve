@@ -569,6 +569,7 @@ pub(in crate::opt) fn instr_reg_rw(
         | Instruction::StoreObjectLiteral { dst, .. }
         | Instruction::StoreNewArray { dst }
         | Instruction::StoreArrayLiteral { dst, .. }
+        | Instruction::CreateUnmappedArgumentsObject { dst }
         | Instruction::PopIntoRegister { dst }
         | Instruction::IteratorDone { dst }
         | Instruction::IteratorValue { dst } => (0, rb(dst)),
@@ -695,7 +696,8 @@ const fn is_liveness_transparent(instr: &Instruction) -> bool {
     is_supported_instr(instr)
         || matches!(
             instr,
-            Instruction::SetName { .. }
+            Instruction::CreateUnmappedArgumentsObject { .. }
+                | Instruction::SetName { .. }
                 | Instruction::SetNameByLocator { .. }
                 | Instruction::PutLexicalValue { .. }
                 | Instruction::DefVar { .. }
