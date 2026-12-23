@@ -7,10 +7,10 @@
 //! which `counters()` shows after the outer.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use super::cascade::Style;
 use super::pseudo::PseudoElement;
+use super::style_table::StyleTable;
 use crate::dom::{Dom, NodeId};
 
 /// The counters in scope at a place in the walk.
@@ -73,7 +73,7 @@ impl Counters {
     fn list_item(
         &mut self,
         dom: &Dom,
-        styles: &HashMap<NodeId, Arc<Style>>,
+        styles: &StyleTable,
         id: NodeId,
         style: &Style,
         level: usize,
@@ -168,7 +168,7 @@ fn step_of(dom: &Dom, id: NodeId) -> i32 {
 
 /// What an `<ol>` resets `list-item` to, so that its first item comes out as the first number:
 /// `start` less one, or for a `reversed` one, `start` (by default its number of items) plus one.
-fn ordered_start(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) -> i32 {
+fn ordered_start(dom: &Dom, styles: &StyleTable, ol: NodeId) -> i32 {
     let start = dom
         .get_attr(ol, "start")
         .and_then(|value| value.trim().parse::<i32>().ok());
@@ -182,7 +182,7 @@ fn ordered_start(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) ->
 
 /// How many list items an `<ol>` has: those in it, not those of the lists inside it, and not
 /// those that are not rendered (an item with `display: none`, or inside such an element).
-fn items_of(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) -> i32 {
+fn items_of(dom: &Dom, styles: &StyleTable, ol: NodeId) -> i32 {
     let mut count = 0;
     let mut stack = dom.flat_children(ol);
     while let Some(id) = stack.pop() {
@@ -193,13 +193,13 @@ fn items_of(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) -> i32 
             continue;
         }
         if styles
-            .get(&id)
+            .get(id)
             .is_some_and(|style| style.get("display").is_some_and(|d| d == "none"))
         {
             continue;
         }
         if styles
-            .get(&id)
+            .get(id)
             .is_some_and(|style| style.get("display").is_some_and(|d| d == "list-item"))
         {
             count += 1;
@@ -251,7 +251,7 @@ fn declarations(value: &str, change: Change) -> Vec<(String, i32)> {
 /// An element that is not rendered counts nothing, nor do its children.
 pub(super) fn walk(
     dom: &Dom,
-    styles: &HashMap<NodeId, Arc<Style>>,
+    styles: &StyleTable,
     mut at: impl FnMut(NodeId, PseudoElement, usize, &mut Counters),
 ) {
     enum Step {
@@ -265,7 +265,7 @@ pub(super) fn walk(
         match step {
             Step::Enter(id, level) => {
                 let style = styles
-                    .get(&id)
+                    .get(id)
                     .filter(|style| style.get("display").is_none_or(|display| display != "none"));
                 if let Some(style) = style {
                     counters.apply(style, level);

@@ -1104,19 +1104,130 @@ pub(crate) fn shown_value(property: &str, value: &str) -> String {
         .unwrap_or_else(|| value.to_owned())
 }
 
+/// Validates a CSS declaration value and returns the trimmed slice on success without allocating.
+pub(crate) fn checked_value_str<'a>(property: &str, value: &'a str) -> Option<&'a str> {
+    let value = value.trim();
+    if fast_valid_declaration(property, value) {
+        return Some(value);
+    }
+    match crate::css::checked_color(property, value) {
+        Some(None) => None,
+        Some(Some(_)) => Some(value),
+        None => match crate::css::checked_grammar(property, value) {
+            Some(false) => None,
+            _ => Some(value),
+        },
+    }
+}
+
 /// The value a declaration keeps, or `None` when the property does not take it (and setting it
 /// changes nothing). It keeps the text as written, which the cascade works out in full; reading
 /// it back writes it as the property's grammar has it ([`shown_value`]).
 pub(crate) fn checked_value(property: &str, value: &str) -> Option<String> {
-    let value = value.trim();
-    match crate::css::checked_color(property, value) {
-        Some(None) => None,
-        Some(Some(_)) => Some(value.to_owned()),
-        None => match crate::css::checked_grammar(property, value) {
-            Some(false) => None,
-            _ => Some(value.to_owned()),
-        },
+    checked_value_str(property, value).map(str::to_owned)
+}
+
+/// Zero-allocation fast-path validation for common simple CSS declaration values that are
+/// unconditionally valid under CSS Color 4 / Values 4 grammars. Any non-trivial value returns
+/// `false` and falls back to the full color + grammar validators.
+#[inline]
+fn fast_valid_declaration(property: &str, value: &str) -> bool {
+    match property {
+        "left" | "right" | "top" | "bottom" | "margin-top" | "margin-right" | "margin-bottom"
+        | "margin-left" => value == "auto" || is_simple_px_or_percent(value, true),
+        "width" | "height" | "min-width" | "min-height" => {
+            value == "auto" || is_simple_px_or_percent(value, false)
+        }
+        "max-width" | "max-height" => value == "none" || is_simple_px_or_percent(value, false),
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" | "font-size"
+        | "gap" | "row-gap" | "column-gap" | "border-radius" => {
+            is_simple_px_or_percent(value, false)
+        }
+        "opacity" | "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity" => {
+            is_simple_number(value, true)
+        }
+        "z-index" => value == "auto" || is_simple_integer(value),
+        "display" => matches!(
+            value,
+            "none"
+                | "block"
+                | "inline"
+                | "inline-block"
+                | "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "contents"
+                | "flow-root"
+                | "table"
+                | "list-item"
+        ),
+        "position" => matches!(
+            value,
+            "static" | "relative" | "absolute" | "fixed" | "sticky"
+        ),
+        "visibility" => matches!(value, "visible" | "hidden" | "collapse"),
+        "pointer-events" => matches!(value, "auto" | "none"),
+        _ => false,
     }
+}
+
+#[inline]
+fn is_simple_px_or_percent(s: &str, allow_neg: bool) -> bool {
+    if s == "0" {
+        return true;
+    }
+    if let Some(num) = s.strip_suffix("px").or_else(|| s.strip_suffix('%')) {
+        return is_simple_number(num, allow_neg);
+    }
+    false
+}
+
+#[inline]
+fn is_simple_number(s: &str, allow_neg: bool) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if bytes[0] == b'-' {
+        if !allow_neg {
+            return false;
+        }
+        i = 1;
+    } else if bytes[0] == b'+' {
+        i = 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    let mut digits = false;
+    let mut dot = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            digits = true;
+        } else if b == b'.' && !dot {
+            dot = true;
+            if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    digits
+}
+
+#[inline]
+fn is_simple_integer(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let start = usize::from(matches!(bytes[0], b'+' | b'-'));
+    start < bytes.len() && bytes[start..].iter().all(u8::is_ascii_digit)
 }
 
 #[cfg(test)]

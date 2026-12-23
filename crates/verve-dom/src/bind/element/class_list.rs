@@ -4,29 +4,34 @@ use boa_engine::{Context, JsObject, JsResult, JsValue, object::LegacyPlatformObj
 use verve::native::{arg, arg_text, js_text, text_of, type_error};
 
 use crate::bind::node::{read_dom, with_dom};
-use crate::bind::{Accessor, Handle, Kind, Method, dom_error, handle_of};
+use crate::bind::{Accessor, Handle, Kind, Method, dom_error, handle_of, with_arg_str};
 use crate::dom::NodeId;
 
+fn validate_class_token(token: &str, context: &mut Context) -> JsResult<()> {
+    if token.is_empty() {
+        return Err(dom_error(
+            context,
+            "Failed to execute 'add' on 'DOMTokenList': The token provided must not be empty.",
+            "SyntaxError",
+        ));
+    }
+    if token.contains(char::is_whitespace) {
+        return Err(dom_error(
+            context,
+            &format!(
+                "Failed to execute 'add' on 'DOMTokenList': The token provided ('{token}') contains HTML space characters, which are not valid in tokens."
+            ),
+            "InvalidCharacterError",
+        ));
+    }
+    Ok(())
+}
+
 fn class_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<String>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(args.len());
     for value in args {
         let class = text_of(value, context)?;
-        if class.is_empty() {
-            return Err(dom_error(
-                context,
-                "Failed to execute 'add' on 'DOMTokenList': The token provided must not be empty.",
-                "SyntaxError",
-            ));
-        }
-        if class.contains(char::is_whitespace) {
-            return Err(dom_error(
-                context,
-                &format!(
-                    "Failed to execute 'add' on 'DOMTokenList': The token provided ('{class}') contains HTML space characters, which are not valid in tokens."
-                ),
-                "InvalidCharacterError",
-            ));
-        }
+        validate_class_token(&class, context)?;
         out.push(class);
     }
     Ok(out)
@@ -98,6 +103,13 @@ pub(super) fn list_tokens(context: &Context, this: &JsValue) -> JsResult<Vec<Str
 pub(super) const CLASS_LIST_METHODS: &[Method] = &[
     ("add", 1, |this, args, cx| {
         let (id, kind) = list_target(this)?;
+        if args.len() == 1 && kind == Kind::ClassList {
+            return with_arg_str(args, 0, cx, |cx, token| {
+                validate_class_token(token, cx)?;
+                with_dom(cx, |dom| dom.add_class_token(id, token));
+                Ok(JsValue::undefined())
+            });
+        }
         let tokens = class_args(args, cx)?;
         with_dom(cx, |dom| {
             write_tokens(dom, id, kind, |list| {
@@ -112,6 +124,13 @@ pub(super) const CLASS_LIST_METHODS: &[Method] = &[
     }),
     ("remove", 1, |this, args, cx| {
         let (id, kind) = list_target(this)?;
+        if args.len() == 1 && kind == Kind::ClassList {
+            return with_arg_str(args, 0, cx, |cx, token| {
+                validate_class_token(token, cx)?;
+                with_dom(cx, |dom| dom.remove_class_token(id, token));
+                Ok(JsValue::undefined())
+            });
+        }
         let tokens = class_args(args, cx)?;
         with_dom(cx, |dom| {
             write_tokens(dom, id, kind, |list| list.retain(|c| !tokens.contains(c)));
@@ -120,15 +139,37 @@ pub(super) const CLASS_LIST_METHODS: &[Method] = &[
     }),
     ("contains", 1, |this, args, cx| {
         let (id, kind) = list_target(this)?;
-        let token = arg_text(args, 0, cx)?;
-        Ok(read_dom(cx, |dom| match kind {
-            Kind::ClassList => dom.get(id).is_some_and(|n| n.has_class(&token)),
-            _ => read_tokens(dom, id, kind).iter().any(|t| t == &token),
+        with_arg_str(args, 0, cx, |cx, token| {
+            Ok(read_dom(cx, |dom| match kind {
+                Kind::ClassList => dom.get(id).is_some_and(|n| n.has_class(token)),
+                _ => read_tokens(dom, id, kind).iter().any(|t| t == token),
+            })
+            .into())
         })
-        .into())
     }),
     ("toggle", 2, |this, args, cx| {
         let (id, kind) = list_target(this)?;
+        if kind == Kind::ClassList && !args.is_empty() {
+            let force = arg(args, 1);
+            return with_arg_str(args, 0, cx, |cx, token| {
+                validate_class_token(token, cx)?;
+                let on = with_dom(cx, |dom| {
+                    let has = dom.get(id).is_some_and(|n| n.has_class(token));
+                    let on = if force.is_undefined() {
+                        !has
+                    } else {
+                        force.to_boolean()
+                    };
+                    if on && !has {
+                        dom.add_class_token(id, token);
+                    } else if !on && has {
+                        dom.remove_class_token(id, token);
+                    }
+                    on
+                });
+                Ok(on.into())
+            });
+        }
         let token = class_args(&args[..args.len().min(1)], cx)?
             .pop()
             .unwrap_or_default();

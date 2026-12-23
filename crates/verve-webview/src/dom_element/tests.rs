@@ -312,3 +312,45 @@ fn rounded_clip_flattens_invisible_and_gpu_safe_opacity_overlays() {
         other => panic!("unexpected flattened shape: {other:?}"),
     }
 }
+
+#[test]
+fn cursor_hitbox_filter_drops_redundant_arrows_and_preserves_occlusion() {
+    let viewport = [0., 0., 800., 600.];
+    let layers = vec![
+        ([0., 0., 800., 600.], CursorStyle::Arrow),
+        ([0., 0., 800., 40.], CursorStyle::Arrow),
+        ([10., 10., 120., 30.], CursorStyle::IBeam),
+        ([0., 40., 800., 80.], CursorStyle::Arrow),
+        ([10., 50., 120., 70.], CursorStyle::PointingHand),
+        // Overlay covering the middle of the IBeam and PointingHand boxes must be kept.
+        ([50., 0., 90., 100.], CursorStyle::Arrow),
+        // Non-overlapping footer below everything can be dropped.
+        ([0., 200., 800., 240.], CursorStyle::Arrow),
+    ];
+    let mut filter = CursorHitboxFilter::default();
+    let mut emitted = vec![(viewport, CursorStyle::Arrow)];
+    for &(rect, style) in &layers {
+        if filter.should_emit(rect, style) {
+            emitted.push((rect, style));
+        }
+    }
+    // 1 base + 2 non-Arrow + 1 occluding Arrow overlay = 4 (vs 7 raw).
+    assert_eq!(emitted.len(), 4);
+
+    let cursor_at = |stack: &[([f32; 4], CursorStyle)], x: f32, y: f32| {
+        stack
+            .iter()
+            .rev()
+            .find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+            .map_or(CursorStyle::Arrow, |(_, s)| *s)
+    };
+    for y in (5..250).step_by(10) {
+        for x in (5..200).step_by(10) {
+            assert_eq!(
+                cursor_at(&emitted, x as f32, y as f32),
+                cursor_at(&layers, x as f32, y as f32),
+                "cursor mismatch at ({x}, {y})"
+            );
+        }
+    }
+}

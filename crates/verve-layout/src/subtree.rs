@@ -917,23 +917,37 @@ fn update_tree_metadata(
     tree.unsupported = tree.unsupported.saturating_sub(old_unsupported) + new_unsupported;
     tree.features.merge(new_features);
 
-    // Update `atoms` and `atom_sized` in lockstep.
-    let mut kept_atoms = Vec::with_capacity(tree.atoms.len() + new_atoms.len());
-    let mut kept_sized = Vec::with_capacity(tree.atom_sized.len() + new_atoms.len());
+    // Update `atoms` and `atom_sized` in lockstep, keeping deepest-first order (`Reverse(depth)`).
+    let mut pairs: Vec<(AtomRef, Option<(Option<f32>, Option<f32>)>)> =
+        Vec::with_capacity(tree.atoms.len() + new_atoms.len());
     for (mut atom, sized) in tree.atoms.drain(..).zip(tree.atom_sized.drain(..)) {
         if atom.holder == container || (old_start..old_end).contains(&atom.holder) {
             continue;
         }
         atom.box_index = remap_old(atom.box_index, old_end, delta);
         atom.holder = remap_old(atom.holder, old_end, delta);
-        kept_atoms.push(atom);
-        kept_sized.push(sized);
+        pairs.push((atom, sized));
     }
-    let added_atoms = new_atoms.len();
-    kept_atoms.extend(new_atoms);
-    kept_sized.extend(std::iter::repeat_n(None, added_atoms));
-    tree.atoms = kept_atoms;
-    tree.atom_sized = kept_sized;
+    pairs.extend(new_atoms.into_iter().map(|atom| (atom, None)));
+    pairs.sort_by_key(|(atom, _)| std::cmp::Reverse(atom.depth));
+    tree.atoms = pairs.iter().map(|(a, _)| AtomRef { ..*a }).collect();
+    tree.atom_sized = pairs.into_iter().map(|(_, s)| s).collect();
+
+    // Update `settled_boxes` for removed/remapped/new boxes and invalidate cached `RoomFit`.
+    let mut next_settled = Vec::with_capacity(tree.settled_boxes.len());
+    for idx in tree.settled_boxes.drain(..) {
+        if (old_start..old_end).contains(&idx) {
+            continue;
+        }
+        next_settled.push(remap_old(idx, old_end, delta));
+    }
+    for idx in old_start..old_start + new_len {
+        if tree.boxes[idx].settled() {
+            next_settled.push(idx);
+        }
+    }
+    tree.settled_boxes = next_settled;
+    tree.invalidate_room_fits();
 
     // Keep `holders` sorted in DFS preorder.
     let mut holders = Vec::with_capacity(tree.holders.len() + new_holders.len());
@@ -969,7 +983,7 @@ fn update_tree_metadata(
 }
 
 fn remap_atom_at(
-    atom_at: &mut HashMap<u32, [f32; 2]>,
+    atom_at: &mut verve_dom::fxhash::FxHashMap<u32, [f32; 2]>,
     old_start: usize,
     old_end: usize,
     delta: isize,

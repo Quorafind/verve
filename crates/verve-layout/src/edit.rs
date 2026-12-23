@@ -120,7 +120,7 @@ pub(crate) fn edits_of(
     laid: &Laid,
     offsets: &HashMap<u32, ([f32; 2], bool)>,
     changed: &Changed,
-    (relaid, was): (&[usize], &[Option<Arc<InlineLayout>>]),
+    (relaid, prior_changes): (&[usize], &[(usize, Option<Arc<InlineLayout>>)]),
 ) -> Option<Edits> {
     let mut edits = Edits::default();
     let has_box = |node: NodeId| {
@@ -163,11 +163,15 @@ pub(crate) fn edits_of(
         // An inline element around a block has lines in the anonymous blocks on both sides of
         // it, and one of them may be outside the set. An anonymous block with no inline element
         // in its lines (the text of an inline-flex box, which moves with it) has no such element.
-        let lines = (was[index].as_deref().into_iter()).chain(tree.inline[index].as_deref());
+        let prev_layout: Option<&InlineLayout> = prior_changes
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map_or(tree.inline[index].as_deref(), |(_, p)| p.as_deref());
+        let lines = prev_layout.into_iter().chain(tree.inline[index].as_deref());
         if tree.boxes[index].anonymous && lines.flat_map(spanned).next().is_some() {
             return None;
         }
-        before.extend(was[index].as_deref().into_iter().flat_map(spanned));
+        before.extend(prev_layout.into_iter().flat_map(spanned));
         let at = screen_of(tree, laid, offsets, index)?;
         placements.extend(placement(tree, laid, index, at));
     }

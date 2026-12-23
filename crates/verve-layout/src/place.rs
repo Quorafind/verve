@@ -779,6 +779,19 @@ pub(crate) enum Around {
 /// What box `index` is painted inside. The page is a frame without a clip.
 pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize) -> Vec<Around> {
     let mut list = Vec::new();
+    around_into(tree, laid, placed, index, &mut list);
+    list
+}
+
+/// Populates `list` with what box `index` is painted inside, reusing `list`'s allocation.
+pub(crate) fn around_into(
+    tree: &BoxTree,
+    laid: &Laid,
+    placed: &Placed,
+    index: usize,
+    list: &mut Vec<Around>,
+) {
+    list.clear();
     if let Some(clip) = tree.boxes[index].props.paint.clip_path() {
         let (rect, radii) = clip.clip_rect(placed.paint_rect[index]);
         list.push(Around::Clip(rect, radii));
@@ -822,7 +835,6 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
         list.push(Around::Scroll(tree.boxes[html].node));
     }
     list.reverse();
-    list
 }
 
 /// The clips that are in the same frame as the box: those after the last scroll or dynamic sticky.

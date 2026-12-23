@@ -341,13 +341,13 @@ pub fn plan_within(
 /// Identifies `PushOpacity` groups that contain at least one surface item (`Box`/`Image`/etc.)
 /// overlapping another visual item, so only genuinely overlapping groups pay for offscreen
 /// isolated group-opacity compositing.
-fn isolated_opacity_groups(items: &[Placed<'_>]) -> std::collections::HashSet<usize> {
-    let mut isolated = std::collections::HashSet::new();
+fn isolated_opacity_groups(items: &[Placed<'_>]) -> verve_dom::fxhash::FxHashSet<usize> {
+    let mut isolated = verve_dom::fxhash::FxHashSet::default();
     if !items.iter().any(|p| p.opacity_group.is_some()) {
         return isolated;
     }
-    let mut by_group: std::collections::HashMap<usize, (bool, Vec<Rect>)> =
-        std::collections::HashMap::new();
+    let mut by_group: verve_dom::fxhash::FxHashMap<usize, (bool, Vec<Rect>)> =
+        verve_dom::fxhash::FxHashMap::default();
     for placed in items {
         let Some((gid, _)) = placed.opacity_group else {
             continue;
@@ -408,11 +408,12 @@ fn lower(
 ) -> Plan {
     let _span = trace::span("shell", "plan");
     let mut out = Plan::default();
+    out.commands.reserve(items.len());
     let isolated = isolated_opacity_groups(&items);
     let mut scopes = EffectScopes::new();
     let mut made: Vec<Option<Arc<MaskPlan>>> = vec![None; masks.len()];
+    let mut item_cmds: Vec<Command> = Vec::new();
     for (at, raw_placed) in items.iter().enumerate() {
-        let start = out.commands.len();
         let want_opacity = raw_placed
             .opacity_group
             .filter(|(gid, _)| isolated.contains(gid));
@@ -421,22 +422,32 @@ fn lower(
             effective.opacity = (effective.opacity / group_alpha).clamp(0., 1.);
         }
         let placed = &effective;
+        let group_for_cmd = (!matches!(placed.item, PaintItem::Scroller { .. }))
+            .then_some(want_opacity)
+            .flatten();
+        let fast_plain = scopes.is_plain() && EffectScopes::placed_is_plain(placed, group_for_cmd);
+        let dst = if fast_plain {
+            &mut out.commands
+        } else {
+            item_cmds.clear();
+            &mut item_cmds
+        };
         match placed.item {
-            PaintItem::Box(_) => lower_box(placed, &mut out.commands),
+            PaintItem::Box(_) => lower_box(placed, dst),
             PaintItem::Scroller { .. } => {
                 if let Some(scroller) = raw_placed.scroller(offset_of) {
-                    lower_scrollbars(&scroller, &mut out.commands);
+                    lower_scrollbars(&scroller, dst);
                 }
             }
             PaintItem::Glyphs { .. } => {
-                lower_glyphs(placed, &mut out.commands);
+                lower_glyphs(placed, dst);
                 if !is_shadow(&items, at) {
                     out.texts.extend(text_box(placed, out.hitboxes.len()));
                 }
             }
-            PaintItem::Image { .. } => lower_image(placed, &mut out.commands),
-            PaintItem::Video { .. } => lower_video(placed, &mut out.commands),
-            PaintItem::Decoration { .. } => lower_decoration(placed, &mut out.commands),
+            PaintItem::Image { .. } => lower_image(placed, dst),
+            PaintItem::Video { .. } => lower_video(placed, dst),
+            PaintItem::Decoration { .. } => lower_decoration(placed, dst),
             PaintItem::BackdropFilter {
                 bounds,
                 radii,
@@ -444,7 +455,7 @@ fn lower(
             } => {
                 let bounds = placed.in_window(*bounds);
                 if bounds.width > 0. && bounds.height > 0. && !filters.is_empty() {
-                    out.commands.push(Command {
+                    dst.push(Command {
                         clip: placed.clip,
                         shape: Shape::BackdropFilter {
                             bounds,
@@ -454,18 +465,14 @@ fn lower(
                     });
                 }
             }
-            PaintItem::BorderImage(_) => lower_border_image(placed, &mut out.commands),
+            PaintItem::BorderImage(_) => lower_border_image(placed, dst),
             PaintItem::Hitbox { .. } => out.hitboxes.extend(placed.hitbox()),
-            PaintItem::Control(_) => crate::controls::lower(placed, &mut out.commands),
+            PaintItem::Control(_) => crate::controls::lower(placed, dst),
             _ => {}
         }
-        if out.commands.len() > start {
-            let shapes = out.commands.split_off(start);
-            let group_for_cmd = (!matches!(placed.item, PaintItem::Scroller { .. }))
-                .then_some(want_opacity)
-                .flatten();
+        if !fast_plain && !item_cmds.is_empty() {
             scopes.sync(placed, group_for_cmd, masks, &mut made, &mut out.commands);
-            out.commands.extend(shapes);
+            out.commands.append(&mut item_cmds);
         }
     }
     scopes.close_all(&mut out.commands);

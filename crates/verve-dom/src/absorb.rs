@@ -41,7 +41,8 @@ impl Document {
         let _timed = verve::timing::style();
         // A new sheet restyles everything and the old styles are kept whole to compare with; a
         // change to some nodes keeps only the styles of the nodes it worked out again.
-        let whole = full.then(|| view.computed.clone());
+        let initial_full = full && view.computed.is_empty();
+        let whole = (full && !initial_full).then(|| view.computed.clone());
         let before_pseudo = Arc::clone(view.computed.cascaded_pseudo_map());
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::CASCADE);
         let mut refreshed = view.computed.refresh(
@@ -56,7 +57,12 @@ impl Document {
         let mut restyled = Vec::new();
         let mut before: HashMap<NodeId, Option<Arc<css::Style>>> =
             std::mem::take(&mut refreshed.before);
-        if let Some(whole) = &whole {
+        if initial_full {
+            view.restyled_all = true;
+            before.clear();
+            restyled.extend(view.computed.cascaded_entries().map(|(id, _)| id));
+            restyled.sort_unstable();
+        } else if let Some(whole) = &whole {
             view.restyled_all = true;
             before.clear();
             collect_full_restyle_diff(
@@ -75,6 +81,7 @@ impl Document {
             }
             restyled.sort_unstable();
         }
+        view.changed.reserve(changes.nodes.len());
         for id in &changes.nodes {
             if dom.exists(*id) {
                 view.changed.insert(*id);
@@ -99,10 +106,12 @@ impl Document {
             restyled.sort_unstable();
             restyled.dedup();
         }
-        for id in &restyled {
-            before
-                .entry(*id)
-                .or_insert_with(|| view.computed.cascaded(*id));
+        if !initial_full {
+            for id in &restyled {
+                before
+                    .entry(*id)
+                    .or_insert_with(|| view.computed.cascaded(*id));
+            }
         }
         let began = animation::restyle(
             state,
@@ -119,6 +128,7 @@ impl Document {
             count(Counter::StyleRestyled, restyled.len());
             count(Counter::StyleFull, usize::from(full));
         }
+        view.restyled.reserve(restyled.len());
         for id in restyled {
             if dom.exists(id) {
                 view.restyled.insert(id);

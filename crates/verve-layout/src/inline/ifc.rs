@@ -575,6 +575,14 @@ impl Ifc {
         Some((height - content) / 2. + metrics.ascent)
     }
 
+    /// Whether `self.laid` already holds the exact `Arc<InlineLayout>` for `width`.
+    #[inline]
+    pub(crate) fn matches_cached_layout(&self, width: f32, current: &Arc<InlineLayout>) -> bool {
+        self.laid
+            .as_ref()
+            .is_some_and(|(at, found)| *at == width.to_bits() && Arc::ptr_eq(found, current))
+    }
+
     /// The lines at a content width of `width`; `f32::INFINITY` lays out without wrapping.
     pub(crate) fn layout(&mut self, width: f32, measurer: &dyn TextMeasurer) -> Arc<InlineLayout> {
         let key = width.to_bits();

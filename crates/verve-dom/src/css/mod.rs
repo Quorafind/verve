@@ -78,6 +78,7 @@ mod sharing;
 mod sheet;
 mod shorthand;
 mod style;
+mod style_table;
 mod styler;
 pub(crate) mod supports;
 mod syntax;

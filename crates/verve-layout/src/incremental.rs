@@ -634,6 +634,7 @@ pub(crate) fn install_patch(
         restore_settled_styles(tree);
     }
     let mut dirty: HashSet<usize> = HashSet::new();
+    let mut style_changed = false;
     for (index, props) in patch.restyles {
         let taffy = tree.boxes[index].taffy;
         if let Some(new_style) = props.style.as_ref() {
@@ -644,6 +645,7 @@ pub(crate) fn install_patch(
                 .is_ok_and(|current| *current != *materialized)
             {
                 let _ = tree.taffy.set_style_rc(taffy, materialized);
+                style_changed = true;
             }
         }
         tree.boxes[index].props = props;
@@ -667,9 +669,13 @@ pub(crate) fn install_patch(
                 .is_ok_and(|current| *current != *materialized)
             {
                 let _ = tree.taffy.set_style_rc(taffy, materialized);
+                style_changed = true;
             }
         }
         install_one_reread(tree, measurer, index, parts, props, &mut dirty);
+    }
+    if style_changed {
+        tree.invalidate_room_fits();
     }
     (look_indices, dirty.len(), isolated_oof)
 }
@@ -788,26 +794,16 @@ fn only_self_overwriting_settled_diff(
 }
 
 fn restore_settled_styles_in_ranges(tree: &mut BoxTree, ranges: &[(usize, usize)]) {
-    for &(start, end) in ranges {
-        for node in &tree.boxes[start..end] {
-            let Some(original) = node.props.style.as_ref().filter(|_| node.settled()) else {
-                continue;
-            };
-            let materialized = tree
-                .taffy
-                .materialize_style_rc(original, node.props.calcs());
-            if tree.taffy.style(node.taffy).is_ok_and(|style| {
-                *style != *materialized
-                    && !only_self_overwriting_settled_diff(node, style, &materialized)
-            }) {
-                let _ = tree.taffy.set_style_rc(node.taffy, materialized);
-            }
-        }
+    if tree.settled_boxes.is_empty() {
+        return;
     }
-}
-
-pub(crate) fn restore_settled_styles(tree: &mut BoxTree) {
-    for node in &tree.boxes {
+    let mut restored_any = false;
+    for i in 0..tree.settled_boxes.len() {
+        let idx = tree.settled_boxes[i];
+        if !ranges.iter().any(|&(start, end)| idx >= start && idx < end) {
+            continue;
+        }
+        let node = &tree.boxes[idx];
         let Some(original) = node.props.style.as_ref().filter(|_| node.settled()) else {
             continue;
         };
@@ -819,7 +815,38 @@ pub(crate) fn restore_settled_styles(tree: &mut BoxTree) {
                 && !only_self_overwriting_settled_diff(node, style, &materialized)
         }) {
             let _ = tree.taffy.set_style_rc(node.taffy, materialized);
+            restored_any = true;
         }
+    }
+    if restored_any {
+        tree.invalidate_room_fits();
+    }
+}
+
+pub(crate) fn restore_settled_styles(tree: &mut BoxTree) {
+    if tree.settled_boxes.is_empty() {
+        return;
+    }
+    let mut restored_any = false;
+    for i in 0..tree.settled_boxes.len() {
+        let idx = tree.settled_boxes[i];
+        let node = &tree.boxes[idx];
+        let Some(original) = node.props.style.as_ref().filter(|_| node.settled()) else {
+            continue;
+        };
+        let materialized = tree
+            .taffy
+            .materialize_style_rc(original, node.props.calcs());
+        if tree.taffy.style(node.taffy).is_ok_and(|style| {
+            *style != *materialized
+                && !only_self_overwriting_settled_diff(node, style, &materialized)
+        }) {
+            let _ = tree.taffy.set_style_rc(node.taffy, materialized);
+            restored_any = true;
+        }
+    }
+    if restored_any {
+        tree.invalidate_room_fits();
     }
 }
 

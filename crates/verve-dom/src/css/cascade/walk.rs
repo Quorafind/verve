@@ -1,7 +1,6 @@
 //! One pass of the cascade over a tree: the rules that match each element, ranked and applied
 //! over what it inherits, and the caches that let elements that come out the same share a style.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Rank, Style};
@@ -21,6 +20,7 @@ use crate::css::scope::{
 use crate::css::selector::MatchCache;
 use crate::css::sharing::{SharedSibling, SiblingCache, SiblingProbe};
 use crate::css::sheet::Declaration;
+use crate::css::style_table::StyleTable;
 use crate::css::styler::Styler;
 use crate::css::values::absolutize_inherited_lengths;
 use crate::dom::{Dom, Namespace, Node, NodeId};
@@ -723,7 +723,7 @@ pub(super) fn is_size_container(style: &Style) -> bool {
 pub(super) fn seed_ancestor_containers(
     dom: &Dom,
     root: NodeId,
-    styles: &HashMap<NodeId, Arc<Style>>,
+    styles: &StyleTable,
     env: &Environment,
     containers: &mut FxHashMap<NodeId, ContainerBox>,
 ) {
@@ -734,7 +734,7 @@ pub(super) fn seed_ancestor_containers(
         anc = dom.flat_parent(id);
     }
     for id in chain.into_iter().rev() {
-        if let Some(style) = styles.get(&id) {
+        if let Some(style) = styles.get(id) {
             record_container_box(dom, id, style, env, containers);
         }
     }

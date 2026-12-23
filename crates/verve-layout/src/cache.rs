@@ -5,11 +5,11 @@
 //! exact same interned `Arc<Style>`. Reusing the parsed props and resolved font metrics avoids
 //! reparsing dozens of CSS declarations and locking the measurer on every unchanged box.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use verve_dom::css::Style;
+use verve_dom::fxhash::FxHashMap;
 
 use crate::grid::Areas;
 use crate::inline::style::TextStyle;
@@ -31,8 +31,8 @@ struct TextEntry {
 #[derive(Default)]
 pub(crate) struct LayoutCache {
     env: ([u32; 2], u32, u64),
-    props: HashMap<PropsKey, (Weak<Style>, Rc<BoxProps>)>,
-    text: HashMap<TextKey, TextEntry>,
+    props: FxHashMap<PropsKey, (Weak<Style>, Rc<BoxProps>)>,
+    text: FxHashMap<TextKey, TextEntry>,
 }
 
 impl LayoutCache {

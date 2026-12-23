@@ -245,3 +245,33 @@ fn font_feature_values_are_written_in_a_fixed_order() {
         ]
     );
 }
+
+#[test]
+fn checked_value_fast_path_matches_grammar_and_rejects_invalid() {
+    for (prop, val, expected) in [
+        ("left", "12px", Some("12px")),
+        ("left", "  -12.5px  ", Some("-12.5px")),
+        ("left", "50%", Some("50%")),
+        ("left", "0", Some("0")),
+        ("left", "auto", Some("auto")),
+        ("width", "100px", Some("100px")),
+        ("width", "-10px", None),
+        ("padding-left", "8px", Some("8px")),
+        ("padding-left", "-4px", None),
+        ("max-width", "none", Some("none")),
+        ("opacity", "0.5", Some("0.5")),
+        ("opacity", "-0.2", Some("-0.2")),
+        ("opacity", "bogus", None),
+        ("z-index", "42", Some("42")),
+        ("z-index", "-3", Some("-3")),
+        ("z-index", "auto", Some("auto")),
+        ("z-index", "1.5", None),
+        ("display", "flex", Some("flex")),
+        ("display", "not-a-display", None),
+        ("position", "sticky", Some("sticky")),
+        ("visibility", "hidden", Some("hidden")),
+        ("pointer-events", "none", Some("none")),
+    ] {
+        assert_eq!(checked_value_str(prop, val), expected, "{prop}: {val:?}");
+    }
+}

@@ -368,6 +368,46 @@ impl ElementData {
             .into_boxed_slice();
     }
 
+    /// Appends `token` to `classes` if absent and synchronizes the `"class"` attribute in place
+    /// without cloning existing `Arc<str>` tokens into temporary `String`s.
+    pub(crate) fn add_class_in_place(&mut self, token: &str) {
+        if !self.classes.iter().any(|c| c.as_ref() == token) {
+            let mut next = Vec::with_capacity(self.classes.len() + 1);
+            next.extend(std::mem::take(&mut self.classes).into_vec());
+            next.push(Arc::<str>::from(token));
+            self.classes = next.into_boxed_slice();
+        }
+        self.sync_class_attr_from_classes();
+    }
+
+    /// Removes `token` from `classes` if present and synchronizes the `"class"` attribute in place.
+    pub(crate) fn remove_class_in_place(&mut self, token: &str) {
+        if self.classes.iter().any(|c| c.as_ref() == token) {
+            let mut next = std::mem::take(&mut self.classes).into_vec();
+            next.retain(|c| c.as_ref() != token);
+            self.classes = next.into_boxed_slice();
+        }
+        self.sync_class_attr_from_classes();
+    }
+
+    fn sync_class_attr_from_classes(&mut self) {
+        if let Some((_, existing)) = self.attrs.iter().find(|(k, _)| k.as_ref() == "class")
+            && matches_joined_classes(existing, &self.classes)
+        {
+            return;
+        }
+        let len: usize = self.classes.iter().map(|c| c.len()).sum::<usize>()
+            + self.classes.len().saturating_sub(1);
+        let mut text = String::with_capacity(len);
+        for (i, class) in self.classes.iter().enumerate() {
+            if i > 0 {
+                text.push(' ');
+            }
+            text.push_str(class);
+        }
+        self.upsert_attr("class", &text);
+    }
+
     pub(crate) fn clear_classes(&mut self) {
         self.classes = Box::new([]);
     }
@@ -734,6 +774,23 @@ impl Node {
             _ => None,
         }
     }
+}
+
+fn matches_joined_classes(existing: &str, classes: &[Arc<str>]) -> bool {
+    let mut rest = existing;
+    for (i, class) in classes.iter().enumerate() {
+        if i > 0 {
+            let Some(after) = rest.strip_prefix(' ') else {
+                return false;
+            };
+            rest = after;
+        }
+        let Some(after) = rest.strip_prefix(class.as_ref()) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.is_empty()
 }
 
 #[cfg(test)]

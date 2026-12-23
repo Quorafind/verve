@@ -40,9 +40,10 @@ mod xml;
 pub(crate) use attrs::class_words;
 pub use direction::TextDirection;
 pub(crate) use edit::Edit;
+pub(crate) use ids::INDEX_MASK;
 pub(crate) use ids::pseudo_place;
 pub use ids::{DEFAULT_MAX_NODES, is_pseudo_node, pseudo_node};
-use ids::{INDEX_MASK, MAX_GENERATION, Slot, join, split};
+use ids::{MAX_GENERATION, Slot, SlotTable, join, split};
 use iframe::Iframes;
 pub use iterators::IteratorPoint;
 use iterators::Iterators;
@@ -69,7 +70,7 @@ pub use shadow::{Shadow, ShadowMode, SlotAssignment};
 /// Cloning it is cheap — the nodes are shared, see `Slot` — which is what a snapshot of it is.
 #[derive(Clone, Debug)]
 pub struct Dom {
-    slots: Vec<Slot>,
+    slots: SlotTable,
     free: Vec<u32>,
     live: usize,
     pub document: NodeId,
@@ -203,7 +204,7 @@ impl Default for Dom {
 impl Dom {
     pub fn new() -> Self {
         let mut dom = Self {
-            slots: Vec::new(),
+            slots: SlotTable::new(),
             free: Vec::new(),
             live: 0,
             document: 0,
@@ -261,7 +262,9 @@ impl Dom {
             fullscreen: None,
         };
         let document = dom.create_document();
-        dom.slots[split(document).0].connected = true;
+        if let Some(slot) = dom.slots.get_mut(split(document).0) {
+            slot.connected = true;
+        }
         let (html, head, body) = dom.fill_html_document(document);
         dom.document = document;
         dom.html = html;
@@ -300,7 +303,7 @@ impl Dom {
         let (index, id) = match self.free.pop() {
             Some(index) => {
                 let idx = index as usize;
-                let slot = &mut self.slots[idx];
+                let slot = self.slots.get_mut(idx).expect("free slot index in bounds");
                 slot.node = Some(Arc::new(node));
                 slot.connected = false;
                 (idx, join(idx, slot.generation))
@@ -317,7 +320,7 @@ impl Dom {
                 (index, join(index, 0))
             }
         };
-        if let Some(inserted) = self.slots[index].node.as_deref() {
+        if let Some(inserted) = self.slots.get(index).and_then(|s| s.node.as_deref()) {
             self.id_index.add_node(id, inserted);
         }
         self.roots.insert(id);

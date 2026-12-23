@@ -20,12 +20,13 @@ use std::sync::Arc;
 use taffy::style_helpers::{auto, length};
 use taffy::{LengthPercentage, Size};
 use verve_dom::css::initial_value;
+use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, Snapshot};
 
 use crate::cache::{LayoutCache, is_cacheable_box};
 use crate::fonts::FontRegistry;
 use crate::grid::Areas;
-use crate::inline::{Ifc, InlineLayout, Parts};
+use crate::inline::{Ifc, InlineLayout, Parts, RoomFit, TextDecoration};
 use crate::layout_tree::{CellPlacement, LayoutTree, StylePool};
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
@@ -202,6 +203,12 @@ impl BoxTree {
         self.child_pool = pool;
     }
 
+    /// Invalidate cached `RoomFit` classification after any box style/topology mutation.
+    #[inline]
+    pub(crate) fn invalidate_room_fits(&mut self) {
+        self.room_fits_cache = None;
+    }
+
     /// Monotonically records any layout features introduced by updating box `index` in place.
     pub(crate) fn record_node_features(&mut self, index: usize) {
         let style = self.style_of(index).cloned();
@@ -209,6 +216,9 @@ impl BoxTree {
         self.features.record_box(node, style.as_ref());
         if node.props.float {
             self.floats = true;
+        }
+        if node.settled() && !self.settled_boxes.contains(&index) {
+            self.settled_boxes.push(index);
         }
     }
 
@@ -346,17 +356,25 @@ pub(crate) struct BoxTree {
     pub html: Option<usize>,
     /// The box of `<body>`, whose background the page may take over.
     pub body: Option<usize>,
-    pub by_node: HashMap<NodeId, u32>,
+    pub by_node: FxHashMap<NodeId, u32>,
     /// How many style values fell back to their initial value.
     pub unsupported: u32,
-    /// Every atomic inline.
+    /// Every atomic inline, kept sorted deepest-first so `size_atoms` runs without sorting.
     pub atoms: Vec<AtomRef>,
     /// The boxes that hold inline content, in tree order.
     pub holders: Vec<usize>,
     /// The lines of each holder, once laid out (see `atoms.rs`).
     pub inline: Vec<Option<Arc<InlineLayout>>>,
+    /// When true, `settle_inline` records the original pre-edit `inline[holder]` for changed holders.
+    pub track_inline_changes: bool,
+    /// `(holder_index, previous_layout)` recorded during an incremental `settle_inline`.
+    pub inline_changes: Vec<(usize, Option<Arc<InlineLayout>>)>,
     /// Where each atomic inline is in its holder's content box (sparse; empty when there are none).
-    pub atom_at: HashMap<u32, [f32; 2]>,
+    pub atom_at: FxHashMap<u32, [f32; 2]>,
+    /// Cached `RoomFit` per box across unchanged-topology incremental layouts.
+    pub room_fits_cache: Option<Vec<RoomFit>>,
+    /// Sparse list of box indices where `BoxNode::settled()` is true (for O(settled) restore).
+    pub settled_boxes: Vec<usize>,
     /// Whether any box floats. Taffy's cache is keyed by a node's inputs and not by the float
     /// context it is laid out in, so a hit skips placing the floats inside it: boxes participating
     /// in a BFC that contains a float (`float_bfc_nodes`) are dirtied before re-running layout.
@@ -443,6 +461,8 @@ pub(crate) struct Builder<'a> {
     pub markers: Vec<(usize, Marker)>,
     /// Current CSS `open-quote` / `close-quote` nesting depth.
     pub quote_depth: usize,
+    /// Memoized propagated ancestor `text-decoration` lists by DOM node.
+    pub decor_cache: FxHashMap<NodeId, Arc<[TextDecoration]>>,
 }
 
 /// The boxes of the document and a taffy tree holding their styles, ready to be laid out. Text is
@@ -470,6 +490,7 @@ pub(crate) fn build(
         ifcs: Vec::new(),
         markers: Vec::new(),
         quote_depth: 0,
+        decor_cache: FxHashMap::default(),
     };
     let mut top = Vec::new();
     builder.visit(snapshot.dom.html, None, None, &mut top);
@@ -502,6 +523,7 @@ impl<'a> Builder<'a> {
             ifcs: Vec::new(),
             markers: Vec::new(),
             quote_depth: 0,
+            decor_cache: FxHashMap::default(),
         }
     }
 
@@ -1090,15 +1112,21 @@ impl Builder<'_> {
             Rc::make_mut(&mut root.props).style_mut().display = taffy::Display::FlowRoot;
         }
         let mut style_pool = StylePool::default();
-        let (atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool);
+        let (mut atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool);
+        atoms.sort_by_key(|a| std::cmp::Reverse(a.depth));
         join_children(&mut self.boxes, &child_pool, &mut taffy, &mut style_pool);
         drop(style_pool);
-        for node in &mut self.boxes {
+        let mut settled_boxes = Vec::new();
+        for (i, node) in self.boxes.iter_mut().enumerate() {
+            if node.settled() {
+                settled_boxes.push(i);
+            }
             node.shed_style();
         }
         let root = Self::create_taffy_root(&mut taffy, &self.boxes, viewport);
         taffy.shrink_to_fit();
-        let mut by_node: HashMap<NodeId, u32> = HashMap::with_capacity(self.boxes.len());
+        let mut by_node: FxHashMap<NodeId, u32> =
+            FxHashMap::with_capacity_and_hasher(self.boxes.len(), Default::default());
         for (i, b) in self.boxes.iter().enumerate() {
             if !b.anonymous {
                 by_node.insert(b.node, i as u32);
@@ -1137,7 +1165,11 @@ impl Builder<'_> {
             atoms,
             holders,
             inline: vec![None; count],
-            atom_at: HashMap::new(),
+            track_inline_changes: false,
+            inline_changes: Vec::new(),
+            atom_at: FxHashMap::default(),
+            room_fits_cache: None,
+            settled_boxes,
             floats,
             float_bfc_nodes,
             skip_float_dirty: false,

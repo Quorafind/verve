@@ -57,9 +57,11 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
     let features = tree.features;
     if features.has(TreeFeatures::SUBGRID) {
         let _ = resolve_subgrids(tree);
+        tree.invalidate_room_fits();
     }
     if features.has(TreeFeatures::INTRINSIC_HEIGHT) {
         resolve_intrinsic_height_alignment(tree);
+        tree.invalidate_room_fits();
     }
     tree.compute(measurer);
     let count = tree.boxes.len();
@@ -72,6 +74,7 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
     };
     read_into(tree, &mut laid);
     if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, &laid) {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, &mut laid);
     }
@@ -80,6 +83,7 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::INTRINSIC_WIDTH) && size_intrinsic_widths(tree, &laid, measurer) {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, &mut laid);
     }
@@ -87,6 +91,7 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
         && features.has(TreeFeatures::ROW_FLEX_AUTO_W)
         && size_shrink_to_fit_flex(tree, &laid, measurer)
     {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, &mut laid);
     }
@@ -94,18 +99,22 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
         && features.has(TreeFeatures::OUT_OF_FLOW)
         && resolve_anchor_positions(tree, &laid)
     {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, &laid) {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::FOLLOW) && scale_ratio_heights(tree, &laid) {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, &mut laid);
     }
     if features.has(TreeFeatures::GHOSTS) && follow_ghosts(tree, &laid) {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, &mut laid);
     }

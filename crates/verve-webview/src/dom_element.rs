@@ -168,35 +168,48 @@ impl Element for DomElement {
         // Every hitbox of the page is one of the frame, so the topmost box under the pointer says
         // the cursor; an `auto` one is worked out from the page (a link is a hand).
         // A run of text goes in where it was painted, so a box painted after it covers it.
+        // Start with one full-viewport Arrow hitbox so default-cursor containers that do not cover
+        // any non-Arrow region below them do not each register a redundant GPUI hitbox.
         let mut texts = plan.texts.iter().peekable();
-        let mut stack = Vec::new();
+        let mut out: Vec<(Hitbox, CursorStyle)> = Vec::new();
+        let mut filter = CursorHitboxFilter::default();
+        if !bounds.is_empty() {
+            out.push((
+                window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                CursorStyle::Arrow,
+            ));
+        }
         for (index, hitbox) in plan.hitboxes.iter().enumerate() {
             while let Some(text) = texts.next_if(|text| text.after <= index) {
                 if let Some((_, shown)) = state.text_cursor(text.node) {
                     let at = in_window(bounds.origin, text.bounds).intersect(&bounds);
                     if !at.is_empty() {
-                        stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                        let style = cursor::style(shown);
+                        if filter.should_emit(bounds_f32(at), style) {
+                            out.push((window.insert_hitbox(at, HitboxBehavior::Normal), style));
+                        }
                     }
                 }
             }
             let at = in_window(bounds.origin, hitbox.bounds).intersect(&bounds);
             if !at.is_empty() {
-                let shown = state.cursor_of(hitbox.node, hitbox.cursor);
-                stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                let style = cursor::style(state.cursor_of(hitbox.node, hitbox.cursor));
+                if filter.should_emit(bounds_f32(at), style) {
+                    out.push((window.insert_hitbox(at, HitboxBehavior::Normal), style));
+                }
             }
         }
         for text in texts {
             if let Some((_, shown)) = state.text_cursor(text.node) {
                 let at = in_window(bounds.origin, text.bounds).intersect(&bounds);
                 if !at.is_empty() {
-                    stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                    let style = cursor::style(shown);
+                    if filter.should_emit(bounds_f32(at), style) {
+                        out.push((window.insert_hitbox(at, HitboxBehavior::Normal), style));
+                    }
                 }
             }
         }
-        let out: Vec<(Hitbox, CursorStyle)> = stack
-            .into_iter()
-            .map(|(hitbox, shown)| (hitbox, cursor::style(shown)))
-            .collect();
         if let Some(t) = t_pre {
             crate::img_diag::reset_prepaint(
                 t.elapsed().as_secs_f64() * 1000.0,
@@ -1186,6 +1199,87 @@ fn in_window(origin: gpui::Point<Pixels>, rect: Rect) -> Bounds<Pixels> {
         point(origin.x + px(rect.x), origin.y + px(rect.y)),
         size(px(rect.width), px(rect.height)),
     )
+}
+
+#[inline]
+fn bounds_f32(b: Bounds<Pixels>) -> [f32; 4] {
+    let x = f32::from(b.origin.x);
+    let y = f32::from(b.origin.y);
+    [
+        x,
+        y,
+        x + f32::from(b.size.width),
+        y + f32::from(b.size.height),
+    ]
+}
+
+#[inline]
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+#[inline]
+fn rect_union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Drops redundant `CursorStyle::Arrow` hitboxes that sit wholly over the base `Arrow` backdrop
+/// without occluding any earlier non-`Arrow` cursor region.
+#[derive(Default)]
+pub(super) struct CursorHitboxFilter {
+    union: Option<[f32; 4]>,
+    rects: Vec<[f32; 4]>,
+    overflow_union: Option<[f32; 4]>,
+}
+
+impl CursorHitboxFilter {
+    const MAX_EXACT_RECTS: usize = 128;
+
+    #[inline]
+    pub(super) fn should_emit(&mut self, rect: [f32; 4], style: CursorStyle) -> bool {
+        if style == CursorStyle::Arrow {
+            return self.overlaps_non_arrow(rect);
+        }
+        self.record_non_arrow(rect);
+        true
+    }
+
+    #[inline]
+    fn overlaps_non_arrow(&self, rect: [f32; 4]) -> bool {
+        let Some(u) = self.union else {
+            return false;
+        };
+        if !rects_overlap(u, rect) {
+            return false;
+        }
+        if let Some(ov) = self.overflow_union
+            && rects_overlap(ov, rect)
+        {
+            return true;
+        }
+        self.rects.iter().any(|&r| rects_overlap(r, rect))
+    }
+
+    #[inline]
+    fn record_non_arrow(&mut self, rect: [f32; 4]) {
+        self.union = Some(match self.union {
+            Some(u) => rect_union(u, rect),
+            None => rect,
+        });
+        if self.rects.len() < Self::MAX_EXACT_RECTS {
+            self.rects.push(rect);
+        } else {
+            self.overflow_union = Some(match self.overflow_union {
+                Some(ov) => rect_union(ov, rect),
+                None => rect,
+            });
+        }
+    }
 }
 
 fn corners(radii: [f32; 4]) -> Corners<Pixels> {

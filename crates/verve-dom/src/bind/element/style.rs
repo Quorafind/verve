@@ -3,13 +3,16 @@
 
 use std::borrow::Cow;
 
+use boa_engine::string::JsStrVariant;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject};
 use verve::native::{arg, arg_text, js_text, text_of, type_error};
 
 use crate::bind::computed::{Target as ComputedTarget, computed_len, computed_value, property_at};
 use crate::bind::node::{read_dom, with_dom};
-use crate::bind::{Accessor, Handle, Kind, Method, dom_error, opt_string};
-use crate::cssom::{Decl, checked_value, shown_value};
+use crate::bind::{
+    Accessor, Handle, Kind, Method, dom_error, js_str_cow, opt_string, with_arg_str, with_value_str,
+};
+use crate::cssom::{Decl, checked_value_str, shown_value};
 use crate::dom::{NodeId, camel_name, css_name};
 use crate::state::shared;
 
@@ -201,37 +204,44 @@ pub(super) const STYLE_METHODS: &[Method] = &[
             put(cx, block, &name, "", false);
             return Ok(JsValue::undefined());
         }
-        let checked = match block {
-            Block::Inline(_) => checked_value(&name, &value),
-            Block::Rule(id) => shared(cx)
-                .borrow()
-                .cssom
-                .check_declaration(id, &name, &value),
-            Block::Computed(..) => None,
-        };
-        let Some(value) = checked else {
-            return Ok(JsValue::undefined());
-        };
-        put(cx, block, &name, &value, !priority.is_empty());
+        match block {
+            Block::Inline(_) => {
+                if let Some(checked) = checked_value_str(&name, &value) {
+                    put(cx, block, &name, checked, !priority.is_empty());
+                }
+            }
+            Block::Rule(id) => {
+                let checked = shared(cx)
+                    .borrow()
+                    .cssom
+                    .check_declaration(id, &name, &value);
+                if let Some(checked) = checked {
+                    put(cx, block, &name, &checked, !priority.is_empty());
+                }
+            }
+            Block::Computed(..) => {}
+        }
         Ok(JsValue::undefined())
     }),
     ("getPropertyValue", 1, |this, args, cx| {
         let block = block_of(this)?;
-        let name = arg_text(args, 0, cx)?;
-        if let Block::Computed(id, target) = block {
-            return Ok(js_text(computed_value(cx, id, target, name.trim()).trim()));
-        }
-        Ok(js_text(
-            &value_of(cx, block, &name)
-                .map(|value| shown_value(&name, &value))
-                .unwrap_or_default(),
-        ))
+        with_arg_str(args, 0, cx, |cx, name| {
+            if let Block::Computed(id, target) = block {
+                return Ok(js_text(computed_value(cx, id, target, name.trim()).trim()));
+            }
+            Ok(js_text(
+                &value_of(cx, block, name)
+                    .map(|value| shown_value(name, &value))
+                    .unwrap_or_default(),
+            ))
+        })
     }),
     ("getPropertyPriority", 1, |this, args, cx| {
         let block = block_of(this)?;
-        let name = arg_text(args, 0, cx)?;
-        let important = is_important(cx, block, &name);
-        Ok(js_text(if important { "important" } else { "" }))
+        with_arg_str(args, 0, cx, |cx, name| {
+            let important = is_important(cx, block, name);
+            Ok(js_text(if important { "important" } else { "" }))
+        })
     }),
     ("removeProperty", 1, |this, args, cx| {
         let block = block_of(this)?;
@@ -338,8 +348,21 @@ impl LegacyPlatformObject for StyleProperties {
         name: &JsString,
         _context: &mut Context,
     ) -> JsResult<bool> {
-        let name = name.to_std_string_escaped();
-        Ok(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        let ok = match name.as_str().variant() {
+            JsStrVariant::Latin1(bytes) => {
+                !bytes.is_empty()
+                    && bytes
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+            }
+            JsStrVariant::Utf16(units) => {
+                !units.is_empty()
+                    && units.iter().all(|&u| {
+                        u <= 0x7F && ((u as u8).is_ascii_alphanumeric() || u as u8 == b'-')
+                    })
+            }
+        };
+        Ok(ok)
     }
 
     fn get_named(
@@ -350,7 +373,7 @@ impl LegacyPlatformObject for StyleProperties {
         let Some(block) = block_of_object(object) else {
             return Ok(None);
         };
-        let name = name.to_std_string_escaped();
+        let name = js_str_cow(name);
         let property = css_property_cow(&name);
         let value = value_of(context, block, &property)
             .map(|value| shown_value(&property, &value))
@@ -367,33 +390,46 @@ impl LegacyPlatformObject for StyleProperties {
         let Some(block) = block_of_object(object) else {
             return Ok(());
         };
-        let name = name.to_std_string_escaped();
-        let value = if value.is_null_or_undefined() {
-            String::new()
-        } else {
-            text_of(&value, context)?
-        };
-        if name == "cssText" {
-            set_css_text(context, block, &value);
+        let name = js_str_cow(name);
+        if value.is_null_or_undefined() {
+            if name == "cssText" {
+                set_css_text(context, block, "");
+            } else {
+                let property = css_property_cow(&name);
+                put(context, block, &property, "", false);
+            }
             return Ok(());
         }
-        let property = css_property_cow(&name);
-        if value.trim().is_empty() {
-            put(context, block, &property, "", false);
-        // A value with its own `!important` is not one `style.x` takes.
-        } else if !contains_important(&value)
-            && let Some(checked) = match block {
-                Block::Inline(_) => checked_value(&property, &value),
-                Block::Rule(id) => shared(context)
-                    .borrow()
-                    .cssom
-                    .check_declaration(id, &property, &value),
-                Block::Computed(..) => None,
+        with_value_str(&value, context, |context, value| {
+            if name == "cssText" {
+                set_css_text(context, block, value);
+                return Ok(());
             }
-        {
-            put(context, block, &property, &checked, false);
-        }
-        Ok(())
+            let property = css_property_cow(&name);
+            if value.trim().is_empty() {
+                put(context, block, &property, "", false);
+            // A value with its own `!important` is not one `style.x` takes.
+            } else if !contains_important(value) {
+                match block {
+                    Block::Inline(_) => {
+                        if let Some(checked) = checked_value_str(&property, value) {
+                            put(context, block, &property, checked, false);
+                        }
+                    }
+                    Block::Rule(id) => {
+                        let checked = shared(context)
+                            .borrow()
+                            .cssom
+                            .check_declaration(id, &property, value);
+                        if let Some(checked) = checked {
+                            put(context, block, &property, &checked, false);
+                        }
+                    }
+                    Block::Computed(..) => {}
+                }
+            }
+            Ok(())
+        })
     }
 }
 

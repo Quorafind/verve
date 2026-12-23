@@ -9,9 +9,10 @@
 //! `letter-spacing` and `word-spacing` are not in the key: a run is shaped without them and
 //! they are added to the stops afterwards (`inline::ifc::stops_of`).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use verve_dom::fxhash::FxHashMap;
 
 use crate::measure::{FaceDescriptors, FontKey, FontMetrics, FontRequest, ShapedRun, TextMeasurer};
 
@@ -32,7 +33,7 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     /// By font and size, then by text.
-    runs: HashMap<(FontKey, u32), HashMap<Box<str>, Entry>>,
+    runs: FxHashMap<(FontKey, u32), FxHashMap<Box<str>, Entry>>,
     weight: usize,
     clock: u64,
 }
@@ -113,7 +114,7 @@ impl CachedMeasurer {
     /// How many runs the cache holds and about how many bytes they take.
     pub(crate) fn memory(&self) -> (usize, usize) {
         let cache = self.lock();
-        (cache.runs.values().map(HashMap::len).sum(), cache.weight)
+        (cache.runs.values().map(FxHashMap::len).sum(), cache.weight)
     }
 
     /// Drops every cached shaped run (e.g. when a background tab hibernates).

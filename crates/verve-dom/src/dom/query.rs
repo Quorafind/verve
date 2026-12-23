@@ -48,10 +48,12 @@ pub(crate) fn parse_selector_cached(selector: &str) -> Result<Arc<SelectorList>,
     Ok(parsed)
 }
 
-/// Simple single-compound selector shapes that require neither full parsing nor `MatchMemo`.
+/// Simple single-compound or two-class descendant selector shapes that require neither full
+/// parsing nor `MatchMemo`.
 enum SimpleSelector<'a> {
     Id(&'a str),
     Class(&'a str),
+    DescendantClass(&'a str, &'a str),
     Tag(&'a str),
     Universal,
 }
@@ -84,10 +86,38 @@ fn classify_simple_selector(selector: &str) -> Option<SimpleSelector<'_>> {
     if let Some(id) = trimmed.strip_prefix('#') {
         return is_simple_css_ident(id).then_some(SimpleSelector::Id(id));
     }
-    if let Some(class) = trimmed.strip_prefix('.') {
-        return is_simple_css_ident(class).then_some(SimpleSelector::Class(class));
+    if let Some(rest) = trimmed.strip_prefix('.') {
+        if is_simple_css_ident(rest) {
+            return Some(SimpleSelector::Class(rest));
+        }
+        if let Some(ws) = rest.find(|c: char| c.is_ascii_whitespace()) {
+            let anc = &rest[..ws];
+            let tail = rest[ws..].trim_ascii_start();
+            if is_simple_css_ident(anc)
+                && let Some(desc) = tail.strip_prefix('.')
+                && is_simple_css_ident(desc)
+            {
+                return Some(SimpleSelector::DescendantClass(anc, desc));
+            }
+        }
+        return None;
     }
     is_simple_css_ident(trimmed).then_some(SimpleSelector::Tag(trimmed))
+}
+
+#[inline]
+fn has_ancestor_class(dom: &Dom, id: NodeId, class: &str) -> bool {
+    let mut cur = dom.parent(id);
+    while let Some(anc) = cur {
+        let Some(node) = dom.get(anc) else {
+            break;
+        };
+        if node.is_element() && node.has_class(class) {
+            return true;
+        }
+        cur = node.parent();
+    }
+    false
 }
 
 /// Lazy pre-order DFS iterator yielding element descendants under `root` (`root` excluded).
@@ -142,6 +172,11 @@ impl Dom {
                 SimpleSelector::Id(id) => self.element_by_id(root, id),
                 SimpleSelector::Class(class) => DescendantElements::new(self, root)
                     .find(|&id| self.get(id).is_some_and(|n| n.has_class(class))),
+                SimpleSelector::DescendantClass(anc, desc) => DescendantElements::new(self, root)
+                    .find(|&id| {
+                        self.get(id).is_some_and(|n| n.has_class(desc))
+                            && has_ancestor_class(self, id, anc)
+                    }),
                 SimpleSelector::Tag(tag) => DescendantElements::new(self, root)
                     .find(|&id| self.get(id).is_some_and(|n| element_matches_tag(n, tag))),
                 SimpleSelector::Universal => DescendantElements::new(self, root).next(),
@@ -166,6 +201,12 @@ impl Dom {
                 SimpleSelector::Id(id) => self.elements_by_id(root, id),
                 SimpleSelector::Class(class) => DescendantElements::new(self, root)
                     .filter(|&id| self.get(id).is_some_and(|n| n.has_class(class)))
+                    .collect(),
+                SimpleSelector::DescendantClass(anc, desc) => DescendantElements::new(self, root)
+                    .filter(|&id| {
+                        self.get(id).is_some_and(|n| n.has_class(desc))
+                            && has_ancestor_class(self, id, anc)
+                    })
                     .collect(),
                 SimpleSelector::Tag(tag) => DescendantElements::new(self, root)
                     .filter(|&id| self.get(id).is_some_and(|n| element_matches_tag(n, tag)))
@@ -205,6 +246,11 @@ mod tests {
         assert_eq!(dom.query(dom.document, "  #hero  "), Some(a));
         assert_eq!(dom.query(dom.document, ".card"), Some(a));
         assert_eq!(dom.query_all(dom.document, ".card"), vec![a, b]);
+        dom.set_attr(wrap, "class", "outer");
+        assert_eq!(dom.query(dom.document, ".outer .card"), Some(a));
+        assert_eq!(dom.query_all(dom.document, ".outer .card"), vec![a, b]);
+        assert_eq!(dom.query(wrap, ".outer .card"), Some(a));
+        assert_eq!(dom.query(dom.document, ".missing .card"), None);
         assert_eq!(dom.query(dom.document, "span"), Some(b));
         assert_eq!(dom.query(dom.document, "SPAN"), Some(b));
         assert_eq!(dom.query(wrap, "*"), Some(a));

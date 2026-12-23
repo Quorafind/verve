@@ -59,12 +59,13 @@ impl Painter<'_> {
         if !tree.boxes[owner].props.input.visible {
             return;
         }
-        let around = self.content_around(index);
+        let use_cached = self.fill_content_around(index);
         let paint = self.placed.paint_rect[index];
         let [top, _, _, left] = self.laid.border[index];
         let [pad_top, _, _, pad_left] = self.laid.padding[index];
         let origin = [paint.x + left + pad_left, paint.y + top + pad_top];
-        let wanted = self.wanted(&around);
+        let mut wanted = std::mem::take(&mut self.wanted_buf);
+        self.fill_wanted_from_current(use_cached, &mut wanted);
         let own = controls::draws_itself(self.text.snapshot, tree.boxes[owner].node).then(|| {
             controls::field_selection(self.text.snapshot, tree.boxes[owner].node, &layout)
         });
@@ -84,9 +85,19 @@ impl Painter<'_> {
         };
         let mut opened = false;
         let mut pushed_text_clip = false;
-        let clipped = clips_in_frame(&around).next().is_some();
+        let around_slice = if use_cached {
+            self.cached_parent_around.as_slice()
+        } else {
+            self.around_buf.as_slice()
+        };
+        let clipped = clips_in_frame(around_slice).next().is_some();
         for line in &layout.lines {
-            if clipped && !reaches(line, origin, &around) {
+            let around_slice = if use_cached {
+                self.cached_parent_around.as_slice()
+            } else {
+                self.around_buf.as_slice()
+            };
+            if clipped && !reaches(line, origin, around_slice) {
                 continue;
             }
             if !opened {
@@ -122,6 +133,7 @@ impl Painter<'_> {
         }
         self.text_field(index, &wanted);
         self.editable_caret(index, Some(&wanted));
+        self.wanted_buf = wanted;
     }
 
     /// Emits a native blinking caret item for a focused `contenteditable` host when its collapsed
@@ -171,6 +183,52 @@ impl Painter<'_> {
                 disabled: false,
             },
         })));
+    }
+
+    /// Populates either `cached_parent_around` (returns `true`) or `around_buf` (returns `false`)
+    /// with what the content of box `index` is painted inside.
+    fn fill_content_around(&mut self, index: usize) -> bool {
+        let use_cached = self.fill_around_of(index);
+        let tree = self.tree;
+        let node = &tree.boxes[index];
+        if node.anonymous {
+            return use_cached;
+        }
+        let extra_scroll = Some(index) == tree.html && self.placed.is_frame(index);
+        let extra_clip = Some(index) != tree.html && node.props.clips();
+        if !extra_scroll && !extra_clip {
+            return use_cached;
+        }
+        if use_cached {
+            self.around_buf.clear();
+            self.around_buf
+                .extend_from_slice(&self.cached_parent_around);
+        }
+        if extra_scroll {
+            self.around_buf.push(Around::Scroll(node.node));
+        } else if extra_clip {
+            let (inner, radii) = padding_box(tree, self.laid, self.placed.paint_rect[index], index);
+            self.around_buf.push(Around::Clip(inner, radii));
+            if self.placed.is_frame(index) {
+                self.around_buf.push(Around::Scroll(node.node));
+            }
+        }
+        false
+    }
+
+    fn fill_wanted_from_current(&self, use_cached: bool, wanted: &mut Vec<Effect>) {
+        wanted.clear();
+        wanted.extend(self.groups.iter().cloned());
+        let src = if use_cached {
+            self.cached_parent_around.as_slice()
+        } else {
+            self.around_buf.as_slice()
+        };
+        wanted.extend(src.iter().map(|entry| match entry {
+            Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
+            Around::Scroll(node) => Effect::Scroll(*node),
+            Around::Sticky(spec) => Effect::Sticky(spec.clone()),
+        }));
     }
 
     /// What the content of box `index` is painted inside: what the box itself is, and its own

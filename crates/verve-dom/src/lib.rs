@@ -39,7 +39,7 @@ pub mod dom;
 mod drag;
 mod editing;
 pub mod field;
-pub(crate) mod fxhash;
+pub mod fxhash;
 pub mod html;
 mod ime;
 pub mod img_trace;
@@ -86,6 +86,8 @@ pub use window_state::{
 use std::cell::{Ref, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
+
+use crate::fxhash::FxHashSet;
 
 use boa_engine::{Context, JsValue};
 
@@ -139,9 +141,9 @@ type CachedSnapshot = ((u64, (f32, f32)), Snapshot);
 #[derive(Default)]
 pub(crate) struct View {
     computed: Computed,
-    changed: HashSet<NodeId>,
-    restyled: HashSet<NodeId>,
-    partitions: HashSet<NodeId>,
+    changed: FxHashSet<NodeId>,
+    restyled: FxHashSet<NodeId>,
+    partitions: FxHashSet<NodeId>,
     removed: Vec<NodeId>,
     restyled_all: bool,
     /// What a layout took from the next update ([`Document::set_layout_provider`]).

@@ -10,10 +10,16 @@ use url::Url;
 
 use super::{CorsMode, Destination, Document, LoadResult, Ready, Wait, net, script};
 use crate::css::{Environment, MediaQuery};
+use crate::fxhash::FxHashMap;
 use crate::html::decode_attr;
+use crate::state::shared;
 
 /// Upper bound on speculative preload fetches per document load.
 const MAX_PRELOADS: usize = 48;
+/// Upper bound on speculative `<img>` preloads so below-the-fold images never starve scripts/CSS.
+const MAX_IMAGE_PRELOADS: usize = 12;
+/// Upper bound on speculative `preconnect` / `dns-prefetch` origins per document load.
+const MAX_PRECONNECTS: usize = 12;
 
 /// Cache key matching a speculative preload fetch to its real `<link>` / `<script>` consumer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -46,18 +52,56 @@ pub(super) struct Candidate {
     pub cors: CorsMode,
 }
 
+/// A speculative connection warmup (`<link rel="preconnect">` or `<link rel="dns-prefetch">`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PreconnectHint {
+    pub url: Url,
+    pub with_tls: bool,
+}
+
+/// Items discovered by one [`Scanner::scan`] step.
+#[derive(Default)]
+pub(super) struct ScanBatch {
+    pub candidates: Vec<Candidate>,
+    pub preconnects: Vec<PreconnectHint>,
+}
+
 /// Incremental, read-only lexical lookahead scanner over unread network HTML bytes.
 #[derive(Default)]
 pub(super) struct Scanner {
     in_comment: bool,
     raw_end: Option<&'static str>,
     template_depth: usize,
+    picture_depth: usize,
     base_url: Option<Url>,
     emitted: usize,
+    image_emitted: usize,
+    /// Origins already hinted for connection warmup (`origin_key -> with_tls`).
+    preconnected: FxHashMap<String, bool>,
 }
 
 impl Scanner {
-    /// Scans `input` (from the unread network tail) and returns `(consumed_bytes, candidates)`.
+    /// Records an origin-level preconnect/dns-prefetch hint and returns `true` when it should be
+    /// dispatched (deduplicated per origin, allowing upgrade from `dns-prefetch` to `preconnect`).
+    pub(super) fn record_preconnect(&mut self, url: &Url, with_tls: bool) -> bool {
+        let Some(key) = preconnect_origin_key(url) else {
+            return false;
+        };
+        if let Some(prev_tls) = self.preconnected.get_mut(&key) {
+            if *prev_tls || !with_tls {
+                return false;
+            }
+            *prev_tls = true;
+            return true;
+        }
+        if self.preconnected.len() >= MAX_PRECONNECTS {
+            return false;
+        }
+        self.preconnected.insert(key, with_tls);
+        true
+    }
+
+    /// Scans `input` (from the unread network tail) and returns `(consumed_bytes, batch)`.
     /// Incomplete tags/comments at the end of a non-EOF chunk are left unconsumed for the next chunk.
     pub(super) fn scan(
         &mut self,
@@ -65,13 +109,13 @@ impl Scanner {
         eof: bool,
         doc_base: &Url,
         env: &Environment,
-    ) -> (usize, Vec<Candidate>) {
+    ) -> (usize, ScanBatch) {
         if self.emitted >= MAX_PRELOADS || input.is_empty() {
-            return (input.len(), Vec::new());
+            return (input.len(), ScanBatch::default());
         }
         let bytes = input.as_bytes();
         let mut i = 0;
-        let mut out = Vec::new();
+        let mut out = ScanBatch::default();
         while i < bytes.len() && self.emitted < MAX_PRELOADS {
             if self.in_comment {
                 let Some(next) = skip_comment(input, i, eof) else {
@@ -108,7 +152,7 @@ impl Scanner {
         eof: bool,
         doc_base: &Url,
         env: &Environment,
-        out: &mut Vec<Candidate>,
+        out: &mut ScanBatch,
     ) -> Option<usize> {
         let rest = &input[lt..];
         if rest.starts_with("<!--") {
@@ -128,6 +172,8 @@ impl Scanner {
         if closing {
             if name.eq_ignore_ascii_case("template") {
                 self.template_depth = self.template_depth.saturating_sub(1);
+            } else if name.eq_ignore_ascii_case("picture") {
+                self.picture_depth = self.picture_depth.saturating_sub(1);
             }
             return Some(end);
         }
@@ -141,10 +187,14 @@ impl Scanner {
         attr_slice: &str,
         doc_base: &Url,
         env: &Environment,
-        out: &mut Vec<Candidate>,
+        out: &mut ScanBatch,
     ) {
         if name.eq_ignore_ascii_case("template") {
             self.template_depth += 1;
+            return;
+        }
+        if name.eq_ignore_ascii_case("picture") {
+            self.picture_depth += 1;
             return;
         }
         if name.eq_ignore_ascii_case("script") {
@@ -152,7 +202,7 @@ impl Scanner {
                 let base = self.base_url.as_ref().unwrap_or(doc_base);
                 if let Some(cand) = script_candidate(attr_slice, base) {
                     self.emitted += 1;
-                    out.push(cand);
+                    out.candidates.push(cand);
                 }
             }
             self.raw_end = Some("</script");
@@ -175,19 +225,50 @@ impl Scanner {
             return;
         }
         if name.eq_ignore_ascii_case("link") {
+            let hint = link_preconnect_hint(attr_slice, self.base_url.as_ref().unwrap_or(doc_base));
+            if let Some(hint) = hint
+                && self.record_preconnect(&hint.url, hint.with_tls)
+            {
+                out.preconnects.push(hint);
+            }
             let base = self.base_url.as_ref().unwrap_or(doc_base);
             if let Some(cand) = link_candidate(attr_slice, base, env) {
                 self.emitted += 1;
-                out.push(cand);
+                out.candidates.push(cand);
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("img")
+            && self.picture_depth == 0
+            && self.image_emitted < MAX_IMAGE_PRELOADS
+        {
+            let base = self.base_url.as_ref().unwrap_or(doc_base);
+            if let Some(cand) = image_candidate(attr_slice, base, env) {
+                self.image_emitted += 1;
+                self.emitted += 1;
+                out.candidates.push(cand);
             }
         }
+    }
+}
+
+/// Dispatches an origin-deduplicated `<link rel="preconnect">` / `dns-prefetch` hint to the
+/// realm's transport (if any).
+pub(super) fn hint_preconnect(context: &boa_engine::Context, url: &Url, with_tls: bool) {
+    let should_send = shared(context)
+        .borrow_mut()
+        .load
+        .preload_scanner
+        .record_preconnect(url, with_tls);
+    if should_send {
+        verve::transport::preconnect(context, url, with_tls);
     }
 }
 
 /// Looks ahead through the parser's unread network HTML bytes and starts speculative subresource
 /// fetches whenever the parser is blocked on a script or stylesheet.
 pub(super) fn scan_ahead(doc: &Document, runtime: &mut verve::Runtime) {
-    let candidates = {
+    let batch = {
         let mut state = doc.state.borrow_mut();
         let doc_base = state.base_url();
         let env = state.env.clone();
@@ -203,10 +284,13 @@ pub(super) fn scan_ahead(doc: &Document, runtime: &mut verve::Runtime) {
         parser.advance_preload(consumed);
         found
     };
-    if candidates.is_empty() {
+    for hint in batch.preconnects {
+        verve::transport::preconnect(runtime.context(), &hint.url, hint.with_tls);
+    }
+    if batch.candidates.is_empty() {
         return;
     }
-    let to_fetch = register_candidates(doc, candidates);
+    let to_fetch = register_candidates(doc, batch.candidates);
     let main_doc = doc.state.borrow().dom.document;
     for (cand, key) in to_fetch {
         net::start_as(
@@ -238,6 +322,12 @@ fn register_candidates(doc: &Document, candidates: Vec<Candidate>) -> Vec<(Candi
                 .scripts
                 .iter()
                 .any(|s| s.url.as_ref().is_some_and(|u| u.as_str() == key.url)),
+            Destination::Module => state.load.mods.contains_key(&key.url),
+            Destination::Image => {
+                state.images.has(&key.url)
+                    || state.images.loading.contains(&key.url)
+                    || state.images.failed.contains(&key.url)
+            }
             _ => false,
         };
         if already_fetching {
@@ -466,12 +556,40 @@ fn prefetchable_url(base: &Url, raw: &str) -> Option<Url> {
     Some(url)
 }
 
+fn preconnect_origin_key(url: &Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    Some(format!("{}://{}:{port}", url.scheme(), host))
+}
+
+fn module_cors(crossorigin: Option<&str>) -> CorsMode {
+    match CorsMode::of_attribute(crossorigin) {
+        CorsMode::NoCors => CorsMode::Cors { credentials: false },
+        cors => cors,
+    }
+}
+
 fn script_candidate(attrs: &str, base: &Url) -> Option<Candidate> {
     let src = find_attr(attrs, "src")?;
+    let kind = find_attr(attrs, "type");
+    if kind
+        .as_deref()
+        .is_some_and(|k| k.trim_ascii().eq_ignore_ascii_case("module"))
+    {
+        let url = prefetchable_url(base, &src)?;
+        let cors = module_cors(find_attr(attrs, "crossorigin").as_deref());
+        return Some(Candidate {
+            url,
+            destination: Destination::Module,
+            cors,
+        });
+    }
     if has_attr(attrs, "nomodule") {
         return None;
     }
-    let kind = find_attr(attrs, "type");
     let language = find_attr(attrs, "language");
     let target = find_attr(attrs, "for");
     let event = find_attr(attrs, "event");
@@ -492,13 +610,62 @@ fn script_candidate(attrs: &str, base: &Url) -> Option<Candidate> {
     })
 }
 
-fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidate> {
+fn link_preconnect_hint(attrs: &str, base: &Url) -> Option<PreconnectHint> {
     let rel = find_attr(attrs, "rel")?;
+    let mut is_preconnect = false;
+    let mut is_dns_prefetch = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("preconnect") {
+            is_preconnect = true;
+        } else if token.eq_ignore_ascii_case("dns-prefetch") {
+            is_dns_prefetch = true;
+        }
+    }
+    if !is_preconnect && !is_dns_prefetch {
+        return None;
+    }
     let href = find_attr(attrs, "href")?;
     let url = prefetchable_url(base, &href)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(PreconnectHint {
+        url,
+        with_tls: is_preconnect,
+    })
+}
+
+fn image_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidate> {
+    if find_attr(attrs, "loading")
+        .as_deref()
+        .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case("lazy"))
+    {
+        return None;
+    }
+    let src = find_attr(attrs, "src");
+    let srcset = find_attr(attrs, "srcset");
+    let chosen = match srcset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(set) => {
+            let sizes = find_attr(attrs, "sizes").unwrap_or_default();
+            crate::canvas::sources::choose(src.as_deref(), set, &sizes, env).map(|(u, _)| u)?
+        }
+        None => src?,
+    };
+    let url = prefetchable_url(base, &chosen)?;
+    let cors = CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref());
+    Some(Candidate {
+        url,
+        destination: Destination::Image,
+        cors,
+    })
+}
+
+fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidate> {
+    let rel = find_attr(attrs, "rel")?;
     let mut is_stylesheet = false;
     let mut is_alternate = false;
     let mut is_preload = false;
+    let mut is_modulepreload = false;
     for token in rel.split_ascii_whitespace() {
         if token.eq_ignore_ascii_case("stylesheet") {
             is_stylesheet = true;
@@ -506,9 +673,23 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
             is_alternate = true;
         } else if token.eq_ignore_ascii_case("preload") {
             is_preload = true;
+        } else if token.eq_ignore_ascii_case("modulepreload") {
+            is_modulepreload = true;
         }
     }
+    if is_modulepreload {
+        let href = find_attr(attrs, "href")?;
+        let url = prefetchable_url(base, &href)?;
+        let cors = module_cors(find_attr(attrs, "crossorigin").as_deref());
+        return Some(Candidate {
+            url,
+            destination: Destination::Module,
+            cors,
+        });
+    }
     if is_stylesheet && !is_alternate && !has_attr(attrs, "disabled") {
+        let href = find_attr(attrs, "href")?;
+        let url = prefetchable_url(base, &href)?;
         let media = find_attr(attrs, "media").unwrap_or_default();
         if MediaQuery::new(&media).matches(env) {
             return Some(Candidate {
@@ -523,6 +704,8 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
         let dest = find_attr(attrs, "as").unwrap_or_default();
         let trimmed = dest.trim_ascii();
         if trimmed.eq_ignore_ascii_case("style") {
+            let href = find_attr(attrs, "href")?;
+            let url = prefetchable_url(base, &href)?;
             return Some(Candidate {
                 url,
                 destination: Destination::Style,
@@ -530,10 +713,40 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
             });
         }
         if trimmed.eq_ignore_ascii_case("script") {
+            let href = find_attr(attrs, "href")?;
+            let url = prefetchable_url(base, &href)?;
             let cors = CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref());
             return Some(Candidate {
                 url,
                 destination: Destination::Script,
+                cors,
+            });
+        }
+        if trimmed.eq_ignore_ascii_case("font") {
+            let href = find_attr(attrs, "href")?;
+            let url = prefetchable_url(base, &href)?;
+            return Some(Candidate {
+                url,
+                destination: Destination::Font,
+                cors: CorsMode::Cors { credentials: false },
+            });
+        }
+        if trimmed.eq_ignore_ascii_case("image") {
+            let href = find_attr(attrs, "href");
+            let srcset = find_attr(attrs, "imagesrcset");
+            let chosen = match srcset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(set) => {
+                    let sizes = find_attr(attrs, "imagesizes").unwrap_or_default();
+                    crate::canvas::sources::choose(href.as_deref(), set, &sizes, env)
+                        .map(|(u, _)| u)?
+                }
+                None => href?,
+            };
+            let url = prefetchable_url(base, &chosen)?;
+            let cors = CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref());
+            return Some(Candidate {
+                url,
+                destination: Destination::Image,
                 cors,
             });
         }
@@ -545,7 +758,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
 mod tests {
     use super::*;
 
-    fn scan_all(html: &str) -> Vec<Candidate> {
+    fn scan_all(html: &str) -> ScanBatch {
         let base = Url::parse("https://example.com/app/index.html").unwrap();
         let env = Environment::default();
         let mut scanner = Scanner::default();
@@ -569,7 +782,7 @@ mod tests {
             <script nomodule src="/legacy.js"></script>
             <script type="module" src="/mod.js"></script>
         "#;
-        let found = scan_all(html);
+        let found = scan_all(html).candidates;
         let urls: Vec<&str> = found.iter().map(|c| c.url.as_str()).collect();
         assert_eq!(
             urls,
@@ -577,6 +790,7 @@ mod tests {
                 "https://example.com/a.css",
                 "https://example.com/pre.js",
                 "https://example.com/b.js?x=1&y=2",
+                "https://example.com/mod.js",
             ]
         );
         assert_eq!(found[0].destination, Destination::Style);
@@ -584,6 +798,69 @@ mod tests {
         assert_eq!(found[1].destination, Destination::Script);
         assert_eq!(found[1].cors, CorsMode::Cors { credentials: false });
         assert_eq!(found[2].cors, CorsMode::Cors { credentials: false });
+        assert_eq!(found[3].destination, Destination::Module);
+        assert_eq!(found[3].cors, CorsMode::Cors { credentials: false });
+    }
+
+    #[test]
+    fn discovers_preconnect_modulepreload_fonts_and_eager_images() {
+        let html = r#"
+            <link rel="dns-prefetch" href="//cdn.example.com">
+            <link rel="preconnect" href="https://cdn.example.com">
+            <link rel="preconnect" href="https://cdn.example.com/other">
+            <link rel="modulepreload" href="/esm/entry.js" crossorigin="use-credentials">
+            <link rel="preload" as="font" href="/fonts/body.woff2" crossorigin>
+            <link rel="preload" as="image" href="/hero.webp">
+            <img src="/above-fold.png">
+            <img src="/below-fold.png" loading="lazy">
+            <picture><img src="/inside-picture.png"></picture>
+            <img src="/fallback.png" srcset="/a1x.png 1x, /a2x.png 2x">
+        "#;
+        let batch = scan_all(html);
+        // Same origin upgrades once from dns-prefetch to preconnect, then deduplicates.
+        assert_eq!(batch.preconnects.len(), 2);
+        assert!(!batch.preconnects[0].with_tls);
+        assert!(batch.preconnects[1].with_tls);
+        assert_eq!(
+            batch.preconnects[0].url.as_str(),
+            "https://cdn.example.com/"
+        );
+
+        let urls: Vec<(&str, Destination, CorsMode)> = batch
+            .candidates
+            .iter()
+            .map(|c| (c.url.as_str(), c.destination, c.cors))
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                (
+                    "https://example.com/esm/entry.js",
+                    Destination::Module,
+                    CorsMode::Cors { credentials: true },
+                ),
+                (
+                    "https://example.com/fonts/body.woff2",
+                    Destination::Font,
+                    CorsMode::Cors { credentials: false },
+                ),
+                (
+                    "https://example.com/hero.webp",
+                    Destination::Image,
+                    CorsMode::NoCors,
+                ),
+                (
+                    "https://example.com/above-fold.png",
+                    Destination::Image,
+                    CorsMode::NoCors,
+                ),
+                (
+                    "https://example.com/a1x.png",
+                    Destination::Image,
+                    CorsMode::NoCors,
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -593,17 +870,23 @@ mod tests {
         let mut scanner = Scanner::default();
         let part1 = r#"<base href="https://cdn.example.com/v1/"><script src="a."#;
         let (used1, found1) = scanner.scan(part1, false, &base, &env);
-        assert!(found1.is_empty());
+        assert!(found1.candidates.is_empty());
         let mut buf = part1[used1..].to_owned();
         buf.push_str(r#"js"></script><!-- split"#);
         let (used2, found2) = scanner.scan(&buf, false, &base, &env);
-        assert_eq!(found2.len(), 1);
-        assert_eq!(found2[0].url.as_str(), "https://cdn.example.com/v1/a.js");
+        assert_eq!(found2.candidates.len(), 1);
+        assert_eq!(
+            found2.candidates[0].url.as_str(),
+            "https://cdn.example.com/v1/a.js"
+        );
         let mut buf2 = buf[used2..].to_owned();
         buf2.push_str(r#" comment --><link rel="stylesheet" href="b.css">"#);
         let (used3, found3) = scanner.scan(&buf2, true, &base, &env);
         assert_eq!(used3, buf2.len());
-        assert_eq!(found3.len(), 1);
-        assert_eq!(found3[0].url.as_str(), "https://cdn.example.com/v1/b.css");
+        assert_eq!(found3.candidates.len(), 1);
+        assert_eq!(
+            found3.candidates[0].url.as_str(),
+            "https://cdn.example.com/v1/b.css"
+        );
     }
 }

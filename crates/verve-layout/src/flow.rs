@@ -197,8 +197,8 @@ impl Builder<'_> {
             registry: self.fonts,
         };
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
-        let mut collector =
-            Collector::new(&env, owner_node, propagated(&env, owner_node), self.cache);
+        let inherited = propagated_cached(&env, owner_node, &mut self.decor_cache);
+        let mut collector = Collector::new(&env, owner_node, inherited, self.cache);
         for step in steps {
             match step {
                 Step::Inline(plan) => collector.plan(&plan, self.cache),
@@ -604,28 +604,66 @@ impl Builder<'_> {
 
 /// The decorations of the ancestors of `node` that are drawn through its text: `text-decoration`
 /// goes on down through blocks, and stops at an atomic inline, a float and an absolute box.
-fn propagated(env: &Env, node: NodeId) -> Vec<TextDecoration> {
+/// Memoized by ancestor node so sibling blocks avoid repeated parent-chain walks.
+fn propagated_cached(
+    env: &Env,
+    node: NodeId,
+    cache: &mut verve_dom::fxhash::FxHashMap<NodeId, Arc<[TextDecoration]>>,
+) -> Vec<TextDecoration> {
     let snapshot = env.snapshot;
-    let mut inner_first: Vec<Vec<TextDecoration>> = Vec::new();
-    let mut at = node;
-    while let Some(parent) = snapshot.parent_of(at) {
-        let is_element = snapshot
-            .dom
-            .get(parent)
-            .is_some_and(|found| found.is_element());
-        if !is_element || blocks_decoration(env, at) {
-            break;
-        }
-        let own = style::decorations_of(env, parent);
-        if !own.is_empty() {
-            inner_first.push(own);
-        }
-        at = parent;
-    }
-    if inner_first.is_empty() {
+    let Some(parent) = snapshot.parent_of(node) else {
+        return Vec::new();
+    };
+    let is_element = snapshot
+        .dom
+        .get(parent)
+        .is_some_and(|found| found.is_element());
+    if !is_element || blocks_decoration(env, node) {
         return Vec::new();
     }
-    inner_first.into_iter().rev().flatten().collect()
+    let slice = propagated_through(env, parent, cache);
+    if slice.is_empty() {
+        Vec::new()
+    } else {
+        slice.to_vec()
+    }
+}
+
+/// Decorations contributed by `node` and its qualifying ancestors (for children of `node`).
+fn propagated_through(
+    env: &Env,
+    node: NodeId,
+    cache: &mut verve_dom::fxhash::FxHashMap<NodeId, Arc<[TextDecoration]>>,
+) -> Arc<[TextDecoration]> {
+    if let Some(cached) = cache.get(&node) {
+        return Arc::clone(cached);
+    }
+    let snapshot = env.snapshot;
+    let parent_decs = match snapshot.parent_of(node) {
+        Some(parent)
+            if snapshot
+                .dom
+                .get(parent)
+                .is_some_and(|found| found.is_element())
+                && !blocks_decoration(env, node) =>
+        {
+            propagated_through(env, parent, cache)
+        }
+        _ => Arc::from([]),
+    };
+    let own = style::decorations_of(env, node);
+    let result: Arc<[TextDecoration]> = if own.is_empty() {
+        parent_decs
+    } else if parent_decs.is_empty() {
+        Arc::from(own)
+    } else {
+        let mut combined = Vec::with_capacity(parent_decs.len() + own.len());
+        combined.extend_from_slice(&parent_decs);
+        combined.extend(own);
+        Arc::from(combined)
+    };
+    cache.insert(node, Arc::clone(&result));
+    result
 }
 
 /// Whether the decorations of an element's parent stop at the element.

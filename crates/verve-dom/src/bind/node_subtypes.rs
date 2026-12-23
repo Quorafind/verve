@@ -41,16 +41,18 @@ pub const PARENT_NODE_METHODS: &[Method] = &[
     }),
     ("querySelector", 1, |this, args, cx| {
         let id = node_of(this)?;
-        let selector = arg_text(args, 0, cx)?;
-        let found = read_dom(cx, |dom| dom.query_checked(id, &selector))
-            .map_err(|error| selector_syntax_error(cx, error))?;
+        let found = super::with_arg_str(args, 0, cx, |cx, selector| {
+            read_dom(cx, |dom| dom.query_checked(id, selector))
+                .map_err(|error| selector_syntax_error(cx, error))
+        })?;
         Ok(wrap_opt(cx, found))
     }),
     ("querySelectorAll", 1, |this, args, cx| {
         let id = node_of(this)?;
-        let selector = arg_text(args, 0, cx)?;
-        let found = read_dom(cx, |dom| dom.query_all_checked(id, &selector))
-            .map_err(|error| selector_syntax_error(cx, error))?;
+        let found = super::with_arg_str(args, 0, cx, |cx, selector| {
+            read_dom(cx, |dom| dom.query_all_checked(id, selector))
+                .map_err(|error| selector_syntax_error(cx, error))
+        })?;
         Ok(node_list(found, cx))
     }),
     ("getElementsByClassName", 1, |this, args, cx| {

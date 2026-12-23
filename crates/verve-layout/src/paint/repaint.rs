@@ -136,8 +136,8 @@ pub(crate) fn repaint(
         painter.open = chunks[at].entry.to_vec();
         painter.paint_box(top);
         let mut floats = Vec::new();
-        let mut holders = vec![top];
-        painter.flow(top, &mut floats, &mut holders);
+        let mut holders = vec![(top, Some(top))];
+        painter.flow(top, Some(top), &mut floats, &mut holders);
         // What the whole painter would leave for later, or for the tables, is not made here.
         let alone = floats.is_empty()
             && painter.outlines.is_empty()
@@ -170,7 +170,7 @@ impl Painter<'_> {
     fn text_chunk(
         &mut self,
         node: verve_dom::NodeId,
-        holders: &[usize],
+        holders: &[(usize, Option<usize>)],
         before: &DisplayList,
     ) -> Option<Option<(usize, Vec<PaintItem>)>> {
         let chunks = before.chunks();
@@ -183,7 +183,7 @@ impl Painter<'_> {
         if let Some(at) = found {
             self.open = chunks[at].entry.to_vec();
         }
-        for &holder in holders {
+        for &(holder, _) in holders {
             self.inline_content(holder);
         }
         let items = std::mem::take(&mut self.items);

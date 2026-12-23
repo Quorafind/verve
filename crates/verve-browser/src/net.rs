@@ -187,6 +187,16 @@ impl Transport for Service {
     fn cancel(&self, id: u64) {
         self.service.cancel(id);
     }
+
+    fn preconnect(&self, url: &url::Url, with_tls: bool) {
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let route = crate::proxy::detect()
+            .as_ref()
+            .map_or(Route::Direct, |env| route_of(env.resolve_route(url)));
+        self.service.preconnect(url, route, with_tls);
+    }
 }
 
 /// What the service says of a request, told to the realm that sent it. The service drops a

@@ -418,9 +418,10 @@ const DOCUMENT_METHODS: &[Method] = &[
         super::traversal::create(args, cx, true)
     }),
     ("getElementById", 1, |this, args, cx| {
-        let wanted = arg_text(args, 0, cx)?;
         let doc = document_of(this, cx);
-        let found = read_dom(cx, |dom| dom.element_by_id(doc, &wanted));
+        let found = super::with_arg_str(args, 0, cx, |cx, wanted| {
+            Ok(read_dom(cx, |dom| dom.element_by_id(doc, wanted)))
+        })?;
         Ok(wrap_opt(cx, found))
     }),
     ("getElementsByName", 1, |this, args, cx| {

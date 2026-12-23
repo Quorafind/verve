@@ -22,7 +22,66 @@ pub(super) struct Slot {
 }
 
 const INDEX_BITS: u32 = 24;
-pub(super) const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
+pub(crate) const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
+
+const SLOT_CHUNK_SHIFT: usize = 8;
+const SLOT_CHUNK_SIZE: usize = 1 << SLOT_CHUNK_SHIFT;
+const SLOT_CHUNK_MASK: usize = SLOT_CHUNK_SIZE - 1;
+
+/// Persistent chunked copy-on-write table of arena [`Slot`]s (256 slots per chunk).
+///
+/// Cloning the arena for a [`crate::Snapshot`] clones only one `Arc` per 256 nodes instead of
+/// copying the entire slot vector and incrementing every node's reference count.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SlotTable {
+    chunks: Vec<Arc<Vec<Slot>>>,
+    len: usize,
+}
+
+impl SlotTable {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: usize) -> Option<&Slot> {
+        let chunk = self.chunks.get(index >> SLOT_CHUNK_SHIFT)?;
+        chunk.get(index & SLOT_CHUNK_MASK)
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut Slot> {
+        let chunk = self.chunks.get_mut(index >> SLOT_CHUNK_SHIFT)?;
+        Arc::make_mut(chunk).get_mut(index & SLOT_CHUNK_MASK)
+    }
+
+    pub(super) fn push(&mut self, slot: Slot) {
+        let chunk_idx = self.len >> SLOT_CHUNK_SHIFT;
+        if chunk_idx == self.chunks.len() {
+            let cap = if chunk_idx == 0 { 16 } else { SLOT_CHUNK_SIZE };
+            let mut chunk = Vec::with_capacity(cap);
+            chunk.push(slot);
+            self.chunks.push(Arc::new(chunk));
+        } else {
+            Arc::make_mut(&mut self.chunks[chunk_idx]).push(slot);
+        }
+        self.len += 1;
+    }
+
+    pub(super) fn shrink_to_fit(&mut self) {
+        for chunk in &mut self.chunks {
+            if let Some(unique) = Arc::get_mut(chunk) {
+                unique.shrink_to_fit();
+            }
+        }
+        self.chunks.shrink_to_fit();
+    }
+}
 /// A slot retires when its generation runs out, so that an old handle never names a node made
 /// later. The last two generations (254, 255) go to no node: they are the ids of generated boxes
 /// (see [`pseudo_node`]).
@@ -71,3 +130,33 @@ pub fn is_pseudo_node(id: NodeId) -> bool {
 /// How many nodes an arena holds at most, unless told otherwise
 /// ([`Dom::max_nodes`](super::Dom::max_nodes)).
 pub const DEFAULT_MAX_NODES: usize = 1 << 24;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_table_cow_isolates_snapshots_across_chunks() {
+        let mut table = SlotTable::new();
+        for i in 0..600u32 {
+            table.push(Slot {
+                generation: i % 5,
+                connected: i % 2 == 0,
+                node: None,
+            });
+        }
+        assert_eq!(table.len(), 600);
+        let snap = table.clone();
+        assert!(Arc::ptr_eq(&table.chunks[0], &snap.chunks[0]));
+        assert!(Arc::ptr_eq(&table.chunks[2], &snap.chunks[2]));
+
+        table.get_mut(300).expect("slot 300").connected = true;
+        table.get_mut(300).expect("slot 300").generation = 99;
+        // Only chunk 1 detached; chunks 0 and 2 remain shared.
+        assert!(Arc::ptr_eq(&table.chunks[0], &snap.chunks[0]));
+        assert!(!Arc::ptr_eq(&table.chunks[1], &snap.chunks[1]));
+        assert!(Arc::ptr_eq(&table.chunks[2], &snap.chunks[2]));
+        assert_eq!(table.get(300).expect("live").generation, 99);
+        assert_eq!(snap.get(300).expect("snap").generation, 300 % 5);
+    }
+}

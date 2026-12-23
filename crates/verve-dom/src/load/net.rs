@@ -104,7 +104,14 @@ pub(crate) fn start_as(
         let mut state = state.borrow_mut();
         let load = &mut state.load;
         if headers.is_empty()
-            && matches!(destination, Destination::Script | Destination::Style)
+            && matches!(
+                destination,
+                Destination::Script
+                    | Destination::Style
+                    | Destination::Module
+                    | Destination::Image
+                    | Destination::Font
+            )
             && !matches!(wait, Wait::Preload(_))
         {
             let key = super::preload::PreloadKey {

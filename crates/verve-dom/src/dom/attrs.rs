@@ -286,6 +286,48 @@ impl Dom {
         });
     }
 
+    /// Single-token `classList.add(token)` fast path avoiding `Vec<String>` cloning.
+    pub fn add_class_token(&mut self, id: NodeId, token: &str) {
+        let old = if self.record_mutations {
+            self.get_attr(id, "class")
+        } else {
+            None
+        };
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        node.element_mut().add_class_in_place(token);
+        self.mark(id);
+        self.record(Mutation::Attributes {
+            target: id,
+            name: "class".into(),
+            old,
+        });
+    }
+
+    /// Single-token `classList.remove(token)` fast path avoiding `Vec<String>` cloning.
+    pub fn remove_class_token(&mut self, id: NodeId, token: &str) {
+        let old = if self.record_mutations {
+            self.get_attr(id, "class")
+        } else {
+            None
+        };
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        // DOMTokenList update steps: leave an element with no `class` attribute and no classes untouched.
+        if node.attr("class").is_none() && node.classes().is_empty() {
+            return;
+        }
+        node.element_mut().remove_class_in_place(token);
+        self.mark(id);
+        self.record(Mutation::Attributes {
+            target: id,
+            name: "class".into(),
+            old,
+        });
+    }
+
     pub fn add_class(&mut self, id: NodeId, class: &str) {
         if class.is_empty() {
             return;

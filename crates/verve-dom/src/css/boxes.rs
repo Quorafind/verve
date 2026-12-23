@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::cascade::Style;
 use super::counters::{Counters, walk};
 use super::pseudo::{ContentItem, Piece, PseudoBox, PseudoElement, content_pieces, marker_pieces};
+use super::style_table::StyleTable;
 use crate::dom::{Dom, NodeId};
 
 type Key = (NodeId, PseudoElement);
@@ -199,7 +200,7 @@ impl Boxes {
 
     /// Reads the counters again into every box that reads one. The counters stand where the
     /// walk of the document stands, so this is a walk of the whole document.
-    pub(super) fn count(&mut self, dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>) {
+    pub(super) fn count(&mut self, dom: &Dom, styles: &StyleTable) {
         if self.counted.is_empty() || !self.dirty {
             self.dirty = false;
             return;

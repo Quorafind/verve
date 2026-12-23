@@ -2,10 +2,10 @@
 //! (inline elements, `<br>`, atomic inlines, generated text), white space processed and the text
 //! shaped, in the order a line reads it.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use verve_dom::css::{PseudoElement, Style};
+use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, Snapshot};
 
 use super::ifc::{Atom, Item, Parts, Span, TextItem};
@@ -96,7 +96,8 @@ pub(crate) struct Collector<'a> {
     root: Arc<TextStyle>,
     /// What the ancestors of the block draw through its text.
     inherited: Vec<TextDecoration>,
-    styles: HashMap<NodeId, Arc<TextStyle>>,
+    /// Lazy per-inline-element text styles; `owner` uses `root` directly with zero allocation.
+    styles: Option<FxHashMap<NodeId, Arc<TextStyle>>>,
     flow: Flow,
     items: Vec<Item>,
     texts: Vec<TextItem>,
@@ -116,8 +117,6 @@ impl<'a> Collector<'a> {
         cache: &mut LayoutCache,
     ) -> Self {
         let root = style::read_cached(env, owner, cache);
-        let mut styles = HashMap::new();
-        styles.insert(owner, root.clone());
         let first_letter = env
             .snapshot
             .pseudo
@@ -134,7 +133,7 @@ impl<'a> Collector<'a> {
             owner,
             root,
             inherited,
-            styles,
+            styles: None,
             flow: Flow::new(),
             items: Vec::new(),
             texts: Vec::new(),
@@ -187,8 +186,12 @@ impl<'a> Collector<'a> {
     }
 
     fn style_of(&mut self, node: NodeId, cache: &mut LayoutCache) -> Arc<TextStyle> {
+        if node == self.owner {
+            return Arc::clone(&self.root);
+        }
         let env = self.env;
         self.styles
+            .get_or_insert_with(FxHashMap::default)
             .entry(node)
             .or_insert_with(|| style::read_cached(env, node, cache))
             .clone()

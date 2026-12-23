@@ -142,8 +142,8 @@ struct Before<'a> {
     list: Option<&'a Arc<DisplayList>>,
     sticky: bool,
     scroll: &'a HashMap<NodeId, [f32; 2]>,
-    /// The lines of each box before the blocks were read again, and which blocks were.
-    lines: &'a [Option<Arc<InlineLayout>>],
+    /// Pre-edit lines only for blocks whose lines changed during `settle`, and which blocks were read.
+    changes: &'a [(usize, Option<Arc<InlineLayout>>)],
     read: &'a [usize],
     caret_box: Option<usize>,
 }
@@ -723,7 +723,6 @@ impl LayoutEngine {
         rereads: Vec<Reread>,
         defer_paint: bool,
     ) -> bool {
-        let lines = state.tree.inline.clone();
         let read: Vec<usize> = rereads.iter().map(|read| read.index).collect();
         // What the old looks put outside the blocks' chunks (an outline, a group of opacity) is
         // not painted again by them, so the new looks have to keep it: `install` overwrites them.
@@ -735,7 +734,11 @@ impl LayoutEngine {
                     && calm(&state.tree.boxes[read.index].props, &read.props)
             });
         self.stats.relayout_nodes = install(&mut state.tree, &self.measurer, rereads);
+        state.tree.inline_changes.clear();
+        state.tree.track_inline_changes = true;
         let laid = settled(&mut state.tree, &*self.measurer);
+        state.tree.track_inline_changes = false;
+        let inline_changes = std::mem::take(&mut state.tree.inline_changes);
         let steady = quiet && scroll_steady(&state, &laid, snapshot);
         if steady {
             state.snapshot_offsets.clone_from(&snapshot.scroll_offsets);
@@ -752,7 +755,7 @@ impl LayoutEngine {
                     list: state.list.as_ref(),
                     sticky: state.sticky,
                     scroll: &state.scroll,
-                    lines: &lines,
+                    changes: &inline_changes,
                     read: &read,
                     caret_box: state.caret_box,
                 };
@@ -877,8 +880,11 @@ impl LayoutEngine {
         };
         // The blocks that have other lines than they had, which are the ones read again (their
         // looks may be new too) and any that was laid out to other lines without being read.
-        let relaid: Vec<usize> = (tree.holders.iter().copied())
-            .filter(|&index| !edit::same_lines(&before.lines[index], &tree.inline[index]))
+        let relaid: Vec<usize> = before
+            .changes
+            .iter()
+            .filter(|(index, prev)| !edit::same_lines(prev, &tree.inline[*index]))
+            .map(|(index, _)| *index)
             .collect();
         // What the tables are told comes first: a sticky box on the way ends it before any paint.
         let edits = edit::edits_of(
@@ -886,7 +892,7 @@ impl LayoutEngine {
             laid,
             before.scroller_offsets,
             &changed,
-            (&relaid, before.lines),
+            (&relaid, before.changes),
         )?;
         let (Some(list_ref), Some(drawings_ref)) = (before.list, before.drawings) else {
             return Some(InPlace {

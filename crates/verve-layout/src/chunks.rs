@@ -5,9 +5,9 @@
 //! the list before keeps that chunk's revision, so whoever caches by revision (the shell's plan,
 //! the trace) sees what did not change without comparing items itself.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, Rect};
 
 use crate::display_list::{Chunk, ChunkId, DisplayList, PaintItem, PaintItems};
@@ -21,8 +21,8 @@ pub(crate) struct ChunkAssembler<'a> {
     old: &'a [Chunk],
     old_segs: &'a [Arc<[PaintItem]>],
     old_aligned: bool,
-    known: Option<HashMap<ChunkId, usize>>,
-    named: HashMap<(NodeId, u8), u32>,
+    known: Option<FxHashMap<ChunkId, usize>>,
+    named: FxHashMap<(NodeId, u8), u32>,
     segments: Vec<Arc<[PaintItem]>>,
     chunks: Vec<Chunk>,
     offset: usize,
@@ -45,7 +45,7 @@ impl<'a> ChunkAssembler<'a> {
             old_segs,
             old_aligned,
             known: None,
-            named: HashMap::with_capacity(cap),
+            named: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
             segments: Vec::with_capacity(cap),
             chunks: Vec::with_capacity(cap),
             offset: 0,

@@ -133,8 +133,99 @@ struct Builder<'a> {
     opportunities: Vec<usize>,
 }
 
+/// Fast path for a single `Item::Text(0)` whose line-break opportunities are trivial (`Nowrap`,
+/// or `Normal` with pure ASCII alphanumerics and spaces).
+fn try_build_simple_single(items: &[Item], texts: &[TextItem]) -> Option<ChunkPool> {
+    let [Item::Text(0)] = items else {
+        return None;
+    };
+    let text = texts.first()?;
+    let bytes = text.processed.text.as_bytes();
+    if bytes.is_empty() {
+        return Some(ChunkPool::default());
+    }
+    let style = &text.style;
+    if !style.white_space.wraps() {
+        return Some(ChunkPool {
+            pieces: Box::from([Piece::Text {
+                item: 0,
+                a: 0,
+                b: bytes.len() as u32,
+            }]),
+            spans: Box::from([ChunkMeta {
+                start: 0,
+                end: 1,
+                flags: 0,
+            }]),
+        });
+    }
+    if style.white_space != WhiteSpace::Normal
+        || style.word_break != WordBreak::Normal
+        || style.hyphens == Hyphens::Auto
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b' ')
+    {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                let p = pieces.len() as u32;
+                pieces.push(Piece::Text {
+                    item: 0,
+                    a: start as u32,
+                    b: i as u32,
+                });
+                spans.push(ChunkMeta {
+                    start: p,
+                    end: p + 1,
+                    flags: 0,
+                });
+                start = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let p = pieces.len() as u32;
+    pieces.push(Piece::Text {
+        item: 0,
+        a: start as u32,
+        b: bytes.len() as u32,
+    });
+    spans.push(ChunkMeta {
+        start: p,
+        end: p + 1,
+        flags: 0,
+    });
+    Some(ChunkPool {
+        pieces: pieces.into_boxed_slice(),
+        spans: spans.into_boxed_slice(),
+    })
+}
+
 /// The flattened chunks of `items`.
 pub(crate) fn build(
+    items: &[Item],
+    texts: &[TextItem],
+    spans: &[Span],
+    root: &TextStyle,
+) -> ChunkPool {
+    if let Some(fast) = try_build_simple_single(items, texts) {
+        return fast;
+    }
+    build_general(items, texts, spans, root)
+}
+
+fn build_general(
     items: &[Item],
     texts: &[TextItem],
     spans: &[Span],
@@ -608,6 +699,31 @@ mod tests {
             let got = render_chunks(&texts, &chunks);
             assert_eq!(got.len(), want.len(), "{mode:?}: {got:?}");
             assert_eq!(got.concat(), want.concat());
+        }
+    }
+
+    #[test]
+    fn simple_single_fast_path_matches_general_builder() {
+        for mode in [WhiteSpace::Normal, WhiteSpace::Nowrap] {
+            let st = style(mode, WordBreak::Normal);
+            for sample in [
+                "Item 123",
+                "kind 5",
+                "42 KB",
+                "a",
+                " foo",
+                "foo ",
+                "a  b  c",
+                "   ",
+                "Edited 99",
+            ] {
+                let mut items = Vec::new();
+                let mut texts = Vec::new();
+                push_text(sample, &st, &mut Flow::new(), &mut items, &mut texts);
+                let fast = build(&items, &texts, &[], &st);
+                let general = build_general(&items, &texts, &[], &st);
+                assert_eq!(fast, general, "mode={mode:?} sample={sample:?}");
+            }
         }
     }
 }

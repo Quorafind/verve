@@ -202,7 +202,10 @@ impl BoxTree {
             width: AvailableSpace::Definite(width),
             height: AvailableSpace::Definite(height),
         };
-        let fits = self.room_fits();
+        let fits = self
+            .room_fits_cache
+            .take()
+            .unwrap_or_else(|| self.room_fits());
         // A layout that fails leaves every box where it was; the previous result stays.
         let _ = self.taffy.compute_layout_with_measure(
             self.root,
@@ -217,6 +220,7 @@ impl BoxTree {
                 })
             },
         );
+        self.room_fits_cache = Some(fits);
     }
 
     /// Lays out the box `index` as a tree of its own, `width` wide (or as wide as it wants).
@@ -386,16 +390,31 @@ impl BoxTree {
         known: &mut [Option<(f32, f32)>],
         measurer: &dyn TextMeasurer,
     ) -> bool {
+        if self.atoms.is_empty() {
+            return false;
+        }
         let mut any_changed = false;
-        let mut order: Vec<usize> = (0..self.atoms.len()).collect();
-        order.sort_by_key(|at| std::cmp::Reverse(self.atoms[*at].depth));
-        for at in order {
+        // `self.atoms` is maintained in deepest-first order (`Reverse(depth)`).
+        for at in 0..self.atoms.len() {
             let (box_index, holder, slot) = {
                 let atom = &self.atoms[at];
                 (atom.box_index, atom.holder, atom.slot)
             };
             let node = self.boxes[box_index].taffy;
             let holder_node = self.boxes[holder].taffy;
+            let Some((avail, avail_h)) = self.taffy.get_node_context(holder_node).map(|ifc| {
+                let a = &ifc.atoms[slot];
+                (a.avail, a.avail_h)
+            }) else {
+                continue;
+            };
+            // An atom is laid out as a root of its own, so while nothing in it was made dirty
+            // (an edit inside it marks its root) and it is offered the room it was sized for, its
+            // size is the one it has.
+            let clean = self.taffy.dirty(node).is_ok_and(|dirty| !dirty);
+            if clean && self.atom_sized[at] == Some((avail, avail_h)) {
+                continue;
+            }
             let Some(before) = self
                 .taffy
                 .get_node_context(holder_node)
@@ -403,15 +422,8 @@ impl BoxTree {
             else {
                 continue;
             };
-            // An atom is laid out as a root of its own, so while nothing in it was made dirty
-            // (an edit inside it marks its root) and it is offered the room it was sized for, its
-            // size is the one it has.
-            let clean = self.taffy.dirty(node).is_ok_and(|dirty| !dirty);
-            if clean && self.atom_sized[at] == Some((before.avail, before.avail_h)) {
-                continue;
-            }
-            let sized = self.size_atom(node, box_index, before.clone(), &mut known[at], measurer);
-            self.atom_sized[at] = Some((before.avail, before.avail_h));
+            let sized = self.size_atom(node, box_index, before, &mut known[at], measurer);
+            self.atom_sized[at] = Some((avail, avail_h));
             let changed = self
                 .taffy
                 .get_node_context_mut(holder_node)
@@ -640,11 +652,22 @@ impl BoxTree {
     /// Tells every atom the width of the block it is in. Answers whether any was not told that
     /// before, which means it has to be sized again.
     fn retarget_atoms(&mut self) -> bool {
+        if self.atoms.is_empty() {
+            return false;
+        }
         let mut changed = false;
+        let mut last_holder: Option<(usize, f32, Option<f32>)> = None;
         for at in 0..self.atoms.len() {
             let (holder, slot) = (self.atoms[at].holder, self.atoms[at].slot);
-            let width = self.content_width(holder);
-            let height = self.definite_content_height(holder);
+            let (width, height) = match last_holder {
+                Some((h, w, mh)) if h == holder => (w, mh),
+                _ => {
+                    let w = self.content_width(holder);
+                    let mh = self.definite_content_height(holder);
+                    last_holder = Some((holder, w, mh));
+                    (w, mh)
+                }
+            };
             let node = self.boxes[holder].taffy;
             let Some(ifc) = self.taffy.get_node_context_mut(node) else {
                 continue;
@@ -670,24 +693,39 @@ impl BoxTree {
     /// Takes the lines of every block as laid out at the width it ended up with, and where each
     /// atomic inline is in its block.
     fn settle_inline(&mut self, measurer: &dyn TextMeasurer) {
-        for index in self.holders.clone() {
+        let track = self.track_inline_changes;
+        for hi in 0..self.holders.len() {
+            let index = self.holders[hi];
             let width = self.content_width(index);
             let node = self.boxes[index].taffy;
+            if let Some(current) = &self.inline[index]
+                && self
+                    .taffy
+                    .get_node_context(node)
+                    .is_some_and(|ifc| ifc.matches_cached_layout(width, current))
+            {
+                continue;
+            }
             let Some(ifc) = self.taffy.get_node_context_mut(node) else {
                 continue;
             };
             let layout = ifc.layout(width, measurer);
             ifc.compact_after_layout();
-            for line in &layout.lines {
-                for fragment in &line.fragments {
-                    if let Fragment::Atomic { node, rect } = fragment
-                        && let Some(atom) = self.box_of(*node)
-                    {
-                        self.atom_at.insert(atom as u32, [rect.x, rect.y]);
+            if !self.atoms.is_empty() {
+                for line in &layout.lines {
+                    for fragment in &line.fragments {
+                        if let Fragment::Atomic { node, rect } = fragment
+                            && let Some(atom) = self.box_of(*node)
+                        {
+                            self.atom_at.insert(atom as u32, [rect.x, rect.y]);
+                        }
                     }
                 }
             }
-            self.inline[index] = Some(Arc::clone(&layout));
+            let prev = self.inline[index].replace(Arc::clone(&layout));
+            if track && !self.inline_changes.iter().any(|(i, _)| *i == index) {
+                self.inline_changes.push((index, prev));
+            }
         }
     }
 }

@@ -247,6 +247,48 @@ pub fn node_arg(args: &[JsValue], index: usize, method: &str, class: &str) -> Js
     })
 }
 
+/// Borrows `value` as UTF-8 without heap allocation when it is pure ASCII Latin1,
+/// falling back to `to_std_string_escaped` otherwise.
+#[inline]
+pub(crate) fn js_str_cow(value: &JsString) -> std::borrow::Cow<'_, str> {
+    if let boa_engine::string::JsStrVariant::Latin1(bytes) = value.as_str().variant()
+        && bytes.is_ascii()
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(value.to_std_string_escaped())
+}
+
+/// Calls `f` with the string representation of `value`, avoiding heap allocation when `value`
+/// is already an ASCII Latin1 `JsString`.
+#[inline]
+pub(crate) fn with_value_str<R>(
+    value: &JsValue,
+    context: &mut Context,
+    f: impl FnOnce(&mut Context, &str) -> JsResult<R>,
+) -> JsResult<R> {
+    if let Some(js) = value.as_string() {
+        let cow = js_str_cow(&js);
+        return f(context, &cow);
+    }
+    let owned = text_of(value, context)?;
+    f(context, &owned)
+}
+
+/// Calls `f` with argument `index` converted to a string, avoiding heap allocation for ASCII
+/// Latin1 `JsString` arguments.
+#[inline]
+pub(crate) fn with_arg_str<R>(
+    args: &[JsValue],
+    index: usize,
+    context: &mut Context,
+    f: impl FnOnce(&mut Context, &str) -> JsResult<R>,
+) -> JsResult<R> {
+    let value = arg(args, index);
+    with_value_str(&value, context, f)
+}
+
 /// The argument as a string, or `None` when it is `undefined` or `null`.
 pub fn opt_string(
     args: &[JsValue],

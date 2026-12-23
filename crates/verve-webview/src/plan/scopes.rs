@@ -13,6 +13,7 @@ use super::{
 
 pub(super) struct EffectScopes {
     masks: Vec<usize>,
+    mask_scratch: Vec<usize>,
     filter: Option<(Rect, Vec<FilterOp>)>,
     opacity_group: Option<(usize, f32)>,
     blend: BlendMode,
@@ -34,6 +35,7 @@ impl EffectScopes {
     pub(super) fn new() -> Self {
         Self {
             masks: Vec::new(),
+            mask_scratch: Vec::new(),
             filter: None,
             opacity_group: None,
             blend: BlendMode::Normal,
@@ -41,6 +43,28 @@ impl EffectScopes {
             transform: None,
             text_clip: None,
         }
+    }
+
+    #[inline]
+    pub(super) fn is_plain(&self) -> bool {
+        self.masks.is_empty()
+            && self.filter.is_none()
+            && self.opacity_group.is_none()
+            && self.blend == BlendMode::Normal
+            && self.rounded_clip.is_none()
+            && self.transform.is_none()
+            && self.text_clip.is_none()
+    }
+
+    #[inline]
+    pub(super) fn placed_is_plain(placed: &Placed<'_>, want_opacity: Option<(usize, f32)>) -> bool {
+        placed.mask.is_none()
+            && placed.filter.is_none()
+            && want_opacity.is_none()
+            && placed.blend_mode == BlendMode::Normal
+            && placed.rounded_clip.is_none()
+            && placed.transform.is_none()
+            && placed.text_clip.is_none()
     }
 
     pub(super) fn sync(
@@ -51,13 +75,13 @@ impl EffectScopes {
         made: &mut [Option<Arc<MaskPlan>>],
         commands: &mut Vec<Command>,
     ) {
-        let mut chain = Vec::new();
+        self.mask_scratch.clear();
         let mut at = placed.mask;
         while let Some(id) = at {
-            chain.push(id);
+            self.mask_scratch.push(id);
             at = all_masks[id].parent;
         }
-        chain.reverse();
+        self.mask_scratch.reverse();
         let targets = ScopeTargets {
             filter: placed.filter.map(|(b, f)| (b, f.to_vec())),
             opacity_group: want_opacity,
@@ -71,10 +95,10 @@ impl EffectScopes {
         let shared = self
             .masks
             .iter()
-            .zip(&chain)
+            .zip(&self.mask_scratch)
             .take_while(|(a, b)| a == b)
             .count();
-        let masks_changed = shared < self.masks.len() || shared < chain.len();
+        let masks_changed = shared < self.masks.len() || shared < self.mask_scratch.len();
         let filter_changed = masks_changed || self.filter != targets.filter;
         let opacity_changed = filter_changed || self.opacity_group != targets.opacity_group;
         let blend_changed = opacity_changed || self.blend != targets.blend;
@@ -95,14 +119,16 @@ impl EffectScopes {
             shared,
             commands,
         );
+        let extra = std::mem::take(&mut self.mask_scratch);
         self.open_changed(
             masks_changed,
-            &chain[shared..],
+            &extra[shared..],
             all_masks,
             made,
             targets,
             commands,
         );
+        self.mask_scratch = extra;
     }
 
     fn close_changed(&mut self, changed: [bool; 7], shared: usize, commands: &mut Vec<Command>) {

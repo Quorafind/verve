@@ -45,6 +45,10 @@ pub trait Transport: Send + Sync {
     /// the realm that sent it goes away. It can cross the end of a request the realm has not
     /// heard yet, so a transport ignores a cancel for an id it has finished.
     fn cancel(&self, id: u64);
+
+    /// Speculatively warms DNS (and TCP + TLS/H2 when `with_tls` is true) for `url`'s origin.
+    /// Transports without connection prewarming ignore this hint.
+    fn preconnect(&self, _url: &url::Url, _with_tls: bool) {}
 }
 
 /// One hop of a fetch, as it would have gone on a socket.
@@ -161,5 +165,17 @@ impl crate::Runtime {
     /// realm's transport as they start.
     pub fn set_transport(&mut self, transport: Option<Arc<dyn Transport>>) {
         crate::shared(&self.context).browser.borrow_mut().transport = transport;
+    }
+}
+
+/// Asks the realm's [`Transport`] (if one is set) to speculatively warm DNS (and TCP + TLS/H2
+/// when `with_tls` is true) for an `http:` or `https:` URL.
+pub fn preconnect(context: &boa_engine::Context, url: &url::Url, with_tls: bool) {
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    let transport = crate::shared(context).browser.borrow().transport.clone();
+    if let Some(transport) = transport {
+        transport.preconnect(url, with_tls);
     }
 }

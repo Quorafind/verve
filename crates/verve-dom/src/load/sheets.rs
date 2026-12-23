@@ -81,9 +81,9 @@ fn classify_link(state: &State, node: NodeId) -> LinkIntent {
 }
 
 /// A `<link>` joined the document: a stylesheet, style preload, or modulepreload is asked for,
-/// and any icon is noted.
+/// and any icon or `preconnect`/`dns-prefetch` hint is noted.
 pub(super) fn discover(context: &mut Context, node: NodeId) {
-    let wanted = {
+    let (wanted, preconnect) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
         let tokens = rel_tokens(&state, node);
@@ -92,7 +92,12 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
         {
             state.load.icons.push(url.to_string());
         }
-        match classify_link(&state, node) {
+        let is_preconnect = tokens.iter().any(|t| t == "preconnect");
+        let is_dns_prefetch = tokens.iter().any(|t| t == "dns-prefetch");
+        let preconnect = (is_preconnect || is_dns_prefetch)
+            .then(|| link_url(&state, node).map(|url| (url, is_preconnect)))
+            .flatten();
+        let wanted = match classify_link(&state, node) {
             LinkIntent::ModulePreload(url) => {
                 let key = format!("modulepreload:{url}");
                 if state.load.linked.get(&node).map(String::as_str) != Some(key.as_str()) {
@@ -122,8 +127,12 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
                 }
             }
             LinkIntent::None => None,
-        }
+        };
+        (wanted, preconnect)
     };
+    if let Some((url, with_tls)) = preconnect {
+        super::preload::hint_preconnect(context, &url, with_tls);
+    }
     if let Some((url, blocking, blocks_load, key)) = wanted {
         net::start(
             context,

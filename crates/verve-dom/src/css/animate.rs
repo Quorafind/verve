@@ -922,21 +922,36 @@ impl AnimationStore {
         nodes: &[NodeId],
         parent: &dyn Fn(NodeId) -> Option<Arc<Style>>,
     ) {
+        let has_any_running = !self.running.is_empty();
+        let has_any_pseudo = !before_pseudo.is_empty()
+            || !after.cascaded_pseudo_map().is_empty()
+            || self.running.iter().any(|r| r.pseudo.is_some());
         for &node in nodes {
             self.examined += 1;
-            let Some(base) = after.cascaded(node) else {
+            let Some(base) = after.cascaded_ref(node) else {
                 continue;
             };
-            self.restart_transitions(
-                dom,
-                styler,
-                (node, None),
-                &base,
-                before.get(&node).and_then(Option::as_deref),
-            );
-            self.restart_animations(styler, (node, None), &base, parent(node).as_deref());
-            for part in [PseudoElement::Before, PseudoElement::After] {
-                self.restart_pseudo(dom, styler, node, part, &base, before_pseudo, after);
+            if has_any_running || base.get("transition-duration").is_some() {
+                self.restart_transitions(
+                    dom,
+                    styler,
+                    (node, None),
+                    base,
+                    before.get(&node).and_then(Option::as_deref),
+                );
+            }
+            if has_any_running
+                || base
+                    .get("animation-name")
+                    .is_some_and(|n| n.trim() != "none")
+            {
+                let parent_style = parent(node);
+                self.restart_animations(styler, (node, None), base, parent_style.as_deref());
+            }
+            if has_any_pseudo {
+                for part in [PseudoElement::Before, PseudoElement::After] {
+                    self.restart_pseudo(dom, styler, node, part, base, before_pseudo, after);
+                }
             }
         }
     }

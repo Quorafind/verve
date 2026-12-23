@@ -15,10 +15,11 @@ use super::post::{Memo, resolved_line_height};
 use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::reach::{self, RootMode};
+use super::style_table::StyleTable;
 use super::styler::{Features, Styler};
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, NodeId};
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 /// Where a sheet comes from, which decides first between two declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,11 +111,11 @@ impl Clone for ScratchMemo {
 /// shares them, and a node worked out again gets a map of its own.
 #[derive(Clone, Default)]
 pub struct Computed {
-    pub(super) styles: HashMap<NodeId, Arc<Style>>,
+    pub(super) styles: StyleTable,
     key: Option<u64>,
     /// The nodes a `:hover` or `:active` rule would change: the ones a drawer follows the
-    /// pointer on.
-    pointer: HashSet<NodeId>,
+    /// pointer on. Shared copy-on-write across snapshots.
+    pointer: Arc<FxHashSet<NodeId>>,
     /// The boxes of the pseudo-elements.
     boxes: Boxes,
     /// What an animation makes of the nodes it drives, over what the cascade made of them.
@@ -151,18 +152,28 @@ impl Computed {
 
     /// The shared `Arc<Style>` currently shown for `node`, animations included.
     pub fn style_arc(&self, node: NodeId) -> Option<&Arc<Style>> {
-        self.overlay.get(&node).or_else(|| self.styles.get(&node))
+        self.overlay.get(&node).or_else(|| self.styles.get(node))
+    }
+
+    /// Whether no cascaded node styles are stored yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.styles.is_empty()
+    }
+
+    /// Borrows the node's cascaded style without cloning the `Arc`.
+    pub(crate) fn cascaded_ref(&self, node: NodeId) -> Option<&Arc<Style>> {
+        self.styles.get(node)
     }
 
     /// The node's style as the cascade made it, animations aside, shared: what a restyle is
     /// compared with and an animation starts from.
     pub(crate) fn cascaded(&self, node: NodeId) -> Option<Arc<Style>> {
-        self.styles.get(&node).cloned()
+        self.styles.get(node).cloned()
     }
 
     /// Iterates every cascaded node style entry (covering main document, shadow trees, and iframes).
     pub(crate) fn cascaded_entries(&self) -> impl Iterator<Item = (NodeId, &Arc<Style>)> + '_ {
-        self.styles.iter().map(|(&id, style)| (id, style))
+        self.styles.iter()
     }
 
     /// Puts the values animations give the nodes they drive over the cascade's. Answers the
@@ -276,7 +287,7 @@ impl Computed {
             dom.document,
             Arc::new(Style::new()),
             RootMode::Whole,
-            &mut HashMap::new(),
+            None,
         );
         out.boxes.count(dom, &out.styles);
         out.uses_viewport = pass.walk.used_viewport;
@@ -312,7 +323,9 @@ impl Computed {
         memo.sync_env(styler.environment());
         if self.key != Some(key) {
             self.styles.clear();
-            self.pointer.clear();
+            if !self.pointer.is_empty() {
+                self.pointer = Arc::default();
+            }
             self.boxes.clear();
             self.uses_viewport = false;
             self.uses_color_scheme = false;
@@ -326,7 +339,7 @@ impl Computed {
                 dom.document,
                 empty,
                 RootMode::Whole,
-                &mut refreshed.before,
+                None,
             );
             self.uses_viewport = pass.walk.used_viewport;
             self.uses_color_scheme = pass.walk.used_color_scheme;
@@ -360,7 +373,7 @@ impl Computed {
                     Arc::clone(&empty)
                 } else {
                     dom.flat_parent(root)
-                        .and_then(|parent| self.styles.get(&parent).cloned())
+                        .and_then(|parent| self.styles.get(parent).cloned())
                         .unwrap_or_else(|| Arc::clone(&empty))
                 };
                 self.subtree(
@@ -370,7 +383,7 @@ impl Computed {
                     root,
                     inherited,
                     mode,
-                    &mut refreshed.before,
+                    Some(&mut refreshed.before),
                 );
             }
             self.uses_viewport |= pass.walk.used_viewport;
@@ -405,8 +418,8 @@ impl Computed {
         let mut out: Vec<NodeId> = fresh
             .styles
             .iter()
-            .filter(|(id, style)| self.styles.get(id) != Some(style))
-            .map(|(id, _)| *id)
+            .filter(|(id, style)| self.styles.get(*id) != Some(*style))
+            .map(|(id, _)| id)
             .collect();
         let (mine, theirs) = (self.boxes.all(), fresh.boxes.all());
         out.extend(
@@ -417,7 +430,7 @@ impl Computed {
         );
         out.extend(
             mine.keys()
-                .filter(|key| !theirs.contains_key(key) && fresh.styles.contains_key(&key.0))
+                .filter(|key| !theirs.contains_key(key) && fresh.styles.contains_key(key.0))
                 .map(|key| key.0),
         );
         out.sort_unstable();
@@ -442,10 +455,12 @@ impl Computed {
 
     /// Forgets the styles of nodes that are gone.
     pub fn forget(&mut self, ids: &[NodeId]) {
-        for id in ids {
+        for &id in ids {
             self.styles.remove(id);
-            self.pointer.remove(id);
-            self.overlay.remove(id);
+            if self.pointer.contains(&id) {
+                Arc::make_mut(&mut self.pointer).remove(&id);
+            }
+            self.overlay.remove(&id);
         }
         if !self.pseudo_overlay.is_empty() {
             let gone: HashSet<NodeId> = ids.iter().copied().collect();
@@ -468,7 +483,7 @@ impl Computed {
         root: NodeId,
         inherited: Arc<Style>,
         mode: RootMode,
-        before: &mut HashMap<NodeId, Option<Arc<Style>>>,
+        mut before: Option<&mut HashMap<NodeId, Option<Arc<Style>>>>,
     ) {
         // A node's style is shared with the children that inherit from it, not copied for each.
         let mut stack = vec![(root, inherited)];
@@ -489,7 +504,7 @@ impl Computed {
                 (Arc::clone(shared), false, Vec::new())
             };
             let _time = profile::time(Phase::Bookkeeping);
-            let old = self.styles.get(&id).cloned();
+            let old = self.styles.get(id).cloned();
             let same = old
                 .as_ref()
                 .is_some_and(|old| is_same_style(&mut pass.compared, old, &style));
@@ -524,15 +539,19 @@ impl Computed {
             }
             // A style that came out as it was stays the one the snapshots already share.
             let style = old.clone().filter(|_| same).unwrap_or(style);
-            before.entry(id).or_insert(old);
+            if let Some(before) = before.as_deref_mut() {
+                before.entry(id).or_insert(old);
+            }
             if is_element {
                 self.update_parts(pass, dom, styler, id, &style, parts);
             }
             self.styles.insert(id, style);
             if pointer {
-                self.pointer.insert(id);
-            } else {
-                self.pointer.remove(&id);
+                if !self.pointer.contains(&id) {
+                    Arc::make_mut(&mut self.pointer).insert(id);
+                }
+            } else if self.pointer.contains(&id) {
+                Arc::make_mut(&mut self.pointer).remove(&id);
             }
         }
     }

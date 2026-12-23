@@ -30,7 +30,7 @@ use crate::display_list::{
 use crate::effects::{BlendMode, FilterOp};
 use crate::layout::Laid;
 use crate::mask::MaskItem;
-use crate::place::{Around, Placed, around, clips_in_frame, padding_box};
+use crate::place::{Around, Placed, around, around_into, clips_in_frame, padding_box};
 use crate::props::Position;
 use crate::replaced::fit_rect;
 use crate::svg::{Drawing, content_box};
@@ -101,6 +101,12 @@ struct Painter<'a> {
     saw_mark: bool,
     /// What was open at the last mark: shared by the marks that have the same, which are most.
     entry: Arc<Vec<Effect>>,
+    /// Reusable scratch buffers avoiding per-box heap allocations for `around` and `wanted`.
+    around_buf: Vec<Around>,
+    wanted_buf: Vec<Effect>,
+    /// Single-entry cache of the enclosing `Around` chain shared by plain children of one parent.
+    cached_parent: Option<usize>,
+    cached_parent_around: Vec<Around>,
 }
 
 /// What a page paints: the chunk-segmented items back to front, chunk metadata, reuse counters,
@@ -205,6 +211,10 @@ impl<'a> Painter<'a> {
             stream,
             saw_mark: false,
             entry: Arc::default(),
+            around_buf: Vec::new(),
+            wanted_buf: Vec::new(),
+            cached_parent: None,
+            cached_parent_around: Vec::new(),
         }
     }
 }
@@ -438,15 +448,15 @@ impl Painter<'_> {
 
     fn flow_with_floats(&mut self, index: usize) {
         let mut floats = Vec::new();
-        let mut holders = vec![index];
-        self.flow(index, &mut floats, &mut holders);
+        let initial_top = self.chunk_top(index);
+        let mut holders = vec![(index, initial_top)];
+        self.flow(index, initial_top, &mut floats, &mut holders);
         for float in floats {
             self.unit(float);
         }
         // The text and inline boxes of the blocks go over the floats, as CSS 2.1 Appendix E has it.
         let mut block = None;
-        for &holder in &holders {
-            let top = self.chunk_top(holder);
+        for &(holder, top) in &holders {
             if top != block {
                 block = top;
                 self.mark(top.unwrap_or(index), 2);
@@ -455,14 +465,20 @@ impl Painter<'_> {
         }
         self.mark(index, 3);
         // A scroller's bars go over everything inside it, its text too: innermost first.
-        for &holder in holders.iter().skip(1).rev() {
+        for &(holder, _) in holders.iter().skip(1).rev() {
             self.scroller(holder);
         }
     }
 
     /// The in-flow, non-positioned descendants of `parent`, painted in tree order; floats are
     /// set aside for after.
-    fn flow(&mut self, parent: usize, floats: &mut Vec<usize>, holders: &mut Vec<usize>) {
+    fn flow(
+        &mut self,
+        parent: usize,
+        chunk_top: Option<usize>,
+        floats: &mut Vec<usize>,
+        holders: &mut Vec<(usize, Option<usize>)>,
+    ) {
         let tree = self.tree;
         let chunked = self.is_chunk_parent(parent);
         for &child in tree.children(parent) {
@@ -474,12 +490,13 @@ impl Painter<'_> {
                 floats.push(child);
                 continue;
             }
+            let child_top = if chunked { Some(child) } else { chunk_top };
             if chunked {
                 self.mark(child, 0);
             }
             self.paint_box(child);
-            holders.push(child);
-            self.flow(child, floats, holders);
+            holders.push((child, child_top));
+            self.flow(child, child_top, floats, holders);
         }
         if chunked {
             self.mark(parent, 1);
@@ -567,6 +584,36 @@ impl Painter<'_> {
         }
     }
 
+    /// Populates a cached or scratch `Around` slice for `index` without heap allocation on repeat hits.
+    pub(super) fn fill_around_of(&mut self, index: usize) -> bool {
+        let node = &self.tree.boxes[index];
+        if let Some(parent) = node.parent()
+            && Some(index) != self.tree.html
+            && node.props.paint.clip_path().is_none()
+            && self.placed.dynamic_sticky_of(index).is_none()
+        {
+            if self.cached_parent != Some(parent) {
+                around_into(
+                    self.tree,
+                    self.laid,
+                    self.placed,
+                    index,
+                    &mut self.cached_parent_around,
+                );
+                self.cached_parent = Some(parent);
+            }
+            return true;
+        }
+        around_into(
+            self.tree,
+            self.laid,
+            self.placed,
+            index,
+            &mut self.around_buf,
+        );
+        false
+    }
+
     /// Paints one box's own background, border and shadows, and its hitbox.
     fn paint_box(&mut self, index: usize) {
         let tree = self.tree;
@@ -575,12 +622,17 @@ impl Painter<'_> {
         if node.anonymous || rect.width <= 0. || rect.height <= 0. || !node.props.input.visible {
             return;
         }
-        let around = around(tree, self.laid, self.placed, index);
-        let visible = visible_part(rect, clips_in_frame(&around));
+        let use_cached = self.fill_around_of(index);
+        let around_slice = if use_cached {
+            self.cached_parent_around.as_slice()
+        } else {
+            self.around_buf.as_slice()
+        };
+        let visible = visible_part(rect, clips_in_frame(around_slice));
         if visible.is_none() && node.props.paint.shadows().is_empty() {
             return;
         }
-        self.open_around(&around);
+        self.open_current_around(use_cached);
         let paint = &node.props.paint;
         let (radii, radii_y) = paint.radii_xy(rect.width, rect.height);
         if !paint.backdrop_filters().is_empty() {
@@ -900,16 +952,38 @@ impl Painter<'_> {
         });
     }
 
+    /// Opens effects for the slice held in either `cached_parent_around` (`use_cached`) or `around_buf`.
+    fn open_current_around(&mut self, use_cached: bool) {
+        let mut wanted = std::mem::take(&mut self.wanted_buf);
+        wanted.clear();
+        wanted.extend(self.groups.iter().cloned());
+        let src = if use_cached {
+            self.cached_parent_around.as_slice()
+        } else {
+            self.around_buf.as_slice()
+        };
+        wanted.extend(src.iter().map(|entry| match entry {
+            Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
+            Around::Scroll(node) => Effect::Scroll(*node),
+            Around::Sticky(spec) => Effect::Sticky(spec.clone()),
+        }));
+        self.enter(&wanted);
+        self.wanted_buf = wanted;
+    }
+
     /// Opens what the items of a box need around them: the opacity groups being painted, then
     /// the clips and scroll frames of its containing blocks.
     fn open_around(&mut self, around: &[Around]) {
-        let mut wanted = self.groups.clone();
+        let mut wanted = std::mem::take(&mut self.wanted_buf);
+        wanted.clear();
+        wanted.extend(self.groups.iter().cloned());
         wanted.extend(around.iter().map(|entry| match entry {
             Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
             Around::Scroll(node) => Effect::Scroll(*node),
             Around::Sticky(spec) => Effect::Sticky(spec.clone()),
         }));
         self.enter(&wanted);
+        self.wanted_buf = wanted;
     }
 
     /// Closes the effects that are open and not wanted, and opens the wanted ones that are not.
