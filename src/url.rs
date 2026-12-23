@@ -107,9 +107,14 @@ fn prototype_of(new_target: &JsValue, fallback: &str, context: &mut Context) -> 
 
 #[inline]
 fn alloc_url_cached(context: &mut Context, data: UrlData) -> JsObject {
-    let shape = crate::shared(context).url_instance_shape.borrow().clone();
-    if let Some(shape) = shape {
-        return JsObject::from_cached_shape_and_data_in(&shape, data, &mut context.heap).upcast();
+    let shape_ptr = crate::shared(context)
+        .url_instance_shape
+        .borrow()
+        .as_ref()
+        .map(boa_engine::object::shape::Shape::cell_ptr);
+    if let Some(shape_ptr) = shape_ptr {
+        return JsObject::from_cached_shape_ptr_and_data_in(shape_ptr, data, &mut context.heap)
+            .upcast();
     }
     let proto = crate::shared(context)
         .url_proto
@@ -125,8 +130,8 @@ fn alloc_url_with_target(
     context: &mut Context,
     data: UrlData,
 ) -> JsResult<JsObject> {
-    if let Some(target) = new_target.as_object() {
-        let shape = {
+    let shape_ptr = new_target
+        .with_object(|target| {
             let shared = crate::shared(context);
             let is_own = shared
                 .url_class
@@ -134,14 +139,21 @@ fn alloc_url_with_target(
                 .as_ref()
                 .is_some_and(|c| c.cell_ptr().addr() == target.cell_ptr().addr());
             is_own
-                .then(|| shared.url_instance_shape.borrow().clone())
+                .then(|| {
+                    shared
+                        .url_instance_shape
+                        .borrow()
+                        .as_ref()
+                        .map(boa_engine::object::shape::Shape::cell_ptr)
+                })
                 .flatten()
-        };
-        if let Some(shape) = shape {
-            return Ok(
-                JsObject::from_cached_shape_and_data_in(&shape, data, &mut context.heap).upcast(),
-            );
-        }
+        })
+        .flatten();
+    if let Some(shape_ptr) = shape_ptr {
+        return Ok(
+            JsObject::from_cached_shape_ptr_and_data_in(shape_ptr, data, &mut context.heap)
+                .upcast(),
+        );
     }
     let prototype = prototype_of(new_target, "URL", context)?;
     Ok(crate::native::native_object(context, prototype, data))
@@ -149,12 +161,14 @@ fn alloc_url_with_target(
 
 #[inline]
 fn alloc_params_cached(context: &mut Context, data: ParamsData) -> JsObject {
-    let shape = crate::shared(context)
+    let shape_ptr = crate::shared(context)
         .url_params_instance_shape
         .borrow()
-        .clone();
-    if let Some(shape) = shape {
-        return JsObject::from_cached_shape_and_data_in(&shape, data, &mut context.heap).upcast();
+        .as_ref()
+        .map(boa_engine::object::shape::Shape::cell_ptr);
+    if let Some(shape_ptr) = shape_ptr {
+        return JsObject::from_cached_shape_ptr_and_data_in(shape_ptr, data, &mut context.heap)
+            .upcast();
     }
     let proto = crate::shared(context)
         .url_params_proto
@@ -170,8 +184,8 @@ fn alloc_params_with_target(
     context: &mut Context,
     data: ParamsData,
 ) -> JsResult<JsObject> {
-    if let Some(target) = new_target.as_object() {
-        let shape = {
+    let shape_ptr = new_target
+        .with_object(|target| {
             let shared = crate::shared(context);
             let is_own = shared
                 .url_params_class
@@ -179,14 +193,21 @@ fn alloc_params_with_target(
                 .as_ref()
                 .is_some_and(|c| c.cell_ptr().addr() == target.cell_ptr().addr());
             is_own
-                .then(|| shared.url_params_instance_shape.borrow().clone())
+                .then(|| {
+                    shared
+                        .url_params_instance_shape
+                        .borrow()
+                        .as_ref()
+                        .map(boa_engine::object::shape::Shape::cell_ptr)
+                })
                 .flatten()
-        };
-        if let Some(shape) = shape {
-            return Ok(
-                JsObject::from_cached_shape_and_data_in(&shape, data, &mut context.heap).upcast(),
-            );
-        }
+        })
+        .flatten();
+    if let Some(shape_ptr) = shape_ptr {
+        return Ok(
+            JsObject::from_cached_shape_ptr_and_data_in(shape_ptr, data, &mut context.heap)
+                .upcast(),
+        );
     }
     let prototype = prototype_of(new_target, "URLSearchParams", context)?;
     Ok(crate::native::native_object(context, prototype, data))
@@ -247,11 +268,13 @@ fn construct_url(
 
 #[inline]
 fn with_url<R>(this: &JsValue, f: impl FnOnce(&UrlRepr) -> R) -> JsResult<R> {
-    let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
-    let data = object
-        .downcast_ref::<UrlData>()
-        .ok_or_else(|| type_error("not a URL"))?;
-    Ok(f(&data.url.borrow()))
+    this.with_object(|object| {
+        object
+            .downcast_ref::<UrlData>()
+            .map(|data| f(&data.url.borrow()))
+    })
+    .flatten()
+    .ok_or_else(|| type_error("not a URL"))
 }
 
 /// The underlying parsed URL of a `URL` instance, or `None` for any other value.
@@ -332,8 +355,8 @@ fn set_protocol(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<
 
 fn get_username(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     with_url(this, |r| match r {
-        UrlRepr::Fast(_) => js_string!("").into(),
-        UrlRepr::Parsed(u) => js_text(u.username()),
+        UrlRepr::Fast(f) => f.username(),
+        UrlRepr::Parsed(u) => js_ascii_or_text(u.username()),
     })
 }
 
@@ -347,9 +370,9 @@ fn set_username(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<
 
 fn get_password(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     with_url(this, |r| match r {
-        UrlRepr::Fast(_) => js_string!("").into(),
+        UrlRepr::Fast(f) => f.password(),
         UrlRepr::Parsed(u) => match u.password() {
-            Some(p) if !p.is_empty() => js_text(p),
+            Some(p) if !p.is_empty() => js_ascii_or_text(p),
             _ => js_string!("").into(),
         },
     })
@@ -539,15 +562,18 @@ const URL_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPointe
 ];
 
 fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
-    {
-        let data = object
-            .downcast_ref::<UrlData>()
-            .ok_or_else(|| type_error("not a URL"))?;
-        if let Some(existing) = data.params.borrow().as_ref() {
-            return Ok(existing.to_js_object().into());
-        }
+    let existing = this
+        .with_object(|object| {
+            object
+                .downcast_ref::<UrlData>()
+                .map(|data| data.params.borrow().as_ref().map(HeapObj::to_js_object))
+        })
+        .flatten()
+        .ok_or_else(|| type_error("not a URL"))?;
+    if let Some(existing) = existing {
+        return Ok(existing.into());
     }
+    let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
     let params = alloc_params_cached(
         context,
         ParamsData {
@@ -732,13 +758,9 @@ fn construct_params(
 
 #[inline]
 fn with_params_data<R>(this: &JsValue, f: impl FnOnce(&ParamsData) -> R) -> JsResult<R> {
-    let object = this
-        .as_object()
-        .ok_or_else(|| type_error("not a URLSearchParams"))?;
-    let data = object
-        .downcast_ref::<ParamsData>()
-        .ok_or_else(|| type_error("not a URLSearchParams"))?;
-    Ok(f(&data))
+    this.with_object(|object| object.downcast_ref::<ParamsData>().map(|data| f(&data)))
+        .flatten()
+        .ok_or_else(|| type_error("not a URLSearchParams"))
 }
 
 #[inline]
@@ -761,20 +783,20 @@ fn params(this: &JsValue) -> JsResult<JsObject> {
 
 /// Changes the pairs, and — only if attached to a URL — updates its query string.
 fn change_pairs(this: &JsValue, f: impl FnOnce(&mut ParamsStorage)) -> JsResult<()> {
-    let object = this
-        .as_object()
+    let owner_update = this
+        .with_object(|object| {
+            let data = object.downcast_ref::<ParamsData>()?;
+            data.materialize_if_lazy();
+            f(&mut data.storage.borrow_mut());
+            Some(
+                data.owner
+                    .borrow()
+                    .as_ref()
+                    .map(|o| (data.storage.borrow().serialize(), o.to_js_object())),
+            )
+        })
+        .flatten()
         .ok_or_else(|| type_error("not a URLSearchParams"))?;
-    let owner_update = {
-        let data = object
-            .downcast_ref::<ParamsData>()
-            .ok_or_else(|| type_error("not a URLSearchParams"))?;
-        data.materialize_if_lazy();
-        f(&mut data.storage.borrow_mut());
-        data.owner
-            .borrow()
-            .as_ref()
-            .map(|o| (data.storage.borrow().serialize(), o.to_js_object()))
-    };
     if let Some((query, owner)) = owner_update
         && let Some(url) = owner.downcast_ref::<UrlData>()
     {
@@ -1127,6 +1149,10 @@ mod tests {
                     const u3 = new URL("http://example.com:80/a/../b");
                     const u4 = new URL("http://127.0.0.1:8080/x");
                     const u5 = new URL("https://example.com/?");
+                    const ua = new URL("https://user:pass@example.com:8443/api/v2/items?foo=bar#sec");
+                    const ub = new URL("https://alice@example.com/p");
+                    const uc = new URL("https://alice:@example.com/p");
+                    const ud = new URL("https://:@example.com/p");
                     u1.searchParams.set("foo", "qux");
                     const p = new URLSearchParams("a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8");
                     p.set("i", "9");
@@ -1142,6 +1168,22 @@ mod tests {
                         u1.pathname === "/a/b" &&
                         u1.search === "?foo=qux&baz=123" &&
                         u1.hash === "#top" &&
+                        ua.href === "https://user:pass@example.com:8443/api/v2/items?foo=bar#sec" &&
+                        ua.origin === "https://example.com:8443" &&
+                        ua.username === "user" &&
+                        ua.password === "pass" &&
+                        ua.host === "example.com:8443" &&
+                        ua.hostname === "example.com" &&
+                        ua.port === "8443" &&
+                        ua.pathname === "/api/v2/items" &&
+                        ua.searchParams.get("foo") === "bar" &&
+                        ub.username === "alice" &&
+                        ub.password === "" &&
+                        ub.origin === "https://example.com" &&
+                        uc.href === "https://alice@example.com/p" &&
+                        uc.username === "alice" &&
+                        uc.password === "" &&
+                        ud.href === "https://example.com/p" &&
                         u2.port === "" &&
                         u2.href === "https://example.com/a/b" &&
                         u3.pathname === "/b" &&

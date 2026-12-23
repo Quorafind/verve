@@ -3,8 +3,10 @@
 use boa_jit_abi::{
     FORWARDING_BIT, HEAP_STRING_TAG, IMMIX_BLOCK_SIZE, IMMIX_LOGGED_BITMAP_OFFSET,
     IMMIX_MARK_BITMAP_OFFSET, IMMIX_PREFIX_SLAB_BIT, IMMIX_SIDE_TABLE_PTR_OFFSET, INT32_TAG,
-    MAX_T2_SELF_RECURSION, RuntimeFn, STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16,
-    STRING_CELL_FLAGS_OFFSET, STRING_CELL_LEN_OFFSET, Status, jit_context_offsets,
+    JS_STRING_KIND_LATIN1_SEQ, JS_STRING_KIND_OFFSET, JS_STRING_LEN_OFFSET,
+    JS_STRING_SEQ_DATA_OFFSET, MAX_T2_SELF_RECURSION, RuntimeFn, STRING_CELL_DATA_OFFSET,
+    STRING_CELL_FLAG_UTF16, STRING_CELL_FLAGS_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG, Status,
+    UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I8, I32, I64};
@@ -172,6 +174,12 @@ impl Lowerer<'_, '_> {
             let lhs = self.clif_val(args[0])?;
             let rhs = self.clif_val(args[1])?;
             return self.lower_inline_add_generic(lhs, rhs, fs);
+        }
+        if rt_fn == RuntimeFn::StringSlice && args.len() == 3 {
+            let this = self.clif_val(args[0])?;
+            let start = self.clif_val(args[1])?;
+            let end = self.clif_val(args[2])?;
+            return self.lower_inline_string_slice(this, start, end, fs);
         }
         let raw_args: Vec<Value> = args
             .iter()
@@ -434,6 +442,348 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(slow_bb);
         let slow_res = self.emit_runtime_call_raw(RuntimeFn::AddGeneric, &[lhs, rhs], fs)?;
+        self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
+    /// Inline TLAB fast path for `RuntimeFn::StringSlice(this, start, end)`:
+    /// handles Latin-1 `StringCell` (`HEAP_STRING_TAG`) and Latin-1 flat `JsString` (`STRING_TAG`)
+    /// with non-negative `Int32` `start` and `undefined` / non-negative `Int32` `end`.
+    /// - 1-byte slices return the immortal `PermSpace` char from `JitContext::perm_latin1_chars`
+    ///   with zero allocation.
+    /// - `2..=256`-byte slices allocate a `StringCell` directly from `JitContext::bump` and copy
+    ///   via an 8-byte word loop plus byte tail with zero FFI/safepoint overhead.
+    /// - Negative indices, empty slices, UTF-16 strings, `> 256`-byte slices, and TLAB overflow
+    ///   fall back to `RuntimeFn::StringSlice`.
+    #[allow(clippy::too_many_lines)]
+    fn lower_inline_string_slice(
+        &mut self,
+        this: Value,
+        start: Value,
+        end: Value,
+        fs: FsId,
+    ) -> ValRes {
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+        #[allow(clippy::cast_possible_truncation)]
+        let ext_hi = i64::from((STRING_TAG >> 48) as u16);
+        #[allow(clippy::cast_possible_truncation)]
+        let i32_hi = i64::from((INT32_TAG >> 48) as u16);
+
+        let hs_bb = self.b.create_block();
+        let ext_tag_bb = self.b.create_block();
+        let ext_bb = self.b.create_block();
+        let ext_ok_bb = self.b.create_block();
+        let idx_bb = self.b.create_block();
+        let end_chk_bb = self.b.create_block();
+        let end_i32_bb = self.b.create_block();
+        let len_bb = self.b.create_block();
+        let one_char_bb = self.b.create_block();
+        let one_char_load_bb = self.b.create_block();
+        let alloc_bb = self.b.create_block();
+        let write_bb = self.b.create_block();
+        let copy8_bb = self.b.create_block();
+        let tail_chk_bb = self.b.create_block();
+        let copy1_bb = self.b.create_block();
+        let slow_bb = self.cold_block();
+        let done_bb = self.b.create_block();
+
+        self.b.append_block_param(idx_bb, I64); // src_data
+        self.b.append_block_param(idx_bb, I32); // src_len
+        self.b.append_block_param(idx_bb, I64); // shape_hdr
+        self.b.append_block_param(len_bb, I32); // clamped end
+        for bb in [copy8_bb, tail_chk_bb, copy1_bb] {
+            self.b.append_block_param(bb, I64); // src_p
+            self.b.append_block_param(bb, I64); // dst_p
+            self.b.append_block_param(bb, I64); // rem
+        }
+        self.b.append_block_param(done_bb, I64);
+
+        // Dispatch on `this` tag: Latin-1 `StringCell` vs Latin-1 flat `JsString`.
+        let this_top = self.b.ins().ushr_imm_s(this, 48);
+        let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, this_top, hs_hi);
+        self.b.ins().brif(is_hs, hs_bb, &[], ext_tag_bb, &[]);
+
+        self.b.switch_to_block(hs_bb);
+        let hs_ptr = self.untag_pointer(this);
+        let hs_flags = self.load_t(I32, hs_ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+        let hs_utf16 = self
+            .b
+            .ins()
+            .band_imm_s(hs_flags, i64::from(STRING_CELL_FLAG_UTF16));
+        let hs_is_l1 = self.b.ins().icmp_imm_s(IntCC::Equal, hs_utf16, 0);
+        let hs_len = self.load_t(I32, hs_ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let hs_len_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, hs_len, 0);
+        let hs_ok = self.b.ins().band(hs_is_l1, hs_len_ok);
+        let hs_data = self
+            .b
+            .ins()
+            .iadd_imm_s(hs_ptr, i64::try_from(STRING_CELL_DATA_OFFSET).unwrap_or(16));
+        let hs_hdr_raw = self.load_t(I64, hs_ptr, 0);
+        let hs_hdr = self.b.ins().band_imm_s(hs_hdr_raw, !7i64);
+        self.b.ins().brif(
+            hs_ok,
+            idx_bb,
+            &[
+                BlockArg::Value(hs_data),
+                BlockArg::Value(hs_len),
+                BlockArg::Value(hs_hdr),
+            ],
+            slow_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(ext_tag_bb);
+        let is_ext = self.b.ins().icmp_imm_s(IntCC::Equal, this_top, ext_hi);
+        self.b.ins().brif(is_ext, ext_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(ext_bb);
+        let ext_ptr = self.untag_pointer(this);
+        let ext_kind = self.load_t(I8, ext_ptr, jcx_offset(JS_STRING_KIND_OFFSET));
+        let ext_l1 =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, ext_kind, i64::from(JS_STRING_KIND_LATIN1_SEQ));
+        let ext_table = self.load_jcx_ptr(jit_context_offsets::PERM_LATIN1_CHARS);
+        let ext_has_tbl = self.b.ins().icmp_imm_s(IntCC::NotEqual, ext_table, 0);
+        let ext_len64 = self.load_t(I64, ext_ptr, jcx_offset(JS_STRING_LEN_OFFSET));
+        let ext_len_fit = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThanOrEqual,
+            ext_len64,
+            i64::from(i32::MAX),
+        );
+        let ext_ok1 = self.b.ins().band(ext_l1, ext_has_tbl);
+        let ext_ok = self.b.ins().band(ext_ok1, ext_len_fit);
+        self.b.ins().brif(ext_ok, ext_ok_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(ext_ok_bb);
+        let ext_len = self.b.ins().ireduce(I32, ext_len64);
+        let ext_data = self.b.ins().iadd_imm_s(
+            ext_ptr,
+            i64::try_from(JS_STRING_SEQ_DATA_OFFSET).unwrap_or(64),
+        );
+        let c0_raw = self.load_t(I64, ext_table, 0);
+        let c0_ptr = self.untag_pointer(c0_raw);
+        let ext_hdr_raw = self.load_t(I64, c0_ptr, 0);
+        let ext_hdr = self.b.ins().band_imm_s(ext_hdr_raw, !7i64);
+        self.b.ins().jump(
+            idx_bb,
+            &[
+                BlockArg::Value(ext_data),
+                BlockArg::Value(ext_len),
+                BlockArg::Value(ext_hdr),
+            ],
+        );
+
+        // Validate `start` is non-negative `Int32` strictly `< src_len` (`UnsignedLessThan` checks both).
+        self.b.switch_to_block(idx_bb);
+        let src_data = self.b.block_params(idx_bb)[0];
+        let src_len = self.b.block_params(idx_bb)[1];
+        let shape_hdr = self.b.block_params(idx_bb)[2];
+        let start_top = self.b.ins().ushr_imm_s(start, 48);
+        let start_is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, start_top, i32_hi);
+        let start_i32 = self.b.ins().ireduce(I32, start);
+        let start_in = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, start_i32, src_len);
+        let start_ok = self.b.ins().band(start_is_i32, start_in);
+        self.b.ins().brif(start_ok, end_chk_bb, &[], slow_bb, &[]);
+
+        // Decode `end`: `undefined` -> `src_len`, else non-negative `Int32` clamped to `src_len`.
+        self.b.switch_to_block(end_chk_bb);
+        let undef_v = self.iconst64(UNDEFINED_BITS);
+        let end_is_undef = self.b.ins().icmp(IntCC::Equal, end, undef_v);
+        self.b.ins().brif(
+            end_is_undef,
+            len_bb,
+            &[BlockArg::Value(src_len)],
+            end_i32_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(end_i32_bb);
+        let end_top = self.b.ins().ushr_imm_s(end, 48);
+        let end_is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, end_top, i32_hi);
+        let end_i32 = self.b.ins().ireduce(I32, end);
+        let end_nonneg = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, end_i32, 0);
+        let end_ok = self.b.ins().band(end_is_i32, end_nonneg);
+        let end_gt_len = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, end_i32, src_len);
+        let clamped_end = self.b.ins().select(end_gt_len, src_len, end_i32);
+        self.b.ins().brif(
+            end_ok,
+            len_bb,
+            &[BlockArg::Value(clamped_end)],
+            slow_bb,
+            &[],
+        );
+
+        // Compute `slice_len = end - start`: `1` -> perm char table, `2..=256` -> TLAB copy.
+        self.b.switch_to_block(len_bb);
+        let end_val = self.b.block_params(len_bb)[0];
+        let slice_len = self.b.ins().isub(end_val, start_i32);
+        let is_one = self.b.ins().icmp_imm_s(IntCC::Equal, slice_len, 1);
+        self.b.ins().brif(is_one, one_char_bb, &[], alloc_bb, &[]);
+
+        self.b.switch_to_block(one_char_bb);
+        let ch_table = self.load_jcx_ptr(jit_context_offsets::PERM_LATIN1_CHARS);
+        self.br_nz(ch_table, one_char_load_bb, slow_bb);
+
+        self.b.switch_to_block(one_char_load_bb);
+        let s1_off = self.b.ins().uextend(I64, start_i32);
+        let s1_ptr = self.b.ins().iadd(src_data, s1_off);
+        let ch_byte = self.load_t(I8, s1_ptr, 0);
+        let ch_idx = self.b.ins().uextend(I64, ch_byte);
+        let ch_off = self.b.ins().ishl_imm_s(ch_idx, 3);
+        let ch_slot = self.b.ins().iadd(ch_table, ch_off);
+        let ch_bits = self.load_t(I64, ch_slot, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(ch_bits)]);
+
+        self.b.switch_to_block(alloc_bb);
+        let len_m2 = self.b.ins().iadd_imm_s(slice_len, -2);
+        let len_in_tlab = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, len_m2, 254);
+        let slice_len64 = self.b.ins().uextend(I64, slice_len);
+        let bytes_raw = self.b.ins().iadd_imm_s(
+            slice_len64,
+            i64::try_from(STRING_CELL_DATA_OFFSET + 7).unwrap_or(23),
+        );
+        let alloc_bytes = self.b.ins().band_imm_s(bytes_raw, !7i64);
+        let cursor = self.load_jcx_ptr(jit_context_offsets::CURSOR);
+        let limit = self.load_jcx_ptr(jit_context_offsets::LIMIT);
+        let next = self.b.ins().iadd(cursor, alloc_bytes);
+        let nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, cursor, 0);
+        let ge = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, next, cursor);
+        let le = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, next, limit);
+        let fit1 = self.b.ins().band(len_in_tlab, nz);
+        let fit2 = self.b.ins().band(ge, le);
+        let fit = self.b.ins().band(fit1, fit2);
+        self.b.ins().brif(fit, write_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(write_bb);
+        self.store_t(next, self.jcx, jcx_offset(jit_context_offsets::CURSOR));
+        self.store_t(shape_hdr, cursor, 0);
+        self.store_t(slice_len, cursor, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let zero32 = self.b.ins().iconst(I32, 0);
+        self.store_t(zero32, cursor, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+        let start64 = self.b.ins().uextend(I64, start_i32);
+        let src_p0 = self.b.ins().iadd(src_data, start64);
+        let dst_p0 = self
+            .b
+            .ins()
+            .iadd_imm_s(cursor, i64::try_from(STRING_CELL_DATA_OFFSET).unwrap_or(16));
+        let hs_tag = self.iconst64(HEAP_STRING_TAG);
+        let tagged = self.b.ins().bor(cursor, hs_tag);
+        let has_word = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, slice_len64, 8);
+        self.b.ins().brif(
+            has_word,
+            copy8_bb,
+            &[
+                BlockArg::Value(src_p0),
+                BlockArg::Value(dst_p0),
+                BlockArg::Value(slice_len64),
+            ],
+            tail_chk_bb,
+            &[
+                BlockArg::Value(src_p0),
+                BlockArg::Value(dst_p0),
+                BlockArg::Value(slice_len64),
+            ],
+        );
+
+        self.b.switch_to_block(copy8_bb);
+        let sp8 = self.b.block_params(copy8_bb)[0];
+        let dp8 = self.b.block_params(copy8_bb)[1];
+        let rem8 = self.b.block_params(copy8_bb)[2];
+        let word = self.load_t(I64, sp8, 0);
+        self.store_t(word, dp8, 0);
+        let sp8_n = self.b.ins().iadd_imm_s(sp8, 8);
+        let dp8_n = self.b.ins().iadd_imm_s(dp8, 8);
+        let rem8_n = self.b.ins().iadd_imm_s(rem8, -8);
+        let more8 = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, rem8_n, 8);
+        self.b.ins().brif(
+            more8,
+            copy8_bb,
+            &[
+                BlockArg::Value(sp8_n),
+                BlockArg::Value(dp8_n),
+                BlockArg::Value(rem8_n),
+            ],
+            tail_chk_bb,
+            &[
+                BlockArg::Value(sp8_n),
+                BlockArg::Value(dp8_n),
+                BlockArg::Value(rem8_n),
+            ],
+        );
+
+        self.b.switch_to_block(tail_chk_bb);
+        let sp_t = self.b.block_params(tail_chk_bb)[0];
+        let dp_t = self.b.block_params(tail_chk_bb)[1];
+        let rem_t = self.b.block_params(tail_chk_bb)[2];
+        let has_tail = self.b.ins().icmp_imm_s(IntCC::NotEqual, rem_t, 0);
+        self.b.ins().brif(
+            has_tail,
+            copy1_bb,
+            &[
+                BlockArg::Value(sp_t),
+                BlockArg::Value(dp_t),
+                BlockArg::Value(rem_t),
+            ],
+            done_bb,
+            &[BlockArg::Value(tagged)],
+        );
+
+        self.b.switch_to_block(copy1_bb);
+        let sp1 = self.b.block_params(copy1_bb)[0];
+        let dp1 = self.b.block_params(copy1_bb)[1];
+        let rem1 = self.b.block_params(copy1_bb)[2];
+        let b1 = self.load_t(I8, sp1, 0);
+        self.store_t(b1, dp1, 0);
+        let sp1_n = self.b.ins().iadd_imm_s(sp1, 1);
+        let dp1_n = self.b.ins().iadd_imm_s(dp1, 1);
+        let rem1_n = self.b.ins().iadd_imm_s(rem1, -1);
+        let more1 = self.b.ins().icmp_imm_s(IntCC::NotEqual, rem1_n, 0);
+        self.b.ins().brif(
+            more1,
+            copy1_bb,
+            &[
+                BlockArg::Value(sp1_n),
+                BlockArg::Value(dp1_n),
+                BlockArg::Value(rem1_n),
+            ],
+            done_bb,
+            &[BlockArg::Value(tagged)],
+        );
+
+        self.b.switch_to_block(slow_bb);
+        let slow_res =
+            self.emit_runtime_call_raw(RuntimeFn::StringSlice, &[this, start, end], fs)?;
         self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
 
         self.b.switch_to_block(done_bb);

@@ -679,6 +679,23 @@ extern "C" fn rt_t2_call_generic(
                 && s.len() <= boa_core::object::string_cell::MAX_HEAP_STRING_BYTES
                 && let boa_string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
             {
+                if bytes.is_empty() {
+                    return boa_core::value::inner::pack_string_leaf(
+                        boa_string::StaticJsStrings::EMPTY_STRING,
+                    )
+                    .to_bits();
+                }
+                if bytes.len() == 1 {
+                    let tbl = exec.jcx.perm_latin1_chars;
+                    if tbl != 0 {
+                        // SAFETY: `perm_latin1_chars` points to 256 immortal `PermSpace` raw bits.
+                        return unsafe { *(tbl as *const u64).add(usize::from(bytes[0])) };
+                    }
+                    return boa_core::value::inner::pack_string_leaf(
+                        boa_string::StaticJsStrings::latin1_char(bytes[0]),
+                    )
+                    .to_bits();
+                }
                 let cell = boa_core::object::string_cell::alloc_latin1_string_cell_in(
                     bytes.len(),
                     &mut context.heap,
@@ -740,7 +757,13 @@ extern "C" fn rt_t2_construct_generic(
         },
     );
     let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
-    if let Err(err) = context.check_interrupt() {
+    if context
+        .vm
+        .requests
+        .as_deref()
+        .is_some_and(|r| r.flags.load(core::sync::atomic::Ordering::Relaxed) != 0)
+        && let Err(err) = context.serve_requests()
+    {
         context.vm.pending_exception = Some(err);
         exec.jcx.pending_exception = 1;
         return UNDEFINED_BITS;

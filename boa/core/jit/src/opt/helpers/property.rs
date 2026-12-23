@@ -234,7 +234,7 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
                     let dict = boa_core::object::cell::cell_header(obj_cell).slots_ptr();
                     let found = match dict {
                         Some(d) => boa_core::object::dictionary::NameDictionary::from_cell(d)
-                            .lookup_str_data_raw(s)?,
+                            .lookup_raw_str_data_raw(key_raw, s)?,
                         None => None,
                     };
                     match found {
@@ -272,6 +272,11 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
                 TracedValue::clone_from_raw(key_raw)
                     .into_js_value()
                     .as_string()
+                    .map(boa_core::property::PropertyKey::from)
+            } else if key_raw.tag() == ValueTag::Symbol {
+                TracedValue::clone_from_raw(key_raw)
+                    .into_js_value()
+                    .as_symbol()
                     .map(boa_core::property::PropertyKey::from)
             } else {
                 None
@@ -714,6 +719,11 @@ pub(in crate::opt) extern "C" fn rt_t2_reflect_get(
                 TracedValue::clone_from_raw(key_raw)
                     .into_js_value()
                     .as_string()
+                    .map(boa_core::property::PropertyKey::from)
+            } else if key_raw.tag() == ValueTag::Symbol {
+                TracedValue::clone_from_raw(key_raw)
+                    .into_js_value()
+                    .as_symbol()
                     .map(boa_core::property::PropertyKey::from)
             } else {
                 None

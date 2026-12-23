@@ -53,13 +53,13 @@ pub(crate) enum ImmixMarkResult {
 }
 
 use boa_jit_abi::{
-    Bump, CELL_ALIGN, IMMIX_BITMAP_WORDS, IMMIX_BLOCK_MASK, IMMIX_BLOCK_SIZE,
+    Bump, CELL_ALIGN, HEAP_SHAPE_BIT, IMMIX_BITMAP_WORDS, IMMIX_BLOCK_MASK, IMMIX_BLOCK_SIZE,
     IMMIX_LOGGED_BITMAP_OFFSET, IMMIX_MARK_BITMAP_OFFSET, IMMIX_SIDE_TABLE_PTR_OFFSET,
 };
 
 use crate::raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellPtr, GlobalSlabPtr, IMMIX_HEADER_BYTES,
-    ImmixBlockPool, LINE_SIZE, LINES_PER_BLOCK, RawRegion,
+    ImmixBlockPool, LINE_SIZE, LINES_PER_BLOCK, RawRegion, SizeRule,
 };
 
 const LINE_FREE: u8 = 0;
@@ -650,19 +650,59 @@ impl ImmixSpace {
         );
         let id = BlockAddr(base);
         let b = self.blocks.get_mut(&id).expect("active immix block");
+        let alloc_bitmap = &b.side.alloc_bitmap;
         let mut addr = start;
+        // 2-entry header-word -> byte_size cache for fixed-size & heap-shaped cells (`ObjectCell`
+        // sizes are uniquely determined by their `ShapeCell` header word), plus word-coalesced
+        // `alloc_bitmap` writes to cut per-object metadata traffic during TLAB flush.
+        let (mut c0_hdr, mut c0_sz) = (0usize, 0usize);
+        let (mut c1_hdr, mut c1_sz) = (0usize, 0usize);
+        let mut cur_word_idx = usize::MAX;
+        let mut cur_word_mask = 0u64;
         while addr < end {
             let cell = CellPtr::from_addr(addr).expect("aligned JIT cell");
-            let cell_ref = cell.as_cell_ref();
-            let size = cell_ref.byte_size();
+            let hdr = cell.read_header_word();
+            let size = if hdr == c0_hdr {
+                debug_assert_eq!(c0_sz, cell.as_cell_ref().byte_size());
+                c0_sz
+            } else if hdr == c1_hdr {
+                debug_assert_eq!(c1_sz, cell.as_cell_ref().byte_size());
+                c1_sz
+            } else {
+                let cell_ref = cell.as_cell_ref();
+                let sz = cell_ref.byte_size();
+                let cacheable = (hdr & HEAP_SHAPE_BIT) != 0
+                    || matches!(cell_ref.kind().size, SizeRule::Fixed(_));
+                if cacheable {
+                    (c1_hdr, c1_sz) = (c0_hdr, c0_sz);
+                    (c0_hdr, c0_sz) = (hdr, sz);
+                }
+                sz
+            };
             assert!(
                 size >= CELL_ALIGN && size.is_multiple_of(CELL_ALIGN) && addr + size <= end,
                 "invalid JIT cell size {size} at {addr:#x} (end {end:#x})",
             );
             // JIT inline TLAB allocations carry no external RC leaves on creation; any subsequent
             // RC store lazily registers the cell via `register_cell_finalizer`.
-            set_cell_bitmap_bit(&b.side.alloc_bitmap, addr - base, true);
+            let w = (addr - base) / CELL_ALIGN;
+            let wi = w / 64;
+            let bit = 1u64 << (w % 64);
+            if wi == cur_word_idx {
+                cur_word_mask |= bit;
+            } else {
+                if cur_word_idx != usize::MAX {
+                    let slot = &alloc_bitmap[cur_word_idx];
+                    slot.set(slot.get() | cur_word_mask);
+                }
+                cur_word_idx = wi;
+                cur_word_mask = bit;
+            }
             addr += size;
+        }
+        if cur_word_idx != usize::MAX {
+            let slot = &alloc_bitmap[cur_word_idx];
+            slot.set(slot.get() | cur_word_mask);
         }
         b.side.mark_lines_young(start - base, end - start);
         if !b.has_young {

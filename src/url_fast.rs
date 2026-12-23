@@ -1,16 +1,23 @@
 //! Zero-allocation ASCII fast path for standard `http://` / `https://` `URL` instances and
 //! compact 8-pair inline storage for `URLSearchParams`.
 
-use boa_engine::{JsStr, JsString, JsValue, js_string, string::JsStrVariant};
+use boa_engine::{
+    JsStr, JsString, JsValue, js_string,
+    string::{JsStrVariant, StaticJsStrings},
+};
 
 use crate::native::js_text;
 
-const INLINE_MAX_PAIRS: usize = 8;
-const INLINE_MAX_BYTES: usize = 94;
+const INLINE_MAX_PAIRS: usize = 6;
+const INLINE_MAX_BYTES: usize = 64;
 
 #[inline]
 pub(crate) fn js_ascii_bytes(bytes: &[u8]) -> JsValue {
-    JsString::from(JsStr::latin1(bytes)).into()
+    match bytes.len() {
+        0 => js_string!("").into(),
+        1 => StaticJsStrings::latin1_char(bytes[0]).into(),
+        _ => JsString::from(JsStr::latin1(bytes)).into(),
+    }
 }
 
 #[inline]
@@ -26,6 +33,28 @@ pub(crate) fn js_ascii_or_text(text: &str) -> JsValue {
 #[inline]
 fn is_form_safe(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_')
+}
+
+#[inline]
+fn is_fast_userinfo_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
 }
 
 #[inline]
@@ -72,6 +101,8 @@ fn is_fast_hash_byte(b: u8) -> bool {
 pub(crate) struct FastAsciiUrl {
     raw: JsString,
     is_https: bool,
+    user_end: u16,
+    host_start: u16,
     host_end: u16,
     auth_end: u16,
     path_end: u16,
@@ -83,7 +114,7 @@ pub(crate) struct FastAsciiUrl {
 impl FastAsciiUrl {
     /// Parses `raw` into a [`FastAsciiUrl`] iff it is already in exact canonical WHATWG ASCII
     /// `http://` or `https://` form (explicit `/` path, canonical lowercase domain host, no
-    /// default port, no userinfo, no dot-segments, no percent-encoding needed).
+    /// default port, optional canonical `user[:pass]@`, no dot-segments, no percent-encoding).
     pub(crate) fn try_parse(raw: JsString) -> Option<Self> {
         let JsStrVariant::Latin1(bytes) = raw.as_str().variant() else {
             return None;
@@ -103,11 +134,61 @@ impl FastAsciiUrl {
             return None;
         };
 
+        // Check for optional canonical `username[:password]@` before the first `/`, `?`, or `#`.
+        let mut user_end = scheme_end;
+        let mut host_start = scheme_end;
+        let mut scan = scheme_end;
+        let mut first_colon: Option<usize> = None;
+        let mut at_pos: Option<usize> = None;
+        while scan < len {
+            let b = bytes[scan];
+            if b == b'/' || b == b'?' || b == b'#' {
+                break;
+            }
+            if b == b'@' {
+                at_pos = Some(scan);
+                break;
+            }
+            if b == b':' && first_colon.is_none() {
+                first_colon = Some(scan);
+            }
+            scan += 1;
+        }
+        if let Some(at) = at_pos {
+            // Validate every byte in userinfo (reject empty userinfo, empty `:pass` trailing
+            // colon, multiple colons, or bytes needing WHATWG percent-encoding).
+            let mut colon_count = 0usize;
+            for &b in &bytes[scheme_end..at] {
+                if b == b':' {
+                    colon_count += 1;
+                    if colon_count > 1 {
+                        return None;
+                    }
+                } else if !is_fast_userinfo_byte(b) {
+                    return None;
+                }
+            }
+            if let Some(colon) = first_colon {
+                // Canonical WHATWG drops empty password (`user:@` -> `user@`) and `:@`.
+                if at <= colon + 1 {
+                    return None;
+                }
+                user_end = colon;
+            } else {
+                // Canonical WHATWG drops empty `@`.
+                if at <= scheme_end {
+                    return None;
+                }
+                user_end = at;
+            }
+            host_start = at + 1;
+        }
+
         // Scan authority (lowercase ASCII hostname + optional non-default port) until `/`.
-        let mut i = scheme_end;
+        let mut i = host_start;
         let mut host_end = 0usize;
         let mut has_port = false;
-        let mut last_label_start = scheme_end;
+        let mut last_label_start = host_start;
         let mut prev_dot = false;
         while i < len {
             let b = bytes[i];
@@ -127,13 +208,13 @@ impl FastAsciiUrl {
                 break;
             }
             if b == b'.' {
-                if i == scheme_end || prev_dot {
+                if i == host_start || prev_dot {
                     return None;
                 }
                 prev_dot = true;
                 last_label_start = i + 1;
             } else if matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
-                if b == b'-' && i == scheme_end {
+                if b == b'-' && i == host_start {
                     return None;
                 }
                 prev_dot = false;
@@ -142,10 +223,10 @@ impl FastAsciiUrl {
             }
             i += 1;
         }
-        if host_end <= scheme_end || prev_dot {
+        if host_end <= host_start || prev_dot {
             return None;
         }
-        let host = &bytes[scheme_end..host_end];
+        let host = &bytes[host_start..host_end];
         if host.windows(4).any(|w| w == b"xn--") {
             return None;
         }
@@ -233,6 +314,8 @@ impl FastAsciiUrl {
         Some(Self {
             raw,
             is_https,
+            user_end: user_end as u16,
+            host_start: host_start as u16,
             host_end: host_end as u16,
             auth_end: auth_end as u16,
             path_end: path_end as u16,
@@ -262,7 +345,26 @@ impl FastAsciiUrl {
 
     #[inline]
     pub(crate) fn origin(&self) -> JsValue {
-        js_ascii_bytes(&self.bytes()[..usize::from(self.auth_end)])
+        let bytes = self.bytes();
+        let hs = usize::from(self.host_start);
+        let ae = usize::from(self.auth_end);
+        let se = self.scheme_end();
+        if hs == se {
+            return js_ascii_bytes(&bytes[..ae]);
+        }
+        let host_port = &bytes[hs..ae];
+        let total = se + host_port.len();
+        if total <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..se].copy_from_slice(&bytes[..se]);
+            buf[se..total].copy_from_slice(host_port);
+            js_ascii_bytes(&buf[..total])
+        } else {
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&bytes[..se]);
+            out.extend_from_slice(host_port);
+            js_ascii_bytes(&out)
+        }
     }
 
     #[inline]
@@ -275,13 +377,35 @@ impl FastAsciiUrl {
     }
 
     #[inline]
+    pub(crate) fn username(&self) -> JsValue {
+        let se = self.scheme_end();
+        let ue = usize::from(self.user_end);
+        if ue > se {
+            js_ascii_bytes(&self.bytes()[se..ue])
+        } else {
+            js_string!("").into()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn password(&self) -> JsValue {
+        let ue = usize::from(self.user_end);
+        let hs = usize::from(self.host_start);
+        if hs > ue + 1 && self.bytes()[ue] == b':' {
+            js_ascii_bytes(&self.bytes()[ue + 1..hs - 1])
+        } else {
+            js_string!("").into()
+        }
+    }
+
+    #[inline]
     pub(crate) fn host(&self) -> JsValue {
-        js_ascii_bytes(&self.bytes()[self.scheme_end()..usize::from(self.auth_end)])
+        js_ascii_bytes(&self.bytes()[usize::from(self.host_start)..usize::from(self.auth_end)])
     }
 
     #[inline]
     pub(crate) fn hostname(&self) -> JsValue {
-        js_ascii_bytes(&self.bytes()[self.scheme_end()..usize::from(self.host_end)])
+        js_ascii_bytes(&self.bytes()[usize::from(self.host_start)..usize::from(self.host_end)])
     }
 
     #[inline]

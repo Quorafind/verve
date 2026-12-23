@@ -879,3 +879,122 @@ fn t2_round5_osr_fn_call_poly_sfi_events_url_and_schema_match_t0() {
         .expect("JIT round5 module succeeds");
     assert_eq!(verve::print(&actual), verve::print(&expected));
 }
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn t2_round6_immix_pool_string_slice_url_auth_and_dict_lookup_match_t0() {
+    let script = r#"
+        module.exports = (function () {
+            'use strict';
+            const { EventEmitter } = require('events');
+
+            // 1. High-churn object + array allocation across TLAB flushes (tests Immix young pool
+            // retention and 2-entry `commit_jit_bump` header-size cache + word-coalesced bitmap).
+            function churnAlloc(n) {
+                let a = [];
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const inner = { v: i & 255 };
+                    a.push({ i, s: 'k' + (i & 63), n: inner });
+                    if (a.length > 500) {
+                        sum += a[a.length - 1].n.v + a[0].s.length;
+                        a = [];
+                    }
+                }
+                return sum + a.length;
+            }
+            const churnRes = churnAlloc(6000);
+
+            // 2. Inline TLAB `String.prototype.slice` across Latin-1 StringCell, external JsString,
+            // 1-arg / 2-arg, 0/1/2..8/9..256/>256 byte lengths, negative indices, clamping, UTF-16.
+            const ascii = 'abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+            const longAscii = 'x'.repeat(300) + 'TAIL';
+            const utf16 = '中文测试_Hello_世界!';
+            function sliceHot(s, longS, u16) {
+                let acc = 0;
+                let samples = '';
+                for (let i = 0; i < 120; i++) {
+                    const a = s.slice(0, 0);          // empty
+                    const b = s.slice(5, 6);          // 1-byte perm char
+                    const c = s.slice(2, 5);          // 3 bytes (< 8)
+                    const d = s.slice(4, 12);         // 8 bytes (exact word)
+                    const e = s.slice(3, 14);         // 11 bytes (word + tail)
+                    const f = s.slice(10);            // 1-arg to end
+                    const g = s.slice(50, 999);       // end > len clamp
+                    const h = s.slice(-4);            // negative index fallback
+                    const j = s.slice(20, 10);        // start > end empty
+                    const k = longS.slice(2, 290);    // > 256B fallback
+                    const m = u16.slice(1, 5);        // UTF-16 fallback
+                    acc += a.length + b.length + c.length + d.length + e.length
+                         + f.length + g.length + h.length + j.length + k.length + m.length;
+                    if (i === 119) {
+                        samples = [a, b, c, d, e, f, g, h, j, k.slice(-6), m].join('|');
+                    }
+                }
+                return `${acc}::${samples}`;
+            }
+            const sliceRes = sliceHot(ascii, longAscii, utf16);
+
+            // 3. FastAsciiUrl userinfo (`user:pass@`, `user@`, `user:@`, `:@`, `origin` stripping,
+            // lazy setter upgrade) + 6-pair inline -> 7+ heap spill URLSearchParams.
+            let urlAcc = 0;
+            let authSnap = '';
+            for (let i = 0; i < 120; i++) {
+                const u = new URL('https://user:pass@example.com:8443/api/v2/items?foo=bar&n=' + i + '#sec');
+                urlAcc += u.pathname.length + u.username.length + u.password.length + u.searchParams.get('foo').length;
+                if (i === 119) {
+                    authSnap = `${u.href}|${u.origin}|${u.username}|${u.password}|${u.host}|${u.hostname}|${u.port}`;
+                    u.username = 'bob';
+                    authSnap += `|${u.href}`;
+                }
+            }
+            const uOnlyUser = new URL('https://alice@example.com/p');
+            const uEmptyPass = new URL('https://alice:@example.com/p');
+            const uEmptyBoth = new URL('https://:@example.com/p');
+            const authEdges = `${uOnlyUser.username}:${uOnlyUser.password}:${uOnlyUser.origin}|${uEmptyPass.href}|${uEmptyBoth.href}`;
+
+            const p = new URLSearchParams('a=1&b=2&c=3&d=4&e=5');
+            p.set('f', '6'); // stays within 6-pair inline storage
+            const p6 = `${p.size}|${p.get('a')}|${p.toString()}`;
+            p.set('g', '7'); // spills 7th pair to heap
+            p.delete('b');
+            const p7 = `${p.size}|${p.get('g')}|${p.toString()}`;
+
+            // 4. Tiny-dict (<=4 entries) & hashed-dict (>4 entries) EventEmitter + tombstone + Symbol key.
+            const ee = new EventEmitter();
+            let s1 = 0, s2 = 0;
+            const fnA = (x) => { s1 += x; };
+            const fnB = (x) => { s1 += x * 2; };
+            ee.on('a', fnA);
+            ee.on('b', fnB);
+            for (let i = 0; i < 120; i++) { ee.emit('a', 1); ee.emit('b', 2); }
+            ee.off('a', fnA); // tombstone in tiny dict
+            const afterTomb = ee.emit('a', 1);
+            for (let k = 0; k < 8; k++) ee.on('ev' + k, (x) => { s2 += x + k; });
+            for (let i = 0; i < 80; i++) ee.emit('ev5', i & 3);
+            const kSym = Symbol('secret');
+            const symObj = { [kSym]: 42, x: 1 };
+            let symSum = 0;
+            for (let i = 0; i < 120; i++) symSum += symObj[kSym];
+
+            return JSON.stringify({
+                churnRes, sliceRes, urlAcc, authSnap, authEdges, p6, p7,
+                s1, s2, afterTomb, symSum,
+            });
+        })();
+    "#;
+
+    let path = std::env::temp_dir().join(format!("verve-round6-jit-{}.js", std::process::id()));
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt
+        .load_module(&path, script)
+        .expect("T0 round6 module succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt
+        .load_module(&path, script)
+        .expect("JIT round6 module succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+}

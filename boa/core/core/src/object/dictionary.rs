@@ -331,7 +331,8 @@ impl NameDictionary {
         })
     }
 
-    /// Zero-allocation lookup of a non-index string data property directly by borrowed [`boa_string::JsStr`].
+    /// Zero-allocation lookup of a non-index string data property directly by borrowed
+    /// [`boa_string::JsStr`] (with optional `key_raw` pointer-identity fast check).
     ///
     /// Returns:
     /// - `Some(Some(raw))` when an own data property matches `target`,
@@ -339,10 +340,34 @@ impl NameDictionary {
     /// - `None` when a matching entry is an accessor descriptor.
     #[doc(hidden)]
     #[inline]
-    pub fn lookup_str_data_raw(self, target: boa_string::JsStr<'_>) -> Option<Option<RawValue>> {
+    pub fn lookup_raw_str_data_raw(
+        self,
+        key_raw: RawValue,
+        target: boa_string::JsStr<'_>,
+    ) -> Option<Option<RawValue>> {
         // SAFETY: `self.0` is live while probing.
         let (hdr, buckets, entries) = unsafe { dict_parts(self.0) };
         if hdr.live_count.get() == 0 {
+            return Some(None);
+        }
+        // Fast path for tiny dictionaries (<= 4 entries, e.g. `EventEmitter._events`):
+        // linear scan over compact `entries[..len]` avoids `FxHasher` and bucket indirection.
+        let len = hdr.len.get() as usize;
+        if len <= 4 {
+            for e in &entries[..len] {
+                let k_raw = e.key.get();
+                if k_raw.is_hole() {
+                    continue;
+                }
+                if k_raw == key_raw || with_string_leaf_str(k_raw, |k| k == target).unwrap_or(false)
+                {
+                    if attrs_from_u32(e.attributes.get()).is_accessor_descriptor() {
+                        return None;
+                    }
+                    let val = e.value.raw();
+                    return Some((!val.is_hole()).then_some(val));
+                }
+            }
             return Some(None);
         }
         let mut h = FxHasher::default();
@@ -358,19 +383,29 @@ impl NameDictionary {
                 BUCKET_TOMBSTONE => {}
                 raw => {
                     let e = &entries[raw as usize];
-                    if e.hash.get() == hash
-                        && with_string_leaf_str(e.key.get(), |k| k == target).unwrap_or(false)
-                    {
-                        if attrs_from_u32(e.attributes.get()).is_accessor_descriptor() {
-                            return None;
+                    if e.hash.get() == hash {
+                        let k_raw = e.key.get();
+                        if k_raw == key_raw
+                            || with_string_leaf_str(k_raw, |k| k == target).unwrap_or(false)
+                        {
+                            if attrs_from_u32(e.attributes.get()).is_accessor_descriptor() {
+                                return None;
+                            }
+                            let val = e.value.raw();
+                            return Some((!val.is_hole()).then_some(val));
                         }
-                        let val = e.value.raw();
-                        return Some((!val.is_hole()).then_some(val));
                     }
                 }
             }
             slot = (slot + 1) & mask;
         }
+    }
+
+    /// Zero-allocation lookup of a non-index string data property directly by borrowed [`boa_string::JsStr`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn lookup_str_data_raw(self, target: boa_string::JsStr<'_>) -> Option<Option<RawValue>> {
+        self.lookup_raw_str_data_raw(RawValue::HOLE, target)
     }
 
     fn live_entry(self, idx: u32) -> Option<&'static NameDictEntry> {

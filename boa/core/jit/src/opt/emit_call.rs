@@ -873,10 +873,11 @@ impl GraphCtx {
         let new_elems = self
             .b
             .emit_val(Op::AllocElements(sw, init_cap.clamp(4, 32)), Some(fs));
-        // Store `val` into fresh `new_elems[0]` BEFORE attaching `new_elems` / updating `arr`'s
-        // shape & length so `arr` stays intact if the slow-path allocation triggers GC.
+        let _ = val_wb;
+        // Store `val` into fresh young `new_elems[0]` BEFORE attaching `new_elems` / updating
+        // `arr`'s shape & length; fresh nursery `ElementsCell` needs no write barrier.
         self.b
-            .emit_void(Op::StoreElement(new_elems, zero, val, val_wb), None);
+            .emit_void(Op::StoreElement(new_elems, zero, val, false), None);
         if let Some(new_shape) = target_shape {
             let tref = self.consts.intern(new_shape);
             self.b.emit_void(Op::StoreHeaderShape(arr, tref), None);

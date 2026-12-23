@@ -25,13 +25,15 @@ use crate::moving::{
 };
 use crate::perm::PermSpace;
 use crate::raw::{
-    CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD,
-    LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef,
-    align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell, read_shape_instance_kind,
-    shapes_match,
+    BLOCK_SIZE, CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab,
+    LARGE_THRESHOLD, LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule,
+    WeakSlotRef, align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell,
+    read_shape_instance_kind, shapes_match,
 };
 use crate::scope::{Local, Scope};
-use crate::stats::{DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES, HeapConfig, HeapStats};
+use crate::stats::{
+    DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats,
+};
 use crate::trace::Trace;
 use crate::verify::{VerifyError, verify_heap, verify_heap_with_visitor};
 
@@ -1447,7 +1449,16 @@ impl Heap {
             root_visitor,
         );
 
-        self.immix.sweep_minor(self.config.max_pooled_blocks);
+        // Keep reclaimed young blocks pooled up to the active nursery budget (capped at 32 MiB)
+        // during minor GC so steady-state allocation loops avoid repeated OS decommit/commit and
+        // zero-page fault churn; full GC trims back down to `max_pooled_blocks` (4 MiB).
+        let minor_max_pooled = if self.config.max_pooled_blocks >= DEFAULT_MAX_POOLED_BLOCKS {
+            let young_blocks = self.young_budget / BLOCK_SIZE;
+            self.config.max_pooled_blocks.max(young_blocks.min(1024))
+        } else {
+            self.config.max_pooled_blocks
+        };
+        self.immix.sweep_minor(minor_max_pooled);
         self.large.sweep_minor();
         self.prune_dead_pins();
 
@@ -1504,6 +1515,7 @@ impl Heap {
         let evac = self.evacuate_and_relocate_full(&mut work, root_visitor);
 
         self.immix.sweep(self.config.max_pooled_blocks);
+        self.immix.trim_free_pool(self.config.max_pooled_blocks);
         self.large.sweep();
         self.prune_dead_pins();
 
