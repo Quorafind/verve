@@ -1042,6 +1042,23 @@ Key takeaways vs O16–O19 (`68fc0a328`) and Node v22.21.1 (V8):
 - **10 / 14 P60 benchmarks now tie or beat V8 (`≤ 1.0×`)** (up from 5 / 14 in O16–O19), with **11 / 14 at or below `1.1×`** and all 14 within `0.3×–2.2×`: `oo` (**0.3×**, 0.8 ms), `concat` (**0.5×**, 0.4 ms), `sort` (**0.5×**, **83.4 ms** vs Node 173.0 ms, **3.66× faster** than O19 305.4 ms), `fib` (**0.8×**, 4.2 ms), `json` (**0.9×**, 135.1 ms), `closure` (**1.0×**, **17.6 ms** beating Node 18.4 ms), `mapset` (**1.0×**, 4.9 / best 3.9 ms), `splitjoin` (**1.0×**, 2.8 ms), `typed` (**1.0×**, 4.5 ms), `template` (**1.0×**, 0.2 ms), `tokenize` (**1.1×**, 2.8 ms), `regex` (**1.6×**, 2.9 ms vs O19 3.7 ms), `alloc` (**2.1×**, 20.4 ms vs O19 23.0 ms), and `vdom` (**2.2×**, 9.3 / best 8.7 ms).
 - **All 5 Classic programs tighten into `1.1×–4.5×` of V8** (down from `2.4×–6.7×` in O16–O19): `navierstokes` plunges **2.31×** to **4.2 (4.1) ms** (**1.1× of V8**, nearly matching Node 3.9 ms), `raytrace` drops **1.45×** to **14.2 ms** (**2.4×**), `splay` holds at **23.2 (20.3) ms** (**2.7×**), `richards` improves to **44.7 (42.8) ms** (**4.0×**), and `deltablue` plunges **1.47×** to **27.8 ms** (**4.5×**).
 
+### CLI Stdlib + JIT v2 Deep Optimization Pass (Rounds 1–7, `492c76f0c..e9ec15893`)
+
+Seven consecutive optimization rounds on `main` closing CLI standard-library gaps (`Buffer`, `URL`, `URLSearchParams`, `EventEmitter`, `stream.PassThrough`, `node:crypto`, `node:sqlite`) alongside T2 JIT, Immix GC, and string/dictionary fast paths:
+
+- **Round 1–3 (`492c76f0c`, `d318e242c`)**: SIMD base64/hex, shared shapes, T2-native direct calls, sqlite/path/url/stream fast paths, rope flattening fix, fast-mode prototypes, and `ProtoGetter` IC.
+- **Round 4 (`e7bfcd695`)**: T2 `Buffer.length` inline load (286.9× micro speedup), `RegExpTest` & TLAB batch-bump `RegExpExec`, `StringStartsWith`/`StringEndsWith`/`StringSlice` T2 helpers, `MONOMORPHIC_SFI` multi-closure inlining, and `PassThrough` breaking below `2×` Node (`1.25×`).
+- **Round 5 (`2e45659e2`)**: OSR tail-exit fix, `Function.prototype.call` T2 lowering + lightweight JS `EventEmitter.emit`, `FastAsciiUrl` + compact inline `URLSearchParams`, and 2–3-way `POLYMORPHIC` SFI call inlining.
+- **Round 6 (`d601eaa10`)**: Immix Minor GC young-block pool retention & 2-entry `commit_jit_bump` cache (`P60 / alloc` `22.9 -> 12.1 ms`, `classic / splay` `17.8 -> 11.1 ms` beating Node), Cranelift inline TLAB `String.slice`, `FastAsciiUrl` userinfo + zero-clone `with_object` (`new URL` `72.5 -> 41.9 ms`, breaking `< 2×` Node), and `NameDictionary` tiny-dict zero-hash scan.
+- **Round 7 (`e9ec15893`)**: `for-of` `direct_call_ok` + `OPT_FAST_OK` 5 ns native trampoline (`forOfRec` **19.24×**, `P60 / vdom` **`9.5 -> 4.5 ms`**, **2.11×**), `String.prototype.indexOf`/`includes` T2 helpers + Cranelift inline 1-byte Latin-1 scan (`indexOf(1B)` **16.0×**, `includes(1B)` **16.7×**, `indexOf(5B)` **5.42×**), `StaticString::latin1_ptr` + Cranelift inline small-dictionary `GetKeyedGeneric(mode=3)` (`ee._events["d"]` **1.85×** to `2.00 ms`, `EventEmitter.emit` `12.87 -> 10.51 ms` / micro `9.66 ms`), and zero-safepoint TLAB `ElementsCell` growth + 1-byte `PermSpace` captures/slices (`arrPushGrow` **1.63×**, `frontend / markdown` `23.1 -> 21.4 ms`, `classic / splay` `11.1 -> 9.9 ms`).
+
+Same-machine fat-LTO release summary (`e9ec15893`, `cargo build --release --features jit --bin verve`, vs Node v22.21.1):
+- **P60 throughput (`scripts/js-bench/bench.js`, 14/14 ≤ 1.80× Node)**: `oo` **0.9 ms** (0.45×), `sort` **79.4 ms** (0.48×), `closure` **14.2 ms** (0.82×), `json` **107.3 ms** (0.89×), `fib` **4.7 ms** (0.90×), `mapset` **3.5 ms** (1.00×), `tokenize` **2.9 ms** (1.07×), `splitjoin` **2.2 ms** (1.16×), `concat` **0.5 ms** (1.25×), `alloc` **12.4 ms** (1.43×), `regex` **2.0 ms** (1.67×), `typed` **6.7 ms** (1.68×), `vdom` **4.5 ms** (1.80×), `template` **0.2 ms**.
+- **Classic (`scripts/js-bench/classic.js`)**: `splay` **9.9 ms** vs 11.8 ms (**0.84×**, beats Node), `navierstokes` **4.6 ms** (1.24×), `raytrace` **12.0 ms** (2.45×), `richards` **42.8 ms** (4.28×), `deltablue` **36.4 ms** (4-run best).
+- **Frontend (`scripts/js-bench/frontend.js`)**: `stateDiff` **24.0 ms** (1.26×), `eventBus` **69.5 ms** (2.52×), `schemaVal` **12.4 ms** (2.70×), `markdown` **21.4 ms** (2.89×).
+- **CLI Core & Cold Start**: `crypto.hmac-sha256` **8.90 ms** (1.07×), `PassThrough(10k×1KB)` **5.39 ms** (1.50×), `new URL(×50k)` **42.91 ms** (1.58×), `buf.toString(base64)` **1.86 ms** (1.65×), `EventEmitter.emit(×300k)` **10.51 ms** (micro **9.66 ms**), `URLSearchParams(×30k)` **22.56 ms**; cold start `-e 0` median **33.9 ms** vs Node **105.1 ms** (**3.1× faster**).
+
+
 
 
 
