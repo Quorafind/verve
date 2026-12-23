@@ -105,7 +105,7 @@ pub fn run_ic_chain_get(
         // SAFETY: `stub_cell` is live and reachable from `fb_cell` while no GC has run yet.
         let fast = unsafe { CacheIrStub::from_cell(stub_cell).fast };
         let (outcome, next) = match fast {
-            FastStub::None => {
+            FastStub::None | FastStub::ProtoGetter { .. } => {
                 // Linear stubs may invoke JS (`CallGetter`), which can trigger moving GC and
                 // decommit the stub's previous Immix block. Root both cells across the call so
                 // `fb_cell` and `stub.next` stay valid if execution continues along the chain.

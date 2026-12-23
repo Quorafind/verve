@@ -61,7 +61,7 @@ fn node_object(proto: Option<&JsObject>, state: State, context: &mut Context) ->
         state: RefCell::new(state),
         output: RefCell::new(Vec::new()),
     };
-    JsObject::from_proto_and_data_in(proto.cloned(), data, context.heap_mut()).into()
+    crate::native::native_object(context, proto.cloned(), data).into()
 }
 
 fn hash_update(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

@@ -5,8 +5,8 @@
 use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{OBJECT_SLOTS_OFFSET, RuntimeFn, SLOT_ARRAY_USED_OFFSET};
 use boa_mir::{
-    ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, JsTypeTag, Op, ProtectorId, Repr,
-    Terminator, TypeSet, ValueId,
+    CallTarget, ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, JsTypeTag, Op, ProtectorId,
+    Repr, Terminator, TypeSet, ValueId,
 };
 
 use boa_core::object::dictionary::NAME_DICT_VERSION_OFFSET;
@@ -545,6 +545,35 @@ impl GraphCtx {
                 }
                 Ok(false)
             }
+            IcPlan::Mono(MonoIc::ProtoGetter {
+                shape,
+                validity,
+                getter,
+            }) => {
+                if self.in_inline_ctor() || self.frame.pending_poly_method.is_some() {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let Some((_, next_pc)) = ic_fb else {
+                    return Err(BuildFailure::Unsupported);
+                };
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                self.is_pure_read_only = false;
+                let (sref, vref, gref) = (
+                    self.consts.intern(shape),
+                    self.consts.intern(validity),
+                    self.consts.intern(getter),
+                );
+                self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
+                self.b.emit_void(Op::GuardValidity(vref), Some(fs));
+                let ret = self.b.emit_val(
+                    Op::CallJs(CallTarget::Known(gref), obj, Vec::new()),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                Ok(false)
+            }
             IcPlan::Poly(entries) => {
                 // Single-pass fused dispatch: when every polymorphic entry is a `ProtoLoad`
                 // resolving to a JS method and the same basic block immediately invokes it as
@@ -658,6 +687,27 @@ impl GraphCtx {
                             } else {
                                 self.emit_load_dynamic_slot(hval, slot_index, fs)?
                             }
+                        }
+                        MonoIc::ProtoGetter {
+                            validity, getter, ..
+                        } => {
+                            if self.in_inline_ctor() || self.frame.pending_poly_method.is_some() {
+                                return Err(BuildFailure::Unsupported);
+                            }
+                            let Some((_, next_pc)) = ic_fb else {
+                                return Err(BuildFailure::Unsupported);
+                            };
+                            let after_fs = self
+                                .after_call_frame_state(next_pc, dst)
+                                .ok_or(BuildFailure::Unsupported)?;
+                            self.is_pure_read_only = false;
+                            let (vref, gref) =
+                                (self.consts.intern(validity), self.consts.intern(getter));
+                            self.b.emit_void(Op::GuardValidity(vref), Some(fs));
+                            self.b.emit_val(
+                                Op::CallJs(CallTarget::Known(gref), obj, Vec::new()),
+                                Some(after_fs),
+                            )
                         }
                         _ => return Err(BuildFailure::Unsupported),
                     };

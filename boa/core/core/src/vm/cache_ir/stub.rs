@@ -259,6 +259,11 @@ pub enum FastStub {
         slot_index: u32,
         in_object: bool,
     },
+    ProtoGetter {
+        shape_field: u16,
+        validity_field: u16,
+        getter_field: u16,
+    },
     OwnFixedStore {
         shape_field: u16,
         slot_index: u32,
@@ -497,6 +502,27 @@ fn detect_fast_stub(kind: IcKind, ops: &[u8], fields: &[StubFieldEntry]) -> Fast
             slot_index,
             in_object: false,
         }),
+        (
+            IcKind::GetNamed,
+            [
+                I::GuardToObject { src: 0, dst: 1 },
+                I::GuardShape {
+                    obj: 1,
+                    shape_field,
+                },
+                I::GuardValidity { validity_field },
+                I::CallGetter {
+                    receiver: 0,
+                    getter_field,
+                    dst: 2,
+                },
+                I::ReturnValue { val: 2 },
+            ],
+        ) => FastStub::ProtoGetter {
+            shape_field: *shape_field,
+            validity_field: *validity_field,
+            getter_field: *getter_field,
+        },
         (
             IcKind::GetNamed,
             [

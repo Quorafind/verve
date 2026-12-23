@@ -442,10 +442,10 @@ pub(super) fn prepare_statement_object(
         b.sync_external_memory();
     }
 
-    Ok(JsObject::from_proto_and_data_in(
+    Ok(crate::native::native_object(
+        cx,
         stmt_proto,
         StmtData::new(inner),
-        cx.heap_mut(),
     ))
 }
 

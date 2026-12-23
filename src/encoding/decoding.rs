@@ -180,7 +180,7 @@ pub(super) fn construct_decoder(
     let prototype =
         prototype.unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
     let state = DecoderState(RefCell::new(decoding));
-    Ok(JsObject::from_proto_and_data_in(prototype, state, context.heap_mut()).into())
+    Ok(crate::native::native_object(context, prototype, state).into())
 }
 
 /// Runs `f` on the decoder `this` is, or answers a `TypeError` naming `what`.

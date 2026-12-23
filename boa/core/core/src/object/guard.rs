@@ -525,6 +525,15 @@ impl<'a> PropertiesView<'a> {
         }
     }
 
+    /// Returns the raw cell address of this object's `[[Prototype]]`, or `0` for `null` prototype,
+    /// without allocating a [`JsObject`] handle.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn prototype_cell_addr(self) -> usize {
+        self.shape().prototype_ptr().map_or(0, CellPtr::addr)
+    }
+
     /// Looks up a non-unique own data property's logical slot index (returns `None` for missing,
     /// accessor, or unique-shape properties).
     #[doc(hidden)]

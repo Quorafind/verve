@@ -266,12 +266,7 @@ fn external_rc_string_bytes(raw: RawValue) -> usize {
     {
         // SAFETY: `raw` is a live `STRING_TAG` `JsString` owned by the `TracedValue` being pinned.
         let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
-        let len = s.len();
-        return if matches!(s.as_str().variant(), boa_string::JsStrVariant::Latin1(_)) {
-            len
-        } else {
-            len.saturating_mul(2)
-        };
+        return s.flat_heap_bytes();
     }
     0
 }
@@ -476,6 +471,24 @@ pub(super) extern "C" fn rt_t2_poll_requests(jcx: *mut JitContext) -> u64 {
     }
 }
 
+#[inline]
+fn t2_raw_to_js_value(context: &Context, bits: u64) -> JsValue {
+    let raw = RawValue::from_bits(bits);
+    if raw.tag() == ValueTag::HeapString
+        && let Some(cell) = boa_heap::heap_string_ptr_from_raw_value(raw)
+    {
+        if boa_core::object::string_cell::string_cell_len(cell) <= 1 {
+            return JsValue::from(boa_core::object::string_cell::string_cell_to_js_string(
+                cell,
+            ));
+        }
+        if let Some(cached) = context.lookup_perm_string_raw(bits) {
+            return JsValue::from(cached);
+        }
+    }
+    TracedValue::clone_from_raw(raw).into_js_value()
+}
+
 extern "C" fn rt_t2_call_generic(
     jcx: *mut JitContext,
     callee_bits: u64,
@@ -512,6 +525,8 @@ extern "C" fn rt_t2_call_generic(
     let callee_raw = RawValue::from_bits(callee_bits);
     let callee_cell = boa_heap::cell_ptr_from_raw_value(callee_raw);
     let mut is_regexp_exec = false;
+    let mut fast_native: Option<(boa_core::native_function::NativeFunctionPointer, JsString)> =
+        None;
 
     if let Some(cell) = callee_cell {
         if cell_is_function(cell) {
@@ -521,9 +536,11 @@ extern "C" fn rt_t2_call_generic(
             {
                 return res_bits;
             }
-        } else if let Some(fp) =
-            cell_try_downcast_ref::<NativeFunctionObject>(cell).and_then(|nf| nf.f.as_fn_ptr())
+        } else if let Some(nf) = cell_try_downcast_ref::<NativeFunctionObject>(cell)
+            && let Some(fp) = nf.f.as_fn_ptr()
         {
+            fast_native = nf.same_realm_fn_ptr(context.realm());
+            drop(nf);
             let fast_fns = &boa_core::builtins::hooks::hooks().fast_builtin_fns;
             if fast_fns
                 .string_starts_with
@@ -608,7 +625,7 @@ extern "C" fn rt_t2_call_generic(
         return UNDEFINED_BITS;
     };
     let callee_obj = cell_to_js_object::<ErasedObjectData>(callee_cell);
-    let this_val = TracedValue::clone_from_raw(RawValue::from_bits(this_bits)).into_js_value();
+    let this_val = t2_raw_to_js_value(context, this_bits);
     let call_res = if args_slice.len() <= 4 {
         let mut stack_args = [
             JsValue::undefined(),
@@ -617,15 +634,40 @@ extern "C" fn rt_t2_call_generic(
             JsValue::undefined(),
         ];
         for (dst, &bits) in stack_args.iter_mut().zip(args_slice) {
-            *dst = TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value();
+            *dst = t2_raw_to_js_value(context, bits);
         }
-        callee_obj.call(&this_val, &stack_args[..args_slice.len()], context)
+        let slice = &stack_args[..args_slice.len()];
+        if let Some((fp, name)) = fast_native {
+            boa_core::native_function::call_native_fn_ptr_direct(
+                callee_obj,
+                fp,
+                name,
+                &this_val,
+                slice,
+                boa_core::vm::NativeSourceInfo::caller(),
+                context,
+            )
+        } else {
+            callee_obj.call(&this_val, slice, context)
+        }
     } else {
         let mut js_args = Vec::with_capacity(args_slice.len());
         for &bits in args_slice {
-            js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
+            js_args.push(t2_raw_to_js_value(context, bits));
         }
-        callee_obj.call(&this_val, &js_args, context)
+        if let Some((fp, name)) = fast_native {
+            boa_core::native_function::call_native_fn_ptr_direct(
+                callee_obj,
+                fp,
+                name,
+                &this_val,
+                &js_args,
+                boa_core::vm::NativeSourceInfo::caller(),
+                context,
+            )
+        } else {
+            callee_obj.call(&this_val, &js_args, context)
+        }
     };
 
     // Refresh in case the callee attached the first interrupt/sample handle or Latin-1 char table.
@@ -733,13 +775,13 @@ extern "C" fn rt_t2_construct_generic(
             JsValue::undefined(),
         ];
         for (dst, &bits) in stack_args.iter_mut().zip(args_slice) {
-            *dst = TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value();
+            *dst = t2_raw_to_js_value(context, bits);
         }
         ctor_obj.construct(&stack_args[..args_slice.len()], None, context)
     } else {
         let mut js_args = Vec::with_capacity(args_slice.len());
         for &bits in args_slice {
-            js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
+            js_args.push(t2_raw_to_js_value(context, bits));
         }
         ctor_obj.construct(&js_args, None, context)
     };

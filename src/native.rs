@@ -304,6 +304,34 @@ pub(crate) fn object_with_proto(
     .upcast()
 }
 
+/// A new native data object with `proto` backed by the realm's shared native shape tree so all
+/// instances of the same class share one [`ShapeCell`] and hit monomorphic property/getter ICs.
+pub(crate) fn native_object<T: boa_engine::object::NativeObject>(
+    context: &mut Context,
+    proto: impl Into<Option<JsObject>>,
+    data: T,
+) -> JsObject {
+    JsObject::from_proto_and_data_with_shared_shape_in(
+        &context.root_shape,
+        proto,
+        data,
+        &mut context.heap,
+    )
+    .upcast()
+}
+
+/// A new prototype object inheriting `parent` (or `Object.prototype`), eagerly promoted to an
+/// exclusive fast-mode `PROTOTYPE_SHAPE` so installing methods/accessors never pollutes shared
+/// shape trees while keeping all inherited methods and getters cacheable by `CacheIR` `ProtoLoad`
+/// / `ProtoGetter` inline caches.
+pub(crate) fn prototype_object(context: &mut Context, parent: Option<JsObject>) -> JsObject {
+    let proto_base =
+        parent.unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+    let prototype = object_with_proto(context, proto_base);
+    prototype.mark_as_prototype_in(context.heap_mut());
+    prototype
+}
+
 /// A native function `name` of `length` parameters, running `f`.
 pub fn function(
     context: &mut Context,
@@ -762,9 +790,7 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
         Some(parent) => parent.get(js_string!("prototype"), context)?.as_object(),
         None => None,
     };
-    let proto_base = parent_prototype
-        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
-    let prototype = JsObject::with_object_proto_in(proto_base, context.heap_mut());
+    let prototype = prototype_object(context, parent_prototype);
     let call_behavior = match spec.new_only {
         None => NativeCallBehavior::ForwardThis,
         Some(NewOnly::Class) => NativeCallBehavior::RejectClass,
@@ -852,10 +878,7 @@ pub struct PlainClass<'a> {
 /// somewhere (a global, a namespace) is the caller's.
 pub fn plain_class(context: &mut Context, spec: PlainClass<'_>) -> JsResult<(JsObject, JsObject)> {
     let class = constructor(context, spec.name, spec.length, spec.construct);
-    let proto_base = spec
-        .parent
-        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
-    let prototype = JsObject::with_object_proto_in(proto_base, context.heap_mut());
+    let prototype = prototype_object(context, spec.parent);
     methods(context, &prototype, spec.methods)?;
     for (name, f) in spec.getters {
         let getter = function(context, &format!("get {name}"), 0, *f);

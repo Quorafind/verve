@@ -1126,6 +1126,15 @@ impl<T: NativeObject> JsObject<T> {
         self.borrow_mut().set_prototype_in(prototype, heap)
     }
 
+    /// Promotes this object into an exclusive prototype shape (`PROTOTYPE_SHAPE`) in `heap` so
+    /// subsequent property/method installations stay in fast mode without polluting shared shape
+    /// transition trees and remain cacheable by prototype inline caches.
+    #[doc(hidden)]
+    #[inline]
+    pub fn mark_as_prototype_in(&self, heap: &mut boa_heap::Heap) {
+        let _ = crate::object::prototype::ensure_prototype_object(self.cell_ptr(), heap);
+    }
+
     /// Helper function for property insertion allocating shapes in `heap`.
     #[track_caller]
     pub(crate) fn insert_in<K, P>(&self, key: K, property: P, heap: &mut boa_heap::Heap) -> bool

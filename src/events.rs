@@ -95,6 +95,14 @@ fn event_property_key(name: &JsValue, context: &mut Context) -> JsResult<Propert
     name.to_property_key(context)
 }
 
+/// Per-realm shape-slot inline cache for reading `EventEmitter._events` in O(1).
+#[derive(Default)]
+pub(crate) struct EventEmitterFastIc {
+    gc_epoch: u64,
+    shape: usize,
+    events_slot: u32,
+}
+
 /// Fast own-data property read on an ordinary object, falling back to full `[[Get]]` if absent or
 /// an accessor / proxy.
 #[inline]
@@ -105,12 +113,13 @@ fn fast_own_data_prop(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if obj.is_ordinary() {
-        let found = obj.borrow().properties().get(key);
-        match found {
+        let guard = obj.borrow();
+        let props = guard.properties();
+        match props.get(key) {
             Some(desc) if desc.is_data_descriptor() => {
                 return Ok(desc.value().cloned().unwrap_or_default());
             }
-            None if null_proto && obj.prototype().is_none() => {
+            None if null_proto && props.prototype_cell_addr() == 0 => {
                 return Ok(JsValue::undefined());
             }
             _ => {}
@@ -119,14 +128,41 @@ fn fast_own_data_prop(
     obj.get(key.clone(), context)
 }
 
+/// Fast-path fetch of `target._events` using a per-realm shape-slot inline cache.
+#[inline]
+fn fast_events_obj(target: &JsObject, context: &mut Context) -> JsResult<Option<JsObject>> {
+    thread_local! {
+        static EVENTS_KEY: PropertyKey = PropertyKey::String(js_string!("_events"));
+    }
+    if target.is_ordinary() {
+        let gc_epoch = context.heap.stats().collections;
+        let guard = target.borrow();
+        let props = guard.properties();
+        let shape = props.shape_addr();
+        if shape != 0 {
+            let shared = crate::shared(context);
+            let mut ic = shared.events_fast_ic.borrow_mut();
+            if ic.gc_epoch == gc_epoch && ic.shape == shape {
+                return Ok(props.get_slot_value_fast(ic.events_slot).as_object());
+            }
+            if let Some(slot) = EVENTS_KEY.with(|k| props.lookup_data_slot(k)) {
+                ic.gc_epoch = gc_epoch;
+                ic.shape = shape;
+                ic.events_slot = slot;
+                return Ok(props.get_slot_value_fast(slot).as_object());
+            }
+        }
+    }
+    let val = EVENTS_KEY.with(|k| fast_own_data_prop(target, k, false, context))?;
+    Ok(val.as_object())
+}
+
 /// What is kept for `name`: nothing, one listener, or an array of them.
 fn kept(target: &JsValue, name: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let Some(target) = target.as_object() else {
         return Ok(JsValue::undefined());
     };
-    let events_key = PropertyKey::String(js_string!("_events"));
-    let events = fast_own_data_prop(&target, &events_key, false, context)?;
-    let Some(events) = events.as_object() else {
+    let Some(events) = fast_events_obj(&target, context)? else {
         return Ok(JsValue::undefined());
     };
     let key = event_property_key(name, context)?;
@@ -501,11 +537,15 @@ pub(crate) fn kept_event_from_events_obj(
     events_obj: &JsObject,
     key: &PropertyKey,
 ) -> Option<JsValue> {
-    if !events_obj.is_ordinary() || events_obj.prototype().is_some() {
+    if !events_obj.is_ordinary() {
         return None;
     }
     let guard = events_obj.borrow();
-    match guard.properties().get(key) {
+    let props = guard.properties();
+    if props.prototype_cell_addr() != 0 {
+        return None;
+    }
+    match props.get(key) {
         Some(desc) if desc.is_data_descriptor() => Some(desc.value().cloned().unwrap_or_default()),
         None => Some(JsValue::undefined()),
         _ => None,
@@ -576,7 +616,8 @@ pub(crate) fn invoke_listeners(
 /// while they are heard changes the next `emit`, not this one. An `error` nobody hears is
 /// thrown.
 fn emit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let name = arg(args, 0);
+    let undef = JsValue::undefined();
+    let name = args.first().unwrap_or(&undef);
     let rest = &args[1.min(args.len())..];
     let is_error = name
         .as_string()
@@ -590,7 +631,7 @@ fn emit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
             emit(this, &monitored, context)?;
         }
     }
-    let handler = kept(this, &name, context)?;
+    let handler = kept(this, name, context)?;
     if handler.is_undefined() {
         if is_error {
             return Err(unhandled_error(arg(rest, 0), context));

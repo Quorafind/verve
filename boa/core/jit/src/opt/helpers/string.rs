@@ -649,6 +649,33 @@ fn concat_slice_impl(
     }
 
     if all_prim_or_str {
+        // When appending short Latin-1 tail parts onto an already-long external `JsString`/rope,
+        // keep O(1) lazy rope concatenation instead of flattening and copying `raws[0]` each step.
+        if count >= 2 {
+            let head_raw = RawValue::from_bits(raws[0]);
+            if head_raw.tag() == ValueTag::String
+                && raw_string_len(head_raw).is_some_and(|l| l >= MAX_HEAP_STRING_BYTES)
+            {
+                let mut tail_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+                if let (Some(tail_len), true) = pack_latin1_parts(&raws[1..], &mut tail_buf)
+                    && let Some(lhs) = raw_to_js_string(head_raw)
+                {
+                    if tail_len == 0 {
+                        return raws[0];
+                    }
+                    // SAFETY: `pack_latin1_parts` initialized `tail_buf[..tail_len]`.
+                    let tail_bytes = unsafe {
+                        core::slice::from_raw_parts(tail_buf.as_ptr().cast::<u8>(), tail_len)
+                    };
+                    let result =
+                        JsString::concat_lazy(&lhs, &JsString::from(JsStr::latin1(tail_bytes)));
+                    let traced = TracedValue::from_string(result);
+                    let bits = traced.to_bits();
+                    pin_rc_return(exec, context, traced);
+                    return bits;
+                }
+            }
+        }
         // Long Latin-1 (>256B) or UTF-16: single-buffer external `JsString`, zero GC.
         let mut ibuf = [0u8; 12];
         let mut rbuf = ryu_js::Buffer::new();

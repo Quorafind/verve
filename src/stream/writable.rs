@@ -164,6 +164,8 @@ pub(super) fn writable_init(
 #[derive(Default)]
 pub(crate) struct PassThroughFastIc {
     gc_epoch: u64,
+    pt_proto_shape: usize,
+    pt_transform_slot: u32,
     pt_shape: usize,
     pt_slots: [u32; 3], // [wstate, rstate, _events]
     w_shape: usize,
@@ -273,27 +275,27 @@ fn try_pass_through_fast_write(
         return Ok(None);
     }
 
-    // Verify `chunk` is a non-empty `Buffer` and `this` is a direct `PassThrough` instance.
-    let (pt_proto, pt_transform, buf_proto) = {
-        let shared = crate::shared(context);
-        let pt_p = shared.stream_pass_through_proto.borrow().clone();
-        let pt_t = shared.stream_pass_through_transform.borrow().clone();
-        let bp = shared.buffer_proto.borrow().clone();
-        match (pt_p, pt_t, bp) {
-            (Some(a), Some(b), Some(c)) => (a, b, c),
+    // Verify `chunk` is a non-empty `Buffer` and `this` is a direct `PassThrough` instance
+    // without allocating `GlobalSlot` handles for prototype reads or cached references.
+    let shared = crate::shared(context);
+    let (pt_proto_addr, pt_transform_addr, buf_proto_addr) = {
+        let pt_p = shared.stream_pass_through_proto.borrow();
+        let pt_t = shared.stream_pass_through_transform.borrow();
+        let bp = shared.buffer_proto.borrow();
+        match (pt_p.as_ref(), pt_t.as_ref(), bp.as_ref()) {
+            (Some(a), Some(b), Some(c)) => (
+                a.cell_ptr().addr(),
+                b.cell_ptr().addr(),
+                c.cell_ptr().addr(),
+            ),
             _ => return Ok(None),
         }
     };
-    if !this_obj
-        .prototype()
-        .is_some_and(|p| JsObject::equals(&p, &pt_proto))
-    {
+    if this_obj.borrow().properties().prototype_cell_addr() != pt_proto_addr {
         return Ok(None);
     }
     if !boa_engine::object::cell::cell_is_typed_array(chunk_obj.cell_ptr())
-        || !chunk_obj
-            .prototype()
-            .is_some_and(|p| JsObject::equals(&p, &buf_proto))
+        || chunk_obj.borrow().properties().prototype_cell_addr() != buf_proto_addr
     {
         return Ok(None);
     }
@@ -307,7 +309,6 @@ fn try_pass_through_fast_write(
     }
 
     let gc_epoch = context.heap.stats().collections;
-    let shared = crate::shared(context);
 
     // 1. Validate `PassThrough.prototype._transform` and resolve `(w, r, _events)` + state slot ICs.
     let (w, r, events_obj, w_slots, r_slots) = {
@@ -319,8 +320,6 @@ fn try_pass_through_fast_write(
             };
         }
 
-        // Verify `PassThrough.prototype._transform` was not monkey-patched (prototype objects use
-        // dictionary shapes in Boa, so use a thread-local PropertyKey instead of `shape_addr`).
         thread_local! {
             static TRANSFORM_KEY: PropertyKey = PropertyKey::String(js_string!("_transform"));
             static FORBIDDEN_METHODS: [PropertyKey; 5] = [
@@ -337,16 +336,35 @@ fn try_pass_through_fast_write(
             ];
         }
         {
+            let pt_p_ref = shared.stream_pass_through_proto.borrow();
+            let Some(pt_proto) = pt_p_ref.as_ref() else {
+                return Ok(None);
+            };
             let pguard = pt_proto.borrow();
             let pprops = pguard.properties();
-            let tf_ok = TRANSFORM_KEY.with(|k| {
-                pprops.get(k).is_some_and(|d| {
-                    d.is_data_descriptor()
-                        && d.value()
-                            .and_then(JsValue::as_object)
-                            .is_some_and(|f| JsObject::equals(&f, &pt_transform))
+            let pshape = pprops.shape_addr();
+            let tf_ok = if pshape != 0 {
+                if ic.pt_proto_shape != pshape {
+                    let Some(slot) = TRANSFORM_KEY.with(|k| pprops.lookup_data_slot(k)) else {
+                        return Ok(None);
+                    };
+                    ic.pt_proto_shape = pshape;
+                    ic.pt_transform_slot = slot;
+                }
+                pprops
+                    .read_slot_bits(ic.pt_transform_slot)
+                    .as_pointer_addr()
+                    == Some(pt_transform_addr)
+            } else {
+                TRANSFORM_KEY.with(|k| {
+                    pprops.get(k).is_some_and(|d| {
+                        d.is_data_descriptor()
+                            && d.value()
+                                .and_then(JsValue::as_object)
+                                .is_some_and(|f| f.cell_ptr().addr() == pt_transform_addr)
+                    })
                 })
-            });
+            };
             if !tf_ok {
                 return Ok(None);
             }

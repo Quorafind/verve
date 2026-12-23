@@ -353,6 +353,8 @@ struct Shared {
     stream_readable_push: RefCell<Option<JsObject>>,
     /// Per-realm shape-slot inline cache for `PassThrough` fast-path state validation.
     stream_pass_through_ic: RefCell<stream::PassThroughFastIc>,
+    /// Per-realm shape-slot inline cache for `EventEmitter._events` lookup.
+    events_fast_ic: RefCell<events::EventEmitterFastIc>,
     /// Cached `fs.Stats.prototype` to avoid repeated `node_module("fs")` lookups on `statSync`.
     fs_stats_proto: RefCell<Option<JsObject>>,
 }
@@ -599,6 +601,7 @@ impl Runtime {
             stream_pass_through_transform: RefCell::default(),
             stream_readable_push: RefCell::default(),
             stream_pass_through_ic: RefCell::default(),
+            events_fast_ic: RefCell::default(),
             fs_stats_proto: RefCell::default(),
         }));
         let t_globals = trace_init.then(web_time::Instant::now);

@@ -735,6 +735,21 @@ impl JsString {
         self.vtable().kind
     }
 
+    /// Returns the heap payload size in bytes directly owned by a flat sequence string without
+    /// flattening a lazy rope or counting static/slice/external wrappers.
+    #[inline]
+    #[must_use]
+    pub fn flat_heap_bytes(&self) -> usize {
+        match self.kind() {
+            JsStringKind::Latin1Sequence => self.len(),
+            JsStringKind::Utf16Sequence => self.len().saturating_mul(2),
+            JsStringKind::Slice
+            | JsStringKind::Static
+            | JsStringKind::Rope
+            | JsStringKind::External => 0,
+        }
+    }
+
     /// Get the inner pointer as a reference of type T.
     ///
     /// # Safety

@@ -107,6 +107,28 @@ pub struct NativeFunctionObject {
     pub(crate) realm: Option<Realm>,
 }
 
+impl NativeFunctionObject {
+    /// Returns `(fn_ptr, name)` when this native callable is a non-constructor pure function
+    /// pointer belonging to `active_realm` (or realm-less).
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn same_realm_fn_ptr(
+        &self,
+        active_realm: &Realm,
+    ) -> Option<(NativeFunctionPointer, JsString)> {
+        if self.constructor.is_some() {
+            return None;
+        }
+        let fp = self.f.as_fn_ptr()?;
+        if self.realm.as_ref().is_none_or(|r| r == active_realm) {
+            Some((fp, self.name.clone()))
+        } else {
+            None
+        }
+    }
+}
+
 impl Trace for NativeFunctionObject {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
@@ -435,9 +457,13 @@ pub(crate) fn call_native_direct(
         .push_native(pc, name_for_shadow, native_source_info);
 
     // The realm that calls, for a function of another realm to ask; none for one of its own.
-    let prev_caller = match realm_to_swap {
-        Some(_) => context.vm.caller_realm.replace(context.realm().clone()),
-        None => context.vm.caller_realm.take(),
+    let had_caller_realm = realm_to_swap.is_some() || context.vm.caller_realm.is_some();
+    let prev_caller = if realm_to_swap.is_some() {
+        context.vm.caller_realm.replace(context.realm().clone())
+    } else if had_caller_realm {
+        context.vm.caller_realm.take()
+    } else {
+        None
     };
     if let Some(ref mut swap) = realm_to_swap {
         context.swap_realm(swap);
@@ -482,7 +508,53 @@ pub(crate) fn call_native_direct(
     if let Some(ref mut swap) = realm_to_swap {
         context.swap_realm(swap);
     }
-    context.vm.caller_realm = prev_caller;
+    if had_caller_realm {
+        context.vm.caller_realm = prev_caller;
+    }
+
+    context.vm.shadow_stack.pop();
+
+    result
+}
+
+/// Fast path for invoking a same-realm, non-constructor pure [`NativeFunctionPointer`] directly
+/// from JIT runtime helpers, moving `obj` into `native_active_function` without a redundant
+/// `GlobalSlot` clone or second downcast.
+#[doc(hidden)]
+#[inline]
+pub fn call_native_fn_ptr_direct(
+    obj: JsObject,
+    fp: NativeFunctionPointer,
+    name: JsString,
+    this: &JsValue,
+    args: &[JsValue],
+    native_source_info: crate::vm::NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    context.check_runtime_limits()?;
+
+    let pc = context.vm.frame().pc;
+    context
+        .vm
+        .shadow_stack
+        .push_native(pc, name, native_source_info);
+
+    let prev_caller = if context.vm.caller_realm.is_some() {
+        context.vm.caller_realm.take()
+    } else {
+        None
+    };
+    let prev_active = context.vm.native_active_function.replace(obj);
+    let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, false);
+
+    let result = fp(this, args, context).map_err(|err| err.inject_realm(context.realm().clone()));
+    context.sample_native_return();
+
+    context.vm.native_constructing = prev_constructing;
+    context.vm.native_active_function = prev_active;
+    if prev_caller.is_some() {
+        context.vm.caller_realm = prev_caller;
+    }
 
     context.vm.shadow_stack.pop();
 

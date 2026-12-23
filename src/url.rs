@@ -17,8 +17,7 @@ use boa_engine::{
 use boa_heap::Trace;
 
 use crate::native::{
-    FastText, arg, define_global, function, hidden, intern_key, js_text, methods, object,
-    type_error,
+    FastText, arg, define_global, function, hidden, intern_key, js_text, methods, type_error,
 };
 
 #[derive(Trace, JsData)]
@@ -166,6 +165,16 @@ fn js_ascii_bytes(bytes: &[u8]) -> JsValue {
     JsString::from(JsStr::latin1(bytes)).into()
 }
 
+#[inline]
+fn js_ascii_or_text(text: &str) -> JsValue {
+    let bytes = text.as_bytes();
+    if bytes.is_ascii() {
+        js_ascii_bytes(bytes)
+    } else {
+        js_text(text)
+    }
+}
+
 // ─── URL ────────────────────────────────────────────────────────────────────────────────────
 
 fn parse(input: &str, base: Option<&str>) -> Result<url::Url, String> {
@@ -198,13 +207,13 @@ fn construct_url(
     }
     let url = parse_url_args(args, context)?.map_err(type_error)?;
     let prototype = fast_prototype_of(new_target, own, "URL", context)?;
-    let object = JsObject::from_proto_and_data_in(
+    let object = crate::native::native_object(
+        context,
         prototype,
         UrlData {
             url: RefCell::new(url),
             params: HeapRefCell::new(None),
         },
-        context.heap_mut(),
     );
     Ok(object.into())
 }
@@ -249,7 +258,7 @@ fn change_url(this: &JsValue, sync_query: bool, f: impl FnOnce(&mut url::Url)) -
 }
 
 fn get_href(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    with_url(this, |u| js_text(u.as_str()))
+    with_url(this, |u| js_ascii_or_text(u.as_str()))
 }
 
 fn set_href(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
@@ -260,7 +269,9 @@ fn set_href(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
 }
 
 fn get_origin(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    with_url(this, |u| js_text(&u.origin().ascii_serialization()))
+    with_url(this, |u| {
+        js_ascii_or_text(&u.origin().ascii_serialization())
+    })
 }
 
 fn get_protocol(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
@@ -365,7 +376,7 @@ fn set_host(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
 
 fn get_hostname(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     with_url(this, |u| match u.host_str() {
-        Some(h) if !h.is_empty() => js_text(h),
+        Some(h) if !h.is_empty() => js_ascii_or_text(h),
         _ => js_string!("").into(),
     })
 }
@@ -398,7 +409,7 @@ fn set_port(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
 }
 
 fn get_pathname(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    with_url(this, |u| js_text(u.path()))
+    with_url(this, |u| js_ascii_or_text(u.path()))
 }
 
 fn set_pathname(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
@@ -486,13 +497,13 @@ fn search_params(
         let u = data.url.borrow();
         u.query().map_or_else(Vec::new, parse_query_pairs)
     };
-    let params = JsObject::from_proto_and_data_in(
+    let params = crate::native::native_object(
+        context,
         params_proto.to_js_object(),
         ParamsData {
             pairs: RefCell::new(pairs),
             owner: HeapRefCell::new(Some(HeapObj::from_js_object(object.clone()))),
         },
-        context.heap_mut(),
     );
     if let Some(data) = object.downcast_mut::<UrlData>() {
         *data.params.borrow_mut() = Some(HeapObj::from_js_object(params.clone()));
@@ -515,13 +526,13 @@ fn url_parse(
     let Ok(url) = parse_url_args(args, cx)? else {
         return Ok(JsValue::null());
     };
-    let object = JsObject::from_proto_and_data_in(
+    let object = crate::native::native_object(
+        cx,
         url_proto.to_js_object(),
         UrlData {
             url: RefCell::new(url),
             params: HeapRefCell::new(None),
         },
-        cx.heap_mut(),
     );
     Ok(object.into())
 }
@@ -671,13 +682,13 @@ fn construct_params(
         }
     }
     let prototype = fast_prototype_of(new_target, own, "URLSearchParams", context)?;
-    Ok(JsObject::from_proto_and_data_in(
+    Ok(crate::native::native_object(
+        context,
         prototype,
         ParamsData {
             pairs: RefCell::new(pairs),
             owner: HeapRefCell::new(None),
         },
-        context.heap_mut(),
     )
     .into())
 }
@@ -956,7 +967,7 @@ fn install_cached_global_class(
     construct: fn(&JsValue, &[JsValue], &ClassProto, &mut Context) -> JsResult<JsValue>,
     list: &[(&str, usize, NativeFunctionPointer)],
 ) -> JsResult<(JsObject, JsObject)> {
-    let prototype = object(context);
+    let prototype = crate::native::prototype_object(context, None);
     let own = ClassProto {
         class: HeapRefCell::new(None),
         proto: HeapObj::from_js_object(prototype.clone()),

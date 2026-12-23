@@ -186,6 +186,11 @@ pub struct Context {
     #[cfg(feature = "jit")]
     perm_string_cache: rustc_hash::FxHashMap<JsString, boa_heap::RawValue>,
 
+    /// Reverse map from immortal `PermSpace` `StringCell` raw bits (`len >= 2`) back to the
+    /// original [`JsString`] so T2->Native calls clone by RC bump instead of `malloc`+`memcpy`.
+    #[cfg(feature = "jit")]
+    perm_string_by_raw: rustc_hash::FxHashMap<u64, JsString>,
+
     /// Lazily initialized 256-entry table of immortal `PermSpace` 1-byte Latin-1 `StringCell`s
     /// (`HEAP_STRING_TAG`) shared between `StoreLiteral` and T1/T2 `str[i]` so single-character
     /// comparisons (`c === 'M'`, `switch (c)`) hit single-instruction pointer equality.
@@ -328,7 +333,18 @@ impl Context {
             crate::object::string_cell::alloc_perm_latin1_string_cell_in(bytes, &mut self.heap);
         let raw = cell.to_heap_string_raw_value()?;
         self.perm_string_cache.insert(s.clone(), raw);
+        self.perm_string_by_raw.insert(raw.to_bits(), s.clone());
         Some(raw)
+    }
+
+    /// Looks up the cached [`JsString`] for an immortal `PermSpace` `StringCell` raw value
+    /// (`len >= 2`), avoiding heap allocation when crossing the T2 -> Native boundary.
+    #[cfg(feature = "jit")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn lookup_perm_string_raw(&self, bits: u64) -> Option<JsString> {
+        self.perm_string_by_raw.get(&bits).cloned()
     }
 
     /// Evaluates the given source by compiling down to bytecode, then interpreting the
@@ -1685,6 +1701,8 @@ impl ContextBuilder {
             private_elements: boa_heap::HeapWeakMap::new(),
             #[cfg(feature = "jit")]
             perm_string_cache: rustc_hash::FxHashMap::default(),
+            #[cfg(feature = "jit")]
+            perm_string_by_raw: rustc_hash::FxHashMap::default(),
             #[cfg(feature = "jit")]
             perm_latin1_chars: None,
             heap,

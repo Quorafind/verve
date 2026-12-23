@@ -97,6 +97,11 @@ pub(crate) enum MonoIc {
         slot_index: u32,
         in_object: bool,
     },
+    ProtoGetter {
+        shape: CellPtr,
+        validity: CellPtr,
+        getter: CellPtr,
+    },
     OwnFixedStore {
         shape: CellPtr,
         slot_index: u32,
@@ -121,6 +126,7 @@ impl MonoIc {
             Self::OwnFixedLoad { shape, .. }
             | Self::OwnDynamicLoad { shape, .. }
             | Self::ProtoLoad { shape, .. }
+            | Self::ProtoGetter { shape, .. }
             | Self::OwnFixedStore { shape, .. }
             | Self::OwnDynamicStore { shape, .. } => Some(shape),
             _ => None,
@@ -1660,6 +1666,22 @@ fn classify_stub(stub: &CacheIrStub) -> MonoIc {
                 holder,
                 slot_index,
                 in_object,
+            },
+            _ => MonoIc::Unsupported,
+        },
+        FastStub::ProtoGetter {
+            shape_field,
+            validity_field,
+            getter_field,
+        } => match (
+            cell_at(shape_field),
+            cell_at(validity_field),
+            cell_at(getter_field),
+        ) {
+            (Some(shape), Some(validity), Some(getter)) => MonoIc::ProtoGetter {
+                shape,
+                validity,
+                getter,
             },
             _ => MonoIc::Unsupported,
         },
