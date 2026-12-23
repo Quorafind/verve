@@ -42,6 +42,7 @@ pub struct FastBuiltinFns {
     pub string_ends_with: Option<NativeFunctionPointer>,
     pub string_slice: Option<NativeFunctionPointer>,
     pub regexp_exec: Option<NativeFunctionPointer>,
+    pub regexp_test: Option<NativeFunctionPointer>,
 }
 
 impl fmt::Debug for FastBuiltinFns {
@@ -244,6 +245,7 @@ pub const fn noop_hooks() -> BuiltinsHooks {
             string_ends_with: None,
             string_slice: None,
             regexp_exec: None,
+            regexp_test: None,
         },
     }
 }

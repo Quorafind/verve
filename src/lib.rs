@@ -357,6 +357,12 @@ struct Shared {
     events_fast_ic: RefCell<events::EventEmitterFastIc>,
     /// Cached `fs.Stats.prototype` to avoid repeated `node_module("fs")` lookups on `statSync`.
     fs_stats_proto: RefCell<Option<JsObject>>,
+    /// Cached `URL` and `URLSearchParams` constructors & prototypes so their constructors,
+    /// `URL.parse`, and `URL.prototype.searchParams` stay plain `NativeFunctionPointer`s.
+    url_class: RefCell<Option<JsObject>>,
+    url_proto: RefCell<Option<JsObject>>,
+    url_params_class: RefCell<Option<JsObject>>,
+    url_params_proto: RefCell<Option<JsObject>>,
 }
 
 /// The runtime: one JavaScript realm, its module loader, its timers and its console.
@@ -603,6 +609,10 @@ impl Runtime {
             stream_pass_through_ic: RefCell::default(),
             events_fast_ic: RefCell::default(),
             fs_stats_proto: RefCell::default(),
+            url_class: RefCell::default(),
+            url_proto: RefCell::default(),
+            url_params_class: RefCell::default(),
+            url_params_proto: RefCell::default(),
         }));
         let t_globals = trace_init.then(web_time::Instant::now);
         globals::install(&mut context).expect("the globals install");

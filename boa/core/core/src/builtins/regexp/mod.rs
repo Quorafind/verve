@@ -500,6 +500,64 @@ impl RegExp {
         }
     }
 
+    /// Zero-copy `HeapString`-aware boolean R2 JIT probe for `RegExp.prototype.exec` (discarded
+    /// result) and `RegExp.prototype.test(str)` (caller verifies `ProtectorKind::RegExpExec`).
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn try_exec_bool_raw_fast(
+        rx_cell: CellPtr,
+        input_raw: boa_heap::RawValue,
+        context: &mut Context,
+    ) -> Option<bool> {
+        let template_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+        if cell_shape_ptr(rx_cell) != template_shape {
+            return None;
+        }
+        let slots = SlotArray::from_raw_value(cell_header(rx_cell).slots.get())?;
+        let last_index = slots.get_raw(0).as_i32()?.max(0) as usize;
+        let rx_ref = cell_try_downcast_ref::<Self>(rx_cell)?;
+        let flags = rx_ref.flags;
+        let global = flags.contains(RegExpFlags::GLOBAL);
+        let sticky = flags.contains(RegExpFlags::STICKY);
+        let start = if global || sticky { last_index } else { 0 };
+
+        // SAFETY: No GC runs while probing the live string input with `find_range_fast_str`.
+        let outcome = unsafe {
+            crate::object::string_cell::with_raw_js_str(input_raw, |s| {
+                if start > s.len() {
+                    matcher::FastMatchRange::NoMatch
+                } else {
+                    rx_ref
+                        .matcher
+                        .find_range_fast_str(s, start, &mut context.vm.regex_bt_stack)
+                }
+            })?
+        };
+        drop(rx_ref);
+
+        match outcome {
+            matcher::FastMatchRange::Matched(_, end) => {
+                if global || sticky {
+                    if let Ok(end_i32) = i32::try_from(end) {
+                        slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(end_i32));
+                    } else {
+                        slots.set(0, TracedValue::from_js_value(JsValue::new(end)));
+                    }
+                }
+                Some(true)
+            }
+            matcher::FastMatchRange::NoMatch => {
+                if global || sticky {
+                    slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
+                }
+                Some(false)
+            }
+            matcher::FastMatchRange::Fallback => None,
+        }
+    }
+
     /// Zero-allocation, zero-`RawGlobalSlot`, `HeapString`-aware R2 JIT probe for
     /// `RegExp.prototype.exec(str)` invoked from T2 (`try_direct_regexp_exec_fast`).
     ///
@@ -579,6 +637,45 @@ impl RegExp {
                 }
                 FastExecRawMatch::NoMatch
             }
+        }
+    }
+
+    /// Zero-safepoint TLAB batch-bump match array allocation for Latin-1 `HeapString` or flat
+    /// `JsString` inputs. Returns `None` when the TLAB cannot fit the batch or input is UTF-16,
+    /// leaving `bump` untouched so the caller can fall back to [`Self::build_match_cell_from_raw`].
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn try_bump_match_cell_from_raw(
+        input_raw: boa_heap::RawValue,
+        start: usize,
+        end: usize,
+        caps: &[Option<(usize, usize)>],
+        context: &Context,
+        bump: &mut boa_jit_abi::Bump,
+    ) -> Option<CellPtr> {
+        let match_shape = context
+            .intrinsics()
+            .templates()
+            .regexp_match_array()
+            .shape()
+            .cell_ptr();
+        // SAFETY: No GC runs during pure TLAB bump allocation; `input_raw` stays live and immobile.
+        unsafe {
+            crate::object::string_cell::with_raw_js_str(input_raw, |s| {
+                let bytes = s.as_latin1()?;
+                crate::object::shape::shared_shape::template::ObjectTemplate::try_bump_regexp_match_cell_latin1(
+                    match_shape,
+                    input_raw,
+                    bytes,
+                    start,
+                    end,
+                    caps,
+                    bump,
+                )
+            })
+            .flatten()
         }
     }
 

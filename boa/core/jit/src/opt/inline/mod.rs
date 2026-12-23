@@ -23,7 +23,7 @@ use rustc_hash::FxHashMap;
 use crate::opt::graph::{BuildFailure, DecodedInst, GraphCtx, InlineFrame, LoweringFrame};
 use crate::opt::snapshot::OptSnapshot;
 
-pub(in crate::opt) use snap_callee::snapshot_inline_callee;
+pub(in crate::opt) use snap_callee::{snapshot_inline_callee, snapshot_inline_callee_sfi};
 pub(in crate::opt) use snap_ctor::snapshot_inline_ctor;
 
 /// Maximum nested inlining depth for general callees.
@@ -153,6 +153,7 @@ const CALLEE_FLAG_HAS_LOOP: u8 = 1 << 2;
 const CALLEE_FLAG_SMALL_LEAF: u8 = 1 << 3;
 const CALLEE_FLAG_WARM_DEOPT: u8 = 1 << 4;
 const CALLEE_FLAG_MULTI_LOOP: u8 = 1 << 5;
+const CALLEE_FLAG_DYNAMIC_TOP_ENV: u8 = 1 << 6;
 
 /// Zero-GC snapshot of a verified ordinary JS callee eligible for T2 multi-frame inlining.
 pub(super) struct InlineCallee {
@@ -162,6 +163,9 @@ pub(super) struct InlineCallee {
     pub(super) invocation_count: u32,
     flags: u8,
     pub(super) env_cell: Option<CellPtr>,
+    /// Example closure `ShapeCell` and `SharedFunctionInfo` for `MONOMORPHIC_SFI` multi-closure
+    /// inlining (`None` for single-closure `MONOMORPHIC_FN` callees).
+    pub(super) sfi_guard: Option<(CellPtr, CellPtr)>,
     pub(super) decoded: Vec<DecodedInst>,
     pub(super) all_leaders: Vec<u32>,
     pub(super) reachable: Vec<u32>,
@@ -193,6 +197,10 @@ impl InlineCallee {
     #[inline]
     const fn warm_for_cold_deopt(&self) -> bool {
         (self.flags & CALLEE_FLAG_WARM_DEOPT) != 0
+    }
+    #[inline]
+    const fn dynamic_top_env(&self) -> bool {
+        (self.flags & CALLEE_FLAG_DYNAMIC_TOP_ENV) != 0
     }
 }
 
@@ -250,26 +258,30 @@ impl GraphCtx {
         self.b.inst_count() < limit
     }
 
+    fn emit_inline_env_val_guard(&mut self, ev: ValueId, fs: FsId) -> ValueId {
+        #[allow(clippy::cast_possible_truncation)]
+        let flags = self.b.emit_val(
+            Op::LoadField(
+                ev,
+                FieldKind::Context,
+                CONTEXT_FLAGS_OFFSET as u32,
+                Repr::Int32,
+            ),
+            None,
+        );
+        let mask = self.c_i32(CONTEXT_FLAG_POISONED.cast_signed());
+        let masked = self.b.emit_val(Op::BitOpI32(BitOp::And, flags, mask), None);
+        let zero = self.c_i32(0);
+        let clean = self.b.emit_val(Op::CmpI32(IntCmp::Eq, masked, zero), None);
+        self.emit_deopt_if_false(clean, fs, DeoptReason::Invalidated);
+        ev
+    }
+
     fn emit_inline_env_guard(&mut self, env_cell: Option<CellPtr>, fs: FsId) -> ValueId {
         if let Some(cell) = env_cell {
             let eref = self.consts.intern(cell);
             let ev = self.c_val(ConstVal::Heap(eref));
-            #[allow(clippy::cast_possible_truncation)]
-            let flags = self.b.emit_val(
-                Op::LoadField(
-                    ev,
-                    FieldKind::Context,
-                    CONTEXT_FLAGS_OFFSET as u32,
-                    Repr::Int32,
-                ),
-                None,
-            );
-            let mask = self.c_i32(CONTEXT_FLAG_POISONED.cast_signed());
-            let masked = self.b.emit_val(Op::BitOpI32(BitOp::And, flags, mask), None);
-            let zero = self.c_i32(0);
-            let clean = self.b.emit_val(Op::CmpI32(IntCmp::Eq, masked, zero), None);
-            self.emit_deopt_if_false(clean, fs, DeoptReason::Invalidated);
-            ev
+            self.emit_inline_env_val_guard(ev, fs)
         } else {
             self.c_val(ConstVal::Undefined)
         }

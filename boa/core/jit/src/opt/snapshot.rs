@@ -30,7 +30,10 @@ use boa_core::vm::cache_ir::{CacheIrStub, FastStub, IcKind};
 use boa_core::vm::feedback::FeedbackVector;
 use boa_core::vm::{CodeBlock, Constant};
 
-use super::inline::{CtorSnap, InlineCallee, snapshot_inline_callee, snapshot_inline_ctor};
+use super::inline::{
+    CtorSnap, InlineCallee, snapshot_inline_callee, snapshot_inline_callee_sfi,
+    snapshot_inline_ctor,
+};
 
 /// Parameter index reserved in `args_buf` for the single captured `ContextCell` pointer.
 pub(crate) const ENV_PARAM_IDX: u16 = 14;
@@ -113,7 +116,10 @@ pub(crate) enum MonoIc {
     ArrayLength,
     StringLength,
     StringChar,
-    TypedArrayLength(MirTypedKind),
+    TypedArrayLength {
+        kind: MirTypedKind,
+        subclass: Option<(CellPtr, CellPtr)>,
+    },
     DenseElementLoad,
     DenseElementStore,
     TypedElementLoad(MirTypedKind),
@@ -129,6 +135,10 @@ impl MonoIc {
             | Self::ProtoGetter { shape, .. }
             | Self::OwnFixedStore { shape, .. }
             | Self::OwnDynamicStore { shape, .. } => Some(shape),
+            Self::TypedArrayLength {
+                subclass: Some((shape, _)),
+                ..
+            } => Some(shape),
             _ => None,
         }
     }
@@ -260,10 +270,14 @@ pub(crate) struct OptSnapshot {
     pub(crate) array_pop_fn: Option<CellPtr>,
     pub(crate) array_is_array_fn: Option<CellPtr>,
     pub(crate) regexp_exec_fn: Option<CellPtr>,
+    pub(crate) regexp_test_fn: Option<CellPtr>,
     pub(crate) parse_float_fn: Option<CellPtr>,
     pub(crate) number_fn: Option<CellPtr>,
     pub(crate) is_nan_fn: Option<CellPtr>,
     pub(crate) string_char_code_at_fn: Option<CellPtr>,
+    pub(crate) string_starts_with_fn: Option<CellPtr>,
+    pub(crate) string_ends_with_fn: Option<CellPtr>,
+    pub(crate) string_slice_fn: Option<CellPtr>,
     pub(crate) map_ctor_fn: Option<CellPtr>,
     pub(crate) map_default_shape: Option<CellPtr>,
     pub(crate) set_ctor_fn: Option<CellPtr>,
@@ -297,6 +311,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) ic_names: Vec<JsString>,
     pub(crate) super_meta: Option<SuperMeta>,
     pub(crate) inline_callees: FxHashMap<usize, InlineCallee>,
+    pub(crate) sfi_inline_callees: FxHashMap<usize, InlineCallee>,
     pub(crate) inline_ctors: FxHashMap<usize, CtorSnap>,
 }
 
@@ -393,7 +408,7 @@ impl OptSnapshot {
                 *slot_opt = None;
             }
         }
-        let inline_callees = snapshot_inline_callees(
+        let (inline_callees, sfi_inline_callees) = snapshot_inline_callees(
             context,
             &call_entries,
             &ic_entries,
@@ -437,6 +452,9 @@ impl OptSnapshot {
         let regexp_exec_fn = fast_fns
             .regexp_exec
             .and_then(|fp| snapshot_builtin_method(&regexp_proto_obj, "exec", fp));
+        let regexp_test_fn = fast_fns
+            .regexp_test
+            .and_then(|fp| snapshot_builtin_method(&regexp_proto_obj, "test", fp));
         let parse_float_fn = Some(
             boa_core::object::JsObject::from(context.intrinsics().objects().parse_float())
                 .cell_ptr(),
@@ -455,6 +473,15 @@ impl OptSnapshot {
         let string_char_code_at_fn = fast_fns
             .string_char_code_at
             .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "charCodeAt", fp));
+        let string_starts_with_fn = fast_fns
+            .string_starts_with
+            .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "startsWith", fp));
+        let string_ends_with_fn = fast_fns
+            .string_ends_with
+            .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "endsWith", fp));
+        let string_slice_fn = fast_fns
+            .string_slice
+            .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "slice", fp));
         let map_get_fn = fast_fns
             .map_get
             .and_then(|fp| snapshot_builtin_method(&map_proto_obj, "get", fp));
@@ -543,10 +570,14 @@ impl OptSnapshot {
             array_pop_fn,
             array_is_array_fn,
             regexp_exec_fn,
+            regexp_test_fn,
             parse_float_fn,
             number_fn,
             is_nan_fn,
             string_char_code_at_fn,
+            string_starts_with_fn,
+            string_ends_with_fn,
+            string_slice_fn,
             map_ctor_fn,
             map_default_shape,
             set_ctor_fn,
@@ -575,6 +606,7 @@ impl OptSnapshot {
             ic_names,
             super_meta,
             inline_callees,
+            sfi_inline_callees,
             inline_ctors,
         }
     }
@@ -939,8 +971,12 @@ fn snapshot_inline_callees(
     global_object: CellPtr,
     depth: u8,
     warm_for_cold_deopt: bool,
-) -> FxHashMap<usize, InlineCallee> {
+) -> (
+    FxHashMap<usize, InlineCallee>,
+    FxHashMap<usize, InlineCallee>,
+) {
     let mut map = FxHashMap::default();
+    let mut sfi_map = FxHashMap::default();
     let mut try_add = |context: &mut Context, target: CellPtr| {
         if self_fn == Some(target) || map.contains_key(&target.addr()) {
             return;
@@ -958,11 +994,25 @@ fn snapshot_inline_callees(
             }
         }
     }
+    let self_sfi = self_fn.and_then(boa_core::object::cell::cell_function_sfi);
     for &(cstate, ctarget) in call_entries {
         if cstate == call_state::MONOMORPHIC_FN
             && let Some(target) = ctarget
         {
             try_add(context, target);
+        } else if cstate == call_state::MONOMORPHIC_SFI
+            && let Some(example) = ctarget
+            && !sfi_map.contains_key(&example.addr())
+            && boa_core::object::cell::cell_function_sfi(example) != self_sfi
+            && let Some(callee) = snapshot_inline_callee_sfi(
+                context,
+                example,
+                global_object,
+                depth,
+                warm_for_cold_deopt,
+            )
+        {
+            sfi_map.insert(example.addr(), callee);
         }
     }
     for plan in ic_entries {
@@ -994,7 +1044,7 @@ fn snapshot_inline_callees(
             IcPlan::Mono(_) => {}
         }
     }
-    map
+    (map, sfi_map)
 }
 
 fn snapshot_inline_ctors(
@@ -1702,6 +1752,20 @@ fn classify_stub(stub: &CacheIrStub) -> MonoIc {
         FastStub::ArrayLength => MonoIc::ArrayLength,
         FastStub::StringLength => MonoIc::StringLength,
         FastStub::StringChar => MonoIc::StringChar,
+        FastStub::TypedArrayLengthSub {
+            shape_field,
+            validity_field,
+        } => match (
+            decode_typed_kind(stub.typed_kind),
+            cell_at(shape_field),
+            cell_at(validity_field),
+        ) {
+            (Some(kind), Some(shape), Some(validity)) => MonoIc::TypedArrayLength {
+                kind,
+                subclass: Some((shape, validity)),
+            },
+            _ => MonoIc::Unsupported,
+        },
         FastStub::DenseElementLoad => MonoIc::DenseElementLoad,
         FastStub::DenseElementStore => MonoIc::DenseElementStore,
         FastStub::TypedElementLoad | FastStub::TypedElementStore | FastStub::None => {
@@ -1715,7 +1779,10 @@ fn classify_typed_stub(stub: &CacheIrStub) -> MonoIc {
         return MonoIc::Unsupported;
     };
     match stub.kind {
-        IcKind::GetNamed => MonoIc::TypedArrayLength(kind),
+        IcKind::GetNamed => MonoIc::TypedArrayLength {
+            kind,
+            subclass: None,
+        },
         IcKind::GetKeyed => MonoIc::TypedElementLoad(kind),
         IcKind::SetKeyed => MonoIc::TypedElementStore(kind),
         _ => MonoIc::Unsupported,

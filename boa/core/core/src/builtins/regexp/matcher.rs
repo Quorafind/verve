@@ -222,6 +222,19 @@ impl CompiledMatcher {
         pos: usize,
         bt_buf: &mut Vec<u64>,
     ) -> FastMatchRange {
+        self.find_range_fast_str(input.as_str(), pos, bt_buf)
+    }
+
+    /// Borrowed-slice variant of [`Self::find_range_fast`] allowing zero-copy scanning of young
+    /// `HeapString` cells without allocating an out-of-line [`JsString`].
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(super) fn find_range_fast_str(
+        &self,
+        input: boa_string::JsStr<'_>,
+        pos: usize,
+        bt_buf: &mut Vec<u64>,
+    ) -> FastMatchRange {
         let Self::Fast(fast) = self else {
             return FastMatchRange::Fallback;
         };
@@ -231,7 +244,7 @@ impl CompiledMatcher {
         let Some(jit) = get_or_compile_jit(fast) else {
             return FastMatchRange::Fallback;
         };
-        let res = match input.as_str().variant() {
+        let res = match input.variant() {
             JsStrVariant::Latin1(bytes) => {
                 jit.find_range_latin1_with_bt(bytes, pos, DEFAULT_MAX_STEPS, bt_buf)
             }

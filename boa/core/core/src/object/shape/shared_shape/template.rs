@@ -401,6 +401,190 @@ impl ObjectTemplate {
             heap,
         )
     }
+
+    /// Zero-safepoint TLAB batch bump constructor for a Latin-1 `RegExp` match array.
+    ///
+    /// Pre-computes the exact aligned byte budget for `m[0]`, all participating Latin-1 capture
+    /// substrings (`<= MAX_HEAP_STRING_BYTES`), the dense `ElementsCell`, the 3-slot
+    /// `SlotArrayCell` (`[index, input, undefined]`), and the 40-byte `ArrayObjectCell`.
+    /// When the active `Bump` window can fit the entire batch, allocates and initializes every cell
+    /// sequentially without touching `Heap`, `TempRoot`, `should_collect`, or TLAB sync/refresh.
+    /// Returns `None` without modifying `bump` when the batch does not fit or any substring exceeds
+    /// `MAX_HEAP_STRING_BYTES`.
+    #[cfg(feature = "jit")]
+    #[must_use]
+    pub fn try_bump_regexp_match_cell_latin1(
+        match_shape: CellPtr,
+        input_raw: boa_heap::RawValue,
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        caps: &[Option<(usize, usize)>],
+        bump: &mut boa_jit_abi::Bump,
+    ) -> Option<CellPtr> {
+        use core::cell::Cell;
+        use core::mem::size_of;
+        use core::ptr;
+
+        use boa_heap::{
+            CELL_ALIGN, CellHeader, RawValue, ValueTag, align_up, register_cell_finalizer,
+        };
+        use boa_jit_abi::{
+            ARRAY_FLAGS_OFFSET, ARRAY_LENGTH_OFFSET, ELEMENTS_CAPACITY_OFFSET,
+            ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET, SLOT_ARRAY_CAPACITY_OFFSET,
+            SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET, STRING_CELL_DATA_OFFSET,
+        };
+        use boa_string::StaticJsStrings;
+
+        use crate::object::cell::{ARRAY_LENGTH_WRITABLE, ArrayObjectCell};
+        use crate::object::elements::elements_shape_word;
+        use crate::object::header::ObjectHeader;
+        use crate::object::slots::slot_array_shape_word;
+        use crate::object::string_cell::{
+            MAX_HEAP_STRING_BYTES, try_bump_alloc_latin1_string_cell,
+        };
+
+        if bump.cursor == 0 || caps.len() > 16 {
+            return None;
+        }
+        let len = caps.len() + 1;
+        let elems_bytes = ELEMENTS_DATA_OFFSET + len * size_of::<TracedValue>();
+        let slots_bytes = SLOT_ARRAY_DATA_OFFSET + 3 * size_of::<TracedValue>();
+        let array_bytes = size_of::<ArrayObjectCell>();
+        let mut total_bytes = elems_bytes + slots_bytes + array_bytes;
+
+        let sub_alloc_size = |s: usize, e: usize| -> Option<usize> {
+            let n = e - s;
+            if n <= 1 {
+                Some(0)
+            } else if n <= MAX_HEAP_STRING_BYTES {
+                Some(align_up(STRING_CELL_DATA_OFFSET + n, CELL_ALIGN))
+            } else {
+                None
+            }
+        };
+        total_bytes += sub_alloc_size(start, end)?;
+        for &(cs, ce) in caps.iter().flatten() {
+            total_bytes += sub_alloc_size(cs, ce)?;
+        }
+        let needed_end = bump.cursor.checked_add(total_bytes)?;
+        if needed_end > bump.limit {
+            return None;
+        }
+        let orig_cursor = bump.cursor;
+
+        // 1. Allocate `m[0]` and participating capture substrings directly from `bump`.
+        let mut elem_raws = [RawValue::UNDEFINED; 17];
+        let bump_sub = |s: usize, e: usize, bump: &mut boa_jit_abi::Bump| -> Option<RawValue> {
+            let n = e - s;
+            if n == 0 {
+                return Some(crate::value::inner::pack_string_leaf(
+                    StaticJsStrings::EMPTY_STRING,
+                ));
+            }
+            if n == 1 {
+                return Some(crate::value::inner::pack_string_leaf(
+                    StaticJsStrings::latin1_char(bytes[s]),
+                ));
+            }
+            try_bump_alloc_latin1_string_cell(bump, n, |dst| {
+                dst.copy_from_slice(&bytes[s..e]);
+            })
+        };
+        elem_raws[0] = bump_sub(start, end, bump)?;
+        for (i, cap) in caps.iter().copied().enumerate() {
+            if let Some((cs, ce)) = cap {
+                elem_raws[i + 1] = bump_sub(cs, ce, bump)?;
+            }
+        }
+
+        // 2. Bump-allocate and initialize `ElementsCell` (all entries are HeapString/Static/Undef).
+        let elems_addr = bump.cursor;
+        bump.cursor = elems_addr + elems_bytes;
+        let elems_base = ptr::with_exposed_provenance_mut::<u8>(elems_addr);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_ptr_alignment)]
+        // SAFETY: `[elems_addr, elems_addr + elems_bytes)` is freshly reserved 8B-aligned nursery
+        // memory pre-validated against `bump.limit`; all element raw values hold no external RC.
+        unsafe {
+            elems_base.cast::<u64>().write(elements_shape_word());
+            elems_base
+                .add(ELEMENTS_CAPACITY_OFFSET)
+                .cast::<u32>()
+                .write(len as u32);
+            elems_base
+                .add(ELEMENTS_FLAGS_OFFSET)
+                .cast::<Cell<u32>>()
+                .write(Cell::new(0));
+            let dst = elems_base.add(ELEMENTS_DATA_OFFSET).cast::<RawValue>();
+            for (i, &raw) in elem_raws.iter().take(len).enumerate() {
+                dst.add(i).write(raw);
+            }
+        }
+        let elems_raw = CellPtr::from_addr(elems_addr)?.to_raw_value()?;
+
+        // 3. Bump-allocate and initialize 3-slot `SlotArrayCell`: `[index, input, undefined]`.
+        let slots_addr = bump.cursor;
+        bump.cursor = slots_addr + slots_bytes;
+        let slots_base = ptr::with_exposed_provenance_mut::<u8>(slots_addr);
+        let slots_cell = CellPtr::from_addr(slots_addr)?;
+        let index_val = i32::try_from(start).map_or_else(
+            |_| TracedValue::from_js_value(JsValue::from(start)),
+            TracedValue::from_i32,
+        );
+        let (input_val, need_slots_fin) = if input_raw.tag() == ValueTag::HeapString {
+            (TracedValue::clone_from_raw(input_raw), false)
+        } else {
+            let tv = TracedValue::clone_from_raw(input_raw);
+            let fin = tv.needs_rc_finalizer();
+            (tv, fin)
+        };
+        #[allow(clippy::cast_ptr_alignment)]
+        // SAFETY: `[slots_addr, slots_addr + slots_bytes)` is freshly reserved 8B-aligned nursery
+        // memory; finalizer is registered below whenever `input_val` carries an external RC leaf.
+        unsafe {
+            slots_base.cast::<u64>().write(slot_array_shape_word());
+            slots_base
+                .add(SLOT_ARRAY_CAPACITY_OFFSET)
+                .cast::<u32>()
+                .write(3u32);
+            slots_base
+                .add(SLOT_ARRAY_USED_OFFSET)
+                .cast::<Cell<u32>>()
+                .write(Cell::new(3u32));
+            let data = slots_base.add(SLOT_ARRAY_DATA_OFFSET).cast::<TracedValue>();
+            data.add(0).write(index_val);
+            data.add(1).write(input_val);
+            data.add(2).write(TracedValue::undefined());
+        }
+        if need_slots_fin {
+            register_cell_finalizer(slots_cell);
+        }
+        let slots_raw = slots_cell.to_raw_value()?;
+
+        // 4. Bump-allocate and initialize 40B `ArrayObjectCell`.
+        let arr_addr = bump.cursor;
+        bump.cursor = arr_addr + array_bytes;
+        debug_assert_eq!(bump.cursor - orig_cursor, total_bytes);
+        let arr_base = ptr::with_exposed_provenance_mut::<u8>(arr_addr);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_ptr_alignment)]
+        // SAFETY: `[arr_addr, arr_addr + array_bytes)` is freshly reserved 8B-aligned nursery
+        // memory; `match_shape` is a live shared `ShapeCell` and `slots_raw`/`elems_raw` are valid.
+        unsafe {
+            arr_base
+                .cast::<CellHeader>()
+                .write(CellHeader::from_heap_shape(match_shape));
+            ObjectHeader::init_fields_raw(arr_base, slots_raw, elems_raw, ObjectFlags::EMPTY);
+            arr_base
+                .add(ARRAY_LENGTH_OFFSET)
+                .cast::<Cell<u32>>()
+                .write(Cell::new(len as u32));
+            arr_base
+                .add(ARRAY_FLAGS_OFFSET)
+                .cast::<Cell<u32>>()
+                .write(Cell::new(ARRAY_LENGTH_WRITABLE));
+        }
+        CellPtr::from_addr(arr_addr)
+    }
 }
 
 enum PackedSlot {

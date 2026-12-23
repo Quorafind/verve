@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use boa_heap::CellPtr;
+use boa_jit_abi::{FUNCTION_CONTEXT_OFFSET, FUNCTION_SFI_OFFSET};
 use boa_mir::{
     BlockId, CallTarget, ConstVal, DeoptReason, FieldKind, FsId, HeapRef, Op, Repr, Terminator,
     TypeSet, ValueId,
@@ -14,6 +15,7 @@ use crate::opt::graph::{
     BuildFailure, GraphCtx, InlineFrame, PendingPolyMethod, PolyMethodEntry, branch_target,
 };
 use crate::opt::runtime::MAX_DEOPT_SLOTS;
+use crate::opt::snapshot::u32_off;
 use boa_core::vm::opcode::RegisterOperand;
 
 use super::{
@@ -93,6 +95,129 @@ impl GraphCtx {
             callee,
             target_cell,
             fref,
+            None,
+            this_val,
+            &raw_args,
+            &raw_arg_tys,
+            call_fs,
+            outer_fs,
+        )?;
+        let Some((ret_val, ret_ty)) = ret_opt else {
+            return Ok(InlineOutcome::Terminated);
+        };
+        self.set_reg(dst, ret_val, ret_ty);
+        Ok(InlineOutcome::Continued)
+    }
+
+    /// Attempts to inline a multi-closure same-SFI (`MONOMORPHIC_SFI`) JS call site by guarding
+    /// the callee's shared function shape and `SharedFunctionInfo` and dynamically loading each
+    /// closure's own top `ContextCell` (`FUNCTION_CONTEXT_OFFSET`) when needed.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::opt) fn try_emit_sfi_inlined_call(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        example_fn: CellPtr,
+        arg_span: (usize, usize),
+        pc_span: (u32, u32),
+        call_fs: FsId,
+    ) -> Result<InlineOutcome, BuildFailure> {
+        let (args_start, argc) = arg_span;
+        let (_pc, next_pc) = pc_span;
+        if self.frame.inline_depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
+            || !self.frame.vstack.is_empty()
+            || self.in_inline_ctor()
+        {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let Some((
+            bc_len,
+            callee_regs,
+            has_loop,
+            multi_loop,
+            is_small_leaf,
+            fn_shape,
+            expected_sfi,
+        )) = self
+            .frame
+            .snap
+            .sfi_inline_callees
+            .get(&example_fn.addr())
+            .and_then(|c| {
+                let (fn_shape, sfi) = c.sfi_guard?;
+                Some((
+                    c.bytecode_len,
+                    c.reg_count,
+                    c.has_loop(),
+                    c.has_multi_loop(),
+                    c.is_small_leaf(),
+                    fn_shape,
+                    sfi,
+                ))
+            })
+        else {
+            return Ok(InlineOutcome::NotInlined);
+        };
+        if self.inline_stack.contains(&expected_sfi.addr())
+            || (!is_small_leaf && self.frame.inline_depth >= MAX_INLINE_DEPTH)
+            || self.skip_loop_callee(has_loop, multi_loop, bc_len)
+            || !self.can_fit_mir_budget(has_loop, bc_len)
+            || !self.can_fit_deopt_slots(callee_regs, argc)
+        {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let cost = if is_small_leaf { bc_len / 2 } else { bc_len };
+        if cost > self.inline_budget {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let Some(outer_fs) = self.after_call_frame_state(next_pc, dst) else {
+            return Ok(InlineOutcome::NotInlined);
+        };
+        let Some(callee) = self
+            .frame
+            .snap
+            .sfi_inline_callees
+            .remove(&example_fn.addr())
+        else {
+            return Ok(InlineOutcome::NotInlined);
+        };
+
+        let callee_val = self.reg_val(func);
+        let this_val = self.reg_val(this_reg);
+        let raw_args: Vec<ValueId> = (0..argc)
+            .map(|i| self.frame.state[args_start + i])
+            .collect();
+        let raw_arg_tys: Vec<TypeSet> = (0..argc)
+            .map(|i| self.frame.state_ty[args_start + i])
+            .collect();
+
+        // Guard same-realm function shape + matching `SharedFunctionInfo` pointer.
+        let shape_ref = self.consts.intern(fn_shape);
+        self.b
+            .emit_void(Op::GuardShape(callee_val, shape_ref), Some(call_fs));
+        let actual_sfi = self.b.emit_val(
+            Op::LoadField(
+                callee_val,
+                FieldKind::Fixed,
+                u32_off(FUNCTION_SFI_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let sfi_ref = self.consts.intern(expected_sfi);
+        let exp_sfi = self.c_val(ConstVal::Heap(sfi_ref));
+        let same_sfi = self
+            .b
+            .emit_val(Op::CmpTaggedIdentity(actual_sfi, exp_sfi), None);
+        self.emit_deopt_if_false(same_sfi, call_fs, DeoptReason::GuardFail);
+
+        let fref = self.consts.intern(example_fn);
+        let ret_opt = self.emit_inlined_callee_body(
+            callee,
+            example_fn,
+            fref,
+            Some(callee_val),
             this_val,
             &raw_args,
             &raw_arg_tys,
@@ -233,6 +358,7 @@ impl GraphCtx {
                 callee,
                 cand,
                 fref,
+                None,
                 this_val,
                 &raw_args,
                 &raw_arg_tys,
@@ -516,6 +642,7 @@ impl GraphCtx {
                 callee,
                 fn_cell,
                 fref,
+                None,
                 this_val,
                 raw_args,
                 raw_arg_tys,
@@ -558,6 +685,7 @@ impl GraphCtx {
         callee: InlineCallee,
         target_cell: CellPtr,
         fref: HeapRef,
+        dynamic_callee: Option<ValueId>,
         this_val: ValueId,
         raw_args: &[ValueId],
         raw_arg_tys: &[TypeSet],
@@ -573,7 +701,23 @@ impl GraphCtx {
         if callee.uses_this() && !callee.strict() {
             self.b.emit_void(Op::GuardObject(this_val), Some(call_fs));
         }
-        let callee_env_val = self.emit_inline_env_guard(callee.env_cell, call_fs);
+        let callee_env_val = if callee.dynamic_top_env()
+            && let Some(dyn_fn) = dynamic_callee
+        {
+            let ev = self.b.emit_val(
+                Op::LoadField(
+                    dyn_fn,
+                    FieldKind::Fixed,
+                    u32_off(FUNCTION_CONTEXT_OFFSET),
+                    Repr::Tagged,
+                ),
+                None,
+            );
+            self.b.emit_void(Op::GuardObject(ev), Some(call_fs));
+            self.emit_inline_env_val_guard(ev, call_fs)
+        } else {
+            self.emit_inline_env_guard(callee.env_cell, call_fs)
+        };
 
         let is_in_place = callee.reachable.len() == 1
             && !callee
@@ -589,11 +733,16 @@ impl GraphCtx {
         let inline_frame = InlineFrame::Call {
             outer_fs,
             fn_href: fref,
+            dynamic_callee,
             raw_args: raw_args.to_vec(),
             is_construct: false,
         };
+        let stack_key = callee
+            .sfi_guard
+            .map_or(target_cell.addr(), |(_, sfi)| sfi.addr());
+        let is_sfi_mode = dynamic_callee.is_some();
 
-        self.inline_stack.push(target_cell.addr());
+        self.inline_stack.push(stack_key);
         if is_in_place {
             let (params, param_tys, init_state) = self.prepare_in_place_args_from_vals(
                 reg_count,
@@ -631,14 +780,22 @@ impl GraphCtx {
             };
             let (callee_snap, callee_live) = self.pop_inline_frame(saved);
             self.inline_stack.pop();
-            self.frame.snap.inline_callees.insert(
-                target_cell.addr(),
-                InlineCallee {
-                    live_in: callee_live,
-                    snap: Box::new(callee_snap),
-                    ..callee
-                },
-            );
+            let restored = InlineCallee {
+                live_in: callee_live,
+                snap: Box::new(callee_snap),
+                ..callee
+            };
+            if is_sfi_mode {
+                self.frame
+                    .snap
+                    .sfi_inline_callees
+                    .insert(target_cell.addr(), restored);
+            } else {
+                self.frame
+                    .snap
+                    .inline_callees
+                    .insert(target_cell.addr(), restored);
+            }
             res?;
             return Ok(ret_opt.map(|v| (v, ret_ty)));
         }
@@ -682,14 +839,22 @@ impl GraphCtx {
         };
         let (callee_snap, callee_live) = self.pop_inline_frame(saved);
         self.inline_stack.pop();
-        self.frame.snap.inline_callees.insert(
-            target_cell.addr(),
-            InlineCallee {
-                live_in: callee_live,
-                snap: Box::new(callee_snap),
-                ..callee
-            },
-        );
+        let restored = InlineCallee {
+            live_in: callee_live,
+            snap: Box::new(callee_snap),
+            ..callee
+        };
+        if is_sfi_mode {
+            self.frame
+                .snap
+                .sfi_inline_callees
+                .insert(target_cell.addr(), restored);
+        } else {
+            self.frame
+                .snap
+                .inline_callees
+                .insert(target_cell.addr(), restored);
+        }
         res?;
         self.b.switch_to_block(ret_bb);
         Ok(Some((ret_val, ret_ty)))

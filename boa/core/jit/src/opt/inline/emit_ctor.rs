@@ -346,6 +346,7 @@ impl GraphCtx {
             self.frame.inline_frame = Some(InlineFrame::Call {
                 outer_fs,
                 fn_href,
+                dynamic_callee: None,
                 raw_args: raw_args.clone(),
                 is_construct: true,
             });

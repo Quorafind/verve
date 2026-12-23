@@ -172,6 +172,10 @@ pub(crate) struct PassThroughFastIc {
     w_slots: [u32; 13],
     r_shape: usize,
     r_slots: [u32; 13],
+    data_events_addr: usize,
+    data_dict_addr: usize,
+    data_dict_version: u32,
+    data_dict_entry: u32,
 }
 
 const W_OBJECT_MODE: usize = 0;
@@ -528,12 +532,48 @@ fn try_pass_through_fast_write(
     }
 
     // 4. Must have at least one `'data'` listener; otherwise slow path buffers into `rstate.buffer`.
+    // Use version-guarded O(1) dictionary entry read cached in `PassThroughFastIc`.
     thread_local! {
         static DATA_KEY: PropertyKey = PropertyKey::String(js_string!("data"));
     }
-    let Some(data_handler) =
-        DATA_KEY.with(|k| crate::events::kept_event_from_events_obj(&events_obj, k))
-    else {
+    let data_handler = if events_obj.is_ordinary() {
+        let ev_addr = events_obj.cell_ptr().addr();
+        let guard = events_obj.borrow();
+        let props = guard.properties();
+        if props.prototype_cell_addr() != 0 {
+            return Ok(None);
+        }
+        let cached = {
+            let ic = shared.stream_pass_through_ic.borrow();
+            (ic.gc_epoch == gc_epoch && ic.data_events_addr == ev_addr).then_some((
+                ic.data_dict_addr,
+                ic.data_dict_version,
+                ic.data_dict_entry,
+            ))
+        };
+        if let Some((daddr, dver, dentry)) = cached
+            && let Some(v) = props.get_dict_entry_fast(daddr, dver, dentry)
+        {
+            v
+        } else if let Some((daddr, dver, dentry, v)) =
+            DATA_KEY.with(|k| props.lookup_dict_data_entry(k))
+        {
+            let mut ic = shared.stream_pass_through_ic.borrow_mut();
+            ic.data_events_addr = ev_addr;
+            ic.data_dict_addr = daddr;
+            ic.data_dict_version = dver;
+            ic.data_dict_entry = dentry;
+            v
+        } else {
+            drop(guard);
+            let Some(v) =
+                DATA_KEY.with(|k| crate::events::kept_event_from_events_obj(&events_obj, k))
+            else {
+                return Ok(None);
+            };
+            v
+        }
+    } else {
         return Ok(None);
     };
     if data_handler.is_undefined() {

@@ -12,17 +12,19 @@ use boa_string::JsString;
 use boa_core::Context;
 use boa_core::builtins::iterable::{Stepper, entry_destructuring_is_unobservable};
 use boa_core::builtins::map::map_iterator::{MapIterator, RawMapStep};
+use boa_core::builtins::regexp::FastExecRawMatch;
 use boa_core::builtins::{Array, RegExp};
 use boa_core::error::JsNativeError;
 use boa_core::heap::TracedValue;
 use boa_core::object::internal_methods::ORDINARY_INTERNAL_METHODS;
-use boa_core::object::string_cell::{raw_strings_equal, raw_to_js_string, with_raw_js_str};
+use boa_core::object::protectors::ProtectorKind;
+use boa_core::object::string_cell::{raw_strings_equal, with_raw_js_str};
 use boa_core::object::{ErasedObjectData, cell_to_js_object};
 
 use super::unpack_exec;
 use crate::opt::runtime::{
     ActiveT2Safepoint, T2BumpRefreshGuard, T2ExecCtx, T2SafepointGuard, is_external_rc_bits,
-    pin_rc_return, sync_jit_bump,
+    pin_rc_return, sync_jit_bump, t2_raw_to_js_value,
 };
 
 /// Safepoint-protected allocation-free `RegExp.prototype.exec` for sites whose result is only
@@ -36,31 +38,17 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_exec_bool(
     let (exec, context) = unsafe { unpack_exec(jcx) };
 
     // Fast path: zero GC, zero `T2SafepointGuard`, zero `sync_jit_bump`, zero `RawGlobalSlot`,
-    // and zero TLS borrow when `rx` is an unmodified template `RegExp` on `boa_regex` R2 JIT and
-    // `arg` is a `JsString`.
+    // zero `HeapString` copy when `rx` is an unmodified template `RegExp` on `boa_regex` R2 JIT.
     let arg_raw = RawValue::from_bits(arg_bits);
     if arg_raw.is_any_string()
         && let Some(rx_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(rx_bits))
+        && let Some(matched) = RegExp::try_exec_bool_raw_fast(rx_cell, arg_raw, context)
     {
-        let matched_opt = if arg_raw.tag() == ValueTag::String
-            && let Some(addr) = arg_raw.as_pointer_addr()
-            && let Some(str_ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-        {
-            // SAFETY: `arg_raw` is a live `STRING_TAG` value kept alive by the caller T2 frame.
-            let input = unsafe { ManuallyDrop::new(JsString::from_raw(str_ptr)) };
-            RegExp::try_exec_bool_cell_fast(rx_cell, &input, context)
-        } else if let Some(owned) = raw_to_js_string(arg_raw) {
-            RegExp::try_exec_bool_cell_fast(rx_cell, &owned, context)
+        return if matched {
+            RawValue::TRUE.to_bits()
         } else {
-            None
+            NULL_BITS
         };
-        if let Some(matched) = matched_opt {
-            return if matched {
-                RawValue::TRUE.to_bits()
-            } else {
-                NULL_BITS
-            };
-        }
     }
 
     let had_bump = exec.bump_start != 0;
@@ -121,6 +109,161 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_exec_bool(
     match matched {
         Ok(true) => RawValue::TRUE.to_bits(),
         Ok(false) => NULL_BITS,
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+    }
+}
+
+/// Safepoint-protected `RegExp.prototype.exec(str)` fast path using zero-safepoint TLAB batch bump
+/// allocation for Latin-1 matches, falling back to `build_match_cell_from_raw` on TLAB miss/UTF-16
+/// and to `RegExpBuiltin::exec` for non-fast receivers/patterns.
+pub(in crate::opt) extern "C" fn rt_t2_regexp_exec(
+    jcx: *mut JitContext,
+    rx_bits: u64,
+    arg_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let arg_raw = RawValue::from_bits(arg_bits);
+    let mut caps = [None; 16];
+    let matched = if arg_raw.is_any_string()
+        && let Some(rx_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(rx_bits))
+    {
+        match RegExp::try_exec_raw_fast_match(rx_cell, arg_raw, context, &mut caps) {
+            FastExecRawMatch::NoMatch => return NULL_BITS,
+            FastExecRawMatch::Matched {
+                start,
+                end,
+                cap_count,
+            } => {
+                if let Some(arr_cell) = RegExp::try_bump_match_cell_from_raw(
+                    arg_raw,
+                    start,
+                    end,
+                    &caps[..cap_count],
+                    context,
+                    &mut exec.jcx.bump,
+                ) {
+                    return arr_cell
+                        .to_raw_value()
+                        .map_or(UNDEFINED_BITS, RawValue::to_bits);
+                }
+                Some((start, end, cap_count))
+            }
+            FastExecRawMatch::Fallback => None,
+        }
+    } else {
+        None
+    };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: rx_bits,
+            this_bits: arg_bits,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    if let Some((start, end, cap_count)) = matched {
+        return RegExp::build_match_cell_from_raw(arg_raw, start, end, &caps[..cap_count], context)
+            .and_then(|c| c.to_raw_value())
+            .map_or(UNDEFINED_BITS, RawValue::to_bits);
+    }
+
+    let Some(fp) = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .regexp_exec
+    else {
+        return UNDEFINED_BITS;
+    };
+    let this_val = t2_raw_to_js_value(context, rx_bits);
+    let arg_val = t2_raw_to_js_value(context, arg_bits);
+    match fp(&this_val, &[arg_val], context) {
+        Ok(val) => {
+            let traced = TracedValue::from_js_value(val);
+            let bits = traced.to_bits();
+            if is_external_rc_bits(bits) {
+                pin_rc_return(exec, context, traced);
+            }
+            bits
+        }
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+    }
+}
+
+/// Safepoint-protected `RegExp.prototype.test(str)` fast path: when `ProtectorKind::RegExpExec` is
+/// intact and `rx` is an unmodified template `RegExp` on R2 JIT, executes zero-allocation range
+/// matching directly over borrowed string bytes without `sync_jit_bump` or `T2SafepointGuard`.
+pub(in crate::opt) extern "C" fn rt_t2_regexp_test(
+    jcx: *mut JitContext,
+    rx_bits: u64,
+    arg_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let arg_raw = RawValue::from_bits(arg_bits);
+    if context.protectors().is_intact(ProtectorKind::RegExpExec)
+        && arg_raw.is_any_string()
+        && let Some(rx_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(rx_bits))
+        && let Some(matched) = RegExp::try_exec_bool_raw_fast(rx_cell, arg_raw, context)
+    {
+        return RawValue::from_bool(matched).to_bits();
+    }
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: rx_bits,
+            this_bits: arg_bits,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+    let Some(fp) = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .regexp_test
+    else {
+        return UNDEFINED_BITS;
+    };
+    let this_val = t2_raw_to_js_value(context, rx_bits);
+    let arg_val = t2_raw_to_js_value(context, arg_bits);
+    match fp(&this_val, &[arg_val], context) {
+        Ok(val) => RawValue::from_bool(val.to_boolean()).to_bits(),
         Err(err) => {
             context.vm.pending_exception = Some(err);
             exec.jcx.pending_exception = 1;

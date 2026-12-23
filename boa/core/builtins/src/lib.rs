@@ -265,6 +265,7 @@ pub extern "Rust" fn __boa_builtins_hooks() -> BuiltinsHooks {
             string_ends_with: Some(string::String::ends_with),
             string_slice: Some(string::String::slice),
             regexp_exec: Some(regexp::RegExpBuiltin::exec),
+            regexp_test: Some(regexp::RegExpBuiltin::test),
         },
     }
 }

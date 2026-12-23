@@ -24,7 +24,7 @@ use boa_core::value::JsValue;
 use super::unpack_exec;
 use crate::opt::runtime::{
     ActiveT2Safepoint, T2BumpRefreshGuard, T2ExecCtx, T2SafepointGuard, is_external_rc_bits,
-    pin_rc_return, sync_jit_bump,
+    pin_rc_return, sync_jit_bump, t2_raw_to_js_value,
 };
 
 #[inline]
@@ -1287,4 +1287,143 @@ fn direct_string_slice(
             })
         };
     })
+}
+
+/// Cold safepoint fallback for dedicated `String.prototype.{startsWith, endsWith, slice}` helpers.
+#[cold]
+fn string_builtin_fallback(
+    exec: &mut T2ExecCtx,
+    context: &mut Context,
+    fp: boa_core::native_function::NativeFunctionPointer,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let args_raw = [arg0_bits, arg1_bits];
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: UNDEFINED_BITS,
+            this_bits,
+            args_ptr: args_raw.as_ptr(),
+            argc: 2,
+        },
+    );
+    let this_val = t2_raw_to_js_value(context, this_bits);
+    let a0 = t2_raw_to_js_value(context, arg0_bits);
+    let a1 = t2_raw_to_js_value(context, arg1_bits);
+    match fp(&this_val, &[a0, a1], context) {
+        Ok(val) => {
+            if let Some(s) = val.as_string()
+                && s.len() <= MAX_HEAP_STRING_BYTES
+                && let JsStrVariant::Latin1(bytes) = s.as_str().variant()
+            {
+                let cell = alloc_latin1_string_cell_in(bytes.len(), &mut context.heap, |dst| {
+                    dst.copy_from_slice(bytes);
+                });
+                if let Some(raw) = cell.to_heap_string_raw_value() {
+                    return raw.to_bits();
+                }
+            }
+            let traced = TracedValue::from_js_value(val);
+            let bits = traced.to_bits();
+            if is_external_rc_bits(bits) {
+                pin_rc_return(exec, context, traced);
+            }
+            bits
+        }
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+    }
+}
+
+/// Dedicated zero-safepoint T2 helper for monomorphic `String.prototype.startsWith(s[, pos])`.
+pub(in crate::opt) extern "C" fn rt_t2_string_starts_with(
+    jcx: *mut JitContext,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let this_raw = RawValue::from_bits(this_bits);
+    let args = [arg0_bits, arg1_bits];
+    if this_raw.is_any_string()
+        && let Some(bits) = direct_string_starts_or_ends_with(this_raw, &args, true)
+    {
+        return bits;
+    }
+    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let Some(fp) = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .string_starts_with
+    else {
+        return UNDEFINED_BITS;
+    };
+    string_builtin_fallback(exec, context, fp, this_bits, arg0_bits, arg1_bits)
+}
+
+/// Dedicated zero-safepoint T2 helper for monomorphic `String.prototype.endsWith(s[, pos])`.
+pub(in crate::opt) extern "C" fn rt_t2_string_ends_with(
+    jcx: *mut JitContext,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let this_raw = RawValue::from_bits(this_bits);
+    let args = [arg0_bits, arg1_bits];
+    if this_raw.is_any_string()
+        && let Some(bits) = direct_string_starts_or_ends_with(this_raw, &args, false)
+    {
+        return bits;
+    }
+    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let Some(fp) = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .string_ends_with
+    else {
+        return UNDEFINED_BITS;
+    };
+    string_builtin_fallback(exec, context, fp, this_bits, arg0_bits, arg1_bits)
+}
+
+/// Dedicated TLAB-backed T2 helper for monomorphic `String.prototype.slice(start[, end])`.
+pub(in crate::opt) extern "C" fn rt_t2_string_slice(
+    jcx: *mut JitContext,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let this_raw = RawValue::from_bits(this_bits);
+    let args = [arg0_bits, arg1_bits];
+    if this_raw.is_any_string()
+        && let Some(bits) = direct_string_slice(exec, context, this_raw, &args)
+    {
+        return bits;
+    }
+    let Some(fp) = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .string_slice
+    else {
+        return UNDEFINED_BITS;
+    };
+    string_builtin_fallback(exec, context, fp, this_bits, arg0_bits, arg1_bits)
 }

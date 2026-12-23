@@ -529,15 +529,17 @@ impl FeedbackVector {
                 if prev == Some(callee_cell) {
                     return;
                 }
-                if let (Some(prev_fn), Some(new_sfi)) = (
+                if let (Some(prev_sfi), Some(new_sfi)) = (
                     prev.filter(|&c| cell_is_function(c))
                         .and_then(cell_function_sfi),
                     cell_is_function(callee_cell)
                         .then(|| cell_function_sfi(callee_cell))
                         .flatten(),
-                ) && prev_fn == new_sfi
+                ) && prev_sfi == new_sfi
                 {
-                    entry.weak.set(Some(new_sfi));
+                    // Retain a live weak example closure so T2 can snapshot its `CodeBlock`,
+                    // shared `FeedbackVector`, initial `ShapeCell`, and `SharedFunctionInfo`.
+                    entry.weak.set(Some(callee_cell));
                     entry.bits.set(call_state::MONOMORPHIC_SFI);
                     mark_dirty_cell(cell);
                     return;
@@ -546,10 +548,15 @@ impl FeedbackVector {
                 entry.weak.set(None);
             }
             call_state::MONOMORPHIC_SFI => {
+                let prev_sfi = entry
+                    .weak
+                    .get()
+                    .filter(|&c| cell_is_function(c))
+                    .and_then(cell_function_sfi);
                 let new_sfi = cell_is_function(callee_cell)
                     .then(|| cell_function_sfi(callee_cell))
                     .flatten();
-                if new_sfi.is_some() && entry.weak.get() == new_sfi {
+                if new_sfi.is_some() && prev_sfi == new_sfi {
                     return;
                 }
                 entry.bits.set(call_state::MEGAMORPHIC);

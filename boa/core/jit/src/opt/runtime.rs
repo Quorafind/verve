@@ -51,12 +51,13 @@ use super::helpers::{
     rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
     rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_in, rt_t2_instance_of,
     rt_t2_iter_step, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map,
-    rt_t2_new_set, rt_t2_parse_float, rt_t2_reflect_get, rt_t2_regexp_exec_bool, rt_t2_set_add,
-    rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic,
-    rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned,
-    rt_t2_string_char, rt_t2_string_cmp, rt_t2_to_number, rt_t2_typeof, rt_t2_weak_map_delete,
-    rt_t2_weak_map_get, rt_t2_weak_map_has, rt_t2_weak_map_set, rt_t2_write_barrier,
-    try_direct_string_builtin,
+    rt_t2_new_set, rt_t2_parse_float, rt_t2_reflect_get, rt_t2_regexp_exec, rt_t2_regexp_exec_bool,
+    rt_t2_regexp_test, rt_t2_set_add, rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has,
+    rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain,
+    rt_t2_string_append_owned, rt_t2_string_char, rt_t2_string_cmp, rt_t2_string_ends_with,
+    rt_t2_string_slice, rt_t2_string_starts_with, rt_t2_to_number, rt_t2_typeof,
+    rt_t2_weak_map_delete, rt_t2_weak_map_get, rt_t2_weak_map_has, rt_t2_weak_map_set,
+    rt_t2_write_barrier, try_direct_string_builtin,
 };
 use super::native_call::{
     NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline_bytes,
@@ -472,7 +473,7 @@ pub(super) extern "C" fn rt_t2_poll_requests(jcx: *mut JitContext) -> u64 {
 }
 
 #[inline]
-fn t2_raw_to_js_value(context: &Context, bits: u64) -> JsValue {
+pub(super) fn t2_raw_to_js_value(context: &Context, bits: u64) -> JsValue {
     let raw = RawValue::from_bits(bits);
     if raw.tag() == ValueTag::HeapString
         && let Some(cell) = boa_heap::heap_string_ptr_from_raw_value(raw)
@@ -766,6 +767,8 @@ extern "C" fn rt_t2_construct_generic(
         exec.jcx.pending_exception = 1;
         return UNDEFINED_BITS;
     };
+    let fast_ctor = cell_try_downcast_ref::<NativeFunctionObject>(ctor_cell)
+        .and_then(|nf| nf.same_realm_ctor_fn_ptr(context.realm()));
     let ctor_obj = cell_to_js_object::<ErasedObjectData>(ctor_cell);
     let ctor_res = if args_slice.len() <= 4 {
         let mut stack_args = [
@@ -777,13 +780,38 @@ extern "C" fn rt_t2_construct_generic(
         for (dst, &bits) in stack_args.iter_mut().zip(args_slice) {
             *dst = t2_raw_to_js_value(context, bits);
         }
-        ctor_obj.construct(&stack_args[..args_slice.len()], None, context)
+        let slice = &stack_args[..args_slice.len()];
+        if let Some((fp, name, kind)) = fast_ctor {
+            boa_core::native_function::construct_native_fn_ptr_direct(
+                ctor_obj,
+                fp,
+                name,
+                kind,
+                slice,
+                boa_core::vm::NativeSourceInfo::caller(),
+                context,
+            )
+        } else {
+            ctor_obj.construct(slice, None, context)
+        }
     } else {
         let mut js_args = Vec::with_capacity(args_slice.len());
         for &bits in args_slice {
             js_args.push(t2_raw_to_js_value(context, bits));
         }
-        ctor_obj.construct(&js_args, None, context)
+        if let Some((fp, name, kind)) = fast_ctor {
+            boa_core::native_function::construct_native_fn_ptr_direct(
+                ctor_obj,
+                fp,
+                name,
+                kind,
+                &js_args,
+                boa_core::vm::NativeSourceInfo::caller(),
+                context,
+            )
+        } else {
+            ctor_obj.construct(&js_args, None, context)
+        }
     };
 
     // Refresh in case the constructor attached the first interrupt/sample handle or Latin-1 table.
@@ -837,7 +865,23 @@ fn try_direct_regexp_exec_fast(
                 start,
                 end,
                 cap_count,
-            } => (start, end, cap_count),
+            } => {
+                if let Some(arr_cell) = RegExp::try_bump_match_cell_from_raw(
+                    arg0_raw,
+                    start,
+                    end,
+                    &caps[..cap_count],
+                    context,
+                    &mut exec.jcx.bump,
+                ) {
+                    return Some(
+                        arr_cell
+                            .to_raw_value()
+                            .map_or(UNDEFINED_BITS, RawValue::to_bits),
+                    );
+                }
+                (start, end, cap_count)
+            }
             FastExecRawMatch::Fallback => return None,
         };
 
@@ -1462,8 +1506,11 @@ pub(crate) fn direct_runtime_table_ptr() -> usize {
         .as_ptr() as usize
 }
 
-/// Canonical `(RuntimeFn, target_fn_ptr)` list of all 18 T2 safepoint-wrapped helpers.
-pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); 18] {
+/// Number of safepoint-wrapped T2 runtime helpers in [`t2_safepoint_targets`].
+pub(crate) const T2_SAFEPOINT_TARGET_COUNT: usize = 23;
+
+/// Canonical `(RuntimeFn, target_fn_ptr)` list of all T2 safepoint-wrapped helpers.
+pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); T2_SAFEPOINT_TARGET_COUNT] {
     [
         (RuntimeFn::AllocSlow, rt_t2_alloc_slow as *const u8 as usize),
         (
@@ -1518,6 +1565,26 @@ pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); 18] {
         (
             RuntimeFn::InstanceOf,
             rt_t2_instance_of as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::RegExpExec,
+            rt_t2_regexp_exec as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::RegExpTest,
+            rt_t2_regexp_test as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::StringStartsWith,
+            rt_t2_string_starts_with as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::StringEndsWith,
+            rt_t2_string_ends_with as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::StringSlice,
+            rt_t2_string_slice as *const u8 as usize,
         ),
     ]
 }

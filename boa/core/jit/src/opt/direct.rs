@@ -1157,8 +1157,20 @@ pub(crate) fn try_call_js_fast(
             func(&raw mut leaf_jcx, a0, a1, a2)
         };
         if ret_bits != HOLE_BITS {
-            let val = boa_core::heap::TracedValue::clone_from_raw(RawValue::from_bits(ret_bits))
-                .into_js_value();
+            let val = if ret_bits == UNDEFINED_BITS {
+                JsValue::undefined()
+            } else {
+                let raw = RawValue::from_bits(ret_bits);
+                if let Some(i) = raw.as_i32() {
+                    JsValue::new(i)
+                } else if let Some(b) = raw.as_bool() {
+                    JsValue::new(b)
+                } else if raw == RawValue::NULL {
+                    JsValue::null()
+                } else {
+                    boa_core::heap::TracedValue::clone_from_raw(raw).into_js_value()
+                }
+            };
             return Some(Ok(val));
         }
         return None;

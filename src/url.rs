@@ -7,17 +7,18 @@
 use std::cell::RefCell;
 
 use boa_engine::{
-    Context, JsData, JsObject, JsResult, JsStr, JsString, JsValue, NativeFunction,
+    Context, JsData, JsObject, JsResult, JsStr, JsString, JsValue,
     heap::{HeapObj, HeapRefCell},
     js_string,
     native_function::NativeFunctionPointer,
-    object::{FunctionObjectBuilder, builtins::JsArray},
+    object::builtins::JsArray,
     property::{PropertyDescriptor, PropertyKey},
 };
 use boa_heap::Trace;
 
 use crate::native::{
-    FastText, arg, define_global, function, hidden, intern_key, js_text, methods, type_error,
+    FastText, arg, constructor, define_global, function, hidden, intern_key, js_text, methods,
+    type_error,
 };
 
 #[derive(Trace, JsData)]
@@ -37,6 +38,11 @@ enum ParamText {
 }
 
 impl ParamText {
+    const EMPTY: Self = Self::Inline {
+        len: 0,
+        buf: [0u8; 22],
+    };
+
     #[inline]
     fn from_str(s: &str) -> Self {
         let bytes = s.as_bytes();
@@ -85,46 +91,313 @@ fn is_form_safe(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_')
 }
 
-/// Parses an `application/x-www-form-urlencoded` query string (without leading `?`).
-/// Fast-paths inputs containing neither `%` nor `+` directly without percent-decoding state.
-fn parse_query_pairs(raw: &str) -> Vec<(ParamText, ParamText)> {
+/// Inline-or-heap storage for `URLSearchParams` pairs, plus a zero-allocation `LazyOwner` state
+/// for unmodified `url.searchParams` views so `url.searchParams.get(...)` / `.has(...)` scan
+/// `url.query()` directly without eager parsing or `Vec` heap allocation.
+#[derive(Clone)]
+enum ParamsStorage {
+    LazyOwner,
+    Inline {
+        len: u8,
+        items: [(ParamText, ParamText); 4],
+    },
+    Heap(Vec<(ParamText, ParamText)>),
+}
+
+impl ParamsStorage {
+    #[inline]
+    const fn empty_inline() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [const { (ParamText::EMPTY, ParamText::EMPTY) }; 4],
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(ParamText, ParamText)] {
+        match self {
+            Self::LazyOwner => &[],
+            Self::Inline { len, items } => &items[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, pair: (ParamText, ParamText)) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = usize::from(*len);
+                if n < 4 {
+                    items[n] = pair;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    for item in items.iter_mut() {
+                        v.push(std::mem::replace(
+                            item,
+                            (ParamText::EMPTY, ParamText::EMPTY),
+                        ));
+                    }
+                    v.push(pair);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(pair),
+            Self::LazyOwner => {
+                let mut s = Self::empty_inline();
+                s.push(pair);
+                *self = s;
+            }
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, name: &str, val: ParamText) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = usize::from(*len);
+                if let Some(first) = items[..n].iter().position(|(k, _)| k.as_str() == name) {
+                    items[first].1 = val;
+                    let mut write = first + 1;
+                    for read in (first + 1)..n {
+                        if items[read].0.as_str() != name {
+                            if write != read {
+                                items.swap(write, read);
+                            }
+                            write += 1;
+                        }
+                    }
+                    for slot in &mut items[write..n] {
+                        *slot = (ParamText::EMPTY, ParamText::EMPTY);
+                    }
+                    *len = write as u8;
+                } else {
+                    self.push((ParamText::from_str(name), val));
+                }
+            }
+            Self::Heap(p) => match p.iter().position(|(k, _)| k.as_str() == name) {
+                Some(first) => {
+                    p[first].1 = val;
+                    let mut write = first + 1;
+                    for read in (first + 1)..p.len() {
+                        if p[read].0.as_str() != name {
+                            if write != read {
+                                p.swap(write, read);
+                            }
+                            write += 1;
+                        }
+                    }
+                    p.truncate(write);
+                }
+                None => p.push((ParamText::from_str(name), val)),
+            },
+            Self::LazyOwner => {
+                let mut s = Self::empty_inline();
+                s.push((ParamText::from_str(name), val));
+                *self = s;
+            }
+        }
+    }
+
+    #[inline]
+    fn retain(&mut self, mut keep: impl FnMut(&(ParamText, ParamText)) -> bool) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = usize::from(*len);
+                let mut write = 0usize;
+                for read in 0..n {
+                    if keep(&items[read]) {
+                        if write != read {
+                            items.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                for slot in &mut items[write..n] {
+                    *slot = (ParamText::EMPTY, ParamText::EMPTY);
+                }
+                *len = write as u8;
+            }
+            Self::Heap(p) => p.retain(keep),
+            Self::LazyOwner => {}
+        }
+    }
+
+    #[inline]
+    fn sort_utf16(&mut self) {
+        let slice = match self {
+            Self::Inline { len, items } => &mut items[..usize::from(*len)],
+            Self::Heap(p) => p.as_mut_slice(),
+            Self::LazyOwner => return,
+        };
+        slice.sort_by(|a, b| a.0.as_str().encode_utf16().cmp(b.0.as_str().encode_utf16()));
+    }
+}
+
+/// Parses an `application/x-www-form-urlencoded` query string (without leading `?`) into compact
+/// inline-or-heap [`ParamsStorage`] (zero heap `Vec` allocation for up to 4 pairs).
+fn parse_query_storage(raw: &str) -> ParamsStorage {
     if raw.is_empty() {
-        return Vec::new();
+        return ParamsStorage::empty_inline();
     }
     let bytes = raw.as_bytes();
     if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
-        let count = bytes.iter().filter(|&&b| b == b'&').count() + 1;
-        let mut pairs = Vec::with_capacity(count);
+        let mut storage = ParamsStorage::empty_inline();
         for part in raw.split('&') {
             if part.is_empty() {
                 continue;
             }
             match part.split_once('=') {
-                Some((k, v)) => pairs.push((ParamText::from_str(k), ParamText::from_str(v))),
-                None => pairs.push((ParamText::from_str(part), ParamText::from_str(""))),
+                Some((k, v)) => storage.push((ParamText::from_str(k), ParamText::from_str(v))),
+                None => storage.push((ParamText::from_str(part), ParamText::EMPTY)),
             }
         }
-        return pairs;
+        return storage;
     }
-    form_urlencoded::parse(bytes)
-        .map(|(k, v)| (ParamText::from_str(&k), ParamText::from_str(&v)))
-        .collect()
+    let mut storage = ParamsStorage::empty_inline();
+    for (k, v) in form_urlencoded::parse(bytes) {
+        storage.push((ParamText::from_str(&k), ParamText::from_str(&v)));
+    }
+    storage
+}
+
+/// Zero-allocation lookup of the first value for `name` directly in a raw query string.
+#[inline]
+fn scan_query_get(raw: &str, name: &str) -> JsValue {
+    if raw.is_empty() {
+        return JsValue::null();
+    }
+    let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+        for part in raw.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            if k == name {
+                return js_ascii_or_text(v);
+            }
+        }
+        return JsValue::null();
+    }
+    for (k, v) in form_urlencoded::parse(bytes) {
+        if k == name {
+            return js_ascii_or_text(&v);
+        }
+    }
+    JsValue::null()
+}
+
+/// Zero-allocation existence check for `(name, want)` directly in a raw query string.
+#[inline]
+fn scan_query_has(raw: &str, name: &str, want: Option<&str>) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+        for part in raw.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            if k == name && want.is_none_or(|w| w == v) {
+                return true;
+            }
+        }
+        return false;
+    }
+    form_urlencoded::parse(bytes).any(|(k, v)| k == name && want.is_none_or(|w| w == v))
+}
+
+/// Zero-allocation pair count directly in a raw query string.
+#[inline]
+fn scan_query_len(raw: &str) -> usize {
+    if raw.is_empty() {
+        return 0;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+        return raw.split('&').filter(|p| !p.is_empty()).count();
+    }
+    form_urlencoded::parse(bytes).count()
+}
+
+/// Returns `true` when `raw` is already in canonical `application/x-www-form-urlencoded` form
+/// (every segment non-empty, containing `=` with only form-safe bytes on both sides).
+#[inline]
+fn is_canonical_form_query(raw: &str) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    for part in raw.split('&') {
+        if part.is_empty() {
+            return false;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            return false;
+        };
+        if !k.as_bytes().iter().all(|&b| is_form_safe(b))
+            || !v.as_bytes().iter().all(|&b| is_form_safe(b))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Trace, JsData)]
 struct ParamsData {
     #[boa_heap(ignore)]
-    pairs: RefCell<Vec<(ParamText, ParamText)>>,
+    storage: RefCell<ParamsStorage>,
     /// The URL these are the query of, if they are one's.
     owner: HeapRefCell<Option<HeapObj>>,
 }
 
-/// Per-realm cached `(constructor, prototype)` pair so `new URL(...)` and
-/// `new URLSearchParams(...)` skip `new_target.get("prototype")` on the common non-subclass path.
-#[derive(Clone, Trace)]
-struct ClassProto {
-    class: HeapRefCell<Option<HeapObj>>,
-    proto: HeapObj,
+impl ParamsData {
+    /// Materializes `LazyOwner` into owned `Inline`/`Heap` storage from `owner.url.query()`.
+    fn materialize_if_lazy(&self) {
+        if !matches!(*self.storage.borrow(), ParamsStorage::LazyOwner) {
+            return;
+        }
+        let parsed = self
+            .owner
+            .borrow()
+            .as_ref()
+            .and_then(|o| {
+                let obj = o.to_js_object();
+                let u = obj.downcast_ref::<UrlData>()?;
+                Some(
+                    u.url
+                        .borrow()
+                        .query()
+                        .map_or_else(ParamsStorage::empty_inline, parse_query_storage),
+                )
+            })
+            .unwrap_or_else(ParamsStorage::empty_inline);
+        *self.storage.borrow_mut() = parsed;
+    }
+
+    fn clone_materialized(&self) -> ParamsStorage {
+        if matches!(*self.storage.borrow(), ParamsStorage::LazyOwner) {
+            return self
+                .owner
+                .borrow()
+                .as_ref()
+                .and_then(|o| {
+                    let obj = o.to_js_object();
+                    let u = obj.downcast_ref::<UrlData>()?;
+                    Some(
+                        u.url
+                            .borrow()
+                            .query()
+                            .map_or_else(ParamsStorage::empty_inline, parse_query_storage),
+                    )
+                })
+                .unwrap_or_else(ParamsStorage::empty_inline);
+        }
+        self.storage.borrow().clone()
+    }
 }
 
 /// The prototype `new_target` names, or `fallback`'s.
@@ -145,19 +418,35 @@ fn prototype_of(new_target: &JsValue, fallback: &str, context: &mut Context) -> 
 }
 
 #[inline]
-fn fast_prototype_of(
-    new_target: &JsValue,
-    own: &ClassProto,
-    fallback: &str,
-    context: &mut Context,
-) -> JsResult<JsObject> {
-    if let Some(target) = new_target.as_object()
-        && let Some(own_class) = own.class.borrow().as_ref()
-        && JsObject::equals(&target, &own_class.to_js_object())
-    {
-        return Ok(own.proto.to_js_object());
+fn fast_url_proto(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+    if let Some(target) = new_target.as_object() {
+        let shared = crate::shared(context);
+        let is_own = shared
+            .url_class
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.cell_ptr().addr() == target.cell_ptr().addr());
+        if is_own && let Some(proto) = shared.url_proto.borrow().as_ref() {
+            return Ok(proto.clone());
+        }
     }
-    prototype_of(new_target, fallback, context)
+    prototype_of(new_target, "URL", context)
+}
+
+#[inline]
+fn fast_params_proto(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+    if let Some(target) = new_target.as_object() {
+        let shared = crate::shared(context);
+        let is_own = shared
+            .url_params_class
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.cell_ptr().addr() == target.cell_ptr().addr());
+        if is_own && let Some(proto) = shared.url_params_proto.borrow().as_ref() {
+            return Ok(proto.clone());
+        }
+    }
+    prototype_of(new_target, "URLSearchParams", context)
 }
 
 #[inline]
@@ -197,7 +486,6 @@ fn parse_url_args(args: &[JsValue], context: &mut Context) -> JsResult<Result<ur
 fn construct_url(
     new_target: &JsValue,
     args: &[JsValue],
-    own: &ClassProto,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if new_target.is_undefined() {
@@ -206,7 +494,7 @@ fn construct_url(
         ));
     }
     let url = parse_url_args(args, context)?.map_err(type_error)?;
-    let prototype = fast_prototype_of(new_target, own, "URL", context)?;
+    let prototype = fast_url_proto(new_target, context)?;
     let object = crate::native::native_object(
         context,
         prototype,
@@ -251,8 +539,9 @@ fn change_url(this: &JsValue, sync_query: bool, f: impl FnOnce(&mut url::Url)) -
     if let Some(params) = params
         && let Some(params) = params.downcast_ref::<ParamsData>()
     {
-        let pairs = with_url(this, |u| u.query().map_or_else(Vec::new, parse_query_pairs))?;
-        *params.pairs.borrow_mut() = pairs;
+        // Reset back to lazy view so subsequent reads see the updated `url.query()` without
+        // paying for eager reparsing when `searchParams` is never read again.
+        *params.storage.borrow_mut() = ParamsStorage::LazyOwner;
     }
     Ok(())
 }
@@ -480,28 +769,26 @@ const URL_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPointe
     ("hash", get_hash, Some(set_hash)),
 ];
 
-fn search_params(
-    this: &JsValue,
-    _: &[JsValue],
-    params_proto: &HeapObj,
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
-    let pairs = {
+    {
         let data = object
             .downcast_ref::<UrlData>()
             .ok_or_else(|| type_error("not a URL"))?;
         if let Some(existing) = data.params.borrow().as_ref() {
             return Ok(existing.to_js_object().into());
         }
-        let u = data.url.borrow();
-        u.query().map_or_else(Vec::new, parse_query_pairs)
-    };
+    }
+    let params_proto = crate::shared(context)
+        .url_params_proto
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
     let params = crate::native::native_object(
         context,
-        params_proto.to_js_object(),
+        params_proto,
         ParamsData {
-            pairs: RefCell::new(pairs),
+            storage: RefCell::new(ParamsStorage::LazyOwner),
             owner: HeapRefCell::new(Some(HeapObj::from_js_object(object.clone()))),
         },
     );
@@ -514,21 +801,21 @@ fn search_params(
 const URL_METHODS: &[(&str, usize, NativeFunctionPointer)] =
     &[("toString", 0, get_href), ("toJSON", 0, get_href)];
 
-fn url_parse(
-    _: &JsValue,
-    args: &[JsValue],
-    url_proto: &HeapObj,
-    cx: &mut Context,
-) -> JsResult<JsValue> {
+fn url_parse(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     if args.is_empty() {
         return Err(type_error("The \"url\" argument must be specified"));
     }
     let Ok(url) = parse_url_args(args, cx)? else {
         return Ok(JsValue::null());
     };
+    let url_proto = crate::shared(cx)
+        .url_proto
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| cx.intrinsics().constructors().object().prototype());
     let object = crate::native::native_object(
         cx,
-        url_proto.to_js_object(),
+        url_proto,
         UrlData {
             url: RefCell::new(url),
             params: HeapRefCell::new(None),
@@ -630,7 +917,6 @@ fn blob_uuid() -> String {
 fn construct_params(
     new_target: &JsValue,
     args: &[JsValue],
-    own: &ClassProto,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if new_target.is_undefined() {
@@ -639,11 +925,11 @@ fn construct_params(
         ));
     }
     let init = args.first();
-    let mut pairs: Vec<(ParamText, ParamText)> = Vec::new();
+    let mut storage = ParamsStorage::empty_inline();
     if let Some(init) = init {
         if let Some(object) = init.as_object().filter(|_| !init.is_string()) {
             if let Some(other) = object.downcast_ref::<ParamsData>() {
-                pairs = other.pairs.borrow().clone();
+                storage = other.clone_materialized();
             } else if let Ok(list) = JsArray::from_object(object.clone()) {
                 for at in 0..list.length(context)? {
                     let pair = list.get(at, context)?;
@@ -655,7 +941,7 @@ fn construct_params(
                         })?;
                     let name = FastText::from_value(&pair.get(0, context)?, context)?;
                     let value = FastText::from_value(&pair.get(1, context)?, context)?;
-                    pairs.push((
+                    storage.push((
                         ParamText::from_str(name.as_str()),
                         ParamText::from_str(value.as_str()),
                     ));
@@ -667,7 +953,7 @@ fn construct_params(
                     };
                     let value = object.get(key.clone(), context)?;
                     let val_text = FastText::from_value(&value, context)?;
-                    pairs.push((
+                    storage.push((
                         ParamText::from_string(name.to_std_string_escaped()),
                         ParamText::from_str(val_text.as_str()),
                     ));
@@ -677,16 +963,16 @@ fn construct_params(
             let text = FastText::from_value(init, context)?;
             let raw = text.as_str().strip_prefix('?').unwrap_or(text.as_str());
             if !raw.is_empty() {
-                pairs = parse_query_pairs(raw);
+                storage = parse_query_storage(raw);
             }
         }
     }
-    let prototype = fast_prototype_of(new_target, own, "URLSearchParams", context)?;
+    let prototype = fast_params_proto(new_target, context)?;
     Ok(crate::native::native_object(
         context,
         prototype,
         ParamsData {
-            pairs: RefCell::new(pairs),
+            storage: RefCell::new(storage),
             owner: HeapRefCell::new(None),
         },
     )
@@ -767,14 +1053,22 @@ fn serialize_to_js(pairs: &[(ParamText, ParamText)]) -> JsValue {
 }
 
 #[inline]
-fn with_params<R>(this: &JsValue, f: impl FnOnce(&[(ParamText, ParamText)]) -> R) -> JsResult<R> {
+fn with_params_data<R>(this: &JsValue, f: impl FnOnce(&ParamsData) -> R) -> JsResult<R> {
     let object = this
         .as_object()
         .ok_or_else(|| type_error("not a URLSearchParams"))?;
     let data = object
         .downcast_ref::<ParamsData>()
         .ok_or_else(|| type_error("not a URLSearchParams"))?;
-    Ok(f(&data.pairs.borrow()))
+    Ok(f(&data))
+}
+
+#[inline]
+fn with_params<R>(this: &JsValue, f: impl FnOnce(&[(ParamText, ParamText)]) -> R) -> JsResult<R> {
+    with_params_data(this, |data| {
+        data.materialize_if_lazy();
+        f(data.storage.borrow().as_slice())
+    })
 }
 
 fn params(this: &JsValue) -> JsResult<JsObject> {
@@ -788,7 +1082,7 @@ fn params(this: &JsValue) -> JsResult<JsObject> {
 }
 
 /// Changes the pairs, and — only if attached to a URL — updates its query string.
-fn change_pairs(this: &JsValue, f: impl FnOnce(&mut Vec<(ParamText, ParamText)>)) -> JsResult<()> {
+fn change_pairs(this: &JsValue, f: impl FnOnce(&mut ParamsStorage)) -> JsResult<()> {
     let object = this
         .as_object()
         .ok_or_else(|| type_error("not a URLSearchParams"))?;
@@ -796,11 +1090,14 @@ fn change_pairs(this: &JsValue, f: impl FnOnce(&mut Vec<(ParamText, ParamText)>)
         let data = object
             .downcast_ref::<ParamsData>()
             .ok_or_else(|| type_error("not a URLSearchParams"))?;
-        f(&mut data.pairs.borrow_mut());
-        data.owner
-            .borrow()
-            .as_ref()
-            .map(|o| (serialize(&data.pairs.borrow()), o.to_js_object()))
+        data.materialize_if_lazy();
+        f(&mut data.storage.borrow_mut());
+        data.owner.borrow().as_ref().map(|o| {
+            (
+                serialize(data.storage.borrow().as_slice()),
+                o.to_js_object(),
+            )
+        })
     };
     if let Some((query, owner)) = owner_update
         && let Some(url) = owner.downcast_ref::<UrlData>()
@@ -816,9 +1113,13 @@ fn pair_list(context: &mut Context, pairs: &[(ParamText, ParamText)], which: u8)
     let values: Vec<JsValue> = pairs
         .iter()
         .map(|(k, v)| match which {
-            0 => js_text(k.as_str()),
-            1 => js_text(v.as_str()),
-            _ => JsArray::from_iter([js_text(k.as_str()), js_text(v.as_str())], context).into(),
+            0 => js_ascii_or_text(k.as_str()),
+            1 => js_ascii_or_text(v.as_str()),
+            _ => JsArray::from_iter(
+                [js_ascii_or_text(k.as_str()), js_ascii_or_text(v.as_str())],
+                context,
+            )
+            .into(),
         })
         .collect();
     let list = JsArray::from_iter(values, context);
@@ -841,26 +1142,8 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("set", 2, |this, args, cx| {
         let name = FastText::from_arg(args, 0, cx)?;
         let value = FastText::from_arg(args, 1, cx)?;
-        let name_str = name.as_str();
         let val = ParamText::from_str(value.as_str());
-        change_pairs(this, |p| {
-            match p.iter().position(|(k, _)| k.as_str() == name_str) {
-                Some(first) => {
-                    p[first].1 = val;
-                    let mut write = first + 1;
-                    for read in (first + 1)..p.len() {
-                        if p[read].0.as_str() != name_str {
-                            if write != read {
-                                p.swap(write, read);
-                            }
-                            write += 1;
-                        }
-                    }
-                    p.truncate(write);
-                }
-                None => p.push((ParamText::from_str(name_str), val)),
-            }
-        })?;
+        change_pairs(this, |p| p.set(name.as_str(), val))?;
         Ok(JsValue::undefined())
     }),
     ("delete", 2, |this, args, cx| {
@@ -879,10 +1162,26 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("get", 1, |this, args, cx| {
         let name = FastText::from_arg(args, 0, cx)?;
         let name = name.as_str();
-        with_params(this, |p| {
-            p.iter()
+        with_params_data(this, |data| {
+            let storage = data.storage.borrow();
+            if matches!(*storage, ParamsStorage::LazyOwner) {
+                return data
+                    .owner
+                    .borrow()
+                    .as_ref()
+                    .and_then(|o| {
+                        let obj = o.to_js_object();
+                        let u = obj.downcast_ref::<UrlData>()?;
+                        let url = u.url.borrow();
+                        Some(scan_query_get(url.query().unwrap_or(""), name))
+                    })
+                    .unwrap_or(JsValue::null());
+            }
+            storage
+                .as_slice()
+                .iter()
                 .find(|(k, _)| k.as_str() == name)
-                .map_or(JsValue::null(), |(_, v)| js_text(v.as_str()))
+                .map_or(JsValue::null(), |(_, v)| js_ascii_or_text(v.as_str()))
         })
     }),
     ("getAll", 1, |this, args, cx| {
@@ -891,7 +1190,7 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let values = with_params(this, |p| {
             p.iter()
                 .filter(|(k, _)| k.as_str() == name)
-                .map(|(_, v)| js_text(v.as_str()))
+                .map(|(_, v)| js_ascii_or_text(v.as_str()))
                 .collect::<Vec<_>>()
         })?;
         Ok(JsArray::from_iter(values, cx).into())
@@ -904,20 +1203,55 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         };
         let name = name.as_str();
         let want = value.as_ref().map(FastText::as_str);
-        let found = with_params(this, |p| {
-            p.iter()
+        let found = with_params_data(this, |data| {
+            let storage = data.storage.borrow();
+            if matches!(*storage, ParamsStorage::LazyOwner) {
+                return data
+                    .owner
+                    .borrow()
+                    .as_ref()
+                    .and_then(|o| {
+                        let obj = o.to_js_object();
+                        let u = obj.downcast_ref::<UrlData>()?;
+                        let url = u.url.borrow();
+                        Some(scan_query_has(url.query().unwrap_or(""), name, want))
+                    })
+                    .unwrap_or(false);
+            }
+            storage
+                .as_slice()
+                .iter()
                 .any(|(k, v)| k.as_str() == name && want.is_none_or(|w| w == v.as_str()))
         })?;
         Ok(found.into())
     }),
     ("sort", 0, |this, _, _| {
-        change_pairs(this, |p| {
-            p.sort_by(|a, b| a.0.as_str().encode_utf16().cmp(b.0.as_str().encode_utf16()))
-        })?;
+        change_pairs(this, ParamsStorage::sort_utf16)?;
         Ok(JsValue::undefined())
     }),
     ("toString", 0, |this, _, _| {
-        with_params(this, serialize_to_js)
+        with_params_data(this, |data| {
+            if matches!(*data.storage.borrow(), ParamsStorage::LazyOwner) {
+                let fast = data.owner.borrow().as_ref().and_then(|o| {
+                    let obj = o.to_js_object();
+                    let u = obj.downcast_ref::<UrlData>()?;
+                    let url = u.url.borrow();
+                    let q = url.query().unwrap_or("");
+                    if q.is_empty() {
+                        Some(js_string!("").into())
+                    } else if is_canonical_form_query(q) {
+                        Some(js_ascii_bytes(q.as_bytes()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(val) = fast {
+                    return val;
+                }
+                data.materialize_if_lazy();
+            }
+            serialize_to_js(data.storage.borrow().as_slice())
+        })
     }),
     ("keys", 0, |this, _, cx| {
         with_params(this, |p| pair_list(cx, p, 0))
@@ -942,14 +1276,19 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         loop {
             let entry = {
                 let data = object.downcast_ref::<ParamsData>().expect("checked");
-                data.pairs.borrow().get(index).cloned()
+                data.materialize_if_lazy();
+                data.storage.borrow().as_slice().get(index).cloned()
             };
             let Some((k, v)) = entry else {
                 break;
             };
             callable.call(
                 &this_arg,
-                &[js_text(v.as_str()), js_text(k.as_str()), this.clone()],
+                &[
+                    js_ascii_or_text(v.as_str()),
+                    js_ascii_or_text(k.as_str()),
+                    this.clone(),
+                ],
                 cx,
             )?;
             index += 1;
@@ -960,29 +1299,15 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 
 // ─── Installing them ────────────────────────────────────────────────────────────────────────
 
-/// Builds a realm-local global class whose constructor captures its own `(class, prototype)` pair.
+/// Builds a realm-local global class backed by a plain [`NativeFunctionPointer`] constructor.
 fn install_cached_global_class(
     context: &mut Context,
     name: &str,
-    construct: fn(&JsValue, &[JsValue], &ClassProto, &mut Context) -> JsResult<JsValue>,
+    construct: NativeFunctionPointer,
     list: &[(&str, usize, NativeFunctionPointer)],
 ) -> JsResult<(JsObject, JsObject)> {
     let prototype = crate::native::prototype_object(context, None);
-    let own = ClassProto {
-        class: HeapRefCell::new(None),
-        proto: HeapObj::from_js_object(prototype.clone()),
-    };
-    let realm = context.realm().clone();
-    let class: JsObject = FunctionObjectBuilder::new(
-        &realm,
-        NativeFunction::from_copy_closure_with_captures(construct, own.clone()),
-    )
-    .name(intern_key(name))
-    .length(1)
-    .constructor(true)
-    .build_in(context.heap_mut())
-    .into();
-    *own.class.borrow_mut() = Some(HeapObj::from_js_object(class.clone()));
+    let class = constructor(context, name, 1, construct);
     methods(context, &prototype, list)?;
     hidden(
         &prototype,
@@ -1006,8 +1331,15 @@ fn install_cached_global_class(
 pub fn install(context: &mut Context) -> JsResult<()> {
     let (url_class, url_proto) =
         install_cached_global_class(context, "URL", construct_url, URL_METHODS)?;
-    let (_, params_proto) =
+    let (params_class, params_proto) =
         install_cached_global_class(context, "URLSearchParams", construct_params, PARAMS_METHODS)?;
+    {
+        let shared = crate::shared(context);
+        *shared.url_class.borrow_mut() = Some(url_class.clone());
+        *shared.url_proto.borrow_mut() = Some(url_proto.clone());
+        *shared.url_params_class.borrow_mut() = Some(params_class);
+        *shared.url_params_proto.borrow_mut() = Some(params_proto.clone());
+    }
     for (name, get, set) in URL_ACCESSORS {
         let getter = function(context, &format!("get {name}"), 0, *get);
         let mut descriptor = PropertyDescriptor::builder()
@@ -1019,18 +1351,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         }
         url_proto.define_property_or_throw(intern_key(name), descriptor, context)?;
     }
-    let realm = context.realm().clone();
-    let sp_getter: JsObject = FunctionObjectBuilder::new(
-        &realm,
-        NativeFunction::from_copy_closure_with_captures(
-            search_params,
-            HeapObj::from_js_object(params_proto.clone()),
-        ),
-    )
-    .name(intern_key("get searchParams"))
-    .length(0)
-    .build_in(context.heap_mut())
-    .into();
+    let sp_getter = function(context, "get searchParams", 0, search_params);
     url_proto.define_property_or_throw(
         js_string!("searchParams"),
         PropertyDescriptor::builder()
@@ -1039,17 +1360,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             .configurable(true),
         context,
     )?;
-    let parse_static: JsObject = FunctionObjectBuilder::new(
-        &realm,
-        NativeFunction::from_copy_closure_with_captures(
-            url_parse,
-            HeapObj::from_js_object(url_proto),
-        ),
-    )
-    .name(intern_key("parse"))
-    .length(1)
-    .build_in(context.heap_mut())
-    .into();
+    let parse_static = function(context, "parse", 1, url_parse);
     url_class.set(js_string!("parse"), parse_static, false, context)?;
     for (name, length, f) in URL_STATICS {
         let method = function(context, name, *length, *f);
@@ -1067,7 +1378,24 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         context,
     )?;
     let size = function(context, "get size", 0, |this, _, _| {
-        with_params(this, |p| p.len().into())
+        with_params_data(this, |data| {
+            let storage = data.storage.borrow();
+            if matches!(*storage, ParamsStorage::LazyOwner) {
+                let len = data
+                    .owner
+                    .borrow()
+                    .as_ref()
+                    .and_then(|o| {
+                        let obj = o.to_js_object();
+                        let u = obj.downcast_ref::<UrlData>()?;
+                        let url = u.url.borrow();
+                        Some(scan_query_len(url.query().unwrap_or("")))
+                    })
+                    .unwrap_or(0);
+                return len.into();
+            }
+            storage.as_slice().len().into()
+        })
     });
     params_proto.define_property_or_throw(
         js_string!("size"),

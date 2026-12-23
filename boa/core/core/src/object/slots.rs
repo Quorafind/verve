@@ -91,6 +91,15 @@ static SLOT_ARRAY_SHAPE: CellShape = CellShape {
     kind: &SLOT_ARRAY_KIND,
 };
 
+/// Returns the constant header word (`&SLOT_ARRAY_SHAPE as u64`) for inline T2 `SlotArrayCell`
+/// TLAB allocation.
+#[cfg(feature = "jit")]
+#[inline]
+#[must_use]
+pub(crate) fn slot_array_shape_word() -> u64 {
+    (&raw const SLOT_ARRAY_SHAPE as usize) as u64
+}
+
 /// Handle to a variable-length in-heap `SlotArrayCell`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

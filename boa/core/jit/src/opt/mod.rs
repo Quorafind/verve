@@ -1100,7 +1100,9 @@ pub(super) fn optimize_and_lower_mir(
             }
             boa_mir::Op::CallRuntime(
                 boa_jit_abi::RuntimeFn::StringAppendOwned
-                | boa_jit_abi::RuntimeFn::StringAppendChain,
+                | boa_jit_abi::RuntimeFn::StringAppendChain
+                | boa_jit_abi::RuntimeFn::RegExpExec
+                | boa_jit_abi::RuntimeFn::StringSlice,
                 _,
             ) => {
                 has_str_concat = true;

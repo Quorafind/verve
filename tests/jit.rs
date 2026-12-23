@@ -576,3 +576,134 @@ fn t2_dict_keyed_megamorphic_number_isnan_and_throw_match_t0() {
     let actual = jit_rt.eval(script).expect("JIT eval succeeds");
     assert_eq!(verve::print(&actual), verve::print(&expected));
 }
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn t2_round4_buffer_length_regexp_sfi_url_and_events_match_t0() {
+    let script = r#"
+        module.exports = (function () {
+            const { EventEmitter } = require('events');
+
+            // 1. Buffer.length subclass TypedArrayLength IC + own/prototype override invalidation.
+            function readLen(b) { return b.length; }
+            const buf = Buffer.alloc(64);
+            let blen = 0;
+            for (let i = 0; i < 200; i++) blen += readLen(buf);
+            const buf2 = Buffer.alloc(32);
+            Object.defineProperty(buf2, 'length', { value: 777, configurable: true });
+            const ownOverride = readLen(buf2);
+            const origBufProtoDesc = Object.getOwnPropertyDescriptor(Buffer.prototype, 'length');
+            Object.defineProperty(Buffer.prototype, 'length', { value: 999, configurable: true });
+            const protoOverride = readLen(buf);
+            if (origBufProtoDesc) Object.defineProperty(Buffer.prototype, 'length', origBufProtoDesc);
+            else delete Buffer.prototype.length;
+            const restoredLen = readLen(buf);
+
+            // 2. RegExp.exec / RegExp.test / String.startsWith / endsWith / slice across ASCII,
+            // UTF-16, long captures (>256B), empty matches, and hasIndices.
+            const inlineRe = /\*\*([^*]+)\*\*|\*([^*]+)\*|`([^`]+)`/g;
+            const lines = [
+                '## **bold** and *em* and `code`',
+                '- plain line without markup',
+                '**' + 'x'.repeat(300) + '**',
+                '中文 **加粗** 和 *斜体*',
+            ];
+            let rxAcc = 0;
+            let testAcc = 0;
+            for (let r = 0; r < 80; r++) {
+                for (let i = 0; i < lines.length; i++) {
+                    const line = lines[i];
+                    const body = line.startsWith('## ') ? line.slice(3)
+                        : line.startsWith('- ') ? line.slice(2) : line;
+                    if (body.endsWith('markup')) rxAcc += 1;
+                    inlineRe.lastIndex = 0;
+                    let m;
+                    while ((m = inlineRe.exec(body)) !== null) {
+                        rxAcc += m.index + m[0].length + (m[1] ? m[1].length : m[2] ? m[2].length : m[3].length);
+                    }
+                    inlineRe.lastIndex = 0;
+                    while (inlineRe.test(body)) testAcc++;
+                }
+            }
+            const dRe = /(a+)/d;
+            const dm = dRe.exec('baaac');
+            const hasIdxOk = dm !== null && dm.indices[1][0] === 1 && dm.indices[1][1] === 4;
+
+            // 3. MONOMORPHIC_SFI multi-closure inlining with independent captured slots + mid-flight deopt.
+            const closures = [];
+            for (let i = 0; i < 16; i++) {
+                const factor = i + 1;
+                closures.push((box) => {
+                    box.sum += factor;
+                    if (box.trigger === factor) box.hit = factor;
+                    return box.sum;
+                });
+            }
+            function runClosures(fns, box, n) {
+                let last = 0;
+                for (let k = 0; k < n; k++) {
+                    last = fns[k & 15](box);
+                }
+                return last;
+            }
+            const box = { sum: 0, trigger: 9, hit: 0 };
+            const sfiSum = runClosures(closures, box, 400);
+            // Force a shape-mismatch deopt inside an SFI-inlined closure and verify captured `factor`.
+            const deoptBox = { extra: 1, sum: 100, trigger: 13, hit: 0 };
+            const afterDeopt = runClosures(closures, deoptBox, 16);
+
+            // 4. URL lazy searchParams + inline/heap spill (>4 pairs) + search sync + encoding.
+            const u = new URL('https://example.com/p?a=1&b=two%20words&c=3+4');
+            const sp = u.searchParams;
+            const lazyGet = `${sp.get('a')}|${sp.get('b')}|${sp.get('c')}|${sp.has('b', 'two words')}|${sp.size}|${sp.toString()}`;
+            u.search = '?x=10&y=20';
+            const afterSearch = `${sp.get('a')}|${sp.get('x')}|${sp.size}`;
+            sp.append('z', '30');
+            sp.append('w', '40');
+            sp.append('v', '50');
+            sp.set('x', '99');
+            const afterMutate = `${u.search}|${sp.size}|${sp.get('v')}`;
+            const sp2 = new URLSearchParams('k1=v1&k2=v2&k3=v3');
+            sp2.append('k4', 'v4');
+            sp2.append('k5', 'v5');
+            sp2.delete('k2');
+            const sp2Out = `${sp2.size}|${sp2.toString()}`;
+
+            // 5. EventEmitter dictionary-version IC invalidation on add/remove during emit.
+            const ee = new EventEmitter();
+            let evCount = 0;
+            const l1 = (x) => { evCount += x; };
+            const l2 = (x) => { evCount += x * 10; };
+            ee.on('tick', l1);
+            for (let i = 0; i < 120; i++) ee.emit('tick', 1);
+            ee.on('tick', l2);
+            for (let i = 0; i < 120; i++) ee.emit('tick', 1);
+            ee.off('tick', l1);
+            for (let i = 0; i < 120; i++) ee.emit('tick', 1);
+            ee.off('tick', l2);
+            const emittedAfterOff = ee.emit('tick', 1);
+
+            return JSON.stringify({
+                blen, ownOverride, protoOverride, restoredLen,
+                rxAcc, testAcc, hasIdxOk,
+                sfiSum, hit: box.hit, afterDeopt, deoptHit: deoptBox.hit,
+                lazyGet, afterSearch, afterMutate, sp2Out,
+                evCount, emittedAfterOff,
+            });
+        })();
+    "#;
+
+    let path = std::env::temp_dir().join(format!("verve-round4-jit-{}.js", std::process::id()));
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt
+        .load_module(&path, script)
+        .expect("T0 round4 module succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt
+        .load_module(&path, script)
+        .expect("JIT round4 module succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+}

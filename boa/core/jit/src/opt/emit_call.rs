@@ -118,16 +118,42 @@ impl GraphCtx {
             }
 
             // Fast path 1d: allocation-free `RegExp.prototype.exec(s)` when match result is only
-            // compared against `null` / tested for truthiness and dead afterward.
+            // compared against `null` / tested for truthiness, or direct TLAB-backed `RegExpExec`
+            // bypassing `CallGeneric` trampoline miss and `NativeFunctionObject` downcast.
             if argc == 1
                 && self.frame.snap.regexp_exec_fn == Some(target_cell)
                 && !self.in_inline_ctor()
-                && is_result_only_null_or_bool_tested(
+            {
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                self.emit_guard_fn(callee, target_cell, fs);
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let this_val = self.reg_val(this_reg);
+                let input_val = self.frame.state[start];
+                let rt = if is_result_only_null_or_bool_tested(
                     block_tail,
                     dst,
                     &self.frame.live_in,
                     self.frame.reg_count,
-                )
+                ) {
+                    RuntimeFn::ToBoolean
+                } else {
+                    RuntimeFn::RegExpExec
+                };
+                let ret = self.b.emit_val(
+                    Op::CallRuntime(rt, vec![this_val, input_val]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 1d-2: dedicated zero-allocation `RegExp.prototype.test(s)`.
+            if argc == 1
+                && self.frame.snap.regexp_test_fn == Some(target_cell)
+                && !self.in_inline_ctor()
             {
                 self.is_pure_read_only = false;
                 let callee = self.reg_val(func);
@@ -138,11 +164,45 @@ impl GraphCtx {
                 let this_val = self.reg_val(this_reg);
                 let input_val = self.frame.state[start];
                 let ret = self.b.emit_val(
-                    Op::CallRuntime(RuntimeFn::ToBoolean, vec![this_val, input_val]),
+                    Op::CallRuntime(RuntimeFn::RegExpTest, vec![this_val, input_val]),
                     Some(after_fs),
                 );
-                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                self.set_reg(dst, ret, TypeSet::BOOL);
                 return Ok(false);
+            }
+
+            // Fast path 1d-3: dedicated `String.prototype.{startsWith, endsWith, slice}` helpers.
+            if (1..=2).contains(&argc) && !self.in_inline_ctor() {
+                let str_rt = if self.frame.snap.string_starts_with_fn == Some(target_cell) {
+                    Some((RuntimeFn::StringStartsWith, TypeSet::BOOL))
+                } else if self.frame.snap.string_ends_with_fn == Some(target_cell) {
+                    Some((RuntimeFn::StringEndsWith, TypeSet::BOOL))
+                } else if self.frame.snap.string_slice_fn == Some(target_cell) {
+                    Some((RuntimeFn::StringSlice, TypeSet::STRING))
+                } else {
+                    None
+                };
+                if let Some((rt, res_ty)) = str_rt {
+                    self.is_pure_read_only = false;
+                    let callee = self.reg_val(func);
+                    self.emit_guard_fn(callee, target_cell, fs);
+                    let after_fs = self
+                        .after_call_frame_state(next_pc, dst)
+                        .ok_or(BuildFailure::Unsupported)?;
+                    let this_val = self.reg_val(this_reg);
+                    let arg0 = self.frame.state[start];
+                    let arg1 = if argc == 2 {
+                        self.frame.state[start + 1]
+                    } else {
+                        self.c_val(ConstVal::Undefined)
+                    };
+                    let ret = self.b.emit_val(
+                        Op::CallRuntime(rt, vec![this_val, arg0, arg1]),
+                        Some(after_fs),
+                    );
+                    self.set_reg(dst, ret, res_ty);
+                    return Ok(false);
+                }
             }
 
             // Fast path 1e: thin zero-copy `Map.prototype.{get,set,has,delete}` and
@@ -358,6 +418,25 @@ impl GraphCtx {
                 this_reg,
                 func,
                 target_cell,
+                (start, argc),
+                (pc, next_pc),
+                fs,
+            )? {
+                InlineOutcome::Continued => return Ok(false),
+                InlineOutcome::Terminated => return Ok(true),
+                InlineOutcome::NotInlined => {}
+            }
+        }
+
+        // Fast path 3b: multi-closure same-SFI (`MONOMORPHIC_SFI`) ordinary JS callee inlining.
+        if cstate == call_state::MONOMORPHIC_SFI
+            && let Some(example_fn) = ctarget
+        {
+            match self.try_emit_sfi_inlined_call(
+                dst,
+                this_reg,
+                func,
+                example_fn,
                 (start, argc),
                 (pc, next_pc),
                 fs,

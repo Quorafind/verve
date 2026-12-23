@@ -10,7 +10,9 @@
 use boa_heap::CellPtr;
 use boa_jit_abi::{FeedbackIcState, InstanceType};
 
-use crate::builtins::typed_array::object::{typed_array_length_guard, typed_array_length_read};
+use crate::builtins::typed_array::object::{
+    TypedArrayLengthGuard, typed_array_length_guard_kind, typed_array_length_read,
+};
 use crate::object::cell::{
     cell_is_array, cell_is_typed_array, cell_shape_ptr, cell_typed_array_ref, cell_vtable,
 };
@@ -184,7 +186,7 @@ pub fn try_megamorphic_set(
 
 /// Attaches a `GetLengthProperty` fast stub for Array, String, or `TypedArray` `.length`.
 pub fn attach_get_length(
-    fb_cell: CellPtr,
+    mut fb_cell: CellPtr,
     fb_slot: u32,
     receiver: &JsValue,
     context: &mut Context,
@@ -201,16 +203,38 @@ pub fn attach_get_length(
             w.guard_is_array(o);
             let len = w.load_array_length(o);
             w.return_value(len);
-        } else if typed_array_length_guard(&obj, context) && typed_array_length_read(&obj).is_some()
+        } else if let Some(guard_kind) = typed_array_length_guard_kind(&obj, context)
+            && typed_array_length_read(&obj).is_some()
         {
-            let o = w.guard_to_object(inp);
-            w.guard_instance_type(o, InstanceType::TypedArray);
-            w.guard_protector(ProtectorKind::TypedArrayLength);
-            w.guard_not_detached(o);
-            let len = w.load_typed_length(o);
-            w.return_value(len);
             if cell_is_typed_array(obj.cell_ptr()) {
                 typed_kind = cell_typed_array_ref(obj.cell_ptr()).kind as u8;
+            }
+            match guard_kind {
+                TypedArrayLengthGuard::Direct => {
+                    let o = w.guard_to_object(inp);
+                    w.guard_instance_type(o, InstanceType::TypedArray);
+                    w.guard_protector(ProtectorKind::TypedArrayLength);
+                    w.guard_not_detached(o);
+                    let len = w.load_typed_length(o);
+                    w.return_value(len);
+                }
+                TypedArrayLengthGuard::Subclass(direct_proto) => {
+                    let shape_cell = cell_shape_ptr(obj.cell_ptr());
+                    let fb_root = TempRoot::new(fb_cell);
+                    let shape_root = TempRoot::new(shape_cell);
+                    let proto_root = TempRoot::new(direct_proto);
+                    let validity_cell = ensure_valid_cell(proto_root.cell_ptr(), &mut context.heap);
+                    fb_cell = fb_root.cell_ptr();
+                    let live_shape = shape_root.cell_ptr();
+                    let o = w.guard_to_object(inp);
+                    w.guard_shape(o, live_shape);
+                    w.guard_validity(validity_cell);
+                    w.guard_instance_type(o, InstanceType::TypedArray);
+                    w.guard_protector(ProtectorKind::TypedArrayLength);
+                    w.guard_not_detached(o);
+                    let len = w.load_typed_length(o);
+                    w.return_value(len);
+                }
             }
         } else {
             return;

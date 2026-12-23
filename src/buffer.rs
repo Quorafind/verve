@@ -1460,8 +1460,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         let uint8 = context.intrinsics().constructors().typed_uint8_array();
         (uint8.prototype(), uint8.constructor())
     };
-    let prototype = JsObject::with_null_proto_in(context.heap_mut());
-    prototype.set_prototype_in(Some(uint8_prototype), context.heap_mut());
+    let prototype = crate::native::prototype_object(context, Some(uint8_prototype));
     crate::native::install_methods_fast(context, &prototype, METHODS);
     crate::native::install_methods_fast(context, &prototype, NUMBERS);
     // `readUint16LE` and the rest, Node's other spelling (cached via `intern_key`).

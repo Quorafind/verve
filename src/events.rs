@@ -95,12 +95,17 @@ fn event_property_key(name: &JsValue, context: &mut Context) -> JsResult<Propert
     name.to_property_key(context)
 }
 
-/// Per-realm shape-slot inline cache for reading `EventEmitter._events` in O(1).
+/// Per-realm shape-slot + dictionary-version inline cache for `EventEmitter._events[name]`.
 #[derive(Default)]
 pub(crate) struct EventEmitterFastIc {
     gc_epoch: u64,
     shape: usize,
     events_slot: u32,
+    dict_events_addr: usize,
+    dict_addr: usize,
+    dict_version: u32,
+    dict_entry: u32,
+    dict_key: Option<boa_engine::JsString>,
 }
 
 /// Fast own-data property read on an ordinary object, falling back to full `[[Get]]` if absent or
@@ -142,11 +147,17 @@ fn fast_events_obj(target: &JsObject, context: &mut Context) -> JsResult<Option<
         if shape != 0 {
             let shared = crate::shared(context);
             let mut ic = shared.events_fast_ic.borrow_mut();
-            if ic.gc_epoch == gc_epoch && ic.shape == shape {
+            if ic.gc_epoch != gc_epoch {
+                ic.gc_epoch = gc_epoch;
+                ic.shape = 0;
+                ic.dict_events_addr = 0;
+                ic.dict_addr = 0;
+                ic.dict_key = None;
+            }
+            if ic.shape == shape {
                 return Ok(props.get_slot_value_fast(ic.events_slot).as_object());
             }
             if let Some(slot) = EVENTS_KEY.with(|k| props.lookup_data_slot(k)) {
-                ic.gc_epoch = gc_epoch;
                 ic.shape = shape;
                 ic.events_slot = slot;
                 return Ok(props.get_slot_value_fast(slot).as_object());
@@ -165,6 +176,55 @@ fn kept(target: &JsValue, name: &JsValue, context: &mut Context) -> JsResult<JsV
     let Some(events) = fast_events_obj(&target, context)? else {
         return Ok(JsValue::undefined());
     };
+    if events.is_ordinary()
+        && let Some(name_str) = name.as_string()
+    {
+        let gc_epoch = context.heap.stats().collections;
+        let ev_addr = events.cell_ptr().addr();
+        let guard = events.borrow();
+        let props = guard.properties();
+        if props.prototype_cell_addr() == 0 {
+            let shared = crate::shared(context);
+            {
+                let ic = shared.events_fast_ic.borrow();
+                if ic.gc_epoch == gc_epoch
+                    && ic.dict_events_addr == ev_addr
+                    && ic.dict_key.as_ref().is_some_and(|k| k == &name_str)
+                    && let Some(val) =
+                        props.get_dict_entry_fast(ic.dict_addr, ic.dict_version, ic.dict_entry)
+                {
+                    return Ok(val);
+                }
+            }
+            if let JsStrVariant::Latin1(bytes) = name_str.as_str().variant()
+                && bytes.first().is_none_or(|b| !b.is_ascii_digit())
+            {
+                let key = PropertyKey::String(name_str.clone());
+                if let Some((dict_addr, dict_version, dict_entry, val)) =
+                    props.lookup_dict_data_entry(&key)
+                {
+                    let mut ic = shared.events_fast_ic.borrow_mut();
+                    if ic.gc_epoch != gc_epoch {
+                        ic.gc_epoch = gc_epoch;
+                        ic.shape = 0;
+                    }
+                    ic.dict_events_addr = ev_addr;
+                    ic.dict_addr = dict_addr;
+                    ic.dict_version = dict_version;
+                    ic.dict_entry = dict_entry;
+                    ic.dict_key = Some(name_str);
+                    return Ok(val);
+                }
+                match props.get(&key) {
+                    Some(desc) if desc.is_data_descriptor() => {
+                        return Ok(desc.value().cloned().unwrap_or_default());
+                    }
+                    None => return Ok(JsValue::undefined()),
+                    _ => {}
+                }
+            }
+        }
+    }
     let key = event_property_key(name, context)?;
     fast_own_data_prop(&events, &key, true, context)
 }
@@ -568,7 +628,7 @@ pub(crate) fn invoke_listeners(
         && arr.is_array()
     {
         const STACK_CAP: usize = 8;
-        let mut stack_buf: [JsValue; STACK_CAP] = Default::default();
+        let mut stack_buf: [Option<JsValue>; STACK_CAP] = [const { None }; STACK_CAP];
         let stack_len = {
             let len = arr.array_length() as usize;
             let guard = arr.borrow();
@@ -580,7 +640,7 @@ pub(crate) fn invoke_listeners(
                 let mut ok = true;
                 for (i, slot) in stack_buf.iter_mut().take(len).enumerate() {
                     if let Some(v) = elems.get_js_value(i as u32) {
-                        *slot = v;
+                        *slot = Some(v);
                     } else {
                         ok = false;
                         break;
@@ -592,7 +652,7 @@ pub(crate) fn invoke_listeners(
             }
         };
         if let Some(len) = stack_len {
-            for listener in &stack_buf[..len] {
+            for listener in stack_buf[..len].iter().flatten() {
                 if let Some(callable) = listener.as_callable() {
                     callable.call(this, args, context)?;
                 } else {

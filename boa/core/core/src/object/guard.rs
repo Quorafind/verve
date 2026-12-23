@@ -565,6 +565,50 @@ impl<'a> PropertiesView<'a> {
         self.get_slot_value(logical_idx)
     }
 
+    /// Resolves a live own data property in a dictionary-mode object, returning
+    /// `(dict_cell_addr, version, entry_idx, value)` for O(1) version-guarded re-reads.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn lookup_dict_data_entry(self, key: &PropertyKey) -> Option<(usize, u32, u32, JsValue)> {
+        let cell = self.cell_ptr();
+        let shape = ShapeView::from_cell(cell_shape_ptr(cell));
+        if !shape.is_unique() {
+            return None;
+        }
+        let dict_cell = cell_header(cell).slots_ptr()?;
+        let dict = NameDictionary::from_cell(dict_cell);
+        let slot = dict.lookup(key)?;
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        let value = dict.get_data_value_at(slot.index)?;
+        Some((dict_cell.addr(), dict.version(), slot.index, value))
+    }
+
+    /// Reads a previously resolved dictionary-mode data property in O(1) when the backing
+    /// `NameDictionary` cell address and version still match.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn get_dict_entry_fast(
+        self,
+        dict_addr: usize,
+        version: u32,
+        entry_idx: u32,
+    ) -> Option<JsValue> {
+        let cell = self.cell_ptr();
+        let dict_cell = cell_header(cell).slots_ptr()?;
+        if dict_cell.addr() != dict_addr {
+            return None;
+        }
+        let dict = NameDictionary::from_cell(dict_cell);
+        if dict.version() != version {
+            return None;
+        }
+        dict.get_data_value_at(entry_idx)
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn slot_count(self) -> usize {

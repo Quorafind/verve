@@ -150,8 +150,9 @@ impl SharedJitTrampolines {
 
     fn build() -> Result<Self, ExecError> {
         use crate::opt::runtime::{
-            build_runtime_table_direct, emit_t2_call_generic_trampoline_bytes,
-            emit_t2_safepoint_trampoline_bytes, t2_safepoint_targets,
+            T2_SAFEPOINT_TARGET_COUNT, build_runtime_table_direct,
+            emit_t2_call_generic_trampoline_bytes, emit_t2_safepoint_trampoline_bytes,
+            t2_safepoint_targets,
         };
 
         let mut image = Vec::with_capacity(4096);
@@ -168,7 +169,7 @@ impl SharedJitTrampolines {
         pad_trap_16(&mut image);
 
         let targets = t2_safepoint_targets();
-        let mut target_offs = [(RuntimeFn::AllocSlow, 0usize); 18];
+        let mut target_offs = [(RuntimeFn::AllocSlow, 0usize); T2_SAFEPOINT_TARGET_COUNT];
         for (slot, (rf, addr)) in target_offs.iter_mut().zip(targets) {
             let off = image.len();
             let sf_bytes = emit_t2_safepoint_trampoline_bytes(addr as u64)?;

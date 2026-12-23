@@ -260,10 +260,8 @@ impl NameDictionary {
     pub fn live_count(self) -> u32 {
         self.hdr().live_count.get()
     }
-    #[cfg(any(
-        test,
-        all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+    #[inline]
+    #[must_use]
     pub fn version(self) -> u32 {
         self.hdr().version.get()
     }
@@ -342,6 +340,16 @@ impl NameDictionary {
     pub fn get_entry(self, idx: u32) -> Option<(SlotAttributes, TracedValue)> {
         let e = self.live_entry(idx)?;
         Some((attrs_from_u32(e.attributes.get()), e.value.clone()))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_data_value_at(self, idx: u32) -> Option<crate::JsValue> {
+        let e = self.live_entry(idx)?;
+        if attrs_from_u32(e.attributes.get()).is_accessor_descriptor() {
+            return None;
+        }
+        Some(e.value.to_js_value())
     }
 
     pub fn set_value(self, idx: u32, val: TracedValue) -> bool {

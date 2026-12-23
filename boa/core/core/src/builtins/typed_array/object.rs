@@ -386,33 +386,83 @@ fn canonical_numeric_index_string(argument: &JsString) -> Option<f64> {
     None
 }
 
-/// Whether `object` is a current-realm typed array whose `length` resolves to the intrinsic
-/// `%TypedArray%.prototype.length` getter, guarded by the `TypedArrayLength` protector.
-pub fn typed_array_length_guard(object: &JsObject, context: &Context) -> bool {
+/// Result of validating whether a `TypedArray` object's `.length` resolves to the intrinsic
+/// `%TypedArray%.prototype.length` getter under the intact `TypedArrayLength` protector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedArrayLengthGuard {
+    /// Direct `[[Prototype]]` is the intrinsic `%<Kind>Array%.prototype%`.
+    Direct,
+    /// `[[Prototype]]` is an ordinary subclass prototype chain (e.g. Node's `Buffer.prototype`)
+    /// with no own `"length"` property leading directly to `%<Kind>Array%.prototype%`.
+    /// Carries the direct prototype [`boa_heap::CellPtr`] for `ValidityCell` guarding.
+    Subclass(boa_heap::CellPtr),
+}
+
+/// Validates whether `object` is a current-realm typed array whose `length` resolves to the
+/// intrinsic `%TypedArray%.prototype.length` getter, returning whether its prototype matches the
+/// standard intrinsic directly or through an ordinary subclass prototype chain.
+pub fn typed_array_length_guard_kind(
+    object: &JsObject,
+    context: &Context,
+) -> Option<TypedArrayLengthGuard> {
+    const MAX_SUBCLASS_DEPTH: usize = 8;
+
     let cell = object.cell_ptr();
     if !context
         .protectors()
         .is_intact(ProtectorKind::TypedArrayLength)
         || !cell_is_typed_array(cell)
     {
-        return false;
+        return None;
     }
 
     let shape = ShapeView::from_cell(cell_shape_ptr(cell));
-    if shape
-        .lookup(&PropertyKey::from(StaticJsStrings::LENGTH))
-        .is_some()
-    {
-        return false;
+    if shape.is_unique() {
+        return None;
     }
-    let Some(proto_ptr) = shape.prototype_ptr() else {
-        return false;
-    };
+    let length_key = PropertyKey::from(StaticJsStrings::LENGTH);
+    if shape.lookup(&length_key).is_some() {
+        return None;
+    }
+    let direct_proto = shape.prototype_ptr()?;
 
     let kind = cell_typed_array_ref(cell).kind;
     let expected_proto =
         (kind.standard_constructor())(context.intrinsics().constructors()).prototype();
-    proto_ptr == expected_proto.cell_ptr()
+    if direct_proto == expected_proto.cell_ptr() {
+        return Some(TypedArrayLengthGuard::Direct);
+    }
+
+    // Subclass path (e.g. `Buffer` -> `Buffer.prototype` -> `Uint8Array.prototype`): verify every
+    // intermediate prototype is an ordinary object without an own `"length"` property.
+    let mut current = direct_proto;
+    for _ in 0..MAX_SUBCLASS_DEPTH {
+        if !crate::vm::cache_ir::has_ordinary_property_methods(crate::object::cell::cell_vtable(
+            current,
+        )) {
+            return None;
+        }
+        let Ok(proto_ref) =
+            crate::object::cell_try_borrow::<crate::object::ErasedObjectData>(current)
+        else {
+            return None;
+        };
+        if proto_ref.properties().get(&length_key).is_some() {
+            return None;
+        }
+        let next = proto_ref.shape().prototype_ptr()?;
+        if next == expected_proto.cell_ptr() {
+            return Some(TypedArrayLengthGuard::Subclass(direct_proto));
+        }
+        current = next;
+    }
+    None
+}
+
+/// Whether `object` is a current-realm typed array whose `length` resolves to the intrinsic
+/// `%TypedArray%.prototype.length` getter, guarded by the `TypedArrayLength` protector.
+pub fn typed_array_length_guard(object: &JsObject, context: &Context) -> bool {
+    typed_array_length_guard_kind(object, context).is_some()
 }
 
 #[inline]

@@ -493,7 +493,7 @@ fn materialize_frame_chain_js(
             &mut mat_cache,
             context,
         );
-        drop(resolve_fs_value(
+        let context_val = resolve_fs_value(
             fs.context,
             &mut cursor,
             &slots,
@@ -501,7 +501,7 @@ fn materialize_frame_chain_js(
             opt_root,
             &mut mat_cache,
             context,
-        ));
+        );
         let mut args = Vec::with_capacity(fs.args.len());
         for &fv in &fs.args {
             args.push(resolve_fs_value(
@@ -535,15 +535,19 @@ fn materialize_frame_chain_js(
             }
         }
         let callee = if fs.outer.is_some() {
-            // Re-read the (possibly GC-relocated) callee cell from `OptCode::const_pool`.
-            // SAFETY: `opt_root` keeps `OptCode` and its traced `const_pool` live.
-            let raw = unsafe {
-                let opt = OptCode::from_cell(opt_root.cell_ptr());
-                opt.const_pool
-                    .get(fs.function.raw() as usize)
-                    .map_or(RawValue::UNDEFINED, core::cell::Cell::get)
-            };
-            boa_heap::cell_ptr_from_raw_value(raw).map(cell_to_js_object::<ErasedObjectData>)
+            if let Some(dyn_callee) = context_val.as_object() {
+                Some(dyn_callee)
+            } else {
+                // Re-read the (possibly GC-relocated) callee cell from `OptCode::const_pool`.
+                // SAFETY: `opt_root` keeps `OptCode` and its traced `const_pool` live.
+                let raw = unsafe {
+                    let opt = OptCode::from_cell(opt_root.cell_ptr());
+                    opt.const_pool
+                        .get(fs.function.raw() as usize)
+                        .map_or(RawValue::UNDEFINED, core::cell::Cell::get)
+                };
+                boa_heap::cell_ptr_from_raw_value(raw).map(cell_to_js_object::<ErasedObjectData>)
+            }
         } else {
             None
         };

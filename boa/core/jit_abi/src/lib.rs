@@ -1195,11 +1195,21 @@ pub enum RuntimeFn {
     In = 41,
     /// Safepoint-backed JS `lhs instanceof rhs` operator.
     InstanceOf = 42,
+    /// Safepoint-backed `RegExp.prototype.exec(str)` with zero-safepoint TLAB batch bump allocation.
+    RegExpExec = 43,
+    /// Safepoint-backed `RegExp.prototype.test(str)` with zero-copy R2 JIT range probe.
+    RegExpTest = 44,
+    /// Safepoint-backed `String.prototype.startsWith(search[, pos])` fast path.
+    StringStartsWith = 45,
+    /// Safepoint-backed `String.prototype.endsWith(search[, pos])` fast path.
+    StringEndsWith = 46,
+    /// Safepoint-backed `String.prototype.slice(start[, end])` fast path with TLAB allocation.
+    StringSlice = 47,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 43;
+    pub const COUNT: usize = 48;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

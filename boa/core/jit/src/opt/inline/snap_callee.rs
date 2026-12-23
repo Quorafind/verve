@@ -13,15 +13,18 @@ use crate::opt::snapshot::{BindingMeta, IcPlan, MonoIc, OptSnapshot};
 use boa_core::Context;
 use boa_core::builtins::function::ThisMode;
 use boa_core::object::cell::{
-    cell_function_direct_info, cell_function_feedback_cell, cell_function_inline_info,
+    cell_function_context, cell_function_direct_info, cell_function_feedback_cell,
+    cell_function_inline_info, cell_function_sfi, cell_shape_ptr,
 };
+use boa_core::object::shape::ShapeView;
 use boa_core::vm::feedback::FeedbackCell;
 use boa_core::vm::opcode::Instruction;
 
 use super::{
-    CALLEE_FLAG_HAS_LOOP, CALLEE_FLAG_MULTI_LOOP, CALLEE_FLAG_SMALL_LEAF, CALLEE_FLAG_STRICT,
-    CALLEE_FLAG_USES_THIS, CALLEE_FLAG_WARM_DEOPT, CtorSnap, InlineCallee, MAX_INLINE_BYTECODE_LEN,
-    MAX_INLINE_DEPTH, MAX_INLINE_REGISTERS, SMALL_LEAF_EXTRA_DEPTH, SMALL_LEAF_MAX_LEN,
+    CALLEE_FLAG_DYNAMIC_TOP_ENV, CALLEE_FLAG_HAS_LOOP, CALLEE_FLAG_MULTI_LOOP,
+    CALLEE_FLAG_SMALL_LEAF, CALLEE_FLAG_STRICT, CALLEE_FLAG_USES_THIS, CALLEE_FLAG_WARM_DEOPT,
+    CtorSnap, InlineCallee, MAX_INLINE_BYTECODE_LEN, MAX_INLINE_DEPTH, MAX_INLINE_REGISTERS,
+    SMALL_LEAF_EXTRA_DEPTH, SMALL_LEAF_MAX_LEN,
 };
 
 /// Captures a zero-GC [`InlineCallee`] snapshot if `target_cell` is a small, same-realm,
@@ -32,6 +35,44 @@ pub(in crate::opt) fn snapshot_inline_callee(
     caller_global: CellPtr,
     depth: u8,
     warm_for_cold_deopt: bool,
+) -> Option<InlineCallee> {
+    snapshot_inline_callee_inner(
+        context,
+        target_cell,
+        caller_global,
+        depth,
+        warm_for_cold_deopt,
+        false,
+    )
+}
+
+/// Captures a zero-GC [`InlineCallee`] snapshot for a `MONOMORPHIC_SFI` multi-closure call site
+/// from a live example closure, verifying every captured binding resolves through the closure's
+/// own top `ContextCell` (`FUNCTION_CONTEXT_OFFSET`) without folding single-closure constants.
+pub(in crate::opt) fn snapshot_inline_callee_sfi(
+    context: &mut Context,
+    example_fn: CellPtr,
+    caller_global: CellPtr,
+    depth: u8,
+    warm_for_cold_deopt: bool,
+) -> Option<InlineCallee> {
+    snapshot_inline_callee_inner(
+        context,
+        example_fn,
+        caller_global,
+        depth,
+        warm_for_cold_deopt,
+        true,
+    )
+}
+
+fn snapshot_inline_callee_inner(
+    context: &mut Context,
+    target_cell: CellPtr,
+    caller_global: CellPtr,
+    depth: u8,
+    warm_for_cold_deopt: bool,
+    sfi_mode: bool,
 ) -> Option<InlineCallee> {
     if depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH {
         return None;
@@ -69,15 +110,36 @@ pub(in crate::opt) fn snapshot_inline_callee(
             single_env_idx = Some(env_idx);
         }
     }
-    let env_cell = if let Some(idx) = single_env_idx {
+    let sfi_guard = if sfi_mode {
+        let sfi = cell_function_sfi(target_cell)?;
+        let fn_shape = cell_shape_ptr(target_cell);
+        if ShapeView::from_cell(fn_shape).is_unique() {
+            return None;
+        }
+        Some((fn_shape, sfi))
+    } else {
+        None
+    };
+    let (env_cell, dynamic_top_env) = if let Some(idx) = single_env_idx {
         let (_, direct_clean, env_bits) = cell_function_direct_info(target_cell, Some(idx))?;
         if !direct_clean {
             return None;
         }
         let addr = RawValue::from_bits(env_bits).as_pointer_addr()?;
-        Some(CellPtr::from_addr(addr)?)
+        let cell = CellPtr::from_addr(addr)?;
+        if sfi_mode {
+            // In multi-closure SFI mode, the captured scope must be each closure's own top
+            // `ContextCell` (`FUNCTION_CONTEXT_OFFSET`) so each closure reads its own bindings.
+            let top_ctx = cell_function_context(target_cell)?;
+            if top_ctx.addr() != cell.addr() {
+                return None;
+            }
+            (None, true)
+        } else {
+            (Some(cell), false)
+        }
     } else {
-        None
+        (None, false)
     };
 
     let scanned = scan_for_t2(bytes, &[])?;
@@ -131,7 +193,7 @@ pub(in crate::opt) fn snapshot_inline_callee(
         depth + 1,
         callee_warm,
         env_cell,
-        Some(target_cell),
+        (!sfi_mode).then_some(target_cell),
     );
     if !callee_snapshot_ready(&scanned, code.register_count as usize, &snap, callee_warm) {
         return None;
@@ -146,7 +208,8 @@ pub(in crate::opt) fn snapshot_inline_callee(
         | (u8::from(has_loop) * CALLEE_FLAG_HAS_LOOP)
         | (u8::from(is_small_leaf) * CALLEE_FLAG_SMALL_LEAF)
         | (u8::from(callee_warm) * CALLEE_FLAG_WARM_DEOPT)
-        | (u8::from(back_edges >= 2) * CALLEE_FLAG_MULTI_LOOP);
+        | (u8::from(back_edges >= 2) * CALLEE_FLAG_MULTI_LOOP)
+        | (u8::from(dynamic_top_env) * CALLEE_FLAG_DYNAMIC_TOP_ENV);
     Some(InlineCallee {
         reg_count: code.register_count as usize,
         max_arg_count: scanned.max_arg_count,
@@ -154,6 +217,7 @@ pub(in crate::opt) fn snapshot_inline_callee(
         invocation_count,
         flags,
         env_cell,
+        sfi_guard,
         decoded: scanned.decoded,
         all_leaders: scanned.all_leaders,
         reachable: scanned.reachable,
@@ -467,7 +531,7 @@ fn callee_snapshot_ready(
                             | MonoIc::ProtoLoad { .. }
                             | MonoIc::ArrayLength
                             | MonoIc::StringLength
-                            | MonoIc::TypedArrayLength(_),
+                            | MonoIc::TypedArrayLength { .. },
                         )) => true,
                         _ => false,
                     };

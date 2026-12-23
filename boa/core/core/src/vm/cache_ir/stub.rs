@@ -275,6 +275,10 @@ pub enum FastStub {
     ArrayLength,
     StringLength,
     StringChar,
+    TypedArrayLengthSub {
+        shape_field: u16,
+        validity_field: u16,
+    },
     DenseElementLoad,
     DenseElementStore,
     TypedElementLoad,
@@ -532,6 +536,25 @@ fn detect_fast_stub(kind: IcKind, ops: &[u8], fields: &[StubFieldEntry]) -> Fast
                 I::ReturnValue { val: 2 },
             ],
         ) => FastStub::ArrayLength,
+        (
+            IcKind::GetNamed,
+            [
+                I::GuardToObject { src: 0, dst: 1 },
+                I::GuardShape {
+                    obj: 1,
+                    shape_field,
+                },
+                I::GuardValidity { validity_field },
+                I::GuardInstanceType { obj: 1, .. },
+                I::GuardProtector { .. },
+                I::GuardNotDetached { obj: 1 },
+                I::LoadTypedLength { obj: 1, dst: 2 },
+                I::ReturnValue { val: 2 },
+            ],
+        ) => FastStub::TypedArrayLengthSub {
+            shape_field: *shape_field,
+            validity_field: *validity_field,
+        },
         (
             IcKind::GetNamed,
             [

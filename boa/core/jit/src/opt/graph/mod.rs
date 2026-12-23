@@ -288,6 +288,9 @@ pub(in crate::opt) enum InlineFrame {
     Call {
         outer_fs: FsId,
         fn_href: HeapRef,
+        /// Present for SFI-based multi-closure inlining so deoptimization reconstructs the exact
+        /// runtime closure object (and its captured `ContextCell`) rather than the example closure.
+        dynamic_callee: Option<ValueId>,
         raw_args: Vec<ValueId>,
         is_construct: bool,
     },
@@ -683,6 +686,7 @@ impl GraphCtx {
             Some(InlineFrame::Call {
                 outer_fs,
                 fn_href,
+                dynamic_callee,
                 raw_args,
                 is_construct,
             }) => (
@@ -690,7 +694,9 @@ impl GraphCtx {
                 Some(*outer_fs),
                 FsValue::Value(self.frame.this_param),
                 raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
-                if *is_construct {
+                if let Some(callee_v) = *dynamic_callee {
+                    FsValue::Value(callee_v)
+                } else if *is_construct {
                     FsValue::Const(ConstVal::Raw(RawValue::TRUE))
                 } else {
                     FsValue::Undefined
@@ -763,6 +769,7 @@ impl GraphCtx {
             Some(InlineFrame::Call {
                 outer_fs,
                 fn_href,
+                dynamic_callee,
                 raw_args,
                 is_construct,
             }) => (
@@ -770,7 +777,9 @@ impl GraphCtx {
                 Some(*outer_fs),
                 FsValue::Value(self.frame.this_param),
                 raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
-                if *is_construct {
+                if let Some(callee_v) = *dynamic_callee {
+                    FsValue::Value(callee_v)
+                } else if *is_construct {
                     FsValue::Const(ConstVal::Raw(RawValue::TRUE))
                 } else {
                     FsValue::Undefined

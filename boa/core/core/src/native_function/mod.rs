@@ -127,6 +127,25 @@ impl NativeFunctionObject {
             None
         }
     }
+
+    /// Returns `(fn_ptr, name, constructor_kind)` when this is a same-realm constructor backed by
+    /// a plain [`NativeFunctionPointer`], enabling JIT `ConstructGeneric` to bypass `JsObject::construct`
+    /// and a redundant downcast.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn same_realm_ctor_fn_ptr(
+        &self,
+        active_realm: &Realm,
+    ) -> Option<(NativeFunctionPointer, JsString, ConstructorKind)> {
+        let ctor_kind = self.constructor?;
+        let fp = self.f.as_fn_ptr()?;
+        if self.realm.as_ref().is_none_or(|r| r == active_realm) {
+            Some((fp, self.name.clone(), ctor_kind))
+        } else {
+            None
+        }
+    }
 }
 
 impl Trace for NativeFunctionObject {
@@ -548,6 +567,75 @@ pub fn call_native_fn_ptr_direct(
     let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, false);
 
     let result = fp(this, args, context).map_err(|err| err.inject_realm(context.realm().clone()));
+    context.sample_native_return();
+
+    context.vm.native_constructing = prev_constructing;
+    context.vm.native_active_function = prev_active;
+    if prev_caller.is_some() {
+        context.vm.caller_realm = prev_caller;
+    }
+
+    context.vm.shadow_stack.pop();
+
+    result
+}
+
+/// Fast path for constructing a same-realm plain [`NativeFunctionPointer`] constructor directly
+/// from JIT `rt_t2_construct_generic`, avoiding `JsObject::construct`, a second downcast, and
+/// `realm` swap overhead when `new_target == ctor`.
+#[doc(hidden)]
+#[inline]
+pub fn construct_native_fn_ptr_direct(
+    obj: JsObject,
+    fp: NativeFunctionPointer,
+    name: JsString,
+    constructor: ConstructorKind,
+    args: &[JsValue],
+    native_source_info: crate::vm::NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    context.check_runtime_limits()?;
+
+    let pc = context.vm.frame().pc;
+    context
+        .vm
+        .shadow_stack
+        .push_native(pc, name, native_source_info);
+
+    let prev_caller = if context.vm.caller_realm.is_some() {
+        context.vm.caller_realm.take()
+    } else {
+        None
+    };
+    let new_target_val = JsValue::from(obj.clone());
+    let prev_active = context.vm.native_active_function.replace(obj);
+    let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, true);
+
+    let result = fp(&new_target_val, args, context)
+        .map_err(|err| err.inject_realm(context.realm().clone()))
+        .and_then(|v| match v.variant() {
+            JsVariant::Object(o) => Ok(o.clone()),
+            val => {
+                if constructor.is_base() || val.is_undefined() {
+                    let prototype = get_prototype_from_constructor(
+                        &new_target_val,
+                        StandardConstructors::object,
+                        context,
+                    )?;
+                    Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+                        &context.root_shape,
+                        prototype,
+                        OrdinaryObject,
+                        &mut context.heap,
+                    )
+                    .upcast())
+                } else {
+                    Err(JsNativeError::typ()
+                        .with_message("derived constructor can only return an Object or undefined")
+                        .into())
+                }
+            }
+        });
     context.sample_native_return();
 
     context.vm.native_constructing = prev_constructing;

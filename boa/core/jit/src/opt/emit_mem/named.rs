@@ -709,6 +709,22 @@ impl GraphCtx {
                                 Some(after_fs),
                             )
                         }
+                        MonoIc::TypedArrayLength {
+                            kind,
+                            subclass: Some((_, validity)),
+                        } => {
+                            let vref = self.consts.intern(validity);
+                            self.b.emit_void(Op::GuardValidity(vref), Some(fs));
+                            self.b.emit_void(
+                                Op::GuardProtector(ProtectorId::new(
+                                    ProtectorKind::TypedArrayLength as u16,
+                                )),
+                                Some(fs),
+                            );
+                            let _ = self.b.emit_val(Op::LoadTypedData(obj, kind), Some(fs));
+                            let len = self.emit_typed_len_i32(obj, fs);
+                            self.b.emit_val(Op::BoxInt32(len), None)
+                        }
                         _ => return Err(BuildFailure::Unsupported),
                     };
                     self.b.terminate(Terminator::Jump {
@@ -771,7 +787,13 @@ impl GraphCtx {
                 self.box_set_i32(dst, len);
                 Ok(false)
             }
-            IcPlan::Mono(MonoIc::TypedArrayLength(kind)) => {
+            IcPlan::Mono(MonoIc::TypedArrayLength { kind, subclass }) => {
+                if let Some((shape, validity)) = subclass {
+                    let sref = self.consts.intern(shape);
+                    let vref = self.consts.intern(validity);
+                    self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
+                    self.b.emit_void(Op::GuardValidity(vref), Some(fs));
+                }
                 self.b.emit_void(
                     Op::GuardProtector(ProtectorId::new(ProtectorKind::TypedArrayLength as u16)),
                     Some(fs),
