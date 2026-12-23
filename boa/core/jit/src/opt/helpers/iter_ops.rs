@@ -317,6 +317,11 @@ pub(in crate::opt) extern "C" fn rt_t2_strict_eq(
 pub(in crate::opt) extern "C" fn rt_t2_get_sync_iter(jcx: *mut JitContext, src_bits: u64) -> u64 {
     // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
     let (exec, context) = unsafe { unpack_exec(jcx) };
+    // Inside a native T2-to-T2 trampoline call, avoid attaching generic iterators to the outer
+    // VM frame; deopt cleanly right before `GetIterator` so the child frame owns its own iterator.
+    if !exec.native_sp_head.is_null() {
+        return ITER_STEP_DEOPT_BITS;
+    }
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {

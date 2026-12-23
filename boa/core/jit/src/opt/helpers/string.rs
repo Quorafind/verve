@@ -1163,6 +1163,20 @@ pub(in crate::opt) fn try_direct_string_builtin(
     {
         return direct_string_slice(exec, context, this_raw, args_slice);
     }
+    if fast_fns
+        .string_index_of
+        .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+    {
+        return direct_string_index_of(this_raw, args_slice)
+            .map(|idx| RawValue::from_i32(idx).to_bits());
+    }
+    if fast_fns
+        .string_includes
+        .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+    {
+        return direct_string_index_of(this_raw, args_slice)
+            .map(|idx| RawValue::from_bool(idx >= 0).to_bits());
+    }
     None
 }
 
@@ -1302,6 +1316,11 @@ fn direct_string_slice(
                 return Some(Ok(bits));
             }
             if slice_len == 1 {
+                let perm = exec.jcx.perm_latin1_chars as *const RawValue;
+                if !perm.is_null() {
+                    // SAFETY: `perm_latin1_chars` points to the realm's immortal 256-entry Latin-1 table.
+                    return Some(Ok((*perm.add(usize::from(bytes[start]))).to_bits()));
+                }
                 return Some(Ok(boa_core::value::inner::pack_string_leaf(
                     StaticJsStrings::latin1_char(bytes[start]),
                 )
@@ -1442,6 +1461,139 @@ pub(in crate::opt) extern "C" fn rt_t2_string_ends_with(
     let Some(fp) = boa_core::builtins::hooks::hooks()
         .fast_builtin_fns
         .string_ends_with
+    else {
+        return UNDEFINED_BITS;
+    };
+    string_builtin_fallback(exec, context, fp, this_bits, arg0_bits, arg1_bits)
+}
+
+#[inline]
+fn find_latin1_subslice(hay: &[u8], needle: &[u8], start: usize) -> i32 {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return i32::try_from(start).unwrap_or(-1);
+    }
+    if nlen == 1 {
+        let b = needle[0];
+        return hay[start..]
+            .iter()
+            .position(|&c| c == b)
+            .and_then(|off| i32::try_from(start + off).ok())
+            .unwrap_or(-1);
+    }
+    let Some(max_start) = hay.len().checked_sub(nlen) else {
+        return -1;
+    };
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let mid = &needle[1..nlen - 1];
+    let mut i = start;
+    while i <= max_start {
+        let Some(off) = hay[i..=max_start].iter().position(|&c| c == first) else {
+            return -1;
+        };
+        let pos = i + off;
+        if hay[pos + nlen - 1] == last && &hay[pos + 1..pos + nlen - 1] == mid {
+            return i32::try_from(pos).unwrap_or(-1);
+        }
+        i = pos + 1;
+    }
+    -1
+}
+
+#[inline]
+fn direct_string_index_of(this_raw: RawValue, args_slice: &[u64]) -> Option<i32> {
+    let arg0_raw = RawValue::from_bits(*args_slice.first()?);
+    if !arg0_raw.is_any_string() {
+        return None;
+    }
+    let pos_arg = match args_slice.get(1).copied().map(RawValue::from_bits) {
+        None => 0usize,
+        Some(v) if v == RawValue::UNDEFINED => 0usize,
+        Some(v) => v.as_i32()?.max(0) as usize,
+    };
+    // Fast single-pass Latin-1/Latin-1 search (covers ~99% of calls).
+    // SAFETY: No GC runs during read-only inspection of live string operands.
+    if let Some(idx) = unsafe {
+        with_raw_latin1_bytes(this_raw, |hb| {
+            with_raw_latin1_bytes(arg0_raw, |nb| {
+                if hb.len() > i32::MAX as usize {
+                    return None;
+                }
+                let start = pos_arg.min(hb.len());
+                Some(find_latin1_subslice(hb, nb, start))
+            })
+            .flatten()
+        })
+        .flatten()
+    } {
+        return Some(idx);
+    }
+    // Generic fallback for UTF-16 operands.
+    // SAFETY: No GC runs during read-only inspection of live string operands.
+    unsafe {
+        with_raw_js_str(this_raw, |hay| {
+            with_raw_js_str(arg0_raw, |needle| {
+                if hay.len() > i32::MAX as usize {
+                    return None;
+                }
+                let start = pos_arg.min(hay.len());
+                Some(
+                    hay.index_of(needle, start)
+                        .and_then(|i| i32::try_from(i).ok())
+                        .unwrap_or(-1),
+                )
+            })
+            .flatten()
+        })
+        .flatten()
+    }
+}
+
+/// Dedicated zero-safepoint T2 helper for monomorphic `String.prototype.indexOf(s[, pos])`.
+pub(in crate::opt) extern "C" fn rt_t2_string_index_of(
+    jcx: *mut JitContext,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let this_raw = RawValue::from_bits(this_bits);
+    let args = [arg0_bits, arg1_bits];
+    if this_raw.is_any_string()
+        && let Some(idx) = direct_string_index_of(this_raw, &args)
+    {
+        return RawValue::from_i32(idx).to_bits();
+    }
+    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let Some(fp) = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .string_index_of
+    else {
+        return UNDEFINED_BITS;
+    };
+    string_builtin_fallback(exec, context, fp, this_bits, arg0_bits, arg1_bits)
+}
+
+/// Dedicated zero-safepoint T2 helper for monomorphic `String.prototype.includes(s[, pos])`.
+pub(in crate::opt) extern "C" fn rt_t2_string_includes(
+    jcx: *mut JitContext,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let this_raw = RawValue::from_bits(this_bits);
+    let args = [arg0_bits, arg1_bits];
+    if this_raw.is_any_string()
+        && let Some(idx) = direct_string_index_of(this_raw, &args)
+    {
+        return RawValue::from_bool(idx >= 0).to_bits();
+    }
+    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let Some(fp) = boa_core::builtins::hooks::hooks()
+        .fast_builtin_fns
+        .string_includes
     else {
         return UNDEFINED_BITS;
     };

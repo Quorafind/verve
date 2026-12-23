@@ -17,8 +17,8 @@ use boa_masm::exec::ExecError;
 use boa_masm::{AsmError, Assembler, Label};
 
 use super::super::code::{
-    OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG, OPT_FAST_REG_ENV,
-    OPT_FAST_REG_THIS, OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX,
+    OPT_FAST_FOR_OF, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG,
+    OPT_FAST_REG_ENV, OPT_FAST_REG_THIS, OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX,
 };
 use super::super::snapshot::{ENV_PARAM_IDX, THIS_PARAM_IDX};
 use super::{
@@ -26,7 +26,7 @@ use super::{
     SAVED_CONST_POOL_OFF, SAVED_OPT_CELL_OFF, SAVED_SELF_ENTRY_OFF, off,
 };
 #[cfg(target_arch = "aarch64")]
-use super::{rt_t2_native_call_deopt, rt_t2_pin_rc_ret};
+use super::{rt_t2_native_call_deopt, rt_t2_native_call_for_of_exc, rt_t2_pin_rc_ret};
 
 const FAST_REG_A64_FRAME_SIZE: u32 = 16;
 const FAST_REG_A64_SAVED_CP_OFF: i32 = 0;
@@ -56,6 +56,7 @@ struct A64Labels {
     epilogue: Label,
     cold_pin_rc: Label,
     cold_non_ok: Label,
+    cold_exc_done: Label,
     cold_deopt: Label,
 }
 
@@ -90,6 +91,7 @@ impl A64TrampolineEmitter {
             epilogue: asm.new_label(),
             cold_pin_rc: asm.new_label(),
             cold_non_ok: asm.new_label(),
+            cold_exc_done: asm.new_label(),
             cold_deopt: asm.new_label(),
         };
         Self { asm, lbl }
@@ -814,6 +816,7 @@ impl A64TrampolineEmitter {
         fallback_addr: u64,
         pin_rc_addr: u64,
         deopt_addr: u64,
+        for_of_exc_addr: u64,
     ) -> Result<(), AsmError> {
         // Cold external-RC pin return (general path).
         self.asm.bind(self.lbl.cold_pin_rc)?;
@@ -827,6 +830,14 @@ impl A64TrampolineEmitter {
         self.asm.bind(self.lbl.cold_non_ok)?;
         self.asm.cmp32_imm(A64Gpr::X0, Status::Exception as u32);
         self.asm.b_cond(A64Cond::Ne, self.lbl.cold_deopt);
+        self.asm
+            .ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X20, off::OPT_FLAGS));
+        self.asm.tst32_imm(A64Gpr::X10, OPT_FAST_FOR_OF);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.cold_exc_done);
+        self.asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
+        self.asm.mov_imm64(A64Gpr::X16, for_of_exc_addr);
+        self.asm.blr(A64Gpr::X16);
+        self.asm.bind(self.lbl.cold_exc_done)?;
         self.asm.ldr(
             A64Gpr::X10,
             A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
@@ -867,13 +878,14 @@ fn emit_native_t2_call_trampoline_a64_bytes(
     fallback_addr: u64,
     pin_rc_addr: u64,
     deopt_addr: u64,
+    for_of_exc_addr: u64,
 ) -> Result<Vec<u8>, AsmError> {
     let mut em = A64TrampolineEmitter::new();
     em.emit_callee_guards()?;
     em.emit_general_frame_and_args()?;
     em.emit_general_invoke_and_epilogue()?;
     em.emit_fast_reg_path(pin_rc_addr)?;
-    em.emit_cold_handlers(fallback_addr, pin_rc_addr, deopt_addr)?;
+    em.emit_cold_handlers(fallback_addr, pin_rc_addr, deopt_addr, for_of_exc_addr)?;
     em.asm.finish()
 }
 
@@ -887,6 +899,7 @@ pub(in crate::opt) fn emit_native_t2_call_trampoline_bytes(
         fallback_addr,
         rt_t2_pin_rc_ret as *const () as usize as u64,
         rt_t2_native_call_deopt as *const () as usize as u64,
+        rt_t2_native_call_for_of_exc as *const () as usize as u64,
     )
     .map_err(|_| ExecError::MapFailed("native T2-to-T2 call trampoline assembly failed".into()))
 }
@@ -998,6 +1011,7 @@ mod a64_trampoline_tests {
             0x0000_1234_5678_9AB0,
             0x0000_2345_6789_ABC0,
             0x0000_3456_789A_BCD0,
+            0x0000_4567_89AB_CDE0,
         )
         .expect("AArch64 native T2-to-T2 trampoline encodes cleanly");
         assert_eq!(bytes.len() % 4, 0);

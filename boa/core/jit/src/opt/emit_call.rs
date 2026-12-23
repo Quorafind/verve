@@ -171,7 +171,7 @@ impl GraphCtx {
                 return Ok(false);
             }
 
-            // Fast path 1d-3: dedicated `String.prototype.{startsWith, endsWith, slice}` helpers.
+            // Fast path 1d-3: dedicated `String.prototype.{startsWith, endsWith, slice, indexOf, includes}` helpers.
             if (1..=2).contains(&argc) && !self.in_inline_ctor() {
                 let str_rt = if self.frame.snap.string_starts_with_fn == Some(target_cell) {
                     Some((RuntimeFn::StringStartsWith, TypeSet::BOOL))
@@ -179,6 +179,10 @@ impl GraphCtx {
                     Some((RuntimeFn::StringEndsWith, TypeSet::BOOL))
                 } else if self.frame.snap.string_slice_fn == Some(target_cell) {
                     Some((RuntimeFn::StringSlice, TypeSet::STRING))
+                } else if self.frame.snap.string_index_of_fn == Some(target_cell) {
+                    Some((RuntimeFn::StringIndexOf, TypeSet::INT32))
+                } else if self.frame.snap.string_includes_fn == Some(target_cell) {
+                    Some((RuntimeFn::StringIncludes, TypeSet::BOOL))
                 } else {
                     None
                 };

@@ -1,12 +1,12 @@
 //! Lowering of runtime, JS, and native calls, write-barrier slow paths, and post-call checks.
 
 use boa_jit_abi::{
-    FORWARDING_BIT, HEAP_STRING_TAG, IMMIX_BLOCK_SIZE, IMMIX_LOGGED_BITMAP_OFFSET,
+    FALSE_BITS, FORWARDING_BIT, HEAP_STRING_TAG, IMMIX_BLOCK_SIZE, IMMIX_LOGGED_BITMAP_OFFSET,
     IMMIX_MARK_BITMAP_OFFSET, IMMIX_PREFIX_SLAB_BIT, IMMIX_SIDE_TABLE_PTR_OFFSET, INT32_TAG,
-    JS_STRING_KIND_LATIN1_SEQ, JS_STRING_KIND_OFFSET, JS_STRING_LEN_OFFSET,
-    JS_STRING_SEQ_DATA_OFFSET, MAX_T2_SELF_RECURSION, RuntimeFn, STRING_CELL_DATA_OFFSET,
-    STRING_CELL_FLAG_UTF16, STRING_CELL_FLAGS_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG, Status,
-    UNDEFINED_BITS, jit_context_offsets,
+    JS_STRING_KIND_LATIN1_SEQ, JS_STRING_KIND_OFFSET, JS_STRING_KIND_STATIC, JS_STRING_LEN_OFFSET,
+    JS_STRING_SEQ_DATA_OFFSET, JS_STRING_STATIC_LATIN1_PTR_OFFSET, MAX_T2_SELF_RECURSION, RawValue,
+    RuntimeFn, STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16, STRING_CELL_FLAGS_OFFSET,
+    STRING_CELL_LEN_OFFSET, STRING_TAG, Status, TRUE_BITS, UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I8, I32, I64};
@@ -15,7 +15,7 @@ use cranelift_codegen::ir::{
 };
 
 use crate::index::{BuiltinId, FsId, ValueId};
-use crate::ir::{CallTarget, DeoptReason};
+use crate::ir::{CallTarget, ConstVal, Def, DeoptReason, Op};
 
 use super::{EntryMode, LowerError, Lowerer, ValRes, jcx_offset};
 
@@ -180,6 +180,32 @@ impl Lowerer<'_, '_> {
             let start = self.clif_val(args[1])?;
             let end = self.clif_val(args[2])?;
             return self.lower_inline_string_slice(this, start, end, fs);
+        }
+        if matches!(rt_fn, RuntimeFn::StringIndexOf | RuntimeFn::StringIncludes) && args.len() == 3
+        {
+            let this = self.clif_val(args[0])?;
+            let needle = self.clif_val(args[1])?;
+            let pos = self.clif_val(args[2])?;
+            return self.lower_inline_string_index_of(
+                this,
+                needle,
+                pos,
+                rt_fn == RuntimeFn::StringIncludes,
+                fs,
+            );
+        }
+        if rt_fn == RuntimeFn::GetKeyedGeneric
+            && args.len() == 3
+            && let Def::Inst(mode_iid) = self.func.values[args[2]].def
+            && matches!(
+                self.func.insts[mode_iid].op,
+                Op::Const(ConstVal::Raw(r)) if r == RawValue::from_i32(3)
+            )
+        {
+            let obj = self.clif_val(args[0])?;
+            let key = self.clif_val(args[1])?;
+            let mode = self.clif_val(args[2])?;
+            return self.lower_inline_dict_get(obj, key, mode, fs);
         }
         let raw_args: Vec<Value> = args
             .iter()
@@ -790,6 +816,294 @@ impl Lowerer<'_, '_> {
         Ok(self.b.block_params(done_bb)[0])
     }
 
+    /// Inline single-byte Latin-1 scan fast path for `RuntimeFn::StringIndexOf` and
+    /// `RuntimeFn::StringIncludes`:
+    /// handles Latin-1 `StringCell` (`HEAP_STRING_TAG`) and flat Latin-1 `JsString` (`STRING_TAG`)
+    /// haystacks searched with a 1-byte Latin-1 needle and `undefined` or `Int32` `pos`, avoiding
+    /// FFI/safepoint overhead completely. Multi-byte needles, UTF-16 strings, and non-string
+    /// arguments (including `RegExp` for `includes`) fall back to the runtime helper.
+    #[allow(clippy::too_many_lines)]
+    fn lower_inline_string_index_of(
+        &mut self,
+        this: Value,
+        needle: Value,
+        pos: Value,
+        is_includes: bool,
+        fs: FsId,
+    ) -> ValRes {
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+        #[allow(clippy::cast_possible_truncation)]
+        let ext_hi = i64::from((STRING_TAG >> 48) as u16);
+        #[allow(clippy::cast_possible_truncation)]
+        let i32_hi = i64::from((INT32_TAG >> 48) as u16);
+
+        let hay_hs_bb = self.b.create_block();
+        let hay_ext_tag_bb = self.b.create_block();
+        let hay_ext_bb = self.b.create_block();
+        let hay_ext_ok_bb = self.b.create_block();
+        let needle_bb = self.b.create_block();
+        let needle_hs_bb = self.b.create_block();
+        let needle_ext_tag_bb = self.b.create_block();
+        let needle_ext_bb = self.b.create_block();
+        let pos_bb = self.b.create_block();
+        let pos_i32_bb = self.b.create_block();
+        let scan_init_bb = self.b.create_block();
+        let scan_loop_bb = self.b.create_block();
+        let found_bb = self.b.create_block();
+        let not_found_bb = self.b.create_block();
+        let slow_bb = self.cold_block();
+        let done_bb = self.b.create_block();
+
+        self.b.append_block_param(needle_bb, I64); // hay_data
+        self.b.append_block_param(needle_bb, I32); // hay_len
+        self.b.append_block_param(pos_bb, I8); // target_byte
+        self.b.append_block_param(scan_init_bb, I32); // start
+        self.b.append_block_param(scan_loop_bb, I32); // idx
+        self.b.append_block_param(found_bb, I32); // found idx
+        self.b.append_block_param(done_bb, I64); // result
+
+        // 1. Decode Latin-1 haystack `(hay_data, hay_len)`.
+        let this_top = self.b.ins().ushr_imm_s(this, 48);
+        let this_is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, this_top, hs_hi);
+        self.b
+            .ins()
+            .brif(this_is_hs, hay_hs_bb, &[], hay_ext_tag_bb, &[]);
+
+        self.b.switch_to_block(hay_hs_bb);
+        let h_ptr = self.untag_pointer(this);
+        let h_flags = self.load_t(I32, h_ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+        let h_utf16 = self
+            .b
+            .ins()
+            .band_imm_s(h_flags, i64::from(STRING_CELL_FLAG_UTF16));
+        let h_l1 = self.b.ins().icmp_imm_s(IntCC::Equal, h_utf16, 0);
+        let h_len = self.load_t(I32, h_ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let h_len_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, h_len, 0);
+        let h_ok = self.b.ins().band(h_l1, h_len_ok);
+        let h_data = self
+            .b
+            .ins()
+            .iadd_imm_s(h_ptr, i64::try_from(STRING_CELL_DATA_OFFSET).unwrap_or(16));
+        self.b.ins().brif(
+            h_ok,
+            needle_bb,
+            &[BlockArg::Value(h_data), BlockArg::Value(h_len)],
+            slow_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(hay_ext_tag_bb);
+        let this_is_ext = self.b.ins().icmp_imm_s(IntCC::Equal, this_top, ext_hi);
+        self.b
+            .ins()
+            .brif(this_is_ext, hay_ext_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(hay_ext_bb);
+        let he_ptr = self.untag_pointer(this);
+        let he_kind = self.load_t(I8, he_ptr, jcx_offset(JS_STRING_KIND_OFFSET));
+        let he_l1 =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, he_kind, i64::from(JS_STRING_KIND_LATIN1_SEQ));
+        let he_len64 = self.load_t(I64, he_ptr, jcx_offset(JS_STRING_LEN_OFFSET));
+        let he_fit = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThanOrEqual,
+            he_len64,
+            i64::from(i32::MAX),
+        );
+        let he_ok = self.b.ins().band(he_l1, he_fit);
+        self.b.ins().brif(he_ok, hay_ext_ok_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(hay_ext_ok_bb);
+        let he_len = self.b.ins().ireduce(I32, he_len64);
+        let he_data = self.b.ins().iadd_imm_s(
+            he_ptr,
+            i64::try_from(JS_STRING_SEQ_DATA_OFFSET).unwrap_or(64),
+        );
+        self.b.ins().jump(
+            needle_bb,
+            &[BlockArg::Value(he_data), BlockArg::Value(he_len)],
+        );
+
+        // 2. Decode 1-byte Latin-1 `needle` into `target_byte`.
+        self.b.switch_to_block(needle_bb);
+        let hay_data = self.b.block_params(needle_bb)[0];
+        let hay_len = self.b.block_params(needle_bb)[1];
+        let n_top = self.b.ins().ushr_imm_s(needle, 48);
+        let n_is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, n_top, hs_hi);
+        self.b
+            .ins()
+            .brif(n_is_hs, needle_hs_bb, &[], needle_ext_tag_bb, &[]);
+
+        self.b.switch_to_block(needle_hs_bb);
+        let n_ptr = self.untag_pointer(needle);
+        let n_flags = self.load_t(I32, n_ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+        let n_utf16 = self
+            .b
+            .ins()
+            .band_imm_s(n_flags, i64::from(STRING_CELL_FLAG_UTF16));
+        let n_l1 = self.b.ins().icmp_imm_s(IntCC::Equal, n_utf16, 0);
+        let n_len = self.load_t(I32, n_ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let n_one = self.b.ins().icmp_imm_s(IntCC::Equal, n_len, 1);
+        let n_ok = self.b.ins().band(n_l1, n_one);
+        let n_b = self.load_t(I8, n_ptr, jcx_offset(STRING_CELL_DATA_OFFSET));
+        self.b
+            .ins()
+            .brif(n_ok, pos_bb, &[BlockArg::Value(n_b)], slow_bb, &[]);
+
+        self.b.switch_to_block(needle_ext_tag_bb);
+        let n_is_ext = self.b.ins().icmp_imm_s(IntCC::Equal, n_top, ext_hi);
+        self.b
+            .ins()
+            .brif(n_is_ext, needle_ext_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(needle_ext_bb);
+        let ne_ptr = self.untag_pointer(needle);
+        let ne_kind = self.load_t(I8, ne_ptr, jcx_offset(JS_STRING_KIND_OFFSET));
+        let ne_len64 = self.load_t(I64, ne_ptr, jcx_offset(JS_STRING_LEN_OFFSET));
+        let ne_one = self.b.ins().icmp_imm_s(IntCC::Equal, ne_len64, 1);
+        let ne_l1 =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, ne_kind, i64::from(JS_STRING_KIND_LATIN1_SEQ));
+        let ne_seq_ok = self.b.ins().band(ne_l1, ne_one);
+        let ne_seq_bb = self.b.create_block();
+        let ne_chk_static_bb = self.b.create_block();
+        self.b
+            .ins()
+            .brif(ne_seq_ok, ne_seq_bb, &[], ne_chk_static_bb, &[]);
+
+        self.b.switch_to_block(ne_seq_bb);
+        let ne_b = self.load_t(I8, ne_ptr, jcx_offset(JS_STRING_SEQ_DATA_OFFSET));
+        self.b.ins().jump(pos_bb, &[BlockArg::Value(ne_b)]);
+
+        self.b.switch_to_block(ne_chk_static_bb);
+        let ne_static =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, ne_kind, i64::from(JS_STRING_KIND_STATIC));
+        let ne_static_ok = self.b.ins().band(ne_static, ne_one);
+        let ne_static_bb = self.b.create_block();
+        self.b
+            .ins()
+            .brif(ne_static_ok, ne_static_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(ne_static_bb);
+        let ne_static_ptr =
+            self.load_t(I64, ne_ptr, jcx_offset(JS_STRING_STATIC_LATIN1_PTR_OFFSET));
+        let ne_static_nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, ne_static_ptr, 0);
+        let ne_static_load_bb = self.b.create_block();
+        self.b
+            .ins()
+            .brif(ne_static_nz, ne_static_load_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(ne_static_load_bb);
+        let ne_sb = self.load_t(I8, ne_static_ptr, 0);
+        self.b.ins().jump(pos_bb, &[BlockArg::Value(ne_sb)]);
+
+        // 3. Decode & clamp `pos` (`undefined` or `Int32`).
+        self.b.switch_to_block(pos_bb);
+        let target_byte = self.b.block_params(pos_bb)[0];
+        let undef_c = self.iconst64(UNDEFINED_BITS);
+        let pos_undef = self.b.ins().icmp(IntCC::Equal, pos, undef_c);
+        let zero32 = self.b.ins().iconst(I32, 0);
+        self.b.ins().brif(
+            pos_undef,
+            scan_init_bb,
+            &[BlockArg::Value(zero32)],
+            pos_i32_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(pos_i32_bb);
+        let pos_top = self.b.ins().ushr_imm_s(pos, 48);
+        let pos_is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, pos_top, i32_hi);
+        let pos_raw = self.b.ins().ireduce(I32, pos);
+        let pos_neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, pos_raw, 0);
+        let pos_nonneg = self.b.ins().select(pos_neg, zero32, pos_raw);
+        let pos_gt = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, pos_nonneg, hay_len);
+        let pos_clamped = self.b.ins().select(pos_gt, hay_len, pos_nonneg);
+        self.b.ins().brif(
+            pos_is_i32,
+            scan_init_bb,
+            &[BlockArg::Value(pos_clamped)],
+            slow_bb,
+            &[],
+        );
+
+        // 4. Tight inline byte scan loop over `hay_data[start..hay_len]`.
+        self.b.switch_to_block(scan_init_bb);
+        let start = self.b.block_params(scan_init_bb)[0];
+        let has_any = self.b.ins().icmp(IntCC::SignedLessThan, start, hay_len);
+        self.b.ins().brif(
+            has_any,
+            scan_loop_bb,
+            &[BlockArg::Value(start)],
+            not_found_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(scan_loop_bb);
+        let idx = self.b.block_params(scan_loop_bb)[0];
+        let idx64 = self.b.ins().uextend(I64, idx);
+        let byte_ptr = self.b.ins().iadd(hay_data, idx64);
+        let ch = self.load_t(I8, byte_ptr, 0);
+        let matched = self.b.ins().icmp(IntCC::Equal, ch, target_byte);
+        let next_idx = self.b.ins().iadd_imm_s(idx, 1);
+        let cont_bb = self.b.create_block();
+        self.b
+            .ins()
+            .brif(matched, found_bb, &[BlockArg::Value(idx)], cont_bb, &[]);
+
+        self.b.switch_to_block(cont_bb);
+        let more = self.b.ins().icmp(IntCC::SignedLessThan, next_idx, hay_len);
+        self.b.ins().brif(
+            more,
+            scan_loop_bb,
+            &[BlockArg::Value(next_idx)],
+            not_found_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(found_bb);
+        let found_idx = self.b.block_params(found_bb)[0];
+        let found_res = if is_includes {
+            self.iconst64(TRUE_BITS)
+        } else {
+            let idx_u64 = self.b.ins().uextend(I64, found_idx);
+            let i32_tag = self.iconst64(INT32_TAG);
+            self.b.ins().bor(idx_u64, i32_tag)
+        };
+        self.b.ins().jump(done_bb, &[BlockArg::Value(found_res)]);
+
+        self.b.switch_to_block(not_found_bb);
+        let nf_res = if is_includes {
+            self.iconst64(FALSE_BITS)
+        } else {
+            self.iconst64(INT32_TAG | 0xFFFF_FFFF)
+        };
+        self.b.ins().jump(done_bb, &[BlockArg::Value(nf_res)]);
+
+        self.b.switch_to_block(slow_bb);
+        let rt = if is_includes {
+            RuntimeFn::StringIncludes
+        } else {
+            RuntimeFn::StringIndexOf
+        };
+        let slow_res = self.emit_runtime_call_raw(rt, &[this, needle, pos], fs)?;
+        self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
     pub(super) fn lower_call_js(
         &mut self,
         target: CallTarget,
@@ -936,7 +1250,7 @@ impl Lowerer<'_, '_> {
             .ok_or_else(|| {
                 LowerError::Cranelift(format!("StoreFieldRc invalid in-object offset {off}"))
             })?;
-        let slot_raw = self.iconst64(boa_jit_abi::RawValue::from_i32(slot_idx).to_bits());
+        let slot_raw = self.iconst64(RawValue::from_i32(slot_idx).to_bits());
         let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
         let fn_ptr = self.load_t(
             self.ptr_ty,

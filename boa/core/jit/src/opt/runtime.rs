@@ -55,9 +55,9 @@ use super::helpers::{
     rt_t2_regexp_test, rt_t2_set_add, rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has,
     rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain,
     rt_t2_string_append_owned, rt_t2_string_char, rt_t2_string_cmp, rt_t2_string_ends_with,
-    rt_t2_string_slice, rt_t2_string_starts_with, rt_t2_to_number, rt_t2_typeof,
-    rt_t2_weak_map_delete, rt_t2_weak_map_get, rt_t2_weak_map_has, rt_t2_weak_map_set,
-    rt_t2_write_barrier, try_direct_string_builtin,
+    rt_t2_string_includes, rt_t2_string_index_of, rt_t2_string_slice, rt_t2_string_starts_with,
+    rt_t2_to_number, rt_t2_typeof, rt_t2_weak_map_delete, rt_t2_weak_map_get, rt_t2_weak_map_has,
+    rt_t2_weak_map_set, rt_t2_write_barrier, try_direct_string_builtin,
 };
 use super::native_call::{
     NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline_bytes,
@@ -552,8 +552,14 @@ extern "C" fn rt_t2_call_generic(
                 || fast_fns
                     .string_slice
                     .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+                || fast_fns
+                    .string_index_of
+                    .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+                || fast_fns
+                    .string_includes
+                    .is_some_and(|f| ptr::fn_addr_eq(fp, f))
             {
-                // Fast path 1b: zero-safepoint `String.prototype.{startsWith, endsWith, slice}`.
+                // Fast path 1b: zero-safepoint `String.prototype.{startsWith, endsWith, slice, indexOf, includes}`.
                 if let Some(res_bits) =
                     try_direct_string_builtin(exec, context, callee_bits, this_bits, args_slice)
                 {
@@ -1320,6 +1326,7 @@ fn try_direct_t2_call(
             refresh_jit_bump(&mut child_exec, &context.heap);
         }
     }
+    let base_iter_len = context.vm.frame().iterators.len();
     let _native_shadow =
         NativeShadowSyncGuard::sync_from(parent_exec, context, parent_exec.native_sp_head);
     let shadow_guard = DirectShadowGuard::push(context, source_info_ptr);
@@ -1386,11 +1393,18 @@ fn try_direct_t2_call(
             .pending_exception
             .as_ref()
             .is_some_and(|e| e.as_engine().is_some());
-        if !is_engine_err
-            && has_for_of_handlers
-            && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
-        {
-            close_invalidated_array_iter_on_throw(context);
+        if !is_engine_err {
+            if child_exec.active_generic_iters > 0 {
+                close_active_generic_iters_on_throw(
+                    context,
+                    child_exec.active_generic_iters,
+                    base_iter_len,
+                );
+            }
+            if has_for_of_handlers && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
+            {
+                close_invalidated_array_iter_on_throw(context);
+            }
         }
         if parent_had_bump {
             refresh_jit_bump(parent_exec, &context.heap);
@@ -1452,6 +1466,8 @@ fn try_direct_t2_call(
         child_exec.last_deopt_id,
         deopt_buf,
         child_exec.rc_pin_spill,
+        base_iter_len,
+        child_exec.active_generic_iters,
     );
     crate::baseline::state::jit_state_mut(context)
         .t2_rc_pin_pool
@@ -1525,7 +1541,7 @@ pub(crate) fn direct_runtime_table_ptr() -> usize {
 }
 
 /// Number of safepoint-wrapped T2 runtime helpers in [`t2_safepoint_targets`].
-pub(crate) const T2_SAFEPOINT_TARGET_COUNT: usize = 23;
+pub(crate) const T2_SAFEPOINT_TARGET_COUNT: usize = 25;
 
 /// Canonical `(RuntimeFn, target_fn_ptr)` list of all T2 safepoint-wrapped helpers.
 pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); T2_SAFEPOINT_TARGET_COUNT] {
@@ -1603,6 +1619,14 @@ pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); T2_SAFEPOINT_TARGET
         (
             RuntimeFn::StringSlice,
             rt_t2_string_slice as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::StringIndexOf,
+            rt_t2_string_index_of as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::StringIncludes,
+            rt_t2_string_includes as *const u8 as usize,
         ),
     ]
 }
@@ -1994,7 +2018,7 @@ fn close_active_generic_iters_on_throw(
 /// Cold spec fallback: if a T2 frame with lowered array `for-of` loops threw after user code
 /// installed a custom `%ArrayIteratorPrototype%.return` (invalidating `ArrayIterator`), invoke it
 /// and ignore its result/error per ECMA-262 `IteratorClose` on `ThrowCompletion`.
-fn close_invalidated_array_iter_on_throw(context: &mut Context) {
+pub(super) fn close_invalidated_array_iter_on_throw(context: &mut Context) {
     let saved = context.vm.pending_exception.take();
     let proto = context.intrinsics().objects().iterator_prototypes().array();
     if let Ok(ret) = proto.get(boa_core::js_str!("return"), context)

@@ -281,6 +281,8 @@ pub(crate) struct OptSnapshot {
     pub(crate) string_starts_with_fn: Option<CellPtr>,
     pub(crate) string_ends_with_fn: Option<CellPtr>,
     pub(crate) string_slice_fn: Option<CellPtr>,
+    pub(crate) string_index_of_fn: Option<CellPtr>,
+    pub(crate) string_includes_fn: Option<CellPtr>,
     pub(crate) map_ctor_fn: Option<CellPtr>,
     pub(crate) map_default_shape: Option<CellPtr>,
     pub(crate) set_ctor_fn: Option<CellPtr>,
@@ -497,6 +499,12 @@ impl OptSnapshot {
         let string_slice_fn = fast_fns
             .string_slice
             .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "slice", fp));
+        let string_index_of_fn = fast_fns
+            .string_index_of
+            .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "indexOf", fp));
+        let string_includes_fn = fast_fns
+            .string_includes
+            .and_then(|fp| snapshot_builtin_method(&string_proto_obj, "includes", fp));
         let map_get_fn = fast_fns
             .map_get
             .and_then(|fp| snapshot_builtin_method(&map_proto_obj, "get", fp));
@@ -601,6 +609,8 @@ impl OptSnapshot {
             string_starts_with_fn,
             string_ends_with_fn,
             string_slice_fn,
+            string_index_of_fn,
+            string_includes_fn,
             map_ctor_fn,
             map_default_shape,
             set_ctor_fn,

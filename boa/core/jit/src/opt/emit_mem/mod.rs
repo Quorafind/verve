@@ -22,7 +22,12 @@ const _: () = {
     assert!(boa_string::JS_STRING_LEN_OFFSET == boa_jit_abi::JS_STRING_LEN_OFFSET);
     assert!(boa_string::JS_STRING_KIND_OFFSET == boa_jit_abi::JS_STRING_KIND_OFFSET);
     assert!(boa_string::JS_STRING_KIND_LATIN1_SEQ == boa_jit_abi::JS_STRING_KIND_LATIN1_SEQ);
+    assert!(boa_string::JS_STRING_KIND_STATIC == boa_jit_abi::JS_STRING_KIND_STATIC);
     assert!(boa_string::JS_STRING_SEQ_DATA_OFFSET == boa_jit_abi::JS_STRING_SEQ_DATA_OFFSET);
+    assert!(
+        boa_string::JS_STRING_STATIC_LATIN1_PTR_OFFSET
+            == boa_jit_abi::JS_STRING_STATIC_LATIN1_PTR_OFFSET
+    );
 };
 
 impl GraphCtx {

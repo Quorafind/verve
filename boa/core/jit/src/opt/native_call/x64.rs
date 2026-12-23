@@ -16,14 +16,14 @@ use boa_masm::x64::{Cond, Gpr, Mem, Scale, X64};
 use boa_masm::{Assembler, Label};
 
 use super::super::code::{
-    OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG, OPT_FAST_REG_ENV,
-    OPT_FAST_REG_THIS, OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX,
+    OPT_FAST_FOR_OF, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG,
+    OPT_FAST_REG_ENV, OPT_FAST_REG_THIS, OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX,
 };
 use super::super::snapshot::{ENV_PARAM_IDX, THIS_PARAM_IDX};
 use super::{
     ARGS_BUF_OFF, FRAME_SIZE, LINK_OFF, NativeT2Link, OUT_RET_OFF, SAVED_CODE_INV_OFF,
     SAVED_CONST_POOL_OFF, SAVED_OPT_CELL_OFF, SAVED_SELF_ENTRY_OFF, off, rt_t2_native_call_deopt,
-    rt_t2_pin_rc_ret,
+    rt_t2_native_call_for_of_exc, rt_t2_pin_rc_ret,
 };
 
 // Lightweight `fast_reg` stack-frame layout (x86-64: 32B shadow space + 16B saved words = 48B).
@@ -61,6 +61,7 @@ struct X64Labels {
     epilogue: Label,
     cold_pin_rc: Label,
     cold_non_ok: Label,
+    cold_exc_done: Label,
     cold_deopt: Label,
 }
 
@@ -96,6 +97,7 @@ impl X64TrampolineEmitter {
             epilogue: asm.new_label(),
             cold_pin_rc: asm.new_label(),
             cold_non_ok: asm.new_label(),
+            cold_exc_done: asm.new_label(),
             cold_deopt: asm.new_label(),
         };
         Self { asm, lbl }
@@ -719,6 +721,21 @@ impl X64TrampolineEmitter {
         let _ = self.asm.bind(self.lbl.cold_non_ok);
         self.asm.cmp32_ri(Gpr::Rax, Status::Exception as i32);
         self.asm.jcc(Cond::Ne, self.lbl.cold_deopt);
+        self.asm
+            .mov32_rm(Gpr::R10, Mem::disp(Gpr::R12, off::OPT_FLAGS));
+        self.asm.test32_ri(Gpr::R10, OPT_FAST_FOR_OF);
+        self.asm.jcc(Cond::E, self.lbl.cold_exc_done);
+        if cfg!(windows) {
+            self.asm.mov_rr(Gpr::Rcx, Gpr::Rbx);
+        } else {
+            self.asm.mov_rr(Gpr::Rdi, Gpr::Rbx);
+        }
+        self.asm.mov_ri64(
+            Gpr::R10,
+            rt_t2_native_call_for_of_exc as *const () as usize as u64,
+        );
+        self.asm.call_r(Gpr::R10);
+        let _ = self.asm.bind(self.lbl.cold_exc_done);
         self.asm.mov_rm(
             Gpr::R10,
             Mem::disp(Gpr::Rsp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),

@@ -301,6 +301,8 @@ pub const SHAPE_INSTANCE_TYPE_OFFSET: usize = offset_of!(ShapeCell, instance_typ
 pub const SHAPE_ELEMENTS_KIND_OFFSET: usize = offset_of!(ShapeCell, elements_kind);
 
 const _: () = {
+    assert!(offset_of!(ShapeCell, prototype) == boa_jit_abi::SHAPE_PROTOTYPE_OFFSET);
+    assert!(offset_of!(ShapeCell, flags) == boa_jit_abi::SHAPE_FLAGS_OFFSET);
     assert!(SHAPE_INSTANCE_TYPE_OFFSET == boa_jit_abi::SHAPE_INSTANCE_TYPE_OFFSET);
     assert!(SHAPE_ELEMENTS_KIND_OFFSET == boa_jit_abi::SHAPE_ELEMENTS_KIND_OFFSET);
 };

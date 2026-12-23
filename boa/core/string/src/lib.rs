@@ -97,14 +97,21 @@ pub const JS_STRING_LEN_OFFSET: usize = core::mem::offset_of!(JsStringVTable, le
 pub const JS_STRING_KIND_OFFSET: usize = core::mem::offset_of!(JsStringVTable, kind);
 /// Discriminant byte for inline Latin-1 [`SequenceString`].
 pub const JS_STRING_KIND_LATIN1_SEQ: u8 = JsStringKind::Latin1Sequence as u8;
+/// Discriminant byte for [`StaticString`].
+pub const JS_STRING_KIND_STATIC: u8 = JsStringKind::Static as u8;
 /// Byte offset of inline Latin-1 bytes inside [`SequenceString`].
 pub const JS_STRING_SEQ_DATA_OFFSET: usize = core::mem::offset_of!(SequenceString<Latin1>, data);
+/// Byte offset of `StaticString::latin1_ptr` (`*const u8`, null for UTF-16).
+pub const JS_STRING_STATIC_LATIN1_PTR_OFFSET: usize =
+    core::mem::offset_of!(StaticString, latin1_ptr);
 
 const _: () = {
     assert!(JS_STRING_LEN_OFFSET == 40);
     assert!(JS_STRING_KIND_OFFSET == 48);
     assert!(JS_STRING_KIND_LATIN1_SEQ == 0);
+    assert!(JS_STRING_KIND_STATIC == 3);
     assert!(JS_STRING_SEQ_DATA_OFFSET == 64);
+    assert!(JS_STRING_STATIC_LATIN1_PTR_OFFSET == 56);
 };
 
 /// The length, in code units, from which [`JsString::concat_lazy`] builds a rope instead of

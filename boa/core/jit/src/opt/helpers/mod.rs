@@ -34,8 +34,8 @@ pub(super) use property::{
 pub(super) use string::{
     rt_direct_add_generic, rt_direct_concat_slice, rt_t2_add_chain, rt_t2_add_generic,
     rt_t2_concat_slice, rt_t2_string_append_chain, rt_t2_string_append_owned, rt_t2_string_char,
-    rt_t2_string_cmp, rt_t2_string_ends_with, rt_t2_string_slice, rt_t2_string_starts_with,
-    try_direct_string_builtin,
+    rt_t2_string_cmp, rt_t2_string_ends_with, rt_t2_string_includes, rt_t2_string_index_of,
+    rt_t2_string_slice, rt_t2_string_starts_with, try_direct_string_builtin,
 };
 
 /// Unpacks `(exec, context)` from `jcx` at the boundary of a T2 `extern "C"` helper.

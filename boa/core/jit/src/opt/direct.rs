@@ -1072,6 +1072,8 @@ pub(crate) fn try_for_each_dense_t2(
             deopt_id,
             &deopt_buf,
             spill,
+            0,
+            0,
         )?);
         return Ok(k + 1);
     }
@@ -1325,5 +1327,7 @@ pub(crate) fn try_call_js_fast(
         exec_ctx.last_deopt_id,
         &deopt_copy,
         exec_ctx.rc_pin_spill,
+        0,
+        0,
     ))
 }

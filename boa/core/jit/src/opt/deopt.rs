@@ -47,7 +47,25 @@ pub(super) fn resume_deopted_direct_t2(
     deopt_id: u32,
     deopt_buf: &[u64; MAX_DEOPT_SLOTS],
     rc_pin_spill: bool,
+    base_iter_len: usize,
+    active_generic_iters: u32,
 ) -> boa_core::JsResult<JsValue> {
+    // Detach any generic `for-of` iterators pushed onto the parent VM frame by this direct T2
+    // callee before pushing its materialized `CallFrame`, keeping them rooted across allocations.
+    let moved_generic: Vec<StoredIteratorRecord> = if active_generic_iters > 0 {
+        let iters = &mut context.vm.frame_mut().iterators;
+        if base_iter_len < iters.len() {
+            iters.drain(base_iter_len..).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let moved_generic_rooted: Vec<_> = moved_generic
+        .into_iter()
+        .map(|rec| rec.into_rooted_with_context(context))
+        .collect();
     // Root `callee`, `this`, and `args` before materialization (which may allocate virtual objects).
     let callee_obj = cell_to_js_object::<ErasedObjectData>(callee_cell);
     let this_val = TracedValue::clone_from_raw(RawValue::from_bits(this_bits)).into_js_value();
@@ -131,6 +149,10 @@ pub(super) fn resume_deopted_direct_t2(
     let has_for_of_handlers =
         unsafe { OptCode::from_cell(opt_root.cell_ptr()).has_for_of_handlers };
     context.vm.frame_mut().set_exit_early(true);
+    let moved_generic_stored: Vec<StoredIteratorRecord> = moved_generic_rooted
+        .into_iter()
+        .map(boa_core::builtins::iterable::IteratorRecord::into_stored)
+        .collect();
     if let Some(exc_pc) = try_exc_pc {
         if let Some(outer) = materialized_chain.into_iter().next() {
             write_frame_registers_and_pc(
@@ -140,6 +162,7 @@ pub(super) fn resume_deopted_direct_t2(
                 0,
                 false,
                 false,
+                Vec::new(),
             );
         }
         if let Some(err) = context.vm.pending_exception.take()
@@ -151,8 +174,13 @@ pub(super) fn resume_deopted_direct_t2(
             return record.consume();
         }
     } else {
-        let _pushed =
-            apply_materialized_chain(context, materialized_chain, 0, has_for_of_handlers)?;
+        let _pushed = apply_materialized_chain(
+            context,
+            materialized_chain,
+            base_iter_len,
+            has_for_of_handlers,
+            moved_generic_stored,
+        )?;
     }
 
     context.vm.host_call_depth += 1;
@@ -184,6 +212,7 @@ pub(super) fn handle_t2_try_exception(
             base_iter_len,
             false,
             false,
+            Vec::new(),
         );
     }
     if let Some(err) = context.vm.pending_exception.take() {
@@ -286,9 +315,14 @@ pub(super) fn handle_t2_deopt(
         }
     }
 
-    let pushed =
-        apply_materialized_chain(context, materialized, base_iter_len, has_for_of_handlers)
-            .unwrap_or(0);
+    let pushed = apply_materialized_chain(
+        context,
+        materialized,
+        base_iter_len,
+        has_for_of_handlers,
+        Vec::new(),
+    )
+    .unwrap_or(0);
     if pushed > 0 && context.vm.jit_options.enabled {
         context.vm.jit_check_pending.set(true);
     }
@@ -312,6 +346,7 @@ fn apply_materialized_chain(
     frames: Vec<MaterializedFrame>,
     base_iter_len: usize,
     has_for_of_handlers: bool,
+    moved_generic: Vec<StoredIteratorRecord>,
 ) -> boa_core::JsResult<usize> {
     let mut iter = frames.into_iter();
     let Some(outer) = iter.next() else {
@@ -324,6 +359,7 @@ fn apply_materialized_chain(
         base_iter_len,
         has_for_of_handlers,
         true,
+        moved_generic,
     );
     let mut pending_ret_dst = outer.after_call;
     let mut pushed = 0usize;
@@ -365,7 +401,15 @@ fn apply_materialized_chain(
         }
 
         context.vm.frame_mut().ret_dst = pending_ret_dst.unwrap_or(CallFrame::DISCARD_RET);
-        write_frame_registers_and_pc(context, inner.registers, inner.pc, 0, false, false);
+        write_frame_registers_and_pc(
+            context,
+            inner.registers,
+            inner.pc,
+            0,
+            false,
+            false,
+            Vec::new(),
+        );
         pending_ret_dst = inner.after_call;
         pushed += 1;
     }
@@ -379,6 +423,7 @@ fn write_frame_registers_and_pc(
     base_iter_len: usize,
     has_for_of_handlers: bool,
     restore_try_vstack: bool,
+    moved_generic: Vec<StoredIteratorRecord>,
 ) {
     let reg_count = context.vm.frame().code_block.register_count as usize;
     let extra_start = reg_count + 1;
@@ -396,7 +441,9 @@ fn write_frame_registers_and_pc(
         }
     }
     if has_for_of_handlers && extra_iters.len() >= 2 {
-        let mut existing_generic: Vec<Option<StoredIteratorRecord>> = {
+        let mut existing_generic: Vec<Option<StoredIteratorRecord>> = if !moved_generic.is_empty() {
+            moved_generic.into_iter().map(Some).collect()
+        } else {
             let iters = &mut context.vm.frame_mut().iterators;
             if base_iter_len < iters.len() {
                 iters.drain(base_iter_len..).map(Some).collect()

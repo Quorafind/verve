@@ -998,3 +998,200 @@ fn t2_round6_immix_pool_string_slice_url_auth_and_dict_lookup_match_t0() {
         .expect("JIT round6 module succeeds");
     assert_eq!(verve::print(&actual), verve::print(&expected));
 }
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn t2_round7_for_of_direct_indexof_dict_inline_and_push_tlab_match_t0() {
+    let script = r#"
+        module.exports = (function () {
+            'use strict';
+            const { EventEmitter } = require('events');
+
+            // 1. Recursive `for-of` via OPT_FAST_OK native trampoline + generic-iterator deopt +
+            // throw-time `IteratorClose` (both custom iterator and invalidated ArrayIterator).
+            function sumTree(node) {
+                let total = node.v;
+                for (const c of node.children) {
+                    total += sumTree(c);
+                }
+                return total;
+            }
+            function makeTree(depth, seed) {
+                if (depth === 0) return { v: seed, children: [] };
+                return {
+                    v: seed,
+                    children: [makeTree(depth - 1, seed + 1), makeTree(depth - 1, seed + 2)],
+                };
+            }
+            const tree = makeTree(5, 1);
+            let treeAcc = 0;
+            for (let i = 0; i < 80; i++) treeAcc += sumTree(tree);
+
+            let customClosed = 0;
+            const customIterable = {
+                [Symbol.iterator]() {
+                    let k = 0;
+                    return {
+                        next() {
+                            if (k < 3) return { value: { v: ++k, children: [] }, done: false };
+                            return { value: undefined, done: true };
+                        },
+                        return() { customClosed++; return { done: true }; },
+                    };
+                },
+            };
+            function sumWithThrow(node, boom) {
+                let s = 0;
+                for (const c of node.children) {
+                    if (boom && c.v === 2) throw new Error('stop_iter');
+                    s += c.v;
+                }
+                return s;
+            }
+            for (let i = 0; i < 80; i++) sumWithThrow(tree, false);
+            const customSum = sumWithThrow({ v: 0, children: customIterable }, false);
+            let customErr = '';
+            try { sumWithThrow({ v: 0, children: customIterable }, true); }
+            catch (e) { customErr = e.message; }
+
+            // Wrap in outer T2 caller to exercise native-trampoline generic-iter deopt + unwind.
+            function outerWrap(node, boom) {
+                return sumWithThrow(node, boom);
+            }
+            for (let i = 0; i < 80; i++) outerWrap(tree, false);
+            const nestedCustomSum = outerWrap({ v: 0, children: customIterable }, false);
+            let nestedCustomErr = '';
+            try { outerWrap({ v: 0, children: customIterable }, true); }
+            catch (e) { nestedCustomErr = e.message; }
+
+            const arrIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+            let arrIterRetCalls = 0;
+            arrIterProto.return = function () { arrIterRetCalls++; return { done: true }; };
+            let arrThrowMsg = '';
+            try {
+                outerWrap({ v: 0, children: [{ v: 1 }, { v: 2 }, { v: 3 }] }, true);
+            } catch (e) {
+                arrThrowMsg = e.message;
+            }
+            delete arrIterProto.return;
+
+            // 2. `String.prototype.indexOf` & `includes` (inline 1-byte Latin-1, StaticString
+            // needle, multi-byte, UTF-16, clamped/negative/NaN pos, empty needle, RegExp arg).
+            const url = 'https://example.com:8080/api/v1/items?a=1&b=2&c=3&foo=bar&d=4';
+            const u16 = 'prefix_中文_🌍_end';
+            function strSearchHot(s, u) {
+                let acc = 0;
+                for (let i = 0; i < 120; i++) {
+                    acc += s.indexOf('&', 38);
+                    acc += s.indexOf('z', 0);
+                    acc += s.indexOf('items', 0);
+                    acc += s.indexOf('items', 40);
+                    acc += s.indexOf('', 5);
+                    acc += s.indexOf('', 999);
+                    acc += s.indexOf('h', -10);
+                    acc += s.includes('&', 38) ? 1 : 0;
+                    acc += s.includes('items', 10) ? 2 : 0;
+                    acc += s.includes('nope') ? 4 : 0;
+                    acc += u.indexOf('🌍');
+                    acc += u.includes('中文', 5) ? 8 : 0;
+                }
+                return acc;
+            }
+            const strSearchAcc = strSearchHot(url, u16);
+            const idxRegex = 'a/b/c'.indexOf(/b/);
+            let incRegexErr = '';
+            try { 'abc'.includes(/b/); } catch (e) { incRegexErr = e.name; }
+            const idxNaN = 'abc'.indexOf('b', NaN);
+            const idxFloat = 'abc'.indexOf('b', 1.9);
+
+            // 3. Inline small-dictionary `obj[key]` (empty null-proto, 1..4 keys, tombstone,
+            // StaticString/Latin1Sequence/HeapString keys, digit key, getter, proto fallback, RC).
+            const emptyDict = Object.create(null);
+            const smallDict = Object.create(null);
+            smallDict.a = 10;
+            smallDict.data = 20;
+            delete smallDict.a; // tombstone at entry 0
+            smallDict.b = 30;
+            smallDict['0'] = 40;
+            Object.defineProperty(smallDict, 'g', { get() { return 99; } });
+            const protoDict = Object.create({ inherited: 777 });
+            protoDict.x = 1; protoDict.y = 2; delete protoDict.x;
+            const rcDict = Object.create(null);
+            rcDict.big = 'ext_'.repeat(80);
+            function getKeyHot(o, k) { return o[k]; }
+            let dictAcc = 0;
+            const dynData = ('da' + 'ta').slice(0);
+            const dynB = ('xb').slice(1);
+            for (let i = 0; i < 120; i++) {
+                dictAcc += (getKeyHot(smallDict, 'b') || 0)
+                    + (getKeyHot(smallDict, dynB) || 0)
+                    + (getKeyHot(smallDict, 'data') || 0)
+                    + (getKeyHot(smallDict, dynData) || 0)
+                    + (getKeyHot(smallDict, 'miss') === undefined ? 1 : 0)
+                    + (getKeyHot(emptyDict, 'd') === undefined ? 1 : 0);
+            }
+            const dictEdges = [
+                getKeyHot(smallDict, 'a'),
+                getKeyHot(smallDict, '0'),
+                getKeyHot(smallDict, 'g'),
+                getKeyHot(protoDict, 'inherited'),
+                getKeyHot(rcDict, 'big').length,
+            ].join('|');
+
+            const ee = new EventEmitter();
+            let eeSum = 0;
+            ee.on('d', (x) => { eeSum += x; });
+            ee.on('d', (x) => { eeSum += x * 3; });
+            for (let i = 0; i < 120; i++) ee.emit('d', i & 7);
+
+            // 4. TLAB dense array push growth (`0->4->8->...->512`, ElementsKind widening,
+            // non-extensible fallback) + 1-byte RegExp capture / slice PermSpace strings.
+            function growAndMatch(n) {
+                let acc = 0;
+                const re = /\*([^*]+)\*/g;
+                for (let r = 0; r < n; r++) {
+                    const nums = [];
+                    for (let i = 0; i < 30; i++) nums.push(i);
+                    nums.push(1.5); // PackedInt32 -> PackedNumber
+                    nums.push({ v: r }); // PackedNumber -> PackedAny
+                    const big = [];
+                    for (let i = 0; i < 300; i++) big.push({ i });
+                    re.lastIndex = 0;
+                    let m;
+                    const line = 'x *a* y *bb* z *c*';
+                    const toks = [];
+                    while ((m = re.exec(line)) !== null) {
+                        toks.push({ k: line.slice(m.index, m.index + 1), v: m[1] });
+                    }
+                    acc += nums.length + big.length + toks.length + toks[0].v.length + toks[0].k.length;
+                }
+                return acc;
+            }
+            const growRes = growAndMatch(60);
+            const frozen = Object.freeze([1, 2]);
+            let frozenErr = '';
+            try { frozen.push(3); } catch (e) { frozenErr = e.name; }
+
+            return JSON.stringify({
+                treeAcc, customSum, customErr, nestedCustomSum, nestedCustomErr,
+                customClosed, arrIterRetCalls, arrThrowMsg,
+                strSearchAcc, idxRegex, incRegexErr, idxNaN, idxFloat,
+                dictAcc, dictEdges, eeSum, growRes, frozenErr,
+            });
+        })();
+    "#;
+
+    let path = std::env::temp_dir().join(format!("verve-round7-jit-{}.js", std::process::id()));
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt
+        .load_module(&path, script)
+        .expect("T0 round7 module succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt
+        .load_module(&path, script)
+        .expect("JIT round7 module succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+}

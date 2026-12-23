@@ -412,6 +412,7 @@ impl ObjectTemplate {
     /// Returns `None` without modifying `bump` when the batch does not fit or any substring exceeds
     /// `MAX_HEAP_STRING_BYTES`.
     #[cfg(feature = "jit")]
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn try_bump_regexp_match_cell_latin1(
         match_shape: CellPtr,
@@ -421,6 +422,7 @@ impl ObjectTemplate {
         end: usize,
         caps: &[Option<(usize, usize)>],
         bump: &mut boa_jit_abi::Bump,
+        perm_latin1_chars: *const boa_heap::RawValue,
     ) -> Option<CellPtr> {
         use core::cell::Cell;
         use core::mem::size_of;
@@ -483,6 +485,10 @@ impl ObjectTemplate {
                 ));
             }
             if n == 1 {
+                if !perm_latin1_chars.is_null() {
+                    // SAFETY: `perm_latin1_chars` points to the realm's immortal 256-entry Latin-1 table.
+                    return Some(unsafe { *perm_latin1_chars.add(usize::from(bytes[s])) });
+                }
                 return Some(crate::value::inner::pack_string_leaf(
                     StaticJsStrings::latin1_char(bytes[s]),
                 ));

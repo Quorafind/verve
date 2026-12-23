@@ -146,14 +146,38 @@ pub const JS_STRING_LEN_OFFSET: usize = 40;
 pub const JS_STRING_KIND_OFFSET: usize = 48;
 /// `JsStringKind::Latin1Sequence` discriminant stored at `JS_STRING_KIND_OFFSET`.
 pub const JS_STRING_KIND_LATIN1_SEQ: u8 = 0;
+/// `JsStringKind::Static` discriminant stored at `JS_STRING_KIND_OFFSET`.
+pub const JS_STRING_KIND_STATIC: u8 = 3;
 /// Byte offset of inline Latin-1 bytes in a `SequenceString<u8>` (`STRING_TAG` + `Latin1Sequence`).
 pub const JS_STRING_SEQ_DATA_OFFSET: usize = 64;
+/// Byte offset of `StaticString::latin1_ptr` (`*const u8`, null for UTF-16).
+pub const JS_STRING_STATIC_LATIN1_PTR_OFFSET: usize = 56;
 /// Byte offset of `ShapeCell::instance_kind` (`&'static CellKind`).
 pub const SHAPE_INSTANCE_KIND_OFFSET: usize = 8;
+/// Byte offset of `ShapeCell::prototype` (`Cell<RawValue>`).
+pub const SHAPE_PROTOTYPE_OFFSET: usize = 16;
+/// Byte offset of `ShapeCell::flags` (`Cell<ShapeFlags>` / `u32`).
+pub const SHAPE_FLAGS_OFFSET: usize = 56;
 /// Byte offset of `ShapeCell::instance_type` (`InstanceType` / `u8`).
 pub const SHAPE_INSTANCE_TYPE_OFFSET: usize = 76;
 /// Byte offset of `ShapeCell::elements_kind` (`ElementsKind` / `u8`).
 pub const SHAPE_ELEMENTS_KIND_OFFSET: usize = 77;
+/// Byte offset of `NameDictionaryHeader::bucket_cap` (`u32`).
+pub const NAME_DICT_BUCKET_CAP_OFFSET: usize = 8;
+/// Byte offset of `NameDictionaryHeader::len` (`Cell<u32>`).
+pub const NAME_DICT_LEN_OFFSET: usize = 16;
+/// Byte size of `NameDictionaryHeader` before the open-addressing bucket table.
+pub const NAME_DICT_HEADER_SIZE: usize = 32;
+/// Byte size of each `NameDictEntry` following the bucket table.
+pub const NAME_DICT_ENTRY_SIZE: usize = 24;
+/// Byte offset of `NameDictEntry::key` (`Cell<RawValue>`).
+pub const NAME_DICT_ENTRY_KEY_OFFSET: usize = 0;
+/// Byte offset of `NameDictEntry::value` (`TracedValue`).
+pub const NAME_DICT_ENTRY_VALUE_OFFSET: usize = 8;
+/// Byte offset of `NameDictEntry::attributes` (`Cell<u32>`).
+pub const NAME_DICT_ENTRY_ATTRS_OFFSET: usize = 20;
+/// Bitmask matching `SlotAttributes::GET | SlotAttributes::SET` (accessor descriptors).
+pub const SLOT_ATTR_ACCESSOR_MASK: u32 = 0b0001_1000;
 /// Maximum native self-recursion depth before T2 `CallSelf` deoptimizes to T1.
 pub const MAX_T2_SELF_RECURSION: u32 = 512;
 
@@ -1207,11 +1231,15 @@ pub enum RuntimeFn {
     StringEndsWith = 46,
     /// Safepoint-backed `String.prototype.slice(start[, end])` fast path with TLAB allocation.
     StringSlice = 47,
+    /// Safepoint-backed `String.prototype.indexOf(search[, pos])` fast path.
+    StringIndexOf = 48,
+    /// Safepoint-backed `String.prototype.includes(search[, pos])` fast path.
+    StringIncludes = 49,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 48;
+    pub const COUNT: usize = 50;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

@@ -23,6 +23,7 @@ use boa_jit_abi::{UNDEFINED_BITS, jit_context_offsets};
 use boa_core::Context;
 use boa_core::error::JsNativeError;
 use boa_core::heap::TracedValue;
+use boa_core::object::protectors::ProtectorKind;
 use boa_core::object::shape::v2::TempRoot;
 use boa_core::object::{ErasedObjectData, cell_to_js_object};
 use boa_core::vm::Lent;
@@ -31,8 +32,8 @@ use boa_core::vm::source_info::SourceInfo;
 use super::code::{OPT_CELL_PAYLOAD_OFFSET, OptCode, OptFastHeader};
 use super::deopt::resume_deopted_direct_t2;
 use super::runtime::{
-    MAX_DEOPT_SLOTS, T2BumpRefreshGuard, T2ExecCtx, is_external_rc_bits, pin_rc_return,
-    sync_jit_bump, trace_opt_const_pool, trace_opt_safepoint,
+    MAX_DEOPT_SLOTS, T2BumpRefreshGuard, T2ExecCtx, close_invalidated_array_iter_on_throw,
+    is_external_rc_bits, pin_rc_return, sync_jit_bump, trace_opt_const_pool, trace_opt_safepoint,
 };
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
@@ -299,6 +300,31 @@ pub(super) extern "C" fn rt_t2_pin_rc_ret(exec_ptr: *mut T2ExecCtx, ret_bits: u6
     ret_bits
 }
 
+/// Cold helper invoked when a natively dispatched T2 callee with lowered `for-of` loops unwinds
+/// via `Status::Exception`: closes an invalidated `%ArrayIteratorPrototype%.return` if user code
+/// broke `ProtectorKind::ArrayIterator` before throwing.
+pub(super) extern "C" fn rt_t2_native_call_for_of_exc(exec_ptr: *mut T2ExecCtx) {
+    // SAFETY: `exec_ptr` and `exec.context` are live with `NativeT2Link` still linked for GC.
+    let exec = unsafe { &mut *exec_ptr };
+    let context = unsafe { &mut *exec.context };
+    let is_engine_err = context
+        .vm
+        .pending_exception
+        .as_ref()
+        .is_some_and(|e| e.as_engine().is_some());
+    if !is_engine_err && !context.protectors().is_intact(ProtectorKind::ArrayIterator) {
+        let had_bump = exec.bump_start != 0;
+        let _bump_guard = if had_bump {
+            sync_jit_bump(exec, &mut context.heap);
+            Some(T2BumpRefreshGuard::new(exec))
+        } else {
+            None
+        };
+        let _shadow_guard = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+        close_invalidated_array_iter_on_throw(context);
+    }
+}
+
 /// Cold helper invoked when a natively dispatched T2 callee exits with `Status::Deopt`.
 ///
 /// The caller's `NativeT2Link` remains linked at `exec.native_sp_head` throughout this helper so
@@ -380,6 +406,8 @@ pub(super) extern "C" fn rt_t2_native_call_deopt(
             deopt_id,
             deopt_buf,
             spill,
+            0,
+            0,
         )
     };
 

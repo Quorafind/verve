@@ -661,6 +661,9 @@ impl RegExp {
             .regexp_match_array()
             .shape()
             .cell_ptr();
+        let perm_chars = core::ptr::with_exposed_provenance::<boa_heap::RawValue>(
+            context.perm_latin1_chars_ptr_or_null(),
+        );
         // SAFETY: No GC runs during pure TLAB bump allocation; `input_raw` stays live and immobile.
         unsafe {
             crate::object::string_cell::with_raw_js_str(input_raw, |s| {
@@ -673,6 +676,7 @@ impl RegExp {
                     end,
                     caps,
                     bump,
+                    perm_chars,
                 )
             })
             .flatten()

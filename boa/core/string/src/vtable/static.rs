@@ -1,6 +1,6 @@
 use crate::iter::CodePointsIter;
 use crate::vtable::JsStringVTable;
-use crate::{JsStr, JsString, JsStringKind};
+use crate::{JsStr, JsStrVariant, JsString, JsStringKind};
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 
@@ -10,14 +10,25 @@ use std::ptr::NonNull;
 pub struct StaticString {
     /// Embedded `VTable` - must be the first field for vtable dispatch.
     vtable: JsStringVTable,
+    /// Direct pointer to Latin-1 bytes for JIT fast paths (`null` for UTF-16 static strings).
+    pub(crate) latin1_ptr: *const u8,
     /// The actual string data.
     pub(crate) str: JsStr<'static>,
 }
+
+// SAFETY: `latin1_ptr` is either null or points to immutable `'static` bytes backing `str`.
+unsafe impl Send for StaticString {}
+// SAFETY: `latin1_ptr` is either null or points to immutable `'static` bytes backing `str`.
+unsafe impl Sync for StaticString {}
 
 impl StaticString {
     /// Create a new static string.
     #[must_use]
     pub const fn new(str: JsStr<'static>) -> Self {
+        let latin1_ptr = match str.variant() {
+            JsStrVariant::Latin1(bytes) => bytes.as_ptr(),
+            JsStrVariant::Utf16(_) => core::ptr::null(),
+        };
         Self {
             vtable: JsStringVTable {
                 clone: static_clone,
@@ -28,6 +39,7 @@ impl StaticString {
                 len: str.len(),
                 kind: JsStringKind::Static,
             },
+            latin1_ptr,
             str,
         }
     }

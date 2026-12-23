@@ -443,6 +443,20 @@ impl GraphCtx {
                 Op::CallRuntime(RuntimeFn::GetSyncIter, vec![src_val]),
                 Some(after_get_fs_id),
             );
+            let deopt_sentinel = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_bits(
+                ITER_STEP_DEOPT_BITS,
+            )));
+            let is_deopt = self
+                .b
+                .emit_val(Op::CmpTaggedIdentity(neg_idx, deopt_sentinel), None);
+            let (deopt_bb, cont_bb) = (self.b.create_block(), self.b.create_block());
+            self.b.br(is_deopt, deopt_bb, cont_bb);
+            self.b.switch_to_block(deopt_bb);
+            self.b.terminate(Terminator::Deopt {
+                fs,
+                reason: DeoptReason::GuardFail,
+            });
+            self.b.switch_to_block(cont_bb);
             self.frame.state[arr_slot] = undef;
             self.frame.state_ty[arr_slot] = TypeSet::UNDEFINED;
             self.frame.state[idx_slot] = neg_idx;
@@ -489,6 +503,20 @@ impl GraphCtx {
             Op::CallRuntime(RuntimeFn::GetSyncIter, vec![src_val]),
             Some(after_get_fs_id),
         );
+        let deopt_sentinel = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_bits(
+            ITER_STEP_DEOPT_BITS,
+        )));
+        let is_deopt = self
+            .b
+            .emit_val(Op::CmpTaggedIdentity(neg_idx, deopt_sentinel), None);
+        let (deopt_bb, cont_bb) = (self.b.create_block(), self.b.create_block());
+        self.b.br(is_deopt, deopt_bb, cont_bb);
+        self.b.switch_to_block(deopt_bb);
+        self.b.terminate(Terminator::Deopt {
+            fs,
+            reason: DeoptReason::GuardFail,
+        });
+        self.b.switch_to_block(cont_bb);
         self.b.terminate(Terminator::Jump {
             target: merge_bb,
             args: vec![undef, neg_idx],

@@ -60,17 +60,23 @@ pub const NAME_DICT_VERSION_OFFSET: usize = offset_of!(NameDictionaryHeader, ver
 const _: () = {
     assert!(
         size_of::<NameDictionaryHeader>() == HEADER_SIZE
+            && HEADER_SIZE == boa_jit_abi::NAME_DICT_HEADER_SIZE
             && align_of::<NameDictionaryHeader>() == CELL_ALIGN
     );
     assert!(
-        offset_of!(NameDictionaryHeader, bucket_cap) == 8
+        offset_of!(NameDictionaryHeader, bucket_cap) == boa_jit_abi::NAME_DICT_BUCKET_CAP_OFFSET
             && offset_of!(NameDictionaryHeader, entry_cap) == 12
+            && offset_of!(NameDictionaryHeader, len) == boa_jit_abi::NAME_DICT_LEN_OFFSET
             && NAME_DICT_VERSION_OFFSET == 24
     );
     assert!(
-        size_of::<NameDictEntry>() == 24
+        size_of::<NameDictEntry>() == boa_jit_abi::NAME_DICT_ENTRY_SIZE
             && align_of::<NameDictEntry>() == CELL_ALIGN
-            && offset_of!(NameDictEntry, value) == 8
+            && offset_of!(NameDictEntry, key) == boa_jit_abi::NAME_DICT_ENTRY_KEY_OFFSET
+            && offset_of!(NameDictEntry, value) == boa_jit_abi::NAME_DICT_ENTRY_VALUE_OFFSET
+            && offset_of!(NameDictEntry, attributes) == boa_jit_abi::NAME_DICT_ENTRY_ATTRS_OFFSET
+            && ((SlotAttributes::GET.bits() | SlotAttributes::SET.bits()) as u32)
+                == boa_jit_abi::SLOT_ATTR_ACCESSOR_MASK
     );
 };
 

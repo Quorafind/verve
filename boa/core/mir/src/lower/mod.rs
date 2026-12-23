@@ -7,6 +7,7 @@
 
 mod calls;
 mod deopt;
+mod dict;
 mod fast_self;
 mod guards;
 mod ops;

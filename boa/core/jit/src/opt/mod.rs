@@ -1504,7 +1504,7 @@ fn finalize_opt_code(
     let is_pure_alloc_string =
         meta_pure && has_str_concat && !has_obj_alloc && !has_other_side_effect;
     let direct_call_ok = osr_pc.is_none()
-        && !has_for_of_handlers
+        && !(has_for_of_handlers && !compiled.try_exc_pcs.is_empty())
         && cb.is_ordinary()
         && !cb.is_class_constructor()
         && !cb.is_derived_constructor()
@@ -1540,6 +1540,9 @@ fn finalize_opt_code(
     let mut fast_flags = 0u32;
     if direct_call_ok && meta.global_env_len.is_none() && !unknown_protector {
         fast_flags |= code::OPT_FAST_OK;
+    }
+    if has_for_of_handlers {
+        fast_flags |= code::OPT_FAST_FOR_OF;
     }
     if meta.env_stack_idx.is_some() || uses_env_chain {
         fast_flags |= code::OPT_FAST_NEEDS_ENV;

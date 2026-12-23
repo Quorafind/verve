@@ -5,14 +5,21 @@
 use std::ptr;
 
 use boa_heap::{CellPtr, RawValue, ValueTag};
-use boa_jit_abi::{JitContext, ObjectFlags, UNDEFINED_BITS};
+use boa_jit_abi::{
+    ELEMENTS_CAPACITY_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET, ElementsKind,
+    JitContext, ObjectFlags, UNDEFINED_BITS,
+};
 use boa_string::StaticJsStrings;
 
 use boa_core::Context;
 use boa_core::builtins::Array;
 use boa_core::error::JsNativeError;
 use boa_core::heap::TracedValue;
-use boa_core::object::cell::{cell_is_array, cell_set_inobject};
+use boa_core::object::cell::{
+    cell_array_length, cell_array_length_writable, cell_header, cell_is_array,
+    cell_set_array_length, cell_set_inobject, cell_shape,
+};
+use boa_core::object::elements::elements_shape_word;
 use boa_core::object::internal_methods::ORDINARY_INTERNAL_METHODS;
 use boa_core::object::protectors::ProtectorKind;
 use boa_core::object::shape::v2::ShapeCell;
@@ -37,7 +44,7 @@ fn fast_ordinary_get_own_data_raw(
     {
         return None;
     }
-    let shape = boa_core::object::cell::cell_shape(obj_cell);
+    let shape = cell_shape(obj_cell);
     if shape.is_dictionary() {
         return None;
     }
@@ -51,7 +58,7 @@ fn fast_ordinary_get_own_data_raw(
         }
         boa_core::object::shape::v2::SlotLocation::OutOfObject(idx) => {
             let slots = boa_core::object::slots::SlotArray::from_raw_value(
-                boa_core::object::cell::cell_header(obj_cell).slots_raw(),
+                cell_header(obj_cell).slots_raw(),
             )?;
             if idx >= slots.capacity() {
                 return None;
@@ -77,7 +84,7 @@ fn fast_ordinary_set_keyed_raw(
     {
         return false;
     }
-    let hdr = boa_core::object::cell::cell_header(obj_cell);
+    let hdr = cell_header(obj_cell);
     let flags = hdr.flags.get();
     let blocked = ObjectFlags::NOT_EXTENSIBLE
         | ObjectFlags::SEALED
@@ -87,7 +94,7 @@ fn fast_ordinary_set_keyed_raw(
     if !(flags & blocked).is_empty() {
         return false;
     }
-    let shape = boa_core::object::cell::cell_shape(obj_cell);
+    let shape = cell_shape(obj_cell);
     if shape.is_dictionary() {
         return false;
     }
@@ -148,7 +155,7 @@ fn fast_ordinary_set_keyed_raw(
     if shape.prototype_ptr() != Some(obj_proto) {
         return false;
     }
-    let proto_shape = boa_core::object::cell::cell_shape(obj_proto);
+    let proto_shape = cell_shape(obj_proto);
     if proto_shape.prototype_ptr().is_some() || proto_shape.lookup_slot(&pkey).is_some() {
         return false;
     }
@@ -194,6 +201,201 @@ fn fast_ordinary_set_keyed_raw(
     }
 }
 
+/// Zero-safepoint, zero-`RefCell` TLAB fast path for `Array.prototype.push(val)` (`mode == 0`)
+/// and literal `PushValueToArray` (`mode == 1`) when growing a dense non-RC/non-COW backing store
+/// (`cap <= 256`) or transitioning `ElementsKind` (`Empty`/`PackedInt32`/`PackedNumber` -> `Packed*`).
+#[inline]
+fn try_tlab_dense_array_push_grow(
+    exec: &mut crate::opt::runtime::T2ExecCtx,
+    context: &Context,
+    arr_bits: u64,
+    val_bits: u64,
+    is_literal_push: bool,
+) -> Option<u64> {
+    if is_external_rc_bits(val_bits) || !context.protectors().is_intact(ProtectorKind::NoElements) {
+        return None;
+    }
+    let arr_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits))?;
+    if !cell_is_array(arr_cell) || !cell_array_length_writable(arr_cell) {
+        return None;
+    }
+    let hdr = cell_header(arr_cell);
+    let forbidden = ObjectFlags::NOT_EXTENSIBLE | ObjectFlags::IS_PROTOTYPE | ObjectFlags::WATCHED;
+    if !(hdr.flags() & forbidden).is_empty() {
+        return None;
+    }
+    let shape = cell_shape(arr_cell);
+    let array_proto = context
+        .intrinsics()
+        .constructors()
+        .array()
+        .prototype()
+        .cell_ptr();
+    if shape.prototype_ptr() != Some(array_proto) {
+        return None;
+    }
+    let kind = shape.elements_kind;
+    if kind != ElementsKind::Empty && !kind.is_packed() {
+        return None;
+    }
+    let val_raw = RawValue::from_bits(val_bits);
+    let val_kind = match val_raw.tag() {
+        ValueTag::Int32 => ElementsKind::PackedInt32,
+        ValueTag::Float64 => ElementsKind::PackedNumber,
+        _ => ElementsKind::PackedAny,
+    };
+    let target_kind = match kind {
+        ElementsKind::Empty | ElementsKind::PackedInt32 => val_kind,
+        ElementsKind::PackedNumber => {
+            if val_kind == ElementsKind::PackedAny {
+                ElementsKind::PackedAny
+            } else {
+                ElementsKind::PackedNumber
+            }
+        }
+        ElementsKind::PackedAny => ElementsKind::PackedAny,
+        _ => return None,
+    };
+    let next_shape = if target_kind != kind {
+        Some(shape.lookup_elements_kind_transition(target_kind)?)
+    } else {
+        None
+    };
+
+    let len = cell_array_length(arr_cell);
+    let new_len = len.checked_add(1)?;
+    let new_len_i32 = i32::try_from(new_len).ok()?;
+    let old_elems_raw = hdr.elements_raw();
+
+    if old_elems_raw != RawValue::NULL {
+        let old_cell = boa_heap::cell_ptr_from_raw_value(old_elems_raw)?;
+        let old_base = old_cell.as_ptr();
+        #[allow(clippy::cast_ptr_alignment)]
+        // SAFETY: `old_cell` is a live `ElementsCell` under no-GC with `capacity` at +8 and `flags` at +12.
+        let (old_cap, old_flags) = unsafe {
+            (
+                old_base.add(ELEMENTS_CAPACITY_OFFSET).cast::<u32>().read(),
+                old_base.add(ELEMENTS_FLAGS_OFFSET).cast::<u32>().read(),
+            )
+        };
+        // Reject COW (`bit 0`) and HAS_RC (`bit 1`) backing stores.
+        if (old_flags & 3) != 0 || len > old_cap || old_cap > 256 {
+            return None;
+        }
+        if len < old_cap {
+            // In-place `ElementsKind` widening with spare capacity: zero allocation.
+            #[allow(clippy::cast_ptr_alignment)]
+            // SAFETY: `len < old_cap` and `old_cell` is non-COW, non-RC live backing store.
+            unsafe {
+                old_base
+                    .add(ELEMENTS_DATA_OFFSET)
+                    .cast::<RawValue>()
+                    .add(len as usize)
+                    .write(val_raw);
+            }
+            if val_raw.is_gc_cell() {
+                boa_heap::mark_dirty_edge(old_cell, val_raw);
+            }
+            if let Some(ns) = next_shape {
+                hdr.set_shape(arr_cell, ns);
+            }
+            cell_set_array_length(arr_cell, new_len);
+            return Some(if is_literal_push {
+                UNDEFINED_BITS
+            } else {
+                RawValue::from_i32(new_len_i32).to_bits()
+            });
+        }
+
+        let bump = &mut exec.jcx.bump;
+        if bump.cursor == 0 {
+            return None;
+        }
+        let new_cap = (old_cap.checked_mul(2)?).max(4);
+        let total_bytes = ELEMENTS_DATA_OFFSET + (new_cap as usize) * size_of::<RawValue>();
+        let needed_end = bump.cursor.checked_add(total_bytes)?;
+        if needed_end > bump.limit {
+            return None;
+        }
+        let new_addr = bump.cursor;
+        bump.cursor = needed_end;
+        let new_base = ptr::with_exposed_provenance_mut::<u8>(new_addr);
+        #[allow(clippy::cast_ptr_alignment)]
+        // SAFETY: `[new_addr, needed_end)` is fresh 8B-aligned young nursery memory; `old_cell`
+        // holds `len` non-RC values that can be bitwise copied into the young `ElementsCell`.
+        unsafe {
+            new_base.cast::<u64>().write(elements_shape_word());
+            new_base
+                .add(ELEMENTS_CAPACITY_OFFSET)
+                .cast::<u32>()
+                .write(new_cap);
+            new_base.add(ELEMENTS_FLAGS_OFFSET).cast::<u32>().write(0);
+            let src = old_base.add(ELEMENTS_DATA_OFFSET).cast::<RawValue>();
+            let dst = new_base.add(ELEMENTS_DATA_OFFSET).cast::<RawValue>();
+            ptr::copy_nonoverlapping(src, dst, len as usize);
+            dst.add(len as usize).write(val_raw);
+            for i in (len as usize + 1)..(new_cap as usize) {
+                dst.add(i).write(RawValue::HOLE);
+            }
+        }
+        let new_raw = CellPtr::from_addr(new_addr)?.to_raw_value()?;
+        hdr.set_elements(arr_cell, new_raw);
+        if let Some(ns) = next_shape {
+            hdr.set_shape(arr_cell, ns);
+        }
+        cell_set_array_length(arr_cell, new_len);
+        return Some(if is_literal_push {
+            UNDEFINED_BITS
+        } else {
+            RawValue::from_i32(new_len_i32).to_bits()
+        });
+    }
+
+    // Empty backing store (`elements == NULL`): only handle `len == 0`.
+    if len != 0 {
+        return None;
+    }
+    let bump = &mut exec.jcx.bump;
+    if bump.cursor == 0 {
+        return None;
+    }
+    let new_cap = 4u32;
+    let total_bytes = ELEMENTS_DATA_OFFSET + (new_cap as usize) * size_of::<RawValue>();
+    let needed_end = bump.cursor.checked_add(total_bytes)?;
+    if needed_end > bump.limit {
+        return None;
+    }
+    let new_addr = bump.cursor;
+    bump.cursor = needed_end;
+    let new_base = ptr::with_exposed_provenance_mut::<u8>(new_addr);
+    #[allow(clippy::cast_ptr_alignment)]
+    // SAFETY: `[new_addr, needed_end)` is fresh 8B-aligned young nursery memory.
+    unsafe {
+        new_base.cast::<u64>().write(elements_shape_word());
+        new_base
+            .add(ELEMENTS_CAPACITY_OFFSET)
+            .cast::<u32>()
+            .write(new_cap);
+        new_base.add(ELEMENTS_FLAGS_OFFSET).cast::<u32>().write(0);
+        let dst = new_base.add(ELEMENTS_DATA_OFFSET).cast::<RawValue>();
+        dst.add(0).write(val_raw);
+        dst.add(1).write(RawValue::HOLE);
+        dst.add(2).write(RawValue::HOLE);
+        dst.add(3).write(RawValue::HOLE);
+    }
+    let new_raw = CellPtr::from_addr(new_addr)?.to_raw_value()?;
+    hdr.set_elements(arr_cell, new_raw);
+    if let Some(ns) = next_shape {
+        hdr.set_shape(arr_cell, ns);
+    }
+    cell_set_array_length(arr_cell, new_len);
+    Some(if is_literal_push {
+        UNDEFINED_BITS
+    } else {
+        RawValue::from_i32(new_len_i32).to_bits()
+    })
+}
+
 /// Safepoint-protected slow path for `Array.prototype.push(v)` (`mode = 0`) and
 /// `PushValueToArray` (`mode = 1`, `CreateDataPropertyOrThrow` semantics).
 pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
@@ -206,6 +408,12 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
     let (exec, context) = unsafe { unpack_exec(jcx) };
 
     let mode = RawValue::from_bits(mode_bits).as_i32().unwrap_or(0);
+    if (mode == 0 || mode == 1)
+        && let Some(res_bits) =
+            try_tlab_dense_array_push_grow(exec, context, arr_bits, val_bits, mode == 1)
+    {
+        return res_bits;
+    }
     if mode == 3 {
         // Zero-GC fast path for generic keyed property read `obj[key]` on ordinary objects with
         // string or non-negative int32 keys (avoids TLAB bump sync and safepoint push).
@@ -215,7 +423,7 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
         {
             // Fast path A: zero-allocation string key lookup on dictionary-mode ordinary objects
             // (e.g. `Object.create(null)`, `EventEmitter._events`).
-            let shape = boa_core::object::cell::cell_shape(obj_cell);
+            let shape = cell_shape(obj_cell);
             if shape.is_dictionary()
                 && matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
             {
@@ -231,7 +439,7 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
                     if first_is_digit {
                         return None;
                     }
-                    let dict = boa_core::object::cell::cell_header(obj_cell).slots_ptr();
+                    let dict = cell_header(obj_cell).slots_ptr();
                     let found = match dict {
                         Some(d) => boa_core::object::dictionary::NameDictionary::from_cell(d)
                             .lookup_raw_str_data_raw(key_raw, s)?,
@@ -427,7 +635,7 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
         let arr_obj = cell_to_js_object::<ErasedObjectData>(arr_cell);
         if let Some((mut guard, len)) = Array::plain_dense_array(&arr_obj, context) {
             let kind = guard.properties().elements_kind();
-            if (kind == boa_jit_abi::ElementsKind::Empty || kind.is_packed())
+            if (kind == ElementsKind::Empty || kind.is_packed())
                 && len < u32::MAX - 1
                 && guard
                     .properties_mut()
