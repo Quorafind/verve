@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.1.3)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.1.4)"
         required: true
-        default: "0.1.3"
+        default: "0.1.4"
 
 permissions:
   contents: read
@@ -172,6 +172,8 @@ jobs:
           Standalone pure-Rust multi-tab web browser built directly on \`verve\` (JIT v2), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, \`verve-gpu\` (WebGL 1/2 & WebGPU), and GPUI — zero Chromium, zero Electron dependencies.
 
           ### Highlights
+          - **Arc-style browser chrome**: dedicated themed UI modules for the tab strip, titlebar, navigation toolbar, address bar, start page, hover status, and light/dark system appearance.
+          - **CSS compatibility expansion**: typed `attr()`, `calc-size()`, palette-color functions, extended `text-transform`, selector attribute namespaces, animation lifecycle events, keyword-aware interpolation, and grid interpolation across `verve-dom`, `verve-layout`, and patched Taffy.
           - **W3C CSS WPT coverage milestone — 80.3% across 17 core CSS specs (72,145/89,849 subtests, +12,107 vs v0.1.2; 1,930 all-pass files +216; zero regressions)**:
             - **CSS Transitions & Web Animations**: transition trigger/cancel/reverse/event rules, \`CSSTransition.finish()\` + \`play()\` rewind, \`composite: add | accumulate\`, W3C CSS Transforms 1 §16 same-family interpolation, 4×4 3D matrix decomposition + quaternion SLERP, and synchronous Web Animations overlay sync (\`sync_overlay\`) for layout-resolved properties
             - **CSS Values 4/5 & CSSOM Shorthands**: scientific notation & math-function validation, specified-value simplification, embedded \`calc()\` folding, CSS Values 5 \`<position>\` six writing-mode mappings, full CSSOM shorthand expansion & reverse serialization (including \`font\` 12-reset-subproperty serialization prevention), single-\`MutationRecord\` batched inline \`style\` updates, and \`var()\` shorthand re-expansion

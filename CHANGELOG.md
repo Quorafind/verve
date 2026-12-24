@@ -4,6 +4,21 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [browser v0.1.4] — 2026-12-25
+
+Arc-style browser chrome redesign and another CSS compatibility batch across the DOM, layout, and Taffy layers.
+
+### CSS Compatibility (`verve-dom`, `verve-layout`, `patches/taffy`)
+- **CSS Values & parsing**: Added typed `attr()`, `calc-size()`, palette-color functions, extended `text-transform` mappings, selector attribute namespaces and case handling, and expanded math serialization and validation.
+- **Animations & interpolation**: Split animation lifecycle events, improved keyword-aware interpolation and discrete transitions, preserved script keyframes for context refresh, and added grid interpolation support.
+- **Layout**: Extended grid, sizing, inline, table, and flexbox behavior for the new CSS value paths and synchronized the corresponding patched Taffy style and layout primitives.
+
+### Browser UI (`verve-browser`)
+- Reworked the browser chrome into dedicated UI modules with Arc-style tabs, toolbar, titlebar, start page, and theme tokens.
+- Added light/dark appearance tracking, client-side window decorations on Linux, tab number shortcuts, and the themed built-in start page.
+
+---
+
 ## [browser v0.1.3] — 2026-12-24
 
 CSS standards compliance leap to **80.3%** across 17 core W3C WPT suites with zero performance regression.
