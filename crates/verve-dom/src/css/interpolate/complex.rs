@@ -108,12 +108,12 @@ fn lerp_shadow(a: &Shadow<'_>, b: &Shadow<'_>, t: f32, has_spread: bool) -> Opti
         };
         srgb_text(ch(0), ch(1), ch(2), alpha.clamp(0., 1.))
     };
-    let prefix = if a.inset { "inset " } else { "" };
     if has_spread {
         let spread = lerp_len(a.spread, b.spread, t)?;
-        Some(format!("{prefix}{x} {y} {blur} {spread} {col}"))
+        let suffix = if a.inset { " inset" } else { "" };
+        Some(format!("{col} {x} {y} {blur} {spread}{suffix}"))
     } else {
-        Some(format!("{prefix}{x} {y} {blur} {col}"))
+        Some(format!("{col} {x} {y} {blur}"))
     }
 }
 
@@ -153,66 +153,143 @@ fn parse_scale_factor(word: &str) -> Option<f32> {
     }
 }
 
-fn parse_scale_pair(text: &str) -> Option<[f32; 2]> {
+fn parse_scale_triple(text: &str) -> Option<[f32; 3]> {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("none") {
-        return Some([1., 1.]);
+        return Some([1., 1., 1.]);
     }
     let words = css_words(trimmed);
     match words.as_slice() {
         [x] => {
             let v = parse_scale_factor(x)?;
-            Some([v, v])
+            Some([v, v, 1.])
         }
-        [x, y] => Some([parse_scale_factor(x)?, parse_scale_factor(y)?]),
+        [x, y] => Some([parse_scale_factor(x)?, parse_scale_factor(y)?, 1.]),
+        [x, y, z] => Some([
+            parse_scale_factor(x)?,
+            parse_scale_factor(y)?,
+            parse_scale_factor(z)?,
+        ]),
         _ => None,
     }
 }
 
 fn interpolate_scale(from: &str, to: &str, t: f32) -> Option<String> {
-    let a = parse_scale_pair(from)?;
-    let b = parse_scale_pair(to)?;
+    if from.trim().eq_ignore_ascii_case("none") && to.trim().eq_ignore_ascii_case("none") {
+        return Some("none".to_owned());
+    }
+    let a = parse_scale_triple(from)?;
+    let b = parse_scale_triple(to)?;
     let sx = a[0] + (b[0] - a[0]) * t;
     let sy = a[1] + (b[1] - a[1]) * t;
-    if (sx - sy).abs() < 1e-5 {
+    let sz = a[2] + (b[2] - a[2]) * t;
+    if (sz - 1.).abs() > 1e-5 {
+        Some(format!("{} {} {}", decimal(sx), decimal(sy), decimal(sz)))
+    } else if (sx - sy).abs() < 1e-5 {
         Some(decimal(sx))
     } else {
         Some(format!("{} {}", decimal(sx), decimal(sy)))
     }
 }
 
-fn parse_translate_pair(text: &str) -> Option<[&str; 2]> {
+fn parse_translate_triple(text: &str) -> Option<[&str; 3]> {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("none") {
-        return Some(["0px", "0px"]);
+        return Some(["0px", "0px", "0px"]);
     }
     let words = css_words(trimmed);
     match words.as_slice() {
-        [x] => Some([x, "0px"]),
-        [x, y] => Some([x, y]),
+        [x] => Some([x, "0px", "0px"]),
+        [x, y] => Some([x, y, "0px"]),
+        [x, y, z] => Some([x, y, z]),
         _ => None,
     }
 }
 
-fn interpolate_translate(from: &str, to: &str, t: f32) -> Option<String> {
-    let a = parse_translate_pair(from)?;
-    let b = parse_translate_pair(to)?;
-    let x = lerp_len(a[0], b[0], t)?;
-    let y = lerp_len(a[1], b[1], t)?;
-    Some(format!("{x} {y}"))
+fn is_zero_px(s: &str) -> bool {
+    matches!(s.trim(), "0" | "0px" | "-0px")
 }
 
-fn normalize_rotate(s: &str) -> &str {
-    let trimmed = s.trim();
-    if trimmed.eq_ignore_ascii_case("none") {
-        "0deg"
+fn interpolate_translate(from: &str, to: &str, t: f32) -> Option<String> {
+    if from.trim().eq_ignore_ascii_case("none") && to.trim().eq_ignore_ascii_case("none") {
+        return Some("none".to_owned());
+    }
+    let a = parse_translate_triple(from)?;
+    let b = parse_translate_triple(to)?;
+    let x = lerp_len(a[0], b[0], t)?;
+    let y = lerp_len(a[1], b[1], t)?;
+    let z = lerp_len(a[2], b[2], t)?;
+    if !is_zero_px(&z) {
+        Some(format!("{x} {y} {z}"))
+    } else if is_zero_px(&y) {
+        Some(x)
     } else {
-        trimmed
+        Some(format!("{x} {y}"))
+    }
+}
+
+fn parse_rotate_axis_angle(text: &str) -> Option<([f32; 3], f32)> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(([0., 0., 1.], 0.));
+    }
+    let words = css_words(trimmed);
+    match words.as_slice() {
+        [ang] => Some(([0., 0., 1.], parse_angle_rad(ang)?.to_degrees())),
+        [axis, ang] => {
+            let deg = parse_angle_rad(ang)?.to_degrees();
+            match axis.to_ascii_lowercase().as_str() {
+                "x" => Some(([1., 0., 0.], deg)),
+                "y" => Some(([0., 1., 0.], deg)),
+                "z" => Some(([0., 0., 1.], deg)),
+                _ => None,
+            }
+        }
+        [x, y, z, ang] => {
+            let vx = x.parse::<f32>().ok()?;
+            let vy = y.parse::<f32>().ok()?;
+            let vz = z.parse::<f32>().ok()?;
+            let len = (vx * vx + vy * vy + vz * vz).sqrt();
+            let axis = if len > 1e-6 {
+                [vx / len, vy / len, vz / len]
+            } else {
+                [0., 0., 1.]
+            };
+            Some((axis, parse_angle_rad(ang)?.to_degrees()))
+        }
+        _ => None,
     }
 }
 
 fn interpolate_rotate(from: &str, to: &str, t: f32) -> Option<String> {
-    angle_measure(normalize_rotate(from), normalize_rotate(to), t)
+    if from.trim().eq_ignore_ascii_case("none") && to.trim().eq_ignore_ascii_case("none") {
+        return Some("none".to_owned());
+    }
+    let (ax_a, deg_a) = parse_rotate_axis_angle(from)?;
+    let (ax_b, deg_b) = parse_rotate_axis_angle(to)?;
+    let is_z = |ax: [f32; 3]| ax[0].abs() < 1e-5 && ax[1].abs() < 1e-5 && (ax[2] - 1.).abs() < 1e-5;
+    if is_z(ax_a) && is_z(ax_b) {
+        let deg = deg_a + (deg_b - deg_a) * t;
+        return Some(format!("{}deg", decimal(deg)));
+    }
+    let same_axis = (ax_a[0] - ax_b[0]).abs() < 1e-4
+        && (ax_a[1] - ax_b[1]).abs() < 1e-4
+        && (ax_a[2] - ax_b[2]).abs() < 1e-4;
+    if same_axis || deg_a.abs() < 1e-5 || deg_b.abs() < 1e-5 {
+        let axis = if deg_a.abs() < 1e-5 { ax_b } else { ax_a };
+        let deg = deg_a + (deg_b - deg_a) * t;
+        if is_z(axis) {
+            return Some(format!("{}deg", decimal(deg)));
+        }
+        return Some(format!(
+            "{} {} {} {}deg",
+            decimal(axis[0]),
+            decimal(axis[1]),
+            decimal(axis[2]),
+            decimal(deg)
+        ));
+    }
+    None
 }
 
 fn interpolate_transform(from: &str, to: &str, t: f32) -> Option<String> {

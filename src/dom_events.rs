@@ -603,12 +603,12 @@ fn flag(init: &JsValue, name: &str, context: &mut Context) -> JsResult<bool> {
 /// `new Event(type, init)` — and the events derived from it, whose own `fields` are read from
 /// the same `init`, each defaulting to what is given.
 fn make_event(
-    prototype: &JsObject,
-    args: &[JsValue],
-    fields: &[(&str, JsValue)],
-    context: &mut Context,
+    p: &JsObject,
+    a: &[JsValue],
+    f: &[(&str, JsValue)],
+    cx: &mut Context,
 ) -> JsResult<JsObject> {
-    make_event_as(prototype, args, fields, |_, value, _| Ok(value), context)
+    make_event_as(p, a, f, |_, v, _| Ok(v), cx)
 }
 
 /// A `ProgressEventInit` member as WebIDL converts it: `lengthComputable` a `boolean`,
@@ -639,34 +639,7 @@ fn message_event_member(name: &str, value: JsValue, context: &mut Context) -> Js
     Ok(value)
 }
 
-/// Strict WebIDL `sequence<T>` iteration via `[Symbol.iterator]` (throws `TypeError` for
-/// primitives, `null`, and non-iterable array-like objects such as `{ length: 1 }`).
-pub(crate) fn iterate_sequence(value: &JsValue, context: &mut Context) -> JsResult<Vec<JsValue>> {
-    let Some(object) = value.as_object() else {
-        return Err(type_error("The provided value is not iterable."));
-    };
-    let iterator_fn = object.get(JsSymbol::iterator(), context)?;
-    if !iterator_fn.is_callable() {
-        return Err(type_error("The provided value is not iterable."));
-    }
-    let iterator = crate::call(context, &iterator_fn, value, &[])?;
-    let Some(iter_obj) = iterator.as_object() else {
-        return Err(type_error("Iterator result is not an object."));
-    };
-    let next_fn = iter_obj.get(js_string!("next"), context)?;
-    let mut items = Vec::new();
-    loop {
-        let step = crate::call(context, &next_fn, &iterator, &[])?;
-        let Some(step_obj) = step.as_object() else {
-            return Err(type_error("Iterator result is not an object."));
-        };
-        if step_obj.get(js_string!("done"), context)?.to_boolean() {
-            break;
-        }
-        items.push(step_obj.get(js_string!("value"), context)?);
-    }
-    Ok(items)
-}
+pub(crate) use crate::native::iterate_sequence;
 
 /// [`make_event`] with each given member of `init` converted by `convert` to its WebIDL type.
 fn make_event_as(
@@ -689,7 +662,12 @@ fn make_event_as(
         let val = if given.is_undefined() {
             default.clone()
         } else {
-            convert(name, given, context)?
+            crate::native::coerce_event_field(
+                name,
+                default,
+                convert(name, given, context)?,
+                context,
+            )?
         };
         own.push(((*name).to_owned(), HeapVal::from(val)));
     }

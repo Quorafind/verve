@@ -1095,13 +1095,222 @@ impl Cssom {
 }
 
 /// A declaration's value as `style` reads it back: a colour as CSS Color writes its specified
-/// value, the properties CSSOM serializes in a canonical form in that form, anything else as it
-/// was set.
+/// value, the properties CSSOM serializes in a canonical form in that form, anything else with
+/// CSSOM generic token normalization (`url(...)` double-quoted, leading-dot/negative-zero
+/// numbers canonicalized, default `counter(..., decimal)` omitted).
 pub(crate) fn shown_value(property: &str, value: &str) -> String {
-    crate::css::checked_color(property, value)
-        .flatten()
-        .or_else(|| crate::css::specified_text(property, value))
-        .unwrap_or_else(|| value.to_owned())
+    if property.starts_with("--") {
+        return value.to_owned();
+    }
+    if let Some(color) = crate::css::checked_color(property, value).flatten() {
+        return color;
+    }
+    if let Some(spec) = crate::css::specified_text(property, value) {
+        if matches!(property, "font-family" | "font") {
+            return spec;
+        }
+        return canonicalize_cssom_tokens(property, &spec);
+    }
+    if matches!(property, "font-family" | "font") {
+        return value.to_owned();
+    }
+    canonicalize_cssom_tokens(property, value)
+}
+
+/// Applies safe CSSOM §6.7.2 token-level serialization rules (`url(...)` double-quoting,
+/// single-quoted string normalization on string-taking properties, `.5%`/`-0px`/`-0` numeric
+/// canonicalization, and `counter(name, decimal)` -> `counter(name)`).
+fn canonicalize_cssom_tokens(property: &str, value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains("var(") || trimmed.contains("env(") {
+        return value.to_owned();
+    }
+    let needs_work = trimmed.contains("url(")
+        || trimmed.contains("URL(")
+        || trimmed.contains("counter(")
+        || trimmed.contains('.')
+        || trimmed.contains("-0")
+        || trimmed.contains('\'');
+    if !needs_work {
+        return value.to_owned();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    let mut i = 0usize;
+    let quote_single = !matches!(property, "font-family" | "font");
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&trimmed[start..i]);
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if quote_single && i > start + 1 && bytes[i - 1] == b'\'' {
+                let inner = &trimmed[start + 1..i - 1];
+                out.push('"');
+                for ch in inner.chars() {
+                    if ch == '"' {
+                        out.push_str("\\\"");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out.push('"');
+            } else {
+                out.push_str(&trimmed[start..i]);
+            }
+            continue;
+        }
+        if trimmed[i..].len() >= 4
+            && trimmed[i..i + 4].eq_ignore_ascii_case("url(")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            if let Some(end) = find_matching_paren(trimmed, i + 4) {
+                let inner = trimmed[i + 4..end].trim();
+                // Leave `url("..." <url-modifier>...)` intact; only re-quote plain single-token
+                // URLs or single-quoted URLs without trailing modifiers.
+                let plain_quoted = inner.len() >= 2
+                    && ((inner.starts_with('"')
+                        && inner.ends_with('"')
+                        && !inner[1..inner.len() - 1].contains('"'))
+                        || (inner.starts_with('\'')
+                            && inner.ends_with('\'')
+                            && !inner[1..inner.len() - 1].contains('\'')));
+                let plain_unquoted =
+                    !inner.starts_with(['"', '\'']) && !inner.contains([' ', '\t', '(', ')']);
+                if plain_quoted || plain_unquoted {
+                    let unquoted = if plain_quoted {
+                        &inner[1..inner.len() - 1]
+                    } else {
+                        inner
+                    };
+                    out.push_str("url(\"");
+                    for ch in unquoted.chars() {
+                        if ch == '"' {
+                            out.push_str("\\\"");
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    out.push_str("\")");
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if trimmed[i..].len() >= 8
+            && trimmed[i..i + 8].eq_ignore_ascii_case("counter(")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            if let Some(end) = find_matching_paren(trimmed, i + 8) {
+                let inner = &trimmed[i + 8..end];
+                if let Some((name, style)) = inner.split_once(',')
+                    && style.trim().eq_ignore_ascii_case("decimal")
+                {
+                    out.push_str("counter(");
+                    out.push_str(name.trim());
+                    out.push(')');
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        // Leading-dot number (`.5%` -> `0.5%`, `-.5%` -> `-0.5%`) or negative zero (`-0px` -> `0px`, `-0` -> `0`).
+        let at_token_start = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b',' | b'(' | b'/' | b'\n' | b'\r'
+            );
+        if at_token_start {
+            if bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                out.push('0');
+                out.push('.');
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'-'
+                && i + 2 < bytes.len()
+                && bytes[i + 1] == b'.'
+                && bytes[i + 2].is_ascii_digit()
+            {
+                out.push_str("-0.");
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'0' {
+                let after_zero = i + 2;
+                let followed_by_dot_or_digit = after_zero < bytes.len()
+                    && (bytes[after_zero].is_ascii_digit() || bytes[after_zero] == b'.');
+                if !followed_by_dot_or_digit {
+                    out.push('0');
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_matching_paren(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 1i32;
+    let mut quote: Option<u8> = None;
+    let mut i = from;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Validates a CSS declaration value and returns the trimmed slice on success without allocating.

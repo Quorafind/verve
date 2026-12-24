@@ -178,6 +178,22 @@ impl Keyframes {
         }
         out
     }
+
+    /// Snapshot of keyframe offsets, `(property, value)` pairs, and per-frame easing CSS text
+    /// for `KeyframeEffect.prototype.getKeyframes()`.
+    pub(crate) fn raw_frames(&self) -> Vec<(f32, Vec<(String, String)>, Option<String>)> {
+        self.frames
+            .iter()
+            .map(|f| {
+                let decls = f
+                    .declarations
+                    .iter()
+                    .map(|d| (d.name.clone(), d.value.clone()))
+                    .collect();
+                (f.offset, decls, f.easing.as_ref().map(Easing::as_css))
+            })
+            .collect()
+    }
 }
 
 /// Folds static `calc(...)` sub-expressions (e.g. `translateY(calc(64px * -1))` ->
@@ -345,26 +361,36 @@ fn interpolate_angle(from: &str, to: &str, t: f32) -> Option<String> {
 }
 
 fn sample(property: &str, syntax: Option<&str>, stops: &[(f32, &str, &Easing)], t: f32) -> String {
-    if t <= 0. {
+    if stops.is_empty() {
+        return String::new();
+    }
+    if stops.len() == 1 {
         return stops[0].1.to_owned();
     }
-    for pair in stops.windows(2) {
-        let ((from_offset, from, easing), (to_offset, to, _)) = (pair[0], pair[1]);
-        if t <= to_offset {
-            let span = to_offset - from_offset;
-            let along = if span <= f32::EPSILON {
-                1.
-            } else {
-                easing.at((t - from_offset) / span)
-            };
-            if property.starts_with("--") {
-                if let Some(syn) = syntax {
-                    return interpolate_registered_custom(syn, from, to, along);
-                }
-                return if along < 0.5 { from } else { to }.to_owned();
-            }
-            return interpolate_property(property, from, to, along);
+    // Select the enclosing segment; outside `[first, last]` extrapolate along the first or last
+    // non-degenerate segment per Web Animations 1 §5.2.3 so overshooting easings move past ends.
+    let (from_offset, from, easing, to_offset, to) = if t < stops[0].0 {
+        let (a, b) = (stops[0], stops[1]);
+        (a.0, a.1, a.2, b.0, b.1)
+    } else if t > stops[stops.len() - 1].0 {
+        let (a, b) = (stops[stops.len() - 2], stops[stops.len() - 1]);
+        (a.0, a.1, a.2, b.0, b.1)
+    } else if let Some(pair) = stops.windows(2).find(|p| t <= p[1].0) {
+        (pair[0].0, pair[0].1, pair[0].2, pair[1].0, pair[1].1)
+    } else {
+        return stops[stops.len() - 1].1.to_owned();
+    };
+    let span = to_offset - from_offset;
+    let along = if span <= f32::EPSILON {
+        if t < from_offset { 0. } else { 1. }
+    } else {
+        easing.at((t - from_offset) / span)
+    };
+    if property.starts_with("--") {
+        if let Some(syn) = syntax {
+            return interpolate_registered_custom(syn, from, to, along);
         }
+        return if along < 0.5 { from } else { to }.to_owned();
     }
-    stops.last().map_or_else(String::new, |s| s.1.to_owned())
+    interpolate_property(property, from, to, along)
 }

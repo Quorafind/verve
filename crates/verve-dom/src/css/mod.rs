@@ -88,7 +88,7 @@ mod values;
 
 pub(crate) use animate::{
     AnimationStore, Direction, Event as AnimationEvent, Fill, Keyframes,
-    Outcome as AnimationOutcome, PlayState, Timing,
+    Outcome as AnimationOutcome, PlayState, Running, Timing,
 };
 pub use animate::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 pub use calc::{LengthCalc, angle, length, length_calc, number};

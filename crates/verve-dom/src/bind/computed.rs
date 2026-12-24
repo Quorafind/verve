@@ -201,22 +201,27 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
     };
     let mut cached_root: Option<f32> = None;
     let mut cached_resolved: Option<Option<ResolvedLayout>> = None;
+    let layout_query_id = match target {
+        Target::Element => Some(id),
+        Target::Part(part) => crate::dom::pseudo_node(id, part),
+        Target::Nothing => None,
+    };
     let mut resolve_one = |prop: &str| -> Cow<'_, str> {
-        if target == Target::Element
+        if let Some(qid) = layout_query_id
             && is_layout_resolved_property(prop)
             && let Some(resolved) = cached_resolved
-                .get_or_insert_with(|| query_resolved_layout(context, id))
+                .get_or_insert_with(|| query_resolved_layout(context, qid))
                 .as_ref()
             && let Some(formatted) = format_resolved_property(prop, resolved, &source)
         {
             return Cow::Owned(formatted);
         }
-        if target == Target::Element && prop == "display" {
+        if target != Target::Nothing && prop == "display" {
             let base = source
                 .raw("display")
                 .or_else(|| crate::css::initial_value("display", tag.as_deref()))
                 .unwrap_or("inline");
-            if let Some(blockified) = blockify_display(context, id, &source, base) {
+            if let Some(blockified) = blockify_display(context, id, target, &source, base) {
                 return Cow::Borrowed(blockified);
             }
             return Cow::Borrowed(base);
@@ -270,7 +275,35 @@ fn resolved_min_size(
     }
     let own = |name: &str| source.raw(name).map(|v| v.trim().to_ascii_lowercase());
     let out_of_flow = matches!(own("position").as_deref(), Some("absolute" | "fixed"));
-    let no_box = matches!(own("display").as_deref(), Some("none" | "contents"));
+    let no_box = matches!(own("display").as_deref(), Some("none" | "contents")) || {
+        // Per CSS Sizing 3 / csswg-drafts#11716, `min-width/min-height: auto` resolves to `0px`
+        // whenever no box is generated (including inside a `display: none` ancestor subtree).
+        let mut anc = match target {
+            Target::Element => shared(context).borrow().dom.parent(id),
+            Target::Part(_) => Some(id),
+            Target::Nothing => None,
+        };
+        let mut hidden = false;
+        while let Some(p) = anc {
+            let ps = ComputedSource::for_target(context, p, Target::Element);
+            if ps
+                .raw("display")
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case("none"))
+            {
+                hidden = true;
+                break;
+            }
+            anc = shared(context).borrow().dom.parent(p);
+        }
+        hidden
+    };
+    if no_box {
+        return "0px".to_owned();
+    }
+    let has_aspect_ratio = own("aspect-ratio").is_some_and(|v| !v.is_empty() && v != "auto");
+    if has_aspect_ratio {
+        return value;
+    }
     let parent = match target {
         Target::Element => shared(context).borrow().dom.parent(id),
         Target::Part(_) => Some(id),
@@ -286,7 +319,7 @@ fn resolved_min_size(
             .split_whitespace()
             .any(|word| matches!(word, "flex" | "inline-flex" | "grid" | "inline-grid"))
     });
-    if in_flex_or_grid && !out_of_flow && !no_box {
+    if in_flex_or_grid && !out_of_flow {
         value
     } else {
         "0px".to_owned()
@@ -351,16 +384,74 @@ fn fmt_matrix_num(v: f32) -> String {
     }
 }
 
+/// Expands integer `repeat(N, ...)` clauses inside a declared track list string so line names
+/// can be matched 1-to-1 against resolved pixel track sizes.
+fn expand_declared_repeats(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if raw[i..].len() >= 7
+            && raw[i..i + 7].eq_ignore_ascii_case("repeat(")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let start = i + 7;
+            let mut depth = 1i32;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner = &raw[start..j - 1];
+                if let Some((cnt, body)) = inner.split_once(',')
+                    && let Ok(n) = cnt.trim().parse::<usize>()
+                    && (1..=1000).contains(&n)
+                {
+                    let body = body.trim();
+                    for k in 0..n {
+                        if k > 0 || (!out.is_empty() && !out.ends_with(' ')) {
+                            out.push(' ');
+                        }
+                        out.push_str(body);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 /// Formats resolved grid track pixel sizes, preserving any explicit `[line-name]` lists declared
 /// in `declared` when track counts match (CSS Grid 1 §7.2.3.2).
 fn format_grid_tracks(tracks: &[f32], declared: Option<&str>) -> String {
     if tracks.is_empty() {
         return "none".to_owned();
     }
-    if let Some(raw) = declared
-        && raw.contains('[')
-        && !raw.to_ascii_lowercase().contains("repeat(")
+    if let Some(raw_decl) = declared
+        && raw_decl.contains('[')
     {
+        let expanded = if raw_decl.to_ascii_lowercase().contains("repeat(") {
+            expand_declared_repeats(raw_decl)
+        } else {
+            raw_decl.to_owned()
+        };
+        let raw = expanded.as_str();
+        if raw.to_ascii_lowercase().contains("repeat(") {
+            return tracks
+                .iter()
+                .map(|&t| fmt_px(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
         // Extract `[...]` line name groups before/between/after track tokens.
         let mut line_names: Vec<Option<String>> = vec![None; tracks.len() + 1];
         let mut slot = 0usize;
@@ -527,10 +618,11 @@ fn format_resolved_property(
 }
 
 /// CSS Display 3 §2.7 blockification of `display` for root, floated, out-of-flow positioned,
-/// and flex/grid child boxes.
+/// and flex/grid child boxes (including generated pseudo-elements inside flex/grid parents).
 fn blockify_display(
     context: &Context,
     id: NodeId,
+    target: Target,
     source: &ComputedSource,
     raw: &str,
 ) -> Option<&'static str> {
@@ -541,7 +633,7 @@ fn blockify_display(
     ) {
         return None;
     }
-    let is_root = shared(context).borrow().dom.html == id;
+    let is_root = target == Target::Element && shared(context).borrow().dom.html == id;
     let is_float = source
         .raw("float")
         .is_some_and(|v| !v.trim().eq_ignore_ascii_case("none"));
@@ -549,7 +641,11 @@ fn blockify_display(
         .raw("position")
         .is_some_and(|v| matches!(v.trim(), "absolute" | "fixed"));
     let in_flex_or_grid = !is_root && !is_oof && {
-        let parent = shared(context).borrow().dom.parent(id);
+        let parent = match target {
+            Target::Element => shared(context).borrow().dom.parent(id),
+            Target::Part(_) => Some(id),
+            Target::Nothing => None,
+        };
         parent.is_some_and(|p| {
             let ps = ComputedSource::for_target(context, p, Target::Element);
             ps.raw("display").is_some_and(|d| {

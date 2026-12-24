@@ -144,6 +144,12 @@ pub struct AnimationRecord {
     pub effect: Option<JsValue>,
     /// Script-assigned `animation.timeline` value, if overridden.
     pub timeline: Option<JsValue>,
+    /// Target element preserved even after a finished transition leaves the active store.
+    pub target: Option<NodeId>,
+    /// Target pseudo-element preserved alongside `target`.
+    pub pseudo: Option<crate::css::PseudoElement>,
+    /// Last known timing snapshot for `effect.getTiming()` after completion.
+    pub last_timing: Option<crate::css::Timing>,
 }
 
 pub struct State {

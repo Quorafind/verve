@@ -1196,3 +1196,74 @@ fn shorthand_var_does_not_overwrite_later_longhand_zero_duration() {
         );
     });
 }
+
+#[test]
+fn keyframe_effect_sync_get_animations_extrapolation_and_cssom_serialization() {
+    on_page(|| {
+        let mut page = box_page(
+            "@keyframes slide { from { translate: -100px; } to { translate: 100px; } }
+             #box { transition: opacity 100ms linear; opacity: 1; }",
+            "<div id=box></div>",
+        );
+        // 1. Freshly declared CSS animation is visible synchronously in `getAnimations()`, with
+        //    a working `KeyframeEffect` (`target`, `getTiming`, `getComputedTiming`, `getKeyframes`).
+        page.eval("const d = document.createElement('div'); d.style.animation = 'slide 200ms -100ms cubic-bezier(0, -1, 1, 2)'; document.body.appendChild(d); window.d = d;");
+        assert_eq!(page.eval("d.getAnimations().length"), "1");
+        assert_eq!(
+            page.eval("d.getAnimations()[0].effect.target === d"),
+            "true"
+        );
+        assert_eq!(
+            page.eval("d.getAnimations()[0].effect.getComputedTiming().delay"),
+            "-100"
+        );
+        assert_eq!(
+            page.eval("d.getAnimations()[0].effect.getComputedTiming().duration"),
+            "200"
+        );
+        assert_eq!(
+            page.eval("d.getAnimations()[0].effect.getKeyframes().length"),
+            "2"
+        );
+
+        // 2. Overshooting easing extrapolates past `from`/`to` instead of clamping to [0, 1].
+        page.eval("const e = document.createElement('div'); document.body.appendChild(e); const a = e.animate([{ translate: '-100px' }, { translate: '100px' }], { duration: 1000, easing: 'cubic-bezier(0, -2, 1, -2)', fill: 'both' }); a.currentTime = 500; window.extrap = getComputedStyle(e).translate;");
+        let extrap = page.eval("window.extrap");
+        let px: f32 = extrap.trim_end_matches("px").parse().unwrap_or(0.);
+        assert!(
+            px < -100.5,
+            "negative easing progress must extrapolate below -100px, got {extrap}"
+        );
+
+        // 3. `KeyframeEffect.target` survives after a transition ends (`transitionend` handler).
+        page.document.update();
+        frames(&mut page, &[0.]);
+        page.eval("box.style.opacity = '0'; const tr = document.getAnimations().find(x => x.effect && x.effect.target === box); window.tr = tr; window.endTargetOk = false; box.addEventListener('transitionend', () => { window.endTargetOk = tr.effect.target === box; }); tr.currentTime = 100;");
+        frames(&mut page, &[16.]);
+        assert_eq!(page.eval("window.endTargetOk"), "true");
+
+        // 4. `AnimationEvent` WebIDL coercion (`null` -> `"null"`, non-finite `elapsedTime` throws).
+        assert_eq!(
+            page.eval("new AnimationEvent('a', { animationName: null }).animationName"),
+            "null"
+        );
+        assert_eq!(
+            page.eval("(() => { try { new AnimationEvent('a', { elapsedTime: NaN }); return 'ok'; } catch (e) { return e.name; } })()"),
+            "TypeError"
+        );
+
+        // 5. CSSOM `all` shorthand, `url(...)` double-quoting, and `grid-template-areas` whitespace.
+        assert_eq!(
+            page.eval("(() => { const s = document.createElement('div').style; s.cssText = 'all: revert; width: 50px'; return s.getPropertyValue('all') + '|' + s.getPropertyValue('width'); })()"),
+            "|50px"
+        );
+        assert_eq!(
+            page.eval("(() => { const s = document.createElement('div').style; s.backgroundImage = 'url(http://localhost/)'; return s.backgroundImage; })()"),
+            "url(\"http://localhost/\")"
+        );
+        assert_eq!(
+            page.eval("(() => { const s = document.createElement('div').style; s.gridTemplateAreas = '\"a   b\"   \"c   d\"'; return s.gridTemplateAreas; })()"),
+            "\"a b\" \"c d\""
+        );
+    });
+}

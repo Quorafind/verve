@@ -286,7 +286,8 @@ impl Builder<'_> {
         } else if display.is_transparent() {
             self.flatten(child, mode, areas, steps);
         } else if display.has_box() {
-            let props = self.read_box_props(child, areas, mode.flex, mode.in_grid);
+            let (in_grid, cb_areas) = self.grid_context_for(child, mode.in_grid, areas);
+            let props = self.read_box_props(child, cb_areas.as_ref(), mode.flex, in_grid);
             self.unsupported += props.unsupported;
             let out_of_flow = props.position.is_out_of_flow() || props.float;
             let atomic = matches!(

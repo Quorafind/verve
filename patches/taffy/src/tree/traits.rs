@@ -285,6 +285,10 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     /// Stores the resolved track sizes `(columns, rows)` computed by CSS Grid layout in logical
     /// track order (excluding gutters).
     fn set_grid_track_sizes(&mut self, _node_id: NodeId, _columns: Vec<f32>, _rows: Vec<f32>) {}
+
+    /// Stores the containing grid-area origin `(left, top)` relative to the grid container's
+    /// border box for an absolutely positioned child of this grid container.
+    fn set_abspos_grid_area_origin(&mut self, _child_node_id: NodeId, _origin: crate::Point<f32>) {}
 }
 
 #[cfg(feature = "block_layout")]

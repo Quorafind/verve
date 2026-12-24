@@ -52,6 +52,16 @@ impl Direction {
             _ => Self::Normal,
         }
     }
+
+    /// Canonical CSS keyword for `AnimationEffect.getTiming().direction`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Reverse => "reverse",
+            Self::Alternate => "alternate",
+            Self::AlternateReverse => "alternate-reverse",
+        }
+    }
 }
 
 /// What an animation does before it begins and after it ends.
@@ -81,6 +91,16 @@ impl Fill {
 
     fn holds_before(self) -> bool {
         matches!(self, Self::Backwards | Self::Both)
+    }
+
+    /// Canonical CSS keyword for `AnimationEffect.getTiming().fill`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Forwards => "forwards",
+            Self::Backwards => "backwards",
+            Self::Both => "both",
+        }
     }
 }
 
@@ -113,6 +133,10 @@ pub(crate) struct Timing {
     pub(crate) duration: f64,
     /// How long it waits before the first.
     pub(crate) delay: f64,
+    /// How long it holds after the active phase (`endDelay`).
+    pub(crate) end_delay: f64,
+    /// Where inside an iteration the animation starts (`iterationStart`).
+    pub(crate) iteration_start: f64,
     /// How the progress of an iteration follows its time.
     pub(crate) easing: Easing,
     /// How many times it runs; infinite is `f64::INFINITY`.
@@ -126,6 +150,8 @@ impl Default for Timing {
         Self {
             duration: 0.,
             delay: 0.,
+            end_delay: 0.,
+            iteration_start: 0.,
             easing: Easing::Linear,
             iterations: 1.,
             direction: Direction::Normal,
@@ -137,39 +163,48 @@ impl Default for Timing {
 impl Timing {
     /// When it ends, from the start of its delay; infinite for one that never does.
     pub(crate) fn end(&self) -> f64 {
-        self.delay + self.active()
+        (self.delay + self.active() + self.end_delay).max(0.)
     }
 
     /// How long it is active: all its iterations, without the delay.
-    fn active(&self) -> f64 {
-        self.duration * self.iterations
+    pub(crate) fn active(&self) -> f64 {
+        if self.iterations == 0. || self.duration == 0. {
+            0.
+        } else {
+            self.duration * self.iterations
+        }
     }
 
     /// The progress within an iteration at `local`, `None` when it is applying nothing.
-    fn progress(&self, local: f64) -> Option<f32> {
+    pub(crate) fn progress(&self, local: f64) -> Option<f32> {
         if local < self.delay {
-            return self
-                .fill
-                .holds_before()
-                .then(|| self.iteration_progress(0., 0.));
+            return self.fill.holds_before().then(|| {
+                let start = self.iteration_start.max(0.);
+                self.iteration_progress(start.floor(), start.fract())
+            });
+        }
+        let active = self.active();
+        if local >= self.delay + active {
+            if !self.fill.holds_after() {
+                return None;
+            }
+            let total = self.iteration_start.max(0.) + self.iterations.max(0.);
+            let whole = if total > 0. && total.fract() == 0. {
+                (total - 1.).max(0.)
+            } else {
+                total.floor().max(0.)
+            };
+            let frac = if total > 0. && total.fract() == 0. {
+                1.
+            } else {
+                total - whole
+            };
+            return Some(self.iteration_progress(whole, frac));
         }
         if self.duration <= 0. {
             return Some(1.);
         }
-        let overall = (local - self.delay) / self.duration;
-        if overall >= self.iterations {
-            // The last iteration, whole or the part of one that was asked for.
-            let whole = (self.iterations.ceil() - 1.).max(0.);
-            let frac = if self.iterations.fract() == 0. {
-                1.
-            } else {
-                self.iterations - whole
-            };
-            return self
-                .fill
-                .holds_after()
-                .then(|| self.iteration_progress(whole, frac));
-        }
+        let overall = self.iteration_start.max(0.) + (local - self.delay) / self.duration;
         let whole = overall.floor();
         Some(self.iteration_progress(whole, overall - whole))
     }
@@ -265,6 +300,42 @@ impl Running {
                 ..
             }
         )
+    }
+
+    /// Whether this animation is waiting for its first frame anchor (`Animation.pending`).
+    pub(crate) fn is_pending(&self) -> bool {
+        self.state == PlayState::Running && self.start.is_none()
+    }
+
+    /// Pseudo-element selector string for `KeyframeEffect.pseudoElement`, if any.
+    pub(crate) fn pseudo_text(&self) -> Option<&'static str> {
+        match self.pseudo {
+            Some(PseudoElement::Before) => Some("::before"),
+            Some(PseudoElement::After) => Some("::after"),
+            _ => None,
+        }
+    }
+
+    /// Snapshot of keyframes for `KeyframeEffect.prototype.getKeyframes()`.
+    pub(crate) fn keyframes_snapshot(&self) -> Vec<(f32, Vec<(String, String)>, Option<String>)> {
+        match &self.drives {
+            Drives::Transition {
+                property, from, to, ..
+            } => vec![
+                (0., vec![(property.clone(), from.clone())], None),
+                (1., vec![(property.clone(), to.clone())], None),
+            ],
+            Drives::Animation { keyframes, .. } | Drives::Script { keyframes } => {
+                keyframes.raw_frames()
+            }
+        }
+    }
+
+    /// Replaces the keyframes of a script animation (`KeyframeEffect.prototype.setKeyframes`).
+    pub(crate) fn set_keyframes(&mut self, keyframes: Arc<Keyframes>) {
+        if let Drives::Script { keyframes: slot } = &mut self.drives {
+            *slot = keyframes;
+        }
     }
 
     /// Milliseconds into its effect at `now`: where it stands, a held one where it is held.
@@ -733,9 +804,10 @@ impl AnimationStore {
     /// Moves `id` to `time` milliseconds into its effect: a running one goes on from there at
     /// the next frame, any other waits there, paused.
     pub(crate) fn seek(&mut self, id: u32, time: f64) {
+        let now = self.now;
         let Some(r) = self.find_mut(id) else { return };
         if r.state == PlayState::Running {
-            (r.offset, r.start, r.hold) = (time, None, None);
+            (r.offset, r.start, r.hold) = (time, Some(now), None);
         } else {
             (r.hold, r.state) = (Some(time), PlayState::Paused);
         }

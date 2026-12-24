@@ -9,11 +9,15 @@ use std::collections::HashMap;
 
 use taffy::style_helpers::{line, span};
 use taffy::{
-    GridPlacement, GridTemplateComponent, GridTemplateRepetition, MaxTrackSizingFunction, MinMax,
-    MinTrackSizingFunction, RepetitionCount, TrackSizingFunction,
+    GridPlacement, GridTemplateComponent, GridTemplateRepetition, LengthPercentage,
+    MaxTrackSizingFunction, MinMax, MinTrackSizingFunction, RepetitionCount, TrackSizingFunction,
 };
 
-use crate::value::{Dim, Units, call_arguments, length_percent, number, split_outside, words};
+use crate::calc_expr::CalcExpr;
+use crate::value::{
+    Dim, DimVal, Units, call_arguments, length_percent, length_percent_calc, number, split_outside,
+    words,
+};
 
 type Placement = GridPlacement<String>;
 
@@ -32,16 +36,80 @@ pub(crate) fn is_subgrid(text: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("subgrid"))
 }
 
+/// Splits a grid track list into tokens, keeping parenthesized functions (`minmax(...)`,
+/// `repeat(...)`, `calc(...)`) and bracketed line-name groups (`[a b c]`) intact.
+fn track_tokens(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'[' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push(&text[start..i]);
+        } else {
+            let mut depth = 0i32;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth = (depth - 1).max(0),
+                    b'[' if depth == 0 => break,
+                    c if c.is_ascii_whitespace() && depth == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if i > start {
+                out.push(&text[start..i]);
+            }
+        }
+    }
+    out
+}
+
 /// A track list: `200px 1fr`, `repeat(3, minmax(0, 1fr))`, `[full-start] 1fr [full-end]`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn template(text: &str, units: &Units) -> Template {
+    template_with_calc(text, units, &mut |_| std::ptr::null())
+}
+
+/// Like [`template`], allocating deferred `calc()` expressions through `alloc_calc`.
+pub(crate) fn template_with_calc(
+    text: &str,
+    units: &Units,
+    alloc_calc: &mut impl FnMut(CalcExpr) -> *const (),
+) -> Template {
     let mut result = Template::default();
     let mut pending: Vec<String> = Vec::new();
-    for word in words(text) {
+    let mut saw_bracket = false;
+    for word in track_tokens(text) {
         if let Some(inner) = word.strip_prefix('[').and_then(|w| w.strip_suffix(']')) {
+            // CSS Grid 1 §7.2.3: two consecutive `<line-names>` without a track between them are
+            // invalid at top level (`[a] [b]`).
+            if saw_bracket {
+                return Template::default();
+            }
+            saw_bracket = true;
             pending.extend(inner.split_whitespace().map(str::to_owned));
         } else if let Some(arguments) = call_arguments(word, "repeat") {
-            repeat(arguments, units, &mut result, &mut pending);
-        } else if let Some(track) = track(word, units) {
+            saw_bracket = false;
+            if !repeat(arguments, units, alloc_calc, &mut result, &mut pending) {
+                return Template::default();
+            }
+        } else if let Some(track) = track(word, units, alloc_calc) {
+            saw_bracket = false;
             push_track(
                 &mut result,
                 &mut pending,
@@ -51,6 +119,9 @@ pub(crate) fn template(text: &str, units: &Units) -> Template {
             // `none`, `subgrid`, `masonry`, or text that is no track list.
             return Template::default();
         }
+    }
+    if result.tracks.is_empty() {
+        return Template::default();
     }
     result.names.resize(result.tracks.len() + 1, Vec::new());
     let last = result.tracks.len();
@@ -69,17 +140,38 @@ fn push_track(
     result.tracks.push(track);
 }
 
-fn repeat(arguments: &str, units: &Units, result: &mut Template, pending: &mut Vec<String>) {
+fn repeat(
+    arguments: &str,
+    units: &Units,
+    alloc_calc: &mut impl FnMut(CalcExpr) -> *const (),
+    result: &mut Template,
+    pending: &mut Vec<String>,
+) -> bool {
     let Some((count, body)) = arguments.split_once(',') else {
-        return;
+        return false;
     };
-    let tracks: Vec<TrackSizingFunction> = words(body)
-        .into_iter()
-        .filter(|word| !word.starts_with('['))
-        .filter_map(|word| track(word, units))
-        .collect();
+    let mut tracks: Vec<TrackSizingFunction> = Vec::new();
+    let mut line_names: Vec<Vec<String>> = vec![Vec::new()];
+    let mut saw_bracket = false;
+    for word in track_tokens(body) {
+        if let Some(inner) = word.strip_prefix('[').and_then(|w| w.strip_suffix(']')) {
+            if saw_bracket {
+                return false;
+            }
+            saw_bracket = true;
+            if let Some(slot) = line_names.last_mut() {
+                slot.extend(inner.split_whitespace().map(str::to_owned));
+            }
+        } else if let Some(t) = track(word, units, alloc_calc) {
+            saw_bracket = false;
+            tracks.push(t);
+            line_names.push(Vec::new());
+        } else {
+            return false;
+        }
+    }
     if tracks.is_empty() {
-        return;
+        return false;
     }
     let kind = match count.trim() {
         "auto-fill" => Some(RepetitionCount::AutoFill),
@@ -87,31 +179,44 @@ fn repeat(arguments: &str, units: &Units, result: &mut Template, pending: &mut V
         _ => None,
     };
     if let Some(count) = kind {
-        let names = vec![Vec::new(); tracks.len() + 1];
         push_track(
             result,
             pending,
             GridTemplateComponent::Repeat(GridTemplateRepetition {
                 count,
                 tracks,
-                line_names: names,
+                line_names,
             }),
         );
-        return;
+        return true;
     }
-    let times = number(count).map_or(0, |n| n.clamp(0., 1000.) as usize);
+    let trimmed_count = count.trim();
+    let Some(times) = trimmed_count
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1 && n <= 1000)
+    else {
+        return false;
+    };
     for _ in 0..times {
-        for track in &tracks {
-            push_track(result, pending, GridTemplateComponent::Single(*track));
+        pending.extend(line_names[0].iter().cloned());
+        for (idx, tr) in tracks.iter().enumerate() {
+            push_track(result, pending, GridTemplateComponent::Single(*tr));
+            pending.extend(line_names[idx + 1].iter().cloned());
         }
     }
+    true
 }
 
 /// The tracks of `grid-auto-rows` / `grid-auto-columns`.
-pub(crate) fn auto_tracks(text: &str, units: &Units) -> Vec<TrackSizingFunction> {
-    words(text)
+pub(crate) fn auto_tracks_with_calc(
+    text: &str,
+    units: &Units,
+    alloc_calc: &mut impl FnMut(CalcExpr) -> *const (),
+) -> Vec<TrackSizingFunction> {
+    track_tokens(text)
         .into_iter()
-        .filter_map(|word| track(word, units))
+        .filter_map(|word| track(word, units, alloc_calc))
         .collect()
 }
 
@@ -119,56 +224,92 @@ fn minmax(min: MinTrackSizingFunction, max: MaxTrackSizingFunction) -> TrackSizi
     MinMax { min, max }
 }
 
-fn track(word: &str, units: &Units) -> Option<TrackSizingFunction> {
+fn track(
+    word: &str,
+    units: &Units,
+    alloc_calc: &mut impl FnMut(CalcExpr) -> *const (),
+) -> Option<TrackSizingFunction> {
     if let Some(arguments) = call_arguments(word, "minmax") {
-        let (min, max) = arguments.split_once(',')?;
+        let parts = split_outside(arguments, ',');
+        if parts.len() != 2 {
+            return None;
+        }
         return Some(minmax(
-            min_track(min.trim(), units)?,
-            max_track(max.trim(), units)?,
+            min_track(parts[0].trim(), units, alloc_calc)?,
+            max_track(parts[1].trim(), units, alloc_calc)?,
         ));
     }
     if let Some(argument) = call_arguments(word, "fit-content") {
         let limit = match length_percent(argument, units)? {
-            Dim::Px(px) => MaxTrackSizingFunction::fit_content_px(px),
-            Dim::Percent(f) => MaxTrackSizingFunction::fit_content_percent(f),
-            Dim::Auto => return None,
+            Dim::Px(px) if px >= 0. => MaxTrackSizingFunction::fit_content_px(px),
+            Dim::Percent(f) if f >= 0. => MaxTrackSizingFunction::fit_content_percent(f),
+            _ => return None,
         };
         return Some(minmax(MinTrackSizingFunction::auto(), limit));
     }
     if let Some(fr) = word.strip_suffix("fr") {
-        return Some(minmax(
-            MinTrackSizingFunction::auto(),
-            MaxTrackSizingFunction::fr(number(fr)?),
-        ));
+        let v = number(fr)?;
+        return (v >= 0.).then(|| {
+            minmax(
+                MinTrackSizingFunction::auto(),
+                MaxTrackSizingFunction::fr(v),
+            )
+        });
     }
-    Some(minmax(min_track(word, units)?, max_track(word, units)?))
+    Some(minmax(
+        min_track(word, units, alloc_calc)?,
+        max_track(word, units, alloc_calc)?,
+    ))
 }
 
-fn min_track(word: &str, units: &Units) -> Option<MinTrackSizingFunction> {
+fn min_track(
+    word: &str,
+    units: &Units,
+    alloc_calc: &mut impl FnMut(CalcExpr) -> *const (),
+) -> Option<MinTrackSizingFunction> {
     Some(match word {
         "auto" => MinTrackSizingFunction::auto(),
         "min-content" => MinTrackSizingFunction::min_content(),
         "max-content" => MinTrackSizingFunction::max_content(),
-        other => match length_percent(other, units)? {
-            Dim::Px(px) => MinTrackSizingFunction::length(px),
-            Dim::Percent(f) => MinTrackSizingFunction::percent(f),
-            Dim::Auto => return None,
+        other => match length_percent_calc(other, units)? {
+            DimVal::Px(px) if px >= 0. => MinTrackSizingFunction::length(px),
+            DimVal::Percent(f) if f >= 0. => MinTrackSizingFunction::percent(f),
+            DimVal::Calc(expr) => {
+                let ptr = alloc_calc(expr.non_negative());
+                if ptr.is_null() {
+                    return None;
+                }
+                LengthPercentage::calc(ptr).into()
+            }
+            _ => return None,
         },
     })
 }
 
-fn max_track(word: &str, units: &Units) -> Option<MaxTrackSizingFunction> {
+fn max_track(
+    word: &str,
+    units: &Units,
+    alloc_calc: &mut impl FnMut(CalcExpr) -> *const (),
+) -> Option<MaxTrackSizingFunction> {
     if let Some(fr) = word.strip_suffix("fr") {
-        return Some(MaxTrackSizingFunction::fr(number(fr)?));
+        let v = number(fr)?;
+        return (v >= 0.).then(|| MaxTrackSizingFunction::fr(v));
     }
     Some(match word {
         "auto" => MaxTrackSizingFunction::auto(),
         "min-content" => MaxTrackSizingFunction::min_content(),
         "max-content" => MaxTrackSizingFunction::max_content(),
-        other => match length_percent(other, units)? {
-            Dim::Px(px) => MaxTrackSizingFunction::length(px),
-            Dim::Percent(f) => MaxTrackSizingFunction::percent(f),
-            Dim::Auto => return None,
+        other => match length_percent_calc(other, units)? {
+            DimVal::Px(px) if px >= 0. => MaxTrackSizingFunction::length(px),
+            DimVal::Percent(f) if f >= 0. => MaxTrackSizingFunction::percent(f),
+            DimVal::Calc(expr) => {
+                let ptr = alloc_calc(expr.non_negative());
+                if ptr.is_null() {
+                    return None;
+                }
+                LengthPercentage::calc(ptr).into()
+            }
+            _ => return None,
         },
     })
 }

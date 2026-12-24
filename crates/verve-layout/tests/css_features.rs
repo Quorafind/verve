@@ -761,3 +761,85 @@ fn implicit_scope_and_container_style_queries_apply_precisely() {
         );
     });
 }
+
+#[test]
+fn grid_abspos_descendants_and_repeat_named_calc_tracks_work() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                body { margin: 0; font-size: 16px; line-height: 20px; }
+                #g {
+                    display: grid;
+                    position: relative;
+                    width: 400px;
+                    height: 200px;
+                    grid-template-columns: [a] repeat(2, [col] calc(10% + 60px)) [end];
+                    grid-template-rows: 80px 120px;
+                }
+                #item { grid-area: 1 / 1; }
+                #abs_area {
+                    position: absolute;
+                    grid-column: 2 / 3;
+                    grid-row: 2 / 3;
+                    left: 10px;
+                    right: 15px;
+                    top: 5px;
+                    bottom: 10px;
+                }
+                #abs_static {
+                    position: absolute;
+                    display: inline;
+                    grid-column: 2 / 3;
+                    grid-row: 2 / 3;
+                    width: 20px;
+                    height: 15px;
+                }
+               </style>
+               <div id="g"><div id="item">XXXX<div id="abs_area"></div><div id="abs_static"></div></div></div>"#,
+        );
+        // Each column is calc(10% of 400 + 60px) = 100px; column 2 runs x=100..200, row 2 runs y=80..200.
+        let area = page.engine.rect(page.node("abs_area")).expect("abs_area");
+        assert!(
+            (area.x - 110.).abs() <= 0.5
+                && (area.y - 85.).abs() <= 0.5
+                && (area.width - 75.).abs() <= 0.5
+                && (area.height - 105.).abs() <= 0.5,
+            "abspos descendant must size and position within grid-column/row area: {area:?}"
+        );
+        // Inline-level static position sits on line 1 right after "XXXX" (4 * 8px = 32px), at y=0,
+        // NOT shifted by column 2 / row 2 grid area offset.
+        let stat = page
+            .engine
+            .rect(page.node("abs_static"))
+            .expect("abs_static");
+        assert!(
+            (stat.x - 32.).abs() <= 1.0 && stat.y.abs() <= 0.5,
+            "inline static abspos descendant must sit at end of preceding inline line: {stat:?}"
+        );
+    });
+}
+
+#[test]
+fn sticky_insets_resolve_against_nearest_scroll_container_content_box() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                body { margin: 0; }
+                #scroller { width: 400px; height: 200px; padding: 10px; overflow: hidden; box-sizing: content-box; }
+                #mid { width: 100px; height: 100px; padding: 5px; }
+                #st { position: sticky; top: 10%; left: 5%; width: 20px; height: 20px; }
+               </style>
+               <div id="scroller"><div id="mid"><div id="st"></div></div></div>"#,
+        );
+        let resolved = page
+            .engine
+            .resolved_layout(page.node("st"))
+            .expect("resolved sticky");
+        let insets = resolved.insets.expect("sticky insets");
+        // 10% of #scroller content height (200px) = 20px; 5% of #scroller content width (400px) = 20px.
+        assert!(
+            (insets[0] - 20.).abs() <= 0.1 && (insets[3] - 20.).abs() <= 0.1,
+            "sticky percentage insets must resolve against nearest scroll container content-box: {insets:?}"
+        );
+    });
+}

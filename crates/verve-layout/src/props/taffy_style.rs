@@ -442,12 +442,15 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style) {
     };
 }
 
-fn grid_container(reader: &Reader, style: &mut taffy::Style) {
-    let columns = grid::template(
-        reader.text_or("grid-template-columns", "none"),
-        &reader.units,
-    );
-    let rows = grid::template(reader.text_or("grid-template-rows", "none"), &reader.units);
+fn grid_container(reader: &mut Reader, style: &mut taffy::Style) {
+    let units = reader.units.clone();
+    let cols_text = reader.text_or("grid-template-columns", "none").to_owned();
+    let rows_text = reader.text_or("grid-template-rows", "none").to_owned();
+    let auto_cols_text = reader.text_or("grid-auto-columns", "auto").to_owned();
+    let auto_rows_text = reader.text_or("grid-auto-rows", "auto").to_owned();
+    let columns =
+        grid::template_with_calc(&cols_text, &units, &mut |expr| reader.alloc_calc(expr).1);
+    let rows = grid::template_with_calc(&rows_text, &units, &mut |expr| reader.alloc_calc(expr).1);
     let named = !columns.names.iter().all(Vec::is_empty);
     if named {
         style.grid_template_column_names = columns.names.clone();
@@ -457,10 +460,12 @@ fn grid_container(reader: &Reader, style: &mut taffy::Style) {
     }
     style.grid_template_columns = columns.tracks;
     style.grid_template_rows = rows.tracks;
-    style.grid_auto_columns =
-        grid::auto_tracks(reader.text_or("grid-auto-columns", "auto"), &reader.units);
-    style.grid_auto_rows =
-        grid::auto_tracks(reader.text_or("grid-auto-rows", "auto"), &reader.units);
+    style.grid_auto_columns = grid::auto_tracks_with_calc(&auto_cols_text, &units, &mut |expr| {
+        reader.alloc_calc(expr).1
+    });
+    style.grid_auto_rows = grid::auto_tracks_with_calc(&auto_rows_text, &units, &mut |expr| {
+        reader.alloc_calc(expr).1
+    });
     let flow = reader.text_or("grid-auto-flow", "row");
     let dense = flow.contains("dense");
     style.grid_auto_flow = match (flow.contains("column"), dense) {

@@ -1013,3 +1013,56 @@ pub fn settled(outcome: JsResult<JsValue>, context: &mut Context) -> JsResult<Js
         Err(error) => Ok(JsPromise::reject(error, context)?.into()),
     }
 }
+
+/// Coerces an `EventInit` dictionary member to the WebIDL primitive type indicated by its
+/// `default` value (`DOMString`, `double`, or `boolean`).
+pub(crate) fn coerce_event_field(
+    name: &str,
+    default: &JsValue,
+    value: JsValue,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if default.is_string() {
+        return Ok(JsValue::from(value.to_string(context)?));
+    }
+    if default.is_number() {
+        let n = value.to_number(context)?;
+        if name == "elapsedTime" && !n.is_finite() {
+            return Err(type_error("The provided float value is non-finite."));
+        }
+        return Ok(JsValue::from(n));
+    }
+    if default.is_boolean() {
+        return Ok(JsValue::from(value.to_boolean()));
+    }
+    Ok(value)
+}
+
+/// Strict WebIDL `sequence<T>` iteration via `[Symbol.iterator]` (throws `TypeError` for
+/// primitives, `null`, and non-iterable array-like objects such as `{ length: 1 }`).
+pub(crate) fn iterate_sequence(value: &JsValue, context: &mut Context) -> JsResult<Vec<JsValue>> {
+    let Some(object) = value.as_object() else {
+        return Err(type_error("The provided value is not iterable."));
+    };
+    let iterator_fn = object.get(boa_engine::JsSymbol::iterator(), context)?;
+    if !iterator_fn.is_callable() {
+        return Err(type_error("The provided value is not iterable."));
+    }
+    let iterator = crate::call(context, &iterator_fn, value, &[])?;
+    let Some(iter_obj) = iterator.as_object() else {
+        return Err(type_error("Iterator result is not an object."));
+    };
+    let next_fn = iter_obj.get(js_string!("next"), context)?;
+    let mut items = Vec::new();
+    loop {
+        let step = crate::call(context, &next_fn, &iterator, &[])?;
+        let Some(step_obj) = step.as_object() else {
+            return Err(type_error("Iterator result is not an object."));
+        };
+        if step_obj.get(js_string!("done"), context)?.to_boolean() {
+            break;
+        }
+        items.push(step_obj.get(js_string!("value"), context)?);
+    }
+    Ok(items)
+}

@@ -71,6 +71,7 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "grid-template" | "grid" | "grid-template-rows" | "grid-template-columns" => {
             grid_template(&parts)
         }
+        "grid-template-areas" => grid_template_areas(&parts),
         "animation-range" => animation_range(&parts),
         "animation-range-start" => range_list(&parts, "0%"),
         "animation-range-end" => range_list(&parts, "100%"),
@@ -112,6 +113,7 @@ pub(crate) fn computed(property: &str, value: &str) -> Option<String> {
         "grid-row-end",
         "grid-column-start",
         "grid-column-end",
+        "grid-template-areas",
         "animation-range",
         "animation-range-start",
         "animation-range-end",
@@ -1378,6 +1380,31 @@ fn transition(parts: &[String]) -> Option<String> {
         out.push(words.join(" "));
     }
     Some(out.join(", "))
+}
+
+/// `grid-template-areas`: `none` or quoted row strings with runs of internal whitespace collapsed
+/// to a single space and double quotes normalized (CSS Grid 1 §7.3).
+fn grid_template_areas(parts: &[String]) -> Option<String> {
+    if parts.len() == 1 && parts[0].eq_ignore_ascii_case("none") {
+        return Some("none".to_owned());
+    }
+    let mut rows = Vec::with_capacity(parts.len());
+    for part in parts {
+        let bytes = part.as_bytes();
+        if bytes.len() < 2
+            || !matches!(bytes[0], b'"' | b'\'')
+            || bytes[0] != bytes[bytes.len() - 1]
+        {
+            return None;
+        }
+        let inner = &part[1..part.len() - 1];
+        let cols: Vec<&str> = inner.split_whitespace().collect();
+        if cols.is_empty() {
+            return None;
+        }
+        rows.push(format!("\"{}\"", cols.join(" ")));
+    }
+    (!rows.is_empty()).then(|| rows.join(" "))
 }
 
 #[cfg(test)]

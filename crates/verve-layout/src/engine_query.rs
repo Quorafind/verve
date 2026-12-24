@@ -131,12 +131,21 @@ impl LayoutEngine {
                 return None;
             }
             // Rendered inline element without a dedicated taffy box.
-            let cb = self
-                .nearest_box_parent(node)
-                .map_or([tree.viewport.0, tree.viewport.1], |p| state.laid.client(p));
+            let cb_box = self.nearest_box_parent(node);
+            let cb = cb_box.map_or([tree.viewport.0, tree.viewport.1], |p| {
+                let pad_sz = state.laid.client(p);
+                let p_pad = state.laid.padding[p];
+                [
+                    (pad_sz[0] - p_pad[3] - p_pad[1]).max(0.),
+                    (pad_sz[1] - p_pad[0] - p_pad[2]).max(0.),
+                ]
+            });
             let pos = snapshot.style(node, "position").unwrap_or("static").trim();
             let insets = if pos.eq_ignore_ascii_case("relative") {
                 Some(resolve_relative_insets(snapshot, node, cb, &units))
+            } else if pos.eq_ignore_ascii_case("sticky") {
+                let sticky_cb = sticky_scroll_container_content_size(tree, &state.laid, cb_box);
+                Some(resolve_sticky_insets(snapshot, node, sticky_cb, &units))
             } else {
                 None
             };
@@ -219,12 +228,11 @@ impl LayoutEngine {
                         .unwrap_or(used[3]),
                 ])
             }
-            crate::props::Position::Sticky => Some(resolve_sticky_insets(
-                snapshot,
-                node,
-                cb_padding_size,
-                &units,
-            )),
+            crate::props::Position::Sticky => {
+                let sticky_cb =
+                    sticky_scroll_container_content_size(tree, &state.laid, box_node.flat_parent());
+                Some(resolve_sticky_insets(snapshot, node, sticky_cb, &units))
+            }
         };
         let transform = snapshot.style(node, "transform").and_then(|raw| {
             crate::transform::resolve_transform_property(raw, size[0], size[1], &units)
@@ -808,6 +816,28 @@ fn resolve_relative_insets(
         (None, None) => (0., 0.),
     };
     [top, right, bottom, left]
+}
+
+/// Nearest scroll container's content-box size for `position: sticky` percentage insets
+/// (CSS Positioned Layout 3 §3.4), falling back to the viewport when none encloses the box.
+fn sticky_scroll_container_content_size(
+    tree: &crate::tree::BoxTree,
+    laid: &crate::layout::Laid,
+    start: Option<usize>,
+) -> [f32; 2] {
+    let mut cur = start;
+    while let Some(idx) = cur {
+        if tree.boxes[idx].props.is_scroll_container() {
+            let pad_sz = laid.client(idx);
+            let p_pad = laid.padding[idx];
+            return [
+                (pad_sz[0] - p_pad[3] - p_pad[1]).max(0.),
+                (pad_sz[1] - p_pad[0] - p_pad[2]).max(0.),
+            ];
+        }
+        cur = tree.boxes[idx].flat_parent();
+    }
+    [tree.viewport.0, tree.viewport.1]
 }
 
 fn resolve_sticky_insets(

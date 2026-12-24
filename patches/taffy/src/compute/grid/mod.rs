@@ -725,6 +725,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 }),
             };
             drop(child_style);
+            tree.set_abspos_grid_area_origin(child, Point { x: grid_area.left, y: grid_area.top });
 
             // TODO: Baseline alignment support for absolutely positioned items (should check if is actually specified)
             #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
@@ -748,38 +749,40 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         }
     });
 
-    // Record resolved track sizes in logical order (excluding gutters) for CSSOM resolved values.
-    // CSS Grid 1 §7.2.3.2: when no explicit tracks exist (`explicit == 0`), the resolved value
-    // of `grid-template-columns` / `grid-template-rows` is `none` (represented as an empty vec).
+    // Record resolved explicit track sizes in logical order (excluding gutters and implicit
+    // tracks) for CSSOM resolved values (CSS Grid 1 §7.2.3.2 / csswg-drafts#4475).
     {
         let col_sizes: Vec<f32> = if final_col_counts.explicit == 0 {
             Vec::new()
         } else {
-            let mut cols: Vec<f32> = columns
+            let all_cols: Vec<f32> = columns
                 .iter()
                 .filter(|track| track.kind == GridTrackKind::Track)
                 .map(|track| track.base_size)
                 .collect();
-            if direction.is_rtl() {
-                if final_col_counts.explicit <= 1 {
-                    cols.reverse();
-                } else {
-                    let start = final_col_counts.negative_implicit as usize;
-                    let end = (start + final_col_counts.explicit as usize).min(cols.len());
-                    if start < end {
-                        cols[start..end].reverse();
-                    }
-                }
+            let start = final_col_counts.negative_implicit as usize;
+            let end = (start + final_col_counts.explicit as usize).min(all_cols.len());
+            let mut explicit_cols = if start < end { all_cols[start..end].to_vec() } else { Vec::new() };
+            if direction.is_rtl() && explicit_cols.len() > 1 {
+                explicit_cols.reverse();
             }
-            cols
+            explicit_cols
         };
         let row_sizes: Vec<f32> = if final_row_counts.explicit == 0 {
             Vec::new()
         } else {
-            rows.iter()
+            let all_rows: Vec<f32> = rows
+                .iter()
                 .filter(|track| track.kind == GridTrackKind::Track)
                 .map(|track| track.base_size)
-                .collect()
+                .collect();
+            let start = final_row_counts.negative_implicit as usize;
+            let end = (start + final_row_counts.explicit as usize).min(all_rows.len());
+            if start < end {
+                all_rows[start..end].to_vec()
+            } else {
+                Vec::new()
+            }
         };
         tree.set_grid_track_sizes(node, col_sizes, row_sizes);
     }

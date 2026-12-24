@@ -1271,9 +1271,46 @@ fn constrain(natural: [f32; 2], min: [Option<f32>; 2], max: [Option<f32>; 2]) ->
     }
 }
 
+/// Computes the inline hypothetical static position at the end of the preceding anonymous IFC
+/// line box when an out-of-flow box originally had an inline-level `display` (CSS 2.1 §10.3.7).
+fn inline_static_origin(
+    tree: &BoxTree,
+    laid: &Laid,
+    flat: usize,
+    index: usize,
+) -> Option<[f32; 2]> {
+    let siblings = tree.children(flat);
+    let pos = siblings.iter().position(|&c| c as usize == index)?;
+    let prev = siblings[..pos]
+        .iter()
+        .rev()
+        .map(|&c| c as usize)
+        .find(|&sib| !tree.boxes[sib].props.position.is_out_of_flow())?;
+    if !tree.boxes[prev].anonymous {
+        return None;
+    }
+    let lines = tree.inline[prev].as_ref()?;
+    let last = lines.lines.last()?;
+    let end_x = last
+        .fragments
+        .iter()
+        .map(|frag| match frag {
+            crate::inline::Fragment::Text(t) => t.x + t.width,
+            crate::inline::Fragment::Atomic { rect, .. } => rect.x + rect.width,
+        })
+        .fold(0.0_f32, f32::max);
+    let [bt, _, _, bl] = laid.border[prev];
+    let [pt, _, _, pl] = laid.padding[prev];
+    Some([
+        laid.origin[prev][0] + bl + pl + end_x,
+        laid.origin[prev][1] + bt + pt + last.rect.y,
+    ])
+}
+
 /// An absolute box laid out in its containing block, with no inset on an axis, is put where it
 /// would have stood in its flat parent: its inset becomes the distance from the containing block's
-/// padding box to the ghost it left. Answers whether any box moved.
+/// padding box (or grid area for positioned grid descendants) to the ghost it left. Answers
+/// whether any box moved.
 fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
     let mut moved = false;
     for index in 0..tree.boxes.len() {
@@ -1289,21 +1326,35 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
             continue;
         };
         let mut style = current.clone();
-        let at = [
-            laid.origin[flat][0] + location.x,
-            laid.origin[flat][1] + location.y,
-        ];
-        let pad_origin = node.parent().map_or([0.; 2], |parent| {
+        let at = if node.props.inline_static_pos {
+            inline_static_origin(tree, laid, flat, index).unwrap_or([
+                laid.origin[flat][0] + location.x,
+                laid.origin[flat][1] + location.y,
+            ])
+        } else {
             [
+                laid.origin[flat][0] + location.x,
+                laid.origin[flat][1] + location.y,
+            ]
+        };
+        let cb_origin = match (
+            node.parent(),
+            tree.taffy.abspos_grid_area_origin(node.taffy),
+        ) {
+            (Some(parent), Some([gx, gy])) => {
+                [laid.origin[parent][0] + gx, laid.origin[parent][1] + gy]
+            }
+            (Some(parent), None) => [
                 laid.origin[parent][0] + laid.border[parent][3],
                 laid.origin[parent][1] + laid.border[parent][0],
-            ]
-        });
+            ],
+            (None, _) => [0., 0.],
+        };
         if node.follows_ghost[0] {
-            style.inset.left = length(at[0] - pad_origin[0] - margin.left);
+            style.inset.left = length(at[0] - cb_origin[0] - margin.left);
         }
         if node.follows_ghost[1] {
-            style.inset.top = length(at[1] - pad_origin[1] - margin.top);
+            style.inset.top = length(at[1] - cb_origin[1] - margin.top);
         }
         if style != *current {
             let target = node.taffy;

@@ -409,6 +409,9 @@ pub(crate) struct BoxProps {
     pub contains_bfc: bool,
     /// `column-span: all` inside a multi-column container.
     pub column_span_all: bool,
+    /// Out-of-flow box whose un-blockified `display` was inline-level (CSS 2.1 §10.3.7), so its
+    /// hypothetical static position sits at the end of the preceding inline line rather than below.
+    pub inline_static_pos: bool,
     /// CSS Box 4 `margin-trim` bitmask (`1=block-start`, `2=block-end`, `4=inline-start`, `8=inline-end`).
     pub margin_trim: u8,
     /// A form control that shows what it shows by itself: what scrolls in it is its own text, not
@@ -527,6 +530,7 @@ impl BoxProps {
             contains_fixed: false,
             contains_bfc: false,
             column_span_all: false,
+            inline_static_pos: false,
             margin_trim: 0,
             draws_itself: false,
             padding_percent: [None; 2],
@@ -694,6 +698,7 @@ impl BoxProps {
             contains_fixed,
             contains_bfc,
             column_span_all,
+            inline_static_pos,
             margin_trim,
             draws_itself,
             padding_percent,
@@ -723,6 +728,7 @@ impl BoxProps {
             && (allow_contains_fixed_flip || *contains_fixed == other.contains_fixed)
             && *contains_bfc == other.contains_bfc
             && *column_span_all == other.column_span_all
+            && *inline_static_pos == other.inline_static_pos
             && *margin_trim == other.margin_trim
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
@@ -756,6 +762,7 @@ impl BoxProps {
             contains_fixed,
             contains_bfc,
             column_span_all,
+            inline_static_pos,
             margin_trim,
             draws_itself,
             padding_percent,
@@ -779,6 +786,7 @@ impl BoxProps {
             && *contains_fixed == other.contains_fixed
             && *contains_bfc == other.contains_bfc
             && *column_span_all == other.column_span_all
+            && *inline_static_pos == other.inline_static_pos
             && *margin_trim == other.margin_trim
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
@@ -1051,6 +1059,17 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     }
     // A box out of flow does not float, whatever `float` says.
     let float = !position.is_out_of_flow() && is_float_keyword(reader.text_or("float", "none"));
+    let raw_display = Display::parse(
+        reader
+            .text("display")
+            .or_else(|| initial_value("display", tag))
+            .unwrap_or("inline"),
+    );
+    let inline_static_pos = position.is_out_of_flow()
+        && matches!(
+            raw_display,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+        );
     let blockify = float || position.is_out_of_flow() || context.blockify;
     let display = laid_out_display(&reader, tag, blockify);
     let (style, subgrid, multicol, picture, follow) =
@@ -1112,6 +1131,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         column_span_all: reader
             .text("column-span")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("all")),
+        inline_static_pos,
         margin_trim: parse_margin_trim(reader.text("margin-trim")),
         draws_itself: false,
         padding_percent: reader.padding_percent,

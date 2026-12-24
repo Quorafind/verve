@@ -68,16 +68,64 @@ fn item_at(context: &Context, block: Block, at: usize) -> Option<String> {
     }
 }
 
+/// Whether `name` is reset by the CSS `all` shorthand (CSS Cascading 4 §3.1: every standard
+/// property except `direction`, `unicode-bidi`, and custom properties `--*`).
+fn affected_by_all(name: &str) -> bool {
+    !name.starts_with("--") && !matches!(name, "all" | "direction" | "unicode-bidi")
+}
+
+fn is_css_wide_keyword(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+    )
+}
+
 fn is_important(context: &Context, block: Block, name: &str) -> bool {
+    if matches!(block, Block::Computed(..)) {
+        return false;
+    }
+    // Fast path: when neither `name == "all"` nor an `all` declaration is present, avoid cloning
+    // the full declaration list.
+    if let Block::Inline(id) = block {
+        let has_all = name == "all"
+            || read_dom(context, |dom| {
+                dom.get(id).is_some_and(|n| n.style_value("all").is_some())
+            });
+        if !has_all {
+            return read_dom(context, |dom| {
+                dom.get(id).is_some_and(|n| n.has_important(name))
+            });
+        }
+    }
+    let list = entries(context, block);
+    if name == "all" {
+        let Some((all_idx, all_decl)) =
+            list.iter().enumerate().rev().find(|(_, d)| d.name == "all")
+        else {
+            return false;
+        };
+        let overridden = list[all_idx + 1..].iter().any(|d| {
+            affected_by_all(&d.name)
+                && (d.value != all_decl.value || d.important != all_decl.important)
+        });
+        return !overridden && all_decl.important;
+    }
+    if affected_by_all(name) {
+        return list
+            .iter()
+            .rev()
+            .find(|d| d.name == name || d.name == "all")
+            .is_some_and(|d| d.important);
+    }
     match block {
         Block::Inline(id) => read_dom(context, |dom| {
             dom.get(id).is_some_and(|n| n.has_important(name))
         }),
-        Block::Rule(id) => shared(context)
-            .borrow()
-            .cssom
-            .decls(id)
-            .is_some_and(|decls| decls.iter().any(|d| d.name == name && d.important)),
+        Block::Rule(_) => list
+            .iter()
+            .find(|d| d.name == name)
+            .is_some_and(|d| d.important),
         Block::Computed(..) => false,
     }
 }
@@ -109,25 +157,107 @@ fn entries(context: &Context, block: Block) -> Vec<Decl> {
     }
 }
 
-/// A property's value as kept, if it is declared.
+/// A property's value as kept, if it is declared (honoring `all` shorthand precedence).
 fn value_of(context: &Context, block: Block, name: &str) -> Option<String> {
+    if let Block::Computed(id, target) = block {
+        return Some(computed_value(context, id, target, name.trim()));
+    }
+    if let Block::Inline(id) = block {
+        let has_all = name == "all"
+            || read_dom(context, |dom| {
+                dom.get(id).is_some_and(|n| n.style_value("all").is_some())
+            });
+        if !has_all {
+            return read_dom(context, |dom| {
+                dom.get(id)
+                    .and_then(|n| n.style_value(name))
+                    .map(str::to_owned)
+            });
+        }
+    }
+    let list = entries(context, block);
+    if name == "all" {
+        let (all_idx, all_decl) = list
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, d)| d.name == "all")?;
+        let overridden = list[all_idx + 1..].iter().any(|d| {
+            affected_by_all(&d.name)
+                && (d.value != all_decl.value || d.important != all_decl.important)
+        });
+        return (!overridden).then(|| all_decl.value.clone());
+    }
+    if affected_by_all(name) {
+        return list
+            .iter()
+            .rev()
+            .find(|d| d.name == name || d.name == "all")
+            .map(|d| d.value.clone());
+    }
     match block {
         Block::Inline(id) => read_dom(context, |dom| {
             dom.get(id)
                 .and_then(|n| n.style_value(name))
                 .map(str::to_owned)
         }),
-        Block::Rule(_) => entries(context, block)
-            .into_iter()
+        Block::Rule(_) => list
+            .iter()
             .find(|d| d.name == name)
-            .map(|d| d.value),
-        Block::Computed(id, target) => Some(computed_value(context, id, target, name.trim())),
+            .map(|d| d.value.clone()),
+        Block::Computed(..) => None,
     }
 }
 
 /// Sets a property (`value` empty: takes it out). A set property goes last, as CSSOM's "set a
 /// CSS declaration" puts it.
 fn put(context: &mut Context, block: Block, name: &str, value: &str, important: bool) {
+    if name == "all" {
+        if !value.is_empty() && !is_css_wide_keyword(value) {
+            return;
+        }
+        let lower = value.trim().to_ascii_lowercase();
+        match block {
+            Block::Inline(id) => {
+                let to_remove: Vec<String> = read_dom(context, |dom| {
+                    dom.get(id)
+                        .map(|n| {
+                            n.style()
+                                .iter()
+                                .filter(|(k, _)| k.as_ref() == "all" || affected_by_all(k))
+                                .map(|(k, _)| k.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                with_dom(context, |dom| {
+                    for prop in &to_remove {
+                        dom.set_style_important(id, prop, "", false);
+                    }
+                    if !lower.is_empty() {
+                        dom.set_style_important(id, "all", &lower, important);
+                    }
+                });
+            }
+            Block::Rule(id) => {
+                let state = shared(context);
+                let mut state = state.borrow_mut();
+                state.cssom.change_decls(id, |decls| {
+                    decls.retain(|d| d.name != "all" && !affected_by_all(&d.name));
+                    if !lower.is_empty() {
+                        decls.push(Decl {
+                            name: "all".to_owned(),
+                            value: lower.clone(),
+                            important,
+                        });
+                    }
+                });
+                state.touch();
+            }
+            Block::Computed(..) => {}
+        }
+        return;
+    }
     match block {
         Block::Inline(id) => with_dom(context, |dom| {
             dom.set_style_important(id, name, value, important)

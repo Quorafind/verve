@@ -574,11 +574,11 @@ mod tests {
         ));
         assert_eq!(
             interpolate_property("box-shadow", "none", "0px 4px 12px rgba(0, 0, 0, 0.4)", 0.5),
-            "0px 2px 6px 0px rgba(0, 0, 0, 0.2)"
+            "rgba(0, 0, 0, 0.2) 0px 2px 6px 0px"
         );
         assert_eq!(
             interpolate_property("text-shadow", "none", "2px 4px 6px rgba(0, 0, 0, 0.5)", 0.5),
-            "1px 2px 3px rgba(0, 0, 0, 0.25)"
+            "rgba(0, 0, 0, 0.25) 1px 2px 3px"
         );
         assert_eq!(
             interpolate_property(
@@ -587,7 +587,7 @@ mod tests {
                 "0px 4px 8px rgb(0, 0, 0), inset 0px 2px 4px rgba(255, 0, 0, 0.5)",
                 0.5
             ),
-            "0px 3px 6px 0px rgb(0, 0, 0), inset 0px 1px 2px 0px rgba(255, 0, 0, 0.25)"
+            "rgb(0, 0, 0) 0px 3px 6px 0px, rgba(255, 0, 0, 0.25) 0px 1px 2px 0px inset"
         );
     }
 
@@ -653,7 +653,7 @@ mod tests {
                 "drop-shadow(0px 4px 8px rgba(0, 0, 0, 0.5))",
                 0.5
             ),
-            "drop-shadow(0px 2px 4px rgba(0, 0, 0, 0.25))"
+            "drop-shadow(rgba(0, 0, 0, 0.25) 0px 2px 4px)"
         );
         assert_eq!(
             interpolate_property("filter", "brightness(1)", "brightness(1.2) blur(4px)", 0.5),

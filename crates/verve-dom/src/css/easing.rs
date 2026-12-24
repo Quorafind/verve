@@ -82,13 +82,35 @@ impl Easing {
         }
     }
 
-    /// The eased progress at `t`, both between 0 and 1.
+    /// The eased progress at `t`, extrapolating linearly outside `[0, 1]` per CSS Easing 1 §2.2.
     pub(crate) fn at(&self, t: f32) -> f32 {
-        let t = t.clamp(0., 1.);
         match self {
             Easing::Linear => t,
-            Easing::CubicBezier([x1, y1, x2, y2]) => bezier(*y1, *y2, solve(*x1, *x2, t)),
+            Easing::CubicBezier([x1, y1, x2, y2]) => {
+                if t < 0. {
+                    let slope = if *x1 > 0. {
+                        *y1 / *x1
+                    } else if *x2 > 0. {
+                        *y2 / *x2
+                    } else {
+                        0.
+                    };
+                    t * slope
+                } else if t > 1. {
+                    let slope = if *x2 < 1. {
+                        (1. - *y2) / (1. - *x2)
+                    } else if *x1 < 1. {
+                        (1. - *y1) / (1. - *x1)
+                    } else {
+                        0.
+                    };
+                    1. + (t - 1.) * slope
+                } else {
+                    bezier(*y1, *y2, solve(*x1, *x2, t))
+                }
+            }
             Easing::Steps { count, at } => {
+                let t = t.clamp(0., 1.);
                 let n = *count;
                 let (jumped, total) = match at {
                     StepAt::Start => ((t * n).floor() + 1., n),
@@ -99,6 +121,36 @@ impl Easing {
                 (jumped / total).clamp(0., 1.)
             }
             Easing::Points(points) => points_at(points, t),
+        }
+    }
+
+    /// Canonical CSS serialization of this easing function (for `AnimationEffect.getTiming()`).
+    pub(crate) fn as_css(&self) -> String {
+        match self {
+            Easing::Linear => "linear".to_owned(),
+            Easing::CubicBezier([x1, y1, x2, y2]) => {
+                if [*x1, *y1, *x2, *y2] == [0.25, 0.1, 0.25, 1.] {
+                    "ease".to_owned()
+                } else if [*x1, *y1, *x2, *y2] == [0.42, 0., 1., 1.] {
+                    "ease-in".to_owned()
+                } else if [*x1, *y1, *x2, *y2] == [0., 0., 0.58, 1.] {
+                    "ease-out".to_owned()
+                } else if [*x1, *y1, *x2, *y2] == [0.42, 0., 0.58, 1.] {
+                    "ease-in-out".to_owned()
+                } else {
+                    format!("cubic-bezier({x1}, {y1}, {x2}, {y2})")
+                }
+            }
+            Easing::Steps { count, at } => {
+                let n = *count as i64;
+                match at {
+                    StepAt::Start => format!("steps({n}, start)"),
+                    StepAt::End => format!("steps({n})"),
+                    StepAt::None => format!("steps({n}, jump-none)"),
+                    StepAt::Both => format!("steps({n}, jump-both)"),
+                }
+            }
+            Easing::Points(_) => "linear".to_owned(),
         }
     }
 }

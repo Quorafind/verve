@@ -455,6 +455,9 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     float_shapes: FxHashMap<u32, crate::shapes::ShapeOutside>,
     /// Resolved CSS Grid track sizes `(columns, rows)` in px keyed by grid container node index.
     grid_tracks: FxHashMap<u32, (Vec<f32>, Vec<f32>)>,
+    /// Containing grid-area origin `(left, top)` relative to the grid container's border box,
+    /// keyed by absolutely positioned grid child node index.
+    abspos_grid_area_origins: FxHashMap<u32, [f32; 2]>,
     /// Count of dead entries left in `child_pool` after child-list replacements and node frees.
     dead_child_slots: usize,
 }
@@ -471,6 +474,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
             leaf_floats: FxHashMap::default(),
             float_shapes: FxHashMap::default(),
             grid_tracks: FxHashMap::default(),
+            abspos_grid_area_origins: FxHashMap::default(),
             dead_child_slots: 0,
         }
     }
@@ -480,6 +484,13 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.grid_tracks
             .get(&(usize::from(node) as u32))
             .map(|(cols, rows)| (cols.as_slice(), rows.as_slice()))
+    }
+
+    #[inline]
+    pub(crate) fn abspos_grid_area_origin(&self, node: NodeId) -> Option<[f32; 2]> {
+        self.abspos_grid_area_origins
+            .get(&(usize::from(node) as u32))
+            .copied()
     }
 
     #[inline]
@@ -957,6 +968,42 @@ fn remap_style_calcs(style: &mut Style, mapped: &[*const ()]) {
     ] {
         remap_lp(side, mapped);
     }
+    let remap_track = |track: &mut taffy::TrackSizingFunction| {
+        let min_raw = track.min.into_raw();
+        if min_raw.is_calc()
+            && let Some(idx) = decode_calc_handle(min_raw.calc_value())
+            && let Some(&ptr) = mapped.get(idx)
+        {
+            track.min = LengthPercentage::calc(ptr).into();
+        }
+        let max_raw = track.max.into_raw();
+        if max_raw.is_calc()
+            && let Some(idx) = decode_calc_handle(max_raw.calc_value())
+            && let Some(&ptr) = mapped.get(idx)
+        {
+            track.max = LengthPercentage::calc(ptr).into();
+        }
+    };
+    for list in [
+        &mut style.grid_template_columns,
+        &mut style.grid_template_rows,
+    ] {
+        for comp in list.iter_mut() {
+            match comp {
+                taffy::GridTemplateComponent::Single(t) => remap_track(t),
+                taffy::GridTemplateComponent::Repeat(rep) => {
+                    for t in &mut rep.tracks {
+                        remap_track(t);
+                    }
+                }
+            }
+        }
+    }
+    for list in [&mut style.grid_auto_columns, &mut style.grid_auto_rows] {
+        for t in list.iter_mut() {
+            remap_track(t);
+        }
+    }
 }
 
 /// Leaf measurement callback used during [`LayoutTree::compute_layout_with_measure`].
@@ -1307,6 +1354,12 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutGridContainer
         self.tree
             .grid_tracks
             .insert(usize::from(node_id) as u32, (columns, rows));
+    }
+
+    fn set_abspos_grid_area_origin(&mut self, child_node_id: NodeId, origin: Point<f32>) {
+        self.tree
+            .abspos_grid_area_origins
+            .insert(usize::from(child_node_id) as u32, [origin.x, origin.y]);
     }
 }
 

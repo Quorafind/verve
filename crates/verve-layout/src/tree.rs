@@ -634,10 +634,50 @@ impl Builder<'_> {
         if !display.has_box() {
             return;
         }
-        let in_grid = matches!(container, Some(Display::Grid | Display::InlineGrid));
-        let props = self.read_box_props(node, areas, flex, in_grid);
+        let default_in_grid = matches!(container, Some(Display::Grid | Display::InlineGrid));
+        let (in_grid, cb_areas) = self.grid_context_for(node, default_in_grid, areas);
+        let props = self.read_box_props(node, cb_areas.as_ref().or(areas), flex, in_grid);
         self.unsupported += props.unsupported;
         self.make_box(node, props, parent, out);
+    }
+
+    /// Resolves `(in_grid, containing_block_areas)` for `node`. For out-of-flow positioned boxes
+    /// (`position: absolute` / `fixed`), CSS Grid 1 §9 uses the element's containing block rather
+    /// than its flat parent to determine whether grid placement properties apply.
+    pub(crate) fn grid_context_for(
+        &self,
+        node: NodeId,
+        flat_in_grid: bool,
+        flat_areas: Option<&Areas>,
+    ) -> (bool, Option<Areas>) {
+        let pos = Position::parse(self.snapshot.style(node, "position").unwrap_or("static"));
+        if !pos.is_out_of_flow() || self.snapshot.dom.is_in_top_layer(node) {
+            return (flat_in_grid, flat_areas.cloned());
+        }
+        let cb = match pos {
+            Position::Absolute => self
+                .containers
+                .iter()
+                .rev()
+                .find(|(_, positioned, transformed)| *positioned || *transformed)
+                .map(|(idx, _, _)| *idx),
+            Position::Fixed => self
+                .containers
+                .iter()
+                .rev()
+                .find(|(_, _, transformed)| *transformed)
+                .map(|(idx, _, _)| *idx),
+            _ => None,
+        };
+        let Some(cb_idx) = cb else {
+            return (false, None);
+        };
+        let cb_props = &self.boxes[cb_idx].props;
+        if matches!(cb_props.display, Display::Grid | Display::InlineGrid) {
+            (true, cb_props.grid_areas().cloned())
+        } else {
+            (false, None)
+        }
     }
 
     pub(crate) fn visit_children(

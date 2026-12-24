@@ -30,8 +30,10 @@ use crate::state::{AnimationRecord, Pending, shared};
 /// What distinguishes an animation's number among host targets, as a node's does: `NODE_TAG`
 /// is bit 40 in `bind/node.rs`, this is bit 41.
 const TAG: u64 = 1 << 41;
+/// Host target tag for `KeyframeEffect` objects referencing an animation by id.
+const EFFECT_TAG: u64 = 1 << 42;
 
-/// Makes `Animation`, and the `CSSAnimation` and `CSSTransition` that extend it.
+/// Makes `Animation`, `CSSAnimation`, `CSSTransition`, `AnimationEffect`, and `KeyframeEffect`.
 pub fn install(context: &mut Context) -> JsResult<()> {
     let spec = |name, parent, methods, accessors| WebIdlClass {
         name,
@@ -56,6 +58,16 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         context,
         spec("CSSTransition", Some("Animation"), &[], NAME_OF_TRANSITION),
     )?;
+    webidl_class(context, spec("AnimationEffect", None, EFFECT_METHODS, &[]))?;
+    webidl_class(
+        context,
+        spec(
+            "KeyframeEffect",
+            Some("AnimationEffect"),
+            KEYFRAME_EFFECT_METHODS,
+            KEYFRAME_EFFECT_ACCESSORS,
+        ),
+    )?;
     Ok(())
 }
 
@@ -66,6 +78,21 @@ fn id_of(this: &JsValue) -> JsResult<u32> {
         .filter(|host| host & TAG != 0)
         .map(|host| (host & !TAG) as u32)
         .ok_or_else(|| type_error("Illegal invocation: not an Animation"))
+}
+
+/// The animation id referenced by an `AnimationEffect` / `KeyframeEffect`.
+fn effect_id_of(this: &JsValue) -> JsResult<u32> {
+    this.as_object()
+        .and_then(|object| verve::dom_events::host_id(&object))
+        .filter(|host| host & EFFECT_TAG != 0)
+        .map(|host| (host & !EFFECT_TAG) as u32)
+        .ok_or_else(|| type_error("Illegal invocation: not an AnimationEffect"))
+}
+
+/// Creates a `KeyframeEffect` wrapper bound to animation `id`.
+fn effect_object_of(context: &mut Context, id: u32) -> JsObject {
+    let prototype = crate::state::class_prototype(context, "KeyframeEffect");
+    verve::dom_events::host_target_in(prototype, EFFECT_TAG | u64::from(id), context.heap_mut())
 }
 
 /// Gives `promise` a handler that does nothing, so that its rejection is not reported as one
@@ -95,19 +122,24 @@ fn object_of(context: &mut Context, id: u32) -> JsObject {
     if let Some(object) = crate::animation::object_of(context, id) {
         return object;
     }
-    let class = shared(context)
-        .borrow()
-        .animations
-        .find(id)
-        .map_or("Animation", |running| {
-            if running.is_script() {
+    let (class, target, pseudo, last_timing) = shared(context).borrow().animations.find(id).map_or(
+        ("Animation", None, None, None),
+        |running| {
+            let cls = if running.is_script() {
                 "Animation"
             } else if running.is_transition() {
                 "CSSTransition"
             } else {
                 "CSSAnimation"
-            }
-        });
+            };
+            (
+                cls,
+                Some(running.node),
+                running.pseudo,
+                Some(running.timing.clone()),
+            )
+        },
+    );
     let prototype = crate::state::class_prototype(context, class);
     let object =
         verve::dom_events::host_target_in(prototype, TAG | u64::from(id), context.heap_mut());
@@ -123,25 +155,34 @@ fn object_of(context: &mut Context, id: u32) -> JsObject {
             id_name: String::new(),
             effect: None,
             timeline: None,
+            target,
+            pseudo,
+            last_timing,
         },
     );
     object
 }
 
-/// `element.getAnimations()`: the animations running on it, as the objects a script may
-/// already hold.
+/// `element.getAnimations()`: flushes pending style updates so freshly declared CSS animations
+/// and transitions are immediately visible, then returns their `Animation` objects.
 pub fn element_animations(
     this: &JsValue,
     _: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let node = node_of(this)?;
+    if let Some(doc) = crate::Document::at(context) {
+        doc.absorb();
+    }
     let ids = shared(context).borrow().animations.of_node(Some(node));
     objects(ids, context)
 }
 
-/// `document.getAnimations()`: all of them.
+/// `document.getAnimations()`: flushes pending style updates and returns all running animations.
 pub fn document_animations(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(doc) = crate::Document::at(context) {
+        doc.absorb();
+    }
     let ids = shared(context).borrow().animations.of_node(None);
     objects(ids, context)
 }
@@ -302,6 +343,7 @@ const ACCESSORS: &[Accessor] = &[
             let time = val.to_number(cx)?;
             if time.is_finite() {
                 shared(cx).borrow_mut().animations.seek(id, time);
+                super::window::schedule_frame(cx);
             }
             Ok(JsValue::undefined())
         }),
@@ -324,17 +366,48 @@ const ACCESSORS: &[Accessor] = &[
         }),
         Some(set_start_time),
     ),
-    ("pending", Some(|_, _, _| Ok(false.into())), None),
+    (
+        "pending",
+        Some(|this, _, cx| {
+            let id = id_of(this)?;
+            let is_pending = shared(cx)
+                .borrow()
+                .animations
+                .find(id)
+                .is_some_and(crate::css::Running::is_pending);
+            Ok(is_pending.into())
+        }),
+        None,
+    ),
     (
         "effect",
         Some(|this, _, cx| {
             let id = id_of(this)?;
-            Ok(shared(cx)
+            let existing = shared(cx)
                 .borrow()
                 .animation_records
                 .get(&id)
-                .and_then(|r| r.effect.clone())
-                .unwrap_or_else(JsValue::null))
+                .and_then(|r| r.effect.clone());
+            if let Some(effect) = existing {
+                return Ok(effect);
+            }
+            let has_effect = {
+                let state = shared(cx);
+                let state = state.borrow();
+                state.animations.find(id).is_some()
+                    || state
+                        .animation_records
+                        .get(&id)
+                        .is_some_and(|r| r.target.is_some())
+            };
+            if has_effect {
+                let effect: JsValue = effect_object_of(cx, id).into();
+                if let Some(record) = shared(cx).borrow_mut().animation_records.get_mut(&id) {
+                    record.effect = Some(effect.clone());
+                }
+                return Ok(effect);
+            }
+            Ok(JsValue::null())
         }),
         Some(|this, args, cx| {
             let id = id_of(this)?;
@@ -408,6 +481,272 @@ const NAME_OF_TRANSITION: &[Accessor] = &[(
     Some(|this, _, cx| named(this, cx)),
     None,
 )];
+
+const EFFECT_METHODS: &[Method] = &[
+    ("getTiming", 0, |this, _, cx| {
+        let id = effect_id_of(this)?;
+        let timing = {
+            let state = shared(cx);
+            let state = state.borrow();
+            state
+                .animations
+                .find(id)
+                .map(|r| r.timing.clone())
+                .or_else(|| {
+                    state
+                        .animation_records
+                        .get(&id)
+                        .and_then(|r| r.last_timing.clone())
+                })
+                .unwrap_or_default()
+        };
+        build_timing_object(&timing, cx)
+    }),
+    ("getComputedTiming", 0, |this, _, cx| {
+        let id = effect_id_of(this)?;
+        let (timing, local) = {
+            let state = shared(cx);
+            let state = state.borrow();
+            match state.animations.find(id) {
+                Some(r) => {
+                    let local = (r.state != PlayState::Idle).then(|| r.time(state.now));
+                    (r.timing.clone(), local)
+                }
+                None => {
+                    let rec = state.animation_records.get(&id);
+                    let t = rec.and_then(|r| r.last_timing.clone()).unwrap_or_default();
+                    let local = rec.and_then(|r| {
+                        (r.outcome != Some(AnimationOutcome::Cancelled)).then_some(r.ended_at)
+                    });
+                    (t, local)
+                }
+            }
+        };
+        let obj = build_timing_object(&timing, cx)?;
+        let Some(js_obj) = obj.as_object() else {
+            return Ok(obj);
+        };
+        let active = timing.active();
+        let end_time = timing.end();
+        let progress = local.and_then(|t| timing.progress(t).map(f64::from));
+        let cur_iter = local.and_then(|t| {
+            progress?;
+            if timing.duration <= 0. || !timing.duration.is_finite() {
+                Some(timing.iteration_start.floor())
+            } else if t < timing.delay {
+                Some(timing.iteration_start.floor())
+            } else {
+                let raw = timing.iteration_start + ((t - timing.delay) / timing.duration).max(0.);
+                if raw >= timing.iteration_start + timing.iterations {
+                    Some(
+                        (timing.iteration_start + timing.iterations - 1.)
+                            .max(0.)
+                            .floor(),
+                    )
+                } else {
+                    Some(raw.floor())
+                }
+            }
+        });
+        super::set(&js_obj, "endTime", end_time, cx)?;
+        super::set(&js_obj, "activeDuration", active, cx)?;
+        super::set(
+            &js_obj,
+            "localTime",
+            local.map_or_else(JsValue::null, JsValue::from),
+            cx,
+        )?;
+        super::set(
+            &js_obj,
+            "progress",
+            progress.map_or_else(JsValue::null, JsValue::from),
+            cx,
+        )?;
+        super::set(
+            &js_obj,
+            "currentIteration",
+            cur_iter.map_or_else(JsValue::null, JsValue::from),
+            cx,
+        )?;
+        Ok(js_obj.into())
+    }),
+    ("updateTiming", 0, |this, args, cx| {
+        let id = effect_id_of(this)?;
+        let opts = arg(args, 0);
+        if !opts.is_object() {
+            return Ok(JsValue::undefined());
+        }
+        let mut timing = shared(cx)
+            .borrow()
+            .animations
+            .find(id)
+            .map(|r| r.timing.clone())
+            .unwrap_or_default();
+        merge_timing_options(&mut timing, &opts, cx)?;
+        if let Some(r) = shared(cx).borrow_mut().animations.find_mut(id) {
+            r.timing = timing.clone();
+        }
+        if let Some(rec) = shared(cx).borrow_mut().animation_records.get_mut(&id) {
+            rec.last_timing = Some(timing);
+        }
+        Ok(JsValue::undefined())
+    }),
+];
+
+const KEYFRAME_EFFECT_METHODS: &[Method] = &[
+    ("getKeyframes", 0, |this, _, cx| {
+        let id = effect_id_of(this)?;
+        let frames = shared(cx)
+            .borrow()
+            .animations
+            .find(id)
+            .map(|r| r.keyframes_snapshot())
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(frames.len());
+        for (offset, decls, easing) in frames {
+            let obj = native::object(cx);
+            super::set(&obj, "offset", f64::from(offset), cx)?;
+            super::set(&obj, "computedOffset", f64::from(offset), cx)?;
+            super::set(
+                &obj,
+                "easing",
+                js_text(easing.as_deref().unwrap_or("linear")),
+                cx,
+            )?;
+            super::set(&obj, "composite", js_text("auto"), cx)?;
+            for (prop, val) in decls {
+                let key = if prop.starts_with("--") {
+                    prop
+                } else {
+                    crate::dom::camel_name(&prop)
+                };
+                super::set(&obj, &key, js_text(&val), cx)?;
+            }
+            out.push(obj.into());
+        }
+        Ok(native::array(cx, out))
+    }),
+    ("setKeyframes", 1, |this, args, cx| {
+        let id = effect_id_of(this)?;
+        let val = arg(args, 0);
+        let kf = if val.is_null_or_undefined() {
+            Keyframes::default()
+        } else {
+            keyframes_from(&val, cx)?
+        };
+        if let Some(r) = shared(cx).borrow_mut().animations.find_mut(id) {
+            r.set_keyframes(Arc::new(kf));
+        }
+        Ok(JsValue::undefined())
+    }),
+];
+
+const KEYFRAME_EFFECT_ACCESSORS: &[Accessor] = &[
+    (
+        "target",
+        Some(|this, _, cx| {
+            let id = effect_id_of(this)?;
+            let node = {
+                let state = shared(cx);
+                let state = state.borrow();
+                state
+                    .animations
+                    .find(id)
+                    .map(|r| r.node)
+                    .or_else(|| state.animation_records.get(&id).and_then(|r| r.target))
+            };
+            Ok(node.map_or_else(JsValue::null, |n| super::node::wrap(cx, n)))
+        }),
+        None,
+    ),
+    (
+        "pseudoElement",
+        Some(|this, _, cx| {
+            let id = effect_id_of(this)?;
+            let pseudo = {
+                let state = shared(cx);
+                let state = state.borrow();
+                state
+                    .animations
+                    .find(id)
+                    .and_then(|r| r.pseudo_text())
+                    .or_else(|| {
+                        state
+                            .animation_records
+                            .get(&id)
+                            .and_then(|r| r.pseudo)
+                            .and_then(|p| match p {
+                                crate::css::PseudoElement::Before => Some("::before"),
+                                crate::css::PseudoElement::After => Some("::after"),
+                                _ => None,
+                            })
+                    })
+            };
+            Ok(pseudo.map_or_else(JsValue::null, js_text))
+        }),
+        None,
+    ),
+    (
+        "composite",
+        Some(|_, _, _| Ok(js_text("replace"))),
+        Some(|_, _, _| Ok(JsValue::undefined())),
+    ),
+];
+
+fn build_timing_object(timing: &Timing, cx: &mut Context) -> JsResult<JsValue> {
+    let obj = native::object(cx);
+    super::set(&obj, "delay", timing.delay, cx)?;
+    super::set(&obj, "endDelay", timing.end_delay, cx)?;
+    super::set(&obj, "fill", js_text(timing.fill.name()), cx)?;
+    super::set(&obj, "iterationStart", timing.iteration_start, cx)?;
+    super::set(&obj, "iterations", timing.iterations, cx)?;
+    super::set(&obj, "duration", timing.duration, cx)?;
+    super::set(&obj, "direction", js_text(timing.direction.name()), cx)?;
+    super::set(&obj, "easing", js_text(&timing.easing.as_css()), cx)?;
+    Ok(obj.into())
+}
+
+fn merge_timing_options(timing: &mut Timing, options: &JsValue, cx: &mut Context) -> JsResult<()> {
+    let read_opt = |key: &str, cx: &mut Context| -> JsResult<Option<f64>> {
+        let v = get(options, key, cx)?;
+        if v.is_undefined() || v.is_null() {
+            return Ok(None);
+        }
+        if v.is_string() {
+            return Ok(Some(0.));
+        }
+        Ok(Some(v.to_number(cx)?))
+    };
+    if let Some(d) = read_opt("duration", cx)? {
+        timing.duration = d.max(0.);
+    }
+    if let Some(d) = read_opt("delay", cx)? {
+        timing.delay = d;
+    }
+    if let Some(d) = read_opt("endDelay", cx)? {
+        timing.end_delay = d;
+    }
+    if let Some(s) = read_opt("iterationStart", cx)? {
+        timing.iteration_start = s.max(0.);
+    }
+    if let Some(i) = read_opt("iterations", cx)? {
+        timing.iterations = i.max(0.);
+    }
+    for (key, setter) in [
+        (
+            "easing",
+            (|t: &mut Timing, s: &str| t.easing = Easing::parse(s)) as fn(&mut Timing, &str),
+        ),
+        ("direction", |t, s| t.direction = Direction::from_name(s)),
+        ("fill", |t, s| t.fill = Fill::from_name(s)),
+    ] {
+        let v = get(options, key, cx)?;
+        if v.is_string() {
+            setter(timing, &text_of(&v, cx)?);
+        }
+    }
+    Ok(())
+}
 
 /// Returns the resolved `startTime` on the document timeline, or `None` when held/idle.
 fn get_start_time(context: &Context, id: u32) -> Option<f64> {
@@ -645,6 +984,8 @@ fn timing_from(options: &JsValue, context: &mut Context) -> JsResult<Timing> {
     };
     timing.duration = read("duration", 0., context)?;
     timing.delay = read("delay", 0., context)?;
+    timing.end_delay = read("endDelay", 0., context)?;
+    timing.iteration_start = read("iterationStart", 0., context)?.max(0.);
     timing.iterations = read("iterations", 1., context)?;
     let word = |key: &str, context: &mut Context| -> JsResult<Option<String>> {
         match get(options, key, context)? {
