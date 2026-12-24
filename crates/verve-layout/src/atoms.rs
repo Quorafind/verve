@@ -169,6 +169,82 @@ const ROUNDS: usize = 6;
 const SAME: f32 = 0.01;
 
 impl BoxTree {
+    /// Lays out only the isolated container subtree `container..end` in place, reusing its
+    /// fixed border-box dimensions and parent location so sibling branches outside `container`
+    /// are never traversed. Returns `false` if the container cannot be laid out locally and
+    /// requires a full-tree [`BoxTree::compute`].
+    pub(crate) fn compute_subtree(
+        &mut self,
+        container: usize,
+        end: usize,
+        measurer: &dyn TextMeasurer,
+    ) -> bool {
+        if self.boxes[container].settled() {
+            return false;
+        }
+        let container_taffy = self.boxes[container].taffy;
+        let Ok(style) = self.taffy.style(container_taffy) else {
+            return false;
+        };
+        let is_px = |d: Dimension| d.into_raw().tag() == CompactLength::LENGTH_TAG;
+        let is_auto_or_px = |d: Dimension| d.is_auto() || is_px(d);
+        if !is_px(style.size.width)
+            || !is_px(style.size.height)
+            || !is_auto_or_px(style.min_size.width)
+            || !is_auto_or_px(style.min_size.height)
+            || !is_auto_or_px(style.max_size.width)
+            || !is_auto_or_px(style.max_size.height)
+            || has_percentages(style)
+        {
+            return false;
+        }
+        let Ok(prev_layout) = self.taffy.layout(container_taffy).copied() else {
+            return false;
+        };
+        let space = Size {
+            width: AvailableSpace::Definite(prev_layout.size.width),
+            height: AvailableSpace::Definite(prev_layout.size.height),
+        };
+        let range = container..end;
+        let fits = self.subtree_room_fits_definite(container);
+        let mut known: Vec<Option<(f32, f32)>> = vec![None; self.atoms.len()];
+        for round in 0..ROUNDS {
+            let atoms_changed = self.size_atoms_in(&range, &mut known, measurer);
+            if round > 0 && !atoms_changed {
+                break;
+            }
+            let _ = self.taffy.compute_layout_with_measure(
+                container_taffy,
+                space,
+                |known, available, _, context, _| {
+                    context.map_or(Size::ZERO, |ifc| {
+                        let fit = fits
+                            .get(&(ifc.box_index as usize))
+                            .copied()
+                            .unwrap_or(RoomFit::ShrinkBoth);
+                        ifc.measure(known, available, fit, measurer)
+                    })
+                },
+            );
+            self.taffy
+                .set_layout_location(container_taffy, prev_layout.location);
+            let Ok(now) = self.taffy.layout(container_taffy) else {
+                return false;
+            };
+            if now.size != prev_layout.size
+                || now.border != prev_layout.border
+                || now.padding != prev_layout.padding
+            {
+                return false;
+            }
+            if !self.retarget_atoms_in(&range) {
+                break;
+            }
+        }
+        self.settle_inline_in(&range, measurer);
+        true
+    }
+
     /// Lays the tree out in the viewport.
     pub(crate) fn compute(&mut self, measurer: &dyn TextMeasurer) {
         // The min- and max-content widths of an atom that has no percentages and no atoms in
@@ -311,6 +387,56 @@ impl BoxTree {
         fits
     }
 
+    /// Classifies [`RoomFit`] for an isolated fixed-size container `root` (`is_definite = true`)
+    /// and its non-atomic descendants in O(subtree) time.
+    fn subtree_room_fits_definite(
+        &self,
+        root: usize,
+    ) -> verve_dom::fxhash::FxHashMap<usize, RoomFit> {
+        let mut order = vec![root];
+        let mut cursor = 0;
+        while cursor < order.len() {
+            let at = order[cursor];
+            cursor += 1;
+            for &child in self.children(at) {
+                let child = child as usize;
+                if !self.boxes[child].atomic {
+                    order.push(child);
+                }
+            }
+        }
+        order.sort_unstable();
+        let mut definite =
+            verve_dom::fxhash::FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
+        let mut fits =
+            verve_dom::fxhash::FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
+        definite.insert(root, true);
+        fits.insert(root, RoomFit::Fill);
+        for index in order.into_iter().skip(1) {
+            let node = &self.boxes[index];
+            let Ok(style) = self.taffy.style(node.taffy) else {
+                continue;
+            };
+            let parent = node.parent();
+            let parent_definite =
+                parent.is_some_and(|p| definite.get(&p).copied().unwrap_or(false));
+            let parent_display = parent.map(|p| self.boxes[p].props.display);
+            let parent_style = parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok());
+            let (is_def, fit) = classify_box_fit(
+                style,
+                node.props.display,
+                node.atomic,
+                false,
+                parent_definite,
+                parent_display,
+                parent_style,
+            );
+            definite.insert(index, is_def);
+            fits.insert(index, fit);
+        }
+        fits
+    }
+
     /// Classifies [`RoomFit`] for `root` and its non-atomic descendants in O(subtree) time.
     fn subtree_room_fits(&self, root: usize) -> HashMap<usize, RoomFit> {
         let mut order = vec![root];
@@ -390,6 +516,24 @@ impl BoxTree {
         known: &mut [Option<(f32, f32)>],
         measurer: &dyn TextMeasurer,
     ) -> bool {
+        self.size_atoms_filtered(None, known, measurer)
+    }
+
+    fn size_atoms_in(
+        &mut self,
+        range: &std::ops::Range<usize>,
+        known: &mut [Option<(f32, f32)>],
+        measurer: &dyn TextMeasurer,
+    ) -> bool {
+        self.size_atoms_filtered(Some(range), known, measurer)
+    }
+
+    fn size_atoms_filtered(
+        &mut self,
+        only_in: Option<&std::ops::Range<usize>>,
+        known: &mut [Option<(f32, f32)>],
+        measurer: &dyn TextMeasurer,
+    ) -> bool {
         if self.atoms.is_empty() {
             return false;
         }
@@ -400,6 +544,11 @@ impl BoxTree {
                 let atom = &self.atoms[at];
                 (atom.box_index, atom.holder, atom.slot)
             };
+            if let Some(range) = only_in
+                && !range.contains(&holder)
+            {
+                continue;
+            }
             let node = self.boxes[box_index].taffy;
             let holder_node = self.boxes[holder].taffy;
             let Some((avail, avail_h)) = self.taffy.get_node_context(holder_node).map(|ifc| {
@@ -652,6 +801,14 @@ impl BoxTree {
     /// Tells every atom the width of the block it is in. Answers whether any was not told that
     /// before, which means it has to be sized again.
     fn retarget_atoms(&mut self) -> bool {
+        self.retarget_atoms_filtered(None)
+    }
+
+    fn retarget_atoms_in(&mut self, range: &std::ops::Range<usize>) -> bool {
+        self.retarget_atoms_filtered(Some(range))
+    }
+
+    fn retarget_atoms_filtered(&mut self, only_in: Option<&std::ops::Range<usize>>) -> bool {
         if self.atoms.is_empty() {
             return false;
         }
@@ -659,6 +816,11 @@ impl BoxTree {
         let mut last_holder: Option<(usize, f32, Option<f32>)> = None;
         for at in 0..self.atoms.len() {
             let (holder, slot) = (self.atoms[at].holder, self.atoms[at].slot);
+            if let Some(range) = only_in
+                && !range.contains(&holder)
+            {
+                continue;
+            }
             let (width, height) = match last_holder {
                 Some((h, w, mh)) if h == holder => (w, mh),
                 _ => {
@@ -693,8 +855,28 @@ impl BoxTree {
     /// Takes the lines of every block as laid out at the width it ended up with, and where each
     /// atomic inline is in its block.
     fn settle_inline(&mut self, measurer: &dyn TextMeasurer) {
+        self.settle_inline_range(0..self.holders.len(), measurer);
+    }
+
+    /// Settles only the inline holders whose box index lies inside `box_range` (binary-searched in
+    /// the DFS-sorted `self.holders` list).
+    fn settle_inline_in(
+        &mut self,
+        box_range: &std::ops::Range<usize>,
+        measurer: &dyn TextMeasurer,
+    ) {
+        let lo = self.holders.partition_point(|&h| h < box_range.start);
+        let hi = self.holders.partition_point(|&h| h < box_range.end);
+        self.settle_inline_range(lo..hi, measurer);
+    }
+
+    fn settle_inline_range(
+        &mut self,
+        holder_slice: std::ops::Range<usize>,
+        measurer: &dyn TextMeasurer,
+    ) {
         let track = self.track_inline_changes;
-        for hi in 0..self.holders.len() {
+        for hi in holder_slice {
             let index = self.holders[hi];
             let width = self.content_width(index);
             let node = self.boxes[index].taffy;

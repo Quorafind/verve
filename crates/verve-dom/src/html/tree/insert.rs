@@ -100,56 +100,72 @@ impl TreeBuilder {
     /// What setting each would do besides (the inline style's `inherit`, a slot's inputs, a
     /// nonce, an event handler heard) is done here too.
     fn create_parsed(&mut self, dom: &mut Dom, tag: &Tag, ns: Namespace) -> NodeId {
-        let (mut attrs, mut classes, mut style, mut important) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut inline_inherit, mut slot_input) = (false, false);
-        let mut nonce = None;
-        for (key, value) in &tag.attrs {
-            let key = attribute_name(key, ns);
-            // An HTML element's attribute names are in lower case, as `setAttribute` makes them.
-            let key = match ns {
-                Namespace::Html if key.bytes().any(|b| b.is_ascii_uppercase()) => {
-                    Cow::Owned(key.to_ascii_lowercase())
+        let (data, inline_inherit, slot_input, nonce) = if tag.attrs.is_empty() {
+            (None, false, false, None)
+        } else if ns == Namespace::Html
+            && let Some((cached, inherit, slot)) = self.interner.lookup_raw_html_attrs(&tag.attrs)
+        {
+            (Some(cached), inherit, slot, None)
+        } else {
+            let (mut attrs, mut classes, mut style, mut important) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut inline_inherit, mut slot_input) = (false, false);
+            let mut nonce = None;
+            for (key, value) in &tag.attrs {
+                let key = attribute_name(key, ns);
+                // An HTML element's attribute names are in lower case, as `setAttribute` makes them.
+                let key = match ns {
+                    Namespace::Html if key.bytes().any(|b| b.is_ascii_uppercase()) => {
+                        Cow::Owned(key.to_ascii_lowercase())
+                    }
+                    _ => key,
+                };
+                if attrs
+                    .iter()
+                    .any(|(k, _): &(Arc<str>, Box<str>)| k.as_ref() == key)
+                {
+                    continue;
                 }
-                _ => key,
+                slot_input |= matches!(key.as_ref(), "slot" | "name");
+                match key.as_ref() {
+                    "class" => {
+                        classes = class_words(value)
+                            .map(|class| self.interner.intern_class(class))
+                            .collect();
+                    }
+                    "style" => {
+                        let (declared, marked) = parse_style(value);
+                        inline_inherit |= declared
+                            .iter()
+                            .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
+                        style = declared
+                            .into_iter()
+                            .map(|(k, v)| (intern_attr(&k), v.into_boxed_str()))
+                            .collect();
+                        important = marked.into_iter().map(|k| intern_attr(&k)).collect();
+                    }
+                    "nonce" => nonce = Some(value.as_str()),
+                    _ => {}
+                }
+                attrs.push((intern_attr(&key), Box::from(value.as_str())));
+            }
+            let data = ElementData {
+                attrs: attrs.into_boxed_slice(),
+                classes: classes.into_boxed_slice(),
+                style: style.into_boxed_slice(),
+                important: important.into_boxed_slice(),
+                style_attr_dirty: false,
             };
-            if attrs
-                .iter()
-                .any(|(k, _): &(Arc<str>, Box<str>)| k.as_ref() == key)
+            let data = (!data.is_empty()).then(|| self.interner.intern_element_data(data));
+            if ns == Namespace::Html
+                && nonce.is_none()
+                && let Some(ref arc) = data
             {
-                continue;
+                self.interner
+                    .insert_raw_html_attrs(&tag.attrs, arc, inline_inherit, slot_input);
             }
-            slot_input |= matches!(key.as_ref(), "slot" | "name");
-            match key.as_ref() {
-                "class" => {
-                    classes = class_words(value)
-                        .map(|class| self.interner.intern_class(class))
-                        .collect();
-                }
-                "style" => {
-                    let (declared, marked) = parse_style(value);
-                    inline_inherit |= declared
-                        .iter()
-                        .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
-                    style = declared
-                        .into_iter()
-                        .map(|(k, v)| (intern_attr(&k), v.into_boxed_str()))
-                        .collect();
-                    important = marked.into_iter().map(|k| intern_attr(&k)).collect();
-                }
-                "nonce" => nonce = Some(value.as_str()),
-                _ => {}
-            }
-            attrs.push((intern_attr(&key), Box::from(value.as_str())));
-        }
-        let data = ElementData {
-            attrs: attrs.into_boxed_slice(),
-            classes: classes.into_boxed_slice(),
-            style: style.into_boxed_slice(),
-            important: important.into_boxed_slice(),
-            style_attr_dirty: false,
+            (data, inline_inherit, slot_input, nonce)
         };
-        let data = (!data.is_empty()).then(|| self.interner.intern_element_data(data));
         let name = match tag.name.bytes().any(|b| b.is_ascii_uppercase()) {
             true => Cow::Owned(tag.name.to_ascii_lowercase()),
             false => Cow::Borrowed(tag.name.as_str()),

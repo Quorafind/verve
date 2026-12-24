@@ -16,17 +16,31 @@ use super::selector::MatchCache;
 use super::style::Style;
 use super::styler::Styler;
 use crate::dom::{Dom, ElementData, Namespace, Node, NodeId, NodeKind};
-use crate::fxhash::FxHasher;
+use crate::fxhash::{FxHashMap, FxHasher};
 
-/// Maximum distinct sibling shapes cached per parent level.
+/// Maximum distinct sibling shapes cached per direct `NodeId` parent level.
 const MAX_SIBLING_SLOTS: usize = 16;
+/// Maximum cross-parent cousin groups tracked in one cascade pass.
+const MAX_COUSIN_GROUPS: usize = 256;
+/// Maximum distinct child shapes cached across all cousin groups combined.
+const MAX_TOTAL_COUSIN_ENTRIES: usize = 2048;
+/// Maximum hash collision chain entries kept per hash bucket in a cousin group.
+const MAX_COUSIN_BUCKET_LEN: usize = 4;
 
-/// Cached cascade output reused across identical siblings.
+/// Cached cascade output reused across identical siblings or cousins.
 #[derive(Clone)]
 pub(super) struct SharedSibling {
     pub(super) style: Arc<Style>,
     pub(super) pointer: bool,
     pub(super) parts: Vec<(PseudoElement, Arc<Style>)>,
+}
+
+struct StoredSibling {
+    key: SiblingKey,
+    result: SharedSibling,
+    /// Non-zero prototype group id identifying elements with identical ancestor chain and data,
+    /// enabling their children to share styles across sibling parents (cousin style sharing).
+    group: u32,
 }
 
 struct SiblingKey {
@@ -64,14 +78,29 @@ struct ParentLevel {
     root_font_bits: u32,
     root_lh_bits: u32,
     any_sibling_active: bool,
-    entries: Vec<(SiblingKey, SharedSibling)>,
+    entries: Vec<StoredSibling>,
+}
+
+struct CousinGroupLevel {
+    inherited: Arc<Style>,
+    root_font_bits: u32,
+    root_lh_bits: u32,
+    any_sibling_active: bool,
+    any_cousin_active: bool,
+    entries: FxHashMap<u64, Vec<StoredSibling>>,
+}
+
+/// Where a [`PendingSibling`] will be stored after its cascade completes.
+enum PendingTarget {
+    Direct { level_idx: usize, parent: NodeId },
+    Cousin { group: u32 },
 }
 
 /// Result of probing [`SiblingCache`] for an element.
 pub(super) enum SiblingProbe {
     /// Element cannot participate in sibling style sharing.
     Ineligible,
-    /// Exact match against an already-styled sibling under the same parent.
+    /// Exact match against an already-styled sibling or cousin.
     Hit(SharedSibling),
     /// Eligible element with no cached sibling yet; caller may insert after computing.
     Miss(PendingSibling),
@@ -79,20 +108,29 @@ pub(super) enum SiblingProbe {
 
 /// Token returned on a cache miss so the computed result can be inserted into the right level.
 pub(super) struct PendingSibling {
-    level_idx: usize,
-    parent: NodeId,
+    node: NodeId,
+    has_children: bool,
+    target: PendingTarget,
     key: SiblingKey,
 }
 
-/// DFS ancestor-stack sibling style sharing cache.
+/// DFS ancestor-stack sibling & cousin style sharing cache.
 ///
-/// Keeping one level per active ancestor on the current DFS path ensures that descending into a
-/// card's children and returning to the next card preserves the card list's cached siblings
-/// without per-parent heap churn.
+/// Keeping one level per active ancestor on the current DFS path handles identical siblings under
+/// the same parent. Assigning a shared `group` id to each cached prototype additionally lets
+/// descendants of identical sibling parents (e.g. `.row > .name` across 2000 rows) reuse child
+/// styles in O(1) across parents whenever no ancestor-sibling-sensitive rule applies.
 #[derive(Default)]
 pub(super) struct SiblingCache {
     levels: Vec<ParentLevel>,
-    free_entries: Vec<Vec<(SiblingKey, SharedSibling)>>,
+    free_entries: Vec<Vec<StoredSibling>>,
+    /// Active DFS ancestor chain `(node_id, group_id)` where `group_id == 0` marks an ancestor
+    /// that did not participate in sharing (e.g. hovered, container, or ineligible).
+    active_groups: Vec<(NodeId, u32)>,
+    /// Persistent cross-parent child caches keyed by parent's non-zero prototype `group_id`.
+    cousin_groups: FxHashMap<u32, CousinGroupLevel>,
+    next_group_id: u32,
+    total_cousin_entries: usize,
 }
 
 impl SiblingCache {
@@ -109,6 +147,8 @@ impl SiblingCache {
         root_metrics_bits: (u32, u32),
     ) -> SiblingProbe {
         if root {
+            self.active_groups.clear();
+            self.active_groups.push((id, 0));
             return SiblingProbe::Ineligible;
         }
         let NodeKind::Element(tag) = &node.kind else {
@@ -117,28 +157,81 @@ impl SiblingCache {
         let Some(parent) = dom.flat_parent(id) else {
             return SiblingProbe::Ineligible;
         };
+        let parent_group = self.sync_active_parent(dom, parent);
         if !is_eligible_element(dom, styler, id, node, tag) {
+            self.active_groups.push((id, 0));
             return SiblingProbe::Ineligible;
         }
-        let bloom = styler.uses_ancestors().then(|| cache.ancestors.of(dom, id));
+        let need_bloom = styler.uses_ancestors() && styler.has_sibling_or_cousin_buckets();
+        let bloom = need_bloom.then(|| cache.ancestors.of(dom, id));
+        let is_empty = styler.features().empty && is_node_empty(dom, id);
+        let data = node.element_data();
+
+        // Cross-parent cousin sharing path when our parent belongs to a shared sibling group.
+        if parent_group != 0 {
+            let group_ready =
+                self.ensure_cousin_group(styler, parent_group, inherited, root_metrics_bits, bloom);
+            if group_ready {
+                let level = &self.cousin_groups[&parent_group];
+                let sensitive =
+                    styler.may_match_sibling_sensitive(node, bloom, level.any_sibling_active)
+                        || styler.may_match_cousin_sensitive(node, bloom, level.any_cousin_active);
+                if sensitive {
+                    self.active_groups.push((id, 0));
+                    return SiblingProbe::Ineligible;
+                }
+                let hash = sibling_hash(node.namespace, tag, data, is_empty);
+                if let Some(bucket) = level.entries.get(&hash)
+                    && let Some(hit) = bucket
+                        .iter()
+                        .find(|entry| entry.key.matches(hash, node.namespace, tag, data, is_empty))
+                {
+                    let result = hit.result.clone();
+                    let group = hit.group;
+                    self.active_groups.push((id, group));
+                    return SiblingProbe::Hit(result);
+                }
+                self.active_groups.push((id, 0));
+                return SiblingProbe::Miss(PendingSibling {
+                    node: id,
+                    has_children: !node.children().is_empty(),
+                    target: PendingTarget::Cousin {
+                        group: parent_group,
+                    },
+                    key: SiblingKey {
+                        hash,
+                        namespace: node.namespace,
+                        tag: Arc::clone(tag),
+                        element_data: data.cloned(),
+                        is_empty,
+                    },
+                });
+            }
+        }
+
+        // Direct per-parent sibling sharing path.
         let level_idx = self.sync_level(dom, styler, parent, inherited, root_metrics_bits, bloom);
         let any_active = self.levels[level_idx].any_sibling_active;
         if styler.may_match_sibling_sensitive(node, bloom, any_active) {
+            self.active_groups.push((id, 0));
             return SiblingProbe::Ineligible;
         }
-        let is_empty = styler.features().empty && is_node_empty(dom, id);
-        let data = node.element_data();
         let hash = sibling_hash(node.namespace, tag, data, is_empty);
-        if let Some((_, hit)) = self.levels[level_idx]
+        if let Some(hit) = self.levels[level_idx]
             .entries
             .iter()
-            .find(|(key, _)| key.matches(hash, node.namespace, tag, data, is_empty))
+            .find(|entry| entry.key.matches(hash, node.namespace, tag, data, is_empty))
         {
-            return SiblingProbe::Hit(hit.clone());
+            let result = hit.result.clone();
+            let group = hit.group;
+            self.active_groups.push((id, group));
+            return SiblingProbe::Hit(result);
         }
+        self.active_groups.push((id, 0));
         SiblingProbe::Miss(PendingSibling {
-            level_idx,
-            parent,
+            node: id,
+            has_children: !node.children().is_empty(),
+            target: PendingTarget::Direct { level_idx, parent },
             key: SiblingKey {
                 hash,
                 namespace: node.namespace,
@@ -150,15 +243,114 @@ impl SiblingCache {
     }
 
     pub(super) fn insert(&mut self, pending: PendingSibling, result: SharedSibling) {
-        let Some(level) = self.levels.get_mut(pending.level_idx) else {
-            return;
+        let group = if pending.has_children {
+            self.alloc_group_id()
+        } else {
+            0
         };
-        if level.parent != pending.parent {
-            return;
+        let stored = StoredSibling {
+            key: pending.key,
+            result,
+            group,
+        };
+        let inserted = match pending.target {
+            PendingTarget::Direct { level_idx, parent } => {
+                if let Some(level) = self.levels.get_mut(level_idx)
+                    && level.parent == parent
+                    && level.entries.len() < MAX_SIBLING_SLOTS
+                {
+                    level.entries.push(stored);
+                    true
+                } else {
+                    false
+                }
+            }
+            PendingTarget::Cousin {
+                group: parent_group,
+            } => {
+                if self.total_cousin_entries < MAX_TOTAL_COUSIN_ENTRIES
+                    && let Some(level) = self.cousin_groups.get_mut(&parent_group)
+                {
+                    let bucket = level.entries.entry(stored.key.hash).or_default();
+                    if bucket.len() < MAX_COUSIN_BUCKET_LEN {
+                        bucket.push(stored);
+                        self.total_cousin_entries += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if inserted
+            && group != 0
+            && let Some((last_node, last_group)) = self.active_groups.last_mut()
+            && *last_node == pending.node
+        {
+            *last_group = group;
         }
-        if level.entries.len() < MAX_SIBLING_SLOTS {
-            level.entries.push((pending.key, result));
+    }
+
+    fn alloc_group_id(&mut self) -> u32 {
+        if (self.next_group_id as usize) >= MAX_COUSIN_GROUPS {
+            return 0;
         }
+        self.next_group_id += 1;
+        self.next_group_id
+    }
+
+    fn sync_active_parent(&mut self, dom: &Dom, parent: NodeId) -> u32 {
+        if let Some(&(top, group)) = self.active_groups.last()
+            && top == parent
+        {
+            return group;
+        }
+        if let Some(pos) = self.active_groups.iter().rposition(|&(n, _)| n == parent) {
+            self.active_groups.truncate(pos + 1);
+            return self.active_groups[pos].1;
+        }
+        if let Some(grand) = dom.flat_parent(parent)
+            && let Some(pos) = self.active_groups.iter().rposition(|&(n, _)| n == grand)
+        {
+            self.active_groups.truncate(pos + 1);
+            self.active_groups.push((parent, 0));
+            return 0;
+        }
+        self.active_groups.clear();
+        self.active_groups.push((parent, 0));
+        0
+    }
+
+    fn ensure_cousin_group(
+        &mut self,
+        styler: &Styler,
+        group: u32,
+        inherited: &Arc<Style>,
+        (root_font_bits, root_lh_bits): (u32, u32),
+        bloom: Option<&Bloom>,
+    ) -> bool {
+        if let Some(existing) = self.cousin_groups.get(&group) {
+            return Arc::ptr_eq(&existing.inherited, inherited)
+                && existing.root_font_bits == root_font_bits
+                && existing.root_lh_bits == root_lh_bits;
+        }
+        if self.cousin_groups.len() >= MAX_COUSIN_GROUPS {
+            return false;
+        }
+        self.cousin_groups.insert(
+            group,
+            CousinGroupLevel {
+                inherited: Arc::clone(inherited),
+                root_font_bits,
+                root_lh_bits,
+                any_sibling_active: styler.any_sibling_sensitive_active(bloom),
+                any_cousin_active: styler.any_cousin_sensitive_active(bloom),
+                entries: FxHashMap::default(),
+            },
+        );
+        true
     }
 
     fn sync_level(
@@ -368,5 +560,68 @@ mod tests {
         assert_eq!(computed.get(items[3], "padding-top"), None);
         assert_eq!(computed.get(s0, "margin-top"), None);
         assert_eq!(computed.get(s1, "margin-top"), Some("16px"));
+    }
+
+    #[test]
+    fn cousin_sharing_handles_nested_rows_and_respects_ancestor_nth_sibling_and_hover() {
+        let mut dom = Dom::new();
+        let list = dom.create_element("div");
+        dom.set_attr(list, "class", "list");
+        dom.append(dom.body, list);
+        let mut labels = Vec::new();
+        let mut badges = Vec::new();
+        let mut rows = Vec::new();
+        for _ in 0..4 {
+            let row = dom.create_element("div");
+            dom.set_attr(row, "class", "row");
+            let label = dom.create_element("span");
+            dom.set_attr(label, "class", "label");
+            let inner = dom.create_element("b");
+            dom.set_attr(inner, "class", "b");
+            dom.append(label, inner);
+            let badge = dom.create_element("span");
+            dom.set_attr(badge, "class", "badge");
+            dom.append(row, label);
+            dom.append(row, badge);
+            dom.append(list, row);
+            rows.push(row);
+            labels.push(label);
+            badges.push(badge);
+        }
+        // Hover row[2] to verify hovered parent never shares child styles with unhovered rows.
+        dom.set_hovered(vec![labels[2], rows[2], list, dom.body, dom.html]);
+
+        let css = "\
+            .row { color: rgb(1, 2, 3); }\n\
+            .row .label { font-weight: 600; }\n\
+            .row:nth-child(even) .badge { color: rgb(200, 0, 0); }\n\
+            .row:hover .label { color: rgb(0, 0, 200); }\n\
+            .row + .row .label .b { letter-spacing: 2px; }\n";
+        let ua = Sheet::parse(USER_AGENT_SHEET);
+        let author = Sheet::parse(css);
+        let env = Environment::default();
+        let styler = Styler::new(
+            &[
+                (Origin::UserAgent, &ua, dom.document),
+                (Origin::Author, &author, dom.document),
+            ],
+            &env,
+        );
+        let computed = Computed::cascade(&dom, &styler);
+        // Ancestor :nth-child(even) on .badge must distinguish odd vs even rows.
+        assert_eq!(computed.get(badges[0], "color"), Some("rgb(1, 2, 3)"));
+        assert_eq!(computed.get(badges[1], "color"), Some("rgb(200, 0, 0)"));
+        assert_eq!(computed.get(badges[2], "color"), Some("rgb(1, 2, 3)"));
+        assert_eq!(computed.get(badges[3], "color"), Some("rgb(200, 0, 0)"));
+        // Hovered row[2] must style its label blue without contaminating row[0]/row[1]/row[3].
+        assert_eq!(computed.get(labels[0], "color"), Some("rgb(1, 2, 3)"));
+        assert_eq!(computed.get(labels[1], "color"), Some("rgb(1, 2, 3)"));
+        assert_eq!(computed.get(labels[2], "color"), Some("rgb(0, 0, 200)"));
+        assert_eq!(computed.get(labels[3], "color"), Some("rgb(1, 2, 3)"));
+        // Ancestor `.row + .row` must apply to nested `.b` in rows 1..3 but not row 0.
+        let b0 = dom.children(labels[0])[0];
+        let b1 = dom.children(labels[1])[0];
+        assert_eq!(computed.get(b0, "letter-spacing"), None);
+        assert_eq!(computed.get(b1, "letter-spacing"), Some("2px"));
     }
 }

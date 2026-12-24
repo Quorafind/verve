@@ -79,6 +79,31 @@ struct Layers {
     above: Vec<(i32, usize)>,
 }
 
+/// Allows [`build_with_skip`] to reuse self-contained chunks whose DFS box subtree is completely
+/// disjoint from a single mutated subtree range `[dirty.start .. dirty.end)`.
+pub(crate) struct CleanSkip {
+    pub dirty: std::ops::Range<usize>,
+    pub ancestors: Vec<usize>,
+}
+
+impl CleanSkip {
+    #[inline]
+    fn is_clean(&self, index: usize) -> bool {
+        !self.dirty.contains(&index) && !self.ancestors.contains(&index)
+    }
+}
+
+/// One entry queued during `flow` for the text/scroller pass of `flow_with_floats`.
+enum HolderEntry {
+    Box(usize, Option<usize>),
+    /// A clean top-level chunk whose phase-0 boxes were reused verbatim from `before`; its
+    /// phase-2 text chunk can likewise be reused verbatim (or expanded on mismatch).
+    Skipped {
+        top: usize,
+        node: verve_dom::NodeId,
+    },
+}
+
 struct Painter<'a> {
     text: &'a Text<'a>,
     tree: &'a BoxTree,
@@ -97,6 +122,8 @@ struct Painter<'a> {
     canvas_from: Option<usize>,
     /// Streaming chunk assembler for full builds (`None` during single-chunk repaints).
     stream: Option<ChunkAssembler<'a>>,
+    /// Optional clean-subtree skip filter enabled on isolated subtree updates.
+    clean_skip: Option<CleanSkip>,
     /// Whether any chunk boundary mark was seen during a single-chunk repaint.
     saw_mark: bool,
     /// What was open at the last mark: shared by the marks that have the same, which are most.
@@ -120,14 +147,16 @@ pub(crate) struct Painted {
     pub vectors: Vec<VectorSpec>,
 }
 
-/// The chunk-segmented items for the page, back to front, and what they ask of the shell.
-pub(crate) fn build(
+/// The chunk-segmented items for the page, back to front, and what they ask of the shell,
+/// optionally skipping clean top-level flow/text chunks disjoint from `clean_skip`.
+pub(crate) fn build_with_skip(
     tree: &BoxTree,
     laid: &Laid,
     placed: &Placed,
     text: &Text,
     drawings: &std::collections::HashMap<usize, Drawing>,
     before: Option<&DisplayList>,
+    clean_skip: Option<CleanSkip>,
 ) -> Painted {
     let Some(html) = tree.html else {
         return Painted {
@@ -147,6 +176,7 @@ pub(crate) fn build(
         text,
         drawings,
         Some(ChunkAssembler::new(root, before)),
+        clean_skip,
     );
     painter.canvas(html);
     painter.context(html);
@@ -179,7 +209,7 @@ pub(crate) fn repaint_chunks(
     before: &DisplayList,
 ) -> Option<Vec<(usize, Vec<PaintItem>)>> {
     repaint::repaint(
-        Painter::new(tree, laid, placed, text, drawings, None),
+        Painter::new(tree, laid, placed, text, drawings, None, None),
         looks,
         before,
         with_text,
@@ -194,6 +224,7 @@ impl<'a> Painter<'a> {
         text: &'a Text<'a>,
         drawings: &'a std::collections::HashMap<usize, Drawing>,
         stream: Option<ChunkAssembler<'a>>,
+        clean_skip: Option<CleanSkip>,
     ) -> Self {
         Painter {
             text,
@@ -209,6 +240,7 @@ impl<'a> Painter<'a> {
             outlines: Vec::new(),
             canvas_from: None,
             stream,
+            clean_skip,
             saw_mark: false,
             entry: Arc::default(),
             around_buf: Vec::new(),
@@ -449,29 +481,113 @@ impl Painter<'_> {
     fn flow_with_floats(&mut self, index: usize) {
         let mut floats = Vec::new();
         let initial_top = self.chunk_top(index);
-        let mut holders = vec![(index, initial_top)];
-        self.flow(index, initial_top, &mut floats, &mut holders);
+        let mut holders = vec![HolderEntry::Box(index, initial_top)];
+        let mut saw_scroller = false;
+        self.flow_entries(
+            index,
+            initial_top,
+            &mut floats,
+            &mut holders,
+            &mut saw_scroller,
+        );
         for float in floats {
             self.unit(float);
         }
         // The text and inline boxes of the blocks go over the floats, as CSS 2.1 Appendix E has it.
-        let mut block = None;
-        for &(holder, top) in &holders {
-            if top != block {
-                block = top;
-                self.mark(top.unwrap_or(index), 2);
+        let mut block: Option<usize> = None;
+        let mut active_text_mark: Option<(usize, usize, usize, usize)> = None;
+        let finish_text_mark =
+            |painter: &mut Self, active: &mut Option<(usize, usize, usize, usize)>| {
+                if let Some((r0, v0, o0, m0)) = active.take()
+                    && let Some(stream) = painter.stream.as_mut()
+                {
+                    let safe = painter.rasters.len() == r0
+                        && painter.vectors.len() == v0
+                        && painter.outlines.len() == o0
+                        && stream.chunks_len() == m0;
+                    stream.set_current_skip_safe(safe);
+                }
+            };
+        for entry in &holders {
+            match *entry {
+                HolderEntry::Box(holder, top) => {
+                    if top != block {
+                        finish_text_mark(self, &mut active_text_mark);
+                        block = top;
+                        let target = top.unwrap_or(index);
+                        self.mark(target, 2);
+                        if top.is_some()
+                            && let Some(stream) = self.stream.as_ref()
+                        {
+                            active_text_mark = Some((
+                                self.rasters.len(),
+                                self.vectors.len(),
+                                self.outlines.len(),
+                                stream.chunks_len(),
+                            ));
+                        }
+                    }
+                    self.inline_content(holder);
+                }
+                HolderEntry::Skipped { top, node } => {
+                    finish_text_mark(self, &mut active_text_mark);
+                    block = Some(top);
+                    let id = crate::display_list::ChunkId {
+                        node,
+                        phase: 2,
+                        ordinal: 0,
+                    };
+                    let reused = if let Some(stream) = self.stream.as_mut() {
+                        if let Some((old_idx, exit_open)) =
+                            stream.find_reusable_chunk(id, &self.open)
+                        {
+                            stream.emit_reused(&mut self.items, old_idx);
+                            self.open = (*exit_open).clone();
+                            self.cached_parent = None;
+                            true
+                        } else {
+                            !stream.has_old_chunk(id)
+                        }
+                    } else {
+                        false
+                    };
+                    if !reused {
+                        self.mark(top, 2);
+                        let mut fallback = Vec::new();
+                        self.collect_flow_boxes(top, &mut fallback);
+                        for h in fallback {
+                            self.inline_content(h);
+                        }
+                    }
+                }
             }
-            self.inline_content(holder);
         }
+        finish_text_mark(self, &mut active_text_mark);
         self.mark(index, 3);
         // A scroller's bars go over everything inside it, its text too: innermost first.
-        for &(holder, _) in holders.iter().skip(1).rev() {
-            self.scroller(holder);
+        for entry in holders.iter().skip(1).rev() {
+            if let HolderEntry::Box(holder, _) = *entry {
+                self.scroller(holder);
+            }
+        }
+    }
+
+    fn collect_flow_boxes(&self, box_idx: usize, out: &mut Vec<usize>) {
+        out.push(box_idx);
+        for &child in self.tree.children(box_idx) {
+            let child = child as usize;
+            if self.tree.boxes[child].props.top_layer
+                || self.kind(child) != Kind::Flow
+                || self.tree.boxes[child].props.float
+            {
+                continue;
+            }
+            self.collect_flow_boxes(child, out);
         }
     }
 
     /// The in-flow, non-positioned descendants of `parent`, painted in tree order; floats are
-    /// set aside for after.
+    /// set aside for after (used by single-chunk `repaint`).
     fn flow(
         &mut self,
         parent: usize,
@@ -497,6 +613,90 @@ impl Painter<'_> {
             self.paint_box(child);
             holders.push((child, child_top));
             self.flow(child, child_top, floats, holders);
+        }
+        if chunked {
+            self.mark(parent, 1);
+        }
+    }
+
+    /// Full-build version of [`Self::flow`] that tracks `skip_safe` metadata on top-level chunks
+    /// and skips clean subtrees in O(1) when [`Self::clean_skip`] is active.
+    fn flow_entries(
+        &mut self,
+        parent: usize,
+        chunk_top: Option<usize>,
+        floats: &mut Vec<usize>,
+        holders: &mut Vec<HolderEntry>,
+        saw_impure: &mut bool,
+    ) {
+        let tree = self.tree;
+        let chunked = self.is_chunk_parent(parent);
+        for &child in tree.children(parent) {
+            let child = child as usize;
+            if tree.boxes[child].props.top_layer || self.kind(child) != Kind::Flow {
+                *saw_impure = true;
+                continue;
+            }
+            if tree.boxes[child].props.float {
+                *saw_impure = true;
+                floats.push(child);
+                continue;
+            }
+            let child_top = if chunked { Some(child) } else { chunk_top };
+            if chunked
+                && self
+                    .clean_skip
+                    .as_ref()
+                    .is_some_and(|cs| cs.is_clean(child))
+                && let Some(stream) = self.stream.as_mut()
+            {
+                let child_node = tree.boxes[child].node;
+                let id = crate::display_list::ChunkId {
+                    node: child_node,
+                    phase: 0,
+                    ordinal: 0,
+                };
+                if let Some((old_idx, exit_open)) = stream.find_reusable_chunk(id, &self.open) {
+                    stream.emit_reused(&mut self.items, old_idx);
+                    self.open = (*exit_open).clone();
+                    self.cached_parent = None;
+                    holders.push(HolderEntry::Skipped {
+                        top: child,
+                        node: child_node,
+                    });
+                    continue;
+                }
+            }
+            let track = if chunked {
+                self.mark(child, 0);
+                self.stream.as_ref().map(|s| {
+                    (
+                        self.rasters.len(),
+                        self.vectors.len(),
+                        self.outlines.len(),
+                        floats.len(),
+                        s.chunks_len(),
+                    )
+                })
+            } else {
+                None
+            };
+            let mut child_impure = self.placed.scrollers.contains_key(&(child as u32));
+            self.paint_box(child);
+            holders.push(HolderEntry::Box(child, child_top));
+            self.flow_entries(child, child_top, floats, holders, &mut child_impure);
+            *saw_impure |= child_impure;
+            if let Some((r0, v0, o0, f0, m0)) = track
+                && let Some(stream) = self.stream.as_mut()
+            {
+                let safe = !child_impure
+                    && self.rasters.len() == r0
+                    && self.vectors.len() == v0
+                    && self.outlines.len() == o0
+                    && floats.len() == f0
+                    && stream.chunks_len() == m0;
+                stream.set_current_skip_safe(safe);
+            }
         }
         if chunked {
             self.mark(parent, 1);

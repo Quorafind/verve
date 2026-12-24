@@ -257,6 +257,7 @@ mod tests {
             range,
             bounds,
             cullable,
+            skip_safe: false,
             entry: Arc::default(),
         };
         let list = DisplayList {

@@ -1,11 +1,11 @@
 //! Finishing a line: taking the spaces off its end, justifying and aligning it, giving its boxes
 //! their heights, and turning what it holds into the fragments and span boxes a caller reads.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use verve_dom::Rect;
+use verve_dom::fxhash::FxHashMap;
 
 use super::breaks::is_cjk;
 use super::chunks::Piece;
@@ -556,7 +556,7 @@ impl Geometry<'_> {
         end: f32,
         out: &mut Vec<SpanBox>,
     ) {
-        let mut extents: HashMap<u32, (f32, f32, bool, bool)> = HashMap::new();
+        let mut extents: FxHashMap<u32, (f32, f32, bool, bool)> = FxHashMap::default();
         for span in &acc.carried {
             extents.insert(*span, (0., end, false, false));
         }

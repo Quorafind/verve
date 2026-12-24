@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, Rect};
 
 use crate::display_list::StickyItem;
@@ -29,9 +30,10 @@ pub(crate) struct ScrollerState {
 }
 
 /// Sparse scroll offsets and frame flags for scroll containers (`index -> (offset, is_frame)`).
-pub(crate) type ScrollMap = HashMap<u32, ([f32; 2], bool)>;
+pub(crate) type ScrollMap = FxHashMap<u32, ([f32; 2], bool)>;
 
 /// Where every box is on the screen, and how far each scroll container is scrolled.
+#[derive(Clone)]
 pub(crate) struct Placed {
     /// The border box of each box, in viewport coordinates.
     pub rect: Vec<Rect>,
@@ -39,13 +41,13 @@ pub(crate) struct Placed {
     /// inside, each taken at offset zero.
     pub paint_rect: Vec<Rect>,
     /// Non-translation 2D affine transform of each box in its scroll frame's space (sparse).
-    pub transforms: HashMap<u32, [f32; 6]>,
+    pub transforms: FxHashMap<u32, [f32; 6]>,
     /// Clamped scroll offset, content extent, and frame flag for each scrolling box (sparse).
-    pub scrollers: HashMap<u32, ScrollerState>,
+    pub scrollers: FxHashMap<u32, ScrollerState>,
     /// Non-zero sticky shifts (sparse; empty when no sticky boxes exist).
-    pub sticky: HashMap<u32, [f32; 2]>,
+    pub sticky: FxHashMap<u32, [f32; 2]>,
     /// Dynamic sticky constraints evaluated on replay via [`crate::display_list::PaintItem::PushSticky`].
-    pub dynamic_sticky: HashMap<u32, StickyItem>,
+    pub dynamic_sticky: FxHashMap<u32, StickyItem>,
     /// Whether any sticky box fell back to static baking into `paint_rect`.
     pub has_static_sticky: bool,
 }
@@ -146,6 +148,144 @@ impl Scrollers {
             page: extent_of(tree, laid, &self.counted),
             ..self
         }
+    }
+
+    /// Remaps box indices in place after an isolated subtree splice `old_start..old_end` ->
+    /// `new_len` inside `container`. Returns `false` if any scroller or page-extent contributor
+    /// was inside the replaced range or introduced in the new subtree.
+    pub(crate) fn try_splice_subtree(
+        &mut self,
+        tree: &BoxTree,
+        old_start: usize,
+        old_end: usize,
+        new_len: usize,
+    ) -> bool {
+        let new_end = old_start + new_len;
+        if self
+            .boxes
+            .iter()
+            .any(|&idx| (old_start..old_end).contains(&idx))
+            || self
+                .counted
+                .iter()
+                .any(|&idx| (old_start..old_end).contains(&idx))
+            || (old_start..new_end).any(|idx| scrolls(tree, idx))
+        {
+            return false;
+        }
+        let delta = new_len as isize - (old_end - old_start) as isize;
+        if delta != 0 {
+            for idx in &mut self.boxes {
+                if *idx >= old_end {
+                    *idx = (*idx as isize + delta) as usize;
+                }
+            }
+            for idx in &mut self.counted {
+                if *idx >= old_end {
+                    *idx = (*idx as isize + delta) as usize;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Placed {
+    /// Updates `rect`, `paint_rect`, and `container`'s scroller state in place after an isolated
+    /// subtree splice `old_start..old_end` -> `new_len` inside `container`. Returns `false` when
+    /// transforms, sticky boxes, or a scroll-frame status change require a full [`place`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_splice_subtree(
+        &mut self,
+        tree: &BoxTree,
+        laid: &Laid,
+        scrollers: &Scrollers,
+        wanted: &HashMap<NodeId, [f32; 2]>,
+        container: usize,
+        old_start: usize,
+        old_end: usize,
+        new_len: usize,
+    ) -> bool {
+        if !self.transforms.is_empty()
+            || !self.sticky.is_empty()
+            || !self.dynamic_sticky.is_empty()
+            || self.has_static_sticky
+        {
+            return false;
+        }
+        let new_end = old_start + new_len;
+        if (old_start..new_end).any(|idx| {
+            let props = &tree.boxes[idx].props;
+            props.position == Position::Sticky || props.transform().is_some()
+        }) {
+            return false;
+        }
+        let delta = new_len as isize - (old_end - old_start) as isize;
+        if delta != 0 && !self.scrollers.is_empty() {
+            let old_map = std::mem::take(&mut self.scrollers);
+            self.scrollers = old_map
+                .into_iter()
+                .map(|(k, v)| {
+                    let idx = k as usize;
+                    let next = if idx >= old_end {
+                        (idx as isize + delta) as u32
+                    } else {
+                        k
+                    };
+                    (next, v)
+                })
+                .collect();
+        }
+        if scrolls(tree, container) {
+            let (offset, most, content) = scroll_of(tree, laid, scrollers, wanted, container);
+            let frame = is_frame(tree, container, most);
+            let prev_frame = self.is_frame(container);
+            if frame != prev_frame {
+                return false;
+            }
+            self.scrollers.insert(
+                container as u32,
+                ScrollerState {
+                    offset,
+                    content,
+                    frame,
+                },
+            );
+        }
+        let zero = Rect::new(0., 0., 0., 0.);
+        self.rect
+            .splice(old_start..old_end, std::iter::repeat_n(zero, new_len));
+        self.paint_rect
+            .splice(old_start..old_end, std::iter::repeat_n(zero, new_len));
+        // Compute accumulated scrolled-frame shift inherited by `container` from its ancestors.
+        let mut container_within = [0.; 2];
+        let mut anc = tree.boxes[container].parent();
+        while let Some(p) = anc {
+            if self.is_frame(p) {
+                let off = self.offset_of(p);
+                container_within[0] += off[0];
+                container_within[1] += off[1];
+            }
+            anc = tree.boxes[p].parent();
+        }
+        let child_within = if self.is_frame(container) {
+            let off = self.offset_of(container);
+            [container_within[0] + off[0], container_within[1] + off[1]]
+        } else {
+            container_within
+        };
+        for index in old_start..new_end {
+            let (at, _) = natural_origin(tree, laid, self, None, index);
+            let size = laid.size[index];
+            self.rect[index] = Rect::new(at[0], at[1], size[0], size[1]);
+            self.paint_rect[index] = Rect::new(
+                at[0] + child_within[0],
+                at[1] + child_within[1],
+                size[0],
+                size[1],
+            );
+        }
+        true
     }
 }
 
@@ -296,7 +436,8 @@ pub(crate) fn place(
     wanted: &HashMap<NodeId, [f32; 2]>,
 ) -> Placed {
     let count = tree.boxes.len();
-    let mut scroller_states = HashMap::with_capacity(scrollers.boxes.len());
+    let mut scroller_states =
+        FxHashMap::with_capacity_and_hasher(scrollers.boxes.len(), Default::default());
     let mut any_scrolled_frame = false;
     for &index in &scrollers.boxes {
         let (offset, most, content) = scroll_of(tree, laid, scrollers, wanted, index);
@@ -316,10 +457,10 @@ pub(crate) fn place(
     let mut placed = Placed {
         rect: Vec::with_capacity(count),
         paint_rect: Vec::with_capacity(count),
-        transforms: HashMap::new(),
+        transforms: FxHashMap::default(),
         scrollers: scroller_states,
-        sticky: HashMap::new(),
-        dynamic_sticky: HashMap::new(),
+        sticky: FxHashMap::default(),
+        dynamic_sticky: FxHashMap::default(),
         has_static_sticky: false,
     };
 

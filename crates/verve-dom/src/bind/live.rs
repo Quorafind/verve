@@ -14,15 +14,17 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use boa_engine::heap::HeapObj;
+use boa_engine::heap::{HeapObj, HeapRefCell};
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue};
 use boa_heap::Trace;
 
 pub(super) use classes::install;
 pub(in crate::bind) use classes::{set_length, set_option};
 
-use super::node::{read_dom, wrap};
+use super::node::read_dom;
 use crate::dom::{Dom, Namespace, NodeId};
+use crate::fxhash::FxHashSet;
+use crate::state::shared;
 
 type Query = Rc<dyn Fn(&Dom) -> Vec<NodeId>>;
 
@@ -45,14 +47,31 @@ pub(super) struct Collection {
     /// What the collection is of, when it passes calls on to it: an `HTMLOptionsCollection`'s
     /// `<select>`.
     owner: Option<HeapObj>,
-    /// The objects it keeps alive, and with them their nodes, which the arena frees once no
-    /// object is left for a tree out of the document: a static list's nodes' objects (a
-    /// mutation record's removed nodes may be held by nothing else), and the object of the
-    /// node a live one is of.
-    held: Vec<HeapObj>,
+    /// Existing or lazily accessed JS node wrappers kept alive by a static list so expandos and
+    /// event listeners on detached nodes survive GC while the list is reachable.
+    held: HeapRefCell<Vec<HeapObj>>,
+    /// Node ids already recorded in `held`, allocated lazily on first indexed access or when
+    /// pre-existing wrappers are retained.
+    #[boa_heap(ignore)]
+    held_ids: RefCell<Option<FxHashSet<NodeId>>>,
 }
 
 impl Collection {
+    /// Retains a lazily wrapped node object on a static list so its JS wrapper (and any expandos
+    /// or listeners added to it) stays alive while the list does.
+    pub(super) fn retain_fixed_wrapper(&self, id: NodeId, value: &JsValue) {
+        if !matches!(self.nodes, Nodes::Fixed(_)) {
+            return;
+        }
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        let mut ids = self.held_ids.borrow_mut();
+        let set = ids.get_or_insert_with(FxHashSet::default);
+        if set.insert(id) {
+            self.held.borrow_mut().push(HeapObj::from(object));
+        }
+    }
     /// The nodes now: a live collection's found again only if the tree changed since it was
     /// last asked.
     fn nodes(&self, context: &Context) -> Rc<Vec<NodeId>> {
@@ -100,15 +119,35 @@ impl Kind {
 
 fn make(context: &mut Context, kind: Kind, nodes: Nodes, owner: Option<JsObject>) -> JsValue {
     let prototype = crate::state::class_prototype(context, kind.class());
-    let held = match &nodes {
-        Nodes::Fixed(ids) => ids
-            .iter()
-            .filter_map(|id| wrap(context, *id).as_object().map(HeapObj::from))
-            .collect(),
-        Nodes::Live { .. } => Vec::new(),
+    let (held, held_ids) = match &nodes {
+        Nodes::Fixed(ids) if !ids.is_empty() => {
+            let world = verve::object_world(context, verve::current_world(context));
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            state.pin_node_list(Rc::downgrade(ids));
+            let mut kept = Vec::new();
+            let mut kept_ids: Option<FxHashSet<NodeId>> = None;
+            if !state.wrappers.is_empty() {
+                for &id in ids.iter() {
+                    if let Some(obj) = state.wrappers.get(&(world, id)).and_then(|w| w.upgrade()) {
+                        let set = kept_ids.get_or_insert_with(FxHashSet::default);
+                        if set.insert(id) {
+                            kept.push(HeapObj::from(obj));
+                        }
+                    }
+                }
+            }
+            (kept, kept_ids)
+        }
+        _ => (Vec::new(), None),
     };
     let owner = owner.map(HeapObj::from);
-    let data = Collection { nodes, owner, held };
+    let data = Collection {
+        nodes,
+        owner,
+        held: HeapRefCell::new(held),
+        held_ids: RefCell::new(held_ids),
+    };
     kinds::collection_object(kind, prototype, data, context.heap_mut()).into()
 }
 
@@ -254,8 +293,11 @@ pub fn same_object(
     }
     let made = make(context)?;
     if let Some(object) = made.as_object() {
-        if let Some(mut collection) = object.downcast_mut::<Collection>() {
-            collection.held.push(HeapObj::from(owner.clone()));
+        if let Some(collection) = object.downcast_ref::<Collection>() {
+            collection
+                .held
+                .borrow_mut()
+                .push(HeapObj::from(owner.clone()));
         }
         verve::dom_events::keep(&owner, key, object);
     }

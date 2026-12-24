@@ -2,8 +2,9 @@
 //! layout caching, and a deferred `calc()` expression pool so `calc(50% - 20px)`, `min()`, and
 //! `clamp()` evaluate natively across block, flex, grid, and leaf layouts.
 
-use std::collections::HashMap;
 use std::rc::Rc;
+
+use verve_dom::fxhash::FxHashMap;
 
 use taffy::{
     AvailableSpace, BlockContext, BoxSizing, CacheTree, ClearState, CollapsibleMarginSet,
@@ -579,6 +580,13 @@ impl<NodeContext> LayoutTree<NodeContext> {
         }
     }
 
+    #[inline]
+    pub(crate) fn set_layout_location(&mut self, node: NodeId, location: Point<f32>) {
+        if let Some(data) = self.nodes.get_mut(usize::from(node)) {
+            data.layout.location = location;
+        }
+    }
+
     pub(crate) fn set_children(&mut self, parent: NodeId, children: &[NodeId]) -> TaffyResult<()> {
         let parent_idx = self.valid_index(parent, TaffyError::InvalidParentNode)?;
         let parent_u32 = parent_idx as u32;
@@ -738,7 +746,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
         let mut view = LayoutView {
             tree: self,
             measure_function,
-            measures: HashMap::new(),
+            measures: FxHashMap::default(),
         };
         compute_root_layout(&mut view, node_id, available_space);
         Ok(())
@@ -922,7 +930,7 @@ where
 {
     tree: &'t mut LayoutTree<NodeContext>,
     measure_function: MeasureFunction,
-    measures: HashMap<u32, MeasureSlots>,
+    measures: FxHashMap<u32, MeasureSlots>,
 }
 
 impl<NodeContext, MeasureFunction> LayoutView<'_, NodeContext, MeasureFunction>

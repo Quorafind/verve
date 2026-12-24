@@ -9,12 +9,16 @@ use taffy::{AvailableSpace, Size};
 use verve_dom::NodeId;
 
 use super::InlineLayout;
+use super::breaks::{Hyphens, WordBreak};
 use super::chunks::{self, ChunkPool};
-use super::space::Processed;
-use super::style::{Edges, SpanPaint, TextPaint, TextStyle};
+use super::space::{Processed, WhiteSpace};
+use super::style::{Edges, SpanPaint, TextAlign, TextPaint, TextStyle};
+use super::vertical;
+use super::{Fragment, FragmentExtras, LineBox, TextFragment};
 use crate::marker::Bullet;
-use crate::measure::{PlacedGlyph, ShapedRun, TextMeasurer};
+use crate::measure::{Glyphs, PlacedGlyph, ShapedRun, TextMeasurer};
 use crate::value::Dim;
+use verve_dom::Rect;
 
 /// One thing in the content, in document order (8 bytes).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -583,6 +587,101 @@ impl Ifc {
             .is_some_and(|(at, found)| *at == width.to_bits() && Arc::ptr_eq(found, current))
     }
 
+    /// Returns the sole [`TextItem`] when this IFC is a single plain LTR ASCII text run with no
+    /// inline spans, atomic boxes, indentation, line clamp, spacing, trailing spaces, tabs, or
+    /// embedded newlines. Such IFCs bypass `ChunkPool` and `Filler` entirely when they fit on one
+    /// line.
+    #[inline]
+    fn simple_single_text(&self) -> Option<&TextItem> {
+        if self.items.len() != 1
+            || !matches!(self.items[0], Item::Text(0))
+            || !self.spans.is_empty()
+            || !self.atoms.is_empty()
+            || self.root.rtl
+            || self.root.line_clamp.is_some()
+            || !matches!(self.root.indent, Dim::Px(v) if v == 0.)
+        {
+            return None;
+        }
+        let text = self.texts.first()?;
+        let s = &text.processed.text;
+        if s.is_empty()
+            || text.span.is_some()
+            || text.extra.is_some()
+            || !text.ascii_direct
+            || !Arc::ptr_eq(&text.style, &self.root)
+            || s.ends_with(' ')
+            || s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\t')
+            || (!text.run.glyphs.is_empty() && text.run.glyphs.x_at(0) != 0.)
+        {
+            return None;
+        }
+        Some(text)
+    }
+
+    /// Builds a single-line [`InlineLayout`] directly for a non-wrapping [`simple_single_text`]
+    /// run that fits within `width`, matching `lines::build` + `finish::all` bit-for-bit without
+    /// constructing `ChunkPool`, `Filler`, `Acc`, or `vertical::Solver`.
+    fn layout_simple_single(&self, text: &TextItem, width: f32) -> InlineLayout {
+        let w = text.run.width;
+        let (above, below) = vertical::extents(&self.root);
+        let height = above + below;
+        let baseline = above;
+        let offset = if !width.is_finite() {
+            0.
+        } else {
+            let free = (width - w).max(0.);
+            match self.root.align {
+                TextAlign::Center => free / 2.,
+                TextAlign::End | TextAlign::Right => free,
+                _ => 0.,
+            }
+        };
+        let line_width = if width.is_finite() { width } else { w };
+        let len = text.processed.text.len();
+        let is_marker = text.generated && text.source_len == 0 && text.run.glyphs.is_empty();
+        let byte_map = text.processed.map.slice_runs(0, len as u32);
+        let extra = byte_map.map(|bm| {
+            Box::new(FragmentExtras {
+                bullet: None,
+                byte_map: Some(bm),
+                stops: None,
+            })
+        });
+        let glyphs = Glyphs::part(&text.run.glyphs, 0..text.run.glyphs.len(), 0., 0);
+        let frag = TextFragment {
+            node: text.node,
+            range: if is_marker {
+                0..0
+            } else {
+                text.source(0)..text.source(len)
+            },
+            font: text.run.font,
+            size: text.run.size,
+            glyphs,
+            x: offset,
+            width: w,
+            baseline,
+            paint: text.paint.clone(),
+            generated: text.generated,
+            select_none: text.style.select_none,
+            is_marker,
+            extra,
+        };
+        InlineLayout {
+            height,
+            first_baseline: baseline,
+            last_baseline: baseline,
+            width: w,
+            lines: Box::new([LineBox {
+                rect: Rect::new(0., 0., line_width, height),
+                baseline,
+                fragments: Box::new([Fragment::Text(frag)]),
+                spans: Box::default(),
+            }]),
+        }
+    }
+
     /// The lines at a content width of `width`; `f32::INFINITY` lays out without wrapping.
     pub(crate) fn layout(&mut self, width: f32, measurer: &dyn TextMeasurer) -> Arc<InlineLayout> {
         let key = width.to_bits();
@@ -590,6 +689,14 @@ impl Ifc {
             && *at == key
         {
             return found.clone();
+        }
+        if let Some(text) = self.simple_single_text()
+            && text.run.width <= width + 0.01
+        {
+            let made = Arc::new(self.layout_simple_single(text, width));
+            self.sizes.insert(key, [made.width, made.height]);
+            self.laid = Some((key, made.clone()));
+            return made;
         }
         self.ensure_chunks();
         let made = Arc::new(super::lines::build(self, measurer, width, true));
@@ -606,6 +713,14 @@ impl Ifc {
         if let Some(found) = self.sizes.get(key) {
             return found;
         }
+        if let Some(text) = self.simple_single_text()
+            && text.run.width <= width + 0.01
+        {
+            let (above, below) = vertical::extents(&self.root);
+            let size = [text.run.width, above + below];
+            self.sizes.insert(key, size);
+            return size;
+        }
         self.ensure_chunks();
         let made = super::lines::build(self, measurer, width, false);
         let size = [made.width, made.height];
@@ -618,7 +733,11 @@ impl Ifc {
         if !self.max.is_nan() {
             return self.max;
         }
-        let width = self.size(f32::INFINITY, measurer)[0];
+        let width = if let Some(text) = self.simple_single_text() {
+            text.run.width
+        } else {
+            self.size(f32::INFINITY, measurer)[0]
+        };
         self.max = width;
         width
     }
@@ -627,6 +746,40 @@ impl Ifc {
     pub(crate) fn min_content(&mut self) -> f32 {
         if !self.min.is_nan() {
             return self.min;
+        }
+        if let Some(text) = self.simple_single_text() {
+            let ws = self.root.white_space;
+            if matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+                self.min = text.run.width;
+                return self.min;
+            }
+            if ws == WhiteSpace::Normal
+                && self.root.word_break == WordBreak::Normal
+                && self.root.hyphens != Hyphens::Auto
+                && text
+                    .processed
+                    .text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+            {
+                let bytes = text.processed.text.as_bytes();
+                let mut widest = 0.0_f32;
+                let mut i = 0;
+                while i < bytes.len() {
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b' ' {
+                        i += 1;
+                    }
+                    if i > start {
+                        widest = widest.max(text.x_at_byte(i) - text.x_at_byte(start));
+                    }
+                }
+                self.min = widest;
+                return widest;
+            }
         }
         self.ensure_chunks();
         let width = super::lines::min_content(self);
@@ -888,5 +1041,108 @@ mod tests {
             "TextStyle grew to {} bytes",
             std::mem::size_of::<TextStyle>()
         );
+    }
+
+    #[test]
+    fn simple_single_text_fast_path_matches_general_layout() {
+        use crate::inline::breaks::OverflowWrap;
+        use crate::inline::lines;
+        use crate::inline::space::{ByteMap, Transform};
+        use crate::inline::style::{LineHeight, VerticalAlign};
+        use crate::measure::{FontMetrics, HeadlessMeasurer};
+
+        let measurer = HeadlessMeasurer;
+        for (content, align, ws) in [
+            ("Item 42", TextAlign::Start, WhiteSpace::Normal),
+            ("kind 3", TextAlign::Center, WhiteSpace::Normal),
+            ("546 KB", TextAlign::Right, WhiteSpace::Normal),
+            ("SingleWord", TextAlign::End, WhiteSpace::Nowrap),
+        ] {
+            let root = Arc::new(TextStyle {
+                size: 14.,
+                font: FontKey(0),
+                metrics: FontMetrics {
+                    ascent: 11.,
+                    descent: 3.,
+                    line_gap: 0.,
+                    x_height: 7.,
+                    cap_height: 10.,
+                },
+                line_height: LineHeight::Normal,
+                white_space: ws,
+                word_break: WordBreak::Normal,
+                overflow_wrap: OverflowWrap::Normal,
+                hyphens: Hyphens::Manual,
+                align,
+                indent: Dim::Px(0.),
+                transform: Transform::None,
+                letter_spacing: 0.,
+                word_spacing: 0.,
+                vertical_align: VerticalAlign::Baseline,
+                color: [0., 0., 0., 1.],
+                rtl: false,
+                tab_size: 8,
+                ellipsis: false,
+                line_clamp: None,
+                default_paint: Arc::new(TextPaint {
+                    color: [0., 0., 0., 1.],
+                    decorations: Vec::new(),
+                    shadows: Vec::new(),
+                }),
+                select_none: false,
+            });
+            let run = measurer.shape(content, FontKey(0), 14.);
+            let text_item = TextItem::new(
+                10,
+                false,
+                None,
+                None,
+                Arc::clone(&root),
+                Arc::clone(&root.default_paint),
+                Processed {
+                    text: content.into(),
+                    map: ByteMap::Shift(0),
+                },
+                run,
+                content.len() as u32,
+            );
+            let mut fast = Ifc::new(Parts {
+                node: 1,
+                root: Arc::clone(&root),
+                items: vec![Item::Text(0)],
+                texts: vec![text_item.clone()],
+                spans: Vec::new(),
+                atoms: Vec::new(),
+                clips: false,
+                webkit_box: false,
+            });
+            let mut general = Ifc::new(Parts {
+                node: 1,
+                root,
+                items: vec![Item::Text(0)],
+                texts: vec![text_item],
+                spans: Vec::new(),
+                atoms: Vec::new(),
+                clips: false,
+                webkit_box: false,
+            });
+            general.ensure_chunks();
+            assert_eq!(
+                fast.max_content(&measurer),
+                lines::build(&general, &measurer, f32::INFINITY, false).width
+            );
+            assert_eq!(fast.min_content(), lines::min_content(&general));
+            for width in [320., f32::INFINITY] {
+                let expected = lines::build(&general, &measurer, width, true);
+                let got_size = fast.size(width, &measurer);
+                assert_eq!(got_size, [expected.width, expected.height]);
+                let got_layout = fast.layout(width, &measurer);
+                assert_eq!(*got_layout, expected);
+                assert!(
+                    fast.chunks.is_none(),
+                    "fast path must never build ChunkPool"
+                );
+            }
+        }
     }
 }

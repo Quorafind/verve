@@ -169,6 +169,17 @@ impl Selector {
             || subject.is_sibling_sensitive(true)
     }
 
+    /// Whether this selector can match differently for two elements with identical own data whose
+    /// ancestor chains are structurally identical siblings (cousin style sharing), because a
+    /// non-subject ancestor compound depends on sibling position, sibling combinators, `:has()`,
+    /// `:dir()`, or `:scope`.
+    pub(in crate::css) fn is_cousin_sensitive(&self) -> bool {
+        self.parts.iter().skip(1).any(|(compound, combinator)| {
+            matches!(combinator, Combinator::Next | Combinator::Subsequent)
+                || compound.is_sibling_sensitive(true)
+        })
+    }
+
     /// Returns an id or class required on the subject compound when the selector stays strictly
     /// within its own tree and targets no pseudo-element; `None` if broader matching is possible.
     pub(in crate::css) fn targeted_subject_key(&self) -> Option<TargetedKey<'_>> {

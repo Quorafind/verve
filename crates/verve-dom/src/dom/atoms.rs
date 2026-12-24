@@ -2,11 +2,11 @@
 //! parse-time pool that deduplicates `ElementData` (Blink `ShareableElementData`-style),
 //! class names, and repeated short text nodes.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use super::node::ElementData;
+use crate::fxhash::{FxHashMap, FxHasher};
 
 /// Maximum UTF-8 byte length of text nodes deduplicated during HTML parsing.
 const MAX_INTERNED_TEXT_BYTES: usize = 24;
@@ -272,8 +272,8 @@ static STATIC_ATTRS: &[&str] = &[
     "line-height",
 ];
 
-fn tag_table() -> &'static HashMap<&'static str, Arc<str>> {
-    static TABLE: OnceLock<HashMap<&'static str, Arc<str>>> = OnceLock::new();
+fn tag_table() -> &'static FxHashMap<&'static str, Arc<str>> {
+    static TABLE: OnceLock<FxHashMap<&'static str, Arc<str>>> = OnceLock::new();
     TABLE.get_or_init(|| {
         STATIC_TAGS
             .iter()
@@ -282,8 +282,8 @@ fn tag_table() -> &'static HashMap<&'static str, Arc<str>> {
     })
 }
 
-fn attr_table() -> &'static HashMap<&'static str, Arc<str>> {
-    static TABLE: OnceLock<HashMap<&'static str, Arc<str>>> = OnceLock::new();
+fn attr_table() -> &'static FxHashMap<&'static str, Arc<str>> {
+    static TABLE: OnceLock<FxHashMap<&'static str, Arc<str>>> = OnceLock::new();
     TABLE.get_or_init(|| {
         STATIC_ATTRS
             .iter()
@@ -313,15 +313,94 @@ pub fn intern_attr(name: &str) -> Arc<str> {
     }
 }
 
+/// Maximum attribute count eligible for raw HTML attribute-list pre-lookup.
+const MAX_RAW_ATTR_CACHE_LEN: usize = 8;
+
+struct RawAttrEntry {
+    raw: Box<[(Box<str>, Box<str>)]>,
+    data: Arc<ElementData>,
+    inline_inherit: bool,
+    slot_input: bool,
+}
+
 /// Transient parse-time deduplication tables dropped as soon as parsing finishes.
 #[derive(Default)]
 pub(crate) struct ParseInterner {
-    elements: HashMap<u64, Vec<Arc<ElementData>>>,
-    classes: HashMap<Arc<str>, ()>,
-    short_texts: HashMap<Arc<str>, ()>,
+    elements: FxHashMap<u64, Vec<Arc<ElementData>>>,
+    raw_html_attrs: FxHashMap<u64, Vec<RawAttrEntry>>,
+    classes: FxHashMap<Arc<str>, ()>,
+    short_texts: FxHashMap<Arc<str>, ()>,
 }
 
 impl ParseInterner {
+    /// Looks up a previously parsed HTML element's [`ElementData`] directly from the tokenizer's
+    /// raw `(name, value)` pairs, skipping `class_words`, `parse_style`, and temporary allocations
+    /// when an identical attribute list was already parsed.
+    pub(crate) fn lookup_raw_html_attrs(
+        &self,
+        attrs: &[(String, String)],
+    ) -> Option<(Arc<ElementData>, bool, bool)> {
+        if attrs.is_empty() || attrs.len() > MAX_RAW_ATTR_CACHE_LEN {
+            return None;
+        }
+        let hash = hash_raw_attrs(attrs);
+        let bucket = self.raw_html_attrs.get(&hash)?;
+        bucket
+            .iter()
+            .find(|entry| {
+                entry.raw.len() == attrs.len()
+                    && entry.raw.iter().zip(attrs).all(|((ek, ev), (ak, av))| {
+                        ek.as_ref() == ak.as_str() && ev.as_ref() == av.as_str()
+                    })
+            })
+            .map(|entry| {
+                (
+                    Arc::clone(&entry.data),
+                    entry.inline_inherit,
+                    entry.slot_input,
+                )
+            })
+    }
+
+    /// Records the parsed [`ElementData`] and flags for a raw HTML attribute list.
+    pub(crate) fn insert_raw_html_attrs(
+        &mut self,
+        attrs: &[(String, String)],
+        data: &Arc<ElementData>,
+        inline_inherit: bool,
+        slot_input: bool,
+    ) {
+        if attrs.is_empty() || attrs.len() > MAX_RAW_ATTR_CACHE_LEN {
+            return;
+        }
+        let hash = hash_raw_attrs(attrs);
+        let can_grow = self.raw_html_attrs.len() < MAX_PARSE_TABLE_ENTRIES;
+        let entry = || RawAttrEntry {
+            raw: attrs
+                .iter()
+                .map(|(k, v)| (Box::<str>::from(k.as_str()), Box::<str>::from(v.as_str())))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            data: Arc::clone(data),
+            inline_inherit,
+            slot_input,
+        };
+        if let Some(bucket) = self.raw_html_attrs.get_mut(&hash) {
+            if bucket.len() < 8
+                && !bucket.iter().any(|existing| {
+                    existing.raw.len() == attrs.len()
+                        && existing.raw.iter().zip(attrs).all(|((ek, ev), (ak, av))| {
+                            ek.as_ref() == ak.as_str() && ev.as_ref() == av.as_str()
+                        })
+                })
+            {
+                bucket.push(entry());
+            }
+        } else if can_grow {
+            self.raw_html_attrs.insert(hash, vec![entry()]);
+        }
+    }
+
     pub(crate) fn intern_class(&mut self, class: &str) -> Arc<str> {
         if let Some((existing, ())) = self.classes.get_key_value(class) {
             return Arc::clone(existing);
@@ -368,10 +447,21 @@ impl ParseInterner {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.elements = HashMap::new();
-        self.classes = HashMap::new();
-        self.short_texts = HashMap::new();
+        self.elements = FxHashMap::default();
+        self.raw_html_attrs = FxHashMap::default();
+        self.classes = FxHashMap::default();
+        self.short_texts = FxHashMap::default();
     }
+}
+
+fn hash_raw_attrs(attrs: &[(String, String)]) -> u64 {
+    let mut h = FxHasher::default();
+    attrs.len().hash(&mut h);
+    for (k, v) in attrs {
+        k.hash(&mut h);
+        v.hash(&mut h);
+    }
+    h.finish()
 }
 
 struct FnvHasher(u64);

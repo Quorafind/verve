@@ -1,9 +1,10 @@
 //! Interning `taffy::Style`s: the pool that lets boxes with equal styles share one `Rc`,
 //! and the hash over every field of a style that it sorts them by.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
+
+use verve_dom::fxhash::FxHashMap;
 
 use taffy::{
     AlignContent, AlignItems, BoxSizing, Clear, CompactLength, Dimension, Direction, Display,
@@ -18,8 +19,8 @@ pub(crate) struct StylePool {
     /// Fast pointer-identity memo for externally shared `Rc<Style>` handles; each entry holds a
     /// [`Weak<Style>`] keeping the original `RcBox` allocation pinned until the pool drops so
     /// allocator address reuse (ABA) can never alias a freed temporary `Rc` onto a newer style.
-    by_ptr: HashMap<usize, (Weak<Style>, Rc<Style>)>,
-    by_hash: HashMap<u64, Vec<Rc<Style>>>,
+    by_ptr: FxHashMap<usize, (Weak<Style>, Rc<Style>)>,
+    by_hash: FxHashMap<u64, Vec<Rc<Style>>>,
 }
 
 impl StylePool {

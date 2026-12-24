@@ -39,8 +39,8 @@ struct Requirement {
 /// Validated subtree rebuild prepared against an immutable `&BoxTree`.
 pub(crate) struct PreparedSubtree {
     pub container: usize,
-    old_start: usize,
-    old_end: usize,
+    pub(crate) old_start: usize,
+    pub(crate) old_end: usize,
     /// `boxes[0]` is a stub for `container`; `boxes[1..]` are the newly built descendants.
     boxes: Vec<BoxNode>,
     box_children: Vec<Vec<usize>>,
@@ -49,6 +49,13 @@ pub(crate) struct PreparedSubtree {
     markers: Vec<(usize, Marker)>,
     unsupported: u32,
     new_features: TreeFeatures,
+}
+
+impl PreparedSubtree {
+    #[inline]
+    pub(crate) fn new_len(&self) -> usize {
+        self.boxes.len().saturating_sub(1)
+    }
 }
 
 /// Attempts to locate the innermost isolated container in `tree` that strictly encloses every

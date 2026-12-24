@@ -478,6 +478,7 @@ impl Document {
             state.mse.prune_dead();
             state.images.clear_decoded();
             state.load.clear_idle_module_sources();
+            state.pinned_lists.retain(|w| w.strong_count() > 0);
         }
         let roots = self.state.borrow().dom.detached_roots();
         let alive = self.state.borrow().reachable(&roots);

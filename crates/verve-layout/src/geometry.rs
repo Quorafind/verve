@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, OffsetBox, Rect, Snapshot};
 
 use crate::layout::Laid;
@@ -24,7 +25,7 @@ pub(crate) struct Geometry<'a> {
     pub snapshot: &'a Snapshot,
     pub tree: &'a BoxTree,
     pub laid: &'a Laid,
-    pub sticky: &'a HashMap<u32, [f32; 2]>,
+    pub sticky: &'a FxHashMap<u32, [f32; 2]>,
     /// The lines of each inline element in layout coordinates, worked out by `fill` when first
     /// wanted: most reads are of boxes.
     pub lines: &'a OnceLock<HashMap<NodeId, Vec<Rect>>>,

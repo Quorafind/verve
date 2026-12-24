@@ -199,3 +199,32 @@ fn a_select_and_its_options_set_options_at_an_index() {
         );
     });
 }
+
+#[test]
+fn static_node_list_keeps_detached_nodes_and_expandos_alive_until_gc() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.body.innerHTML = '<div id="box"><span class="k">a</span><span class="k">b</span></div>';
+            globalThis.__list = document.querySelectorAll('.k');
+            globalThis.__list[0].expando = 42;
+            document.getElementById('box').remove();
+            "#,
+        );
+        // Detached nodes referenced by `__list` must survive sweep, including both the lazily
+        // wrapped `[0]` (with its expando) and the never-wrapped `[1]`.
+        let _ = page.document.sweep(&mut page.runtime);
+        assert_eq!(
+            page.eval("`${__list.length}:${__list[0].expando}:${__list[1].textContent}`"),
+            "2:42:b"
+        );
+        // Once the static list is dropped, sweep reclaims the detached subtree.
+        page.eval("delete globalThis.__list;");
+        let freed = page.document.sweep(&mut page.runtime);
+        assert!(
+            freed >= 3,
+            "expected detached subtree to be freed, got {freed}"
+        );
+    });
+}

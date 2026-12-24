@@ -12,8 +12,8 @@ use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::edit::{self, Edits};
 use crate::engine_helpers::{
-    calm, canvas_frame_only, editable_caret, list_for, opacity_change_only, placements, rects_of,
-    reread_markers,
+    calm, canvas_frame_only, editable_caret, list_for, list_for_with_skip, opacity_change_only,
+    placements, rects_of, reread_markers,
 };
 use crate::engine_paint::{build_located, scroll_steady};
 use crate::fonts::FontRegistry;
@@ -23,7 +23,7 @@ use crate::incremental::{
 };
 use crate::inline::InlineLayout;
 use crate::inline::query::{self, Placement};
-use crate::layout::{Laid, settle};
+use crate::layout::{Laid, settle, settle_into, try_settle_subtree};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, Text};
 use crate::place::{self, Placed, ScrollMap, Scrollers, place};
@@ -71,6 +71,9 @@ pub struct LayoutEngine {
     /// What the last update changed in the tables of geometry, when it says so
     /// ([`UpdateStats::edited`]).
     edits: Edits,
+    /// Recycled [`Laid`] vector storage reused across incremental updates to avoid 5x per-box
+    /// reallocations on every text edit.
+    scratch_laid: Option<Laid>,
 }
 
 /// The two ends of a selection: a node and an offset each.
@@ -257,6 +260,7 @@ impl LayoutEngine {
             state: None,
             stats: UpdateStats::default(),
             edits: Edits::default(),
+            scratch_laid: None,
         }
     }
 
@@ -288,6 +292,7 @@ impl LayoutEngine {
         self.cache = LayoutCache::default();
         self.shapes.clear();
         self.edits = Edits::default();
+        self.scratch_laid = None;
     }
 
     /// Brings the layout up to date with `snapshot`, `changes` being what moved since the last
@@ -583,12 +588,167 @@ impl LayoutEngine {
         prepared: PreparedSubtree,
         defer_paint: bool,
     ) -> bool {
+        let container = prepared.container;
+        let old_start = prepared.old_start;
+        let old_end = prepared.old_end;
+        let new_len = prepared.new_len();
         self.stats.relayout_nodes = install_subtree(&mut state.tree, &self.measurer, prepared);
+        if self.try_apply_subtree_fast(
+            snapshot,
+            key,
+            &mut state,
+            (container, old_start, old_end, new_len),
+            defer_paint,
+        ) {
+            self.state = Some(state);
+            self.measurer.finish_layout();
+            return true;
+        }
         state.tree.skip_float_dirty = true;
-        let laid = settled(&mut state.tree, &*self.measurer);
+        let laid = self.settled_reusing(&mut state.tree);
         state.tree.skip_float_dirty = false;
         let before = state.list.or_else(|| self.prior_list.take());
+        self.scratch_laid = Some(state.laid);
         self.lay_out(snapshot, key, (state.tree, laid), before, None, defer_paint)
+    }
+
+    /// Runs an isolated `Step::Subtree` update entirely in O(subtree) time: local Taffy solve on
+    /// `container`, in-place `Laid` / `Scrollers` / `Placed` splice, and clean-chunk skipping in
+    /// `Painter`. Returns `false` (leaving `state.tree` spliced) to fall back to full settle+paint.
+    fn try_apply_subtree_fast(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        state: &mut State,
+        (container, old_start, old_end, new_len): (usize, usize, usize, usize),
+        defer_paint: bool,
+    ) -> bool {
+        if defer_paint
+            || !state.placed_fresh
+            || state.painted_stale
+            || state.sticky
+            || state.painted.has_static_sticky
+            || self.selection.is_some()
+            || state.snapshot_offsets != snapshot.scroll_offsets
+            || state.list.is_none()
+            || state.drawings.is_none()
+        {
+            return false;
+        }
+        if !try_settle_subtree(
+            &mut state.tree,
+            &*self.measurer,
+            container,
+            old_start,
+            old_end,
+            new_len,
+            &mut state.laid,
+        ) {
+            return false;
+        }
+        if !state
+            .scrollers
+            .try_splice_subtree(&state.tree, old_start, old_end, new_len)
+        {
+            return false;
+        }
+        // Release `located` so `Arc::make_mut(&mut state.painted)` mutates in place with zero copy.
+        state.located = OnceLock::new();
+        let placed_mut = Arc::make_mut(&mut state.painted);
+        if !placed_mut.try_splice_subtree(
+            &state.tree,
+            &state.laid,
+            &state.scrollers,
+            &state.scroll,
+            container,
+            old_start,
+            old_end,
+            new_len,
+        ) {
+            return false;
+        }
+        let delta = new_len as isize - (old_end - old_start) as isize;
+        if delta != 0
+            && let Some(drawings) = state.drawings.as_mut()
+            && !drawings.is_empty()
+        {
+            let old = std::mem::take(drawings);
+            *drawings = old
+                .into_iter()
+                .map(|(k, v)| {
+                    let next = if k >= old_end {
+                        (k as isize + delta) as usize
+                    } else {
+                        k
+                    };
+                    (next, v)
+                })
+                .collect();
+        }
+        let new_end = old_start + new_len;
+        let mut ancestors = Vec::new();
+        let mut cur = state.tree.boxes[container].flat_parent();
+        while let Some(p) = cur {
+            if !ancestors.contains(&p) {
+                ancestors.push(p);
+            }
+            cur = state.tree.boxes[p].flat_parent();
+        }
+        let mut cur = state.tree.boxes[container].parent();
+        while let Some(p) = cur {
+            if !ancestors.contains(&p) {
+                ancestors.push(p);
+            }
+            cur = state.tree.boxes[p].parent();
+        }
+        let clean_skip = paint::CleanSkip {
+            dirty: container..new_end,
+            ancestors,
+        };
+        let selection = HashMap::new();
+        let caret = editable_caret(snapshot, &*self.measurer, &state.tree, self.selection);
+        let text = Text {
+            measurer: &*self.measurer,
+            snapshot,
+            selection: &selection,
+            caret,
+        };
+        let drawings = state.drawings.as_ref().expect("drawings checked above");
+        let before = state.list.take().or_else(|| self.prior_list.take());
+        let (built, rebuilt, reused) = list_for_with_skip(
+            &state.tree,
+            &state.laid,
+            &state.scrollers,
+            &state.painted,
+            &text,
+            drawings,
+            before.as_deref(),
+            Some(clean_skip),
+        );
+        self.stats.moved = true;
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        let list = self.adopt(built);
+        state.key = key;
+        state.snapshot = snapshot.clone();
+        state.scroller_offsets = state.painted.scroll_map();
+        state.lines = OnceLock::new();
+        state.ranks = OnceLock::new();
+        state.list = Some(list);
+        state.caret_box = caret.map(|c| c.box_index);
+        state.pending_paint = None;
+        true
+    }
+
+    fn settled_reusing(&mut self, tree: &mut BoxTree) -> Laid {
+        let _span = trace::span("layout", "settle");
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::SETTLE);
+        if let Some(mut laid) = self.scratch_laid.take() {
+            settle_into(tree, &*self.measurer, &mut laid);
+            laid
+        } else {
+            settle(tree, &*self.measurer)
+        }
     }
 
     fn defer_paint_step(
@@ -736,7 +896,7 @@ impl LayoutEngine {
         self.stats.relayout_nodes = install(&mut state.tree, &self.measurer, rereads);
         state.tree.inline_changes.clear();
         state.tree.track_inline_changes = true;
-        let laid = settled(&mut state.tree, &*self.measurer);
+        let laid = self.settled_reusing(&mut state.tree);
         state.tree.track_inline_changes = false;
         let inline_changes = std::mem::take(&mut state.tree.inline_changes);
         let steady = quiet && scroll_steady(&state, &laid, snapshot);
@@ -773,6 +933,7 @@ impl LayoutEngine {
             // The styles are the same, so are which boxes scroll and are sticky.
             let same_styles = Some((state.sticky, state.scrollers));
             let before = state.list.or_else(|| self.prior_list.take());
+            self.scratch_laid = Some(state.laid);
             return self.lay_out(
                 snapshot,
                 key,
@@ -785,6 +946,8 @@ impl LayoutEngine {
         self.edits = edits;
         self.stats.edited = true;
         let placed_fresh = state.placed_fresh || !Arc::ptr_eq(&painted, &state.painted);
+        let prev_laid = std::mem::replace(&mut state.laid, laid);
+        self.scratch_laid = Some(prev_laid);
         self.state = Some(State {
             key,
             snapshot: snapshot.clone(),
@@ -794,7 +957,6 @@ impl LayoutEngine {
             placed_fresh,
             lines: OnceLock::new(),
             ranks: OnceLock::new(),
-            laid,
             list,
             caret_box,
             pending_paint: None,
@@ -827,10 +989,11 @@ impl LayoutEngine {
         }
         self.stats.relayout_nodes = dirty;
         state.tree.skip_float_dirty = out_of_flow_only;
-        let laid = settled(&mut state.tree, &*self.measurer);
+        let laid = self.settled_reusing(&mut state.tree);
         state.tree.skip_float_dirty = false;
         let same_styles = Some((state.sticky, state.scrollers));
         let before = state.list.or_else(|| self.prior_list.take());
+        self.scratch_laid = Some(state.laid);
         self.lay_out(
             snapshot,
             key,

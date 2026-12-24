@@ -74,7 +74,14 @@ fn length(object: &JsObject, context: &Context) -> u32 {
 
 fn at(object: &JsObject, index: u32, context: &mut Context) -> JsValue {
     let found = nodes(object, context).get(index as usize).copied();
-    found.map_or(JsValue::undefined(), |id| wrap(context, id))
+    let Some(id) = found else {
+        return JsValue::undefined();
+    };
+    let value = wrap(context, id);
+    if let Some(collection) = object.downcast_ref::<Collection>() {
+        collection.retain_fixed_wrapper(id, &value);
+    }
+    value
 }
 
 /// The element of the `HTMLCollection` `object` that `name` names.

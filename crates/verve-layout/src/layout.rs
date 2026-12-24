@@ -54,6 +54,20 @@ impl Laid {
 /// Lays the tree out, puts right what taffy gets wrong (a percentage `padding-top`), places the
 /// boxes that follow a ghost where it stood, and reads the result.
 pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
+    let count = tree.boxes.len();
+    let mut laid = Laid {
+        origin: Vec::with_capacity(count),
+        size: Vec::with_capacity(count),
+        border: Vec::with_capacity(count),
+        padding: Vec::with_capacity(count),
+        extent: Vec::with_capacity(count),
+    };
+    settle_into(tree, measurer, &mut laid);
+    laid
+}
+
+/// Like [`settle`], reusing `laid`'s existing vector allocations on incremental updates.
+pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid: &mut Laid) {
     let features = tree.features;
     if features.has(TreeFeatures::SUBGRID) {
         let _ = resolve_subgrids(tree);
@@ -64,65 +78,116 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
         tree.invalidate_room_fits();
     }
     tree.compute(measurer);
-    let count = tree.boxes.len();
-    let mut laid = Laid {
-        origin: Vec::with_capacity(count),
-        size: Vec::with_capacity(count),
-        border: Vec::with_capacity(count),
-        padding: Vec::with_capacity(count),
-        extent: Vec::with_capacity(count),
-    };
-    read_into(tree, &mut laid);
-    if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, &laid) {
+    read_into(tree, laid);
+    if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, laid) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
-    if features.has(TreeFeatures::PERCENT_PADDING) && resolve_percent_padding(tree, &laid) {
+    if features.has(TreeFeatures::PERCENT_PADDING) && resolve_percent_padding(tree, laid) {
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
-    if features.has(TreeFeatures::INTRINSIC_WIDTH) && size_intrinsic_widths(tree, &laid, measurer) {
+    if features.has(TreeFeatures::INTRINSIC_WIDTH) && size_intrinsic_widths(tree, laid, measurer) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
     if features.has(TreeFeatures::OUT_OF_FLOW)
         && features.has(TreeFeatures::ROW_FLEX_AUTO_W)
-        && size_shrink_to_fit_flex(tree, &laid, measurer)
+        && size_shrink_to_fit_flex(tree, laid, measurer)
     {
         tree.invalidate_room_fits();
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
     if features.has(TreeFeatures::ANCHOR)
         && features.has(TreeFeatures::OUT_OF_FLOW)
-        && resolve_anchor_positions(tree, &laid)
+        && resolve_anchor_positions(tree, laid)
     {
         tree.invalidate_room_fits();
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
-    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, &laid) {
+    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, laid) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
-    if features.has(TreeFeatures::FOLLOW) && scale_ratio_heights(tree, &laid) {
+    if features.has(TreeFeatures::FOLLOW) && scale_ratio_heights(tree, laid) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
-    if features.has(TreeFeatures::GHOSTS) && follow_ghosts(tree, &laid) {
+    if features.has(TreeFeatures::GHOSTS) && follow_ghosts(tree, laid) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
-    if tree.floats && !tree.skip_float_dirty && hoist_floats(tree, &laid) {
+    if tree.floats && !tree.skip_float_dirty && hoist_floats(tree, laid) {
         tree.compute(measurer);
-        read_into(tree, &mut laid);
+        read_into(tree, laid);
     }
-    laid
+}
+
+/// Attempts an O(subtree) settle for an isolated fixed-size container `container` whose old
+/// descendants `old_start..old_end` were spliced to `new_len` new boxes. On success, updates
+/// `laid` in place without touching any box outside `container..old_start + new_len`.
+pub(crate) fn try_settle_subtree(
+    tree: &mut BoxTree,
+    measurer: &dyn TextMeasurer,
+    container: usize,
+    old_start: usize,
+    old_end: usize,
+    new_len: usize,
+    laid: &mut Laid,
+) -> bool {
+    const GLOBAL_PASSES: u16 = TreeFeatures::SUBGRID
+        | TreeFeatures::MULTICOL
+        | TreeFeatures::PERCENT_PADDING
+        | TreeFeatures::INTRINSIC_WIDTH
+        | TreeFeatures::ROW_FLEX_AUTO_W
+        | TreeFeatures::ANCHOR
+        | TreeFeatures::FOLLOW
+        | TreeFeatures::GHOSTS
+        | TreeFeatures::INTRINSIC_HEIGHT;
+    if tree.features.has(GLOBAL_PASSES) || tree.floats {
+        return false;
+    }
+    let new_end = old_start + new_len;
+    if tree.features.has(TreeFeatures::OUT_OF_FLOW) {
+        let needs_abs_auto = (old_start..new_end).any(|idx| {
+            let node = &tree.boxes[idx];
+            if !node.props.position.is_out_of_flow() {
+                return false;
+            }
+            tree.taffy.style(node.taffy).is_ok_and(|s| {
+                !s.inset.top.is_auto()
+                    && !s.inset.bottom.is_auto()
+                    && (s.margin.top.is_auto() || s.margin.bottom.is_auto())
+            })
+        });
+        if needs_abs_auto {
+            return false;
+        }
+    }
+    if !tree.compute_subtree(container, new_end, measurer) {
+        return false;
+    }
+    laid.origin
+        .splice(old_start..old_end, std::iter::repeat_n([0.; 2], new_len));
+    laid.size
+        .splice(old_start..old_end, std::iter::repeat_n([0.; 2], new_len));
+    laid.border
+        .splice(old_start..old_end, std::iter::repeat_n([0.; 4], new_len));
+    laid.padding
+        .splice(old_start..old_end, std::iter::repeat_n([0.; 4], new_len));
+    laid.extent
+        .splice(old_start..old_end, std::iter::repeat_n([0.; 2], new_len));
+    for index in container..new_end {
+        write_box_laid(tree, laid, index);
+    }
+    true
 }
 
 /// Puts the floats that follow a run of text before it or after it, as its lines say.
@@ -228,48 +293,67 @@ fn margin_box_width(tree: &BoxTree, laid: &Laid, index: usize) -> f32 {
     laid.size[index][0] + sides
 }
 
+fn read_box_parts(
+    tree: &BoxTree,
+    laid: &Laid,
+    index: usize,
+) -> ([f32; 2], [f32; 2], [f32; 4], [f32; 4], [f32; 2]) {
+    let node = &tree.boxes[index];
+    let Ok(layout) = tree.taffy.layout(node.taffy) else {
+        return ([0.; 2], [0.; 2], [0.; 4], [0.; 4], [0.; 2]);
+    };
+    let at = match (tree.atom_at.get(&(index as u32)).copied(), node.parent()) {
+        // An atomic inline is where its line put it, in the content box of its block, moved
+        // by its `left`/`top` when it is relative (taffy laid it out alone, so it did not).
+        (Some(inside), Some(parent)) => {
+            let [top, _, _, left] = laid.border[parent];
+            let [pad_top, _, _, pad_left] = laid.padding[parent];
+            let from = laid.origin[parent];
+            let moved = offset_of(tree, index);
+            [
+                from[0] + left + pad_left + inside[0] + moved[0],
+                from[1] + top + pad_top + inside[1] + moved[1],
+            ]
+        }
+        _ => {
+            let base = node.parent().map_or([0.; 2], |parent| laid.origin[parent]);
+            [base[0] + layout.location.x, base[1] + layout.location.y]
+        }
+    };
+    let b = layout.border;
+    let p = layout.padding;
+    let lowered = lowering(node.props.centre, layout);
+    (
+        at,
+        [layout.size.width, layout.size.height],
+        [b.top, b.right, b.bottom, b.left],
+        [p.top + lowered, p.right, p.bottom, p.left],
+        scroll_extent(tree, index, layout),
+    )
+}
+
+fn write_box_laid(tree: &BoxTree, laid: &mut Laid, index: usize) {
+    let (origin, size, border, padding, extent) = read_box_parts(tree, laid, index);
+    laid.origin[index] = origin;
+    laid.size[index] = size;
+    laid.border[index] = border;
+    laid.padding[index] = padding;
+    laid.extent[index] = extent;
+}
+
 fn read_into(tree: &BoxTree, laid: &mut Laid) {
     laid.origin.clear();
     laid.size.clear();
     laid.border.clear();
     laid.padding.clear();
     laid.extent.clear();
-    for (index, node) in tree.boxes.iter().enumerate() {
-        let Ok(layout) = tree.taffy.layout(node.taffy) else {
-            laid.origin.push([0.; 2]);
-            laid.size.push([0.; 2]);
-            laid.border.push([0.; 4]);
-            laid.padding.push([0.; 4]);
-            laid.extent.push([0.; 2]);
-            continue;
-        };
-        let at = match (tree.atom_at.get(&(index as u32)).copied(), node.parent()) {
-            // An atomic inline is where its line put it, in the content box of its block, moved
-            // by its `left`/`top` when it is relative (taffy laid it out alone, so it did not).
-            (Some(inside), Some(parent)) => {
-                let [top, _, _, left] = laid.border[parent];
-                let [pad_top, _, _, pad_left] = laid.padding[parent];
-                let from = laid.origin[parent];
-                let moved = offset_of(tree, index);
-                [
-                    from[0] + left + pad_left + inside[0] + moved[0],
-                    from[1] + top + pad_top + inside[1] + moved[1],
-                ]
-            }
-            _ => {
-                let base = node.parent().map_or([0.; 2], |parent| laid.origin[parent]);
-                [base[0] + layout.location.x, base[1] + layout.location.y]
-            }
-        };
-        laid.origin.push(at);
-        laid.size.push([layout.size.width, layout.size.height]);
-        let b = layout.border;
-        laid.border.push([b.top, b.right, b.bottom, b.left]);
-        let p = layout.padding;
-        let lowered = lowering(node.props.centre, layout);
-        laid.padding
-            .push([p.top + lowered, p.right, p.bottom, p.left]);
-        laid.extent.push(scroll_extent(tree, index, layout));
+    for index in 0..tree.boxes.len() {
+        let (origin, size, border, padding, extent) = read_box_parts(tree, laid, index);
+        laid.origin.push(origin);
+        laid.size.push(size);
+        laid.border.push(border);
+        laid.padding.push(padding);
+        laid.extent.push(extent);
     }
 }
 

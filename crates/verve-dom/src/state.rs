@@ -18,6 +18,7 @@ use crate::bind::fonts::Fonts;
 use crate::bind::slot::Slots;
 use crate::css::{AnimationStore, Environment, MediaQuery, Origin, Sheet, Styler};
 use crate::dom::{Dom, NodeId};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::{Rect, Request, StorageBackend};
 use verve::WorldId;
 
@@ -162,11 +163,14 @@ pub struct State {
     /// What the window's `navigator` was given (user agent, language), for a world made later.
     pub navigator: (Option<String>, Option<String>),
     /// Each node's object in each world, held without keeping it alive.
-    pub wrappers: HashMap<(WorldId, NodeId), WeakJsObject>,
+    pub wrappers: FxHashMap<(WorldId, NodeId), WeakJsObject>,
     /// The parent each object was linked to (see `bind::node::relink`).
-    pub links: HashMap<(WorldId, NodeId), NodeId>,
+    pub links: FxHashMap<(WorldId, NodeId), NodeId>,
     /// The classes each world made, by name: constructor and prototype.
-    pub classes: HashMap<(WorldId, &'static str), (JsObject, JsObject)>,
+    pub classes: FxHashMap<(WorldId, &'static str), (JsObject, JsObject)>,
+    /// Weak handles to live static `NodeList` node vectors so lazily wrapped static lists keep
+    /// their detached nodes alive across [`crate::Document::sweep`] until the list is GC'd.
+    pub pinned_lists: Vec<std::rc::Weak<Vec<NodeId>>>,
     /// How many worlds there are: the page's, and the isolated ones made for it.
     pub worlds: WorldId,
     pub sheets: Vec<SheetRecord>,
@@ -387,9 +391,10 @@ impl State {
             universal_access: false,
             worker: false,
             navigator: (None, None),
-            wrappers: HashMap::new(),
-            links: HashMap::new(),
-            classes: HashMap::new(),
+            wrappers: FxHashMap::default(),
+            links: FxHashMap::default(),
+            classes: FxHashMap::default(),
+            pinned_lists: Vec::new(),
             worlds: 1,
             sheets: Vec::new(),
             sheets_key: 1,
@@ -996,11 +1001,33 @@ pub fn try_shared(context: &Context) -> Option<Shared> {
 }
 
 impl State {
+    /// Registers a static `NodeList`'s node buffer so detached nodes it references stay alive
+    /// across sweeps without eagerly creating JS wrappers for every element in the list.
+    pub fn pin_node_list(&mut self, list: std::rc::Weak<Vec<NodeId>>) {
+        if self.pinned_lists.len() >= 64 {
+            self.pinned_lists.retain(|w| w.strong_count() > 0);
+        }
+        self.pinned_lists.push(list);
+    }
+
     /// The detached trees among `roots` that are still wanted: some object of a node in them is
     /// alive, or the arena pins one, or a template keeps them through its content.
     pub fn reachable(&self, roots: &[NodeId]) -> HashSet<NodeId> {
         let mut alive = HashSet::from([self.dom.document]);
-        let in_use = |id: &NodeId| self.dom.is_pinned(*id) || self.has_object(*id);
+        let pinned_by_list: FxHashSet<NodeId> = if self.pinned_lists.is_empty() {
+            FxHashSet::default()
+        } else {
+            let mut set = FxHashSet::default();
+            for weak in &self.pinned_lists {
+                if let Some(ids) = weak.upgrade() {
+                    set.extend(ids.iter().copied());
+                }
+            }
+            set
+        };
+        let in_use = |id: &NodeId| {
+            self.dom.is_pinned(*id) || self.has_object(*id) || pinned_by_list.contains(id)
+        };
         for root in roots {
             if self.dom.shadow_including_tree(*root).iter().any(in_use) {
                 alive.insert(*root);

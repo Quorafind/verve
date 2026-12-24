@@ -162,6 +162,20 @@ fn run_until(text: &str, stops: &[u8]) -> usize {
         .unwrap_or(text.len())
 }
 
+/// Appends `slice` to `dst` with ASCII uppercase letters folded to lowercase, avoiding per-byte
+/// loops in the common all-lowercase case.
+#[inline]
+fn push_ascii_lowercased(dst: &mut String, slice: &str) {
+    if !slice.bytes().any(|b| b.is_ascii_uppercase()) {
+        dst.push_str(slice);
+        return;
+    }
+    dst.reserve(slice.len());
+    for c in slice.chars() {
+        dst.push(c.to_ascii_lowercase());
+    }
+}
+
 /// Which raw text an end tag being read in it goes back to when it turns out not to be one.
 #[derive(Clone, Copy)]
 enum Raw {
@@ -576,7 +590,11 @@ impl Tokenizer {
                 }
                 Some('\0') => self.tag.name.push('\u{fffd}'),
                 None => self.emit_eof(),
-                Some(c) => self.tag.name.push(c.to_ascii_lowercase()),
+                Some(_) => {
+                    let run = run_until(rest, b"\t\n\x0C />\0");
+                    push_ascii_lowercased(&mut self.tag.name, &rest[..run]);
+                    *pos += run - width;
+                }
             },
             State::RcdataLessThan | State::RawtextLessThan => {
                 let (raw, open) = if self.state == State::RcdataLessThan {
@@ -787,7 +805,11 @@ impl Tokenizer {
                 }
                 Some('=') => self.state = State::BeforeAttributeValue,
                 Some('\0') => self.attr_name().push('\u{fffd}'),
-                Some(c) => self.attr_name().push(c.to_ascii_lowercase()),
+                Some(_) => {
+                    let run = run_until(rest, b"\t\n\x0C /=>\0");
+                    push_ascii_lowercased(self.attr_name(), &rest[..run]);
+                    *pos += run - width;
+                }
             },
             State::AfterAttributeName => match c {
                 Some(c) if is_space(c) => {}
@@ -845,7 +867,11 @@ impl Tokenizer {
                 }
                 Some('\0') => self.attr_value().push('\u{fffd}'),
                 None => self.emit_eof(),
-                Some(c) => self.attr_value().push(c),
+                Some(_) => {
+                    let run = run_until(rest, b"\t\n\x0C &>\0");
+                    self.attr_value().push_str(&rest[..run]);
+                    *pos += run - width;
+                }
             },
             State::AfterAttributeValueQuoted => match c {
                 Some(c) if is_space(c) => self.state = State::BeforeAttributeName,

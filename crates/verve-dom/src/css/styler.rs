@@ -166,6 +166,11 @@ pub struct Styler {
     /// parent (`+`/`~`, `:nth-*`, `:has()`, `:dir()`, `:scope`, or `@scope`).
     sibling_buckets: Buckets,
     has_sibling_buckets: bool,
+    /// Subset of `buckets` whose non-subject ancestor chain depends on sibling position or
+    /// combinators (e.g. `.row:nth-child(even) .label` or `.a + .row .label`), disqualifying
+    /// cross-parent cousin style sharing for matching descendants.
+    cousin_buckets: Buckets,
+    has_cousin_buckets: bool,
     scope: ScopeIndex,
     env: Environment,
     /// If every author rule belongs to a single tree, that tree's root: allows skipping per-rule
@@ -529,6 +534,10 @@ impl Styler {
                     self.sibling_buckets.push(key.clone(), entry);
                     self.has_sibling_buckets = true;
                 }
+                if selector.is_cousin_sensitive() && !matches!(key, RuleKey::Root) {
+                    self.cousin_buckets.push(key.clone(), entry);
+                    self.has_cousin_buckets = true;
+                }
                 self.buckets.push(key, entry);
             } else {
                 self.scope.add(tree, entry, reach);
@@ -633,12 +642,27 @@ impl Styler {
         true
     }
 
+    #[inline]
+    pub(super) fn has_sibling_or_cousin_buckets(&self) -> bool {
+        self.has_sibling_buckets || self.has_cousin_buckets
+    }
+
     /// Whether any universal (`any`) sibling-sensitive rule passes the ancestor Bloom filter of
     /// the current parent. Computed once per parent and reused across all its children.
     pub(super) fn any_sibling_sensitive_active(&self, bloom: Option<&Bloom>) -> bool {
         self.has_sibling_buckets
             && self
                 .sibling_buckets
+                .any
+                .iter()
+                .any(|&cand| self.entry_passes_bloom(cand, bloom))
+    }
+
+    /// Whether any universal (`any`) cousin-sensitive rule passes the ancestor Bloom filter.
+    pub(super) fn any_cousin_sensitive_active(&self, bloom: Option<&Bloom>) -> bool {
+        self.has_cousin_buckets
+            && self
+                .cousin_buckets
                 .any
                 .iter()
                 .any(|&cand| self.entry_passes_bloom(cand, bloom))
@@ -653,9 +677,29 @@ impl Styler {
         bloom: Option<&Bloom>,
         any_active: bool,
     ) -> bool {
-        if !self.has_sibling_buckets {
-            return false;
-        }
+        self.has_sibling_buckets
+            && self.may_match_bucket_set(&self.sibling_buckets, node, bloom, any_active)
+    }
+
+    /// Whether any cousin-sensitive rule (an ancestor selector reading sibling state) could
+    /// candidate-match `node` under the current ancestor Bloom filter.
+    pub(super) fn may_match_cousin_sensitive(
+        &self,
+        node: &Node,
+        bloom: Option<&Bloom>,
+        any_active: bool,
+    ) -> bool {
+        self.has_cousin_buckets
+            && self.may_match_bucket_set(&self.cousin_buckets, node, bloom, any_active)
+    }
+
+    fn may_match_bucket_set(
+        &self,
+        buckets: &Buckets,
+        node: &Node,
+        bloom: Option<&Bloom>,
+        any_active: bool,
+    ) -> bool {
         if any_active {
             return true;
         }
@@ -663,34 +707,30 @@ impl Styler {
             list.iter()
                 .any(|&cand| self.entry_passes_bloom(cand, bloom))
         };
-        if !self.sibling_buckets.tags.is_empty()
-            && let Some(list) = node
-                .tag()
-                .and_then(|tag| self.sibling_buckets.tags.get(tag))
+        if !buckets.tags.is_empty()
+            && let Some(list) = node.tag().and_then(|tag| buckets.tags.get(tag))
             && check(list)
         {
             return true;
         }
-        if !self.sibling_buckets.ids.is_empty()
-            && let Some(list) = node
-                .attr("id")
-                .and_then(|id| self.sibling_buckets.ids.get(id))
+        if !buckets.ids.is_empty()
+            && let Some(list) = node.attr("id").and_then(|id| buckets.ids.get(id))
             && check(list)
         {
             return true;
         }
-        if !self.sibling_buckets.classes.is_empty() {
+        if !buckets.classes.is_empty() {
             for class in node.classes() {
-                if let Some(list) = self.sibling_buckets.classes.get(class.as_ref())
+                if let Some(list) = buckets.classes.get(class.as_ref())
                     && check(list)
                 {
                     return true;
                 }
             }
         }
-        if !self.sibling_buckets.attrs.is_empty() {
+        if !buckets.attrs.is_empty() {
             for (name, _) in node.attrs() {
-                if let Some(list) = self.sibling_buckets.attrs.get(name.as_ref())
+                if let Some(list) = buckets.attrs.get(name.as_ref())
                     && check(list)
                 {
                     return true;

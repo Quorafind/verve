@@ -7,7 +7,7 @@
 //! baseline, and a box aligned `top` or `bottom` is put at the line's edge afterwards, making the
 //! line taller if it does not fit.
 
-use std::collections::HashMap;
+use verve_dom::fxhash::FxHashMap;
 
 use super::chunks::Piece;
 use super::ifc::Ifc;
@@ -46,9 +46,9 @@ pub(super) struct Solved {
     /// The baseline's distance from the top of the line.
     pub baseline: f32,
     /// How far below the line's baseline the baseline of each inline element, by index, is.
-    pub spans: HashMap<u32, f32>,
+    pub spans: FxHashMap<u32, f32>,
     /// The same for each atomic inline's baseline, by index.
-    pub atoms: HashMap<u32, f32>,
+    pub atoms: FxHashMap<u32, f32>,
 }
 
 impl Solved {
@@ -162,8 +162,8 @@ struct Solver<'a> {
     basis: f32,
     top: f32,
     bottom: f32,
-    spans: HashMap<u32, Pos>,
-    atoms: HashMap<u32, Pos>,
+    spans: FxHashMap<u32, Pos>,
+    atoms: FxHashMap<u32, Pos>,
     edges: Vec<Edge>,
 }
 
@@ -176,8 +176,8 @@ pub(super) fn solve(ifc: &Ifc, acc: &Acc, basis: f32) -> Solved {
         basis,
         top: -above,
         bottom: below,
-        spans: HashMap::new(),
-        atoms: HashMap::new(),
+        spans: FxHashMap::default(),
+        atoms: FxHashMap::default(),
         edges: Vec::new(),
     };
     for span in &found.spans {
@@ -291,7 +291,7 @@ impl Solver<'_> {
         if need_bottom > self.bottom - self.top {
             self.top = self.bottom - need_bottom;
         }
-        let anchored: HashMap<usize, f32> = self
+        let anchored: FxHashMap<usize, f32> = self
             .edges
             .iter()
             .map(|edge| {

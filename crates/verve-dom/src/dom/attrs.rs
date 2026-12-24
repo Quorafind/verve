@@ -298,11 +298,13 @@ impl Dom {
         };
         node.element_mut().add_class_in_place(token);
         self.mark(id);
-        self.record(Mutation::Attributes {
-            target: id,
-            name: "class".into(),
-            old,
-        });
+        if self.record_mutations {
+            self.record(Mutation::Attributes {
+                target: id,
+                name: "class".into(),
+                old,
+            });
+        }
     }
 
     /// Single-token `classList.remove(token)` fast path avoiding `Vec<String>` cloning.
@@ -321,11 +323,13 @@ impl Dom {
         }
         node.element_mut().remove_class_in_place(token);
         self.mark(id);
-        self.record(Mutation::Attributes {
-            target: id,
-            name: "class".into(),
-            old,
-        });
+        if self.record_mutations {
+            self.record(Mutation::Attributes {
+                target: id,
+                name: "class".into(),
+                old,
+            });
+        }
     }
 
     pub fn add_class(&mut self, id: NodeId, class: &str) {
@@ -371,7 +375,9 @@ impl Dom {
             if node.style_value(property).is_none() {
                 return;
             }
-            node.element_mut().remove_style_prop(property);
+            let data = node.element_mut();
+            data.remove_style_prop(property);
+            data.mark_style_attr_dirty();
         } else {
             if node.style_value(property) == Some(value)
                 && node.has_important(property) == important
@@ -381,20 +387,22 @@ impl Dom {
             // Setting a property that is there takes it from its place to the end, as
             // CSSOM's "set a CSS declaration" does, so the later of two names in one logical
             // group (`margin-left`, `margin-inline-start`) wins.
-            node.element_mut()
-                .set_style_prop(property, value, important);
+            let data = node.element_mut();
+            data.set_style_prop(property, value, important);
+            // Defer serializing `style="..."` until an attribute read while keeping the attribute slot.
+            data.mark_style_attr_dirty();
         }
-        // Defer serializing `style="..."` until an attribute read while keeping the attribute slot.
-        node.element_mut().mark_style_attr_dirty();
         if value.trim().eq_ignore_ascii_case("inherit") {
             self.inline_inherit = true;
         }
         self.mark_style(id);
-        self.record(Mutation::Attributes {
-            target: id,
-            name: "style".into(),
-            old,
-        });
+        if self.record_mutations {
+            self.record(Mutation::Attributes {
+                target: id,
+                name: "style".into(),
+                old,
+            });
+        }
     }
 }
 

@@ -31,6 +31,7 @@ pub(crate) struct ChunkAssembler<'a> {
     cur_node: NodeId,
     cur_phase: u8,
     cur_open: Arc<Vec<Effect>>,
+    cur_skip_safe: bool,
 }
 
 impl<'a> ChunkAssembler<'a> {
@@ -54,7 +55,93 @@ impl<'a> ChunkAssembler<'a> {
             cur_node: root,
             cur_phase: 255,
             cur_open: Arc::default(),
+            cur_skip_safe: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn chunks_len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    pub(crate) fn set_current_skip_safe(&mut self, safe: bool) {
+        self.cur_skip_safe = safe;
+    }
+
+    fn lookup_old(&mut self, id: ChunkId) -> Option<usize> {
+        if self.old.is_empty() {
+            return None;
+        }
+        if self
+            .old
+            .get(self.chunks.len())
+            .is_some_and(|chunk| chunk.id == id)
+        {
+            return Some(self.chunks.len());
+        }
+        let old = self.old;
+        self.known
+            .get_or_insert_with(|| {
+                old.iter()
+                    .enumerate()
+                    .map(|(i, chunk)| (chunk.id, i))
+                    .collect()
+            })
+            .get(&id)
+            .copied()
+    }
+
+    /// Returns whether `before` contains a chunk with `id`.
+    pub(crate) fn has_old_chunk(&mut self, id: ChunkId) -> bool {
+        self.lookup_old(id).is_some()
+    }
+
+    /// If `before` has a `skip_safe` chunk matching `id` and `open`, and a following chunk whose
+    /// `entry` records the exact exit effect stack, returns `(old_idx, exit_entry)`.
+    pub(crate) fn find_reusable_chunk(
+        &mut self,
+        id: ChunkId,
+        open: &[Effect],
+    ) -> Option<(usize, Arc<Vec<Effect>>)> {
+        if !self.old_aligned {
+            return None;
+        }
+        if self.named.get(&(id.node, id.phase)).copied().unwrap_or(0) != id.ordinal {
+            return None;
+        }
+        let idx = self.lookup_old(id)?;
+        let chunk = self.old.get(idx)?;
+        if !chunk.skip_safe || *chunk.entry != open {
+            return None;
+        }
+        let next = self.old.get(idx + 1)?;
+        Some((idx, Arc::clone(&next.entry)))
+    }
+
+    /// Seals any accumulated items prior to this point and appends `old[idx]` verbatim via
+    /// `Arc::clone` without painting or comparing its items.
+    pub(crate) fn emit_reused(&mut self, items: &mut Vec<PaintItem>, idx: usize) {
+        self.seal(items, false);
+        let prev = &self.old[idx];
+        let seg = Arc::clone(&self.old_segs[idx]);
+        let from = self.offset;
+        let to = from + seg.len();
+        self.offset = to;
+        let ordinal = self.named.entry((prev.id.node, prev.id.phase)).or_insert(0);
+        *ordinal += 1;
+        self.reused += 1;
+        self.segments.push(seg);
+        self.chunks.push(Chunk {
+            id: prev.id,
+            revision: prev.revision,
+            range: from..to,
+            bounds: prev.bounds,
+            cullable: prev.cullable,
+            skip_safe: prev.skip_safe,
+            entry: Arc::clone(&prev.entry),
+        });
+        self.cur_skip_safe = false;
     }
 
     /// Seals the items accumulated since the previous mark (if non-empty) and begins a new chunk.
@@ -69,6 +156,7 @@ impl<'a> ChunkAssembler<'a> {
         self.cur_node = next_node;
         self.cur_phase = next_phase;
         self.cur_open = next_open;
+        self.cur_skip_safe = false;
     }
 
     /// Seals the trailing chunk and returns the assembled segmented [`PaintItems`] and chunks.
@@ -104,23 +192,7 @@ impl<'a> ChunkAssembler<'a> {
         };
         *ordinal += 1;
 
-        let found_idx = self
-            .old
-            .get(self.chunks.len())
-            .filter(|chunk| chunk.id == id)
-            .map(|_| self.chunks.len())
-            .or_else(|| {
-                let old = self.old;
-                self.known
-                    .get_or_insert_with(|| {
-                        old.iter()
-                            .enumerate()
-                            .map(|(i, chunk)| (chunk.id, i))
-                            .collect()
-                    })
-                    .get(&id)
-                    .copied()
-            });
+        let found_idx = self.lookup_old(id);
         let matched = found_idx.and_then(|idx| {
             let old_slice = self.before?.chunk_items(idx)?;
             (old_slice == items.as_slice()).then_some(idx)
@@ -157,6 +229,8 @@ impl<'a> ChunkAssembler<'a> {
         if !is_final && items.capacity() > 4096 {
             items.shrink_to_fit();
         }
+        let skip_safe = self.cur_skip_safe;
+        self.cur_skip_safe = false;
         self.segments.push(seg);
         self.chunks.push(Chunk {
             id,
@@ -164,6 +238,7 @@ impl<'a> ChunkAssembler<'a> {
             range: from..to,
             bounds,
             cullable,
+            skip_safe,
             entry: Arc::clone(&self.cur_open),
         });
     }

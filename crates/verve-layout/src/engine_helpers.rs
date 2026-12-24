@@ -101,6 +101,20 @@ pub(crate) fn list_for(
     drawings: &HashMap<usize, Drawing>,
     before: Option<&DisplayList>,
 ) -> (DisplayList, usize, usize) {
+    list_for_with_skip(tree, laid, scrollers, placed, text, drawings, before, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_for_with_skip(
+    tree: &BoxTree,
+    laid: &Laid,
+    scrollers: &Scrollers,
+    placed: &Placed,
+    text: &Text,
+    drawings: &HashMap<usize, Drawing>,
+    before: Option<&DisplayList>,
+    clean_skip: Option<paint::CleanSkip>,
+) -> (DisplayList, usize, usize) {
     let _span = trace::span("layout", "display_list");
     let paint::Painted {
         items,
@@ -109,7 +123,7 @@ pub(crate) fn list_for(
         reused,
         rasters,
         vectors,
-    } = paint::build(tree, laid, placed, text, drawings, before);
+    } = paint::build_with_skip(tree, laid, placed, text, drawings, before, clean_skip);
     let root = tree
         .html
         .filter(|html| placed.is_frame(*html))
@@ -121,7 +135,11 @@ pub(crate) fn list_for(
             .iter()
             .map(|&index| (index, placed.offset_of(index), placed.is_frame(index))),
     );
-    let sticky_scrolls = sticky_scrollers(tree, placed);
+    let sticky_scrolls = if placed.has_static_sticky {
+        sticky_scrollers(tree, placed)
+    } else {
+        Vec::new()
+    };
     let list = DisplayList {
         revision: 0,
         items,
