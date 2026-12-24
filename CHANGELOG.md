@@ -4,6 +4,24 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [browser v0.1.2] — 2026-12-24
+
+Milestone CSS standards compliance, browser architecture, and JIT v2 throughput release.
+
+### CSS Standards & W3C WPT Compliance (`verve-dom`, `verve-layout`, `verve-webview`, `patches/taffy`)
+- **W3C WPT milestone**: Across 17 core CSS specs (3,804 testharness files), passing subtests rose from **52,232/88,589 (59.0%) → 60,038/88,783 (67.6%, +7,806 subtests)** with **1,714 all-pass files (+237)** and **0 crashes/hangs** (`cssom` **92.3%**, `css-color` **97.7%**, `selectors` **87.7%**, `css-sizing` **67.7%**, `css-transitions` **65.3%**, `css-grid` **+2,715**). Pixel-accurate WPT reftests across 5 core suites jumped from **459/816 (56.2%) → 527/816 (64.6%, +68)** (`css-box` 0.0% → 61.9%, `css-cascade` 35.6% → 77.8%, `css-color` 74.5% → 80.7%).
+- **Float, Table, Grid & Box Layout**: Per-line float wrapping around right/left floats and `shape-outside` (`circle()`/`ellipse()`/`polygon()`/`inset()` + `shape-margin`); CSS 2.1 `border-collapse: collapse`, `<col>`/`<colgroup>` widths & backgrounds, `empty-cells: hide`, `table-caption` independent wrapper box, `table-layout: fixed` first-row sizing & equal column distribution, and `display: contents` inside tables; Grid `abspos` descendants (containing-block grid areas + inline static positioning), `repeat()` named lines, `calc()` tracks, and `grid` shorthand; CSS Sizing 3/4 `stretch` / `-webkit-fill-available`, `fit-content(<len-pct>)`, `aspect-ratio: <ratio> auto`, extended layout-time math (`abs`/`sign`/`round`/`mod`/`rem`/`hypot`), and CSS Box 4 `margin-trim`.
+- **CSSOM, Cascade & Queries**: Post-layout CSSOM resolved values (`width`/`height`, `margin-*`/`padding-*`, `relative`/`absolute`/`fixed`/`sticky` insets against scroll containers, `transform: matrix(...)`, `transform-origin`, `grid-template-columns/rows`, and `::before`/`::after` pseudo-elements), CSS Display 3 §2.7 blockification, stylesheet parse-time color/grammar validation, `all` shorthand, canonical `url("...")` / `grid-template-areas` serialization, implicit `@scope`, `@container style(--*)` Style Queries, and layout-driven `@container` size feedback.
+- **Typography, Multi-column, Painting & Web Animations**: `column-span: all` & `column-rule`, `text-wrap: nowrap|balance|pretty`, `::first-line`, unprefixed `line-clamp`, `white-space-collapse`, `text-indent: hanging|each-line`, `tab-size`, `border-image-width`/`outset`/`repeat`, software-screenshot wavy text decorations, `@property` typed interpolation, synchronous `getAnimations()`, standard `AnimationEffect` / `KeyframeEffect` API, WebIDL `AnimationEvent`/`TransitionEvent` coercion, overshooting easing extrapolation, and canonical shadow/3D-transform interpolation.
+
+### Browser Performance & Rendering (`verve-dom`, `verve-layout`, `verve-page`, `verve-webview`, `verve-browser`)
+- **Four optimization pillars & Phase 2**: HTML string interning, cousin style sharing, O(subtree) incremental layout, lazy `NodeList`, faster selector/restyle hot paths, reduced layout/paint allocations, and preload improvements.
+
+### JS Engine & Runtime Throughput — Rounds 4–7 (`boa_engine`, `boa_jit`, `verve`)
+- **JIT v2 & Immix GC**: OSR (On-Stack Replacement), polymorphic SFI inlining, Immix young pool, `for..of` native trampoline, inline `String.slice` / `indexOf` / `includes`, TLAB array growth, small-dict fast lookup, and fast-mode `Buffer.prototype` / `Buffer.length` (286.9× faster), `FastAsciiUrl`, and fast `EventEmitter.emit` / `PassThrough` streams.
+
+---
+
 ## [electron v39.2.0-verve.3 / browser v0.1.1] — 2026-12-10
 
 Major browser and Electron performance, networking, rendering, and engine stability release.
