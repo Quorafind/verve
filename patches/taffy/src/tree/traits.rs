@@ -281,6 +281,10 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: DetailedGridInfo) {
         debug_log!("LayoutGridContainer::set_detailed_grid_info called");
     }
+
+    /// Stores the resolved track sizes `(columns, rows)` computed by CSS Grid layout in logical
+    /// track order (excluding gutters).
+    fn set_grid_track_sizes(&mut self, _node_id: NodeId, _columns: Vec<f32>, _rows: Vec<f32>) {}
 }
 
 #[cfg(feature = "block_layout")]

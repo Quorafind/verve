@@ -35,6 +35,7 @@ pub(crate) struct BorderImageSpec<'a> {
     pub paint: &'a Paint,
     pub slice: [f32; 4],
     pub fill_center: bool,
+    pub repeat: [verve_layout::BorderImageRepeat; 2],
 }
 
 /// Geometry and style of a drop shadow.
@@ -629,6 +630,7 @@ pub(crate) fn bake_border_image(
         paint,
         slice,
         fill_center,
+        repeat,
     } = spec;
     let (x, y, width, height) = device_rect(bounds, scale)?;
     let cmd = [Command {
@@ -639,6 +641,7 @@ pub(crate) fn bake_border_image(
             paint: paint.clone(),
             slice,
             fill_center,
+            repeat,
         },
     }];
     let mut painter = Painter::over(Pixmap::new(width, height)?, list, images, videos);

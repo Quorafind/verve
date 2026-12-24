@@ -200,9 +200,10 @@ fn one(
     (line, end)
 }
 
-/// Where content starts on the line: the indent on the first.
+/// Where content starts on the line: honors `text-indent` including `hanging` and `each-line`.
 fn start_of(ifc: &Ifc, acc: &Acc, width: f32) -> f32 {
-    if acc.first {
+    let is_first = acc.first || (ifc.root.indent_each_line && acc.after_forced);
+    if is_first ^ ifc.root.indent_hanging {
         ifc.root.indent.resolve(width)
     } else {
         0.

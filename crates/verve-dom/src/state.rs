@@ -661,7 +661,7 @@ impl State {
         self.sheets = kept;
         for (id, text) in found {
             let tree = self.dom.root_of(*id);
-            let sheet = match old_elements.remove(id) {
+            let mut sheet = match old_elements.remove(id) {
                 Some(prev) if prev.sheet.source() == text.as_str() => prev.sheet,
                 Some(prev) => {
                     replaced_elements.insert(*id, prev.sheet);
@@ -669,6 +669,7 @@ impl State {
                 }
                 None => Sheet::parse(text),
             };
+            sheet.set_scope_root(self.dom.parent(*id));
             self.sheets.push(SheetRecord {
                 owner: SheetOwner::Element(*id),
                 sheet,
@@ -691,11 +692,11 @@ impl State {
     }
 
     /// Ordered identity of every sheet that contributes rules, layers or keyframes.
-    fn effective_sheets(&self) -> Vec<(SheetOwner, u64, NodeId)> {
+    fn effective_sheets(&self) -> Vec<(SheetOwner, u64, NodeId, Option<NodeId>)> {
         self.sheets
             .iter()
             .filter(|r| r.sheet.has_effect())
-            .map(|r| (r.owner.clone(), r.sheet.id(), r.tree))
+            .map(|r| (r.owner.clone(), r.sheet.id(), r.tree, r.sheet.scope_root()))
             .collect()
     }
 
@@ -704,8 +705,8 @@ impl State {
     /// entire document cascade.
     fn try_targeted_style_invalidation(
         &mut self,
-        before: &[(SheetOwner, u64, NodeId)],
-        after: &[(SheetOwner, u64, NodeId)],
+        before: &[(SheetOwner, u64, NodeId, Option<NodeId>)],
+        after: &[(SheetOwner, u64, NodeId, Option<NodeId>)],
         replaced: &HashMap<NodeId, Sheet>,
     ) -> bool {
         if before.len() != after.len() {
@@ -713,8 +714,10 @@ impl State {
         }
         let mut targets = crate::css::SheetTargets::default();
         let mut saw_diff = false;
-        for ((b_owner, b_id, b_tree), (a_owner, a_id, a_tree)) in before.iter().zip(after.iter()) {
-            if b_owner != a_owner || b_tree != a_tree {
+        for ((b_owner, b_id, b_tree, b_scope), (a_owner, a_id, a_tree, a_scope)) in
+            before.iter().zip(after.iter())
+        {
+            if b_owner != a_owner || b_tree != a_tree || b_scope != a_scope {
                 return false;
             }
             if b_id == a_id {

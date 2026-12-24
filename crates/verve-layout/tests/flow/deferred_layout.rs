@@ -372,6 +372,7 @@ fn install_deferred_providers(document: &Document, engine: &Rc<RefCell<LayoutEng
             BoxQuery::Fragments(n) => BoxAnswer::Fragments(eng.inline_fragments(n)),
             BoxQuery::ScrollExtent(n) => BoxAnswer::Extent(eng.scroll_extent(n)),
             BoxQuery::Content(n) => BoxAnswer::Rect(eng.content_rect(n)),
+            BoxQuery::ResolvedStyle(n) => BoxAnswer::ResolvedStyle(eng.resolved_layout(n)),
         }
     })));
     let hit = Rc::clone(engine);

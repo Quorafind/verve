@@ -2,8 +2,10 @@
 
 use taffy::style_helpers::{TaffyAuto, length, percent, zero};
 use taffy::{AlignItems, Dimension, FlexDirection, Size};
+use verve_dom::css::color_with;
 use verve_dom::{NodeId, Snapshot};
 
+use crate::display_list::{BorderLine, Rgba};
 use crate::props::{Display, Follow};
 use crate::value::{Dim, Units, call_arguments, length_percent, pixels, split_outside, words};
 
@@ -13,6 +15,9 @@ pub(crate) struct MultiCol {
     pub count: Option<u16>,
     pub width: Option<f32>,
     pub gap: f32,
+    pub rule_width: f32,
+    pub rule_style: BorderLine,
+    pub rule_color: Rgba,
 }
 
 /// Target edge referenced inside CSS `anchor([--name] <side> [, <fallback>])`.
@@ -49,6 +54,7 @@ pub(crate) fn read_multicol<'a>(
     text: impl Fn(&str) -> Option<&'a str>,
     units: &Units,
     display: Display,
+    current_color: Rgba,
 ) -> Option<MultiCol> {
     if !matches!(
         display,
@@ -70,7 +76,38 @@ pub(crate) fn read_multicol<'a>(
         None | Some("" | "normal") => units.font_size,
         Some(raw) => pixels(raw, units).unwrap_or(0.).max(0.),
     };
-    Some(MultiCol { count, width, gap })
+    let rule_style = match text("column-rule-style").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref s) if s == "solid" => BorderLine::Solid,
+        Some(ref s) if s == "dashed" => BorderLine::Dashed,
+        Some(ref s) if s == "dotted" => BorderLine::Dotted,
+        Some(ref s) if s == "double" => BorderLine::Double,
+        Some(ref s) if s == "groove" => BorderLine::Groove,
+        Some(ref s) if s == "ridge" => BorderLine::Ridge,
+        Some(ref s) if s == "inset" => BorderLine::Inset,
+        Some(ref s) if s == "outset" => BorderLine::Outset,
+        _ => BorderLine::None,
+    };
+    let rule_width = if rule_style == BorderLine::None {
+        0.
+    } else {
+        match text("column-rule-width").map(str::trim) {
+            None | Some("" | "medium") => 3.,
+            Some("thin") => 1.,
+            Some("thick") => 5.,
+            Some(raw) => pixels(raw, units).unwrap_or(3.).max(0.),
+        }
+    };
+    let rule_color = text("column-rule-color")
+        .and_then(|raw| color_with(raw, current_color))
+        .unwrap_or(current_color);
+    Some(MultiCol {
+        count,
+        width,
+        gap,
+        rule_width,
+        rule_style,
+        rule_color,
+    })
 }
 
 pub(crate) fn apply_flow_modes<'a>(

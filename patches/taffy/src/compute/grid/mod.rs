@@ -19,10 +19,10 @@ use placement::place_grid_items;
 use track_sizing::{
     determine_if_item_crosses_flexible_or_intrinsic_tracks, resolve_item_track_indexes, track_sizing_algorithm,
 };
-use types::{CellOccupancyMatrix, GridTrack, NamedLineResolver, TrackCounts};
+use types::{CellOccupancyMatrix, GridTrack, GridTrackKind, NamedLineResolver, TrackCounts};
 
 #[cfg(feature = "detailed_layout_info")]
-use types::{GridItem, GridTrackKind};
+use types::GridItem;
 
 pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine, MAX_GRID_TRACKS, MAX_OZ_LINE, MIN_OZ_LINE};
 
@@ -747,6 +747,42 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             order += 1;
         }
     });
+
+    // Record resolved track sizes in logical order (excluding gutters) for CSSOM resolved values.
+    // CSS Grid 1 §7.2.3.2: when no explicit tracks exist (`explicit == 0`), the resolved value
+    // of `grid-template-columns` / `grid-template-rows` is `none` (represented as an empty vec).
+    {
+        let col_sizes: Vec<f32> = if final_col_counts.explicit == 0 {
+            Vec::new()
+        } else {
+            let mut cols: Vec<f32> = columns
+                .iter()
+                .filter(|track| track.kind == GridTrackKind::Track)
+                .map(|track| track.base_size)
+                .collect();
+            if direction.is_rtl() {
+                if final_col_counts.explicit <= 1 {
+                    cols.reverse();
+                } else {
+                    let start = final_col_counts.negative_implicit as usize;
+                    let end = (start + final_col_counts.explicit as usize).min(cols.len());
+                    if start < end {
+                        cols[start..end].reverse();
+                    }
+                }
+            }
+            cols
+        };
+        let row_sizes: Vec<f32> = if final_row_counts.explicit == 0 {
+            Vec::new()
+        } else {
+            rows.iter()
+                .filter(|track| track.kind == GridTrackKind::Track)
+                .map(|track| track.base_size)
+                .collect()
+        };
+        tree.set_grid_track_sizes(node, col_sizes, row_sizes);
+    }
 
     // Set detailed grid information
     #[cfg(feature = "detailed_layout_info")]

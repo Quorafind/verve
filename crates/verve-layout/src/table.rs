@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use taffy::style_helpers::{auto, length, max_content, min_content, minmax, percent};
+use taffy::style_helpers::{auto, fr, length, max_content, min_content, minmax, percent};
 use taffy::{GridTemplateComponent, LengthPercentage};
 use verve_dom::css::color_with;
 use verve_dom::{NodeId, Snapshot};
@@ -174,17 +174,17 @@ pub(crate) fn collect_table_nodes(
             }
             Display::TableRow => {
                 flush_orphans(&mut orphan_cells, parts);
-                let cells = snapshot
-                    .dom
-                    .flat_children(child)
-                    .into_iter()
-                    .filter(|cell| display_of(snapshot, *cell) == Display::TableCell)
-                    .collect();
+                let mut cells = Vec::new();
+                collect_row_cells(snapshot, &snapshot.dom.flat_children(child), &mut cells);
                 parts.bucket(section).push(TableRowEntry {
                     group,
                     row: Some(child),
                     cells,
                 });
+            }
+            Display::Contents => {
+                let kids = snapshot.dom.flat_children(child);
+                collect_table_nodes(snapshot, &kids, section, group, units, parts);
             }
             Display::TableCell => orphan_cells.push(child),
             Display::TableCaption => {
@@ -246,11 +246,13 @@ pub(crate) fn collect_table_nodes(
 }
 
 /// Builds Taffy column track components for a table, honoring explicit `<col>` / `<colgroup>`
-/// widths before falling back to cell-driven sizing.
+/// widths and (under `table-layout: fixed`, CSS 2.1 §17.5.2.1) first-row cell widths with equal
+/// distribution of remaining space across unsized columns.
 pub(crate) fn column_tracks(
     columns: u16,
     sized_cols: &[bool],
     cols: &[ColSpec],
+    first_row_widths: &[Option<Dim>],
     fixed_layout: bool,
 ) -> Vec<GridTemplateComponent<String>> {
     let col_count = usize::from(columns.max(1));
@@ -258,10 +260,16 @@ pub(crate) fn column_tracks(
     let any_unsized = sized_cols.iter().take(col_count).any(|&s| !s);
     (0..col_count)
         .map(|col| {
-            let track = match cols.get(col).and_then(|c| c.width) {
+            let explicit = cols.get(col).and_then(|c| c.width).or_else(|| {
+                fixed_layout
+                    .then(|| first_row_widths.get(col).copied().flatten())
+                    .flatten()
+            });
+            let track = match explicit {
                 Some(Dim::Px(px)) if fixed_layout => length(px),
                 Some(Dim::Px(px)) => minmax(length(px), length(px)),
                 Some(Dim::Percent(share)) => percent(share),
+                _ if fixed_layout => minmax(length(0.), fr(1.)),
                 _ if any_sized && any_unsized && sized_cols.get(col).copied().unwrap_or(false) => {
                     minmax(min_content(), max_content())
                 }
@@ -270,6 +278,121 @@ pub(crate) fn column_tracks(
             GridTemplateComponent::Single(track)
         })
         .collect()
+}
+
+/// Extracts per-column explicit outer widths from the first data row of a `table-layout: fixed`
+/// table (CSS 2.1 §17.5.2.1), adding horizontal padding/borders for `content-box` cells and
+/// dividing spanned cell widths equally across their spanned columns.
+pub(crate) fn first_row_column_widths(
+    snapshot: &Snapshot,
+    first_row_cells: &[NodeId],
+    columns: u16,
+    units: &Units,
+    span_of: impl Fn(NodeId, &str) -> u16,
+) -> Vec<Option<Dim>> {
+    let col_count = usize::from(columns.max(1));
+    let mut widths = vec![None; col_count];
+    let mut col = 0usize;
+    for &cell in first_row_cells {
+        let span = usize::from(span_of(cell, "colspan").max(1));
+        let cell_fs = snapshot
+            .style(cell, "font-size")
+            .and_then(|v| pixels(v, units))
+            .unwrap_or(units.font_size);
+        let cell_units = Units::new(cell_fs, units.root_font_size, snapshot.viewport);
+        if let Some(dim) = col_width_of(snapshot, cell, &cell_units) {
+            let per_col = match dim {
+                Dim::Px(px) => {
+                    let outer = if snapshot
+                        .style(cell, "box-sizing")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"))
+                    {
+                        px
+                    } else {
+                        let pad_l = snapshot
+                            .style(cell, "padding-left")
+                            .and_then(|v| pixels(v, &cell_units))
+                            .unwrap_or(0.);
+                        let pad_r = snapshot
+                            .style(cell, "padding-right")
+                            .and_then(|v| pixels(v, &cell_units))
+                            .unwrap_or(0.);
+                        let border = read_node_border(snapshot, cell, &cell_units);
+                        px + pad_l + pad_r + border.widths[1] + border.widths[3]
+                    };
+                    Dim::Px(outer / span as f32)
+                }
+                Dim::Percent(share) => Dim::Percent(share / span as f32),
+                Dim::Auto => Dim::Auto,
+            };
+            if !matches!(per_col, Dim::Auto) {
+                for slot in widths.iter_mut().skip(col).take(span) {
+                    if slot.is_none() {
+                        *slot = Some(per_col);
+                    }
+                }
+            }
+        }
+        col += span;
+    }
+    widths
+}
+
+fn collect_row_cells(snapshot: &Snapshot, nodes: &[NodeId], out: &mut Vec<NodeId>) {
+    for &node in nodes {
+        match display_of(snapshot, node) {
+            Display::TableCell => out.push(node),
+            Display::Contents => {
+                let kids = snapshot.dom.flat_children(node);
+                collect_row_cells(snapshot, &kids, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Splits a table's [`BoxProps`] into an outer CSS 2.1 §17.4 table wrapper box (carrying margin,
+/// float/clear, positioning, and vertical flex layout) and an inner table grid box (carrying
+/// border, background, padding, and table sizing).
+pub(crate) fn split_table_wrapper_props(table_props: &mut Rc<BoxProps>) -> Rc<BoxProps> {
+    let mut inner = (**table_props).clone();
+    let outer = Rc::make_mut(table_props);
+
+    // Inner box owns the table grid, visual border/background/padding, and explicit sizing,
+    // while living statically in normal flow inside the wrapper with zero outer margins.
+    inner.float = false;
+    inner.position = crate::props::Position::Static;
+    inner.z_index = None;
+    inner.order = 0;
+    {
+        let s = inner.style_mut();
+        s.display = taffy::Display::Grid;
+        s.item_is_table = true;
+        s.float = taffy::Float::None;
+        s.clear = taffy::Clear::None;
+        s.position = taffy::Position::Relative;
+        s.inset = taffy::Rect::auto();
+        s.margin = taffy::Rect::zero();
+    }
+
+    // Outer wrapper carries margin, float, clear, position, inset, z-index, and stacks captions
+    // above/below the inner table box without painting the table's border/background around them.
+    outer.paint = crate::paint_style::Paint::none();
+    {
+        let s = outer.style_mut();
+        s.display = taffy::Display::Flex;
+        s.flex_direction = taffy::FlexDirection::Column;
+        s.align_items = Some(taffy::AlignItems::STRETCH);
+        s.item_is_table = false;
+        s.padding = taffy::Rect::zero();
+        s.border = taffy::Rect::zero();
+        s.gap = taffy::Size::zero();
+        s.size.height = auto();
+        s.min_size.height = auto();
+        s.max_size.height = auto();
+    }
+
+    Rc::new(inner)
 }
 
 fn node_bg(snapshot: &Snapshot, node: NodeId) -> Rgba {
@@ -583,7 +706,8 @@ pub(crate) fn finalize_table(
     }
 }
 
-/// Reads the `border-spacing` column/row gap and table padding (`0` gap when collapsed).
+/// Reads the `border-spacing` column/row gap and table padding (`0` gap when collapsed),
+/// resolving `em` units against the table's own `font-size`.
 pub(crate) fn table_spacing_and_padding(
     snapshot: &Snapshot,
     table: Option<NodeId>,
@@ -592,7 +716,12 @@ pub(crate) fn table_spacing_and_padding(
     let Some(node) = table else {
         return (0., 0., Some([0.; 4]));
     };
-    let units = Units::new(16., root_font_size, snapshot.viewport);
+    let base_units = Units::new(16., root_font_size, snapshot.viewport);
+    let font_size = snapshot
+        .style(node, "font-size")
+        .and_then(|v| pixels(v, &base_units))
+        .unwrap_or(16.);
+    let units = Units::new(font_size, root_font_size, snapshot.viewport);
     let spacing = if snapshot
         .style(node, "border-collapse")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("collapse"))

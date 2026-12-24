@@ -130,6 +130,20 @@ impl Keyframes {
     /// takes the base value there — or its initial value, when the element has none — as CSS
     /// says. Between two frames the first one's easing moves it, `interval` when it has none.
     pub(crate) fn style_at(&self, base: &Style, t: f32, interval: &Easing) -> Style {
+        static EMPTY: std::sync::OnceLock<crate::fxhash::FxHashMap<String, String>> =
+            std::sync::OnceLock::new();
+        self.style_at_with_registered(base, t, interval, EMPTY.get_or_init(Default::default))
+    }
+
+    /// Like [`Keyframes::style_at`], additionally performing typed interpolation for `@property`
+    /// registered custom properties according to their declared `syntax`.
+    pub(crate) fn style_at_with_registered(
+        &self,
+        base: &Style,
+        t: f32,
+        interval: &Easing,
+        registered: &crate::fxhash::FxHashMap<String, String>,
+    ) -> Style {
         let mut properties: Vec<&str> = Vec::new();
         for declaration in self.frames.iter().flat_map(|f| &f.declarations) {
             if !properties.contains(&declaration.name.as_str()) {
@@ -156,7 +170,11 @@ impl Keyframes {
                     stops.push((1., under, interval));
                 }
             }
-            out.insert(property.to_owned(), sample(property, &stops, t));
+            let syntax = property
+                .starts_with("--")
+                .then(|| registered.get(property).map(String::as_str))
+                .flatten();
+            out.insert(property.to_owned(), sample(property, syntax, &stops, t));
         }
         out
     }
@@ -282,7 +300,51 @@ fn offset(text: &str) -> Option<f32> {
     }
 }
 
-fn sample(property: &str, stops: &[(f32, &str, &Easing)], t: f32) -> String {
+/// Typed interpolation for `@property`-registered custom properties (`<color>`, `<length>`,
+/// `<percentage>`, `<length-percentage>`, `<number>`, `<integer>`, `<angle>`).
+pub(super) fn interpolate_registered_custom(syntax: &str, from: &str, to: &str, t: f32) -> String {
+    let syn = syntax.trim().trim_matches(['"', '\'']).trim();
+    match syn {
+        "<color>" => interpolate_property("color", from, to, t),
+        "<length>" | "<percentage>" | "<length-percentage>" => {
+            interpolate_property("width", from, to, t)
+        }
+        "<number>" => interpolate_property("opacity", from, to, t),
+        "<integer>" => interpolate_property("z-index", from, to, t),
+        "<angle>" => interpolate_angle(from, to, t)
+            .unwrap_or_else(|| if t < 0.5 { from } else { to }.to_owned()),
+        _ => if t < 0.5 { from } else { to }.to_owned(),
+    }
+}
+
+fn parse_angle_deg(text: &str) -> Option<f32> {
+    let s = text.trim();
+    if let Some(v) = s.strip_suffix("deg") {
+        v.trim().parse::<f32>().ok()
+    } else if let Some(v) = s.strip_suffix("rad") {
+        v.trim().parse::<f32>().ok().map(f32::to_degrees)
+    } else if let Some(v) = s.strip_suffix("grad") {
+        v.trim().parse::<f32>().ok().map(|g| g * 0.9)
+    } else if let Some(v) = s.strip_suffix("turn") {
+        v.trim().parse::<f32>().ok().map(|n| n * 360.)
+    } else {
+        None
+    }
+}
+
+fn interpolate_angle(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = parse_angle_deg(from)?;
+    let b = parse_angle_deg(to)?;
+    let v = a + (b - a) * t;
+    let rounded = (v * 1000.).round() / 1000.;
+    if (rounded - rounded.round()).abs() < 1e-4 {
+        Some(format!("{}deg", rounded.round() as i64))
+    } else {
+        Some(format!("{rounded}deg"))
+    }
+}
+
+fn sample(property: &str, syntax: Option<&str>, stops: &[(f32, &str, &Easing)], t: f32) -> String {
     if t <= 0. {
         return stops[0].1.to_owned();
     }
@@ -295,8 +357,10 @@ fn sample(property: &str, stops: &[(f32, &str, &Easing)], t: f32) -> String {
             } else {
                 easing.at((t - from_offset) / span)
             };
-            // A custom property is a stream of tokens, which switches at the half.
             if property.starts_with("--") {
+                if let Some(syn) = syntax {
+                    return interpolate_registered_custom(syn, from, to, along);
+                }
                 return if along < 0.5 { from } else { to }.to_owned();
             }
             return interpolate_property(property, from, to, along);

@@ -156,6 +156,9 @@ impl BoxNode {
             || self.follows_ghost != [false; 2]
             || self.props.position.is_out_of_flow()
             || self.props.intrinsic_width.is_some()
+            || self.props.intrinsic_limits().is_some()
+            || self.props.display == Display::TableCaption
+            || self.props.margin_trim != 0
             || self.props.has_calcs()
             || self.props.anchor().is_some()
             || self.props.subgrid != [false; 2]
@@ -309,7 +312,11 @@ impl TreeFeatures {
         if props.padding_percent != [None; 2] {
             self.insert(Self::PERCENT_PADDING);
         }
-        if props.intrinsic_width.is_some() {
+        if props.intrinsic_width.is_some()
+            || props.intrinsic_limits().is_some()
+            || props.display == Display::TableCaption
+            || props.margin_trim != 0
+        {
             self.insert(Self::INTRINSIC_WIDTH);
         }
         if props.intrinsic_height {
@@ -789,25 +796,56 @@ impl Builder<'_> {
             .filter(|(_, _, cells, height)| !cells.is_empty() || height.is_some())
             .collect();
 
-        let top_n = u16::try_from(parts.top_captions.len()).unwrap_or(0);
-        let bottom_n = u16::try_from(parts.bottom_captions.len()).unwrap_or(0);
-        let (placed, raw_columns) = self.place_cells(&kept, top_n);
+        let has_captions = !parts.top_captions.is_empty() || !parts.bottom_captions.is_empty();
+        let (table_box_index, mut grid_children_storage);
+        let grid_out: &mut Vec<usize> = if has_captions {
+            let inner_props = crate::table::split_table_wrapper_props(&mut self.boxes[index].props);
+            let inner_idx = self.boxes.len();
+            self.boxes.push(BoxNode::new(
+                table.unwrap_or(self.boxes[index].node),
+                inner_props,
+                Some(index),
+                Some(index),
+                [false; 2],
+                true,
+                None,
+            ));
+            self.box_children.push(Vec::new());
+            table_box_index = inner_idx;
+            grid_children_storage = Vec::new();
+            &mut grid_children_storage
+        } else {
+            table_box_index = index;
+            grid_children_storage = Vec::new();
+            out
+        };
+
+        let (placed, raw_columns) = self.place_cells(&kept, 0);
         let columns = raw_columns.max(u16::try_from(parts.cols.len()).unwrap_or(0));
         let sized_cols = self.sized_table_columns(&placed, columns);
         let row_mins: Vec<Option<f32>> = kept.iter().map(|(_, _, _, h)| *h).collect();
+        let first_row_widths = kept
+            .first()
+            .map(|(_, _, cells, _)| {
+                crate::table::first_row_column_widths(
+                    self.snapshot,
+                    cells,
+                    columns,
+                    &units,
+                    |cell, attr| self.span_of(cell, attr),
+                )
+            })
+            .unwrap_or_default();
         self.style_table(
             table,
-            index,
+            table_box_index,
             columns,
             &sized_cols,
             &parts.cols,
-            (top_n, bottom_n),
+            &first_row_widths,
             &row_mins,
         );
 
-        for (i, caption) in parts.top_captions.into_iter().enumerate() {
-            self.visit_caption(caption, index, i as u16 + 1, columns, out);
-        }
         let fill_width = table.is_some_and(|node| {
             self.snapshot
                 .style(node, "width")
@@ -816,15 +854,15 @@ impl Builder<'_> {
         });
         let mut placed_boxes = Vec::with_capacity(placed.len());
         for (cell, slot, tr, group) in placed {
-            let before_len = out.len();
+            let before_len = grid_out.len();
             self.cell = Some(Cell { fill_width, ..slot });
-            self.visit(cell, Some(index), None, out);
+            self.visit(cell, Some(table_box_index), None, grid_out);
             self.cell = None;
-            if let Some(&box_index) = out.get(before_len) {
+            if let Some(&box_index) = grid_out.get(before_len) {
                 placed_boxes.push(crate::table::PlacedCellBox {
                     box_index,
                     node: cell,
-                    row: slot.row.saturating_sub(top_n + 1),
+                    row: slot.row.saturating_sub(1),
                     col: slot.column.saturating_sub(1),
                     row_span: slot.row_span,
                     col_span: slot.column_span,
@@ -837,7 +875,7 @@ impl Builder<'_> {
         crate::table::finalize_table(
             self.snapshot,
             table,
-            index,
+            table_box_index,
             body_rows,
             columns,
             &parts.cols,
@@ -845,34 +883,37 @@ impl Builder<'_> {
             &units,
             &mut self.boxes,
         );
-        for (i, caption) in parts.bottom_captions.into_iter().enumerate() {
-            self.visit_caption(
-                caption,
-                index,
-                top_n + body_rows + i as u16 + 1,
-                columns,
-                out,
-            );
+
+        if has_captions {
+            for caption in parts.top_captions {
+                self.visit_caption_in_wrapper(caption, index, out);
+            }
+            self.box_children[table_box_index] = grid_children_storage;
+            out.push(table_box_index);
+            for caption in parts.bottom_captions {
+                self.visit_caption_in_wrapper(caption, index, out);
+            }
         }
     }
 
-    fn visit_caption(
+    fn visit_caption_in_wrapper(
         &mut self,
         caption: NodeId,
-        table_index: usize,
-        row: u16,
-        columns: u16,
+        wrapper_index: usize,
         out: &mut Vec<usize>,
     ) {
-        self.cell = Some(Cell {
-            row,
-            column: 1,
-            row_span: 1,
-            column_span: columns.max(1),
-            fill_width: false,
-        });
-        self.visit(caption, Some(table_index), None, out);
-        self.cell = None;
+        let before = out.len();
+        self.visit(caption, Some(wrapper_index), None, out);
+        if let Some(&cap_idx) = out.get(before) {
+            let props = Rc::make_mut(&mut self.boxes[cap_idx].props);
+            let style = props.style_mut();
+            if style.size.width.is_auto() {
+                // Start at 0px on pass 1 so long caption text never widens shrink-to-fit tables;
+                // `sizing::fit_table_captions` expands it to match the inner table box on pass 2.
+                style.size.width = taffy::style_helpers::length(0.);
+                style.min_size.width = taffy::style_helpers::length(0.);
+            }
+        }
     }
 
     /// Which 1-based table columns have at least one single-column cell with an explicit width.
@@ -948,7 +989,7 @@ impl Builder<'_> {
         columns: u16,
         sized_cols: &[bool],
         cols: &[crate::table::ColSpec],
-        (top_captions, bottom_captions): (u16, u16),
+        first_row_widths: &[Option<crate::value::Dim>],
         row_mins: &[Option<f32>],
     ) {
         let (column_gap, row_gap, padding) =
@@ -966,15 +1007,9 @@ impl Builder<'_> {
             };
         }
         style.grid_template_columns =
-            crate::table::column_tracks(columns, sized_cols, cols, fixed_layout);
+            crate::table::column_tracks(columns, sized_cols, cols, first_row_widths, fixed_layout);
         if row_mins.iter().any(Option::is_some) {
-            let cap_total = usize::from(top_captions) + usize::from(bottom_captions);
-            let mut rows = Vec::with_capacity(row_mins.len() + cap_total);
-            for _ in 0..top_captions {
-                rows.push(taffy::GridTemplateComponent::Single(
-                    taffy::style_helpers::auto(),
-                ));
-            }
+            let mut rows = Vec::with_capacity(row_mins.len());
             for min_h in row_mins {
                 let track = match min_h {
                     Some(h) => taffy::style_helpers::minmax(
@@ -984,11 +1019,6 @@ impl Builder<'_> {
                     None => taffy::style_helpers::auto(),
                 };
                 rows.push(taffy::GridTemplateComponent::Single(track));
-            }
-            for _ in 0..bottom_captions {
-                rows.push(taffy::GridTemplateComponent::Single(
-                    taffy::style_helpers::auto(),
-                ));
             }
             style.grid_template_rows = rows;
         }

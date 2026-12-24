@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use verve_dom::{Align, NodeId, OffsetBox, Rect, ScrollRequest};
+use verve_dom::{Align, NodeId, OffsetBox, Rect, ResolvedLayout, ScrollRequest};
 
 use crate::edit;
 use crate::engine::{LayoutEngine, State};
@@ -73,6 +73,208 @@ impl LayoutEngine {
         let state = self.state.as_ref()?;
         let index = state.tree.box_of(node)?;
         Some(crate::svg::content_box(rect, &state.laid, index))
+    }
+
+    /// Content-box `[width, height]` of every element establishing a CSS size container
+    /// (`container-type: inline-size | size`), for feeding real layout widths back into `@container`.
+    pub fn size_container_rects(&self) -> Vec<(NodeId, [f32; 2])> {
+        let Some(state) = self.state.as_ref() else {
+            return Vec::new();
+        };
+        if !state.snapshot.styles.has_containers() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (index, b) in state.tree.boxes.iter().enumerate() {
+            let is_container = state
+                .snapshot
+                .style(b.node, "container-type")
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "inline-size" | "size"
+                    )
+                });
+            if is_container {
+                let border = state.laid.border[index];
+                let padding = state.laid.padding[index];
+                let size = state.laid.size[index];
+                let cw = (size[0] - border[3] - border[1] - padding[3] - padding[1]).max(0.);
+                let ch = (size[1] - border[0] - border[2] - padding[0] - padding[2]).max(0.);
+                out.push((b.node, [cw, ch]));
+            }
+        }
+        out
+    }
+
+    /// Post-layout CSSOM resolved values (`width`, `height`, `margin-*`, `padding-*`, insets,
+    /// `transform`, `transform-origin`, `grid-template-columns/rows`) for one rendered element.
+    pub fn resolved_layout(&self, node: NodeId) -> Option<ResolvedLayout> {
+        let state = self.state.as_ref()?;
+        let tree = &state.tree;
+        let snapshot = &state.snapshot;
+        let root_fs = snapshot
+            .style(snapshot.dom.html, "font-size")
+            .and_then(|s| verve_dom::css::length(s, 16.))
+            .unwrap_or(16.);
+        let font_size = snapshot
+            .style(node, "font-size")
+            .and_then(|s| verve_dom::css::length(s, 16.))
+            .unwrap_or(16.);
+        let units = crate::value::Units::new(font_size, root_fs, tree.viewport);
+        let Some(index) = tree.box_of(node) else {
+            if !snapshot.is_rendered(node) {
+                return None;
+            }
+            let disp = snapshot.style(node, "display").unwrap_or("inline").trim();
+            if matches!(disp, "none" | "contents") {
+                return None;
+            }
+            // Rendered inline element without a dedicated taffy box.
+            let cb = self
+                .nearest_box_parent(node)
+                .map_or([tree.viewport.0, tree.viewport.1], |p| state.laid.client(p));
+            let pos = snapshot.style(node, "position").unwrap_or("static").trim();
+            let insets = if pos.eq_ignore_ascii_case("relative") {
+                Some(resolve_relative_insets(snapshot, node, cb, &units))
+            } else {
+                None
+            };
+            return Some(ResolvedLayout {
+                is_inline_non_replaced: true,
+                containing_block: cb,
+                insets,
+                ..ResolvedLayout::default()
+            });
+        };
+        let box_node = &tree.boxes[index];
+        let origin = state.laid.origin[index];
+        let size = state.laid.size[index];
+        let border = state.laid.border[index];
+        let padding = state.laid.padding[index];
+        let border_box = Rect::new(origin[0], origin[1], size[0], size[1]);
+        let content_w = (size[0] - border[3] - border[1] - padding[3] - padding[1]).max(0.);
+        let content_h = (size[1] - border[0] - border[2] - padding[0] - padding[2]).max(0.);
+        let content_box = Rect::new(
+            origin[0] + border[3] + padding[3],
+            origin[1] + border[0] + padding[0],
+            content_w,
+            content_h,
+        );
+        let margin = tree.taffy.layout(box_node.taffy).map_or([0.; 4], |l| {
+            [l.margin.top, l.margin.right, l.margin.bottom, l.margin.left]
+        });
+        let (cb_origin, cb_padding_size, cb_content_size) = match box_node.parent() {
+            Some(parent) => {
+                let p_origin = state.laid.origin[parent];
+                let p_border = state.laid.border[parent];
+                let p_pad = state.laid.padding[parent];
+                let pad_sz = state.laid.client(parent);
+                let content_sz = [
+                    (pad_sz[0] - p_pad[3] - p_pad[1]).max(0.),
+                    (pad_sz[1] - p_pad[0] - p_pad[2]).max(0.),
+                ];
+                (
+                    [p_origin[0] + p_border[3], p_origin[1] + p_border[0]],
+                    pad_sz,
+                    content_sz,
+                )
+            }
+            None => (
+                [0., 0.],
+                [tree.viewport.0, tree.viewport.1],
+                [tree.viewport.0, tree.viewport.1],
+            ),
+        };
+        let insets = match box_node.props.position {
+            crate::props::Position::Static => None,
+            crate::props::Position::Relative => Some(resolve_relative_insets(
+                snapshot,
+                node,
+                cb_content_size,
+                &units,
+            )),
+            crate::props::Position::Absolute | crate::props::Position::Fixed => {
+                // CSSOM §4.3.2: an explicitly specified `<length-percentage>` inset resolves as
+                // its own absolutized px value against the containing block's padding box even
+                // when overconstrained; only `auto` sides fall back to the used layout distance.
+                let used = [
+                    (origin[1] - margin[0]) - cb_origin[1],
+                    (cb_origin[0] + cb_padding_size[0]) - (origin[0] + size[0] + margin[1]),
+                    (cb_origin[1] + cb_padding_size[1]) - (origin[1] + size[1] + margin[2]),
+                    (origin[0] - margin[3]) - cb_origin[0],
+                ];
+                Some([
+                    resolve_inset_length(snapshot.style(node, "top"), cb_padding_size[1], &units)
+                        .unwrap_or(used[0]),
+                    resolve_inset_length(snapshot.style(node, "right"), cb_padding_size[0], &units)
+                        .unwrap_or(used[1]),
+                    resolve_inset_length(
+                        snapshot.style(node, "bottom"),
+                        cb_padding_size[1],
+                        &units,
+                    )
+                    .unwrap_or(used[2]),
+                    resolve_inset_length(snapshot.style(node, "left"), cb_padding_size[0], &units)
+                        .unwrap_or(used[3]),
+                ])
+            }
+            crate::props::Position::Sticky => Some(resolve_sticky_insets(
+                snapshot,
+                node,
+                cb_padding_size,
+                &units,
+            )),
+        };
+        let transform = snapshot.style(node, "transform").and_then(|raw| {
+            crate::transform::resolve_transform_property(raw, size[0], size[1], &units)
+        });
+        let origin_spec = snapshot
+            .style(node, "transform-origin")
+            .map(|raw| crate::transform::parse_transform_origin(raw, &units));
+        let transform_origin = match origin_spec {
+            Some([ox, oy]) => [
+                ox.px + ox.percent / 100. * size[0],
+                oy.px + oy.percent / 100. * size[1],
+            ],
+            None => [size[0] * 0.5, size[1] * 0.5],
+        };
+        let (grid_columns, grid_rows) = if matches!(
+            box_node.props.display,
+            crate::props::Display::Grid | crate::props::Display::InlineGrid
+        ) {
+            match tree.taffy.grid_tracks(box_node.taffy) {
+                Some((cols, rows)) => (Some(cols.to_vec()), Some(rows.to_vec())),
+                None => (Some(Vec::new()), Some(Vec::new())),
+            }
+        } else {
+            (None, None)
+        };
+        Some(ResolvedLayout {
+            is_inline_non_replaced: false,
+            border_box,
+            content_box,
+            margin,
+            padding,
+            insets,
+            containing_block: cb_padding_size,
+            transform,
+            transform_origin,
+            grid_columns,
+            grid_rows,
+        })
+    }
+
+    fn nearest_box_parent(&self, node: NodeId) -> Option<usize> {
+        let state = self.state.as_ref()?;
+        let mut cur = state.snapshot.dom.flat_parent(node);
+        while let Some(p) = cur {
+            if let Some(idx) = state.tree.box_of(p) {
+                return Some(idx);
+            }
+            cur = state.snapshot.dom.flat_parent(p);
+        }
+        None
     }
 
     /// One element's border box.
@@ -568,4 +770,56 @@ impl LayoutEngine {
         }
         out
     }
+}
+
+fn resolve_inset_length(raw: Option<&str>, basis: f32, units: &crate::value::Units) -> Option<f32> {
+    let text = raw?.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let calc =
+        verve_dom::css::length_calc(text, units.font_size, units.root_font_size, &units.env)?;
+    Some(calc.px + calc.percent / 100. * basis)
+}
+
+fn resolve_relative_insets(
+    snapshot: &verve_dom::Snapshot,
+    node: NodeId,
+    cb_size: [f32; 2],
+    units: &crate::value::Units,
+) -> [f32; 4] {
+    // CSSOM §4.3.2: for `position: relative`, explicitly specified insets resolve against the
+    // containing block's content box as-is (even when both opposite sides are specified); only
+    // `auto` sides resolve to the negation of their opposite side (or `0px` if both are `auto`).
+    let top_raw = resolve_inset_length(snapshot.style(node, "top"), cb_size[1], units);
+    let bottom_raw = resolve_inset_length(snapshot.style(node, "bottom"), cb_size[1], units);
+    let left_raw = resolve_inset_length(snapshot.style(node, "left"), cb_size[0], units);
+    let right_raw = resolve_inset_length(snapshot.style(node, "right"), cb_size[0], units);
+    let (top, bottom) = match (top_raw, bottom_raw) {
+        (Some(t), Some(b)) => (t, b),
+        (Some(t), None) => (t, -t),
+        (None, Some(b)) => (-b, b),
+        (None, None) => (0., 0.),
+    };
+    let (left, right) = match (left_raw, right_raw) {
+        (Some(l), Some(r)) => (l, r),
+        (Some(l), None) => (l, -l),
+        (None, Some(r)) => (-r, r),
+        (None, None) => (0., 0.),
+    };
+    [top, right, bottom, left]
+}
+
+fn resolve_sticky_insets(
+    snapshot: &verve_dom::Snapshot,
+    node: NodeId,
+    cb_size: [f32; 2],
+    units: &crate::value::Units,
+) -> [f32; 4] {
+    [
+        resolve_inset_length(snapshot.style(node, "top"), cb_size[1], units).unwrap_or(f32::NAN),
+        resolve_inset_length(snapshot.style(node, "right"), cb_size[0], units).unwrap_or(f32::NAN),
+        resolve_inset_length(snapshot.style(node, "bottom"), cb_size[1], units).unwrap_or(f32::NAN),
+        resolve_inset_length(snapshot.style(node, "left"), cb_size[0], units).unwrap_or(f32::NAN),
+    ]
 }

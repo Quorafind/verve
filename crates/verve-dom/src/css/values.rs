@@ -867,10 +867,104 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "flex-grow" => "0",
         "flex-shrink" => "1",
         "flex-basis" => "auto",
+        "order" => "0",
+        "align-items" | "justify-items" | "align-self" | "justify-self" | "align-content"
+        | "justify-content" => "normal",
+        "gap" | "row-gap" | "column-gap" => "normal",
+        "grid-template-columns" | "grid-template-rows" | "grid-template-areas" => "none",
+        "grid-auto-flow" => "row",
+        "grid-auto-columns" | "grid-auto-rows" | "grid-column-start" | "grid-column-end"
+        | "grid-row-start" | "grid-row-end" => "auto",
+        "aspect-ratio" => "auto",
+        "border-collapse" => "separate",
+        "border-spacing" => "0px 0px",
+        "table-layout" => "auto",
+        "caption-side" => "top",
+        "empty-cells" => "show",
+        "writing-mode" => "horizontal-tb",
+        "unicode-bidi" => "normal",
+        "text-orientation" => "mixed",
+        "object-fit" => "fill",
+        "mix-blend-mode" | "background-blend-mode" => "normal",
+        "isolation" => "auto",
+        "contain" | "container-name" | "shape-outside" | "margin-trim" => "none",
+        "container-type" => "normal",
+        "shape-margin" => "0px",
+        "perspective-origin" => "50% 50%",
+        "backface-visibility" => "visible",
+        "transform-style" => "flat",
+        "transform-box" => "view-box",
+        "text-decoration-line" => "none",
+        "text-decoration-style" => "solid",
+        "text-decoration-thickness" | "text-underline-offset" => "auto",
+        "text-transform"
+        | "clear"
+        | "resize"
+        | "list-style-image"
+        | "column-span"
+        | "column-rule-style"
+        | "outline-style"
+        | "border-image-source"
+        | "counter-reset"
+        | "counter-increment"
+        | "counter-set" => "none",
+        "text-indent" | "column-rule-width" | "outline-width" => "0px",
+        "text-overflow" => "clip",
+        "text-wrap" | "text-wrap-mode" => "wrap",
+        "text-wrap-style" | "text-align-last" => "auto",
+        "white-space-collapse" => "collapse",
+        "letter-spacing" | "word-spacing" | "word-break" | "overflow-wrap" | "word-wrap"
+        | "content" | "color-scheme" | "font-variant" | "font-stretch" => "normal",
+        "hyphens" => "manual",
+        "tab-size" => "8",
+        "vertical-align" => "baseline",
+        "box-decoration-break" => "slice",
+        "list-style-type" => "disc",
+        "list-style-position" => "outside",
+        "column-count"
+        | "column-width"
+        | "break-inside"
+        | "break-before"
+        | "break-after"
+        | "user-select"
+        | "will-change"
+        | "scroll-behavior"
+        | "overscroll-behavior"
+        | "overscroll-behavior-x"
+        | "overscroll-behavior-y"
+        | "overflow-anchor"
+        | "touch-action"
+        | "accent-color"
+        | "caret-color"
+        | "font-kerning"
+        | "image-rendering" => "auto",
+        "column-fill" => "balance",
+        "appearance" | "-webkit-appearance" => "none",
+        "border-image-slice" => "100%",
+        "border-image-width" => "1",
+        "border-image-outset" => "0",
+        "border-image-repeat" => "stretch",
+        "transition-property" => "all",
+        "transition-timing-function" | "animation-timing-function" => "ease",
         "transition-duration" | "animation-duration" | "transition-delay" | "animation-delay" => {
             "0s"
         }
-        "animation-name" => "none",
+        "animation-name" | "animation-fill-mode" => "none",
+        "animation-iteration-count" => "1",
+        "animation-direction" => "normal",
+        "animation-play-state" => "running",
+        "animation-composition" => "replace",
+        "font-family" => "sans-serif",
+        "widows" | "orphans" => "2",
+        "quotes" => "auto",
+        "scroll-margin-top"
+        | "scroll-margin-right"
+        | "scroll-margin-bottom"
+        | "scroll-margin-left" => "0px",
+        "scroll-padding-top"
+        | "scroll-padding-right"
+        | "scroll-padding-bottom"
+        | "scroll-padding-left" => "auto",
         _ => return None,
     })
 }

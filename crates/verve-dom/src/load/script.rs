@@ -129,14 +129,29 @@ fn read(state: &State, node: NodeId) -> Option<Prepared> {
         .as_ref()
         .and_then(|s| state.parse_url_for(node, s.trim_ascii()).ok());
     let has = |name: &str| state.dom.get_attr(node, name).is_some();
+    let raw_text = state.dom.text_content(node);
+    let text = strip_cdata(&raw_text);
     Some(Prepared {
         kind,
         bad_src: src.is_some() && resolved.is_none(),
         src: resolved,
-        text: state.dom.text_content(node),
+        text,
         is_async: has("async"),
         defer: has("defer"),
     })
+}
+
+/// Unwraps a leading/trailing XML `<![CDATA[...]]>` section when an XHTML/XML document's
+/// `<script>` element was parsed through the HTML parser.
+fn strip_cdata(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        return inner.to_owned();
+    }
+    text.to_owned()
 }
 
 /// A `<script>` the parser has just completed. One with nothing to run (no `src`, no text) or

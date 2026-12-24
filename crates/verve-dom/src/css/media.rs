@@ -236,9 +236,9 @@ fn media_length(text: &str, env: &Environment) -> Option<f32> {
     (!length.has_percent).then_some(length.px)
 }
 
-/// A length in a container query, whose viewport units are the default viewport's.
-fn container_length(text: &str) -> Option<f32> {
-    media_length(text, &Environment::default())
+/// A length in a container query, resolved against the document's viewport environment.
+fn container_length(text: &str, env: &Environment) -> Option<f32> {
+    media_length(text, env)
 }
 
 fn resolution(text: &str) -> Option<f32> {
@@ -270,6 +270,7 @@ impl ContainerQuery {
             || trimmed.starts_with('(')
             || lower.starts_with("not ")
             || lower.starts_with("not(")
+            || lower.starts_with("style(")
         {
             return Self {
                 name: None,
@@ -294,32 +295,49 @@ impl ContainerQuery {
         }
     }
 
-    /// Evaluates the container condition against a container's resolved inline (`width`) and
-    /// optional block (`height`, `Some` only for `container-type: size`) sizes in CSS pixels.
-    pub fn matches_size(&self, width: f32, height: Option<f32>) -> bool {
+    /// Evaluates size and `style(--*)` queries against a container's optional size metrics and
+    /// custom property lookup function.
+    pub fn matches<'a>(
+        &self,
+        width: Option<f32>,
+        height: Option<f32>,
+        env: &Environment,
+        style_lookup: &dyn Fn(&str) -> Option<&'a str>,
+    ) -> bool {
         let cond = self.condition.trim();
         if cond.is_empty() {
             return true;
         }
-        eval_container_expr(cond, width, height)
+        eval_container_expr(cond, width, height, env, style_lookup)
+    }
+
+    /// Whether this query contains any `style(...)` function predicate.
+    pub fn has_style_query(&self) -> bool {
+        self.condition.to_ascii_lowercase().contains("style(")
     }
 }
 
-fn eval_container_expr(expr: &str, width: f32, height: Option<f32>) -> bool {
+fn eval_container_expr<'a>(
+    expr: &str,
+    width: Option<f32>,
+    height: Option<f32>,
+    env: &Environment,
+    style_lookup: &dyn Fn(&str) -> Option<&'a str>,
+) -> bool {
     let trimmed = expr.trim();
     // Handle top-level `or` disjunctions first.
     let or_parts = split_keyword_top(trimmed, "or");
     if or_parts.len() > 1 {
         return or_parts
             .iter()
-            .any(|part| eval_container_expr(part, width, height));
+            .any(|part| eval_container_expr(part, width, height, env, style_lookup));
     }
     // Handle top-level `and` conjunctions.
     let and_parts = split_keyword_top(trimmed, "and");
     if and_parts.len() > 1 {
         return and_parts
             .iter()
-            .all(|part| eval_container_expr(part, width, height));
+            .all(|part| eval_container_expr(part, width, height, env, style_lookup));
     }
     // Handle leading `not`.
     let lower = trimmed.to_ascii_lowercase();
@@ -328,7 +346,12 @@ fn eval_container_expr(expr: &str, width: f32, height: Option<f32>) -> bool {
         .or_else(|| lower.strip_prefix("not(").map(|_| &lower[3..]))
     {
         let start = trimmed.len() - rest.len();
-        return !eval_container_expr(trimmed[start..].trim(), width, height);
+        return !eval_container_expr(trimmed[start..].trim(), width, height, env, style_lookup);
+    }
+    // Handle `style(...)` container style queries (CSS Containment 3).
+    if lower.starts_with("style(") && trimmed.ends_with(')') {
+        let inner = trimmed[6..trimmed.len() - 1].trim();
+        return eval_style_query(inner, style_lookup);
     }
     // Strip outer parens.
     let inner = match trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -336,15 +359,69 @@ fn eval_container_expr(expr: &str, width: f32, height: Option<f32>) -> bool {
         None => return false,
     };
     // Nested compound condition inside parens, e.g. `((min-width: 200px) and (max-width: 500px))`.
+    let inner_lower = inner.to_ascii_lowercase();
     if inner.starts_with('(')
-        || inner.to_ascii_lowercase().starts_with("not ")
-        || inner.to_ascii_lowercase().starts_with("not(")
+        || inner_lower.starts_with("not ")
+        || inner_lower.starts_with("not(")
+        || inner_lower.starts_with("style(")
         || split_keyword_top(inner, "and").len() > 1
         || split_keyword_top(inner, "or").len() > 1
     {
-        return eval_container_expr(inner, width, height);
+        return eval_container_expr(inner, width, height, env, style_lookup);
     }
-    container_feature_matches(inner, width, height)
+    let Some(width) = width else {
+        return false;
+    };
+    container_feature_matches(inner, width, height, env)
+}
+
+fn eval_style_query<'a>(expr: &str, style_lookup: &dyn Fn(&str) -> Option<&'a str>) -> bool {
+    let trimmed = expr.trim();
+    let or_parts = split_keyword_top(trimmed, "or");
+    if or_parts.len() > 1 {
+        return or_parts
+            .iter()
+            .any(|part| eval_style_query(part, style_lookup));
+    }
+    let and_parts = split_keyword_top(trimmed, "and");
+    if and_parts.len() > 1 {
+        return and_parts
+            .iter()
+            .all(|part| eval_style_query(part, style_lookup));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("not ")
+        .or_else(|| lower.strip_prefix("not(").map(|_| &lower[3..]))
+    {
+        let start = trimmed.len() - rest.len();
+        return !eval_style_query(trimmed[start..].trim(), style_lookup);
+    }
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return eval_style_query(inner, style_lookup);
+    }
+    if let Some((prop, want)) = trimmed.split_once(':') {
+        let prop = prop.trim();
+        let want = want.trim();
+        if !prop.starts_with("--") {
+            return false;
+        }
+        match style_lookup(prop) {
+            Some(actual) => {
+                if want.eq_ignore_ascii_case("initial") {
+                    false
+                } else {
+                    actual.trim() == want
+                }
+            }
+            None => want.eq_ignore_ascii_case("initial"),
+        }
+    } else {
+        let prop = trimmed;
+        prop.starts_with("--")
+            && style_lookup(prop)
+                .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("initial"))
+    }
 }
 
 fn split_keyword_top<'a>(text: &'a str, kw: &str) -> Vec<&'a str> {
@@ -381,10 +458,15 @@ fn split_keyword_top<'a>(text: &'a str, kw: &str) -> Vec<&'a str> {
     parts
 }
 
-fn container_feature_matches(feature: &str, width: f32, height: Option<f32>) -> bool {
+fn container_feature_matches(
+    feature: &str,
+    width: f32,
+    height: Option<f32>,
+    env: &Environment,
+) -> bool {
     let lower = feature.to_ascii_lowercase();
     if !lower.contains(':') && lower.contains(['<', '>', '=']) {
-        return container_range_matches(&lower, width, height);
+        return container_range_matches(&lower, width, height, env);
     }
     let (name, value) = match lower.split_once(':') {
         Some((name, value)) => (name.trim(), Some(value.trim())),
@@ -392,23 +474,23 @@ fn container_feature_matches(feature: &str, width: f32, height: Option<f32>) -> 
     };
     match (name, value) {
         ("min-width" | "min-inline-size", Some(v)) => {
-            container_length(v).is_some_and(|w| width >= w)
+            container_length(v, env).is_some_and(|w| width >= w)
         }
         ("max-width" | "max-inline-size", Some(v)) => {
-            container_length(v).is_some_and(|w| width <= w)
+            container_length(v, env).is_some_and(|w| width <= w)
         }
         ("width" | "inline-size", Some(v)) => {
-            container_length(v).is_some_and(|w| (width - w).abs() < 0.01)
+            container_length(v, env).is_some_and(|w| (width - w).abs() < 0.01)
         }
         ("width" | "inline-size", None) => width > 0.,
         ("min-height" | "min-block-size", Some(v)) => height
-            .zip(container_length(v))
+            .zip(container_length(v, env))
             .is_some_and(|(h, target)| h >= target),
         ("max-height" | "max-block-size", Some(v)) => height
-            .zip(container_length(v))
+            .zip(container_length(v, env))
             .is_some_and(|(h, target)| h <= target),
         ("height" | "block-size", Some(v)) => height
-            .zip(container_length(v))
+            .zip(container_length(v, env))
             .is_some_and(|(h, target)| (h - target).abs() < 0.01),
         ("height" | "block-size", None) => height.is_some_and(|h| h > 0.),
         ("orientation", Some(v)) => height.is_some_and(|h| (v == "landscape") == (width >= h)),
@@ -425,7 +507,12 @@ fn container_feature_matches(feature: &str, width: f32, height: Option<f32>) -> 
     }
 }
 
-fn container_range_matches(feature: &str, width: f32, height: Option<f32>) -> bool {
+fn container_range_matches(
+    feature: &str,
+    width: f32,
+    height: Option<f32>,
+    env: &Environment,
+) -> bool {
     let (terms, ops) = scan_range(feature);
     let metric = |name: &str| match name {
         "width" | "inline-size" => Some(width),
@@ -434,9 +521,9 @@ fn container_range_matches(feature: &str, width: f32, height: Option<f32>) -> bo
     };
     match (terms.as_slice(), ops.as_slice()) {
         ([lhs, rhs], [op]) => {
-            if let (Some(have), Some(val)) = (metric(lhs), container_length(rhs)) {
+            if let (Some(have), Some(val)) = (metric(lhs), container_length(rhs, env)) {
                 compare_range(have, op, val)
-            } else if let (Some(val), Some(have)) = (container_length(lhs), metric(rhs)) {
+            } else if let (Some(val), Some(have)) = (container_length(lhs, env), metric(rhs)) {
                 compare_range(val, op, have)
             } else {
                 false
@@ -448,9 +535,11 @@ fn container_range_matches(feature: &str, width: f32, height: Option<f32>) -> bo
             if !same_dir {
                 return false;
             }
-            let (Some(a), Some(have), Some(b)) =
-                (container_length(lhs), metric(name), container_length(rhs))
-            else {
+            let (Some(a), Some(have), Some(b)) = (
+                container_length(lhs, env),
+                metric(name),
+                container_length(rhs, env),
+            ) else {
                 return false;
             };
             compare_range(a, op1, have) && compare_range(have, op2, b)

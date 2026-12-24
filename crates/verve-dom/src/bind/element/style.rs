@@ -227,7 +227,14 @@ pub(super) const STYLE_METHODS: &[Method] = &[
         let block = block_of(this)?;
         with_arg_str(args, 0, cx, |cx, name| {
             if let Block::Computed(id, target) = block {
-                return Ok(js_text(computed_value(cx, id, target, name.trim()).trim()));
+                let prop = name.trim();
+                let val = computed_value(cx, id, target, prop);
+                let out = if prop.starts_with("--") {
+                    val.as_str()
+                } else {
+                    val.trim()
+                };
+                return Ok(js_text(out));
             }
             Ok(js_text(
                 &value_of(cx, block, name)

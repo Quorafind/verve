@@ -1150,6 +1150,8 @@ mod tests {
                 align_last: TextAlignLast::Auto,
                 text_wrap_style: TextWrapStyle::Auto,
                 indent: Dim::Px(0.),
+                indent_hanging: false,
+                indent_each_line: false,
                 transform: Transform::None,
                 letter_spacing: 0.,
                 word_spacing: 0.,

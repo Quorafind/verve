@@ -313,7 +313,11 @@ impl Running {
     }
 
     /// The properties it sets at `now`.
-    fn values(&self, now: f64) -> Option<Style> {
+    fn values(
+        &self,
+        now: f64,
+        registered: &crate::fxhash::FxHashMap<String, String>,
+    ) -> Option<Style> {
         if self.state == PlayState::Idle {
             return None;
         }
@@ -326,10 +330,14 @@ impl Running {
                 allow_discrete,
             } => {
                 let mut style = Style::new();
-                let value = if *allow_discrete && !can_interpolate_property(property, from, to) {
+                let value = if property.starts_with("--") {
+                    if let Some(syntax) = registered.get(property) {
+                        keyframes::interpolate_registered_custom(syntax, from, to, progress)
+                    } else {
+                        if progress < 0.5 { from } else { to }.clone()
+                    }
+                } else if *allow_discrete && !can_interpolate_property(property, from, to) {
                     discrete_transition_value(property, from, to, progress)
-                } else if property.starts_with("--") {
-                    if progress < 0.5 { from } else { to }.clone()
                 } else {
                     interpolate_property(property, from, to, progress)
                 };
@@ -340,10 +348,15 @@ impl Running {
                 keyframes,
                 interval,
                 ..
-            } => Some(keyframes.style_at(&self.base, progress, interval)),
-            Drives::Script { keyframes } => {
-                Some(keyframes.style_at(&self.base, progress, &Easing::Linear))
+            } => {
+                Some(keyframes.style_at_with_registered(&self.base, progress, interval, registered))
             }
+            Drives::Script { keyframes } => Some(keyframes.style_at_with_registered(
+                &self.base,
+                progress,
+                &Easing::Linear,
+                registered,
+            )),
         }
     }
 
@@ -497,6 +510,8 @@ pub(crate) struct AnimationStore {
     now: f64,
     /// How many nodes a restyle has looked at for animations, over the store's life.
     examined: usize,
+    /// Active `@property` syntax definitions (`--name -> syntax`) for typed custom-property interpolation.
+    registered: crate::fxhash::FxHashMap<String, String>,
 }
 
 impl AnimationStore {
@@ -538,7 +553,7 @@ impl AnimationStore {
                 r.pseudo.is_none()
                     && node.is_none_or(|node| r.node == node)
                     && (matches!(r.state, PlayState::Running | PlayState::Paused)
-                        || r.values(self.now).is_some())
+                        || r.values(self.now, &self.registered).is_some())
             })
             .map(|r| r.id)
             .collect()
@@ -905,7 +920,8 @@ impl AnimationStore {
             .collect();
         running.sort_by_key(|r| r.layer());
         let mut style: Option<Style> = None;
-        for values in running.iter().filter_map(|r| r.values(now)) {
+        let registered = &self.registered;
+        for values in running.iter().filter_map(|r| r.values(now, registered)) {
             style.get_or_insert_with(Style::new).extend(values);
         }
         style
@@ -923,6 +939,12 @@ impl AnimationStore {
         parent: &dyn Fn(NodeId) -> Option<Arc<Style>>,
     ) {
         let has_any_running = !self.running.is_empty();
+        if !styler.properties.is_empty() || !self.registered.is_empty() {
+            self.registered.clear();
+            for (name, prop) in &styler.properties {
+                self.registered.insert(name.clone(), prop.syntax.clone());
+            }
+        }
         let has_any_pseudo = !before_pseudo.is_empty()
             || !after.cascaded_pseudo_map().is_empty()
             || self.running.iter().any(|r| r.pseudo.is_some());
@@ -1074,7 +1096,8 @@ impl AnimationStore {
             } if (r.node, r.pseudo) == target && p == property => Some((
                 r.id,
                 to.clone(),
-                r.values(self.now).and_then(|s| s.get(property).cloned()),
+                r.values(self.now, &self.registered)
+                    .and_then(|s| s.get(property).cloned()),
             )),
             _ => None,
         })
@@ -1225,7 +1248,10 @@ impl AnimationStore {
     /// Writes what `id` shows now into the style of its element: `commitStyles()`.
     pub(crate) fn committed(&self, id: u32) -> Option<(NodeId, Style)> {
         let r = self.find(id)?;
-        Some((r.node, r.values(self.now).unwrap_or_default()))
+        Some((
+            r.node,
+            r.values(self.now, &self.registered).unwrap_or_default(),
+        ))
     }
 }
 

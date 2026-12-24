@@ -67,6 +67,7 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "z-index",
     "float",
     "clear",
+    "margin-trim",
     "width",
     "height",
     "min-width",

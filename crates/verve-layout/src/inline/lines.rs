@@ -49,6 +49,8 @@ pub(super) struct Acc {
     pub forced: bool,
     /// The first line of the block: it takes the indent.
     pub first: bool,
+    /// Line begins immediately after a forced break (`<br>` or `\n`): takes `text-indent: each-line`.
+    pub after_forced: bool,
     /// The ellipsis that ends the line, and where it goes.
     pub ellipsis: Option<(f32, Arc<ShapedRun>)>,
     /// Whether the most recently placed chunk on this line ended at a soft-hyphen opportunity.
@@ -98,7 +100,11 @@ fn fill_lines(
     block_width: f32,
     bands: &[FloatBand],
 ) -> Vec<Acc> {
-    let indent = ifc.root.indent.resolve(block_width);
+    let indent = if ifc.root.indent_hanging {
+        0.
+    } else {
+        ifc.root.indent.resolve(block_width)
+    };
     let has_floats = !bands.is_empty() && wrap_width.is_finite();
     let (above, below) = vertical::extents(&ifc.root);
     let est_h = (above + below).max(1.);
@@ -355,11 +361,17 @@ impl<'a> Filler<'a> {
             &mut self.current,
             Acc {
                 carried: self.stack.clone(),
+                after_forced: forced,
                 slot_left: 0.,
                 slot_right: self.width,
                 ..Acc::default()
             },
         );
+        let root = &self.ifc.root;
+        let next_indented = (root.indent_each_line && forced) ^ root.indent_hanging;
+        if next_indented && self.width.is_finite() {
+            self.current.x = root.indent.resolve(self.width);
+        }
         if !forced && done.soft_hyphen {
             let root = &self.ifc.root;
             let run = self.measurer.shape("-", root.font, root.size);

@@ -414,12 +414,30 @@ impl BorderImageRepeat {
     }
 }
 
+/// One side value of `border-image-width` (CSS Backgrounds 3 §6.3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BorderImageWidth {
+    Auto,
+    Number(f32),
+    Px(f32),
+    Percent(f32),
+}
+
+/// One side value of `border-image-outset` (CSS Backgrounds 3 §6.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BorderImageOutset {
+    Number(f32),
+    Px(f32),
+}
+
 /// CSS `border-image` parsed from computed `border-image-*` properties.
 #[derive(Clone, Debug)]
 pub(crate) struct BorderImageSpec {
     pub source: Layer,
     pub slice: [Dim; 4],
     pub fill_center: bool,
+    pub width: [BorderImageWidth; 4],
+    pub outset: [BorderImageOutset; 4],
     pub repeat: [BorderImageRepeat; 2],
 }
 
@@ -475,6 +493,46 @@ impl BorderImageSpec {
             [t, r, b, l, ..] => [*t, *r, *b, *l],
             [] => [Dim::Percent(1.); 4],
         };
+        let width_vals: Vec<BorderImageWidth> =
+            words(style.get("border-image-width").map_or("1", String::as_str))
+                .into_iter()
+                .filter_map(|tok| {
+                    if tok.eq_ignore_ascii_case("auto") {
+                        Some(BorderImageWidth::Auto)
+                    } else if let Some(pct) = tok.strip_suffix('%') {
+                        number(pct).map(|n| BorderImageWidth::Percent((n / 100.).max(0.)))
+                    } else if let Some(px) = pixels(tok, units) {
+                        Some(BorderImageWidth::Px(px.max(0.)))
+                    } else {
+                        number(tok).map(|n| BorderImageWidth::Number(n.max(0.)))
+                    }
+                })
+                .collect();
+        let width = match width_vals.as_slice() {
+            [a] => [*a; 4],
+            [v, h] => [*v, *h, *v, *h],
+            [t, h, b] => [*t, *h, *b, *h],
+            [t, r, b, l, ..] => [*t, *r, *b, *l],
+            [] => [BorderImageWidth::Number(1.); 4],
+        };
+        let outset_vals: Vec<BorderImageOutset> =
+            words(style.get("border-image-outset").map_or("0", String::as_str))
+                .into_iter()
+                .filter_map(|tok| {
+                    if let Some(px) = pixels(tok, units) {
+                        Some(BorderImageOutset::Px(px.max(0.)))
+                    } else {
+                        number(tok).map(|n| BorderImageOutset::Number(n.max(0.)))
+                    }
+                })
+                .collect();
+        let outset = match outset_vals.as_slice() {
+            [a] => [*a; 4],
+            [v, h] => [*v, *h, *v, *h],
+            [t, h, b] => [*t, *h, *b, *h],
+            [t, r, b, l, ..] => [*t, *r, *b, *l],
+            [] => [BorderImageOutset::Number(0.); 4],
+        };
         let rep_words = words(
             style
                 .get("border-image-repeat")
@@ -489,8 +547,39 @@ impl BorderImageSpec {
             source,
             slice,
             fill_center,
+            width,
+            outset,
             repeat,
         })
+    }
+
+    /// Resolves effective border-image drawing bounds (expanded by `border-image-outset`) and
+    /// per-side widths (`border-image-width` against element `border_widths`).
+    pub(crate) fn resolve_geometry(&self, rect: Rect, border_widths: [f32; 4]) -> (Rect, [f32; 4]) {
+        let outsets = [0, 1, 2, 3].map(|i| match self.outset[i] {
+            BorderImageOutset::Px(px) => px,
+            BorderImageOutset::Number(m) => m * border_widths[i],
+        });
+        let bounds = Rect::new(
+            rect.x - outsets[3],
+            rect.y - outsets[0],
+            rect.width + outsets[1] + outsets[3],
+            rect.height + outsets[0] + outsets[2],
+        );
+        let widths = [0, 1, 2, 3].map(|i| match self.width[i] {
+            BorderImageWidth::Auto => border_widths[i],
+            BorderImageWidth::Number(m) => m * border_widths[i],
+            BorderImageWidth::Px(px) => px,
+            BorderImageWidth::Percent(share) => {
+                share
+                    * if i % 2 == 0 {
+                        bounds.height
+                    } else {
+                        bounds.width
+                    }
+            }
+        });
+        (bounds, widths)
     }
 
     pub(crate) fn resolve_fill(

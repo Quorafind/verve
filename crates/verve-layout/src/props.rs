@@ -248,6 +248,21 @@ pub(crate) struct BoxExtras {
     pub multicol: Option<MultiCol>,
     /// CSS Shapes Level 1 (`shape-outside` + `shape-margin`) for floated boxes.
     pub shape_outside: Option<ShapeOutside>,
+    /// Extended intrinsic sizing (`fit-content(<len-pct>)`, `min/max-width` keywords, `height: stretch`).
+    pub intrinsic_limits: Option<Box<IntrinsicLimits>>,
+}
+
+/// Extended CSS Sizing 3/4 intrinsic keyword metadata stored sparsely inside [`BoxExtras`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct IntrinsicLimits {
+    /// Argument of `width: fit-content(<length-percentage>)`.
+    pub fit_arg: Option<Dim>,
+    /// Intrinsic keyword on `min-width` (`min-content` / `max-content` / `fit-content` / `stretch`).
+    pub min_width: Option<IntrinsicSize>,
+    /// Intrinsic keyword on `max-width` (`min-content` / `max-content` / `fit-content` / `stretch`).
+    pub max_width: Option<IntrinsicSize>,
+    /// Whether `height` is `stretch` / `-webkit-fill-available` / `-moz-available`.
+    pub stretch_height: bool,
 }
 
 impl BoxExtras {
@@ -261,6 +276,7 @@ impl BoxExtras {
             anchor,
             multicol,
             shape_outside,
+            intrinsic_limits,
         } = self;
         transform.is_none()
             && *sticky == [None; 4]
@@ -270,6 +286,7 @@ impl BoxExtras {
             && anchor.is_none()
             && multicol.is_none()
             && shape_outside.is_none()
+            && intrinsic_limits.is_none()
     }
 
     fn same_but_looks(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -287,6 +304,8 @@ impl BoxExtras {
         let multicol_b = b.and_then(|e| e.multicol);
         let shape_a = a.and_then(|e| e.shape_outside.as_ref());
         let shape_b = b.and_then(|e| e.shape_outside.as_ref());
+        let limits_a = a.and_then(|e| e.intrinsic_limits.as_deref());
+        let limits_b = b.and_then(|e| e.intrinsic_limits.as_deref());
         // Destructure to keep every `BoxExtras` field explicitly accounted for (`transform` is
         // applied in `place()` / `paint()` and never changes Taffy layout geometry).
         if let Some(BoxExtras {
@@ -298,6 +317,7 @@ impl BoxExtras {
             anchor: _,
             multicol: _,
             shape_outside: _,
+            intrinsic_limits: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -307,6 +327,7 @@ impl BoxExtras {
             && anchor_a == anchor_b
             && multicol_a == multicol_b
             && shape_a == shape_b
+            && limits_a == limits_b
     }
 
     fn same_structure(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -322,6 +343,8 @@ impl BoxExtras {
         let multicol_b = b.and_then(|e| e.multicol);
         let shape_a = a.and_then(|e| e.shape_outside.as_ref());
         let shape_b = b.and_then(|e| e.shape_outside.as_ref());
+        let limits_a = a.and_then(|e| e.intrinsic_limits.as_deref());
+        let limits_b = b.and_then(|e| e.intrinsic_limits.as_deref());
         // Destructure to keep every `BoxExtras` field explicitly accounted for.
         if let Some(BoxExtras {
             transform: _,
@@ -332,6 +355,7 @@ impl BoxExtras {
             anchor: _,
             multicol: _,
             shape_outside: _,
+            intrinsic_limits: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -340,6 +364,7 @@ impl BoxExtras {
             && anchor_a == anchor_b
             && multicol_a == multicol_b
             && shape_a == shape_b
+            && limits_a == limits_b
     }
 }
 
@@ -382,6 +407,10 @@ pub(crate) struct BoxProps {
     pub contains_fixed: bool,
     /// `contain: layout | paint | content | strict`: establishes an independent BFC.
     pub contains_bfc: bool,
+    /// `column-span: all` inside a multi-column container.
+    pub column_span_all: bool,
+    /// CSS Box 4 `margin-trim` bitmask (`1=block-start`, `2=block-end`, `4=inline-start`, `8=inline-end`).
+    pub margin_trim: u8,
     /// A form control that shows what it shows by itself: what scrolls in it is its own text, not
     /// the intrinsic size layout measures it with.
     pub draws_itself: bool,
@@ -412,12 +441,14 @@ pub(crate) struct BoxProps {
     pub extras: Option<Box<BoxExtras>>,
 }
 
-/// Intrinsic width keyword from CSS Sizing Level 3 (`min-content`, `max-content`, `fit-content`).
+/// Intrinsic width keyword from CSS Sizing Level 3/4 (`min-content`, `max-content`,
+/// `fit-content`, `stretch`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum IntrinsicSize {
     Min,
     Max,
     Fit,
+    Stretch,
 }
 
 /// Vertical padding (`padding-top` / `padding-bottom`) that depends on the containing block's
@@ -495,6 +526,8 @@ impl BoxProps {
             isolated: false,
             contains_fixed: false,
             contains_bfc: false,
+            column_span_all: false,
+            margin_trim: 0,
             draws_itself: false,
             padding_percent: [None; 2],
             intrinsic_width: None,
@@ -567,6 +600,13 @@ impl BoxProps {
         self.extras
             .as_deref()
             .and_then(|e| e.shape_outside.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn intrinsic_limits(&self) -> Option<&IntrinsicLimits> {
+        self.extras
+            .as_deref()
+            .and_then(|e| e.intrinsic_limits.as_deref())
     }
 
     /// Whether the box starts a stacking context of its own.
@@ -653,6 +693,8 @@ impl BoxProps {
             isolated: _,
             contains_fixed,
             contains_bfc,
+            column_span_all,
+            margin_trim,
             draws_itself,
             padding_percent,
             intrinsic_width,
@@ -680,6 +722,8 @@ impl BoxProps {
                 .is_some_and(|style| Some(style) == other.style.as_deref())
             && (allow_contains_fixed_flip || *contains_fixed == other.contains_fixed)
             && *contains_bfc == other.contains_bfc
+            && *column_span_all == other.column_span_all
+            && *margin_trim == other.margin_trim
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
@@ -711,6 +755,8 @@ impl BoxProps {
             isolated,
             contains_fixed,
             contains_bfc,
+            column_span_all,
+            margin_trim,
             draws_itself,
             padding_percent,
             intrinsic_width: _,
@@ -732,6 +778,8 @@ impl BoxProps {
             && *isolated == other.isolated
             && *contains_fixed == other.contains_fixed
             && *contains_bfc == other.contains_bfc
+            && *column_span_all == other.column_span_all
+            && *margin_trim == other.margin_trim
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
@@ -836,6 +884,7 @@ struct Reader<'a> {
     calcs: Vec<CalcExpr>,
     intrinsic_width: Option<IntrinsicSize>,
     intrinsic_height: bool,
+    intrinsic_limits: Option<IntrinsicLimits>,
 }
 
 impl<'a> Reader<'a> {
@@ -852,6 +901,7 @@ impl<'a> Reader<'a> {
             calcs: Vec::new(),
             intrinsic_width: None,
             intrinsic_height: false,
+            intrinsic_limits: None,
         };
         if let Some(size) = reader
             .text("font-size")
@@ -952,15 +1002,31 @@ impl<'a> Reader<'a> {
 
 fn parse_intrinsic_size(text: &str) -> Option<IntrinsicSize> {
     let trimmed = text.trim();
-    if trimmed.eq_ignore_ascii_case("min-content") {
+    if trimmed.eq_ignore_ascii_case("min-content")
+        || trimmed.eq_ignore_ascii_case("-webkit-min-content")
+    {
         Some(IntrinsicSize::Min)
-    } else if trimmed.eq_ignore_ascii_case("max-content") {
+    } else if trimmed.eq_ignore_ascii_case("max-content")
+        || trimmed.eq_ignore_ascii_case("-webkit-max-content")
+    {
         Some(IntrinsicSize::Max)
-    } else if trimmed.eq_ignore_ascii_case("fit-content") {
+    } else if trimmed.eq_ignore_ascii_case("fit-content")
+        || trimmed.eq_ignore_ascii_case("-webkit-fit-content")
+    {
         Some(IntrinsicSize::Fit)
+    } else if trimmed.eq_ignore_ascii_case("stretch")
+        || trimmed.eq_ignore_ascii_case("-webkit-fill-available")
+        || trimmed.eq_ignore_ascii_case("-moz-available")
+    {
+        Some(IntrinsicSize::Stretch)
     } else {
         None
     }
+}
+
+fn parse_fit_content_dim(text: &str, units: &Units) -> Option<Dim> {
+    let arg = crate::value::call_arguments(text.trim(), "fit-content")?;
+    length_percent(arg.trim(), units)
 }
 
 /// The `display` [`read`] lays the node out with: its own or its element's initial one, as
@@ -1021,6 +1087,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         anchor,
         multicol,
         shape_outside,
+        intrinsic_limits: reader.intrinsic_limits.map(Box::new),
     };
     let extras = (!extras.is_empty()).then(|| Box::new(extras));
     BoxProps {
@@ -1042,6 +1109,10 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         isolated,
         contains_fixed,
         contains_bfc,
+        column_span_all: reader
+            .text("column-span")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("all")),
+        margin_trim: parse_margin_trim(reader.text("margin-trim")),
         draws_itself: false,
         padding_percent: reader.padding_percent,
         intrinsic_width: reader.intrinsic_width,
@@ -1056,6 +1127,25 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         subgrid,
         extras,
     }
+}
+
+fn parse_margin_trim(raw: Option<&str>) -> u8 {
+    let Some(text) = raw else {
+        return 0;
+    };
+    let mut bits = 0u8;
+    for tok in text.split_whitespace() {
+        match tok.to_ascii_lowercase().as_str() {
+            "block" => bits |= 0b0011,
+            "block-start" => bits |= 0b0001,
+            "block-end" => bits |= 0b0010,
+            "inline" => bits |= 0b1100,
+            "inline-start" => bits |= 0b0100,
+            "inline-end" => bits |= 0b1000,
+            _ => {}
+        }
+    }
+    bits
 }
 
 fn input_of(reader: &Reader) -> Input {

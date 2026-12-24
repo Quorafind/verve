@@ -75,7 +75,7 @@ mod xml;
 pub use layout_provider::{
     Boundary, BoxAnswer, BoxQuery, BoxQueryProvider, FieldPositionProvider, Geometry,
     GeometryProvider, HitProvider, Layout, LayoutProvider, ListRowProvider, ListRows, OffsetBox,
-    PositionProvider, RangeProvider, SvgBox, SvgProvider,
+    PositionProvider, RangeProvider, ResolvedLayout, SvgBox, SvgProvider,
 };
 pub use update::{Changes, Update};
 pub use window_state::{

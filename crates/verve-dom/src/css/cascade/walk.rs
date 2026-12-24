@@ -56,6 +56,8 @@ pub(super) struct Walk<'a> {
     pub(super) used_color_scheme: bool,
     /// Resolved size containers computed so far during this top-down walk (`@container` & `cq*`).
     pub(super) containers: FxHashMap<NodeId, ContainerBox>,
+    /// Post-layout content-box sizes `[w, h]` measured for size containers in an earlier pass.
+    pub(super) measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
     /// Whether any element walked in this pass established a size container.
     pub(super) saw_container: bool,
     /// Reusable selector-matching buffer across elements.
@@ -134,7 +136,7 @@ struct Cascading {
 
 impl<'a> Walk<'a> {
     pub(super) fn new(dom: &'a Dom, styler: &'a Styler, root_metrics: (f32, f32)) -> Self {
-        Self::new_with_memo(dom, styler, root_metrics, Memo::default())
+        Self::new_with_memo(dom, styler, root_metrics, Memo::default(), Arc::default())
     }
 
     pub(super) fn new_with_memo(
@@ -142,6 +144,7 @@ impl<'a> Walk<'a> {
         styler: &'a Styler,
         (root_font_size, root_line_height): (f32, f32),
         memo: Memo,
+        measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
     ) -> Self {
         Self {
             dom,
@@ -156,6 +159,7 @@ impl<'a> Walk<'a> {
             used_viewport: false,
             used_color_scheme: false,
             containers: FxHashMap::default(),
+            measured_containers,
             saw_container: false,
             matched: Matched::default(),
             part_pool: Vec::new(),
@@ -238,6 +242,7 @@ impl<'a> Walk<'a> {
         id: NodeId,
         want_parts: bool,
         include_starting: bool,
+        parent_style: Option<&Style>,
     ) -> (Matched<'a>, Vec<Vec<(Rank, &'a Declaration)>>) {
         let mut matched = std::mem::take(&mut self.matched);
         let mut part_pool = std::mem::take(&mut self.part_pool);
@@ -251,6 +256,7 @@ impl<'a> Walk<'a> {
                 include_starting,
                 &mut self.cache,
                 &self.containers,
+                parent_style,
                 &mut matched,
                 &mut part_pool,
             );
@@ -259,9 +265,12 @@ impl<'a> Walk<'a> {
         (matched, part_pool)
     }
 
-    fn record_container_state(&mut self, id: NodeId, style: &Style) -> bool {
+    fn record_container_state(&mut self, id: NodeId, style: &Arc<Style>) -> bool {
         let size_container = is_size_container(style);
-        if self.styler.has_container_queries || size_container {
+        let named_container = style
+            .get("container-name")
+            .is_some_and(|n| !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("none"));
+        if self.styler.has_container_queries || size_container || named_container {
             if size_container {
                 self.saw_container = true;
             }
@@ -270,10 +279,11 @@ impl<'a> Walk<'a> {
                 id,
                 style,
                 self.styler.environment(),
+                &self.measured_containers,
                 &mut self.containers,
             );
         }
-        size_container
+        size_container || named_container
     }
 
     pub(super) fn styled_with(
@@ -309,8 +319,12 @@ impl<'a> Walk<'a> {
         };
         let inline = inline_declarations(node);
         let hints = hints::presentational(self.dom, id, node);
-        let (mut matched, part_pool) =
-            self.match_element_rules(id, !matches!(wanted, Parts::No), include_starting);
+        let (mut matched, part_pool) = self.match_element_rules(
+            id,
+            !matches!(wanted, Parts::No),
+            include_starting,
+            Some(inherited.as_ref()),
+        );
         let has_revert = (self.styler.revert
             && matched.element.iter().any(|(_, d)| says_revert(d)))
             || inline.iter().any(says_revert);
@@ -725,6 +739,7 @@ pub(super) fn seed_ancestor_containers(
     root: NodeId,
     styles: &StyleTable,
     env: &Environment,
+    measured: &FxHashMap<NodeId, [f32; 2]>,
     containers: &mut FxHashMap<NodeId, ContainerBox>,
 ) {
     let mut chain = Vec::new();
@@ -735,7 +750,7 @@ pub(super) fn seed_ancestor_containers(
     }
     for id in chain.into_iter().rev() {
         if let Some(style) = styles.get(id) {
-            record_container_box(dom, id, style, env, containers);
+            record_container_box(dom, id, style, env, measured, containers);
         }
     }
 }

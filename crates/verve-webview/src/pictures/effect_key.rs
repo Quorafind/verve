@@ -318,6 +318,7 @@ fn hash_shape_borders(hasher: &mut impl std::hash::Hasher, ctx: HashCtx<'_>, sha
             paint,
             slice,
             fill_center,
+            repeat,
         } => {
             20u8.hash(hasher);
             hash_rect_shifted(hasher, *bounds, s, sc);
@@ -325,6 +326,7 @@ fn hash_shape_borders(hasher: &mut impl std::hash::Hasher, ctx: HashCtx<'_>, sha
                 widths.map(f32::to_bits),
                 slice.map(f32::to_bits),
                 *fill_center,
+                repeat.map(|r| r as u8),
             )
                 .hash(hasher);
             hash_paint(hasher, ctx.list, ctx.table, paint);

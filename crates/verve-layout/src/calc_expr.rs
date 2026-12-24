@@ -5,6 +5,15 @@ use verve_dom::css::length_calc;
 
 use crate::value::{Units, call_arguments, function_name, number, split_outside};
 
+/// CSS Values 4 rounding strategy for `round()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoundMode {
+    Nearest,
+    Up,
+    Down,
+    ToZero,
+}
+
 /// A deferred length expression evaluated against a percentage `basis` during layout.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CalcExpr {
@@ -23,6 +32,16 @@ pub(crate) enum CalcExpr {
         val: Box<CalcExpr>,
         max: Box<CalcExpr>,
     },
+    Abs(Box<CalcExpr>),
+    Sign(Box<CalcExpr>),
+    Round {
+        mode: RoundMode,
+        value: Box<CalcExpr>,
+        step: Box<CalcExpr>,
+    },
+    Mod(Box<CalcExpr>, Box<CalcExpr>),
+    Rem(Box<CalcExpr>, Box<CalcExpr>),
+    Hypot(Vec<CalcExpr>),
     /// Clamps the inner expression's evaluated result to `>= 0.0` (CSS Values 4 range clamping
     /// for properties such as `width`, `height`, `padding`, and `gap`).
     NonNegative(Box<CalcExpr>),
@@ -62,6 +81,58 @@ impl CalcExpr {
                 // CSS Values 4: clamp(MIN, VAL, MAX) == max(MIN, min(VAL, MAX)).
                 val.eval(basis).min(max.eval(basis)).max(min.eval(basis))
             }
+            CalcExpr::Abs(inner) => inner.eval(basis).abs(),
+            CalcExpr::Sign(inner) => {
+                let v = inner.eval(basis);
+                if v > 0. {
+                    1.
+                } else if v < 0. {
+                    -1.
+                } else {
+                    0.
+                }
+            }
+            CalcExpr::Round { mode, value, step } => {
+                let a = value.eval(basis);
+                let b = step.eval(basis).abs();
+                if b == 0. || !a.is_finite() || !b.is_finite() {
+                    return 0.;
+                }
+                let q = a / b;
+                let r = match mode {
+                    RoundMode::Nearest => (q + 0.5).floor(),
+                    RoundMode::Up => q.ceil(),
+                    RoundMode::Down => q.floor(),
+                    RoundMode::ToZero => q.trunc(),
+                };
+                r * b
+            }
+            CalcExpr::Mod(a, b) => {
+                let av = a.eval(basis);
+                let bv = b.eval(basis);
+                if bv == 0. || !av.is_finite() || !bv.is_finite() {
+                    0.
+                } else {
+                    av - (av / bv).floor() * bv
+                }
+            }
+            CalcExpr::Rem(a, b) => {
+                let av = a.eval(basis);
+                let bv = b.eval(basis);
+                if bv == 0. || !av.is_finite() || !bv.is_finite() {
+                    0.
+                } else {
+                    av % bv
+                }
+            }
+            CalcExpr::Hypot(args) => args
+                .iter()
+                .map(|a| {
+                    let v = a.eval(basis);
+                    v * v
+                })
+                .sum::<f32>()
+                .sqrt(),
             CalcExpr::NonNegative(inner) => inner.eval(basis).max(0.),
         }
     }
@@ -116,12 +187,15 @@ impl Term {
     }
 }
 
-/// Parses a deferred CSS math expression (`calc(...)`, `min(...)`, `max(...)`, `clamp(...)`)
-/// that contains percentages alongside lengths.
+/// Parses a deferred CSS math expression (`calc()`, `min()`, `max()`, `clamp()`, `abs()`,
+/// `round()`, `mod()`, `rem()`, `hypot()`) that contains percentages alongside lengths.
 pub(crate) fn parse_calc_expr(text: &str, units: &Units) -> Option<CalcExpr> {
     let trimmed = text.trim();
     let name = function_name(trimmed)?;
-    if !matches!(name.as_str(), "calc" | "min" | "max" | "clamp") {
+    if !matches!(
+        name.as_str(),
+        "calc" | "min" | "max" | "clamp" | "abs" | "sign" | "round" | "mod" | "rem" | "hypot"
+    ) {
         return None;
     }
     parse_function(trimmed, &name, units)?.into_expr()
@@ -133,7 +207,132 @@ fn parse_function(text: &str, name: &str, units: &Units) -> Option<Term> {
         "calc" => parse_sum(args, units),
         "min" | "max" => parse_variadic(args, name == "min", units),
         "clamp" => parse_clamp(args, units),
+        "abs" => match parse_sum(args, units)? {
+            Term::Scalar(v) => Some(Term::Scalar(v.abs())),
+            Term::Expr(e) => Some(Term::Expr(CalcExpr::Abs(Box::new(e)))),
+        },
+        "sign" => match parse_sum(args, units)? {
+            Term::Scalar(v) => Some(Term::Scalar(if v > 0. {
+                1.
+            } else if v < 0. {
+                -1.
+            } else {
+                0.
+            })),
+            Term::Expr(e) => Some(Term::Expr(CalcExpr::Sign(Box::new(e)))),
+        },
+        "round" => parse_round(args, units),
+        "mod" | "rem" => parse_mod_rem(args, name == "mod", units),
+        "hypot" => parse_hypot(args, units),
         _ => None,
+    }
+}
+
+fn parse_round(args: &str, units: &Units) -> Option<Term> {
+    let parts = split_outside(args, ',');
+    let (mode, a_str, b_str) = match parts.as_slice() {
+        [a, b] => (RoundMode::Nearest, a.trim(), b.trim()),
+        [m, a, b] => {
+            let mode = match m.trim().to_ascii_lowercase().as_str() {
+                "nearest" => RoundMode::Nearest,
+                "up" => RoundMode::Up,
+                "down" => RoundMode::Down,
+                "to-zero" => RoundMode::ToZero,
+                _ => return None,
+            };
+            (mode, a.trim(), b.trim())
+        }
+        _ => return None,
+    };
+    let a = parse_sum(a_str, units)?;
+    let b = parse_sum(b_str, units)?;
+    match (a, b) {
+        (Term::Scalar(av), Term::Scalar(bv)) => {
+            let step = bv.abs();
+            if step == 0. {
+                return Some(Term::Scalar(0.));
+            }
+            let q = av / step;
+            let r = match mode {
+                RoundMode::Nearest => (q + 0.5).floor(),
+                RoundMode::Up => q.ceil(),
+                RoundMode::Down => q.floor(),
+                RoundMode::ToZero => q.trunc(),
+            };
+            Some(Term::Scalar(r * step))
+        }
+        (a, b) => Some(Term::Expr(CalcExpr::Round {
+            mode,
+            value: Box::new(a.into_expr()?),
+            step: Box::new(b.into_expr()?),
+        })),
+    }
+}
+
+fn parse_mod_rem(args: &str, is_mod: bool, units: &Units) -> Option<Term> {
+    let parts = split_outside(args, ',');
+    let [a_str, b_str] = parts.as_slice() else {
+        return None;
+    };
+    let a = parse_sum(a_str, units)?;
+    let b = parse_sum(b_str, units)?;
+    match (a, b) {
+        (Term::Scalar(av), Term::Scalar(bv)) => {
+            if bv == 0. {
+                return Some(Term::Scalar(0.));
+            }
+            let res = if is_mod {
+                av - (av / bv).floor() * bv
+            } else {
+                av % bv
+            };
+            Some(Term::Scalar(res))
+        }
+        (a, b) => {
+            let ae = Box::new(a.into_expr()?);
+            let be = Box::new(b.into_expr()?);
+            Some(Term::Expr(if is_mod {
+                CalcExpr::Mod(ae, be)
+            } else {
+                CalcExpr::Rem(ae, be)
+            }))
+        }
+    }
+}
+
+fn parse_hypot(args: &str, units: &Units) -> Option<Term> {
+    let parts = split_outside(args, ',');
+    if parts.is_empty() {
+        return None;
+    }
+    let mut exprs = Vec::with_capacity(parts.len());
+    let mut scalars = Vec::with_capacity(parts.len());
+    let mut all_scalar = true;
+    for part in parts {
+        match parse_sum(&part, units)? {
+            Term::Scalar(v) => {
+                scalars.push(v);
+                if !all_scalar {
+                    exprs.push(CalcExpr::Linear { px: v, share: 0. });
+                }
+            }
+            Term::Expr(e) => {
+                if all_scalar {
+                    for s in scalars.drain(..) {
+                        exprs.push(CalcExpr::Linear { px: s, share: 0. });
+                    }
+                    all_scalar = false;
+                }
+                exprs.push(e);
+            }
+        }
+    }
+    if all_scalar {
+        Some(Term::Scalar(
+            scalars.iter().map(|v| v * v).sum::<f32>().sqrt(),
+        ))
+    } else {
+        Some(Term::Expr(CalcExpr::Hypot(exprs)))
     }
 }
 

@@ -865,7 +865,10 @@ impl<'a> Painter<'a> {
                 paint,
                 slice,
                 fill_center,
-            } => self.draw_border_image(*bounds, *widths, paint, *slice, *fill_center, mask),
+                repeat,
+            } => {
+                self.draw_border_image(*bounds, *widths, paint, *slice, *fill_center, *repeat, mask)
+            }
             Shape::Border {
                 bounds,
                 radii,
@@ -959,7 +962,35 @@ impl<'a> Painter<'a> {
                     x += dash + gap;
                 }
             }
-            DecorationStyle::Solid | DecorationStyle::Wavy => draw_bar(bounds),
+            DecorationStyle::Solid => draw_bar(bounds),
+            DecorationStyle::Wavy => {
+                let thick = bounds.height.max(1.);
+                let amp = (thick * 1.1).max(1.5);
+                let step = (amp * 2.5).max(3.);
+                let mid_y = bounds.y + bounds.height * 0.5;
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.move_to(bounds.x, mid_y);
+                let mut x = bounds.x;
+                let end = bounds.x + bounds.width;
+                let mut dir = -1.0_f32;
+                while x < end {
+                    let nx = (x + step).min(end);
+                    let cx = (x + nx) * 0.5;
+                    pb.quad_to(cx, mid_y + dir * amp, nx, mid_y);
+                    dir = -dir;
+                    x = nx;
+                }
+                if let Some(path) = pb.finish() {
+                    let mut p = solid(color);
+                    p.blend_mode = self.current_blend();
+                    let stroke = tiny_skia::Stroke {
+                        width: thick,
+                        ..tiny_skia::Stroke::default()
+                    };
+                    self.picture
+                        .stroke_path(&path, &p, &stroke, self.current_transform(), mask);
+                }
+            }
         }
     }
 

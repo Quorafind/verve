@@ -14,6 +14,7 @@ use verve::native::js_text;
 use super::{Handle, Kind};
 use crate::css::{PseudoElement, Style, style_of, style_of_part};
 use crate::dom::NodeId;
+use crate::layout_provider::{BoxAnswer, BoxQuery, ResolvedLayout, fresh_unscrolled};
 use crate::state::shared;
 
 /// What a computed style declaration is about.
@@ -199,7 +200,27 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
         Target::Part(_) | Target::Nothing => None,
     };
     let mut cached_root: Option<f32> = None;
+    let mut cached_resolved: Option<Option<ResolvedLayout>> = None;
     let mut resolve_one = |prop: &str| -> Cow<'_, str> {
+        if target == Target::Element
+            && is_layout_resolved_property(prop)
+            && let Some(resolved) = cached_resolved
+                .get_or_insert_with(|| query_resolved_layout(context, id))
+                .as_ref()
+            && let Some(formatted) = format_resolved_property(prop, resolved, &source)
+        {
+            return Cow::Owned(formatted);
+        }
+        if target == Target::Element && prop == "display" {
+            let base = source
+                .raw("display")
+                .or_else(|| crate::css::initial_value("display", tag.as_deref()))
+                .unwrap_or("inline");
+            if let Some(blockified) = blockify_display(context, id, &source, base) {
+                return Cow::Borrowed(blockified);
+            }
+            return Cow::Borrowed(base);
+        }
         match source.raw(prop) {
             Some(raw) => crate::css::computed_length_value(prop, raw, font_size, || {
                 *cached_root.get_or_insert_with(|| root_font_size(context))
@@ -270,6 +291,297 @@ fn resolved_min_size(
     } else {
         "0px".to_owned()
     }
+}
+
+/// Whether `property` uses post-layout resolved values under CSSOM §4.3.2 when the element is
+/// rendered and a layout provider is installed.
+fn is_layout_resolved_property(property: &str) -> bool {
+    matches!(
+        property,
+        "width"
+            | "height"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "transform"
+            | "transform-origin"
+            | "grid-template-columns"
+            | "grid-template-rows"
+    )
+}
+
+fn query_resolved_layout(context: &Context, id: NodeId) -> Option<ResolvedLayout> {
+    if shared(context).borrow().box_query_hook.is_none() {
+        return None;
+    }
+    let state = fresh_unscrolled(context);
+    let hook = state.borrow().box_query_hook.clone()?;
+    match hook(BoxQuery::ResolvedStyle(id)) {
+        BoxAnswer::ResolvedStyle(resolved) => resolved,
+        _ => None,
+    }
+}
+
+fn fmt_px(v: f32) -> String {
+    let clean = if v.abs() < 1e-4 { 0.0 } else { v };
+    let rounded = (clean * 1000.0).round() / 1000.0;
+    if (rounded - rounded.round()).abs() < 1e-4 {
+        format!("{}px", rounded.round() as i64)
+    } else {
+        format!("{rounded}px")
+    }
+}
+
+fn fmt_matrix_num(v: f32) -> String {
+    let clean = if v.abs() < 1e-6 { 0.0 } else { v };
+    let rounded = (clean * 1_000_000.0).round() / 1_000_000.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        format!("{rounded}")
+    }
+}
+
+/// Formats resolved grid track pixel sizes, preserving any explicit `[line-name]` lists declared
+/// in `declared` when track counts match (CSS Grid 1 §7.2.3.2).
+fn format_grid_tracks(tracks: &[f32], declared: Option<&str>) -> String {
+    if tracks.is_empty() {
+        return "none".to_owned();
+    }
+    if let Some(raw) = declared
+        && raw.contains('[')
+        && !raw.to_ascii_lowercase().contains("repeat(")
+    {
+        // Extract `[...]` line name groups before/between/after track tokens.
+        let mut line_names: Vec<Option<String>> = vec![None; tracks.len() + 1];
+        let mut slot = 0usize;
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        let mut parsed_tracks = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'[' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b']' {
+                    end += 1;
+                }
+                let inner: Vec<&str> = raw[start..end].split_whitespace().collect();
+                if !inner.is_empty() && slot < line_names.len() {
+                    let text = format!("[{}]", inner.join(" "));
+                    line_names[slot] = Some(match line_names[slot].take() {
+                        Some(prev) => format!("{} {}", prev.trim_end_matches(']'), &text[1..]),
+                        None => text,
+                    });
+                }
+                i = (end + 1).min(bytes.len());
+            } else {
+                // Skip one track token (respecting parentheses like `minmax(...)`).
+                let mut depth = 0i32;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b'[' if depth == 0 => break,
+                        c if c.is_ascii_whitespace() && depth == 0 => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                parsed_tracks += 1;
+                slot = parsed_tracks;
+            }
+        }
+        if parsed_tracks == tracks.len() {
+            let mut parts = Vec::with_capacity(tracks.len() * 2 + 1);
+            for (idx, &t) in tracks.iter().enumerate() {
+                if let Some(names) = &line_names[idx] {
+                    parts.push(names.clone());
+                }
+                parts.push(fmt_px(t));
+            }
+            if let Some(names) = &line_names[tracks.len()] {
+                parts.push(names.clone());
+            }
+            return parts.join(" ");
+        }
+    }
+    tracks
+        .iter()
+        .map(|&t| fmt_px(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_resolved_property(
+    property: &str,
+    r: &ResolvedLayout,
+    source: &ComputedSource,
+) -> Option<String> {
+    match property {
+        "width" => {
+            if r.is_inline_non_replaced {
+                return None;
+            }
+            let border_box = source
+                .raw("box-sizing")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
+            let w = if border_box {
+                r.border_box.width
+            } else {
+                r.content_box.width
+            };
+            Some(fmt_px(w))
+        }
+        "height" => {
+            if r.is_inline_non_replaced {
+                return None;
+            }
+            let border_box = source
+                .raw("box-sizing")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
+            let h = if border_box {
+                r.border_box.height
+            } else {
+                r.content_box.height
+            };
+            Some(fmt_px(h))
+        }
+        "margin-top" if !r.is_inline_non_replaced => Some(fmt_px(r.margin[0])),
+        "margin-right" if !r.is_inline_non_replaced => Some(fmt_px(r.margin[1])),
+        "margin-bottom" if !r.is_inline_non_replaced => Some(fmt_px(r.margin[2])),
+        "margin-left" if !r.is_inline_non_replaced => Some(fmt_px(r.margin[3])),
+        "padding-top" if !r.is_inline_non_replaced => Some(fmt_px(r.padding[0])),
+        "padding-right" if !r.is_inline_non_replaced => Some(fmt_px(r.padding[1])),
+        "padding-bottom" if !r.is_inline_non_replaced => Some(fmt_px(r.padding[2])),
+        "padding-left" if !r.is_inline_non_replaced => Some(fmt_px(r.padding[3])),
+        "top" => r.insets.map(|ins| {
+            if ins[0].is_nan() {
+                "auto".to_owned()
+            } else {
+                fmt_px(ins[0])
+            }
+        }),
+        "right" => r.insets.map(|ins| {
+            if ins[1].is_nan() {
+                "auto".to_owned()
+            } else {
+                fmt_px(ins[1])
+            }
+        }),
+        "bottom" => r.insets.map(|ins| {
+            if ins[2].is_nan() {
+                "auto".to_owned()
+            } else {
+                fmt_px(ins[2])
+            }
+        }),
+        "left" => r.insets.map(|ins| {
+            if ins[3].is_nan() {
+                "auto".to_owned()
+            } else {
+                fmt_px(ins[3])
+            }
+        }),
+        "transform" => {
+            let m = r.transform?;
+            Some(format!(
+                "matrix({}, {}, {}, {}, {}, {})",
+                fmt_matrix_num(m[0]),
+                fmt_matrix_num(m[1]),
+                fmt_matrix_num(m[2]),
+                fmt_matrix_num(m[3]),
+                fmt_matrix_num(m[4]),
+                fmt_matrix_num(m[5]),
+            ))
+        }
+        "transform-origin" if !r.is_inline_non_replaced => Some(format!(
+            "{} {}",
+            fmt_px(r.transform_origin[0]),
+            fmt_px(r.transform_origin[1])
+        )),
+        "grid-template-columns" => r
+            .grid_columns
+            .as_ref()
+            .map(|tracks| format_grid_tracks(tracks, source.raw("grid-template-columns"))),
+        "grid-template-rows" => r
+            .grid_rows
+            .as_ref()
+            .map(|tracks| format_grid_tracks(tracks, source.raw("grid-template-rows"))),
+        _ => None,
+    }
+}
+
+/// CSS Display 3 §2.7 blockification of `display` for root, floated, out-of-flow positioned,
+/// and flex/grid child boxes.
+fn blockify_display(
+    context: &Context,
+    id: NodeId,
+    source: &ComputedSource,
+    raw: &str,
+) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed,
+        "none" | "contents" | "block" | "flow-root" | "flex" | "grid" | "table" | "list-item"
+    ) {
+        return None;
+    }
+    let is_root = shared(context).borrow().dom.html == id;
+    let is_float = source
+        .raw("float")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("none"));
+    let is_oof = source
+        .raw("position")
+        .is_some_and(|v| matches!(v.trim(), "absolute" | "fixed"));
+    let in_flex_or_grid = !is_root && !is_oof && {
+        let parent = shared(context).borrow().dom.parent(id);
+        parent.is_some_and(|p| {
+            let ps = ComputedSource::for_target(context, p, Target::Element);
+            ps.raw("display").is_some_and(|d| {
+                matches!(d.trim(), "flex" | "inline-flex" | "grid" | "inline-grid")
+            })
+        })
+    };
+    if !(is_root || is_float || is_oof || in_flex_or_grid) {
+        return None;
+    }
+    Some(match trimmed {
+        "inline-flex" => "flex",
+        "inline-grid" => "grid",
+        "inline-table" => "table",
+        "inline"
+        | "inline-block"
+        | "inline-list-item"
+        | "table-row-group"
+        | "table-header-group"
+        | "table-footer-group"
+        | "table-row"
+        | "table-column-group"
+        | "table-column"
+        | "table-cell"
+        | "table-caption"
+        | "ruby"
+        | "ruby-base"
+        | "ruby-text"
+        | "ruby-base-container"
+        | "ruby-text-container" => "block",
+        _ => return None,
+    })
 }
 
 /// `innerText` of `id`: see [`crate::inner_text`].

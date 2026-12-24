@@ -232,7 +232,8 @@ impl<'a> Painter<'a> {
     }
 
     /// Renders a CSS `border-image` using true 9-slice decomposition (`slice` -> 4 corners + 4 edges
-    /// + optional center when `fill_center` is set).
+    /// + optional center when `fill_center` is set, honoring `border-image-repeat`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_border_image(
         &mut self,
         bounds: Rect,
@@ -240,6 +241,7 @@ impl<'a> Painter<'a> {
         paint: &Fill,
         slice: [f32; 4],
         fill_center: bool,
+        repeat: [verve_layout::BorderImageRepeat; 2],
         mask: Option<&Mask>,
     ) {
         let Some(src) = self.border_image_source(bounds, paint) else {
@@ -296,14 +298,110 @@ impl<'a> Painter<'a> {
                 let Some(sub_pix) = crop_pixmap(&src, srect) else {
                     continue;
                 };
+                let (pw, ph) = (sub_pix.width() as f32, sub_pix.height() as f32);
+                let is_corner = (row != 1) && (col != 1);
+                let mode_x = if is_corner || col != 1 {
+                    verve_layout::BorderImageRepeat::Stretch
+                } else {
+                    repeat[0]
+                };
+                let mode_y = if is_corner || row != 1 {
+                    verve_layout::BorderImageRepeat::Stretch
+                } else {
+                    repeat[1]
+                };
+                let (mut tile_w, mut tile_h) = match (col == 1, row == 1) {
+                    (true, false) => (pw * (drect.height / ph), drect.height),
+                    (false, true) => (drect.width, ph * (drect.width / pw)),
+                    (true, true) => {
+                        let scale = if wt > 0. && st > 0. { wt / st } else { 1. };
+                        (pw * scale, ph * scale)
+                    }
+                    (false, false) => (drect.width, drect.height),
+                };
+                if mode_x == verve_layout::BorderImageRepeat::Stretch {
+                    tile_w = drect.width;
+                } else if mode_x == verve_layout::BorderImageRepeat::Round && tile_w > 0. {
+                    let n = (drect.width / tile_w).round().max(1.);
+                    tile_w = drect.width / n;
+                }
+                if mode_y == verve_layout::BorderImageRepeat::Stretch {
+                    tile_h = drect.height;
+                } else if mode_y == verve_layout::BorderImageRepeat::Round && tile_h > 0. {
+                    let n = (drect.height / tile_h).round().max(1.);
+                    tile_h = drect.height / n;
+                }
+                if mode_x == verve_layout::BorderImageRepeat::Space
+                    || mode_y == verve_layout::BorderImageRepeat::Space
+                {
+                    let nx = if mode_x == verve_layout::BorderImageRepeat::Space && tile_w > 0. {
+                        (drect.width / tile_w).floor().max(1.) as usize
+                    } else {
+                        ((drect.width / tile_w.max(1.)).ceil().max(1.)) as usize
+                    };
+                    let ny = if mode_y == verve_layout::BorderImageRepeat::Space && tile_h > 0. {
+                        (drect.height / tile_h).floor().max(1.) as usize
+                    } else {
+                        ((drect.height / tile_h.max(1.)).ceil().max(1.)) as usize
+                    };
+                    let gap_x = if nx > 1 && mode_x == verve_layout::BorderImageRepeat::Space {
+                        (drect.width - tile_w * nx as f32).max(0.) / (nx as f32 - 1.)
+                    } else {
+                        0.
+                    };
+                    let gap_y = if ny > 1 && mode_y == verve_layout::BorderImageRepeat::Space {
+                        (drect.height - tile_h * ny as f32).max(0.) / (ny as f32 - 1.)
+                    } else {
+                        0.
+                    };
+                    let sx_scale = tile_w / pw;
+                    let sy_scale = tile_h / ph;
+                    for iy in 0..ny {
+                        for ix in 0..nx {
+                            let tx = drect.x + ix as f32 * (tile_w + gap_x);
+                            let ty = drect.y + iy as f32 * (tile_h + gap_y);
+                            let cell = Rect::new(tx, ty, tile_w, tile_h);
+                            if let Some(path) = rounded(cell, [0.; 4]) {
+                                let shader = Pattern::new(
+                                    sub_pix.as_ref(),
+                                    SpreadMode::Pad,
+                                    FilterQuality::Bilinear,
+                                    1.,
+                                    Transform::from_row(sx_scale, 0., 0., sy_scale, tx, ty),
+                                );
+                                let fill_paint = Paint {
+                                    shader,
+                                    blend_mode: blend,
+                                    anti_alias: true,
+                                    ..Paint::default()
+                                };
+                                self.picture.fill_path(
+                                    &path,
+                                    &fill_paint,
+                                    FillRule::Winding,
+                                    xf,
+                                    mask,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some(path) = rounded(drect, [0.; 4]) else {
                     continue;
                 };
-                let scale_x = drect.width / sub_pix.width() as f32;
-                let scale_y = drect.height / sub_pix.height() as f32;
+                let scale_x = tile_w / pw;
+                let scale_y = tile_h / ph;
+                let spread = if mode_x == verve_layout::BorderImageRepeat::Stretch
+                    && mode_y == verve_layout::BorderImageRepeat::Stretch
+                {
+                    SpreadMode::Pad
+                } else {
+                    SpreadMode::Repeat
+                };
                 let shader = Pattern::new(
                     sub_pix.as_ref(),
-                    SpreadMode::Pad,
+                    spread,
                     FilterQuality::Bilinear,
                     1.,
                     Transform::from_row(scale_x, 0., 0., scale_y, drect.x, drect.y),

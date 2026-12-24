@@ -12,6 +12,7 @@ use super::media::{ContainerQuery, Environment, MediaQuery};
 use super::selector::{Pseudo, SelectorList, TargetedKey};
 use super::supports;
 use super::syntax::{matching_brace, split_outside, split_slices, strip_comments};
+use crate::dom::NodeId;
 
 /// One declaration of a rule or an inline style.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,37 +23,78 @@ pub struct Declaration {
 }
 
 /// `color: red; padding: 4px !important` as declarations, `;` inside parentheses and quotes
-/// (`url(data:…;base64,…)`, `content: ";"`) left alone.
+/// (`url(data:…;base64,…)`, `content: ";"`) left alone. Invalid declarations rejected by CSS
+/// syntax/color grammars are dropped so earlier fallback declarations survive.
 pub fn declarations(text: &str) -> Vec<Declaration> {
     split_outside(text, ';')
         .into_iter()
-        .filter_map(|declaration| parse_declaration(&declaration))
+        .filter_map(|declaration| parse_declaration(&declaration, true))
         .collect()
 }
 
-fn parse_declaration(declaration: &str) -> Option<Declaration> {
-    let (name, value) = declaration.split_once(':')?;
+/// Unchecked declaration parser for at-rule descriptors (`@font-face`, `@property`) whose syntax
+/// differs from ordinary style properties.
+fn raw_declarations(text: &str) -> Vec<Declaration> {
+    split_outside(text, ';')
+        .into_iter()
+        .filter_map(|declaration| parse_declaration(&declaration, false))
+        .collect()
+}
+
+fn parse_declaration(declaration: &str, validate: bool) -> Option<Declaration> {
+    let (name, raw_value) = declaration.split_once(':')?;
     let name = name.trim();
     if name.is_empty() || name.starts_with('@') {
         return None;
     }
-    let name = if name.starts_with("--") {
+    let is_custom = name.starts_with("--");
+    let name = if is_custom {
         name.to_owned()
     } else {
         name.to_ascii_lowercase()
     };
-    let mut value = value.trim();
+    let mut raw = raw_value;
     let mut important = false;
-    if let Some(at) = value.to_ascii_lowercase().rfind("!important")
-        && value[at + "!important".len()..].trim().is_empty()
+    if let Some(at) = raw.to_ascii_lowercase().rfind("!important")
+        && raw[at + "!important".len()..].trim().is_empty()
     {
         important = true;
-        value = value[..at].trim();
+        raw = &raw[..at];
+    }
+    if is_custom {
+        // CSS Variables 1 §2: `--foo:;` (empty token stream) is invalid; `--foo: ;` (whitespace
+        // only) is valid and evaluates to a single space `" "`.
+        if raw.is_empty() {
+            return None;
+        }
+        let trimmed = raw.trim();
+        let value = if trimmed.is_empty() {
+            " ".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        return Some(Declaration {
+            name,
+            value,
+            important,
+        });
+    }
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
     }
     if name == "float" && !valid_float_value(value) {
         return None;
     }
-    (!value.is_empty() || name.starts_with("--")).then(|| Declaration {
+    if validate {
+        if matches!(super::color_value::checked(&name, value), Some(None)) {
+            return None;
+        }
+        if super::grammar::checked(&name, value) == Some(false) {
+            return None;
+        }
+    }
+    Some(Declaration {
         name,
         value: value.to_owned(),
         important,
@@ -124,7 +166,7 @@ pub struct FontFaceRule {
 impl FontFaceRule {
     /// The rule whose body is `body`; `None` without a family or a source, which make no face.
     fn parse(body: &str) -> Option<Self> {
-        let descriptors: Vec<(String, String)> = declarations(body)
+        let descriptors: Vec<(String, String)> = raw_declarations(body)
             .into_iter()
             .map(|d| (d.name.to_ascii_lowercase(), d.value.trim().to_owned()))
             .collect();
@@ -168,6 +210,8 @@ pub struct Sheet {
     pub(super) keyframes: HashMap<String, Arc<Keyframes>>,
     /// Every valid `@property` rule declared in this sheet.
     pub(super) properties: Vec<RegisteredProperty>,
+    /// Parent element of the owning `<style>` element for implicit `@scope { ... }` rules.
+    scope_root: Option<NodeId>,
     /// The text it was read from, comments and all: what the CSSOM shows.
     source: String,
 }
@@ -175,8 +219,13 @@ pub struct Sheet {
 impl Sheet {
     pub fn parse(text: &str) -> Self {
         let source = text.to_owned();
+        let trimmed = text.trim();
+        let unwrapped = trimmed
+            .strip_prefix("<![CDATA[")
+            .and_then(|s| s.strip_suffix("]]>"))
+            .unwrap_or(text);
         let mut parser = SheetParser::default();
-        parser.block(&strip_comments(text), &[], "");
+        parser.block(&strip_comments(unwrapped), &[], "");
         Self {
             id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
             base: None,
@@ -185,8 +234,19 @@ impl Sheet {
             layers: parser.layers,
             keyframes: parser.keyframes,
             properties: parser.properties,
+            scope_root: None,
             source,
         }
+    }
+
+    /// Sets the owning `<style>` element's parent node for implicit `@scope` rules.
+    pub(crate) fn set_scope_root(&mut self, root: Option<NodeId>) {
+        self.scope_root = root;
+    }
+
+    /// The owning `<style>` element's parent node for implicit `@scope` rules, if any.
+    pub(crate) fn scope_root(&self) -> Option<NodeId> {
+        self.scope_root
     }
 
     /// The sheet as fetched from `url`, which its `url()`s are relative to.
@@ -526,7 +586,7 @@ impl SheetParser {
             match next_body_stop(rest) {
                 Some((at, b';')) => {
                     let item = rest[..at].trim();
-                    if let Some(decl) = parse_declaration(item) {
+                    if let Some(decl) = parse_declaration(item, true) {
                         pending.push(decl);
                     }
                     rest = &rest[at + 1..];
@@ -566,7 +626,7 @@ impl SheetParser {
                     rest = rest.get(close + 1..).unwrap_or("");
                 }
                 _ => {
-                    if let Some(decl) = parse_declaration(rest.trim()) {
+                    if let Some(decl) = parse_declaration(rest.trim(), true) {
                         pending.push(decl);
                     }
                     break;
@@ -842,7 +902,7 @@ pub(crate) fn parse_at_property(condition: &str, body: &str) -> Option<Registere
     let mut syntax: Option<String> = None;
     let mut inherits: Option<bool> = None;
     let mut initial_value: Option<String> = None;
-    for decl in declarations(body) {
+    for decl in raw_declarations(body) {
         match decl.name.as_str() {
             "syntax" => {
                 let raw = decl.value.trim();

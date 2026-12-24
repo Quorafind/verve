@@ -17,9 +17,8 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
     Some(match key {
         "padding" | "margin" | "inset" | "scroll-margin" | "scroll-padding" => sides,
         "border-width" | "border-style" | "border-color" => border_sides,
-        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "outline" => {
-            border
-        }
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "outline"
+        | "column-rule" => border,
         "border-radius" => radius,
         "border-image" => border_image,
         "background" => background,

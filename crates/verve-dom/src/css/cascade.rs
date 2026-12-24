@@ -131,11 +131,43 @@ pub struct Computed {
     uses_color_scheme: bool,
     /// Whether any cascaded element established a CSS size container (`container-type`).
     has_containers: bool,
+    /// Post-layout content-box sizes `[w, h]` measured for size containers (shared copy-on-write).
+    measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
     /// Reusable color and math parse cache kept across refreshes on the live document.
     memo: ScratchMemo,
 }
 
 impl Computed {
+    /// Whether any element in this cascade established a CSS size container (`container-type`).
+    pub fn has_containers(&self) -> bool {
+        self.has_containers
+    }
+
+    /// Updates layout-measured content-box sizes `[w, h]` for size containers and returns the
+    /// container nodes whose measured size changed by more than `0.5px`.
+    pub(crate) fn update_measured_containers(
+        &mut self,
+        sizes: &[(NodeId, [f32; 2])],
+    ) -> Vec<NodeId> {
+        let mut changed = Vec::new();
+        for &(id, sz) in sizes {
+            let prev = self.measured_containers.get(&id).copied();
+            let differs = match prev {
+                Some([pw, ph]) => (pw - sz[0]).abs() > 0.5 || (ph - sz[1]).abs() > 0.5,
+                None => true,
+            };
+            if differs {
+                changed.push(id);
+            }
+        }
+        if !changed.is_empty() {
+            let map = Arc::make_mut(&mut self.measured_containers);
+            for &(id, sz) in sizes {
+                map.insert(id, sz);
+            }
+        }
+        changed
+    }
     /// The value of `property` on `node`, after the cascade and `var()` — and the animation
     /// that drives it, if one does.
     pub fn get(&self, node: NodeId, property: &str) -> Option<&str> {
@@ -279,7 +311,13 @@ impl Computed {
     /// Cascades `styler` onto every node in the document.
     pub fn cascade(dom: &Dom, styler: &Styler) -> Self {
         let mut out = Computed::default();
-        let mut pass = Pass::new(dom, styler, out.root_metrics(dom), Memo::default());
+        let mut pass = Pass::new(
+            dom,
+            styler,
+            out.root_metrics(dom),
+            Memo::default(),
+            Arc::clone(&out.measured_containers),
+        );
         out.subtree(
             &mut pass,
             dom,
@@ -331,7 +369,13 @@ impl Computed {
             self.uses_color_scheme = false;
             self.has_containers = false;
             self.key = Some(key);
-            let mut pass = Pass::new(dom, styler, self.root_metrics(dom), memo);
+            let mut pass = Pass::new(
+                dom,
+                styler,
+                self.root_metrics(dom),
+                memo,
+                Arc::clone(&self.measured_containers),
+            );
             self.subtree(
                 &mut pass,
                 dom,
@@ -358,7 +402,13 @@ impl Computed {
         }
         let roots = reach::roots(dom, styler.features(), changed, touched, child_from);
         if !roots.is_empty() {
-            let mut pass = Pass::new(dom, styler, self.root_metrics(dom), memo);
+            let mut pass = Pass::new(
+                dom,
+                styler,
+                self.root_metrics(dom),
+                memo,
+                Arc::clone(&self.measured_containers),
+            );
             for (root, mode) in roots {
                 if styler.has_container_queries || self.has_containers {
                     seed_ancestor_containers(
@@ -366,6 +416,7 @@ impl Computed {
                         root,
                         &self.styles,
                         styler.environment(),
+                        &self.measured_containers,
                         &mut pass.walk.containers,
                     );
                 }
@@ -621,9 +672,15 @@ struct Pass<'a> {
 }
 
 impl<'a> Pass<'a> {
-    fn new(dom: &'a Dom, styler: &'a Styler, root_metrics: (f32, f32), memo: Memo) -> Self {
+    fn new(
+        dom: &'a Dom,
+        styler: &'a Styler,
+        root_metrics: (f32, f32),
+        memo: Memo,
+        measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
+    ) -> Self {
         Self {
-            walk: Walk::new_with_memo(dom, styler, root_metrics, memo),
+            walk: Walk::new_with_memo(dom, styler, root_metrics, memo, measured_containers),
             texts: FxHashMap::default(),
             compared: Compared::default(),
             markers: FxHashMap::default(),

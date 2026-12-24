@@ -215,6 +215,7 @@ pub enum Shape {
         paint: Paint,
         slice: [f32; 4],
         fill_center: bool,
+        repeat: [verve_layout::BorderImageRepeat; 2],
     },
     /// Opens / closes a `background-clip: text` group: `fills` are clipped to the glyphs inside.
     TextClipBegin(Arc<TextClipPlan>),
@@ -636,6 +637,7 @@ fn lower_border_image(placed: &Placed, out: &mut Vec<Command>) {
         fill,
         slice,
         fill_center,
+        repeat,
         ..
     } = &**item;
     let bounds = placed.in_window(*bounds);
@@ -671,6 +673,7 @@ fn lower_border_image(placed: &Placed, out: &mut Vec<Command>) {
             paint,
             slice: *slice,
             fill_center: *fill_center,
+            repeat: *repeat,
         },
     });
 }

@@ -898,14 +898,22 @@ impl Painter<'_> {
         let node = &self.tree.boxes[index];
         let paint = &node.props.paint;
         let border = paint.border();
-        let border_img = paint
-            .border_image()
-            .filter(|_| border.widths.iter().any(|w| *w > 0.))
-            .and_then(|spec| {
-                let (fill, slice) =
-                    spec.resolve_fill([rect.width, rect.height], &mut self.rasters)?;
-                Some((fill, slice, spec.fill_center, spec.repeat))
-            });
+        let border_img = paint.border_image().and_then(|spec| {
+            let (img_bounds, img_widths) = spec.resolve_geometry(rect, border.widths);
+            if !img_widths.iter().any(|w| *w > 0.) && !spec.fill_center {
+                return None;
+            }
+            let (fill, slice) =
+                spec.resolve_fill([img_bounds.width, img_bounds.height], &mut self.rasters)?;
+            Some((
+                img_bounds,
+                img_widths,
+                fill,
+                slice,
+                spec.fill_center,
+                spec.repeat,
+            ))
+        });
         let box_border = if border_img.is_some() {
             Border::NONE
         } else {
@@ -942,12 +950,12 @@ impl Painter<'_> {
             };
             self.items.push(PaintItem::Box(Box::new(item)));
         }
-        if let Some((fill, slice, fill_center, repeat)) = border_img {
+        if let Some((img_bounds, img_widths, fill, slice, fill_center, repeat)) = border_img {
             self.items
                 .push(PaintItem::BorderImage(Box::new(BorderImageItem {
                     node: node.node,
-                    bounds: rect,
-                    widths: border.widths,
+                    bounds: img_bounds,
+                    widths: img_widths,
                     fill,
                     slice,
                     fill_center,
@@ -955,7 +963,61 @@ impl Painter<'_> {
                 })));
             return true;
         }
+        if let Some(mc) = node.props.multicol()
+            && mc.rule_width > 0.
+            && mc.rule_style != crate::display_list::BorderLine::None
+            && mc.rule_color[3] > 0.
+        {
+            self.paint_column_rules(index, rect, mc);
+        }
         false
+    }
+
+    /// Draws CSS Multi-column `column-rule` vertical separators centered inside each column gap.
+    fn paint_column_rules(&mut self, index: usize, rect: Rect, mc: crate::props_anchor::MultiCol) {
+        let taffy_node = self.tree.boxes[index].taffy;
+        let Some((cols, _)) = self.tree.taffy.grid_tracks(taffy_node) else {
+            return;
+        };
+        if cols.len() < 2 {
+            return;
+        }
+        let [bt, _, bb, bl] = self.laid.border[index];
+        let [pt, _, pb, pl] = self.laid.padding[index];
+        let content_y = rect.y + bt + pt;
+        let content_h = (rect.height - bt - bb - pt - pb).max(0.);
+        if content_h <= 0. {
+            return;
+        }
+        let mut x = rect.x + bl + pl;
+        let node_id = self.tree.boxes[index].node;
+        for col_w in &cols[..cols.len() - 1] {
+            let rule_x = x + col_w + (mc.gap - mc.rule_width) * 0.5;
+            let rule_rect = Rect::new(rule_x, content_y, mc.rule_width, content_h);
+            let rule_border = Border {
+                widths: [0., 0., 0., mc.rule_width],
+                colors: [mc.rule_color; 4],
+                styles: [
+                    crate::display_list::BorderLine::None,
+                    crate::display_list::BorderLine::None,
+                    crate::display_list::BorderLine::None,
+                    mc.rule_style,
+                ],
+            };
+            self.items
+                .push(PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
+                    node_id,
+                    rule_rect,
+                    [0.; 4],
+                    None,
+                    [0.; 4],
+                    Vec::new(),
+                    Vec::new(),
+                    rule_border,
+                    Vec::new(),
+                ))));
+            x += col_w + mc.gap;
+        }
     }
 
     /// The `outside` marker of a list item: at the start edge of its content, on the baseline of

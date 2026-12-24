@@ -46,6 +46,7 @@ mod replaced;
 mod shadow;
 mod shapes;
 mod shaping;
+mod sizing;
 mod smooth;
 mod subtree;
 mod svg;

@@ -149,6 +149,8 @@ pub(super) struct RuleEntry {
     pub(super) origin: Origin,
     pub(super) order: usize,
     pub(super) tree: NodeId,
+    /// Parent element of the owning `<style>` element for implicit `@scope` rules.
+    pub(super) scope_root: Option<NodeId>,
     /// The place of the `@layer` the rule is in among those of all sheets; `LAYERLESS` when it
     /// is in none.
     pub(super) layer: u32,
@@ -476,6 +478,7 @@ impl Styler {
                 out.add_rule(
                     *origin,
                     *tree,
+                    sheet.scope_root(),
                     rule,
                     order.place(ordinal, rule.layer),
                     &class_freq,
@@ -490,6 +493,7 @@ impl Styler {
         &mut self,
         origin: Origin,
         tree: NodeId,
+        scope_root: Option<NodeId>,
         rule: &Arc<Rule>,
         layer: u32,
         class_freq: &FxHashMap<&str, usize>,
@@ -548,6 +552,7 @@ impl Styler {
             origin,
             order,
             tree,
+            scope_root,
             layer,
             rule: Arc::clone(rule),
         });

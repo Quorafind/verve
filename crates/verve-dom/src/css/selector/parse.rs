@@ -359,6 +359,17 @@ impl<'a> Parser<'a> {
                     );
                 }
             }
+        } else if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
+            self.at += 1;
+            if self.peek() == Some('*') {
+                self.at += 1;
+            } else {
+                out.tag = Some(
+                    self.ident()
+                        .ok_or_else(|| self.error())?
+                        .to_ascii_lowercase(),
+                );
+            }
         } else if self
             .peek()
             .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '\\' || !c.is_ascii())
@@ -413,12 +424,23 @@ impl<'a> Parser<'a> {
 
     fn attribute(&mut self) -> Result<AttrSelector, SelectorError> {
         self.skip_space();
-        let mut name = self.ident().ok_or_else(|| self.error())?;
-        // `[ns|attr]`: the namespace is not kept.
-        if self.peek() == Some('|') && self.peek_at(1) != Some('=') {
+        let mut name = if self.peek() == Some('*') && self.peek_at(1) == Some('|') {
+            self.at += 2;
+            self.ident().ok_or_else(|| self.error())?
+        } else if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
             self.at += 1;
-            name = self.ident().ok_or_else(|| self.error())?;
-        }
+            self.ident().ok_or_else(|| self.error())?
+        } else {
+            let ident = self.ident().ok_or_else(|| self.error())?;
+            // `[ns|attr]`: the namespace is not kept.
+            if self.peek() == Some('|') && self.peek_at(1) != Some('=') {
+                self.at += 1;
+                self.ident().ok_or_else(|| self.error())?
+            } else {
+                ident
+            }
+        };
+        let _ = &mut name;
         self.skip_space();
         let op = match (self.peek(), self.peek_at(1)) {
             (Some(']'), _) => {

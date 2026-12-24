@@ -453,6 +453,8 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     leaf_floats: FxHashMap<u32, Box<[taffy::FloatBand]>>,
     /// Optional CSS `shape-outside` specs keyed by floated taffy node index.
     float_shapes: FxHashMap<u32, crate::shapes::ShapeOutside>,
+    /// Resolved CSS Grid track sizes `(columns, rows)` in px keyed by grid container node index.
+    grid_tracks: FxHashMap<u32, (Vec<f32>, Vec<f32>)>,
     /// Count of dead entries left in `child_pool` after child-list replacements and node frees.
     dead_child_slots: usize,
 }
@@ -468,8 +470,16 @@ impl<NodeContext> LayoutTree<NodeContext> {
             free_list: Vec::new(),
             leaf_floats: FxHashMap::default(),
             float_shapes: FxHashMap::default(),
+            grid_tracks: FxHashMap::default(),
             dead_child_slots: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn grid_tracks(&self, node: NodeId) -> Option<(&[f32], &[f32])> {
+        self.grid_tracks
+            .get(&(usize::from(node) as u32))
+            .map(|(cols, rows)| (cols.as_slice(), rows.as_slice()))
     }
 
     #[inline]
@@ -577,6 +587,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.contexts[idx] = None;
         self.leaf_floats.remove(&(idx as u32));
         self.float_shapes.remove(&(idx as u32));
+        self.grid_tracks.remove(&(idx as u32));
         self.free_list.push(idx as u32);
     }
 
@@ -1064,16 +1075,20 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
         let idx = usize::from(node_id);
         let display_mode = self.tree.nodes[idx].style.display;
         let has_children = self.tree.nodes[idx].children_len != 0;
+        let has_context = self.tree.contexts[idx].is_some();
         let has_floats = block_ctx.as_deref().is_some_and(BlockContext::has_floats);
         if has_floats && display_mode != Display::None {
-            if !has_children {
+            if !has_children && display_mode != Display::Grid {
                 return self.compute_leaf(node_id, inputs, block_ctx);
             }
             if display_mode == Display::Block {
                 return compute_block_layout(self, node_id, inputs, block_ctx);
             }
         }
-        if !has_children && self.tree.leaf_floats.contains_key(&(idx as u32)) {
+        if !has_children
+            && display_mode != Display::Grid
+            && self.tree.leaf_floats.contains_key(&(idx as u32))
+        {
             return self.compute_leaf(node_id, inputs, block_ctx);
         }
         compute_cached_layout(self, node_id, inputs, |view, node_id, inputs| {
@@ -1083,6 +1098,9 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
                 (Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, None),
                 (Display::Flex, true) => compute_flexbox_layout(view, node_id, inputs),
                 (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
+                (Display::Grid, false) if !has_context => {
+                    compute_grid_layout(view, node_id, inputs)
+                }
                 (_, false) => view.compute_leaf(node_id, inputs, block_ctx),
             }
         })
@@ -1283,6 +1301,12 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutGridContainer
             style: &data.style,
             cell: data.cell,
         }
+    }
+
+    fn set_grid_track_sizes(&mut self, node_id: NodeId, columns: Vec<f32>, rows: Vec<f32>) {
+        self.tree
+            .grid_tracks
+            .insert(usize::from(node_id) as u32, (columns, rows));
     }
 }
 

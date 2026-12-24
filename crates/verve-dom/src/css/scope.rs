@@ -344,12 +344,13 @@ impl<'a> Matched<'a> {
     }
 }
 
-/// Resolved size-container metrics for an ancestor element establishing a CSS containment context.
+/// Resolved container metrics (size and/or named style container) for an ancestor element.
 #[derive(Clone, Debug)]
 pub(super) struct ContainerBox {
     pub(super) names: Vec<String>,
-    pub(super) width: f32,
+    pub(super) width: Option<f32>,
     pub(super) height: Option<f32>,
+    pub(super) style: Option<std::sync::Arc<Style>>,
 }
 
 fn ancestor_container_bounds(
@@ -360,8 +361,10 @@ fn ancestor_container_bounds(
 ) -> (f32, f32) {
     let mut anc = dom.flat_parent(id);
     while let Some(p) = anc {
-        if let Some(cbox) = containers.get(&p) {
-            return (cbox.width, cbox.height.unwrap_or(env.height));
+        if let Some(cbox) = containers.get(&p)
+            && let Some(width) = cbox.width
+        {
+            return (width, cbox.height.unwrap_or(env.height));
         }
         anc = dom.flat_parent(p);
     }
@@ -395,21 +398,19 @@ fn container_border_width(style: &Style, side: &str, cb_w: f32, font_size: f32) 
 pub(super) fn record_container_box(
     dom: &Dom,
     id: NodeId,
-    style: &Style,
+    style: &std::sync::Arc<Style>,
     env: &Environment,
+    measured: &FxHashMap<NodeId, [f32; 2]>,
     containers: &mut FxHashMap<NodeId, ContainerBox>,
 ) {
-    let tracks_block = match style
+    let size_mode = match style
         .get("container-type")
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("inline-size") => false,
-        Some("size") => true,
-        _ => {
-            containers.remove(&id);
-            return;
-        }
+        Some("inline-size") => Some(false),
+        Some("size") => Some(true),
+        _ => None,
     };
     let names = style
         .get("container-name")
@@ -420,48 +421,63 @@ pub(super) fn record_container_box(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let font_size = style
-        .get("font-size")
-        .and_then(|s| length(s, ROOT_FONT_SIZE))
-        .unwrap_or(ROOT_FONT_SIZE);
-    let (cb_w, cb_h) = ancestor_container_bounds(dom, id, env, containers);
-    let border_box = style
-        .get("box-sizing")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
-    let pad = |p| container_len(style, p, cb_w, font_size).unwrap_or(0.);
-    let (pad_l, pad_r, pad_t, pad_b) = (
-        pad("padding-left"),
-        pad("padding-right"),
-        pad("padding-top"),
-        pad("padding-bottom"),
-    );
-    let (bl, br, bt, bb) = (
-        container_border_width(style, "left", cb_w, font_size),
-        container_border_width(style, "right", cb_w, font_size),
-        container_border_width(style, "top", cb_w, font_size),
-        container_border_width(style, "bottom", cb_w, font_size),
-    );
-    let width = match container_len(style, "width", cb_w, font_size) {
-        Some(w) if border_box => (w - pad_l - pad_r - bl - br).max(0.),
-        Some(w) => w.max(0.),
-        None => (cb_w - pad("margin-left") - pad("margin-right") - pad_l - pad_r - bl - br).max(0.),
+    if size_mode.is_none() && names.is_empty() {
+        containers.remove(&id);
+        return;
+    }
+    let (width, height) = if let Some(tracks_block) = size_mode {
+        if let Some(&[mw, mh]) = measured.get(&id) {
+            (Some(mw), tracks_block.then_some(mh))
+        } else {
+            let font_size = style
+                .get("font-size")
+                .and_then(|s| length(s, ROOT_FONT_SIZE))
+                .unwrap_or(ROOT_FONT_SIZE);
+            let (cb_w, cb_h) = ancestor_container_bounds(dom, id, env, containers);
+            let border_box = style
+                .get("box-sizing")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
+            let pad = |p| container_len(style, p, cb_w, font_size).unwrap_or(0.);
+            let (pad_l, pad_r, pad_t, pad_b) = (
+                pad("padding-left"),
+                pad("padding-right"),
+                pad("padding-top"),
+                pad("padding-bottom"),
+            );
+            let (bl, br, bt, bb) = (
+                container_border_width(style, "left", cb_w, font_size),
+                container_border_width(style, "right", cb_w, font_size),
+                container_border_width(style, "top", cb_w, font_size),
+                container_border_width(style, "bottom", cb_w, font_size),
+            );
+            let width = match container_len(style, "width", cb_w, font_size) {
+                Some(w) if border_box => (w - pad_l - pad_r - bl - br).max(0.),
+                Some(w) => w.max(0.),
+                None => (cb_w - pad("margin-left") - pad("margin-right") - pad_l - pad_r - bl - br)
+                    .max(0.),
+            };
+            let height = tracks_block
+                .then(|| container_len(style, "height", cb_h, font_size))
+                .flatten()
+                .map(|h| {
+                    if border_box {
+                        (h - pad_t - pad_b - bt - bb).max(0.)
+                    } else {
+                        h.max(0.)
+                    }
+                });
+            (Some(width), height)
+        }
+    } else {
+        (None, None)
     };
-    let height = tracks_block
-        .then(|| container_len(style, "height", cb_h, font_size))
-        .flatten()
-        .map(|h| {
-            if border_box {
-                (h - pad_t - pad_b - bt - bb).max(0.)
-            } else {
-                h.max(0.)
-            }
-        });
     containers.insert(
         id,
         ContainerBox {
             names,
             width,
             height,
+            style: Some(std::sync::Arc::clone(style)),
         },
     );
 }
@@ -471,28 +487,48 @@ fn matches_container_queries(
     id: NodeId,
     queries: &[ContainerQuery],
     containers: &FxHashMap<NodeId, ContainerBox>,
+    parent_style: Option<&Style>,
+    env: &Environment,
 ) -> bool {
     for query in queries {
         let mut anc = dom.flat_parent(id);
-        let mut found = None;
+        let mut found: Option<&ContainerBox> = None;
+        let wants_style = query.has_style_query();
         while let Some(parent) = anc {
             if let Some(cbox) = containers.get(&parent) {
                 let name_ok = query
                     .name
                     .as_ref()
                     .is_none_or(|want| cbox.names.iter().any(|n| n == want));
-                if name_ok {
+                let kind_ok = wants_style || cbox.width.is_some();
+                if name_ok && kind_ok {
                     found = Some(cbox);
                     break;
                 }
             }
             anc = dom.flat_parent(parent);
         }
-        let Some(cbox) = found else {
-            return false;
-        };
-        if !query.matches_size(cbox.width, cbox.height) {
-            return false;
+        match found {
+            Some(cbox) => {
+                let lookup = |prop: &str| {
+                    cbox.style
+                        .as_deref()
+                        .or(parent_style)
+                        .and_then(|s| s.get(prop).map(String::as_str))
+                };
+                if !query.matches(cbox.width, cbox.height, env, &lookup) {
+                    return false;
+                }
+            }
+            None if wants_style && query.name.is_none() => {
+                // Every parent element is implicitly a style container for unnamed `style(...)` queries.
+                let lookup =
+                    |prop: &str| parent_style.and_then(|s| s.get(prop).map(String::as_str));
+                if !query.matches(None, None, env, &lookup) {
+                    return false;
+                }
+            }
+            None => return false,
         }
     }
     true
@@ -513,8 +549,8 @@ pub(super) fn query_container_sizes(
     let mut anc = dom.flat_parent(id);
     while let Some(p) = anc {
         if let Some(cbox) = containers.get(&p) {
-            if width.is_none() {
-                width = Some(cbox.width);
+            if width.is_none() && cbox.width.is_some() {
+                width = cbox.width;
             }
             if height.is_none() && cbox.height.is_some() {
                 height = cbox.height;
@@ -530,7 +566,12 @@ pub(super) fn query_container_sizes(
 
 /// Checks whether `id` falls within every enclosing `@scope` boundary and returns the innermost
 /// scope root together with its hop distance (for CSS Cascading 6 proximity ranking).
-fn match_scopes(dom: &Dom, id: NodeId, scopes: &[ScopeBound]) -> Option<(Option<NodeId>, u32)> {
+fn match_scopes(
+    dom: &Dom,
+    id: NodeId,
+    scopes: &[ScopeBound],
+    implicit_root: Option<NodeId>,
+) -> Option<(Option<NodeId>, u32)> {
     let mut chain = vec![id];
     let mut cur = dom.flat_parent(id);
     while let Some(parent) = cur {
@@ -542,8 +583,24 @@ fn match_scopes(dom: &Dom, id: NodeId, scopes: &[ScopeBound]) -> Option<(Option<
     let plain = MatchContext::default();
     for bound in scopes {
         let Some(root_sel) = &bound.root else {
-            // Implicit scope root: treat document root as matching if not blocked by limit.
-            if let Some(limit_sel) = &bound.limit
+            // Implicit `@scope`: scoped to the parent of the owning `<style>` element (CSS Cascading 6).
+            if let Some(root_node) = implicit_root {
+                let hop = chain.iter().position(|&n| n == root_node)?;
+                let blocked = bound.limit.as_ref().is_some_and(|limit_sel| {
+                    let ctx = MatchContext {
+                        scope: Some(root_node),
+                        hover_probe: None,
+                    };
+                    chain[..hop]
+                        .iter()
+                        .any(|&node| limit_sel.matches_with(dom, node, &ctx))
+                });
+                if blocked {
+                    return None;
+                }
+                active_root = Some(root_node);
+                active_hops = hop as u32;
+            } else if let Some(limit_sel) = &bound.limit
                 && chain
                     .iter()
                     .any(|&n| limit_sel.matches_with(dom, n, &plain))
@@ -590,6 +647,7 @@ pub(super) fn matched_rules_into<'a>(
     include_starting: bool,
     cache: &mut MatchCache,
     containers: &FxHashMap<NodeId, ContainerBox>,
+    parent_style: Option<&Style>,
     matched: &mut Matched<'a>,
     part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>,
 ) {
@@ -619,14 +677,22 @@ pub(super) fn matched_rules_into<'a>(
             return;
         }
         if !entry.rule.containers.is_empty()
-            && !matches_container_queries(dom, id, &entry.rule.containers, containers)
+            && !matches_container_queries(
+                dom,
+                id,
+                &entry.rule.containers,
+                containers,
+                parent_style,
+                styler.environment(),
+            )
         {
             return;
         }
         let (scope_root, proximity) = if entry.rule.scopes.is_empty() {
             (None, 0u32)
         } else {
-            let Some((root, hops)) = match_scopes(dom, id, &entry.rule.scopes) else {
+            let Some((root, hops)) = match_scopes(dom, id, &entry.rule.scopes, entry.scope_root)
+            else {
                 return;
             };
             (root, u32::MAX - hops.min(u32::MAX - 1))

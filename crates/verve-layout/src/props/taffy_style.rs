@@ -9,8 +9,9 @@ use taffy::{
 use verve_dom::NodeId;
 
 use super::{
-    Clip, Display, Follow, MARGIN_SIDES, PADDING_SIDES, Position, ReadContext, Reader,
-    VerticalPadding, floats_right, logical_side, overflow_pair, parse_intrinsic_size,
+    Clip, Display, Follow, IntrinsicSize, MARGIN_SIDES, PADDING_SIDES, Position, ReadContext,
+    Reader, VerticalPadding, floats_right, logical_side, overflow_pair, parse_fit_content_dim,
+    parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
 use crate::props_anchor::{MultiCol, apply_flow_modes, intrinsic_svg, read_multicol};
@@ -45,7 +46,7 @@ pub(super) fn read_layout_style(
     } else {
         [false; 2]
     };
-    let multicol = read_multicol(|k| reader.text(k), &reader.units, display);
+    let multicol = read_multicol(|k| reader.text(k), &reader.units, display, reader.color);
     apply_flow_modes(|k| reader.text(k), display, multicol, &mut style);
     let picture = replaced::read_picture(context.snapshot, node, tag, &reader.units);
     let natural = picture
@@ -187,13 +188,33 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
     let width = if let Some(kind) = reader.text("width").and_then(parse_intrinsic_size) {
         reader.intrinsic_width = Some(kind);
         auto()
+    } else if let Some(fit_arg) = reader
+        .text("width")
+        .and_then(|t| parse_fit_content_dim(t, &reader.units))
+    {
+        reader.intrinsic_width = Some(IntrinsicSize::Fit);
+        reader
+            .intrinsic_limits
+            .get_or_insert_with(Default::default)
+            .fit_arg = Some(fit_arg);
+        auto()
     } else {
         let dim = reader.dim("width");
         reader.dimension_of(dim)
     };
-    let height = if reader
+    let height = if let Some(kind) = reader.text("height").and_then(parse_intrinsic_size) {
+        if kind == IntrinsicSize::Stretch {
+            reader
+                .intrinsic_limits
+                .get_or_insert_with(Default::default)
+                .stretch_height = true;
+        } else {
+            reader.intrinsic_height = true;
+        }
+        auto()
+    } else if reader
         .text("height")
-        .and_then(parse_intrinsic_size)
+        .and_then(|t| parse_fit_content_dim(t, &reader.units))
         .is_some()
     {
         reader.intrinsic_height = true;
@@ -202,19 +223,51 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         let dim = reader.dim("height");
         reader.dimension_of(dim)
     };
-    let min_w = {
+    let min_w = if let Some(kind) = reader.text("min-width").and_then(parse_intrinsic_size) {
+        reader
+            .intrinsic_limits
+            .get_or_insert_with(Default::default)
+            .min_width = Some(kind);
+        auto()
+    } else if reader
+        .text("min-width")
+        .and_then(|t| parse_fit_content_dim(t, &reader.units))
+        .is_some()
+    {
+        auto()
+    } else {
         let dim = reader.dim("min-width");
         reader.dimension_of(dim)
     };
-    let min_h = {
+    let min_h = if reader.text("min-height").is_some_and(|t| {
+        parse_intrinsic_size(t).is_some() || parse_fit_content_dim(t, &reader.units).is_some()
+    }) {
+        auto()
+    } else {
         let dim = reader.dim("min-height");
         reader.dimension_of(dim)
     };
-    let max_w = {
+    let max_w = if let Some(kind) = reader.text("max-width").and_then(parse_intrinsic_size) {
+        reader
+            .intrinsic_limits
+            .get_or_insert_with(Default::default)
+            .max_width = Some(kind);
+        auto()
+    } else if reader
+        .text("max-width")
+        .and_then(|t| parse_fit_content_dim(t, &reader.units))
+        .is_some()
+    {
+        auto()
+    } else {
         let dim = reader.dim("max-width");
         reader.dimension_of(dim)
     };
-    let max_h = {
+    let max_h = if reader.text("max-height").is_some_and(|t| {
+        parse_intrinsic_size(t).is_some() || parse_fit_content_dim(t, &reader.units).is_some()
+    }) {
+        auto()
+    } else {
         let dim = reader.dim("max-height");
         reader.dimension_of(dim)
     };
@@ -230,9 +283,17 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
     style.aspect_ratio = reader.text("aspect-ratio").and_then(aspect_ratio);
 }
 
-/// `16 / 9`, `1.5`, `auto 4 / 3`: the ratio, or `None` for `auto`.
+/// `16 / 9`, `1.5`, `auto 4 / 3`, `4 / 3 auto`: the ratio, or `None` for `auto`.
 fn aspect_ratio(text: &str) -> Option<f32> {
-    let text = text.trim().trim_start_matches("auto").trim();
+    let text = text
+        .trim()
+        .trim_start_matches("auto")
+        .trim()
+        .trim_end_matches("auto")
+        .trim();
+    if text.is_empty() {
+        return None;
+    }
     let (width, height) = text.split_once('/').unwrap_or((text, "1"));
     let (width, height) = (number(width)?, number(height)?);
     (width > 0. && height > 0.).then(|| width / height)
@@ -364,8 +425,17 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style) {
         .and_then(number)
         .unwrap_or(1.)
         .max(0.);
-    let flex_basis = reader.dim("flex-basis");
-    style.flex_basis = reader.dimension_of(flex_basis);
+    style.flex_basis = if reader.text("flex-basis").is_some_and(|t| {
+        let t = t.trim();
+        t.eq_ignore_ascii_case("content")
+            || parse_intrinsic_size(t).is_some()
+            || parse_fit_content_dim(t, &reader.units).is_some()
+    }) {
+        auto()
+    } else {
+        let flex_basis = reader.dim("flex-basis");
+        reader.dimension_of(flex_basis)
+    };
     style.gap = Size {
         width: reader.length_or_zero("column-gap"),
         height: reader.length_or_zero("row-gap"),

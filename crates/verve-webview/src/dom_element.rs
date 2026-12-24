@@ -474,6 +474,7 @@ impl DomElement {
                 paint,
                 slice,
                 fill_center,
+                repeat,
             } => {
                 let spec = BorderImageSpec {
                     bounds: *bounds,
@@ -481,6 +482,7 @@ impl DomElement {
                     paint,
                     slice: *slice,
                     fill_center: *fill_center,
+                    repeat: *repeat,
                 };
                 self.paint_baked_border_image(spec, list, origin, window);
             }

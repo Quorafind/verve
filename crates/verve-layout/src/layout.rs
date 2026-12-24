@@ -16,9 +16,7 @@ use verve_dom::Rect;
 use crate::inline::Ifc;
 use crate::layout_tree::LayoutTree;
 use crate::measure::TextMeasurer;
-use crate::props::{
-    AnchorSide, Display, Follow, IntrinsicSize, Position, VerticalPadding, default_svg_box,
-};
+use crate::props::{AnchorSide, Display, Follow, Position, VerticalPadding, default_svg_box};
 use crate::tree::{BoxTree, TreeFeatures};
 
 /// Where taffy put each box, by box index.
@@ -77,6 +75,9 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
         resolve_intrinsic_height_alignment(tree);
         tree.invalidate_room_fits();
     }
+    if features.has(TreeFeatures::INTRINSIC_WIDTH) && crate::sizing::apply_margin_trim(tree) {
+        tree.invalidate_room_fits();
+    }
     tree.compute(measurer);
     read_into(tree, laid);
     if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, laid) {
@@ -88,7 +89,15 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
         tree.compute(measurer);
         read_into(tree, laid);
     }
-    if features.has(TreeFeatures::INTRINSIC_WIDTH) && size_intrinsic_widths(tree, laid, measurer) {
+    if features.has(TreeFeatures::INTRINSIC_WIDTH)
+        && crate::sizing::size_intrinsic_widths(tree, laid, measurer)
+    {
+        tree.invalidate_room_fits();
+        tree.compute(measurer);
+        read_into(tree, laid);
+    }
+    if features.has(TreeFeatures::INTRINSIC_WIDTH) && crate::sizing::fit_table_captions(tree, laid)
+    {
         tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, laid);
@@ -586,99 +595,6 @@ fn resolve_intrinsic_height_alignment(tree: &mut BoxTree) {
     }
 }
 
-/// Resolves CSS Sizing Level 3 intrinsic width keywords (`min-content`, `max-content`,
-/// `fit-content`) bottom-up so nested intrinsic-width boxes measure accurately.
-fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextMeasurer) -> bool {
-    let targets: Vec<usize> = (0..tree.boxes.len())
-        .rev()
-        .filter(|&i| tree.boxes[i].props.intrinsic_width.is_some())
-        .collect();
-    if targets.is_empty() {
-        return false;
-    }
-    let mut changed = false;
-    for index in targets {
-        let Some(target) = measure_intrinsic_width(tree, laid, index, measurer) else {
-            continue;
-        };
-        let taffy_node = tree.boxes[index].taffy;
-        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
-            continue;
-        };
-        let mut style = current.clone();
-        style.size.width = length(target);
-        if style != current {
-            changed |= tree.taffy.set_style(taffy_node, style).is_ok();
-        }
-    }
-    changed
-}
-
-fn measure_intrinsic_width(
-    tree: &mut BoxTree,
-    laid: &Laid,
-    index: usize,
-    measurer: &dyn TextMeasurer,
-) -> Option<f32> {
-    let kind = tree.boxes[index].props.intrinsic_width?;
-    let taffy_node = tree.boxes[index].taffy;
-    let current = tree.style_of(index)?.clone();
-    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
-    let cb_w = tree.boxes[index]
-        .parent()
-        .map_or(tree.viewport.0, |parent| {
-            let [_, br, _, bl] = laid.border[parent];
-            let inner = laid.size[parent][0] - bl - br;
-            if out_of_flow {
-                inner.max(0.)
-            } else {
-                let [_, pr, _, pl] = laid.padding[parent];
-                (inner - pl - pr).max(0.)
-            }
-        });
-    let margin_h = resolve_lpa(&tree.taffy, current.margin.left, cb_w)
-        + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
-    let insets_h = if out_of_flow {
-        resolve_lpa(&tree.taffy, current.inset.left, cb_w)
-            + resolve_lpa(&tree.taffy, current.inset.right, cb_w)
-    } else {
-        0.
-    };
-    let avail = (cb_w - insets_h - margin_h).max(0.);
-    let [_, br, _, bl] = laid.border[index];
-    let [_, pr, _, pl] = laid.padding[index];
-    let around_h = bl + br + pl + pr;
-    let measure_at = |tree: &mut BoxTree, space: taffy::AvailableSpace| -> f32 {
-        tree.layout_alone(index, space, measurer);
-        tree.taffy.layout(taffy_node).map_or(around_h, |l| {
-            let measured_around = l.border.left + l.border.right + l.padding.left + l.padding.right;
-            (l.size.width - measured_around).max(0.) + around_h
-        })
-    };
-    let mut fit = match kind {
-        IntrinsicSize::Min => measure_at(tree, taffy::AvailableSpace::MinContent),
-        IntrinsicSize::Max => measure_at(tree, taffy::AvailableSpace::MaxContent),
-        IntrinsicSize::Fit => {
-            let min_w = measure_at(tree, taffy::AvailableSpace::MinContent);
-            let max_w = measure_at(tree, taffy::AvailableSpace::MaxContent);
-            max_w.min(avail).max(min_w)
-        }
-    };
-    let border_box = current.box_sizing == taffy::BoxSizing::BorderBox;
-    let extra = if border_box { 0. } else { around_h };
-    if let Some(max_lim) = resolve_opt_dim(&tree.taffy, current.max_size.width, cb_w) {
-        fit = fit.min(max_lim + extra);
-    }
-    if let Some(min_lim) = resolve_opt_dim(&tree.taffy, current.min_size.width, cb_w) {
-        fit = fit.max(min_lim + extra);
-    }
-    Some(if border_box {
-        fit
-    } else {
-        (fit - around_h).max(0.)
-    })
-}
-
 /// Out-of-flow shrink-to-fit containers that hold a row flex box with a definite-basis growing
 /// item (`flex: 1 0 0`), which Taffy 0.13 collapses under `AvailableSpace::Definite`.
 fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
@@ -944,12 +860,68 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
             }
             (None, None) => continue,
         };
-        let flow_children = tree
+        let flow_children: Vec<usize> = tree
             .children(index)
             .iter()
-            .filter(|&&c| !tree.boxes[c as usize].props.position.is_out_of_flow())
-            .count();
-        let rows = flow_children.div_ceil(cols).max(1);
+            .map(|&c| c as usize)
+            .filter(|&c| !tree.boxes[c].props.position.is_out_of_flow())
+            .collect();
+        let has_span_all = flow_children
+            .iter()
+            .any(|&c| tree.boxes[c].props.column_span_all);
+        let rows = if has_span_all {
+            // Segment children around `column-span: all` headings, placing spanning blocks across
+            // all columns `1 / span cols` and balancing each surrounding group across columns.
+            let mut cursor_row = 1i16;
+            let mut seg_start = 0usize;
+            while seg_start < flow_children.len() {
+                let is_span = |c: usize| tree.boxes[c].props.column_span_all;
+                if is_span(flow_children[seg_start]) {
+                    let child_taffy = tree.boxes[flow_children[seg_start]].taffy;
+                    if let Ok(mut cs) = tree.taffy.style(child_taffy).cloned() {
+                        cs.grid_column = taffy::Line {
+                            start: GridPlacement::Line(1.into()),
+                            end: GridPlacement::Span(cols as u16),
+                        };
+                        cs.grid_row = taffy::Line {
+                            start: GridPlacement::Line(cursor_row.into()),
+                            end: GridPlacement::Span(1),
+                        };
+                        changed |= tree.taffy.set_style(child_taffy, cs).is_ok();
+                    }
+                    cursor_row += 1;
+                    seg_start += 1;
+                    continue;
+                }
+                let mut seg_end = seg_start;
+                while seg_end < flow_children.len() && !is_span(flow_children[seg_end]) {
+                    seg_end += 1;
+                }
+                let seg_len = seg_end - seg_start;
+                let seg_rows = seg_len.div_ceil(cols).max(1);
+                for (k, &child_idx) in flow_children[seg_start..seg_end].iter().enumerate() {
+                    let col = (k / seg_rows).min(cols - 1) as i16 + 1;
+                    let row = cursor_row + (k % seg_rows) as i16;
+                    let child_taffy = tree.boxes[child_idx].taffy;
+                    if let Ok(mut cs) = tree.taffy.style(child_taffy).cloned() {
+                        cs.grid_column = taffy::Line {
+                            start: GridPlacement::Line(col.into()),
+                            end: GridPlacement::Span(1),
+                        };
+                        cs.grid_row = taffy::Line {
+                            start: GridPlacement::Line(row.into()),
+                            end: GridPlacement::Span(1),
+                        };
+                        changed |= tree.taffy.set_style(child_taffy, cs).is_ok();
+                    }
+                }
+                cursor_row += seg_rows as i16;
+                seg_start = seg_end;
+            }
+            (cursor_row - 1).max(1) as usize
+        } else {
+            flow_children.len().div_ceil(cols).max(1)
+        };
         let taffy_node = tree.boxes[index].taffy;
         let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
             continue;
@@ -965,7 +937,11 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
         });
         style.grid_template_columns = vec![col_track; cols];
         style.grid_template_rows = vec![row_track; rows];
-        style.grid_auto_flow = taffy::GridAutoFlow::Column;
+        style.grid_auto_flow = if has_span_all {
+            taffy::GridAutoFlow::Row
+        } else {
+            taffy::GridAutoFlow::Column
+        };
         style.gap.width = length(mc.gap);
         if style != current {
             changed |= tree.taffy.set_style(taffy_node, style).is_ok();

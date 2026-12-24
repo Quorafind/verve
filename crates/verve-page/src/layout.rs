@@ -37,9 +37,15 @@ fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
             ..Layout::default()
         };
     }
+    let container_sizes = if update.snapshot.styles.has_containers() {
+        engine.size_container_rects()
+    } else {
+        Vec::new()
+    };
     Layout {
         scroll_offsets: engine.scroll_offsets().into_iter().collect(),
         deferred_tables: true,
+        container_sizes,
         ..Layout::default()
     }
 }
@@ -125,6 +131,9 @@ impl PageLayout {
                 BoxQuery::Fragments(node) => BoxAnswer::Fragments(engine.inline_fragments(node)),
                 BoxQuery::ScrollExtent(node) => BoxAnswer::Extent(engine.scroll_extent(node)),
                 BoxQuery::Content(node) => BoxAnswer::Rect(engine.content_rect(node)),
+                BoxQuery::ResolvedStyle(node) => {
+                    BoxAnswer::ResolvedStyle(engine.resolved_layout(node))
+                }
             }
         })));
         document.set_style_offset_parent(true);

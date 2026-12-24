@@ -210,10 +210,13 @@ impl Builder<'_> {
                 Step::Block(..) | Step::Aside(..) | Step::TablePart(_) => {}
             }
         }
-        let webkit_box = snapshot
+        let clamp_box = snapshot
             .style(owner_node, "display")
-            .is_some_and(|display| display.trim().starts_with("-webkit-"));
-        collector.finish(clips(self), webkit_box)
+            .is_some_and(|display| display.trim().starts_with("-webkit-"))
+            || snapshot
+                .style(owner_node, "line-clamp")
+                .is_some_and(|v| !v.trim().eq_ignore_ascii_case("none"));
+        collector.finish(clips(self), clamp_box)
     }
 
     /// The steps for the children of `node`: transparent elements are opened up, inline elements

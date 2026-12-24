@@ -550,3 +550,214 @@ fn grid_shorthand_shape_outside_and_logical_scroll_overflow_properties() {
         );
     });
 }
+
+#[test]
+fn table_caption_wrapper_prevents_wide_caption_and_supports_fixed_layout_and_display_contents() {
+    on_page(|| {
+        // Wikipedia thumbnail pattern: shrink-to-fit float-right `display: table` holding a 120px
+        // box plus a long `display: table-caption` that must wrap to 120px rather than widening
+        // the figure box. Also checks `table-layout: fixed` equal distribution and `display: contents`
+        // row/cell transparency.
+        let page = page(
+            r#"<style>
+                body { margin: 0; font-size: 16px; line-height: 20px; }
+                #fig { display: table; float: right; border: 2px solid #000; }
+                #pic { width: 120px; height: 60px; }
+                #cap { display: table-caption; caption-side: bottom; }
+                #fixed { width: 300px; table-layout: fixed; border-collapse: collapse; }
+                #fixed td { padding: 0; }
+                .wrap-row { display: contents; }
+               </style>
+               <div style="width: 500px; overflow: hidden;">
+                 <figure id="fig">
+                   <div id="pic"></div>
+                   <figcaption id="cap">a very long caption sentence that would widen an unconstrained table well past three hundred pixels</figcaption>
+                 </figure>
+               </div>
+               <table id="fixed">
+                 <div class="wrap-row">
+                   <tr>
+                     <td id="f1" style="width: 100px;">a</td>
+                     <td id="f2">short</td>
+                     <td id="f3">supercalifragilisticexpialidocious</td>
+                   </tr>
+                 </div>
+               </table>"#,
+        );
+        let fig = page.engine.rect(page.node("fig")).expect("fig rect");
+        let cap = page.engine.rect(page.node("cap")).expect("cap rect");
+        assert!(
+            fig.width <= 130.0,
+            "table-caption must not widen shrink-to-fit table beyond its content (120px + border), got {fig:?}"
+        );
+        assert!(
+            (cap.width - fig.width).abs() <= 2.0 && cap.height >= 40.0,
+            "caption should wrap to table width: cap={cap:?}, fig={fig:?}"
+        );
+        let f1 = page.engine.rect(page.node("f1")).expect("f1");
+        let f2 = page.engine.rect(page.node("f2")).expect("f2");
+        let f3 = page.engine.rect(page.node("f3")).expect("f3");
+        assert!((f1.width - 100.).abs() <= 1.0, "f1 fixed width=100: {f1:?}");
+        assert!(
+            (f2.width - 100.).abs() <= 1.0 && (f3.width - 100.).abs() <= 1.0,
+            "table-layout: fixed unsized cols must split remaining 200px equally: f2={f2:?}, f3={f3:?}"
+        );
+    });
+}
+
+#[test]
+fn stretch_sizing_margin_trim_and_extended_calc_math_work_in_layout() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                body { margin: 0; }
+                #outer { width: 200px; height: 100px; }
+                #st { width: stretch; height: stretch; margin: 10px 15px; border: 2px solid #000; }
+                #fc { width: fit-content(110px); }
+                #math { width: abs(50% - 260px); height: round(up, 25px, 16px); }
+                #trim { width: 200px; margin-trim: block inline; }
+                #t1 { margin: 20px 15px 10px 15px; height: 20px; }
+                #t2 { margin: 10px 15px 30px 15px; height: 20px; }
+               </style>
+               <div id="outer"><div id="st"></div></div>
+               <div style="width: 400px;"><div id="fc">alpha beta gamma delta epsilon zeta</div></div>
+               <div style="width: 400px;"><div id="math"></div></div>
+               <div id="trim"><div id="t1"></div><div id="t2"></div></div>"#,
+        );
+        let st = page.engine.rect(page.node("st")).expect("st rect");
+        assert!(
+            (st.width - 170.).abs() <= 0.5 && (st.height - 80.).abs() <= 0.5,
+            "width/height: stretch must fill CB minus margins (200-30=170, 100-20=80): {st:?}"
+        );
+        let fc = page.engine.rect(page.node("fc")).expect("fc rect");
+        assert!(
+            (fc.width - 110.).abs() <= 0.5,
+            "fit-content(110px) should clamp wide text to 110px, got {fc:?}"
+        );
+        let m = page.engine.rect(page.node("math")).expect("math rect");
+        assert!(
+            (m.width - 60.).abs() <= 0.5 && (m.height - 32.).abs() <= 0.5,
+            "abs(50% of 400 - 260)=60, round(up,25,16)=32: {m:?}"
+        );
+        let trim = page.engine.rect(page.node("trim")).expect("trim rect");
+        let t1 = page.engine.rect(page.node("t1")).expect("t1 rect");
+        let t2 = page.engine.rect(page.node("t2")).expect("t2 rect");
+        assert!(
+            (t1.y - trim.y).abs() <= 0.5
+                && (t1.x - trim.x).abs() <= 0.5
+                && (t1.width - 200.).abs() <= 0.5,
+            "margin-trim block+inline must zero block-start and inline margins: trim={trim:?}, t1={t1:?}"
+        );
+        assert!(
+            ((t2.y + t2.height) - (trim.y + trim.height)).abs() <= 0.5,
+            "margin-trim block-end must zero trailing margin: trim={trim:?}, t2={t2:?}"
+        );
+    });
+}
+
+#[test]
+fn multicol_column_span_rule_line_clamp_and_text_indent_modifiers() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                body { margin: 0; font-size: 16px; line-height: 20px; }
+                #mc { width: 320px; column-count: 2; column-gap: 20px; column-rule: 2px solid rgb(255, 0, 0); }
+                #head { column-span: all; height: 20px; }
+                #c1, #c2 { height: 30px; }
+                #cl { width: 80px; line-clamp: 2; overflow: hidden; }
+                #hang { width: 120px; text-indent: 24px hanging; }
+               </style>
+               <div id="mc">
+                 <div id="head">H</div>
+                 <div id="c1">A</div>
+                 <div id="c2">B</div>
+               </div>
+               <p id="cl">alpha beta gamma delta epsilon zeta eta theta</p>
+               <p id="hang">alpha beta gamma delta epsilon</p>"#,
+        );
+        let head = page.engine.rect(page.node("head")).expect("head");
+        let c1 = page.engine.rect(page.node("c1")).expect("c1");
+        let c2 = page.engine.rect(page.node("c2")).expect("c2");
+        assert!(
+            (head.width - 320.).abs() <= 1.0,
+            "column-span: all should span full 320px multicol width: {head:?}"
+        );
+        assert!(
+            (c2.x - c1.x) >= 160. && (c1.y - c2.y).abs() <= 1.0,
+            "items after column-span: all should lay out across columns: c1={c1:?}, c2={c2:?}"
+        );
+        let mc_node = page.node("mc");
+        let has_rule = page
+            .engine
+            .display_list()
+            .items
+            .iter()
+            .any(|item| match item {
+                PaintItem::Box(b) if b.node == mc_node => {
+                    b.border().widths[3] == 2. && b.border().colors[3] == [1., 0., 0., 1.]
+                }
+                _ => false,
+            });
+        assert!(has_rule, "expected painted 2px red column-rule separator");
+
+        let cl = page.engine.rect(page.node("cl")).expect("cl");
+        assert!(
+            (cl.height - 40.).abs() <= 1.0,
+            "unprefixed line-clamp: 2 must clamp to 2 lines (40px), got {cl:?}"
+        );
+
+        let hang_text = page.snapshot.dom.children(page.node("hang"))[0];
+        let xs: Vec<f32> = page
+            .engine
+            .display_list()
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                PaintItem::Glyphs { node, origin, .. } if *node == hang_text => Some(origin[0]),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            xs.len() >= 2,
+            "expected wrapped lines for hanging indent: {xs:?}"
+        );
+        assert!(
+            xs[0] < 1.0 && xs[1] >= 23.5,
+            "text-indent: 24px hanging must leave line 1 unindented and indent subsequent lines: {xs:?}"
+        );
+    });
+}
+
+#[test]
+fn implicit_scope_and_container_style_queries_apply_precisely() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                body { margin: 0; }
+                .card { --theme: dark; }
+                @container style(--theme: dark) {
+                    .inner { width: 140px; height: 20px; }
+                }
+               </style>
+               <div id="a">
+                 <style>@scope { .box { width: 90px; height: 20px; } }</style>
+                 <div id="in_scope" class="box"></div>
+               </div>
+               <div id="out_scope" class="box" style="height: 20px;"></div>
+               <div class="card"><div id="themed" class="inner"></div></div>
+               <div><div id="plain" class="inner" style="height: 20px;"></div></div>"#,
+        );
+        let in_s = page.engine.rect(page.node("in_scope")).expect("in_scope");
+        let out_s = page.engine.rect(page.node("out_scope")).expect("out_scope");
+        assert!(
+            (in_s.width - 90.).abs() <= 0.5 && out_s.width > 200.,
+            "implicit @scope must apply only inside owning <style> parent: in={in_s:?}, out={out_s:?}"
+        );
+        let themed = page.engine.rect(page.node("themed")).expect("themed");
+        let plain = page.engine.rect(page.node("plain")).expect("plain");
+        assert!(
+            (themed.width - 140.).abs() <= 0.5 && plain.width > 200.,
+            "@container style(--theme: dark) must match only under dark container: themed={themed:?}, plain={plain:?}"
+        );
+    });
+}

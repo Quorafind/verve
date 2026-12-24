@@ -355,6 +355,35 @@ pub(crate) fn parse_box_transform(
     Some(BoxTransform { ops, origin, lossy })
 }
 
+/// Resolves only the `transform` property (without `transform-origin` or standalone
+/// `translate`/`rotate`/`scale`) into its 2D affine matrix `[a, b, c, d, tx, ty]` for CSSOM
+/// `getComputedStyle(el).transform`.
+pub(crate) fn resolve_transform_property(
+    text: &str,
+    width: f32,
+    height: f32,
+    units: &Units,
+) -> Option<[f32; 6]> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let funcs = transform_list(trimmed, units.font_size, units.root_font_size, &units.env);
+    if funcs.is_empty() {
+        return None;
+    }
+    let mut mat = Affine2D::IDENTITY;
+    for entry in &funcs {
+        let func = entry.as_ref()?;
+        match op_of(func) {
+            Some((op, _)) => mat = mat * op.to_affine(width, height),
+            None if is_ignored(&func.name) => {}
+            None => return None,
+        }
+    }
+    Some(mat.m)
+}
+
 /// Parses a standalone `transform` property (test helper / convenience wrapper).
 #[cfg(test)]
 pub(crate) fn parse_transform(text: &str, units: &Units) -> Option<BoxTransform> {

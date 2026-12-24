@@ -148,6 +148,10 @@ pub(crate) struct TextStyle {
     pub text_wrap_style: TextWrapStyle,
     /// `text-indent`: pixels or a share of the containing block.
     pub indent: Dim,
+    /// `text-indent: ... hanging`.
+    pub indent_hanging: bool,
+    /// `text-indent: ... each-line`.
+    pub indent_each_line: bool,
     pub transform: Transform,
     pub letter_spacing: f32,
     pub word_spacing: f32,
@@ -426,6 +430,32 @@ fn from_reader(
         shadows: text_shadows(reader, color),
     });
     let mut white_space = WhiteSpace::parse(reader.text_or("white-space", "normal"));
+    if let Some(collapse) = reader.text("white-space-collapse").map(str::trim) {
+        let wraps = white_space.wraps();
+        white_space = if collapse.eq_ignore_ascii_case("preserve") {
+            if wraps {
+                WhiteSpace::PreWrap
+            } else {
+                WhiteSpace::Pre
+            }
+        } else if collapse.eq_ignore_ascii_case("preserve-breaks") {
+            if wraps {
+                WhiteSpace::PreLine
+            } else {
+                WhiteSpace::Pre
+            }
+        } else if collapse.eq_ignore_ascii_case("break-spaces") {
+            WhiteSpace::BreakSpaces
+        } else if collapse.eq_ignore_ascii_case("collapse") {
+            if wraps {
+                WhiteSpace::Normal
+            } else {
+                WhiteSpace::Nowrap
+            }
+        } else {
+            white_space
+        };
+    }
     let wrap_mode = reader
         .text("text-wrap-mode")
         .or_else(|| {
@@ -454,6 +484,7 @@ fn from_reader(
         }
     }
     let text_wrap_style = text_wrap_style(reader);
+    let (indent, indent_hanging, indent_each_line) = parse_text_indent(reader);
     TextStyle {
         size,
         font,
@@ -471,20 +502,22 @@ fn from_reader(
         align: text_align(reader.text_or("text-align", "start")),
         align_last: text_align_last(reader.text_or("text-align-last", "auto")),
         text_wrap_style,
-        indent: reader
-            .inherited_length("text-indent")
-            .unwrap_or(Dim::Px(0.)),
+        indent,
+        indent_hanging,
+        indent_each_line,
         transform: Transform::parse(reader.text_or("text-transform", "none")),
         letter_spacing: spacing(reader, "letter-spacing"),
         word_spacing: spacing(reader, "word-spacing"),
         vertical_align: vertical_align(reader),
         color,
         rtl,
-        tab_size: tab_size(reader),
+        tab_size: tab_size(reader, font, size),
         ellipsis: reader.text_or("text-overflow", "clip").trim() == "ellipsis",
         line_clamp: reader
-            .text("-webkit-line-clamp")
-            .and_then(|text| text.trim().parse::<u32>().ok())
+            .text("line-clamp")
+            .or_else(|| reader.text("-webkit-line-clamp"))
+            .and_then(|text| text.split_whitespace().next())
+            .and_then(|tok| tok.parse::<u32>().ok())
             .filter(|lines| *lines > 0),
         default_paint,
         select_none: matches!(
@@ -605,12 +638,51 @@ fn vertical_align(reader: &Reader) -> VerticalAlign {
     }
 }
 
-fn tab_size(reader: &Reader) -> usize {
-    reader
-        .text("tab-size")
-        .and_then(|text| text.trim().parse::<usize>().ok())
-        .filter(|size| *size > 0)
-        .unwrap_or(8)
+fn parse_text_indent(reader: &Reader) -> (Dim, bool, bool) {
+    let Some(raw) = reader.text("text-indent") else {
+        return (Dim::Px(0.), false, false);
+    };
+    let mut hanging = false;
+    let mut each_line = false;
+    let mut dim_tok: Option<&str> = None;
+    for tok in words(raw) {
+        if tok.eq_ignore_ascii_case("hanging") {
+            hanging = true;
+        } else if tok.eq_ignore_ascii_case("each-line") {
+            each_line = true;
+        } else if dim_tok.is_none() {
+            dim_tok = Some(tok);
+        }
+    }
+    let dim = if !hanging && !each_line {
+        reader
+            .inherited_length("text-indent")
+            .unwrap_or(Dim::Px(0.))
+    } else {
+        dim_tok
+            .and_then(|t| length_percent(t, &reader.units))
+            .unwrap_or(Dim::Px(0.))
+    };
+    (dim, hanging, each_line)
+}
+
+fn tab_size(reader: &Reader, font: FontKey, size: f32) -> usize {
+    let Some(raw) = reader.text("tab-size").map(str::trim) else {
+        return 8;
+    };
+    if let Ok(n) = raw.parse::<f32>()
+        && n.is_finite()
+        && n >= 0.
+    {
+        return n.round() as usize;
+    }
+    if let Some(px) = pixels(raw, &reader.units)
+        && px >= 0.
+    {
+        let space_w = reader.env.measurer.shape(" ", font, size).width.max(1.);
+        return (px / space_w).round() as usize;
+    }
+    8
 }
 
 /// Whether text runs right to left: the `direction` the cascade gives it (the user agent's sheet
@@ -683,9 +755,12 @@ fn decorations(reader: &Reader, current: Rgba) -> Vec<TextDecoration> {
             "dotted" => style = DecorationStyle::Dotted,
             "dashed" => style = DecorationStyle::Dashed,
             "wavy" => style = DecorationStyle::Wavy,
-            "auto" | "from-font" => thickness = None,
+            "auto" => thickness = None,
+            "from-font" => thickness = Some((reader.units.font_size / 14.).max(1.)),
             other => {
-                if let Some(px) = pixels(other, &reader.units) {
+                if let Some(pct) = other.strip_suffix('%').and_then(|p| number(p)) {
+                    thickness = Some((pct / 100. * reader.units.font_size).max(0.));
+                } else if let Some(px) = pixels(other, &reader.units) {
                     thickness = Some(px);
                 } else if let Some(found) = color_with(other, current) {
                     color = Some(found);
@@ -693,9 +768,14 @@ fn decorations(reader: &Reader, current: Rgba) -> Vec<TextDecoration> {
             }
         }
     }
-    let offset = reader
-        .text("text-underline-offset")
-        .and_then(|text| pixels(text, &reader.units));
+    let offset = reader.text("text-underline-offset").and_then(|text| {
+        let t = text.trim();
+        if let Some(pct) = t.strip_suffix('%').and_then(number) {
+            Some(pct / 100. * reader.units.font_size)
+        } else {
+            pixels(t, &reader.units)
+        }
+    });
     lines.dedup();
     lines
         .into_iter()

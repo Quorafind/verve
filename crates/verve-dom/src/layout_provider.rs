@@ -49,6 +49,9 @@ pub struct Layout {
     /// demand through [`Document::set_box_query_provider`] instead of copying whole-tree tables on
     /// every layout.
     pub deferred_tables: bool,
+    /// Measured content-box `[width, height]` of CSS size containers (`container-type: inline-size | size`),
+    /// fed back into `@container` queries and `cq*` units for layout-driven containers (e.g. flex/grid items).
+    pub container_sizes: Vec<(NodeId, [f32; 2])>,
 }
 
 /// On-demand single-node box query handled directly by the layout engine.
@@ -62,6 +65,36 @@ pub enum BoxQuery {
     ScrollExtent(NodeId),
     /// The content box (the border box less borders and padding), answered as a `Rect`.
     Content(NodeId),
+    /// CSSOM resolved layout values (`width`, `height`, `margin-*`, `padding-*`, `top/right/bottom/left`,
+    /// `transform`, `transform-origin`, `grid-template-columns/rows`).
+    ResolvedStyle(NodeId),
+}
+
+/// Resolved post-layout CSSOM values for one rendered element.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedLayout {
+    /// Whether the element is a non-replaced inline box (`width`/`height` stay `"auto"`).
+    pub is_inline_non_replaced: bool,
+    /// Border box in layout coordinates.
+    pub border_box: Rect,
+    /// Content box (border box less border and padding).
+    pub content_box: Rect,
+    /// Resolved margins `[top, right, bottom, left]` in px.
+    pub margin: [f32; 4],
+    /// Resolved paddings `[top, right, bottom, left]` in px.
+    pub padding: [f32; 4],
+    /// Resolved insets `[top, right, bottom, left]` in px for positioned boxes (`None` for `static`).
+    pub insets: Option<[f32; 4]>,
+    /// Containing block padding box size `[width, height]` in px.
+    pub containing_block: [f32; 2],
+    /// Resolved 2D affine matrix `[a, b, c, d, tx, ty]` of the element's `transform` property.
+    pub transform: Option<[f32; 6]>,
+    /// Resolved `transform-origin` `[ox, oy]` in px relative to the border box.
+    pub transform_origin: [f32; 2],
+    /// Resolved CSS Grid column track sizes in px (`None` when not a grid container).
+    pub grid_columns: Option<Vec<f32>>,
+    /// Resolved CSS Grid row track sizes in px (`None` when not a grid container).
+    pub grid_rows: Option<Vec<f32>>,
 }
 
 /// Answer to a [`BoxQuery`].
@@ -71,6 +104,7 @@ pub enum BoxAnswer {
     Offset(Option<OffsetBox>),
     Fragments(Option<Vec<Rect>>),
     Extent(Option<[f32; 2]>),
+    ResolvedStyle(Option<ResolvedLayout>),
 }
 
 /// Answers single-node box/geometry queries directly from the layout engine on demand.
@@ -341,45 +375,73 @@ impl Document {
                 return;
             }
         }
-        let update = self.take_update();
-        let key = (update.snapshot.revision, update.snapshot.viewport);
-        let timed = verve::timing::layout();
-        let layout = provider(&update);
-        drop(timed);
-        let scroll_unchanged = {
-            let mut state = self.state.borrow_mut();
-            if layout.kept {
-                for node in &layout.gone {
-                    state.rects.remove(node);
-                    state.scroll_extents.remove(node);
-                    state.fragments.remove(node);
+        for pass in 0..2 {
+            let update = self.take_update();
+            let key = (update.snapshot.revision, update.snapshot.viewport);
+            let timed = verve::timing::layout();
+            let layout = provider(&update);
+            drop(timed);
+            let container_changed = if pass == 0 && !layout.container_sizes.is_empty() {
+                let dirty = self
+                    .view
+                    .borrow_mut()
+                    .computed
+                    .update_measured_containers(&layout.container_sizes);
+                if !dirty.is_empty() {
+                    let mut state = self.state.borrow_mut();
+                    for cid in &dirty {
+                        let children = state.dom.flat_children(*cid);
+                        for child in children {
+                            state.dom.mark_style(child);
+                        }
+                    }
                 }
-                state.rects.extend(layout.rects);
-                state.scroll_extents.extend(layout.scroll_extents);
-                state.fragments.extend(layout.fragments);
-            } else if layout.deferred_tables {
-                state.rects.clear();
-                state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
-                state.scroll_extents.clear();
-                state.fragments.clear();
-                state.svg_boxes.clear();
-                state.rects_stale = false;
+                !dirty.is_empty()
             } else {
-                state.rects = layout.rects.into_iter().collect();
-                state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
-                state.scroll_extents = layout.scroll_extents.into_iter().collect();
-                state.fragments = layout.fragments.into_iter().collect();
-                state.svg_boxes = layout.svg_boxes.into_iter().collect();
-                state.rects_stale = false;
+                false
+            };
+            if container_changed {
+                let mut view = self.view.borrow_mut();
+                view.carried.merge(update.changes);
+                view.cached_snapshot = None;
+                continue;
             }
-            state.laid = Some(key);
-            state.layout_key() == key && state.scroll_offsets == update.snapshot.scroll_offsets
-        };
-        // The drawer has yet to hear what changed; keep the freshly built snapshot so the
-        // immediately following `Document::update` can reuse it without deep-cloning again.
-        let mut view = self.view.borrow_mut();
-        view.carried.merge(update.changes);
-        view.cached_snapshot = scroll_unchanged.then_some((key, update.snapshot));
+            let scroll_unchanged = {
+                let mut state = self.state.borrow_mut();
+                if layout.kept {
+                    for node in &layout.gone {
+                        state.rects.remove(node);
+                        state.scroll_extents.remove(node);
+                        state.fragments.remove(node);
+                    }
+                    state.rects.extend(layout.rects);
+                    state.scroll_extents.extend(layout.scroll_extents);
+                    state.fragments.extend(layout.fragments);
+                } else if layout.deferred_tables {
+                    state.rects.clear();
+                    state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
+                    state.scroll_extents.clear();
+                    state.fragments.clear();
+                    state.svg_boxes.clear();
+                    state.rects_stale = false;
+                } else {
+                    state.rects = layout.rects.into_iter().collect();
+                    state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
+                    state.scroll_extents = layout.scroll_extents.into_iter().collect();
+                    state.fragments = layout.fragments.into_iter().collect();
+                    state.svg_boxes = layout.svg_boxes.into_iter().collect();
+                    state.rects_stale = false;
+                }
+                state.laid = Some(key);
+                state.layout_key() == key && state.scroll_offsets == update.snapshot.scroll_offsets
+            };
+            // The drawer has yet to hear what changed; keep the freshly built snapshot so the
+            // immediately following `Document::update` can reuse it without deep-cloning again.
+            let mut view = self.view.borrow_mut();
+            view.carried.merge(update.changes);
+            view.cached_snapshot = scroll_unchanged.then_some((key, update.snapshot));
+            break;
+        }
     }
 }
 
