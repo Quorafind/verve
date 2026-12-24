@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Verve — JavaScript, desktop apps &amp; browsing in pure Rust</title>
   <meta name="description" content="One pure-Rust JavaScript and TypeScript runtime — zero Chromium, zero V8, zero JS polyfills — delivering a 27ms Node.js alternative, a single-binary Electron 39 replacement, and a standalone GPUI web browser.">
-  <meta name="keywords" content="Verve, Rust JavaScript runtime, TypeScript runtime, Node.js alternative, Electron replacement, zero Chromium, pure Rust browser, GPUI, JIT v2, Immix GC, verve-browser">
+  <meta name="keywords" content="Verve, Bushtit JS engine, Rust JavaScript runtime, TypeScript runtime, Node.js alternative, Electron replacement, zero Chromium, pure Rust browser, GPUI, Cranelift JIT, Immix GC, verve-browser">
   <meta name="author" content="Verve Contributors">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <meta name="theme-color" content="#f9f9f8">
@@ -27,7 +27,7 @@
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Verve — JavaScript, desktop apps &amp; browsing in pure Rust">
-  <meta name="twitter:description" content="Pure-Rust Node.js &amp; TypeScript runtime, single-binary zero-Chromium Electron 39 replacement, and standalone GPUI web browser with JIT v2.">
+  <meta name="twitter:description" content="Pure-Rust Node.js &amp; TypeScript runtime, single-binary zero-Chromium Electron 39 replacement, and standalone GPUI web browser powered by the Bushtit JS engine.">
   <meta name="twitter:image" content="https://verve.rs/og-image.jpg">
 
   <!-- Editorial Serif + Technical Monospace -->
@@ -72,7 +72,7 @@
             "name": "Does Verve use Chromium or V8?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. Verve has zero Chromium, zero V8, zero libuv, zero OpenSSL, and zero Skia C++. JavaScript runs on a pure-Rust engine with JIT v2 (T0 interpreter, T1 template JIT, T2 Cranelift SSA compiler) and an Immix moving GC, while UI renders via verve-dom, verve-layout, verve-gpu, and GPUI."
+              "text": "No. Verve has zero Chromium, zero V8, zero libuv, zero OpenSSL, and zero Skia C++. JavaScript runs on Bushtit — a pure-Rust engine with a bytecode interpreter, baseline & Cranelift optimizing JIT, and an Immix moving GC — while UI renders via verve-dom, verve-layout, verve-gpu, and GPUI."
             }
           },
           {
@@ -380,6 +380,178 @@
       font-size: 11.5px;
       color: var(--ink-muted);
       line-height: 1.5;
+    }
+
+    /* Live WASM Engine Playground */
+    .pg-wrap {
+      background: var(--surface);
+    }
+
+    .pg-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--rule);
+      padding: 0 16px;
+      min-height: 42px;
+      background: var(--surface-tint);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .pg-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 0;
+    }
+
+    .pg-btn-run {
+      background: var(--btn-bg);
+      color: var(--btn-fg);
+      border: 1px solid var(--btn-bg);
+      border-radius: 3px;
+      padding: 3px 11px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .pg-btn-run:hover {
+      background: var(--btn-bg-hover);
+    }
+
+    .pg-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 540px;
+    }
+
+    .pg-editor-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      background: var(--surface);
+    }
+
+    .pg-editor {
+      width: 100%;
+      flex: 1;
+      min-height: 468px;
+      border: 0;
+      outline: none;
+      resize: none;
+      padding: 16px 18px;
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.65;
+      tab-size: 2;
+    }
+
+    .pg-stage-col {
+      border-left: 1px solid var(--rule);
+      background: var(--surface-tint);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .pg-stage-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 14px;
+      height: 34px;
+      border-bottom: 1px solid var(--rule);
+      font-size: 11px;
+      color: var(--ink-muted);
+      background: var(--paper);
+    }
+
+    .pg-stage-bar .pg-url {
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .pg-stage-bar .pg-stats {
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .pg-canvas-box {
+      position: relative;
+      width: 100%;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .pg-canvas {
+      display: block;
+      width: 100%;
+      max-width: 540px;
+      height: auto;
+      aspect-ratio: 540 / 430;
+      outline: none;
+      background: #ffffff;
+    }
+
+    .pg-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(249, 249, 248, 0.96);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 28px;
+      gap: 14px;
+    }
+
+    .pg-overlay[hidden] {
+      display: none;
+    }
+
+    .pg-overlay-title {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 22px;
+      font-weight: 400;
+      color: var(--ink);
+      line-height: 1.25;
+    }
+
+    .pg-overlay-sub {
+      margin: 0;
+      max-width: 42ch;
+      font-size: 12px;
+      line-height: 1.65;
+      color: var(--ink-secondary);
+    }
+
+    .pg-overlay-note {
+      margin: 0;
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .pg-console {
+      border-top: 1px solid var(--rule);
+      padding: 8px 14px;
+      min-height: 34px;
+      background: var(--paper);
+      font-size: 11px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow-x: auto;
     }
 
     /* Section headings inside rails */
@@ -866,32 +1038,21 @@
       }
 
       .products-grid,
+      .pg-grid,
       .arch-grid,
       .bench-grid,
       .start-grid {
         grid-template-columns: 1fr;
       }
 
-      .code-foot {
-      border-top: 1px solid var(--rule);
-      padding: 10px 16px;
-      background: var(--surface-tint);
-      font-size: 12px;
-      color: var(--ink-muted);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-
-    .code-foot code {
-      color: var(--ink);
-      font-size: 12px;
-    }
-
-    .stack-col {
+      .pg-stage-col,
+      .stack-col {
         border-left: 0;
         border-top: 1px solid var(--rule);
+      }
+
+      .pg-editor {
+        min-height: 260px;
       }
 
       .product-cell,
@@ -962,10 +1123,10 @@
     <div class="topbar-inner">
       <a class="wordmark" href="/">Verve</a>
       <nav class="topnav" aria-label="Primary">
+        <a href="#sandbox">Live Engine</a>
         <a href="#products">Products</a>
         <a href="#architecture">Architecture</a>
         <a href="#benchmarks">Benchmarks</a>
-        <a href="https://github.com/Quorafind/verve/releases">Releases</a>
         <a href="https://github.com/Quorafind/verve" rel="noopener">GitHub<span class="ext-arrow" aria-hidden="true">&#8599;</span></a>
       </nav>
     </div>
@@ -977,7 +1138,7 @@
       <div class="hero">
         <p class="kicker">
           Pure Rust &middot;
-          <a href="https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md" rel="noopener">JIT v2</a>,
+          <a href="https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md" rel="noopener">Bushtit JS</a>,
           Immix GC &amp;
           <a href="https://gpui.rs/" rel="noopener">GPUI</a>
           &middot;
@@ -1013,10 +1174,10 @@
           </span>
           <span class="pill">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M5.5 6.2 7.5 8l-2 1.8M8.8 9.8h2"/></svg>
-            x86_64 JIT v2
+            x86_64 (Cranelift JIT)
           </span>
           <span class="pill pill-dashed">
-            aarch64 (T0 interpreter)
+            aarch64 (interpreter)
           </span>
         </div>
       </div>
@@ -1043,7 +1204,55 @@
         <div class="metric-cell">
           <div class="metric-val">67.6% WPT</div>
           <div class="metric-label">60,038 CSS subtests</div>
-          <div class="metric-sub">100% test262 T0/T2 JIT parity</div>
+          <div class="metric-sub">100% test262 JIT parity</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live WASM Browser Engine Playground -->
+    <section class="band pg-wrap" id="sandbox" aria-labelledby="sandbox-title">
+      <div class="section-head">
+        <p class="section-kicker">Compiled directly from Rust to WebAssembly &mdash; Bushtit JS + verve-dom + Taffy + tiny-skia &middot; zero iframe</p>
+        <h2 id="sandbox-title">Live Verve browser engine</h2>
+      </div>
+
+      <div class="pg-bar">
+        <div class="tabs" role="tablist" aria-label="Live engine examples">
+          <button class="tab-btn" role="tab" aria-selected="true" data-preset="app">01 &middot; Interactive App</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-preset="float">02 &middot; Float &amp; Editorial</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-preset="graphics">03 &middot; Grid, Canvas &amp; SVG</button>
+        </div>
+        <div class="pg-actions">
+          <span class="code-file" id="pg-file">interactive-app.html</span>
+          <button class="copy-btn" id="pg-reset" type="button">Reset</button>
+          <button class="pg-btn-run" id="pg-render" type="button" title="Render (Ctrl+Enter)">Render</button>
+        </div>
+      </div>
+
+      <div class="pg-grid">
+        <div class="pg-editor-col">
+          <textarea class="pg-editor" id="pg-editor" spellcheck="false" aria-label="Editable HTML, CSS, and JavaScript rendered by Verve WASM"></textarea>
+        </div>
+
+        <div class="pg-stage-col">
+          <div class="pg-stage-bar">
+            <span class="pg-url" id="pg-status">sandbox.verve.rs &middot; idle</span>
+            <span class="pg-stats" id="pg-stats">0 bytes loaded</span>
+          </div>
+
+          <div class="pg-canvas-box">
+            <canvas class="pg-canvas" id="pg-canvas" width="540" height="430" tabindex="0"></canvas>
+            <div class="pg-overlay" id="pg-overlay">
+              <p class="pg-overlay-title">Run the real Rust engine in this canvas</p>
+              <p class="pg-overlay-sub">
+                Lazy-loads Verve compiled to WebAssembly (Bushtit JS + Immix GC + verve-dom + verve-layout + tiny-skia + bundled OFL fonts). Edit HTML/CSS/JS on the left, click buttons, type into inputs, or scroll inside the canvas.
+              </p>
+              <button class="btn btn-primary" id="pg-load" type="button">Load Verve Engine (WASM)</button>
+              <p class="pg-overlay-note" id="pg-size">~4.5 MB Brotli on-demand &middot; zero iframe &middot; runs 100% locally in your browser</p>
+            </div>
+          </div>
+
+          <div class="pg-console" id="pg-console">console: waiting for Verve WASM engine</div>
         </div>
       </div>
     </section>
@@ -1147,7 +1356,7 @@
             <ul class="stack-list">
               <li>
                 <div class="stack-layer">JS / TS Engine</div>
-                <div class="stack-detail">Boa + JIT v2 (T0 interpreter, T1 template JIT, T2 Cranelift SSA), Immix moving GC, oxc TS stripper.</div>
+                <div class="stack-detail">Bushtit JS (bytecode interpreter, baseline &amp; Cranelift optimizing JIT), Immix moving GC, oxc TS stripper.</div>
               </li>
               <li>
                 <div class="stack-layer">Node &amp; Web APIs</div>
@@ -1257,7 +1466,7 @@
                 <td class="num">64.6% <span class="delta">(0 crash)</span></td>
               </tr>
               <tr class="is-verve">
-                <td>test262 (T0 vs T2 JIT)</td>
+                <td>test262 (interpreter vs JIT)</td>
                 <td class="num">47,536 / 47,536</td>
                 <td class="num">100.0% <span class="delta">(0 diffs)</span></td>
               </tr>
@@ -1478,7 +1687,7 @@ verve-browser --jitless --check verve://start
       const fileLabel = document.getElementById("code-file");
       const runLabel = document.getElementById("code-run");
       const copyExampleBtn = document.getElementById("copy-example");
-      const tabBtns = document.querySelectorAll(".tab-btn");
+      const tabBtns = document.querySelectorAll("[data-tab]");
       let currentKey = "cli";
 
       function renderTab(key) {
@@ -1522,5 +1731,6 @@ verve-browser --jitless --check verve://start
       renderTab("cli");
     })();
   </script>
+  <script type="module" src="/sandbox.js"></script>
 </body>
 </html>

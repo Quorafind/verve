@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # W^X page allocation and protection for executable code regions.
 region = "3.0.2"
 
@@ -20,7 +20,7 @@ boa_jit_abi.workspace = true
 libc = "0.2.180"
 
 # Instruction cache maintenance for freshly written code; x86-64 keeps its caches coherent.
-[target.'cfg(not(target_arch = "x86_64"))'.dependencies]
+[target.'cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))'.dependencies]
 wasmtime-internal-jit-icache-coherence = "=48.0.7"
 
 [lints]

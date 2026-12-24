@@ -45,9 +45,10 @@ impl GlobalSlot {
 }
 
 /// Stable 8-byte handle to an immobile [`GlobalSlot`] suitable for NaN-boxed facade packing.
-#[repr(transparent)]
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
+#[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RawGlobalSlot(NonNull<GlobalSlot>);
+pub struct RawGlobalSlot(NonNull<GlobalSlot>, #[cfg(target_pointer_width = "32")] u32);
 
 const _: () = {
     assert!(size_of::<GlobalSlot>() == 16);
@@ -72,7 +73,14 @@ impl RawGlobalSlot {
     #[inline]
     #[must_use]
     pub const fn from_non_null(ptr: NonNull<GlobalSlot>) -> Self {
-        Self(ptr)
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self(ptr)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            Self(ptr, 0)
+        }
     }
 
     /// Returns the raw 8-byte aligned address of the underlying [`GlobalSlot`].
@@ -98,7 +106,7 @@ impl RawGlobalSlot {
         if addr == 0 || !addr.is_multiple_of(CELL_ALIGN) {
             return None;
         }
-        NonNull::new(ptr::with_exposed_provenance_mut(addr)).map(Self)
+        NonNull::new(ptr::with_exposed_provenance_mut(addr)).map(Self::from_non_null)
     }
 
     /// Increments the reference count of this live slot.
@@ -205,9 +213,24 @@ pub fn raw_global_equals(a: RawGlobalSlot, b: RawGlobalSlot) -> bool {
 /// Unlike [`RawGlobalSlot`], a `RawWeakSlot` does not root its target cell. When its target dies
 /// in a GC cycle, the slot is automatically cleared to [`RawValue::HOLE`]; when its target is
 /// relocated by a moving GC, the slot is automatically updated to the new [`CellPtr`].
-#[repr(transparent)]
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
+#[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RawWeakSlot(NonNull<GlobalSlot>);
+pub struct RawWeakSlot(NonNull<GlobalSlot>, #[cfg(target_pointer_width = "32")] u32);
+
+impl RawWeakSlot {
+    #[inline]
+    const fn from_non_null(ptr: NonNull<GlobalSlot>) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self(ptr)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            Self(ptr, 0)
+        }
+    }
+}
 
 const _: () = {
     assert!(size_of::<RawWeakSlot>() == CELL_ALIGN);
@@ -302,7 +325,10 @@ impl Default for FreedQueue {
 #[repr(C, align(4096))]
 struct SlotChunk {
     queue: Rc<FreedQueue>,
+    #[cfg(target_pointer_width = "64")]
     _pad: usize,
+    #[cfg(target_pointer_width = "32")]
+    _pad: [u32; 3],
     slots: [GlobalSlot; GLOBAL_CHUNK_LEN],
     _pinned: PhantomPinned,
 }
@@ -319,7 +345,10 @@ impl SlotChunk {
     fn new(queue: Rc<FreedQueue>) -> Self {
         Self {
             queue,
+            #[cfg(target_pointer_width = "64")]
             _pad: 0,
+            #[cfg(target_pointer_width = "32")]
+            _pad: [0; 3],
             slots: [const { GlobalSlot::new_free() }; GLOBAL_CHUNK_LEN],
             _pinned: PhantomPinned,
         }
@@ -470,11 +499,11 @@ struct GlobalSlabState {
 
 impl GlobalSlabState {
     fn alloc(&mut self, value: RawValue) -> RawGlobalSlot {
-        RawGlobalSlot(self.strong.alloc(value))
+        RawGlobalSlot::from_non_null(self.strong.alloc(value))
     }
 
     fn alloc_weak(&mut self, value: RawValue) -> RawWeakSlot {
-        RawWeakSlot(self.weak.alloc(value))
+        RawWeakSlot::from_non_null(self.weak.alloc(value))
     }
 
     fn clear_dead_weak_slots(&self, is_alive: impl Fn(usize) -> bool) {
@@ -515,9 +544,10 @@ pub(crate) struct GlobalSlab {
 
 /// Non-null pointer to a heap's immobile `Box<GlobalSlab>`, embedded in Immix block offset `0`
 /// and in the `CELL_ALIGN`-byte prefix of `LargeSpace` / `PermSpace` cells.
-#[repr(transparent)]
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
+#[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GlobalSlabPtr(NonNull<GlobalSlab>);
+pub(crate) struct GlobalSlabPtr(NonNull<GlobalSlab>, #[cfg(target_pointer_width = "32")] u32);
 
 const _: () = {
     assert!(size_of::<GlobalSlabPtr>() == CELL_ALIGN);
@@ -525,8 +555,19 @@ const _: () = {
 };
 
 impl GlobalSlabPtr {
+    const fn from_non_null(ptr: NonNull<GlobalSlab>) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self(ptr)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            Self(ptr, 0)
+        }
+    }
+
     pub(crate) fn from_raw(ptr: *mut GlobalSlab) -> Option<Self> {
-        NonNull::new(ptr).map(Self)
+        NonNull::new(ptr).map(Self::from_non_null)
     }
 
     pub(crate) const fn as_raw(self) -> *mut GlobalSlab {
@@ -550,7 +591,7 @@ impl GlobalSlab {
     pub(crate) fn owner_ptr(&self) -> GlobalSlabPtr {
         let ptr = ptr::from_ref(self).cast_mut();
         let _ = ptr.expose_provenance();
-        GlobalSlabPtr(NonNull::new(ptr).expect("non-null GlobalSlab"))
+        GlobalSlabPtr::from_non_null(NonNull::new(ptr).expect("non-null GlobalSlab"))
     }
 
     #[inline]

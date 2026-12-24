@@ -5,53 +5,79 @@
 //! prediction, IME composition, native `<select>` / picker popups, external file drops, and
 //! software rasterisation — with zero dependency on `verve-electron`.
 
+#[cfg(feature = "gpui")]
 pub mod app_region;
-#[cfg(test)]
+#[cfg(all(test, feature = "gpui"))]
 mod bench;
 mod controls;
+#[cfg(feature = "gpui")]
 mod cursor;
+#[cfg(feature = "gpui")]
 mod dom_element;
+#[cfg(feature = "gpui")]
 mod dom_view;
+#[cfg(feature = "gpui")]
 mod drop;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "gpui"))]
 mod dwrite_fonts;
+#[cfg(feature = "gpui")]
 mod echo;
 mod effects_bake;
+#[cfg(feature = "gpui")]
 mod font_name;
+#[cfg(feature = "gpui")]
 pub mod frame_stats;
+#[cfg(feature = "gpui")]
 mod glyph_raster;
+#[cfg(feature = "gpui")]
 pub mod gpu_warm;
-#[cfg(test)]
+#[cfg(all(test, feature = "gpui"))]
 mod hit_tests;
+#[cfg(feature = "gpui")]
 pub mod hooks;
+#[cfg(feature = "gpui")]
 mod ime;
+#[cfg(feature = "gpui")]
 pub(crate) mod img_diag;
+#[cfg(feature = "gpui")]
 mod input;
+#[cfg(feature = "gpui")]
 pub mod keymap;
+#[cfg(feature = "gpui")]
 mod link;
 mod masked;
+#[cfg(feature = "gpui")]
 mod picker;
+#[cfg(feature = "gpui")]
 mod pictures;
 pub mod plan;
+#[cfg(feature = "gpui")]
 mod popup;
 mod raster;
 pub mod screenshot;
-#[cfg(test)]
+#[cfg(all(test, feature = "gpui"))]
 mod support_tests;
+#[cfg(feature = "gpui")]
 mod text_measurer;
+#[cfg(feature = "gpui")]
 mod wheel;
 
+#[cfg(feature = "gpui")]
 pub use app_region::{AppRegion, drag_area, drag_area_without, regions_of};
+#[cfg(feature = "gpui")]
 pub use dom_view::{DomReadHandle, DomView, OverlayFn, Shown, white};
+#[cfg(feature = "gpui")]
 pub use text_measurer::GpuiMeasurer;
 
 /// Starts warming the GPU driver on a background thread; call as early as the process knows a
 /// window will open. `VERVE_GPU_PREWARM=0` turns it off.
+#[cfg(feature = "gpui")]
 pub fn prewarm_gpu() {
     gpu_warm::start();
 }
 
 /// Releases the temporary GPU warm-up device once GPUI is running.
+#[cfg(feature = "gpui")]
 pub fn finish_gpu_prewarm() {
     gpu_warm::finish();
 }

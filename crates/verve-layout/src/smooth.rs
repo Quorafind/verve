@@ -5,7 +5,7 @@
 //! frame at a time and the shell predicts with the same curve ([`Glides`]).
 
 use std::collections::HashMap;
-use std::time::Instant;
+use web_time::Instant;
 
 use verve_dom::NodeId;
 

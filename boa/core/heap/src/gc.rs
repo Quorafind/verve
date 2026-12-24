@@ -9,7 +9,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use boa_jit_abi::{Bump, CELL_ALIGN, FORWARDING_BIT, HEAP_SHAPE_BIT, RawValue};
 

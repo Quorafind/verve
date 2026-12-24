@@ -31,6 +31,10 @@ mod assert;
 pub mod blob;
 pub mod browser_net;
 mod buffer;
+#[cfg(not(target_arch = "wasm32"))]
+mod child_process;
+#[cfg(target_arch = "wasm32")]
+#[path = "child_process/wasm.rs"]
 mod child_process;
 mod cjs_exports;
 pub mod cli;
@@ -485,7 +489,7 @@ impl Runtime {
     }
 
     /// Deliver already queued I/O, without waiting for the reactor or resolver pool.
-    pub fn run_network_until(&mut self, deadline: Option<std::time::Instant>) -> usize {
+    pub fn run_network_until(&mut self, deadline: Option<web_time::Instant>) -> usize {
         network::poll(&mut self.context, deadline)
     }
 
@@ -955,7 +959,7 @@ impl Runtime {
 
     /// [`Runtime::run_workers`], stopping at `deadline` once something has been heard: what is
     /// left is heard on a later call.
-    pub fn run_workers_until(&mut self, deadline: std::time::Instant) -> bool {
+    pub fn run_workers_until(&mut self, deadline: web_time::Instant) -> bool {
         let busy = network::poll(&mut self.context, Some(deadline)) > 0;
         let busy = worker::run_workers(&mut self.context, Some(deadline)) || busy;
         let busy = worker_threads::poll(&mut self.context) || busy;
@@ -1054,7 +1058,7 @@ impl Runtime {
 
     /// [`Runtime::run_due`], stopping at `deadline` once one has fired: the rest stay due, and
     /// fire on a later call — as a browser spreads a burst of tasks over its frames.
-    pub fn run_due_until(&mut self, deadline: Option<std::time::Instant>) -> usize {
+    pub fn run_due_until(&mut self, deadline: Option<web_time::Instant>) -> usize {
         self.run_timers(deadline, false)
     }
 
@@ -1064,7 +1068,7 @@ impl Runtime {
         self.run_timers(None, true)
     }
 
-    fn run_timers(&mut self, deadline: Option<std::time::Instant>, only_free: bool) -> usize {
+    fn run_timers(&mut self, deadline: Option<web_time::Instant>, only_free: bool) -> usize {
         let _timed = timing::span(timing::Account::Timers);
         network::poll(&mut self.context, deadline);
         // Drain N-API GC finalizers and async_hooks destroy events before `setImmediate`/timers so
@@ -1109,7 +1113,7 @@ impl Runtime {
                 report(&mut self.context, &error);
             }
             self.run_microtasks();
-            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            if deadline.is_some_and(|deadline| web_time::Instant::now() >= deadline) {
                 break;
             }
         }

@@ -45,12 +45,31 @@ fn refused(path: &Path) -> ResolveError {
 }
 
 pub(crate) fn file_url(path: &Path) -> Result<Url> {
-    Url::from_file_path(crate::modules::clean(path)).map_err(|()| {
-        error(
-            "ERR_INVALID_FILE_URL_PATH",
-            format!("Invalid absolute path: {}", path.display()),
-        )
-    })
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Url::from_file_path(crate::modules::clean(path)).map_err(|()| {
+            error(
+                "ERR_INVALID_FILE_URL_PATH",
+                format!("Invalid absolute path: {}", path.display()),
+            )
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let cleaned = crate::modules::clean(path);
+        let raw = cleaned.to_string_lossy();
+        let norm = if raw.starts_with('/') {
+            format!("file://{raw}")
+        } else {
+            format!("file:///{raw}")
+        };
+        Url::parse(&norm).map_err(|_| {
+            error(
+                "ERR_INVALID_FILE_URL_PATH",
+                format!("Invalid absolute path: {}", path.display()),
+            )
+        })
+    }
 }
 
 pub(crate) fn file_path(url: &Url) -> Result<PathBuf> {
@@ -61,12 +80,25 @@ pub(crate) fn file_path(url: &Url) -> Result<PathBuf> {
             "Encoded path separators are not allowed",
         ));
     }
-    url.to_file_path().map_err(|()| {
-        error(
-            "ERR_INVALID_FILE_URL_PATH",
-            format!("Invalid file URL: {url}"),
-        )
-    })
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        url.to_file_path().map_err(|()| {
+            error(
+                "ERR_INVALID_FILE_URL_PATH",
+                format!("Invalid file URL: {url}"),
+            )
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if url.scheme() != "file" {
+            return Err(error(
+                "ERR_INVALID_FILE_URL_PATH",
+                format!("Invalid file URL: {url}"),
+            ));
+        }
+        Ok(PathBuf::from(url.path()))
+    }
 }
 
 pub(crate) fn manifest(view: &View, dir: &Path) -> Result<Option<Rc<Value>>> {

@@ -76,7 +76,10 @@ use crate::state::State;
 #[cfg(feature = "canvas")]
 pub(crate) use element::{CANVAS_ACCESSORS, CANVAS_METHODS};
 #[cfg(feature = "canvas")]
-pub use fonts::{FaceId, FontFaceRule, FontStack, generic_families, system_font_database};
+pub use fonts::{
+    FaceId, FontFaceRule, FontStack, generic_families, init_bundled_font_database,
+    system_font_database,
+};
 
 /// Returns the process-wide system `fontdb::Database` as a type-erased `Arc` when the `canvas`
 /// feature is enabled, allowing `verve-layout` SVG rendering to share the exact same font database

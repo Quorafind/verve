@@ -439,6 +439,7 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
             return database;
         }
         let mut database = usvg::fontdb::Database::new();
+        #[cfg(not(target_arch = "wasm32"))]
         database.load_system_fonts();
         Arc::new(database)
     }))

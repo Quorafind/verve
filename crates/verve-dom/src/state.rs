@@ -331,7 +331,7 @@ pub struct State {
     /// When a person last pressed, released or typed: transient activation, which lets a script
     /// write the clipboard for a few seconds ([`State::has_activation`], set by
     /// `Document::activate`). Menu and keybinding commands do not need it.
-    pub activation: Option<std::time::Instant>,
+    pub activation: Option<web_time::Instant>,
     /// The input whose pop-up (colour, date, time) a click asked for, until the shell takes it.
     pub picker_open: Option<NodeId>,
     /// Whether the keydown being handled did something besides type (see `Document::key_down_unhandled`).

@@ -18,6 +18,7 @@ either = ["dep:either"]
 [dependencies]
 boa_jit_abi.workspace = true
 boa_macros.workspace = true
+web-time.workspace = true
 
 thin-vec = { workspace = true, optional = true }
 arrayvec = { workspace = true, optional = true }

@@ -5,7 +5,8 @@
 //! Everything lowers to rectangles with rounded corners, so the window and the software painter
 //! (`screenshot`) draw a control the same way. A check or an arrow is a run of small squares.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use verve_dom::{MEDIA_THUMB_RADIUS, MediaBarLayout, Rect};
 use verve_layout::{

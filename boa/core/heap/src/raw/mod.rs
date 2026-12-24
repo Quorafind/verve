@@ -60,8 +60,10 @@ const _: () = {
     assert!(BLOCK_SIZE.is_power_of_two() && LINE_SIZE.is_power_of_two() && CELL_ALIGN == 8);
     assert!(LINES_PER_BLOCK == 128 && BITMAP_WORDS == 64 && LARGE_THRESHOLD < BLOCK_SIZE);
     assert!(IMMIX_HEADER_BYTES == 16 && IMMIX_HEADER_BYTES < LINE_SIZE);
+    #[cfg(target_pointer_width = "64")]
     assert!(size_of::<*const BlockSideTable>() == CELL_ALIGN);
     assert!(size_of::<CellHeader>() == CELL_ALIGN && align_of::<CellHeader>() == CELL_ALIGN);
+    #[cfg(target_pointer_width = "64")]
     assert!(size_of::<CellHeader>() == size_of::<usize>());
     assert!(size_of::<Cell<RawValue>>() == CELL_ALIGN);
     assert!(align_of::<CellShape>() >= CELL_ALIGN);
@@ -93,15 +95,28 @@ pub const fn align_up(size: usize, align: usize) -> usize {
 /// [`PREFIX_SLAB_BIT`] set for `LargeSpace` and `PermSpace` cells whose owning slab pointer lives
 /// at `-CELL_ALIGN`). During J2b moving collection, evacuated source cells temporarily hold
 /// `(new_ptr.addr() | FORWARDING_BIT)`.
-#[repr(C)]
+#[cfg_attr(target_pointer_width = "64", repr(C))]
+#[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellHeader(NonNull<CellShape>);
+pub struct CellHeader(NonNull<CellShape>, #[cfg(target_pointer_width = "32")] u32);
 
 impl CellHeader {
+    #[inline]
+    const fn from_non_null(ptr: NonNull<CellShape>) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self(ptr)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            Self(ptr, 0)
+        }
+    }
+
     /// Creates a header pointing to a static [`CellShape`].
     #[must_use]
     pub const fn new(shape: &'static CellShape) -> Self {
-        Self(NonNull::from_ref(shape))
+        Self::from_non_null(NonNull::from_ref(shape))
     }
 
     /// Creates a header pointing to a heap `ShapeCell` tagged with [`HEAP_SHAPE_BIT`].
@@ -113,7 +128,7 @@ impl CellHeader {
             .cast::<CellShape>()
             .map_addr(|addr| addr | HEAP_SHAPE_BIT);
         // SAFETY: `shape` is non-null and 8-byte aligned; bit 2 preserves non-null provenance.
-        Self(unsafe { NonNull::new_unchecked(tagged) })
+        Self::from_non_null(unsafe { NonNull::new_unchecked(tagged) })
     }
 
     /// Returns a copy of this header with [`PREFIX_SLAB_BIT`] set.
@@ -122,7 +137,7 @@ impl CellHeader {
         debug_assert!(!self.is_forwarded());
         let tagged = self.0.as_ptr().map_addr(|addr| addr | PREFIX_SLAB_BIT);
         // SAFETY: Setting `PREFIX_SLAB_BIT` keeps `self.0` non-null with intact provenance.
-        Self(unsafe { NonNull::new_unchecked(tagged) })
+        Self::from_non_null(unsafe { NonNull::new_unchecked(tagged) })
     }
 
     /// Returns `true` if [`PREFIX_SLAB_BIT`] is set on this header word.
@@ -197,7 +212,7 @@ pub(crate) fn shapes_match<T: 'static>(
 }
 
 /// Static descriptor referenced by every cell's leading [`CellHeader`].
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Debug, Clone, Copy)]
 pub struct CellShape {
     /// Sizing, tracing, and finalization rules shared by all cells with this shape.
@@ -464,16 +479,27 @@ impl<'a> CellRef<'a> {
 }
 
 /// Weak reference slot inside a heap cell, cleared automatically by GC when its target dies.
-#[repr(transparent)]
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
+#[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
 #[derive(Debug, Default)]
-pub struct WeakSlot(Cell<Option<CellPtr>>);
+pub struct WeakSlot(
+    Cell<Option<CellPtr>>,
+    #[cfg(target_pointer_width = "32")] u32,
+);
 
 impl WeakSlot {
     /// Creates a weak slot initialized with `target`.
     #[inline]
     #[must_use]
     pub const fn new(target: Option<CellPtr>) -> Self {
-        Self(Cell::new(target))
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self(Cell::new(target))
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            Self(Cell::new(target), 0)
+        }
     }
 
     /// Returns the referenced cell, or `None` if empty or cleared by GC.
@@ -626,7 +652,7 @@ fn write_heap_shape_word(cell: CellPtr, shape: CellPtr, flags: usize) {
     unsafe {
         cell.0
             .as_ptr()
-            .write(CellHeader(NonNull::new_unchecked(tagged)));
+            .write(CellHeader::from_non_null(NonNull::new_unchecked(tagged)));
     }
 }
 
@@ -824,7 +850,7 @@ pub(crate) fn read_owner_slab_checked(cell: CellPtr) -> Option<GlobalSlabPtr> {
     // 3. `sub(1)` / `map_addr` preserve `cell`'s allocation provenance without integer casts.
     let raw = unsafe {
         if (header_word & PREFIX_SLAB_BIT) != 0 {
-            cell.0.as_ptr().cast::<*mut GlobalSlab>().sub(1).read()
+            cell.0.as_ptr().sub(1).cast::<*mut GlobalSlab>().read()
         } else {
             cell.0
                 .as_ptr()
@@ -898,7 +924,7 @@ pub fn mark_dirty_cell(cell: CellPtr) {
     if (header_word & PREFIX_SLAB_BIT) != 0 {
         // SAFETY: Live `LargeSpace` and `PermSpace` cells store their owning `GlobalSlabPtr` at
         // `cell - CELL_ALIGN`, inside the same allocation, and `Heap.global_slab` outlives them.
-        let raw = unsafe { cell.0.as_ptr().cast::<*mut GlobalSlab>().sub(1).read() };
+        let raw = unsafe { cell.0.as_ptr().sub(1).cast::<*mut GlobalSlab>().read() };
         if let Some(slab_ptr) = GlobalSlabPtr::from_raw(raw) {
             // SAFETY: `slab_ptr` points to the live heap's `!Unpin` `Box<GlobalSlab>`.
             unsafe { slab_ptr.as_ref() }.push_dirty(cell);
@@ -909,7 +935,7 @@ pub fn mark_dirty_cell(cell: CellPtr) {
     let off = cell.addr() & (BLOCK_SIZE - 1);
     // SAFETY: Every live `ImmixSpace` block stores its `!Unpin` boxed `*const BlockSideTable` at
     // offset `8..16`, which outlives all cells in the block and mutates only via `Cell`/`RefCell`.
-    let side_ptr = unsafe { block_base.cast::<*const BlockSideTable>().add(1).read() };
+    let side_ptr = unsafe { block_base.add(1).cast::<*const BlockSideTable>().read() };
     // SAFETY: Non-null `side_ptr` references the live `BlockSideTable` for this block.
     let Some(side) = (unsafe { side_ptr.as_ref() }) else {
         return;
@@ -941,7 +967,7 @@ pub fn mark_dirty_edge(owner: CellPtr, target: RawValue) {
         let block_base = target_cell.0.as_ptr().map_addr(|addr| addr & BLOCK_MASK);
         let off = target_cell.addr() & (BLOCK_SIZE - 1);
         // SAFETY: Every live `ImmixSpace` block stores its `*const BlockSideTable` at `+8`.
-        let side_ptr = unsafe { block_base.cast::<*const BlockSideTable>().add(1).read() };
+        let side_ptr = unsafe { block_base.add(1).cast::<*const BlockSideTable>().read() };
         // SAFETY: Non-null `side_ptr` points to the live `BlockSideTable` for this block.
         if let Some(side) = unsafe { side_ptr.as_ref() }
             && side.is_marked(off)
@@ -968,7 +994,7 @@ pub fn register_cell_finalizer(cell: CellPtr) {
     let off = cell.addr() & (BLOCK_SIZE - 1);
     // SAFETY: Every live `ImmixSpace` block stores its `!Unpin` boxed `*const BlockSideTable` at
     // offset `8..16`, which outlives all cells in the block and mutates only via `Cell`/`RefCell`.
-    let side_ptr = unsafe { block_base.cast::<*const BlockSideTable>().add(1).read() };
+    let side_ptr = unsafe { block_base.add(1).cast::<*const BlockSideTable>().read() };
     // SAFETY: Non-null `side_ptr` references the live `BlockSideTable` for this block.
     if let Some(side) = unsafe { side_ptr.as_ref() } {
         side.register_finalizer(off);

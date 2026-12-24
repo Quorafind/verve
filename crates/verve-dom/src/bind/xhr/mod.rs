@@ -13,7 +13,7 @@
 //! ([`verve::Focus`]): only what the fetch itself makes is heard meanwhile, and the page's other
 //! tasks, timers and microtasks wait for it.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use boa_engine::heap::{HeapRefCell, HeapVal};
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};

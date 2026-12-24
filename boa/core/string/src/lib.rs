@@ -105,6 +105,7 @@ pub const JS_STRING_SEQ_DATA_OFFSET: usize = core::mem::offset_of!(SequenceStrin
 pub const JS_STRING_STATIC_LATIN1_PTR_OFFSET: usize =
     core::mem::offset_of!(StaticString, latin1_ptr);
 
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(JS_STRING_LEN_OFFSET == 40);
     assert!(JS_STRING_KIND_OFFSET == 48);

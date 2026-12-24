@@ -336,8 +336,15 @@ pub(crate) fn zone_names() -> Vec<&'static str> {
 
 /// The zone the system's clock is set to, by its IANA name.
 fn system_zone() -> &'static str {
-    static ZONE: OnceLock<String> = OnceLock::new();
-    ZONE.get_or_init(|| iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static ZONE: OnceLock<String> = OnceLock::new();
+        ZONE.get_or_init(|| iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "UTC"
+    }
 }
 
 /// Where a time is shown.

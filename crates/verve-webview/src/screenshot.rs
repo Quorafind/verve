@@ -34,6 +34,7 @@ pub(crate) use filters::{apply_filters, filter_group_len, filter_margin};
 pub(crate) use skia::rounded;
 use skia::{bgra_to_pixmap, linear, ring, rounded_elliptical, skia_blend, solid};
 
+#[cfg(feature = "gpui")]
 use crate::glyph_raster::GlyphRasterizer;
 use crate::plan::{self, Command, Paint as Fill, Shape, TextClipPlan};
 use crate::{masked, raster};
@@ -284,12 +285,14 @@ pub fn write_with_videos(
 }
 
 /// Optional glyph rasterization context threaded into [`Painter`] for offscreen text effects.
+#[cfg(feature = "gpui")]
 pub(crate) struct GlyphCtx<'a> {
     pub rasterizer: &'a mut GlyphRasterizer,
     pub text_system: Option<&'a Arc<gpui::TextSystem>>,
     pub scale: f32,
 }
 
+#[cfg(feature = "gpui")]
 impl GlyphCtx<'_> {
     pub(crate) fn reborrow(&mut self) -> GlyphCtx<'_> {
         GlyphCtx {
@@ -297,6 +300,17 @@ impl GlyphCtx<'_> {
             text_system: self.text_system,
             scale: self.scale,
         }
+    }
+}
+
+/// Zero-sized placeholder when compiled without GPUI (software `GlyphRaster` path only).
+#[cfg(not(feature = "gpui"))]
+pub(crate) struct GlyphCtx<'a>(core::marker::PhantomData<&'a ()>);
+
+#[cfg(not(feature = "gpui"))]
+impl GlyphCtx<'_> {
+    pub(crate) fn reborrow(&mut self) -> GlyphCtx<'_> {
+        GlyphCtx(core::marker::PhantomData)
     }
 }
 
@@ -741,57 +755,64 @@ impl<'a> Painter<'a> {
             self.draw_lent_glyphs(raster, origin, size, color, glyphs, mask);
             return;
         }
-        if color[3] <= 0.004 || self.glyph_ctx.is_none() {
-            return;
+        #[cfg(not(feature = "gpui"))]
+        {
+            let _ = (origin, size, color, glyphs, mask);
         }
-        let xf = self.current_transform();
-        let blend = self.current_blend();
-        let [cr, cg, cb, ca] = color;
-        let paint = PixmapPaint {
-            blend_mode: blend,
-            quality: FilterQuality::Bilinear,
-            ..PixmapPaint::default()
-        };
-        for glyph in glyphs.iter() {
-            let Some(ctx) = self.glyph_ctx.as_mut() else {
+        #[cfg(feature = "gpui")]
+        {
+            if color[3] <= 0.004 || self.glyph_ctx.is_none() {
                 return;
-            };
-            let scale = ctx.scale;
-            let Some(bmp) = ctx
-                .rasterizer
-                .rasterize(ctx.text_system, glyph.font, glyph.id, size)
-            else {
-                continue;
-            };
-            let Some(int_size) = tiny_skia::IntSize::from_wh(bmp.width, bmp.height) else {
-                continue;
-            };
-            let mut rgba = Vec::with_capacity((bmp.width as usize) * (bmp.height as usize) * 4);
-            for &cov in &bmp.alpha {
-                let a = (f32::from(cov) / 255.) * ca;
-                rgba.push((cr * a * 255.).round().clamp(0., 255.) as u8);
-                rgba.push((cg * a * 255.).round().clamp(0., 255.) as u8);
-                rgba.push((cb * a * 255.).round().clamp(0., 255.) as u8);
-                rgba.push((a * 255.).round().clamp(0., 255.) as u8);
             }
-            let Some(gpix) = Pixmap::from_vec(rgba, int_size) else {
-                continue;
+            let xf = self.current_transform();
+            let blend = self.current_blend();
+            let [cr, cg, cb, ca] = color;
+            let paint = PixmapPaint {
+                blend_mode: blend,
+                quality: FilterQuality::Bilinear,
+                ..PixmapPaint::default()
             };
-            let gx = origin[0] + glyph.x * scale + bmp.left as f32;
-            let gy = origin[1] + bmp.top as f32;
-            if xf.is_identity() {
-                self.picture.draw_pixmap(
-                    gx.round() as i32,
-                    gy.round() as i32,
-                    gpix.as_ref(),
-                    &paint,
-                    Transform::identity(),
-                    mask,
-                );
-            } else {
-                let placed_xf = xf.pre_translate(gx, gy);
-                self.picture
-                    .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+            for glyph in glyphs.iter() {
+                let Some(ctx) = self.glyph_ctx.as_mut() else {
+                    return;
+                };
+                let scale = ctx.scale;
+                let Some(bmp) =
+                    ctx.rasterizer
+                        .rasterize(ctx.text_system, glyph.font, glyph.id, size)
+                else {
+                    continue;
+                };
+                let Some(int_size) = tiny_skia::IntSize::from_wh(bmp.width, bmp.height) else {
+                    continue;
+                };
+                let mut rgba = Vec::with_capacity((bmp.width as usize) * (bmp.height as usize) * 4);
+                for &cov in &bmp.alpha {
+                    let a = (f32::from(cov) / 255.) * ca;
+                    rgba.push((cr * a * 255.).round().clamp(0., 255.) as u8);
+                    rgba.push((cg * a * 255.).round().clamp(0., 255.) as u8);
+                    rgba.push((cb * a * 255.).round().clamp(0., 255.) as u8);
+                    rgba.push((a * 255.).round().clamp(0., 255.) as u8);
+                }
+                let Some(gpix) = Pixmap::from_vec(rgba, int_size) else {
+                    continue;
+                };
+                let gx = origin[0] + glyph.x * scale + bmp.left as f32;
+                let gy = origin[1] + bmp.top as f32;
+                if xf.is_identity() {
+                    self.picture.draw_pixmap(
+                        gx.round() as i32,
+                        gy.round() as i32,
+                        gpix.as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        mask,
+                    );
+                } else {
+                    let placed_xf = xf.pre_translate(gx, gy);
+                    self.picture
+                        .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+                }
             }
         }
     }

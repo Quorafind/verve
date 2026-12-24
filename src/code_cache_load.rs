@@ -5,7 +5,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use boa_engine::{Context, JsResult, Module, Source, script::Script};
 
@@ -152,10 +153,17 @@ fn cache_of(context: &Context, path: &Path, len: u64) -> Option<Rc<CodeCache>> {
 /// The file `path` names on disk: a module's and a wrapper's path is the `file:` URL their code
 /// is compiled against, and the mark records files.
 fn file_of(path: &Path) -> PathBuf {
-    path.to_str()
-        .and_then(|text| url::Url::parse(text).ok())
-        .and_then(|url| url.to_file_path().ok())
-        .unwrap_or_else(|| path.to_path_buf())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        path.to_str()
+            .and_then(|text| url::Url::parse(text).ok())
+            .and_then(|url| url.to_file_path().ok())
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        path.to_path_buf()
+    }
 }
 
 /// The module `source` (at `path`) is: read back from the runtime's code cache if it keeps one

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use web_time::Instant;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static SINK: OnceLock<fn(&ScriptRun)> = OnceLock::new();

@@ -18,7 +18,8 @@
 //! the shell draws the pop-up and takes the keys and presses while it is open
 //! ([`Document::take_open_select`]).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crate::dom::NodeId;
 use crate::{Document, Key};

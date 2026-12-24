@@ -3,7 +3,8 @@
 //! synchronous request's fetch says the same with no event; `send()` waits for its end in a
 //! nested beat ([`verve::Focus`]), then fires what the standard's end-of-body steps fire.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::object::builtins::JsUint8Array;

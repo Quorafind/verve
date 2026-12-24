@@ -1,5 +1,8 @@
 target/
 boa/target/
+crates/verve-wasm/target/
+website/wasm/
+.wrangler/
 dist-release/
 examples/showcase/dist/
 .claude/

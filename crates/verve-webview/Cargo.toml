@@ -6,14 +6,19 @@ license = "MIT OR Apache-2.0"
 description = "Embeddable GPUI webview component for Verve: renders verve-layout DisplayLists, handles pointer/wheel/IME/popup/drag input, with zero Electron dependencies."
 publish = false
 
+[features]
+default = ["gpui"]
+gpui = ["dep:gpui"]
+
 [dependencies]
-gpui = { workspace = true }
+gpui = { workspace = true, optional = true }
 verve-dom = { path = "../verve-dom" }
 verve-layout = { path = "../verve-layout" }
 verve-page = { path = "../verve-page" }
 url = "2.5"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 image = { workspace = true }
+web-time = "1.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }

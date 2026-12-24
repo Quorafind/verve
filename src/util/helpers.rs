@@ -269,7 +269,7 @@ fn debuglog(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
         |_, args, (section, enabled): &(String, bool), cx| {
             if *enabled {
                 let text = format(args, &Options::default(), cx)?;
-                let line = format!("{section} {}: {text}", std::process::id());
+                let line = format!("{section} {}: {text}", crate::process::current_pid());
                 crate::console_line(cx, crate::Level::Error, line);
             }
             Ok(JsValue::undefined())

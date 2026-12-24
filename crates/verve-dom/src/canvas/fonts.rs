@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -111,12 +112,32 @@ struct WebFace {
 
 /// Scanned at most once per process: a renderer per window would otherwise pay for it each time.
 static SYSTEM: OnceLock<Arc<Database>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
 static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Seeds the process-wide system `fontdb::Database` from in-memory font binaries before its first
+/// use (for environments without OS system fonts such as `wasm32`).
+pub fn init_bundled_font_database(fonts: &[&[u8]]) {
+    let _ = SYSTEM.get_or_init(|| {
+        let mut db = Database::new();
+        for bytes in fonts {
+            db.load_font_data((*bytes).to_vec());
+        }
+        db.set_sans_serif_family("IBM Plex Sans");
+        db.set_serif_family("Newsreader");
+        db.set_monospace_family("IBM Plex Mono");
+        Arc::new(db)
+    });
+}
 
 /// Returns the process-wide system `fontdb::Database`, scanning system fonts at most once.
 pub fn system_font_database() -> Arc<Database> {
     Arc::clone(SYSTEM.get_or_init(|| {
+        #[cfg(not(target_arch = "wasm32"))]
         let mut db = Database::new();
+        #[cfg(target_arch = "wasm32")]
+        let db = Database::new();
+        #[cfg(not(target_arch = "wasm32"))]
         db.load_system_fonts();
         Arc::new(db)
     }))
@@ -127,17 +148,24 @@ pub fn system_font_database() -> Arc<Database> {
 ///
 /// Pure CPU/font-metadata scan (zero GPU memory).
 pub fn prewarm_system_font_database() {
-    if SYSTEM.get().is_some() || PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+    #[cfg(target_arch = "wasm32")]
+    {
         return;
     }
-    if std::thread::Builder::new()
-        .name("canvas-font-prewarm".into())
-        .spawn(|| {
-            let _ = system_font_database();
-        })
-        .is_err()
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        PREWARM_STARTED.store(false, Ordering::Release);
+        if SYSTEM.get().is_some() || PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if std::thread::Builder::new()
+            .name("canvas-font-prewarm".into())
+            .spawn(|| {
+                let _ = system_font_database();
+            })
+            .is_err()
+        {
+            PREWARM_STARTED.store(false, Ordering::Release);
+        }
     }
 }
 

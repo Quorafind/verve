@@ -33,7 +33,7 @@ pub enum PageInput {
         dx: f32,
         dy: f32,
         target: Option<verve_dom::NodeId>,
-        smooth: Option<std::time::Instant>,
+        smooth: Option<web_time::Instant>,
     },
     Key {
         down: bool,

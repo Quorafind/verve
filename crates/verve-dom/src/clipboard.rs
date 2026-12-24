@@ -341,7 +341,7 @@ impl Document {
     /// ask for a dialog (transient activation, as in Chromium). Trusted input sets it; menu and
     /// keybinding commands need none.
     pub(crate) fn activate(&self) {
-        self.state.borrow_mut().activation = Some(std::time::Instant::now());
+        self.state.borrow_mut().activation = Some(web_time::Instant::now());
     }
 
     /// A person copies (the shortcut, the menu): the `copy` event, then the selection to the

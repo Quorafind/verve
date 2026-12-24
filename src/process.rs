@@ -18,6 +18,17 @@
 mod env;
 mod stdio;
 
+pub(crate) fn current_pid() -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::process::id()
+    }
+}
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -306,7 +317,7 @@ const PROCESS_FUNCTIONS: &[(
             console_line(
                 cx,
                 Level::Warn,
-                format!("(node:{}) {label}: {message}{hint}", std::process::id()),
+                format!("(node:{}) {label}: {message}{hint}", current_pid()),
             );
         }
         let error = boa_engine::JsNativeError::error()
@@ -612,7 +623,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         ("version", js_text(&format!("v{NODE_VERSION}"))),
         ("platform", js_text(platform)),
         ("arch", js_text(arch())),
-        ("pid", std::process::id().into()),
+        ("pid", current_pid().into()),
         ("ppid", 0.into()),
     ];
     for (key, value) in head {

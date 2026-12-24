@@ -17,6 +17,7 @@ verve = { path = "../..", default-features = false }
 verve-dom = { path = "../verve-dom" }
 verve-layout = { path = "../verve-layout" }
 image = { workspace = true }
+web-time = "1.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

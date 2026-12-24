@@ -157,9 +157,17 @@ pub(crate) fn sign_asymmetric(
 ) -> Result<Vec<u8>, String> {
     match key {
         AsymKey::Ed25519Private(seed) => {
-            let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
-                .map_err(|_| "invalid Ed25519 private key".to_owned())?;
-            Ok(kp.sign(data).as_ref().to_vec())
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+                    .map_err(|_| "invalid Ed25519 private key".to_owned())?;
+                Ok(kp.sign(data).as_ref().to_vec())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = seed;
+                Err("Ed25519 is unavailable on wasm32".to_owned())
+            }
         }
         AsymKey::P256Private(sk) => {
             let hash = hash.unwrap_or(HashAlg::Sha256);
@@ -212,9 +220,19 @@ pub(crate) fn verify_asymmetric(
     let pub_key = key.to_public()?;
     match &pub_key {
         AsymKey::Ed25519Public(pk) => {
-            let verifier =
-                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk.as_slice());
-            Ok(verifier.verify(data, signature).is_ok())
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let verifier = ring::signature::UnparsedPublicKey::new(
+                    &ring::signature::ED25519,
+                    pk.as_slice(),
+                );
+                Ok(verifier.verify(data, signature).is_ok())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = pk;
+                Err("Ed25519 is unavailable on wasm32".to_owned())
+            }
         }
         AsymKey::P256Public(pk) => {
             let hash = hash.unwrap_or(HashAlg::Sha256);

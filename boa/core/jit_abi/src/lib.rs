@@ -1026,7 +1026,9 @@ const _: () = {
     assert!(jit_context_offsets::CODE_INVALIDATED == 9 * WORD);
     assert!(jit_context_offsets::PENDING_EXCEPTION == 10 * WORD);
     assert!(jit_context_offsets::INTERRUPT_FLAG == 10 * WORD + 1);
+    #[cfg(target_pointer_width = "64")]
     assert!(jit_context_offsets::REQUESTS_FLAGS_PTR == 12 * WORD);
+    #[cfg(target_pointer_width = "64")]
     assert!(jit_context_offsets::PERM_LATIN1_CHARS == 13 * WORD);
 
     assert!(HEAP_SHAPE_BIT == 0x4);

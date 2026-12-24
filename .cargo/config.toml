@@ -3,3 +3,6 @@
 # on nested Maps needs a little over 2 MB).
 [env]
 RUST_MIN_STACK = "16777216"
+
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']

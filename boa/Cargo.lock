@@ -366,6 +366,7 @@ dependencies = [
  "icu_locale_core",
  "thin-vec",
  "trybuild",
+ "web-time",
 ]
 
 [[package]]

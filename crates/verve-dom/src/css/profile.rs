@@ -3,7 +3,8 @@
 //! it costs one thread-local read.
 
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// The parts of working out one element's style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

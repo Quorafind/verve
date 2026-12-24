@@ -291,11 +291,14 @@ pub fn file_with_path(
     let file = made_by(&class, context)?;
     dress_blob(&file, bytes, kind, context)?;
     file.set(js_string!("name"), js_text(name), false, context)?;
+    #[cfg(not(target_arch = "wasm32"))]
     let modified = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
-        .and_then(|time| time.duration_since(web_time::UNIX_EPOCH).ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0., |since| since.as_millis() as f64);
+    #[cfg(target_arch = "wasm32")]
+    let modified = 0.;
     file.set(js_string!("lastModified"), modified, false, context)?;
     let map = match context.get_data::<FilePaths>() {
         Some(FilePaths(map)) => map.clone(),

@@ -361,6 +361,14 @@ fn std_file(fd: i32) -> std::io::Result<File> {
         };
         owned.map(File::from)
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = fd;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "standard file descriptors are unavailable on this target",
+        ))
+    }
 }
 
 /// Reads from the process's input: what one `read` brings, as `read(2)` does — a pipe's

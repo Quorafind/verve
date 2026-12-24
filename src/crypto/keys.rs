@@ -6,6 +6,7 @@ use p256::pkcs8::{
     DecodePrivateKey as _, DecodePublicKey as _, EncodePrivateKey as _, EncodePublicKey as _,
 };
 use rand_core::{CryptoRng, RngCore};
+#[cfg(not(target_arch = "wasm32"))]
 use ring::signature::KeyPair as _;
 use rsa::BigUint;
 use rsa::pkcs1::{
@@ -149,11 +150,19 @@ impl AsymKey {
             Self::P384Private(k) => Self::P384Public(k.public_key()),
             Self::P384Public(k) => Self::P384Public(*k),
             Self::Ed25519Private(seed) => {
-                let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
-                    .map_err(|_| "invalid Ed25519 seed".to_owned())?;
-                let mut out = [0u8; 32];
-                out.copy_from_slice(kp.public_key().as_ref());
-                Self::Ed25519Public(out)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+                        .map_err(|_| "invalid Ed25519 seed".to_owned())?;
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(kp.public_key().as_ref());
+                    Self::Ed25519Public(out)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = seed;
+                    return Err("Ed25519 is unavailable on wasm32".to_owned());
+                }
             }
             Self::Ed25519Public(pk) => Self::Ed25519Public(*pk),
             Self::X25519Private(sk) => {

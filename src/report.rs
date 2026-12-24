@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use boa_engine::{
     Context, JsObject, JsResult, JsValue, NativeFunction, heap::HeapObj, js_string,
@@ -119,7 +119,7 @@ fn utc_parts(secs: u64) -> (i32, u32, u32, u32, u32, u32) {
 }
 
 fn default_filename(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> String {
-    let pid = std::process::id();
+    let pid = crate::process::current_pid();
     let seq = REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("report.{year:04}{month:02}{day:02}.{hour:02}{min:02}{sec:02}.{pid}.0.{seq:03}.json")
 }
@@ -177,7 +177,7 @@ fn build_report_value(
         "filename": filename,
         "dumpEventTime": dump_time,
         "dumpEventTimeStamp": ms.to_string(),
-        "processId": std::process::id(),
+        "processId": crate::process::current_pid(),
         "threadId": thread_id,
         "cwd": cwd,
         "commandLine": command_line,

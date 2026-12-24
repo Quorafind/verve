@@ -89,7 +89,11 @@ impl Drop for PackLock {
 pub(super) const MMAP_THRESHOLD: u64 = 512 * 1024;
 
 /// A read-only memory mapping of a pack file, shared across cached modules loaded from it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct PackMap(memmap2::Mmap);
+
+#[cfg(target_arch = "wasm32")]
+pub(super) struct PackMap(Vec<u8>);
 
 impl AsRef<[u8]> for PackMap {
     #[inline]
@@ -100,15 +104,23 @@ impl AsRef<[u8]> for PackMap {
 
 /// Maps `file` read-only when its size reaches [`MMAP_THRESHOLD`].
 pub(super) fn map_pack(file: &fs::File) -> Option<Arc<PackMap>> {
-    let len = file.metadata().ok()?.len();
-    if len < MMAP_THRESHOLD || len > (MAX_PACK + 12) as u64 {
-        return None;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = file;
+        None
     }
-    // SAFETY: Packs are never modified in place — updates write to a new temporary file and
-    // atomically rename it into place, leaving any mapped file descriptor backed by immutable
-    // bytes. Every entry is also verified by HMAC-SHA256 before decoding.
-    let mmap = unsafe { memmap2::MmapOptions::new().map(file).ok()? };
-    Some(Arc::new(PackMap(mmap)))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let len = file.metadata().ok()?.len();
+        if len < MMAP_THRESHOLD || len > (MAX_PACK + 12) as u64 {
+            return None;
+        }
+        // SAFETY: Packs are never modified in place — updates write to a new temporary file and
+        // atomically rename it into place, leaving any mapped file descriptor backed by immutable
+        // bytes. Every entry is also verified by HMAC-SHA256 before decoding.
+        let mmap = unsafe { memmap2::MmapOptions::new().map(file).ok()? };
+        Some(Arc::new(PackMap(mmap)))
+    }
 }
 
 /// Returns a zero-copy [`CodeCacheBuffer`] referencing `located` inside `map`.

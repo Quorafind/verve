@@ -134,7 +134,7 @@ impl Document {
         mime: Option<&str>,
         bytes: Arc<[u8]>,
     ) {
-        let t0 = crate::img_trace::enabled().then(std::time::Instant::now);
+        let t0 = crate::img_trace::enabled().then(web_time::Instant::now);
         let byte_len = bytes.len();
         let (waiting, failure) = {
             let mut state = self.state.borrow_mut();

@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use web_time::Instant;
 
 // 0 = uninitialized, 1 = disabled, 2 = enabled
 static STATE: AtomicU8 = AtomicU8::new(0);

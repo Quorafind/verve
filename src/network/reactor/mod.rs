@@ -1,17 +1,26 @@
 //! One mio poller per realm. Read credits bound queued plaintext to one chunk per socket;
 //! listeners likewise accept only after the preceding accept has reached JavaScript.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod dns;
+#[cfg(not(target_arch = "wasm32"))]
 mod poll;
+#[cfg(not(target_arch = "wasm32"))]
 mod tcp;
+#[cfg(not(target_arch = "wasm32"))]
 mod tls;
+#[cfg(not(target_arch = "wasm32"))]
 mod tunnel;
+#[cfg(not(target_arch = "wasm32"))]
 mod udp;
 
+#[cfg(not(target_arch = "wasm32"))]
 use mio::{
     Poll, Token, Waker,
     net::{TcpListener, TcpStream},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
 use std::{
     io,
     net::SocketAddr,
@@ -20,7 +29,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    thread,
 };
 
 pub(crate) type Id = u64;
@@ -72,8 +80,10 @@ pub(crate) enum Command {
         >,
     },
     /// Registers an already-connected TCP stream transferred over IPC.
+    #[cfg(not(target_arch = "wasm32"))]
     ImportSocket(Id, TcpStream),
     /// Registers an already-listening TCP listener transferred over IPC.
+    #[cfg(not(target_arch = "wasm32"))]
     ImportListener(Id, TcpListener),
     /// A child process to report on when it ends.
     Track(Id, crate::child_process::Process),
@@ -115,12 +125,14 @@ pub(crate) enum Event {
 #[derive(Clone)]
 pub(crate) struct Sender {
     tx: mpsc::Sender<Command>,
+    #[cfg(not(target_arch = "wasm32"))]
     wake: Arc<Waker>,
 }
 
 impl Sender {
     pub fn send(&self, command: Command) {
         let _ = self.tx.send(command);
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = self.wake.wake();
     }
 }
@@ -185,6 +197,19 @@ pub(crate) struct Reactor {
 }
 
 impl Reactor {
+    #[cfg(target_arch = "wasm32")]
+    pub fn new(
+        _permissions: super::Permissions,
+        _proxies: Vec<(String, u16)>,
+        _host: Arc<crate::WakeSlot>,
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native sockets are unavailable on wasm32",
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
         permissions: super::Permissions,
         proxies: Vec<(String, u16)>,

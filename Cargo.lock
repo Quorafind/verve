@@ -853,6 +853,7 @@ dependencies = [
  "dynify",
  "fast-float2",
  "futures-lite",
+ "getrandom 0.4.3",
  "hashbrown 0.17.1",
  "icu_normalizer",
  "indexmap",
@@ -878,6 +879,7 @@ dependencies = [
  "thin-vec",
  "thiserror 2.0.21",
  "time",
+ "web-time",
 ]
 
 [[package]]
@@ -898,6 +900,7 @@ dependencies = [
  "boa_macros",
  "boa_string",
  "thin-vec",
+ "web-time",
 ]
 
 [[package]]
@@ -2736,8 +2739,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2761,9 +2766,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -7618,6 +7625,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
+ "js-sys",
  "libc",
  "num-conv",
  "num_threads",
@@ -8214,6 +8222,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "form_urlencoded",
+ "getrandom 0.2.17",
  "getrandom 0.3.4",
  "ghash",
  "hickory-resolver",
@@ -8320,6 +8329,7 @@ dependencies = [
  "url",
  "verve",
  "verve-gpu",
+ "web-time",
 ]
 
 [[package]]
@@ -8399,6 +8409,7 @@ dependencies = [
  "unicode-linebreak",
  "verve",
  "verve-dom",
+ "web-time",
 ]
 
 [[package]]
@@ -8438,6 +8449,7 @@ dependencies = [
  "verve",
  "verve-dom",
  "verve-layout",
+ "web-time",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
@@ -8456,6 +8468,7 @@ dependencies = [
  "verve-dom",
  "verve-layout",
  "verve-page",
+ "web-time",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",

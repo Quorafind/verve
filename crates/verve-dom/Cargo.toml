@@ -31,7 +31,7 @@ tiny-skia = { optional = true, version = "0.11", default-features = false, featu
 image = { workspace = true }
 # Canvas text: the system's fonts, their shaping and their outlines — `fillText` and
 # `measureText` are synchronous, and GPUI's text system lives on another thread.
-fontdb = { optional = true, version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
+fontdb = { optional = true, version = "0.23", default-features = false, features = ["std"] }
 rustybuzz = { optional = true, version = "0.20", default-features = false, features = ["std"] }
 skrifa = { optional = true, version = "0.36", default-features = false, features = ["std"] }
 # WebGPU and WebGL 1/2: cross-platform wgpu backend, opt-in so embedders like Electron keep their
@@ -41,6 +41,10 @@ verve-gpu = { optional = true, path = "../verve-gpu" }
 # OpenType file the text system reads (`woff.rs`).
 flate2 = "1"
 brotli-decompressor = "5"
+web-time = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fontdb = { optional = true, version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
 
 [features]
 default = ["canvas"]

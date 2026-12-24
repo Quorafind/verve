@@ -692,7 +692,7 @@ const V8_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
         let heap_limit = cx
             .runtime_limits()
             .heap_size_limit()
-            .unwrap_or(4_345_298_944);
+            .unwrap_or_else(|| usize::try_from(4_345_298_944u64).unwrap_or(usize::MAX));
         let total_available = heap_limit.saturating_sub(used_heap);
         let stats = object(cx);
         for (key, value) in [

@@ -13,7 +13,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use web_time::Instant;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
@@ -126,7 +126,19 @@ fn write_event(
         (cat, name, phase),
         micros(start.saturating_duration_since(sink.began)),
         began.map(|began| micros(now.saturating_duration_since(began))),
-        (std::process::id(), thread),
+        (
+            {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    1u32
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::process::id()
+                }
+            },
+            thread,
+        ),
         args,
         sink.written == 0,
     );

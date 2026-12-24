@@ -98,7 +98,11 @@ pub struct ArrayObjectCell {
 pub struct ArrayBufferObjectCell {
     pub header: ObjectHeader,
     pub data_ptr: Cell<*mut u8>,
+    #[cfg(target_pointer_width = "32")]
+    _data_ptr_pad: u32,
     pub byte_length: Cell<usize>,
+    #[cfg(target_pointer_width = "32")]
+    _byte_length_pad: u32,
     pub max_byte_length: Cell<u64>,
     pub ab_flags: Cell<u32>,
     _pad: u32,
@@ -223,6 +227,8 @@ pub struct NativeObjectCell {
     pub header: ObjectHeader,
     pub vtable: &'static InternalObjectMethods,
     pub data: Box<dyn NativeCellData>,
+    #[cfg(target_pointer_width = "32")]
+    _pad32: [u32; 3],
 }
 
 const _: () = {

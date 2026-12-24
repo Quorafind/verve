@@ -1,0 +1,56 @@
+[package]
+name = "verve-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "WebAssembly sandbox for running the real pure-Rust Verve browser engine (Bushtit + verve-dom + verve-layout + tiny-skia) inside a web page canvas."
+publish = false
+
+[workspace]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+too_many_lines = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wasm-bindgen = "=0.2.127"
+verve = { path = "../..", default-features = false }
+verve-dom = { path = "../verve-dom" }
+verve-layout = { path = "../verve-layout" }
+verve-page = { path = "../verve-page" }
+verve-webview = { path = "../verve-webview", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+rustybuzz = { version = "0.20", default-features = false, features = ["std"] }
+skrifa = { version = "0.36", default-features = false, features = ["std"] }
+web-time = "1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[patch.crates-io]
+boa_ast = { path = "../../boa/core/ast" }
+boa_engine = { path = "../../boa/core/engine" }
+boa_interner = { path = "../../boa/core/interner" }
+boa_macros = { path = "../../boa/core/macros" }
+boa_parser = { path = "../../boa/core/parser" }
+boa_string = { path = "../../boa/core/string" }
+taffy = { path = "../../patches/taffy" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

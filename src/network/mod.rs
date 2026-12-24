@@ -10,8 +10,16 @@ pub(crate) mod keep_alive;
 pub(crate) mod proxy;
 pub(crate) mod reactor;
 pub(crate) mod tcp;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod tls;
+#[cfg(target_arch = "wasm32")]
+#[path = "tls_wasm.rs"]
 pub(crate) mod tls;
 pub(crate) mod udp;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod websocket;
+#[cfg(target_arch = "wasm32")]
+#[path = "websocket_wasm.rs"]
 pub(crate) mod websocket;
 
 use crate::native::{get, invoke};
@@ -176,12 +184,12 @@ pub(crate) fn diagnostics(cx: &Context) -> NetworkDiagnostics {
     }
 }
 
-pub(crate) fn poll(cx: &mut Context, deadline: Option<std::time::Instant>) -> usize {
+pub(crate) fn poll(cx: &mut Context, deadline: Option<web_time::Instant>) -> usize {
     let mut count = crate::browser_net::deliver(cx) + crate::fs::async_io::deliver(cx);
     let mut drained = false;
     // Bound a beat even when JS and I/O keep producing work.
     for _ in 0..1024 {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             break;
         }
         let Some((id, event)) = next_event(cx) else {

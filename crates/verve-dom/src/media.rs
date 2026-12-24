@@ -74,7 +74,7 @@ pub(crate) struct Record {
 }
 
 impl MediaStore {
-    pub(crate) fn is_activated(&self, activation: Option<std::time::Instant>) -> bool {
+    pub(crate) fn is_activated(&self, activation: Option<web_time::Instant>) -> bool {
         self.user_activated || activation.is_some()
     }
 

@@ -508,7 +508,7 @@ impl Document {
     fn is_searching(&self, select: NodeId) -> bool {
         let view = self.view.borrow();
         matches!(&view.select.typing, Some((owner, typing))
-            if *owner == select && typing.is_typing(std::time::Instant::now()))
+            if *owner == select && typing.is_typing(web_time::Instant::now()))
     }
 
     /// A character typed at the focused list box, after its `keypress`: the option that starts
@@ -526,7 +526,7 @@ impl Document {
             self.list_toggle(runtime, select, active);
             return;
         }
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         let mut typing = match self.view.borrow_mut().select.typing.take() {
             Some((owner, typing)) if owner == select => typing,
             _ => crate::controls::select_keys::TypeAhead::default(),

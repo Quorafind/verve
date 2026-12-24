@@ -202,9 +202,13 @@ pub fn fail_next_map_for_test(fail: bool) {
 }
 
 enum Pages {
+    #[cfg(not(target_arch = "wasm32"))]
     Region(region::Allocation),
     #[cfg(target_os = "macos")]
     MapJit(macos::JitPages),
+    #[cfg(target_arch = "wasm32")]
+    #[allow(dead_code)]
+    Unsupported,
 }
 
 // SAFETY: `Pages` owns an executable memory mapping; after a single-threaded write finishes,
@@ -216,17 +220,23 @@ unsafe impl Sync for Pages {}
 impl Pages {
     fn as_ptr(&self) -> *const u8 {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Region(allocation) => allocation.as_ptr::<u8>(),
             #[cfg(target_os = "macos")]
             Self::MapJit(pages) => pages.ptr.cast_const(),
+            #[cfg(target_arch = "wasm32")]
+            Self::Unsupported => core::ptr::null(),
         }
     }
 
     fn len(&self) -> usize {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Region(allocation) => allocation.len(),
             #[cfg(target_os = "macos")]
             Self::MapJit(pages) => pages.len,
+            #[cfg(target_arch = "wasm32")]
+            Self::Unsupported => 0,
         }
     }
 }
@@ -614,7 +624,14 @@ impl Drop for ExecRegion {
 }
 
 fn page_size() -> usize {
-    region::page::size().max(4096)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        region::page::size().max(4096)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        4096
+    }
 }
 
 fn prepare_image(
@@ -637,6 +654,14 @@ fn prepare_image(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn alloc_rw_pages(_size: usize) -> Result<(Pages, *mut u8), ExecError> {
+    Err(ExecError::MapFailed(
+        "executable memory is unsupported on wasm32".into(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn alloc_rw_pages(size: usize) -> Result<(Pages, *mut u8), ExecError> {
     #[cfg(target_os = "macos")]
     if let Ok(pages) = macos::JitPages::alloc(size) {
@@ -649,6 +674,20 @@ fn alloc_rw_pages(size: usize) -> Result<(Pages, *mut u8), ExecError> {
     Ok((Pages::Region(allocation), base))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn write_and_protect_slab_range(
+    _pages: &Pages,
+    _base: *mut u8,
+    _offset: usize,
+    _image: &[u8],
+    _rx_end: usize,
+) -> Result<(), ExecError> {
+    Err(ExecError::MapFailed(
+        "executable memory is unsupported on wasm32".into(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn write_and_protect_slab_range(
     pages: &Pages,
     base: *mut u8,
@@ -701,6 +740,14 @@ fn write_and_protect_slab_range(
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
+fn map_executable_pages(_image: &[u8]) -> Result<Pages, ExecError> {
+    Err(ExecError::MapFailed(
+        "executable memory is unsupported on wasm32".into(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn map_executable_pages(image: &[u8]) -> Result<Pages, ExecError> {
     #[cfg(target_os = "macos")]
     if let Ok(pages) = macos::JitPages::new(image) {
@@ -709,6 +756,7 @@ fn map_executable_pages(image: &[u8]) -> Result<Pages, ExecError> {
     Ok(Pages::Region(region_pages(image)?))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn region_pages(image: &[u8]) -> Result<region::Allocation, ExecError> {
     let mut allocation = region::alloc(image.len(), region::Protection::READ_WRITE)
         .map_err(|err| ExecError::MapFailed(format!("cannot allocate code pages: {err}")))?;
@@ -731,13 +779,13 @@ fn region_pages(image: &[u8]) -> Result<region::Allocation, ExecError> {
     Ok(allocation)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
 #[allow(clippy::unnecessary_wraps)]
 fn flush_icache_range(_ptr: *const u8, _code_len: usize) -> Result<(), ExecError> {
     Ok(())
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
 fn flush_icache_range(ptr: *const u8, code_len: usize) -> Result<(), ExecError> {
     // SAFETY: `ptr..ptr + code_len` is the freshly written code range inside a live mapping.
     unsafe { wasmtime_internal_jit_icache_coherence::clear_cache(ptr.cast(), code_len) }

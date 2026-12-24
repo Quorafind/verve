@@ -13,7 +13,8 @@ pub mod windows;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 const MAX_RECYCLED_VIDEO_BUFS: usize = 2;
 

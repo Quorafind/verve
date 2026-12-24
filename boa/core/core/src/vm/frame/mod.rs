@@ -60,6 +60,8 @@ impl From<u16> for Reg {
 pub struct FrameHeader {
     /// Pointer to the caller's `FrameHeader`, or null at an entry frame.
     pub caller_fp: Cell<*mut Self>,
+    #[cfg(target_pointer_width = "32")]
+    _caller_fp_pad: u32,
     /// Bytecode offset in the caller to resume at (or `0` for native callers).
     pub return_pc: Cell<u32>,
     /// Number of arguments actually passed by the caller.
@@ -91,6 +93,8 @@ impl FrameHeader {
     pub fn new(caller_fp: *mut Self, init: FrameHeaderInit) -> Self {
         Self {
             caller_fp: Cell::new(caller_fp),
+            #[cfg(target_pointer_width = "32")]
+            _caller_fp_pad: 0,
             return_pc: Cell::new(init.return_pc),
             argc: Cell::new(init.argc),
             function: init.function,

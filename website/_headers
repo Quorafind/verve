@@ -18,3 +18,9 @@
 
 /sitemap.xml
   Cache-Control: public, max-age=3600
+
+/sandbox.js
+  Cache-Control: public, max-age=300
+
+/wasm/*
+  Cache-Control: public, max-age=3600
