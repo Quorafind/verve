@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Verve — Fast, lightweight JS, apps &amp; browsing in pure Rust</title>
-  <meta name="description" content="Verve is a fast, lightweight pure-Rust JavaScript and TypeScript runtime delivering a 27ms Node.js alternative, a single-binary zero-Chromium Electron 39 replacement, and a standalone multi-tab web browser.">
+  <title>Verve — JavaScript, desktop apps &amp; browsing in pure Rust</title>
+  <meta name="description" content="One pure-Rust JavaScript and TypeScript runtime — zero Chromium, zero V8, zero JS polyfills — delivering a 27ms Node.js alternative, a single-binary Electron 39 replacement, and a standalone GPUI web browser.">
   <meta name="keywords" content="Verve, Rust JavaScript runtime, TypeScript runtime, Node.js alternative, Electron replacement, zero Chromium, pure Rust browser, GPUI, JIT v2, Immix GC, verve-browser">
   <meta name="author" content="Verve Contributors">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
@@ -17,17 +17,17 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Verve">
   <meta property="og:url" content="https://verve.rs/">
-  <meta property="og:title" content="Verve — Fast, lightweight JS, apps &amp; browsing in pure Rust">
-  <meta property="og:description" content="One pure-Rust runtime — zero Chromium, zero V8 — delivering a Node 22 &amp; TypeScript CLI, a single-binary Electron 39 replacement, and a standalone GPUI web browser.">
+  <meta property="og:title" content="Verve — JavaScript, desktop apps &amp; browsing in pure Rust">
+  <meta property="og:description" content="Zero Chromium, zero V8, zero JS polyfills. One pure-Rust runtime delivering a Node 22 &amp; TypeScript CLI, a single-binary Electron 39 replacement, and a standalone GPUI web browser.">
   <meta property="og:image" content="https://verve.rs/og-image.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Verve: Fast, lightweight JS, apps &amp; browsing in pure Rust">
+  <meta property="og:image:alt" content="Verve: JavaScript, desktop apps and browsing in pure Rust">
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Verve — Fast, lightweight JS, apps &amp; browsing in pure Rust">
-  <meta name="twitter:description" content="Pure-Rust Node.js &amp; TypeScript runtime, zero-Chromium Electron 39 replacement, and standalone GPUI web browser with JIT v2.">
+  <meta name="twitter:title" content="Verve — JavaScript, desktop apps &amp; browsing in pure Rust">
+  <meta name="twitter:description" content="Pure-Rust Node.js &amp; TypeScript runtime, single-binary zero-Chromium Electron 39 replacement, and standalone GPUI web browser with JIT v2.">
   <meta name="twitter:image" content="https://verve.rs/og-image.jpg">
 
   <!-- Editorial Serif + Technical Monospace -->
@@ -113,14 +113,13 @@
       --btn-bg-hover: #2e2e32;
       --btn-fg: #ffffff;
 
-      /* Light syntax palette (inspired by gpui.rs) */
+      /* Light syntax palette */
       --syn-kw: #7c3aed;
       --syn-type: #1d4ed8;
       --syn-fn: #0369a1;
       --syn-str: #0f766e;
       --syn-num: #047857;
       --syn-comment: #8a8a90;
-      --syn-punct: #6b6b70;
 
       --font-serif: "Newsreader", Georgia, "Times New Roman", Times, serif;
       --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -221,7 +220,7 @@
     .hero {
       max-width: var(--measure-max);
       margin: 0 auto;
-      padding: 64px 24px 54px;
+      padding: 68px 24px 58px;
     }
 
     .kicker {
@@ -253,11 +252,11 @@
     }
 
     .lead {
-      margin: 0 0 26px;
+      margin: 0 0 28px;
       font-size: 14px;
       line-height: 1.72;
       color: var(--ink-secondary);
-      max-width: 66ch;
+      max-width: 64ch;
     }
 
     .cta-row {
@@ -344,194 +343,43 @@
       color: var(--ink-muted);
     }
 
-    /* Interactive Split Showcase (faithful to gpui.rs lower split pane) */
-    .showcase-wrap {
-      background: var(--surface);
-    }
-
-    .showcase-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      border-bottom: 1px solid var(--rule);
-      padding: 0 18px;
-      height: 40px;
-      background: var(--surface-tint);
-      gap: 12px;
-    }
-
-    .tabs {
-      display: flex;
-      align-items: stretch;
-      height: 100%;
-      gap: 4px;
-    }
-
-    .tab-btn {
-      appearance: none;
-      background: transparent;
-      border: 0;
-      border-bottom: 2px solid transparent;
-      padding: 0 12px;
-      font-size: 12.5px;
-      color: var(--ink-muted);
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      margin-bottom: -1px;
-      transition: color 0.14s ease, border-color 0.14s ease;
-    }
-
-    .tab-btn:hover {
-      color: var(--ink);
-    }
-
-    .tab-btn[aria-selected="true"] {
-      color: var(--ink);
-      font-weight: 500;
-      border-bottom-color: var(--ink);
-    }
-
-    .showcase-file {
-      font-size: 12px;
-      color: var(--ink-muted);
-    }
-
-    .showcase-grid {
+    /* Key measured facts strip — pure data, no fake interaction */
+    .metrics-strip {
       display: grid;
-      grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr);
-      min-height: 368px;
-    }
-
-    .code-pane {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       background: var(--surface);
-      padding: 18px 20px 18px 0;
-      overflow-x: auto;
-      font-size: 13px;
-      line-height: 1.75;
     }
 
-    .code-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-family: var(--font-mono);
+    .metric-cell {
+      padding: 24px 26px;
+      border-right: 1px solid var(--rule);
     }
 
-    .code-table td {
-      padding: 0;
-      vertical-align: top;
-      white-space: pre;
+    .metric-cell:last-child {
+      border-right: 0;
     }
 
-    .ln {
-      width: 44px;
-      padding: 0 14px 0 12px !important;
-      text-align: right;
-      color: var(--ink-faint);
-      user-select: none;
-      font-size: 12px;
-    }
-
-    .kw { color: var(--syn-kw); }
-    .ty { color: var(--syn-type); }
-    .fn { color: var(--syn-fn); }
-    .st { color: var(--syn-str); }
-    .nu { color: var(--syn-num); }
-    .cm { color: var(--syn-comment); font-style: italic; }
-    .pu { color: var(--syn-punct); }
-
-    .demo-pane {
-      border-left: 1px solid var(--rule);
-      background: var(--surface-tint);
-      padding: 20px;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      align-items: center;
-      position: relative;
-    }
-
-    .demo-pane.is-active {
-      justify-content: flex-start;
-      align-items: stretch;
-    }
-
-    .demo-trigger {
-      background: var(--surface);
+    .metric-val {
+      font-family: var(--font-serif);
+      font-size: 30px;
+      font-weight: 400;
+      line-height: 1.1;
+      letter-spacing: -0.02em;
       color: var(--ink);
-      border: 1px solid var(--rule-strong);
-      border-radius: 4px;
-      padding: 8px 16px;
-      font-size: 13px;
-      cursor: pointer;
-      transition: border-color 0.14s ease, background-color 0.14s ease;
+      margin-bottom: 6px;
     }
 
-    .demo-trigger:hover {
-      border-color: #9e9e98;
-      background: #ffffff;
-    }
-
-    .demo-output {
-      display: none;
-      width: 100%;
+    .metric-label {
       font-size: 12.5px;
-      line-height: 1.7;
-      color: var(--ink);
-    }
-
-    .demo-pane.is-active .demo-trigger {
-      display: none;
-    }
-
-    .demo-pane.is-active .demo-output {
-      display: block;
-    }
-
-    .demo-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding-bottom: 10px;
-      margin-bottom: 12px;
-      border-bottom: 1px solid var(--rule);
-      font-size: 12px;
-      color: var(--ink-muted);
-    }
-
-    .demo-reset {
-      background: transparent;
-      border: 1px solid var(--rule-strong);
-      border-radius: 3px;
-      padding: 2px 8px;
-      font-size: 11.5px;
-      color: var(--ink-secondary);
-      cursor: pointer;
-    }
-
-    .demo-reset:hover {
-      color: var(--ink);
-      border-color: #9e9e98;
-    }
-
-    .demo-pre {
-      margin: 0;
-      white-space: pre-wrap;
-      word-break: break-word;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      line-height: 1.65;
-      color: var(--ink-secondary);
-    }
-
-    .demo-pre .hi {
-      color: var(--ink);
       font-weight: 500;
+      color: var(--ink);
+      margin-bottom: 2px;
     }
 
-    .demo-pre .ok {
-      color: var(--syn-num);
+    .metric-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      line-height: 1.5;
     }
 
     /* Section headings inside rails */
@@ -634,6 +482,182 @@
       white-space: nowrap;
     }
 
+    /* Usage + Pure-Rust Architecture Split */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      background: var(--surface);
+    }
+
+    .code-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--rule);
+      padding: 0 16px;
+      height: 40px;
+      background: var(--surface-tint);
+      gap: 12px;
+    }
+
+    .tabs {
+      display: flex;
+      align-items: stretch;
+      height: 100%;
+      gap: 2px;
+    }
+
+    .tab-btn {
+      appearance: none;
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      padding: 0 12px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      margin-bottom: -1px;
+      transition: color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .tab-btn:hover {
+      color: var(--ink);
+    }
+
+    .tab-btn[aria-selected="true"] {
+      color: var(--ink);
+      font-weight: 500;
+      border-bottom-color: var(--ink);
+    }
+
+    .code-bar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .code-file {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .code-pane {
+      background: var(--surface);
+      padding: 18px 20px 20px 0;
+      overflow-x: auto;
+      font-size: 12.5px;
+      line-height: 1.75;
+      flex: 1;
+    }
+
+    .code-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-mono);
+    }
+
+    .code-table td {
+      padding: 0;
+      vertical-align: top;
+      white-space: pre;
+    }
+
+    .ln {
+      width: 42px;
+      padding: 0 14px 0 10px !important;
+      text-align: right;
+      color: var(--ink-faint);
+      user-select: none;
+      font-size: 11.5px;
+    }
+
+    .kw { color: var(--syn-kw); }
+    .ty { color: var(--syn-type); }
+    .fn { color: var(--syn-fn); }
+    .st { color: var(--syn-str); }
+    .nu { color: var(--syn-num); }
+    .cm { color: var(--syn-comment); font-style: italic; }
+
+    .code-foot {
+      border-top: 1px solid var(--rule);
+      padding: 10px 16px;
+      background: var(--surface-tint);
+      font-size: 12px;
+      color: var(--ink-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .code-foot code {
+      color: var(--ink);
+      font-size: 12px;
+    }
+
+    .stack-col {
+      border-left: 1px solid var(--rule);
+      background: var(--surface-tint);
+      padding: 24px 28px 26px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .stack-heading {
+      margin: 0 0 4px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    .stack-sub {
+      margin: 0 0 16px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .stack-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      border-top: 1px solid var(--rule);
+    }
+
+    .stack-list li {
+      padding: 10px 0;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .stack-layer {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
+      margin-bottom: 2px;
+    }
+
+    .stack-detail {
+      font-size: 12px;
+      color: var(--ink-secondary);
+      line-height: 1.55;
+    }
+
+    .stack-foot {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      line-height: 1.6;
+    }
+
     /* Benchmarks & Standards editorial table */
     .bench-grid {
       display: grid;
@@ -691,6 +715,8 @@
     .data-table .num {
       text-align: right;
       font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      padding-left: 12px;
     }
 
     .data-table tr.is-verve td {
@@ -826,17 +852,46 @@
 
     /* Responsive adjustments */
     @media (max-width: 920px) {
-      .showcase-grid,
+      .metrics-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .metric-cell:nth-child(2) {
+        border-right: 0;
+      }
+
+      .metric-cell:nth-child(1),
+      .metric-cell:nth-child(2) {
+        border-bottom: 1px solid var(--rule);
+      }
+
       .products-grid,
+      .arch-grid,
       .bench-grid,
       .start-grid {
         grid-template-columns: 1fr;
       }
 
-      .demo-pane {
+      .code-foot {
+      border-top: 1px solid var(--rule);
+      padding: 10px 16px;
+      background: var(--surface-tint);
+      font-size: 12px;
+      color: var(--ink-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .code-foot code {
+      color: var(--ink);
+      font-size: 12px;
+    }
+
+    .stack-col {
         border-left: 0;
         border-top: 1px solid var(--rule);
-        min-height: 170px;
       }
 
       .product-cell,
@@ -872,8 +927,23 @@
         padding: 52px 18px 46px;
       }
 
+      .metrics-strip {
+        grid-template-columns: 1fr;
+      }
+
+      .metric-cell {
+        border-right: 0;
+        border-bottom: 1px solid var(--rule);
+        padding: 20px 18px;
+      }
+
+      .metric-cell:last-child {
+        border-bottom: 0;
+      }
+
       .section-head,
       .product-cell,
+      .stack-col,
       .bench-col,
       .start-cell,
       .footer-inner {
@@ -881,7 +951,7 @@
         padding-right: 18px;
       }
 
-      .showcase-file {
+      .code-file {
         display: none;
       }
     }
@@ -893,8 +963,8 @@
       <a class="wordmark" href="/">Verve</a>
       <nav class="topnav" aria-label="Primary">
         <a href="#products">Products</a>
+        <a href="#architecture">Architecture</a>
         <a href="#benchmarks">Benchmarks</a>
-        <a href="#start">Docs</a>
         <a href="https://github.com/Quorafind/verve/releases">Releases</a>
         <a href="https://github.com/Quorafind/verve" rel="noopener">GitHub<span class="ext-arrow" aria-hidden="true">&#8599;</span></a>
       </nav>
@@ -906,20 +976,20 @@
     <section class="band" aria-labelledby="hero-title">
       <div class="hero">
         <p class="kicker">
-          Built in pure Rust with
-          <a href="https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md" rel="noopener">JIT v2</a>
-          and
+          Pure Rust &middot;
+          <a href="https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md" rel="noopener">JIT v2</a>,
+          Immix GC &amp;
           <a href="https://gpui.rs/" rel="noopener">GPUI</a>
           &middot;
           <a href="https://github.com/Quorafind/verve/releases/tag/browser-v0.1.2" rel="noopener">v0.2.0 / browser v0.1.2</a>
         </p>
 
         <h1 id="hero-title">
-          Fast, lightweight JS, apps<br>&amp; browsing in pure Rust
+          JavaScript, desktop apps<br>&amp; browsing in pure Rust
         </h1>
 
         <p class="lead">
-          Software should be fast and never get in the way. One pure-Rust runtime &mdash; zero Chromium, zero V8 &mdash; for a 27&nbsp;ms CLI, Electron replacement, and web browser.
+          Zero Chromium, zero V8, zero JS polyfills. One Rust runtime powering a 27&nbsp;ms Node.js &amp; TypeScript CLI, a single-binary Electron 39 replacement, and a standalone multi-tab web browser.
         </p>
 
         <div class="cta-row">
@@ -952,28 +1022,28 @@
       </div>
     </section>
 
-    <!-- Interactive Code + Live Demo Split Pane -->
-    <section class="band showcase-wrap" aria-label="Interactive examples">
-      <div class="showcase-bar">
-        <div class="tabs" role="tablist" aria-label="Product examples">
-          <button class="tab-btn" role="tab" aria-selected="true" data-tab="cli">verve CLI</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-tab="electron">electron</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-tab="browser">verve-browser</button>
+    <!-- Key Measured Facts Strip -->
+    <section class="band" aria-label="Key measured numbers">
+      <div class="metrics-strip">
+        <div class="metric-cell">
+          <div class="metric-val">27.2 ms</div>
+          <div class="metric-label">Cold start</div>
+          <div class="metric-sub">vs Node v22 (97.5 ms) &middot; 3.6&times;</div>
         </div>
-        <span class="showcase-file" id="showcase-file">app.ts &mdash; zero-config TypeScript + node:sqlite</span>
-      </div>
-
-      <div class="showcase-grid">
-        <div class="code-pane" id="code-pane" aria-live="polite"></div>
-        <div class="demo-pane" id="demo-pane">
-          <button class="demo-trigger" id="demo-run" type="button">Run the demo</button>
-          <div class="demo-output" id="demo-output">
-            <div class="demo-head">
-              <span id="demo-title">Output</span>
-              <button class="demo-reset" id="demo-reset" type="button">Reset</button>
-            </div>
-            <pre class="demo-pre" id="demo-pre"></pre>
-          </div>
+        <div class="metric-cell">
+          <div class="metric-val">10.9 MB</div>
+          <div class="metric-label">Runtime memory</div>
+          <div class="metric-sub">vs Node v22 (35.4 MB) &middot; 3.2&times;</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-val">38&ndash;45 MiB</div>
+          <div class="metric-label">Electron binary</div>
+          <div class="metric-sub">5.4&times; smaller on Obsidian 1.9.14</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-val">67.6% WPT</div>
+          <div class="metric-label">60,038 CSS subtests</div>
+          <div class="metric-sub">100% test262 T0/T2 JIT parity</div>
         </div>
       </div>
     </section>
@@ -1042,6 +1112,69 @@
       </div>
     </section>
 
+    <!-- Usage + Pure-Rust Architecture -->
+    <section class="band" id="architecture" aria-labelledby="arch-title">
+      <div class="section-head">
+        <p class="section-kicker">Direct API usage alongside the underlying pure-Rust stack</p>
+        <h2 id="arch-title">Usage &amp; pure-Rust architecture</h2>
+      </div>
+
+      <div class="arch-grid">
+        <div class="code-col">
+          <div class="code-bar">
+            <div class="tabs" role="tablist" aria-label="Product usage examples">
+              <button class="tab-btn" role="tab" aria-selected="true" data-tab="cli">verve CLI</button>
+              <button class="tab-btn" role="tab" aria-selected="false" data-tab="electron">@verve/electron</button>
+              <button class="tab-btn" role="tab" aria-selected="false" data-tab="browser">verve-browser</button>
+            </div>
+            <div class="code-bar-right">
+              <span class="code-file" id="code-file">app.ts</span>
+              <button class="copy-btn" id="copy-example" type="button">Copy</button>
+            </div>
+          </div>
+          <div class="code-pane" id="code-pane" aria-live="polite"></div>
+          <div class="code-foot">
+            <span>Run locally</span>
+            <code id="code-run">$ verve run --allow-read app.ts</code>
+          </div>
+        </div>
+
+        <aside class="stack-col" aria-label="Pure-Rust architecture layers">
+          <div>
+            <h3 class="stack-heading">Full stack in pure Rust</h3>
+            <p class="stack-sub">No V8, no Chromium, no libuv, no OpenSSL, no Skia C++.</p>
+
+            <ul class="stack-list">
+              <li>
+                <div class="stack-layer">JS / TS Engine</div>
+                <div class="stack-detail">Boa + JIT v2 (T0 interpreter, T1 template JIT, T2 Cranelift SSA), Immix moving GC, oxc TS stripper.</div>
+              </li>
+              <li>
+                <div class="stack-layer">Node &amp; Web APIs</div>
+                <div class="stack-detail">Native Rust <code>node:*</code>, <code>node:sqlite</code>, N-API v10, <code>rustls</code> TLS, WebCrypto, Fetch &amp; WebAssembly.</div>
+              </li>
+              <li>
+                <div class="stack-layer">DOM, CSS &amp; Layout</div>
+                <div class="stack-detail"><code>verve-dom</code> + <code>verve-layout</code> (Flow, Floats, Flexbox, Grid, Tables, CSSOM, Transitions &amp; Animations).</div>
+              </li>
+              <li>
+                <div class="stack-layer">GPU &amp; Compositing</div>
+                <div class="stack-detail">GPUI windowing, <code>wgpu</code> (Metal / DirectX / Vulkan), WebGL 1/2, WebGPU, software screenshot backend.</div>
+              </li>
+              <li>
+                <div class="stack-layer">Security &amp; Isolation</div>
+                <div class="stack-detail">Default zero-trust CLI permissions, per-tab sandboxed isolates, clamped JIT budgets &amp; <code>--jitless</code>.</div>
+              </li>
+            </ul>
+          </div>
+
+          <p class="stack-foot">
+            Embed the runtime directly in Rust via the <code>verve</code> crate or ship standalone prebuilt binaries on macOS, Windows, and Linux.
+          </p>
+        </aside>
+      </div>
+    </section>
+
     <!-- Measured Benchmarks & Standards -->
     <section class="band" id="benchmarks" aria-labelledby="bench-title">
       <div class="section-head">
@@ -1052,7 +1185,7 @@
       <div class="bench-grid">
         <div class="bench-col">
           <h3 class="bench-title">Cold start, memory &amp; module graph loading</h3>
-          <p class="bench-note">Windows x86_64 release &middot; no cache (<code>-e 0</code> / 200 CJS / 200 ESM / 120 TS)</p>
+          <p class="bench-note">Windows x86_64 release &middot; no cache (<code>-e 0</code> / 200 CJS / 120 TS)</p>
           <table class="data-table">
             <thead>
               <tr>
@@ -1097,14 +1230,14 @@
         </div>
 
         <div class="bench-col">
-          <h3 class="bench-title">W3C WPT CSS &amp; ECMAScript test262</h3>
+          <h3 class="bench-title">W3C WPT CSS, test262 &amp; real Electron app</h3>
           <p class="bench-note">verve-browser v0.1.2 &middot; 3,804 WPT testharness files + 816 pixel reftests</p>
           <table class="data-table">
             <thead>
               <tr>
-                <th>Suite</th>
-                <th class="num">Passed</th>
-                <th class="num">Rate</th>
+                <th>Suite / Workload</th>
+                <th class="num">Result</th>
+                <th class="num">Rate / Gain</th>
               </tr>
             </thead>
             <tbody>
@@ -1114,19 +1247,24 @@
                 <td class="num">67.6%</td>
               </tr>
               <tr>
-                <td>&nbsp;&nbsp;CSS Color / CSSOM / Selectors</td>
+                <td>&nbsp;&nbsp;Color / CSSOM / Selectors</td>
                 <td class="num">21,361 / 22,701</td>
-                <td class="num">97.7 / 92.3 / 87.7%</td>
+                <td class="num">97.7 &middot; 92.3 &middot; 87.7%</td>
               </tr>
               <tr>
-                <td>W3C WPT Pixel Reftests (5 suites)</td>
+                <td>WPT Pixel Reftests (5 suites)</td>
                 <td class="num">527 / 816</td>
                 <td class="num">64.6% <span class="delta">(0 crash)</span></td>
               </tr>
               <tr class="is-verve">
-                <td>ECMAScript test262 (T0 vs T2 JIT)</td>
+                <td>test262 (T0 vs T2 JIT)</td>
                 <td class="num">47,536 / 47,536</td>
                 <td class="num">100.0% <span class="delta">(0 diffs)</span></td>
+              </tr>
+              <tr>
+                <td>Obsidian 1.9.14 (@verve/electron)</td>
+                <td class="num">65.8 MiB vs 353 MiB</td>
+                <td class="num">5.4&times; <span class="delta">(-43% RAM)</span></td>
               </tr>
             </tbody>
           </table>
@@ -1213,8 +1351,25 @@ verve-browser --check https://verve.rs --screenshot out.png</pre>
     (function () {
       const EXAMPLES = {
         cli: {
-          file: "app.ts — zero-config TypeScript + node:sqlite",
-          title: "$ verve run --allow-read app.ts",
+          file: "app.ts",
+          cmd: "$ verve run --allow-read app.ts",
+          raw: `import { DatabaseSync } from "node:sqlite";
+import { createHmac } from "node:crypto";
+
+interface Metric { name: string; ms: number; }
+
+const db = new DatabaseSync(":memory:");
+db.exec("CREATE TABLE bench (name TEXT, ms REAL)");
+
+const insert = db.prepare("INSERT INTO bench VALUES (?, ?)");
+insert.run("cold-start", 27.2);
+insert.run("ts-120-modules", 87.8);
+
+const rows = db.prepare("SELECT * FROM bench").all() as Metric[];
+const sig = createHmac("sha256", "verve")
+  .update(JSON.stringify(rows)).digest("hex");
+
+console.log({ rows, sig: sig.slice(0, 16) });`,
           lines: [
             '<span class="kw">import</span> { <span class="ty">DatabaseSync</span> } <span class="kw">from</span> <span class="st">"node:sqlite"</span>;',
             '<span class="kw">import</span> { <span class="fn">createHmac</span> } <span class="kw">from</span> <span class="st">"node:crypto"</span>;',
@@ -1233,25 +1388,30 @@ verve-browser --check https://verve.rs --screenshot out.png</pre>
             '  .<span class="fn">update</span>(<span class="ty">JSON</span>.<span class="fn">stringify</span>(rows)).<span class="fn">digest</span>(<span class="st">"hex"</span>);',
             "",
             'console.<span class="fn">log</span>({ rows, sig: sig.<span class="fn">slice</span>(<span class="nu">0</span>, <span class="nu">16</span>) });'
-          ],
-          output:
-`<span class="hi">verve 0.2.0</span> (JIT v2 + Immix GC, zero polyfills)
-<span class="ok">ok</span> stripped TypeScript via oxc in 0.4 ms
-<span class="ok">ok</span> sqlite query returned 2 rows (0.04 ms)
-
-{
-  rows: [
-    { name: "cold-start", ms: 27.2 },
-    { name: "ts-120-modules", ms: 87.8 }
-  ],
-  sig: "9f4c2a8b71d0e315"
-}
-
-<span class="hi">real 27.2 ms · rss 10.9 MB</span> (3.6x faster than Node v22)`
+          ]
         },
         electron: {
-          file: "main.js — drop-in Electron 39 single binary",
-          title: "$ ./electron app.asar",
+          file: "main.js",
+          cmd: "$ ./electron app.asar",
+          raw: `const { app, BrowserWindow, ipcMain } = require("electron");
+
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1120,
+    height: 720,
+    webPreferences: {
+      contextIsolation: true,
+      preload: "./preload.js"
+    }
+  });
+  win.loadFile("index.html");
+}
+
+ipcMain.handle("ping", () => "pong (0.07 ms IPC)");
+app.whenReady().then(createWindow);
+
+// Replace Electron 39 with a single 38-45 MiB binary:
+// npm install -D electron@npm:@verve/electron`,
           lines: [
             '<span class="kw">const</span> { app, <span class="ty">BrowserWindow</span>, ipcMain } = <span class="fn">require</span>(<span class="st">"electron"</span>);',
             "",
@@ -1259,7 +1419,10 @@ verve-browser --check https://verve.rs --screenshot out.png</pre>
             '  <span class="kw">const</span> win = <span class="kw">new</span> <span class="ty">BrowserWindow</span>({',
             '    width: <span class="nu">1120</span>,',
             '    height: <span class="nu">720</span>,',
-            '    webPreferences: { contextIsolation: <span class="kw">true</span>, preload: <span class="st">"./preload.js"</span> }',
+            '    webPreferences: {',
+            '      contextIsolation: <span class="kw">true</span>,',
+            '      preload: <span class="st">"./preload.js"</span>',
+            '    }',
             '  });',
             '  win.<span class="fn">loadFile</span>(<span class="st">"index.html"</span>);',
             '}',
@@ -1267,23 +1430,29 @@ verve-browser --check https://verve.rs --screenshot out.png</pre>
             'ipcMain.<span class="fn">handle</span>(<span class="st">"ping"</span>, () =&gt; <span class="st">"pong (0.07 ms IPC)"</span>);',
             'app.<span class="fn">whenReady</span>().<span class="fn">then</span>(createWindow);',
             "",
-            '<span class="cm">// Drop-in npm override:</span>',
-            '<span class="cm">// npm i -D electron@npm:@verve/electron</span>'
-          ],
-          output:
-`<span class="hi">@verve/electron v39.2.0-verve.3</span> (GPUI + JIT v2)
-<span class="ok">ok</span> mounted app.asar directly (zero Chromium)
-<span class="ok">ok</span> renderer thread isolated · IPC round-trip 0.07 ms
-<span class="ok">ok</span> GPU surface ready · 60 fps scrolling
-
-Proven on Obsidian 1.9.14:
-  footprint : <span class="hi">65.8 MiB</span>  (vs 353 MiB Chromium — 5.4x smaller)
-  idle RAM  : <span class="hi">-43%</span>
-  startup   : <span class="hi">16% faster</span>`
+            '<span class="cm">// Replace Electron 39 with a single 38-45 MiB binary:</span>',
+            '<span class="cm">// npm install -D electron@npm:@verve/electron</span>'
+          ]
         },
         browser: {
-          file: "verify.sh — standalone multi-tab GPUI browser",
-          title: "$ verve-browser --check https://verve.rs",
+          file: "verve-browser.sh",
+          cmd: "$ verve-browser --check https://verve.rs",
+          raw: `# Launch multi-tab sandboxed browser (zero Chromium)
+verve-browser https://verve.rs
+
+# Run headless verification + software screenshot
+verve-browser \\
+  --check https://verve.rs \\
+  --screenshot verve-check.png \\
+  --timeout 15
+
+# Strict zero-JIT mode for locked-down environments
+verve-browser --jitless --check verve://start
+
+# Per-tab sandbox guarantees:
+#   - Zero Node globals, zero filesystem access
+#   - Clamped JIT memory (16 MiB live / 64 MiB total)
+#   - HTTP/2 preload scanner + WebGL 1/2 + WebGPU`,
           lines: [
             '<span class="cm"># Launch multi-tab sandboxed browser (zero Chromium)</span>',
             '<span class="fn">verve-browser</span> https://verve.rs',
@@ -1301,27 +1470,14 @@ Proven on Obsidian 1.9.14:
             '<span class="cm">#   - Zero Node globals, zero filesystem access</span>',
             '<span class="cm">#   - Clamped JIT memory (16 MiB live / 64 MiB total)</span>',
             '<span class="cm">#   - HTTP/2 preload scanner + WebGL 1/2 + WebGPU</span>'
-          ],
-          output:
-`<span class="hi">verve-browser 0.1.2</span> (pure Rust · GPUI · verve-net HTTP/2)
-<span class="ok">ok</span> GET https://verve.rs 200 (streaming HTML + preload)
-<span class="ok">ok</span> O(subtree) incremental layout 0.42 ms
-<span class="ok">ok</span> wrote verve-check.png (1280x800)
-
-W3C WPT CSS (17 core specs · 3,804 files):
-  subtests : <span class="hi">60,038 / 88,783 (67.6%)</span>
-  CSSOM    : <span class="hi">92.3%</span> · Color <span class="hi">97.7%</span> · Selectors <span class="hi">87.7%</span>
-  reftests : <span class="hi">527 / 816 (64.6%)</span> · 0 crashes`
+          ]
         }
       };
 
       const codePane = document.getElementById("code-pane");
-      const fileLabel = document.getElementById("showcase-file");
-      const demoPane = document.getElementById("demo-pane");
-      const demoTitle = document.getElementById("demo-title");
-      const demoPre = document.getElementById("demo-pre");
-      const demoRun = document.getElementById("demo-run");
-      const demoReset = document.getElementById("demo-reset");
+      const fileLabel = document.getElementById("code-file");
+      const runLabel = document.getElementById("code-run");
+      const copyExampleBtn = document.getElementById("copy-example");
       const tabBtns = document.querySelectorAll(".tab-btn");
       let currentKey = "cli";
 
@@ -1329,13 +1485,25 @@ W3C WPT CSS (17 core specs · 3,804 files):
         currentKey = key;
         const spec = EXAMPLES[key];
         fileLabel.textContent = spec.file;
+        if (runLabel) runLabel.textContent = spec.cmd;
         const rows = spec.lines.map(function (html, idx) {
           return '<tr><td class="ln">' + (idx + 1) + '</td><td>' + (html || " ") + "</td></tr>";
         }).join("");
         codePane.innerHTML = '<table class="code-table" role="presentation">' + rows + "</table>";
-        demoPane.classList.remove("is-active");
         tabBtns.forEach(function (btn) {
           btn.setAttribute("aria-selected", btn.dataset.tab === key ? "true" : "false");
+        });
+      }
+
+      function bindCopy(btn, getText) {
+        if (!btn) return;
+        btn.addEventListener("click", function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(getText()).then(function () {
+              btn.textContent = "Copied";
+              setTimeout(function () { btn.textContent = "Copy"; }, 1500);
+            });
+          }
         });
       }
 
@@ -1345,29 +1513,11 @@ W3C WPT CSS (17 core specs · 3,804 files):
         });
       });
 
-      demoRun.addEventListener("click", function () {
-        const spec = EXAMPLES[currentKey];
-        demoTitle.textContent = spec.title;
-        demoPre.innerHTML = spec.output;
-        demoPane.classList.add("is-active");
-      });
-
-      demoReset.addEventListener("click", function () {
-        demoPane.classList.remove("is-active");
-      });
-
-      const copyBtn = document.getElementById("copy-start");
+      bindCopy(copyExampleBtn, function () { return EXAMPLES[currentKey].raw; });
       const startCmds = document.getElementById("start-cmds");
-      if (copyBtn && startCmds) {
-        copyBtn.addEventListener("click", function () {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(startCmds.textContent.trim()).then(function () {
-              copyBtn.textContent = "Copied";
-              setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600);
-            });
-          }
-        });
-      }
+      bindCopy(document.getElementById("copy-start"), function () {
+        return startCmds ? startCmds.textContent.trim() : "";
+      });
 
       renderTab("cli");
     })();
