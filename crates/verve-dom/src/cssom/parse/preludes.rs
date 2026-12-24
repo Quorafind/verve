@@ -57,9 +57,11 @@ fn matching_text(piece: &str, nested: bool, namespaces: &Namespaces) -> String {
                     continue;
                 }
             }
-            // `|div`, `[|lang]`, `[*|lang]`: the engine reads the name alone.
+            // `|div`, `[|lang]`, `[*|lang]`: inside `[…]`, only strip a namespace prefix right
+            // after `[` (before the attribute name), never after an operator/value (`[a='b' |i]`).
             (None, '|')
                 if chars.get(index + 1) != Some(&'=')
+                    && !inside_attr_after_name(&out)
                     && out
                         .chars()
                         .last()
@@ -79,6 +81,16 @@ fn matching_text(piece: &str, nested: bool, namespaces: &Namespaces) -> String {
         out.push(c);
     }
     out
+}
+
+fn inside_attr_after_name(out: &str) -> bool {
+    let Some(open) = out.rfind('[') else {
+        return false;
+    };
+    if out[open..].contains(']') {
+        return false;
+    }
+    !out[open + 1..].trim().is_empty()
 }
 
 /// Where the identifier that ends `text` starts, escapes (`x\*`) and all.

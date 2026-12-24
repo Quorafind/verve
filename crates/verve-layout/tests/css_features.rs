@@ -611,8 +611,10 @@ fn stretch_sizing_margin_trim_and_extended_calc_math_work_in_layout() {
         let page = page(
             r#"<style>
                 body { margin: 0; }
-                #outer { width: 200px; height: 100px; }
+                #outer { width: 200px; height: 100px; display: flow-root; }
                 #st { width: stretch; height: stretch; margin: 10px 15px; border: 2px solid #000; }
+                #outer-collapse { width: 200px; height: 100px; }
+                #st-collapse { width: stretch; height: stretch; margin: 10px 15px; }
                 #fc { width: fit-content(110px); }
                 #math { width: abs(50% - 260px); height: round(up, 25px, 16px); }
                 #trim { width: 200px; margin-trim: block inline; }
@@ -620,6 +622,7 @@ fn stretch_sizing_margin_trim_and_extended_calc_math_work_in_layout() {
                 #t2 { margin: 10px 15px 30px 15px; height: 20px; }
                </style>
                <div id="outer"><div id="st"></div></div>
+               <div id="outer-collapse"><div id="st-collapse"></div></div>
                <div style="width: 400px;"><div id="fc">alpha beta gamma delta epsilon zeta</div></div>
                <div style="width: 400px;"><div id="math"></div></div>
                <div id="trim"><div id="t1"></div><div id="t2"></div></div>"#,
@@ -627,7 +630,15 @@ fn stretch_sizing_margin_trim_and_extended_calc_math_work_in_layout() {
         let st = page.engine.rect(page.node("st")).expect("st rect");
         assert!(
             (st.width - 170.).abs() <= 0.5 && (st.height - 80.).abs() <= 0.5,
-            "width/height: stretch must fill CB minus margins (200-30=170, 100-20=80): {st:?}"
+            "width/height: stretch inside BFC must fill CB minus margins (200-30=170, 100-20=80): {st:?}"
+        );
+        let stc = page
+            .engine
+            .rect(page.node("st-collapse"))
+            .expect("st-collapse rect");
+        assert!(
+            (stc.width - 170.).abs() <= 0.5 && (stc.height - 100.).abs() <= 0.5,
+            "height: stretch inside non-BFC without border/padding collapses block margins: {stc:?}"
         );
         let fc = page.engine.rect(page.node("fc")).expect("fc rect");
         assert!(
@@ -910,6 +921,86 @@ fn orthogonal_vertical_abspos_flex_canvas_svg_and_contain_intrinsic_size() {
         assert!(
             (cis_v.width - 40.).abs() <= 0.5 && (cis_v.height - 50.).abs() <= 0.5,
             "vertical inline-size containment mismatch: {cis_v:?}"
+        );
+    });
+}
+
+#[test]
+fn round2_grid_minmax_named_lines_stretch_abspos_and_calc_size_layout() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                body { margin: 0; }
+                #gm { display: grid; width: 100px; grid: 10px 10px / minmax(auto, 0px); }
+                #gm1 { width: 60px; margin-left: 5px; margin-right: 10px; }
+                #gn { display: grid; grid-template-columns: [col] 50px [col] 100px [col] 200px [col];
+                      grid-auto-columns: 5px; }
+                #gn1 { grid-column: span 2 col / 3; height: 10px; }
+                #vwrap { writing-mode: vertical-rl; }
+                #vc { width: 50px; height: 50px; border-right: 5px solid; }
+                #vst { writing-mode: horizontal-tb; width: stretch; height: 20px; margin: 1px 3px 5px 7px; }
+                #mbc { width: 40px; height: 50px; padding: 5px 3px; border: 2px solid; display: inline-block; }
+                #mb_min { min-block-size: stretch; block-size: 0; inline-size: 20px; margin: 2px 0 3px 0; border: 3px solid; padding: 2px; }
+                #abs_cb { position: relative; width: 40px; height: 40px; border: 1px solid; }
+                #abs_fit { position: absolute; inset: 0; margin: auto; align-self: start; }
+                #abs_tbl { position: absolute; inset: 0; margin: auto; display: table; }
+                .box20 { width: 20px; height: 20px; }
+                #cs_parent { width: 400px; height: 200px; }
+                #cs_w { width: calc-size(auto, size * 0.5 + 30px); height: calc-size(stretch, size / 2); }
+               </style>
+               <div id="gm"><div id="gm1"></div><div id="gm2"></div></div>
+               <div id="gn"><div id="gn1"></div></div>
+               <div id="vwrap"><div id="vc"><div id="vst"></div></div></div>
+               <div id="mbc"><div id="mb_min"></div></div>
+               <div id="abs_cb">
+                 <div id="abs_fit"><div class="box20"></div></div>
+                 <div id="abs_tbl"><div class="box20"></div></div>
+               </div>
+               <div id="cs_parent"><div id="cs_w"></div></div>"#,
+        );
+        // 1. Grid `minmax(auto, 0px)` resolves automatic minimum width contribution (60+5+10=75).
+        let gm2 = page.engine.rect(page.node("gm2")).expect("gm2");
+        assert!(
+            (gm2.width - 75.).abs() <= 0.5,
+            "grid minmax(auto, 0px) must size column to 75px: {gm2:?}"
+        );
+        // 2. Grid backward named span `span 2 col / 3` spans lines 1..3 (50+100=150px).
+        let gn1 = page.engine.rect(page.node("gn1")).expect("gn1");
+        assert!(
+            (gn1.width - 150.).abs() <= 0.5,
+            "grid backward named span mismatch: {gn1:?}"
+        );
+        // 3. Vertical writing-mode container `width: stretch` only subtracts border-blocked right margin (50-3=47).
+        let vst = page.engine.rect(page.node("vst")).expect("vst");
+        assert!(
+            (vst.width - 47.).abs() <= 0.5,
+            "vertical writing-mode stretch must collapse unblocked block margin: {vst:?}"
+        );
+        // 4. `min-block-size: stretch` fills CB content height minus margins (50-5=45).
+        let mb_min = page.engine.rect(page.node("mb_min")).expect("mb_min");
+        assert!(
+            (mb_min.height - 45.).abs() <= 0.5,
+            "min-block-size: stretch border-box height mismatch: {mb_min:?}"
+        );
+        // 5. Abspos `inset: 0; margin: auto` with `align-self: start` and `display: table` shrink to 20px and center at y+10.
+        let abs_cb = page.engine.rect(page.node("abs_cb")).expect("abs_cb");
+        let abs_fit = page.engine.rect(page.node("abs_fit")).expect("abs_fit");
+        let abs_tbl = page.engine.rect(page.node("abs_tbl")).expect("abs_tbl");
+        assert!(
+            (abs_fit.height - 20.).abs() <= 0.5 && ((abs_fit.y - abs_cb.y - 1.) - 10.).abs() <= 0.5,
+            "abspos fit-content align-self auto-margin mismatch: cb={abs_cb:?}, fit={abs_fit:?}"
+        );
+        assert!(
+            (abs_tbl.width - 20.).abs() <= 0.5
+                && (abs_tbl.height - 20.).abs() <= 0.5
+                && ((abs_tbl.y - abs_cb.y - 1.) - 10.).abs() <= 0.5,
+            "abspos display:table auto-margin mismatch: cb={abs_cb:?}, tbl={abs_tbl:?}"
+        );
+        // 6. `calc-size()` width (400*0.5+30=230) and height (200/2=100).
+        let cs_w = page.engine.rect(page.node("cs_w")).expect("cs_w");
+        assert!(
+            (cs_w.width - 230.).abs() <= 0.5 && (cs_w.height - 100.).abs() <= 0.5,
+            "calc-size() layout width/height mismatch: {cs_w:?}"
         );
     });
 }

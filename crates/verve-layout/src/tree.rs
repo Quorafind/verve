@@ -157,6 +157,7 @@ impl BoxNode {
             || self.props.position.is_out_of_flow()
             || self.props.intrinsic_width.is_some()
             || self.props.intrinsic_limits().is_some()
+            || self.props.calc_size().is_some()
             || self.props.display == Display::TableCaption
             || self.props.margin_trim != 0
             || self.props.has_calcs()
@@ -315,6 +316,7 @@ impl TreeFeatures {
         }
         if props.intrinsic_width.is_some()
             || props.intrinsic_limits().is_some()
+            || props.calc_size().is_some()
             || props.display == Display::TableCaption
             || props.margin_trim != 0
         {

@@ -176,6 +176,10 @@ impl Reader {
         let mut had_block = false;
         while let Some(c) = self.peek() {
             if self.skip_comment() {
+                let is_tok = |c: char| c.is_alphanumeric() || c == '-' || c == '_' || c == '\\';
+                if text.chars().last().is_some_and(is_tok) && self.peek().is_some_and(is_tok) {
+                    text.push(' ');
+                }
                 continue;
             }
             if closers.is_empty() && (stops.contains(&c) || (c == '}' && nested)) {

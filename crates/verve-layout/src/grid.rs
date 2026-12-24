@@ -194,7 +194,7 @@ fn repeat(
     let Some(times) = trimmed_count
         .parse::<usize>()
         .ok()
-        .filter(|&n| n >= 1 && n <= 1000)
+        .filter(|&n| (1..=1000).contains(&n))
     else {
         return false;
     };
@@ -440,28 +440,58 @@ enum Axis {
 fn area_lines(text: &str, areas: &Areas, row: &mut [Placement; 2], column: &mut [Placement; 2]) {
     let parts = split_outside(text, '/');
     if let [name] = parts.as_slice() {
-        if let Some(area) = areas.areas.get(*name) {
+        let trimmed = name.trim();
+        if let Some(area) = areas.areas.get(trimmed) {
             *row = [line(area.row[0]), line(area.row[1])];
             *column = [line(area.column[0]), line(area.column[1])];
             return;
         }
-        *row = [
-            one(name, areas, Axis::Row, false),
-            one(name, areas, Axis::Row, true),
-        ];
-        *column = [
-            one(name, areas, Axis::Column, false),
-            one(name, areas, Axis::Column, true),
-        ];
+        let rs = one(trimmed, areas, Axis::Row, false);
+        if is_single_ident(trimmed) {
+            *row = [rs, one(trimmed, areas, Axis::Row, true)];
+            *column = [
+                one(trimmed, areas, Axis::Column, false),
+                one(trimmed, areas, Axis::Column, true),
+            ];
+        } else {
+            *row = [rs, Placement::Auto];
+            *column = [Placement::Auto, Placement::Auto];
+        }
         return;
     }
-    let at = |i: usize, axis, end| {
-        parts
-            .get(i)
-            .map_or(Placement::Auto, |p| one(p, areas, axis, end))
-    };
-    *row = [at(0, Axis::Row, false), at(2, Axis::Row, true)];
-    *column = [at(1, Axis::Column, false), at(3, Axis::Column, true)];
+    let at = |i: usize, axis, end| parts.get(i).map(|p| one(p, areas, axis, end));
+    let rs_text = parts.first().map_or("", |s| s.trim());
+    let cs_text = parts.get(1).map_or("", |s| s.trim());
+    let rs = at(0, Axis::Row, false).unwrap_or(Placement::Auto);
+    let cs = at(1, Axis::Column, false).unwrap_or_else(|| {
+        if is_single_ident(rs_text) {
+            one(rs_text, areas, Axis::Column, false)
+        } else {
+            Placement::Auto
+        }
+    });
+    let re = at(2, Axis::Row, true).unwrap_or_else(|| {
+        if is_single_ident(rs_text) {
+            one(rs_text, areas, Axis::Row, true)
+        } else {
+            Placement::Auto
+        }
+    });
+    let ce = at(3, Axis::Column, true).unwrap_or_else(|| {
+        if parts.len() >= 2 {
+            if is_single_ident(cs_text) {
+                one(cs_text, areas, Axis::Column, true)
+            } else {
+                Placement::Auto
+            }
+        } else if is_single_ident(rs_text) {
+            one(rs_text, areas, Axis::Column, true)
+        } else {
+            Placement::Auto
+        }
+    });
+    *row = [rs, re];
+    *column = [cs, ce];
 }
 
 /// `grid-row` / `grid-column`: `start / end`, or one value for the start.
@@ -471,53 +501,77 @@ fn pair(text: &str, areas: &Areas, axis: Axis, target: &mut [Placement; 2]) {
     target[0] = one(start, areas, axis, false);
     target[1] = match parts.get(1) {
         Some(end) => one(end, areas, axis, true),
-        // A name alone names both ends; a number or `span` leaves the end open.
-        None if is_name(start) => one(start, areas, axis, true),
+        // A bare `<custom-ident>` alone names both ends; a number, `N name`, or `span` leaves the end auto.
+        None if is_single_ident(start.trim()) => one(start, areas, axis, true),
         None => Placement::Auto,
     };
 }
 
-fn is_name(word: &str) -> bool {
-    word != "auto"
-        && !word.starts_with("span")
-        && word
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_')
+fn is_single_ident(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains(char::is_whitespace)
+        && !text.eq_ignore_ascii_case("auto")
+        && !text.eq_ignore_ascii_case("span")
+        && text.parse::<i16>().is_err()
 }
 
-/// One placement: `auto`, `3`, `-1`, `span 2`, `span name`, `name`, `name 2`. A name that an area
-/// has is the area's line at that end.
+/// One placement (CSS Grid 1 §8.3 `<grid-line>`):
+/// `auto | <custom-ident> | [ <integer> && <custom-ident>? ] | [ span && [ <integer> || <custom-ident> ] ]`.
 fn one(text: &str, areas: &Areas, axis: Axis, end: bool) -> Placement {
-    let text = text.trim();
-    if text == "auto" {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 3 {
         return Placement::Auto;
     }
-    if let Some(rest) = text.strip_prefix("span") {
-        let rest = rest.trim();
-        return match rest.parse::<u16>() {
-            Ok(count) if count > 0 => span(count),
-            Ok(_) => Placement::Auto,
-            Err(_) if rest.is_empty() => Placement::Auto,
-            Err(_) => Placement::NamedSpan(rest.to_owned(), 1),
-        };
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("auto") {
+        return Placement::Auto;
     }
-    if let Ok(number) = text.parse::<i16>() {
-        return if number == 0 {
-            Placement::Auto
+    let mut has_span = false;
+    let mut number: Option<i16> = None;
+    let mut ident: Option<&str> = None;
+    for &tok in &tokens {
+        if tok.eq_ignore_ascii_case("span") {
+            if has_span {
+                return Placement::Auto;
+            }
+            has_span = true;
+        } else if tok.eq_ignore_ascii_case("auto") {
+            return Placement::Auto;
+        } else if let Ok(n) = tok.parse::<i16>() {
+            if number.is_some() || n == 0 {
+                return Placement::Auto;
+            }
+            number = Some(n);
         } else {
-            line(number)
+            if ident.is_some() {
+                return Placement::Auto;
+            }
+            ident = Some(tok);
+        }
+    }
+    if has_span {
+        return match (number, ident) {
+            (Some(n), None) if n > 0 => span(n as u16),
+            (None, Some(name)) => Placement::NamedSpan(name.to_owned(), 1),
+            (Some(n), Some(name)) if n > 0 => Placement::NamedSpan(name.to_owned(), n as u16),
+            _ => Placement::Auto,
         };
     }
-    if let Some(area) = areas.areas.get(text) {
-        let lines = if axis == Axis::Row {
-            area.row
-        } else {
-            area.column
-        };
-        return line(lines[usize::from(end)]);
+    match (number, ident) {
+        (Some(n), None) => line(n),
+        (None, Some(name)) => {
+            if let Some(area) = areas.areas.get(name) {
+                let lines = if axis == Axis::Row {
+                    area.row
+                } else {
+                    area.column
+                };
+                return line(lines[usize::from(end)]);
+            }
+            Placement::NamedLine(name.to_owned(), 1)
+        }
+        (Some(n), Some(name)) => Placement::NamedLine(name.to_owned(), n),
+        (None, None) => Placement::Auto,
     }
-    Placement::NamedLine(text.to_owned(), 1)
 }
 
 #[cfg(test)]

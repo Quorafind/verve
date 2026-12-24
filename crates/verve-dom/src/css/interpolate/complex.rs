@@ -9,7 +9,10 @@ use super::matrix3d::{
     IDENTITY, Mat4, eval_transform_4x4, interpolate_mat4, quat_from_axis_angle, quat_slerp,
     quat_to_axis_angle,
 };
-use super::{angle_measure, identity, measure, measured, mixed_px_percent, structure, tint};
+use super::{
+    angle_measure, identity, linear_px_pct_info, measure, measured, mixed_px_percent, structure,
+    tint,
+};
 
 /// Dispatches property-specific interpolation before falling back to generic [`super::interpolate`].
 pub(super) fn interpolate_special(property: &str, from: &str, to: &str, t: f32) -> Option<String> {
@@ -21,6 +24,16 @@ pub(super) fn interpolate_special(property: &str, from: &str, to: &str, t: f32) 
         "rotate" => interpolate_rotate(from, to, t),
         "transform" => interpolate_transform(from, to, t),
         "transform-origin" => interpolate_transform_origin(from, to, t),
+        "perspective-origin" => interpolate_perspective_origin(from, to, t),
+        "vertical-align" => interpolate_vertical_align(from, to, t),
+        "word-spacing" => interpolate_spacing(from, to, t, false),
+        "letter-spacing" => interpolate_spacing(from, to, t, true),
+        "text-indent" => interpolate_text_indent(from, to, t),
+        "grid-template-columns" | "grid-template-rows" => {
+            super::grid::interpolate_grid_template(from, to, t)
+        }
+        "font-palette" => super::super::palette::interpolate_font_palette(from, to, t),
+        "font-variation-settings" => interpolate_font_variation_settings(from, to, t),
         "filter" | "backdrop-filter" => interpolate_filters(from, to, t),
         "font-style" => interpolate_font_style(from, to, t),
         "font-stretch" | "font-width" => interpolate_font_stretch(from, to, t),
@@ -34,6 +47,159 @@ pub(super) fn interpolate_special(property: &str, from: &str, to: &str, t: f32) 
         "hyphenate-limit-lines" => interpolate_hyphenate_limit_lines(from, to, t),
         _ => None,
     }
+}
+
+fn interpolate_perspective_origin(from: &str, to: &str, t: f32) -> Option<String> {
+    let fa = super::super::computed_position(from, "horizontal-tb", "ltr")?;
+    let fb = super::super::computed_position(to, "horizontal-tb", "ltr")?;
+    let wa = css_words(&fa);
+    let wb = css_words(&fb);
+    if wa.len() != 2 || wb.len() != 2 {
+        return None;
+    }
+    let x = lerp_len(wa[0], wb[0], t)?;
+    let y = lerp_len(wa[1], wb[1], t)?;
+    Some(format!("{x} {y}"))
+}
+
+fn interpolate_vertical_align(from: &str, to: &str, t: f32) -> Option<String> {
+    fn norm(s: &str) -> &str {
+        if s.trim().eq_ignore_ascii_case("baseline") {
+            "0px"
+        } else {
+            s.trim()
+        }
+    }
+    let (a, b) = (norm(from), norm(to));
+    let (a_px, a_pct, a_has_pct) = linear_px_pct_info(a)?;
+    let (b_px, b_pct, b_has_pct) = linear_px_pct_info(b)?;
+    let has_pct = a_has_pct || b_has_pct;
+    let px = a_px + (b_px - a_px) * t;
+    let pct = a_pct + (b_pct - a_pct) * t;
+    if !has_pct {
+        return Some(format!("{}px", decimal(px)));
+    }
+    if px.abs() < 1e-4 {
+        return Some(format!("{}%", decimal(pct)));
+    }
+    if px >= 0. {
+        Some(format!("calc({}% + {}px)", decimal(pct), decimal(px)))
+    } else {
+        Some(format!("calc({}% - {}px)", decimal(pct), decimal(-px)))
+    }
+}
+
+fn interpolate_spacing(
+    from: &str,
+    to: &str,
+    t: f32,
+    preserve_normal_at_ends: bool,
+) -> Option<String> {
+    let (f, b) = (from.trim(), to.trim());
+    if preserve_normal_at_ends {
+        if t == 0. && f.eq_ignore_ascii_case("normal") {
+            return Some("normal".to_owned());
+        }
+        if t == 1. && b.eq_ignore_ascii_case("normal") {
+            return Some("normal".to_owned());
+        }
+    }
+    fn norm(s: &str) -> &str {
+        if s.eq_ignore_ascii_case("normal") {
+            "0px"
+        } else {
+            s
+        }
+    }
+    lerp_len(norm(f), norm(b), t)
+}
+
+fn parse_text_indent(text: &str) -> Option<(&str, bool, bool)> {
+    let mut len: Option<&str> = None;
+    let mut hanging = false;
+    let mut each_line = false;
+    for w in css_words(text.trim()) {
+        if w.eq_ignore_ascii_case("hanging") {
+            if hanging {
+                return None;
+            }
+            hanging = true;
+        } else if w.eq_ignore_ascii_case("each-line") {
+            if each_line {
+                return None;
+            }
+            each_line = true;
+        } else if len.is_none() {
+            len = Some(w);
+        } else {
+            return None;
+        }
+    }
+    Some((len?, hanging, each_line))
+}
+
+fn interpolate_text_indent(from: &str, to: &str, t: f32) -> Option<String> {
+    let (la, ha, ea) = parse_text_indent(from)?;
+    let (lb, hb, eb) = parse_text_indent(to)?;
+    if ha != hb || ea != eb {
+        return None;
+    }
+    let mut out = if t == 0. {
+        la.to_owned()
+    } else if t == 1. {
+        lb.to_owned()
+    } else {
+        lerp_len(la, lb, t)?
+    };
+    if ha {
+        out.push_str(" hanging");
+    }
+    if ea {
+        out.push_str(" each-line");
+    }
+    Some(out)
+}
+
+fn parse_variation_map(text: &str) -> Option<Vec<(String, f64)>> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("normal") || trimmed.is_empty() {
+        return None;
+    }
+    let mut map: Vec<(String, f64)> = Vec::new();
+    for item in split_trimmed(trimmed, ',') {
+        let words = css_words(item);
+        let [raw_tag, raw_num] = words.as_slice() else {
+            return None;
+        };
+        let quote = raw_tag.chars().next().filter(|&c| c == '"' || c == '\'')?;
+        let tag = raw_tag.strip_prefix(quote)?.strip_suffix(quote)?;
+        let num = raw_num.parse::<f64>().ok().filter(|n| n.is_finite())?;
+        if let Some(slot) = map.iter_mut().find(|(k, _)| k == tag) {
+            slot.1 = num;
+        } else {
+            map.push((tag.to_owned(), num));
+        }
+    }
+    map.sort_by(|a, b| a.0.cmp(&b.0));
+    (!map.is_empty()).then_some(map)
+}
+
+fn interpolate_font_variation_settings(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = parse_variation_map(from)?;
+    let b = parse_variation_map(to)?;
+    if a.len() != b.len() || a.iter().zip(&b).any(|((ka, _), (kb, _))| ka != kb) {
+        return None;
+    }
+    let tf = f64::from(t);
+    let mut out = Vec::with_capacity(a.len());
+    for ((tag, va), (_, vb)) in a.iter().zip(&b) {
+        let v = (va + (vb - va) * tf).clamp(f64::from(f32::MIN), f64::from(f32::MAX));
+        out.push(format!(
+            "\"{tag}\" {}",
+            super::super::color_value::number_text(v)
+        ));
+    }
+    Some(out.join(", "))
 }
 
 /// Parses `font-style` into its oblique angle in degrees (`normal` -> `0`, `oblique` -> `14`).
@@ -445,18 +611,26 @@ fn lerp_shadow(a: &Shadow<'_>, b: &Shadow<'_>, t: f32, has_spread: bool) -> Opti
     }
     let x = lerp_len(a.x, b.x, t)?;
     let y = lerp_len(a.y, b.y, t)?;
-    let blur = lerp_len(a.blur, b.blur, t)?;
-    let alpha = a.color[3] + (b.color[3] - a.color[3]) * t;
-    let col = if alpha.abs() < 1e-6 {
+    let raw_blur = lerp_len(a.blur, b.blur, t)?;
+    let blur = if let Some((n, unit)) = measured(&raw_blur)
+        && n < 0.
+    {
+        format!("0{unit}")
+    } else {
+        raw_blur
+    };
+    let alpha = (a.color[3] + (b.color[3] - a.color[3]) * t).clamp(0., 1.);
+    let col = if alpha <= 1e-6 {
         srgb_text(0., 0., 0., 0.)
     } else {
-        // Premultiplied sRGB interpolation prevents transparent zero-shadows from muddying color.
+        // Premultiplied sRGB interpolation with clamped target alpha so t < 0 yields
+        // transparent black and t > 1 extrapolates channels cleanly past 1.0 alpha.
         let ch = |i: usize| {
             let pa = a.color[i] * a.color[3];
             let pb = b.color[i] * b.color[3];
             ((pa + (pb - pa) * t) / alpha).clamp(0., 1.)
         };
-        srgb_text(ch(0), ch(1), ch(2), alpha.clamp(0., 1.))
+        srgb_text(ch(0), ch(1), ch(2), alpha)
     };
     if has_spread {
         let spread = lerp_len(a.spread, b.spread, t)?;

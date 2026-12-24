@@ -123,6 +123,55 @@ impl Dom {
         self.xml_names.get(&id)?.prefix.as_deref()
     }
 
+    /// Sets a namespaced attribute (`namespace_uri` non-empty) on `id`.
+    pub fn set_attr_ns(&mut self, id: NodeId, namespace_uri: &str, local_name: &str, value: &str) {
+        let list = self.ns_attrs.entry(id).or_default();
+        if let Some(slot) = list
+            .iter_mut()
+            .find(|(ns, local, _)| ns == namespace_uri && local == local_name)
+        {
+            slot.2 = value.to_owned();
+        } else {
+            list.push((
+                namespace_uri.to_owned(),
+                local_name.to_owned(),
+                value.to_owned(),
+            ));
+        }
+        self.mark(id);
+    }
+
+    /// Removes a namespaced attribute from `id`.
+    pub fn remove_attr_ns(&mut self, id: NodeId, namespace_uri: &str, local_name: &str) {
+        let mut changed = false;
+        let mut empty = false;
+        if let Some(list) = self.ns_attrs.get_mut(&id) {
+            let before = list.len();
+            list.retain(|(ns, local, _)| !(ns == namespace_uri && local == local_name));
+            changed = before != list.len();
+            empty = list.is_empty();
+        }
+        if empty {
+            self.ns_attrs.remove(&id);
+        }
+        if changed {
+            self.mark(id);
+        }
+    }
+
+    /// Returns all namespaced attributes `(namespace_uri, local_name, value)` stored on `id`.
+    pub fn ns_attrs(&self, id: NodeId) -> &[(String, String, String)] {
+        self.ns_attrs.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Looks up a namespaced attribute's value by exact `(namespace_uri, local_name)`.
+    pub fn get_attr_ns(&self, id: NodeId, namespace_uri: &str, local_name: &str) -> Option<String> {
+        self.ns_attrs(id)
+            .iter()
+            .find(|(ns, local, _)| ns == namespace_uri && local == local_name)
+            .map(|(_, _, value)| value.clone())
+    }
+
     /// Gives `copy` what `original` is beyond its node: its name's namespace and prefix, or
     /// what kind of XML document it is.
     pub(super) fn copy_xml(&mut self, original: NodeId, copy: NodeId) {
@@ -132,11 +181,15 @@ impl Dom {
         if let Some(xml) = self.xml_documents.get(&original).cloned() {
             self.xml_documents.insert(copy, xml);
         }
+        if let Some(attrs) = self.ns_attrs.get(&original).cloned() {
+            self.ns_attrs.insert(copy, attrs);
+        }
     }
 
     /// Forgets what `id` was beyond its node, once it is reclaimed.
     pub(super) fn forget_xml(&mut self, id: NodeId) {
         self.xml_names.remove(&id);
         self.xml_documents.remove(&id);
+        self.ns_attrs.remove(&id);
     }
 }

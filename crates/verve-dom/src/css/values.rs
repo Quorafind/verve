@@ -989,7 +989,7 @@ pub(super) fn substitute<L: Lookup + ?Sized>(
             Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
             None => (inner.trim(), None),
         };
-        if !name.starts_with("--") {
+        if !name.starts_with("--") || name.chars().any(char::is_whitespace) {
             return None;
         }
         let replacement = match custom.custom(name) {
@@ -1123,6 +1123,7 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "text-decoration-style" => "solid",
         "text-decoration-thickness" | "text-underline-offset" => "auto",
         "text-transform"
+        | "text-group-align"
         | "clear"
         | "resize"
         | "list-style-image"
@@ -1185,6 +1186,7 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         | "hyphenate-character"
         | "hyphenate-limit-chars"
         | "line-break"
+        | "wrap-inside"
         | "animation-timeline" => "auto",
         "hyphenate-limit-lines" => "no-limit",
         "interpolate-size" => "numeric-only",

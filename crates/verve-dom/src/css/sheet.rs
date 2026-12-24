@@ -408,6 +408,7 @@ struct SheetParser {
     font_faces: Vec<Arc<FontFaceRule>>,
     containers: Vec<ContainerQuery>,
     scopes: Vec<ScopeBound>,
+    namespaces: HashMap<String, String>,
     starting_depth: usize,
     anonymous: usize,
 }
@@ -456,6 +457,20 @@ impl SheetParser {
                 if !name.is_empty() {
                     self.declare(&format!("{path}{name}"));
                 }
+            }
+        } else if name.eq_ignore_ascii_case("namespace") {
+            let mut parts = names.split_whitespace();
+            if let (Some(prefix), Some(raw_uri)) = (parts.next(), parts.next())
+                && parts.next().is_none()
+            {
+                let uri = raw_uri
+                    .strip_prefix("url(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(raw_uri)
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_owned();
+                self.namespaces.insert(prefix.to_owned(), uri);
             }
         }
         Some(semi)
@@ -523,9 +538,12 @@ impl SheetParser {
     }
 
     fn style_rule(&mut self, prelude: &str, body: &str, media: &[MediaQuery], path: &str) {
-        let Ok(selectors) = SelectorList::parse(prelude) else {
+        let Ok(mut selectors) = SelectorList::parse(prelude) else {
             return;
         };
+        if !selectors.resolve_namespaces(&self.namespaces) {
+            return;
+        }
         if !body.contains('{') {
             self.push_rule(selectors, declarations(body), media, path);
             return;

@@ -51,9 +51,11 @@
 
 mod animate;
 mod apply;
+mod attr_fn;
 mod bloom;
 mod boxes;
 mod calc;
+pub(crate) mod calc_size;
 mod cascade;
 mod color;
 pub(crate) mod color_value;
@@ -67,6 +69,7 @@ mod logical;
 mod media;
 mod memory;
 pub(crate) mod offset_parent;
+mod palette;
 mod post;
 pub mod profile;
 mod pseudo;
@@ -82,6 +85,7 @@ mod style_table;
 mod styler;
 pub(crate) mod supports;
 mod syntax;
+mod text_transform;
 mod transform;
 mod validity;
 mod values;
@@ -92,6 +96,10 @@ pub(crate) use animate::{
 };
 pub use animate::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 pub use calc::{LengthCalc, angle, length, length_calc, number};
+pub use calc_size::{
+    BasisKeyword, CalcSize, CalcSizeBasis, has_calc_size, is_calc_size_property,
+    parse as parse_calc_size,
+};
 pub(crate) use cascade::style_of_part;
 pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
@@ -119,6 +127,7 @@ pub use syntax::{
     unquote, words,
 };
 pub(crate) use syntax::{family_names, split_outside};
+pub use text_transform::{apply_text_transform, full_size_kana, full_width, math_auto};
 pub use transform::{TransformArgument, TransformFunction, parse_angle_rad, transform_list};
 pub(crate) use values::{
     ROOT_FONT_SIZE, computed_length_value, font_longhands, font_size_px, unprefix_property,

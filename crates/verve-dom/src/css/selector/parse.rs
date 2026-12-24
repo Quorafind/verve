@@ -2,7 +2,8 @@
 //! and compound selectors, attribute selectors and pseudo-classes.
 
 use super::{
-    AttrOp, AttrSelector, Combinator, Compound, Pseudo, Selector, SelectorError, SelectorList,
+    AttrCase, AttrNs, AttrOp, AttrSelector, Combinator, Compound, Pseudo, Selector, SelectorError,
+    SelectorList,
 };
 use crate::css::pseudo::PseudoElement;
 use crate::css::scope::Reach;
@@ -424,29 +425,31 @@ impl<'a> Parser<'a> {
 
     fn attribute(&mut self) -> Result<AttrSelector, SelectorError> {
         self.skip_space();
-        let mut name = if self.peek() == Some('*') && self.peek_at(1) == Some('|') {
+        let (ns, name) = if self.peek() == Some('*') && self.peek_at(1) == Some('|') {
             self.at += 2;
-            self.ident().ok_or_else(|| self.error())?
+            (AttrNs::Any, self.ident().ok_or_else(|| self.error())?)
         } else if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
             self.at += 1;
-            self.ident().ok_or_else(|| self.error())?
+            (AttrNs::None, self.ident().ok_or_else(|| self.error())?)
         } else {
             let ident = self.ident().ok_or_else(|| self.error())?;
-            // `[ns|attr]`: the namespace is not kept.
             if self.peek() == Some('|') && self.peek_at(1) != Some('=') {
                 self.at += 1;
-                self.ident().ok_or_else(|| self.error())?
+                (
+                    AttrNs::Prefix(ident),
+                    self.ident().ok_or_else(|| self.error())?,
+                )
             } else {
-                ident
+                (AttrNs::None, ident)
             }
         };
-        let _ = &mut name;
         self.skip_space();
         let op = match (self.peek(), self.peek_at(1)) {
             (Some(']'), _) => {
                 self.at += 1;
                 return Ok(AttrSelector {
-                    name: name.to_ascii_lowercase(),
+                    ns,
+                    name,
                     test: None,
                 });
             }
@@ -470,10 +473,14 @@ impl<'a> Parser<'a> {
         self.skip_space();
         let value = self.string_or_ident()?;
         self.skip_space();
-        let mut insensitive = false;
-        if matches!(self.peek(), Some('i' | 'I' | 's' | 'S')) {
-            insensitive = matches!(self.peek(), Some('i' | 'I'));
-            self.at += 1;
+        let mut case = AttrCase::Default;
+        if self.peek() != Some(']') {
+            let flag = self.ident().ok_or_else(|| self.error())?;
+            case = match flag.as_str() {
+                "i" | "I" => AttrCase::Insensitive,
+                "s" | "S" => AttrCase::Sensitive,
+                _ => return Err(self.error()),
+            };
             self.skip_space();
         }
         if self.peek() != Some(']') {
@@ -481,8 +488,9 @@ impl<'a> Parser<'a> {
         }
         self.at += 1;
         Ok(AttrSelector {
-            name: name.to_ascii_lowercase(),
-            test: Some((op, value, insensitive)),
+            ns,
+            name,
+            test: Some((op, value, case)),
         })
     }
 

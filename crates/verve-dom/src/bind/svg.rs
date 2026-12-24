@@ -90,6 +90,7 @@ fn animated_href(id: NodeId, context: &mut Context) -> JsResult<JsValue> {
         |_: &JsValue, _: &[JsValue], id: &NodeId, cx: &mut Context| -> JsResult<JsValue> {
             let value = read_dom(cx, |dom| {
                 dom.get_attr(*id, "href")
+                    .or_else(|| dom.get_attr_ns(*id, "http://www.w3.org/1999/xlink", "href"))
                     .or_else(|| dom.get_attr(*id, "xlink:href"))
                     .unwrap_or_default()
             });

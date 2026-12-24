@@ -50,9 +50,16 @@ pub(super) fn read_layout_style(
         .intrinsic_limits
         .as_ref()
         .is_some_and(|l| l.stretch_height);
-    let css_w_any = css_w_definite || css_w_stretch;
-    let css_h_any = css_h_definite || css_h_stretch;
-    item_alignment(reader, &mut style, display, position);
+    let css_w_any = css_w_definite
+        || css_w_stretch
+        || reader.calc_size.as_ref().is_some_and(|c| c.width.is_some());
+    let css_h_any = css_h_definite
+        || css_h_stretch
+        || reader
+            .calc_size
+            .as_ref()
+            .is_some_and(|c| c.height.is_some());
+    item_alignment(reader, context, node, &mut style, display, position);
     flex(reader, &mut style, display, wm);
     let subgrid = if matches!(display, Display::Grid | Display::InlineGrid) {
         grid_container(reader, &mut style);
@@ -257,8 +264,27 @@ fn taffy_overflow(clip: Clip) -> Overflow {
     }
 }
 
+fn read_calc_size_dim(
+    reader: &mut Reader,
+    prop: &str,
+    slot: impl FnOnce(&mut super::CalcSizeBox) -> &mut Option<verve_dom::css::CalcSize>,
+) -> Option<Dimension> {
+    let text = reader.text(prop)?;
+    if !verve_dom::css::has_calc_size(text) {
+        return None;
+    }
+    let cs = verve_dom::css::parse_calc_size(prop, text)?;
+    if let Some(px) = cs.static_px() {
+        return Some(length(px as f32));
+    }
+    *slot(reader.calc_size.get_or_insert_with(Default::default)) = Some(cs);
+    Some(auto())
+}
+
 fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
-    let width = if let Some(kind) = reader.text("width").and_then(parse_intrinsic_size) {
+    let width = if let Some(d) = read_calc_size_dim(reader, "width", |c| &mut c.width) {
+        d
+    } else if let Some(kind) = reader.text("width").and_then(parse_intrinsic_size) {
         reader.intrinsic_width = Some(kind);
         auto()
     } else if let Some(fit_arg) = reader
@@ -275,7 +301,9 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         let dim = reader.dim("width");
         reader.dimension_of(dim)
     };
-    let height = if let Some(kind) = reader.text("height").and_then(parse_intrinsic_size) {
+    let height = if let Some(d) = read_calc_size_dim(reader, "height", |c| &mut c.height) {
+        d
+    } else if let Some(kind) = reader.text("height").and_then(parse_intrinsic_size) {
         if kind == IntrinsicSize::Stretch {
             reader
                 .intrinsic_limits
@@ -296,7 +324,9 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         let dim = reader.dim("height");
         reader.dimension_of(dim)
     };
-    let min_w = if let Some(kind) = reader.text("min-width").and_then(parse_intrinsic_size) {
+    let min_w = if let Some(d) = read_calc_size_dim(reader, "min-width", |c| &mut c.min_width) {
+        d
+    } else if let Some(kind) = reader.text("min-width").and_then(parse_intrinsic_size) {
         reader
             .intrinsic_limits
             .get_or_insert_with(Default::default)
@@ -312,15 +342,29 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         let dim = reader.dim("min-width");
         reader.dimension_of(dim)
     };
-    let min_h = if reader.text("min-height").is_some_and(|t| {
-        parse_intrinsic_size(t).is_some() || parse_fit_content_dim(t, &reader.units).is_some()
-    }) {
+    let min_h = if let Some(d) = read_calc_size_dim(reader, "min-height", |c| &mut c.min_height) {
+        d
+    } else if let Some(kind) = reader.text("min-height").and_then(parse_intrinsic_size) {
+        if kind == IntrinsicSize::Stretch {
+            reader
+                .intrinsic_limits
+                .get_or_insert_with(Default::default)
+                .stretch_min_height = true;
+        }
+        auto()
+    } else if reader
+        .text("min-height")
+        .and_then(|t| parse_fit_content_dim(t, &reader.units))
+        .is_some()
+    {
         auto()
     } else {
         let dim = reader.dim("min-height");
         reader.dimension_of(dim)
     };
-    let max_w = if let Some(kind) = reader.text("max-width").and_then(parse_intrinsic_size) {
+    let max_w = if let Some(d) = read_calc_size_dim(reader, "max-width", |c| &mut c.max_width) {
+        d
+    } else if let Some(kind) = reader.text("max-width").and_then(parse_intrinsic_size) {
         reader
             .intrinsic_limits
             .get_or_insert_with(Default::default)
@@ -336,9 +380,21 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         let dim = reader.dim("max-width");
         reader.dimension_of(dim)
     };
-    let max_h = if reader.text("max-height").is_some_and(|t| {
-        parse_intrinsic_size(t).is_some() || parse_fit_content_dim(t, &reader.units).is_some()
-    }) {
+    let max_h = if let Some(d) = read_calc_size_dim(reader, "max-height", |c| &mut c.max_height) {
+        d
+    } else if let Some(kind) = reader.text("max-height").and_then(parse_intrinsic_size) {
+        if kind == IntrinsicSize::Stretch {
+            reader
+                .intrinsic_limits
+                .get_or_insert_with(Default::default)
+                .stretch_max_height = true;
+        }
+        auto()
+    } else if reader
+        .text("max-height")
+        .and_then(|t| parse_fit_content_dim(t, &reader.units))
+        .is_some()
+    {
         auto()
     } else {
         let dim = reader.dim("max-height");
@@ -442,18 +498,70 @@ fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
     };
 }
 
+/// Whether the containing block of an out-of-flow box has a vertical writing mode.
+fn abspos_containing_block_is_vertical(
+    context: &ReadContext,
+    node: NodeId,
+    position: Position,
+) -> bool {
+    if position != Position::Absolute {
+        return false;
+    }
+    let mut cur = context.snapshot.dom.flat_parent(node);
+    while let Some(anc) = cur {
+        let st = context.snapshot.node_style(anc);
+        let pos = st
+            .and_then(|s| s.get("position"))
+            .map_or(Position::Static, |p| Position::parse(p));
+        let has_transform = st
+            .and_then(|s| s.get("transform"))
+            .is_some_and(|t| !t.trim().eq_ignore_ascii_case("none"));
+        if pos != Position::Static || has_transform {
+            let anc_display = st
+                .and_then(|s| s.get("display"))
+                .map_or(Display::Block, |d| Display::parse(d));
+            if matches!(
+                anc_display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            ) {
+                return false;
+            }
+            return parse_writing_mode(st.and_then(|s| s.get("writing-mode")).map(String::as_str))
+                .is_vertical();
+        }
+        cur = context.snapshot.dom.flat_parent(anc);
+    }
+    false
+}
+
 /// `align-*` and `justify-*`.
-fn item_alignment(reader: &Reader, style: &mut taffy::Style, display: Display, position: Position) {
+fn item_alignment(
+    reader: &Reader,
+    context: &ReadContext,
+    node: NodeId,
+    style: &mut taffy::Style,
+    display: Display,
+    position: Position,
+) {
     style.align_items = reader.text("align-items").and_then(item_align);
-    style.align_self = reader.text("align-self").and_then(|t| {
+    let logical_align_self = reader.text("align-self").and_then(|t| {
         if position.is_out_of_flow() && is_last_baseline(t) {
             Some(AlignItems::END)
         } else {
             item_align(t)
         }
     });
+    let logical_justify_self = reader.text("justify-self").and_then(item_align);
+    if position.is_out_of_flow() && abspos_containing_block_is_vertical(context, node, position) {
+        // In a vertical containing block, block-axis `align-self` governs physical width (`X`)
+        // while inline-axis `justify-self` governs physical height (`Y`).
+        style.justify_self = logical_align_self;
+        style.align_self = logical_justify_self;
+    } else {
+        style.align_self = logical_align_self;
+        style.justify_self = logical_justify_self;
+    }
     style.justify_items = reader.text("justify-items").and_then(item_align);
-    style.justify_self = reader.text("justify-self").and_then(item_align);
     style.align_content = reader.text("align-content").and_then(content_align);
     if display == Display::TableCell && style.align_content.is_none() {
         style.align_content = match reader.text("vertical-align").map(str::trim) {
@@ -612,17 +720,20 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: Wri
         .and_then(number)
         .unwrap_or(1.)
         .max(0.);
-    style.flex_basis = if reader.text("flex-basis").is_some_and(|t| {
-        let t = t.trim();
-        t.eq_ignore_ascii_case("content")
-            || parse_intrinsic_size(t).is_some()
-            || parse_fit_content_dim(t, &reader.units).is_some()
-    }) {
-        auto()
-    } else {
-        let flex_basis = reader.dim("flex-basis");
-        reader.dimension_of(flex_basis)
-    };
+    style.flex_basis =
+        if let Some(d) = read_calc_size_dim(reader, "flex-basis", |c| &mut c.flex_basis) {
+            d
+        } else if reader.text("flex-basis").is_some_and(|t| {
+            let t = t.trim();
+            t.eq_ignore_ascii_case("content")
+                || parse_intrinsic_size(t).is_some()
+                || parse_fit_content_dim(t, &reader.units).is_some()
+        }) {
+            auto()
+        } else {
+            let flex_basis = reader.dim("flex-basis");
+            reader.dimension_of(flex_basis)
+        };
     style.gap = Size {
         width: reader.length_or_zero("column-gap"),
         height: reader.length_or_zero("row-gap"),

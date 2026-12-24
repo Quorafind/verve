@@ -68,6 +68,15 @@ pub(super) struct Walk<'a> {
     siblings: SiblingCache,
 }
 
+/// Zero-allocation ASCII case-insensitive check for `attr(` inside a CSS declaration value.
+#[inline]
+fn has_attr_call(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 5
+        && bytes.contains(&b'(')
+        && bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"attr("))
+}
+
 /// Maximum inline declarations on an element that still participate in [`Walk::shared`].
 const MAX_SHARED_INLINE: usize = 4;
 
@@ -179,7 +188,10 @@ impl<'a> Walk<'a> {
         container: (Option<f32>, Option<f32>),
     ) -> bool {
         let (inline, hints) = extra;
-        if inline.len() + hints.len() > MAX_SHARED_INLINE {
+        if inline.len() + hints.len() > MAX_SHARED_INLINE
+            || rules.iter().any(|(_, d)| has_attr_call(&d.value))
+            || inline.iter().any(|d| has_attr_call(&d.value))
+        {
             return false;
         }
         key.parent = Arc::as_ptr(inherited) as usize;
@@ -334,7 +346,10 @@ impl<'a> Walk<'a> {
             revert: has_revert,
         };
         let container = query_container_sizes(self.dom, id, &self.containers);
+        let has_attr = matched.element.iter().any(|(_, d)| has_attr_call(&d.value))
+            || inline.iter().any(|d| has_attr_call(&d.value));
         let style = self.resolve_element_style(
+            Some(node),
             inherited,
             &matched.element,
             &inline,
@@ -361,6 +376,7 @@ impl<'a> Walk<'a> {
         self.matched = matched;
         if let Some(pending) = pending_sibling
             && !size_container
+            && !has_attr
         {
             self.siblings.insert(
                 pending,
@@ -381,6 +397,7 @@ impl<'a> Walk<'a> {
     #[allow(clippy::too_many_arguments)]
     fn resolve_element_style<'b>(
         &mut self,
+        node: Option<&Node>,
         inherited: &Arc<Style>,
         matched: &[(Rank, &'b Declaration)],
         inline: &'b [Declaration],
@@ -425,9 +442,9 @@ impl<'a> Walk<'a> {
                     .map(|declaration| (Rank::inline(declaration.important), declaration)),
             );
             combined.sort_by_key(|a| a.0);
-            self.compute(&combined, inherited, cascading, container)
+            self.compute(node, &combined, inherited, cascading, container)
         } else {
-            self.compute(matched, inherited, cascading, container)
+            self.compute(node, matched, inherited, cascading, container)
         };
         if root {
             self.root_font_size = font_size;
@@ -481,7 +498,7 @@ impl<'a> Walk<'a> {
                 declarations.sort_by_key(|a| a.0);
                 parts.push((
                     part,
-                    self.part_style_shared(&declarations, style, container),
+                    self.part_style_shared(Some(node), &declarations, style, container),
                 ));
             }
             declarations.clear();
@@ -490,7 +507,10 @@ impl<'a> Walk<'a> {
         if let Parts::Only(only) = wanted
             && parts.is_empty()
         {
-            parts.push((only, self.part_style_shared(&[], style, container)));
+            parts.push((
+                only,
+                self.part_style_shared(Some(node), &[], style, container),
+            ));
         }
         parts
     }
@@ -499,10 +519,12 @@ impl<'a> Walk<'a> {
     /// rules written for the part, shared across elements with the same host style and rules.
     pub(super) fn part_style_shared(
         &mut self,
+        node: Option<&Node>,
         declarations: &[(Rank, &Declaration)],
         element: &Arc<Style>,
         container: (Option<f32>, Option<f32>),
     ) -> Arc<Style> {
+        let has_attr = declarations.iter().any(|(_, d)| has_attr_call(&d.value));
         let has_revert = self.styler.revert && declarations.iter().any(|(_, d)| says_revert(d));
         let mut key = std::mem::take(&mut self.part_shared_scratch);
         key.element = Arc::as_ptr(element) as usize;
@@ -519,7 +541,7 @@ impl<'a> Walk<'a> {
             container.0.map_or(u32::MAX, f32::to_bits),
             container.1.map_or(u32::MAX, f32::to_bits),
         );
-        if let Some((_, style)) = self.part_shared.get(&key) {
+        if !has_attr && let Some((_, style)) = self.part_shared.get(&key) {
             let style = Arc::clone(style);
             self.part_shared_scratch = key;
             return style;
@@ -528,10 +550,16 @@ impl<'a> Walk<'a> {
             revert: has_revert,
             ..Cascading::default()
         };
-        let made = self.compute(declarations, element, cascading, container).0;
+        let made = self
+            .compute(node, declarations, element, cascading, container)
+            .0;
         let style = intern(&mut self.pool, made);
-        self.part_shared
-            .insert(key, (Arc::clone(element), Arc::clone(&style)));
+        if !has_attr {
+            self.part_shared
+                .insert(key, (Arc::clone(element), Arc::clone(&style)));
+        } else {
+            self.part_shared_scratch = key;
+        }
         style
     }
 
@@ -539,6 +567,7 @@ impl<'a> Walk<'a> {
     /// its font and line height in pixels.
     fn compute(
         &mut self,
+        node: Option<&Node>,
         matched: &[(Rank, &Declaration)],
         inherited: &Style,
         cascading: Cascading,
@@ -559,6 +588,7 @@ impl<'a> Walk<'a> {
         let varied = matched
             .iter()
             .any(|(_, d)| d.name.starts_with("--") || d.value.contains("var("));
+        let has_attr = node.is_some() && matched.iter().any(|(_, d)| has_attr_call(&d.value));
         let font = {
             let _time = profile::time(Phase::Declarations);
             apply(
@@ -569,14 +599,28 @@ impl<'a> Walk<'a> {
                 cascading.hidden,
             )
         };
+        let attr_taint = if has_attr && let Some(el) = node {
+            crate::css::attr_fn::resolve_attrs(&mut style, inherited, el)
+        } else {
+            None
+        };
         {
             let _time = profile::time(Phase::Variables);
             if varied
+                || has_attr
                 || !self.styler.properties.is_empty()
                 || style.own().keys().any(|key| key.starts_with('\u{0}'))
             {
                 resolve_variables(&mut style, inherited);
             }
+        }
+        if let Some(taint) = attr_taint {
+            crate::css::attr_fn::enforce_attr_security(
+                &mut style,
+                inherited,
+                &self.styler.properties,
+                &taint,
+            );
         }
         self.validate_registered_properties(&mut style, inherited);
         let env = self.styler.environment();

@@ -64,6 +64,18 @@ pub trait FlexboxItemStyle: CoreStyle {
     fn align_self(&self) -> Option<AlignSelf> {
         Style::<Self::CustomIdent>::DEFAULT.align_self
     }
+
+    /// Whether the item is a table (`display: table`), for out-of-flow fit-content sizing.
+    #[inline(always)]
+    fn is_table(&self) -> bool {
+        false
+    }
+
+    /// How this node should be aligned in the horizontal/inline axis (for out-of-flow items).
+    #[inline(always)]
+    fn justify_self(&self) -> Option<AlignSelf> {
+        None
+    }
 }
 
 use crate::geometry::AbsoluteAxis;

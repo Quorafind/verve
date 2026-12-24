@@ -5,7 +5,10 @@
 //! `word-break` and `white-space` add to those places and take from them. A chunk is what lies
 //! between two places: the line builder puts it on a line whole, or starts a new line for it.
 
-use super::breaks::{Hyphens, WordBreak, hyphenation_points, opportunities, splits_letters};
+use super::breaks::{
+    Hyphens, LineBreak, WordBreak, hyphenation_points, is_cj_starter, is_combining,
+    is_opening_punctuation, opportunities, splits_letters,
+};
 use super::ifc::{Item, Span, TextItem};
 use super::space::WhiteSpace;
 use super::style::TextStyle;
@@ -104,6 +107,7 @@ struct Before {
     ch: char,
     wraps: bool,
     word_break: WordBreak,
+    line_break: LineBreak,
     keeps_spaces: bool,
 }
 
@@ -161,6 +165,7 @@ fn try_build_simple_single(items: &[Item], texts: &[TextItem]) -> Option<ChunkPo
     }
     if style.white_space != WhiteSpace::Normal
         || style.word_break != WordBreak::Normal
+        || style.line_break == LineBreak::Anywhere
         || style.hyphens == Hyphens::Auto
         || !bytes
             .iter()
@@ -303,6 +308,7 @@ impl Builder<'_> {
                     ch: '\u{FFFC}',
                     wraps: holder.white_space.wraps(),
                     word_break: holder.word_break,
+                    line_break: holder.line_break,
                     keeps_spaces: false,
                 });
             }
@@ -354,7 +360,7 @@ impl Builder<'_> {
             };
             if !breaks && self.extend_text(text_idx, byte as u32, end as u32) {
                 self.at += ch.len_utf8();
-                self.note(ch, style.white_space, style.word_break);
+                self.note(ch, style.white_space, style.word_break, style.line_break);
                 continue;
             }
             if is_soft_hyphen && !self.cur_is_empty() {
@@ -362,16 +368,23 @@ impl Builder<'_> {
             }
             self.start(breaks, piece);
             self.at += ch.len_utf8();
-            self.note(ch, style.white_space, style.word_break);
+            self.note(ch, style.white_space, style.word_break, style.line_break);
         }
     }
 
     /// Remembers the character just read as the one before the next place.
-    fn note(&mut self, ch: char, white_space: WhiteSpace, word_break: WordBreak) {
+    fn note(
+        &mut self,
+        ch: char,
+        white_space: WhiteSpace,
+        word_break: WordBreak,
+        line_break: LineBreak,
+    ) {
         self.before = Some(Before {
             ch,
             wraps: white_space.wraps(),
             word_break,
+            line_break,
             keeps_spaces: white_space == WhiteSpace::BreakSpaces,
         });
     }
@@ -391,6 +404,18 @@ impl Builder<'_> {
             return false;
         };
         if wbr && !ch.is_whitespace() {
+            allowed = true;
+        }
+        if before.line_break == LineBreak::Anywhere && !is_combining(ch) {
+            allowed = true;
+        }
+        if matches!(before.line_break, LineBreak::Normal | LineBreak::Loose)
+            && before.word_break != WordBreak::KeepAll
+            && is_cj_starter(ch)
+            && !is_opening_punctuation(before.ch)
+            && !before.ch.is_whitespace()
+            && !matches!(before.ch, '\u{00A0}' | '\u{2060}' | '\u{FEFF}')
+        {
             allowed = true;
         }
         if before.word_break == WordBreak::BreakAll && splits_letters(before.ch, ch) {
@@ -497,6 +522,7 @@ mod tests {
             line_height: LineHeight::Normal,
             white_space,
             word_break,
+            line_break: LineBreak::Auto,
             overflow_wrap: crate::inline::breaks::OverflowWrap::Normal,
             hyphens: Hyphens::Manual,
             align: TextAlign::Start,

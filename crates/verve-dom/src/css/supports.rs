@@ -269,32 +269,11 @@ fn value_supported(prop: &str, val: &str) -> bool {
         return checked.is_some();
     }
     match prop {
-        "display" => matches!(
-            val,
-            "block"
-                | "inline"
-                | "inline-block"
-                | "flex"
-                | "inline-flex"
-                | "grid"
-                | "inline-grid"
-                | "table"
-                | "inline-table"
-                | "table-row"
-                | "table-cell"
-                | "table-row-group"
-                | "table-header-group"
-                | "table-footer-group"
-                | "table-caption"
-                | "table-column"
-                | "table-column-group"
-                | "list-item"
-                | "flow-root"
-                | "contents"
-                | "none"
-                | "-webkit-box"
-                | "-webkit-inline-box"
-        ),
+        "display" => {
+            !val.split_whitespace()
+                .any(|w| matches!(w, "grid-lanes" | "inline-grid-lanes"))
+                && grammar_allows(prop, val)
+        }
         "position" => matches!(val, "static" | "relative" | "absolute" | "fixed" | "sticky"),
         "box-sizing" => matches!(val, "content-box" | "border-box"),
         "overflow" | "overflow-x" | "overflow-y" => val.split_whitespace().all(|w| {

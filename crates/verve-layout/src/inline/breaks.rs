@@ -23,6 +23,65 @@ impl WordBreak {
     }
 }
 
+/// CSS Text 3 §5.3 `line-break`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LineBreak {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+impl LineBreak {
+    pub(crate) fn parse(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "loose" => Self::Loose,
+            "normal" => Self::Normal,
+            "strict" => Self::Strict,
+            "anywhere" => Self::Anywhere,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// UAX #14 Conditional Japanese Starter (`CJ`) characters: small kana and prolonged sound marks
+/// that CSS Text 3 §5.3 allows at line start under `line-break: normal` and `line-break: loose`,
+/// while prohibiting under `line-break: strict`.
+pub(crate) fn is_cj_starter(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3041
+            | 0x3043
+            | 0x3045
+            | 0x3047
+            | 0x3049
+            | 0x3063
+            | 0x3083
+            | 0x3085
+            | 0x3087
+            | 0x308E
+            | 0x3095
+            | 0x3096
+            | 0x30A1
+            | 0x30A3
+            | 0x30A5
+            | 0x30A7
+            | 0x30A9
+            | 0x30C3
+            | 0x30E3
+            | 0x30E5
+            | 0x30E7
+            | 0x30EE
+            | 0x30F5
+            | 0x30F6
+            | 0x30FC
+            | 0x31F0..=0x31FF
+            | 0xFF67..=0xFF70
+    )
+}
+
 /// CSS's `overflow-wrap` (and its old name `word-wrap`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum OverflowWrap {
@@ -260,7 +319,7 @@ fn is_closing_punctuation(ch: char) -> bool {
 }
 
 /// Punctuation that must not end a line.
-fn is_opening_punctuation(ch: char) -> bool {
+pub(crate) fn is_opening_punctuation(ch: char) -> bool {
     matches!(ch, '(' | '[' | '{' | '（' | '「' | '『' | '【')
 }
 

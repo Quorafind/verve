@@ -245,35 +245,11 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
         // <https://drafts.csswg.org/css-grid-2/#grid-span>
         match (&start_line_resolved, &end_line_resolved) {
             (GridPlacement::Line(start_line), GridPlacement::NamedSpan(name, idx)) => {
-                let explicit_track_count = match axis {
-                    GridAreaAxis::Row => self.explicit_row_count as i32,
-                    GridAreaAxis::Column => self.explicit_column_count as i32,
-                };
-                let normalized_start_line = if start_line.as_i16() > 0 {
-                    start_line.as_i16() as u32
-                } else {
-                    (explicit_track_count + 1 + start_line.as_i16() as i32).max(0) as u32
-                };
-                let end_line = self.find_line_index(name, *idx as i32, axis, GridAreaEnd::End, &|lines| {
-                    let point = lines.partition_point(|line| *line <= normalized_start_line);
-                    &lines[point..]
-                });
+                let end_line = self.find_named_span_line(name, *idx, axis, GridAreaEnd::End, *start_line, true);
                 Line { start: NonNamedGridPlacement::Line(*start_line), end: NonNamedGridPlacement::Line(end_line) }
             }
             (GridPlacement::NamedSpan(name, idx), GridPlacement::Line(end_line)) => {
-                let explicit_track_count = match axis {
-                    GridAreaAxis::Row => self.explicit_row_count as i32,
-                    GridAreaAxis::Column => self.explicit_column_count as i32,
-                };
-                let normalized_end_line = if end_line.as_i16() > 0 {
-                    end_line.as_i16() as u32
-                } else {
-                    (explicit_track_count + 1 + end_line.as_i16() as i32).max(0) as u32
-                };
-                let start_line = self.find_line_index(name, *idx as i32, axis, GridAreaEnd::Start, &|lines| {
-                    let point = lines.partition_point(|line| *line < normalized_end_line);
-                    &lines[..point]
-                });
+                let start_line = self.find_named_span_line(name, *idx, axis, GridAreaEnd::Start, *end_line, false);
                 Line { start: NonNamedGridPlacement::Line(start_line), end: NonNamedGridPlacement::Line(*end_line) }
             }
             (start, end) => Line {
@@ -293,6 +269,95 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
                 },
             },
         }
+    }
+
+    /// Resolve a `span <count> <name>` starting from `anchor` in either the forward (`forward = true`,
+    /// start -> end) or backward (`forward = false`, end -> start) direction, treating every implicit
+    /// line outside the explicit grid as matching any name (CSS Grid 1 §8.3).
+    fn find_named_span_line(
+        &self,
+        name: &S,
+        count: u16,
+        axis: GridAreaAxis,
+        end: GridAreaEnd,
+        anchor: GridLine,
+        forward: bool,
+    ) -> GridLine {
+        let explicit = match axis {
+            GridAreaAxis::Row => self.explicit_row_count as i64,
+            GridAreaAxis::Column => self.explicit_column_count as i64,
+        };
+        let mut remaining = count.max(1) as i64;
+        // OriginZero coordinate of anchor: explicit lines occupy `0..=explicit`.
+        let anchor_oz: i64 = if anchor.as_i16() > 0 {
+            anchor.as_i16() as i64 - 1
+        } else {
+            anchor.as_i16() as i64 + explicit + 1
+        };
+
+        let line_lookup = match axis {
+            GridAreaAxis::Row => &self.row_lines,
+            GridAreaAxis::Column => &self.column_lines,
+        };
+        let explicit_lines: &[u32] = if let Some(lines) = line_lookup.get(name.as_ref()) {
+            lines.as_slice()
+        } else {
+            let suffix = match end {
+                GridAreaEnd::Start => format!("{}-start", name.as_ref()),
+                GridAreaEnd::End => format!("{}-end", name.as_ref()),
+            };
+            line_lookup.get(&*suffix).map(Vec::as_slice).unwrap_or(&[])
+        };
+
+        let target_oz: i64 = if forward {
+            // 1. Negative implicit lines strictly after `anchor_oz` (`anchor_oz + 1 ..= -1`).
+            let neg_implicit = (-1 - anchor_oz).max(0);
+            if remaining <= neg_implicit {
+                anchor_oz + remaining
+            } else {
+                remaining -= neg_implicit;
+                // 2. Explicit named lines with `oz > anchor_oz` (1-based `line > anchor_oz + 1`).
+                let threshold = (anchor_oz + 1).max(0) as u32;
+                let after = &explicit_lines[explicit_lines.partition_point(|&l| l <= threshold)..];
+                if (remaining as usize) <= after.len() {
+                    after[remaining as usize - 1] as i64 - 1
+                } else {
+                    remaining -= after.len() as i64;
+                    // 3. Positive implicit lines strictly past both `explicit` and `anchor_oz`.
+                    explicit.max(anchor_oz) + remaining
+                }
+            }
+        } else {
+            // 1. Positive implicit lines strictly before `anchor_oz` (`explicit + 1 ..= anchor_oz - 1`).
+            let pos_implicit = (anchor_oz - 1 - explicit).max(0);
+            if remaining <= pos_implicit {
+                anchor_oz - remaining
+            } else {
+                remaining -= pos_implicit;
+                // 2. Explicit named lines with `oz < anchor_oz` (1-based `line < anchor_oz + 1`).
+                let before: &[u32] = if anchor_oz <= 0 {
+                    &[]
+                } else {
+                    let threshold = (anchor_oz + 1).min(u32::MAX as i64) as u32;
+                    &explicit_lines[..explicit_lines.partition_point(|&l| l < threshold)]
+                };
+                if (remaining as usize) <= before.len() {
+                    before[before.len() - remaining as usize] as i64 - 1
+                } else {
+                    remaining -= before.len() as i64;
+                    // 3. Negative implicit lines strictly before both `0` and `anchor_oz`.
+                    anchor_oz.min(0) - remaining
+                }
+            }
+        };
+
+        // Convert OriginZero coordinate back to CSS GridLine (`>= 0` => `+1`, `< 0` => `-(explicit + 1)`).
+        let css_line = if target_oz >= 0 {
+            target_oz + 1
+        } else {
+            target_oz - (explicit + 1)
+        };
+        GridLine::from(css_line.clamp(i16::MIN as i64, i16::MAX as i64) as i16)
     }
 
     /// Resolve the grid line for a named grid line or span
@@ -325,11 +390,11 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
                     lines[lines.len() - abs_idx] as i64
                 }
             } else {
-                let remaining_lines = (abs_idx - lines.len()) as i64 * idx.signum() as i64;
+                let extra = (abs_idx - lines.len()) as i64;
                 if idx > 0 {
-                    explicit_track_count as i64 + 1 + remaining_lines
+                    explicit_track_count as i64 + 1 + extra
                 } else {
-                    -(explicit_track_count as i64 + 1 + remaining_lines)
+                    -(explicit_track_count as i64 + 1 + extra)
                 }
             };
             line.clamp(i16::MIN as i64, i16::MAX as i64) as i16
@@ -363,16 +428,16 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
         }
 
         // The CSS Grid specification has a weird quirk where it matches non-existent line names
-        // to the first (positive) implicit line in the grid
+        // to the first (positive/negative) implicit line in the grid
         //
-        // We add/subtract 2 to the explicit track count because (in each axis) a grid has one more explicit
-        // grid line than it has tracks. And the fallback line is the line *after* that.
+        // We add/subtract 1 to the explicit track count because (in each axis) a grid has one more explicit
+        // grid line than it has tracks. And the fallback line is `|idx|` tracks past that edge.
         //
         // See: <https://github.com/w3c/csswg-drafts/issues/966#issuecomment-277042153>
         let line = if idx > 0 {
             explicit_track_count as i64 + 1 + idx as i64
         } else {
-            -(explicit_track_count as i64 + 1 + idx as i64)
+            -(explicit_track_count as i64 + 1 + idx.unsigned_abs() as i64)
         };
 
         GridLine::from(line.clamp(i16::MIN as i64, i16::MAX as i64) as i16)
@@ -470,7 +535,7 @@ mod tests {
         );
         assert_eq!(
             resolved_start_line(&resolver, GridPlacement::NamedLine(DefaultCheapStr::from("missing"), i16::MIN)),
-            22_767
+            i16::MIN
         );
     }
 

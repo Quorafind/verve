@@ -52,6 +52,11 @@ pub(crate) fn extract(value: &JsValue, context: &mut Context) -> JsResult<Option
             (Namespace::Svg, Some("a")) => state
                 .dom
                 .get_attr(id, "href")
+                .or_else(|| {
+                    state
+                        .dom
+                        .get_attr_ns(id, "http://www.w3.org/1999/xlink", "href")
+                })
                 .or_else(|| state.dom.get_attr(id, "xlink:href"))
                 .or_else(|| {
                     state

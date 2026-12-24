@@ -797,6 +797,11 @@ pub(super) const PROPERTIES: &[(&str, &str)] = &[
         "none | [ first || [ force-end | allow-end ] || last ]",
     ),
     ("line-break", "auto | loose | normal | strict | anywhere"),
+    ("wrap-inside", "auto | avoid"),
+    (
+        "text-group-align",
+        "none | start | end | left | right | center",
+    ),
     (
         "text-justify",
         "auto | none | inter-word | inter-character | distribute",

@@ -250,6 +250,20 @@ pub(crate) struct BoxExtras {
     pub shape_outside: Option<ShapeOutside>,
     /// Extended intrinsic sizing (`fit-content(<len-pct>)`, `min/max-width` keywords, `height: stretch`).
     pub intrinsic_limits: Option<Box<IntrinsicLimits>>,
+    /// CSS Values 5 `calc-size()` sizing expressions requiring layout-time resolution.
+    pub calc_size: Option<Box<CalcSizeBox>>,
+}
+
+/// Deferred CSS Values 5 `calc-size()` specs for one box, stored sparsely inside [`BoxExtras`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CalcSizeBox {
+    pub width: Option<verve_dom::css::CalcSize>,
+    pub height: Option<verve_dom::css::CalcSize>,
+    pub min_width: Option<verve_dom::css::CalcSize>,
+    pub max_width: Option<verve_dom::css::CalcSize>,
+    pub min_height: Option<verve_dom::css::CalcSize>,
+    pub max_height: Option<verve_dom::css::CalcSize>,
+    pub flex_basis: Option<verve_dom::css::CalcSize>,
 }
 
 /// Extended CSS Sizing 3/4 intrinsic keyword metadata stored sparsely inside [`BoxExtras`].
@@ -263,6 +277,10 @@ pub(crate) struct IntrinsicLimits {
     pub max_width: Option<IntrinsicSize>,
     /// Whether `height` is `stretch` / `-webkit-fill-available` / `-moz-available`.
     pub stretch_height: bool,
+    /// Whether `min-height` is `stretch` / `-webkit-fill-available` / `-moz-available`.
+    pub stretch_min_height: bool,
+    /// Whether `max-height` is `stretch` / `-webkit-fill-available` / `-moz-available`.
+    pub stretch_max_height: bool,
 }
 
 impl BoxExtras {
@@ -277,6 +295,7 @@ impl BoxExtras {
             multicol,
             shape_outside,
             intrinsic_limits,
+            calc_size,
         } = self;
         transform.is_none()
             && *sticky == [None; 4]
@@ -287,6 +306,7 @@ impl BoxExtras {
             && multicol.is_none()
             && shape_outside.is_none()
             && intrinsic_limits.is_none()
+            && calc_size.is_none()
     }
 
     fn same_but_looks(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -306,6 +326,8 @@ impl BoxExtras {
         let shape_b = b.and_then(|e| e.shape_outside.as_ref());
         let limits_a = a.and_then(|e| e.intrinsic_limits.as_deref());
         let limits_b = b.and_then(|e| e.intrinsic_limits.as_deref());
+        let cs_a = a.and_then(|e| e.calc_size.as_deref());
+        let cs_b = b.and_then(|e| e.calc_size.as_deref());
         // Destructure to keep every `BoxExtras` field explicitly accounted for (`transform` is
         // applied in `place()` / `paint()` and never changes Taffy layout geometry).
         if let Some(BoxExtras {
@@ -318,6 +340,7 @@ impl BoxExtras {
             multicol: _,
             shape_outside: _,
             intrinsic_limits: _,
+            calc_size: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -328,6 +351,7 @@ impl BoxExtras {
             && multicol_a == multicol_b
             && shape_a == shape_b
             && limits_a == limits_b
+            && cs_a == cs_b
     }
 
     fn same_structure(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -345,6 +369,8 @@ impl BoxExtras {
         let shape_b = b.and_then(|e| e.shape_outside.as_ref());
         let limits_a = a.and_then(|e| e.intrinsic_limits.as_deref());
         let limits_b = b.and_then(|e| e.intrinsic_limits.as_deref());
+        let cs_a = a.and_then(|e| e.calc_size.as_deref());
+        let cs_b = b.and_then(|e| e.calc_size.as_deref());
         // Destructure to keep every `BoxExtras` field explicitly accounted for.
         if let Some(BoxExtras {
             transform: _,
@@ -356,6 +382,7 @@ impl BoxExtras {
             multicol: _,
             shape_outside: _,
             intrinsic_limits: _,
+            calc_size: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -365,6 +392,7 @@ impl BoxExtras {
             && multicol_a == multicol_b
             && shape_a == shape_b
             && limits_a == limits_b
+            && cs_a == cs_b
     }
 }
 
@@ -646,6 +674,11 @@ impl BoxProps {
         self.extras
             .as_deref()
             .and_then(|e| e.intrinsic_limits.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn calc_size(&self) -> Option<&CalcSizeBox> {
+        self.extras.as_deref().and_then(|e| e.calc_size.as_deref())
     }
 
     /// Whether the box starts a stacking context of its own.
@@ -934,6 +967,7 @@ struct Reader<'a> {
     intrinsic_width: Option<IntrinsicSize>,
     intrinsic_height: bool,
     intrinsic_limits: Option<IntrinsicLimits>,
+    calc_size: Option<CalcSizeBox>,
     writing_flags: u8,
 }
 
@@ -952,6 +986,7 @@ impl<'a> Reader<'a> {
             intrinsic_width: None,
             intrinsic_height: false,
             intrinsic_limits: None,
+            calc_size: None,
             writing_flags: 0,
         };
         if let Some(size) = reader
@@ -1150,6 +1185,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         multicol,
         shape_outside,
         intrinsic_limits: reader.intrinsic_limits.map(Box::new),
+        calc_size: reader.calc_size.take().map(Box::new),
     };
     let extras = (!extras.is_empty()).then(|| Box::new(extras));
     BoxProps {

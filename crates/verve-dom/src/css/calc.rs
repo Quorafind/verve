@@ -14,6 +14,9 @@ use super::values::ROOT_FONT_SIZE;
 
 /// The largest length, in pixels: what an infinite one is, as in Chrome.
 const MAX_LENGTH: f32 = 33_554_400.;
+/// Finite clamp for infinite percentages so both layout lengths and percentage-based numbers
+/// (such as `scale: calc(infinity * 100%)` -> `3355440`) exceed `1e6` without overflowing `f32`.
+const MAX_PERCENT: f32 = 335_544_000.;
 
 /// A length as the drawer resolves it against its containing block: `px + percent% of basis`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -204,15 +207,20 @@ pub(super) fn math_text_with_vars(
             percent,
             has_percent,
         }) => {
-            // Chrome writes an infinite length as its largest, `3.35544e+07px`, and `NaN` as 0.
-            let px = if px.is_nan() {
-                0.
-            } else {
-                px.clamp(-MAX_LENGTH, MAX_LENGTH)
-            };
-            let percent = if percent.is_nan() { 0. } else { percent };
+            if px.is_nan()
+                || percent.is_nan()
+                || (px.is_infinite()
+                    && percent.is_infinite()
+                    && px.is_sign_positive() != percent.is_sign_positive())
+            {
+                return Some("0px".to_owned());
+            }
             if !has_percent {
-                format!("{}px", decimal(px))
+                format!("{}px", decimal(px.clamp(-MAX_LENGTH, MAX_LENGTH)))
+            } else if percent.is_infinite() {
+                format!("{}%", decimal(percent.clamp(-MAX_PERCENT, MAX_PERCENT)))
+            } else if px.is_infinite() {
+                format!("{}px", decimal(px.clamp(-MAX_LENGTH, MAX_LENGTH)))
             } else if px == 0. {
                 format!("{}%", decimal(percent))
             } else if px > 0. {
@@ -233,7 +241,7 @@ pub(super) fn math_text_with_vars(
             }
         }
         Amount::Angle(degrees) => {
-            if degrees.is_nan() {
+            if degrees.is_nan() || degrees.is_infinite() {
                 "0deg".to_owned()
             } else {
                 format!("{}deg", decimal(degrees))
@@ -242,6 +250,8 @@ pub(super) fn math_text_with_vars(
         Amount::Time(seconds) => {
             if seconds.is_nan() {
                 "0s".to_owned()
+            } else if seconds.is_infinite() {
+                format!("{}s", decimal(seconds.clamp(-MAX_LENGTH, MAX_LENGTH)))
             } else {
                 format!("{}s", decimal(seconds))
             }
@@ -871,6 +881,70 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
     }
     if let Some(exponential) = apply_exponential(name, args) {
         return Some(exponential);
+    }
+    if matches!(name, "min" | "max" | "clamp")
+        && !args.is_empty()
+        && args.iter().all(|a| matches!(a, Amount::Length(_)))
+    {
+        if args
+            .iter()
+            .any(|a| matches!(a, Amount::Length(l) if l.px.is_nan() || l.percent.is_nan()))
+        {
+            return Some(Amount::Length(LengthCalc {
+                px: f32::NAN,
+                percent: 0.,
+                has_percent: false,
+            }));
+        }
+        if args
+            .iter()
+            .all(|a| matches!(a, Amount::Length(l) if l.has_percent && l.px == 0.))
+            && args
+                .iter()
+                .any(|a| matches!(a, Amount::Length(l) if l.percent.is_infinite()))
+        {
+            let pcts: Vec<f32> = args
+                .iter()
+                .map(|a| match a {
+                    Amount::Length(l) => l.percent,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let res = match (name, pcts.as_slice()) {
+                ("min", _) => pcts.iter().copied().fold(f32::INFINITY, least),
+                ("max", _) => pcts.iter().copied().fold(f32::NEG_INFINITY, most),
+                ("clamp", &[lo, v, hi]) => most(lo, least(v, hi)),
+                _ => return None,
+            };
+            return Some(Amount::Length(LengthCalc {
+                px: 0.,
+                percent: res,
+                has_percent: true,
+            }));
+        }
+        // Mixed px + infinite percent: `-infinity * 1%` wins `min`, `+infinity * 1%` wins `max`.
+        if name == "min"
+            && args
+                .iter()
+                .any(|a| matches!(a, Amount::Length(l) if l.percent == f32::NEG_INFINITY))
+        {
+            return Some(Amount::Length(LengthCalc {
+                px: 0.,
+                percent: f32::NEG_INFINITY,
+                has_percent: true,
+            }));
+        }
+        if name == "max"
+            && args
+                .iter()
+                .any(|a| matches!(a, Amount::Length(l) if l.percent == f32::INFINITY))
+        {
+            return Some(Amount::Length(LengthCalc {
+                px: 0.,
+                percent: f32::INFINITY,
+                has_percent: true,
+            }));
+        }
     }
     let (kind, numbers) = numbers(args)?;
     match (name, numbers[..].as_ref()) {

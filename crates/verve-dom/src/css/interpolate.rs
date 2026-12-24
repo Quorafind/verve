@@ -8,12 +8,13 @@ use super::transform::parse_angle_rad;
 
 mod complex;
 mod composite;
+mod grid;
 mod matrix3d;
 pub(crate) use complex::{
     canonical_hyphenate_limit_chars, canonical_shadow, font_stretch_computed,
     parse_transform_origin_triple,
 };
-pub(crate) use composite::{Composite, composite_property};
+pub(crate) use composite::{Composite, composite_property_ex};
 pub(crate) use matrix3d::{eval_transform_4x4, format_mat4};
 
 /// One way to take a value part of the way to another: `None` when the two are not of the
@@ -57,10 +58,24 @@ pub(crate) fn interpolate(from: &str, to: &str, t: f32) -> String {
 /// [`interpolate`] for `property`: what goes on past either end held to what the property can
 /// be (a width is never negative, an opacity is between 0 and 1), and an integer rounded.
 pub(crate) fn interpolate_property(property: &str, from: &str, to: &str, t: f32) -> String {
+    interpolate_property_ex(property, from, to, t, false)
+}
+
+/// Like [`interpolate_property`], with CSS Values 5 `interpolate-size: allow-keywords` context.
+pub(crate) fn interpolate_property_ex(
+    property: &str,
+    from: &str,
+    to: &str,
+    t: f32,
+    allow_keywords: bool,
+) -> String {
     if property == "aspect-ratio" {
         return aspect_ratio(from, to, t);
     }
     let (from_t, to_t) = (from.trim(), to.trim());
+    if let Some(cs) = super::calc_size::interpolate(property, from_t, to_t, t, allow_keywords) {
+        return cs;
+    }
     if let Some(special) = complex::interpolate_special(property, from_t, to_t, t) {
         return clamp_property_value(property, special, t);
     }
@@ -229,6 +244,7 @@ pub(crate) fn is_not_animatable(property: &str) -> bool {
         "all"
             | "direction"
             | "unicode-bidi"
+            | "interpolate-size"
             | "transition"
             | "transition-property"
             | "transition-duration"
@@ -263,13 +279,24 @@ pub(crate) fn is_not_animatable(property: &str) -> bool {
 
 /// Whether `property` can smoothly interpolate between `from` and `to` (including property-aware
 /// shadow, individual transform, 2D matrix decomposition, and filter list interpolation).
+#[allow(dead_code)]
 pub(crate) fn can_interpolate_property(property: &str, from: &str, to: &str) -> bool {
+    can_interpolate_property_ex(property, from, to, false)
+}
+
+pub(crate) fn can_interpolate_property_ex(
+    property: &str,
+    from: &str,
+    to: &str,
+    allow_keywords: bool,
+) -> bool {
     if is_not_animatable(property) {
         return false;
     }
     let (from_t, to_t) = (from.trim(), to.trim());
     from_t != to_t
-        && (can_interpolate(from_t, to_t)
+        && (super::calc_size::can_interpolate(property, from_t, to_t, allow_keywords)
+            || can_interpolate(from_t, to_t)
             || complex::can_interpolate_special(property, from_t, to_t))
 }
 
@@ -314,12 +341,17 @@ pub(super) fn mixed_px_percent(from: &str, to: &str, t: f32) -> Option<String> {
 }
 
 pub(super) fn linear_px_pct(text: &str) -> Option<(f32, f32)> {
+    let (px, pct, _) = linear_px_pct_info(text)?;
+    Some((px, pct))
+}
+
+pub(super) fn linear_px_pct_info(text: &str) -> Option<(f32, f32, bool)> {
     let trimmed = text.trim();
     if let Some((n, unit)) = measured(trimmed) {
         return match unit {
-            "px" => Some((n, 0.)),
-            "%" => Some((0., n)),
-            "" if n == 0. => Some((0., 0.)),
+            "px" => Some((n, 0., false)),
+            "%" => Some((0., n, true)),
+            "" if n == 0. => Some((0., 0., false)),
             _ => None,
         };
     }
@@ -337,7 +369,7 @@ pub(super) fn linear_px_pct(text: &str) -> Option<(f32, f32)> {
         super::ROOT_FONT_SIZE,
         &super::media::Environment::default(),
     )?;
-    Some((resolved.px, resolved.percent))
+    Some((resolved.px, resolved.percent, resolved.has_percent))
 }
 
 /// Returns true when a math expression contains font- or viewport-relative units that cannot be

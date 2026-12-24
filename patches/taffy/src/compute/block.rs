@@ -1,12 +1,11 @@
 //! Computes the CSS block layout algorithm in the case that the block container being laid out contains only block-level boxes
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
+use crate::style::{AlignSelf, AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
 use crate::style_helpers::TaffyMaxContent;
 use crate::tree::{CollapsibleMarginSet, Layout, LayoutInput, LayoutOutput, RunMode, SizingMode};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId};
 use crate::util::debug::debug_log;
-use crate::util::sys::f32_max;
-use crate::util::sys::Vec;
+use crate::util::sys::{f32_max, f32_min, Vec};
 use crate::util::MaybeMath;
 use crate::util::{MaybeResolve, ResolveOrZero};
 use crate::{
@@ -1572,6 +1571,13 @@ fn perform_absolute_layout_on_absolute_children(
         }
 
         let aspect_ratio = child_style.aspect_ratio();
+        let is_table = child_style.is_table();
+        let justify_self = child_style.justify_self();
+        let align_self = child_style.align_self();
+        let fit_content_width =
+            is_table || matches!(justify_self, Some(a) if a != AlignSelf::STRETCH);
+        let fit_content_height =
+            is_table || matches!(align_self, Some(a) if a != AlignSelf::STRETCH);
         let margin =
             child_style.margin().map(|margin| margin.resolve_to_option(area_width, |val, basis| tree.calc(val, basis)));
         let padding = child_style.padding().resolve_or_zero(Some(area_width), |val, basis| tree.calc(val, basis));
@@ -1611,19 +1617,63 @@ fn perform_absolute_layout_on_absolute_children(
         // Fill in width from left/right and reapply aspect ratio if:
         //   - Width is not already known
         //   - Item has both left and right inset properties set
+        //   - Alignment/box-type does not request fit-content sizing (CSS Position 3 §3.5)
         if let (None, Some(left), Some(right)) = (known_dimensions.width, left, right) {
-            let new_width_raw = area_width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
-            known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            if !fit_content_width {
+                let new_width_raw = area_width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
+                known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
+                known_dimensions =
+                    known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            }
         }
 
         // Fill in height from top/bottom and reapply aspect ratio if:
         //   - Height is not already known
         //   - Item has both top and bottom inset properties set
+        //   - Alignment/box-type does not request fit-content sizing (CSS Position 3 §3.5)
         if let (None, Some(top), Some(bottom)) = (known_dimensions.height, top, bottom) {
-            let new_height_raw = area_height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
-            known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            if !fit_content_height {
+                let new_height_raw = area_height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
+                known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
+                known_dimensions =
+                    known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            }
+        }
+
+        // When CSS Position 3 §3.5 requests fit-content width (e.g. `display: table` or non-stretch
+        // `justify-self` with both insets definite), resolve width via min-content / max-content
+        // instead of stretching to the available container width.
+        if known_dimensions.width.is_none() && fit_content_width && left.is_some() && right.is_some() {
+            let avail_h = match known_dimensions.height {
+                Some(h) => AvailableSpace::Definite(h),
+                None => AvailableSpace::Definite(area_height.maybe_clamp(min_size.height, max_size.height)),
+            };
+            let min_w = tree.measure_child_size(
+                item.node_id,
+                known_dimensions,
+                area_size.map(Some),
+                Size { width: AvailableSpace::MinContent, height: avail_h },
+                SizingMode::ContentSize,
+                crate::AbsoluteAxis::Horizontal,
+                Line::FALSE,
+            );
+            let max_w = tree.measure_child_size(
+                item.node_id,
+                known_dimensions,
+                area_size.map(Some),
+                Size { width: AvailableSpace::MaxContent, height: avail_h },
+                SizingMode::ContentSize,
+                crate::AbsoluteAxis::Horizontal,
+                Line::FALSE,
+            );
+            let avail_w = f32_max(
+                area_width - left.unwrap_or(0.0) - right.unwrap_or(0.0) - margin.left.unwrap_or(0.0) - margin.right.unwrap_or(0.0),
+                0.0,
+            );
+            known_dimensions.width =
+                Some(f32_max(f32_min(max_w, avail_w), min_w)).maybe_clamp(min_size.width, max_size.width);
+            known_dimensions =
+                known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
         }
 
         let measured_size = tree.measure_child_size_both(
@@ -1661,60 +1711,42 @@ fn perform_absolute_layout_on_absolute_children(
 
         // Expand auto margins to fill available space
         // https://www.w3.org/TR/CSS21/visudet.html#abs-non-replaced-width
+        // https://drafts.csswg.org/css-position-3/#abspos-margins
         let auto_margin = {
-            // Auto margins for absolutely positioned elements in block containers only resolve
-            // if inset is set. Otherwise they resolve to 0.
-            let absolute_auto_margin_space = Point {
-                x: right.map(|right| area_size.width - right - left.unwrap_or(0.0)).unwrap_or(final_size.width),
-                y: bottom.map(|bottom| area_size.height - bottom - top.unwrap_or(0.0)).unwrap_or(final_size.height),
+            let (auto_left, auto_right) = if let (Some(l), Some(r)) = (left, right) {
+                let free = area_size.width - l - r - final_size.width - non_auto_margin.horizontal_axis_sum();
+                match (margin.left.is_none(), margin.right.is_none()) {
+                    (true, true) => {
+                        if free >= 0.0 {
+                            (free / 2.0, free / 2.0)
+                        } else if direction.is_rtl() {
+                            (free, 0.0)
+                        } else {
+                            (0.0, free)
+                        }
+                    }
+                    (true, false) => (free, 0.0),
+                    (false, true) => (0.0, free),
+                    (false, false) => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
             };
-            let free_space = Size {
-                width: absolute_auto_margin_space.x - final_size.width - non_auto_margin.horizontal_axis_sum(),
-                height: absolute_auto_margin_space.y - final_size.height - non_auto_margin.vertical_axis_sum(),
+            let (auto_top, auto_bottom) = if let (Some(t), Some(b)) = (top, bottom) {
+                let free = area_size.height - t - b - final_size.height - non_auto_margin.vertical_axis_sum();
+                match (margin.top.is_none(), margin.bottom.is_none()) {
+                    // CSS 2.1 §10.6.4: when both top and bottom margins are auto, they always get
+                    // equal values (even when negative), unlike the horizontal §10.3.7 rule.
+                    (true, true) => (free / 2.0, free / 2.0),
+                    (true, false) => (free, 0.0),
+                    (false, true) => (0.0, free),
+                    (false, false) => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
             };
 
-            let auto_margin_size = Size {
-                // If all three of 'left', 'width', and 'right' are 'auto': First set any 'auto' values for 'margin-left' and 'margin-right' to 0.
-                // Then, if the 'direction' property of the element establishing the static-position containing block is 'ltr' set 'left' to the
-                // static position and apply rule number three below; otherwise, set 'right' to the static position and apply rule number one below.
-                //
-                // If none of the three is 'auto': If both 'margin-left' and 'margin-right' are 'auto', solve the equation under the extra constraint
-                // that the two margins get equal values, unless this would make them negative, in which case when direction of the containing block is
-                // 'ltr' ('rtl'), set 'margin-left' ('margin-right') to zero and solve for 'margin-right' ('margin-left'). If one of 'margin-left' or
-                // 'margin-right' is 'auto', solve the equation for that value. If the values are over-constrained, ignore the value for 'left' (in case
-                // the 'direction' property of the containing block is 'rtl') or 'right' (in case 'direction' is 'ltr') and solve for that value.
-                width: {
-                    let auto_margin_count = margin.left.is_none() as u8 + margin.right.is_none() as u8;
-                    if auto_margin_count == 2
-                        && (style_size.width.is_none() || style_size.width.unwrap() >= free_space.width)
-                    {
-                        0.0
-                    } else if auto_margin_count > 0 {
-                        free_space.width / auto_margin_count as f32
-                    } else {
-                        0.0
-                    }
-                },
-                height: {
-                    let auto_margin_count = margin.top.is_none() as u8 + margin.bottom.is_none() as u8;
-                    if auto_margin_count == 2
-                        && (style_size.height.is_none() || style_size.height.unwrap() >= free_space.height)
-                    {
-                        0.0
-                    } else if auto_margin_count > 0 {
-                        free_space.height / auto_margin_count as f32
-                    } else {
-                        0.0
-                    }
-                },
-            };
-
-            Rect {
-                left: margin.left.map(|_| 0.0).unwrap_or(auto_margin_size.width),
-                right: margin.right.map(|_| 0.0).unwrap_or(auto_margin_size.width),
-                top: margin.top.map(|_| 0.0).unwrap_or(auto_margin_size.height),
-                bottom: margin.bottom.map(|_| 0.0).unwrap_or(auto_margin_size.height),
-            }
+            Rect { left: auto_left, right: auto_right, top: auto_top, bottom: auto_bottom }
         };
 
         let resolved_margin = Rect {

@@ -899,10 +899,22 @@ pub fn animate_element(
         None
     };
     let base = crate::animation::cascaded(context, node);
+    let (parent_node, html_node) = {
+        let state = shared(context);
+        let dom = &state.borrow().dom;
+        (dom.parent(node), dom.html)
+    };
+    let parent_style = parent_node.map(|p| crate::animation::cascaded(context, p));
+    let root_font = crate::animation::cascaded(context, html_node)
+        .get("font-size")
+        .and_then(|v| crate::css::length(v, crate::css::ROOT_FONT_SIZE))
+        .unwrap_or(crate::css::ROOT_FONT_SIZE);
     let id = shared(context).borrow_mut().animations.start_script(
         node,
         Arc::new(keyframes),
         base,
+        parent_style.as_deref(),
+        root_font,
         timing,
     );
     let object = object_of(context, id);

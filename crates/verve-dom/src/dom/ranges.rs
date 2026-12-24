@@ -595,6 +595,43 @@ impl Dom {
         out
     }
 
+    /// Text slices inside `range` tagged with their originating text `NodeId` and whether the
+    /// full text node contains a single Unicode scalar value (for `text-transform: math-auto`).
+    pub(crate) fn range_text_slices(&self, range: RangeData) -> Vec<(NodeId, String, bool)> {
+        let ((sn, so), (en, eo)) = (range.start, range.end);
+        let text_of = |n| matches!(self.get(n).map(|k| &k.kind), Some(NodeKind::Text(_)));
+        let is_single = |n| {
+            self.get(n)
+                .and_then(Node::data)
+                .is_some_and(|s| s.chars().take(2).count() == 1)
+        };
+        if sn == en && text_of(sn) {
+            return vec![(sn, self.data_between(sn, so, eo), is_single(sn))];
+        }
+        let mut out = Vec::new();
+        if text_of(sn) {
+            out.push((
+                sn,
+                self.data_between(sn, so, self.node_length(sn)),
+                is_single(sn),
+            ));
+        }
+        let common = self.common_ancestor(sn, en);
+        for node in self.subtree(common) {
+            if node != sn && node != en && text_of(node) && self.range_contains(range, node) {
+                out.push((
+                    node,
+                    self.data_between(node, 0, self.node_length(node)),
+                    is_single(node),
+                ));
+            }
+        }
+        if en != sn && text_of(en) {
+            out.push((en, self.data_between(en, 0, eo), is_single(en)));
+        }
+        out
+    }
+
     /// Replaces `count` units of a text node's data from `offset` with `data`; boundaries in it
     /// follow. Clamps `offset` and `count` onto the data.
     pub fn replace_data(&mut self, id: NodeId, offset: usize, count: usize, data: &str) {

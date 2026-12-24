@@ -151,16 +151,57 @@ pub(crate) fn split_outside(text: &str, separator: char) -> Vec<String> {
 
 /// `text` without its `/* … */` comments.
 pub(super) fn strip_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        rest = match rest[start + 2..].find("*/") {
-            Some(end) => &rest[start + 2 + end + 2..],
-            None => "",
-        };
+    if !text.contains("/*") {
+        return text.to_owned();
     }
-    out.push_str(rest);
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let is_token_char =
+        |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'\\' || !b.is_ascii();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                let esc = text[i..].chars().next().unwrap_or(' ');
+                out.push(esc);
+                i += esc.len_utf8();
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let prev = out.as_bytes().last().copied();
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            let next = bytes.get(i).copied();
+            // CSS Syntax 3 §4.3.2: a comment separates adjacent identifier/number tokens.
+            if prev.is_some_and(is_token_char) && next.is_some_and(is_token_char) {
+                out.push(' ');
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
     out
 }
 

@@ -239,7 +239,14 @@ pub(crate) fn collect_table_nodes(
                     }
                 }
             }
-            _ => {}
+            Display::None => {}
+            _ => {
+                // CSS 2.1 §17.2.1: non-table-internal element children directly inside a table
+                // generate an anonymous table cell.
+                if snapshot.dom.get(child).is_some_and(|n| n.is_element()) {
+                    orphan_cells.push(child);
+                }
+            }
         }
     }
     flush_orphans(&mut orphan_cells, parts);
@@ -346,7 +353,12 @@ fn collect_row_cells(snapshot: &Snapshot, nodes: &[NodeId], out: &mut Vec<NodeId
                 let kids = snapshot.dom.flat_children(node);
                 collect_row_cells(snapshot, &kids, out);
             }
-            _ => {}
+            Display::None => {}
+            _ => {
+                if snapshot.dom.get(node).is_some_and(|n| n.is_element()) {
+                    out.push(node);
+                }
+            }
         }
     }
 }
@@ -728,10 +740,19 @@ pub(crate) fn table_spacing_and_padding(
     {
         Vec::new()
     } else {
-        crate::value::words(snapshot.style(node, "border-spacing").unwrap_or("2px"))
-            .into_iter()
-            .filter_map(|part| pixels(part, &units))
-            .collect()
+        let default_spacing = if snapshot.dom.get(node).and_then(|n| n.tag()) == Some("table") {
+            "2px"
+        } else {
+            "0px"
+        };
+        crate::value::words(
+            snapshot
+                .style(node, "border-spacing")
+                .unwrap_or(default_spacing),
+        )
+        .into_iter()
+        .filter_map(|part| pixels(part, &units))
+        .collect()
     };
     let table_style = snapshot.node_style(node);
     let node_padding = |prop: &str| match table_style.and_then(|s| s.get(prop)) {

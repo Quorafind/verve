@@ -222,10 +222,15 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
                 .raw("display")
                 .or_else(|| crate::css::initial_value("display", tag.as_deref()))
                 .unwrap_or("inline");
-            if let Some(blockified) = blockify_display(context, id, target, &source, base) {
+            let canon = crate::css::computed_text("display", base);
+            let effective = canon.as_deref().unwrap_or(base);
+            if let Some(blockified) = blockify_display(context, id, target, &source, effective) {
                 return Cow::Borrowed(blockified);
             }
-            return Cow::Borrowed(base);
+            return match canon {
+                Some(s) => Cow::Owned(s),
+                None => Cow::Borrowed(base),
+            };
         }
         match source.raw(prop) {
             Some(raw) => crate::css::computed_length_value(prop, raw, font_size, || {
@@ -555,6 +560,7 @@ fn is_layout_resolved_property(property: &str) -> bool {
             | "left"
             | "transform"
             | "transform-origin"
+            | "perspective-origin"
             | "grid-template-columns"
             | "grid-template-rows"
     )
@@ -590,10 +596,51 @@ fn fmt_matrix_num(v: f32) -> String {
     }
 }
 
-/// Expands integer `repeat(N, ...)` clauses inside a declared track list string so line names
-/// can be matched 1-to-1 against resolved pixel track sizes.
-fn expand_declared_repeats(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// Counts track tokens (non-`[line-name]` tokens) inside a flat track list fragment.
+fn count_flat_tracks(raw: &str) -> usize {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'[' {
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let mut depth = 0i32;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    b'[' if depth == 0 => break,
+                    c if c.is_ascii_whitespace() && depth == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Expands integer `repeat(N, ...)` and auto `repeat(auto-fill|auto-fit, ...)` clauses inside a
+/// declared track list string (using `total_tracks` to infer the single auto-repeat count) so line
+/// names can be matched 1-to-1 against resolved pixel track sizes.
+fn expand_declared_repeats(raw: &str, total_tracks: usize) -> String {
+    // First pass: expand integer repeats, leaving at most one `repeat(auto-fill|auto-fit, ...)`
+    // marker so we can infer its exact repetition count from `total_tracks`.
+    let mut fixed_out = String::with_capacity(raw.len());
+    let mut auto_marker: Option<(usize, String)> = None;
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -614,26 +661,64 @@ fn expand_declared_repeats(raw: &str) -> String {
             }
             if depth == 0 {
                 let inner = &raw[start..j - 1];
-                if let Some((cnt, body)) = inner.split_once(',')
-                    && let Ok(n) = cnt.trim().parse::<usize>()
-                    && (1..=1000).contains(&n)
-                {
+                if let Some((cnt, body)) = inner.split_once(',') {
+                    let cnt_trimmed = cnt.trim();
                     let body = body.trim();
-                    for k in 0..n {
-                        if k > 0 || (!out.is_empty() && !out.ends_with(' ')) {
-                            out.push(' ');
+                    if let Ok(n) = cnt_trimmed.parse::<usize>()
+                        && (1..=1000).contains(&n)
+                    {
+                        for k in 0..n {
+                            if k > 0 || (!fixed_out.is_empty() && !fixed_out.ends_with(' ')) {
+                                fixed_out.push(' ');
+                            }
+                            fixed_out.push_str(body);
                         }
-                        out.push_str(body);
+                        i = j;
+                        continue;
                     }
-                    i = j;
-                    continue;
+                    if auto_marker.is_none()
+                        && (cnt_trimmed.eq_ignore_ascii_case("auto-fill")
+                            || cnt_trimmed.eq_ignore_ascii_case("auto-fit"))
+                    {
+                        if !fixed_out.is_empty() && !fixed_out.ends_with(' ') {
+                            fixed_out.push(' ');
+                        }
+                        auto_marker = Some((fixed_out.len(), body.to_owned()));
+                        i = j;
+                        continue;
+                    }
                 }
             }
         }
-        out.push(bytes[i] as char);
+        fixed_out.push(bytes[i] as char);
         i += 1;
     }
-    out
+    let Some((pos, body)) = auto_marker else {
+        return fixed_out;
+    };
+    let fixed_tracks = count_flat_tracks(&fixed_out);
+    let unit_tracks = count_flat_tracks(&body);
+    if unit_tracks == 0
+        || total_tracks < fixed_tracks
+        || !(total_tracks - fixed_tracks).is_multiple_of(unit_tracks)
+    {
+        return raw.to_owned();
+    }
+    let reps = (total_tracks - fixed_tracks) / unit_tracks;
+    let mut expanded = String::with_capacity(fixed_out.len() + reps * (body.len() + 1));
+    expanded.push_str(&fixed_out[..pos]);
+    for k in 0..reps {
+        if k > 0 {
+            expanded.push(' ');
+        }
+        expanded.push_str(&body);
+    }
+    let tail = &fixed_out[pos..];
+    if !tail.is_empty() && !expanded.ends_with(' ') && !tail.starts_with(' ') {
+        expanded.push(' ');
+    }
+    expanded.push_str(tail);
+    expanded
 }
 
 /// Formats resolved grid track pixel sizes, preserving any explicit `[line-name]` lists declared
@@ -646,7 +731,7 @@ fn format_grid_tracks(tracks: &[f32], declared: Option<&str>) -> String {
         && raw_decl.contains('[')
     {
         let expanded = if raw_decl.to_ascii_lowercase().contains("repeat(") {
-            expand_declared_repeats(raw_decl)
+            expand_declared_repeats(raw_decl, tracks.len())
         } else {
             raw_decl.to_owned()
         };
@@ -848,6 +933,24 @@ fn format_resolved_property(
                 fmt_px(r.transform_origin[0]),
                 fmt_px(r.transform_origin[1])
             ))
+        }
+        "perspective-origin" if !r.is_inline_non_replaced => {
+            let raw = source.raw("perspective-origin").unwrap_or("50% 50%");
+            let wm = source.raw("writing-mode").unwrap_or("horizontal-tb");
+            let dir = source.raw("direction").unwrap_or("ltr");
+            let pos = crate::css::computed_position(raw, wm, dir)?;
+            let parts = crate::css::words(&pos);
+            let [tx, ty] = parts.as_slice() else {
+                return None;
+            };
+            let env = crate::css::Environment::default();
+            let eval_axis = |tok: &str, basis: f32| -> Option<f32> {
+                let c = crate::css::length_calc(tok, font_size, crate::css::ROOT_FONT_SIZE, &env)?;
+                Some(c.px + c.percent / 100. * basis)
+            };
+            let ox = eval_axis(tx, r.border_box.width)?;
+            let oy = eval_axis(ty, r.border_box.height)?;
+            Some(format!("{} {}", fmt_px(ox), fmt_px(oy)))
         }
         "grid-template-columns" => r
             .grid_columns

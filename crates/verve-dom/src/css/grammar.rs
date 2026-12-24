@@ -76,6 +76,9 @@ fn math_type(name: &str, text: &str) -> Option<MathType> {
     if !MATH_FUNCTIONS.contains(&name) {
         return None;
     }
+    if name == "calc-size" {
+        return Some(MathType::Invalid);
+    }
     if name == "calc-mix" {
         return Some(calc_mix_type(text).unwrap_or(MathType::Invalid));
     }
@@ -160,13 +163,15 @@ fn fallback_math_type(name: &str, text: &str) -> MathType {
     if inner.is_empty() {
         return MathType::Invalid;
     }
+    if inner.contains("calc-size(") {
+        return MathType::Invalid;
+    }
     // Runtime-only operands that `calc.rs` cannot evaluate at parse time.
     const RUNTIME_MARKERS: &[&str] = &[
         "sibling-index(",
         "sibling-count(",
         "anchor(",
         "anchor-size(",
-        "calc-size(",
         "random(",
         "var(",
         "env(",
@@ -663,6 +668,13 @@ fn unordered(
 /// Whether `value` is one `property` takes: `Some(true)` or `Some(false)`, and `None` when the
 /// property has no grammar here (or the value cannot be judged before computed-value time).
 pub(crate) fn checked(property: &str, value: &str) -> Option<bool> {
+    if super::calc_size::has_calc_size(value) {
+        let lower = value.trim().to_ascii_lowercase();
+        if !lower.contains("var(") && !lower.contains("env(") && !lower.contains("attr(") {
+            return Some(super::calc_size::validate(property, value));
+        }
+        return None;
+    }
     let grammar = grammar_of(property, true)?;
     let lower = value.trim().to_ascii_lowercase();
     // An empty value removes the declaration; that is not for the grammar to refuse.
@@ -685,6 +697,9 @@ pub(crate) fn checked(property: &str, value: &str) -> Option<bool> {
     }
     if CSS_WIDE[..5].contains(&lower.as_str()) {
         return Some(true);
+    }
+    if property == "font-palette" {
+        return Some(super::palette::is_valid_font_palette(value));
     }
     let Some(tokens) = tokens(value.trim()) else {
         return Some(false);

@@ -23,6 +23,9 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
     if value.is_empty() || value.contains("var(") || value.contains("env(") {
         return None;
     }
+    if super::calc_size::has_calc_size(value) {
+        return super::calc_size::serialize_specified(property, value);
+    }
     let lower = value.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
@@ -37,7 +40,9 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "font-style" => font_style(&parts),
         "font-stretch" | "font-width" => font_stretch_specified(&parts),
         "font-size-adjust" => font_size_adjust(&parts),
+        "font-palette" => super::palette::serialize_font_palette(value, false),
         "font-feature-settings" => feature_settings(&parts),
+        "font-variation-settings" => variation_settings(&parts),
         "font-synthesis" => in_order(
             &parts,
             &[
@@ -53,6 +58,16 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
                 &["none", "capitalize", "uppercase", "lowercase", "math-auto"],
                 &["full-width"],
                 &["full-size-kana"],
+            ],
+        ),
+        "text-autospace" => in_order(
+            &parts,
+            &[
+                &["normal", "auto", "no-autospace"],
+                &["ideograph-alpha"],
+                &["ideograph-numeric"],
+                &["punctuation"],
+                &["insert", "replace"],
             ],
         ),
         "text-indent" => text_indent(&parts),
@@ -104,11 +119,19 @@ pub(crate) fn computed(property: &str, value: &str) -> Option<String> {
     if property == "font" {
         return font_with(&parts(value), families_as_written);
     }
+    if property == "font-palette" {
+        return super::palette::serialize_font_palette(value, true);
+    }
+    if super::calc_size::has_calc_size(value) {
+        return super::calc_size::serialize_specified(property, value);
+    }
     const SAME_AS_SPECIFIED: &[&str] = &[
         "font-synthesis",
         "font-feature-settings",
+        "font-variation-settings",
         "font-size-adjust",
         "text-transform",
+        "text-autospace",
         "flex",
         "white-space",
         "text-wrap",
@@ -717,6 +740,34 @@ fn feature_settings(parts: &[String]) -> Option<String> {
         });
     }
     Some(out.join(", "))
+}
+
+/// `font-variation-settings`: double-quoted 4-char tags deduplicated (last wins) and sorted.
+fn variation_settings(parts: &[String]) -> Option<String> {
+    if let [one] = parts
+        && one.eq_ignore_ascii_case("normal")
+    {
+        return Some("normal".to_owned());
+    }
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for item in by_commas(parts) {
+        let [tag, num] = item else { return None };
+        let name = string_value(tag)?;
+        let n = plain_number(num)?;
+        let val = number_text(n);
+        if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
+            slot.1 = val;
+        } else {
+            entries.push((name, val));
+        }
+    }
+    Some(
+        entries
+            .into_iter()
+            .map(|(k, v)| format!("{} {v}", string_text(&k)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 fn text_indent(parts: &[String]) -> Option<String> {

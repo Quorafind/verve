@@ -1,6 +1,7 @@
 //! Selectors: what a rule's prelude says, and which elements match it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
@@ -58,10 +59,30 @@ pub(super) struct Compound {
     pub(super) reach: Reach,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AttrNs {
+    /// No namespace (`[foo]`, `[|foo]`).
+    None,
+    /// Any namespace (`[*|foo]`).
+    Any,
+    /// Unresolved namespace prefix from selector syntax (`[x|foo]`).
+    Prefix(String),
+    /// Resolved namespace URI from `@namespace x 'uri';`.
+    Uri(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttrCase {
+    Default,
+    Insensitive,
+    Sensitive,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct AttrSelector {
+    ns: AttrNs,
     name: String,
-    test: Option<(AttrOp, String, bool)>,
+    test: Option<(AttrOp, String, AttrCase)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,9 +257,28 @@ impl SelectorList {
     pub(super) fn says(&self, f: &dyn Fn(&Pseudo) -> bool) -> bool {
         self.0.iter().any(|s| s.says(f))
     }
+
+    /// Resolves any `AttrNs::Prefix(p)` attribute namespace prefixes using `namespaces`.
+    /// Returns `false` if any selector references an undeclared namespace prefix.
+    pub(super) fn resolve_namespaces(&mut self, namespaces: &HashMap<String, String>) -> bool {
+        for sel in &mut self.0 {
+            if !sel.resolve_namespaces(namespaces) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Selector {
+    fn resolve_namespaces(&mut self, namespaces: &HashMap<String, String>) -> bool {
+        for (compound, _) in &mut self.parts {
+            if !compound.resolve_namespaces(namespaces) {
+                return false;
+            }
+        }
+        true
+    }
     pub fn matches_with(&self, dom: &Dom, id: NodeId, matching: &MatchContext) -> bool {
         self.matches_cached(dom, id, matching, &mut MatchMemo::default())
     }
@@ -404,6 +444,35 @@ fn is_field(tag: &str) -> bool {
 }
 
 impl Compound {
+    fn resolve_namespaces(&mut self, namespaces: &HashMap<String, String>) -> bool {
+        for attr in &mut self.attrs {
+            if let AttrNs::Prefix(prefix) = &attr.ns {
+                let Some(uri) = namespaces.get(prefix) else {
+                    return false;
+                };
+                attr.ns = AttrNs::Uri(uri.clone());
+            }
+        }
+        for pseudo in &mut self.pseudo {
+            let nested = match pseudo {
+                Pseudo::Not(list)
+                | Pseudo::Is(list)
+                | Pseudo::Where(list)
+                | Pseudo::Has(list)
+                | Pseudo::HostContext(list)
+                | Pseudo::Slotted(list) => Some(list),
+                Pseudo::Host(Some(list)) | Pseudo::Nth { of: Some(list), .. } => Some(list),
+                _ => None,
+            };
+            if let Some(list) = nested
+                && !list.resolve_namespaces(namespaces)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// What the compound says of the element itself and nothing of its state: every element it
     /// can match, and more.
     pub(super) fn anchor(&self) -> Compound {
@@ -472,21 +541,7 @@ impl Compound {
             return false;
         }
         for attr in &self.attrs {
-            let Some((op, want, insensitive)) = &attr.test else {
-                if node.attr(&attr.name).is_none() {
-                    return false;
-                }
-                continue;
-            };
-            let Some(have) = attr_value(dom, id, node, &attr.name) else {
-                return false;
-            };
-            let hit = if *insensitive {
-                match_attr_op(*op, &have.to_lowercase(), &want.to_lowercase())
-            } else {
-                match_attr_op(*op, &have, want)
-            };
-            if !hit {
+            if !match_attr(dom, id, node, attr) {
                 return false;
             }
         }
@@ -528,6 +583,126 @@ fn attr_value<'a>(dom: &Dom, id: NodeId, node: &'a Node, name: &str) -> Option<C
     match name {
         "style" => dom.get_attr(id, "style").map(Cow::Owned),
         other => node.attr(other).map(Cow::Borrowed),
+    }
+}
+
+/// HTML §4.16.3 attributes whose values match ASCII case-insensitively by default on HTML elements
+/// in HTML documents when no `s`/`i` flag is given.
+fn is_html_ci_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "accept"
+            | "accept-charset"
+            | "align"
+            | "alink"
+            | "axis"
+            | "bgcolor"
+            | "charset"
+            | "checked"
+            | "clear"
+            | "codetype"
+            | "color"
+            | "compact"
+            | "declare"
+            | "defer"
+            | "dir"
+            | "direction"
+            | "disabled"
+            | "enctype"
+            | "face"
+            | "frame"
+            | "hreflang"
+            | "http-equiv"
+            | "lang"
+            | "language"
+            | "link"
+            | "media"
+            | "method"
+            | "multiple"
+            | "nohref"
+            | "noresize"
+            | "noshade"
+            | "nowrap"
+            | "readonly"
+            | "rel"
+            | "rev"
+            | "rules"
+            | "scope"
+            | "scrolling"
+            | "selected"
+            | "shape"
+            | "target"
+            | "text"
+            | "type"
+            | "valign"
+            | "valuetype"
+            | "vlink"
+    )
+}
+
+fn match_attr(dom: &Dom, id: NodeId, node: &Node, attr: &AttrSelector) -> bool {
+    let is_html = dom.in_html_document(id) && node.namespace == Namespace::Html;
+    let check_value = |have: &str, has_ns: bool| -> bool {
+        let Some((op, want, case)) = &attr.test else {
+            return true;
+        };
+        let ascii_ci = match case {
+            AttrCase::Insensitive => true,
+            AttrCase::Sensitive => false,
+            AttrCase::Default => is_html && !has_ns && is_html_ci_attr(&attr.name),
+        };
+        if ascii_ci {
+            match_attr_op(*op, &have.to_ascii_lowercase(), &want.to_ascii_lowercase())
+        } else {
+            match_attr_op(*op, have, want)
+        }
+    };
+    let lookup_name: Cow<'_, str> = if is_html {
+        Cow::Owned(attr.name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(&attr.name)
+    };
+    match &attr.ns {
+        AttrNs::None => {
+            if let Some(have) = attr_value(dom, id, node, &lookup_name)
+                && check_value(&have, false)
+            {
+                return true;
+            }
+            for (ns, local, val) in dom.ns_attrs(id) {
+                if ns.is_empty() && local == lookup_name.as_ref() && check_value(val, false) {
+                    return true;
+                }
+            }
+            false
+        }
+        AttrNs::Any => {
+            if let Some(have) = attr_value(dom, id, node, &lookup_name)
+                && check_value(&have, false)
+            {
+                return true;
+            }
+            for (ns, local, val) in dom.ns_attrs(id) {
+                let name_matches = if is_html && ns.is_empty() {
+                    local == lookup_name.as_ref()
+                } else {
+                    local == &attr.name || (is_html && local == lookup_name.as_ref())
+                };
+                if name_matches && check_value(val, !ns.is_empty()) {
+                    return true;
+                }
+            }
+            false
+        }
+        AttrNs::Uri(want_ns) => {
+            for (ns, local, val) in dom.ns_attrs(id) {
+                if ns == want_ns && local == &attr.name && check_value(val, !ns.is_empty()) {
+                    return true;
+                }
+            }
+            false
+        }
+        AttrNs::Prefix(_) => false,
     }
 }
 

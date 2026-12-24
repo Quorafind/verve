@@ -405,10 +405,16 @@ fn has_foldable_unit_suffix(lower: &str) -> bool {
         || lower.ends_with("ic")
         || lower.ends_with("rex")
         || lower.ends_with("rch")
+        || lower.ends_with("vw")
+        || lower.ends_with("vh")
+        || lower.ends_with("vi")
+        || lower.ends_with("vb")
+        || lower.ends_with("vmin")
+        || lower.ends_with("vmax")
 }
 
 /// Fast ASCII scan for bare length units that must be folded into pixels during cascade
-/// (`lh`/`rlh`, `cq*`, `cap`/`rcap`, `ic`/`ric`, `rex`/`rch`).
+/// (`lh`/`rlh`, `cq*`, `cap`/`rcap`, `ic`/`ric`, `rex`/`rch`, `vw`/`vh`/`vi`/`vb`/`vmin`/`vmax`).
 fn has_foldable_bare_unit(text: &str) -> bool {
     let bytes = text.as_bytes();
     if !bytes.iter().any(u8::is_ascii_digit) {
@@ -420,6 +426,7 @@ fn has_foldable_bare_unit(text: &str) -> bool {
         if (a == b'l' && b == b'h')
             || (a == b'c' && b == b'q')
             || (a == b'i' && b == b'c')
+            || (a == b'v' && matches!(b, b'w' | b'h' | b'i' | b'b' | b'm'))
             || (a == b'c'
                 && b == b'a'
                 && bytes
@@ -469,13 +476,22 @@ pub(super) fn compute_math(
                     value.clone_from(text);
                 }
             } else {
-                let computed = math_text_with_metrics(value, metrics, env)
-                    .map(|s| if s == "NaN" { "0".to_owned() } else { s })
-                    .or_else(|| {
-                        (!property.starts_with("--"))
-                            .then(|| fold_embedded_math(value, metrics, env))
-                            .flatten()
-                    });
+                let computed = if super::calc_size::has_calc_size(value) {
+                    super::calc_size::compute(property, value, metrics, env)
+                } else {
+                    math_text_with_metrics(value, metrics, env)
+                        .map(|s| match s.as_str() {
+                            "NaN" => "0".to_owned(),
+                            "infinity" => "33554400".to_owned(),
+                            "-infinity" => "-33554400".to_owned(),
+                            _ => s,
+                        })
+                        .or_else(|| {
+                            (!property.starts_with("--"))
+                                .then(|| fold_embedded_math(value, metrics, env))
+                                .flatten()
+                        })
+                };
                 if memo.math_entries < MAX_MEMO_MATH {
                     by_metrics.insert(value.clone(), computed.clone());
                     memo.math_entries += 1;
@@ -485,7 +501,7 @@ pub(super) fn compute_math(
                 }
             }
         } else if !property.starts_with("--") && has_foldable_bare_unit(value) {
-            if has_container_unit(value) {
+            if has_viewport_unit(value) || has_container_unit(value) {
                 *used_viewport = true;
             }
             let mut changed = false;

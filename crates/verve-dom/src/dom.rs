@@ -87,6 +87,9 @@ pub struct Dom {
     xml_documents: HashMap<NodeId, xml::XmlDocument>,
     /// The elements with a prefix, or a namespace beyond the four the DOM knows.
     xml_names: HashMap<NodeId, xml::XmlName>,
+    /// Namespaced element attributes (`(namespace_uri, local_name, value)`), populated only when
+    /// `setAttributeNS` is given a non-empty namespace URI.
+    ns_attrs: HashMap<NodeId, Vec<(String, String, String)>>,
     /// The form the parser gave each control it made while a form was open, by the control:
     /// HTML's "parser inserted flag", which keeps a control in `<table><form><tr><td><input>`
     /// the form's though the form is not around it. It lasts until the two are no longer in
@@ -217,6 +220,7 @@ impl Dom {
             doctype_ids: HashMap::new(),
             xml_documents: HashMap::new(),
             xml_names: HashMap::new(),
+            ns_attrs: HashMap::new(),
             form_links: HashMap::new(),
             html: 0,
             head: 0,

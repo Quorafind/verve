@@ -55,16 +55,30 @@ pub(crate) enum Transform {
     Uppercase,
     Lowercase,
     Capitalize,
+    FullWidth,
+    FullSizeKana,
+    MathAuto,
 }
 
 impl Transform {
     pub(crate) fn parse(text: &str) -> Self {
-        match text.split_whitespace().next() {
-            Some("uppercase") => Self::Uppercase,
-            Some("lowercase") => Self::Lowercase,
-            Some("capitalize") => Self::Capitalize,
-            _ => Self::None,
+        let mut out = Self::None;
+        for tok in text.split_whitespace() {
+            if tok.eq_ignore_ascii_case("uppercase") {
+                out = Self::Uppercase;
+            } else if tok.eq_ignore_ascii_case("lowercase") {
+                out = Self::Lowercase;
+            } else if tok.eq_ignore_ascii_case("capitalize") {
+                out = Self::Capitalize;
+            } else if tok.eq_ignore_ascii_case("full-width") {
+                out = Self::FullWidth;
+            } else if tok.eq_ignore_ascii_case("full-size-kana") {
+                out = Self::FullSizeKana;
+            } else if tok.eq_ignore_ascii_case("math-auto") {
+                out = Self::MathAuto;
+            }
         }
+        out
     }
 }
 
@@ -318,6 +332,7 @@ pub(crate) fn process(
     if let Some(fast) = try_unchanged_collapsible(source, mode, transform, flow) {
         return fast;
     }
+    let single_char = transform == Transform::MathAuto && source.chars().take(2).count() == 1;
     let mut out: Vec<Segment> = Vec::new();
     let mut line = ProcessedBuilder::default();
     let mut iter = source.char_indices().peekable();
@@ -383,6 +398,10 @@ pub(crate) fn process(
                 }
             }
             Transform::Capitalize => line.push(ch, byte),
+            Transform::FullWidth => line.push(verve_dom::css::full_width(ch), byte),
+            Transform::FullSizeKana => line.push(verve_dom::css::full_size_kana(ch), byte),
+            Transform::MathAuto if single_char => line.push(verve_dom::css::math_auto(ch), byte),
+            Transform::MathAuto => line.push(ch, byte),
         }
         flow.after_letter = ch.is_alphanumeric() || ch == '\'';
         flow.at_line_start = false;

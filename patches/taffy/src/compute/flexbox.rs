@@ -10,7 +10,7 @@ use crate::style_helpers::{TaffyMaxContent, TaffyMinContent};
 use crate::tree::{Layout, LayoutInput, LayoutOutput, RunMode, SizingMode};
 use crate::tree::{LayoutFlexboxContainer, LayoutPartialTreeExt, NodeId};
 use crate::util::debug::debug_log;
-use crate::util::sys::{f32_max, new_vec_with_capacity, Vec};
+use crate::util::sys::{f32_max, f32_min, new_vec_with_capacity, Vec};
 use crate::util::MaybeMath;
 use crate::util::{MaybeResolve, ResolveOrZero};
 use crate::{BoxGenerationMode, BoxSizing, Direction, RequestedAxis};
@@ -2277,7 +2277,14 @@ fn perform_absolute_layout_on_absolute_children(
         let overflow = child_style.overflow();
         let scrollbar_width = child_style.scrollbar_width();
         let aspect_ratio = child_style.aspect_ratio();
-        let align_self = child_style.align_self().unwrap_or(constants.align_items).resolve_self_relative(
+        let is_table = child_style.is_table();
+        let raw_align_self = child_style.align_self();
+        let raw_justify_self = child_style.justify_self();
+        let fit_content_width =
+            is_table || matches!(raw_justify_self, Some(a) if a != AlignSelf::STRETCH);
+        let fit_content_height =
+            is_table || matches!(raw_align_self, Some(a) if a != AlignSelf::STRETCH);
+        let align_self = raw_align_self.unwrap_or(constants.align_items).resolve_self_relative(
             child_style.direction(),
             constants.layout_direction,
             constants.is_column,
@@ -2328,21 +2335,67 @@ fn perform_absolute_layout_on_absolute_children(
         // Fill in width from left/right and reapply aspect ratio if:
         //   - Width is not already known
         //   - Item has both left and right inset properties set
+        //   - Alignment/box-type does not request fit-content sizing (CSS Position 3 §3.5)
         if let (None, Some(left), Some(right)) = (known_dimensions.width, left, right) {
-            let new_width_raw = inset_relative_size.width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
-            known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            if !fit_content_width {
+                let new_width_raw = inset_relative_size.width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
+                known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
+                known_dimensions =
+                    known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            }
         }
 
         // Fill in height from top/bottom and reapply aspect ratio if:
         //   - Height is not already known
         //   - Item has both top and bottom inset properties set
+        //   - Alignment/box-type does not request fit-content sizing (CSS Position 3 §3.5)
         if let (None, Some(top), Some(bottom)) = (known_dimensions.height, top, bottom) {
-            let new_height_raw =
-                inset_relative_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
-            known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            if !fit_content_height {
+                let new_height_raw =
+                    inset_relative_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
+                known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
+                known_dimensions =
+                    known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            }
         }
+
+        if known_dimensions.width.is_none() && fit_content_width && left.is_some() && right.is_some() {
+            let avail_h = match known_dimensions.height {
+                Some(h) => AvailableSpace::Definite(h),
+                None => AvailableSpace::Definite(container_height.maybe_clamp(min_size.height, max_size.height)),
+            };
+            let min_w = tree.measure_child_size(
+                child,
+                known_dimensions,
+                constants.node_inner_size,
+                Size { width: AvailableSpace::MinContent, height: avail_h },
+                SizingMode::InherentSize,
+                crate::AbsoluteAxis::Horizontal,
+                Line::FALSE,
+            );
+            let max_w = tree.measure_child_size(
+                child,
+                known_dimensions,
+                constants.node_inner_size,
+                Size { width: AvailableSpace::MaxContent, height: avail_h },
+                SizingMode::InherentSize,
+                crate::AbsoluteAxis::Horizontal,
+                Line::FALSE,
+            );
+            let avail_w = f32_max(
+                inset_relative_size.width
+                    - left.unwrap_or(0.0)
+                    - right.unwrap_or(0.0)
+                    - margin.left.unwrap_or(0.0)
+                    - margin.right.unwrap_or(0.0),
+                0.0,
+            );
+            known_dimensions.width =
+                Some(f32_max(f32_min(max_w, avail_w), min_w)).maybe_clamp(min_size.width, max_size.width);
+            known_dimensions =
+                known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+        }
+
         let measured_size = tree.measure_child_size_both(
             child,
             known_dimensions,
@@ -2370,40 +2423,46 @@ fn perform_absolute_layout_on_absolute_children(
 
         let non_auto_margin = margin.map(|m| m.unwrap_or(0.0));
 
-        let free_space = Size {
-            width: constants.container_size.width - final_size.width - non_auto_margin.horizontal_axis_sum(),
-            height: constants.container_size.height - final_size.height - non_auto_margin.vertical_axis_sum(),
-        }
-        .f32_max(Size::ZERO);
-
         // Expand auto margins to fill available space. Auto margins only absorb free space
         // when the box is inset-constrained in that axis (both insets set); otherwise they
         // resolve to zero and the box is statically positioned (CSS2 §10.3.7 / §10.6.4).
         let resolved_margin = {
-            let auto_margin_size = Size {
-                width: {
-                    let auto_margin_count = margin.left.is_none() as u8 + margin.right.is_none() as u8;
-                    if auto_margin_count > 0 && left.is_some() && right.is_some() {
-                        free_space.width / auto_margin_count as f32
-                    } else {
-                        0.0
+            let (auto_left, auto_right) = if let (Some(l), Some(r)) = (left, right) {
+                let free = inset_relative_size.width - l - r - final_size.width - non_auto_margin.horizontal_axis_sum();
+                match (margin.left.is_none(), margin.right.is_none()) {
+                    (true, true) => {
+                        if free >= 0.0 {
+                            (free / 2.0, free / 2.0)
+                        } else if constants.layout_direction.is_rtl() {
+                            (free, 0.0)
+                        } else {
+                            (0.0, free)
+                        }
                     }
-                },
-                height: {
-                    let auto_margin_count = margin.top.is_none() as u8 + margin.bottom.is_none() as u8;
-                    if auto_margin_count > 0 && top.is_some() && bottom.is_some() {
-                        free_space.height / auto_margin_count as f32
-                    } else {
-                        0.0
-                    }
-                },
+                    (true, false) => (free, 0.0),
+                    (false, true) => (0.0, free),
+                    (false, false) => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let (auto_top, auto_bottom) = if let (Some(t), Some(b)) = (top, bottom) {
+                let free = inset_relative_size.height - t - b - final_size.height - non_auto_margin.vertical_axis_sum();
+                match (margin.top.is_none(), margin.bottom.is_none()) {
+                    (true, true) => (free / 2.0, free / 2.0),
+                    (true, false) => (free, 0.0),
+                    (false, true) => (0.0, free),
+                    (false, false) => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
             };
 
             Rect {
-                left: margin.left.unwrap_or(auto_margin_size.width),
-                right: margin.right.unwrap_or(auto_margin_size.width),
-                top: margin.top.unwrap_or(auto_margin_size.height),
-                bottom: margin.bottom.unwrap_or(auto_margin_size.height),
+                left: margin.left.unwrap_or(auto_left),
+                right: margin.right.unwrap_or(auto_right),
+                top: margin.top.unwrap_or(auto_top),
+                bottom: margin.bottom.unwrap_or(auto_bottom),
             }
         };
 

@@ -559,3 +559,61 @@ fn css_values_math_validation_embedded_calc_and_logical_position() {
         assert_eq!(style(&mut page, "c", "transform"), "rotate(90deg)");
     });
 }
+
+#[test]
+fn round2_attr_palette_mix_selectors_text_transform_and_calc_size() {
+    on_page(|| {
+        let mut page = styled(
+            r#"@keyframes grow { from { min-width: auto; } to { min-width: 100px; } }
+               #attr_el { width: attr(data-w px, 42px); color: attr(data-c type(<color>), red); }
+               #pal { font-palette: palette-mix(in oklab, --a 25%, --b); }
+               #sel[data-k="AbC" i] { opacity: 0.5; }
+               #sel[data-k="abc" s] { opacity: 0.9; }
+               #kana { text-transform: full-size-kana; }
+               #math { text-transform: math-auto; }
+               #cs_ok { width: calc-size(auto, 10px + size / 2); min-width: calc-size(min-content, size * 2); }
+               #cs_bad { max-width: calc-size(auto, size); height: calc(calc-size(auto, size)); }
+               #anim { interpolate-size: allow-keywords; animation: grow 10s -5s linear; }"#,
+            r#"<div id=attr_el data-w="88" data-c="rgb(10, 20, 30)"></div>
+               <div id=pal></div>
+               <div id=sel data-k="abc"></div>
+               <div id=kana>ぁぃぅ</div>
+               <div id=math>x</div>
+               <div id=cs_ok></div>
+               <div id=cs_bad></div>
+               <div id=anim></div>"#,
+        );
+        // CSS Values 5 `attr()` typed substitution.
+        assert_eq!(style(&mut page, "attr_el", "width"), "88px");
+        assert_eq!(style(&mut page, "attr_el", "color"), "rgb(10, 20, 30)");
+        // CSS Fonts 4 `palette-mix()` canonical serialization omits default `in oklab` and normalizes weights.
+        assert_eq!(
+            style(&mut page, "pal", "font-palette"),
+            "palette-mix(--a 25%, --b 75%)"
+        );
+        // CSS Selectors 4 attribute case-sensitivity flags (`i` vs `s`).
+        assert_eq!(style(&mut page, "sel", "opacity"), "0.9");
+        // CSS Text 3/4 `full-size-kana` and `math-auto` via `innerText`.
+        assert_eq!(
+            page.eval("document.getElementById('kana').innerText"),
+            "あいう"
+        );
+        assert_eq!(page.eval("document.getElementById('math').innerText"), "𝑥");
+        // CSS Values 5 `calc-size()` canonicalization & grammar rejection.
+        assert_eq!(
+            style(&mut page, "cs_ok", "width"),
+            "calc-size(auto, 10px + (0.5 * size))"
+        );
+        assert_eq!(
+            style(&mut page, "cs_ok", "min-width"),
+            "calc-size(min-content, 2 * size)"
+        );
+        assert_eq!(style(&mut page, "cs_bad", "max-width"), "none");
+        assert_eq!(style(&mut page, "cs_bad", "height"), "auto");
+        // `interpolate-size: allow-keywords` animates `auto` -> `100px` at 50% progress.
+        assert_eq!(
+            style(&mut page, "anim", "min-width"),
+            "calc-size(auto, 50px + (0.5 * size))"
+        );
+    });
+}

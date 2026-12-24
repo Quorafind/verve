@@ -11,13 +11,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod declared;
+mod events;
 mod keyframes;
 mod scroll;
 
 use declared::{
     CssAnimation, animations, discrete_transition_value, dom_depth, has_font_relative_unit,
-    inherits_transitioning_property, resolved_transition_value, transitions,
+    inherits_transitioning_property, needs_starting_style, resolved_transition_value, transitions,
 };
+pub(crate) use events::{Event, EventKind, Outcome};
 pub(crate) use keyframes::Keyframes;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 
@@ -25,7 +27,7 @@ use super::calc::length;
 use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
 use super::interpolate::{
-    Composite, can_interpolate_property, interpolate_property, is_not_animatable,
+    Composite, can_interpolate_property_ex, interpolate_property_ex, is_not_animatable,
 };
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::shorthand::expansion as shorthand_expansion;
@@ -238,6 +240,7 @@ enum Drives {
         from: String,
         to: String,
         allow_discrete: bool,
+        allow_keywords: bool,
     },
     Animation {
         name: String,
@@ -248,6 +251,7 @@ enum Drives {
         timeline: Option<ScrollTimeline>,
     },
     Script {
+        raw: Arc<Keyframes>,
         keyframes: Arc<Keyframes>,
     },
 }
@@ -334,7 +338,7 @@ impl Running {
                 (0., vec![(property.clone(), from.clone())], None, None),
                 (1., vec![(property.clone(), to.clone())], None, None),
             ],
-            Drives::Animation { keyframes, .. } | Drives::Script { keyframes } => {
+            Drives::Animation { keyframes, .. } | Drives::Script { keyframes, .. } => {
                 keyframes.raw_frames()
             }
         }
@@ -342,7 +346,12 @@ impl Running {
 
     /// Replaces the keyframes of a script animation (`KeyframeEffect.prototype.setKeyframes`).
     pub(crate) fn set_keyframes(&mut self, keyframes: Arc<Keyframes>) {
-        if let Drives::Script { keyframes: slot } = &mut self.drives {
+        if let Drives::Script {
+            raw,
+            keyframes: slot,
+        } = &mut self.drives
+        {
+            *raw = keyframes.clone();
             *slot = keyframes;
         }
     }
@@ -408,6 +417,7 @@ impl Running {
                 from,
                 to,
                 allow_discrete,
+                allow_keywords,
             } => {
                 let mut style = Style::new();
                 let value = if property.starts_with("--") {
@@ -416,10 +426,12 @@ impl Running {
                     } else {
                         if progress < 0.5 { from } else { to }.clone()
                     }
-                } else if *allow_discrete && !can_interpolate_property(property, from, to) {
+                } else if *allow_discrete
+                    && !can_interpolate_property_ex(property, from, to, *allow_keywords)
+                {
                     discrete_transition_value(property, from, to, progress)
                 } else {
-                    interpolate_property(property, from, to, progress)
+                    interpolate_property_ex(property, from, to, progress, *allow_keywords)
                 };
                 style.insert(property.clone(), value);
                 Some(style)
@@ -435,7 +447,7 @@ impl Running {
                 self.timing.composite,
                 registered,
             )),
-            Drives::Script { keyframes } => Some(keyframes.style_at_with_registered(
+            Drives::Script { keyframes, .. } => Some(keyframes.style_at_with_registered(
                 &self.base,
                 progress,
                 &Easing::Linear,
@@ -487,102 +499,6 @@ impl Running {
             Drives::Script { .. } => EventKind::Cancel,
         }
     }
-}
-
-/// Something an animation has to tell the document about.
-pub(crate) struct Event {
-    /// The animation it is about, so its object can hear of it and its `finished` settle.
-    pub(crate) id: u32,
-    pub(crate) node: NodeId,
-    /// `Some(Before | After)` when this event originated from a pseudo-element animation.
-    pub(crate) pseudo: Option<PseudoElement>,
-    pub(crate) kind: EventKind,
-    /// `propertyName` for a transition, `animationName` for an animation.
-    pub(crate) name: String,
-    /// `elapsedTime`, in milliseconds: how long the animation had been active, which leaves its
-    /// delay out.
-    pub(crate) elapsed: f64,
-    /// Where the animation stood, in milliseconds: its `currentTime`.
-    pub(crate) time: f64,
-    /// Whether it is a script's animation, whose events are the `Animation` object's own.
-    pub(crate) script: bool,
-    /// Whether nobody is to be told but whoever waits on `finished`: its element is gone.
-    pub(crate) silent: bool,
-}
-
-/// What happened to an animation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EventKind {
-    TransitionRun,
-    TransitionStart,
-    TransitionEnd,
-    TransitionCancel,
-    AnimationStart,
-    AnimationIteration,
-    AnimationEnd,
-    AnimationCancel,
-    /// A script animation finished: `finish` on its object.
-    Finish,
-    /// A script animation was cancelled: `cancel` on its object.
-    Cancel,
-}
-
-impl EventKind {
-    /// Whether it is a `TransitionEvent`.
-    pub(crate) fn is_transition(self) -> bool {
-        matches!(
-            self,
-            Self::TransitionRun
-                | Self::TransitionStart
-                | Self::TransitionEnd
-                | Self::TransitionCancel
-        )
-    }
-
-    /// The class of the event object: `TransitionEvent`, `AnimationEvent`, or a plain `Event`.
-    pub(crate) fn class(self) -> &'static str {
-        match self {
-            _ if self.is_transition() => "TransitionEvent",
-            Self::Finish | Self::Cancel => "Event",
-            _ => "AnimationEvent",
-        }
-    }
-
-    /// The event's `type`.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::TransitionRun => "transitionrun",
-            Self::TransitionStart => "transitionstart",
-            Self::TransitionEnd => "transitionend",
-            Self::TransitionCancel => "transitioncancel",
-            Self::AnimationStart => "animationstart",
-            Self::AnimationIteration => "animationiteration",
-            Self::AnimationEnd => "animationend",
-            Self::AnimationCancel => "animationcancel",
-            Self::Finish => "finish",
-            Self::Cancel => "cancel",
-        }
-    }
-
-    /// How it settles the `finished` promise of its animation; `None` leaves it be.
-    pub(crate) fn settles(self) -> Option<Outcome> {
-        match self {
-            Self::TransitionEnd | Self::AnimationEnd | Self::Finish => Some(Outcome::Finished),
-            Self::TransitionCancel | Self::AnimationCancel | Self::Cancel => {
-                Some(Outcome::Cancelled)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// How the `finished` promise of an animation was settled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    /// Resolved: it ran to its end.
-    Finished,
-    /// Rejected with an `AbortError`: it was cancelled.
-    Cancelled,
 }
 
 /// Every transition and animation the document runs, and the events the last frame queued.
@@ -688,12 +604,14 @@ impl AnimationStore {
     pub(crate) fn start_script(
         &mut self,
         node: NodeId,
-        keyframes: Arc<Keyframes>,
+        raw: Arc<Keyframes>,
         base: Arc<Style>,
+        parent: Option<&Style>,
+        root_font: f32,
         timing: Timing,
     ) -> u32 {
-        let keyframes = keyframes.in_context(&base, None);
-        self.push(node, None, Drives::Script { keyframes }, timing, base)
+        let keyframes = raw.in_context(&base, parent, root_font);
+        self.push(node, None, Drives::Script { raw, keyframes }, timing, base)
     }
 
     fn start_transition(
@@ -703,12 +621,14 @@ impl AnimationStore {
         ends: (&str, &str),
         timing: Timing,
         allow_discrete: bool,
+        allow_keywords: bool,
     ) {
         let drives = Drives::Transition {
             property: property.to_owned(),
             from: ends.0.to_owned(),
             to: ends.1.to_owned(),
             allow_discrete,
+            allow_keywords,
         };
         self.push(target.0, target.1, drives, timing, Arc::default());
     }
@@ -1083,7 +1003,24 @@ impl AnimationStore {
                     .is_some_and(|n| n.trim() != "none")
             {
                 let parent_style = parent(node);
-                self.restart_animations(styler, (node, None), base, parent_style.as_deref());
+                self.restart_animations(
+                    styler,
+                    (node, None),
+                    base,
+                    parent_style.as_deref(),
+                    root_font,
+                );
+                if has_any_running {
+                    for r in &mut self.running {
+                        if r.node == node
+                            && r.pseudo.is_none()
+                            && let Drives::Script { raw, keyframes } = &mut r.drives
+                        {
+                            r.base = base.clone();
+                            *keyframes = raw.in_context(base, parent_style.as_deref(), root_font);
+                        }
+                    }
+                }
             }
             if has_any_pseudo {
                 for part in [PseudoElement::Before, PseudoElement::After] {
@@ -1131,7 +1068,7 @@ impl AnimationStore {
         };
         let prev = before_pseudo.get(&(node, part)).map(|b| &*b.style);
         self.restart_transitions(dom, styler, target, &pbase, prev, before, after, root_font);
-        self.restart_animations(styler, target, &pbase, Some(host_base));
+        self.restart_animations(styler, target, &pbase, Some(host_base), root_font);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1153,6 +1090,9 @@ impl AnimationStore {
         if !has_running && base.get("transition-duration").is_none() {
             return;
         }
+        let allow_keywords = base
+            .get("interpolate-size")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("allow-keywords"));
         let wanted = transitions(base);
         if has_running {
             let covered =
@@ -1239,6 +1179,7 @@ impl AnimationStore {
                     (from.as_ref(), to.as_ref()),
                     timing,
                     *allow_discrete,
+                    allow_keywords,
                 );
             }
         }
@@ -1322,6 +1263,7 @@ impl AnimationStore {
         (from, to): (&str, &str),
         timing: &Timing,
         allow_discrete: bool,
+        allow_keywords: bool,
     ) {
         if is_not_animatable(property) {
             return;
@@ -1343,7 +1285,7 @@ impl AnimationStore {
             }
             None => from.to_owned(),
         };
-        if can_interpolate_property(property, &from, to)
+        if can_interpolate_property_ex(property, &from, to, allow_keywords)
             || (allow_discrete && from.trim() != to.trim())
         {
             self.start_transition(
@@ -1352,6 +1294,7 @@ impl AnimationStore {
                 (&from, to),
                 timing.clone(),
                 allow_discrete,
+                allow_keywords,
             );
         }
     }
@@ -1362,6 +1305,7 @@ impl AnimationStore {
         target: (NodeId, Option<PseudoElement>),
         base: &Arc<Style>,
         parent: Option<&Style>,
+        root_font: f32,
     ) {
         let has_running = self
             .running
@@ -1409,7 +1353,7 @@ impl AnimationStore {
                     let Some(keyframes) = styler.keyframes(&name) else {
                         continue;
                     };
-                    let keyframes = keyframes.in_context(base, parent);
+                    let keyframes = keyframes.in_context(base, parent, root_font);
                     if timeline.is_some() {
                         if timing.duration <= 0. {
                             timing.duration = 1000.;
@@ -1467,21 +1411,6 @@ impl AnimationStore {
             r.node,
             r.values(self.now, &self.registered).unwrap_or_default(),
         ))
-    }
-}
-
-fn needs_starting_style(previous: Option<&Style>, base: &Style) -> bool {
-    let now_visible = base
-        .get("display")
-        .is_none_or(|d| !d.trim().eq_ignore_ascii_case("none"));
-    if !now_visible {
-        return false;
-    }
-    match previous {
-        None => true,
-        Some(prev) => prev
-            .get("display")
-            .is_some_and(|d| d.trim().eq_ignore_ascii_case("none")),
     }
 }
 

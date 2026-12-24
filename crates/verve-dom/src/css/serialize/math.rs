@@ -17,15 +17,99 @@ pub(super) fn math(part: &str) -> Option<String> {
     let lower = part.to_ascii_lowercase();
     let name = lower.split('(').next()?;
     if !MATH_FUNCTIONS.contains(&name)
-        || has_relative_length(&lower)
         || lower.contains("sibling-")
         || lower.contains("random")
-        || lower.contains("cq")
         || lower.contains("anchor")
     {
         return None;
     }
+    if has_relative_length(&lower) || lower.contains("cq") {
+        if name == "calc" {
+            return simplify_calc_sum_order(&lower);
+        }
+        return None;
+    }
     specified_math_text(&lower)
+}
+
+/// Canonicalizes a linear `calc(term1 + term2 ...)` sum containing relative/viewport/container
+/// units per CSS Values 4 §10.10: `%` first, then dimensions sorted ASCII case-insensitively by
+/// unit name, folding absolute length units (`cm`/`in`/`mm`/`pc`/`pt`/`q`) into `px`.
+fn simplify_calc_sum_order(lower: &str) -> Option<String> {
+    let inner = lower.strip_prefix("calc(")?.strip_suffix(')')?.trim();
+    if inner.is_empty() || inner.contains(['(', ')', '*', '/']) {
+        return None;
+    }
+    let mut terms: Vec<(String, f64)> = Vec::new();
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    let mut sign = 1.0f64;
+    let mut expect_term = true;
+    for tok in tokens {
+        if !expect_term {
+            match tok {
+                "+" => sign = 1.0,
+                "-" => sign = -1.0,
+                _ => return None,
+            }
+            expect_term = true;
+            continue;
+        }
+        let (val, unit) = split_dim_token(tok)?;
+        let (canonical_unit, scaled) = match unit {
+            "px" => ("px", val),
+            "pt" => ("px", val * (4.0 / 3.0)),
+            "pc" => ("px", val * 16.0),
+            "in" => ("px", val * 96.0),
+            "cm" => ("px", val * (96.0 / 2.54)),
+            "mm" => ("px", val * (96.0 / 25.4)),
+            "q" => ("px", val * (96.0 / 25.4 / 4.0)),
+            other => (other, val),
+        };
+        let signed = scaled * sign;
+        if let Some(slot) = terms.iter_mut().find(|(u, _)| u == canonical_unit) {
+            slot.1 += signed;
+        } else {
+            terms.push((canonical_unit.to_owned(), signed));
+        }
+        expect_term = false;
+    }
+    if expect_term || terms.len() < 2 {
+        return None;
+    }
+    terms.sort_by(|(ua, _), (ub, _)| match (ua == "%", ub == "%") {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => ua.cmp(ub),
+    });
+    let mut out = String::from("calc(");
+    for (idx, (unit, val)) in terms.iter().enumerate() {
+        if idx == 0 {
+            out.push_str(&super::super::color_value::number_text(*val));
+            out.push_str(unit);
+        } else if *val < 0.0 {
+            out.push_str(" - ");
+            out.push_str(&super::super::color_value::number_text(-*val));
+            out.push_str(unit);
+        } else {
+            out.push_str(" + ");
+            out.push_str(&super::super::color_value::number_text(*val));
+            out.push_str(unit);
+        }
+    }
+    out.push(')');
+    Some(out)
+}
+
+fn split_dim_token(tok: &str) -> Option<(f64, &str)> {
+    let split = tok
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
+        .len();
+    let num = tok[..split].parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let unit = &tok[split..];
+    if unit.is_empty() {
+        return None;
+    }
+    Some((num, unit))
 }
 
 /// Computes a CSS Values 5 `<position>` value (e.g. `object-position`, `perspective-origin`)

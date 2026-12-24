@@ -687,9 +687,57 @@ const SELECTION_METHODS: &[Method] = &[
         Ok(native::array(cx, items))
     }),
     ("toString", 0, |_, _, cx| {
-        Ok(js_text(&read_dom(cx, Dom::selection_text)))
+        Ok(js_text(&selection_to_string(cx)))
     }),
 ];
+
+/// `Selection.prototype.toString()`: returns the selected text with each text node's CSS
+/// `text-transform` applied when connected to the document.
+fn selection_to_string(cx: &Context) -> String {
+    let slices = read_dom(cx, |dom| {
+        let (r, _) = dom.selection()?;
+        let slices: Vec<(Option<NodeId>, String, bool, bool)> = dom
+            .range_text_slices(r)
+            .into_iter()
+            .map(|(text_id, slice, single)| {
+                let parent = dom.flat_parent(text_id);
+                let turkic = parent.is_some_and(|mut at| {
+                    loop {
+                        if let Some(lang) = dom.get(at).and_then(|n| n.attr("lang")) {
+                            let primary = lang.split('-').next().unwrap_or_default();
+                            return primary.eq_ignore_ascii_case("tr")
+                                || primary.eq_ignore_ascii_case("az");
+                        }
+                        let Some(p) = dom.parent(at) else {
+                            return false;
+                        };
+                        at = p;
+                    }
+                });
+                (parent, slice, single, turkic)
+            })
+            .collect();
+        Some(slices)
+    });
+    let Some(slices) = slices else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (parent, slice, single, turkic) in slices {
+        let transform = parent.and_then(|p| {
+            let style = crate::animation::cached_cascade(cx, p)?;
+            let tt = style.get("text-transform")?.trim();
+            (!tt.is_empty() && !tt.eq_ignore_ascii_case("none")).then(|| tt.to_owned())
+        });
+        match transform {
+            Some(tt) => out.push_str(&crate::css::apply_text_transform(
+                &slice, &tt, turkic, single,
+            )),
+            None => out.push_str(&slice),
+        }
+    }
+    out
+}
 
 fn collapse(args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     if arg(args, 0).is_null_or_undefined() {

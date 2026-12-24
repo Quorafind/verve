@@ -222,7 +222,10 @@ impl Selector {
         if let Some(tag) = &subject.tag {
             return RuleKey::Tag(tag.clone());
         }
-        if let Some(attr) = subject.attrs.first() {
+        if let Some(attr) = subject.attrs.first()
+            && attr.ns == super::AttrNs::None
+            && !attr.name.bytes().any(|b| b.is_ascii_uppercase())
+        {
             return RuleKey::Attr(attr.name.clone());
         }
         RuleKey::Any

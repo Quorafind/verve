@@ -1175,6 +1175,7 @@ mod tests {
                 line_height: LineHeight::Normal,
                 white_space: ws,
                 word_break: WordBreak::Normal,
+                line_break: crate::inline::breaks::LineBreak::Auto,
                 overflow_wrap: OverflowWrap::Normal,
                 hyphens: Hyphens::Manual,
                 align,

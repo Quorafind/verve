@@ -643,7 +643,7 @@ impl Computed {
                 .markers
                 .entry(Arc::as_ptr(style))
                 .or_insert_with(|| {
-                    let marker = pass.walk.part_style_shared(&[], style, (None, None));
+                    let marker = pass.walk.part_style_shared(None, &[], style, (None, None));
                     (Arc::clone(style), marker)
                 })
                 .1

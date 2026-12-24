@@ -5,16 +5,20 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::css::calc::{length, math_text};
+use crate::css::calc::{Metrics, length, length_calc_with_metrics, math_text_with_metrics};
 use crate::css::cascade::Style;
 use crate::css::easing::Easing;
-use crate::css::interpolate::{Composite, composite_property, interpolate_property};
+use crate::css::interpolate::{
+    Composite, canonical_shadow, composite_property_ex, interpolate_property,
+    interpolate_property_ex, is_not_animatable,
+};
+use crate::css::logical::{WritingMode, maybe_logical, physical};
 use crate::css::media::Environment;
 use crate::css::sheet::{Declaration, declarations};
 use crate::css::shorthand::expansion;
-use crate::css::syntax::{matching_brace, matching_parenthesis, split_outside};
+use crate::css::syntax::{decimal, matching_brace, matching_parenthesis, split_outside};
 use crate::css::values::{
-    ROOT_FONT_SIZE, computed_length_value, initial_value, is_inherited, substitute,
+    ROOT_FONT_SIZE, computed_length_value, font_size_px, initial_value, is_inherited, substitute,
     unprefix_property,
 };
 
@@ -90,17 +94,29 @@ impl Keyframes {
         Keyframes { frames }
     }
 
-    /// The same keyframes with every `var()` in them read in the style of the element they run
-    /// on; a value that cannot be is left out, as an invalid declaration is.
-    pub(crate) fn in_context(self: &Arc<Self>, base: &Style, parent: Option<&Style>) -> Arc<Self> {
-        let varied = |d: &Declaration| d.value.contains("var(");
-        let keyword = |d: &Declaration| css_wide(&d.value).is_some();
-        let has_calc = |d: &Declaration| d.value.to_ascii_lowercase().contains("calc(");
+    /// The same keyframes with every `var()`, CSS-wide keyword, `calc()`, relative `font-size`,
+    /// and shadow `currentColor` resolved against the element's style, parent style, and root
+    /// font size; a value that cannot be resolved is dropped as an invalid declaration.
+    pub(crate) fn in_context(
+        self: &Arc<Self>,
+        base: &Style,
+        parent: Option<&Style>,
+        root_font: f32,
+    ) -> Arc<Self> {
+        let needs_resolve = |d: &Declaration| {
+            d.value.contains("var(")
+                || css_wide(&d.value).is_some()
+                || d.value.to_ascii_lowercase().contains("calc(")
+                || crate::css::calc_size::has_calc_size(&d.value)
+                || maybe_logical(&d.name)
+                || d.name == "font-size"
+                || matches!(d.name.as_str(), "text-shadow" | "box-shadow")
+        };
         if !self
             .frames
             .iter()
             .flat_map(|f| &f.declarations)
-            .any(|d| varied(d) || keyword(d) || has_calc(d))
+            .any(needs_resolve)
         {
             return self.clone();
         }
@@ -113,34 +129,92 @@ impl Keyframes {
             .get("font-size")
             .and_then(|s| length(s, ROOT_FONT_SIZE))
             .unwrap_or(ROOT_FONT_SIZE);
+        let parent_font = parent
+            .and_then(|p| p.get("font-size"))
+            .and_then(|s| length(s, ROOT_FONT_SIZE))
+            .unwrap_or(ROOT_FONT_SIZE);
+        let current_color = base.get("color").map_or("rgb(0, 0, 0)", String::as_str);
+        let rtl = base
+            .get("direction")
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
+        let wm = base
+            .get("writing-mode")
+            .map_or(WritingMode::HorizontalTb, |w| WritingMode::parse(w));
+        let metrics = Metrics::from_fonts(font_size, root_font);
+        let env = Environment::default();
         let mut frames = self.frames.clone();
         for frame in &mut frames {
-            for declaration in &mut frame.declarations {
-                if varied(declaration) {
+            let mut mapped_decls: Vec<Declaration> = Vec::with_capacity(frame.declarations.len());
+            for mut declaration in frame.declarations.drain(..) {
+                if declaration.value.contains("var(") {
                     declaration.value =
                         substitute(&declaration.value, &custom, 0).unwrap_or_default();
                 }
-                if !declaration.value.is_empty()
-                    && declaration.value.to_ascii_lowercase().contains("calc(")
-                {
-                    declaration.value = fold_keyframe_calcs(&declaration.value, font_size);
+                if declaration.value.is_empty() {
+                    continue;
                 }
-                // `initial`, `inherit` and `unset` are the values they stand for on this
-                // element: the initial value, or the parent's.
-                if let Some(word) = css_wide(&declaration.value) {
-                    let name = declaration.name.as_str();
-                    let inherit = word == "inherit" || (word == "unset" && is_inherited(name));
-                    let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(name));
-                    let resolved = from_parent
-                        .map(String::as_str)
-                        .or_else(|| initial_value(name, None));
-                    // A keyword no value stands for here is kept, and moves as a word does.
-                    if let Some(resolved) = resolved {
-                        declaration.value = resolved.to_owned();
+                // Map logical properties (`block-size`, `inline-size`, `min/max-*`, etc.) to their
+                // physical equivalents under the element's `direction` and `writing-mode`.
+                let expanded: Vec<(String, String)> = if maybe_logical(&declaration.name)
+                    && let Some(pairs) = physical(&declaration.name, &declaration.value, rtl, wm)
+                {
+                    pairs
+                } else {
+                    vec![(declaration.name, declaration.value)]
+                };
+                for (name, mut value) in expanded {
+                    if crate::css::calc_size::has_calc_size(&value) {
+                        if let Some(computed) =
+                            crate::css::calc_size::compute(&name, &value, metrics, &env)
+                        {
+                            value = computed;
+                        }
+                    } else if value.to_ascii_lowercase().contains("calc(") {
+                        let calc_font = if name == "font-size" {
+                            parent_font
+                        } else {
+                            font_size
+                        };
+                        value = fold_keyframe_calcs(&value, calc_font, root_font);
+                    }
+                    // `initial`, `inherit` and `unset` are the values they stand for on this
+                    // element: the initial value, or the parent's.
+                    if let Some(word) = css_wide(&value) {
+                        let inherit = word == "inherit" || (word == "unset" && is_inherited(&name));
+                        let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(&name));
+                        let resolved = from_parent
+                            .map(String::as_str)
+                            .or_else(|| initial_value(&name, None));
+                        if let Some(resolved) = resolved {
+                            value = resolved.to_owned();
+                        }
+                    }
+                    if name == "font-size" && !value.is_empty() {
+                        if let Some(px) = resolve_keyframe_font_size(&value, parent_font, root_font)
+                        {
+                            value = format!("{}px", decimal(px));
+                        }
+                    } else if matches!(name.as_str(), "text-shadow" | "box-shadow")
+                        && !value.is_empty()
+                    {
+                        let len_resolved =
+                            computed_length_value(&name, &value, font_size, || root_font);
+                        if let Some(canon) =
+                            canonical_shadow(&len_resolved, current_color, name == "box-shadow")
+                        {
+                            value = canon;
+                        }
+                    }
+                    if !value.is_empty() {
+                        mapped_decls.push(Declaration {
+                            name,
+                            value,
+                            important: false,
+                        });
                     }
                 }
             }
-            frame.declarations.retain(|d| !d.value.is_empty());
+            frame.declarations = mapped_decls;
         }
         Arc::new(Keyframes { frames })
     }
@@ -180,10 +254,20 @@ impl Keyframes {
             .get("font-size")
             .and_then(|s| length(s, ROOT_FONT_SIZE))
             .unwrap_or(ROOT_FONT_SIZE);
+        let allow_keywords = base
+            .get("interpolate-size")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("allow-keywords"));
         let mut out = Style::new();
         for property in properties {
+            let current_color = base.get("color").map_or("rgb(0, 0, 0)", String::as_str);
             let under_resolved = value_of(base, property).map(|raw| {
-                computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE).into_owned()
+                let len =
+                    computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE).into_owned();
+                if matches!(property, "text-shadow" | "box-shadow") {
+                    canonical_shadow(&len, current_color, property == "box-shadow").unwrap_or(len)
+                } else {
+                    len
+                }
             });
             let mut stops: Vec<(f32, Cow<'_, str>, &Easing)> = self
                 .frames
@@ -199,7 +283,13 @@ impl Keyframes {
                     let value = if comp != Composite::Replace
                         && let Some(under) = under_resolved.as_deref()
                     {
-                        Cow::Owned(composite_property(property, under, &resolved, comp))
+                        Cow::Owned(composite_property_ex(
+                            property,
+                            under,
+                            &resolved,
+                            comp,
+                            allow_keywords,
+                        ))
                     } else {
                         resolved
                     };
@@ -221,7 +311,10 @@ impl Keyframes {
                 .starts_with("--")
                 .then(|| registered.get(property).map(String::as_str))
                 .flatten();
-            out.insert(property.to_owned(), sample(property, syntax, &stop_refs, t));
+            out.insert(
+                property.to_owned(),
+                sample(property, syntax, &stop_refs, t, allow_keywords),
+            );
         }
         out
     }
@@ -248,10 +341,30 @@ impl Keyframes {
     }
 }
 
+/// Resolves a keyframe `font-size` value (keywords, `%`, `em`, `rem`, absolute lengths, `calc`)
+/// against `parent_font` and `root_font`.
+fn resolve_keyframe_font_size(value: &str, parent_font: f32, root_font: f32) -> Option<f32> {
+    let trimmed = value.trim();
+    if let Some(px) = font_size_px(trimmed, parent_font) {
+        return Some(px);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains('(') || lower.ends_with("rem") || lower.ends_with("px") {
+        let amount = length_calc_with_metrics(
+            trimmed,
+            Metrics::from_fonts(parent_font, root_font),
+            &Environment::default(),
+        )?;
+        return Some(amount.px + amount.percent / 100. * parent_font);
+    }
+    None
+}
+
 /// Folds static `calc(...)` sub-expressions (e.g. `translateY(calc(64px * -1))` ->
 /// `translateY(-64px)`) so keyframe interpolation sees simplified length/percentage values.
-fn fold_keyframe_calcs(value: &str, font_size: f32) -> String {
+fn fold_keyframe_calcs(value: &str, font_size: f32, root_font: f32) -> String {
     let env = Environment::default();
+    let metrics = Metrics::from_fonts(font_size, root_font);
     let lower = value.to_ascii_lowercase();
     let mut out = String::with_capacity(value.len());
     let mut at = 0;
@@ -265,7 +378,7 @@ fn fold_keyframe_calcs(value: &str, font_size: f32) -> String {
         };
         let expr = &value[start..=close];
         if !has_viewport_unit(&expr[5..expr.len() - 1])
-            && let Some(folded) = math_text(expr, font_size, ROOT_FONT_SIZE, &env)
+            && let Some(folded) = math_text_with_metrics(expr, metrics, &env)
         {
             out.push_str(&folded);
         } else {
@@ -316,7 +429,7 @@ pub(super) fn value_of<'a>(style: &'a Style, property: &str) -> Option<&'a str> 
     }
     if matches!(
         property,
-        "outline-width" | "gap" | "row-gap" | "column-gap" | "letter-spacing" | "word-spacing"
+        "outline-width" | "gap" | "row-gap" | "column-gap" | "word-spacing"
     ) && (raw.is_none() || raw.is_some_and(|v| v.eq_ignore_ascii_case("normal")))
     {
         return Some("0px");
@@ -334,7 +447,10 @@ fn animatable(declarations: Vec<Declaration>) -> Vec<Declaration> {
         if canonical != declaration.name {
             declaration.name = canonical.to_owned();
         }
-        if declaration.name.starts_with("animation") || declaration.name.starts_with("transition") {
+        if declaration.name.starts_with("animation")
+            || declaration.name.starts_with("transition")
+            || is_not_animatable(&declaration.name)
+        {
             continue;
         }
         if declaration.name == "font"
@@ -433,7 +549,13 @@ fn interpolate_angle(from: &str, to: &str, t: f32) -> Option<String> {
     }
 }
 
-fn sample(property: &str, syntax: Option<&str>, stops: &[(f32, &str, &Easing)], t: f32) -> String {
+fn sample(
+    property: &str,
+    syntax: Option<&str>,
+    stops: &[(f32, &str, &Easing)],
+    t: f32,
+    allow_keywords: bool,
+) -> String {
     if stops.is_empty() {
         return String::new();
     }
@@ -465,5 +587,5 @@ fn sample(property: &str, syntax: Option<&str>, stops: &[(f32, &str, &Easing)], 
         }
         return if along < 0.5 { from } else { to }.to_owned();
     }
-    interpolate_property(property, from, to, along)
+    interpolate_property_ex(property, from, to, along, allow_keywords)
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use verve_dom::css::{Style, color_with};
 use verve_dom::{NodeId, Snapshot};
 
-use super::breaks::{Hyphens, OverflowWrap, WordBreak};
+use super::breaks::{Hyphens, LineBreak, OverflowWrap, WordBreak};
 use super::space::{Transform, WhiteSpace};
 use crate::cache::{LayoutCache, is_cacheable_text};
 use crate::display_list::{Border, DecorationKind, Rgba};
@@ -141,6 +141,7 @@ pub(crate) struct TextStyle {
     pub line_height: LineHeight,
     pub white_space: WhiteSpace,
     pub word_break: WordBreak,
+    pub line_break: LineBreak,
     pub overflow_wrap: OverflowWrap,
     pub hyphens: Hyphens,
     pub align: TextAlign,
@@ -492,6 +493,7 @@ fn from_reader(
         line_height: line_height(reader),
         white_space,
         word_break: WordBreak::parse(word_break),
+        line_break: LineBreak::parse(reader.text_or("line-break", "auto")),
         overflow_wrap,
         hyphens: Hyphens::parse(
             reader

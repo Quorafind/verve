@@ -233,27 +233,61 @@ const ATTRIBUTE_METHODS: &[Method] = &[
     // attribute, as an HTML document keeps it.
     ("getAttributeNS", 2, |this, args, cx| {
         let id = node_of(this)?;
+        let ns = arg(args, 0);
+        let ns_str = if ns.is_null_or_undefined() {
+            String::new()
+        } else {
+            text_of(&ns, cx)?
+        };
         let name = arg_text(args, 1, cx)?;
         let found = read_dom(cx, |dom| {
-            dom.get_attr(id, &name).or_else(|| {
-                dom.attributes(id)
-                    .into_iter()
-                    .find(|(k, _)| k.rsplit(':').next() == Some(name.as_str()))
-                    .map(|(_, v)| v)
-            })
+            dom.get_attr_ns(id, &ns_str, &name)
+                .or_else(|| dom.get_attr(id, &name))
+                .or_else(|| {
+                    dom.attributes(id)
+                        .into_iter()
+                        .find(|(k, _)| k.rsplit(':').next() == Some(name.as_str()))
+                        .map(|(_, v)| v)
+                })
         });
         Ok(found.map_or(JsValue::null(), |v| js_text(&v)))
     }),
     ("setAttributeNS", 3, |this, args, cx| {
         let id = node_of(this)?;
-        let name = arg_text(args, 1, cx)?;
+        let ns = arg(args, 0);
+        let ns_str = if ns.is_null_or_undefined() {
+            String::new()
+        } else {
+            text_of(&ns, cx)?
+        };
+        let qname = arg_text(args, 1, cx)?;
         let value = arg_text(args, 2, cx)?;
-        with_dom(cx, |dom| dom.set_attr(id, &name, &value));
+        if ns_str.is_empty() {
+            if qname.bytes().any(|b| b.is_ascii_uppercase()) {
+                with_dom(cx, |dom| dom.set_attr_ns(id, "", &qname, &value));
+            } else {
+                with_dom(cx, |dom| dom.set_attr(id, &qname, &value));
+            }
+        } else {
+            let local = qname.rsplit(':').next().unwrap_or(&qname);
+            with_dom(cx, |dom| dom.set_attr_ns(id, &ns_str, local, &value));
+        }
         Ok(JsValue::undefined())
     }),
     ("removeAttributeNS", 2, |this, args, cx| {
         let id = node_of(this)?;
+        let ns = arg(args, 0);
+        let ns_str = if ns.is_null_or_undefined() {
+            String::new()
+        } else {
+            text_of(&ns, cx)?
+        };
         let name = arg_text(args, 1, cx)?;
+        if !ns_str.is_empty() {
+            with_dom(cx, |dom| dom.remove_attr_ns(id, &ns_str, &name));
+            return Ok(JsValue::undefined());
+        }
+        with_dom(cx, |dom| dom.remove_attr_ns(id, "", &name));
         let qualified = read_dom(cx, |dom| {
             dom.attributes(id)
                 .into_iter()
@@ -266,9 +300,16 @@ const ATTRIBUTE_METHODS: &[Method] = &[
     }),
     ("hasAttributeNS", 2, |this, args, cx| {
         let id = node_of(this)?;
+        let ns = arg(args, 0);
+        let ns_str = if ns.is_null_or_undefined() {
+            String::new()
+        } else {
+            text_of(&ns, cx)?
+        };
         let name = arg_text(args, 1, cx)?;
         Ok(read_dom(cx, |dom| {
-            dom.get_attr(id, &name).is_some()
+            dom.get_attr_ns(id, &ns_str, &name).is_some()
+                || dom.get_attr(id, &name).is_some()
                 || dom
                     .attributes(id)
                     .iter()

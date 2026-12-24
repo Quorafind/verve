@@ -9,6 +9,7 @@ use super::{Direction, Fill, Timing};
 use crate::css::calc::{length, milliseconds};
 use crate::css::cascade::Style;
 use crate::css::easing::Easing;
+use crate::css::interpolate::canonical_shadow;
 use crate::css::shorthand::longhands;
 use crate::css::syntax::split_outside;
 use crate::css::values::{ROOT_FONT_SIZE, computed_length_value};
@@ -26,9 +27,29 @@ pub(super) fn resolved_transition_value<'a>(
         .get("font-size")
         .and_then(|v| length(v, ROOT_FONT_SIZE))
         .unwrap_or(ROOT_FONT_SIZE);
-    Some(computed_length_value(property, raw, font_size, || {
-        root_font
-    }))
+    let resolved = computed_length_value(property, raw, font_size, || root_font);
+    if matches!(property, "text-shadow" | "box-shadow") {
+        let current_color = style.get("color").map_or("rgb(0, 0, 0)", String::as_str);
+        if let Some(canon) = canonical_shadow(&resolved, current_color, property == "box-shadow") {
+            return Some(Cow::Owned(canon));
+        }
+    }
+    Some(resolved)
+}
+
+pub(super) fn needs_starting_style(previous: Option<&Style>, base: &Style) -> bool {
+    let now_visible = base
+        .get("display")
+        .is_none_or(|d| !d.trim().eq_ignore_ascii_case("none"));
+    if !now_visible {
+        return false;
+    }
+    match previous {
+        None => true,
+        Some(prev) => prev
+            .get("display")
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("none")),
+    }
 }
 
 /// Fast ASCII check for font-relative length suffixes (`em`, `ex`, `ch`, `lh`, `cap`, `ic`)
@@ -181,11 +202,29 @@ pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing, bool)> {
         let allow_discrete =
             at(&behaviors, index).is_some_and(|b| b.trim().eq_ignore_ascii_case("allow-discrete"));
         let canonical = crate::css::unprefix_property(property);
-        out.extend(
-            longhands(canonical)
-                .into_iter()
-                .map(|name| (name, timing.clone(), allow_discrete)),
-        );
+        let rtl = style
+            .get("direction")
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
+        let wm = style
+            .get("writing-mode")
+            .map_or(crate::css::logical::WritingMode::HorizontalTb, |w| {
+                crate::css::logical::WritingMode::parse(w)
+            });
+        if crate::css::logical::maybe_logical(canonical)
+            && let Some(pairs) = crate::css::logical::physical(canonical, "0", rtl, wm)
+        {
+            out.extend(
+                pairs
+                    .into_iter()
+                    .map(|(name, _)| (name, timing.clone(), allow_discrete)),
+            );
+        } else {
+            out.extend(
+                longhands(canonical)
+                    .into_iter()
+                    .map(|name| (name, timing.clone(), allow_discrete)),
+            );
+        }
     }
     out
 }

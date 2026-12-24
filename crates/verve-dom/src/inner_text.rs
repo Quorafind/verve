@@ -428,32 +428,11 @@ fn turkic(dom: &Dom, node: NodeId) -> bool {
 
 /// `text` with its case changed as `text-transform: how` says.
 fn transform(text: &str, how: &str, turkic: bool) -> String {
-    match how {
-        "uppercase" if turkic => text.replace('i', "\u{130}").to_uppercase(),
-        "uppercase" => text.to_uppercase(),
-        "lowercase" if turkic => text
-            .replace('I', "\u{131}")
-            .replace('\u{130}', "i")
-            .to_lowercase(),
-        "lowercase" => text.to_lowercase(),
-        "capitalize" => capitalize(text),
-        _ => text.to_owned(),
-    }
-}
-
-fn capitalize(text: &str) -> String {
-    let mut start = true;
-    text.chars()
-        .map(|c| {
-            let up = start && c.is_alphabetic();
-            start = !c.is_alphanumeric();
-            if up {
-                c.to_uppercase().collect::<String>()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+    let single = {
+        let mut it = text.chars();
+        it.next().is_some() && it.next().is_none()
+    };
+    crate::css::apply_text_transform(text, how, turkic, single)
 }
 
 /// A space that follows another, with nothing but inline element edges between, is dropped:

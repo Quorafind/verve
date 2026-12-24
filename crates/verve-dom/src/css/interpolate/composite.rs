@@ -52,11 +52,23 @@ impl Composite {
 }
 
 /// Combines `value` on top of `underlying` for `property` according to `op`.
+#[allow(dead_code)]
 pub(crate) fn composite_property(
     property: &str,
     underlying: &str,
     value: &str,
     op: Composite,
+) -> String {
+    composite_property_ex(property, underlying, value, op, false)
+}
+
+/// Like [`composite_property`], with CSS Values 5 `interpolate-size: allow-keywords` context.
+pub(crate) fn composite_property_ex(
+    property: &str,
+    underlying: &str,
+    value: &str,
+    op: Composite,
+    allow_keywords: bool,
 ) -> String {
     if op == Composite::Replace {
         return value.to_owned();
@@ -64,6 +76,9 @@ pub(crate) fn composite_property(
     let (under, val) = (underlying.trim(), value.trim());
     if under.is_empty() || val.is_empty() {
         return val.to_owned();
+    }
+    if let Some(cs) = super::super::calc_size::composite(property, under, val, op, allow_keywords) {
+        return cs;
     }
     match property {
         "transform" => composite_transform(under, val, op),
@@ -77,7 +92,10 @@ pub(crate) fn composite_property(
         "font-style" => composite_font_style(under, val),
         "font-size-adjust" => composite_font_size_adjust(under, val),
         "font-stretch" | "font-width" => composite_font_stretch(under, val),
-        "grid-template-columns" | "grid-template-rows" => composite_space_list(under, val),
+        "font-palette" => None,
+        "grid-template-columns" | "grid-template-rows" => {
+            super::grid::composite_grid_template(under, val)
+        }
         _ => composite_generic(under, val),
     }
     .unwrap_or_else(|| val.to_owned())
