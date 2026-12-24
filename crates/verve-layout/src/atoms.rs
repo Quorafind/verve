@@ -216,13 +216,13 @@ impl BoxTree {
             let _ = self.taffy.compute_layout_with_measure(
                 container_taffy,
                 space,
-                |known, available, _, context, _| {
+                |known, available, _, context, _, bands| {
                     context.map_or(Size::ZERO, |ifc| {
                         let fit = fits
                             .get(&(ifc.box_index as usize))
                             .copied()
                             .unwrap_or(RoomFit::ShrinkBoth);
-                        ifc.measure(known, available, fit, measurer)
+                        ifc.measure_with_floats(known, available, fit, bands, measurer)
                     })
                 },
             );
@@ -286,13 +286,13 @@ impl BoxTree {
         let _ = self.taffy.compute_layout_with_measure(
             self.root,
             space,
-            |known, available, _, context, _| {
+            |known, available, _, context, _, bands| {
                 context.map_or(Size::ZERO, |ifc| {
                     let fit = fits
                         .get(ifc.box_index as usize)
                         .copied()
                         .unwrap_or(RoomFit::ShrinkBoth);
-                    ifc.measure(known, available, fit, measurer)
+                    ifc.measure_with_floats(known, available, fit, bands, measurer)
                 })
             },
         );
@@ -335,9 +335,9 @@ impl BoxTree {
             let _ = self.taffy.compute_layout_with_measure(
                 node,
                 space,
-                |known, available, _, context, _| {
+                |known, available, _, context, _, bands| {
                     context.map_or(Size::ZERO, |ifc| {
-                        ifc.measure(known, available, solo_fit, measurer)
+                        ifc.measure_with_floats(known, available, solo_fit, bands, measurer)
                     })
                 },
             );
@@ -347,13 +347,13 @@ impl BoxTree {
         let _ = self.taffy.compute_layout_with_measure(
             node,
             space,
-            |known, available, _, context, _| {
+            |known, available, _, context, _, bands| {
                 context.map_or(Size::ZERO, |ifc| {
                     let fit = fits
                         .get(&(ifc.box_index as usize))
                         .copied()
                         .unwrap_or(RoomFit::ShrinkBoth);
-                    ifc.measure(known, available, fit, measurer)
+                    ifc.measure_with_floats(known, available, fit, bands, measurer)
                 })
             },
         );
@@ -880,7 +880,16 @@ impl BoxTree {
             let index = self.holders[hi];
             let width = self.content_width(index);
             let node = self.boxes[index].taffy;
-            if let Some(current) = &self.inline[index]
+            let bands_owned: Box<[taffy::FloatBand]> = {
+                let bands = self.taffy.leaf_float_bands(node);
+                if bands.is_empty() {
+                    Box::default()
+                } else {
+                    bands.into()
+                }
+            };
+            if bands_owned.is_empty()
+                && let Some(current) = &self.inline[index]
                 && self
                     .taffy
                     .get_node_context(node)
@@ -891,7 +900,7 @@ impl BoxTree {
             let Some(ifc) = self.taffy.get_node_context_mut(node) else {
                 continue;
             };
-            let layout = ifc.layout(width, measurer);
+            let layout = ifc.layout_with_floats(width, &bands_owned, measurer);
             ifc.compact_after_layout();
             if !self.atoms.is_empty() {
                 for line in &layout.lines {

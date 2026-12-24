@@ -986,8 +986,13 @@ impl Painter<'_> {
         };
         let [top, right, _, left] = self.laid.border[index];
         let [pad_top, pad_right, _, pad_left] = self.laid.padding[index];
-        let from = rect.x + left + pad_left;
-        let to = rect.x + rect.width - right - pad_right;
+        let first_line = self.tree.inline[index]
+            .as_ref()
+            .and_then(|layout| layout.lines.first());
+        let from = rect.x + left + pad_left + first_line.map_or(0., |l| l.rect.x);
+        let to = first_line.map_or(rect.x + rect.width - right - pad_right, |l| {
+            rect.x + left + pad_left + l.rect.x + l.rect.width
+        });
         let baseline = self
             .first_baseline(index)
             .unwrap_or(rect.y + top + pad_top + marker.baseline);

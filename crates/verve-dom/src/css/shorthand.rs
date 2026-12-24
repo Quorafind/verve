@@ -26,6 +26,7 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "mask" => mask,
         "gap" | "grid-gap" => gap,
         "grid-template" => grid_template,
+        "grid" => grid,
         "flex" => flex,
         "flex-flow" => flex_flow,
         "overflow" => overflow,
@@ -35,6 +36,7 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "animation" => animation,
         "container" => container,
         "columns" => columns,
+        "text-wrap" => text_wrap,
         _ => return None,
     })
 }
@@ -105,6 +107,30 @@ fn sides(style: &mut Style, key: &str, value: &str) {
         note_var(style, name, varied);
         style.insert(name.to_owned(), v);
     }
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn text_wrap(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    note_var(style, "text-wrap-mode", varied);
+    note_var(style, "text-wrap-style", varied);
+    let mut mode = "wrap";
+    let mut wrap_style = "auto";
+    if !varied {
+        for tok in words(value) {
+            match tok.to_ascii_lowercase().as_str() {
+                "wrap" => mode = "wrap",
+                "nowrap" => mode = "nowrap",
+                "auto" => wrap_style = "auto",
+                "balance" => wrap_style = "balance",
+                "pretty" => wrap_style = "pretty",
+                "stable" => wrap_style = "stable",
+                _ => {}
+            }
+        }
+    }
+    style.insert("text-wrap-mode".into(), mode.into());
+    style.insert("text-wrap-style".into(), wrap_style.into());
     style.insert(key.to_owned(), value.to_owned());
 }
 
@@ -672,6 +698,97 @@ fn grid_template(style: &mut Style, key: &str, value: &str) {
             cols_part.to_owned()
         },
     );
+}
+
+/// CSS Grid 1 §7.5 `grid` shorthand: expands `<'grid-template'>`,
+/// `<'grid-template-rows'> / [ auto-flow && dense? ] <'grid-auto-columns'>?`, and
+/// `[ auto-flow && dense? ] <'grid-auto-rows'>? / <'grid-template-columns'>`.
+fn grid(style: &mut Style, key: &str, value: &str) {
+    const LONGHANDS: [&str; 6] = [
+        "grid-template-rows",
+        "grid-template-columns",
+        "grid-template-areas",
+        "grid-auto-rows",
+        "grid-auto-columns",
+        "grid-auto-flow",
+    ];
+    let varied = value.contains("var(");
+    for longhand in LONGHANDS {
+        note_var(style, longhand, varied);
+    }
+    if varied || value.trim().eq_ignore_ascii_case("none") {
+        style.insert("grid-template-rows".into(), "none".into());
+        style.insert("grid-template-columns".into(), "none".into());
+        style.insert("grid-template-areas".into(), "none".into());
+        style.insert("grid-auto-rows".into(), "auto".into());
+        style.insert("grid-auto-columns".into(), "auto".into());
+        style.insert("grid-auto-flow".into(), "row".into());
+        style.insert(key.to_owned(), value.to_owned());
+        return;
+    }
+    let parts = split_outside(value, '/');
+    let has_auto_flow = |s: &str| words(s).iter().any(|w| w.eq_ignore_ascii_case("auto-flow"));
+    let extract_auto = |s: &str| -> (bool, String) {
+        let mut dense = false;
+        let mut tracks = Vec::new();
+        for tok in words(s) {
+            if tok.eq_ignore_ascii_case("auto-flow") {
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("dense") {
+                dense = true;
+            } else {
+                tracks.push(tok);
+            }
+        }
+        let track_str = if tracks.is_empty() {
+            "auto".to_owned()
+        } else {
+            tracks.join(" ")
+        };
+        (dense, track_str)
+    };
+    if parts.len() == 2 && has_auto_flow(&parts[0]) {
+        let (dense, auto_rows) = extract_auto(&parts[0]);
+        let cols = parts[1].trim();
+        style.insert("grid-template-rows".into(), "none".into());
+        style.insert(
+            "grid-template-columns".into(),
+            if cols.is_empty() { "none" } else { cols }.to_owned(),
+        );
+        style.insert("grid-template-areas".into(), "none".into());
+        style.insert("grid-auto-rows".into(), auto_rows);
+        style.insert("grid-auto-columns".into(), "auto".into());
+        style.insert(
+            "grid-auto-flow".into(),
+            if dense { "row dense" } else { "row" }.into(),
+        );
+        style.insert(key.to_owned(), value.to_owned());
+        return;
+    }
+    if parts.len() == 2 && has_auto_flow(&parts[1]) {
+        let rows = parts[0].trim();
+        let (dense, auto_cols) = extract_auto(&parts[1]);
+        style.insert(
+            "grid-template-rows".into(),
+            if rows.is_empty() { "none" } else { rows }.to_owned(),
+        );
+        style.insert("grid-template-columns".into(), "none".into());
+        style.insert("grid-template-areas".into(), "none".into());
+        style.insert("grid-auto-rows".into(), "auto".into());
+        style.insert("grid-auto-columns".into(), auto_cols);
+        style.insert(
+            "grid-auto-flow".into(),
+            if dense { "column dense" } else { "column" }.into(),
+        );
+        style.insert(key.to_owned(), value.to_owned());
+        return;
+    }
+    grid_template(style, "grid-template", value);
+    style.insert("grid-auto-rows".into(), "auto".into());
+    style.insert("grid-auto-columns".into(), "auto".into());
+    style.insert("grid-auto-flow".into(), "row".into());
+    style.insert(key.to_owned(), value.to_owned());
 }
 
 fn flex(style: &mut Style, key: &str, value: &str) {

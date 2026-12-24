@@ -106,6 +106,8 @@ pub(crate) struct Collector<'a> {
     stack: Vec<u32>,
     /// Unconsumed `::first-letter` text style for this block container, if any.
     first_letter: Option<Arc<TextStyle>>,
+    /// Block-level `::first-line` pseudo-element style, if declared.
+    first_line: Option<Arc<TextStyle>>,
 }
 
 impl<'a> Collector<'a> {
@@ -117,17 +119,20 @@ impl<'a> Collector<'a> {
         cache: &mut LayoutCache,
     ) -> Self {
         let root = style::read_cached(env, owner, cache);
-        let first_letter = env
-            .snapshot
-            .pseudo
-            .get(&(owner, PseudoElement::FirstLetter))
-            .map(|pseudo| {
-                let mut merged = env.snapshot.node_style(owner).cloned().unwrap_or_default();
-                for (k, v) in pseudo.style.iter() {
-                    merged.insert(k.clone(), v.clone());
-                }
-                Arc::new(style::read_generated(env, owner, &merged))
-            });
+        let merge_pseudo = |pseudo_kind: PseudoElement| {
+            env.snapshot
+                .pseudo
+                .get(&(owner, pseudo_kind))
+                .map(|pseudo| {
+                    let mut merged = env.snapshot.node_style(owner).cloned().unwrap_or_default();
+                    for (k, v) in pseudo.style.iter() {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    Arc::new(style::read_generated(env, owner, &merged))
+                })
+        };
+        let first_letter = merge_pseudo(PseudoElement::FirstLetter);
+        let first_line = merge_pseudo(PseudoElement::FirstLine);
         Self {
             env,
             owner,
@@ -141,6 +146,7 @@ impl<'a> Collector<'a> {
             atoms: Vec::new(),
             stack: Vec::new(),
             first_letter,
+            first_line,
         }
     }
 
@@ -182,6 +188,7 @@ impl<'a> Collector<'a> {
             atoms: self.atoms,
             clips,
             webkit_box,
+            first_line: self.first_line,
         }
     }
 

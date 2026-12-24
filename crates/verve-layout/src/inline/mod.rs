@@ -10,6 +10,7 @@
 mod chunks;
 mod collect;
 mod finish;
+mod floats;
 mod ifc;
 mod lines;
 pub(crate) mod vertical;

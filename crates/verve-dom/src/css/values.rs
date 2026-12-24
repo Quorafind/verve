@@ -25,10 +25,14 @@ const INHERITED: &[&str] = &[
     "letter-spacing",
     "word-spacing",
     "text-align",
+    "text-align-last",
     "text-indent",
     "text-transform",
     "text-shadow",
     "text-rendering",
+    "text-wrap",
+    "text-wrap-mode",
+    "text-wrap-style",
     "white-space",
     "word-break",
     "word-wrap",
@@ -97,10 +101,14 @@ pub(crate) fn is_plain_inherited(property: &str) -> bool {
             | "letter-spacing"
             | "word-spacing"
             | "text-align"
+            | "text-align-last"
             | "text-indent"
             | "text-transform"
             | "text-shadow"
             | "text-rendering"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
             | "white-space"
             | "word-break"
             | "word-wrap"

@@ -124,6 +124,10 @@ pub(super) fn pair_of(value: &str) -> Option<(String, String)> {
 pub(super) fn is_pair(name: &str) -> bool {
     match name.split_once('-') {
         Some(("margin" | "padding" | "inset", rest)) => matches!(rest, "inline" | "block"),
+        Some(("scroll", rest)) => matches!(
+            rest,
+            "margin-inline" | "margin-block" | "padding-inline" | "padding-block"
+        ),
         Some(("border", rest)) => matches!(
             rest,
             "inline-width"
@@ -158,6 +162,36 @@ pub(super) fn physical(
         "min-block-size" => return one(if vert { "min-width" } else { "min-height" }),
         "max-inline-size" => return one(if vert { "max-height" } else { "max-width" }),
         "max-block-size" => return one(if vert { "max-width" } else { "max-height" }),
+        "overflow-inline" => return one(if vert { "overflow-y" } else { "overflow-x" }),
+        "overflow-block" => return one(if vert { "overflow-x" } else { "overflow-y" }),
+        "overscroll-behavior-inline" => {
+            return one(if vert {
+                "overscroll-behavior-y"
+            } else {
+                "overscroll-behavior-x"
+            });
+        }
+        "overscroll-behavior-block" => {
+            return one(if vert {
+                "overscroll-behavior-x"
+            } else {
+                "overscroll-behavior-y"
+            });
+        }
+        "contain-intrinsic-inline-size" => {
+            return one(if vert {
+                "contain-intrinsic-height"
+            } else {
+                "contain-intrinsic-width"
+            });
+        }
+        "contain-intrinsic-block-size" => {
+            return one(if vert {
+                "contain-intrinsic-width"
+            } else {
+                "contain-intrinsic-height"
+            });
+        }
         "border-start-start-radius"
         | "border-start-end-radius"
         | "border-end-start-radius"
@@ -174,6 +208,54 @@ pub(super) fn physical(
             return Some(vec![(format!("border-{v}-{h}-radius"), value.to_owned())]);
         }
         _ => {}
+    }
+    if let Some(rest) = name.strip_prefix("scroll-margin-") {
+        let (inline, edge) = axis(rest)?;
+        return Some(match edge {
+            Some(start) => vec![(
+                format!("scroll-margin-{}", side(inline, start, rtl, wm)),
+                value.to_owned(),
+            )],
+            None => {
+                let Some((first, second)) = pair(value) else {
+                    return Some(Vec::new());
+                };
+                vec![
+                    (
+                        format!("scroll-margin-{}", side(inline, true, rtl, wm)),
+                        first,
+                    ),
+                    (
+                        format!("scroll-margin-{}", side(inline, false, rtl, wm)),
+                        second,
+                    ),
+                ]
+            }
+        });
+    }
+    if let Some(rest) = name.strip_prefix("scroll-padding-") {
+        let (inline, edge) = axis(rest)?;
+        return Some(match edge {
+            Some(start) => vec![(
+                format!("scroll-padding-{}", side(inline, start, rtl, wm)),
+                value.to_owned(),
+            )],
+            None => {
+                let Some((first, second)) = pair(value) else {
+                    return Some(Vec::new());
+                };
+                vec![
+                    (
+                        format!("scroll-padding-{}", side(inline, true, rtl, wm)),
+                        first,
+                    ),
+                    (
+                        format!("scroll-padding-{}", side(inline, false, rtl, wm)),
+                        second,
+                    ),
+                ]
+            }
+        });
     }
     let (family, rest) = name.split_once('-')?;
     if family == "border" {

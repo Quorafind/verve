@@ -100,6 +100,9 @@ mod readme_doctest {
 #[cfg(feature = "block_layout")]
 #[doc(inline)]
 pub use crate::compute::compute_block_layout;
+#[cfg(feature = "float_layout")]
+#[doc(inline)]
+pub use crate::compute::{FloatBand, PlacedFloatedBox};
 #[cfg(feature = "flexbox")]
 #[doc(inline)]
 pub use crate::compute::compute_flexbox_layout;

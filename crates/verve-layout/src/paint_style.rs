@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use verve_dom::css::{Style, color_with, length_calc};
-use verve_dom::{Rect, Snapshot};
+use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::background::{Layer, read_layers};
 use crate::display_list::{Border, BorderLine, Fill, ImageKey, RasterSpec, Rgba, Shadow};
@@ -203,6 +203,27 @@ impl Paint {
         self.extras.as_deref().map_or(&Border::NONE, |e| &e.border)
     }
 
+    /// Mutable access to this box's border, allocating [`PaintExtras`] on demand.
+    pub(crate) fn border_mut(&mut self) -> &mut Border {
+        let extras = self.extras.get_or_insert_with(|| {
+            Box::new(PaintExtras {
+                border: Border::NONE,
+                layers: Vec::new(),
+                background_blend: Vec::new(),
+                radii: ZERO_RADII,
+                shadows: Vec::new(),
+                outline: None,
+                mask: None,
+                clip_path: None,
+                clip_shape: None,
+                filters: Vec::new(),
+                backdrop_filters: Vec::new(),
+                border_image: None,
+            })
+        });
+        &mut extras.border
+    }
+
     #[inline]
     pub(crate) fn layers(&self) -> &[Layer] {
         self.extras.as_deref().map_or(&[], |e| &e.layers)
@@ -305,7 +326,9 @@ impl Paint {
         let border_image = BorderImageSpec::read(snapshot, style, color, units);
         let outline = outline(&text, units, color);
         let mask = MaskStyle::read(snapshot, Some(style), color, units);
-        let has_border = border.is_visible() || border.widths.iter().any(|&w| w > 0.);
+        let has_border = border.is_visible()
+            || border.widths.iter().any(|&w| w > 0.)
+            || border.styles.contains(&BorderLine::Hidden);
         let has_extras = has_border
             || !layers.is_empty()
             || !background_blend.is_empty()
@@ -564,6 +587,19 @@ fn read_border<'a>(text: &impl Fn(&str) -> Option<&'a str>, units: &Units, color
             .unwrap_or(color);
     }
     border
+}
+
+/// Reads the four CSS border sides of an arbitrary DOM node (e.g. `<table>`, `<tr>`, `<col>`).
+pub(crate) fn read_node_border(snapshot: &Snapshot, node: NodeId, units: &Units) -> Border {
+    let Some(style) = snapshot.node_style(node) else {
+        return Border::NONE;
+    };
+    let color = style
+        .get("color")
+        .and_then(|v| color_with(v, [0., 0., 0., 1.]))
+        .unwrap_or([0., 0., 0., 1.]);
+    let text = |property: &str| style.get(property).map(String::as_str);
+    read_border(&text, units, color)
 }
 
 fn line_of(text: Option<&str>) -> BorderLine {

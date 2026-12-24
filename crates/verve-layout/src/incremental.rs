@@ -622,6 +622,9 @@ pub(crate) fn install_patch(
 ) -> (Vec<usize>, usize, bool) {
     let look_indices: Vec<usize> = patch.looks.iter().map(|(index, _)| *index).collect();
     for (index, props) in patch.looks {
+        let taffy = tree.boxes[index].taffy;
+        tree.taffy
+            .set_float_shape(taffy, props.shape_outside().cloned());
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
         tree.record_node_features(index);
@@ -648,6 +651,8 @@ pub(crate) fn install_patch(
                 style_changed = true;
             }
         }
+        tree.taffy
+            .set_float_shape(taffy, props.shape_outside().cloned());
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
         tree.record_node_features(index);
@@ -672,6 +677,8 @@ pub(crate) fn install_patch(
                 style_changed = true;
             }
         }
+        tree.taffy
+            .set_float_shape(taffy, props.shape_outside().cloned());
         install_one_reread(tree, measurer, index, parts, props, &mut dirty);
     }
     if style_changed {
@@ -1068,6 +1075,9 @@ pub(crate) fn install(
         props,
     } in rereads
     {
+        let taffy = tree.boxes[index].taffy;
+        tree.taffy
+            .set_float_shape(taffy, props.shape_outside().cloned());
         install_one_reread(tree, measurer, index, parts, props, &mut dirty);
     }
     dirty.len()

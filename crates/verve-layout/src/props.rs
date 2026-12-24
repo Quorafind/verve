@@ -24,6 +24,7 @@ use crate::paint_style::{Paint, border_side_width};
 use crate::props_anchor::read_anchor_spec;
 pub(crate) use crate::props_anchor::{AnchorSide, AnchorSpec, MultiCol};
 use crate::replaced::Replaced;
+use crate::shapes::ShapeOutside;
 use crate::transform::{BoxTransform, parse_box_transform};
 use crate::value::{Dim, DimVal, Units, length_percent, length_percent_calc, number, pixels};
 
@@ -245,6 +246,8 @@ pub(crate) struct BoxExtras {
     pub anchor: Option<Box<AnchorSpec>>,
     /// CSS Multi-column container parameters (`column-count` / `column-width` / `column-gap`).
     pub multicol: Option<MultiCol>,
+    /// CSS Shapes Level 1 (`shape-outside` + `shape-margin`) for floated boxes.
+    pub shape_outside: Option<ShapeOutside>,
 }
 
 impl BoxExtras {
@@ -257,6 +260,7 @@ impl BoxExtras {
             picture,
             anchor,
             multicol,
+            shape_outside,
         } = self;
         transform.is_none()
             && *sticky == [None; 4]
@@ -265,6 +269,7 @@ impl BoxExtras {
             && picture.is_none()
             && anchor.is_none()
             && multicol.is_none()
+            && shape_outside.is_none()
     }
 
     fn same_but_looks(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -280,6 +285,8 @@ impl BoxExtras {
         let anchor_b = b.and_then(|e| e.anchor.as_ref());
         let multicol_a = a.and_then(|e| e.multicol);
         let multicol_b = b.and_then(|e| e.multicol);
+        let shape_a = a.and_then(|e| e.shape_outside.as_ref());
+        let shape_b = b.and_then(|e| e.shape_outside.as_ref());
         // Destructure to keep every `BoxExtras` field explicitly accounted for (`transform` is
         // applied in `place()` / `paint()` and never changes Taffy layout geometry).
         if let Some(BoxExtras {
@@ -290,6 +297,7 @@ impl BoxExtras {
             picture: _,
             anchor: _,
             multicol: _,
+            shape_outside: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -298,6 +306,7 @@ impl BoxExtras {
             && same_picture_layout(picture_a, picture_b)
             && anchor_a == anchor_b
             && multicol_a == multicol_b
+            && shape_a == shape_b
     }
 
     fn same_structure(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -311,6 +320,8 @@ impl BoxExtras {
         let anchor_b = b.and_then(|e| e.anchor.as_ref());
         let multicol_a = a.and_then(|e| e.multicol);
         let multicol_b = b.and_then(|e| e.multicol);
+        let shape_a = a.and_then(|e| e.shape_outside.as_ref());
+        let shape_b = b.and_then(|e| e.shape_outside.as_ref());
         // Destructure to keep every `BoxExtras` field explicitly accounted for.
         if let Some(BoxExtras {
             transform: _,
@@ -320,6 +331,7 @@ impl BoxExtras {
             picture: _,
             anchor: _,
             multicol: _,
+            shape_outside: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -327,6 +339,7 @@ impl BoxExtras {
             && same_picture_layout(picture_a, picture_b)
             && anchor_a == anchor_b
             && multicol_a == multicol_b
+            && shape_a == shape_b
     }
 }
 
@@ -367,6 +380,8 @@ pub(crate) struct BoxProps {
     /// A box that absolute and fixed descendants are placed in, besides the positioned ones: it
     /// has a transform, a filter, a perspective or contains layout or paint.
     pub contains_fixed: bool,
+    /// `contain: layout | paint | content | strict`: establishes an independent BFC.
+    pub contains_bfc: bool,
     /// A form control that shows what it shows by itself: what scrolls in it is its own text, not
     /// the intrinsic size layout measures it with.
     pub draws_itself: bool,
@@ -479,6 +494,7 @@ impl BoxProps {
             },
             isolated: false,
             contains_fixed: false,
+            contains_bfc: false,
             draws_itself: false,
             padding_percent: [None; 2],
             intrinsic_width: None,
@@ -544,6 +560,13 @@ impl BoxProps {
     #[inline]
     pub(crate) fn multicol(&self) -> Option<MultiCol> {
         self.extras.as_deref().and_then(|e| e.multicol)
+    }
+
+    #[inline]
+    pub(crate) fn shape_outside(&self) -> Option<&ShapeOutside> {
+        self.extras
+            .as_deref()
+            .and_then(|e| e.shape_outside.as_ref())
     }
 
     /// Whether the box starts a stacking context of its own.
@@ -629,6 +652,7 @@ impl BoxProps {
             input: _,
             isolated: _,
             contains_fixed,
+            contains_bfc,
             draws_itself,
             padding_percent,
             intrinsic_width,
@@ -655,6 +679,7 @@ impl BoxProps {
                 .or(taffy_style)
                 .is_some_and(|style| Some(style) == other.style.as_deref())
             && (allow_contains_fixed_flip || *contains_fixed == other.contains_fixed)
+            && *contains_bfc == other.contains_bfc
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
@@ -685,6 +710,7 @@ impl BoxProps {
             input: _,
             isolated,
             contains_fixed,
+            contains_bfc,
             draws_itself,
             padding_percent,
             intrinsic_width: _,
@@ -705,6 +731,7 @@ impl BoxProps {
             && *overflow == other.overflow
             && *isolated == other.isolated
             && *contains_fixed == other.contains_fixed
+            && *contains_bfc == other.contains_bfc
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
@@ -965,7 +992,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let transform = transform_of(&reader);
     reader.unsupported += u32::from(transform.as_ref().is_some_and(|t| t.lossy));
     let paint = Paint::read(snapshot, reader.style, &reader.units, reader.color);
-    let (isolated, contains_fixed) =
+    let (isolated, contains_fixed, contains_bfc) =
         containment(&reader, transform.is_some(), paint.has_clip_or_mask());
     let grid_areas = if matches!(display, Display::Grid | Display::InlineGrid) {
         grid::areas(reader.text_or("grid-template-areas", "none"))
@@ -976,6 +1003,15 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let sticky = sticky_insets(&reader, position);
     let calcs =
         (!reader.calcs.is_empty()).then(|| std::mem::take(&mut reader.calcs).into_boxed_slice());
+    let shape_outside = if float {
+        ShapeOutside::parse(
+            reader.text("shape-outside"),
+            reader.text("shape-margin"),
+            &reader.units,
+        )
+    } else {
+        None
+    };
     let extras = BoxExtras {
         transform,
         sticky,
@@ -984,6 +1020,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         picture,
         anchor,
         multicol,
+        shape_outside,
     };
     let extras = (!extras.is_empty()).then(|| Box::new(extras));
     BoxProps {
@@ -1004,6 +1041,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         input: input_of(&reader),
         isolated,
         contains_fixed,
+        contains_bfc,
         draws_itself: false,
         padding_percent: reader.padding_percent,
         intrinsic_width: reader.intrinsic_width,
@@ -1085,8 +1123,9 @@ fn overflow_pair(reader: &Reader) -> [Clip; 2] {
 }
 
 /// Whether the box is isolated into a stacking context by something besides position, opacity
-/// and transform, and whether it holds absolute and fixed descendants.
-fn containment(reader: &Reader, transformed: bool, masked: bool) -> (bool, bool) {
+/// and transform, whether it holds absolute and fixed descendants, and whether `contain`
+/// establishes an independent BFC.
+fn containment(reader: &Reader, transformed: bool, masked: bool) -> (bool, bool, bool) {
     let set = |property: &str, none: &str| {
         reader
             .text(property)
@@ -1122,7 +1161,7 @@ fn containment(reader: &Reader, transformed: bool, masked: bool) -> (bool, bool)
         || turned
         || contained
         || will(&["transform", "filter", "perspective"]);
-    (isolated, holds)
+    (isolated, holds, contained)
 }
 
 fn app_region(reader: &Reader) -> Option<AppRegionKind> {

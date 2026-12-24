@@ -390,20 +390,22 @@ fn ink(text: &TextFragment, origin: [f32; 2]) -> Rect {
     )
 }
 
-/// The box of an inline element on one line: a side that belongs to another line has no border
-/// and no rounded corners (`box-decoration-break: slice`).
+/// The box of an inline element on one line: with `box-decoration-break: slice` (default), a side
+/// belonging to another line has no border or rounded corners; with `clone`, every line keeps them.
 fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
     let mut border = paint.border.clone();
     let mut radii = paint.radii;
-    if !span.starts {
-        border.widths[3] = 0.;
-        radii[0] = 0.;
-        radii[3] = 0.;
-    }
-    if !span.ends {
-        border.widths[1] = 0.;
-        radii[1] = 0.;
-        radii[2] = 0.;
+    if !paint.clone_decoration {
+        if !span.starts {
+            border.widths[3] = 0.;
+            radii[0] = 0.;
+            radii[3] = 0.;
+        }
+        if !span.ends {
+            border.widths[1] = 0.;
+            radii[1] = 0.;
+            radii[2] = 0.;
+        }
     }
     let background_color = if paint.background[3] > 0. {
         paint.background

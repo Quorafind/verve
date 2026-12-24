@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[cfg(feature = "float_layout")]
-use super::float::{BfcSlot, ContentSlot, FloatContext, FloatIntrinsicWidthCalculator};
+use super::float::{BfcSlot, ContentSlot, FloatBand, FloatContext, FloatIntrinsicWidthCalculator, PlacedFloatedBox};
 #[cfg(feature = "float_layout")]
 use crate::{Clear, Float, FloatDirection};
 
@@ -144,6 +144,40 @@ impl BlockContext<'_> {
         self.bfc.float_context.has_active_floats(min_y + self.y_offset)
     }
 
+    /// Returns the total number of floats placed in this BFC so far.
+    #[inline(always)]
+    pub fn float_count(&self) -> usize {
+        self.bfc.float_context.float_count()
+    }
+
+    /// Collects active [`FloatBand`] intrusions relative to a leaf content box inset by
+    /// `(padding_border_top, padding_border_left)` from this block's border box with width
+    /// `content_width`.
+    pub fn collect_float_bands(
+        &self,
+        padding_border_top: f32,
+        padding_border_left: f32,
+        content_width: f32,
+        out: &mut Vec<FloatBand>,
+    ) {
+        let content_top = self.y_offset + padding_border_top;
+        let cb_left = self.insets[0] + padding_border_left;
+        let cb_right = (self.bfc.float_context.available_width() - (cb_left + content_width)).max(0.0);
+        self.bfc.float_context.active_bands(content_top, cb_left, cb_right, out);
+    }
+
+    /// Returns placed left and right floats in the owning BFC.
+    #[inline(always)]
+    pub fn placed_floats(&self) -> (&[PlacedFloatedBox], &[PlacedFloatedBox]) {
+        (self.bfc.float_context.left_floats(), self.bfc.float_context.right_floats())
+    }
+
+    /// Returns `(bfc_available_width, block_y_offset, block_border_insets)`.
+    #[inline(always)]
+    pub fn bfc_geometry(&self) -> (f32, f32, [f32; 2]) {
+        (self.bfc.float_context.available_width(), self.y_offset, self.insets)
+    }
+
     /// Position a floated box with the context
     pub fn place_floated_box(
         &mut self,
@@ -153,10 +187,24 @@ impl BlockContext<'_> {
         clear: Clear,
         adjoins_unresolved_strut: bool,
     ) -> Point<f32> {
+        self.place_floated_box_for_node(None, floated_box, min_y, direction, clear, adjoins_unresolved_strut)
+    }
+
+    /// Position a floated box associated with `node_id` in the context.
+    pub fn place_floated_box_for_node(
+        &mut self,
+        node_id: Option<NodeId>,
+        floated_box: Size<f32>,
+        min_y: f32,
+        direction: FloatDirection,
+        clear: Clear,
+        adjoins_unresolved_strut: bool,
+    ) -> Point<f32> {
         if adjoins_unresolved_strut {
             self.adjoining_floats[direction as usize] = true;
         }
-        let mut pos = self.bfc.float_context.place_floated_box(
+        let mut pos = self.bfc.float_context.place_floated_box_for_node(
+            node_id,
             floated_box,
             min_y + self.y_offset,
             self.content_box_insets,
@@ -981,7 +1029,8 @@ fn perform_final_layout_on_in_flow_children(
                     committed_y_offset + active_collapsible_margin_set.resolve()
                 };
 
-                let mut location = block_ctx.place_floated_box(
+                let mut location = block_ctx.place_floated_box_for_node(
+                    Some(item.node_id),
                     margin_box,
                     y_offset_for_float,
                     float_direction,
@@ -1150,19 +1199,45 @@ fn perform_final_layout_on_in_flow_children(
             #[cfg(not(feature = "float_layout"))]
             let clear_pos = f32::NEG_INFINITY;
 
-            let item_layout = if item.is_in_same_bfc {
+            #[cfg(feature = "float_layout")]
+            let mut sub_y_estimate = 0.0_f32;
+            #[cfg(feature = "float_layout")]
+            let mut sub_insets_estimate = [0.0_f32; 2];
+            #[cfg(feature = "float_layout")]
+            let floats_before_child = block_ctx.float_count();
+
+            let mut item_layout = if item.is_in_same_bfc {
                 // Replaced elements may not have a known width (they are sized by their
                 // measure function rather than stretch-sized)
                 let width = known_dimensions.width.unwrap_or(stretch_width);
 
-                // TODO: account for auto margins
-                let inset_left = item_non_auto_margin.left + content_box_inset.left;
-                let inset_right = container_outer_width - width - inset_left;
+                let free_x = f32_max(0.0, stretch_width - width);
+                let auto_x_count = item_margin.left.is_none() as u8 + item_margin.right.is_none() as u8;
+                let auto_x = if auto_x_count > 0 { free_x / auto_x_count as f32 } else { 0.0 };
+                let left_margin = item_margin.left.unwrap_or(auto_x);
+                let right_margin = item_margin.right.unwrap_or(auto_x);
+                let inset_left = match direction {
+                    Direction::Ltr => resolved_content_box_inset.left + left_margin,
+                    Direction::Rtl => container_outer_width - resolved_content_box_inset.right - width - right_margin,
+                };
+                let inset_right = (container_outer_width - width - inset_left).max(0.0);
                 let insets = [inset_left, inset_right];
 
+                let estimated_y_margin =
+                    if is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start {
+                        0.0
+                    } else {
+                        active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve()
+                    };
+                let sub_y = (committed_y_offset + estimated_y_margin).max(clear_pos);
+                #[cfg(feature = "float_layout")]
+                {
+                    sub_y_estimate = sub_y;
+                    sub_insets_estimate = insets;
+                }
+
                 // Compute child layout
-                let mut child_block_ctx =
-                    block_ctx.sub_context((y_offset_for_absolute + item_non_auto_margin.top).max(clear_pos), insets);
+                let mut child_block_ctx = block_ctx.sub_context(sub_y, insets);
                 let output = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
 
                 // Extract float contribution from child block context
@@ -1170,7 +1245,7 @@ fn perform_final_layout_on_in_flow_children(
                 {
                     let child_contribution = child_block_ctx.floated_content_height_contribution();
                     let child_top_adjoining_floats = child_block_ctx.top_adjoining_floats();
-                    block_ctx.add_child_floated_content_height_contribution(y_offset_for_absolute + child_contribution);
+                    block_ctx.add_child_floated_content_height_contribution(sub_y + child_contribution);
                     // Floats placed while the position of the child's top margin strut was unresolved
                     // also adjoin this block's current strut
                     block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
@@ -1180,15 +1255,13 @@ fn perform_final_layout_on_in_flow_children(
             } else {
                 tree.compute_child_layout(item.node_id, inputs)
             };
-            let final_size = item_layout.size;
-
             let top_margin_set = item_layout.top_margin.collapse_with_margin(item_margin.top.unwrap_or(0.0));
             let bottom_margin_set = item_layout.bottom_margin.collapse_with_margin(item_margin.bottom.unwrap_or(0.0));
 
             // Expand auto margins to fill available space
             // Note: Vertical auto-margins for relatively positioned block items simply resolve to 0.
             // See: https://www.w3.org/TR/CSS21/visudet.html#abs-non-replaced-width
-            let free_x_space = f32_max(0.0, stretch_width - final_size.width);
+            let free_x_space = f32_max(0.0, stretch_width - item_layout.size.width);
             let x_axis_auto_margin_size = {
                 let auto_margin_count = item_margin.left.is_none() as u8 + item_margin.right.is_none() as u8;
                 if auto_margin_count > 0 {
@@ -1262,6 +1335,23 @@ fn perform_final_layout_on_in_flow_children(
                     }
                 }
             }
+
+            // If child margin collapsing or clearance moved this in-flow same-BFC block away from
+            // our estimated `sub_y` while active floats were present (and the child did not place
+            // floats of its own), re-lay it out once at its exact resolved vertical coordinate so
+            // inline line boxes intrude against the exact float edges.
+            #[cfg(feature = "float_layout")]
+            if item.is_in_same_bfc && block_ctx.float_count() == floats_before_child {
+                let exact_y = committed_y_offset + y_margin_offset;
+                if (exact_y - sub_y_estimate).abs() > 0.5
+                    && (block_ctx.has_active_floats(sub_y_estimate) || block_ctx.has_active_floats(exact_y))
+                {
+                    let mut child_block_ctx = block_ctx.sub_context(exact_y, sub_insets_estimate);
+                    item_layout = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
+                }
+            }
+
+            let final_size = item_layout.size;
 
             item.computed_size = item_layout.size;
             item.can_be_collapsed_through = item_layout.margins_can_collapse_through && !has_clearance;

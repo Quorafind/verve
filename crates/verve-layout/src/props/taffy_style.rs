@@ -70,10 +70,15 @@ fn box_model(
     position: Position,
     float: bool,
 ) {
+    let contain_bfc = reader
+        .text_or("contain", "none")
+        .split_whitespace()
+        .any(|word| matches!(word, "paint" | "layout" | "strict" | "content"));
     style.display = match display {
         Display::Flex | Display::InlineFlex => taffy::Display::Flex,
         Display::Grid | Display::InlineGrid | Display::Table => taffy::Display::Grid,
         Display::FlowRoot | Display::InlineBlock => taffy::Display::FlowRoot,
+        Display::Block | Display::ListItem if contain_bfc => taffy::Display::FlowRoot,
         Display::None | Display::TableColumn => taffy::Display::None,
         _ => taffy::Display::Block,
     };

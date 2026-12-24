@@ -709,7 +709,11 @@ fn build_new_taffy_nodes(
             }
             None => tree.taffy.new_leaf(style),
         };
-        prepared.boxes[local].taffy = taffy_node.expect("a taffy leaf is made from a style alone");
+        let taffy_node = taffy_node.expect("a taffy leaf is made from a style alone");
+        if let Some(shape) = prepared.boxes[local].props.shape_outside() {
+            tree.taffy.set_float_shape(taffy_node, Some(shape.clone()));
+        }
+        prepared.boxes[local].taffy = taffy_node;
     }
     for (local, placement) in std::mem::take(&mut prepared.cell_placements) {
         if local > 0 {

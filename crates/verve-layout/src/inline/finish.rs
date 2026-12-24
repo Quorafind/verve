@@ -10,9 +10,9 @@ use verve_dom::fxhash::FxHashMap;
 use super::breaks::is_cjk;
 use super::chunks::Piece;
 use super::ifc::{Ifc, TextItem};
-use super::lines::{Acc, Placed, item_text, piece_width, trims};
+use super::lines::{Acc, Placed, item_text, trims};
 use super::space::WhiteSpace;
-use super::style::TextAlign;
+use super::style::{TextAlign, TextAlignLast, TextStyle};
 use super::vertical::{self, Solved};
 use super::{Fragment, FragmentExtras, InlineLayout, LineBox, SpanBox, Stop, TextFragment};
 use crate::measure::{Glyphs, PlacedGlyph, ShapedRun, TextMeasurer};
@@ -46,6 +46,7 @@ pub(super) fn all(
     measurer: &dyn TextMeasurer,
     mut lines: Vec<Acc>,
     width: f32,
+    has_floats: bool,
     geometry: bool,
 ) -> InlineLayout {
     let clamped = clamp(ifc, &mut lines);
@@ -56,9 +57,20 @@ pub(super) fn all(
     for (at, acc) in lines.into_iter().enumerate() {
         let last = at + 1 == count;
         let ellipsis = clamped && last;
-        let (line, end) = one(ifc, measurer, acc, width, y, (last, ellipsis), geometry);
-        y += line.rect.height;
-        reach = reach.max(end);
+        let line_y = if has_floats { acc.y } else { y };
+        let slot_left = if has_floats { acc.slot_left } else { 0. };
+        let (line, end) = one(
+            ifc,
+            measurer,
+            acc,
+            width,
+            line_y,
+            has_floats,
+            (last, ellipsis),
+            geometry,
+        );
+        y = line_y + line.rect.height;
+        reach = reach.max(slot_left + end);
         out.push(line);
     }
     InlineLayout {
@@ -82,36 +94,87 @@ fn clamp(ifc: &Ifc, lines: &mut Vec<Acc>) -> bool {
     true
 }
 
-/// One line as a box, and how far its content reaches.
+/// One line as a box, and how far its content reaches from its slot start.
+#[allow(clippy::too_many_arguments)]
 fn one(
     ifc: &Ifc,
     measurer: &dyn TextMeasurer,
     mut acc: Acc,
-    width: f32,
+    block_width: f32,
     y: f32,
+    has_floats: bool,
     (last, clamped): (bool, bool),
     geometry: bool,
 ) -> (LineBox, f32) {
-    let start = start_of(ifc, &acc, width);
-    trim(ifc, &mut acc, start, width);
-    let overflow = acc.x > width + EPSILON && width.is_finite();
+    let slot_left = if has_floats { acc.slot_left } else { 0. };
+    let slot_width = if has_floats && block_width.is_finite() {
+        (acc.slot_right - acc.slot_left).max(0.)
+    } else {
+        block_width
+    };
+    let start = start_of(ifc, &acc, block_width);
+    let fl_style = acc
+        .first
+        .then(|| ifc.first_line())
+        .flatten()
+        .map(Arc::as_ref);
+    let fl_metrics_differ = fl_style.is_some_and(|fl| {
+        fl.font != ifc.root.font
+            || (fl.size - ifc.root.size).abs() > 0.01
+            || fl.transform != ifc.root.transform
+    });
+    trim(ifc, &mut acc, start, slot_width);
+    if fl_metrics_differ && let Some(fl) = fl_style {
+        let mut x = start;
+        for placed in &mut acc.placed {
+            placed.width =
+                super::lines::piece_width_for(ifc, measurer, &placed.piece, block_width, Some(fl));
+            placed.x = x;
+            x += placed.width;
+        }
+        acc.x = x;
+    }
+    let overflow = acc.x > slot_width + EPSILON && slot_width.is_finite();
     if clamped || (overflow && ifc.clips && ifc.root.ellipsis) {
-        ellipsize(ifc, measurer, &mut acc, width, start, clamped);
+        ellipsize(ifc, measurer, &mut acc, slot_width, start, clamped);
     }
     let end = acc.x;
-    let align = align_of(ifc, &acc, width, last);
-    let widths = widths_of(ifc, &acc.placed, &align, width);
-    // A justified line is as long as its block; the boxes of its elements end there.
+    let align = align_of(ifc, &acc, slot_width, last);
+    let widths = widths_of(
+        ifc,
+        measurer,
+        &acc.placed,
+        &align,
+        block_width,
+        fl_metrics_differ.then_some(fl_style).flatten(),
+    );
+    // A justified line is as long as its slot; the boxes of its elements end there.
     let end = widths.last().map_or(end, |(x, w)| x + w);
-    let basis = super::lines::basis(width);
-    let solved = vertical::solve(ifc, &acc, basis);
+    let basis = super::lines::basis(block_width);
+    let mut solved = vertical::solve(ifc, &acc, basis);
+    if let Some(fl) = fl_style {
+        let (fl_above, fl_below) = vertical::extents(fl);
+        let cur_below = (solved.height - solved.baseline).max(0.);
+        let above = solved.baseline.max(fl_above);
+        let below = cur_below.max(fl_below);
+        solved.baseline = above;
+        solved.height = above + below;
+    }
     let place = Geometry {
         ifc,
-        width,
+        measurer,
+        first_line: fl_style,
+        width: block_width,
+        slot_left,
+        slot_width,
         offset: align.offset,
         baseline: y + solved.baseline,
     };
-    let line_width = if width.is_finite() { width } else { end };
+    let line_width = if slot_width.is_finite() {
+        slot_width
+    } else {
+        end
+    };
     let (fragments, spans) = if geometry {
         let mut fragments = Vec::new();
         let mut spans = Vec::new();
@@ -129,7 +192,7 @@ fn one(
         (Box::default(), Box::default())
     };
     let line = LineBox {
-        rect: Rect::new(0., y, line_width, solved.height),
+        rect: Rect::new(slot_left, y, line_width, solved.height),
         baseline: y + solved.baseline,
         fragments,
         spans,
@@ -281,19 +344,32 @@ fn align_of(ifc: &Ifc, acc: &Acc, width: f32, last: bool) -> Align {
     if !width.is_finite() {
         return none;
     }
+    let is_last_line = last || acc.forced;
+    let effective = if is_last_line && ifc.root.align_last != TextAlignLast::Auto {
+        match ifc.root.align_last {
+            TextAlignLast::Left => TextAlign::Left,
+            TextAlignLast::Right => TextAlign::Right,
+            TextAlignLast::Center => TextAlign::Center,
+            TextAlignLast::Justify => TextAlign::Justify,
+            TextAlignLast::Start => TextAlign::Start,
+            TextAlignLast::End => TextAlign::End,
+            TextAlignLast::Auto => ifc.root.align,
+        }
+    } else {
+        ifc.root.align
+    };
     let free = (width - acc.x).max(0.);
     let rtl = ifc.root.rtl;
     let (start, end) = (0., free);
-    let offset = match ifc.root.align {
+    let offset = match effective {
         TextAlign::Center => free / 2.,
         TextAlign::End => end,
         TextAlign::Left if rtl => end,
         TextAlign::Right if !rtl => end,
         _ => start,
     };
-    let justify = ifc.root.align == TextAlign::Justify
-        && !last
-        && !acc.forced
+    let justify = effective == TextAlign::Justify
+        && (!is_last_line || ifc.root.align_last == TextAlignLast::Justify)
         && ifc.root.white_space.wraps()
         && acc.ellipsis.is_none();
     if !justify {
@@ -373,12 +449,20 @@ fn gap_prefix_bytes(gap: Gap, slice: &str, base_byte: usize) -> Vec<(u32, u32)> 
 }
 
 /// The width of each placed piece once the gaps have grown, and where it starts.
-fn widths_of(ifc: &Ifc, placed: &[Placed], align: &Align, width: f32) -> Vec<(f32, f32)> {
+fn widths_of(
+    ifc: &Ifc,
+    measurer: &dyn TextMeasurer,
+    placed: &[Placed],
+    align: &Align,
+    width: f32,
+    first_line: Option<&TextStyle>,
+) -> Vec<(f32, f32)> {
     let mut x = placed.first().map_or(0., |first| first.x);
     placed
         .iter()
         .map(|placed| {
-            let natural = piece_width(ifc, &placed.piece, width);
+            let natural =
+                super::lines::piece_width_for(ifc, measurer, &placed.piece, width, first_line);
             let grown = if align.extra == 0. {
                 0.
             } else {
@@ -403,7 +487,11 @@ fn widths_of(ifc: &Ifc, placed: &[Placed], align: &Align, width: f32) -> Vec<(f3
 /// Where a line's boxes are, in the block's content box.
 struct Geometry<'a> {
     ifc: &'a Ifc,
+    measurer: &'a dyn TextMeasurer,
+    first_line: Option<&'a TextStyle>,
     width: f32,
+    slot_left: f32,
+    slot_width: f32,
     offset: f32,
     /// The line's baseline, from the top of the block's content.
     baseline: f32,
@@ -412,10 +500,10 @@ struct Geometry<'a> {
 impl Geometry<'_> {
     /// The left edge of something that starts `x` from the start edge and is `w` wide.
     fn left(&self, x: f32, w: f32) -> f32 {
-        if self.ifc.root.rtl && self.width.is_finite() {
-            self.width - (x + self.offset) - w
+        if self.ifc.root.rtl && self.slot_width.is_finite() {
+            self.slot_left + self.slot_width - (x + self.offset) - w
         } else {
-            x + self.offset
+            self.slot_left + x + self.offset
         }
     }
 
@@ -443,13 +531,23 @@ impl Geometry<'_> {
                     };
                     let baseline = self.baseline + solved.of_span(text.span);
                     let at = self.left(*x, *w);
-                    out.push(Fragment::Text(text_fragment(
-                        text,
-                        a as usize..b as usize,
-                        align,
-                        at,
-                        baseline,
-                    )));
+                    let frag = if let Some(fl) = self.first_line
+                        && !text.generated
+                        && Arc::ptr_eq(&text.style, &ifc.root)
+                    {
+                        first_line_fragment(
+                            text,
+                            a as usize..b as usize,
+                            fl,
+                            self.measurer,
+                            align,
+                            at,
+                            baseline,
+                        )
+                    } else {
+                        text_fragment(text, a as usize..b as usize, align, at, baseline)
+                    };
+                    out.push(Fragment::Text(frag));
                 }
                 Piece::Atomic(slot) => {
                     let atom = &ifc.atoms[slot as usize];
@@ -671,6 +769,69 @@ fn fallback_stops(
         x: width,
     });
     stops.into_boxed_slice()
+}
+
+/// Builds a `::first-line`-styled text fragment by reshaping `text[range]` with `fl`.
+fn first_line_fragment(
+    text: &TextItem,
+    range: Range<usize>,
+    fl: &TextStyle,
+    measurer: &dyn TextMeasurer,
+    align: &Align,
+    x: f32,
+    baseline: f32,
+) -> TextFragment {
+    let (a, b) = (range.start, range.end);
+    let raw = &text.processed.text[a..b];
+    let shaped_text = match fl.transform {
+        super::space::Transform::Uppercase if fl.transform != text.style.transform => {
+            std::borrow::Cow::Owned(raw.to_uppercase())
+        }
+        super::space::Transform::Lowercase if fl.transform != text.style.transform => {
+            std::borrow::Cow::Owned(raw.to_lowercase())
+        }
+        _ => std::borrow::Cow::Borrowed(raw),
+    };
+    let run = measurer.shape(&shaped_text, fl.font, fl.size);
+    let justify = align.extra != 0.;
+    let prefix = justify.then(|| gap_prefix_bytes(align.gap, &shaped_text, 0));
+    let total_gaps = prefix
+        .as_deref()
+        .and_then(|p| p.last())
+        .map_or(0, |&(_, g)| g);
+    let glyphs: Glyphs = if !justify {
+        Arc::clone(&run.glyphs).into()
+    } else {
+        run.glyphs
+            .iter()
+            .map(|glyph| {
+                let grown = prefix.as_deref().map_or(0., |p| {
+                    let idx = p.partition_point(|&(byte, _)| byte <= glyph.byte);
+                    align.extra * p[idx.saturating_sub(1)].1 as f32
+                });
+                PlacedGlyph {
+                    x: glyph.x + grown,
+                    ..glyph
+                }
+            })
+            .collect()
+    };
+    let width = run.width + align.extra * total_gaps as f32;
+    TextFragment {
+        node: text.node,
+        range: text.source(a)..text.source(b),
+        font: run.font,
+        size: run.size,
+        glyphs,
+        x,
+        width,
+        baseline,
+        paint: Arc::clone(&fl.default_paint),
+        generated: text.generated,
+        select_none: fl.select_none,
+        is_marker: false,
+        extra: None,
+    }
 }
 
 /// The fragment for processed UTF-8 bytes `range` of a text item: its glyphs and caret positions

@@ -28,7 +28,21 @@
 
 use core::ops::Range;
 
+use crate::tree::NodeId;
 use crate::{debug::debug_log, sys::Vec, AvailableSpace, Clear, Direction, FloatDirection, Point, Size};
+
+/// A vertical band of horizontal float intrusion relative to a box's content box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatBand {
+    /// Top of the band relative to the target box's content top (`>= 0.0`).
+    pub y_start: f32,
+    /// Bottom of the band relative to the target box's content top (`> y_start`).
+    pub y_end: f32,
+    /// Horizontal intrusion from the left edge of the target box's content box.
+    pub left_inset: f32,
+    /// Horizontal intrusion from the right edge of the target box's content box.
+    pub right_inset: f32,
+}
 
 /// An empty "slot" that avoids floats that is suitable for non-floated content
 /// to be laid out into
@@ -72,8 +86,8 @@ pub struct BfcSlot {
 /// A floated box
 #[derive(Debug, Clone, Default)]
 pub struct PlacedFloatedBox {
-    /// A user defined ID for the box
-    // id: u64,
+    /// Optional layout node identifier associated with this floated box (used by `shape-outside`).
+    pub node_id: Option<NodeId>,
     /// The width of the box
     pub width: f32,
     /// The height of the box
@@ -267,6 +281,53 @@ impl FloatContext {
         self.available_width = available_width;
     }
 
+    /// Returns the total available width of the root BFC managed by this context.
+    #[inline(always)]
+    pub fn available_width(&self) -> f32 {
+        self.available_width
+    }
+
+    /// Returns the total number of floats placed into this context so far.
+    #[inline(always)]
+    pub fn float_count(&self) -> usize {
+        self.left_floats.len() + self.right_floats.len()
+    }
+
+    /// Collects non-overlapping vertical [`FloatBand`]s that intrude into a content box
+    /// starting at `content_top` (relative to the BFC root top) with horizontal edges inset
+    /// by `cb_left` from the BFC left edge and `cb_right` from the BFC right edge.
+    pub fn active_bands(&self, content_top: f32, cb_left: f32, cb_right: f32, out: &mut Vec<FloatBand>) {
+        out.clear();
+        if !self.has_active_floats(content_top) {
+            return;
+        }
+        for segment in &self.segments {
+            if segment.y.end <= content_top {
+                continue;
+            }
+            let left_inset = if segment.has_float[0] { (segment.insets[0] - cb_left).max(0.0) } else { 0.0 };
+            let right_inset = if segment.has_float[1] { (segment.insets[1] - cb_right).max(0.0) } else { 0.0 };
+            if left_inset <= 0.0 && right_inset <= 0.0 {
+                continue;
+            }
+            let y_start = (segment.y.start - content_top).max(0.0);
+            let y_end = segment.y.end - content_top;
+            if y_end <= y_start {
+                continue;
+            }
+            if let Some(prev) = out.last_mut() {
+                if (prev.y_end - y_start).abs() <= 0.001
+                    && (prev.left_inset - left_inset).abs() <= 0.001
+                    && (prev.right_inset - right_inset).abs() <= 0.001
+                {
+                    prev.y_end = y_end;
+                    continue;
+                }
+            }
+            out.push(FloatBand { y_start, y_end, left_inset, right_inset });
+        }
+    }
+
     /// Returns a slice of placed left floats
     pub fn left_floats(&self) -> &[PlacedFloatedBox] {
         &self.left_floats
@@ -309,10 +370,24 @@ impl FloatContext {
         direction: FloatDirection,
         clear: Clear,
     ) -> Point<f32> {
+        self.place_floated_box_for_node(None, floated_box, min_y, containing_block_insets, direction, clear)
+    }
+
+    /// Position a floated box associated with `node_id`, returning the (x, y) coordinates.
+    pub fn place_floated_box_for_node(
+        &mut self,
+        node_id: Option<NodeId>,
+        floated_box: Size<f32>,
+        min_y: f32,
+        containing_block_insets: [f32; 2],
+        direction: FloatDirection,
+        clear: Clear,
+    ) -> Point<f32> {
         self.has_floats = true;
 
-        let placed_floated_box =
+        let mut placed_floated_box =
             self.place_floated_box_inner(floated_box, min_y, containing_block_insets, direction, clear);
+        placed_floated_box.node_id = node_id;
 
         let slot = direction as usize;
         let bottom = placed_floated_box.y + placed_floated_box.height;
@@ -463,6 +538,7 @@ impl FloatContext {
             // TODO: need to update last_placed_float?
 
             return PlacedFloatedBox {
+                node_id: None,
                 width: floated_box.width,
                 height: floated_box.height,
                 y: start_y,
@@ -491,6 +567,7 @@ impl FloatContext {
             self.update_last_placed_float(direction, start_idx..end_idx);
 
             return PlacedFloatedBox {
+                node_id: None,
                 width: floated_box.width,
                 height: floated_box.height,
                 y: start_y,
@@ -553,7 +630,13 @@ impl FloatContext {
         // Update last_placed_float
         self.update_last_placed_float(direction, start_idx..(end_idx + 1));
 
-        PlacedFloatedBox { width: floated_box.width, height: floated_box.height, y: start_y, x_inset: placed_inset }
+        PlacedFloatedBox {
+            node_id: None,
+            width: floated_box.width,
+            height: floated_box.height,
+            y: start_y,
+            x_inset: placed_inset,
+        }
     }
 
     /// Get the end segment of the last float on side(s) specified by the clear parameter (if any)

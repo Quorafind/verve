@@ -12,7 +12,9 @@ use super::InlineLayout;
 use super::breaks::{Hyphens, WordBreak};
 use super::chunks::{self, ChunkPool};
 use super::space::{Processed, WhiteSpace};
-use super::style::{Edges, SpanPaint, TextAlign, TextPaint, TextStyle};
+use super::style::{
+    Edges, SpanPaint, TextAlign, TextAlignLast, TextPaint, TextStyle, TextWrapStyle,
+};
 use super::vertical;
 use super::{Fragment, FragmentExtras, LineBox, TextFragment};
 use crate::marker::Bullet;
@@ -468,6 +470,13 @@ impl SizeCache {
     }
 }
 
+/// Cold IFC metadata (form control intrinsic sizes and `::first-line` style) boxed out of
+/// [`Ifc`] so ordinary blocks keep compact storage (`<= 144` bytes).
+struct IfcRare {
+    intrinsic: [f32; 2],
+    first_line: Option<Arc<TextStyle>>,
+}
+
 /// An inline formatting context (<= 144 bytes).
 pub(crate) struct Ifc {
     pub node: NodeId,
@@ -484,9 +493,8 @@ pub(crate) struct Ifc {
     pub webkit_box: bool,
     /// Flattened line-breaking chunks, built on demand and dropped after layout settles.
     chunks: Option<Box<ChunkPool>>,
-    /// The content size of a form control (`f32::NAN` encodes `None`), which it measures as
-    /// whatever its text is.
-    intrinsic: [f32; 2],
+    /// Cold metadata (`intrinsic` control dimensions and `::first-line` pseudo-element style).
+    rare: Option<Box<IfcRare>>,
     /// Probe-width size cache (inline for 0-1 widths, boxed map for >1 widths).
     sizes: SizeCache,
     /// The lines last laid out in full, with their glyphs, and the bits of the width they were
@@ -507,10 +515,17 @@ pub(crate) struct Parts {
     pub atoms: Vec<Atom>,
     pub clips: bool,
     pub webkit_box: bool,
+    pub first_line: Option<Arc<TextStyle>>,
 }
 
 impl Ifc {
     pub(crate) fn new(parts: Parts) -> Self {
+        let rare = parts.first_line.map(|first_line| {
+            Box::new(IfcRare {
+                intrinsic: [f32::NAN; 2],
+                first_line: Some(first_line),
+            })
+        });
         Self {
             node: parts.node,
             box_index: 0,
@@ -522,7 +537,7 @@ impl Ifc {
             clips: parts.clips,
             webkit_box: parts.webkit_box,
             chunks: None,
-            intrinsic: [f32::NAN; 2],
+            rare,
             sizes: SizeCache::Empty,
             laid: None,
             min: f32::NAN,
@@ -531,8 +546,28 @@ impl Ifc {
     }
 
     #[inline]
+    pub(crate) fn first_line(&self) -> Option<&Arc<TextStyle>> {
+        self.rare.as_deref().and_then(|r| r.first_line.as_ref())
+    }
+
+    #[inline]
     pub(crate) fn set_intrinsic(&mut self, intrinsic: [Option<f32>; 2]) {
-        self.intrinsic = [
+        if intrinsic[0].is_none() && intrinsic[1].is_none() {
+            if let Some(rare) = self.rare.as_deref_mut() {
+                rare.intrinsic = [f32::NAN; 2];
+                if rare.first_line.is_none() {
+                    self.rare = None;
+                }
+            }
+            return;
+        }
+        let rare = self.rare.get_or_insert_with(|| {
+            Box::new(IfcRare {
+                intrinsic: [f32::NAN; 2],
+                first_line: None,
+            })
+        });
+        rare.intrinsic = [
             intrinsic[0].unwrap_or(f32::NAN),
             intrinsic[1].unwrap_or(f32::NAN),
         ];
@@ -540,7 +575,7 @@ impl Ifc {
 
     #[inline]
     fn intrinsic_at(&self, axis: usize) -> Option<f32> {
-        let value = self.intrinsic[axis];
+        let value = self.rare.as_deref()?.intrinsic[axis];
         (!value.is_nan()).then_some(value)
     }
 
@@ -599,6 +634,9 @@ impl Ifc {
             || !self.atoms.is_empty()
             || self.root.rtl
             || self.root.line_clamp.is_some()
+            || self.root.align_last != TextAlignLast::Auto
+            || self.root.text_wrap_style != TextWrapStyle::Auto
+            || self.first_line().is_some()
             || !matches!(self.root.indent, Dim::Px(v) if v == 0.)
         {
             return None;
@@ -682,6 +720,25 @@ impl Ifc {
         }
     }
 
+    /// The lines at a content width of `width`, narrowing around `bands` when non-empty.
+    pub(crate) fn layout_with_floats(
+        &mut self,
+        width: f32,
+        bands: &[taffy::FloatBand],
+        measurer: &dyn TextMeasurer,
+    ) -> Arc<InlineLayout> {
+        if bands.is_empty() {
+            return self.layout(width, measurer);
+        }
+        self.ensure_chunks();
+        let made = Arc::new(super::lines::build_with_floats(
+            self, measurer, width, bands, true,
+        ));
+        // Clear width-only cache so a subsequent float-free pass never aliases a float-narrowed layout.
+        self.laid = None;
+        made
+    }
+
     /// The lines at a content width of `width`; `f32::INFINITY` lays out without wrapping.
     pub(crate) fn layout(&mut self, width: f32, measurer: &dyn TextMeasurer) -> Arc<InlineLayout> {
         let key = width.to_bits();
@@ -703,6 +760,21 @@ impl Ifc {
         self.sizes.insert(key, [made.width, made.height]);
         self.laid = Some((key, made.clone()));
         made
+    }
+
+    /// Size of lines at `width`, accounting for active float intrusions when `bands` is non-empty.
+    fn size_with_floats(
+        &mut self,
+        width: f32,
+        bands: &[taffy::FloatBand],
+        measurer: &dyn TextMeasurer,
+    ) -> [f32; 2] {
+        if bands.is_empty() {
+            return self.size(width, measurer);
+        }
+        self.ensure_chunks();
+        let made = super::lines::build_with_floats(self, measurer, width, bands, false);
+        [made.width, made.height]
     }
 
     /// How wide and high the lines are at a content width of `width`. Only the lines laid out
@@ -807,13 +879,14 @@ impl Ifc {
     }
 
     /// The content size taffy asks for: a width it knows, or the content's own, and the height
-    /// that width makes. `fit` tells whether a definite room is the box's fixed width or only an
-    /// upper bound for shrink-to-fit sizing.
-    pub(crate) fn measure(
+    /// that width makes, wrapping lines around `bands` when active floats intrude into the
+    /// block's content box.
+    pub(crate) fn measure_with_floats(
         &mut self,
         known: Size<Option<f32>>,
         available: Size<AvailableSpace>,
         fit: RoomFit,
+        bands: &[taffy::FloatBand],
         measurer: &dyn TextMeasurer,
     ) -> Size<f32> {
         let (width, layout_width) = match known.width.or_else(|| self.intrinsic_at(0)) {
@@ -849,7 +922,7 @@ impl Ifc {
             .unwrap_or_else(|| {
                 // A line box wider than the room is still laid out as wide as it is: only an
                 // unbounded width makes the lines not wrap.
-                self.size(layout_width, measurer)[1]
+                self.size_with_floats(layout_width, bands, measurer)[1]
             });
         Size { width, height }
     }
@@ -1074,6 +1147,8 @@ mod tests {
                 overflow_wrap: OverflowWrap::Normal,
                 hyphens: Hyphens::Manual,
                 align,
+                align_last: TextAlignLast::Auto,
+                text_wrap_style: TextWrapStyle::Auto,
                 indent: Dim::Px(0.),
                 transform: Transform::None,
                 letter_spacing: 0.,
@@ -1115,6 +1190,7 @@ mod tests {
                 atoms: Vec::new(),
                 clips: false,
                 webkit_box: false,
+                first_line: None,
             });
             let mut general = Ifc::new(Parts {
                 node: 1,
@@ -1125,6 +1201,7 @@ mod tests {
                 atoms: Vec::new(),
                 clips: false,
                 webkit_box: false,
+                first_line: None,
             });
             general.ensure_chunks();
             assert_eq!(

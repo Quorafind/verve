@@ -42,6 +42,28 @@ pub(crate) enum TextAlign {
     End,
 }
 
+/// `text-align-last` (CSS Text 3 §7.2).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TextAlignLast {
+    #[default]
+    Auto,
+    Left,
+    Right,
+    Center,
+    Justify,
+    Start,
+    End,
+}
+
+/// `text-wrap-style` (CSS Text 4 §5.3).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TextWrapStyle {
+    #[default]
+    Auto,
+    Balance,
+    Pretty,
+}
+
 /// `vertical-align`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum VerticalAlign {
@@ -88,6 +110,8 @@ pub struct SpanPaint {
     pub border: Border,
     /// The radii that are lengths, top left, top right, bottom right, bottom left.
     pub radii: [f32; 4],
+    /// `box-decoration-break: clone`: keep borders and corner radii on every wrapped fragment.
+    pub clone_decoration: bool,
 }
 
 /// One `text-shadow`.
@@ -120,6 +144,8 @@ pub(crate) struct TextStyle {
     pub overflow_wrap: OverflowWrap,
     pub hyphens: Hyphens,
     pub align: TextAlign,
+    pub align_last: TextAlignLast,
+    pub text_wrap_style: TextWrapStyle,
     /// `text-indent`: pixels or a share of the containing block.
     pub indent: Dim,
     pub transform: Transform,
@@ -399,12 +425,41 @@ fn from_reader(
         decorations: decorations(reader, color),
         shadows: text_shadows(reader, color),
     });
+    let mut white_space = WhiteSpace::parse(reader.text_or("white-space", "normal"));
+    let wrap_mode = reader
+        .text("text-wrap-mode")
+        .or_else(|| {
+            reader.text("text-wrap").and_then(|v| {
+                words(v)
+                    .into_iter()
+                    .find(|w| w.eq_ignore_ascii_case("wrap") || w.eq_ignore_ascii_case("nowrap"))
+            })
+        })
+        .map(str::trim);
+    if let Some(mode) = wrap_mode {
+        if mode.eq_ignore_ascii_case("nowrap") {
+            white_space = match white_space {
+                WhiteSpace::Normal => WhiteSpace::Nowrap,
+                WhiteSpace::PreWrap | WhiteSpace::BreakSpaces | WhiteSpace::PreLine => {
+                    WhiteSpace::Pre
+                }
+                other => other,
+            };
+        } else if mode.eq_ignore_ascii_case("wrap") {
+            white_space = match white_space {
+                WhiteSpace::Nowrap => WhiteSpace::Normal,
+                WhiteSpace::Pre => WhiteSpace::PreWrap,
+                other => other,
+            };
+        }
+    }
+    let text_wrap_style = text_wrap_style(reader);
     TextStyle {
         size,
         font,
         metrics: reader.env.measurer.metrics(font, size),
         line_height: line_height(reader),
-        white_space: WhiteSpace::parse(reader.text_or("white-space", "normal")),
+        white_space,
         word_break: WordBreak::parse(word_break),
         overflow_wrap,
         hyphens: Hyphens::parse(
@@ -414,6 +469,8 @@ fn from_reader(
                 .unwrap_or("manual"),
         ),
         align: text_align(reader.text_or("text-align", "start")),
+        align_last: text_align_last(reader.text_or("text-align-last", "auto")),
+        text_wrap_style,
         indent: reader
             .inherited_length("text-indent")
             .unwrap_or(Dim::Px(0.)),
@@ -493,6 +550,39 @@ fn text_align(text: &str) -> TextAlign {
         Some("end") => TextAlign::End,
         _ => TextAlign::Start,
     }
+}
+
+fn text_align_last(text: &str) -> TextAlignLast {
+    match text
+        .split_whitespace()
+        .next()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("left") => TextAlignLast::Left,
+        Some("right") => TextAlignLast::Right,
+        Some("center") => TextAlignLast::Center,
+        Some("justify") => TextAlignLast::Justify,
+        Some("start") => TextAlignLast::Start,
+        Some("end") => TextAlignLast::End,
+        _ => TextAlignLast::Auto,
+    }
+}
+
+fn text_wrap_style(reader: &Reader) -> TextWrapStyle {
+    let raw = reader
+        .text("text-wrap-style")
+        .or_else(|| reader.text("text-wrap"))
+        .unwrap_or("auto");
+    for tok in words(raw) {
+        if tok.eq_ignore_ascii_case("balance") {
+            return TextWrapStyle::Balance;
+        }
+        if tok.eq_ignore_ascii_case("pretty") {
+            return TextWrapStyle::Pretty;
+        }
+    }
+    TextWrapStyle::Auto
 }
 
 fn vertical_align(reader: &Reader) -> VerticalAlign {
@@ -744,10 +834,15 @@ pub(crate) fn span_paint(env: &Env, node: NodeId) -> Option<Arc<SpanPaint>> {
         .and_then(|text| color_with(text, [0., 0., 0., 1.]))
         .unwrap_or([0., 0., 0., 1.]);
     let (background, border, radii) = Paint::read_span(reader.style, &reader.units, color)?;
+    let clone_decoration = reader
+        .text("box-decoration-break")
+        .or_else(|| reader.text("-webkit-box-decoration-break"))
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("clone"));
     Some(Arc::new(SpanPaint {
         background,
         border,
         radii,
+        clone_decoration,
     }))
 }
 
