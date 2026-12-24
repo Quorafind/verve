@@ -20,6 +20,7 @@ Welcome to the Verve documentation index. Documents are organized into **user gu
 - **[Startup & Code Cache Architecture](startup.md)** — Bytecode cache signing, warm/cold startup behavior.
 - **[Electron Performance & Profiling Guide](electron/perf.md)** — Measuring startup, memory, IPC, 2,000-row scrolling, `VERVE_TRACE_STARTUP`, and `VERVE_JS_PROFILE` flame graphs.
 - **[JS Throughput & Scaling Benchmarks](electron/perf-js.md)** — Reproducible JS benchmark suite (`scripts/js-bench/`) and optimization history.
+- **[CSS 兼容进度](css-compat-progress.md)** — CSS 兼容批次、回归测试、性能复测结果与下一步候选。
 - **[Binary Size Budget](electron/size.md)** — Cargo release profile choices, feature flags, and size breakdown.
 - **[Boa Subtree Patches](../boa/SU.md)** — Complete record of Verve's patches on top of Boa 0.22.0.
 

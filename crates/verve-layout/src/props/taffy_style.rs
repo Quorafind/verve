@@ -3,8 +3,9 @@
 
 use taffy::style_helpers::{TaffyAuto, auto, length, percent, zero};
 use taffy::{
-    AlignContent, AlignItems, BoxSizing, Clear, Dimension, FlexDirection, FlexWrap, Float,
-    LengthPercentage, LengthPercentageAuto, Overflow, Point, Rect, Size,
+    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignmentSafety, BoxSizing,
+    Clear, Dimension, FlexDirection, FlexWrap, Float, LengthPercentage, LengthPercentageAuto,
+    Overflow, Point, Rect, Size,
 };
 use verve_dom::NodeId;
 
@@ -587,35 +588,104 @@ fn is_last_baseline(text: &str) -> bool {
 }
 
 fn item_align(text: &str) -> Option<AlignItems> {
-    let word = text.split_whitespace().last()?;
-    Some(match word {
-        "start" | "left" => AlignItems::START,
-        "end" | "right" => AlignItems::END,
-        "flex-start" => AlignItems::FLEX_START,
-        "flex-end" => AlignItems::FLEX_END,
-        "self-start" => AlignItems::SELF_START,
-        "self-end" => AlignItems::SELF_END,
-        "center" => AlignItems::CENTER,
-        "baseline" | "first" | "last" => AlignItems::BASELINE,
-        "stretch" => AlignItems::STRETCH,
+    let mut words = text.split_whitespace();
+    let mut word = words.next()?;
+    let safety = match word {
+        "safe" => {
+            word = words.next()?;
+            AlignmentSafety::Safe
+        }
+        "unsafe" => {
+            word = words.next()?;
+            AlignmentSafety::Unsafe
+        }
+        "legacy" => {
+            word = words.next()?;
+            AlignmentSafety::Unsafe
+        }
+        _ => AlignmentSafety::Unsafe,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    let position = match word {
+        "start" | "left" => AlignItemsKeyword::Start,
+        "end" | "right" => AlignItemsKeyword::End,
+        "flex-start" => AlignItemsKeyword::FlexStart,
+        "flex-end" => AlignItemsKeyword::FlexEnd,
+        "self-start" => AlignItemsKeyword::SelfStart,
+        "self-end" => AlignItemsKeyword::SelfEnd,
+        "center" => AlignItemsKeyword::Center,
+        "baseline" | "first" | "last" => {
+            if safety == AlignmentSafety::Safe {
+                return None;
+            }
+            AlignItemsKeyword::Baseline
+        }
+        "stretch" => {
+            if safety == AlignmentSafety::Safe {
+                return None;
+            }
+            AlignItemsKeyword::Stretch
+        }
         _ => return None,
+    };
+    Some(AlignItems {
+        keyword: position,
+        safety,
     })
 }
 
 fn content_align(text: &str) -> Option<AlignContent> {
-    let word = text.split_whitespace().last()?;
-    Some(match word {
-        "start" | "left" => AlignContent::START,
-        "end" | "right" => AlignContent::END,
-        "flex-start" => AlignContent::FLEX_START,
-        "flex-end" => AlignContent::FLEX_END,
-        "center" => AlignContent::CENTER,
-        "stretch" => AlignContent::STRETCH,
-        "space-between" => AlignContent::SPACE_BETWEEN,
-        "space-around" => AlignContent::SPACE_AROUND,
-        "space-evenly" => AlignContent::SPACE_EVENLY,
+    let mut words = text.split_whitespace();
+    let mut word = words.next()?;
+    let safety = match word {
+        "safe" => {
+            word = words.next()?;
+            AlignmentSafety::Safe
+        }
+        "unsafe" => {
+            word = words.next()?;
+            AlignmentSafety::Unsafe
+        }
+        _ => AlignmentSafety::Unsafe,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    let keyword = match word {
+        "start" | "left" => AlignContentKeyword::Start,
+        "end" | "right" => AlignContentKeyword::End,
+        "flex-start" => AlignContentKeyword::FlexStart,
+        "flex-end" => AlignContentKeyword::FlexEnd,
+        "center" => AlignContentKeyword::Center,
+        "stretch" => {
+            if safety == AlignmentSafety::Safe {
+                return None;
+            }
+            AlignContentKeyword::Stretch
+        }
+        "space-between" => {
+            if safety == AlignmentSafety::Safe {
+                return None;
+            }
+            AlignContentKeyword::SpaceBetween
+        }
+        "space-around" => {
+            if safety == AlignmentSafety::Safe {
+                return None;
+            }
+            AlignContentKeyword::SpaceAround
+        }
+        "space-evenly" => {
+            if safety == AlignmentSafety::Safe {
+                return None;
+            }
+            AlignContentKeyword::SpaceEvenly
+        }
         _ => return None,
-    })
+    };
+    Some(AlignContent { keyword, safety })
 }
 
 fn flip_align_items(align: AlignItems) -> AlignItems {

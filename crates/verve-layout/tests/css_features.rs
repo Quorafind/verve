@@ -1004,3 +1004,50 @@ fn round2_grid_minmax_named_lines_stretch_abspos_and_calc_size_layout() {
         );
     });
 }
+
+#[test]
+fn safe_alignment_falls_back_to_start_when_items_overflow() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                #safe-self, #unsafe-self { display: flex; width: 100px; height: 40px; }
+                #safe-self { align-items: safe center; }
+                #unsafe-self { align-items: unsafe center; }
+                #safe-self > div, #unsafe-self > div { width: 20px; height: 80px; }
+                #safe-content, #unsafe-content { display: flex; width: 40px; height: 20px; }
+                #safe-content { justify-content: safe center; }
+                #unsafe-content { justify-content: unsafe center; }
+                #safe-content > div, #unsafe-content > div { width: 80px; height: 10px; flex-shrink: 0; }
+            </style>
+            <div id="safe-self"><div id="safe-self-child"></div></div>
+            <div id="unsafe-self"><div id="unsafe-self-child"></div></div>
+            <div id="safe-content"><div id="safe-content-child"></div></div>
+            <div id="unsafe-content"><div id="unsafe-content-child"></div></div>"#,
+        );
+        let safe_self = page.rect("safe-self");
+        let unsafe_self = page.rect("unsafe-self");
+        let safe_self_child = page.rect("safe-self-child");
+        let unsafe_self_child = page.rect("unsafe-self-child");
+        let safe_content = page.rect("safe-content");
+        let unsafe_content = page.rect("unsafe-content");
+        let safe_content_child = page.rect("safe-content-child");
+        let unsafe_content_child = page.rect("unsafe-content-child");
+
+        assert!(
+            (safe_self_child[1] - safe_self[1]).abs() < 0.5,
+            "safe align-items must fall back to the cross-axis start: parent={safe_self:?}, child={safe_self_child:?}"
+        );
+        assert!(
+            unsafe_self_child[1] < unsafe_self[1] - 10.,
+            "unsafe align-items may center an overflowing child: parent={unsafe_self:?}, child={unsafe_self_child:?}"
+        );
+        assert!(
+            (safe_content_child[0] - safe_content[0]).abs() < 0.5,
+            "safe justify-content must fall back to the main-axis start: parent={safe_content:?}, child={safe_content_child:?}"
+        );
+        assert!(
+            unsafe_content_child[0] < unsafe_content[0] - 10.,
+            "unsafe justify-content may center an overflowing child: parent={unsafe_content:?}, child={unsafe_content_child:?}"
+        );
+    });
+}
