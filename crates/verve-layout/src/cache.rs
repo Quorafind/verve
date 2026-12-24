@@ -8,12 +8,15 @@
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+use verve_dom::NodeId;
 use verve_dom::css::Style;
 use verve_dom::fxhash::FxHashMap;
 
 use crate::grid::Areas;
 use crate::inline::style::TextStyle;
+use crate::layout::Laid;
 use crate::props::{BoxProps, Display};
+use crate::tree::{BoxTree, TreeFeatures};
 
 const MAX_ENTRIES: usize = 2048;
 
@@ -33,6 +36,8 @@ pub(crate) struct LayoutCache {
     env: ([u32; 2], u32, u64),
     props: FxHashMap<PropsKey, (Weak<Style>, Rc<BoxProps>)>,
     text: FxHashMap<TextKey, TextEntry>,
+    /// Last remembered logical `[inline, block]` content sizes for `contain-intrinsic-size: auto`.
+    pub(crate) remembered_sizes: FxHashMap<NodeId, [f32; 2]>,
 }
 
 impl LayoutCache {
@@ -129,6 +134,72 @@ impl LayoutCache {
             },
         );
     }
+
+    /// Updates CSS Sizing 4 §6.2 last remembered sizes after a layout pass. O(1) no-op when no
+    /// element uses `contain-intrinsic-size: auto`.
+    pub(crate) fn update_remembered_sizes(&mut self, tree: &BoxTree, laid: &Laid) {
+        if self.remembered_sizes.is_empty() && !tree.features.has(TreeFeatures::CIS_AUTO) {
+            return;
+        }
+        // Only clear an element's remembered size when it still generates a box and has dropped
+        // `contain-intrinsic-size: auto` (temporary `display: none` / `inline` / disconnection
+        // within a frame retains the remembered size until ResizeObserver delivery).
+        self.remembered_sizes.retain(|&node, _| {
+            tree.box_of(node)
+                .is_none_or(|idx| tree.boxes[idx].props.has_cis_auto())
+        });
+        for (idx, b) in tree.boxes.iter().enumerate() {
+            if b.anonymous || !b.props.has_cis_auto() {
+                continue;
+            }
+            let (skip_w, skip_h) = b.props.cis_skips();
+            if skip_w && skip_h {
+                continue;
+            }
+            // Read raw Taffy padding (without control text-centering `lowering`) so remembered
+            // content-box sizes round-trip identically for form controls like `<select>`.
+            let (cw, ch) = if let Ok(tl) = tree.taffy.layout(b.taffy) {
+                (
+                    (tl.size.width
+                        - tl.border.left
+                        - tl.border.right
+                        - tl.padding.left
+                        - tl.padding.right)
+                        .max(0.),
+                    (tl.size.height
+                        - tl.border.top
+                        - tl.border.bottom
+                        - tl.padding.top
+                        - tl.padding.bottom)
+                        .max(0.),
+                )
+            } else {
+                let [bt, br, bb, bl] = laid.border[idx];
+                let [pt, pr, pb, pl] = laid.padding[idx];
+                (
+                    (laid.size[idx][0] - bl - br - pl - pr).max(0.),
+                    (laid.size[idx][1] - bt - bb - pt - pb).max(0.),
+                )
+            };
+            let vert = b.props.is_vertical_writing_mode();
+            let (cur_inline, cur_block) = if vert { (ch, cw) } else { (cw, ch) };
+            let (skip_inline, skip_block) = if vert {
+                (skip_h, skip_w)
+            } else {
+                (skip_w, skip_h)
+            };
+            let entry = self
+                .remembered_sizes
+                .entry(b.node)
+                .or_insert([cur_inline, cur_block]);
+            if !skip_inline {
+                entry[0] = cur_inline;
+            }
+            if !skip_block {
+                entry[1] = cur_block;
+            }
+        }
+    }
 }
 
 /// Whether `BoxProps` for `(tag, style, parent_areas)` depends solely on `style` and the cache key,
@@ -169,6 +240,15 @@ pub(crate) fn is_cacheable_box(
         style.get("clear").map(String::as_str),
         Some("inline-start" | "inline-end")
     ) {
+        return false;
+    }
+    if style
+        .get("contain-intrinsic-width")
+        .is_some_and(|v| v.contains("auto"))
+        || style
+            .get("contain-intrinsic-height")
+            .is_some_and(|v| v.contains("auto"))
+    {
         return false;
     }
     let has_url = |prop: &str| style.get(prop).is_some_and(|value| value.contains("url("));

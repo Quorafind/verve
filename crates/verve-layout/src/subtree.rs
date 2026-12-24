@@ -678,6 +678,7 @@ fn build_new_taffy_nodes(
         new_holders.push(container);
         let mut ifc = Ifc::new(parts);
         ifc.box_index = container as u32;
+        ifc.vertical = tree.boxes[container].props.is_vertical_writing_mode();
         ifc.set_intrinsic(tree.boxes[container].props.intrinsic);
         let _ = tree.taffy.set_node_context(container_taffy, Some(ifc));
     }
@@ -704,6 +705,7 @@ fn build_new_taffy_nodes(
                 new_holders.push(global);
                 let mut ifc = Ifc::new(parts);
                 ifc.box_index = global as u32;
+                ifc.vertical = prepared.boxes[local].props.is_vertical_writing_mode();
                 ifc.set_intrinsic(prepared.boxes[local].props.intrinsic);
                 tree.taffy.new_leaf_with_context(style, ifc)
             }

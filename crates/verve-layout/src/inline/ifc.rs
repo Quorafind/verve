@@ -491,6 +491,8 @@ pub(crate) struct Ifc {
     pub clips: bool,
     /// The block is `display: -webkit-box`.
     pub webkit_box: bool,
+    /// The block uses a vertical writing mode (inline axis is physical height).
+    pub vertical: bool,
     /// Flattened line-breaking chunks, built on demand and dropped after layout settles.
     chunks: Option<Box<ChunkPool>>,
     /// Cold metadata (`intrinsic` control dimensions and `::first-line` pseudo-element style).
@@ -536,6 +538,7 @@ impl Ifc {
             atoms: parts.atoms.into_boxed_slice(),
             clips: parts.clips,
             webkit_box: parts.webkit_box,
+            vertical: false,
             chunks: None,
             rare,
             sizes: SizeCache::Empty,
@@ -889,6 +892,34 @@ impl Ifc {
         bands: &[taffy::FloatBand],
         measurer: &dyn TextMeasurer,
     ) -> Size<f32> {
+        if self.vertical {
+            // Vertical writing mode: inline axis is physical height, block axis is physical width.
+            let (inline_size, layout_inline) = match known.height.or_else(|| self.intrinsic_at(1)) {
+                Some(h) => (h, h),
+                None => match available.height {
+                    AvailableSpace::MinContent => {
+                        let h = self.min_content();
+                        (h, h)
+                    }
+                    AvailableSpace::MaxContent => {
+                        let h = self.max_content(measurer);
+                        (h, h)
+                    }
+                    AvailableSpace::Definite(room) => {
+                        let h = self.max_content(measurer).min(room).max(self.min_content());
+                        (h, h)
+                    }
+                },
+            };
+            let block_size = known
+                .width
+                .or_else(|| self.intrinsic_at(0))
+                .unwrap_or_else(|| self.size_with_floats(layout_inline, bands, measurer)[1]);
+            return Size {
+                width: block_size,
+                height: inline_size,
+            };
+        }
         let (width, layout_width) = match known.width.or_else(|| self.intrinsic_at(0)) {
             Some(width) => (width, width),
             None => match available.width {

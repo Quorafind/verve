@@ -10,13 +10,14 @@ use verve_dom::NodeId;
 
 use super::{
     Clip, Display, Follow, IntrinsicSize, MARGIN_SIDES, PADDING_SIDES, Position, ReadContext,
-    Reader, VerticalPadding, floats_right, logical_side, overflow_pair, parse_fit_content_dim,
-    parse_intrinsic_size,
+    Reader, VerticalPadding, WRITING_CIS_AUTO_H, WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H,
+    WRITING_CIS_SKIP_W, WRITING_FLEX_CROSS_FLIP, WRITING_VERTICAL, floats_right, logical_side,
+    overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
 use crate::props_anchor::{MultiCol, apply_flow_modes, intrinsic_svg, read_multicol};
 use crate::replaced::{self, Replaced};
-use crate::value::{DimVal, call_arguments, number};
+use crate::value::{DimVal, Units, call_arguments, number, pixels};
 
 pub(super) fn read_layout_style(
     reader: &mut Reader,
@@ -34,9 +35,25 @@ pub(super) fn read_layout_style(
     Follow,
 ) {
     let mut style = taffy::Style::default();
+    let wm = parse_writing_mode(reader.text("writing-mode"));
+    if wm.is_vertical() {
+        reader.writing_flags |= WRITING_VERTICAL;
+    }
+    let (aspect_has_auto, css_aspect) = reader
+        .text("aspect-ratio")
+        .map_or((false, None), parse_aspect_ratio);
     box_model(reader, &mut style, display, position, float);
-    item_alignment(reader, &mut style, display);
-    flex(reader, &mut style);
+    let css_w_definite = style.size.width != Dimension::AUTO;
+    let css_h_definite = style.size.height != Dimension::AUTO;
+    let css_w_stretch = reader.intrinsic_width == Some(IntrinsicSize::Stretch);
+    let css_h_stretch = reader
+        .intrinsic_limits
+        .as_ref()
+        .is_some_and(|l| l.stretch_height);
+    let css_w_any = css_w_definite || css_w_stretch;
+    let css_h_any = css_h_definite || css_h_stretch;
+    item_alignment(reader, &mut style, display, position);
+    flex(reader, &mut style, display, wm);
     let subgrid = if matches!(display, Display::Grid | Display::InlineGrid) {
         grid_container(reader, &mut style);
         [
@@ -53,7 +70,31 @@ pub(super) fn read_layout_style(
         .as_ref()
         .filter(|_| matches!(tag, Some("img" | "video")))
         .map(|p| p.natural);
-    let follow = intrinsic(reader, tag, natural, &mut style);
+    let mut follow = intrinsic(
+        reader,
+        tag,
+        natural,
+        wm.is_vertical(),
+        aspect_has_auto,
+        css_aspect,
+        css_w_any,
+        css_h_any,
+        &mut style,
+    );
+    apply_contain_intrinsic_size(
+        reader,
+        context,
+        tag,
+        display,
+        position,
+        float,
+        wm.is_vertical(),
+        multicol,
+        css_w_definite,
+        css_h_definite,
+        &mut style,
+        &mut follow,
+    );
     if context.snapshot.dom.is_iframe_document_root(node) && style.size.height == Dimension::AUTO {
         style.size.height = percent(1.);
     }
@@ -61,6 +102,38 @@ pub(super) fn read_layout_style(
         grid_item(reader, context.parent_areas, &mut style);
     }
     (style, subgrid, multicol, picture, follow)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WritingModeKind {
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+    SidewaysLr,
+}
+
+impl WritingModeKind {
+    #[inline]
+    fn is_vertical(self) -> bool {
+        !matches!(self, Self::HorizontalTb)
+    }
+
+    #[inline]
+    fn is_block_rtl(self) -> bool {
+        matches!(self, Self::VerticalRl)
+    }
+}
+
+fn parse_writing_mode(raw: Option<&str>) -> WritingModeKind {
+    let Some(raw) = raw else {
+        return WritingModeKind::HorizontalTb;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vertical-rl" | "sideways-rl" => WritingModeKind::VerticalRl,
+        "vertical-lr" => WritingModeKind::VerticalLr,
+        "sideways-lr" => WritingModeKind::SidewaysLr,
+        _ => WritingModeKind::HorizontalTb,
+    }
 }
 
 /// Display, position, sizes, spacing and borders: the box itself.
@@ -280,23 +353,39 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         width: max_w,
         height: max_h,
     };
-    style.aspect_ratio = reader.text("aspect-ratio").and_then(aspect_ratio);
+    style.aspect_ratio = reader
+        .text("aspect-ratio")
+        .and_then(|t| parse_aspect_ratio(t).1);
 }
 
-/// `16 / 9`, `1.5`, `auto 4 / 3`, `4 / 3 auto`: the ratio, or `None` for `auto`.
-fn aspect_ratio(text: &str) -> Option<f32> {
-    let text = text
-        .trim()
-        .trim_start_matches("auto")
-        .trim()
-        .trim_end_matches("auto")
-        .trim();
-    if text.is_empty() {
-        return None;
+/// Parses `aspect-ratio`: returns `(has_auto, ratio)` for `auto`, `16 / 9`, `1.5`,
+/// `auto 4 / 3`, or `4 / 3 auto`.
+fn parse_aspect_ratio(text: &str) -> (bool, Option<f32>) {
+    let trimmed = text.trim();
+    let mut has_auto = false;
+    let rest = if let Some(after) = trimmed
+        .strip_prefix("auto")
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        has_auto = true;
+        after.trim()
+    } else if let Some(before) = trimmed
+        .strip_suffix("auto")
+        .filter(|r| r.is_empty() || r.ends_with(char::is_whitespace))
+    {
+        has_auto = true;
+        before.trim()
+    } else {
+        trimmed
+    };
+    if rest.is_empty() {
+        return (has_auto, None);
     }
-    let (width, height) = text.split_once('/').unwrap_or((text, "1"));
-    let (width, height) = (number(width)?, number(height)?);
-    (width > 0. && height > 0.).then(|| width / height)
+    let (width, height) = rest.split_once('/').unwrap_or((rest, "1"));
+    let ratio = number(width)
+        .zip(number(height))
+        .and_then(|(w, h)| (w > 0. && h > 0.).then(|| w / h));
+    (has_auto, ratio)
 }
 
 fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
@@ -354,9 +443,15 @@ fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
 }
 
 /// `align-*` and `justify-*`.
-fn item_alignment(reader: &Reader, style: &mut taffy::Style, display: Display) {
+fn item_alignment(reader: &Reader, style: &mut taffy::Style, display: Display, position: Position) {
     style.align_items = reader.text("align-items").and_then(item_align);
-    style.align_self = reader.text("align-self").and_then(item_align);
+    style.align_self = reader.text("align-self").and_then(|t| {
+        if position.is_out_of_flow() && is_last_baseline(t) {
+            Some(AlignItems::END)
+        } else {
+            item_align(t)
+        }
+    });
     style.justify_items = reader.text("justify-items").and_then(item_align);
     style.justify_self = reader.text("justify-self").and_then(item_align);
     style.align_content = reader.text("align-content").and_then(content_align);
@@ -369,6 +464,18 @@ fn item_alignment(reader: &Reader, style: &mut taffy::Style, display: Display) {
         };
     }
     style.justify_content = reader.text("justify-content").and_then(content_align);
+}
+
+fn is_last_baseline(text: &str) -> bool {
+    let mut has_last = false;
+    let mut last_word = "";
+    for w in text.split_whitespace() {
+        if w == "last" {
+            has_last = true;
+        }
+        last_word = w;
+    }
+    has_last && last_word == "baseline"
 }
 
 fn item_align(text: &str) -> Option<AlignItems> {
@@ -403,18 +510,98 @@ fn content_align(text: &str) -> Option<AlignContent> {
     })
 }
 
-fn flex(reader: &mut Reader, style: &mut taffy::Style) {
-    style.flex_direction = match reader.text_or("flex-direction", "row") {
-        "column" => FlexDirection::Column,
-        "row-reverse" => FlexDirection::RowReverse,
-        "column-reverse" => FlexDirection::ColumnReverse,
-        _ => FlexDirection::Row,
-    };
-    style.flex_wrap = match reader.text_or("flex-wrap", "nowrap") {
-        "wrap" => FlexWrap::Wrap,
-        "wrap-reverse" => FlexWrap::WrapReverse,
-        _ => FlexWrap::NoWrap,
-    };
+fn flip_align_items(align: AlignItems) -> AlignItems {
+    match align {
+        AlignItems::FLEX_START => AlignItems::FLEX_END,
+        AlignItems::FLEX_END => AlignItems::FLEX_START,
+        AlignItems::START => AlignItems::END,
+        AlignItems::END => AlignItems::START,
+        other => other,
+    }
+}
+
+fn flip_align_content(align: AlignContent) -> AlignContent {
+    match align {
+        AlignContent::FLEX_START => AlignContent::FLEX_END,
+        AlignContent::FLEX_END => AlignContent::FLEX_START,
+        AlignContent::START => AlignContent::END,
+        AlignContent::END => AlignContent::START,
+        other => other,
+    }
+}
+
+fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: WritingModeKind) {
+    let raw_dir = reader.text_or("flex-direction", "row").trim();
+    let raw_wrap = reader.text_or("flex-wrap", "nowrap").trim();
+    if matches!(display, Display::Flex | Display::InlineFlex) && wm.is_vertical() {
+        let rtl = style.direction == taffy::Direction::Rtl;
+        let inline_neg = rtl ^ matches!(wm, WritingModeKind::SidewaysLr);
+        let block_neg = wm.is_block_rtl();
+        let is_logical_row = matches!(raw_dir, "row" | "row-reverse");
+        let is_logical_rev = matches!(raw_dir, "row-reverse" | "column-reverse");
+        if is_logical_row {
+            // Main axis is vertical (`inline`), cross axis is horizontal (`block`).
+            style.flex_direction = if is_logical_rev ^ inline_neg {
+                FlexDirection::ColumnReverse
+            } else {
+                FlexDirection::Column
+            };
+            style.direction = if block_neg {
+                taffy::Direction::Rtl
+            } else {
+                taffy::Direction::Ltr
+            };
+            style.flex_wrap = match raw_wrap {
+                "wrap" => FlexWrap::Wrap,
+                "wrap-reverse" => FlexWrap::WrapReverse,
+                _ => FlexWrap::NoWrap,
+            };
+        } else {
+            // Main axis is horizontal (`block`), cross axis is vertical (`inline`).
+            style.flex_direction = if is_logical_rev ^ block_neg {
+                FlexDirection::RowReverse
+            } else {
+                FlexDirection::Row
+            };
+            style.direction = taffy::Direction::Ltr;
+            style.flex_wrap = match raw_wrap {
+                "wrap" => {
+                    if inline_neg {
+                        FlexWrap::WrapReverse
+                    } else {
+                        FlexWrap::Wrap
+                    }
+                }
+                "wrap-reverse" => {
+                    if inline_neg {
+                        FlexWrap::Wrap
+                    } else {
+                        FlexWrap::WrapReverse
+                    }
+                }
+                _ => {
+                    if inline_neg {
+                        reader.writing_flags |= WRITING_FLEX_CROSS_FLIP;
+                        style.align_items = style.align_items.map(flip_align_items);
+                        style.align_content = style.align_content.map(flip_align_content);
+                    }
+                    FlexWrap::NoWrap
+                }
+            };
+        }
+    } else {
+        style.flex_direction = match raw_dir {
+            "column" => FlexDirection::Column,
+            "row-reverse" => FlexDirection::RowReverse,
+            "column-reverse" => FlexDirection::ColumnReverse,
+            _ => FlexDirection::Row,
+        };
+        style.flex_wrap = match raw_wrap {
+            "wrap" => FlexWrap::Wrap,
+            "wrap-reverse" => FlexWrap::WrapReverse,
+            _ => FlexWrap::NoWrap,
+        };
+    }
     style.flex_grow = reader
         .text("flex-grow")
         .and_then(number)
@@ -500,10 +687,16 @@ fn grid_item(reader: &Reader, areas: Option<&grid::Areas>, style: &mut taffy::St
 /// An `<img>` whose picture has arrived is as big as the picture, or follows its ratio from the one
 /// side its attributes or its style give; before that, `width` and `height` together give the
 /// size. Answers how the size follows the ratio, if it does.
+#[allow(clippy::too_many_arguments)]
 fn intrinsic(
     reader: &Reader,
     tag: Option<&str>,
     natural: Option<[f32; 2]>,
+    vertical: bool,
+    aspect_has_auto: bool,
+    css_aspect: Option<f32>,
+    css_wide: bool,
+    css_high: bool,
     style: &mut taffy::Style,
 ) -> Follow {
     // A `<video>` with a poster is as big as its poster; without one, 300x150.
@@ -517,15 +710,6 @@ fn intrinsic(
             style,
         );
     }
-    let sized_by_picture = tag == Some("img") || (tag == Some("video") && natural.is_some());
-    let (default_w, default_h) = match tag {
-        Some("video") if natural.is_some() => (None, None),
-        Some("audio") => (Some(300.), Some(54.)),
-        Some("canvas" | "iframe" | "video" | "embed" | "object") => (Some(300.), Some(150.)),
-        Some("img") => (None, None),
-        _ => return Follow::Nothing,
-    };
-    style.item_is_replaced = true;
     let attribute = |name: &str| {
         reader
             .snapshot
@@ -533,57 +717,356 @@ fn intrinsic(
             .get(reader.node)
             .and_then(|node| node.attr(name))
             .and_then(|value| value.trim().trim_end_matches("px").parse::<f32>().ok())
-            .filter(|size| *size >= 0.)
+            .filter(|size| size.is_finite() && *size >= 0.)
     };
+    let canvas_natural = (tag == Some("canvas")).then(|| {
+        [
+            attribute("width").unwrap_or(300.),
+            attribute("height").unwrap_or(150.),
+        ]
+    });
+    let natural = match tag {
+        Some("canvas") => canvas_natural,
+        Some("img" | "video") => natural.filter(|size| size[0] > 0. && size[1] > 0.),
+        _ => None,
+    };
+    let sized_by_natural = natural.is_some();
+    let (default_w, default_h) = match tag {
+        Some("canvas") => (None, None),
+        Some("video") if natural.is_some() => (None, None),
+        Some("audio") => (Some(300.), Some(54.)),
+        Some("iframe" | "video" | "embed" | "object") => (Some(300.), Some(150.)),
+        Some("img") => (None, None),
+        _ => return Follow::Nothing,
+    };
+    style.item_is_replaced = true;
     // The attributes are presentational hints: a declaration of the property, `auto` too, wins.
-    // `<audio>` has no HTML `width`/`height` dimension attributes (HTML §4.8.16).
+    // `<audio>` has no HTML `width`/`height` dimension attributes (HTML §4.8.16); `<canvas>`
+    // uses its `width`/`height` attributes as natural bitmap dimensions, not presentational hints.
     let said = |name: &str| reader.text(name).is_some();
-    let accepts_size_attrs = tag != Some("audio");
+    let accepts_size_attrs = !matches!(tag, Some("audio" | "canvas"));
     let wide = accepts_size_attrs
         .then(|| attribute("width").filter(|_| !said("width")))
         .flatten();
     let high = accepts_size_attrs
         .then(|| attribute("height").filter(|_| !said("height")))
         .flatten();
-    let natural = natural.filter(|size| size[0] > 0. && size[1] > 0.);
-    let (css_wide, css_high) = (
-        style.size.width != Dimension::AUTO,
-        style.size.height != Dimension::AUTO,
-    );
+    if let Some([nw, nh]) = natural
+        && sized_by_natural
+    {
+        let nat_ratio = (nw > 0. && nh > 0.).then(|| nw / nh);
+        let eff_ratio = if !aspect_has_auto {
+            css_aspect.or(nat_ratio)
+        } else {
+            nat_ratio.or(css_aspect)
+        };
+        let override_ratio = !aspect_has_auto && css_aspect.is_some();
+        let border_box_ratio = override_ratio && style.box_sizing == BoxSizing::BorderBox;
+        let has_w = css_wide || wide.is_some();
+        let has_h = css_high || high.is_some();
+        if !css_wide && let Some(w) = wide {
+            style.size.width = length(w);
+        }
+        if !css_high && let Some(h) = high {
+            style.size.height = length(h);
+        }
+        return match (has_w, has_h, eff_ratio) {
+            (true, true, ratio) => {
+                let is_relative = |dim: Dimension| {
+                    let raw = dim.into_raw();
+                    raw.tag() == taffy::CompactLength::PERCENT_TAG || raw.is_calc()
+                };
+                if is_relative(style.size.width) || is_relative(style.size.height) {
+                    style.aspect_ratio = ratio;
+                } else {
+                    style.aspect_ratio = None;
+                }
+                Follow::Nothing
+            }
+            (true, false, Some(r)) => {
+                style.aspect_ratio = None;
+                Follow::Height(r, border_box_ratio)
+            }
+            (false, true, Some(r)) => {
+                style.aspect_ratio = None;
+                Follow::Width(r, border_box_ratio)
+            }
+            (true, false, None) => {
+                style.size.height = length(nh);
+                style.aspect_ratio = None;
+                Follow::Nothing
+            }
+            (false, true, None) => {
+                style.size.width = length(nw);
+                style.aspect_ratio = None;
+                Follow::Nothing
+            }
+            (false, false, Some(r)) => {
+                let base = if override_ratio {
+                    if vertical { [nh * r, nh] } else { [nw, nw / r] }
+                } else {
+                    [nw, nh]
+                };
+                style.size.width = length(base[0]);
+                style.size.height = length(base[1]);
+                style.aspect_ratio = None;
+                if base[0] > 0. && base[1] > 0. {
+                    Follow::Natural(base, border_box_ratio)
+                } else {
+                    Follow::Nothing
+                }
+            }
+            (false, false, None) => {
+                style.size.width = length(nw);
+                style.size.height = length(nh);
+                style.aspect_ratio = None;
+                Follow::Nothing
+            }
+        };
+    }
+    let has_ratio_override = css_aspect.is_some();
+    let border_box_ratio =
+        !aspect_has_auto && css_aspect.is_some() && style.box_sizing == BoxSizing::BorderBox;
     if !css_wide {
-        style.size.width = wide.or(default_w).map_or(Dimension::AUTO, length);
+        if let Some(w) = wide {
+            style.size.width = length(w);
+        } else if !(css_high && has_ratio_override) {
+            style.size.width = default_w.map_or(Dimension::AUTO, length);
+        }
     }
     if !css_high {
-        style.size.height = high.or(default_h).map_or(Dimension::AUTO, length);
+        if let Some(h) = high {
+            style.size.height = length(h);
+        } else if !(css_wide && has_ratio_override) {
+            style.size.height = default_h.map_or(Dimension::AUTO, length);
+        }
     }
-    let known = (
-        style.size.width != Dimension::AUTO,
-        style.size.height != Dimension::AUTO,
-    );
-    let (Some(size), true, None) = (natural, sized_by_picture, style.aspect_ratio) else {
-        return Follow::Nothing;
-    };
-    let ratio = size[0] / size[1];
-    match known {
-        (true, false) => Follow::Height(ratio),
-        (false, true) => Follow::Width(ratio),
-        (false, false) => {
-            style.size.width = length(size[0]);
-            style.size.height = length(size[1]);
-            Follow::Natural(size)
-        }
-        (true, true) => {
-            // When either axis is relative (`%`/`calc()`), it becomes indefinite against an
-            // `auto`-sized containing block (CSS Sizing 3 §5.2); preserving the intrinsic aspect
-            // ratio lets taffy derive the indefinite axis while leaving two definite axes alone.
-            let is_relative = |dim: Dimension| {
-                let raw = dim.into_raw();
-                raw.tag() == taffy::CompactLength::PERCENT_TAG || raw.is_calc()
-            };
-            if is_relative(style.size.width) || is_relative(style.size.height) {
-                style.aspect_ratio = Some(ratio);
+    if let Some(r) = css_aspect {
+        match (
+            style.size.width != Dimension::AUTO,
+            style.size.height != Dimension::AUTO,
+        ) {
+            (true, false) => {
+                style.aspect_ratio = None;
+                return Follow::Height(r, border_box_ratio);
             }
-            Follow::Nothing
+            (false, true) => {
+                style.aspect_ratio = None;
+                return Follow::Width(r, border_box_ratio);
+            }
+            _ => {}
         }
+    }
+    Follow::Nothing
+}
+
+/// Parses `contain-intrinsic-width` / `contain-intrinsic-height` into `(has_auto, explicit_px)`.
+fn parse_contain_intrinsic(raw: Option<&str>, units: &Units) -> (bool, Option<f32>) {
+    let Some(raw) = raw else {
+        return (false, None);
+    };
+    let trimmed = raw.trim();
+    let (has_auto, len_part) = if let Some(rest) = trimmed
+        .strip_prefix("auto")
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        (true, rest.trim())
+    } else {
+        (false, trimmed)
+    };
+    if len_part.is_empty() || len_part.eq_ignore_ascii_case("none") {
+        return (has_auto, None);
+    }
+    (has_auto, pixels(len_part, units).map(|px| px.max(0.)))
+}
+
+/// Applies CSS Sizing 4 `contain-intrinsic-size` when `contain: size | strict | inline-size`
+/// or `content-visibility: hidden` establishes size containment on either physical axis.
+#[allow(clippy::too_many_arguments)]
+fn apply_contain_intrinsic_size(
+    reader: &mut Reader,
+    context: &ReadContext,
+    tag: Option<&str>,
+    display: Display,
+    position: Position,
+    float: bool,
+    vertical: bool,
+    multicol: Option<MultiCol>,
+    css_w_definite: bool,
+    css_h_definite: bool,
+    style: &mut taffy::Style,
+    follow: &mut Follow,
+) {
+    let (auto_w, explicit_w) =
+        parse_contain_intrinsic(reader.text("contain-intrinsic-width"), &reader.units);
+    let (auto_h, explicit_h) =
+        parse_contain_intrinsic(reader.text("contain-intrinsic-height"), &reader.units);
+    if auto_w {
+        reader.writing_flags |= WRITING_CIS_AUTO_W;
+    }
+    if auto_h {
+        reader.writing_flags |= WRITING_CIS_AUTO_H;
+    }
+    let cv_hidden = reader
+        .text("content-visibility")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"));
+    let mut has_size = cv_hidden;
+    let mut has_inline_size = false;
+    if let Some(contain) = reader.text("contain") {
+        for tok in contain.split_whitespace() {
+            if tok.eq_ignore_ascii_case("size") || tok.eq_ignore_ascii_case("strict") {
+                has_size = true;
+            } else if tok.eq_ignore_ascii_case("inline-size") {
+                has_inline_size = true;
+            }
+        }
+    }
+    let contain_w = has_size || (has_inline_size && !vertical);
+    let contain_h = has_size || (has_inline_size && vertical);
+    if contain_w {
+        reader.writing_flags |= WRITING_CIS_SKIP_W;
+    }
+    if contain_h {
+        reader.writing_flags |= WRITING_CIS_SKIP_H;
+    }
+    if !contain_w && !contain_h {
+        return;
+    }
+    let remembered = context
+        .remembered
+        .and_then(|map| map.get(&reader.node).copied());
+    let (rem_w, rem_h) = match remembered {
+        Some([inline_s, block_s]) => {
+            if vertical {
+                (Some(block_s), Some(inline_s))
+            } else {
+                (Some(inline_s), Some(block_s))
+            }
+        }
+        None => (None, None),
+    };
+    let eff_w = if auto_w {
+        rem_w.or(explicit_w)
+    } else {
+        explicit_w
+    };
+    let eff_h = if auto_h {
+        rem_h.or(explicit_h)
+    } else {
+        explicit_h
+    };
+    let border_box = style.box_sizing == BoxSizing::BorderBox;
+    let extra =
+        |a: LengthPercentage, b: LengthPercentage, c: LengthPercentage, d: LengthPercentage| {
+            if !border_box {
+                return 0.;
+            }
+            let px = |lp: LengthPercentage| {
+                let raw = lp.into_raw();
+                if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+                    raw.value()
+                } else {
+                    0.
+                }
+            };
+            px(a) + px(b) + px(c) + px(d)
+        };
+    let extra_w = extra(
+        style.border.left,
+        style.border.right,
+        style.padding.left,
+        style.padding.right,
+    );
+    let extra_h = extra(
+        style.border.top,
+        style.border.bottom,
+        style.padding.top,
+        style.padding.bottom,
+    );
+    // Multi-column containers with explicit `column-count` and `column-width` retain their
+    // column-derived intrinsic inline size when `contain-intrinsic-width` is `none`.
+    let multicol_w = multicol.and_then(|mc| {
+        let (n, w) = (mc.count?, mc.width?);
+        let n = f32::from(n);
+        Some(n * w + (n - 1.).max(0.) * mc.gap)
+    });
+    let is_form_control = matches!(tag, Some("select" | "input" | "textarea" | "button"));
+    let cis_w_opt = match eff_w {
+        Some(px) => Some(px + extra_w),
+        None if is_form_control => None,
+        None => Some(multicol_w.unwrap_or(0.) + extra_w),
+    };
+    let cis_h_opt = match eff_h {
+        Some(px) => Some(px + extra_h),
+        None if is_form_control => None,
+        None => Some(extra_h),
+    };
+    if style.item_is_replaced {
+        if matches!(*follow, Follow::SvgAuto(_)) {
+            if !css_w_definite {
+                style.size.width = length(300.);
+            }
+            if !css_h_definite {
+                style.size.height = length(150.);
+            }
+        }
+        if contain_w
+            && !css_w_definite
+            && reader.intrinsic_width != Some(IntrinsicSize::Stretch)
+            && let Some(w) = cis_w_opt
+        {
+            style.size.width = length(w);
+            reader.intrinsic_width = None;
+        }
+        if contain_h
+            && !css_h_definite
+            && !reader
+                .intrinsic_limits
+                .as_ref()
+                .is_some_and(|l| l.stretch_height)
+            && let Some(h) = cis_h_opt
+        {
+            style.size.height = length(h);
+            reader.intrinsic_height = false;
+        }
+        *follow = Follow::Nothing;
+        return;
+    }
+    let intrinsic_non_stretch_w = reader
+        .intrinsic_width
+        .is_some_and(|k| k != IntrinsicSize::Stretch);
+    let shrink_w = vertical
+        || float
+        || context.blockify
+        || intrinsic_non_stretch_w
+        || matches!(
+            display,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::Table
+        )
+        || (position.is_out_of_flow()
+            && (style.inset.left.is_auto() || style.inset.right.is_auto()));
+    if contain_w
+        && !css_w_definite
+        && reader.intrinsic_width != Some(IntrinsicSize::Stretch)
+        && shrink_w
+        && let Some(w) = cis_w_opt
+    {
+        style.size.width = length(w);
+        reader.intrinsic_width = None;
+    }
+    let stretch_h = reader
+        .intrinsic_limits
+        .as_ref()
+        .is_some_and(|l| l.stretch_height);
+    let inset_stretched_h =
+        position.is_out_of_flow() && !style.inset.top.is_auto() && !style.inset.bottom.is_auto();
+    if contain_h
+        && !css_h_definite
+        && !stretch_h
+        && !inset_stretched_h
+        && let Some(h) = cis_h_opt
+    {
+        style.size.height = length(h);
+        reader.intrinsic_height = false;
     }
 }

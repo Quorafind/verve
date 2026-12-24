@@ -409,9 +409,9 @@ fn durations_keep_their_unit_and_only_a_number_divides() {
         assert_eq!(style(&mut page, "target", "transition-duration"), "0.3s");
         assert_eq!(style(&mut page, "target", "transition-delay"), "1.5s");
         assert_eq!(style(&mut page, "target", "animation-duration"), "0.3s");
-        // Chrome drops a length over a length as invalid, so it is kept as written here; a
-        // division by zero is infinity, which is the largest length.
-        assert_eq!(style(&mut page, "target", "width"), "calc(10px / 2px)");
+        // A length over a length is not a valid `<length>` for `width` (dropped per CSS Values 4);
+        // a division by zero is infinity, which clamps to the largest length.
+        assert_eq!(style(&mut page, "target", "width"), "auto");
         assert_eq!(style(&mut page, "target", "height"), "5px");
         assert_eq!(style(&mut page, "target", "top"), "33554400px");
     });
@@ -535,5 +535,27 @@ fn a_colour_channel_may_be_a_calc() {
             style(&mut page, "d", "background-color"),
             "rgba(138, 92, 245, 0.5)"
         );
+    });
+}
+
+#[test]
+fn css_values_math_validation_embedded_calc_and_logical_position() {
+    on_page(|| {
+        let mut page = styled(
+            "#a { width: calc(1e2px + 20px); height: round(0px); }
+             #b { writing-mode: vertical-rl; object-position: x-start 10px y-end 20px; }
+             #c { transform: rotate(min(90deg, 180deg)); }",
+            "<div id=a></div><div id=b></div><div id=c></div>",
+        );
+        // Scientific notation inside `calc()` evaluates cleanly; single-argument `round(<length>)` is invalid.
+        assert_eq!(style(&mut page, "a", "width"), "120px");
+        assert_eq!(style(&mut page, "a", "height"), "auto");
+        // CSS Values 5 `x-start` in `vertical-rl` maps to right (`100% - 10px`), `y-end` to bottom (`100% - 20px`).
+        assert_eq!(
+            style(&mut page, "b", "object-position"),
+            "calc(100% - 10px) calc(100% - 20px)"
+        );
+        // Embedded math function inside `transform` simplifies cleanly.
+        assert_eq!(style(&mut page, "c", "transform"), "rotate(90deg)");
     });
 }

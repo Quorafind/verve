@@ -112,7 +112,7 @@ fn math_type(name: &str, text: &str) -> Option<MathType> {
         &Environment::default(),
         &[],
     ) else {
-        return Some(MathType::Unknown);
+        return Some(fallback_math_type(name, text));
     };
     let out = out.trim();
     if out.contains('(') {
@@ -141,6 +141,86 @@ fn math_type(name: &str, text: &str) -> Option<MathType> {
     } else {
         MathType::Number
     })
+}
+
+/// Fallback type inference when static evaluation of a math function returns `None`:
+/// rejects syntax/type errors (`sin()`, `min(1px, 0)`, `asin(90px)`, `round(0px)`) as
+/// [`MathType::Invalid`] while still permitting valid expressions that depend on runtime
+/// layout/context (`%` inside `min`/`max`/`clamp`/`round`/`mod`/`rem`/`hypot`/`abs`/`sign`/
+/// `progress`, container units, `anchor()`, `sibling-index()`, `random()`).
+fn fallback_math_type(name: &str, text: &str) -> MathType {
+    let lower = text.trim().to_ascii_lowercase();
+    let Some(open) = lower.find('(') else {
+        return MathType::Invalid;
+    };
+    let Some(inner) = lower.get(open + 1..).and_then(|s| s.strip_suffix(')')) else {
+        return MathType::Invalid;
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return MathType::Invalid;
+    }
+    // Runtime-only operands that `calc.rs` cannot evaluate at parse time.
+    const RUNTIME_MARKERS: &[&str] = &[
+        "sibling-index(",
+        "sibling-count(",
+        "anchor(",
+        "anchor-size(",
+        "calc-size(",
+        "random(",
+        "var(",
+        "env(",
+        "attr(",
+    ];
+    if RUNTIME_MARKERS.iter().any(|m| inner.contains(m)) {
+        return MathType::Unknown;
+    }
+    // Check whether percentages can legitimately prevent static evaluation in comparison/step/
+    // sign/progress functions, and verify that replacing `%` with `px` makes the expression parse
+    // and type-check cleanly.
+    if inner.contains('%')
+        && matches!(
+            name,
+            "calc"
+                | "min"
+                | "max"
+                | "clamp"
+                | "round"
+                | "mod"
+                | "rem"
+                | "abs"
+                | "sign"
+                | "hypot"
+                | "progress"
+                | "atan2"
+        )
+    {
+        // `atan2(90px, 100%)` is invalid per CSS Values 4 (percentages cannot be resolved in atan2
+        // against lengths unless both are percentages, handled statically).
+        if name == "atan2" {
+            return MathType::Invalid;
+        }
+        let substituted = lower.replace('%', "px");
+        if let Some(out) = math_text_with_vars(
+            &substituted,
+            Metrics::from_fonts(16., 16.),
+            &Environment::default(),
+            &[],
+        ) {
+            let out = out.trim();
+            if out.ends_with("px") {
+                return MathType::LengthPercent;
+            }
+            if out.ends_with("deg") {
+                return MathType::Angle;
+            }
+            if out.ends_with('s') {
+                return MathType::Time;
+            }
+            return MathType::Number;
+        }
+    }
+    MathType::Invalid
 }
 
 /// The type of `calc-mix( [ <value> <percentage [0,100]>? ]# )`: two values or more, all of

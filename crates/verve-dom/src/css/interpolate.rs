@@ -7,6 +7,14 @@ use super::syntax::{css_words, decimal, function_parts, split_outside, split_tri
 use super::transform::parse_angle_rad;
 
 mod complex;
+mod composite;
+mod matrix3d;
+pub(crate) use complex::{
+    canonical_hyphenate_limit_chars, canonical_shadow, font_stretch_computed,
+    parse_transform_origin_triple,
+};
+pub(crate) use composite::{Composite, composite_property};
+pub(crate) use matrix3d::{eval_transform_4x4, format_mat4};
 
 /// One way to take a value part of the way to another: `None` when the two are not of the
 /// kind it knows.
@@ -53,14 +61,20 @@ pub(crate) fn interpolate_property(property: &str, from: &str, to: &str, t: f32)
         return aspect_ratio(from, to, t);
     }
     let (from_t, to_t) = (from.trim(), to.trim());
+    if let Some(special) = complex::interpolate_special(property, from_t, to_t, t) {
+        return clamp_property_value(property, special, t);
+    }
     if t == 0. && super::color_value::interpolate(from_t, to_t, t).is_none() {
         return from_t.to_owned();
     }
     if t == 1. && super::color_value::interpolate(from_t, to_t, t).is_none() {
         return to_t.to_owned();
     }
-    let value = complex::interpolate_special(property, from_t, to_t, t)
-        .unwrap_or_else(|| interpolate(from_t, to_t, t));
+    let value = interpolate(from_t, to_t, t);
+    clamp_property_value(property, value, t)
+}
+
+fn clamp_property_value(property: &str, value: String, t: f32) -> String {
     if INTEGER_PROPERTIES.contains(&property)
         && let Ok(n) = value.parse::<f32>()
     {
@@ -126,7 +140,14 @@ fn aspect_ratio(from: &str, to: &str, t: f32) -> String {
 }
 
 /// The properties whose values are integers.
-const INTEGER_PROPERTIES: &[&str] = &["z-index", "order", "column-count", "orphans", "widows"];
+const INTEGER_PROPERTIES: &[&str] = &[
+    "z-index",
+    "order",
+    "column-count",
+    "orphans",
+    "widows",
+    "hyphenate-limit-lines",
+];
 
 /// The properties that are never negative.
 const NON_NEGATIVE_PROPERTIES: &[&str] = &[
@@ -166,6 +187,7 @@ const NON_NEGATIVE_PROPERTIES: &[&str] = &[
     "font-size",
     "line-height",
     "font-stretch",
+    "font-width",
     "font-size-adjust",
     "flex-grow",
     "flex-shrink",
@@ -183,7 +205,10 @@ const NON_NEGATIVE_PROPERTIES: &[&str] = &[
     "mask-size",
     "contain-intrinsic-width",
     "contain-intrinsic-height",
+    "contain-intrinsic-inline-size",
+    "contain-intrinsic-block-size",
     "contain-intrinsic-size",
+    "hyphenate-limit-lines",
     "transition-duration",
     "animation-duration",
 ];
@@ -196,9 +221,52 @@ pub(crate) fn can_interpolate(from: &str, to: &str) -> bool {
             .any(|lerp| lerp(from.trim(), to.trim(), 0.5).is_some())
 }
 
+/// Properties defined as "not animatable" by CSS specifications; they must never trigger CSS
+/// transitions (including under `transition-property: all` or `allow-discrete`).
+pub(crate) fn is_not_animatable(property: &str) -> bool {
+    matches!(
+        property,
+        "all"
+            | "direction"
+            | "unicode-bidi"
+            | "transition"
+            | "transition-property"
+            | "transition-duration"
+            | "transition-timing-function"
+            | "transition-delay"
+            | "transition-behavior"
+            | "animation"
+            | "animation-name"
+            | "animation-duration"
+            | "animation-timing-function"
+            | "animation-delay"
+            | "animation-iteration-count"
+            | "animation-direction"
+            | "animation-fill-mode"
+            | "animation-play-state"
+            | "animation-composition"
+            | "animation-timeline"
+            | "animation-range"
+            | "animation-range-start"
+            | "animation-range-end"
+            | "view-timeline"
+            | "view-timeline-name"
+            | "view-timeline-axis"
+            | "view-timeline-inset"
+            | "scroll-timeline"
+            | "scroll-timeline-name"
+            | "scroll-timeline-axis"
+            | "timeline-scope"
+            | "will-change"
+    )
+}
+
 /// Whether `property` can smoothly interpolate between `from` and `to` (including property-aware
 /// shadow, individual transform, 2D matrix decomposition, and filter list interpolation).
 pub(crate) fn can_interpolate_property(property: &str, from: &str, to: &str) -> bool {
+    if is_not_animatable(property) {
+        return false;
+    }
     let (from_t, to_t) = (from.trim(), to.trim());
     from_t != to_t
         && (can_interpolate(from_t, to_t)
@@ -245,7 +313,7 @@ pub(super) fn mixed_px_percent(from: &str, to: &str, t: f32) -> Option<String> {
     })
 }
 
-fn linear_px_pct(text: &str) -> Option<(f32, f32)> {
+pub(super) fn linear_px_pct(text: &str) -> Option<(f32, f32)> {
     let trimmed = text.trim();
     if let Some((n, unit)) = measured(trimmed) {
         return match unit {
@@ -618,13 +686,15 @@ mod tests {
             "translateX(0px)",
             "translate3d(20px, 10px, 0px)"
         ));
+        let mid = interpolate_property(
+            "transform",
+            "translateX(0px)",
+            "translate3d(20px, 10px, 0px)",
+            0.5,
+        );
+        assert_eq!(mid, "translate3d(10px, 5px, 0px)");
         assert_eq!(
-            interpolate_property(
-                "transform",
-                "translateX(0px)",
-                "translate3d(20px, 10px, 0px)",
-                0.5
-            ),
+            format_mat4(eval_transform_4x4(&mid, None, 16., 16.).expect("mat4")),
             "matrix(1, 0, 0, 1, 10, 5)"
         );
         assert_eq!(

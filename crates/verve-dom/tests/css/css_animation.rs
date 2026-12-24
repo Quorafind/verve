@@ -1267,3 +1267,47 @@ fn keyframe_effect_sync_get_animations_extrapolation_and_cssom_serialization() {
         );
     });
 }
+
+#[test]
+fn web_animations_composite_overlay_and_cssom_shorthand_regressions() {
+    on_page(|| {
+        let mut page = box_page(
+            "#box { opacity: 0.25; transform: translateX(10px); margin-left: 20px; }",
+            "<div id=box></div>",
+        );
+        // 1. `composite: 'add'` combines with underlying value and syncs immediately on `currentTime`.
+        page.eval(
+            "const a = box.animate([{ opacity: 0.25 }, { opacity: 0.75 }], { duration: 1000, fill: 'both', composite: 'add' });
+             a.currentTime = 500;
+             window.addedOpacity = getComputedStyle(box).opacity;
+             a.cancel();",
+        );
+        assert_eq!(page.eval("window.addedOpacity"), "0.75");
+
+        // 2. Transform same-family interpolation preserves single-axis function names and `sync_overlay` updates immediately.
+        page.eval(
+            "const b = box.animate([{ transform: 'translateX(0px)' }, { transform: 'translateX(100px)' }], { duration: 1000, fill: 'both' });
+             b.currentTime = 500;
+             window.tx = getComputedStyle(box).transform;
+             b.cancel();",
+        );
+        assert_eq!(page.eval("window.tx"), "translateX(50px)");
+
+        // 3. CSSOM shorthand expansion folds back to canonical shorthand and `font` resets block invalid serialization.
+        assert_eq!(
+            page.eval(
+                "(() => {
+                    const d = document.createElement('div');
+                    d.style.setProperty('margin', '4px 8px');
+                    const m = d.getAttribute('style') + '|' + d.style.marginTop + '|' + d.style.marginRight;
+                    d.style.font = '12px sans-serif';
+                    const f1 = d.style.font;
+                    d.style.fontOpticalSizing = 'none';
+                    const f2 = d.style.font;
+                    return m + '|' + f1 + '|' + f2;
+                })()"
+            ),
+            "margin: 4px 8px;|4px|8px|12px sans-serif|"
+        );
+    });
+}

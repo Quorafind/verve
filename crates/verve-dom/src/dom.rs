@@ -176,6 +176,9 @@ pub struct Dom {
     pub(crate) custom_validity: HashMap<NodeId, String>,
     /// Whether any node has ever had an inline style declaration using the `inherit` keyword.
     inline_inherit: bool,
+    /// Whether any node has ever received raw inline declarations via HTML `style="..."` attribute
+    /// (which may contain unexpanded shorthands that need lazy expansion on CSSOM longhand access).
+    raw_inline_style: bool,
     /// Decoded URL fragment (`#id`) used to evaluate `:target`.
     target_fragment: Option<String>,
     /// Elements currently in the HTML Top Layer (e.g. `<dialog>` opened via `showModal()`).
@@ -257,6 +260,7 @@ impl Dom {
             files: HashMap::new(),
             custom_validity: HashMap::new(),
             inline_inherit: false,
+            raw_inline_style: false,
             target_fragment: None,
             top_layer: Vec::new(),
             fullscreen: None,
@@ -518,6 +522,18 @@ impl Dom {
         self.inline_inherit
     }
 
+    /// Whether any node in this DOM received raw HTML `style="..."` declarations that might hold
+    /// unexpanded CSS shorthands.
+    #[inline]
+    pub(crate) fn has_raw_inline_style(&self) -> bool {
+        self.raw_inline_style
+    }
+
+    #[inline]
+    pub(crate) fn mark_raw_inline_style(&mut self) {
+        self.raw_inline_style = true;
+    }
+
     /// Subtrees that joined (`true`) or left (`false`) the document since this was last asked.
     pub fn take_moved(&mut self) -> Vec<(NodeId, bool)> {
         std::mem::take(&mut self.moved)
@@ -594,6 +610,7 @@ impl Dom {
     ) -> NodeId {
         let style = tag == "style";
         let interned = atoms::intern_tag(tag);
+        let has_style = element.as_ref().is_some_and(|e| !e.style.is_empty());
         let node = Node::with_parts(NodeKind::Element(interned), namespace, element, control);
         let id = self.insert(node);
         if style {
@@ -601,6 +618,9 @@ impl Dom {
         }
         if has_inline_inherit {
             self.inline_inherit = true;
+        }
+        if has_style {
+            self.raw_inline_style = true;
         }
         if slot_attr {
             self.note_slot_input(Some("slot"));

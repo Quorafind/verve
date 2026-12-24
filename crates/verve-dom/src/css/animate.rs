@@ -14,16 +14,23 @@ mod declared;
 mod keyframes;
 mod scroll;
 
-use declared::{CssAnimation, animations, discrete_transition_value, transitions};
+use declared::{
+    CssAnimation, animations, discrete_transition_value, dom_depth, has_font_relative_unit,
+    inherits_transitioning_property, resolved_transition_value, transitions,
+};
 pub(crate) use keyframes::Keyframes;
-use keyframes::value_of;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 
+use super::calc::length;
 use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
-use super::interpolate::{can_interpolate_property, interpolate_property};
+use super::interpolate::{
+    Composite, can_interpolate_property, interpolate_property, is_not_animatable,
+};
 use super::pseudo::{PseudoBox, PseudoElement};
+use super::shorthand::expansion as shorthand_expansion;
 use super::styler::Styler;
+use super::values::ROOT_FONT_SIZE;
 use crate::dom::{Dom, NodeId};
 
 pub(crate) type RestartInputs<'a> = (
@@ -143,6 +150,7 @@ pub(crate) struct Timing {
     pub(crate) iterations: f64,
     pub(crate) direction: Direction,
     pub(crate) fill: Fill,
+    pub(crate) composite: Composite,
 }
 
 impl Default for Timing {
@@ -156,6 +164,7 @@ impl Default for Timing {
             iterations: 1.,
             direction: Direction::Normal,
             fill: Fill::None,
+            composite: Composite::Replace,
         }
     }
 }
@@ -317,13 +326,13 @@ impl Running {
     }
 
     /// Snapshot of keyframes for `KeyframeEffect.prototype.getKeyframes()`.
-    pub(crate) fn keyframes_snapshot(&self) -> Vec<(f32, Vec<(String, String)>, Option<String>)> {
+    pub(crate) fn keyframes_snapshot(&self) -> Vec<keyframes::KeyframeSnapshot> {
         match &self.drives {
             Drives::Transition {
                 property, from, to, ..
             } => vec![
-                (0., vec![(property.clone(), from.clone())], None),
-                (1., vec![(property.clone(), to.clone())], None),
+                (0., vec![(property.clone(), from.clone())], None, None),
+                (1., vec![(property.clone(), to.clone())], None, None),
             ],
             Drives::Animation { keyframes, .. } | Drives::Script { keyframes } => {
                 keyframes.raw_frames()
@@ -419,13 +428,18 @@ impl Running {
                 keyframes,
                 interval,
                 ..
-            } => {
-                Some(keyframes.style_at_with_registered(&self.base, progress, interval, registered))
-            }
+            } => Some(keyframes.style_at_with_registered(
+                &self.base,
+                progress,
+                interval,
+                self.timing.composite,
+                registered,
+            )),
             Drives::Script { keyframes } => Some(keyframes.style_at_with_registered(
                 &self.base,
                 progress,
                 &Easing::Linear,
+                self.timing.composite,
                 registered,
             )),
         }
@@ -744,7 +758,7 @@ impl AnimationStore {
                 && matches!(r.timing.fill, Fill::Forwards | Fill::Both);
             let gone =
                 matches!(r.state, PlayState::Finished | PlayState::Idle) && !holds && !held(r.id);
-            !(r.is_script() && gone)
+            !gone
         });
     }
 
@@ -828,7 +842,7 @@ impl AnimationStore {
             return false;
         }
         if r.state != PlayState::Finished {
-            self.end(id);
+            self.end_inner(id, true);
         }
         true
     }
@@ -897,6 +911,10 @@ impl AnimationStore {
     /// `id` got to its end: its event, and out of the store unless something keeps its effect —
     /// a script's animation, a fill that holds the last frame.
     fn end(&mut self, id: u32) {
+        self.end_inner(id, false);
+    }
+
+    fn end_inner(&mut self, id: u32, keep_for_script: bool) {
         let now = self.now;
         let Some(at) = self.running.iter().position(|r| r.id == id) else {
             return;
@@ -906,7 +924,8 @@ impl AnimationStore {
         let elapsed = if r.rate < 0. { 0. } else { r.timing.active() };
         let mut event = r.event(r.ending(), elapsed, now);
         event.time = end;
-        let keeps = r.is_script() || (!r.is_transition() && r.timing.fill.holds_after());
+        let keeps =
+            keep_for_script || r.is_script() || (!r.is_transition() && r.timing.fill.holds_after());
         if keeps {
             (r.hold, r.start, r.state) = (Some(end), None, PlayState::Finished);
         } else {
@@ -1020,7 +1039,28 @@ impl AnimationStore {
         let has_any_pseudo = !before_pseudo.is_empty()
             || !after.cascaded_pseudo_map().is_empty()
             || self.running.iter().any(|r| r.pseudo.is_some());
-        for &node in nodes {
+        let needs_transition_order = nodes.len() > 1
+            && (has_any_running
+                || nodes.iter().any(|&n| {
+                    after
+                        .cascaded_ref(n)
+                        .is_some_and(|s| s.get("transition-duration").is_some())
+                }));
+        let sorted_nodes;
+        let ordered: &[NodeId] = if needs_transition_order {
+            let mut list: Vec<NodeId> = nodes.to_vec();
+            list.sort_by_key(|&n| dom_depth(dom, n));
+            sorted_nodes = list;
+            &sorted_nodes
+        } else {
+            nodes
+        };
+        let root_font = after
+            .cascaded_ref(dom.html)
+            .and_then(|s| s.get("font-size"))
+            .and_then(|v| length(v, ROOT_FONT_SIZE))
+            .unwrap_or(ROOT_FONT_SIZE);
+        for &node in ordered {
             self.examined += 1;
             let Some(base) = after.cascaded_ref(node) else {
                 continue;
@@ -1032,6 +1072,9 @@ impl AnimationStore {
                     (node, None),
                     base,
                     before.get(&node).and_then(Option::as_deref),
+                    before,
+                    after,
+                    root_font,
                 );
             }
             if has_any_running
@@ -1044,7 +1087,17 @@ impl AnimationStore {
             }
             if has_any_pseudo {
                 for part in [PseudoElement::Before, PseudoElement::After] {
-                    self.restart_pseudo(dom, styler, node, part, base, before_pseudo, after);
+                    self.restart_pseudo(
+                        dom,
+                        styler,
+                        node,
+                        part,
+                        base,
+                        before,
+                        before_pseudo,
+                        after,
+                        root_font,
+                    );
                 }
             }
         }
@@ -1058,8 +1111,10 @@ impl AnimationStore {
         node: NodeId,
         part: PseudoElement,
         host_base: &Arc<Style>,
+        before: &HashMap<NodeId, Option<Arc<Style>>>,
         before_pseudo: &HashMap<(NodeId, PseudoElement), PseudoBox>,
         after: &Computed,
+        root_font: f32,
     ) {
         let target = (node, Some(part));
         let Some(pbase) = after.cascaded_pseudo(node, part) else {
@@ -1075,10 +1130,11 @@ impl AnimationStore {
             return;
         };
         let prev = before_pseudo.get(&(node, part)).map(|b| &*b.style);
-        self.restart_transitions(dom, styler, target, &pbase, prev);
+        self.restart_transitions(dom, styler, target, &pbase, prev, before, after, root_font);
         self.restart_animations(styler, target, &pbase, Some(host_base));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn restart_transitions(
         &mut self,
         dom: &Dom,
@@ -1086,6 +1142,9 @@ impl AnimationStore {
         target: (NodeId, Option<PseudoElement>),
         base: &Style,
         previous: Option<&Style>,
+        before_map: &HashMap<NodeId, Option<Arc<Style>>>,
+        after: &Computed,
+        root_font: f32,
     ) {
         let has_running = self
             .running
@@ -1131,28 +1190,109 @@ impl AnimationStore {
             .filter(|p| *p != "all")
             .collect();
         if wanted.iter().any(|(p, _, _)| p == "all") {
+            let font_changed = previous.get("font-size") != base.get("font-size");
             properties.extend(
                 base.plain_iter()
                     .map(|(p, _)| p)
                     .chain(previous.plain_iter().map(|(p, _)| p))
-                    .filter(|p| previous.get(*p) != base.get(*p))
+                    .filter(|p| {
+                        !is_not_animatable(p)
+                            && *p != "font"
+                            && shorthand_expansion(p).is_none()
+                            && (previous.get(*p) != base.get(*p)
+                                || (font_changed
+                                    && base.get(*p).is_some_and(|v| has_font_relative_unit(v))))
+                    })
                     .map(String::as_str),
             );
         }
         properties.sort_unstable();
         properties.dedup();
         for property in properties {
+            if is_not_animatable(property) {
+                continue;
+            }
             // The last entry that names it (or `all`) is the one that applies.
             let Some((_, timing, allow_discrete)) =
                 wanted.iter().rfind(|(p, _, _)| p == property || p == "all")
             else {
                 continue;
             };
-            let ends = (value_of(previous, property), value_of(base, property));
+            // CSS Transitions 1 §3: do not start a transition when the computed value changed
+            // because it is inherited (directly, or indirectly via inherited `font-size` on an
+            // `em`-based length) from an ancestor currently transitioning that property.
+            if target.1.is_none()
+                && self.suppressed_by_ancestor_transition(
+                    dom, target.0, property, previous, base, before_map, after,
+                )
+            {
+                continue;
+            }
+            let ends = (
+                resolved_transition_value(previous, property, root_font),
+                resolved_transition_value(base, property, root_font),
+            );
             if let (Some(from), Some(to)) = ends {
-                self.restart_transition(target, property, (from, to), timing, *allow_discrete);
+                self.restart_transition(
+                    target,
+                    property,
+                    (from.as_ref(), to.as_ref()),
+                    timing,
+                    *allow_discrete,
+                );
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn suppressed_by_ancestor_transition(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        property: &str,
+        previous: &Style,
+        base: &Style,
+        before_map: &HashMap<NodeId, Option<Arc<Style>>>,
+        after: &Computed,
+    ) -> bool {
+        let has_anc = |prop: &str| {
+            self.running.iter().any(|r| {
+                r.node != node
+                    && r.pseudo.is_none()
+                    && matches!(&r.drives, Drives::Transition { property: p, .. } if p == prop)
+            })
+        };
+        let anc_running = |anc: NodeId, prop: &str| {
+            self.running.iter().any(|r| {
+                r.node == anc
+                    && r.pseudo.is_none()
+                    && matches!(&r.drives, Drives::Transition { property: p, .. } if p == prop)
+            })
+        };
+        if has_anc(property)
+            && inherits_transitioning_property(dom, node, property, before_map, after, anc_running)
+        {
+            return true;
+        }
+        // Indirectly inherited via an ancestor's transitioning `font-size` (e.g. `em` length).
+        if property != "font-size"
+            && previous.get(property) == base.get(property)
+            && base
+                .get(property)
+                .is_some_and(|v| has_font_relative_unit(v))
+            && has_anc("font-size")
+            && inherits_transitioning_property(
+                dom,
+                node,
+                "font-size",
+                before_map,
+                after,
+                anc_running,
+            )
+        {
+            return true;
+        }
+        false
     }
 
     /// The transition of `property` on `target`, its place in the store, where it is heading and
@@ -1183,6 +1323,9 @@ impl AnimationStore {
         timing: &Timing,
         allow_discrete: bool,
     ) {
+        if is_not_animatable(property) {
+            return;
+        }
         let going = self.transition_of(target, property);
         // A duration of nothing is no transition, and ends the one that was under way.
         if timing.duration <= 0. {

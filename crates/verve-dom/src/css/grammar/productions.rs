@@ -811,6 +811,11 @@ pub(super) const PROPERTIES: &[(&str, &str)] = &[
     ),
     ("text-spacing-trim", "<spacing-trim> | auto"),
     (
+        "text-spacing",
+        "normal | none | auto | <'text-autospace'> || <'text-spacing-trim'>",
+    ),
+    ("view-transition-name", "none | <custom-ident>"),
+    (
         "margin-trim",
         "none | [ block || inline ] | [ block-start || inline-start || block-end || inline-end ]",
     ),

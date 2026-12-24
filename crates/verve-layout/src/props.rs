@@ -414,6 +414,8 @@ pub(crate) struct BoxProps {
     pub inline_static_pos: bool,
     /// CSS Box 4 `margin-trim` bitmask (`1=block-start`, `2=block-end`, `4=inline-start`, `8=inline-end`).
     pub margin_trim: u8,
+    /// Writing-mode layout flags (`WRITING_VERTICAL`, `WRITING_FLEX_CROSS_FLIP`).
+    pub writing_flags: u8,
     /// A form control that shows what it shows by itself: what scrolls in it is its own text, not
     /// the intrinsic size layout measures it with.
     pub draws_itself: bool,
@@ -443,6 +445,14 @@ pub(crate) struct BoxProps {
     /// Rarely-set properties (transform, sticky, calcs, grid_areas, picture, anchor, multicol).
     pub extras: Option<Box<BoxExtras>>,
 }
+
+/// Bit flags stored on [`BoxProps::writing_flags`].
+pub(crate) const WRITING_VERTICAL: u8 = 1 << 0;
+pub(crate) const WRITING_FLEX_CROSS_FLIP: u8 = 1 << 1;
+pub(crate) const WRITING_CIS_AUTO_W: u8 = 1 << 2;
+pub(crate) const WRITING_CIS_AUTO_H: u8 = 1 << 3;
+pub(crate) const WRITING_CIS_SKIP_W: u8 = 1 << 4;
+pub(crate) const WRITING_CIS_SKIP_H: u8 = 1 << 5;
 
 /// Intrinsic width keyword from CSS Sizing Level 3/4 (`min-content`, `max-content`,
 /// `fit-content`, `stretch`).
@@ -485,13 +495,14 @@ pub(crate) enum BaselineRule {
 pub(crate) enum Follow {
     #[default]
     Nothing,
-    /// The width is given: the height is the used width over the ratio.
-    Height(f32),
+    /// The width is given: the height is the used width over the ratio (second field: apply ratio
+    /// to border-box when an explicit non-`auto` CSS `aspect-ratio` combines with `border-box`).
+    Height(f32, bool),
     /// The height is given: the width is the used height times the ratio.
-    Width(f32),
-    /// Neither is given: the size is the picture's own (the content size here), cut by the
+    Width(f32, bool),
+    /// Neither is given: the size is the picture's own (content or border box), cut by the
     /// limits on both sides as the table of CSS 2.1, 10.4, has it.
-    Natural([f32; 2]),
+    Natural([f32; 2], bool),
     /// An inline `<svg>` with a `viewBox` ratio and no explicit CSS/HTML width or height: fills a
     /// definite container (`100%`) or derives the missing side from its `viewBox` ratio.
     SvgAuto(f32),
@@ -532,6 +543,7 @@ impl BoxProps {
             column_span_all: false,
             inline_static_pos: false,
             margin_trim: 0,
+            writing_flags: 0,
             draws_itself: false,
             padding_percent: [None; 2],
             intrinsic_width: None,
@@ -564,6 +576,29 @@ impl BoxProps {
         style.item_is_table = true;
         style.box_sizing = BoxSizing::BorderBox;
         props
+    }
+
+    #[inline]
+    pub(crate) fn is_vertical_writing_mode(&self) -> bool {
+        self.writing_flags & WRITING_VERTICAL != 0
+    }
+
+    #[inline]
+    pub(crate) fn flex_cross_flip(&self) -> bool {
+        self.writing_flags & WRITING_FLEX_CROSS_FLIP != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_cis_auto(&self) -> bool {
+        self.writing_flags & (WRITING_CIS_AUTO_W | WRITING_CIS_AUTO_H) != 0
+    }
+
+    #[inline]
+    pub(crate) fn cis_skips(&self) -> (bool, bool) {
+        (
+            self.writing_flags & WRITING_CIS_SKIP_W != 0,
+            self.writing_flags & WRITING_CIS_SKIP_H != 0,
+        )
     }
 
     #[inline]
@@ -700,6 +735,7 @@ impl BoxProps {
             column_span_all,
             inline_static_pos,
             margin_trim,
+            writing_flags,
             draws_itself,
             padding_percent,
             intrinsic_width,
@@ -730,6 +766,7 @@ impl BoxProps {
             && *column_span_all == other.column_span_all
             && *inline_static_pos == other.inline_static_pos
             && *margin_trim == other.margin_trim
+            && *writing_flags == other.writing_flags
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
@@ -764,6 +801,7 @@ impl BoxProps {
             column_span_all,
             inline_static_pos,
             margin_trim,
+            writing_flags,
             draws_itself,
             padding_percent,
             intrinsic_width: _,
@@ -788,6 +826,7 @@ impl BoxProps {
             && *column_span_all == other.column_span_all
             && *inline_static_pos == other.inline_static_pos
             && *margin_trim == other.margin_trim
+            && *writing_flags == other.writing_flags
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
@@ -810,6 +849,8 @@ pub(crate) struct ReadContext<'a> {
     pub blockify: bool,
     /// The node is a direct item of a grid container (reads `grid-row` / `grid-column`).
     pub in_grid: bool,
+    /// Last remembered logical `[inline, block]` sizes for `contain-intrinsic-size: auto <len>`.
+    pub remembered: Option<&'a verve_dom::fxhash::FxHashMap<NodeId, [f32; 2]>>,
 }
 
 const MARGIN_SIDES: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
@@ -893,6 +934,7 @@ struct Reader<'a> {
     intrinsic_width: Option<IntrinsicSize>,
     intrinsic_height: bool,
     intrinsic_limits: Option<IntrinsicLimits>,
+    writing_flags: u8,
 }
 
 impl<'a> Reader<'a> {
@@ -910,6 +952,7 @@ impl<'a> Reader<'a> {
             intrinsic_width: None,
             intrinsic_height: false,
             intrinsic_limits: None,
+            writing_flags: 0,
         };
         if let Some(size) = reader
             .text("font-size")
@@ -1133,6 +1176,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("all")),
         inline_static_pos,
         margin_trim: parse_margin_trim(reader.text("margin-trim")),
+        writing_flags: reader.writing_flags,
         draws_itself: false,
         padding_percent: reader.padding_percent,
         intrinsic_width: reader.intrinsic_width,

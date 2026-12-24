@@ -843,3 +843,73 @@ fn sticky_insets_resolve_against_nearest_scroll_container_content_box() {
         );
     });
 }
+
+#[test]
+fn orthogonal_vertical_abspos_flex_canvas_svg_and_contain_intrinsic_size() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                body { margin: 0; font-size: 20px; line-height: 20px; }
+                #g { display: grid; position: relative; grid: 100px / 100px; }
+                #orth { position: absolute; writing-mode: vertical-lr; }
+                #fx { display: flex; position: relative; writing-mode: vertical-rl; direction: rtl;
+                      flex-direction: column; width: 100px; height: 100px; }
+                #fx_abs { position: absolute; width: 40px; height: 30px; }
+                #cv { aspect-ratio: 2; width: auto; height: auto; min-width: 20px; max-height: 5px; }
+                #svg_ok { display: block; width: auto; height: auto; }
+                #svg_bad { display: block; width: auto; height: auto; }
+                #cis_h { display: inline-block; contain: inline-size; contain-intrinsic-size: 80px 50px; }
+                #cis_v { display: inline-block; writing-mode: vertical-lr; contain: inline-size; contain-intrinsic-size: 80px 50px; }
+                #cis_h::before, #cis_v::before { content: ""; display: block; width: 40px; height: 20px; }
+               </style>
+               <div id="g"><div id="orth">XXXX</div></div>
+               <div id="fx"><div id="fx_abs"></div></div>
+               <canvas id="cv" width="15" height="15"></canvas>
+               <svg id="svg_ok" width="1e2px" height="50"></svg>
+               <svg id="svg_bad" width="1em" height="1vw"></svg>
+               <div id="cis_h"></div>
+               <div id="cis_v"></div>"#,
+        );
+        // 1. Vertical writing-mode leaf swaps inline/block axes: narrow width (~20px), tall height (>width).
+        let orth = page.engine.rect(page.node("orth")).expect("orth");
+        assert!(
+            orth.height > orth.width && (orth.width - 20.).abs() <= 1.0,
+            "vertical-lr leaf must swap inline and block axes: {orth:?}"
+        );
+        // 2. Vertical-rl + rtl + column flexbox places abspos child at physical right-bottom (x=60, y=70).
+        let fx = page.engine.rect(page.node("fx")).expect("fx");
+        let fx_abs = page.engine.rect(page.node("fx_abs")).expect("fx_abs");
+        assert!(
+            ((fx_abs.x - fx.x) - 60.).abs() <= 0.5 && ((fx_abs.y - fx.y) - 70.).abs() <= 0.5,
+            "vertical-rl rtl column flex abspos static pos mismatch: fx={fx:?}, abs={fx_abs:?}"
+        );
+        // 3. Canvas natural size + explicit aspect-ratio with conflicting min-width & max-height.
+        let cv = page.engine.rect(page.node("cv")).expect("cv");
+        assert!(
+            (cv.width - 20.).abs() <= 0.5 && (cv.height - 5.).abs() <= 0.5,
+            "canvas aspect-ratio constraint transfer mismatch: {cv:?}"
+        );
+        // 4. SVG natural size accepts scientific notation absolute lengths and rejects relative units.
+        let svg_ok = page.engine.rect(page.node("svg_ok")).expect("svg_ok");
+        let svg_bad = page.engine.rect(page.node("svg_bad")).expect("svg_bad");
+        assert!(
+            (svg_ok.width - 100.).abs() <= 0.5 && (svg_ok.height - 50.).abs() <= 0.5,
+            "svg valid natural size mismatch: {svg_ok:?}"
+        );
+        assert!(
+            (svg_bad.width - 300.).abs() <= 0.5 && (svg_bad.height - 150.).abs() <= 0.5,
+            "svg invalid relative natural size must fall back to 300x150: {svg_bad:?}"
+        );
+        // 5. `contain: inline-size` applies `contain-intrinsic-size` only along the inline axis.
+        let cis_h = page.engine.rect(page.node("cis_h")).expect("cis_h");
+        let cis_v = page.engine.rect(page.node("cis_v")).expect("cis_v");
+        assert!(
+            (cis_h.width - 80.).abs() <= 0.5 && (cis_h.height - 20.).abs() <= 0.5,
+            "horizontal inline-size containment mismatch: {cis_h:?}"
+        );
+        assert!(
+            (cis_v.width - 40.).abs() <= 0.5 && (cis_v.height - 50.).abs() <= 0.5,
+            "vertical inline-size containment mismatch: {cis_v:?}"
+        );
+    });
+}

@@ -19,6 +19,24 @@ const INHERITED: &[&str] = &[
     "font-variant",
     "font-weight",
     "font-stretch",
+    "font-width",
+    "font-size-adjust",
+    "font-optical-sizing",
+    "font-kerning",
+    "font-palette",
+    "font-language-override",
+    "font-variant-ligatures",
+    "font-variant-caps",
+    "font-variant-numeric",
+    "font-variant-east-asian",
+    "font-variant-position",
+    "font-variant-emoji",
+    "font-variant-alternates",
+    "font-synthesis",
+    "font-synthesis-weight",
+    "font-synthesis-style",
+    "font-synthesis-small-caps",
+    "font-synthesis-position",
     "font-feature-settings",
     "font-variation-settings",
     "line-height",
@@ -27,18 +45,30 @@ const INHERITED: &[&str] = &[
     "text-align",
     "text-align-last",
     "text-indent",
+    "text-justify",
     "text-transform",
     "text-shadow",
     "text-rendering",
     "text-wrap",
     "text-wrap-mode",
     "text-wrap-style",
+    "text-autospace",
+    "text-spacing",
+    "text-spacing-trim",
+    "hanging-punctuation",
     "white-space",
+    "white-space-collapse",
+    "white-space-trim",
     "word-break",
     "word-wrap",
     "overflow-wrap",
+    "line-break",
     "hyphens",
+    "hyphenate-character",
+    "hyphenate-limit-chars",
+    "hyphenate-limit-lines",
     "tab-size",
+    "interpolate-size",
     "direction",
     "writing-mode",
     "visibility",
@@ -82,78 +112,140 @@ const INHERITED: &[&str] = &[
     "marker-end",
 ];
 
-/// Whether `property` is a non-custom CSS inherited property (O(1) dispatch).
+/// Whether `property` is a non-custom CSS inherited property (first-byte dispatched for O(1)
+/// rejection of hot non-inherited properties like `display`, `margin-*`, `padding-*`, `flex-*`,
+/// `grid-*`, `background-*`, `width`, `height`).
 #[inline]
 pub(crate) fn is_plain_inherited(property: &str) -> bool {
-    matches!(
-        property,
-        "color"
-            | "font"
-            | "font-family"
-            | "font-size"
-            | "font-style"
-            | "font-variant"
-            | "font-weight"
-            | "font-stretch"
-            | "font-feature-settings"
-            | "font-variation-settings"
-            | "line-height"
-            | "letter-spacing"
-            | "word-spacing"
-            | "text-align"
-            | "text-align-last"
-            | "text-indent"
-            | "text-transform"
-            | "text-shadow"
-            | "text-rendering"
-            | "text-wrap"
-            | "text-wrap-mode"
-            | "text-wrap-style"
-            | "white-space"
-            | "word-break"
-            | "word-wrap"
-            | "overflow-wrap"
-            | "hyphens"
-            | "tab-size"
-            | "direction"
-            | "writing-mode"
-            | "visibility"
-            | "cursor"
-            | "caret-color"
-            | "list-style"
-            | "list-style-type"
-            | "list-style-position"
-            | "list-style-image"
-            | "quotes"
-            | "pointer-events"
-            | "border-collapse"
-            | "border-spacing"
-            | "empty-cells"
-            | "caption-side"
-            | "color-scheme"
-            | "-webkit-font-smoothing"
-            | "-moz-osx-font-smoothing"
-            | "user-select"
-            | "-webkit-user-select"
-            | "fill"
-            | "fill-opacity"
-            | "fill-rule"
-            | "stroke"
-            | "stroke-width"
-            | "stroke-opacity"
-            | "stroke-linecap"
-            | "stroke-linejoin"
-            | "stroke-miterlimit"
-            | "stroke-dasharray"
-            | "stroke-dashoffset"
-            | "clip-rule"
-            | "paint-order"
-            | "shape-rendering"
-            | "text-anchor"
-            | "marker-start"
-            | "marker-mid"
-            | "marker-end"
-    )
+    let bytes = property.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    match first {
+        b'b' => matches!(property, "border-collapse" | "border-spacing"),
+        b'c' => matches!(
+            property,
+            "color" | "cursor" | "caret-color" | "caption-side" | "color-scheme" | "clip-rule"
+        ),
+        b'd' => property == "direction",
+        b'e' => property == "empty-cells",
+        b'f' => {
+            if property.starts_with("font") {
+                matches!(
+                    property,
+                    "font"
+                        | "font-family"
+                        | "font-size"
+                        | "font-style"
+                        | "font-variant"
+                        | "font-weight"
+                        | "font-stretch"
+                        | "font-width"
+                        | "font-size-adjust"
+                        | "font-optical-sizing"
+                        | "font-kerning"
+                        | "font-palette"
+                        | "font-language-override"
+                        | "font-variant-ligatures"
+                        | "font-variant-caps"
+                        | "font-variant-numeric"
+                        | "font-variant-east-asian"
+                        | "font-variant-position"
+                        | "font-variant-emoji"
+                        | "font-variant-alternates"
+                        | "font-synthesis"
+                        | "font-synthesis-weight"
+                        | "font-synthesis-style"
+                        | "font-synthesis-small-caps"
+                        | "font-synthesis-position"
+                        | "font-feature-settings"
+                        | "font-variation-settings"
+                )
+            } else {
+                matches!(property, "fill" | "fill-opacity" | "fill-rule")
+            }
+        }
+        b'h' => matches!(
+            property,
+            "hyphens"
+                | "hanging-punctuation"
+                | "hyphenate-character"
+                | "hyphenate-limit-chars"
+                | "hyphenate-limit-lines"
+        ),
+        b'i' => property == "interpolate-size",
+        b'l' => matches!(
+            property,
+            "line-height"
+                | "letter-spacing"
+                | "line-break"
+                | "list-style"
+                | "list-style-type"
+                | "list-style-position"
+                | "list-style-image"
+        ),
+        b'm' => matches!(property, "marker-start" | "marker-mid" | "marker-end"),
+        b'o' => property == "overflow-wrap",
+        b'p' => matches!(property, "pointer-events" | "paint-order"),
+        b'q' => property == "quotes",
+        b's' => {
+            if property.starts_with("stroke") {
+                matches!(
+                    property,
+                    "stroke"
+                        | "stroke-width"
+                        | "stroke-opacity"
+                        | "stroke-linecap"
+                        | "stroke-linejoin"
+                        | "stroke-miterlimit"
+                        | "stroke-dasharray"
+                        | "stroke-dashoffset"
+                )
+            } else {
+                property == "shape-rendering"
+            }
+        }
+        b't' => {
+            if property.starts_with("text-") {
+                matches!(
+                    property,
+                    "text-align"
+                        | "text-align-last"
+                        | "text-indent"
+                        | "text-justify"
+                        | "text-transform"
+                        | "text-shadow"
+                        | "text-rendering"
+                        | "text-wrap"
+                        | "text-wrap-mode"
+                        | "text-wrap-style"
+                        | "text-autospace"
+                        | "text-spacing"
+                        | "text-spacing-trim"
+                        | "text-anchor"
+                )
+            } else {
+                property == "tab-size"
+            }
+        }
+        b'u' => property == "user-select",
+        b'v' => property == "visibility",
+        b'w' => matches!(
+            property,
+            "white-space"
+                | "white-space-collapse"
+                | "white-space-trim"
+                | "word-spacing"
+                | "word-break"
+                | "word-wrap"
+                | "writing-mode"
+        ),
+        b'-' => matches!(
+            property,
+            "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "-webkit-user-select"
+        ),
+        _ => false,
+    }
 }
 
 /// Whether `property` is inherited.
@@ -178,16 +270,46 @@ pub(super) const FONT_LONGHANDS: &[&str] = &[
 /// (`caption`, `menu`…) or a value with no size answers `None`, and the shorthand is left as
 /// written.
 pub(crate) fn font_longhands(value: &str) -> Option<Vec<(&'static str, String)>> {
+    let trimmed = value.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+    ) {
+        return Some(vec![
+            ("font-style", "normal".to_owned()),
+            ("font-variant", "normal".to_owned()),
+            ("font-variant-caps", "normal".to_owned()),
+            ("font-weight", "400".to_owned()),
+            ("font-stretch", "100%".to_owned()),
+            ("font-size", "16px".to_owned()),
+            ("line-height", "normal".to_owned()),
+            ("font-family", "sans-serif".to_owned()),
+        ]);
+    }
     let mut style = "normal".to_owned();
     let mut variant = "normal".to_owned();
     let mut weight = "normal".to_owned();
     let mut stretch = "normal".to_owned();
-    let words = split_outside(value.trim(), ' ');
-    let mut words = words.iter().map(|w| w.trim()).filter(|w| !w.is_empty());
-    for word in words.by_ref() {
+    let words = split_outside(trimmed, ' ');
+    let mut words = words
+        .iter()
+        .map(|w| w.trim())
+        .filter(|w| !w.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
         match word {
             "normal" => {}
-            "italic" | "oblique" => style = word.to_owned(),
+            "italic" => style = word.to_owned(),
+            "oblique" => {
+                if let Some(&next) = words.peek()
+                    && super::transform::parse_angle_rad(next).is_some()
+                {
+                    let angle = words.next().unwrap_or_default();
+                    style = format!("oblique {angle}");
+                } else {
+                    style = word.to_owned();
+                }
+            }
             "small-caps" => variant = word.to_owned(),
             "bold" | "bolder" | "lighter" => weight = word.to_owned(),
             "condensed" | "expanded" | "semi-condensed" | "semi-expanded" | "extra-condensed"
@@ -197,7 +319,20 @@ pub(crate) fn font_longhands(value: &str) -> Option<Vec<(&'static str, String)>>
             }
             size => {
                 let (size, line_height) = match size.split_once('/') {
-                    Some((size, line)) => (size.to_owned(), line.to_owned()),
+                    Some((size, line)) if !line.is_empty() => (size.to_owned(), line.to_owned()),
+                    Some((size, _)) => {
+                        let line = words.next()?.to_owned();
+                        (size.to_owned(), line)
+                    }
+                    None if words.peek() == Some(&"/") => {
+                        words.next();
+                        let line = words.next()?.to_owned();
+                        (size.to_owned(), line)
+                    }
+                    None if words.peek().is_some_and(|w| w.starts_with('/')) => {
+                        let rest = words.next()?.trim_start_matches('/').to_owned();
+                        (size.to_owned(), rest)
+                    }
                     None => (size.to_owned(), "normal".to_owned()),
                 };
                 if size.is_empty() {
@@ -209,7 +344,8 @@ pub(crate) fn font_longhands(value: &str) -> Option<Vec<(&'static str, String)>>
                 }
                 return Some(vec![
                     ("font-style", style),
-                    ("font-variant", variant),
+                    ("font-variant", variant.clone()),
+                    ("font-variant-caps", variant),
                     ("font-weight", weight),
                     ("font-stretch", stretch),
                     ("font-size", size),
@@ -331,21 +467,89 @@ pub(crate) fn computed_length_value<'a>(
 ) -> std::borrow::Cow<'a, str> {
     use std::borrow::Cow;
 
-    if name.starts_with("--") || name == "font-size" || value.contains(['(', '"', '\'']) {
+    if name.starts_with("--") || name == "font-size" {
         return Cow::Borrowed(value);
     }
-    if name == "line-height" {
-        if let Ok(number) = value.trim().parse::<f32>() {
-            return Cow::Owned(format_px(number * font_size));
+    if name == "font" {
+        if let Some(longhands) = font_longhands(value) {
+            let mut root = Some(root);
+            let mut style_v = None;
+            let mut variant_v = None;
+            let mut weight_v = None;
+            let mut stretch_v = None;
+            let mut line_h = None;
+            let mut family_v = None;
+            for (n, v) in longhands {
+                match n {
+                    "font-style" if !v.eq_ignore_ascii_case("normal") => style_v = Some(v),
+                    "font-variant" if !v.eq_ignore_ascii_case("normal") => variant_v = Some(v),
+                    "font-weight" => {
+                        let w = match v.to_ascii_lowercase().as_str() {
+                            "normal" | "400" => None,
+                            _ => Some(v),
+                        };
+                        weight_v = w;
+                    }
+                    "font-stretch" if !v.eq_ignore_ascii_case("normal") && v.trim() != "100%" => {
+                        stretch_v = Some(v);
+                    }
+                    "line-height" if !v.eq_ignore_ascii_case("normal") => {
+                        let lh = if let Ok(factor) = v.trim().parse::<f32>()
+                            && factor.is_finite()
+                        {
+                            format_px(factor * font_size)
+                        } else if let Some(pct) = v
+                            .trim()
+                            .strip_suffix('%')
+                            .and_then(|p| p.trim().parse::<f32>().ok())
+                        {
+                            format_px(pct / 100. * font_size)
+                        } else if v.contains('(') {
+                            let r = root.take().map_or(font_size, |f| f());
+                            let metrics = super::calc::Metrics::from_fonts(font_size, r);
+                            super::calc::math_text_with_metrics(
+                                &v,
+                                metrics,
+                                &Environment::default(),
+                            )
+                            .unwrap_or(v)
+                        } else if is_relative_length(v.trim()) {
+                            let r = root.take().map_or(font_size, |f| f());
+                            absolute_length(v.trim(), font_size, r).unwrap_or(v)
+                        } else if v.trim() == "0" {
+                            "0px".to_owned()
+                        } else {
+                            v
+                        };
+                        line_h = Some(lh);
+                    }
+                    "font-family" => family_v = Some(v),
+                    _ => {}
+                }
+            }
+            if let Some(family) = family_v {
+                let mut out: Vec<String> = [style_v, variant_v, weight_v, stretch_v]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                out.push(format_px(font_size));
+                if let Some(lh) = line_h {
+                    out.push("/".to_owned());
+                    out.push(lh);
+                }
+                out.push(family);
+                return Cow::Owned(out.join(" "));
+            }
         }
-    } else if name == "font" {
-        // The size is written against the parent's font size, and is the element's by now.
-        let size = font_longhands(value)
-            .and_then(|longhands| longhands.into_iter().find(|(n, _)| *n == "font-size"));
-        return match size {
-            Some((_, written)) => Cow::Owned(value.replacen(&written, &format_px(font_size), 1)),
-            None => Cow::Borrowed(value),
-        };
+        return Cow::Borrowed(value);
+    }
+    if value.contains(['(', '"', '\'']) {
+        return Cow::Borrowed(value);
+    }
+    if name == "line-height"
+        && let Ok(number) = value.trim().parse::<f32>()
+    {
+        return Cow::Owned(format_px(number * font_size));
     }
     let zero = |word: &str| word.trim_end_matches(',') == "0";
     let mut current: Cow<'a, str> = if takes_lengths(name) && value.split_whitespace().any(zero) {
@@ -415,7 +619,17 @@ fn takes_lengths(name: &str) -> bool {
             | "text-indent"
             | "flex-basis"
             | "background-position"
+            | "background-position-x"
+            | "background-position-y"
             | "border-spacing"
+            | "vertical-align"
+            | "contain-intrinsic-width"
+            | "contain-intrinsic-height"
+            | "contain-intrinsic-size"
+            | "contain-intrinsic-inline-size"
+            | "contain-intrinsic-block-size"
+            | "box-shadow"
+            | "text-shadow"
     ) || name.starts_with("margin-")
         || name.starts_with("padding-")
         || name.starts_with("inset-")
@@ -493,12 +707,16 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
         }
         match keyword {
             CssKeyword::Inherit => {
+                if !is_inherited(key) {
+                    style.mark_explicit_inherit(key);
+                }
                 match inherited.get(key) {
                     Some(parent) => style.insert(key.to_owned(), parent.clone()),
                     None => style.remove(key),
                 };
             }
             CssKeyword::Initial | CssKeyword::Revert | CssKeyword::RevertLayer => {
+                style.clear_explicit_inherit(key);
                 if key == "display" {
                     style.insert("display".to_owned(), "inline".to_owned());
                 } else {
@@ -506,6 +724,7 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
                 }
             }
             CssKeyword::Unset => {
+                style.clear_explicit_inherit(key);
                 if is_inherited(key) {
                     match inherited.get(key) {
                         Some(parent) => style.insert(key.to_owned(), parent.clone()),
@@ -522,6 +741,11 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
     }
     match expansion(key) {
         Some(expand) => {
+            if style.has_explicit_inherits() {
+                for longhand in super::shorthand::longhands(key) {
+                    style.clear_explicit_inherit(&longhand);
+                }
+            }
             expand(style, key, value);
             // The longhands it marked are its own to set once the `var()` is read: a shorthand
             // declared before it that marked them too (`border` before `border-left`) is not.
@@ -536,6 +760,7 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
             }
         }
         None => {
+            style.clear_explicit_inherit(key);
             if key.starts_with("animation")
                 || key.starts_with("transition")
                 || key.starts_with("background")
@@ -913,8 +1138,56 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "text-wrap" | "text-wrap-mode" => "wrap",
         "text-wrap-style" | "text-align-last" => "auto",
         "white-space-collapse" => "collapse",
-        "letter-spacing" | "word-spacing" | "word-break" | "overflow-wrap" | "word-wrap"
-        | "content" | "color-scheme" | "font-variant" | "font-stretch" => "normal",
+        "letter-spacing"
+        | "word-spacing"
+        | "word-break"
+        | "overflow-wrap"
+        | "word-wrap"
+        | "content"
+        | "color-scheme"
+        | "font-variant"
+        | "font-variant-ligatures"
+        | "font-variant-caps"
+        | "font-variant-numeric"
+        | "font-variant-east-asian"
+        | "font-variant-position"
+        | "font-variant-emoji"
+        | "font-variant-alternates"
+        | "font-palette"
+        | "font-language-override"
+        | "font-feature-settings"
+        | "font-variation-settings"
+        | "text-autospace"
+        | "text-spacing"
+        | "text-spacing-trim"
+        | "transition-behavior"
+        | "animation-range"
+        | "animation-range-start"
+        | "animation-range-end" => "normal",
+        "font-stretch" | "font-width" => "100%",
+        "font-size-adjust"
+        | "contain-intrinsic-width"
+        | "contain-intrinsic-height"
+        | "contain-intrinsic-inline-size"
+        | "contain-intrinsic-block-size"
+        | "contain-intrinsic-size"
+        | "hanging-punctuation"
+        | "white-space-trim"
+        | "overlay"
+        | "view-transition-name" => "none",
+        "font-synthesis" => "weight style small-caps position",
+        "font-synthesis-weight"
+        | "font-synthesis-style"
+        | "font-synthesis-small-caps"
+        | "font-synthesis-position"
+        | "font-optical-sizing"
+        | "text-justify"
+        | "hyphenate-character"
+        | "hyphenate-limit-chars"
+        | "line-break"
+        | "animation-timeline" => "auto",
+        "hyphenate-limit-lines" => "no-limit",
+        "interpolate-size" => "numeric-only",
         "hyphens" => "manual",
         "tab-size" => "8",
         "vertical-align" => "baseline",

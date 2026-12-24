@@ -97,7 +97,8 @@ fn pass_down(
     ) else {
         return;
     };
-    for (property, value) in values.iter().filter(|(p, _)| is_inherited(p)) {
+    for (property, value) in values.iter() {
+        let default_inherited = is_inherited(property);
         let animates = |n| {
             state
                 .animations
@@ -109,8 +110,13 @@ fn pass_down(
             let Some(style) = computed.cascaded(child) else {
                 continue;
             };
+            let inherits_here = if default_inherited {
+                style.get(property) == base.get(property) || style.is_explicit_inherit(property)
+            } else {
+                style.is_explicit_inherit(property)
+            };
             // A child with a value of its own, or one an animation drives, is not inheriting.
-            if style.get(property) != base.get(property) || animates(child) {
+            if !inherits_here || animates(child) {
                 continue;
             }
             let entry = shown.entry(child).or_insert_with(|| style.clone());
@@ -135,7 +141,7 @@ pub(crate) fn inherited(context: &Context, node: NodeId, fresh: &Style) -> Vec<(
     shown
         .iter()
         .filter(|(property, value)| {
-            is_inherited(property)
+            (is_inherited(property) || fresh.is_explicit_inherit(property))
                 && cascaded.get(property) != Some(*value)
                 && fresh.get(property) == cascaded.get(property)
         })
@@ -207,6 +213,26 @@ pub(crate) fn cached_cascade_and_shown(
         .filter(|shown| !Arc::ptr_eq(shown, &cascaded))
         .cloned();
     Some((cascaded, shown))
+}
+
+/// Re-applies active animation overlays onto cached computed styles and marks affected nodes
+/// restyled so layout-resolved `getComputedStyle` queries immediately observe script mutations
+/// (`element.animate()`, `currentTime`, `pause()`, `play()`, `cancel()`, `finish()`, etc.).
+pub(crate) fn sync_overlay(context: &Context) {
+    let Some(document) = Document::at(context) else {
+        return;
+    };
+    document.absorb();
+    let state = document.state.borrow();
+    let mut view = document.view.borrow_mut();
+    let changed = overlay(&state, &mut view.computed);
+    if !changed.is_empty() {
+        view.cached_snapshot = None;
+        for node in changed {
+            view.restyled.insert(node);
+            view.partitions.insert(state.dom.partition_of(node));
+        }
+    }
 }
 
 /// Moves the transitions and animations to `now`: brings the styles up to date, which begins

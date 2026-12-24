@@ -26,6 +26,9 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "gap" | "grid-gap" => gap,
         "grid-template" => grid_template,
         "grid" => grid,
+        "grid-row" => grid_line_shorthand,
+        "grid-column" => grid_line_shorthand,
+        "grid-area" => grid_line_shorthand,
         "flex" => flex,
         "flex-flow" => flex_flow,
         "overflow" => overflow,
@@ -33,9 +36,15 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "list-style" => list_style,
         "transition" => transition,
         "animation" => animation,
+        "animation-range" => animation_range,
         "container" => container,
         "columns" => columns,
         "text-wrap" => text_wrap,
+        "white-space" => white_space,
+        "contain-intrinsic-size" => contain_intrinsic_size,
+        "font-synthesis" => font_synthesis,
+        "font-variant" => font_variant,
+        "text-spacing" => text_spacing,
         _ => return None,
     })
 }
@@ -130,6 +139,153 @@ fn text_wrap(style: &mut Style, key: &str, value: &str) {
     }
     style.insert("text-wrap-mode".into(), mode.into());
     style.insert("text-wrap-style".into(), wrap_style.into());
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn white_space(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    note_var(style, "white-space-collapse", varied);
+    note_var(style, "text-wrap-mode", varied);
+    note_var(style, "white-space-trim", varied);
+    if !varied
+        && let Some((collapse, wrap, trim)) =
+            crate::cssom::shorthand::parse_white_space_longhands(value)
+    {
+        style.insert("white-space-collapse".into(), collapse.into());
+        style.insert("text-wrap-mode".into(), wrap.into());
+        style.insert("white-space-trim".into(), trim);
+    } else {
+        style.insert("white-space-collapse".into(), "collapse".into());
+        style.insert("text-wrap-mode".into(), "wrap".into());
+        style.insert("white-space-trim".into(), "none".into());
+    }
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn font_variant(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    const LHS: &[&str] = &[
+        "font-variant-ligatures",
+        "font-variant-caps",
+        "font-variant-numeric",
+        "font-variant-east-asian",
+        "font-variant-alternates",
+        "font-variant-position",
+        "font-variant-emoji",
+    ];
+    for lh in LHS {
+        note_var(style, lh, varied);
+    }
+    if !varied && let Some(pairs) = crate::cssom::shorthand::expand_shorthand("font-variant", value)
+    {
+        for (lh, v) in pairs {
+            style.insert(lh.to_owned(), v);
+        }
+    } else {
+        for lh in LHS {
+            style.insert((*lh).to_owned(), "normal".to_owned());
+        }
+    }
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn contain_intrinsic_size(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    note_var(style, "contain-intrinsic-width", varied);
+    note_var(style, "contain-intrinsic-height", varied);
+    let (w, h) = if varied {
+        ("none".to_owned(), "none".to_owned())
+    } else {
+        let mut items: Vec<String> = Vec::new();
+        let toks = words(value);
+        let mut i = 0;
+        while i < toks.len() {
+            if toks[i].eq_ignore_ascii_case("auto") && i + 1 < toks.len() {
+                items.push(format!("auto {}", toks[i + 1]));
+                i += 2;
+            } else {
+                items.push(toks[i].to_owned());
+                i += 1;
+            }
+        }
+        match items.as_slice() {
+            [one] => (one.clone(), one.clone()),
+            [a, b, ..] => (a.clone(), b.clone()),
+            [] => ("none".to_owned(), "none".to_owned()),
+        }
+    };
+    style.insert("contain-intrinsic-width".to_owned(), w);
+    style.insert("contain-intrinsic-height".to_owned(), h);
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn font_synthesis(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    for longhand in [
+        "font-synthesis-weight",
+        "font-synthesis-style",
+        "font-synthesis-small-caps",
+        "font-synthesis-position",
+    ] {
+        note_var(style, longhand, varied);
+    }
+    let (mut weight, mut style_v, mut small_caps, mut position) = ("none", "none", "none", "none");
+    if !varied {
+        for tok in words(value) {
+            match tok.to_ascii_lowercase().as_str() {
+                "weight" => weight = "auto",
+                "style" => style_v = "auto",
+                "oblique-only" => style_v = "oblique-only",
+                "small-caps" => small_caps = "auto",
+                "position" => position = "auto",
+                _ => {}
+            }
+        }
+    }
+    style.insert("font-synthesis-weight".to_owned(), weight.to_owned());
+    style.insert("font-synthesis-style".to_owned(), style_v.to_owned());
+    style.insert(
+        "font-synthesis-small-caps".to_owned(),
+        small_caps.to_owned(),
+    );
+    style.insert("font-synthesis-position".to_owned(), position.to_owned());
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn text_spacing(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    note_var(style, "text-autospace", varied);
+    note_var(style, "text-spacing-trim", varied);
+    let trimmed = value.trim().to_ascii_lowercase();
+    let (auto, trim) = if varied || trimmed == "normal" {
+        ("normal".to_owned(), "normal".to_owned())
+    } else if trimmed == "none" {
+        ("no-autospace".to_owned(), "space-all".to_owned())
+    } else if trimmed == "auto" {
+        ("auto".to_owned(), "auto".to_owned())
+    } else {
+        let mut auto_parts = Vec::new();
+        let mut trim_part = "normal".to_owned();
+        for tok in words(value) {
+            let lower = tok.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "space-all" | "trim-start" | "space-first" | "trim-both" | "trim-all"
+            ) {
+                trim_part = lower;
+            } else {
+                auto_parts.push(lower);
+            }
+        }
+        let auto_str = if auto_parts.is_empty() {
+            "normal".to_owned()
+        } else {
+            auto_parts.join(" ")
+        };
+        (auto_str, trim_part)
+    };
+    style.insert("text-autospace".to_owned(), auto);
+    style.insert("text-spacing-trim".to_owned(), trim);
     style.insert(key.to_owned(), value.to_owned());
 }
 
@@ -787,6 +943,41 @@ fn grid(style: &mut Style, key: &str, value: &str) {
     style.insert("grid-auto-rows".into(), "auto".into());
     style.insert("grid-auto-columns".into(), "auto".into());
     style.insert("grid-auto-flow".into(), "row".into());
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn grid_line_shorthand(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    let lhs = crate::cssom::shorthand::shorthand_longhands(key);
+    for &lh in lhs {
+        note_var(style, lh, varied);
+    }
+    if !varied && let Some(pairs) = crate::cssom::shorthand::expand_shorthand(key, value) {
+        for (lh, v) in pairs {
+            style.insert(lh.to_owned(), v);
+        }
+    } else {
+        for &lh in lhs {
+            style.insert(lh.to_owned(), "auto".to_owned());
+        }
+    }
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn animation_range(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    note_var(style, "animation-range-start", varied);
+    note_var(style, "animation-range-end", varied);
+    if !varied
+        && let Some(pairs) = crate::cssom::shorthand::expand_shorthand("animation-range", value)
+    {
+        for (lh, v) in pairs {
+            style.insert(lh.to_owned(), v);
+        }
+    } else {
+        style.insert("animation-range-start".into(), "normal".into());
+        style.insert("animation-range-end".into(), "normal".into());
+    }
     style.insert(key.to_owned(), value.to_owned());
 }
 

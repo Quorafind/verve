@@ -159,7 +159,8 @@ pub(crate) fn try_settle_subtree(
         | TreeFeatures::ANCHOR
         | TreeFeatures::FOLLOW
         | TreeFeatures::GHOSTS
-        | TreeFeatures::INTRINSIC_HEIGHT;
+        | TreeFeatures::INTRINSIC_HEIGHT
+        | TreeFeatures::CIS_AUTO;
     if tree.features.has(GLOBAL_PASSES) || tree.floats {
         return false;
     }
@@ -1158,40 +1159,86 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
             (laid.size[index][1] - around[1]).max(0.),
         ];
         let wanted = match node.props.follow {
-            Follow::Height(ratio) => [content[0], content[0] / ratio],
-            Follow::Width(ratio) => [content[1] * ratio, content[1]],
-            Follow::Natural(size) => {
+            Follow::Height(ratio, true) => {
+                let outer_h = (laid.size[index][0] / ratio).max(around[1]);
+                [content[0], outer_h - around[1]]
+            }
+            Follow::Height(ratio, false) => [content[0], content[0] / ratio],
+            Follow::Width(ratio, true) => {
+                let outer_w = (laid.size[index][1] * ratio).max(around[0]);
+                [outer_w - around[0], content[1]]
+            }
+            Follow::Width(ratio, false) => [content[1] * ratio, content[1]],
+            Follow::Natural(size, border_box_ratio) => {
                 // A percentage limit is of the content width of the block the picture is in.
                 let basis = node.parent().map(|parent| {
                     let [_, right, _, left] = laid.border[parent];
                     let [_, pad_right, _, pad_left] = laid.padding[parent];
                     (laid.size[parent][0] - left - right - pad_left - pad_right).max(0.)
                 });
-                let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
-                let limit = |dim: taffy::Dimension, share: Option<f32>, side: usize| {
-                    let raw = dim.into_raw();
-                    let px = if raw.is_calc() {
-                        tree.taffy.resolve_calc(raw.calc_value(), share?)
-                    } else if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-                        raw.value()
-                    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
-                        raw.value() * share?
-                    } else {
+                let basis_h = node.parent().and_then(|parent| {
+                    let p_style = tree.style_of(parent)?;
+                    let parent_definite = !p_style.size.height.is_auto()
+                        || Some(parent) == tree.html
+                        || tree.boxes[parent].props.position.is_out_of_flow();
+                    if !parent_definite {
                         return None;
-                    };
-                    Some((px - if border_box { around[side] } else { 0. }).max(0.))
+                    }
+                    let [bt, _, bb, _] = laid.border[parent];
+                    let [pt, _, pb, _] = laid.padding[parent];
+                    Some((laid.size[parent][1] - bt - bb - pt - pb).max(0.))
+                });
+                let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
+                let resolve_limit = |dim: taffy::Dimension, share: Option<f32>| {
+                    let raw = dim.into_raw();
+                    if raw.is_calc() {
+                        Some(tree.taffy.resolve_calc(raw.calc_value(), share?))
+                    } else if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+                        Some(raw.value())
+                    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
+                        Some(raw.value() * share?)
+                    } else {
+                        None
+                    }
                 };
-                constrain(
-                    size,
+                if border_box_ratio {
+                    let ratio = size[0] / size[1];
+                    let min_o = [
+                        resolve_limit(style.min_size.width, basis)
+                            .map_or(around[0], |v| v.max(around[0])),
+                        resolve_limit(style.min_size.height, basis_h)
+                            .map_or(around[1], |v| v.max(around[1])),
+                    ];
+                    let max_o = [
+                        resolve_limit(style.max_size.width, basis).map(|v| v.max(around[0])),
+                        resolve_limit(style.max_size.height, basis_h).map(|v| v.max(around[1])),
+                    ];
+                    let outer_base = [
+                        (size[0] + around[0]).max(around[0]),
+                        ((size[0] + around[0]) / ratio).max(around[1]),
+                    ];
+                    let outer = constrain(outer_base, [Some(min_o[0]), Some(min_o[1])], max_o);
                     [
-                        limit(style.min_size.width, basis, 0),
-                        limit(style.min_size.height, None, 1),
-                    ],
-                    [
-                        limit(style.max_size.width, basis, 0),
-                        limit(style.max_size.height, None, 1),
-                    ],
-                )
+                        (outer[0] - around[0]).max(0.),
+                        (outer[1] - around[1]).max(0.),
+                    ]
+                } else {
+                    let limit = |dim: taffy::Dimension, share: Option<f32>, side: usize| {
+                        let px = resolve_limit(dim, share)?;
+                        Some((px - if border_box { around[side] } else { 0. }).max(0.))
+                    };
+                    constrain(
+                        size,
+                        [
+                            limit(style.min_size.width, basis, 0),
+                            limit(style.min_size.height, basis_h, 1),
+                        ],
+                        [
+                            limit(style.max_size.width, basis, 0),
+                            limit(style.max_size.height, basis_h, 1),
+                        ],
+                    )
+                }
             }
             Follow::SvgAuto(ratio) => {
                 if node.atomic {
@@ -1211,8 +1258,12 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
         }
         let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
         let sized = |px: f32, side: usize| length(if border_box { px + around[side] } else { px });
-        style.size.width = sized(wanted[0], 0);
-        style.size.height = sized(wanted[1], 1);
+        if (content[0] - wanted[0]).abs() > 0.01 {
+            style.size.width = sized(wanted[0], 0);
+        }
+        if (content[1] - wanted[1]).abs() > 0.01 {
+            style.size.height = sized(wanted[1], 1);
+        }
         changed |= tree.taffy.set_style(node.taffy, style).is_ok();
     }
     changed

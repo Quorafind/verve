@@ -285,6 +285,7 @@ impl TreeFeatures {
     pub(crate) const GHOSTS: u16 = 1 << 8;
     pub(crate) const RELATIVE: u16 = 1 << 9;
     pub(crate) const INTRINSIC_HEIGHT: u16 = 1 << 10;
+    pub(crate) const CIS_AUTO: u16 = 1 << 11;
 
     #[inline]
     pub(crate) fn has(self, flag: u16) -> bool {
@@ -321,6 +322,9 @@ impl TreeFeatures {
         }
         if props.intrinsic_height {
             self.insert(Self::INTRINSIC_HEIGHT);
+        }
+        if props.has_cis_auto() {
+            self.insert(Self::CIS_AUTO);
         }
         if props.position.is_out_of_flow() {
             self.insert(Self::OUT_OF_FLOW);
@@ -557,6 +561,7 @@ impl<'a> Builder<'a> {
                 self.root_font_size,
                 node,
                 (areas, blockify, in_grid),
+                Some(&self.cache.remembered_sizes),
             ));
             self.cache
                 .insert_props(arc, initial, blockify, in_grid, &props);
@@ -568,6 +573,7 @@ impl<'a> Builder<'a> {
             self.root_font_size,
             node,
             (areas, blockify, in_grid),
+            Some(&self.cache.remembered_sizes),
         ))
     }
 }
@@ -582,6 +588,7 @@ pub(crate) fn read_props(
     root_font_size: f32,
     node: NodeId,
     (areas, flex, in_grid): (Option<&Areas>, bool, bool),
+    remembered: Option<&FxHashMap<NodeId, [f32; 2]>>,
 ) -> BoxProps {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::PROPS);
     let context = ReadContext {
@@ -590,6 +597,7 @@ pub(crate) fn read_props(
         parent_areas: areas,
         blockify: flex,
         in_grid,
+        remembered,
     };
     let mut props = read(&context, node);
     crate::controls::adjust(snapshot, measurer, node, &mut props, flex);
@@ -1223,6 +1231,7 @@ impl Builder<'_> {
                         Ifc::new(parts)
                     };
                     ifc.box_index = index as u32;
+                    ifc.vertical = self.boxes[index].props.is_vertical_writing_mode();
                     ifc.set_intrinsic(self.boxes[index].props.intrinsic);
                     taffy.new_leaf_with_context(style, ifc)
                 }
@@ -1260,16 +1269,7 @@ fn join_children(
     style_pool: &mut StylePool,
 ) {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
-    for node in boxes.iter_mut() {
-        if node.follows_ghost != [false; 2] {
-            let style = taffy.materialize_style_rc_pooled(
-                node.props.style_rc(),
-                node.props.calcs(),
-                style_pool,
-            );
-            node.set_ghost(taffy.new_leaf(style).ok());
-        }
-    }
+    crate::props_anchor::init_ghosts_and_flipped_flex(boxes, taffy, style_pool);
     let mut reparented: HashMap<usize, Vec<taffy::NodeId>> = HashMap::new();
     for node in boxes.iter() {
         if let Some(parent) = node.parent()

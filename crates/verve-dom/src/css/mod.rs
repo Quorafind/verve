@@ -98,22 +98,27 @@ pub use color::{color, color_with};
 pub(crate) use color_value::checked as checked_color;
 pub(crate) use easing::Easing;
 pub(crate) use grammar::checked as checked_grammar;
+pub(crate) use interpolate::{
+    Composite, canonical_hyphenate_limit_chars, canonical_shadow, eval_transform_4x4,
+    font_stretch_computed, format_mat4, parse_transform_origin_triple,
+};
 pub(crate) use logical::computed_with as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
 pub(crate) use serialize::{
-    box_sides, computed as computed_text, sides_text, specified as specified_text,
+    box_sides, computed as computed_text, computed_position, sides_text,
+    specified as specified_text,
 };
 pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
 pub(crate) use sheet::{SheetTargets, valid_float_value};
 pub use styler::Styler;
-pub(crate) use syntax::family_names;
 pub use syntax::{
     call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
     unquote, words,
 };
+pub(crate) use syntax::{family_names, split_outside};
 pub use transform::{TransformArgument, TransformFunction, parse_angle_rad, transform_list};
 pub(crate) use values::{
     ROOT_FONT_SIZE, computed_length_value, font_longhands, font_size_px, unprefix_property,

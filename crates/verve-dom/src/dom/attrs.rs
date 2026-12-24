@@ -61,6 +61,9 @@ impl Dom {
         if saw_inherit {
             self.inline_inherit = true;
         }
+        if name == "style" && !value.trim().is_empty() {
+            self.mark_raw_inline_style();
+        }
         if let Some(old_type) = old_type {
             self.input_type_changed(id, &old_type);
         }
@@ -257,6 +260,41 @@ impl Dom {
         self.set_attr(id, "style", &written_style(&style, &important));
     }
 
+    /// Replaces the inline declaration list atomically (recording a single `style` attribute
+    /// mutation record per CSSOM `CSSStyleDeclaration.cssText` setter).
+    pub fn replace_inline_style(
+        &mut self,
+        id: NodeId,
+        style: Vec<(String, String)>,
+        important: Vec<String>,
+    ) {
+        let old = if self.record_mutations || self.watch_attrs {
+            self.get_attr(id, "style")
+        } else {
+            None
+        };
+        let saw_inherit = style
+            .iter()
+            .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
+        let attr_text = written_style(&style, &important);
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        let data = node.element_mut();
+        data.set_style_vecs(style, important);
+        data.upsert_attr("style", &attr_text);
+        if saw_inherit {
+            self.inline_inherit = true;
+        }
+        self.mark_style(id);
+        self.log_attr(id, "style", old.clone(), Some(attr_text));
+        self.record(Mutation::Attributes {
+            target: id,
+            name: "style".into(),
+            old,
+        });
+    }
+
     /// Changes the classes with `f`, as one change to the `class` attribute.
     pub fn change_classes(&mut self, id: NodeId, f: impl FnOnce(&mut Vec<String>)) {
         let old = if self.record_mutations {
@@ -356,6 +394,73 @@ impl Dom {
         self.set_style_important(id, property, value, false);
     }
 
+    /// Applies a shorthand style mutation (removing `remove_keys` and setting `set_pairs`)
+    /// atomically so at most one `style` attribute mutation record is queued.
+    pub fn set_style_batch(
+        &mut self,
+        id: NodeId,
+        remove_keys: &[&str],
+        set_pairs: &[(&str, String)],
+        important: bool,
+    ) {
+        let old = if self.record_mutations || self.watch_attrs {
+            self.get_attr(id, "style")
+        } else {
+            None
+        };
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        let mut changed = false;
+        let mut saw_inherit = false;
+        for &key in remove_keys {
+            if node.style_value(key).is_some() {
+                node.element_mut().remove_style_prop(key);
+                changed = true;
+            }
+        }
+        for (key, value) in set_pairs {
+            if value.is_empty() {
+                if node.style_value(key).is_some() {
+                    node.element_mut().remove_style_prop(key);
+                    changed = true;
+                }
+            } else {
+                if node.style_value(key) != Some(value.as_str())
+                    || node.has_important(key) != important
+                {
+                    node.element_mut().set_style_prop(key, value, important);
+                    changed = true;
+                }
+                if value.trim().eq_ignore_ascii_case("inherit") {
+                    saw_inherit = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        node.element_mut().mark_style_attr_dirty();
+        if saw_inherit {
+            self.inline_inherit = true;
+        }
+        self.mark_style(id);
+        let new_attr = self
+            .watch_attrs
+            .then(|| self.get_attr(id, "style"))
+            .flatten();
+        if self.watch_attrs {
+            self.log_attr(id, "style", old.clone(), new_attr);
+        }
+        if self.record_mutations {
+            self.record(Mutation::Attributes {
+                target: id,
+                name: "style".into(),
+                old,
+            });
+        }
+    }
+
     pub fn set_style_important(
         &mut self,
         id: NodeId,
@@ -406,25 +511,37 @@ impl Dom {
     }
 }
 
-/// The inline style as `style="…"` writes it.
+/// The inline style as `style="…"` writes it (folding CSSOM shorthands when multiple declarations
+/// are present, per CSSOM's "update style attribute" steps).
 fn written_style<K, V, I>(style: &[(K, V)], important: &[I]) -> String
 where
     K: AsRef<str>,
     V: AsRef<str>,
     I: AsRef<str>,
 {
-    style
+    if style.is_empty() {
+        return String::new();
+    }
+    if style.len() == 1 {
+        let (k, v) = (style[0].0.as_ref(), style[0].1.as_ref());
+        return if important.iter().any(|i| i.as_ref() == k) {
+            format!("{k}: {v} !important;")
+        } else {
+            format!("{k}: {v};")
+        };
+    }
+    let decls: Vec<crate::cssom::Decl> = style
         .iter()
         .map(|(k, v)| {
             let (k, v) = (k.as_ref(), v.as_ref());
-            if important.iter().any(|i| i.as_ref() == k) {
-                format!("{k}: {v} !important;")
-            } else {
-                format!("{k}: {v};")
+            crate::cssom::Decl {
+                name: k.to_owned(),
+                value: v.to_owned(),
+                important: important.iter().any(|i| i.as_ref() == k),
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    crate::cssom::declarations_text(&decls)
 }
 
 /// The classes `value` names: its words between runs of ASCII whitespace.

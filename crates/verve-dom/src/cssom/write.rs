@@ -3,23 +3,11 @@
 
 use super::media_text::media_text;
 use super::selector_text::{serialize_identifier, serialize_string};
-use super::{Body, Cssom, Decl, Id, shown_value};
+use super::{Body, Cssom, Decl, Id};
 
 /// A declaration block written out: `color: red; margin: 0px !important;`.
 pub(crate) fn declarations_text(decls: &[Decl]) -> String {
-    decls
-        .iter()
-        .map(|decl| {
-            let value = if decl.name.starts_with("--") {
-                decl.value.clone()
-            } else {
-                shown_value(&decl.name, &decl.value)
-            };
-            let important = if decl.important { " !important" } else { "" };
-            format!("{}: {value}{important};", decl.name)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    super::shorthand::serialize_block_with_shorthands(decls)
 }
 
 /// `head { decls }`, or `head { }` for none.

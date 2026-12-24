@@ -400,6 +400,7 @@ impl LayoutEngine {
         self.stats.relayout_nodes = tree.boxes.len();
         self.stats.full = true;
         let laid = settled(&mut tree, &*self.measurer);
+        self.cache.update_remembered_sizes(&tree, &laid);
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
         let changed = self.lay_out(snapshot, key, (tree, laid), before, None, defer_paint);
         if !snapshot.scroll_animations.is_empty() && !snapshot.scroll_offsets.is_empty() {
@@ -743,12 +744,14 @@ impl LayoutEngine {
     fn settled_reusing(&mut self, tree: &mut BoxTree) -> Laid {
         let _span = trace::span("layout", "settle");
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::SETTLE);
-        if let Some(mut laid) = self.scratch_laid.take() {
+        let laid = if let Some(mut laid) = self.scratch_laid.take() {
             settle_into(tree, &*self.measurer, &mut laid);
             laid
         } else {
             settle(tree, &*self.measurer)
-        }
+        };
+        self.cache.update_remembered_sizes(tree, &laid);
+        laid
     }
 
     fn defer_paint_step(

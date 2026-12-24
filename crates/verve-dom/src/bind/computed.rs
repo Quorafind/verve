@@ -143,7 +143,8 @@ impl ComputedSource {
                     .map(String::as_str)
                     .or(base);
                 if let Some(shown) = shown
-                    && crate::css::is_inherited(property)
+                    && (crate::css::is_inherited(property)
+                        || cascaded.is_explicit_inherit(property))
                     && val == base
                     && let Some(shown_val) = shown.get(property).map(String::as_str)
                     && Some(shown_val) != base
@@ -212,7 +213,7 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
             && let Some(resolved) = cached_resolved
                 .get_or_insert_with(|| query_resolved_layout(context, qid))
                 .as_ref()
-            && let Some(formatted) = format_resolved_property(prop, resolved, &source)
+            && let Some(formatted) = format_resolved_property(prop, resolved, &source, font_size)
         {
             return Cow::Owned(formatted);
         }
@@ -250,7 +251,214 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
             return crate::css::sides_text(values);
         }
     }
+    // `contain-intrinsic-size` shorthand computed value combines width & height longhands.
+    if property == "contain-intrinsic-size" {
+        let w = resolve_one("contain-intrinsic-width").into_owned();
+        let h = resolve_one("contain-intrinsic-height").into_owned();
+        return if w == h { w } else { format!("{w} {h}") };
+    }
+    if property == "font-synthesis" {
+        let w = resolve_one("font-synthesis-weight");
+        let s = resolve_one("font-synthesis-style");
+        let c = resolve_one("font-synthesis-small-caps");
+        let p = resolve_one("font-synthesis-position");
+        let mut parts = Vec::new();
+        if w != "none" {
+            parts.push("weight");
+        }
+        if s == "oblique-only" {
+            parts.push("oblique-only");
+        } else if s != "none" {
+            parts.push("style");
+        }
+        if c != "none" {
+            parts.push("small-caps");
+        }
+        if p != "none" {
+            parts.push("position");
+        }
+        return if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join(" ")
+        };
+    }
+    if matches!(property, "font-stretch" | "font-width") {
+        let raw = source
+            .raw(property)
+            .or_else(|| {
+                let alias = if property == "font-width" {
+                    "font-stretch"
+                } else {
+                    "font-width"
+                };
+                source.raw(alias)
+            })
+            .unwrap_or("100%");
+        return crate::css::font_stretch_computed(raw);
+    }
+    if property == "font" {
+        // CSS Fonts 4 / CSSOM: any non-initial reset-only font subproperty, non-small-caps
+        // variant, or non-keyword stretch prevents the `font` shorthand from serializing.
+        for &(lh, init) in crate::cssom::shorthand::FONT_RESET_ONLY {
+            let v = resolve_one(lh);
+            if !v.is_empty() && !v.eq_ignore_ascii_case(init) {
+                return String::new();
+            }
+        }
+        let caps = resolve_one("font-variant-caps");
+        let variant_v = match caps.to_ascii_lowercase().as_str() {
+            "" | "normal" => {
+                // Also check legacy `font-variant` if set directly without expanding.
+                let fv = resolve_one("font-variant");
+                match fv.to_ascii_lowercase().as_str() {
+                    "" | "normal" => None,
+                    "small-caps" => Some("small-caps".to_owned()),
+                    _ => return String::new(),
+                }
+            }
+            "small-caps" => Some("small-caps".to_owned()),
+            _ => return String::new(),
+        };
+        let stretch_raw = source
+            .raw("font-stretch")
+            .or_else(|| source.raw("font-width"))
+            .unwrap_or("100%");
+        let Some(stretch_kw) =
+            crate::cssom::shorthand::font_stretch_to_shorthand_keyword(stretch_raw)
+        else {
+            return String::new();
+        };
+        let stretch_v = (!stretch_kw.is_empty()).then(|| stretch_kw.to_owned());
+        let style_raw = resolve_one("font-style");
+        let style_v = match style_raw.to_ascii_lowercase().as_str() {
+            "" | "normal" => None,
+            "italic" | "oblique" => Some(style_raw.to_ascii_lowercase()),
+            _ => return String::new(),
+        };
+        let weight_raw = resolve_one("font-weight");
+        let weight_v = match weight_raw.to_ascii_lowercase().as_str() {
+            "" | "normal" | "400" => None,
+            _ => Some(weight_raw.into_owned()),
+        };
+        let lh_raw = resolve_one("line-height");
+        let line_h = (!lh_raw.is_empty() && !lh_raw.eq_ignore_ascii_case("normal"))
+            .then(|| lh_raw.into_owned());
+        let family_v = resolve_one("font-family").into_owned();
+        if !family_v.is_empty() {
+            let mut out: Vec<String> = [style_v, variant_v, weight_v, stretch_v]
+                .into_iter()
+                .flatten()
+                .collect();
+            out.push(fmt_px(font_size));
+            if let Some(lh) = line_h {
+                out.push("/".to_owned());
+                out.push(lh);
+            }
+            out.push(family_v);
+            return out.join(" ");
+        }
+    }
+    if property == "animation-range"
+        && (source.raw("animation-range-start").is_some()
+            || source.raw("animation-range-end").is_some())
+    {
+        let start = resolve_one("animation-range-start").into_owned();
+        let end = resolve_one("animation-range-end").into_owned();
+        if let Some(synth) =
+            crate::cssom::shorthand::serialize_shorthand_from_fn("animation-range", &mut |lh| {
+                if lh == "animation-range-start" {
+                    start.clone()
+                } else {
+                    end.clone()
+                }
+            })
+        {
+            return synth;
+        }
+    }
+    if property == "font-variant" {
+        if let Some(raw) = source.raw("font-variant") {
+            return raw.to_owned();
+        }
+        if let Some(synth) =
+            crate::cssom::shorthand::serialize_shorthand_from_fn("font-variant", &mut |lh| {
+                resolve_one(lh).into_owned()
+            })
+        {
+            return synth;
+        }
+    }
+    if matches!(
+        property,
+        "flex"
+            | "flex-flow"
+            | "grid-row"
+            | "grid-column"
+            | "grid-area"
+            | "grid-template"
+            | "grid"
+            | "text-wrap"
+            | "white-space"
+            | "transition"
+            | "animation"
+            | "overflow"
+            | "gap"
+            | "grid-gap"
+            | "place-items"
+            | "place-content"
+            | "place-self"
+            | "list-style"
+            | "outline"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-radius"
+    ) && let Some(synth) =
+        crate::cssom::shorthand::serialize_shorthand_from_fn(property, &mut |lh| {
+            let v = resolve_one(lh).into_owned();
+            if lh == "flex-grow" || lh == "flex-shrink" {
+                if let Ok(n) = v.trim().parse::<f32>()
+                    && n < 0.
+                {
+                    return "0".to_owned();
+                }
+            } else if lh == "flex-basis"
+                && let Some(px) = v
+                    .trim()
+                    .strip_suffix("px")
+                    .and_then(|s| s.parse::<f32>().ok())
+                && px < 0.
+            {
+                return "0px".to_owned();
+            }
+            v
+        })
+    {
+        return synth;
+    }
     let value = resolve_one(property);
+    if matches!(property, "text-shadow" | "box-shadow") {
+        let current_color = source.raw("color").unwrap_or("rgb(0, 0, 0)");
+        if let Some(canon) =
+            crate::css::canonical_shadow(&value, current_color, property == "box-shadow")
+        {
+            return canon;
+        }
+    }
+    if property == "hyphenate-limit-chars"
+        && let Some(canon) = crate::css::canonical_hyphenate_limit_chars(&value)
+    {
+        return canon;
+    }
+    if matches!(property, "object-position" | "perspective-origin") {
+        let wm = source.raw("writing-mode").unwrap_or("horizontal-tb");
+        let dir = source.raw("direction").unwrap_or("ltr");
+        if let Some(pos) = crate::css::computed_position(&value, wm, dir) {
+            return pos;
+        }
+    }
     // Shorthands and keyword lists are written as CSSOM has them: `flex: none` is `0 0 auto`.
     let value = crate::css::computed_text(property, &value).unwrap_or_else(|| value.into_owned());
     resolved_min_size(context, id, target, &source, property, value)
@@ -353,9 +561,7 @@ fn is_layout_resolved_property(property: &str) -> bool {
 }
 
 fn query_resolved_layout(context: &Context, id: NodeId) -> Option<ResolvedLayout> {
-    if shared(context).borrow().box_query_hook.is_none() {
-        return None;
-    }
+    shared(context).borrow().box_query_hook.as_ref()?;
     let state = fresh_unscrolled(context);
     let hook = state.borrow().box_query_hook.clone()?;
     match hook(BoxQuery::ResolvedStyle(id)) {
@@ -522,6 +728,7 @@ fn format_resolved_property(
     property: &str,
     r: &ResolvedLayout,
     source: &ComputedSource,
+    font_size: f32,
 ) -> Option<String> {
     match property {
         "width" => {
@@ -589,6 +796,20 @@ fn format_resolved_property(
             }
         }),
         "transform" => {
+            if let Some(raw) = source.raw("transform")
+                && !raw.trim().eq_ignore_ascii_case("none")
+                && let Some(m) = crate::css::eval_transform_4x4(
+                    raw,
+                    Some([
+                        f64::from(r.border_box.width),
+                        f64::from(r.border_box.height),
+                    ]),
+                    font_size,
+                    crate::css::ROOT_FONT_SIZE,
+                )
+            {
+                return Some(crate::css::format_mat4(m));
+            }
             let m = r.transform?;
             Some(format!(
                 "matrix({}, {}, {}, {}, {}, {})",
@@ -600,11 +821,34 @@ fn format_resolved_property(
                 fmt_matrix_num(m[5]),
             ))
         }
-        "transform-origin" if !r.is_inline_non_replaced => Some(format!(
-            "{} {}",
-            fmt_px(r.transform_origin[0]),
-            fmt_px(r.transform_origin[1])
-        )),
+        "transform-origin" if !r.is_inline_non_replaced => {
+            if let Some(raw) = source.raw("transform-origin")
+                && let Some([tx, ty, tz]) = crate::css::parse_transform_origin_triple(raw)
+            {
+                let env = crate::css::Environment::default();
+                let eval_axis = |tok: &str, basis: f32| -> Option<f32> {
+                    let c =
+                        crate::css::length_calc(tok, font_size, crate::css::ROOT_FONT_SIZE, &env)?;
+                    Some(c.px + c.percent / 100. * basis)
+                };
+                if let (Some(ox), Some(oy), Some(oz)) = (
+                    eval_axis(&tx, r.border_box.width),
+                    eval_axis(&ty, r.border_box.height),
+                    eval_axis(&tz, 0.),
+                ) {
+                    return Some(if oz.abs() > 1e-4 {
+                        format!("{} {} {}", fmt_px(ox), fmt_px(oy), fmt_px(oz))
+                    } else {
+                        format!("{} {}", fmt_px(ox), fmt_px(oy))
+                    });
+                }
+            }
+            Some(format!(
+                "{} {}",
+                fmt_px(r.transform_origin[0]),
+                fmt_px(r.transform_origin[1])
+            ))
+        }
         "grid-template-columns" => r
             .grid_columns
             .as_ref()

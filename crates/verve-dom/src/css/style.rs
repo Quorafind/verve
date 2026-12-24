@@ -335,6 +335,9 @@ pub struct Style {
     touched: Vec<String>,
     /// Cached sum-hash of `own` entries; cleared on any mutation of `own`.
     own_hash: OnceLock<u64>,
+    /// Non-inherited properties explicitly declared as `inherit` (or `"*"` for `all: inherit`),
+    /// allocated lazily only when present so ordinary elements incur zero heap overhead.
+    explicit_inherits: Option<Box<FxHashSet<String>>>,
 }
 
 impl Clone for Style {
@@ -349,6 +352,7 @@ impl Clone for Style {
             custom: self.custom.clone(),
             touched: self.touched.clone(),
             own_hash,
+            explicit_inherits: self.explicit_inherits.clone(),
         }
     }
 }
@@ -379,7 +383,42 @@ impl Style {
             custom: self.custom.clone(),
             touched: Vec::new(),
             own_hash: OnceLock::new(),
+            explicit_inherits: None,
         }
+    }
+
+    #[inline]
+    pub(super) fn has_explicit_inherits(&self) -> bool {
+        self.explicit_inherits.is_some()
+    }
+
+    pub(super) fn mark_explicit_inherit(&mut self, name: &str) {
+        let set = self
+            .explicit_inherits
+            .get_or_insert_with(|| Box::new(FxHashSet::default()));
+        set.insert(name.to_owned());
+    }
+
+    #[inline]
+    pub(super) fn clear_explicit_inherit(&mut self, name: &str) {
+        if let Some(set) = self.explicit_inherits.as_deref_mut() {
+            set.remove(name);
+            if set.is_empty() {
+                self.explicit_inherits = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_all_explicit_inherits(&mut self) {
+        self.explicit_inherits = None;
+    }
+
+    #[inline]
+    pub(crate) fn is_explicit_inherit(&self, name: &str) -> bool {
+        self.explicit_inherits
+            .as_deref()
+            .is_some_and(|set| set.contains(name) || set.contains("*"))
     }
 
     pub fn get<Q: AsRef<str> + ?Sized>(&self, name: &Q) -> Option<&String> {
@@ -794,7 +833,15 @@ impl Style {
             .wrapping_add(own_sum)
             .wrapping_add(inh_sum);
         let custom = self.custom.as_deref().map_or(0, Customs::content_hash);
-        plain.wrapping_add(custom.rotate_left(17))
+        let mut h = plain.wrapping_add(custom.rotate_left(17));
+        if let Some(set) = self.explicit_inherits.as_deref() {
+            let inh_hash = set
+                .iter()
+                .map(|k| entry_hash(k, "\u{1}"))
+                .fold(set.len() as u64, u64::wrapping_add);
+            h = h.wrapping_add(inh_hash.rotate_left(31));
+        }
+        h
     }
 }
 
@@ -805,6 +852,7 @@ fn entry_hash(key: &str, value: &str) -> u64 {
 impl PartialEq for Style {
     fn eq(&self, other: &Self) -> bool {
         if self.own.len() != other.own.len()
+            || self.explicit_inherits.as_deref() != other.explicit_inherits.as_deref()
             || !self.same_inherited(other)
             || !self.same_customs(other)
         {

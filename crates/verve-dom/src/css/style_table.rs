@@ -72,7 +72,7 @@ impl StyleTable {
             self.chunks.resize_with(chunk_idx + 1, || None);
         }
         let chunk_arc = self.chunks[chunk_idx].get_or_insert_with(|| {
-            let mut entries = Vec::with_capacity((offset + 1).max(16).min(CHUNK_SIZE));
+            let mut entries = Vec::with_capacity((offset + 1).clamp(16, CHUNK_SIZE));
             entries.resize_with(offset + 1, Entry::default);
             Arc::new(entries)
         });

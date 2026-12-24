@@ -78,12 +78,12 @@ pub(super) fn length_calc_with_metrics(
 ) -> Option<LengthCalc> {
     match value(text, metrics, env, &[])? {
         Amount::Length(length) => Some(length),
-        Amount::Number(number) => Some(LengthCalc {
+        Amount::Number(number) if number == 0. || !text.contains(['e', 'E']) => Some(LengthCalc {
             px: number,
             percent: 0.,
             has_percent: false,
         }),
-        Amount::Angle(_) | Amount::Time(_) => None,
+        Amount::Number(_) | Amount::Angle(_) | Amount::Time(_) => None,
     }
 }
 
@@ -106,6 +106,85 @@ pub(super) fn math_text_with_metrics(
     env: &Environment,
 ) -> Option<String> {
     math_text_with_vars(text, metrics, env, &[])
+}
+
+/// Evaluates a CSS math function for CSSOM specified-value serialization, preserving `calc(...)`
+/// wrappers and CSS Values 4 §10.9 `NaN`/`infinity` canonical forms (`calc(NaN * 1px)`,
+/// `calc(NaN * 1deg)`, `calc(infinity)`).
+pub(super) fn specified_math_text(text: &str) -> Option<String> {
+    if !is_function(text.trim()) {
+        return None;
+    }
+    let fmt_f = |v: f32| {
+        let clean = if v.abs() < 1e-7 { 0. } else { v };
+        if clean == 0. {
+            return "0".to_owned();
+        }
+        let s = format!("{clean}");
+        if s.contains('e') || s.contains('E') {
+            let rounded = (f64::from(clean) * 1e6).round() / 1e6;
+            let f = format!("{rounded:.6}");
+            f.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        }
+    };
+    let special_dim = |v: f32, unit: &str| -> Option<String> {
+        if v.is_nan() {
+            Some(format!("calc(NaN * 1{unit})"))
+        } else if v.is_infinite() {
+            let sign = if v.is_sign_negative() { "-" } else { "" };
+            Some(format!("calc({sign}infinity * 1{unit})"))
+        } else {
+            None
+        }
+    };
+    Some(
+        match value(
+            text,
+            Metrics::from_fonts(16., 16.),
+            &Environment::default(),
+            &[],
+        )? {
+            Amount::Number(n) => {
+                if n.is_nan() {
+                    "calc(NaN)".to_owned()
+                } else if n.is_infinite() {
+                    if n.is_sign_negative() {
+                        "calc(-infinity)".to_owned()
+                    } else {
+                        "calc(infinity)".to_owned()
+                    }
+                } else {
+                    format!("calc({})", fmt_f(n))
+                }
+            }
+            Amount::Angle(deg) => {
+                special_dim(deg, "deg").unwrap_or_else(|| format!("calc({}deg)", fmt_f(deg)))
+            }
+            Amount::Time(sec) => {
+                special_dim(sec, "s").unwrap_or_else(|| format!("calc({}s)", fmt_f(sec)))
+            }
+            Amount::Length(LengthCalc {
+                px,
+                percent,
+                has_percent,
+            }) => {
+                if !has_percent {
+                    special_dim(px, "px").unwrap_or_else(|| format!("calc({}px)", fmt_f(px)))
+                } else if px == 0. {
+                    special_dim(percent, "%")
+                        .unwrap_or_else(|| format!("calc({}%)", fmt_f(percent)))
+                } else if px.is_nan() || percent.is_nan() {
+                    "calc(NaN * 1px)".to_owned()
+                } else if px > 0. {
+                    format!("calc({}% + {}px)", fmt_f(percent), fmt_f(px))
+                } else {
+                    format!("calc({}% - {}px)", fmt_f(percent), fmt_f(-px))
+                }
+            }
+        },
+    )
 }
 
 /// Evaluates a CSS math function with optional named numeric constants (e.g. relative color
@@ -131,6 +210,7 @@ pub(super) fn math_text_with_vars(
             } else {
                 px.clamp(-MAX_LENGTH, MAX_LENGTH)
             };
+            let percent = if percent.is_nan() { 0. } else { percent };
             if !has_percent {
                 format!("{}px", decimal(px))
             } else if px == 0. {
@@ -141,9 +221,31 @@ pub(super) fn math_text_with_vars(
                 format!("calc({}% - {}px)", decimal(percent), decimal(-px))
             }
         }
-        Amount::Number(number) => decimal(number),
-        Amount::Angle(degrees) => format!("{}deg", decimal(degrees)),
-        Amount::Time(seconds) => format!("{}s", decimal(seconds)),
+        Amount::Number(number) => {
+            if number.is_infinite() {
+                if number.is_sign_negative() {
+                    "-infinity".to_owned()
+                } else {
+                    "infinity".to_owned()
+                }
+            } else {
+                decimal(number)
+            }
+        }
+        Amount::Angle(degrees) => {
+            if degrees.is_nan() {
+                "0deg".to_owned()
+            } else {
+                format!("{}deg", decimal(degrees))
+            }
+        }
+        Amount::Time(seconds) => {
+            if seconds.is_nan() {
+                "0s".to_owned()
+            } else {
+                format!("{}s", decimal(seconds))
+            }
+        }
     })
 }
 
@@ -210,12 +312,20 @@ impl Amount {
     }
 
     fn scale(self, by: f32) -> Self {
-        // Nothing times infinity is nothing, not `NaN`: `calc(infinity * 1px)` has no percentage.
-        let times = |part: f32| if part == 0. { 0. } else { part * by };
+        // Nothing times infinity stays zero on an unused channel (`calc(infinity * 1px)` has no
+        // percentage), while multiplying an active component by `NaN` preserves `NaN`.
         match self {
             Amount::Length(a) => Amount::Length(LengthCalc {
-                px: times(a.px),
-                percent: times(a.percent),
+                px: if a.px == 0. && (a.has_percent || by.is_infinite()) {
+                    0.
+                } else {
+                    a.px * by
+                },
+                percent: if !a.has_percent || (a.percent == 0. && by.is_infinite()) {
+                    0.
+                } else {
+                    a.percent * by
+                },
                 has_percent: a.has_percent,
             }),
             // One value, no parts: `calc(0 / 0)` is `NaN`, as the standard has it.
@@ -364,8 +474,23 @@ impl Reader<'_> {
     }
 
     fn skip_space(&mut self) {
-        while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-            self.at += 1;
+        loop {
+            while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                self.at += 1;
+            }
+            if self.text.as_bytes().get(self.at..self.at + 2) == Some(b"/*") {
+                self.at += 2;
+                while self.at + 1 < self.text.len()
+                    && self.text.as_bytes().get(self.at..self.at + 2) != Some(b"*/")
+                {
+                    self.at += 1;
+                }
+                if self.text.as_bytes().get(self.at..self.at + 2) == Some(b"*/") {
+                    self.at += 2;
+                }
+            } else {
+                break;
+            }
         }
     }
 
@@ -440,7 +565,7 @@ impl Reader<'_> {
         self.dimension()
     }
 
-    /// `12px`, `.5em`, `50%`, `2`, `45deg`, `200ms`.
+    /// `12px`, `.5em`, `1e2px`, `50%`, `2`, `45deg`, `200ms`.
     fn dimension(&mut self) -> Option<Amount> {
         let start = self.at;
         while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'.') {
@@ -448,6 +573,21 @@ impl Reader<'_> {
         }
         if self.at == start {
             return None;
+        }
+        // Scientific notation exponent (`1e1`, `1.5e-2`, `1E+3`): only consume when digits follow.
+        if self.peek().is_some_and(|c| matches!(c, b'e' | b'E')) {
+            let saved = self.at;
+            self.at += 1;
+            if self.peek().is_some_and(|c| matches!(c, b'+' | b'-')) {
+                self.at += 1;
+            }
+            let exp_digits = self.at;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.at += 1;
+            }
+            if self.at == exp_digits {
+                self.at = saved;
+            }
         }
         let number: f32 = self.text[start..self.at].parse().ok()?;
         let unit_start = self.at;
@@ -631,7 +771,8 @@ enum RoundStrategy {
 fn apply_round(strategy: RoundStrategy, args: &[Amount]) -> Option<Amount> {
     let (kind, vals) = numbers(args)?;
     let (val, step) = match *vals.as_slice() {
-        [v] => (v, 1.),
+        // CSS Values 4 §10.6: omitting the step defaults to `1` only for `<number>` values.
+        [v] if matches!(kind, Amount::Number(_)) => (v, 1.),
         [v, s] if s != 0. => (v, s.abs()),
         _ => return None,
     };

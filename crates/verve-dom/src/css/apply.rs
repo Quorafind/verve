@@ -135,6 +135,12 @@ pub(super) fn apply<'a>(
                     inherited,
                     active_revert,
                 );
+                if matches!(
+                    name.as_str(),
+                    "white-space-collapse" | "text-wrap-mode" | "white-space-trim"
+                ) {
+                    sync_white_space_shorthand(style);
+                }
             }
         }
     }
@@ -146,6 +152,35 @@ pub(super) fn apply<'a>(
         direction.make_ascii_lowercase();
     }
     font
+}
+
+/// Keeps `style["white-space"]` synchronized when `white-space-collapse` / `text-wrap-mode` /
+/// `white-space-trim` are declared directly (e.g. expanded from CSSOM `style.whiteSpace`) so
+/// layout and `innerText` always observe the effective `white-space` mode.
+fn sync_white_space_shorthand(style: &mut Style) {
+    let collapse = style
+        .get("white-space-collapse")
+        .map_or("collapse", String::as_str);
+    let wrap = style.get("text-wrap-mode").map_or("wrap", String::as_str);
+    let trim = style.get("white-space-trim").map_or("none", String::as_str);
+    let mut parts = Vec::new();
+    if collapse != "collapse" {
+        parts.push(collapse);
+    }
+    if wrap != "wrap" {
+        parts.push(wrap);
+    }
+    if trim != "none" {
+        parts.push(trim);
+    }
+    let raw = if parts.is_empty() {
+        "collapse wrap".to_owned()
+    } else {
+        parts.join(" ")
+    };
+    if let Some(canon) = super::serialize::specified("white-space", &raw) {
+        style.insert("white-space".to_owned(), canon);
+    }
 }
 
 /// Whether the element ends up with `direction: rtl`: the last declaration of it that says a
@@ -301,10 +336,12 @@ fn apply_all(
     let before = revert.then(|| style.clone());
     match keyword {
         CssKeyword::Initial => {
+            style.clear_all_explicit_inherits();
             style.retain_plain(|k| keep(k));
             style.insert("display".to_owned(), "inline".to_owned());
         }
         CssKeyword::Unset => {
+            style.clear_all_explicit_inherits();
             style.retain_plain(|k| keep(k));
             for (k, v) in inherited.inherited_iter() {
                 if !keep(k) && !k.starts_with('\u{0}') {
@@ -314,6 +351,8 @@ fn apply_all(
             style.insert("display".to_owned(), "inline".to_owned());
         }
         CssKeyword::Inherit => {
+            style.clear_all_explicit_inherits();
+            style.mark_explicit_inherit("*");
             style.retain_plain(|k| keep(k));
             for (k, v) in inherited.plain_iter() {
                 if !keep(k) && !k.starts_with('\u{0}') {
@@ -399,6 +438,15 @@ fn is_reopened_shorthand(property: &str) -> bool {
             | "border-radius"
             | "outline"
             | "grid-template"
+            | "grid-row"
+            | "grid-column"
+            | "grid-area"
+            | "white-space"
+            | "text-wrap"
+            | "font-variant"
+            | "font-synthesis"
+            | "animation-range"
+            | "contain-intrinsic-size"
     )
 }
 
@@ -456,7 +504,25 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style) {
                     && is_inherited(&key)
                     && let Some(value) = inherited.get(&key)
                 {
-                    style.insert(key, value.clone());
+                    style.insert(key.clone(), value.clone());
+                }
+                if varied && is_reopened_shorthand(&key) {
+                    for lh in longhands(&key) {
+                        if lh == key {
+                            continue;
+                        }
+                        let marked = style
+                            .get(&pending(&lh))
+                            .is_some_and(|owner| owner.is_empty() || *owner == key);
+                        if marked {
+                            style.remove(&lh);
+                            if is_inherited(&lh)
+                                && let Some(v) = inherited.get(&lh)
+                            {
+                                style.insert(lh, v.clone());
+                            }
+                        }
+                    }
                 }
             }
         }

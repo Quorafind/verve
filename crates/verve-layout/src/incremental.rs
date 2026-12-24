@@ -268,7 +268,7 @@ fn classify_fast(
     if looks.is_empty() {
         return Some(Step::Skip);
     }
-    patches(new, tree, &looks, measurer).map(Step::Paint)
+    patches(new, tree, &looks, measurer, None).map(Step::Paint)
 }
 
 /// Classifies `restyled` nodes into paint-only `looks`, inline `holders`, and topology-preserving
@@ -536,23 +536,43 @@ fn same_auto_inset_axes(old: &taffy::Style, new: &taffy::Style) -> bool {
     axes(old) == axes(new)
 }
 
+fn read_box_in_tree(
+    snapshot: &Snapshot,
+    tree: &BoxTree,
+    measurer: &dyn TextMeasurer,
+    root: f32,
+    index: usize,
+    remembered: Option<&verve_dom::fxhash::FxHashMap<NodeId, [f32; 2]>>,
+) -> BoxProps {
+    let node = &tree.boxes[index];
+    let container = node.flat_parent().map(|parent| &tree.boxes[parent].props);
+    let areas = container.and_then(|props| props.grid_areas());
+    let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
+    let in_grid =
+        container.is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
+    read_props(
+        snapshot,
+        measurer,
+        root,
+        node.node,
+        (areas, flex, in_grid),
+        remembered,
+    )
+}
+
 /// Reads updated [`BoxProps`] for each box in `restyles`, verifying topology and inset invariants.
 pub(crate) fn prepare_restyles(
     snapshot: &Snapshot,
     tree: &BoxTree,
     measurer: &dyn TextMeasurer,
     restyles: &[usize],
+    remembered: Option<&verve_dom::fxhash::FxHashMap<NodeId, [f32; 2]>>,
 ) -> Option<Vec<(usize, Rc<BoxProps>)>> {
     let root = root_font_size(snapshot);
     let mut out = Vec::with_capacity(restyles.len());
     for &index in restyles {
         let node = &tree.boxes[index];
-        let container = node.flat_parent().map(|parent| &tree.boxes[parent].props);
-        let areas = container.and_then(|props| props.grid_areas());
-        let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-        let in_grid = container
-            .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
-        let props = read_props(snapshot, measurer, root, node.node, (areas, flex, in_grid));
+        let props = read_box_in_tree(snapshot, tree, measurer, root, index, remembered);
         if !node.props.same_structure(&props) {
             return None;
         }
@@ -588,12 +608,24 @@ pub(crate) fn prepare_patch(
     let looks = if looks.is_empty() {
         Vec::new()
     } else {
-        patches(snapshot, tree, looks, &**measurer)?
+        patches(
+            snapshot,
+            tree,
+            looks,
+            &**measurer,
+            Some(&cache.remembered_sizes),
+        )?
     };
     let restyles = if restyles.is_empty() {
         Vec::new()
     } else {
-        prepare_restyles(snapshot, tree, &**measurer, restyles)?
+        prepare_restyles(
+            snapshot,
+            tree,
+            &**measurer,
+            restyles,
+            Some(&cache.remembered_sizes),
+        )?
     };
     let rereads = if holders.is_empty() {
         Vec::new()
@@ -877,6 +909,7 @@ fn install_one_reread(
 ) {
     let mut ifc = Ifc::new(parts);
     ifc.box_index = index as u32;
+    ifc.vertical = props.is_vertical_writing_mode();
     ifc.set_intrinsic(props.intrinsic);
     let taffy = tree.boxes[index].taffy;
     if let Some(old) = tree.taffy.get_node_context(taffy)
@@ -972,17 +1005,16 @@ fn reread_inner(
     let mut out = Vec::with_capacity(holders.len());
     for &index in holders {
         let node = &tree.boxes[index];
-        let container = node.flat_parent().map(|parent| &tree.boxes[parent].props);
-        let areas = container.and_then(|props| props.grid_areas());
-        let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-        let in_grid = container
-            .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
-        let props = read_props(
+        let flex = node
+            .flat_parent()
+            .is_some_and(|p| tree.boxes[p].props.display.is_flex_or_grid());
+        let props = read_box_in_tree(
             snapshot,
+            tree,
             &**measurer,
             root,
-            node.node,
-            (areas, flex, in_grid),
+            index,
+            Some(&builder.cache.remembered_sizes),
         );
         if !reread_props_compatible(tree, index, &props, allow_restyle) {
             return None;
@@ -1351,107 +1383,7 @@ fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) ->
     })
 }
 
-/// What changed of the canvases and media surfaces on show: `None` when a canvas or a
-/// `<video>` surface came, went or changed size (a layout), else the nodes whose painted surface
-/// or built-in controls changed without altering geometry (same-size `<canvas>` frame commits and
-/// media control bar state). Playback time alone changes nothing for an element without controls:
-/// its frames flow through the separate `VideoFrameTable` without rebuilding the `DisplayList`.
-fn surface_changes(
-    old: &Snapshot,
-    new: &Snapshot,
-    shown: &mut dyn FnMut(NodeId) -> bool,
-) -> Option<Vec<NodeId>> {
-    let mut repaints = Vec::new();
-    let canvas_nodes: BTreeSet<NodeId> = old
-        .canvases
-        .keys()
-        .chain(new.canvases.keys())
-        .copied()
-        .collect();
-    for node in canvas_nodes {
-        let (before, after) = (old.canvases.get(&node), new.canvases.get(&node));
-        if !shown(node) {
-            continue;
-        }
-        match (before, after) {
-            (Some(b), Some(a)) if (b.width, b.height) == (a.width, a.height) => {
-                if b.generation != a.generation {
-                    repaints.push(node);
-                }
-            }
-            (None, None) => {}
-            _ => return None,
-        }
-    }
-    let nodes: BTreeSet<NodeId> = old.media.keys().chain(new.media.keys()).copied().collect();
-    for node in nodes {
-        let (before, after) = (media_sig(old, node), media_sig(new, node));
-        if before == after || !shown(node) {
-            continue;
-        }
-        if before.0 != after.0 {
-            return None;
-        }
-        repaints.push(node);
-    }
-    Some(repaints)
-}
-
-/// Signature of the parts of a media element's state that affect layout or painted controls:
-/// intrinsic video dimensions (`ready_state >= 2`) and built-in `controls` bar state.
-/// Plain `currentTime` ticks on a `<video>` without `controls` produce identical signatures.
-#[allow(clippy::type_complexity)]
-pub(crate) fn media_sig(
-    snap: &Snapshot,
-    node: NodeId,
-) -> (
-    Option<(u32, u32)>,
-    Option<Option<(bool, bool, u8, bool, u32, u32)>>,
-) {
-    let video = snap
-        .media
-        .get(&node)
-        .filter(|m| m.ready_state >= 2 && m.width > 0 && m.height > 0)
-        .map(|m| (m.width, m.height));
-    let has_controls = snap
-        .dom
-        .get(node)
-        .is_some_and(|n| n.attr("controls").is_some());
-    let bar = has_controls.then(|| {
-        snap.media.get(&node).map(|m| {
-            let dur = m
-                .duration
-                .filter(|d| d.is_finite() && *d > 0.)
-                .unwrap_or(0.);
-            let shown_time = m.pending_seek_time.unwrap_or(m.current_time);
-            let progress = if dur > 0. {
-                ((shown_time / dur).clamp(0., 1.) * 500.).round() as u32
-            } else {
-                0
-            };
-            let buffered = if dur > 0. {
-                let end = m
-                    .buffered
-                    .iter()
-                    .map(|(_, e)| *e)
-                    .reduce(f64::max)
-                    .unwrap_or(0.);
-                ((end / dur).clamp(0., 1.) * 200.).round() as u32
-            } else {
-                0
-            };
-            (
-                m.pending_paused.unwrap_or(m.paused),
-                m.settings.muted,
-                (m.settings.volume.clamp(0., 1.) * 100.).round() as u8,
-                dur > 0.,
-                progress,
-                buffered,
-            )
-        })
-    });
-    (video, bar)
-}
+pub(crate) use crate::incremental_images::{media_sig, surface_changes};
 
 /// The props the boxes `looks` have now, if each is its old props but for how it looks.
 fn patches(
@@ -1459,17 +1391,16 @@ fn patches(
     tree: &BoxTree,
     looks: &[usize],
     measurer: &dyn TextMeasurer,
+    remembered: Option<&verve_dom::fxhash::FxHashMap<NodeId, [f32; 2]>>,
 ) -> Option<Vec<(usize, Rc<BoxProps>)>> {
     let root = root_font_size(snapshot);
     let mut patched = Vec::with_capacity(looks.len());
     for &index in looks {
         let node = &tree.boxes[index];
-        let container = node.flat_parent().map(|parent| &tree.boxes[parent].props);
-        let areas = container.and_then(|props| props.grid_areas());
-        let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-        let in_grid = container
-            .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
-        let props = read_props(snapshot, measurer, root, node.node, (areas, flex, in_grid));
+        if remembered.is_none() && node.props.has_cis_auto() {
+            return None;
+        }
+        let props = read_box_in_tree(snapshot, tree, measurer, root, index, remembered);
         let allow_fixed_flip =
             node.props.contains_fixed == props.contains_fixed || !tree.subtree_has_fixed(index);
         if !node

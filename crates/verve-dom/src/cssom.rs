@@ -10,6 +10,7 @@
 mod media_text;
 mod parse;
 mod selector_text;
+pub(crate) mod shorthand;
 mod write;
 
 use std::collections::{HashMap, HashSet};
@@ -1189,55 +1190,53 @@ fn canonicalize_cssom_tokens(property: &str, value: &str) -> String {
         if trimmed[i..].len() >= 4
             && trimmed[i..i + 4].eq_ignore_ascii_case("url(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && let Some(end) = find_matching_paren(trimmed, i + 4)
         {
-            if let Some(end) = find_matching_paren(trimmed, i + 4) {
-                let inner = trimmed[i + 4..end].trim();
-                // Leave `url("..." <url-modifier>...)` intact; only re-quote plain single-token
-                // URLs or single-quoted URLs without trailing modifiers.
-                let plain_quoted = inner.len() >= 2
-                    && ((inner.starts_with('"')
-                        && inner.ends_with('"')
-                        && !inner[1..inner.len() - 1].contains('"'))
-                        || (inner.starts_with('\'')
-                            && inner.ends_with('\'')
-                            && !inner[1..inner.len() - 1].contains('\'')));
-                let plain_unquoted =
-                    !inner.starts_with(['"', '\'']) && !inner.contains([' ', '\t', '(', ')']);
-                if plain_quoted || plain_unquoted {
-                    let unquoted = if plain_quoted {
-                        &inner[1..inner.len() - 1]
+            let inner = trimmed[i + 4..end].trim();
+            // Leave `url("..." <url-modifier>...)` intact; only re-quote plain single-token
+            // URLs or single-quoted URLs without trailing modifiers.
+            let plain_quoted = inner.len() >= 2
+                && ((inner.starts_with('"')
+                    && inner.ends_with('"')
+                    && !inner[1..inner.len() - 1].contains('"'))
+                    || (inner.starts_with('\'')
+                        && inner.ends_with('\'')
+                        && !inner[1..inner.len() - 1].contains('\'')));
+            let plain_unquoted =
+                !inner.starts_with(['"', '\'']) && !inner.contains([' ', '\t', '(', ')']);
+            if plain_quoted || plain_unquoted {
+                let unquoted = if plain_quoted {
+                    &inner[1..inner.len() - 1]
+                } else {
+                    inner
+                };
+                out.push_str("url(\"");
+                for ch in unquoted.chars() {
+                    if ch == '"' {
+                        out.push_str("\\\"");
                     } else {
-                        inner
-                    };
-                    out.push_str("url(\"");
-                    for ch in unquoted.chars() {
-                        if ch == '"' {
-                            out.push_str("\\\"");
-                        } else {
-                            out.push(ch);
-                        }
+                        out.push(ch);
                     }
-                    out.push_str("\")");
-                    i = end + 1;
-                    continue;
                 }
+                out.push_str("\")");
+                i = end + 1;
+                continue;
             }
         }
         if trimmed[i..].len() >= 8
             && trimmed[i..i + 8].eq_ignore_ascii_case("counter(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && let Some(end) = find_matching_paren(trimmed, i + 8)
         {
-            if let Some(end) = find_matching_paren(trimmed, i + 8) {
-                let inner = &trimmed[i + 8..end];
-                if let Some((name, style)) = inner.split_once(',')
-                    && style.trim().eq_ignore_ascii_case("decimal")
-                {
-                    out.push_str("counter(");
-                    out.push_str(name.trim());
-                    out.push(')');
-                    i = end + 1;
-                    continue;
-                }
+            let inner = &trimmed[i + 8..end];
+            if let Some((name, style)) = inner.split_once(',')
+                && style.trim().eq_ignore_ascii_case("decimal")
+            {
+                out.push_str("counter(");
+                out.push_str(name.trim());
+                out.push(')');
+                i = end + 1;
+                continue;
             }
         }
         // Leading-dot number (`.5%` -> `0.5%`, `-.5%` -> `-0.5%`) or negative zero (`-0px` -> `0px`, `-0` -> `0`).

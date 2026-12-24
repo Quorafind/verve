@@ -10,9 +10,11 @@
 //! [`specified`] answers only for the properties it knows, and only for values it can read
 //! whole; anything else is written back as it was set.
 
-use super::calc::{Metrics, math_text_with_vars};
-use super::color_value::{has_relative_length, number_text};
-use super::media::Environment;
+mod math;
+pub(crate) use math::computed_position;
+use math::{MATH_FUNCTIONS, math};
+
+use super::color_value::number_text;
 
 /// `value` of `property` as CSSOM serializes a specified value, or `None` to write it back as
 /// it was set.
@@ -33,6 +35,7 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "font" => font(&parts),
         "font-family" => family_list(&parts),
         "font-style" => font_style(&parts),
+        "font-stretch" | "font-width" => font_stretch_specified(&parts),
         "font-size-adjust" => font_size_adjust(&parts),
         "font-feature-settings" => feature_settings(&parts),
         "font-synthesis" => in_order(
@@ -79,7 +82,15 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "transition-timing-function" | "animation-timing-function" => timing_list(&parts),
         "transition" => transition(&parts),
         _ if LENGTH_PROPERTIES.contains(&property) => lengths(&parts),
-        _ => None,
+        _ => {
+            if parts.len() == 1
+                && let Some(simplified) = math(&parts[0])
+            {
+                Some(simplified)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -355,40 +366,6 @@ fn string_text(text: &str) -> String {
     }
     out.push('"');
     out
-}
-
-const MATH_FUNCTIONS: &[&str] = &[
-    "calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan",
-    "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "progress",
-];
-
-/// A mathematical function of absolute values worked out (`calc(20px + calc(80px))` is
-/// `calc(100px)`); `None` for one that is not, or that needs the element (a font-relative
-/// unit, `sibling-index()`).
-fn math(part: &str) -> Option<String> {
-    let lower = part.to_ascii_lowercase();
-    let name = lower.split('(').next()?;
-    if !MATH_FUNCTIONS.contains(&name)
-        || has_relative_length(&lower)
-        || lower.contains("sibling-")
-        || lower.contains("random")
-        || lower.contains("cq")
-    {
-        return None;
-    }
-    let out = math_text_with_vars(
-        &lower,
-        Metrics::from_fonts(16., 16.),
-        &Environment::default(),
-        &[],
-    )?;
-    if out.starts_with("calc(") {
-        Some(out)
-    } else if out.contains('(') {
-        None
-    } else {
-        Some(format!("calc({out})"))
-    }
 }
 
 /// A length as it is written back: a unitless zero as `0px`, a mathematical function worked
@@ -687,6 +664,19 @@ fn family_list(parts: &[String]) -> Option<String> {
     Some(out.join(", "))
 }
 
+fn font_stretch_specified(parts: &[String]) -> Option<String> {
+    let [one] = parts else {
+        return None;
+    };
+    if let Some(m) = math(one) {
+        return Some(m);
+    }
+    if let Some(p) = percent(one) {
+        return Some(format!("{}%", number_text(p)));
+    }
+    None
+}
+
 fn font_style(parts: &[String]) -> Option<String> {
     match parts {
         [oblique, angle] if oblique.eq_ignore_ascii_case("oblique") && is_zero(angle) => {
@@ -779,6 +769,7 @@ fn white_space(parts: &[String]) -> Option<String> {
         return Some(one.clone());
     }
     let (mut collapse, mut wrap) = ("collapse", "wrap");
+    let mut trims: Vec<&str> = Vec::new();
     for word in &lower {
         match word.as_str() {
             "wrap" | "nowrap" => wrap = if word == "wrap" { "wrap" } else { "nowrap" },
@@ -791,22 +782,41 @@ fn white_space(parts: &[String]) -> Option<String> {
                     _ => "break-spaces",
                 };
             }
+            "none" => {}
+            "discard-before" => trims.push("discard-before"),
+            "discard-after" => trims.push("discard-after"),
+            "discard-inner" => trims.push("discard-inner"),
             _ => return None,
         }
     }
-    Some(
-        match (collapse, wrap) {
-            ("collapse", "wrap") => "normal",
-            ("preserve", "nowrap") => "pre",
-            ("preserve", "wrap") => "pre-wrap",
-            ("preserve-breaks", "wrap") => "pre-line",
-            ("collapse", "nowrap") => "nowrap",
-            ("break-spaces", "wrap") => "break-spaces",
-            (collapse, "wrap") => collapse,
-            (collapse, _) => return Some(format!("{collapse} nowrap")),
+    let mut out = Vec::new();
+    if trims.is_empty() {
+        return Some(
+            match (collapse, wrap) {
+                ("collapse", "wrap") => "normal",
+                ("preserve", "nowrap") => "pre",
+                ("preserve", "wrap") => "pre-wrap",
+                ("preserve-breaks", "wrap") => "pre-line",
+                ("collapse", "nowrap") => "nowrap",
+                ("break-spaces", "wrap") => "break-spaces",
+                (collapse, "wrap") => collapse,
+                (collapse, _) => return Some(format!("{collapse} nowrap")),
+            }
+            .to_owned(),
+        );
+    }
+    if collapse != "collapse" {
+        out.push(collapse);
+    }
+    if wrap != "wrap" {
+        out.push(wrap);
+    }
+    for kw in ["discard-before", "discard-after", "discard-inner"] {
+        if trims.contains(&kw) {
+            out.push(kw);
         }
-        .to_owned(),
-    )
+    }
+    Some(out.join(" "))
 }
 
 /// `text-wrap`: the wrap mode, and the style when it is not `auto`.
@@ -924,13 +934,20 @@ fn rotate(parts: &[String]) -> Option<String> {
         None => None,
     };
     let (axis, angle): (Vec<&str>, &str) = match lower.as_slice() {
-        [one] => return Some(one.clone()),
+        [one] => {
+            if let Some(m) = math(one) {
+                return Some(m);
+            }
+            return Some(one.clone());
+        }
         [a, b] if is_angle(a) => (vec![b.as_str()], a.as_str()),
         [a, b] => (vec![a.as_str()], b.as_str()),
         [x, y, z, angle] if is_angle(angle) => (vec![x.as_str(), y, z], angle.as_str()),
         [angle, x, y, z] if is_angle(angle) => (vec![x.as_str(), y, z], angle.as_str()),
         _ => return None,
     };
+    let simplified_angle = math(angle);
+    let angle = simplified_angle.as_deref().unwrap_or(angle);
     let numbers: Option<Vec<f64>> = match axis.as_slice() {
         ["x"] => Some(vec![1., 0., 0.]),
         ["y"] => Some(vec![0., 1., 0.]),
@@ -961,6 +978,18 @@ fn scale(parts: &[String]) -> Option<String> {
         && one.eq_ignore_ascii_case("none")
     {
         return Some("none".to_owned());
+    }
+    if parts.iter().any(|p| p.contains('(')) {
+        let out: Vec<String> = parts
+            .iter()
+            .map(|p| {
+                math(p)
+                    .or_else(|| percent(p).map(|v| number_text(v / 100.)))
+                    .or_else(|| plain_number(p).map(number_text))
+                    .unwrap_or_else(|| p.to_ascii_lowercase())
+            })
+            .collect();
+        return Some(out.join(" "));
     }
     let mut numbers: Vec<f64> = parts
         .iter()
@@ -1013,7 +1042,9 @@ fn transform(parts: &[String]) -> Option<String> {
             .into_iter()
             .map(|arg| {
                 let text = join(arg);
-                if name.starts_with("scale")
+                if let Some(m) = math(&text) {
+                    m
+                } else if name.starts_with("scale")
                     && let Some(p) = percent(&text)
                 {
                     number_text(p / 100.)

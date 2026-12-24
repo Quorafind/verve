@@ -179,6 +179,7 @@ fn classify_replaced_box(
         root,
         box_node.node,
         (areas, flex, in_grid),
+        None,
     );
     let allow_fixed_flip = box_node.props.contains_fixed == next_props.contains_fixed
         || !tree.subtree_has_fixed(index);
@@ -265,4 +266,106 @@ fn style_references_any(snapshot: &Snapshot, node: NodeId, changed_urls: &HashSe
         }
     }
     false
+}
+
+/// What changed of the canvases and media surfaces on show: `None` when a canvas or a
+/// `<video>` surface came, went or changed size (a layout), else the nodes whose painted surface
+/// or built-in controls changed without altering geometry (same-size `<canvas>` frame commits and
+/// media control bar state). Playback time alone changes nothing for an element without controls:
+/// its frames flow through the separate `VideoFrameTable` without rebuilding the `DisplayList`.
+pub(crate) fn surface_changes(
+    old: &Snapshot,
+    new: &Snapshot,
+    shown: &mut dyn FnMut(NodeId) -> bool,
+) -> Option<Vec<NodeId>> {
+    let mut repaints = Vec::new();
+    let canvas_nodes: BTreeSet<NodeId> = old
+        .canvases
+        .keys()
+        .chain(new.canvases.keys())
+        .copied()
+        .collect();
+    for node in canvas_nodes {
+        let (before, after) = (old.canvases.get(&node), new.canvases.get(&node));
+        if !shown(node) {
+            continue;
+        }
+        match (before, after) {
+            (Some(b), Some(a)) if (b.width, b.height) == (a.width, a.height) => {
+                if b.generation != a.generation {
+                    repaints.push(node);
+                }
+            }
+            (None, None) => {}
+            _ => return None,
+        }
+    }
+    let nodes: BTreeSet<NodeId> = old.media.keys().chain(new.media.keys()).copied().collect();
+    for node in nodes {
+        let (before, after) = (media_sig(old, node), media_sig(new, node));
+        if before == after || !shown(node) {
+            continue;
+        }
+        if before.0 != after.0 {
+            return None;
+        }
+        repaints.push(node);
+    }
+    Some(repaints)
+}
+
+/// Signature of the parts of a media element's state that affect layout or painted controls:
+/// intrinsic video dimensions (`ready_state >= 2`) and built-in `controls` bar state.
+/// Plain `currentTime` ticks on a `<video>` without `controls` produce identical signatures.
+#[allow(clippy::type_complexity)]
+pub(crate) fn media_sig(
+    snap: &Snapshot,
+    node: NodeId,
+) -> (
+    Option<(u32, u32)>,
+    Option<Option<(bool, bool, u8, bool, u32, u32)>>,
+) {
+    let video = snap
+        .media
+        .get(&node)
+        .filter(|m| m.ready_state >= 2 && m.width > 0 && m.height > 0)
+        .map(|m| (m.width, m.height));
+    let has_controls = snap
+        .dom
+        .get(node)
+        .is_some_and(|n| n.attr("controls").is_some());
+    let bar = has_controls.then(|| {
+        snap.media.get(&node).map(|m| {
+            let dur = m
+                .duration
+                .filter(|d| d.is_finite() && *d > 0.)
+                .unwrap_or(0.);
+            let shown_time = m.pending_seek_time.unwrap_or(m.current_time);
+            let progress = if dur > 0. {
+                ((shown_time / dur).clamp(0., 1.) * 500.).round() as u32
+            } else {
+                0
+            };
+            let buffered = if dur > 0. {
+                let end = m
+                    .buffered
+                    .iter()
+                    .map(|(_, e)| *e)
+                    .reduce(f64::max)
+                    .unwrap_or(0.);
+                ((end / dur).clamp(0., 1.) * 200.).round() as u32
+            } else {
+                0
+            };
+            (
+                m.pending_paused.unwrap_or(m.paused),
+                m.settings.muted,
+                (m.settings.volume.clamp(0., 1.) * 100.).round() as u8,
+                dur > 0.,
+                progress,
+                buffered,
+            )
+        })
+    });
+    (video, bar)
 }

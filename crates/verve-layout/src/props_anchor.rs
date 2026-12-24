@@ -222,13 +222,145 @@ pub(crate) fn parse_svg_viewbox(raw: &str) -> Option<f32> {
     (w.is_finite() && h.is_finite() && w > 0. && h > 0.).then(|| w / h)
 }
 
+/// Creates ghost nodes for reparented out-of-flow boxes and adjusts `align_self` on out-of-flow
+/// flex items (and their ghosts) inside flipped vertical `column* + rtl + nowrap` flex containers.
+pub(crate) fn init_ghosts_and_flipped_flex(
+    boxes: &mut [crate::tree::BoxNode],
+    taffy: &mut crate::layout_tree::LayoutTree<crate::inline::Ifc>,
+    style_pool: &mut crate::layout_tree::StylePool,
+) {
+    for i in 0..boxes.len() {
+        let flat = boxes[i].flat_parent();
+        let flip_align = flat
+            .filter(|&fp| boxes[fp].props.flex_cross_flip())
+            .and_then(|fp| taffy.style(boxes[fp].taffy).ok().map(|s| s.align_items));
+        if boxes[i].follows_ghost != [false; 2] {
+            let mut style = taffy.materialize_style_rc_pooled(
+                boxes[i].props.style_rc(),
+                boxes[i].props.calcs(),
+                style_pool,
+            );
+            if let Some(parent_ai) = flip_align {
+                let mut cloned = (*style).clone();
+                if adjust_flipped_flex_abspos(&mut cloned, parent_ai) {
+                    style = style_pool.intern_owned(cloned);
+                }
+            }
+            boxes[i].set_ghost(taffy.new_leaf(style).ok());
+        } else if let Some(parent_ai) = flip_align
+            && boxes[i].props.position.is_out_of_flow()
+            && boxes[i].parent() == flat
+            && let Ok(mut cloned) = taffy.style(boxes[i].taffy).cloned()
+            && adjust_flipped_flex_abspos(&mut cloned, parent_ai)
+        {
+            let _ = taffy.set_style(boxes[i].taffy, cloned);
+        }
+    }
+}
+
+/// Adjusts `align_self` on an out-of-flow flex child (or its ghost) inside a vertical
+/// `flex-direction: column*` + `rtl` + `flex-wrap: nowrap` container whose vertical cross axis
+/// runs bottom-to-top.
+pub(crate) fn adjust_flipped_flex_abspos(
+    style: &mut taffy::Style,
+    parent_align_items: Option<AlignItems>,
+) -> bool {
+    let next = match style.align_self {
+        None => match parent_align_items {
+            None | Some(AlignItems::STRETCH) => Some(AlignItems::FLEX_END),
+            _ => return false,
+        },
+        Some(AlignItems::STRETCH | AlignItems::FLEX_START) => Some(AlignItems::FLEX_END),
+        Some(AlignItems::FLEX_END) => Some(AlignItems::FLEX_START),
+        Some(AlignItems::START) => Some(AlignItems::END),
+        Some(AlignItems::END) => Some(AlignItems::START),
+        _ => return false,
+    };
+    if style.align_self == next {
+        return false;
+    }
+    style.align_self = next;
+    true
+}
+
+/// Parses an SVG `width`/`height` natural size attribute per CSS Sizing 3 / csswg-drafts#14117:
+/// only non-negative literal `<number-token>` or absolute-length `<dimension-token>` values
+/// (`px`, `cm`, `mm`, `q`, `in`, `pc`, `pt`) establish a natural size.
+pub(crate) fn svg_natural_px(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let digits_start = i;
+    while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+        i += 1;
+    }
+    let has_int = i > digits_start;
+    let mut has_frac = false;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        has_frac = i > frac_start;
+        if !has_frac {
+            return None;
+        }
+    }
+    if !has_int && !has_frac {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let exp_pos = i;
+        let mut j = i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let exp_digits = j;
+        while matches!(bytes.get(j), Some(b'0'..=b'9')) {
+            j += 1;
+        }
+        if j > exp_digits {
+            i = j;
+        } else {
+            i = exp_pos;
+        }
+    }
+    let val: f32 = s[..i].parse().ok()?;
+    if !val.is_finite() || val < 0. {
+        return None;
+    }
+    let val = if val == 0. { 0. } else { val };
+    let unit = &s[i..];
+    if unit.is_empty() {
+        return Some(val);
+    }
+    let scale = match unit.to_ascii_lowercase().as_str() {
+        "px" => 1.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        _ => return None,
+    };
+    Some(val * scale)
+}
+
 pub(crate) fn svg_attr_dim(raw: &str, units: &Units) -> Option<Dimension> {
+    if let Some(px) = svg_natural_px(raw) {
+        return Some(length(px));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
-    }
-    if let Ok(n) = trimmed.parse::<f32>() {
-        return (n.is_finite() && n >= 0.).then(|| length(n));
     }
     match length_percent(trimmed, units)? {
         Dim::Px(px) if px >= 0. => Some(length(px)),
@@ -249,32 +381,42 @@ pub(crate) fn intrinsic_svg<'a>(
     let said = |name: &str| text(name).is_some();
     let css_w = style.size.width != Dimension::AUTO;
     let css_h = style.size.height != Dimension::AUTO;
-    let raw_attr = |name: &str| {
-        dom_node
-            .and_then(|n| n.attr(name))
-            .and_then(|v| svg_attr_dim(v, units))
-    };
-    let abs_len = |dim: Dimension| {
-        let raw = dim.into_raw();
-        (raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| raw.value())
-    };
-    let attr_w = raw_attr("width");
-    let attr_h = raw_attr("height");
-    // Unstyled `<svg>` uses presentation attributes (including `%`); explicit CSS `width/height:
-    // auto` overrides percentage attributes while retaining absolute intrinsic SVG dimensions.
+    let nat_w = dom_node
+        .and_then(|n| n.attr("width"))
+        .and_then(svg_natural_px);
+    let nat_h = dom_node
+        .and_then(|n| n.attr("height"))
+        .and_then(svg_natural_px);
+    // Unstyled `<svg>` uses presentation attributes (including `%` / font-relative units);
+    // explicit CSS `width/height: auto` overrides presentation hints while retaining literal
+    // absolute natural SVG dimensions (CSS Sizing 3 / csswg-drafts#14117).
     let pres_w = (!css_w)
-        .then_some(attr_w)
-        .flatten()
-        .filter(|d| !said("width") || abs_len(*d).is_some());
+        .then(|| {
+            if said("width") {
+                nat_w.map(length)
+            } else {
+                dom_node
+                    .and_then(|n| n.attr("width"))
+                    .and_then(|v| svg_attr_dim(v, units))
+            }
+        })
+        .flatten();
     let pres_h = (!css_h)
-        .then_some(attr_h)
-        .flatten()
-        .filter(|d| !said("height") || abs_len(*d).is_some());
+        .then(|| {
+            if said("height") {
+                nat_h.map(length)
+            } else {
+                dom_node
+                    .and_then(|n| n.attr("height"))
+                    .and_then(|v| svg_attr_dim(v, units))
+            }
+        })
+        .flatten();
     let ratio = dom_node
         .and_then(|n| n.attr("viewBox").or_else(|| n.attr("viewbox")))
         .and_then(parse_svg_viewbox)
         .or_else(|| {
-            let (w, h) = (attr_w.and_then(abs_len)?, attr_h.and_then(abs_len)?);
+            let (w, h) = (nat_w?, nat_h?);
             (w > 0. && h > 0.).then(|| w / h)
         });
     if !css_w
@@ -295,8 +437,8 @@ pub(crate) fn intrinsic_svg<'a>(
     );
     match (known, ratio, style.aspect_ratio) {
         ((true, true), _, _) => Follow::Nothing,
-        ((true, false), Some(r), None) => Follow::Height(r),
-        ((false, true), Some(r), None) => Follow::Width(r),
+        ((true, false), Some(r), None) => Follow::Height(r, false),
+        ((false, true), Some(r), None) => Follow::Width(r, false),
         ((false, false), Some(r), None) => {
             style.size.width = percent(1.);
             style.size.height = percent(1.);

@@ -142,7 +142,7 @@ pub fn function_name(text: &str) -> Option<String> {
 }
 
 /// [`split_slices`] at one character, as owned strings.
-pub(super) fn split_outside(text: &str, separator: char) -> Vec<String> {
+pub(crate) fn split_outside(text: &str, separator: char) -> Vec<String> {
     split_slices(text, |c| c == separator)
         .into_iter()
         .map(str::to_owned)

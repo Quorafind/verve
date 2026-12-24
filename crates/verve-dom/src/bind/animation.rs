@@ -23,7 +23,7 @@ use verve::native::{
 use super::node::with_dom;
 use super::{Accessor, Method, WebIdlClass, node_of, queue_microtask, webidl_class};
 use crate::css::{
-    AnimationOutcome, Declaration, Direction, Easing, Fill, Keyframes, PlayState, Timing,
+    AnimationOutcome, Composite, Declaration, Direction, Easing, Fill, Keyframes, PlayState, Timing,
 };
 use crate::state::{AnimationRecord, Pending, shared};
 
@@ -249,17 +249,20 @@ const METHODS: &[Method] = &[
         let id = id_of(this)?;
         shared(cx).borrow_mut().animations.play(id);
         renew_finished(cx, id);
+        crate::animation::sync_overlay(cx);
         super::window::schedule_frame(cx);
         Ok(JsValue::undefined())
     }),
     ("pause", 0, |this, _, cx| {
         let id = id_of(this)?;
         shared(cx).borrow_mut().animations.pause(id);
+        crate::animation::sync_overlay(cx);
         Ok(JsValue::undefined())
     }),
     ("cancel", 0, |this, _, cx| {
         let id = id_of(this)?;
         shared(cx).borrow_mut().animations.cancel(id);
+        crate::animation::sync_overlay(cx);
         tell_later(cx);
         Ok(JsValue::undefined())
     }),
@@ -277,6 +280,7 @@ const METHODS: &[Method] = &[
                 "InvalidStateError",
             ));
         }
+        crate::animation::sync_overlay(cx);
         tell_later(cx);
         Ok(JsValue::undefined())
     }),
@@ -290,6 +294,7 @@ const METHODS: &[Method] = &[
             state.animations.play(id);
         }
         renew_finished(cx, id);
+        crate::animation::sync_overlay(cx);
         super::window::schedule_frame(cx);
         Ok(JsValue::undefined())
     }),
@@ -297,6 +302,7 @@ const METHODS: &[Method] = &[
         let id = id_of(this)?;
         let rate = arg(args, 0).to_number(cx)?;
         shared(cx).borrow_mut().animations.update_rate(id, rate);
+        crate::animation::sync_overlay(cx);
         Ok(JsValue::undefined())
     }),
     ("commitStyles", 0, |this, _, cx| {
@@ -338,11 +344,13 @@ const ACCESSORS: &[Accessor] = &[
             let val = arg(args, 0);
             if val.is_null() || val.is_undefined() {
                 shared(cx).borrow_mut().animations.cancel(id);
+                crate::animation::sync_overlay(cx);
                 return Ok(JsValue::undefined());
             }
             let time = val.to_number(cx)?;
             if time.is_finite() {
                 shared(cx).borrow_mut().animations.seek(id, time);
+                crate::animation::sync_overlay(cx);
                 super::window::schedule_frame(cx);
             }
             Ok(JsValue::undefined())
@@ -355,6 +363,7 @@ const ACCESSORS: &[Accessor] = &[
             let id = id_of(this)?;
             let rate = arg(args, 0).to_number(cx)?;
             shared(cx).borrow_mut().animations.set_rate(id, rate);
+            crate::animation::sync_overlay(cx);
             Ok(JsValue::undefined())
         }),
     ),
@@ -531,9 +540,7 @@ const EFFECT_METHODS: &[Method] = &[
         let progress = local.and_then(|t| timing.progress(t).map(f64::from));
         let cur_iter = local.and_then(|t| {
             progress?;
-            if timing.duration <= 0. || !timing.duration.is_finite() {
-                Some(timing.iteration_start.floor())
-            } else if t < timing.delay {
+            if timing.duration <= 0. || !timing.duration.is_finite() || t < timing.delay {
                 Some(timing.iteration_start.floor())
             } else {
                 let raw = timing.iteration_start + ((t - timing.delay) / timing.duration).max(0.);
@@ -589,6 +596,7 @@ const EFFECT_METHODS: &[Method] = &[
         if let Some(rec) = shared(cx).borrow_mut().animation_records.get_mut(&id) {
             rec.last_timing = Some(timing);
         }
+        crate::animation::sync_overlay(cx);
         Ok(JsValue::undefined())
     }),
 ];
@@ -603,7 +611,7 @@ const KEYFRAME_EFFECT_METHODS: &[Method] = &[
             .map(|r| r.keyframes_snapshot())
             .unwrap_or_default();
         let mut out = Vec::with_capacity(frames.len());
-        for (offset, decls, easing) in frames {
+        for (offset, decls, easing, composite) in frames {
             let obj = native::object(cx);
             super::set(&obj, "offset", f64::from(offset), cx)?;
             super::set(&obj, "computedOffset", f64::from(offset), cx)?;
@@ -613,7 +621,12 @@ const KEYFRAME_EFFECT_METHODS: &[Method] = &[
                 js_text(easing.as_deref().unwrap_or("linear")),
                 cx,
             )?;
-            super::set(&obj, "composite", js_text("auto"), cx)?;
+            super::set(
+                &obj,
+                "composite",
+                js_text(composite.map_or("auto", Composite::name)),
+                cx,
+            )?;
             for (prop, val) in decls {
                 let key = if prop.starts_with("--") {
                     prop
@@ -637,6 +650,7 @@ const KEYFRAME_EFFECT_METHODS: &[Method] = &[
         if let Some(r) = shared(cx).borrow_mut().animations.find_mut(id) {
             r.set_keyframes(Arc::new(kf));
         }
+        crate::animation::sync_overlay(cx);
         Ok(JsValue::undefined())
     }),
 ];
@@ -688,8 +702,24 @@ const KEYFRAME_EFFECT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "composite",
-        Some(|_, _, _| Ok(js_text("replace"))),
-        Some(|_, _, _| Ok(JsValue::undefined())),
+        Some(|this, _, cx| {
+            let id = effect_id_of(this)?;
+            let name = shared(cx)
+                .borrow()
+                .animations
+                .find(id)
+                .map_or("replace", |r| r.timing.composite.name());
+            Ok(js_text(name))
+        }),
+        Some(|this, args, cx| {
+            let id = effect_id_of(this)?;
+            let val = text_of(&arg(args, 0), cx)?;
+            if let Some(r) = shared(cx).borrow_mut().animations.find_mut(id) {
+                r.timing.composite = Composite::from_name(&val);
+            }
+            crate::animation::sync_overlay(cx);
+            Ok(JsValue::undefined())
+        }),
     ),
 ];
 
@@ -803,6 +833,7 @@ fn set_start_time(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResul
         renew_finished(cx, id);
         super::window::schedule_frame(cx);
     }
+    crate::animation::sync_overlay(cx);
     Ok(JsValue::undefined())
 }
 
@@ -880,6 +911,7 @@ pub fn animate_element(
     {
         rec.id_name = name;
     }
+    crate::animation::sync_overlay(context);
     super::window::schedule_frame(context);
     Ok(object.into())
 }
@@ -902,14 +934,32 @@ fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult<Keyframes>
                 said if said.is_undefined() || said.is_null() => spread(at, list.len()),
                 said => said.to_number(context)? as f32,
             };
+            let composite = composite_of(frame, context)?;
             let mut declarations = Vec::new();
             for name in properties(frame, context)? {
                 let written = get(frame, &name, context)?;
                 declarations.push(declaration(&name, &written, context)?);
             }
-            frames.push((offset, declarations, easing_of(frame, context)?));
+            frames.push((offset, declarations, easing_of(frame, context)?, composite));
         }
     } else {
+        let composites: Vec<Option<Composite>> = match get(value, "composite", context)? {
+            said if said.is_undefined() || said.is_null() => Vec::new(),
+            said if said.as_object().is_some_and(|o| o.is_array()) => list_of(&said, context)?
+                .iter()
+                .map(|v| {
+                    if v.is_string() {
+                        Ok(Composite::from_keyframe_name(&text_of(v, context)?))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect::<JsResult<Vec<_>>>()?,
+            said if said.is_string() => {
+                vec![Composite::from_keyframe_name(&text_of(&said, context)?)]
+            }
+            _ => Vec::new(),
+        };
         for name in properties(value, context)? {
             let written = get(value, &name, context)?;
             let values = match written.as_object().filter(|o| o.is_array()) {
@@ -918,11 +968,23 @@ fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult<Keyframes>
             };
             for (at, written) in values.iter().enumerate() {
                 let declaration = declaration(&name, written, context)?;
-                frames.push((spread(at, values.len()), vec![declaration], None));
+                let comp = if composites.is_empty() {
+                    None
+                } else {
+                    composites[at % composites.len()]
+                };
+                frames.push((spread(at, values.len()), vec![declaration], None, comp));
             }
         }
     }
-    Ok(Keyframes::from_frames(frames))
+    Ok(Keyframes::from_frames_with_composite(frames))
+}
+
+fn composite_of(frame: &JsValue, context: &mut Context) -> JsResult<Option<Composite>> {
+    match get(frame, "composite", context)? {
+        said if said.is_string() => Ok(Composite::from_keyframe_name(&text_of(&said, context)?)),
+        _ => Ok(None),
+    }
 }
 
 /// The easing a keyframe moves on to the next with, if it says one.
@@ -1001,6 +1063,9 @@ fn timing_from(options: &JsValue, context: &mut Context) -> JsResult<Timing> {
     }
     if let Some(fill) = word("fill", context)? {
         timing.fill = Fill::from_name(&fill);
+    }
+    if let Some(composite) = word("composite", context)? {
+        timing.composite = Composite::from_name(&composite);
     }
     Ok(timing)
 }

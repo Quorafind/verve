@@ -1,27 +1,30 @@
 //! Keyframes: the frames a `@keyframes` rule or a script gives, read in the style of the element
 //! they run on, and the values they give at a point between them.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::css::calc::{length, math_text};
 use crate::css::cascade::Style;
 use crate::css::easing::Easing;
-use crate::css::interpolate::interpolate_property;
+use crate::css::interpolate::{Composite, composite_property, interpolate_property};
 use crate::css::media::Environment;
 use crate::css::sheet::{Declaration, declarations};
 use crate::css::shorthand::expansion;
 use crate::css::syntax::{matching_brace, matching_parenthesis, split_outside};
 use crate::css::values::{
-    ROOT_FONT_SIZE, initial_value, is_inherited, substitute, unprefix_property,
+    ROOT_FONT_SIZE, computed_length_value, initial_value, is_inherited, substitute,
+    unprefix_property,
 };
 
-/// One keyframe: where it falls, what it sets, and how it moves on to the next.
+/// One keyframe: where it falls, what it sets, how it composites, and how it moves on to the next.
 #[derive(Clone, Debug)]
 struct Frame {
     offset: f32,
     declarations: Vec<Declaration>,
     easing: Option<Easing>,
+    composite: Option<Composite>,
 }
 
 /// A `@keyframes` rule: the values a property takes, by where the rule puts them.
@@ -29,6 +32,17 @@ struct Frame {
 pub(crate) struct Keyframes {
     frames: Vec<Frame>,
 }
+
+/// Input tuple for constructing a [`Keyframes`] frame with optional easing and composite mode.
+pub(crate) type KeyframeInput = (f32, Vec<Declaration>, Option<Easing>, Option<Composite>);
+
+/// Snapshot tuple for `KeyframeEffect.prototype.getKeyframes()`.
+pub(crate) type KeyframeSnapshot = (
+    f32,
+    Vec<(String, String)>,
+    Option<String>,
+    Option<Composite>,
+);
 
 impl Keyframes {
     /// Reads the body of `@keyframes`: `0%, 50% { … }` into offsets and declarations.
@@ -42,6 +56,10 @@ impl Keyframes {
                 .iter()
                 .rfind(|d| d.name == "animation-timing-function")
                 .map(|d| Easing::parse(&d.value));
+            let composite = declarations
+                .iter()
+                .rfind(|d| d.name == "animation-composition")
+                .and_then(|d| Composite::from_keyframe_name(&d.value));
             let offsets: Vec<f32> = split_outside(rest[..open].trim(), ',')
                 .iter()
                 .filter_map(|s| offset(s.trim()))
@@ -49,22 +67,23 @@ impl Keyframes {
             frames.extend(
                 offsets
                     .into_iter()
-                    .map(|at| (at, declarations.clone(), easing.clone())),
+                    .map(|at| (at, declarations.clone(), easing.clone(), composite)),
             );
             rest = rest.get(close + 1..).unwrap_or("");
         }
-        Self::from_frames(frames)
+        Self::from_frames_with_composite(frames)
     }
 
-    /// Frames a script gave — offset, what they set, and the easing they move on with — in the
-    /// order their offsets put them.
-    pub(crate) fn from_frames(frames: Vec<(f32, Vec<Declaration>, Option<Easing>)>) -> Self {
+    /// Frames a script or `@keyframes` rule gave — offset, declarations, optional per-frame
+    /// easing, and optional per-frame composite mode — sorted by offset.
+    pub(crate) fn from_frames_with_composite(frames: Vec<KeyframeInput>) -> Self {
         let mut frames: Vec<Frame> = frames
             .into_iter()
-            .map(|(offset, declarations, easing)| Frame {
+            .map(|(offset, declarations, easing, composite)| Frame {
                 offset,
                 declarations: animatable(declarations),
                 easing,
+                composite,
             })
             .collect();
         frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
@@ -132,16 +151,23 @@ impl Keyframes {
     pub(crate) fn style_at(&self, base: &Style, t: f32, interval: &Easing) -> Style {
         static EMPTY: std::sync::OnceLock<crate::fxhash::FxHashMap<String, String>> =
             std::sync::OnceLock::new();
-        self.style_at_with_registered(base, t, interval, EMPTY.get_or_init(Default::default))
+        self.style_at_with_registered(
+            base,
+            t,
+            interval,
+            Composite::Replace,
+            EMPTY.get_or_init(Default::default),
+        )
     }
 
     /// Like [`Keyframes::style_at`], additionally performing typed interpolation for `@property`
-    /// registered custom properties according to their declared `syntax`.
+    /// registered custom properties and Web Animations `composite` (`add` / `accumulate`).
     pub(crate) fn style_at_with_registered(
         &self,
         base: &Style,
         t: f32,
         interval: &Easing,
+        effect_composite: Composite,
         registered: &crate::fxhash::FxHashMap<String, String>,
     ) -> Style {
         let mut properties: Vec<&str> = Vec::new();
@@ -150,38 +176,59 @@ impl Keyframes {
                 properties.push(&declaration.name);
             }
         }
+        let font_size = base
+            .get("font-size")
+            .and_then(|s| length(s, ROOT_FONT_SIZE))
+            .unwrap_or(ROOT_FONT_SIZE);
         let mut out = Style::new();
         for property in properties {
-            let mut stops: Vec<(f32, &str, &Easing)> = self
+            let under_resolved = value_of(base, property).map(|raw| {
+                computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE).into_owned()
+            });
+            let mut stops: Vec<(f32, Cow<'_, str>, &Easing)> = self
                 .frames
                 .iter()
                 .filter_map(|frame| {
                     let found = frame.declarations.iter().rfind(|d| d.name == property)?;
                     let easing = frame.easing.as_ref().unwrap_or(interval);
-                    Some((frame.offset, found.value.as_str(), easing))
+                    let comp = frame.composite.unwrap_or(effect_composite);
+                    let resolved =
+                        computed_length_value(property, found.value.as_str(), font_size, || {
+                            ROOT_FONT_SIZE
+                        });
+                    let value = if comp != Composite::Replace
+                        && let Some(under) = under_resolved.as_deref()
+                    {
+                        Cow::Owned(composite_property(property, under, &resolved, comp))
+                    } else {
+                        resolved
+                    };
+                    Some((frame.offset, value, easing))
                 })
                 .collect();
             // Under the frames there is the element's own value, held at both ends.
-            if let Some(under) = value_of(base, property) {
+            if let Some(under) = under_resolved.as_deref() {
                 if stops.first().is_none_or(|(offset, ..)| *offset > 0.) {
-                    stops.insert(0, (0., under, interval));
+                    stops.insert(0, (0., Cow::Borrowed(under), interval));
                 }
                 if stops.last().is_none_or(|(offset, ..)| *offset < 1.) {
-                    stops.push((1., under, interval));
+                    stops.push((1., Cow::Borrowed(under), interval));
                 }
             }
+            let stop_refs: Vec<(f32, &str, &Easing)> =
+                stops.iter().map(|(o, v, e)| (*o, v.as_ref(), *e)).collect();
             let syntax = property
                 .starts_with("--")
                 .then(|| registered.get(property).map(String::as_str))
                 .flatten();
-            out.insert(property.to_owned(), sample(property, syntax, &stops, t));
+            out.insert(property.to_owned(), sample(property, syntax, &stop_refs, t));
         }
         out
     }
 
-    /// Snapshot of keyframe offsets, `(property, value)` pairs, and per-frame easing CSS text
-    /// for `KeyframeEffect.prototype.getKeyframes()`.
-    pub(crate) fn raw_frames(&self) -> Vec<(f32, Vec<(String, String)>, Option<String>)> {
+    /// Snapshot of keyframe offsets, `(property, value)` pairs, per-frame easing CSS text, and
+    /// per-frame composite operation for `KeyframeEffect.prototype.getKeyframes()`.
+    pub(crate) fn raw_frames(&self) -> Vec<KeyframeSnapshot> {
         self.frames
             .iter()
             .map(|f| {
@@ -190,7 +237,12 @@ impl Keyframes {
                     .iter()
                     .map(|d| (d.name.clone(), d.value.clone()))
                     .collect();
-                (f.offset, decls, f.easing.as_ref().map(Easing::as_css))
+                (
+                    f.offset,
+                    decls,
+                    f.easing.as_ref().map(Easing::as_css),
+                    f.composite,
+                )
             })
             .collect()
     }
@@ -283,6 +335,27 @@ fn animatable(declarations: Vec<Declaration>) -> Vec<Declaration> {
             declaration.name = canonical.to_owned();
         }
         if declaration.name.starts_with("animation") || declaration.name.starts_with("transition") {
+            continue;
+        }
+        if declaration.name == "font"
+            && let Some(opened) = crate::css::values::font_longhands(&declaration.value)
+        {
+            for (name, mut value) in opened {
+                if name == "font-weight" {
+                    if value.eq_ignore_ascii_case("normal") {
+                        value = "400".to_owned();
+                    } else if value.eq_ignore_ascii_case("bold") {
+                        value = "700".to_owned();
+                    }
+                } else if name == "font-stretch" {
+                    value = crate::css::font_stretch_computed(&value);
+                }
+                out.push(Declaration {
+                    name: name.to_owned(),
+                    value,
+                    important: false,
+                });
+            }
             continue;
         }
         let Some(expand) = expansion(&declaration.name) else {

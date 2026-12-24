@@ -469,7 +469,13 @@ pub(super) fn compute_math(
                     value.clone_from(text);
                 }
             } else {
-                let computed = math_text_with_metrics(value, metrics, env);
+                let computed = math_text_with_metrics(value, metrics, env)
+                    .map(|s| if s == "NaN" { "0".to_owned() } else { s })
+                    .or_else(|| {
+                        (!property.starts_with("--"))
+                            .then(|| fold_embedded_math(value, metrics, env))
+                            .flatten()
+                    });
                 if memo.math_entries < MAX_MEMO_MATH {
                     by_metrics.insert(value.clone(), computed.clone());
                     memo.math_entries += 1;
@@ -511,4 +517,113 @@ pub(super) fn compute_math(
             fold_entry(property, value);
         }
     }
+}
+
+/// Folds math functions embedded inside multi-token lists or outer non-math functions (such as
+/// `grid-template-columns: calc(6px + 8%) calc(12px + 12%) 34px` or `transform: rotate(min(90deg))`).
+/// Returns `Some(rewritten)` only when at least one inner math function was folded.
+fn fold_embedded_math(text: &str, metrics: Metrics, env: &Environment) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Copy quoted strings verbatim.
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // Look for an identifier followed by `(`.
+        if b.is_ascii_alphabetic()
+            && (i == 0
+                || !bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'_')
+        {
+            let name_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'(' {
+                let open = i;
+                let mut depth = 1i32;
+                let mut j = open + 1;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    let slice = &text[name_start..j];
+                    let fn_name = &text[name_start..open];
+                    if matches!(
+                        fn_name.to_ascii_lowercase().as_str(),
+                        "rgb"
+                            | "rgba"
+                            | "hsl"
+                            | "hsla"
+                            | "hwb"
+                            | "lab"
+                            | "oklab"
+                            | "lch"
+                            | "oklch"
+                            | "color"
+                            | "color-mix"
+                            | "light-dark"
+                    ) {
+                        out.push_str(slice);
+                        i = j;
+                        continue;
+                    }
+                    if let Some(folded) = math_text_with_metrics(slice, metrics, env)
+                        && !matches!(folded.as_str(), "infinity" | "-infinity" | "NaN")
+                    {
+                        out.push_str(&folded);
+                        changed = true;
+                        i = j;
+                        continue;
+                    }
+                    // Not a math function itself (e.g. `rotate(...)`, `minmax(...)`, `repeat(...)`):
+                    // recurse inside its argument list.
+                    let inner = &text[open + 1..j - 1];
+                    if inner.contains('(')
+                        && let Some(inner_folded) = fold_embedded_math(inner, metrics, env)
+                    {
+                        out.push_str(&text[name_start..open + 1]);
+                        out.push_str(&inner_folded);
+                        out.push(')');
+                        changed = true;
+                        i = j;
+                        continue;
+                    }
+                    out.push_str(slice);
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_str(&text[name_start..i]);
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
 }

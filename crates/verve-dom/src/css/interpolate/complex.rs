@@ -5,6 +5,10 @@
 use super::super::color::{color, srgb_text};
 use super::super::syntax::{css_words, decimal, function_parts, split_outside, split_trimmed};
 use super::super::transform::parse_angle_rad;
+use super::matrix3d::{
+    IDENTITY, Mat4, eval_transform_4x4, interpolate_mat4, quat_from_axis_angle, quat_slerp,
+    quat_to_axis_angle,
+};
 use super::{angle_measure, identity, measure, measured, mixed_px_percent, structure, tint};
 
 /// Dispatches property-specific interpolation before falling back to generic [`super::interpolate`].
@@ -16,9 +20,355 @@ pub(super) fn interpolate_special(property: &str, from: &str, to: &str, t: f32) 
         "translate" => interpolate_translate(from, to, t),
         "rotate" => interpolate_rotate(from, to, t),
         "transform" => interpolate_transform(from, to, t),
+        "transform-origin" => interpolate_transform_origin(from, to, t),
         "filter" | "backdrop-filter" => interpolate_filters(from, to, t),
+        "font-style" => interpolate_font_style(from, to, t),
+        "font-stretch" | "font-width" => interpolate_font_stretch(from, to, t),
+        "font-size-adjust" => interpolate_font_size_adjust(from, to, t),
+        "contain-intrinsic-width"
+        | "contain-intrinsic-height"
+        | "contain-intrinsic-inline-size"
+        | "contain-intrinsic-block-size" => interpolate_intrinsic_axis(from, to, t),
+        "contain-intrinsic-size" => interpolate_intrinsic_size(from, to, t),
+        "hyphenate-limit-chars" => interpolate_hyphenate_limit_chars(from, to, t),
+        "hyphenate-limit-lines" => interpolate_hyphenate_limit_lines(from, to, t),
         _ => None,
     }
+}
+
+/// Parses `font-style` into its oblique angle in degrees (`normal` -> `0`, `oblique` -> `14`).
+/// Returns `None` for `italic` (discrete interpolation).
+pub(super) fn parse_font_style_deg(text: &str) -> Option<f32> {
+    let words = css_words(text.trim());
+    match words.as_slice() {
+        [w] if w.eq_ignore_ascii_case("normal") => Some(0.),
+        [w] if w.eq_ignore_ascii_case("oblique") => Some(14.),
+        [w, ang] if w.eq_ignore_ascii_case("oblique") => {
+            Some(parse_angle_rad(ang)?.to_degrees().clamp(-90., 90.))
+        }
+        _ => None,
+    }
+}
+
+fn interpolate_font_style(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = parse_font_style_deg(from)?;
+    let b = parse_font_style_deg(to)?;
+    let deg = (a + (b - a) * t).clamp(-90., 90.);
+    if deg.abs() < 1e-4 {
+        Some("normal".to_owned())
+    } else {
+        Some(format!("oblique {}deg", decimal(deg)))
+    }
+}
+
+/// Parses `transform-origin` into `(x, y, z)` strings with keywords expanded to percentages
+/// (`left`/`top` -> `0%`, `center` -> `50%`, `right`/`bottom` -> `100%`) and default `z = "0px"`.
+pub(crate) fn parse_transform_origin_triple(text: &str) -> Option<[String; 3]> {
+    let words = css_words(text.trim());
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+    let is_h = |w: &str| w.eq_ignore_ascii_case("left") || w.eq_ignore_ascii_case("right");
+    let is_v = |w: &str| w.eq_ignore_ascii_case("top") || w.eq_ignore_ascii_case("bottom");
+    let map_kw = |w: &str| -> String {
+        match w.to_ascii_lowercase().as_str() {
+            "left" | "top" => "0%".to_owned(),
+            "center" => "50%".to_owned(),
+            "right" | "bottom" => "100%".to_owned(),
+            _ => w.to_owned(),
+        }
+    };
+    let (x, y, z) = match words.as_slice() {
+        [a] if is_v(a) => ("50%".to_owned(), map_kw(a), "0px".to_owned()),
+        [a] => (map_kw(a), "50%".to_owned(), "0px".to_owned()),
+        [a, b] if is_v(a) || is_h(b) => (map_kw(b), map_kw(a), "0px".to_owned()),
+        [a, b] => (map_kw(a), map_kw(b), "0px".to_owned()),
+        [a, b, c] if is_v(a) || is_h(b) => (map_kw(b), map_kw(a), (*c).to_owned()),
+        [a, b, c] => (map_kw(a), map_kw(b), (*c).to_owned()),
+        _ => return None,
+    };
+    Some([x, y, z])
+}
+
+fn interpolate_transform_origin(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = parse_transform_origin_triple(from)?;
+    let b = parse_transform_origin_triple(to)?;
+    let x = lerp_len(&a[0], &b[0], t)?;
+    let y = lerp_len(&a[1], &b[1], t)?;
+    let z = lerp_len(&a[2], &b[2], t)?;
+    if is_zero_px(&z) {
+        Some(format!("{x} {y}"))
+    } else {
+        Some(format!("{x} {y} {z}"))
+    }
+}
+
+/// Canonicalizes a `box-shadow` / `text-shadow` computed value with color first in `rgb()` form.
+pub(crate) fn canonical_shadow(
+    text: &str,
+    current_color: &str,
+    has_spread: bool,
+) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some("none".to_owned());
+    }
+    let fallback = color(current_color).unwrap_or([0., 0., 0., 1.]);
+    let layers: Option<Vec<String>> = split_trimmed(trimmed, ',')
+        .into_iter()
+        .map(|part| {
+            let mut inset = false;
+            let mut col: Option<[f32; 4]> = None;
+            let mut lengths: Vec<&str> = Vec::with_capacity(4);
+            for word in css_words(part) {
+                if has_spread && word.eq_ignore_ascii_case("inset") {
+                    if inset {
+                        return None;
+                    }
+                    inset = true;
+                } else if word.eq_ignore_ascii_case("currentcolor") {
+                    if col.is_some() {
+                        return None;
+                    }
+                    col = Some(fallback);
+                } else if let Some(rgba) = color(word) {
+                    if col.is_some() {
+                        return None;
+                    }
+                    col = Some(rgba);
+                } else if measured(word).is_some() {
+                    lengths.push(word);
+                } else {
+                    return None;
+                }
+            }
+            let max_len = if has_spread { 4 } else { 3 };
+            if lengths.len() < 2 || lengths.len() > max_len {
+                return None;
+            }
+            let c = col.unwrap_or(fallback);
+            let col_text = srgb_text(c[0], c[1], c[2], c[3]);
+            let x = if lengths[0] == "0" { "0px" } else { lengths[0] };
+            let y = if lengths[1] == "0" { "0px" } else { lengths[1] };
+            let blur = match lengths.get(2).copied() {
+                Some("0") | None => "0px",
+                Some(s) => s,
+            };
+            if has_spread {
+                let spread = match lengths.get(3).copied() {
+                    Some("0") | None => "0px",
+                    Some(s) => s,
+                };
+                let suffix = if inset { " inset" } else { "" };
+                Some(format!("{col_text} {x} {y} {blur} {spread}{suffix}"))
+            } else {
+                Some(format!("{col_text} {x} {y} {blur}"))
+            }
+        })
+        .collect();
+    layers.map(|list| list.join(", "))
+}
+
+pub(crate) fn font_stretch_percent(text: &str) -> Option<f32> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "ultra-condensed" => Some(50.),
+        "extra-condensed" => Some(62.5),
+        "condensed" => Some(75.),
+        "semi-condensed" => Some(87.5),
+        "normal" => Some(100.),
+        "semi-expanded" => Some(112.5),
+        "expanded" => Some(125.),
+        "extra-expanded" => Some(150.),
+        "ultra-expanded" => Some(200.),
+        other => other
+            .strip_suffix('%')
+            .and_then(|n| n.trim().parse::<f32>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.),
+    }
+}
+
+pub(crate) fn font_stretch_computed(text: &str) -> String {
+    font_stretch_percent(text)
+        .map(|p| format!("{}%", decimal(p)))
+        .unwrap_or_else(|| text.trim().to_owned())
+}
+
+fn interpolate_font_stretch(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = font_stretch_percent(from)?;
+    let b = font_stretch_percent(to)?;
+    let v = (a + (b - a) * t).max(0.);
+    Some(format!("{}%", decimal(v)))
+}
+
+pub(super) fn parse_font_size_adjust_val(text: &str) -> Option<(&'static str, f32)> {
+    let words = css_words(text.trim());
+    let (metric, raw_num) = match words.as_slice() {
+        [n] => ("ex-height", *n),
+        [m, n] => {
+            let metric = match m.to_ascii_lowercase().as_str() {
+                "ex-height" => "ex-height",
+                "cap-height" => "cap-height",
+                "ch-width" => "ch-width",
+                "ic-width" => "ic-width",
+                "ic-height" => "ic-height",
+                _ => return None,
+            };
+            (metric, *n)
+        }
+        _ => return None,
+    };
+    let n = raw_num.parse::<f32>().ok().filter(|v| v.is_finite())?;
+    Some((metric, n))
+}
+
+fn interpolate_font_size_adjust(from: &str, to: &str, t: f32) -> Option<String> {
+    let (ma, a) = parse_font_size_adjust_val(from)?;
+    let (mb, b) = parse_font_size_adjust_val(to)?;
+    if ma != mb {
+        return None;
+    }
+    let v = (a + (b - a) * t).max(0.);
+    if ma == "ex-height" {
+        Some(decimal(v))
+    } else {
+        Some(format!("{ma} {}", decimal(v)))
+    }
+}
+
+fn parse_intrinsic_axis(text: &str) -> Option<(bool, Option<&str>)> {
+    let words = css_words(text.trim());
+    match words.as_slice() {
+        [w] if w.eq_ignore_ascii_case("none") => Some((false, None)),
+        [w] if measured(w).is_some() => Some((false, Some(*w))),
+        [a, b] if a.eq_ignore_ascii_case("auto") && b.eq_ignore_ascii_case("none") => {
+            Some((true, None))
+        }
+        [a, b] if a.eq_ignore_ascii_case("auto") && measured(b).is_some() => Some((true, Some(*b))),
+        _ => None,
+    }
+}
+
+fn interpolate_intrinsic_axis(from: &str, to: &str, t: f32) -> Option<String> {
+    let (auto_a, len_a) = parse_intrinsic_axis(from)?;
+    let (auto_b, len_b) = parse_intrinsic_axis(to)?;
+    if auto_a != auto_b {
+        return None;
+    }
+    let (la, lb) = (len_a?, len_b?);
+    let raw = lerp_len(la, lb, t)?;
+    let clamped = if let Some((n, unit)) = measured(&raw)
+        && n < 0.
+    {
+        format!("0{unit}")
+    } else {
+        raw
+    };
+    Some(if auto_a {
+        format!("auto {clamped}")
+    } else {
+        clamped
+    })
+}
+
+fn split_intrinsic_pair(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let toks = css_words(trimmed);
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let mut cursor = 0;
+    while i < toks.len() {
+        let start = trimmed[cursor..].find(toks[i])? + cursor;
+        if toks[i].eq_ignore_ascii_case("auto") && i + 1 < toks.len() {
+            let after_auto = start + toks[i].len();
+            let second_start = trimmed[after_auto..].find(toks[i + 1])? + after_auto;
+            let end = second_start + toks[i + 1].len();
+            parts.push((start, end));
+            cursor = end;
+            i += 2;
+        } else {
+            let end = start + toks[i].len();
+            parts.push((start, end));
+            cursor = end;
+            i += 1;
+        }
+    }
+    match parts.as_slice() {
+        [(s, e)] => Some((&trimmed[*s..*e], &trimmed[*s..*e])),
+        [(s1, e1), (s2, e2)] => Some((&trimmed[*s1..*e1], &trimmed[*s2..*e2])),
+        _ => None,
+    }
+}
+
+fn interpolate_intrinsic_size(from: &str, to: &str, t: f32) -> Option<String> {
+    let (fa, fb) = split_intrinsic_pair(from)?;
+    let (ta, tb) = split_intrinsic_pair(to)?;
+    let w = interpolate_intrinsic_axis(fa, ta, t)?;
+    let h = interpolate_intrinsic_axis(fb, tb, t)?;
+    Some(if w == h { w } else { format!("{w} {h}") })
+}
+
+fn parse_hyphenate_limit_chars(text: &str) -> Option<[Option<f32>; 3]> {
+    let words = css_words(text.trim());
+    let parse_slot = |w: &str| -> Option<Option<f32>> {
+        if w.eq_ignore_ascii_case("auto") {
+            Some(None)
+        } else {
+            w.parse::<f32>().ok().filter(|n| n.is_finite()).map(Some)
+        }
+    };
+    match words.as_slice() {
+        [a] => Some([parse_slot(a)?, None, None]),
+        [a, b] => {
+            let sb = parse_slot(b)?;
+            Some([parse_slot(a)?, sb, sb])
+        }
+        [a, b, c] => Some([parse_slot(a)?, parse_slot(b)?, parse_slot(c)?]),
+        _ => None,
+    }
+}
+
+fn format_hyphenate_limit_chars(slots: [Option<i64>; 3]) -> String {
+    let fmt = |v: Option<i64>| match v {
+        None => "auto".to_owned(),
+        Some(n) => n.to_string(),
+    };
+    if slots[0].is_none() && slots[1].is_none() && slots[2].is_none() {
+        "auto".to_owned()
+    } else if slots[1] == slots[2] {
+        format!("{} {}", fmt(slots[0]), fmt(slots[1]))
+    } else {
+        format!("{} {} {}", fmt(slots[0]), fmt(slots[1]), fmt(slots[2]))
+    }
+}
+
+pub(crate) fn canonical_hyphenate_limit_chars(text: &str) -> Option<String> {
+    let slots = parse_hyphenate_limit_chars(text)?;
+    Some(format_hyphenate_limit_chars([
+        slots[0].map(|v| v.round() as i64),
+        slots[1].map(|v| v.round() as i64),
+        slots[2].map(|v| v.round() as i64),
+    ]))
+}
+
+fn interpolate_hyphenate_limit_chars(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = parse_hyphenate_limit_chars(from)?;
+    let b = parse_hyphenate_limit_chars(to)?;
+    let mut out = [None; 3];
+    for i in 0..3 {
+        out[i] = match (a[i], b[i]) {
+            (None, None) => None,
+            (Some(va), Some(vb)) => Some((va + (vb - va) * t).round() as i64),
+            _ => return None,
+        };
+    }
+    Some(format_hyphenate_limit_chars(out))
+}
+
+fn interpolate_hyphenate_limit_lines(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = from.trim().parse::<f32>().ok().filter(|n| n.is_finite())?;
+    let b = to.trim().parse::<f32>().ok().filter(|n| n.is_finite())?;
+    let v = (a + (b - a) * t).round().max(0.) as i64;
+    Some(v.to_string())
 }
 
 /// Whether `property` has a specialized interpolator that handles `(from, to)`.
@@ -153,7 +503,7 @@ fn parse_scale_factor(word: &str) -> Option<f32> {
     }
 }
 
-fn parse_scale_triple(text: &str) -> Option<[f32; 3]> {
+pub(super) fn parse_scale_triple(text: &str) -> Option<[f32; 3]> {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("none") {
         return Some([1., 1., 1.]);
@@ -192,7 +542,7 @@ fn interpolate_scale(from: &str, to: &str, t: f32) -> Option<String> {
     }
 }
 
-fn parse_translate_triple(text: &str) -> Option<[&str; 3]> {
+pub(super) fn parse_translate_triple(text: &str) -> Option<[&str; 3]> {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("none") {
         return Some(["0px", "0px", "0px"]);
@@ -228,7 +578,7 @@ fn interpolate_translate(from: &str, to: &str, t: f32) -> Option<String> {
     }
 }
 
-fn parse_rotate_axis_angle(text: &str) -> Option<([f32; 3], f32)> {
+pub(super) fn parse_rotate_axis_angle(text: &str) -> Option<([f32; 3], f32)> {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("none") {
         return Some(([0., 0., 1.], 0.));
@@ -289,207 +639,437 @@ fn interpolate_rotate(from: &str, to: &str, t: f32) -> Option<String> {
             decimal(deg)
         ));
     }
-    None
-}
-
-fn interpolate_transform(from: &str, to: &str, t: f32) -> Option<String> {
-    // Fast path: preserve percentage-bearing transforms when the function lists align.
-    if let Some(aligned) = structure(from, to, t) {
-        return Some(aligned);
+    // Different 3D rotation axes: interpolate via unit quaternion SLERP (with extrapolation).
+    let qa = quat_from_axis_angle(
+        [f64::from(ax_a[0]), f64::from(ax_a[1]), f64::from(ax_a[2])],
+        f64::from(deg_a).to_radians(),
+    );
+    let qb = quat_from_axis_angle(
+        [f64::from(ax_b[0]), f64::from(ax_b[1]), f64::from(ax_b[2])],
+        f64::from(deg_b).to_radians(),
+    );
+    let (axis, rad) = quat_to_axis_angle(quat_slerp(qa, qb, f64::from(t)));
+    let deg = rad.to_degrees() as f32;
+    let ax32 = [axis[0] as f32, axis[1] as f32, axis[2] as f32];
+    if is_z(ax32) {
+        Some(format!("{}deg", decimal(deg)))
+    } else {
+        Some(format!(
+            "{} {} {} {}deg",
+            decimal(ax32[0]),
+            decimal(ax32[1]),
+            decimal(ax32[2]),
+            decimal(deg)
+        ))
     }
-    let ma = eval_transform_2d(from)?;
-    let mb = eval_transform_2d(to)?;
-    let da = decompose_2d(ma);
-    let db = decompose_2d(mb);
-    let mut delta_angle = db.angle - da.angle;
-    if delta_angle > std::f32::consts::PI {
-        delta_angle -= std::f32::consts::TAU;
-    } else if delta_angle < -std::f32::consts::PI {
-        delta_angle += std::f32::consts::TAU;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxisKind {
+    X,
+    Y,
+    Z,
+    TwoD,
+    ThreeD,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RotateKind {
+    Plain,
+    X,
+    Y,
+    Z,
+    ThreeD,
+}
+
+#[derive(Clone, Debug)]
+enum TransformPrimitive {
+    Translate([String; 3], AxisKind),
+    Scale([f32; 3], AxisKind),
+    Rotate([f64; 3], f64, RotateKind),
+    SkewX(f64),
+    SkewY(f64),
+    Skew(f64, f64),
+    /// Reciprocal perspective `-1 / d` in `[-1, 0]` (`0` for `perspective(none)`).
+    Perspective(f64),
+    Matrix(Mat4),
+}
+
+fn fmt_f64_trim(v: f64) -> String {
+    let clean = if v.abs() < 1e-12 { 0. } else { v };
+    let rounded = (clean * 1e9).round() / 1e9;
+    let clean = if rounded == 0. { 0. } else { rounded };
+    let s = format!("{clean:.9}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn parse_angle_deg_f64(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t == "0" {
+        return Some(0.);
     }
-    let out = recompose_2d(Decomposed2D {
-        tx: da.tx + (db.tx - da.tx) * t,
-        ty: da.ty + (db.ty - da.ty) * t,
-        sx: da.sx + (db.sx - da.sx) * t,
-        sy: da.sy + (db.sy - da.sy) * t,
-        skew_x: da.skew_x + (db.skew_x - da.skew_x) * t,
-        angle: da.angle + delta_angle * t,
-    });
-    Some(format!(
-        "matrix({}, {}, {}, {}, {}, {})",
-        decimal(out[0]),
-        decimal(out[1]),
-        decimal(out[2]),
-        decimal(out[3]),
-        decimal(out[4]),
-        decimal(out[5]),
-    ))
+    let lower = t.to_ascii_lowercase();
+    if let Some(v) = lower.strip_suffix("deg") {
+        v.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+    } else if let Some(v) = lower.strip_suffix("turn") {
+        v.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| n * 360.)
+    } else if let Some(v) = lower.strip_suffix("grad") {
+        v.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| n * 0.9)
+    } else if let Some(v) = lower.strip_suffix("rad") {
+        v.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(f64::to_degrees)
+    } else {
+        parse_angle_rad(t).map(|r| f64::from(r).to_degrees())
+    }
 }
 
-#[derive(Clone, Copy)]
-struct Decomposed2D {
-    tx: f32,
-    ty: f32,
-    sx: f32,
-    sy: f32,
-    skew_x: f32,
-    angle: f32,
-}
-
-fn mul_2d(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
-    [
-        a[0] * b[0] + a[2] * b[1],
-        a[1] * b[0] + a[3] * b[1],
-        a[0] * b[2] + a[2] * b[3],
-        a[1] * b[2] + a[3] * b[3],
-        a[0] * b[4] + a[2] * b[5] + a[4],
-        a[1] * b[4] + a[3] * b[5] + a[5],
-    ]
-}
-
-fn parse_px(arg: &str) -> Option<f32> {
-    let (v, unit) = measured(arg.trim())?;
-    match unit {
-        "px" => Some(v),
-        "" if v == 0. => Some(0.),
+fn parse_transform_primitive(word: &str) -> Option<TransformPrimitive> {
+    let (name, args_str) = function_parts(word)?;
+    let args = split_outside(args_str, ',');
+    let lower = name.to_ascii_lowercase();
+    let arg_s = |i: usize| args.get(i).map(|s| s.trim().to_owned());
+    let arg_deg = |i: usize| parse_angle_deg_f64(args.get(i)?);
+    let arg_f64 = |i: usize| {
+        args.get(i)?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    };
+    match lower.as_str() {
+        "translate" => Some(TransformPrimitive::Translate(
+            [
+                arg_s(0)?,
+                arg_s(1).unwrap_or_else(|| "0px".to_owned()),
+                "0px".to_owned(),
+            ],
+            AxisKind::TwoD,
+        )),
+        "translatex" => Some(TransformPrimitive::Translate(
+            [arg_s(0)?, "0px".to_owned(), "0px".to_owned()],
+            AxisKind::X,
+        )),
+        "translatey" => Some(TransformPrimitive::Translate(
+            ["0px".to_owned(), arg_s(0)?, "0px".to_owned()],
+            AxisKind::Y,
+        )),
+        "translatez" => Some(TransformPrimitive::Translate(
+            ["0px".to_owned(), "0px".to_owned(), arg_s(0)?],
+            AxisKind::Z,
+        )),
+        "translate3d" => Some(TransformPrimitive::Translate(
+            [arg_s(0)?, arg_s(1)?, arg_s(2)?],
+            AxisKind::ThreeD,
+        )),
+        "scale" => {
+            let sx = parse_scale_factor(args.first()?.trim())?;
+            let sy = match args.get(1) {
+                Some(s) => parse_scale_factor(s.trim())?,
+                None => sx,
+            };
+            Some(TransformPrimitive::Scale([sx, sy, 1.], AxisKind::TwoD))
+        }
+        "scalex" => Some(TransformPrimitive::Scale(
+            [parse_scale_factor(args.first()?.trim())?, 1., 1.],
+            AxisKind::X,
+        )),
+        "scaley" => Some(TransformPrimitive::Scale(
+            [1., parse_scale_factor(args.first()?.trim())?, 1.],
+            AxisKind::Y,
+        )),
+        "scalez" => Some(TransformPrimitive::Scale(
+            [1., 1., parse_scale_factor(args.first()?.trim())?],
+            AxisKind::Z,
+        )),
+        "scale3d" => Some(TransformPrimitive::Scale(
+            [
+                parse_scale_factor(args.first()?.trim())?,
+                parse_scale_factor(args.get(1)?.trim())?,
+                parse_scale_factor(args.get(2)?.trim())?,
+            ],
+            AxisKind::ThreeD,
+        )),
+        "rotate" => Some(TransformPrimitive::Rotate(
+            [0., 0., 1.],
+            arg_deg(0)?,
+            RotateKind::Plain,
+        )),
+        "rotatez" => Some(TransformPrimitive::Rotate(
+            [0., 0., 1.],
+            arg_deg(0)?,
+            RotateKind::Z,
+        )),
+        "rotatex" => Some(TransformPrimitive::Rotate(
+            [1., 0., 0.],
+            arg_deg(0)?,
+            RotateKind::X,
+        )),
+        "rotatey" => Some(TransformPrimitive::Rotate(
+            [0., 1., 0.],
+            arg_deg(0)?,
+            RotateKind::Y,
+        )),
+        "rotate3d" => {
+            let (x, y, z, deg) = (arg_f64(0)?, arg_f64(1)?, arg_f64(2)?, arg_deg(3)?);
+            let len = (x * x + y * y + z * z).sqrt();
+            if len <= 1e-12 {
+                Some(TransformPrimitive::Rotate(
+                    [0., 0., 1.],
+                    0.,
+                    RotateKind::ThreeD,
+                ))
+            } else {
+                Some(TransformPrimitive::Rotate(
+                    [x / len, y / len, z / len],
+                    deg,
+                    RotateKind::ThreeD,
+                ))
+            }
+        }
+        "skewx" => Some(TransformPrimitive::SkewX(arg_deg(0)?)),
+        "skewy" => Some(TransformPrimitive::SkewY(arg_deg(0)?)),
+        "skew" => Some(TransformPrimitive::Skew(
+            arg_deg(0)?,
+            args.get(1)
+                .and_then(|s| parse_angle_deg_f64(s))
+                .unwrap_or(0.),
+        )),
+        "perspective" => {
+            let raw = args.first()?.trim();
+            if raw.eq_ignore_ascii_case("none") {
+                Some(TransformPrimitive::Perspective(0.))
+            } else {
+                let m = eval_transform_4x4(word, None, 16., 16.)?;
+                Some(TransformPrimitive::Perspective(m[11]))
+            }
+        }
+        "matrix" | "matrix3d" => Some(TransformPrimitive::Matrix(eval_transform_4x4(
+            word, None, 16., 16.,
+        )?)),
         _ => None,
     }
 }
 
-fn eval_transform_fn(name: &str, args: &[String]) -> Option<[f32; 6]> {
-    let lower = name.to_ascii_lowercase();
-    let num = |i: usize| args.get(i)?.trim().parse::<f32>().ok();
-    let px = |i: usize| parse_px(args.get(i)?);
-    let ang = |i: usize| parse_angle_rad(args.get(i)?);
-    let scale_val = |i: usize| parse_scale_factor(args.get(i)?.trim());
-    Some(match lower.as_str() {
-        "translate" => [
-            1.,
-            0.,
-            0.,
-            1.,
-            px(0)?,
-            args.get(1).map_or(Some(0.), |s| parse_px(s))?,
-        ],
-        "translatex" => [1., 0., 0., 1., px(0)?, 0.],
-        "translatey" => [1., 0., 0., 1., 0., px(0)?],
-        "translate3d" => {
-            if px(2)?.abs() > 1e-4 {
-                return None;
+fn identity_primitive(p: &TransformPrimitive) -> TransformPrimitive {
+    match p {
+        TransformPrimitive::Translate(_, d3) => TransformPrimitive::Translate(
+            ["0px".to_owned(), "0px".to_owned(), "0px".to_owned()],
+            *d3,
+        ),
+        TransformPrimitive::Scale(_, d3) => TransformPrimitive::Scale([1., 1., 1.], *d3),
+        TransformPrimitive::Rotate(axis, _, d3) => TransformPrimitive::Rotate(*axis, 0., *d3),
+        TransformPrimitive::SkewX(_) => TransformPrimitive::SkewX(0.),
+        TransformPrimitive::SkewY(_) => TransformPrimitive::SkewY(0.),
+        TransformPrimitive::Skew(_, _) => TransformPrimitive::Skew(0., 0.),
+        TransformPrimitive::Perspective(_) => TransformPrimitive::Perspective(0.),
+        TransformPrimitive::Matrix(_) => TransformPrimitive::Matrix(IDENTITY),
+    }
+}
+
+fn lerp_primitive_pair(a: &TransformPrimitive, b: &TransformPrimitive, t: f32) -> Option<String> {
+    let tf = f64::from(t);
+    match (a, b) {
+        (TransformPrimitive::Translate(va, ka), TransformPrimitive::Translate(vb, kb)) => {
+            let x = lerp_len(&va[0], &vb[0], t)?;
+            let y = lerp_len(&va[1], &vb[1], t)?;
+            let z = lerp_len(&va[2], &vb[2], t)?;
+            if *ka == AxisKind::Z && *kb == AxisKind::Z {
+                Some(format!("translateZ({z})"))
+            } else if *ka == AxisKind::ThreeD
+                || *kb == AxisKind::ThreeD
+                || *ka == AxisKind::Z
+                || *kb == AxisKind::Z
+                || !is_zero_px(&z)
+            {
+                Some(format!("translate3d({x}, {y}, {z})"))
+            } else if *ka == AxisKind::X && *kb == AxisKind::X {
+                Some(format!("translateX({x})"))
+            } else if *ka == AxisKind::Y && *kb == AxisKind::Y {
+                Some(format!("translateY({y})"))
+            } else if is_zero_px(&y) {
+                Some(format!("translate({x})"))
+            } else {
+                Some(format!("translate({x}, {y})"))
             }
-            [1., 0., 0., 1., px(0)?, px(1)?]
         }
-        "scale" => {
-            let sx = scale_val(0)?;
-            let sy = args
-                .get(1)
-                .map_or(Some(sx), |s| parse_scale_factor(s.trim()))?;
-            [sx, 0., 0., sy, 0., 0.]
-        }
-        "scalex" => [scale_val(0)?, 0., 0., 1., 0., 0.],
-        "scaley" => [1., 0., 0., scale_val(0)?, 0., 0.],
-        "scale3d" => {
-            if (scale_val(2)? - 1.).abs() > 1e-4 {
-                return None;
+        (TransformPrimitive::Scale(va, ka), TransformPrimitive::Scale(vb, kb)) => {
+            let sx = va[0] + (vb[0] - va[0]) * t;
+            let sy = va[1] + (vb[1] - va[1]) * t;
+            let sz = va[2] + (vb[2] - va[2]) * t;
+            if *ka == AxisKind::Z && *kb == AxisKind::Z {
+                Some(format!("scaleZ({})", decimal(sz)))
+            } else if *ka == AxisKind::ThreeD
+                || *kb == AxisKind::ThreeD
+                || *ka == AxisKind::Z
+                || *kb == AxisKind::Z
+                || (sz - 1.).abs() > 1e-5
+            {
+                Some(format!(
+                    "scale3d({}, {}, {})",
+                    decimal(sx),
+                    decimal(sy),
+                    decimal(sz)
+                ))
+            } else if *ka == AxisKind::X && *kb == AxisKind::X {
+                Some(format!("scaleX({})", decimal(sx)))
+            } else if *ka == AxisKind::Y && *kb == AxisKind::Y {
+                Some(format!("scaleY({})", decimal(sy)))
+            } else if (sx - sy).abs() < 1e-5 {
+                Some(format!("scale({})", decimal(sx)))
+            } else {
+                Some(format!("scale({}, {})", decimal(sx), decimal(sy)))
             }
-            [scale_val(0)?, 0., 0., scale_val(1)?, 0., 0.]
         }
-        "rotate" | "rotatez" => {
-            let (s, c) = ang(0)?.sin_cos();
-            [c, s, -s, c, 0., 0.]
-        }
-        "skewx" => [1., 0., ang(0)?.tan(), 1., 0., 0.],
-        "skewy" => [1., ang(0)?.tan(), 0., 1., 0., 0.],
-        "skew" => [
-            1.,
-            args.get(1).map_or(Some(0.), |s| parse_angle_rad(s))?.tan(),
-            ang(0)?.tan(),
-            1.,
-            0.,
-            0.,
-        ],
-        "matrix" if args.len() == 6 => [num(0)?, num(1)?, num(2)?, num(3)?, num(4)?, num(5)?],
-        "matrix3d" if args.len() == 16 => {
-            // Accept planar 2D matrix3d entries only.
-            let m: Vec<f32> = (0..16).map(num).collect::<Option<_>>()?;
-            let planar = m[2].abs() < 1e-5
-                && m[3].abs() < 1e-5
-                && m[6].abs() < 1e-5
-                && m[7].abs() < 1e-5
-                && (m[10] - 1.).abs() < 1e-5
-                && m[14].abs() < 1e-5
-                && (m[15] - 1.).abs() < 1e-5;
-            if !planar {
-                return None;
+        (
+            TransformPrimitive::Rotate(ax_a, deg_a, ka),
+            TransformPrimitive::Rotate(ax_b, deg_b, kb),
+        ) => {
+            let dot = ax_a[0] * ax_b[0] + ax_a[1] * ax_b[1] + ax_a[2] * ax_b[2];
+            let is_z = |ax: [f64; 3]| {
+                ax[0].abs() < 1e-5 && ax[1].abs() < 1e-5 && (ax[2] - 1.).abs() < 1e-5
+            };
+            let same_axis = (dot - 1.).abs() < 1e-4;
+            let opposite_axis = (dot + 1.).abs() < 1e-4;
+            if same_axis || opposite_axis || deg_a.abs() < 1e-6 || deg_b.abs() < 1e-6 {
+                let (axis, a_deg, b_deg) = if deg_a.abs() < 1e-6 {
+                    (*ax_b, 0., *deg_b)
+                } else if deg_b.abs() < 1e-6 {
+                    (*ax_a, *deg_a, 0.)
+                } else if opposite_axis {
+                    (*ax_a, *deg_a, -*deg_b)
+                } else {
+                    (*ax_a, *deg_a, *deg_b)
+                };
+                let deg = a_deg + (b_deg - a_deg) * tf;
+                if *ka == *kb {
+                    match ka {
+                        RotateKind::Plain => {
+                            return Some(format!("rotate({}deg)", fmt_f64_trim(deg)));
+                        }
+                        RotateKind::X => return Some(format!("rotateX({}deg)", fmt_f64_trim(deg))),
+                        RotateKind::Y => return Some(format!("rotateY({}deg)", fmt_f64_trim(deg))),
+                        RotateKind::Z => return Some(format!("rotateZ({}deg)", fmt_f64_trim(deg))),
+                        RotateKind::ThreeD => {}
+                    }
+                }
+                if is_z(axis) && *ka == RotateKind::Plain && *kb == RotateKind::Plain {
+                    return Some(format!("rotate({}deg)", fmt_f64_trim(deg)));
+                }
+                return Some(format!(
+                    "rotate3d({}, {}, {}, {}deg)",
+                    fmt_f64_trim(axis[0]),
+                    fmt_f64_trim(axis[1]),
+                    fmt_f64_trim(axis[2]),
+                    fmt_f64_trim(deg)
+                ));
             }
-            [m[0], m[1], m[4], m[5], m[12], m[13]]
+            let qa = quat_from_axis_angle(*ax_a, deg_a.to_radians());
+            let qb = quat_from_axis_angle(*ax_b, deg_b.to_radians());
+            let (axis, rad) = quat_to_axis_angle(quat_slerp(qa, qb, tf));
+            Some(format!(
+                "rotate3d({}, {}, {}, {}deg)",
+                fmt_f64_trim(axis[0]),
+                fmt_f64_trim(axis[1]),
+                fmt_f64_trim(axis[2]),
+                fmt_f64_trim(rad.to_degrees())
+            ))
         }
-        _ => return None,
+        (TransformPrimitive::SkewX(a), TransformPrimitive::SkewX(b)) => {
+            Some(format!("skewX({}deg)", fmt_f64_trim(a + (b - a) * tf)))
+        }
+        (TransformPrimitive::SkewY(a), TransformPrimitive::SkewY(b)) => {
+            Some(format!("skewY({}deg)", fmt_f64_trim(a + (b - a) * tf)))
+        }
+        (TransformPrimitive::Skew(xa, ya), TransformPrimitive::Skew(xb, yb)) => Some(format!(
+            "skew({}deg, {}deg)",
+            fmt_f64_trim(xa + (xb - xa) * tf),
+            fmt_f64_trim(ya + (yb - ya) * tf)
+        )),
+        (TransformPrimitive::Perspective(pa), TransformPrimitive::Perspective(pb)) => {
+            let p = (pa + (pb - pa) * tf).clamp(-1., 0.);
+            if p >= -1e-9 {
+                Some("perspective(none)".to_owned())
+            } else {
+                Some(format!("perspective({}px)", fmt_f64_trim(-1. / p)))
+            }
+        }
+        (TransformPrimitive::Matrix(ma), TransformPrimitive::Matrix(mb)) => {
+            interpolate_mat4(*ma, *mb, tf)
+        }
+        _ => None,
+    }
+}
+
+/// Interpolates CSS `transform` lists per CSS Transforms 1 §16 / Level 2 §10:
+/// matching primitive prefixes interpolate pairwise (preserving percentages, multi-turn rotations,
+/// skew angles, and per-function matrices), extra suffixes interpolate against their identity, and
+/// any mismatched suffix pair falls back to 4×4 matrix decomposition.
+fn interpolate_transform(from: &str, to: &str, t: f32) -> Option<String> {
+    let (from_none, to_none) = (
+        from.trim().eq_ignore_ascii_case("none"),
+        to.trim().eq_ignore_ascii_case("none"),
+    );
+    if from_none && to_none {
+        return Some("none".to_owned());
+    }
+    let words_a: Vec<&str> = if from_none {
+        Vec::new()
+    } else {
+        css_words(from)
+    };
+    let words_b: Vec<&str> = if to_none { Vec::new() } else { css_words(to) };
+    let mut out = Vec::with_capacity(words_a.len().max(words_b.len()));
+    let mut i = 0usize;
+    while i < words_a.len() || i < words_b.len() {
+        match (words_a.get(i), words_b.get(i)) {
+            (Some(&wa), Some(&wb)) => {
+                if let (Some(pa), Some(pb)) =
+                    (parse_transform_primitive(wa), parse_transform_primitive(wb))
+                    && let Some(step) = lerp_primitive_pair(&pa, &pb, t)
+                {
+                    out.push(step);
+                    i += 1;
+                    continue;
+                }
+                // Mismatched primitive: compose remaining suffixes into 4×4 matrices.
+                let tail_a = words_a[i..].join(" ");
+                let tail_b = words_b[i..].join(" ");
+                let ma = eval_transform_4x4(&tail_a, None, 16., 16.)?;
+                let mb = eval_transform_4x4(&tail_b, None, 16., 16.)?;
+                out.push(interpolate_mat4(ma, mb, f64::from(t))?);
+                return Some(out.join(" "));
+            }
+            (Some(&wa), None) => {
+                let pa = parse_transform_primitive(wa)?;
+                let pb = identity_primitive(&pa);
+                out.push(lerp_primitive_pair(&pa, &pb, t)?);
+                i += 1;
+            }
+            (None, Some(&wb)) => {
+                let pb = parse_transform_primitive(wb)?;
+                let pa = identity_primitive(&pb);
+                out.push(lerp_primitive_pair(&pa, &pb, t)?);
+                i += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    Some(if out.is_empty() {
+        "none".to_owned()
+    } else {
+        out.join(" ")
     })
-}
-
-fn eval_transform_2d(text: &str) -> Option<[f32; 6]> {
-    let trimmed = text.trim();
-    if trimmed.eq_ignore_ascii_case("none") {
-        return Some([1., 0., 0., 1., 0., 0.]);
-    }
-    let mut acc = [1., 0., 0., 1., 0., 0.];
-    let words = css_words(trimmed);
-    if words.is_empty() {
-        return None;
-    }
-    for word in words {
-        let (name, args_str) = function_parts(word)?;
-        let args = split_outside(args_str, ',');
-        acc = mul_2d(acc, eval_transform_fn(name, &args)?);
-    }
-    Some(acc)
-}
-
-/// CSS Transforms 1 §20 2D matrix decomposition.
-fn decompose_2d(m: [f32; 6]) -> Decomposed2D {
-    let (mut row0, mut row1) = ([m[0], m[1]], [m[2], m[3]]);
-    let mut sx = (row0[0] * row0[0] + row0[1] * row0[1]).sqrt();
-    if sx > 1e-6 {
-        row0[0] /= sx;
-        row0[1] /= sx;
-    }
-    let mut skew_x = row0[0] * row1[0] + row0[1] * row1[1];
-    row1[0] -= row0[0] * skew_x;
-    row1[1] -= row0[1] * skew_x;
-    let mut sy = (row1[0] * row1[0] + row1[1] * row1[1]).sqrt();
-    if sy > 1e-6 {
-        row1[0] /= sy;
-        row1[1] /= sy;
-        skew_x /= sy;
-    }
-    if row0[0] * row1[1] - row0[1] * row1[0] < 0. {
-        if row0[0] < row1[1] {
-            sx = -sx;
-            row0 = [-row0[0], -row0[1]];
-        } else {
-            sy = -sy;
-            row1 = [-row1[0], -row1[1]];
-        }
-    }
-    let _ = row1;
-    let angle = row0[1].atan2(row0[0]);
-    Decomposed2D {
-        tx: m[4],
-        ty: m[5],
-        sx,
-        sy,
-        skew_x,
-        angle,
-    }
-}
-
-fn recompose_2d(d: Decomposed2D) -> [f32; 6] {
-    let (s, c) = d.angle.sin_cos();
-    let rot = [c, s, -s, c, d.tx, d.ty];
-    let skew = [1., 0., d.skew_x, 1., 0., 0.];
-    let scale = [d.sx, 0., 0., d.sy, 0., 0.];
-    mul_2d(mul_2d(rot, skew), scale)
 }
 
 fn lerp_filter_fn(a: &str, b: &str, t: f32) -> Option<String> {
