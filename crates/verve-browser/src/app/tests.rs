@@ -23,7 +23,7 @@ fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
     cx.run_until_parked();
     window.update_in(cx, |view, window, cx| view.pump(window, cx));
 
-    // 1. Move, click, release, and scroll inside the embedded webview (below 78px chrome).
+    // 1. Move, click, release, and scroll inside the embedded webview (below 92px chrome).
     let in_page = point(px(300.), px(260.));
     cx.simulate_mouse_move(in_page, None, gpui::Modifiers::default());
     cx.simulate_mouse_down(in_page, MouseButton::Left, gpui::Modifiers::default());
@@ -50,6 +50,10 @@ fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-t");
     let count = window.read_with(cx, |view, _| view.tabs.len());
     assert_eq!(count, 2);
+    cx.simulate_keystrokes("ctrl-1");
+    assert_eq!(window.read_with(cx, |view, _| view.active), 0);
+    cx.simulate_keystrokes("ctrl-2");
+    assert_eq!(window.read_with(cx, |view, _| view.active), 1);
     cx.simulate_keystrokes("ctrl-tab");
     cx.simulate_keystrokes("ctrl-w");
     let count = window.read_with(cx, |view, _| view.tabs.len());

@@ -3,6 +3,7 @@
 #[cfg(feature = "devtools")]
 mod control;
 mod devtools;
+mod render;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -11,16 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, Window, div, px, rgb};
+use gpui::{ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, Window};
 use verve_layout::TextMeasurer;
 use verve_page::{HoverNotice, PageInput};
 use verve_webview::{DomView, GpuiMeasurer, Shown, white};
 
-use crate::address_bar::{AddressKeyOutcome, UrlEditor, handle_key, render_address_bar};
-use crate::chrome::{
-    TabStripActions, TabStripItem, nav_button, render_hover_pill, render_loading_bar,
-    render_tab_strip,
-};
+use crate::address_bar::{AddressKeyOutcome, UrlEditor, handle_key};
 use crate::cookies::BrowserCookies;
 use crate::discard::{Background, MAX_BACKGROUND_AUDIBLE_TABS, MAX_LIVE_HIDDEN_TABS, Policy};
 use crate::page_guest::{TabAction, TabInit, TabSession};
@@ -46,8 +43,8 @@ const UI_ACTIVE_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 /// out of fullscreen (avoids reflowing once for hidden chrome and a second time for monitor size).
 const FULLSCREEN_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 
-/// Height of the top tab strip (`36px`) plus navigation toolbar (`42px`).
-const CHROME_BASE_HEIGHT: f32 = 78.;
+/// Height of the custom titlebar, navigation toolbar, and loading accent.
+const CHROME_BASE_HEIGHT: f32 = 92.;
 
 struct BrowserTab {
     session: Rc<RefCell<TabSession>>,
@@ -157,6 +154,8 @@ impl BrowserWindow {
             browser.open_tab_with_activation(url, activate, activate, window, cx);
         }
         browser.sync_window_meta(window);
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
         browser
     }
 
@@ -857,7 +856,11 @@ impl BrowserWindow {
         }
         let bounds = window.viewport_size();
         let w = f32::from(bounds.width).max(320.);
-        let chrome_h = if self.dom_fullscreen { 0. } else { 80. };
+        let chrome_h = if self.dom_fullscreen {
+            0.
+        } else {
+            CHROME_BASE_HEIGHT
+        };
         let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(240.);
         (w, h)
     }
@@ -1182,6 +1185,18 @@ impl BrowserWindow {
                     cx.stop_propagation();
                     return;
                 }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                    let index = if ks.key == "9" {
+                        self.tabs.len().saturating_sub(1)
+                    } else {
+                        usize::from(ks.key.as_bytes()[0] - b'1')
+                    };
+                    if index < self.tabs.len() {
+                        self.select_tab(index, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1250,7 +1265,7 @@ impl BrowserWindow {
         let chrome_h = if self.dom_fullscreen {
             0.
         } else {
-            CHROME_BASE_HEIGHT + 2.
+            CHROME_BASE_HEIGHT
         };
         let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(0.);
         (w, h)
@@ -1278,184 +1293,6 @@ impl BrowserWindow {
             tab.last_viewport = (w, h);
             tab.session.borrow_mut().set_viewport(w, h, self.scale);
         }
-    }
-
-    fn render_toolbar(
-        &self,
-        can_back: bool,
-        can_forward: bool,
-        loading: bool,
-        active_url: &str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let address = render_address_bar(
-            &self.url_editor,
-            active_url,
-            &self.address_focus,
-            window,
-            |this: &mut Self, _, window, cx| this.focus_address_bar(window, cx),
-            |this: &mut Self, event, window, cx| this.on_address_key(event, window, cx),
-            cx,
-        );
-        div()
-            .id("nav-toolbar")
-            .h(px(42.))
-            .w_full()
-            .px(px(10.))
-            .bg(rgb(0x00ff_ffff))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .child(nav_button(
-                "nav-back",
-                "←",
-                can_back,
-                |this: &mut Self, _, window, cx| this.go_back(window, cx),
-                cx,
-            ))
-            .child(nav_button(
-                "nav-forward",
-                "→",
-                can_forward,
-                |this: &mut Self, _, window, cx| this.go_forward(window, cx),
-                cx,
-            ))
-            .child(nav_button(
-                "nav-reload",
-                if loading { "✕" } else { "↻" },
-                true,
-                |this: &mut Self, _, window, cx| this.reload_or_stop(window, cx),
-                cx,
-            ))
-            .child(nav_button(
-                "nav-home",
-                "⌂",
-                true,
-                |this: &mut Self, _, window, cx| this.navigate_active(START_URL, window, cx),
-                cx,
-            ))
-            .child(address)
-    }
-
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let strip_items: Vec<TabStripItem> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| {
-                let session = tab.session.borrow();
-                TabStripItem {
-                    index,
-                    title: session.title().to_owned(),
-                    loading: session.is_loading(),
-                    active: index == self.active,
-                }
-            })
-            .collect();
-        render_tab_strip(
-            strip_items,
-            TabStripActions {
-                on_select: Box::new(|this: &mut Self, idx, window, cx| {
-                    this.select_tab(idx, window, cx);
-                }),
-                on_close: Box::new(|this: &mut Self, idx, window, cx| {
-                    this.close_tab(idx, window, cx);
-                }),
-                on_new_tab: Box::new(|this: &mut Self, window, cx| {
-                    this.open_tab(START_URL.to_owned(), true, window, cx);
-                }),
-            },
-            cx,
-        )
-    }
-}
-
-impl Render for BrowserWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_active_viewport(window, cx);
-        if !self.address_focus.is_focused(window) && self.url_editor.is_editing() {
-            let cur = self
-                .tabs
-                .get(self.active)
-                .map(|t| t.session.borrow().url().to_owned())
-                .unwrap_or_else(|| START_URL.to_owned());
-            self.url_editor.reset_to(&cur);
-        }
-
-        let (can_back, can_forward, loading, active_url, hover_url, active_view) = self
-            .tabs
-            .get(self.active)
-            .map(|tab| {
-                let session = tab.session.borrow();
-                (
-                    session.can_back(),
-                    session.can_forward(),
-                    session.is_loading(),
-                    session.url().to_owned(),
-                    tab.rendered_hover_url.clone(),
-                    Some(tab.view.clone()),
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    false,
-                    false,
-                    false,
-                    START_URL.to_owned(),
-                    String::new(),
-                    None,
-                )
-            });
-
-        let fullscreen = self.dom_fullscreen;
-        let bg = if fullscreen {
-            rgb(0x0000_0000)
-        } else {
-            rgb(0x00ff_ffff)
-        };
-        let mut content = div()
-            .id("browser-viewport")
-            .relative()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .overflow_hidden()
-            .bg(bg);
-        if let Some(view) = active_view {
-            content = content.child(view);
-        }
-        if !fullscreen && !hover_url.is_empty() {
-            content = content.child(render_hover_pill(&hover_url));
-        }
-
-        let mut root = div()
-            .id("browser-root")
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(bg)
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.capture_fullscreen_key(event, window, cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_global_shortcut(event, window, cx);
-            }));
-        if !fullscreen {
-            let tab_strip = self.render_tabs(cx);
-            let toolbar =
-                self.render_toolbar(can_back, can_forward, loading, &active_url, window, cx);
-            root = root
-                .child(tab_strip)
-                .child(toolbar)
-                .child(render_loading_bar(loading));
-        }
-        root = root.child(content);
-        if let Some(panel) = self.render_devtools(window, cx) {
-            root = root.child(panel);
-        }
-        root
     }
 }
 

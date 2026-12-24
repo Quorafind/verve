@@ -1,10 +1,6 @@
-//! Native GPUI single-line editable address bar model and renderer.
+//! 地址栏的编辑状态与键盘行为，不依赖具体 UI renderer。
 
-use gpui::prelude::*;
-use gpui::{
-    ClickEvent, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    Window, div, px, rgb,
-};
+use gpui::{ClipboardItem, Context, KeyDownEvent};
 
 use crate::url_bar::START_URL;
 
@@ -299,121 +295,6 @@ fn handle_shortcut<T>(editor: &mut UrlEditor, key: &str, cx: &mut Context<T>) ->
             AddressKeyOutcome::Handled
         }
         _ => AddressKeyOutcome::Propagate,
-    }
-}
-
-/// Renders the interactive URL input pill inside the browser toolbar.
-pub fn render_address_bar<V: 'static>(
-    editor: &UrlEditor,
-    active_url: &str,
-    focus: &FocusHandle,
-    window: &Window,
-    on_click: impl Fn(&mut V, &ClickEvent, &mut Window, &mut Context<V>) + 'static,
-    on_key: impl Fn(&mut V, &KeyDownEvent, &mut Window, &mut Context<V>) + 'static,
-    cx: &mut Context<V>,
-) -> gpui::AnyElement {
-    let focused = focus.is_focused(window);
-    let (badge_label, badge_bg, badge_fg) = scheme_badge(active_url);
-    let border_col = if focused { 0x0025_63eb } else { 0x00d5_dae2 };
-    let bg_col = if focused { 0x00ff_ffff } else { 0x00f1_f4f8 };
-
-    let content = render_url_content(editor, focused);
-    div()
-        .id("address-bar")
-        .flex_1()
-        .min_w(px(120.))
-        .h(px(30.))
-        .px(px(10.))
-        .rounded(px(15.))
-        .bg(rgb(bg_col))
-        .border_1()
-        .border_color(rgb(border_col))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .overflow_hidden()
-        .cursor_text()
-        .track_focus(focus)
-        .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_click(cx.listener(on_click))
-        .on_key_down(cx.listener(on_key))
-        .child(
-            div()
-                .px(px(6.))
-                .py(px(1.))
-                .rounded(px(6.))
-                .bg(rgb(badge_bg))
-                .text_color(rgb(badge_fg))
-                .text_xs()
-                .child(badge_label),
-        )
-        .child(content)
-        .into_any_element()
-}
-
-fn render_url_content(editor: &UrlEditor, focused: bool) -> gpui::Div {
-    let container = div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .text_sm();
-
-    if editor.text().is_empty() {
-        return if focused {
-            container
-                .child(div().w(px(1.5)).h(px(15.)).bg(rgb(0x0025_63eb)))
-                .child(
-                    div()
-                        .pl(px(2.))
-                        .text_color(rgb(0x0094_a3b8))
-                        .child("Search or enter website URL"),
-                )
-        } else {
-            container
-                .text_color(rgb(0x0094_a3b8))
-                .child("Search or enter website URL")
-        };
-    }
-
-    if focused && editor.is_selected_all() {
-        return container.child(
-            div()
-                .px(px(2.))
-                .rounded(px(3.))
-                .bg(rgb(0x00bf_dbfe))
-                .text_color(rgb(0x000f_172a))
-                .child(editor.text().to_owned()),
-        );
-    }
-
-    if focused {
-        let (before, after) = editor.split_at_caret();
-        return container
-            .text_color(rgb(0x000f_172a))
-            .child(before.to_owned())
-            .child(div().w(px(1.5)).h(px(15.)).bg(rgb(0x0025_63eb)))
-            .child(after.to_owned());
-    }
-
-    container
-        .text_color(rgb(0x001e_293b))
-        .child(editor.text().to_owned())
-}
-
-fn scheme_badge(url: &str) -> (&'static str, u32, u32) {
-    if url.starts_with("https://") {
-        ("HTTPS", 0x00dc_fce7, 0x0015_803d)
-    } else if url.starts_with("http://") {
-        ("HTTP", 0x00fe_f3c7, 0x00b4_5309)
-    } else {
-        ("VERVE", 0x00db_eafe, 0x001d_4ed8)
     }
 }
 

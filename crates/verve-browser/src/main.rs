@@ -296,8 +296,12 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Verve Browser".into()),
+                appears_transparent: true,
                 ..TitlebarOptions::default()
             }),
+            window_decorations: cfg!(target_os = "linux")
+                .then_some(gpui::WindowDecorations::Client),
+            window_min_size: Some(size(px(900.), px(560.))),
             focus,
             show: true,
             inactive_frame_interval: None,

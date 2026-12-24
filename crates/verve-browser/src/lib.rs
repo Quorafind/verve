@@ -21,4 +21,5 @@ pub mod history;
 pub mod net;
 pub mod page_guest;
 pub mod proxy;
+pub mod ui;
 pub mod url_bar;
