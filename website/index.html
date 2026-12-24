@@ -1,0 +1,1212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Verve — Pure Rust JavaScript/TypeScript Runtime, Electron Replacement &amp; Browser</title>
+  <meta name="description" content="Verve is a lightweight pure-Rust JavaScript and TypeScript runtime delivering a fast Node.js alternative, a single-binary zero-Chromium Electron 39 replacement, and a standalone multi-tab web browser.">
+  <meta name="keywords" content="Verve, Rust JavaScript runtime, TypeScript runtime, Node.js alternative, Electron replacement, zero Chromium, pure Rust browser, GPUI, JIT, Immix GC, verve-browser">
+  <meta name="author" content="Verve Contributors">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+  <meta name="theme-color" content="#0b0b0d" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#faf9f6" media="(prefers-color-scheme: light)">
+  <link rel="canonical" href="https://verve.rs/">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="manifest" href="/site.webmanifest">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Verve">
+  <meta property="og:url" content="https://verve.rs/">
+  <meta property="og:title" content="Verve — One Rust Runtime. Three Products. Zero Chromium.">
+  <meta property="og:description" content="A standalone Node.js &amp; TypeScript runtime, a drop-in single-binary Electron 39 replacement, and a multi-tab web browser — built natively in Rust with JIT v2 and GPUI.">
+  <meta property="og:image" content="https://verve.rs/og-image.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Verve: One Rust Runtime. Three Products. Zero Chromium.">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Verve — One Rust Runtime. Three Products. Zero Chromium.">
+  <meta name="twitter:description" content="Pure-Rust Node.js &amp; TypeScript runtime, zero-Chromium Electron 39 replacement, and standalone web browser with JIT v2 and GPUI.">
+  <meta name="twitter:image" content="https://verve.rs/og-image.jpg">
+
+  <!-- Structured Data (JSON-LD) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "Verve",
+        "url": "https://verve.rs/",
+        "description": "A pure-Rust JavaScript and TypeScript runtime delivering a Node.js alternative, a zero-Chromium Electron replacement, and a standalone web browser."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "Verve",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Windows, macOS, Linux",
+        "softwareVersion": "0.2.0",
+        "license": "https://github.com/Quorafind/verve/blob/main/LICENSE-MIT",
+        "url": "https://verve.rs/",
+        "codeRepository": "https://github.com/Quorafind/verve",
+        "downloadUrl": "https://github.com/Quorafind/verve/releases",
+        "programmingLanguage": ["Rust", "JavaScript", "TypeScript"],
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "description": "One Rust runtime delivering three products with zero Chromium, zero V8, and zero JS polyfills: verve (Node 22 + TypeScript CLI), electron (@verve/electron drop-in Electron 39 replacement), and verve-browser (standalone multi-tab GPUI web browser)."
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Does Verve use Chromium or V8?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Verve has zero Chromium, zero V8, zero libuv, zero OpenSSL, and zero Skia C++. JavaScript runs on a heavily customized Rust engine with JIT v2 (T0 interpreter, T1 template JIT, T2 Cranelift SSA compiler) and an Immix moving GC, while UI renders via verve-dom, verve-layout, verve-gpu, and GPUI."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How compatible is Verve with Node.js and TypeScript?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Verve implements Node 22 and Web APIs natively in Rust with zero JS polyfills, supports CommonJS and ESM interop, N-API v10 native addons, built-in node:sqlite, zero-config TypeScript via oxc, a built-in package installer (verve install), and zero-trust default permissions."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can Verve replace Electron in existing apps?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. @verve/electron ships as a single 38–45 MiB binary implementing Electron 39.2.0 APIs. You can run any .asar directly with ./electron app.asar or install it as an npm alias via npm i -D electron@npm:@verve/electron."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #faf9f6;
+      --bg-elev: #ffffff;
+      --bg-code: #f3f1ec;
+      --fg: #141416;
+      --fg-muted: #575760;
+      --fg-subtle: #787882;
+      --border: #e5e3dc;
+      --border-strong: #d4d1c8;
+      --accent: #dc4c0f;
+      --accent-soft: rgba(220, 76, 15, 0.10);
+      --accent-fg: #ffffff;
+      --ok: #15803d;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+      --radius: 10px;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0b0b0d;
+        --bg-elev: #121216;
+        --bg-code: #16161b;
+        --fg: #f3f3f5;
+        --fg-muted: #a1a1aa;
+        --fg-subtle: #767682;
+        --border: #23232a;
+        --border-strong: #32323c;
+        --accent: #f97316;
+        --accent-soft: rgba(249, 115, 22, 0.14);
+        --accent-fg: #0b0b0d;
+        --ok: #4ade80;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0b0b0d;
+      --bg-elev: #121216;
+      --bg-code: #16161b;
+      --fg: #f3f3f5;
+      --fg-muted: #a1a1aa;
+      --fg-subtle: #767682;
+      --border: #23232a;
+      --border-strong: #32323c;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.14);
+      --accent-fg: #0b0b0d;
+      --ok: #4ade80;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    code, pre { font-family: var(--font-mono); }
+
+    .container {
+      width: 100%;
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg) 86%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 17px;
+      letter-spacing: -0.02em;
+    }
+    .brand svg { width: 26px; height: 26px; display: block; }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      color: var(--fg-muted);
+    }
+    .nav-links a:hover { color: var(--fg); }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--fg-muted);
+      font-size: 13px;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      transition: border-color 0.15s, color 0.15s;
+    }
+    .icon-btn:hover { border-color: var(--border-strong); color: var(--fg); }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 56px;
+      border-bottom: 1px solid var(--border);
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+      gap: 40px;
+      align-items: center;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--fg-muted);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      letter-spacing: 0.01em;
+    }
+    .eyebrow .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    h1 {
+      margin: 18px 0 16px;
+      font-size: clamp(34px, 5vw, 52px);
+      line-height: 1.07;
+      letter-spacing: -0.035em;
+      font-weight: 800;
+    }
+    h1 .accent { color: var(--accent); }
+    .lead {
+      margin: 0 0 26px;
+      font-size: 17px;
+      line-height: 1.62;
+      color: var(--fg-muted);
+      max-width: 560px;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 42px;
+      padding: 0 18px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.1s, opacity 0.15s, border-color 0.15s;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-fg);
+    }
+    .btn-primary:hover { opacity: 0.92; }
+    .btn-secondary {
+      background: var(--bg-elev);
+      border-color: var(--border-strong);
+      color: var(--fg);
+    }
+    .btn-secondary:hover { border-color: var(--fg-muted); }
+
+    /* Terminal card */
+    .terminal {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .term-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-code);
+      gap: 8px;
+    }
+    .tabs {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .tab {
+      border: 0;
+      background: transparent;
+      color: var(--fg-muted);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 5px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .tab[aria-selected="true"] {
+      background: var(--bg-elev);
+      color: var(--fg);
+      box-shadow: inset 0 0 0 1px var(--border);
+      font-weight: 600;
+    }
+    .copy-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--fg-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--fg); border-color: var(--border-strong); }
+    .term-body {
+      margin: 0;
+      padding: 18px 18px 20px;
+      font-size: 13px;
+      line-height: 1.65;
+      overflow-x: auto;
+      color: var(--fg);
+    }
+    .term-body .c { color: var(--fg-subtle); }
+    .term-body .p { color: var(--accent); user-select: none; }
+    .term-panel[hidden] { display: none; }
+
+    /* Key stats strip */
+    .stats {
+      margin-top: 44px;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      overflow: hidden;
+    }
+    .stat {
+      padding: 18px 20px;
+      border-right: 1px solid var(--border);
+    }
+    .stat:last-child { border-right: 0; }
+    .stat-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--fg);
+    }
+    .stat-label {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--fg-muted);
+    }
+
+    /* Sections */
+    section {
+      padding: 64px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    section:last-of-type { border-bottom: 0; }
+    .section-head {
+      max-width: 680px;
+      margin-bottom: 32px;
+    }
+    .section-kicker {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    h2 {
+      margin: 8px 0 10px;
+      font-size: clamp(24px, 3.2vw, 32px);
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+      font-weight: 750;
+    }
+    .section-desc {
+      margin: 0;
+      color: var(--fg-muted);
+      font-size: 15.5px;
+    }
+
+    /* Products grid */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .card {
+      padding: 24px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pill {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .card h3 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: -0.015em;
+    }
+    .card h3 code {
+      font-size: 17px;
+      font-weight: 700;
+    }
+    .card p {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--fg-muted);
+    }
+    .feat-list {
+      margin: 4px 0 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 13.5px;
+      color: var(--fg-muted);
+    }
+    .feat-list li {
+      position: relative;
+      padding-left: 16px;
+    }
+    .feat-list li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 9px;
+      width: 6px;
+      height: 1.5px;
+      background: var(--accent);
+    }
+    .feat-list strong { color: var(--fg); font-weight: 600; }
+
+    /* Architecture stack */
+    .stack {
+      display: grid;
+      gap: 10px;
+    }
+    .layer {
+      display: grid;
+      grid-template-columns: 200px minmax(0, 1fr);
+      gap: 16px;
+      align-items: center;
+      padding: 16px 20px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+    }
+    .layer-name {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--fg);
+    }
+    .layer-detail {
+      font-size: 14px;
+      color: var(--fg-muted);
+    }
+    .layer-detail code {
+      font-size: 12.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-code);
+      color: var(--fg);
+    }
+    .principles {
+      margin-top: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .chip {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 5px 10px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      color: var(--fg-muted);
+      background: var(--bg-elev);
+    }
+
+    /* Benchmarks */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .table-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      overflow: hidden;
+    }
+    .table-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .table-head h3 {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 700;
+    }
+    .table-head span {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--fg-subtle);
+    }
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 10px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: 0; }
+    th {
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--fg-subtle);
+      background: var(--bg-code);
+      font-weight: 600;
+    }
+    td.num, th.num { text-align: right; font-family: var(--font-mono); }
+    td.win { color: var(--ok); font-weight: 600; }
+    .bench-note {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: var(--fg-subtle);
+    }
+    .bench-note a { color: var(--fg-muted); text-decoration: underline; text-underline-offset: 3px; }
+
+    /* Quick Start */
+    .code-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .code-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .code-card-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-code);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .code-card pre {
+      margin: 0;
+      padding: 16px;
+      font-size: 12.5px;
+      line-height: 1.65;
+      overflow-x: auto;
+      flex: 1;
+    }
+
+    /* FAQ */
+    .faq {
+      display: grid;
+      gap: 10px;
+      max-width: 780px;
+    }
+    details {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      padding: 14px 18px;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 15px;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::after {
+      content: "+";
+      font-family: var(--font-mono);
+      color: var(--fg-subtle);
+      font-size: 18px;
+      line-height: 1;
+    }
+    details[open] summary::after { content: "−"; color: var(--accent); }
+    details p {
+      margin: 10px 0 0;
+      font-size: 14.5px;
+      color: var(--fg-muted);
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 0 44px;
+      font-size: 13.5px;
+      color: var(--fg-muted);
+    }
+    .foot {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .foot-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+    .foot-links a:hover { color: var(--fg); }
+
+    /* Responsive */
+    @media (max-width: 900px) {
+      .hero-grid, .grid-3, .grid-2, .code-grid { grid-template-columns: 1fr; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stat:nth-child(2) { border-right: 0; }
+      .stat:nth-child(1), .stat:nth-child(2) { border-bottom: 1px solid var(--border); }
+      .layer { grid-template-columns: 1fr; gap: 6px; }
+    }
+    @media (max-width: 640px) {
+      .nav-links { display: none; }
+      .hero { padding: 48px 0 40px; }
+      section { padding: 48px 0; }
+      .stats { grid-template-columns: 1fr; }
+      .stat { border-right: 0; border-bottom: 1px solid var(--border); }
+      .stat:last-child { border-bottom: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="/" aria-label="Verve home">
+        <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect width="64" height="64" rx="14" fill="#141416"/>
+          <path d="M16 18L32 48L48 18H39.5L32 33.5L24.5 18H16Z" fill="#f97316"/>
+        </svg>
+        <span>verve</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#products">Products</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#start">Quick Start</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+        <a class="icon-btn" href="https://github.com/Quorafind/verve" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <span class="eyebrow">
+              <span class="dot" aria-hidden="true"></span>
+              Pure Rust · MIT / Apache-2.0 · Zero Chromium
+            </span>
+            <h1 id="hero-title">
+              One Rust runtime.<br>
+              <span class="accent">Three products.</span><br>
+              Zero Chromium.
+            </h1>
+            <p class="lead">
+              Verve rebuilds the JavaScript stack natively in Rust — delivering a fast Node.js &amp; TypeScript runtime (<code>verve</code>), a single-binary drop-in Electron 39 replacement (<code>electron</code>), and a standalone multi-tab web browser (<code>verve-browser</code>).
+            </p>
+            <div class="cta-row">
+              <a class="btn btn-primary" href="#start">Quick Start</a>
+              <a class="btn btn-secondary" href="https://github.com/Quorafind/verve" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+              <a class="btn btn-secondary" href="https://github.com/Quorafind/verve/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+            </div>
+          </div>
+
+          <div class="terminal" aria-label="Verve CLI examples">
+            <div class="term-head">
+              <div class="tabs" role="tablist" aria-label="Product command examples">
+                <button class="tab" role="tab" aria-selected="true" aria-controls="panel-verve" id="tab-verve" type="button">verve</button>
+                <button class="tab" role="tab" aria-selected="false" aria-controls="panel-electron" id="tab-electron" type="button">electron</button>
+                <button class="tab" role="tab" aria-selected="false" aria-controls="panel-browser" id="tab-browser" type="button">verve-browser</button>
+              </div>
+              <button class="copy-btn" id="copy-hero" type="button">Copy</button>
+            </div>
+            <pre class="term-body term-panel" id="panel-verve" role="tabpanel" aria-labelledby="tab-verve"><span class="c"># Zero-config TS + zero-trust sandbox</span>
+<span class="p">$ </span>verve run --allow-net server.ts
+
+<span class="c"># Install deps without Node or npm</span>
+<span class="p">$ </span>verve install
+
+<span class="c"># ~30 ms cold start + bytecode cache</span>
+<span class="p">$ </span>verve run -e "console.log(process.versions)"</pre>
+            <pre class="term-body term-panel" id="panel-electron" role="tabpanel" aria-labelledby="tab-electron" hidden><span class="c"># Run any .asar directly (~38 MiB binary)</span>
+<span class="p">$ </span>electron path/to/app.asar
+
+<span class="c"># Or drop in via npm alias</span>
+<span class="p">$ </span>npm i -D electron@npm:@verve/electron
+<span class="p">$ </span>npx electron .</pre>
+            <pre class="term-body term-panel" id="panel-browser" role="tabpanel" aria-labelledby="tab-browser" hidden><span class="c"># Launch pure-Rust GPUI browser</span>
+<span class="p">$ </span>verve-browser https://verve.rs
+
+<span class="c"># Headless check &amp; screenshot</span>
+<span class="p">$ </span>verve-browser --check https://verve.rs \
+    --screenshot page.png</pre>
+          </div>
+        </div>
+
+        <div class="stats" aria-label="Key metrics">
+          <div class="stat">
+            <div class="stat-value">~30 ms</div>
+            <div class="stat-label">Cold start — 3× faster than Node.js</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">31–45 MiB</div>
+            <div class="stat-label">Single binary — 7–8× smaller than Electron</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">14 / 14 ≤ 1.8× V8</div>
+            <div class="stat-label">JIT v2 P60 suite (beats V8 on 5+ tests)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">47,536 / 47,536</div>
+            <div class="stat-label">test262 JIT differential (0 diffs, 0 panics)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="products" aria-labelledby="products-title">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Products</div>
+          <h2 id="products-title">Three products, one Rust codebase</h2>
+          <p class="section-desc">
+            Every Node module, Web API, DOM node, CSS cascade rule, layout box, and Electron binding is written natively in Rust — no V8, no libuv, no OpenSSL, no Skia C++, and no JS polyfills.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-top">
+              <h3><code>verve</code></h3>
+              <span class="pill">CLI &amp; Embeddable</span>
+            </div>
+            <p>A lightweight Node.js 22 &amp; TypeScript runtime designed for fast scripts, services, and embedded Rust isolates.</p>
+            <ul class="feat-list">
+              <li><strong>Node 22 + Web APIs</strong>: CJS/ESM interop, N-API v10 <code>.node</code> addons, native <code>node:sqlite</code>, <code>rustls</code> TLS, WebCrypto, WebAssembly (<code>wasmi</code>).</li>
+              <li><strong>Zero-config TypeScript</strong>: runs <code>.ts/.mts/.cts</code> natively via <code>oxc</code> type stripping with automatic transform fallback.</li>
+              <li><strong>Built-in <code>verve install</code></strong>: resolves <code>package.json</code> with SHA-512 integrity checks and never runs untrusted lifecycle scripts.</li>
+              <li><strong>Zero-trust sandbox</strong>: permissions denied by default with Deno &amp; Node permission flags.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <div class="card-top">
+              <h3><code>electron</code></h3>
+              <span class="pill">@verve/electron</span>
+            </div>
+            <p>A single-binary, zero-Chromium drop-in replacement for Electron 39 desktop applications.</p>
+            <ul class="feat-list">
+              <li><strong>Electron 39.2.0 APIs</strong>: <code>BrowserWindow</code>, <code>ipcMain/ipcRenderer</code>, <code>contextBridge</code>, <code>preload</code>, <code>Menu</code>, <code>Tray</code>, <code>safeStorage</code>, fuses, and <code>.asar</code> integrity.</li>
+              <li><strong>Multi-threaded isolates</strong>: main and renderers run as crash-isolated Rust threads with <strong>0.07 ms</strong> structured-clone IPC.</li>
+              <li><strong>Real-app proven</strong>: Obsidian 1.9.14 ships <strong>5.4× smaller</strong> (65.8 vs 353 MiB), starts <strong>16% faster</strong>, and uses <strong>43% less RAM</strong>.</li>
+              <li><strong>Drop-in tooling</strong>: works with <code>electron-builder</code>, <code>@electron/packager</code>, and <code>electron-forge</code>.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <div class="card-top">
+              <h3><code>verve-browser</code></h3>
+              <span class="pill">Standalone Browser</span>
+            </div>
+            <p>An independent multi-tab web browser built directly on Verve's engine stack with zero Electron or Chromium dependencies.</p>
+            <ul class="feat-list">
+              <li><strong>Pure-Rust web engine</strong>: <code>verve-dom</code> (HTML5 + CSS cascade) → <code>verve-layout</code> (Taffy + CJK shaping) → <strong>GPUI</strong> GPU painting.</li>
+              <li><strong>Modern graphics &amp; media</strong>: <code>wgpu</code>-backed WebGL 1/2 &amp; WebGPU, HTML5 media/MSE, Canvas 2D, and HTTP/2 networking.</li>
+              <li><strong>Hardened per-tab isolation</strong>: zero Node globals, zero filesystem access, clamped JIT memory budgets, and <code>--jitless</code> mode.</li>
+              <li><strong>Headless automation</strong>: built-in <code>--check</code> and <code>--screenshot</code> flags for fast CI verification.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" aria-labelledby="arch-title">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Architecture</div>
+          <h2 id="arch-title">Built from first principles in Rust</h2>
+          <p class="section-desc">
+            Instead of wrapping hundreds of megabytes of C++ browser infrastructure, Verve layers a custom JIT engine, native platform APIs, and a GPU-accelerated UI stack into one compact binary.
+          </p>
+        </div>
+
+        <div class="stack" aria-label="Verve architecture layers">
+          <div class="layer">
+            <div class="layer-name">01 · Language Front</div>
+            <div class="layer-detail">JavaScript (ES2025) &amp; zero-config TypeScript via <code>oxc</code> · CJS / ESM interop · WebAssembly via <code>wasmi</code> · persistent signed bytecode cache</div>
+          </div>
+          <div class="layer">
+            <div class="layer-name">02 · Verve JS Engine</div>
+            <div class="layer-detail">Custom Boa fork with <strong>JIT v2</strong> (<code>T0</code> bytecode → <code>T1</code> template JIT → <code>T2</code> Cranelift SSA optimizing compiler) · <code>boa_heap</code> Immix moving GC · <code>boa_regex</code> R2 JIT</div>
+          </div>
+          <div class="layer">
+            <div class="layer-name">03 · Native Rust Stack</div>
+            <div class="layer-detail"><code>verve</code> (Node 22 + Web APIs, <code>rustls</code>, <code>ring</code>, <code>node:sqlite</code>) · <code>verve-dom</code> (HTML5/CSS) · <code>verve-layout</code> (Taffy + inline/CJK shaping) · <code>verve-gpu</code> (WebGL/WebGPU)</div>
+          </div>
+          <div class="layer">
+            <div class="layer-name">04 · GPUI GPU Shell</div>
+            <div class="layer-detail">Hardware-accelerated native painting (Metal / D3D11 / Vulkan) · single-process multi-threaded crash-isolated isolates · native menus, trays, and OS integration</div>
+          </div>
+        </div>
+
+        <div class="principles">
+          <span class="chip">Zero Chromium</span>
+          <span class="chip">Zero V8 / libuv / OpenSSL / Skia</span>
+          <span class="chip">Zero JS Polyfills</span>
+          <span class="chip">Rust 1.95 · Fat LTO</span>
+          <span class="chip">Embeddable via verve::isolate</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" aria-labelledby="bench-title">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Benchmarks</div>
+          <h2 id="bench-title">Measured against Node.js v22 &amp; Electron 39</h2>
+          <p class="section-desc">
+            All numbers measured on the same machine (Ryzen 9 7950X, Windows 10 x64, Rust 1.95 fat-LTO release builds) against Node.js v22.21.1 and Electron 39.8.10.
+          </p>
+        </div>
+
+        <div class="grid-2">
+          <div class="table-card">
+            <div class="table-head">
+              <h3><code>verve</code> JIT v2 vs Node.js v22 (V8)</h3>
+              <span>lower is faster</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Benchmark</th>
+                    <th class="num">Verve</th>
+                    <th class="num">Node v22</th>
+                    <th class="num">Ratio</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Cold start (<code>-e 0</code>)</td>
+                    <td class="num">33.9 ms</td>
+                    <td class="num">105.1 ms</td>
+                    <td class="num win">3.1× faster</td>
+                  </tr>
+                  <tr>
+                    <td><code>oo</code> (1M method calls)</td>
+                    <td class="num">0.9 ms</td>
+                    <td class="num">2.0 ms</td>
+                    <td class="num win">0.45×</td>
+                  </tr>
+                  <tr>
+                    <td><code>sort</code> (1M numbers)</td>
+                    <td class="num">79.4 ms</td>
+                    <td class="num">165.4 ms</td>
+                    <td class="num win">0.48×</td>
+                  </tr>
+                  <tr>
+                    <td><code>closure</code> (1M map/filter/reduce)</td>
+                    <td class="num">14.2 ms</td>
+                    <td class="num">17.3 ms</td>
+                    <td class="num win">0.82×</td>
+                  </tr>
+                  <tr>
+                    <td>Classic <code>splay</code></td>
+                    <td class="num">9.9 ms</td>
+                    <td class="num">11.8 ms</td>
+                    <td class="num win">0.84×</td>
+                  </tr>
+                  <tr>
+                    <td><code>json</code> (5.4 MB parse/stringify)</td>
+                    <td class="num">107.3 ms</td>
+                    <td class="num">120.6 ms</td>
+                    <td class="num win">0.89×</td>
+                  </tr>
+                  <tr>
+                    <td><code>structuredClone</code> (1 KB ×2k)</td>
+                    <td class="num">7.3 ms</td>
+                    <td class="num">18.0 ms</td>
+                    <td class="num win">2.5× faster</td>
+                  </tr>
+                  <tr>
+                    <td><code>vdom</code> (2k-node diff ×5)</td>
+                    <td class="num">4.5 ms</td>
+                    <td class="num">2.5 ms</td>
+                    <td class="num">1.80×</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <div class="table-head">
+              <h3>Desktop &amp; Browser Footprint / Speed</h3>
+              <span>real-world apps</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Metric</th>
+                    <th class="num">Verve</th>
+                    <th class="num">Electron 39</th>
+                    <th class="num">Delta</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Runtime binary footprint</td>
+                    <td class="num">38.4 MiB</td>
+                    <td class="num">325.6 MiB</td>
+                    <td class="num win">8.5× smaller</td>
+                  </tr>
+                  <tr>
+                    <td>Obsidian 1.9.14 total size</td>
+                    <td class="num">65.8 MiB</td>
+                    <td class="num">353.1 MiB</td>
+                    <td class="num win">−81.4%</td>
+                  </tr>
+                  <tr>
+                    <td>Obsidian startup (median)</td>
+                    <td class="num">561 ms</td>
+                    <td class="num">668 ms</td>
+                    <td class="num win">16% faster</td>
+                  </tr>
+                  <tr>
+                    <td>Obsidian idle RAM</td>
+                    <td class="num">249.6 MiB</td>
+                    <td class="num">436.9 MiB</td>
+                    <td class="num win">−43% RAM</td>
+                  </tr>
+                  <tr>
+                    <td>Minimal <code>.asar</code> launch</td>
+                    <td class="num">95 ms</td>
+                    <td class="num">446 ms</td>
+                    <td class="num win">4.7× faster</td>
+                  </tr>
+                  <tr>
+                    <td><code>ipcRenderer.invoke</code> p50</td>
+                    <td class="num">0.070 ms</td>
+                    <td class="num">~0.10 ms</td>
+                    <td class="num win">in-process</td>
+                  </tr>
+                  <tr>
+                    <td>2,000-row list scroll</td>
+                    <td class="num">60 fps</td>
+                    <td class="num">60 fps</td>
+                    <td class="num win">0 dropped</td>
+                  </tr>
+                  <tr id="browser-bench-row">
+                    <td>Browser 2k-row subtree edit</td>
+                    <td class="num">0.42 ms</td>
+                    <td class="num">4.49 ms full</td>
+                    <td class="num win">10.8× faster</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <p class="bench-note">
+          Full methodology, scaling probes, and commit-by-commit logs are published in <a href="https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md" target="_blank" rel="noopener noreferrer">docs/electron/perf-js.md</a>. Native JIT v2 currently targets <code>x86_64</code> and falls back cleanly to T0 on <code>aarch64</code>.
+        </p>
+      </div>
+    </section>
+
+    <section id="start" aria-labelledby="start-title">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Quick Start</div>
+          <h2 id="start-title">Try Verve in seconds</h2>
+          <p class="section-desc">
+            Grab prebuilt single-file binaries from GitHub Releases, drop <code>@verve/electron</code> into an existing project, or compile from source with Rust 1.95.
+          </p>
+        </div>
+
+        <div class="code-grid">
+          <div class="code-card">
+            <div class="code-card-head">
+              <span>1. Run JS / TS with verve</span>
+              <button class="copy-btn" data-copy="verve run --allow-read=. app.ts&#10;verve run --allow-net server.mjs&#10;verve install" type="button">Copy</button>
+            </div>
+            <pre><code>verve run --allow-read=. app.ts
+verve run --allow-net server.mjs
+verve install</code></pre>
+          </div>
+
+          <div class="code-card">
+            <div class="code-card-head">
+              <span>2. Drop-in Electron 39</span>
+              <button class="copy-btn" data-copy="npm i -D electron@npm:@verve/electron&#10;npx electron .&#10;# or: ./electron app.asar" type="button">Copy</button>
+            </div>
+            <pre><code>npm i -D electron@npm:@verve/electron
+npx electron .
+# or: ./electron app.asar</code></pre>
+          </div>
+
+          <div class="code-card">
+            <div class="code-card-head">
+              <span>3. Build from source (Rust 1.95)</span>
+              <button class="copy-btn" data-copy="cargo build --release --bin verve --features jit&#10;cargo build --release -p verve-gpui --bin electron --features jit&#10;cargo build --release -p verve-browser --features jit" type="button">Copy</button>
+            </div>
+            <pre><code>cargo build --release --bin verve --features jit
+cargo build --release -p verve-gpui --bin electron --features jit
+cargo build --release -p verve-browser --features jit</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" aria-labelledby="faq-title">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">FAQ</div>
+          <h2 id="faq-title">Common questions</h2>
+        </div>
+
+        <div class="faq">
+          <details open>
+            <summary>Does Verve bundle Chromium or V8?</summary>
+            <p>No. Verve has zero Chromium, zero V8, zero libuv, zero OpenSSL, and zero Skia C++. JavaScript executes on Verve's own Rust JIT v2 engine with an Immix moving GC, and desktop/browser surfaces render through <code>verve-dom</code>, <code>verve-layout</code>, <code>verve-gpu</code>, and GPUI.</p>
+          </details>
+          <details>
+            <summary>How compatible is Verve with Node.js and TypeScript?</summary>
+            <p><code>verve</code> implements Node 22 and Web APIs natively in Rust (including <code>fs</code>, <code>http/https</code>, <code>tls</code>, <code>crypto</code>, <code>stream</code>, <code>worker_threads</code>, <code>node:sqlite</code>, N-API v10 <code>.node</code> addons, <code>fetch</code>, <code>WebSocket</code>, and <code>WebAssembly</code>) and runs <code>.ts/.mts/.cts</code> files directly via <code>oxc</code> with zero configuration.</p>
+          </details>
+          <details>
+            <summary>How do I test Verve on an existing Electron app?</summary>
+            <p>Either pass any existing <code>.asar</code> directly to <code>./electron path/to/app.asar</code>, or swap Electron via <code>npm i -D electron@npm:@verve/electron</code>. Prebuilt showcase packs and automated runners are included in <a href="https://github.com/Quorafind/verve/tree/main/examples/showcase" target="_blank" rel="noopener noreferrer">examples/showcase</a>.</p>
+          </details>
+          <details>
+            <summary>Can I embed Verve inside a Rust application?</summary>
+            <p>Yes. <code>verve::Runtime</code> and <code>verve::isolate</code> run JavaScript/TypeScript on dedicated threads with independent heaps, panic containment, permission controls, and <code>Isolate::interrupt</code> cancellation.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container foot">
+      <div>
+        <strong>Verve</strong> · Pure-Rust JS/TS Runtime, Electron Replacement &amp; Browser · MIT OR Apache-2.0
+      </div>
+      <div class="foot-links">
+        <a href="https://github.com/Quorafind/verve" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/Quorafind/verve/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/Quorafind/verve/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+        <a href="https://github.com/Quorafind/verve/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer">中文文档</a>
+        <a href="https://github.com/Quorafind/verve/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var saved = null;
+      try { saved = localStorage.getItem("verve-theme"); } catch (_) {}
+      if (saved === "dark" || saved === "light") root.setAttribute("data-theme", saved);
+
+      var toggle = document.getElementById("theme-toggle");
+      if (toggle) {
+        toggle.addEventListener("click", function () {
+          var isDark = root.getAttribute("data-theme") === "dark" ||
+            (!root.getAttribute("data-theme") && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var next = isDark ? "light" : "dark";
+          root.setAttribute("data-theme", next);
+          try { localStorage.setItem("verve-theme", next); } catch (_) {}
+        });
+      }
+
+      var tabs = document.querySelectorAll(".tab");
+      var panels = document.querySelectorAll(".term-panel");
+      tabs.forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          tabs.forEach(function (t) { t.setAttribute("aria-selected", "false"); });
+          tab.setAttribute("aria-selected", "true");
+          var targetId = tab.getAttribute("aria-controls");
+          panels.forEach(function (p) { p.hidden = p.id !== targetId; });
+        });
+      });
+
+      function copyText(btn, text) {
+        if (!navigator.clipboard) return;
+        navigator.clipboard.writeText(text).then(function () {
+          var prev = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = prev; }, 1400);
+        }).catch(function () {});
+      }
+
+      var copyHero = document.getElementById("copy-hero");
+      if (copyHero) {
+        copyHero.addEventListener("click", function () {
+          var active = document.querySelector(".term-panel:not([hidden])");
+          if (!active) return;
+          var lines = active.textContent.split("\n")
+            .filter(function (l) { return l.trim().indexOf("$") === 0; })
+            .map(function (l) { return l.replace(/^\s*\$\s*/, ""); })
+            .join("\n");
+          copyText(copyHero, lines);
+        });
+      }
+
+      document.querySelectorAll("[data-copy]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          copyText(btn, btn.getAttribute("data-copy") || "");
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

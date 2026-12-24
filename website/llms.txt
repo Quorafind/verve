@@ -1,0 +1,25 @@
+# Verve
+
+> One Rust runtime. Three products. Zero Chromium. Zero V8. Zero JS polyfills.
+
+Verve (https://verve.rs, https://github.com/Quorafind/verve) is an open-source (MIT OR Apache-2.0) JavaScript and TypeScript runtime stack written natively in Rust (1.95).
+
+## Products
+
+- `verve`: Standalone Node.js 22 & TypeScript CLI and embeddable Rust isolate runtime (`verve::Runtime`, `verve::isolate`). Features zero-config TypeScript via `oxc`, built-in `verve install` (never runs untrusted lifecycle scripts), default zero-trust permission sandbox, N-API v10 `.node` addons, native `node:sqlite`, `rustls` TLS, WebCrypto, WebAssembly (`wasmi`), and persistent bytecode code cache. Cold start ~30 ms (3x faster than Node.js), single ~31 MiB binary.
+- `electron` (`@verve/electron`): Single-binary (~38-45 MiB) zero-Chromium drop-in replacement for Electron 39.2.0. Runs main and renderer isolates as crash-isolated Rust threads with ~0.07 ms IPC. Proven on Obsidian 1.9.14: 5.4x smaller footprint (65.8 MiB vs 353 MiB), 16% faster startup, 43% less idle RAM, 60 fps scrolling.
+- `verve-browser`: Standalone multi-tab pure-Rust web browser with zero Electron or Chromium dependencies, built on `verve-dom`, `verve-layout` (Taffy + CJK shaping, 0.42 ms O(subtree) incremental updates / 10.8x faster than full relayout), `verve-gpu` (wgpu WebGL 1/2 & WebGPU), HTML5 media/MSE, and GPUI GPU rendering, with per-tab sandboxing and headless `--check` / `--screenshot` modes.
+
+## Engine & Benchmarks
+
+- Engine: Heavily customized Boa fork featuring JIT v2 (T0 bytecode interpreter, T1 template JIT, T2 Cranelift SSA optimizing compiler), `boa_heap` Immix generational moving GC, and `boa_regex` R2 JIT.
+- Correctness: 47,536 / 47,536 test262 JIT differential checks (`t0` vs `t2-eager`) with 0 differences and 0 panics.
+- Throughput vs Node.js v22 (V8): 14/14 P60 throughput benchmarks within 0.45x-1.80x of V8 (`oo` 0.45x, `sort` 0.48x, `closure` 0.82x, `json` 0.89x, `fib` 0.90x, Classic `splay` 0.84x).
+
+## Links
+
+- Website: https://verve.rs/
+- Source: https://github.com/Quorafind/verve
+- Releases: https://github.com/Quorafind/verve/releases
+- Documentation: https://github.com/Quorafind/verve/blob/main/docs/README.md
+- Benchmarks: https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md
