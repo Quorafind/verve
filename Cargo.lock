@@ -8290,7 +8290,7 @@ dependencies = [
 
 [[package]]
 name = "verve-browser"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-channel",
  "cookie",

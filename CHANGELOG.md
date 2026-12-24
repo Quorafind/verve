@@ -4,6 +4,19 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [browser v0.1.3] — 2026-12-24
+
+CSS standards compliance leap to **80.3%** across 17 core W3C WPT suites with zero performance regression.
+
+### CSS Standards & W3C WPT Compliance (`verve-dom`, `verve-layout`)
+- **W3C WPT milestone (67.6% → 80.3%, +12,107 subtests)**: Across the 17 core CSS specs (3,804 testharness files), passing subtests increased from **60,038/88,783 (67.6%) → 72,145/89,849 (80.3%)** with **1,930 all-pass files (+216)** and zero negative group deltas (`css-fonts` **+2,480**, `css-grid` **+2,061**, `css-transforms` **+1,533**, `css-sizing` **+1,250**, `css-values` **+1,126**, `css-text` **+945**, `css-flexbox` **+902**, `css-transitions` **+877**, `css-box` **+386**, `css-position` **+263**, `css-animations` **+219**, `cssom` **+37**, `css-color` **+16**, `css-variables` **+10**).
+- **CSS Transitions & Web Animations**: Fixed transition trigger, reversal, interruption, and `CSSTransition.finish()` + `play()` rewind semantics; implemented Web Animations `composite: add | accumulate`, W3C CSS Transforms 1 §16 same-family interpolation with 4×4 3D matrix decomposition & quaternion SLERP, and synchronous Web Animations overlay updates (`sync_overlay`) for layout-resolved properties.
+- **CSS Values 4/5 & CSSOM Shorthands**: Added scientific notation & math-function validation, specified-value math simplification, embedded `calc()` folding, and CSS Values 5 `<position>` mappings across all 6 writing modes; implemented full CSSOM shorthand expansion & reverse serialization (including `font` 12-reset-subproperty prevention), batched single-`MutationRecord` inline `style` mutations, and `var()` shorthand re-expansion.
+- **Orthogonal Vertical Writing Modes, Replaced Sizing & `contain-intrinsic-size`**: Added vertical writing-mode `Ifc` axis swapping (`orthogonal-positioned-grid-descendants` **1,600/1,600**), vertical × RTL Flexbox physical-axis mapping (`position-absolute-013` **432/432**), `<canvas>` natural dimensions & `aspect-ratio` (including `border-box`) constraint transfer (`replaced-element-043` **180/180**), strict `<svg>` absolute-length natural size parsing (`svg-intrinsic-size-012` **120/120**), and `contain: size | inline-size`, `content-visibility: hidden`, & `contain-intrinsic-size` (with `auto` Last Remembered Size).
+- **Performance**: O(1) first-byte `is_plain_inherited` and CSSOM shorthand dispatch plus zero-growth `BoxProps`/`Ifc` bit flags improved cascade benchmarks by **15.6–15.8%** (`bench_c1_revert_2000_rows` 13.53 → 11.42 ms; `bench_c1_sibling_cards` 24.76 → 20.85 ms) with zero regression on DOM bindings and layout benchmarks.
+
+---
+
 ## [browser v0.1.2] — 2026-12-24
 
 Milestone CSS standards compliance, browser architecture, and JIT v2 throughput release.

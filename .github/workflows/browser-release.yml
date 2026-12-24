@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.1.2)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.1.3)"
         required: true
-        default: "0.1.2"
+        default: "0.1.3"
 
 permissions:
   contents: read
@@ -172,10 +172,12 @@ jobs:
           Standalone pure-Rust multi-tab web browser built directly on \`verve\` (JIT v2), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, \`verve-gpu\` (WebGL 1/2 & WebGPU), and GPUI — zero Chromium, zero Electron dependencies.
 
           ### Highlights
-          - **Modern CSS & W3C WPT compatibility milestone (60,038/88,783 subtests = 67.6% across 17 core CSS specs; 92.3% CSSOM, 97.7% CSS Color, 87.7% Selectors; +68 pixel-accurate reftests)**: per-line float wrapping & \`shape-outside\`, CSS 2.1 \`border-collapse: collapse\` / \`table-caption\` wrapper / \`table-layout: fixed\`, Grid \`abspos\` descendants / \`repeat()\` named lines / \`calc()\` tracks, CSSOM post-layout resolved values & \`all\` shorthand, \`@scope\` & \`@container style(--*)\`, \`stretch\` / \`fit-content()\` / \`margin-trim\` / extended \`calc()\` math, \`column-span: all\` / \`column-rule\`, unprefixed \`line-clamp\` / \`text-wrap: balance|pretty\`, \`border-image\` repeat & wavy decorations, and Web Animations \`KeyframeEffect\` + overshooting easing extrapolation
-          - **Browser performance pillars & Phase 2**: HTML string interning, cousin style sharing, O(subtree) incremental layout, lazy \`NodeList\`, parallel image decoding, GPU fast paths, and shared HTTP/2 network service (\`verve-net\`) with speculative HTML Preload Scanner
-          - **JS Engine & JIT v2 Rounds 4–7**: OSR, polymorphic SFI inlining, Immix young pool, fast \`for..of\` trampoline, inline \`String.slice\` / \`indexOf\` / \`includes\`, TLAB array growth, and \`FastAsciiUrl\` / fast \`EventEmitter\` / \`Buffer.length\`
-          - Zero-trust per-tab isolate sandbox (zero Node globals, zero filesystem access, clamped per-tab JIT memory budgets, \`--jitless\` switch), HTML5 media/MSE, WebGL 1/2 & WebGPU, and built-in headless verification / screenshot mode (\`verve-browser --check <url> --screenshot out.png\`)
+          - **W3C CSS WPT coverage milestone — 80.3% across 17 core CSS specs (72,145/89,849 subtests, +12,107 vs v0.1.2; 1,930 all-pass files +216; zero regressions)**:
+            - **CSS Transitions & Web Animations**: transition trigger/cancel/reverse/event rules, \`CSSTransition.finish()\` + \`play()\` rewind, \`composite: add | accumulate\`, W3C CSS Transforms 1 §16 same-family interpolation, 4×4 3D matrix decomposition + quaternion SLERP, and synchronous Web Animations overlay sync (\`sync_overlay\`) for layout-resolved properties
+            - **CSS Values 4/5 & CSSOM Shorthands**: scientific notation & math-function validation, specified-value simplification, embedded \`calc()\` folding, CSS Values 5 \`<position>\` six writing-mode mappings, full CSSOM shorthand expansion & reverse serialization (including \`font\` 12-reset-subproperty serialization prevention), single-\`MutationRecord\` batched inline \`style\` updates, and \`var()\` shorthand re-expansion
+            - **Vertical Orthogonal Writing Modes & Replaced Sizing**: vertical writing-mode \`Ifc\` axis swap (\`orthogonal-positioned-grid-descendants\` 1,600/1,600), vertical × RTL Flexbox physical-axis mapping (\`position-absolute-013\` 432/432), \`<canvas>\` natural sizing & \`aspect-ratio\` (including \`border-box\`) constraint transfer (\`replaced-element-043\` 180/180), strict \`<svg>\` absolute-length natural sizing (\`svg-intrinsic-size-012\` 120/120), and \`contain: size | inline-size\`, \`content-visibility: hidden\`, & \`contain-intrinsic-size\` (including \`auto\` Last Remembered Size)
+          - **Zero performance regression**: O(1) first-byte \`is_plain_inherited\` & CSSOM shorthand dispatch and zero-growth \`BoxProps\`/\`Ifc\` bit-packing improved cascade benchmarks by **15.6–15.8%** (\`bench_c1_revert_2000_rows\` 13.53 → 11.42 ms, \`bench_c1_sibling_cards\` 24.76 → 20.85 ms) with \`el.style\` / \`classList\` / \`getElementById\` / \`querySelector\` held flat
+          - **Pure-Rust browser stack**: JIT v2 + Immix GC, shared HTTP/2 network service (\`verve-net\`) with speculative HTML Preload Scanner, O(subtree) incremental layout, parallel image decoding, GPU fast paths, zero-trust per-tab isolate sandbox, HTML5 media/MSE, WebGL 1/2 & WebGPU, and headless verification / screenshot mode (\`verve-browser --check <url> --screenshot out.png\`)
 
           ### Included Assets
           - Six-platform \`verve-browser\` archives (\`verve-browser-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
