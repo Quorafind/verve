@@ -344,6 +344,10 @@ pub(crate) fn scale_filters(filters: &mut [FilterOp], k: f32) {
                 offset[1] *= k;
                 *blur *= k;
             }
+            FilterOp::SvgFilter { margin, scale, .. } => {
+                *margin *= k;
+                *scale *= k;
+            }
             _ => {}
         }
     }
@@ -370,6 +374,9 @@ fn scale_clip_shape(shape: &ClipPathShape, k: f32) -> ClipPathShape {
             even_odd: *even_odd,
             d: d.clone(),
         },
+        ClipPathShape::SvgClip { svg } => ClipPathShape::SvgClip {
+            svg: Arc::clone(svg),
+        },
     }
 }
 
@@ -379,6 +386,9 @@ fn rasterize_clip_shape(
     (x, y, width, height): (i32, i32, u32, u32),
     scale: f32,
 ) -> Option<Vec<f32>> {
+    if let ClipPathShape::SvgClip { svg } = shape {
+        return verve_layout::rasterize_svg_alpha(svg.as_bytes(), width, height);
+    }
     let mut pixmap = Pixmap::new(width, height)?;
     let (path, rule) = match shape {
         ClipPathShape::Polygon { even_odd, points } => {
@@ -421,6 +431,7 @@ fn rasterize_clip_shape(
                 FillRule::Winding
             },
         ),
+        ClipPathShape::SvgClip { .. } => return None,
     };
     let mut paint = Paint {
         anti_alias: true,

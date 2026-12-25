@@ -46,6 +46,7 @@ fn a_frame_moves_its_hitboxes_by_the_offset_and_cuts_them_to_the_clip() {
                 content: [300., 100.],
                 back: [false; 2],
                 scrollbar: true,
+                scrollbar_style: None,
             },
         ]
         .into(),
@@ -74,6 +75,7 @@ fn the_wheel_scrolls_the_nearest_container_that_can_move_and_chains_outwards() {
         content,
         back: [false; 2],
         scrollbar: true,
+        scrollbar_style: None,
     };
     let area = |node: NodeId, size: f32| PaintItem::Hitbox {
         node,

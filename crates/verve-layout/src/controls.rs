@@ -161,6 +161,8 @@ pub struct ControlLook {
     /// The caret's colour: `caret-color` if set, else the text colour.
     pub caret: Rgba,
     pub disabled: bool,
+    /// Whether the control's resolved `color-scheme` is dark.
+    pub dark: bool,
 }
 
 /// The sorts of element this module knows.
@@ -279,6 +281,15 @@ pub(crate) fn shown_text(
         if let Some(value) = node_style.and_then(|s| s.get(property)) {
             base.insert((*property).into(), value.clone());
         }
+    }
+    if crate::paint_style::is_dark_color_scheme(snapshot, node)
+        && !is_plain(snapshot, node)
+        && matches!(
+            base.get("color").map(String::as_str),
+            Some("rgb(0, 0, 0)" | "#000")
+        )
+    {
+        base.insert("color".into(), "rgb(255, 255, 255)".into());
     }
     base.insert("white-space".into(), white_space(snapshot, node));
     let plain = Arc::new(base.clone());
@@ -878,23 +889,16 @@ fn edge(snapshot: &Snapshot, node: NodeId, property: &str) -> f32 {
         .unwrap_or(0.)
 }
 
-/// How a control looks: its `accent-color` and whether it is disabled.
+/// How a control looks: its `accent-color`, ink, caret, disabled state, and `color-scheme`.
 pub(crate) fn look(snapshot: &Snapshot, node: NodeId) -> ControlLook {
-    let ink = snapshot
-        .style(node, "color")
-        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
-        .unwrap_or([0., 0., 0., 1.]);
+    let (accent, color, caret, dark) =
+        crate::paint_style::control_look_colors(snapshot, node, is_plain(snapshot, node), ACCENT);
     ControlLook {
-        accent: snapshot
-            .style(node, "accent-color")
-            .and_then(|text| color_with(text, [0., 0., 0., 1.]))
-            .unwrap_or(ACCENT),
-        color: ink,
-        caret: snapshot
-            .style(node, "caret-color")
-            .and_then(|text| color_with(text, ink))
-            .unwrap_or(ink),
+        accent,
+        color,
+        caret,
         disabled: snapshot.dom.is_disabled(node),
+        dark,
     }
 }
 

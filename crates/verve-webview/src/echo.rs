@@ -357,6 +357,7 @@ mod tests {
             color: [0., 0., 0., 1.],
             caret: [0., 0., 0., 1.],
             disabled: false,
+            dark: false,
         };
         let field = |caret| {
             PaintItem::Control(Box::new(verve_layout::ControlItem {

@@ -255,8 +255,223 @@ pub(super) fn mentions_cascade_unit(text: &str) -> bool {
 pub(super) fn is_color_property(property: &str) -> bool {
     !property.starts_with("--")
         && (property == "color"
-            || property.ends_with("-color")
+            || (property.ends_with("-color") && property != "scrollbar-color")
             || matches!(property, "fill" | "stroke"))
+}
+
+/// Whether `property` carries CSS `<image>` values that may contain `light-dark(<image>, <image>)`.
+fn is_image_property(property: &str) -> bool {
+    matches!(
+        property,
+        "background-image"
+            | "mask-image"
+            | "border-image-source"
+            | "list-style-image"
+            | "content"
+            | "cursor"
+            | "shape-outside"
+    )
+}
+
+/// ASCII case-insensitive check for `light-dark(` in a CSS value.
+fn has_light_dark(value: &str) -> bool {
+    value.contains('(') && value.to_ascii_lowercase().contains("light-dark(")
+}
+
+/// Resolves every `light-dark(<light>, <dark>)` occurrence inside an image-bearing property value
+/// (including nested gradients, `url(...)`, or nested `light-dark()` calls) to its active branch.
+fn resolve_light_dark_images(text: &str, dark: bool) -> Option<String> {
+    if !has_light_dark(text) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        let at_word_start = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'-'
+                && bytes[i - 1] != b'_');
+        if at_word_start
+            && bytes.len().saturating_sub(i) >= 11
+            && bytes[i..i + 11].eq_ignore_ascii_case(b"light-dark(")
+        {
+            let open = i + 10;
+            if let Some(close) = find_matching_paren(bytes, open) {
+                let inner = &text[open + 1..close];
+                if let Some((light_branch, dark_branch)) = split_two_top_level_commas(inner) {
+                    let chosen = if dark { dark_branch } else { light_branch }.trim();
+                    let resolved = resolve_light_dark_images(chosen, dark);
+                    out.push_str(resolved.as_deref().unwrap_or(chosen));
+                    changed = true;
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+/// Finds the matching `)` for `bytes[open] == b'('`, respecting nested parentheses and quotes.
+fn find_matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits `inner` at a single top-level comma into two non-empty branches.
+fn split_two_top_level_commas(inner: &str) -> Option<(&str, &str)> {
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut comma = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                if comma.is_some() {
+                    return None;
+                }
+                comma = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let at = comma?;
+    let first = inner[..at].trim();
+    let second = inner[at + 1..].trim();
+    (!first.is_empty() && !second.is_empty()).then_some((first, second))
+}
+
+/// Splits a CSS value by top-level whitespace, keeping parenthesized functions and quotes intact.
+fn split_top_level_words(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut depth = 0i32;
+        while i < bytes.len() {
+            match bytes[i] {
+                q @ (b'"' | b'\'') => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' => depth += 1,
+                b')' => depth = (depth - 1).max(0),
+                b if b.is_ascii_whitespace() && depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        out.push(&text[start..i]);
+    }
+    out
+}
+
+/// Normalizes a two-color `scrollbar-color: <thumb> <track>` value.
+fn normalize_scrollbar_color(value: &str, current: Option<&str>, dark: bool) -> Option<String> {
+    if value.trim().eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let parts = split_top_level_words(value);
+    if parts.len() != 2 {
+        return None;
+    }
+    let resolve = |part: &str| {
+        if let Some(cur) = current
+            && part.to_ascii_lowercase().contains("currentcolor")
+        {
+            color_text_with_current(part, cur, dark).or_else(|| {
+                part.eq_ignore_ascii_case("currentcolor")
+                    .then(|| cur.to_owned())
+            })
+        } else {
+            color_text_with_scheme(part, dark)
+        }
+    };
+    let thumb = resolve(parts[0])?;
+    let track = resolve(parts[1])?;
+    Some(format!("{thumb} {track}"))
 }
 
 /// Whether `light-dark()` resolves to its dark branch on an element with `style`.
@@ -312,8 +527,30 @@ pub(super) fn normalize_colors(
             }
             return;
         }
+        if property == "scrollbar-color" {
+            if has_light_dark(value) {
+                *used_color_scheme = true;
+            }
+            if value.to_ascii_lowercase().contains("currentcolor") {
+                with_current.push(property.clone());
+                return;
+            }
+            if let Some(resolved) = normalize_scrollbar_color(value, None, dark) {
+                *value = resolved;
+            }
+            return;
+        }
+        if is_image_property(property) {
+            if has_light_dark(value) {
+                *used_color_scheme = true;
+                if let Some(resolved) = resolve_light_dark_images(value, dark) {
+                    *value = resolved;
+                }
+            }
+            return;
+        }
         if is_color_property(property) {
-            if value.contains('(') && value.to_ascii_lowercase().contains("light-dark(") {
+            if has_light_dark(value) {
                 *used_color_scheme = true;
             }
             if property != "color"
@@ -361,6 +598,14 @@ fn resolve_functional_currentcolor(style: &mut Style, with_current: &[String], d
         .cloned()
         .unwrap_or_else(|| "rgb(0, 0, 0)".to_owned());
     for name in with_current {
+        if name == "scrollbar-color" {
+            if let Some(value) = style.get_mut(name)
+                && let Some(text) = normalize_scrollbar_color(value, Some(&current), dark)
+            {
+                *value = text;
+            }
+            continue;
+        }
         if let Some(value) = style.get_mut(name)
             && let Some(text) = color_text_with_current(value, &current, dark)
         {
@@ -1068,4 +1313,96 @@ fn fold_embedded_math(text: &str, metrics: Metrics, env: &Environment) -> Option
         i += ch.len_utf8();
     }
     changed.then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::sheet::takes;
+
+    #[test]
+    fn scrollbar_color_grammar_accepts_auto_and_pair() {
+        assert!(takes("scrollbar-color", "auto"));
+        assert!(takes("scrollbar-color", "red blue"));
+        assert!(takes("scrollbar-color", "#888 #222"));
+        assert!(takes(
+            "scrollbar-color",
+            "rgb(10, 20, 30) rgba(0, 0, 0, 0.2)"
+        ));
+        assert!(!takes("scrollbar-color", "red"));
+        assert!(!takes("scrollbar-color", "red green blue"));
+    }
+
+    #[test]
+    fn scrollbar_color_normalizes_colors_and_light_dark() {
+        let mut style = Style::new();
+        style.insert("color-scheme".into(), "dark".into());
+        style.insert("color".into(), "rgb(10, 20, 30)".into());
+        style.insert(
+            "scrollbar-color".into(),
+            "light-dark(#444, #aaa) currentcolor".into(),
+        );
+        let inherited = Style::new();
+        let mut memo = Memo::default();
+        let mut used_scheme = false;
+        normalize_colors(&mut style, &inherited, false, &mut memo, &mut used_scheme);
+        assert!(used_scheme);
+        assert_eq!(
+            style.get("scrollbar-color").map(String::as_str),
+            Some("rgb(170, 170, 170) rgb(10, 20, 30)")
+        );
+    }
+
+    #[test]
+    fn light_dark_image_resolves_for_light_and_dark_schemes() {
+        assert!(takes(
+            "background-image",
+            "light-dark(url(light.png), url(dark.png))"
+        ));
+        assert!(takes(
+            "background-image",
+            "light-dark(linear-gradient(white, gray), linear-gradient(black, navy))"
+        ));
+        assert!(takes(
+            "mask-image",
+            "light-dark(url(a.svg), linear-gradient(black, transparent))"
+        ));
+
+        let expr = "light-dark(linear-gradient(to right, #fff, #eee), linear-gradient(to right, #111, #222))";
+        let mut light = Style::new();
+        light.insert("color-scheme".into(), "light".into());
+        light.insert("background-image".into(), expr.into());
+        let mut dark = Style::new();
+        dark.insert("color-scheme".into(), "dark".into());
+        dark.insert("background-image".into(), expr.into());
+        let inherited = Style::new();
+        let mut memo = Memo::default();
+        let mut used = false;
+        normalize_colors(&mut light, &inherited, false, &mut memo, &mut used);
+        assert!(used);
+        assert_eq!(
+            light.get("background-image").map(String::as_str),
+            Some("linear-gradient(to right, #fff, #eee)")
+        );
+        used = false;
+        normalize_colors(&mut dark, &inherited, false, &mut memo, &mut used);
+        assert!(used);
+        assert_eq!(
+            dark.get("background-image").map(String::as_str),
+            Some("linear-gradient(to right, #111, #222)")
+        );
+
+        // `light dark` follows environment `env_dark`.
+        let mut auto = Style::new();
+        auto.insert("color-scheme".into(), "light dark".into());
+        auto.insert(
+            "background-image".into(),
+            "light-dark(url(\"light,1.png\"), url(\"dark,2.png\"))".into(),
+        );
+        normalize_colors(&mut auto, &inherited, true, &mut memo, &mut used);
+        assert_eq!(
+            auto.get("background-image").map(String::as_str),
+            Some("url(\"dark,2.png\")")
+        );
+    }
 }

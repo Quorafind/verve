@@ -4,6 +4,8 @@
 //! - CSS `mix-blend-mode` compositing modes
 //! - CSS `border-image` 9-slice border specifications
 
+use std::sync::Arc;
+
 use verve_dom::css::{Style, color_with, length_calc, parse_angle_rad};
 use verve_dom::{Rect, Snapshot};
 
@@ -36,6 +38,11 @@ pub enum ClipPathShape {
     Path {
         even_odd: bool,
         d: String,
+    },
+    /// Same-document SVG `<clipPath id="...">` synthesized as a standalone SVG document clipping
+    /// a white rect of the box's size, rasterized via `resvg` into alpha coverage.
+    SvgClip {
+        svg: Arc<str>,
     },
 }
 
@@ -77,9 +84,27 @@ pub(crate) enum ClipShapeSpec {
         even_odd: bool,
         d: String,
     },
+    /// Same-document SVG `<clipPath id="...">` resolved against the box's border-box dimensions.
+    SvgClip {
+        id: String,
+        defs: String,
+    },
 }
 
 impl ClipShapeSpec {
+    pub(crate) fn parse_with_snapshot(
+        snapshot: &Snapshot,
+        text: &str,
+        units: &Units,
+    ) -> Option<Self> {
+        if let Some(id) = crate::svg::extract_fragment_id(text, &snapshot.base_url)
+            && let Some(defs) = crate::svg::write_clip_path_defs(snapshot, &id)
+        {
+            return Some(Self::SvgClip { id, defs });
+        }
+        Self::parse(text, units)
+    }
+
     pub(crate) fn parse(text: &str, units: &Units) -> Option<Self> {
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -145,6 +170,22 @@ impl ClipShapeSpec {
                 even_odd: *even_odd,
                 d: d.clone(),
             },
+            ClipShapeSpec::SvgClip { id, defs } => {
+                let w = w.max(1.);
+                let h = h.max(1.);
+                let svg = format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" \
+                     xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
+                     width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\
+                     {defs}\
+                     <rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"#fff\" \
+                      clip-path=\"url(#{id})\"/>\
+                     </svg>"
+                );
+                ClipPathShape::SvgClip {
+                    svg: Arc::from(svg),
+                }
+            }
         }
     }
 }
@@ -264,6 +305,13 @@ pub enum FilterOp {
         blur: f32,
         color: Rgba,
     },
+    /// Same-document SVG `<filter id="...">` reference (`filter: url(#id)`).
+    SvgFilter {
+        id: Arc<str>,
+        defs: Arc<str>,
+        margin: f32,
+        scale: f32,
+    },
 }
 
 fn parse_amount(raw: &str, default: f32) -> Option<f32> {
@@ -278,14 +326,31 @@ fn parse_amount(raw: &str, default: f32) -> Option<f32> {
     }
 }
 
-/// Parses a CSS `filter` / `backdrop-filter` list.
-pub(crate) fn parse_filters(text: &str, color: Rgba, units: &Units) -> Vec<FilterOp> {
+/// Parses a CSS `filter` / `backdrop-filter` list, resolving same-document `url(#id)` SVG
+/// `<filter>` references against `snapshot`.
+pub(crate) fn parse_filters(
+    snapshot: &Snapshot,
+    text: &str,
+    color: Rgba,
+    units: &Units,
+) -> Vec<FilterOp> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return Vec::new();
     }
     let mut out = Vec::new();
     for tok in words(trimmed) {
+        if let Some(id) = crate::svg::extract_fragment_id(tok, &snapshot.base_url) {
+            if let Some((defs, margin)) = crate::svg::write_filter_defs(snapshot, &id) {
+                out.push(FilterOp::SvgFilter {
+                    id: Arc::from(id),
+                    defs: Arc::from(defs),
+                    margin,
+                    scale: 1.,
+                });
+            }
+            continue;
+        }
         if let Some(arg) = call_arguments(tok, "blur") {
             let r = if arg.trim().is_empty() {
                 0.

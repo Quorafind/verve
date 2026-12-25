@@ -49,7 +49,7 @@ use verve_dom::{NodeId, Rect};
 use verve_layout::{
     BlendMode, BorderLine, ClipPathShape, Composite, DecorationKind, DecorationStyle, DisplayList,
     Fill, FilterOp, Glyphs, ImageKey, PaintItem, Placed, PlacedMask, ResolvedHitbox,
-    ResolvedScroller, Rgba, trace,
+    ResolvedScroller, Rgba, ScrollbarWidth, trace,
 };
 
 mod scopes;
@@ -58,10 +58,13 @@ use scopes::EffectScopes;
 
 /// The width of the thin scrollbar a scroll container shows, and the gap to its edge.
 const THUMB: f32 = 6.;
+const THIN_THUMB: f32 = 4.;
 const GAP: f32 = 2.;
+const THIN_GAP: f32 = 1.5;
 /// The shortest a scrollbar's thumb gets.
 const SHORTEST: f32 = 24.;
 const THUMB_COLOR: Rgba = [0.3, 0.3, 0.3, 0.55];
+const DARK_THUMB_COLOR: Rgba = [0.72, 0.72, 0.72, 0.55];
 
 /// What a list comes to under a set of scroll offsets.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1123,45 +1126,106 @@ fn lower_border(
     });
 }
 
-/// The thumbs of a scroll container's scrollbars: thin, over the content, at the edges of its
-/// viewport, where its scroll offset puts them.
+/// The tracks and thumbs of a scroll container's scrollbars: styled by `scrollbar-width`,
+/// `scrollbar-color`, `color-scheme`, and `::-webkit-scrollbar*` pseudo-elements, placed at the
+/// edges of its viewport where its scroll offset puts them.
 fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
-    if !scroller.scrollbar {
+    let style = scroller.scrollbar_style;
+    if !scroller.scrollbar || style.width == ScrollbarWidth::None {
         return;
     }
     let view = scroller.viewport;
-    let color = fade(THUMB_COLOR, scroller.opacity);
+    let base_thumb = style.thumb.unwrap_or(if style.dark {
+        DARK_THUMB_COLOR
+    } else {
+        THUMB_COLOR
+    });
+    let thumb_color = fade(base_thumb, scroller.opacity);
+    let track_color = style
+        .track
+        .filter(|c| c[3] > 0.)
+        .map(|c| fade(c, scroller.opacity));
     for vertical in [true, false] {
         let axis = usize::from(vertical);
-        let (port, content) = if vertical {
-            (view.height, scroller.content[1])
+        let (port, cross, content) = if vertical {
+            (view.height, view.width, scroller.content[1])
         } else {
-            (view.width, scroller.content[0])
+            (view.width, view.height, scroller.content[0])
         };
         let (least, most) = (scroller.least[axis], scroller.most[axis]);
-        if most <= least || content <= 0. {
+        if most <= least || content <= 0. || port <= 0. || cross <= 0. {
             continue;
+        }
+        let custom_thick = if vertical {
+            style.custom_width.or(style.custom_height)
+        } else {
+            style.custom_height.or(style.custom_width)
+        };
+        let raw_thick = custom_thick.unwrap_or(match style.width {
+            ScrollbarWidth::Thin => THIN_THUMB,
+            ScrollbarWidth::Auto | ScrollbarWidth::None => THUMB,
+        });
+        if raw_thick <= 0. {
+            continue;
+        }
+        let bar_thick = raw_thick.min((cross * 0.5).max(1.));
+        let gap = if track_color.is_some() || custom_thick.is_some() {
+            0.
+        } else if style.width == ScrollbarWidth::Thin {
+            THIN_GAP
+        } else {
+            GAP
+        };
+        if let Some(track) = track_color {
+            let track_bounds = if vertical {
+                Rect::new(
+                    view.x + view.width - bar_thick - gap,
+                    view.y,
+                    bar_thick,
+                    port,
+                )
+            } else {
+                Rect::new(
+                    view.x,
+                    view.y + view.height - bar_thick - gap,
+                    port,
+                    bar_thick,
+                )
+            };
+            out.push(Command {
+                clip: scroller.clip,
+                shape: filled(track_bounds, [0.; 4], Paint::Solid(track)),
+            });
         }
         let length = (port * port / content).clamp(SHORTEST.min(port), port);
         let at = (scroller.offset[axis] - least) / (most - least) * (port - length);
+        let inset = if track_color.is_some() && bar_thick >= 8. {
+            1.
+        } else {
+            0.
+        };
+        let thumb_thick = (bar_thick - 2. * inset).max(1.);
         let bounds = if vertical {
             Rect::new(
-                view.x + view.width - THUMB - GAP,
+                view.x + view.width - bar_thick - gap + inset,
                 view.y + at,
-                THUMB,
+                thumb_thick,
                 length,
             )
         } else {
             Rect::new(
                 view.x + at,
-                view.y + view.height - THUMB - GAP,
+                view.y + view.height - bar_thick - gap + inset,
                 length,
-                THUMB,
+                thumb_thick,
             )
         };
+        let radius = style
+            .thumb_radius
+            .map_or(thumb_thick / 2., |r| r.clamp(0., thumb_thick / 2.));
         out.push(Command {
             clip: scroller.clip,
-            shape: filled(bounds, [THUMB / 2.; 4], Paint::Solid(color)),
+            shape: filled(bounds, [radius; 4], Paint::Solid(thumb_color)),
         });
     }
 }

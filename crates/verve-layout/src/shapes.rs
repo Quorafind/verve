@@ -147,7 +147,7 @@ impl ShapeOutside {
                     (max_x > min_x).then_some((min_x, max_x))
                 }
                 ClipPathShape::Polygon { points, .. } => polygon_span(&points, m, width, y0, y1),
-                ClipPathShape::Path { .. } => Some((0., width)),
+                ClipPathShape::Path { .. } | ClipPathShape::SvgClip { .. } => Some((0., width)),
             },
         }
     }

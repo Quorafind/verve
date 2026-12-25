@@ -326,6 +326,7 @@ impl Painter<'_> {
             let units = crate::value::Units::new(16., 16., snapshot.viewport);
             let paint = crate::paint_style::Paint::read(
                 snapshot,
+                None,
                 Some(&pseudo.style),
                 &units,
                 [0., 0., 0., 1.],
@@ -483,6 +484,7 @@ impl Painter<'_> {
             (node.props.paint.border().widths, self.laid.padding[index]),
             scrolls,
             &mut self.rasters,
+            &mut self.vectors,
         )))
     }
 
@@ -1271,12 +1273,22 @@ impl Painter<'_> {
         } else {
             padding_box(tree, self.laid, self.placed.paint_rect[index], index).0
         };
+        let scrollbar_style = node.props.paint.scrollbar().or_else(|| {
+            (Some(index) == tree.html)
+                .then_some(tree.body)
+                .flatten()
+                .and_then(|body| tree.boxes[body].props.paint.scrollbar())
+        });
+        let scrollbar = scrollbar_style.map_or(node.props.input.scrollbar, |s| {
+            s.width != crate::display_list::ScrollbarWidth::None
+        });
         self.items.push(PaintItem::Scroller {
             node: node.node,
             viewport,
             content: self.placed.content_of(index),
             back: crate::place::scrolls_back_at(tree, index),
-            scrollbar: node.props.input.scrollbar,
+            scrollbar,
+            scrollbar_style: scrollbar_style.map(Box::new),
         });
     }
 

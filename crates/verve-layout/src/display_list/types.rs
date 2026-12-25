@@ -221,3 +221,44 @@ pub enum AppRegionKind {
     Drag,
     NoDrag,
 }
+
+/// CSS `scrollbar-width` keyword.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ScrollbarWidth {
+    #[default]
+    Auto,
+    Thin,
+    None,
+}
+
+/// Resolved visual styling for a scroll container's scrollbars, combining CSS `scrollbar-width`,
+/// `scrollbar-color`, `color-scheme`, and `::-webkit-scrollbar*` pseudo-element rules.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct ScrollbarStyle {
+    pub width: ScrollbarWidth,
+    /// Explicit vertical bar thickness in CSS px from `::-webkit-scrollbar { width }`.
+    pub custom_width: Option<f32>,
+    /// Explicit horizontal bar thickness in CSS px from `::-webkit-scrollbar { height }`.
+    pub custom_height: Option<f32>,
+    /// Thumb color (`scrollbar-color` first color or `::-webkit-scrollbar-thumb`).
+    pub thumb: Option<Rgba>,
+    /// Track color (`scrollbar-color` second color or `::-webkit-scrollbar-track`).
+    pub track: Option<Rgba>,
+    /// Optional thumb corner radius in CSS px (`::-webkit-scrollbar-thumb { border-radius }`).
+    pub thumb_radius: Option<f32>,
+    /// Whether the scroll container uses a dark `color-scheme`.
+    pub dark: bool,
+}
+
+impl ScrollbarStyle {
+    /// Whether this style differs from default light auto scrollbars.
+    pub fn is_custom(&self) -> bool {
+        self.width != ScrollbarWidth::Auto
+            || self.custom_width.is_some()
+            || self.custom_height.is_some()
+            || self.thumb.is_some()
+            || self.track.is_some()
+            || self.thumb_radius.is_some()
+            || self.dark
+    }
+}

@@ -274,6 +274,12 @@ fn attributes(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut
         {
             out.refs.push(target.to_owned());
         }
+        if matches!(
+            key_lower.as_str(),
+            "fill" | "stroke" | "clip-path" | "mask" | "filter"
+        ) {
+            collect_url_refs(&value, &mut out.refs);
+        }
         if size.is_some() && matches!(key_lower.as_str(), "width" | "height") {
             continue;
         }
@@ -303,6 +309,7 @@ fn attributes(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut
     }
     let style = computed(snapshot, id, size.is_some());
     if !style.is_empty() {
+        collect_url_refs(&style, &mut out.refs);
         pair("style", &style, &mut out.text);
     }
 }
@@ -482,6 +489,245 @@ pub fn rasterize(source: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
         pixel.swap(0, 2);
     }
     Some(bytes)
+}
+
+/// Extracts a same-document SVG fragment `#id` from a CSS `url(...)` value (e.g. `url(#clip)`,
+/// `url("#clip")`, or `url("<base_url>#clip")`).
+pub(crate) fn extract_fragment_id(raw: &str, base_url: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let open = trimmed.to_ascii_lowercase().find("url(").map(|i| i + 4)?;
+    let rest = &trimmed[open..];
+    let close = rest.find(')')?;
+    let mut inner = rest[..close].trim();
+    if (inner.starts_with('"') && inner.ends_with('"'))
+        || (inner.starts_with('\'') && inner.ends_with('\''))
+    {
+        inner = &inner[1..inner.len() - 1];
+    }
+    let inner = inner.trim();
+    let id = inner.strip_prefix('#').or_else(|| {
+        let base_no_hash = base_url.split('#').next().unwrap_or(base_url);
+        (!base_no_hash.is_empty())
+            .then(|| inner.strip_prefix(base_no_hash)?.strip_prefix('#'))
+            .flatten()
+    })?;
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// Scans an SVG attribute or style string for `url(#id)` fragment references and pushes them to
+/// `refs` so transitive defs (e.g. gradients inside `<mask>`) are copied into `<defs>`.
+fn collect_url_refs(value: &str, refs: &mut Vec<String>) {
+    let lower = value.to_ascii_lowercase();
+    let mut at = 0usize;
+    while let Some(pos) = lower[at..].find("url(") {
+        let start = at + pos + 4;
+        let Some(end) = value[start..].find(')') else {
+            break;
+        };
+        let mut inner = value[start..start + end].trim();
+        if (inner.starts_with('"') && inner.ends_with('"'))
+            || (inner.starts_with('\'') && inner.ends_with('\''))
+        {
+            inner = &inner[1..inner.len() - 1];
+        }
+        if let Some(id) = inner.trim().strip_prefix('#')
+            && !id.is_empty()
+        {
+            refs.push(id.to_owned());
+        }
+        at = start + end + 1;
+    }
+}
+
+/// Serializes a same-document SVG `<defs>` element (`clipPath`, `mask`, or `filter`) together
+/// with any transitive SVG defs it references (`href="#..."` or `url(#...)`).
+fn write_defs_for(snapshot: &Snapshot, id: &str, expected_tag: &str) -> Option<(NodeId, String)> {
+    let node = find_id(snapshot, id)?;
+    let tag = snapshot.dom.get(node)?.tag()?;
+    if !tag.eq_ignore_ascii_case(expected_tag) {
+        return None;
+    }
+    let root_font_size = font_size_px(snapshot, snapshot.dom.html, 16.);
+    let mut out = Written {
+        text: String::new(),
+        ids: HashMap::new(),
+        made: 0,
+        refs: Vec::new(),
+        in_defs: true,
+        has_external_refs: false,
+        view_size: [100., 100.],
+        root_font_size,
+    };
+    element(snapshot, node, None, &mut out);
+    let mut done = HashSet::new();
+    done.insert(id.to_owned());
+    let mut at = 0;
+    while at < out.refs.len() {
+        let target = out.refs[at].clone();
+        at += 1;
+        if !done.insert(target.clone()) {
+            continue;
+        }
+        if let Some(ref_node) = find_id(snapshot, &target) {
+            element(snapshot, ref_node, None, &mut out);
+        }
+    }
+    Some((node, format!("<defs>{}</defs>", out.text)))
+}
+
+/// Serializes a same-document `<clipPath id="...">` into a `<defs>...</defs>` block.
+pub(crate) fn write_clip_path_defs(snapshot: &Snapshot, id: &str) -> Option<String> {
+    let (_, defs) = write_defs_for(snapshot, id, "clippath")?;
+    Some(defs)
+}
+
+/// Serializes a same-document `<mask id="...">` into a `<defs>...</defs>` block, applying an
+/// explicit CSS `mask-mode` (`alpha` / `luminance`) override when set.
+pub(crate) fn write_mask_defs(snapshot: &Snapshot, id: &str, mask_mode: &str) -> Option<String> {
+    let (_, mut defs) = write_defs_for(snapshot, id, "mask")?;
+    let override_mode = match mask_mode.trim().to_ascii_lowercase().as_str() {
+        "alpha" => Some("alpha"),
+        "luminance" => Some("luminance"),
+        _ => None,
+    };
+    if let Some(mode) = override_mode
+        && let Some(pos) = defs.find("<mask")
+    {
+        let insert_at = pos + 5;
+        defs.insert_str(insert_at, &format!(" mask-type=\"{mode}\""));
+    }
+    Some(defs)
+}
+
+/// Serializes a same-document `<filter id="...">` into `<defs>...</defs>` and estimates its
+/// CSS pixel expansion margin from child filter primitives (`feGaussianBlur`, `feDropShadow`,
+/// `feOffset`, `feMorphology`).
+pub(crate) fn write_filter_defs(snapshot: &Snapshot, id: &str) -> Option<(String, f32)> {
+    let (node, defs) = write_defs_for(snapshot, id, "filter")?;
+    let margin = estimate_filter_margin(snapshot, node);
+    Some((defs, margin))
+}
+
+fn estimate_filter_margin(snapshot: &Snapshot, filter_node: NodeId) -> f32 {
+    let mut margin = 0.0_f32;
+    let parse_pair = |raw: &str| -> f32 {
+        raw.split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter_map(|t| t.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .fold(0.0_f32, |acc, v| acc.max(v.abs()))
+    };
+    for child in snapshot.dom.flat_children(filter_node) {
+        let Some(found) = snapshot.dom.get(child) else {
+            continue;
+        };
+        let Some(tag) = found.tag() else { continue };
+        match tag {
+            "fegaussianblur" => {
+                if let Some(std_dev) = found
+                    .attr("stdDeviation")
+                    .or_else(|| found.attr("stddeviation"))
+                {
+                    margin += (parse_pair(std_dev) * 3.).ceil();
+                }
+            }
+            "fedropshadow" => {
+                let blur = found
+                    .attr("stdDeviation")
+                    .or_else(|| found.attr("stddeviation"))
+                    .map(parse_pair)
+                    .unwrap_or(2.);
+                let dx = found.attr("dx").map(parse_pair).unwrap_or(2.);
+                let dy = found.attr("dy").map(parse_pair).unwrap_or(2.);
+                margin += (blur * 3.).ceil() + dx.max(dy);
+            }
+            "feoffset" => {
+                let dx = found.attr("dx").map(parse_pair).unwrap_or(0.);
+                let dy = found.attr("dy").map(parse_pair).unwrap_or(0.);
+                margin += dx.max(dy);
+            }
+            "femorphology" => {
+                if let Some(r) = found.attr("radius") {
+                    margin += parse_pair(r).ceil();
+                }
+            }
+            _ => {}
+        }
+    }
+    margin.min(128.)
+}
+
+/// Rasterizes an SVG document into per-pixel alpha coverage (`0.0..=1.0`) at `width` x `height`
+/// device pixels, used for same-document SVG `<clipPath>` evaluation.
+pub fn rasterize_svg_alpha(source: &[u8], width: u32, height: u32) -> Option<Vec<f32>> {
+    let tree = parse(source)?;
+    let size = tree.size();
+    if size.width() <= 0. || size.height() <= 0. {
+        return None;
+    }
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    let scale = tiny_skia::Transform::from_scale(
+        width as f32 / size.width(),
+        height as f32 / size.height(),
+    );
+    resvg::render(&tree, scale, &mut pixmap.as_mut());
+    Some(
+        pixmap
+            .data()
+            .chunks_exact(4)
+            .map(|px| f32::from(px[3]) / 255.)
+            .collect(),
+    )
+}
+
+/// Applies a same-document SVG `<filter id="...">` (serialized in `defs`) to an offscreen PNG
+/// image (`width` x `height` device pixels at `scale`), returning premultiplied RGBA8 pixels.
+pub fn apply_svg_filter_png(
+    png_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    id: &str,
+    defs: &str,
+    scale: f32,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let scale = if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.
+    };
+    let css_w = width as f32 / scale;
+    let css_h = height as f32 / scale;
+    let mut escaped_id = String::new();
+    escape(id, &mut escaped_id);
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
+         width=\"{css_w}\" height=\"{css_h}\" viewBox=\"0 0 {css_w} {css_h}\">\
+         {defs}\
+         <image x=\"0\" y=\"0\" width=\"{css_w}\" height=\"{css_h}\" \
+          preserveAspectRatio=\"none\" href=\"verve-source\" filter=\"url(#{escaped_id})\"/>\
+         </svg>"
+    );
+    let png_arc = Arc::new(png_bytes);
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(move |href, _| {
+                if href == "verve-source" {
+                    Some(usvg::ImageKind::PNG(Arc::clone(&png_arc)))
+                } else {
+                    None
+                }
+            }),
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &options).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    let xf = tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, xf, &mut pixmap.as_mut());
+    Some(pixmap.take())
 }
 
 /// The box of each element of `text` that has an `id`, in the drawing's own pixels (its content

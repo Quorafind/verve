@@ -254,6 +254,7 @@ fn a_frame_moves_what_is_in_it_and_opacity_fades_it() {
             content: [200., 400.],
             back: [false; 2],
             scrollbar: true,
+            scrollbar_style: None,
         },
     ];
     let drawn = shapes_scrolled(items, [(9, [0., 15.])]);
@@ -310,6 +311,7 @@ fn text_in_a_frame_moves_with_it_and_fades_with_its_group() {
             content: [200., 400.],
             back: [false; 2],
             scrollbar: false,
+            scrollbar_style: None,
         },
     ];
     let drawn = shapes_scrolled(items, [(9, [0., 15.])]);
@@ -374,4 +376,89 @@ fn a_border_of_four_colors_is_styled_border() {
             ..
         } if c0 == RED && c1 == BLUE && c2 == RED && c3 == BLUE && styles == [BorderLine::Solid; 4]
     ));
+}
+
+#[test]
+fn custom_scrollbar_width_color_dark_and_webkit_lower_to_themed_shapes() {
+    use verve_layout::{ScrollbarStyle, ScrollbarWidth};
+
+    let make = |style: ScrollbarStyle| {
+        shapes_scrolled(
+            vec![PaintItem::Scroller {
+                node: 9,
+                viewport: Rect::new(0., 0., 200., 100.),
+                content: [200., 400.],
+                back: [false; 2],
+                scrollbar: style.width != ScrollbarWidth::None,
+                scrollbar_style: Some(Box::new(style)),
+            }],
+            [(9, [0., 0.])],
+        )
+    };
+
+    // Thin + custom thumb & track colors -> track fill followed by 4px thin thumb fill.
+    let thin = make(ScrollbarStyle {
+        width: ScrollbarWidth::Thin,
+        thumb: Some(RED),
+        track: Some(BLUE),
+        ..ScrollbarStyle::default()
+    });
+    assert_eq!(thin.len(), 2);
+    assert!(matches!(
+        thin[0],
+        Shape::Fill {
+            bounds,
+            paint: Paint::Solid(c),
+            ..
+        } if bounds == Rect::new(196., 0., 4., 100.) && c == BLUE
+    ));
+    assert!(matches!(
+        thin[1],
+        Shape::Fill {
+            bounds,
+            paint: Paint::Solid(c),
+            ..
+        } if bounds == Rect::new(196., 0., 4., 25.) && c == RED
+    ));
+
+    // WebKit custom 12px width with custom radius.
+    let webkit = make(ScrollbarStyle {
+        custom_width: Some(12.),
+        thumb: Some(RED),
+        track: Some(BLUE),
+        thumb_radius: Some(2.),
+        ..ScrollbarStyle::default()
+    });
+    assert_eq!(webkit.len(), 2);
+    assert!(matches!(
+        webkit[0],
+        Shape::Fill { bounds, .. } if bounds.width == 12. && bounds.x == 188.
+    ));
+    assert!(matches!(
+        webkit[1],
+        Shape::Fill { radii, .. } if radii == [2.; 4]
+    ));
+
+    // Dark scheme uses a bright translucent thumb when unauthored.
+    let dark = make(ScrollbarStyle {
+        dark: true,
+        ..ScrollbarStyle::default()
+    });
+    assert_eq!(dark.len(), 1);
+    assert!(matches!(
+        dark[0],
+        Shape::Fill {
+            paint: Paint::Solid(c),
+            ..
+        } if c[0] > 0.6 && c[1] > 0.6 && c[2] > 0.6
+    ));
+
+    // `scrollbar-width: none` emits no shapes.
+    assert!(
+        make(ScrollbarStyle {
+            width: ScrollbarWidth::None,
+            ..ScrollbarStyle::default()
+        })
+        .is_empty()
+    );
 }

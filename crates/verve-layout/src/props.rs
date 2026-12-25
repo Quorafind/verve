@@ -21,7 +21,7 @@ use taffy_style::read_layout_style;
 pub(crate) use taffy_style::writing_mode_of;
 
 use crate::calc_expr::{CalcExpr, encode_calc_handle};
-use crate::display_list::{AppRegionKind, Cursor, Rgba};
+use crate::display_list::{AppRegionKind, Cursor, Rgba, ScrollbarWidth};
 use crate::grid;
 use crate::layout_tree::Natural;
 use crate::paint_style::{Paint, border_side_width};
@@ -116,6 +116,9 @@ pub(crate) struct BoxExtras {
     pub transform: Option<BoxTransform>,
     /// `top`, `right`, `bottom`, `left` of a sticky box, as pixel or percentage lengths.
     pub sticky: [Option<Dim>; 4],
+    /// Table row/section (`<tr>`/`<thead>`/`<tfoot>`) that propagated `position: sticky` onto
+    /// this cell box, so sibling cells in the same sticky group move rigidly together.
+    pub sticky_group: Option<NodeId>,
     /// Deferred `calc()` / `min()` / `max()` / `clamp()` expressions referenced by box-local calc
     /// handles inside `BoxProps::style`. `None` for boxes without mixed calc values.
     pub calcs: Option<Box<[CalcExpr]>>,
@@ -172,6 +175,7 @@ impl BoxExtras {
         let BoxExtras {
             transform,
             sticky,
+            sticky_group,
             calcs,
             grid_areas,
             picture,
@@ -183,6 +187,7 @@ impl BoxExtras {
         } = self;
         transform.is_none()
             && *sticky == [None; 4]
+            && sticky_group.is_none()
             && calcs.is_none()
             && grid_areas.is_empty()
             && picture.is_none()
@@ -196,6 +201,8 @@ impl BoxExtras {
     fn same_but_looks(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
         let sticky_a = a.map_or([None; 4], |e| e.sticky);
         let sticky_b = b.map_or([None; 4], |e| e.sticky);
+        let group_a = a.and_then(|e| e.sticky_group);
+        let group_b = b.and_then(|e| e.sticky_group);
         let calcs_a = a.and_then(|e| e.calcs.as_ref());
         let calcs_b = b.and_then(|e| e.calcs.as_ref());
         let areas_a = a.map(|e| &e.grid_areas).filter(|g| !g.is_empty());
@@ -217,6 +224,7 @@ impl BoxExtras {
         if let Some(BoxExtras {
             transform: _,
             sticky: _,
+            sticky_group: _,
             calcs: _,
             grid_areas: _,
             picture: _,
@@ -228,6 +236,7 @@ impl BoxExtras {
         }) = a
         {}
         sticky_a == sticky_b
+            && group_a == group_b
             && calcs_a == calcs_b
             && areas_a == areas_b
             && same_picture_layout(picture_a, picture_b)
@@ -241,6 +250,8 @@ impl BoxExtras {
     fn same_structure(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
         let sticky_a = a.map_or([None; 4], |e| e.sticky);
         let sticky_b = b.map_or([None; 4], |e| e.sticky);
+        let group_a = a.and_then(|e| e.sticky_group);
+        let group_b = b.and_then(|e| e.sticky_group);
         let areas_a = a.map(|e| &e.grid_areas).filter(|g| !g.is_empty());
         let areas_b = b.map(|e| &e.grid_areas).filter(|g| !g.is_empty());
         let picture_a = a.and_then(|e| e.picture.as_ref());
@@ -259,6 +270,7 @@ impl BoxExtras {
         if let Some(BoxExtras {
             transform: _,
             sticky: _,
+            sticky_group: _,
             calcs: _,
             grid_areas: _,
             picture: _,
@@ -270,6 +282,7 @@ impl BoxExtras {
         }) = a
         {}
         sticky_a == sticky_b
+            && group_a == group_b
             && areas_a == areas_b
             && same_picture_layout(picture_a, picture_b)
             && anchor_a == anchor_b
@@ -635,6 +648,11 @@ impl BoxProps {
     #[inline]
     pub(crate) fn sticky(&self) -> [Option<Dim>; 4] {
         self.extras.as_deref().map_or([None; 4], |e| e.sticky)
+    }
+
+    #[inline]
+    pub(crate) fn sticky_group(&self) -> Option<NodeId> {
+        self.extras.as_deref().and_then(|e| e.sticky_group)
     }
 
     #[inline]
@@ -1172,7 +1190,13 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     }
     let transform = transform_of(&reader);
     reader.unsupported += u32::from(transform.as_ref().is_some_and(|t| t.lossy));
-    let paint = Paint::read(snapshot, reader.style, &reader.units, reader.color);
+    let paint = Paint::read(
+        snapshot,
+        Some(node),
+        reader.style,
+        &reader.units,
+        reader.color,
+    );
     let (isolated, contains_fixed, contains_bfc) =
         containment(&reader, transform.is_some(), paint.has_clip_or_mask());
     // A frame is the initial containing block of the document in it.
@@ -1198,6 +1222,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let extras = BoxExtras {
         transform,
         sticky,
+        sticky_group: None,
         calcs,
         grid_areas,
         picture,
@@ -1208,6 +1233,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         calc_size: reader.calc_size.take().map(Box::new),
     };
     let extras = (!extras.is_empty()).then(|| Box::new(extras));
+    let input = input_of(&reader, paint.scrollbar());
     BoxProps {
         display,
         position,
@@ -1223,7 +1249,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .map_or(1., |o| o.clamp(0., 1.)),
         overflow: overflow_for(&reader, tag),
         paint,
-        input: input_of(&reader),
+        input,
         isolated,
         contains_fixed,
         contains_bfc,
@@ -1276,7 +1302,10 @@ fn parse_margin_trim(raw: Option<&str>) -> u8 {
     bits
 }
 
-fn input_of(reader: &Reader) -> Input {
+fn input_of(reader: &Reader, scrollbar: Option<crate::display_list::ScrollbarStyle>) -> Input {
+    let show_bar = scrollbar.map_or(reader.text_or("scrollbar-width", "auto") != "none", |s| {
+        s.width != ScrollbarWidth::None
+    });
     Input {
         visible: !matches!(
             reader.text_or("visibility", "visible"),
@@ -1285,7 +1314,7 @@ fn input_of(reader: &Reader) -> Input {
         pointer_events: reader.text_or("pointer-events", "auto") != "none",
         cursor: reader.text("cursor").map_or(Cursor::Auto, Cursor::parse),
         app_region: app_region(reader),
-        scrollbar: reader.text_or("scrollbar-width", "auto") != "none",
+        scrollbar: show_bar,
     }
 }
 

@@ -261,6 +261,7 @@ fn a_clip_keeps_a_scrolled_box_inside_its_container() {
             content: [40., 100.],
             back: [false; 2],
             scrollbar: false,
+            scrollbar_style: None,
         },
     ]);
     page.scrolls.insert(9, [0., 20.]);
@@ -745,4 +746,244 @@ fn render_with_videos_paints_video_frame_bgra_into_rgba_pixmap() {
     .expect("video pixmap");
     assert_eq!(pixel(&pic, 2, 2), [0, 0, 0, 255]);
     assert_eq!(pixel(&pic, 10, 10), [0, 255, 0, 255]);
+}
+
+fn layout_and_render_html(
+    html: &str,
+    viewport: (u32, u32),
+    script: Option<&str>,
+    background: Option<Rgba>,
+) -> (Arc<DisplayList>, Pixmap) {
+    layout_and_render_html_with(html, viewport, script, background, |_, _| {})
+}
+
+fn layout_and_render_html_with(
+    html: &str,
+    viewport: (u32, u32),
+    script: Option<&str>,
+    background: Option<Rgba>,
+    configure: impl FnOnce(&verve_dom::Snapshot, &mut verve_layout::LayoutEngine) + Send + 'static,
+) -> (Arc<DisplayList>, Pixmap) {
+    let html = html.to_owned();
+    let script = script.map(str::to_owned);
+    const STACK: usize = 32 << 20;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            verve::set_thread_stack(STACK);
+            let mut runtime = verve::Runtime::new();
+            let document = verve_dom::install(
+                &mut runtime,
+                verve_dom::Options {
+                    viewport: (viewport.0 as f32, viewport.1 as f32),
+                    ..verve_dom::Options::default()
+                },
+            )
+            .expect("install");
+            let encoded = format!("{html:?}");
+            runtime
+                .eval(&format!("document.body.innerHTML = {encoded};"))
+                .expect("innerHTML");
+            if let Some(js) = script {
+                runtime.eval(&js).expect("script");
+            }
+            let frame = document.update();
+            let mut engine =
+                verve_layout::LayoutEngine::new(Arc::new(verve_layout::HeadlessMeasurer));
+            engine.update(&frame.snapshot, &frame.changes);
+            configure(&frame.snapshot, &mut engine);
+            let list = engine.display_list();
+            let pic = render(&list, viewport, background, &|_| None).expect("pixmap");
+            (list, pic)
+        })
+        .expect("spawn")
+        .join()
+        .expect("join")
+}
+
+#[test]
+fn scrollbar_color_width_and_webkit_pseudo_render_themed_pixels() {
+    let html = r#"<style>
+        body { margin: 0; }
+        #std { overflow-y: scroll; width: 60px; height: 60px; scrollbar-width: thin; scrollbar-color: #ff0000 #00ff00; }
+        #wk { overflow-y: scroll; width: 60px; height: 60px; }
+        #wk::-webkit-scrollbar { width: 12px; }
+        #wk::-webkit-scrollbar-track { background-color: #0000ff; }
+        #wk::-webkit-scrollbar-thumb { background-color: #ffff00; }
+        .tall { height: 240px; }
+    </style>
+    <div id="std"><div class="tall"></div></div>
+    <div id="wk"><div class="tall"></div></div>"#;
+    let (_, pic) = layout_and_render_html(html, (60, 120), None, Some([1.; 4]));
+    // Standard thin scrollbar (4px at right edge x=56..60): red thumb at top (y=0..24), green track below (y=40).
+    assert_eq!(pixel(&pic, 58, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pic, 58, 45), [0, 255, 0, 255]);
+    // WebKit 12px scrollbar (x=48..60, y=60..120): yellow thumb at top (y=70), blue track below (y=105).
+    assert_eq!(pixel(&pic, 54, 70), [255, 255, 0, 255]);
+    assert_eq!(pixel(&pic, 54, 105), [0, 0, 255, 255]);
+}
+
+#[test]
+fn dark_color_scheme_renders_dark_controls_and_selection_reads_author_colors() {
+    let html = r#"<style>
+        body { margin: 0; color-scheme: dark; background: #121212; }
+        input[type=text] { display: block; width: 100px; height: 24px; }
+        input[type=checkbox] { display: block; }
+        p { margin: 0; font-size: 16px; color: #ffffff; }
+        p::selection { background-color: rgb(255, 0, 128); color: rgb(255, 255, 0); }
+    </style>
+    <input id="t" type="text" value="abc">
+    <input id="c" type="checkbox">
+    <p id="p">Hello</p>"#;
+    let (list, pic) = layout_and_render_html_with(
+        html,
+        (120, 120),
+        None,
+        Some([0.07, 0.07, 0.07, 1.]),
+        |snapshot, engine| {
+            let p = snapshot
+                .dom
+                .element_by_id(snapshot.dom.document, "p")
+                .expect("paragraph element");
+            let text = snapshot.dom.children(p)[0];
+            engine.set_selection(Some(((text, 0), (text, 5))));
+        },
+    );
+    // Text field interior uses dark field background (#3b3b3b = 59), not light white (255).
+    let field_px = pixel(&pic, 50, 12);
+    assert!(
+        field_px[0] < 90 && field_px[1] < 90 && field_px[2] < 90,
+        "field={field_px:?}"
+    );
+    // Checkbox ControlLook carries dark: true.
+    let has_dark_cb = list.items.iter().any(|item| {
+        matches!(
+            item,
+            PaintItem::Control(ctrl)
+                if matches!(ctrl.kind, verve_layout::ControlKind::Checkbox { .. }) && ctrl.look.dark
+        )
+    });
+    assert!(has_dark_cb, "expected Checkbox ControlLook with dark=true");
+    // Author ::selection background (255, 0, 128) and text color (255, 255, 0) applied.
+    let has_sel_bg = list.items.iter().any(|item| {
+        matches!(
+            item,
+            PaintItem::Box(b)
+                if (b.background_color[0] - 1.).abs() < 0.02
+                    && b.background_color[1] < 0.02
+                    && (b.background_color[2] - 128. / 255.).abs() < 0.02
+        )
+    });
+    assert!(has_sel_bg, "expected authored ::selection background-color");
+    let has_sel_fg = list.items.iter().any(|item| {
+        matches!(
+            item,
+            PaintItem::Glyphs { color, .. }
+                if (color[0] - 1.).abs() < 0.02
+                    && (color[1] - 1.).abs() < 0.02
+                    && color[2] < 0.02
+        )
+    });
+    assert!(has_sel_fg, "expected authored ::selection text color");
+}
+
+#[test]
+fn sticky_tr_alone_also_sticks_while_scrolling() {
+    let html = r#"<style>
+        body { margin: 0; }
+        #scroller { overflow-y: auto; height: 80px; width: 100px; }
+        table { border-collapse: collapse; width: 100px; }
+        tr.pin { position: sticky; top: 0; background: #ff00ff; }
+        td { height: 25px; padding: 0; }
+        tr.plain td { background: #00ffff; }
+    </style>
+    <div id="scroller">
+        <table>
+            <tbody>
+                <tr class="pin"><td>StickyRow</td></tr>
+                <tr class="plain"><td>B1</td></tr>
+                <tr class="plain"><td>B2</td></tr>
+                <tr class="plain"><td>B3</td></tr>
+                <tr class="plain"><td>B4</td></tr>
+                <tr class="plain"><td>B5</td></tr>
+            </tbody>
+        </table>
+    </div>"#;
+    let script = "document.getElementById('scroller').scrollTop = 50;";
+    let (_, pic) = layout_and_render_html(html, (100, 80), Some(script), Some([1.; 4]));
+    assert_eq!(pixel(&pic, 50, 10), [255, 0, 255, 255]);
+    assert_eq!(pixel(&pic, 50, 50), [0, 255, 255, 255]);
+}
+
+#[test]
+fn sticky_thead_rows_and_sticky_tr_stick_rigidly_while_scrolling() {
+    let html = r#"<style>
+        body { margin: 0; }
+        #scroller { overflow-y: auto; height: 80px; width: 100px; }
+        table { border-collapse: collapse; width: 100px; }
+        thead { position: sticky; top: 0; }
+        thead tr:first-child th { height: 20px; padding: 0; background: #ff0000; }
+        thead tr:nth-child(2) th { height: 20px; padding: 0; background: #00ff00; }
+        tbody td { height: 40px; padding: 0; background: #0000ff; }
+    </style>
+    <div id="scroller">
+        <table>
+            <thead>
+                <tr><th>H1</th></tr>
+                <tr><th>H2</th></tr>
+            </thead>
+            <tbody>
+                <tr><td>B1</td></tr>
+                <tr><td>B2</td></tr>
+                <tr><td>B3</td></tr>
+                <tr><td>B4</td></tr>
+            </tbody>
+        </table>
+    </div>"#;
+    let script = "document.getElementById('scroller').scrollTop = 60;";
+    let (_, pic) = layout_and_render_html(html, (100, 80), Some(script), Some([1.; 4]));
+    // After scrolling 60px down, row 0 (red) sticks at y=0..20, row 1 (green) sticks at y=20..40,
+    // and tbody (blue) shows below at y=60.
+    assert_eq!(pixel(&pic, 50, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pic, 50, 30), [0, 255, 0, 255]);
+    assert_eq!(pixel(&pic, 50, 60), [0, 0, 255, 255]);
+}
+
+#[test]
+fn svg_url_clip_path_mask_filter_and_light_dark_image_render_correctly() {
+    let html = r##"<style>
+        body { margin: 0; background: #ffffff; }
+        .row { display: flex; }
+        .box { width: 40px; height: 40px; }
+        #clip { background: #ff0000; clip-path: url(#c); }
+        #mask { background: #0000ff; mask-image: url(#m); }
+        #filt { background: #ff0000; filter: url(#f); }
+        #ld { color-scheme: dark; background-image: light-dark(linear-gradient(#ff0000, #ff0000), linear-gradient(#008000, #008000)); }
+    </style>
+    <svg width="0" height="0" style="position:absolute">
+        <defs>
+            <clipPath id="c"><rect x="0" y="0" width="20" height="40"/></clipPath>
+            <mask id="m"><rect x="0" y="0" width="40" height="20" fill="#ffffff"/></mask>
+            <filter id="f">
+                <feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 1  0 0 0 0 0  0 0 0 1 0"/>
+            </filter>
+        </defs>
+    </svg>
+    <div class="row">
+        <div id="clip" class="box"></div>
+        <div id="mask" class="box"></div>
+        <div id="filt" class="box"></div>
+        <div id="ld" class="box"></div>
+    </div>"##;
+    let (_, pic) = layout_and_render_html(html, (160, 40), None, Some([1.; 4]));
+    // 1. clip-path: url(#c) -> left half red (x=10), right half clipped to white (x=30).
+    assert_eq!(pixel(&pic, 10, 20), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pic, 30, 20), [255, 255, 255, 255]);
+    // 2. mask-image: url(#m) -> top half blue (x=60, y=10), bottom half masked to white (x=60, y=30).
+    assert_eq!(pixel(&pic, 60, 10), [0, 0, 255, 255]);
+    assert_eq!(pixel(&pic, 60, 30), [255, 255, 255, 255]);
+    // 3. filter: url(#f) -> red box mapped to pure green by feColorMatrix (x=100, y=20).
+    assert_eq!(pixel(&pic, 100, 20), [0, 255, 0, 255]);
+    // 4. light-dark(<image>, <image>) under color-scheme: dark -> green gradient (x=140, y=20).
+    assert_eq!(pixel(&pic, 140, 20), [0, 128, 0, 255]);
 }

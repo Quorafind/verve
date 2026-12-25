@@ -28,7 +28,7 @@ use crate::transform::Affine2D;
 mod types;
 pub use types::{
     AppRegionKind, Border, BorderLine, Cursor, DecorationKind, Fill, ImageKey, ObjectFit,
-    RasterSpec, Shadow, VectorSpec,
+    RasterSpec, ScrollbarStyle, ScrollbarWidth, Shadow, VectorSpec,
 };
 
 /// A colour as red, green, blue and alpha, each in `0..=1`.
@@ -854,6 +854,7 @@ impl Placed<'_> {
             content,
             back,
             scrollbar,
+            scrollbar_style,
         } = self.item
         else {
             return None;
@@ -868,6 +869,17 @@ impl Placed<'_> {
         };
         let ((left, right), (top, bottom)) = (ends(0), ends(1));
         let wanted = offset_of(*node).unwrap_or(self.listed);
+        let style = scrollbar_style
+            .as_deref()
+            .copied()
+            .unwrap_or_else(|| ScrollbarStyle {
+                width: if *scrollbar {
+                    ScrollbarWidth::Auto
+                } else {
+                    ScrollbarWidth::None
+                },
+                ..ScrollbarStyle::default()
+            });
         Some(ResolvedScroller {
             node: *node,
             viewport: self.in_window(*viewport),
@@ -877,6 +889,7 @@ impl Placed<'_> {
             least: [left, top],
             most: [right, bottom],
             scrollbar: *scrollbar,
+            scrollbar_style: style,
             opacity: self.opacity,
         })
     }
@@ -907,6 +920,7 @@ pub struct ResolvedScroller {
     /// …to here.
     pub most: [f32; 2],
     pub scrollbar: bool,
+    pub scrollbar_style: ScrollbarStyle,
     pub opacity: f32,
 }
 
@@ -1324,6 +1338,9 @@ pub enum PaintItem {
         back: [bool; 2],
         /// Whether the thin scrollbars are drawn (`scrollbar-width: none` leaves them out).
         scrollbar: bool,
+        /// Optional custom scrollbar styling (`scrollbar-width`, `scrollbar-color`,
+        /// `color-scheme`, `::-webkit-scrollbar*`). `None` uses default light auto style.
+        scrollbar_style: Option<Box<ScrollbarStyle>>,
     },
 }
 

@@ -286,6 +286,7 @@ pub(super) const PROPERTIES: &[(&str, &str)] = &[
         "none | [ before | after ] [ tabs | links ]?",
     ),
     ("scroll-target-group", "none | auto"),
+    ("scrollbar-color", "auto | <color>{2}"),
     ("scrollbar-gutter", "auto | stable && both-edges?"),
     ("scrollbar-width", "auto | thin | none"),
     ("overflow-clip-margin", "<visual-box> || <length [0,∞]>"),

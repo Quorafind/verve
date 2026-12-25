@@ -8,9 +8,9 @@ use verve_dom::NodeId;
 
 use super::{BoxNode, Builder};
 use crate::layout_tree::CellPlacement;
-use crate::props::BoxProps;
+use crate::props::{BoxExtras, BoxProps, Position};
 use crate::table::{CellSource, TableParts, TableRowEntry};
-use crate::value::{Units, pixels};
+use crate::value::{Dim, Units, length_percent, pixels};
 
 /// Where a table cell goes in the grid a table becomes.
 #[derive(Clone, Copy)]
@@ -184,6 +184,12 @@ impl Builder<'_> {
             &parts.cols,
             &placed_boxes,
             &units,
+            &mut self.boxes,
+        );
+        propagate_table_sticky(
+            self.snapshot,
+            &placed_boxes,
+            self.root_font_size,
             &mut self.boxes,
         );
 
@@ -443,5 +449,55 @@ pub(super) fn place_cell(props: &mut Rc<BoxProps>, cell: Cell) {
                 style.min_size.height = height;
             }
         }
+    }
+}
+
+/// Propagates `position: sticky` (along with its `top`/`right`/`bottom`/`left` insets, `z-index`,
+/// and owning row/section `sticky_group`) from `<tr>` / `<thead>` / `<tbody>` / `<tfoot>` onto
+/// their cell boxes, since table rows and row groups do not emit wrapper boxes in `BoxTree`.
+fn propagate_table_sticky(
+    snapshot: &verve_dom::Snapshot,
+    placed: &[crate::table::PlacedCellBox],
+    root_font_size: f32,
+    boxes: &mut [BoxNode],
+) {
+    for cell in placed {
+        if boxes[cell.box_index].props.position == Position::Sticky {
+            continue;
+        }
+        let sticky_owner = [cell.tr, cell.group].into_iter().flatten().find(|&anc| {
+            snapshot
+                .style(anc, "position")
+                .is_some_and(|p| Position::parse(p) == Position::Sticky)
+        });
+        let Some(owner) = sticky_owner else {
+            continue;
+        };
+        let mut units = Units::new(16., root_font_size, snapshot.viewport);
+        if let Some(fs) = snapshot
+            .style(owner, "font-size")
+            .and_then(|t| pixels(t, &units))
+        {
+            units.font_size = fs;
+        }
+        let insets = ["top", "right", "bottom", "left"].map(|side| {
+            snapshot
+                .style(owner, side)
+                .and_then(|t| length_percent(t, &units))
+                .filter(|dim| !matches!(dim, Dim::Auto))
+        });
+        let z_index = snapshot
+            .style(owner, "z-index")
+            .and_then(|t| t.trim().parse().ok());
+        let props = Rc::make_mut(&mut boxes[cell.box_index].props);
+        props.position = Position::Sticky;
+        if props.z_index.is_none() {
+            props.z_index = z_index;
+        }
+        let extras = props
+            .extras
+            .get_or_insert_with(|| Box::new(BoxExtras::default()));
+        extras.sticky = insets;
+        extras.sticky_group = Some(owner);
     }
 }

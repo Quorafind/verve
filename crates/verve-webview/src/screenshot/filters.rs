@@ -1,6 +1,8 @@
 //! CSS filters on a picture: where a filter group ends, how far its blur and shadows reach,
 //! and each filter function applied to a pixmap.
 
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use verve_dom::canvas::{blur_pixels, premultiply, unpremultiply};
 use verve_layout::FilterOp;
@@ -32,6 +34,7 @@ pub(crate) fn filter_margin(filters: &[FilterOp]) -> f32 {
             FilterOp::DropShadow { offset, blur, .. } => {
                 m += (blur * 3.).ceil() + offset[0].abs().max(offset[1].abs());
             }
+            FilterOp::SvgFilter { margin, .. } => m += margin.max(0.),
             _ => {}
         }
     }
@@ -41,14 +44,19 @@ pub(crate) fn filter_margin(filters: &[FilterOp]) -> f32 {
 /// Applies CSS `filter` / `backdrop-filter` operations to a premultiplied RGBA pixmap in place.
 pub(crate) fn apply_filters(pixmap: &mut Pixmap, filters: &[FilterOp]) {
     for op in filters {
-        match *op {
-            FilterOp::Blur(radius) if radius > 0. => blur_pixels(pixmap, radius),
+        match op {
+            FilterOp::Blur(radius) if *radius > 0. => blur_pixels(pixmap, *radius),
             FilterOp::DropShadow {
                 offset,
                 blur,
                 color,
             } => {
-                apply_drop_shadow(pixmap, offset, blur, color);
+                apply_drop_shadow(pixmap, *offset, *blur, *color);
+            }
+            FilterOp::SvgFilter {
+                id, defs, scale, ..
+            } => {
+                apply_svg_filter(pixmap, id, defs, *scale);
             }
             FilterOp::Brightness(_)
             | FilterOp::Contrast(_)
@@ -63,6 +71,26 @@ pub(crate) fn apply_filters(pixmap: &mut Pixmap, filters: &[FilterOp]) {
     }
 }
 
+fn apply_svg_filter(pixmap: &mut Pixmap, id: &str, defs: &str, scale: f32) {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let mut straight = pixmap.data().to_vec();
+    unpremultiply(&mut straight);
+    let mut png = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter);
+    if encoder
+        .write_image(&straight, w, h, ExtendedColorType::Rgba8)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(filtered) = verve_layout::apply_svg_filter_png(png, w, h, id, defs, scale)
+        && filtered.len() == pixmap.data().len()
+    {
+        pixmap.data_mut().copy_from_slice(&filtered);
+    }
+}
+
 /// The most pixels a backdrop is carried on for beyond each of its edges.
 const MOST_MIRRORED: f32 = 512.;
 
@@ -74,6 +102,7 @@ pub(crate) fn filter_backdrop(backdrop: &Pixmap, filters: &[FilterOp]) -> Option
         .iter()
         .map(|op| match op {
             FilterOp::Blur(radius) => (radius * 3.).ceil().max(0.),
+            FilterOp::SvgFilter { margin, .. } => margin.max(0.),
             _ => 0.,
         })
         .sum();

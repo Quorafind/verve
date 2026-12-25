@@ -103,6 +103,9 @@ fn hash_clip_shape(hasher: &mut impl std::hash::Hasher, shape: Option<&ClipPathS
         Some(ClipPathShape::Path { even_odd, d }) => {
             (4u8, *even_odd, d).hash(hasher);
         }
+        Some(ClipPathShape::SvgClip { svg }) => {
+            (5u8, svg.as_ref()).hash(hasher);
+        }
     }
 }
 
@@ -398,7 +401,7 @@ pub(super) fn hash_filters(hasher: &mut impl std::hash::Hasher, filters: &[Filte
     use std::hash::Hash;
     filters.len().hash(hasher);
     for op in filters {
-        match *op {
+        match op {
             FilterOp::Blur(v) => (0u8, v.to_bits()).hash(hasher),
             FilterOp::Brightness(v) => (1u8, v.to_bits()).hash(hasher),
             FilterOp::Contrast(v) => (2u8, v.to_bits()).hash(hasher),
@@ -417,6 +420,19 @@ pub(super) fn hash_filters(hasher: &mut impl std::hash::Hasher, filters: &[Filte
                 offset.map(f32::to_bits),
                 blur.to_bits(),
                 color.map(f32::to_bits),
+            )
+                .hash(hasher),
+            FilterOp::SvgFilter {
+                id,
+                defs,
+                margin,
+                scale,
+            } => (
+                10u8,
+                id.as_ref(),
+                defs.as_ref(),
+                margin.to_bits(),
+                scale.to_bits(),
             )
                 .hash(hasher),
         }

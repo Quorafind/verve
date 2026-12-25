@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 
-use verve_dom::{NodeId, Rect};
+use verve_dom::css::{PseudoElement, color_with};
+use verve_dom::{NodeId, Rect, Snapshot};
 
 use super::{Effect, Painter};
 use crate::controls::{self, ControlKind, ControlLook, shifted};
@@ -120,15 +121,35 @@ impl Painter<'_> {
                     self.items.push(span_box(span, paint, origin));
                 }
             }
-            let parts = selected.into_iter().flatten().filter(|part| {
-                part.y >= line.rect.y - 0.01 && part.y < line.rect.y + line.rect.height - 0.01
-            });
-            for part in parts {
-                self.selection(shifted(*part, origin));
+            let line_parts: Vec<Rect> = selected
+                .into_iter()
+                .flatten()
+                .filter(|part| {
+                    part.y >= line.rect.y - 0.01 && part.y < line.rect.y + line.rect.height - 0.01
+                })
+                .copied()
+                .collect();
+            let owner_node = tree.boxes[owner].node;
+            for part in &line_parts {
+                let target = line
+                    .fragments
+                    .iter()
+                    .find_map(|f| match f {
+                        Fragment::Text(t)
+                            if t.x + t.width > part.x + 0.01
+                                && t.x < part.x + part.width - 0.01 =>
+                        {
+                            Some(selection_host(self.text.snapshot, t.node, owner_node))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(owner_node);
+                let (sel_bg, _) = selection_colors(self.text.snapshot, target);
+                self.selection(shifted(*part, origin), sel_bg.unwrap_or(SELECTION));
             }
             for fragment in &line.fragments {
                 if let Fragment::Text(text) = fragment {
-                    self.glyphs(text, origin);
+                    self.glyphs_in_line(text, origin, line, &line_parts, owner_node);
                 }
             }
         }
@@ -184,6 +205,7 @@ impl Painter<'_> {
                 color: caret.color,
                 caret: caret.color,
                 disabled: false,
+                dark: crate::paint_style::is_dark_color_scheme(self.text.snapshot, caret.node),
             },
         })));
     }
@@ -268,26 +290,97 @@ impl Painter<'_> {
         wanted
     }
 
-    fn selection(&mut self, bounds: Rect) {
-        if bounds.width <= 0. || bounds.height <= 0. {
+    fn selection(&mut self, bounds: Rect, color: Rgba) {
+        if bounds.width <= 0. || bounds.height <= 0. || color[3] <= 0. {
             return;
         }
         self.items.push(PaintItem::Box(Box::new(BoxItem::solid(
-            0, bounds, [0.; 4], SELECTION,
+            0, bounds, [0.; 4], color,
         ))));
     }
 
+    /// Paints `text`, applying authored `::selection { color }` over any part of the fragment
+    /// covered by `line_parts`.
+    fn glyphs_in_line(
+        &mut self,
+        text: &TextFragment,
+        origin: [f32; 2],
+        line: &LineBox,
+        line_parts: &[Rect],
+        owner_node: NodeId,
+    ) {
+        if line_parts.is_empty() || text.bullet().is_some() || text.glyphs.is_empty() {
+            self.glyphs(text, origin, text.paint.color);
+            return;
+        }
+        let frag_left = text.x;
+        let frag_right = text.x + text.width;
+        let mut ranges: Vec<(f32, f32)> = line_parts
+            .iter()
+            .filter_map(|p| {
+                let l = p.x.max(frag_left);
+                let r = (p.x + p.width).min(frag_right);
+                (r > l + 0.01).then_some((l, r))
+            })
+            .collect();
+        if ranges.is_empty() {
+            self.glyphs(text, origin, text.paint.color);
+            return;
+        }
+        let host = selection_host(self.text.snapshot, text.node, owner_node);
+        let (_, sel_fg) = selection_colors(self.text.snapshot, host);
+        let Some(sel_color) = sel_fg.filter(|&c| c != text.paint.color) else {
+            self.glyphs(text, origin, text.paint.color);
+            return;
+        };
+        ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let full_cover =
+            ranges.len() == 1 && ranges[0].0 <= frag_left + 0.5 && ranges[0].1 >= frag_right - 0.5;
+        if full_cover {
+            self.glyphs(text, origin, sel_color);
+            return;
+        }
+        // Partial selection: clip each unselected/selected horizontal span so colors never bleed.
+        let clip_y = origin[1] + line.rect.y - text.size;
+        let clip_h = line.rect.height + 2. * text.size;
+        let mut cursor = frag_left;
+        for (l, r) in ranges {
+            if l > cursor + 0.01 {
+                let bounds = Rect::new(origin[0] + cursor, clip_y, l - cursor, clip_h);
+                self.items.push(PaintItem::PushClip {
+                    bounds,
+                    radii: [0.; 4],
+                });
+                self.glyphs(text, origin, text.paint.color);
+                self.items.push(PaintItem::PopClip);
+            }
+            let bounds = Rect::new(origin[0] + l, clip_y, r - l, clip_h);
+            self.items.push(PaintItem::PushClip {
+                bounds,
+                radii: [0.; 4],
+            });
+            self.glyphs(text, origin, sel_color);
+            self.items.push(PaintItem::PopClip);
+            cursor = cursor.max(r);
+        }
+        if frag_right > cursor + 0.01 {
+            let bounds = Rect::new(origin[0] + cursor, clip_y, frag_right - cursor, clip_h);
+            self.items.push(PaintItem::PushClip {
+                bounds,
+                radii: [0.; 4],
+            });
+            self.glyphs(text, origin, text.paint.color);
+            self.items.push(PaintItem::PopClip);
+        }
+    }
+
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
-    fn glyphs(&mut self, text: &TextFragment, origin: [f32; 2]) {
+    fn glyphs(&mut self, text: &TextFragment, origin: [f32; 2], glyph_color: Rgba) {
         if let Some(bullet) = text.bullet() {
             // The bullet of an `inside` list marker is a dot, not glyphs.
             let x = bullet.inside_at(origin[0] + text.x, text.width);
-            self.items.extend(bullet.items(
-                text.node,
-                text.paint.color,
-                x,
-                origin[1] + text.baseline,
-            ));
+            self.items
+                .extend(bullet.items(text.node, glyph_color, x, origin[1] + text.baseline));
             return;
         }
         if text.glyphs.is_empty() {
@@ -322,7 +415,7 @@ impl Painter<'_> {
             origin: at,
             font: text.font,
             size: text.size,
-            color: text.paint.color,
+            color: glyph_color,
             glyphs: glyphs.clone(),
         });
         self.decorations(text, at, false);
@@ -426,4 +519,53 @@ fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
         border,
         Vec::new(),
     )))
+}
+
+/// The element that owns `::selection` for a text fragment (`text_node` may be a text node whose
+/// parent is the element, or a generated text node whose id is already the host element).
+fn selection_host(snapshot: &Snapshot, text_node: NodeId, fallback: NodeId) -> NodeId {
+    if snapshot.dom.get(text_node).is_some_and(|n| n.is_element()) {
+        text_node
+    } else {
+        snapshot.parent_of(text_node).unwrap_or(fallback)
+    }
+}
+
+/// Resolves authored `::selection` `(background-color, color)` for `element`, walking up
+/// ancestors when a closer `::selection` omits one of the properties.
+fn selection_colors(snapshot: &Snapshot, element: NodeId) -> (Option<Rgba>, Option<Rgba>) {
+    let mut bg = None;
+    let mut fg = None;
+    let mut cur = Some(element);
+    while let Some(node) = cur {
+        if let Some(pseudo) = snapshot.pseudo.get(&(node, PseudoElement::Selection)) {
+            let host_color = snapshot
+                .style(node, "color")
+                .and_then(|v| color_with(v, [0., 0., 0., 1.]))
+                .unwrap_or([0., 0., 0., 1.]);
+            let sel_color = pseudo
+                .style
+                .get("color")
+                .and_then(|v| color_with(v, host_color));
+            if fg.is_none()
+                && let Some(c) = sel_color
+                && (node == element
+                    || pseudo.style.get("color").map(String::as_str)
+                        != snapshot.style(node, "color"))
+            {
+                fg = Some(c);
+            }
+            if bg.is_none()
+                && let Some(raw_bg) = pseudo.style.get("background-color")
+                && let Some(c) = color_with(raw_bg, sel_color.unwrap_or(host_color))
+            {
+                bg = Some(c);
+            }
+            if bg.is_some() && fg.is_some() {
+                break;
+            }
+        }
+        cur = snapshot.parent_of(node);
+    }
+    (bg, fg)
 }

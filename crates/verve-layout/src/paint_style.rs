@@ -7,11 +7,13 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use verve_dom::css::{Style, color_with, length_calc};
+use verve_dom::css::{PseudoElement, ScrollbarPart, Style, color_with, length_calc};
 use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::background::{Layer, read_layers};
-use crate::display_list::{Border, BorderLine, Fill, ImageKey, RasterSpec, Rgba, Shadow};
+use crate::display_list::{
+    Border, BorderLine, Fill, ImageKey, RasterSpec, Rgba, ScrollbarStyle, ScrollbarWidth, Shadow,
+};
 use crate::effects::{BlendMode, BorderImageSpec, ClipShapeSpec, FilterOp, parse_filters};
 use crate::gradient::{Gradient, gradient_line};
 use crate::mask::MaskStyle;
@@ -172,6 +174,9 @@ pub(crate) struct PaintExtras {
     pub backdrop_filters: Vec<FilterOp>,
     /// CSS `border-image` 9-slice specification.
     pub border_image: Option<BorderImageSpec>,
+    /// Custom scrollbar styling (`scrollbar-width`, `scrollbar-color`, `color-scheme`,
+    /// `::-webkit-scrollbar*`).
+    pub scrollbar: Option<ScrollbarStyle>,
 }
 
 /// The look of one box (32 bytes).
@@ -219,6 +224,7 @@ impl Paint {
                 filters: Vec::new(),
                 backdrop_filters: Vec::new(),
                 border_image: None,
+                scrollbar: None,
             })
         });
         &mut extras.border
@@ -275,6 +281,11 @@ impl Paint {
     }
 
     #[inline]
+    pub(crate) fn scrollbar(&self) -> Option<ScrollbarStyle> {
+        self.extras.as_deref().and_then(|e| e.scrollbar)
+    }
+
+    #[inline]
     pub(crate) fn has_clip_or_mask(&self) -> bool {
         self.extras
             .as_deref()
@@ -288,6 +299,7 @@ impl Paint {
 
     pub(crate) fn read(
         snapshot: &Snapshot,
+        node: Option<NodeId>,
         style: Option<&Style>,
         units: &Units,
         color: Rgba,
@@ -296,10 +308,13 @@ impl Paint {
             return Paint::none();
         };
         let text = |property: &str| style.get(property).map(String::as_str);
-        let border = read_border(&text, units, color);
-        let background_color = text("background-color")
+        let mut border = read_border(&text, units, color);
+        let mut background_color = text("background-color")
             .and_then(|value| color_with(value, color))
             .unwrap_or([0.; 4]);
+        if let Some(id) = node {
+            apply_dark_control_defaults(snapshot, id, &mut background_color, &mut border);
+        }
         let (layers, background_blend) = read_layers(snapshot, Some(style), color, units);
         let radii = RADIUS_CORNERS.map(|prop| radius(text(prop), units));
         let shadows = text("box-shadow")
@@ -308,15 +323,15 @@ impl Paint {
         let raw_clip = text("clip-path");
         let clip_path = raw_clip.and_then(|value| ClipInset::parse(value, units));
         let clip_shape = if clip_path.is_none() {
-            raw_clip.and_then(|value| ClipShapeSpec::parse(value, units))
+            raw_clip.and_then(|value| ClipShapeSpec::parse_with_snapshot(snapshot, value, units))
         } else {
             None
         };
         let filters = text("filter")
-            .map(|v| parse_filters(v, color, units))
+            .map(|v| parse_filters(snapshot, v, color, units))
             .unwrap_or_default();
         let backdrop_filters = text("backdrop-filter")
-            .map(|v| parse_filters(v, color, units))
+            .map(|v| parse_filters(snapshot, v, color, units))
             .unwrap_or_default();
         let blend_mode = text("mix-blend-mode").map_or(BlendMode::Normal, BlendMode::parse);
         let clip_text = text("background-clip").is_some_and(|v| {
@@ -326,6 +341,8 @@ impl Paint {
         let border_image = BorderImageSpec::read(snapshot, style, color, units);
         let outline = outline(&text, units, color);
         let mask = MaskStyle::read(snapshot, Some(style), color, units);
+        let scrollbar =
+            node.and_then(|id| parse_scrollbar_style(snapshot, id, style, units, color));
         let has_border = border.is_visible()
             || border.widths.iter().any(|&w| w > 0.)
             || border.styles.contains(&BorderLine::Hidden);
@@ -340,7 +357,8 @@ impl Paint {
             || clip_shape.is_some()
             || !filters.is_empty()
             || !backdrop_filters.is_empty()
-            || border_image.is_some();
+            || border_image.is_some()
+            || scrollbar.is_some();
         let extras = has_extras.then(|| {
             Box::new(PaintExtras {
                 border,
@@ -355,6 +373,7 @@ impl Paint {
                 filters,
                 backdrop_filters,
                 border_image,
+                scrollbar,
             })
         });
         Paint {
@@ -680,6 +699,219 @@ fn outline<'a>(
     })
 }
 
+/// Whether `node`'s computed `color-scheme` resolves to dark (`dark` or `only dark`).
+pub(crate) fn is_dark_color_scheme(snapshot: &Snapshot, node: NodeId) -> bool {
+    let Some(raw) = snapshot.style(node, "color-scheme") else {
+        return false;
+    };
+    let mut has_light = false;
+    let mut has_dark = false;
+    for word in raw.split_whitespace() {
+        if word.eq_ignore_ascii_case("light") {
+            has_light = true;
+        } else if word.eq_ignore_ascii_case("dark") {
+            has_dark = true;
+        }
+    }
+    has_dark && !has_light
+}
+
+/// Resolves `(accent, color, caret, dark)` for [`crate::controls::ControlLook`], applying dark
+/// `color-scheme` defaults for native controls whose `appearance` is not `none`.
+pub(crate) fn control_look_colors(
+    snapshot: &Snapshot,
+    node: NodeId,
+    is_plain: bool,
+    light_accent: Rgba,
+) -> (Rgba, Rgba, Rgba, bool) {
+    const DARK_ACCENT: Rgba = [0.6, 0.784, 1., 1.];
+    let dark = is_dark_color_scheme(snapshot, node);
+    let mut ink = snapshot
+        .style(node, "color")
+        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+        .unwrap_or([0., 0., 0., 1.]);
+    if dark && !is_plain && approx_rgba(ink, [0., 0., 0., 1.]) {
+        ink = [1., 1., 1., 1.];
+    }
+    let default_accent = if dark { DARK_ACCENT } else { light_accent };
+    let accent = snapshot
+        .style(node, "accent-color")
+        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+        .unwrap_or(default_accent);
+    let caret = snapshot
+        .style(node, "caret-color")
+        .and_then(|text| color_with(text, ink))
+        .unwrap_or(ink);
+    (accent, ink, caret, dark)
+}
+
+fn approx_rgba(a: Rgba, b: Rgba) -> bool {
+    (0..4).all(|i| (a[i] - b[i]).abs() < 0.01)
+}
+
+/// Adapts UA default light-mode control box backgrounds and borders to Chromium's dark-mode
+/// control palette when `color-scheme: dark` is active and `appearance` is not `none`.
+fn apply_dark_control_defaults(
+    snapshot: &Snapshot,
+    node: NodeId,
+    background_color: &mut Rgba,
+    border: &mut Border,
+) {
+    if !is_dark_color_scheme(snapshot, node) || crate::controls::is_plain(snapshot, node) {
+        return;
+    }
+    let tag = snapshot.dom.get(node).and_then(|n| n.tag());
+    let is_control = crate::controls::sort_of(snapshot, node).is_some() || tag == Some("button");
+    if !is_control {
+        return;
+    }
+    // UA default white field (#fff) -> Chromium dark Field (#3b3b3b).
+    const DARK_FIELD: Rgba = [
+        0x3b as f32 / 255.,
+        0x3b as f32 / 255.,
+        0x3b as f32 / 255.,
+        1.,
+    ];
+    // UA default button face (#f0f0f0) -> Chromium dark ButtonFace (#4a4a4a).
+    const UA_BUTTON: Rgba = [
+        0xf0 as f32 / 255.,
+        0xf0 as f32 / 255.,
+        0xf0 as f32 / 255.,
+        1.,
+    ];
+    const DARK_BUTTON: Rgba = [
+        0x4a as f32 / 255.,
+        0x4a as f32 / 255.,
+        0x4a as f32 / 255.,
+        1.,
+    ];
+    // UA default control edge (#767676) -> Chromium dark control border (#858585).
+    const UA_EDGE: Rgba = [
+        0x76 as f32 / 255.,
+        0x76 as f32 / 255.,
+        0x76 as f32 / 255.,
+        1.,
+    ];
+    const DARK_EDGE: Rgba = [
+        0x85 as f32 / 255.,
+        0x85 as f32 / 255.,
+        0x85 as f32 / 255.,
+        1.,
+    ];
+    if approx_rgba(*background_color, [1., 1., 1., 1.]) {
+        *background_color = DARK_FIELD;
+    } else if approx_rgba(*background_color, UA_BUTTON) {
+        *background_color = DARK_BUTTON;
+    }
+    for side in 0..4 {
+        if border.widths[side] > 0. && approx_rgba(border.colors[side], UA_EDGE) {
+            border.colors[side] = DARK_EDGE;
+        }
+    }
+}
+
+/// Parses CSS `scrollbar-width`, `scrollbar-color`, `color-scheme`, and `::-webkit-scrollbar*`
+/// pseudo-element styles for `node`.
+fn parse_scrollbar_style(
+    snapshot: &Snapshot,
+    node: NodeId,
+    style: &Style,
+    units: &Units,
+    color: Rgba,
+) -> Option<ScrollbarStyle> {
+    let mut out = ScrollbarStyle {
+        width: match style
+            .get("scrollbar-width")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("none") => ScrollbarWidth::None,
+            Some("thin") => ScrollbarWidth::Thin,
+            _ => ScrollbarWidth::Auto,
+        },
+        dark: is_dark_color_scheme(snapshot, node),
+        ..ScrollbarStyle::default()
+    };
+    let mut has_std_color = false;
+    if let Some(raw) = style.get("scrollbar-color").map(String::as_str)
+        && !raw.trim().eq_ignore_ascii_case("auto")
+    {
+        let tokens = words(raw);
+        if tokens.len() == 2
+            && let (Some(thumb), Some(track)) =
+                (color_with(tokens[0], color), color_with(tokens[1], color))
+        {
+            out.thumb = Some(thumb);
+            out.track = Some(track);
+            has_std_color = true;
+        }
+    }
+    // Read `::-webkit-scrollbar`, `::-webkit-scrollbar-thumb`, and `::-webkit-scrollbar-track`
+    // when standard `scrollbar-width` / `scrollbar-color` do not override them.
+    let std_active = out.width != ScrollbarWidth::Auto || has_std_color;
+    if !std_active {
+        let pseudo_of = |part: ScrollbarPart| {
+            snapshot
+                .pseudo
+                .get(&(node, PseudoElement::WebkitScrollbar(part)))
+                .map(|p| &p.style)
+        };
+        if let Some(bar) = pseudo_of(ScrollbarPart::Scrollbar) {
+            if bar
+                .get("display")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+            {
+                out.width = ScrollbarWidth::None;
+            }
+            if let Some(w) = bar
+                .get("width")
+                .and_then(|v| pixels(v, units))
+                .filter(|v| v.is_finite() && *v >= 0.)
+            {
+                out.custom_width = Some(w);
+            }
+            if let Some(h) = bar
+                .get("height")
+                .and_then(|v| pixels(v, units))
+                .filter(|v| v.is_finite() && *v >= 0.)
+            {
+                out.custom_height = Some(h);
+            }
+            if let Some(bg) = bar
+                .get("background-color")
+                .and_then(|v| color_with(v, color))
+                .filter(|c| c[3] > 0.)
+            {
+                out.track = Some(bg);
+            }
+        }
+        if let Some(track) = pseudo_of(ScrollbarPart::Track)
+            && let Some(bg) = track
+                .get("background-color")
+                .and_then(|v| color_with(v, color))
+        {
+            out.track = Some(bg);
+        }
+        if let Some(thumb) = pseudo_of(ScrollbarPart::Thumb) {
+            if let Some(bg) = thumb
+                .get("background-color")
+                .and_then(|v| color_with(v, color))
+            {
+                out.thumb = Some(bg);
+            }
+            if let Some(r) = thumb
+                .get("border-top-left-radius")
+                .and_then(|v| words(v).into_iter().next())
+                .and_then(|v| pixels(v, units))
+                .filter(|v| v.is_finite() && *v >= 0.)
+            {
+                out.thumb_radius = Some(r);
+            }
+        }
+    }
+    out.is_custom().then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +959,7 @@ mod tests {
                 filters: Vec::new(),
                 backdrop_filters: Vec::new(),
                 border_image: None,
+                scrollbar: None,
             })),
             ..Paint::none()
         }

@@ -20,6 +20,49 @@ const WHITE: Rgba = [1., 1., 1., 1.];
 const EDGE: Rgba = [0.463, 0.463, 0.463, 1.];
 const TRACK: Rgba = [0.78, 0.78, 0.78, 1.];
 const GROOVE: Rgba = [0.9, 0.9, 0.9, 1.];
+/// Dark `color-scheme` native control palette (Chromium dark theme).
+const DARK_SURFACE: Rgba = [
+    0x3b as f32 / 255.,
+    0x3b as f32 / 255.,
+    0x3b as f32 / 255.,
+    1.,
+];
+const DARK_EDGE: Rgba = [
+    0x85 as f32 / 255.,
+    0x85 as f32 / 255.,
+    0x85 as f32 / 255.,
+    1.,
+];
+const DARK_TRACK: Rgba = [
+    0x55 as f32 / 255.,
+    0x55 as f32 / 255.,
+    0x55 as f32 / 255.,
+    1.,
+];
+const DARK_GROOVE: Rgba = [
+    0x3b as f32 / 255.,
+    0x3b as f32 / 255.,
+    0x3b as f32 / 255.,
+    1.,
+];
+const DARK_BUTTON: Rgba = [
+    0x4a as f32 / 255.,
+    0x4a as f32 / 255.,
+    0x4a as f32 / 255.,
+    1.,
+];
+const DARK_INK: Rgba = [
+    0x12 as f32 / 255.,
+    0x12 as f32 / 255.,
+    0x12 as f32 / 255.,
+    1.,
+];
+const DARK_ICON: Rgba = [
+    0xd8 as f32 / 255.,
+    0xd8 as f32 / 255.,
+    0xd8 as f32 / 255.,
+    1.,
+];
 const MARK_THICKNESS: f32 = 1.;
 /// How long a caret is shown, and how long it is hidden (Chromium's 530 ms).
 pub(crate) const BLINK: Duration = Duration::from_millis(530);
@@ -96,7 +139,12 @@ pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
             low,
             high,
             optimum,
-        } => meter(at, [*value, *min, *max, *low, *high, *optimum], &mut shapes),
+        } => meter(
+            at,
+            [*value, *min, *max, *low, *high, *optimum],
+            look,
+            &mut shapes,
+        ),
         ControlKind::Color { value } => {
             let swatch = Rect::new(
                 at.x + 4.,
@@ -212,6 +260,12 @@ fn dimmed(color: Rgba, look: &ControlLook) -> Rgba {
     }
 }
 
+/// Contrasting glyph ink (dark or white) for a checkmark or dash drawn over `accent`.
+fn accent_ink(accent: Rgba) -> Rgba {
+    let lum = 0.2126 * accent[0] + 0.7152 * accent[1] + 0.0722 * accent[2];
+    if lum > 0.55 { DARK_INK } else { WHITE }
+}
+
 fn checkbox(
     at: Rect,
     (checked, indeterminate): (bool, bool),
@@ -220,8 +274,9 @@ fn checkbox(
 ) {
     let radius = 2.;
     let scale = at.width / 13.;
+    let mark = accent_ink(look.accent);
     if indeterminate {
-        // The accent with a white dash across the middle, whether or not it is checked.
+        // The accent with a contrasting dash across the middle, whether or not it is checked.
         out.push(fill(at, radius, dimmed(look.accent, look)));
         let dash = Rect::new(
             at.x + 3. * scale,
@@ -229,28 +284,38 @@ fn checkbox(
             7. * scale,
             2. * scale,
         );
-        out.push(fill(dash, 0., WHITE));
+        out.push(fill(dash, 0., mark));
     } else if checked {
         out.push(fill(at, radius, dimmed(look.accent, look)));
         // The check: a short stroke down and a long one up, drawn for a box 13px wide.
         let stroke = [[3., 6.5], [5.5, 9.], [10., 4.]].map(|[x, y]| [x * scale, y * scale]);
-        out.extend(squares(&stroke, 1.7 * scale, at, WHITE));
+        out.extend(squares(&stroke, 1.7 * scale, at, mark));
     } else {
-        out.push(fill(at, radius, dimmed(WHITE, look)));
-        out.push(ring(at, radius, 1., dimmed(EDGE, look)));
+        let (surface, edge) = if look.dark {
+            (DARK_SURFACE, DARK_EDGE)
+        } else {
+            (WHITE, EDGE)
+        };
+        out.push(fill(at, radius, dimmed(surface, look)));
+        out.push(ring(at, radius, 1., dimmed(edge, look)));
     }
 }
 
 fn radio(at: Rect, checked: bool, look: &ControlLook, out: &mut Vec<Shape>) {
     let round = at.width / 2.;
+    let (surface, edge) = if look.dark {
+        (DARK_SURFACE, DARK_EDGE)
+    } else {
+        (WHITE, EDGE)
+    };
     if checked {
         let accent = dimmed(look.accent, look);
         out.push(fill(at, round, accent));
-        out.push(fill(inset(at, 2.), round, WHITE));
+        out.push(fill(inset(at, 2.), round, surface));
         out.push(fill(inset(at, 3.5), round, accent));
     } else {
-        out.push(fill(at, round, dimmed(WHITE, look)));
-        out.push(ring(at, round, 1., dimmed(EDGE, look)));
+        out.push(fill(at, round, dimmed(surface, look)));
+        out.push(ring(at, round, 1., dimmed(edge, look)));
     }
 }
 
@@ -262,7 +327,12 @@ fn list_rows(
     look: &ControlLook,
     out: &mut Vec<Shape>,
 ) {
-    let shade: Rgba = [0., 0.46, 1., if look.disabled { 0.12 } else { 0.28 }];
+    let alpha = if look.disabled { 0.12 } else { 0.28 };
+    let shade: Rgba = if look.dark {
+        [0.4, 0.68, 1., alpha]
+    } else {
+        [0., 0.46, 1., alpha]
+    };
     for (index, _) in options.iter().enumerate().filter(|(_, o)| o.selected) {
         let top = at.y + index as f32 * row;
         out.push(fill(Rect::new(at.x, top, at.width, row), 0., shade));
@@ -303,8 +373,13 @@ fn file(at: Rect, (button, inset): (f32, [f32; 4]), look: &ControlLook, out: &mu
         at.height - inset[0] - inset[2],
     );
     let button = Rect::new(room.x, room.y, button.min(room.width), room.height);
-    out.push(fill(button, 2., dimmed([0.937, 0.937, 0.937, 1.], look)));
-    out.push(ring(button, 2., 1., dimmed(EDGE, look)));
+    let (bg, edge) = if look.dark {
+        (DARK_BUTTON, DARK_EDGE)
+    } else {
+        ([0.937, 0.937, 0.937, 1.], EDGE)
+    };
+    out.push(fill(button, 2., dimmed(bg, look)));
+    out.push(ring(button, 2., 1., dimmed(edge, look)));
 }
 
 /// The calendar (a clock for a time) at the right of a date field: 17.33px square, 2px from the
@@ -312,7 +387,14 @@ fn file(at: Rect, (button, inset): (f32, [f32; 4]), look: &ControlLook, out: &mu
 fn date_icon(at: Rect, kind: DateKind, look: &ControlLook, out: &mut Vec<Shape>) {
     let side = if kind == DateKind::Time { 20. } else { 17.33 };
     let icon = Rect::new(at.x + at.width - 2. - side, at.y + 2., side, side);
-    let ink = dimmed([0.27, 0.27, 0.27, 1.], look);
+    let ink = dimmed(
+        if look.dark {
+            DARK_ICON
+        } else {
+            [0.27, 0.27, 0.27, 1.]
+        },
+        look,
+    );
     let part = icon.width / 20.;
     if kind == DateKind::Time {
         out.push(ring(inset(icon, 3. * part), icon.width / 2., 1.2, ink));
@@ -381,7 +463,8 @@ fn range(
     let diameter = 12_f32.min(thickness);
     let before = (length - diameter) * across;
     let track = along(0., length, 4.);
-    out.push(fill(track, 2., dimmed(TRACK, look)));
+    let track_color = if look.dark { DARK_TRACK } else { TRACK };
+    out.push(fill(track, 2., dimmed(track_color, look)));
     let done = along(0., (before + diameter / 2.).max(0.), 4.);
     out.push(fill(done, 2., dimmed(look.accent, look)));
     let thumb = along(before, before + diameter, diameter);
@@ -390,16 +473,21 @@ fn range(
 
 fn progress(at: Rect, value: Option<f64>, look: &ControlLook, out: &mut Vec<Shape>) {
     let bar = Rect::new(at.x, at.y + at.height / 2. - 4., at.width, 8.);
-    out.push(fill(bar, 4., GROOVE));
+    out.push(fill(bar, 4., if look.dark { DARK_GROOVE } else { GROOVE }));
     // A bar whose progress is not known stands at a third.
     let share = value.map_or(1. / 3., |value| value as f32);
     let done = Rect::new(bar.x, bar.y, bar.width * share, bar.height);
     out.push(fill(done, 4., dimmed(look.accent, look)));
 }
 
-fn meter(at: Rect, [value, min, max, low, high, optimum]: [f64; 6], out: &mut Vec<Shape>) {
+fn meter(
+    at: Rect,
+    [value, min, max, low, high, optimum]: [f64; 6],
+    look: &ControlLook,
+    out: &mut Vec<Shape>,
+) {
     let bar = Rect::new(at.x, at.y + at.height / 2. - 4., at.width, 8.);
-    out.push(fill(bar, 4., GROOVE));
+    out.push(fill(bar, 4., if look.dark { DARK_GROOVE } else { GROOVE }));
     // Which region the value is in against the optimum's: green in it, yellow next to it, red
     // two away (the HTML standard's rules for a meter's colour).
     let region = |at: f64| u8::from(at >= low) + u8::from(at >= high);
@@ -434,6 +522,13 @@ fn media_bar(at: Rect, state: MediaBarState, look: &ControlLook, out: &mut Vec<S
             [1., 1., 1., 0.28],
             [1., 1., 1., 0.5],
         )
+    } else if look.dark {
+        (
+            [0.17, 0.18, 0.2, 1.],
+            [0.93, 0.94, 0.96, 1.],
+            [0.35, 0.37, 0.4, 1.],
+            [0.5, 0.52, 0.56, 1.],
+        )
     } else {
         (
             [0.945, 0.95, 0.96, 1.],
@@ -449,7 +544,12 @@ fn media_bar(at: Rect, state: MediaBarState, look: &ControlLook, out: &mut Vec<S
     };
     out.push(fill(layout.bar, radius, bg));
     if !state.is_video {
-        out.push(ring(layout.bar, radius, 1., [0.82, 0.84, 0.87, 1.]));
+        let ring_color = if look.dark {
+            [0.32, 0.34, 0.38, 1.]
+        } else {
+            [0.82, 0.84, 0.87, 1.]
+        };
+        out.push(ring(layout.bar, radius, 1., ring_color));
     }
     draw_play_pause_icon(layout.play_btn, state.paused, fg, out);
     let progress = if state.duration > 0. {
@@ -603,6 +703,7 @@ mod tests {
             color: [0., 0., 0., 1.],
             caret: [0., 0., 0., 1.],
             disabled: false,
+            dark: false,
         };
         shapes_with(kind, look)
     }
@@ -684,6 +785,7 @@ mod tests {
             color: [0., 0., 0., 1.],
             caret: [1., 0., 0., 1.],
             disabled: false,
+            dark: false,
         };
         let drawn = shapes_with(
             ControlKind::TextField {
@@ -703,11 +805,19 @@ mod tests {
 
     #[test]
     fn a_meter_is_green_at_its_optimum_and_red_two_regions_away() {
+        let look = ControlLook {
+            accent: [0., 0.4, 1., 1.],
+            color: [0., 0., 0., 1.],
+            caret: [0., 0., 0., 1.],
+            disabled: false,
+            dark: false,
+        };
         let color_at = |value: f64| {
             let mut out = Vec::new();
             meter(
                 Rect::new(0., 0., 80., 16.),
                 [value, 0., 10., 3., 7., 9.],
+                &look,
                 &mut out,
             );
             match &out[1] {
@@ -743,6 +853,7 @@ mod tests {
                     color: [0., 0., 0., 1.],
                     caret: [0., 0., 0., 1.],
                     disabled: false,
+                    dark: false,
                 },
             }))]
             .into(),
@@ -750,5 +861,75 @@ mod tests {
         };
         let plan = crate::plan::plan(&list, &|_| None);
         assert!(plan.commands.len() >= 12, "expected full bar shapes");
+    }
+
+    #[test]
+    fn dark_color_scheme_uses_dark_palettes_for_native_controls() {
+        let dark_look = ControlLook {
+            accent: [0.6, 0.784, 1., 1.],
+            color: [1., 1., 1., 1.],
+            caret: [1., 1., 1., 1.],
+            disabled: false,
+            dark: true,
+        };
+        // Unchecked checkbox uses dark surface & dark edge (not white).
+        let cb = shapes_with(
+            ControlKind::Checkbox {
+                checked: false,
+                indeterminate: false,
+            },
+            dark_look.clone(),
+        );
+        assert!(matches!(cb[0], Shape::Fill { paint: Paint::Solid(c), .. } if c == DARK_SURFACE));
+        assert!(matches!(cb[1], Shape::Border { color, .. } if color == DARK_EDGE));
+
+        // Checked checkbox on bright dark-mode accent draws dark checkmark ink.
+        let cb_checked = shapes_with(
+            ControlKind::Checkbox {
+                checked: true,
+                indeterminate: false,
+            },
+            dark_look.clone(),
+        );
+        assert!(matches!(
+            cb_checked.last(),
+            Some(Shape::Fill { paint: Paint::Solid(c), .. }) if *c == DARK_INK
+        ));
+
+        // Unchecked radio uses dark surface & dark edge.
+        let rd = shapes_with(ControlKind::Radio { checked: false }, dark_look.clone());
+        assert!(matches!(rd[0], Shape::Fill { paint: Paint::Solid(c), .. } if c == DARK_SURFACE));
+        assert!(matches!(rd[1], Shape::Border { color, .. } if color == DARK_EDGE));
+
+        // Range slider uses dark track.
+        let rg = shapes_with(
+            ControlKind::Range {
+                min: 0.,
+                max: 100.,
+                value: 50.,
+                run: SliderRun::Right,
+            },
+            dark_look.clone(),
+        );
+        assert!(matches!(rg[0], Shape::Fill { paint: Paint::Solid(c), .. } if c == DARK_TRACK));
+
+        // Progress and meter bars use dark groove.
+        let pg = shapes_with(
+            ControlKind::Progress { value: Some(0.5) },
+            dark_look.clone(),
+        );
+        assert!(matches!(pg[0], Shape::Fill { paint: Paint::Solid(c), .. } if c == DARK_GROOVE));
+        let mt = shapes_with(
+            ControlKind::Meter {
+                value: 0.5,
+                min: 0.,
+                max: 1.,
+                low: 0.2,
+                high: 0.8,
+                optimum: 0.5,
+            },
+            dark_look,
+        );
+        assert!(matches!(mt[0], Shape::Fill { paint: Paint::Solid(c), .. } if c == DARK_GROOVE));
     }
 }

@@ -64,7 +64,7 @@ pub use display_list::{
     AppRegionKind, Border, BorderImageItem, BorderLine, BoxItem, BoxItemExtras, Chunk, ChunkId,
     ControlItem, Cursor, DecorationKind, DisplayList, Fill, FilterItem, ImageKey, ObjectFit,
     PaintItem, PaintItems, Placed, PlacedMask, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba,
-    Shadow, TransformItem, VectorSpec,
+    ScrollbarStyle, ScrollbarWidth, Shadow, TransformItem, VectorSpec,
 };
 pub use edit::Edits;
 pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};
@@ -88,5 +88,5 @@ pub use measure::{
     HeadlessMeasurer, PlacedGlyph, ShapedRun, Slant, TextMeasurer,
 };
 pub use smooth::{Glides, Smooth};
-pub use svg::rasterize as rasterize_svg;
+pub use svg::{apply_svg_filter_png, rasterize as rasterize_svg, rasterize_svg_alpha};
 pub use transform::Affine2D;

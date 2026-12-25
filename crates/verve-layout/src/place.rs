@@ -803,13 +803,48 @@ fn sticky_item(
         .map(|style| style.writing_mode.physical_x_direction(style.direction))
         .is_some_and(|direction| direction == taffy::Direction::Rtl);
     let size = laid.size[index];
+    // For a table cell inheriting `position: sticky` from its `<tr>` / `<thead>` / `<tfoot>`,
+    // compute the group's bounding span inside `parent` so multi-row headers stick and unstick
+    // together rigidly without rows overlapping each other.
+    let (group_offset_start, group_offset_end, group_size) =
+        if let Some(group_id) = node.props.sticky_group() {
+            let (mut min_x, mut min_y) = (laid.origin[index][0], laid.origin[index][1]);
+            let (mut max_x, mut max_y) = (min_x + size[0], min_y + size[1]);
+            for &sib in tree.children(parent) {
+                let sib = sib as usize;
+                if tree.boxes[sib].props.sticky_group() == Some(group_id) {
+                    let o = laid.origin[sib];
+                    let s = laid.size[sib];
+                    min_x = min_x.min(o[0]);
+                    min_y = min_y.min(o[1]);
+                    max_x = max_x.max(o[0] + s[0]);
+                    max_y = max_y.max(o[1] + s[1]);
+                }
+            }
+            (
+                [laid.origin[index][0] - min_x, laid.origin[index][1] - min_y],
+                [
+                    max_x - (laid.origin[index][0] + size[0]),
+                    max_y - (laid.origin[index][1] + size[1]),
+                ],
+                [(max_x - min_x).max(size[0]), (max_y - min_y).max(size[1])],
+            )
+        } else {
+            ([0.; 2], [0.; 2], size)
+        };
     let mut limits = [[0.; 2]; 2];
     for axis in 0..2 {
         keep_start_inset(
             &mut insets[axis],
-            ends[axis][1] - ends[axis][0] - size[axis],
+            ends[axis][1] - ends[axis][0] - group_size[axis],
             axis == 0 && rtl,
         );
+        if let Some(start_inset) = insets[axis][0].as_mut() {
+            *start_inset += group_offset_start[axis];
+        }
+        if let Some(end_inset) = insets[axis][1].as_mut() {
+            *end_inset += group_offset_end[axis];
+        }
         let mut start = screen[parent][axis] + edge[axis];
         let mut span = laid.size[parent][axis] - borders[axis] - pads[axis];
         if scrolled {
@@ -820,9 +855,10 @@ fn sticky_item(
             }
             span = content - pads[axis];
         }
+        let group_natural = natural[axis] - group_offset_start[axis];
         limits[axis] = [
-            start + margin[axis][0] - natural[axis],
-            start + span.max(0.) - margin[axis][1] - size[axis] - natural[axis],
+            start + margin[axis][0] - group_natural,
+            start + span.max(0.) - margin[axis][1] - group_size[axis] - group_natural,
         ];
     }
     Some(StickyItem {
