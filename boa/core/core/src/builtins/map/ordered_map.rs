@@ -161,6 +161,9 @@ pub trait MapValue: Sized {
 
     /// Extracts a logical value from an in-heap slot.
     fn to_value(slot: &Self::Slot) -> Self;
+
+    /// Returns an inert placeholder slot used when overwriting removed tombstones.
+    fn empty_slot() -> Self::Slot;
 }
 
 impl MapValue for JsValue {
@@ -180,6 +183,11 @@ impl MapValue for JsValue {
     fn to_value(slot: &Self::Slot) -> Self {
         slot.to_js_value()
     }
+
+    #[inline]
+    fn empty_slot() -> Self::Slot {
+        HeapVal::undefined()
+    }
 }
 
 impl MapValue for HeapVal {
@@ -198,6 +206,11 @@ impl MapValue for HeapVal {
     #[inline]
     fn to_value(slot: &Self::Slot) -> Self {
         slot.clone()
+    }
+
+    #[inline]
+    fn empty_slot() -> Self::Slot {
+        Self::undefined()
     }
 }
 
@@ -219,16 +232,44 @@ impl MapValue for i32 {
     fn to_value(slot: &Self::Slot) -> Self {
         *slot
     }
+
+    #[inline]
+    fn empty_slot() -> Self::Slot {
+        0
+    }
 }
 
-/// Insertion-ordered hash map backed by `hashbrown::HashTable<usize>` + dense `Vec<Option<Entry>>`.
+/// Dense entry storing the precomputed 64-bit key hash alongside `(key, value)`.
 ///
-/// Empty maps perform zero heap allocations; removals leave in-place `None` tombstones in
+/// Tombstones store `key = HeapVal::hole()` (an internal sentinel never exposed to JS) and an
+/// inert `empty_slot()` value, keeping `size_of::<MapEntry<HeapVal>>() == 24` with zero overhead
+/// over `Option<(HeapVal, HeapVal)>` while making `HashTable` growth rehashes O(1) per entry.
+#[derive(Clone, Debug)]
+struct MapEntry<S> {
+    hash: u64,
+    key: HeapVal,
+    val: S,
+}
+
+const _: () = {
+    assert!(size_of::<MapEntry<HeapVal>>() == 24);
+};
+
+impl<S> MapEntry<S> {
+    #[inline]
+    fn is_live(&self) -> bool {
+        !self.key.is_hole()
+    }
+}
+
+/// Insertion-ordered hash map backed by `hashbrown::HashTable<usize>` + dense `Vec<MapEntry<S>>`.
+///
+/// Empty maps perform zero heap allocations; removals leave in-place `HOLE` tombstones in
 /// `entries` without occupying hash buckets.
 #[derive(JsData)]
 pub struct OrderedMap<V: MapValue> {
     table: HashTable<usize>,
-    entries: Vec<Option<(HeapVal, V::Slot)>>,
+    entries: Vec<MapEntry<V::Slot>>,
     hasher: FastMapBuildHasher,
     lock: Option<Rc<Cell<u32>>>,
     empty_count: usize,
@@ -256,9 +297,11 @@ where
     V::Slot: Trace,
 {
     fn trace(&self, visitor: &mut Visitor) {
-        for (key, val) in self.entries.iter().flatten() {
-            key.trace(visitor);
-            val.trace(visitor);
+        for entry in &self.entries {
+            if entry.is_live() {
+                entry.key.trace(visitor);
+                entry.val.trace(visitor);
+            }
         }
     }
 }
@@ -270,7 +313,12 @@ where
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         formatter
             .debug_map()
-            .entries(self.entries.iter().flatten().map(|(k, v)| (k, v)))
+            .entries(
+                self.entries
+                    .iter()
+                    .filter(|e| e.is_live())
+                    .map(|e| (&e.key, &e.val)),
+            )
             .finish()
     }
 }
@@ -335,27 +383,35 @@ impl<V: MapValue> OrderedMap<V> {
     /// Computes in **O(1)** time (amortized average).
     pub fn insert(&mut self, key: JsValue, value: V) -> Option<V> {
         let hash = self.hasher.hash_js_value(&key);
-        let entries = &self.entries;
-        if let Some(&idx) = self.table.find(hash, |&i| {
-            entries[i]
-                .as_ref()
-                .is_some_and(|(k, _)| k.equals_js_value(&key))
-        }) && let Some((_, slot)) = &mut self.entries[idx]
-        {
-            let prev = std::mem::replace(slot, value.into_slot());
-            return Some(V::from_slot(prev));
+        if self.entries.is_empty() {
+            self.entries.reserve(8);
+            self.table.reserve(8, |&i| self.entries[i].hash);
         }
-        let new_idx = self.entries.len();
-        self.entries
-            .push(Some((HeapVal::from_js_value(key), value.into_slot())));
-        let hasher = self.hasher;
-        let entries = &self.entries;
-        self.table.insert_unique(hash, new_idx, |&i| {
-            entries[i]
-                .as_ref()
-                .map_or(0, |(k, _)| hasher.hash_raw(k.raw()))
-        });
-        None
+        let entries = &mut self.entries;
+        match self.table.entry(
+            hash,
+            |&i| {
+                let e = &entries[i];
+                e.hash == hash && e.is_live() && e.key.equals_js_value(&key)
+            },
+            |&i| entries[i].hash,
+        ) {
+            hashbrown::hash_table::Entry::Occupied(occ) => {
+                let idx = *occ.get();
+                let prev = std::mem::replace(&mut entries[idx].val, value.into_slot());
+                Some(V::from_slot(prev))
+            }
+            hashbrown::hash_table::Entry::Vacant(vac) => {
+                let new_idx = entries.len();
+                entries.push(MapEntry {
+                    hash,
+                    key: HeapVal::from_js_value(key),
+                    val: value.into_slot(),
+                });
+                vac.insert(new_idx);
+                None
+            }
+        }
     }
 
     /// Remove the key-value pair equivalent to `key` and return its value.
@@ -370,16 +426,18 @@ impl<V: MapValue> OrderedMap<V> {
         let entry = self
             .table
             .find_entry(hash, |&i| {
-                entries[i]
-                    .as_ref()
-                    .is_some_and(|(k, _)| k.equals_js_value(key))
+                let e = &entries[i];
+                e.hash == hash && e.is_live() && e.key.equals_js_value(key)
             })
             .ok()?;
         let (idx, _) = entry.remove();
-        let removed = self.entries[idx].take().map(|(_, v)| V::from_slot(v));
+        let slot = &mut self.entries[idx];
+        slot.hash = 0;
+        slot.key = HeapVal::hole();
+        let removed_val = std::mem::replace(&mut slot.val, V::empty_slot());
         self.empty_count += 1;
         self.compact();
-        removed
+        Some(V::from_slot(removed_val))
     }
 
     /// Removes all elements from the map and resets the counter of empty entries.
@@ -393,7 +451,9 @@ impl<V: MapValue> OrderedMap<V> {
         }
 
         for slot in &mut self.entries {
-            *slot = None;
+            slot.hash = 0;
+            slot.key = HeapVal::hole();
+            slot.val = V::empty_slot();
         }
         self.empty_count = self.entries.len();
     }
@@ -408,11 +468,10 @@ impl<V: MapValue> OrderedMap<V> {
         }
         let hash = self.hasher.hash_js_value(key);
         let &idx = self.table.find(hash, |&i| {
-            self.entries[i]
-                .as_ref()
-                .is_some_and(|(k, _)| k.equals_js_value(key))
+            let e = &self.entries[i];
+            e.hash == hash && e.is_live() && e.key.equals_js_value(key)
         })?;
-        self.entries[idx].as_ref().map(|(_, v)| V::to_value(v))
+        Some(V::to_value(&self.entries[idx].val))
     }
 
     /// Get a key-value pair by index.
@@ -420,18 +479,17 @@ impl<V: MapValue> OrderedMap<V> {
     /// Valid indices are `0 <= index < self.full_len()`.
     #[must_use]
     pub fn get_index(&self, index: usize) -> Option<(JsValue, V)> {
-        self.entries
-            .get(index)?
-            .as_ref()
-            .map(|(k, v)| (k.to_js_value(), V::to_value(v)))
+        let e = self.entries.get(index)?;
+        e.is_live()
+            .then(|| (e.key.to_js_value(), V::to_value(&e.val)))
     }
 
     /// Return an iterator over the key-value pairs of the map, in their order.
     pub fn iter(&self) -> impl Iterator<Item = (JsValue, V)> {
         self.entries
             .iter()
-            .flatten()
-            .map(|(k, v)| (k.to_js_value(), V::to_value(v)))
+            .filter(|e| e.is_live())
+            .map(|e| (e.key.to_js_value(), V::to_value(&e.val)))
     }
 
     /// Return `true` if an equivalent to `key` exists in the map.
@@ -443,9 +501,8 @@ impl<V: MapValue> OrderedMap<V> {
         let hash = self.hasher.hash_js_value(key);
         self.table
             .find(hash, |&i| {
-                self.entries[i]
-                    .as_ref()
-                    .is_some_and(|(k, _)| k.equals_js_value(key))
+                let e = &self.entries[i];
+                e.hash == hash && e.is_live() && e.key.equals_js_value(key)
             })
             .is_some()
     }
@@ -492,20 +549,13 @@ impl<V: MapValue> OrderedMap<V> {
         if self.empty_count == 0 {
             return;
         }
-        self.entries.retain(Option::is_some);
+        self.entries.retain(MapEntry::is_live);
         self.empty_count = 0;
         self.table.clear();
-        let hasher = self.hasher;
         let entries = &self.entries;
         for (idx, entry) in entries.iter().enumerate() {
-            if let Some((k, _)) = entry {
-                let h = hasher.hash_raw(k.raw());
-                self.table.insert_unique(h, idx, |&i| {
-                    entries[i]
-                        .as_ref()
-                        .map_or(0, |(ek, _)| hasher.hash_raw(ek.raw()))
-                });
-            }
+            self.table
+                .insert_unique(entry.hash, idx, |&i| entries[i].hash);
         }
     }
 }
@@ -515,10 +565,8 @@ impl OrderedMap<JsValue> {
     #[inline]
     #[must_use]
     pub(crate) fn get_index_raw(&self, index: usize) -> Option<(RawValue, RawValue)> {
-        self.entries
-            .get(index)?
-            .as_ref()
-            .map(|(k, v)| (k.raw(), v.raw()))
+        let e = self.entries.get(index)?;
+        e.is_live().then(|| (e.key.raw(), e.val.raw()))
     }
 
     /// Zero-copy raw lookup without boxing `JsValue` or materializing `StringCell`s.
@@ -534,11 +582,10 @@ impl OrderedMap<JsValue> {
         let key = canonicalize_raw_key(key);
         let hash = self.hasher.hash_raw(key);
         let &idx = self.table.find(hash, |&i| {
-            self.entries[i]
-                .as_ref()
-                .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
+            let e = &self.entries[i];
+            e.hash == hash && e.is_live() && raw_same_value_zero(e.key.raw(), key)
         })?;
-        self.entries[idx].as_ref().map(|(_, v)| v.raw())
+        Some(self.entries[idx].val.raw())
     }
 
     /// Zero-copy raw membership test without boxing `JsValue` or materializing `StringCell`s.
@@ -555,9 +602,8 @@ impl OrderedMap<JsValue> {
         let hash = self.hasher.hash_raw(key);
         self.table
             .find(hash, |&i| {
-                self.entries[i]
-                    .as_ref()
-                    .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
+                let e = &self.entries[i];
+                e.hash == hash && e.is_live() && raw_same_value_zero(e.key.raw(), key)
             })
             .is_some()
     }
@@ -570,29 +616,33 @@ impl OrderedMap<JsValue> {
     pub fn insert_raw(&mut self, key: RawValue, value: RawValue) {
         let key = canonicalize_raw_key(key);
         let hash = self.hasher.hash_raw(key);
-        let entries = &self.entries;
-        if let Some(&idx) = self.table.find(hash, |&i| {
-            entries[i]
-                .as_ref()
-                .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
-        }) {
-            if let Some((_, slot)) = &mut self.entries[idx] {
-                *slot = HeapVal::clone_from_raw(value);
-            }
-            return;
+        if self.entries.is_empty() {
+            self.entries.reserve(8);
+            self.table.reserve(8, |&i| self.entries[i].hash);
         }
-        let new_idx = self.entries.len();
-        self.entries.push(Some((
-            HeapVal::clone_from_raw(key),
-            HeapVal::clone_from_raw(value),
-        )));
-        let hasher = self.hasher;
-        let entries = &self.entries;
-        self.table.insert_unique(hash, new_idx, |&i| {
-            entries[i]
-                .as_ref()
-                .map_or(0, |(k, _)| hasher.hash_raw(k.raw()))
-        });
+        let entries = &mut self.entries;
+        match self.table.entry(
+            hash,
+            |&i| {
+                let e = &entries[i];
+                e.hash == hash && e.is_live() && raw_same_value_zero(e.key.raw(), key)
+            },
+            |&i| entries[i].hash,
+        ) {
+            hashbrown::hash_table::Entry::Occupied(occ) => {
+                let idx = *occ.get();
+                entries[idx].val = HeapVal::clone_from_raw(value);
+            }
+            hashbrown::hash_table::Entry::Vacant(vac) => {
+                let new_idx = entries.len();
+                entries.push(MapEntry {
+                    hash,
+                    key: HeapVal::clone_from_raw(key),
+                    val: HeapVal::clone_from_raw(value),
+                });
+                vac.insert(new_idx);
+            }
+        }
     }
 
     /// Zero-copy raw deletion (single hash probe, in-place tombstone).
@@ -608,14 +658,16 @@ impl OrderedMap<JsValue> {
         let hash = self.hasher.hash_raw(key);
         let entries = &self.entries;
         let Ok(entry) = self.table.find_entry(hash, |&i| {
-            entries[i]
-                .as_ref()
-                .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
+            let e = &entries[i];
+            e.hash == hash && e.is_live() && raw_same_value_zero(e.key.raw(), key)
         }) else {
             return false;
         };
         let (idx, _) = entry.remove();
-        self.entries[idx] = None;
+        let slot = &mut self.entries[idx];
+        slot.hash = 0;
+        slot.key = HeapVal::hole();
+        slot.val = HeapVal::undefined();
         self.empty_count += 1;
         self.compact();
         true

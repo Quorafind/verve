@@ -1350,6 +1350,7 @@ fn build_wrapper_clif(
             jcx,
             args_ptr,
             out_ret,
+            cached_req_ptr: None,
             mode: super::EntryMode::Standard,
             inline_immix_wb: false,
             blocks: vec![None; func.blocks.len()],

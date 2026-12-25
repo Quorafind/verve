@@ -561,6 +561,17 @@ impl ArrayBuiltin {
             // 8. Let len be ? LengthOfArrayLike(arrayLike).
             let len = array_like.length_of_array_like(context)?;
 
+            if let Some(fast) = fast_iter::try_from_empty_array_like_fast(
+                this,
+                &array_like,
+                len,
+                mapping.as_ref(),
+                this_arg,
+                context,
+            )? {
+                return Ok(fast);
+            }
+
             // 9. If IsConstructor(C) is true, then
             //     a. Let A be ? Construct(C, « 𝔽(len) »).
             // 10. Else,

@@ -163,6 +163,26 @@ impl Context {
         kind
     }
 
+    /// Runs a lightweight generational minor GC when generational mode is active (reclaiming dead
+    /// nursery cells and running their finalizers without scanning old-generation spaces), falling
+    /// back to [`Self::collect_heap`] otherwise.
+    pub fn collect_heap_minor(&mut self) {
+        if !self.heap.is_generational() {
+            self.collect_heap();
+            return;
+        }
+        #[cfg(feature = "jit")]
+        (crate::vm::jit::hooks().poll_bg_compiles)(self);
+        self.vm.construct_prototype_slot = None;
+        self.vm.megamorphic_cache.clear();
+        let mut visitor = Visitor::new();
+        self.vm.trace_heap_roots(&mut visitor);
+        Trace::trace(&self.root_shape, &mut visitor);
+        Trace::trace(&self.private_elements, &mut visitor);
+        self.heap.collect_minor_with_roots_visitor(&visitor);
+        self.process_pending_finalizations();
+    }
+
     /// Runs an exact full garbage collection on [`Context::heap`], scanning `Scope`, `GlobalTable`,
     /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
     /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.

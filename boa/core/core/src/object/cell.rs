@@ -982,6 +982,27 @@ pub fn cell_ctor_super_ptr(cell: CellPtr) -> Option<(CellPtr, CellPtr)> {
 }
 
 /// Returns `(realm_global_cell, env_clean, env_ctx_bits)` for a direct pure-T2 callback call
+/// Borrows a JS function's captured [`DeclarativeEnvironment`] at `env_idx` without allocating
+/// or triggering GC, for T2 inline binding metadata snapshotting.
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+#[must_use]
+pub fn with_cell_function_declarative_env<R>(
+    cell: CellPtr,
+    env_idx: u32,
+    f: impl FnOnce(&crate::heap::HeapBox<crate::environments::DeclarativeEnvironment>) -> R,
+) -> Option<R> {
+    if !cell_is_function(cell) {
+        return None;
+    }
+    let data = cell_function_data_ref(cell).try_borrow().ok()?;
+    let env = data.environments.get(env_idx as usize)?;
+    let crate::environments::Environment::Declarative(decl) = env else {
+        return None;
+    };
+    Some(f(decl))
+}
+
 /// without allocating or triggering GC.
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
@@ -2016,6 +2037,22 @@ pub fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a
 #[inline]
 pub fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
     cell_downcast_ref_inner::<U>(cell, true)
+}
+
+/// Fast direct read-only borrow for a caller-verified `NativeObjectCell` (e.g. after checking a
+/// native builtin's template `Shape`), preserving full `TypeId` and `RefCell` borrow checks while
+/// skipping `InstanceType` dispatch and `Ref::map` wrapping.
+#[inline]
+pub fn cell_with_native_downcast_ref<U: NativeObject, R>(
+    cell: CellPtr,
+    f: impl FnOnce(&U) -> R,
+) -> Option<R> {
+    let rc = cell_native_ref(cell)
+        .data
+        .as_any_refcell()
+        .downcast_ref::<HeapRefCell<NativeSlot<U>>>()?;
+    let g = rc.try_borrow().ok()?;
+    Some(f(&g.inner))
 }
 
 #[inline]

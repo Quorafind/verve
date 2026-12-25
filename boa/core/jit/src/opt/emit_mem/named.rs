@@ -468,6 +468,7 @@ impl GraphCtx {
         } else {
             self.frame_state(pc).ok_or(BuildFailure::Unsupported)?
         };
+        let is_mega = matches!(plan, IcPlan::MegaPoly(_));
         match plan {
             IcPlan::Mono(MonoIc::Uninitialized) => {
                 if (self.frame.snap.deopt_count >= 1
@@ -574,7 +575,7 @@ impl GraphCtx {
                 self.set_reg(dst, ret, TypeSet::ANY_JS);
                 Ok(false)
             }
-            IcPlan::Poly(entries) => {
+            IcPlan::Poly(entries) | IcPlan::MegaPoly(entries) => {
                 // Single-pass fused dispatch: when every polymorphic entry is a `ProtoLoad`
                 // resolving to a JS method and the same basic block immediately invokes it as
                 // `recv.method(args...)` after pure argument moves (with `dst` dead afterward),
@@ -634,27 +635,84 @@ impl GraphCtx {
                         &self.frame.snap.ic_entries,
                     )
                 {
+                    let need_mega_fallback =
+                        is_mega && (fe.len() >= 8 || self.frame.snap.deopt_count >= 1);
+                    let mega_fallback = if need_mega_fallback
+                        && !self.in_osr_tail
+                        && !self.in_inline_ctor()
+                        && self.frame.cur_strict == self.outer_strict
+                    {
+                        ic_fb
+                    } else {
+                        None
+                    };
                     self.frame.pending_poly_method = Some(PendingPolyMethod {
                         dst: usize::from(dst),
                         recv_reg,
                         recv_val: obj,
                         get_fs: fs,
                         entries: fe,
+                        is_mega,
+                        mega_fallback,
                     });
                     return Ok(false);
                 }
+                let entry_count = entries.len();
                 let merge_bb = self.b.create_block();
                 let res = self
                     .b
                     .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+
+                // Group shapes that perform identical loads (`OwnFixedLoad` at the same offset or
+                // `ProtoLoad` from the same `(validity, holder, slot_index, in_object)`) so
+                // multi-subclass hierarchies (e.g. 5-8 subclasses sharing base fixed slots) share
+                // a single `LoadField` hit block.
+                let mut grouped: Vec<(Vec<CellPtr>, MonoIc)> = Vec::new();
                 for entry in entries {
                     let Some(shape) = entry.shape_cell() else {
                         return Err(BuildFailure::Unsupported);
                     };
-                    let sref = self.consts.intern(shape);
-                    let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
-                    let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
-                    self.b.br(cond, hit_bb, miss_bb);
+                    let merged_into = grouped.iter_mut().find(|(_, rep)| match (rep, entry) {
+                        (
+                            MonoIc::OwnFixedLoad { slot_index: a, .. },
+                            MonoIc::OwnFixedLoad { slot_index: b, .. },
+                        ) => *a == b,
+                        (
+                            MonoIc::ProtoLoad {
+                                validity: va,
+                                holder: ha,
+                                slot_index: sa,
+                                in_object: ia,
+                                ..
+                            },
+                            MonoIc::ProtoLoad {
+                                validity: vb,
+                                holder: hb,
+                                slot_index: sb,
+                                in_object: ib,
+                                ..
+                            },
+                        ) => *va == vb && *ha == hb && *sa == sb && *ia == ib,
+                        _ => false,
+                    });
+                    if let Some((shapes, _)) = merged_into {
+                        shapes.push(shape);
+                    } else {
+                        grouped.push((vec![shape], entry));
+                    }
+                }
+
+                for (shapes, entry) in grouped {
+                    let hit_bb = self.b.create_block();
+                    let mut next_miss_bb = hit_bb;
+                    for shape in shapes {
+                        let sref = self.consts.intern(shape);
+                        let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                        let miss_bb = self.b.create_block();
+                        self.b.br(cond, hit_bb, miss_bb);
+                        self.b.switch_to_block(miss_bb);
+                        next_miss_bb = miss_bb;
+                    }
                     self.b.switch_to_block(hit_bb);
                     let v = match entry {
                         MonoIc::OwnFixedLoad { slot_index, .. } => {
@@ -731,9 +789,11 @@ impl GraphCtx {
                         target: merge_bb,
                         args: vec![v],
                     });
-                    self.b.switch_to_block(miss_bb);
+                    self.b.switch_to_block(next_miss_bb);
                 }
-                if self.frame.snap.deopt_count >= 2
+                let need_mega_fallback =
+                    is_mega && (entry_count >= 8 || self.frame.snap.deopt_count >= 1);
+                if (need_mega_fallback || self.frame.snap.deopt_count >= 2)
                     && !self.in_osr_tail
                     && let Some((ic_index, next_pc)) = ic_fb
                     && !self.in_inline_ctor()
@@ -890,6 +950,7 @@ impl GraphCtx {
         {
             plan = IcPlan::Mono(fb_ic);
         }
+        let is_mega = matches!(plan, IcPlan::MegaPoly(_));
         match plan {
             IcPlan::Mono(MonoIc::Uninitialized) if self.frame.snap.is_length_ic(ic_index) => {
                 let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
@@ -936,16 +997,38 @@ impl GraphCtx {
                 self.emit_dynamic_store_unchecked(obj, val, dynamic_index, wb, fs)?;
                 Ok(false)
             }
-            IcPlan::Poly(entries) => {
+            IcPlan::Poly(entries) | IcPlan::MegaPoly(entries) => {
+                let entry_count = entries.len();
                 let merge_bb = self.b.create_block();
+                let mut grouped: Vec<(Vec<CellPtr>, MonoIc)> = Vec::new();
                 for entry in entries {
                     let Some(shape) = entry.shape_cell() else {
                         return Err(BuildFailure::Unsupported);
                     };
-                    let sref = self.consts.intern(shape);
-                    let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
-                    let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
-                    self.b.br(cond, hit_bb, miss_bb);
+                    let merged_into = grouped.iter_mut().find(|(_, rep)| match (rep, entry) {
+                        (
+                            MonoIc::OwnFixedStore { slot_index: a, .. },
+                            MonoIc::OwnFixedStore { slot_index: b, .. },
+                        ) => *a == b,
+                        _ => false,
+                    });
+                    if let Some((shapes, _)) = merged_into {
+                        shapes.push(shape);
+                    } else {
+                        grouped.push((vec![shape], entry));
+                    }
+                }
+                for (shapes, entry) in grouped {
+                    let hit_bb = self.b.create_block();
+                    let mut next_miss_bb = hit_bb;
+                    for shape in shapes {
+                        let sref = self.consts.intern(shape);
+                        let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                        let miss_bb = self.b.create_block();
+                        self.b.br(cond, hit_bb, miss_bb);
+                        self.b.switch_to_block(miss_bb);
+                        next_miss_bb = miss_bb;
+                    }
                     self.b.switch_to_block(hit_bb);
                     match entry {
                         MonoIc::OwnFixedStore { slot_index, .. } => {
@@ -959,9 +1042,11 @@ impl GraphCtx {
                         _ => return Err(BuildFailure::Unsupported),
                     }
                     self.b.jmp(merge_bb);
-                    self.b.switch_to_block(miss_bb);
+                    self.b.switch_to_block(next_miss_bb);
                 }
-                if self.frame.snap.deopt_count >= 2
+                let need_mega_fallback =
+                    is_mega && (entry_count >= 8 || self.frame.snap.deopt_count >= 1);
+                if (need_mega_fallback || self.frame.snap.deopt_count >= 2)
                     && !self.in_osr_tail
                     && !self.in_inline_ctor()
                     && self.frame.cur_strict == self.outer_strict

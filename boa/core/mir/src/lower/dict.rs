@@ -13,7 +13,7 @@ use boa_jit_abi::{
     ShapeFlags, UNDEFINED_BITS,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I8, I32, I64};
+use cranelift_codegen::ir::types::{I8, I16, I32, I64};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, Value};
 
 use crate::index::FsId;
@@ -66,7 +66,8 @@ impl Lowerer<'_, '_> {
         let entry_static_bb = self.b.create_block();
         let entry_l1_bb = self.b.create_block();
         let entry_b0_bb = self.b.create_block();
-        let entry_cmp_bb = self.b.create_block();
+        let entry_cmp_23_bb = self.b.create_block();
+        let entry_cmp_48_bb = self.b.create_block();
         let entry_next_bb = self.b.create_block();
         let hit_bb = self.b.create_block();
         let hit_val_bb = self.b.create_block();
@@ -80,8 +81,6 @@ impl Lowerer<'_, '_> {
         self.b.append_block_param(entry_loop_bb, I32); // rem
         self.b.append_block_param(entry_l1_bb, I64); // ek_data
         self.b.append_block_param(entry_l1_bb, I64); // ek_len
-        self.b.append_block_param(entry_cmp_bb, I64); // ek_data
-        self.b.append_block_param(entry_cmp_bb, I32); // byte_idx
         self.b.append_block_param(hit_bb, I64); // matched entry_ptr
         self.b.append_block_param(done_bb, I64); // result
 
@@ -343,37 +342,53 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(b0_ok_bb);
         let is_len1 = self.b.ins().icmp_imm_s(IntCC::Equal, k_len, 1);
-        let one32 = self.b.ins().iconst(I32, 1);
-        self.b.ins().brif(
-            is_len1,
-            hit_bb,
-            &[BlockArg::Value(ep)],
-            entry_cmp_bb,
-            &[BlockArg::Value(ek_data), BlockArg::Value(one32)],
-        );
+        let chk_len4_bb = self.b.create_block();
+        self.b
+            .ins()
+            .brif(is_len1, hit_bb, &[BlockArg::Value(ep)], chk_len4_bb, &[]);
 
-        self.b.switch_to_block(entry_cmp_bb);
-        let cmp_ek = self.b.block_params(entry_cmp_bb)[0];
-        let j = self.b.block_params(entry_cmp_bb)[1];
-        let j64 = self.b.ins().uextend(I64, j);
-        let kp = self.b.ins().iadd(k_data, j64);
-        let ekp = self.b.ins().iadd(cmp_ek, j64);
-        let kb = self.load_t(I8, kp, 0);
-        let ekb = self.load_t(I8, ekp, 0);
-        let beq = self.b.ins().icmp(IntCC::Equal, kb, ekb);
-        let cmp_step_bb = self.b.create_block();
-        self.b.ins().brif(beq, cmp_step_bb, &[], entry_next_bb, &[]);
+        // Straight-line branchless comparison for 2..=8-byte Latin-1 keys (no per-byte loop).
+        self.b.switch_to_block(chk_len4_bb);
+        let ge4 = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k_len, 4);
+        self.b
+            .ins()
+            .brif(ge4, entry_cmp_48_bb, &[], entry_cmp_23_bb, &[]);
 
-        self.b.switch_to_block(cmp_step_bb);
-        let j_next = self.b.ins().iadd_imm_s(j, 1);
-        let more_bytes = self.b.ins().icmp(IntCC::SignedLessThan, j_next, k_len);
-        self.b.ins().brif(
-            more_bytes,
-            entry_cmp_bb,
-            &[BlockArg::Value(cmp_ek), BlockArg::Value(j_next)],
-            hit_bb,
-            &[BlockArg::Value(ep)],
-        );
+        // `k_len` is 2 or 3: compare bytes `[0..2]` with `I16` plus last byte `k_len - 1`.
+        self.b.switch_to_block(entry_cmp_23_bb);
+        let k_w0 = self.load_t(I16, k_data, 0);
+        let ek_w0 = self.load_t(I16, ek_data, 0);
+        let last_off = self.b.ins().iadd_imm_s(k_len64, -1);
+        let k_last_ptr = self.b.ins().iadd(k_data, last_off);
+        let ek_last_ptr = self.b.ins().iadd(ek_data, last_off);
+        let k_bl = self.load_t(I8, k_last_ptr, 0);
+        let ek_bl = self.load_t(I8, ek_last_ptr, 0);
+        let w0_eq = self.b.ins().icmp(IntCC::Equal, k_w0, ek_w0);
+        let bl_eq = self.b.ins().icmp(IntCC::Equal, k_bl, ek_bl);
+        let eq23 = self.b.ins().band(w0_eq, bl_eq);
+        self.b
+            .ins()
+            .brif(eq23, hit_bb, &[BlockArg::Value(ep)], entry_next_bb, &[]);
+
+        // `k_len` is 4..=8: overlapping two-word `I32` compare at `0` and `k_len - 4`.
+        self.b.switch_to_block(entry_cmp_48_bb);
+        let k_d0 = self.load_t(I32, k_data, 0);
+        let ek_d0 = self.load_t(I32, ek_data, 0);
+        let tail4_off = self.b.ins().iadd_imm_s(k_len64, -4);
+        let k_t4_ptr = self.b.ins().iadd(k_data, tail4_off);
+        let ek_t4_ptr = self.b.ins().iadd(ek_data, tail4_off);
+        let k_d1 = self.load_t(I32, k_t4_ptr, 0);
+        let ek_d1 = self.load_t(I32, ek_t4_ptr, 0);
+        let x0 = self.b.ins().bxor(k_d0, ek_d0);
+        let x1 = self.b.ins().bxor(k_d1, ek_d1);
+        let xdiff = self.b.ins().bor(x0, x1);
+        let eq48 = self.b.ins().icmp_imm_s(IntCC::Equal, xdiff, 0);
+        self.b
+            .ins()
+            .brif(eq48, hit_bb, &[BlockArg::Value(ep)], entry_next_bb, &[]);
 
         self.b.switch_to_block(entry_next_bb);
         let rem_next = self.b.ins().iadd_imm_s(rem, -1);

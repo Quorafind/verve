@@ -662,7 +662,8 @@ fn escape_keeps_alloc_escaping_to_field_self_store_and_loop_backedge_store() {
         None,
     );
 
-    // 3. Allocated outside loop, mutated inside loop body -> kept conservatively.
+    // 3. Allocated outside loop, mutated inside dominated inner loop body -> now scalar-replaced
+    //    via a loop-header field phi (`header` receives `p_n` on entry and `bi` on back-edge).
     let loop_obj = b.emit_val(Op::Allocate(HeapRef::new(3), 2), Some(fs));
     b.emit_void(
         Op::StoreField(loop_obj, FieldKind::Fixed, 8, p_n, false),
@@ -696,7 +697,12 @@ fn escape_keeps_alloc_escaping_to_field_self_store_and_loop_backedge_store() {
 
     let _ = escape_and_forward(&mut func);
     assert_eq!(verify(&func), Ok(()));
-    assert_eq!(count_ops(&func, |op| matches!(op, Op::Allocate(_, _))), 3);
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::Allocate(_, _))), 2);
+    assert_eq!(func.blocks[header].params.len(), 2);
+    assert!(matches!(
+        func.blocks[exit].term,
+        Terminator::Return(v) if v == func.blocks[header].params[1]
+    ));
 }
 
 #[test]

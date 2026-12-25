@@ -65,18 +65,37 @@ pub(crate) fn build_osr_mir_from_bytecode(
     if !all_leaders.contains(&loop_header_pc) {
         return Err(BuildFailure::Unsupported);
     }
+    let mut entry_for_of_loop: Option<usize> = None;
     let for_of = if code.handlers.is_empty() {
         ForOfPlan::default()
     } else if code.is_generator() || code.is_async() || code.is_async_generator() {
         ForOfPlan::default()
     } else if let Some(plan) = analyze_for_of_handlers(&decoded, &code.handlers) {
-        // OSR enters with empty virtual iterator slots, so only allow verified `for-of` loops
-        // whose iterator lifetime starts at or after `loop_header_pc` (nested inside the OSR loop).
-        let enters_mid_iter = plan.by_get_iter.iter().any(|(&get_iter_pc, &loop_id)| {
-            let spec = plan.loops[loop_id];
-            loop_header_pc > get_iter_pc && loop_header_pc <= spec.continue_pc
-        });
-        if enters_mid_iter {
+        // OSR enters with empty virtual iterator slots unless entering directly at the single
+        // active `for-of` loop's `IteratorNext` header while the VM frame already holds its
+        // live iterator on top of `frame.iterators`.
+        let mut mid_loops = plan
+            .by_get_iter
+            .iter()
+            .filter_map(|(&get_iter_pc, &loop_id)| {
+                let spec = plan.loops[loop_id];
+                (loop_header_pc > get_iter_pc && loop_header_pc <= spec.continue_pc)
+                    .then_some(loop_id)
+            });
+        let first_mid = mid_loops.next();
+        let second_mid = mid_loops.next();
+        let can_use_plan = match (first_mid, second_mid) {
+            (None, _) => true,
+            (Some(lid), None)
+                if plan.loops[lid].loop_pc == loop_header_pc
+                    && !context.vm.frame().iterators.is_empty() =>
+            {
+                entry_for_of_loop = Some(lid);
+                true
+            }
+            _ => false,
+        };
+        if !can_use_plan {
             ForOfPlan::default()
         } else {
             let mut leader_set: BTreeSet<u32> = all_leaders.into_iter().collect();
@@ -127,8 +146,12 @@ pub(crate) fn build_osr_mir_from_bytecode(
     .ok_or(BuildFailure::Unsupported)?;
     let has_for_of = !for_of.loops.is_empty();
     if has_for_of {
-        // Ensure every reached `for-of` loop is strictly nested within the OSR loop body.
+        // Ensure every reached `for-of` loop is strictly nested within the OSR loop body,
+        // except the single active entry `for-of` loop whose `IteratorNext` is `loop_header_pc`.
         for (&get_iter_pc, &loop_id) in &for_of.by_get_iter {
+            if entry_for_of_loop == Some(loop_id) {
+                continue;
+            }
             let spec = for_of.loops[loop_id];
             let loop_reached = reachable.contains(&spec.loop_pc);
             if loop_reached && (get_iter_pc < loop_header_pc || spec.continue_pc > max_backedge_pc)
@@ -166,7 +189,13 @@ pub(crate) fn build_osr_mir_from_bytecode(
         warm_for_cold_deopt,
         live_in,
         for_of,
+        entry_for_of_loop,
     );
+    ctx.caller_has_loop = true;
+    ctx.outer_bytecode_len = bytes.len();
+    if bytes.len() <= super::inline::MEDIUM_CALLER_BYTECODE_LEN {
+        ctx.inline_budget = super::inline::MAX_MEDIUM_CALLER_INLINE_BYTECODE;
+    }
     ctx.owned_str_append_pcs = super::graph::find_owned_string_append_pcs(
         &decoded,
         &all_leaders,
@@ -180,6 +209,11 @@ pub(crate) fn build_osr_mir_from_bytecode(
         code.register_count as usize,
         &ctx.frame.snap,
         loop_header_pc,
+    );
+    ctx.no_group0_exec_pcs = super::graph::find_no_group0_exec_pcs(
+        &decoded,
+        &ctx.frame.snap,
+        code.register_count as usize,
     );
     emit_osr_blocks(
         &mut ctx,
@@ -208,6 +242,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
             string_consts: ctx.string_consts,
             osr_end_pc: max_backedge_pc,
             osr_enclosing_pc: enclosing_loop_pc,
+            osr_entry_for_of: entry_for_of_loop.is_some(),
         },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
@@ -249,26 +284,6 @@ fn block_slice<'a>(
     let start = decoded.partition_point(|d| d.pc < leader_pc);
     let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
     (&decoded[start..end], next_leader)
-}
-
-fn outer_loop_is_pure(decoded: &[DecodedInst], target_pc: u32, backedge_pc: u32) -> bool {
-    let start = decoded.partition_point(|d| d.pc < target_pc);
-    for item in &decoded[start..] {
-        if item.pc > backedge_pc {
-            break;
-        }
-        if !is_supported_instr(&item.instr)
-            || matches!(
-                item.instr,
-                Instruction::CallReg { .. }
-                    | Instruction::ConstructReg { .. }
-                    | Instruction::JumpTable { .. }
-            )
-        {
-            return false;
-        }
-    }
-    true
 }
 
 fn collect_osr_region(
@@ -324,7 +339,6 @@ fn collect_osr_region(
             if let Instruction::JumpLoop { address } = item.instr
                 && in_tail
                 && u32::from(address) < loop_header_pc
-                && !outer_loop_is_pure(decoded, u32::from(address), item.pc)
             {
                 terminated = true;
                 break;
@@ -376,6 +390,7 @@ fn build_osr_ctx(
     warm_for_cold_deopt: bool,
     live_in: FxHashMap<u32, u128>,
     for_of: ForOfPlan,
+    entry_for_of_loop: Option<usize>,
 ) -> GraphCtx {
     let mut b = FuncBuilder::new();
     let entry_block = b.entry_block();
@@ -416,6 +431,15 @@ fn build_osr_ctx(
         #[allow(clippy::cast_possible_truncation)]
         let r = Reg::new((base_slots + 2 + i) as u16);
         params.push(b.emit_val(Op::LoadFrameReg(r), None));
+    }
+    if let Some(entry_lid) = entry_for_of_loop {
+        #[allow(clippy::cast_possible_truncation)]
+        let r = Reg::new((base_slots + 2 + max_arg_count as usize) as u16);
+        let neg_slot = b.emit_val(Op::LoadFrameReg(r), None);
+        let idx_slot = base_slots + entry_lid * 2 + 1;
+        if idx_slot < loaded_state.len() {
+            loaded_state[idx_slot] = neg_slot;
+        }
     }
 
     let header_bb = pc_to_block[&loop_header_pc];
@@ -464,6 +488,9 @@ fn emit_osr_blocks(
         ctx.frame.pending_poly_method = None;
         ctx.in_osr_tail = false;
         ctx.frame.vstack.clear();
+        ctx.deferred_typeof = None;
+        ctx.recent_typeof_fs = None;
+        ctx.fresh_nursery_objs.clear();
 
         let (insts, next_leader) = block_slice(decoded, all_leaders, leader_pc);
         let mut terminated = false;
@@ -488,6 +515,9 @@ fn emit_osr_blocks(
                     ))
                 || unfollowed_tail_loop;
             if force_tail_deopt {
+                if ctx.deferred_typeof.is_some() {
+                    ctx.flush_deferred_typeof();
+                }
                 if !in_tail || ctx.frame.pending_poly_method.is_some() {
                     return Err(BuildFailure::Unsupported);
                 }
@@ -498,6 +528,32 @@ fn emit_osr_blocks(
                 });
                 terminated = true;
                 break;
+            }
+            if ctx.deferred_typeof.is_some() && !ctx.can_keep_deferred_typeof(&item.instr) {
+                ctx.flush_deferred_typeof();
+            }
+            if !ctx.fresh_nursery_objs.is_empty()
+                && !matches!(
+                    item.instr,
+                    Instruction::InitInObjectSlot { .. }
+                        | Instruction::Move { .. }
+                        | Instruction::StoreUndefined { .. }
+                        | Instruction::StoreNull { .. }
+                        | Instruction::StoreTrue { .. }
+                        | Instruction::StoreFalse { .. }
+                        | Instruction::StoreZero { .. }
+                        | Instruction::StoreOne { .. }
+                        | Instruction::StoreInt8 { .. }
+                        | Instruction::StoreInt16 { .. }
+                        | Instruction::StoreInt32 { .. }
+                        | Instruction::StoreFloat { .. }
+                        | Instruction::StoreDouble { .. }
+                        | Instruction::StoreLiteral { .. }
+                        | Instruction::GetArgument { .. }
+                        | Instruction::This { .. }
+                )
+            {
+                ctx.fresh_nursery_objs.clear();
             }
             let saved_warm = ctx.frame.warm_for_cold_deopt;
             let (prev_insts, prev_blocks) = (ctx.b.inst_count(), ctx.b.block_count());

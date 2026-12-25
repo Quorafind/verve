@@ -419,6 +419,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
         let template = self.realm.intrinsics().templates().native_function();
         let data = NativeFunctionObject {
             f: self.function,
+            fast_cell_ctor: None,
             name: self.name.clone(),
             constructor: self.constructor,
             call_behavior: self.call_behavior,
@@ -910,6 +911,7 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             self.function.materialize_in(&mut self.context.heap);
             let data = NativeFunctionObject {
                 f: self.function,
+                fast_cell_ctor: None,
                 name: self.name.clone(),
                 constructor: self.kind,
                 call_behavior: NativeCallBehavior::Default,

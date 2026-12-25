@@ -9,7 +9,7 @@ use boa_mir::{
     ObjKindTest, OnOverflow, Op, Repr, Terminator, TypeSet, ValueId,
 };
 
-use boa_core::vm::opcode::{Address, IndexOperand, RegisterOperand};
+use boa_core::vm::opcode::{Address, IndexOperand, Instruction, RegisterOperand};
 
 use super::{BinOperands, GraphCtx, NullishJump, NumBin, RelCmp};
 
@@ -409,29 +409,169 @@ impl GraphCtx {
     /// Fuses `typeof x ===/!==/==/!= "<type>"` into branchless `TestTypeTag` or `TestObjKind`
     /// with a cold runtime fallback for `Proxy`/`Host`/`Boxed` objects so the unused
     /// `CallRuntime(RuntimeFn::TypeOf)` on the hot path is eliminated by MIR DCE.
+    /// Returns `true` when `Instruction::TypeOf { value }` is immediately followed (possibly
+    /// across one pure constant-string `StoreLiteral` into a distinct register) by a strict/loose
+    /// comparison that consumes `value` and leaves it dead afterward.
+    pub(super) fn is_typeof_immediately_compared(
+        &self,
+        value: RegisterOperand,
+        block_tail: &[super::DecodedInst],
+    ) -> bool {
+        let reg = usize::from(value);
+        let is_dead_after = |next_pc: u32, dst_opt: Option<RegisterOperand>| -> bool {
+            if dst_opt.is_some_and(|d| usize::from(d) == reg) {
+                return true;
+            }
+            if reg >= self.frame.reg_count || reg >= 128 {
+                return false;
+            }
+            let mask = self
+                .frame
+                .live_in
+                .get(&next_pc)
+                .copied()
+                .unwrap_or(u128::MAX);
+            ((mask >> reg) & 1) == 0
+        };
+        let check_cmp = |item: &super::DecodedInst, lit_reg_opt: Option<usize>| -> bool {
+            match item.instr {
+                Instruction::StrictEq { dst, lhs, rhs, .. }
+                | Instruction::StrictNotEq { dst, lhs, rhs, .. }
+                | Instruction::Eq { dst, lhs, rhs, .. }
+                | Instruction::NotEq { dst, lhs, rhs, .. } => {
+                    let (l, r) = (usize::from(lhs), usize::from(rhs));
+                    let other = if l == reg {
+                        r
+                    } else if r == reg {
+                        l
+                    } else {
+                        return false;
+                    };
+                    let other_is_str = lit_reg_opt == Some(other)
+                        || self.const_str_vals.contains_key(&self.frame.state[other]);
+                    other_is_str && is_dead_after(item.next_pc, Some(dst))
+                }
+                Instruction::JumpIfNotEqual { address, lhs, rhs } => {
+                    let (l, r) = (usize::from(lhs), usize::from(rhs));
+                    let other = if l == reg {
+                        r
+                    } else if r == reg {
+                        l
+                    } else {
+                        return false;
+                    };
+                    let other_is_str = lit_reg_opt == Some(other)
+                        || self.const_str_vals.contains_key(&self.frame.state[other]);
+                    other_is_str
+                        && is_dead_after(item.next_pc, None)
+                        && is_dead_after(u32::from(address), None)
+                }
+                _ => false,
+            }
+        };
+        let Some(first) = block_tail.first() else {
+            return false;
+        };
+        if check_cmp(first, None) {
+            return true;
+        }
+        if let Instruction::StoreLiteral { dst, index } = first.instr
+            && usize::from(dst) != reg
+            && self
+                .frame
+                .snap
+                .string_literals
+                .get(usize::from(index))
+                .and_then(|o| o.as_ref())
+                .is_some()
+            && let Some(second) = block_tail.get(1)
+        {
+            return check_cmp(second, Some(usize::from(dst)));
+        }
+        if let Instruction::Move { dst, src } = first.instr
+            && usize::from(dst) != reg
+            && usize::from(src) != reg
+            && let Some(second) = block_tail.get(1)
+        {
+            return check_cmp(second, None);
+        }
+        false
+    }
+
+    pub(in crate::opt) fn can_keep_deferred_typeof(&self, instr: &Instruction) -> bool {
+        let Some((reg, _, _)) = self.deferred_typeof else {
+            return false;
+        };
+        match *instr {
+            Instruction::StoreLiteral { dst, .. } => usize::from(dst) != reg,
+            Instruction::Move { dst, src } => usize::from(dst) != reg && usize::from(src) != reg,
+            Instruction::StrictEq { lhs, rhs, .. }
+            | Instruction::StrictNotEq { lhs, rhs, .. }
+            | Instruction::Eq { lhs, rhs, .. }
+            | Instruction::NotEq { lhs, rhs, .. }
+            | Instruction::JumpIfNotEqual { lhs, rhs, .. } => {
+                usize::from(lhs) == reg || usize::from(rhs) == reg
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::opt) fn flush_deferred_typeof(&mut self) {
+        if let Some((reg, v, pre_fs)) = self.deferred_typeof.take() {
+            let res = self
+                .b
+                .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), None);
+            self.typeof_src_vals.insert(res, v);
+            self.recent_typeof_fs = pre_fs.map(|fs| (res, fs));
+            self.frame.state[reg] = res;
+            self.frame.state_ty[reg] = TypeSet::STRING;
+            self.frame.reg_known_fns[reg] = None;
+        }
+    }
+
     pub(super) fn try_emit_typeof_cmp(
         &mut self,
         lhs: RegisterOperand,
         rhs: RegisterOperand,
     ) -> Option<ValueId> {
         let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
-        let (ty_res, orig_v, lit_val, lit_str) = if let Some(&src) = self.typeof_src_vals.get(&lv)
-            && let Some(s) = self.const_str_vals.get(&rv).cloned()
-        {
-            (lv, src, rv, s)
-        } else if let Some(&src) = self.typeof_src_vals.get(&rv)
-            && let Some(s) = self.const_str_vals.get(&lv).cloned()
-        {
-            (rv, src, lv, s)
-        } else {
-            self.recent_typeof_fs = None;
-            return None;
-        };
-        let pre_fs = self
-            .recent_typeof_fs
-            .take()
-            .filter(|&(r, _)| r == ty_res)
-            .map(|(_, fs)| fs);
+        let (orig_v, lit_val, lit_str, pre_fs) =
+            if let Some((def_reg, src, pre_fs)) = self.deferred_typeof {
+                if usize::from(lhs) == def_reg
+                    && let Some(s) = self.const_str_vals.get(&rv).cloned()
+                {
+                    self.deferred_typeof = None;
+                    (src, rv, s, pre_fs)
+                } else if usize::from(rhs) == def_reg
+                    && let Some(s) = self.const_str_vals.get(&lv).cloned()
+                {
+                    self.deferred_typeof = None;
+                    (src, lv, s, pre_fs)
+                } else {
+                    self.flush_deferred_typeof();
+                    return None;
+                }
+            } else {
+                let (ty_res, orig_v, lit_val, lit_str) = if let Some(&src) =
+                    self.typeof_src_vals.get(&lv)
+                    && let Some(s) = self.const_str_vals.get(&rv).cloned()
+                {
+                    (lv, src, rv, s)
+                } else if let Some(&src) = self.typeof_src_vals.get(&rv)
+                    && let Some(s) = self.const_str_vals.get(&lv).cloned()
+                {
+                    (rv, src, lv, s)
+                } else {
+                    self.recent_typeof_fs = None;
+                    return None;
+                };
+                let pre_fs = self
+                    .recent_typeof_fs
+                    .take()
+                    .filter(|&(r, _)| r == ty_res)
+                    .map(|(_, fs)| fs);
+                (orig_v, lit_val, lit_str, pre_fs)
+            };
         let tag = match lit_str.as_str().as_latin1() {
             Some(b"number") => Some(JsTypeTag::Number),
             Some(b"string") => Some(JsTypeTag::String),

@@ -28,10 +28,10 @@ use boa_core::vm::CodeBlock;
 
 use super::{CompiledMirData, OptCompileMeta, optimize_and_lower_mir};
 
-/// Default worker thread cap for shared background T2 compilation (bounded to 2 workers so
-/// bursty page loads do not stack 4 concurrent Cranelift scratch arenas in private memory).
+/// Default worker thread cap for shared background T2 compilation (up to 4 workers on
+/// multi-core hosts so compilation bursts like DeltaBlue/RayTrace drain in parallel).
 const MIN_BG_WORKER_THREADS: usize = 1;
-const MAX_BG_WORKER_THREADS: usize = 2;
+const MAX_BG_WORKER_THREADS: usize = 4;
 
 /// Maximum concurrent in-flight background T2 jobs per VM to bound memory under bursty loads.
 const MAX_IN_FLIGHT_PER_VM: usize = 32;
@@ -149,8 +149,9 @@ impl BgWorkerPool {
 const BG_CACHE_IDLE_RELEASE: Duration = Duration::from_millis(200);
 
 /// MIR instruction count above which a single T2 compile immediately releases thread-local
-/// Cranelift/regalloc2 scratch buffers so outlier large functions do not retain peak arenas.
-const LARGE_MIR_CACHE_RESET_INSTS: usize = 512;
+/// Cranelift/regalloc2 scratch buffers once the queue is idle so outlier large functions do not
+/// retain peak arenas without causing mid-burst allocator thrashing.
+const LARGE_MIR_CACHE_RESET_INSTS: usize = 4096;
 
 fn worker_loop(queue: &(Mutex<VecDeque<BgCompileRequest>>, Condvar)) {
     let (lock, cv) = queue;
@@ -187,7 +188,7 @@ fn worker_loop(queue: &(Mutex<VecDeque<BgCompileRequest>>, Condvar)) {
         .ok()
         .flatten();
         let bg_us = start.elapsed().as_micros();
-        if mir_insts >= LARGE_MIR_CACHE_RESET_INSTS {
+        if mir_insts >= LARGE_MIR_CACHE_RESET_INSTS && lock.lock().is_ok_and(|g| g.is_empty()) {
             boa_mir::lower::clear_thread_caches();
             boa_heap::purge_thread_allocator();
             caches_dirty = false;
@@ -347,6 +348,41 @@ fn poll_bg_compiles_slow(context: &mut Context) {
     for (job, res) in completed {
         super::install_bg_compiled(context, job, res);
     }
+}
+
+/// Blocks up to `max_wait` waiting for at least one in-flight background T2 compilation for
+/// `context` to finish (e.g. an OSR-rejected hot function that was pre-enqueued on the previous
+/// call and is almost done) and installs any completed results immediately.
+pub(crate) fn wait_and_poll_bg_compiles(context: &mut Context, max_wait: Duration) {
+    if jit_state(context).bg_opt.has_ready() {
+        poll_bg_compiles_slow(context);
+        return;
+    }
+    if jit_state(context).bg_opt.in_flight.is_empty() {
+        return;
+    }
+    let received = {
+        let state = &mut jit_state_mut(context).bg_opt;
+        match state.result_rx.recv_timeout(max_wait) {
+            Ok(res) => {
+                let _ = state
+                    .ready_count
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        Some(n.saturating_sub(1))
+                    });
+                state
+                    .in_flight
+                    .iter()
+                    .position(|j| j.job_id == res.job_id)
+                    .map(|pos| (state.in_flight.swap_remove(pos), res))
+            }
+            Err(_) => None,
+        }
+    };
+    if let Some((job, res)) = received {
+        super::install_bg_compiled(context, job, res);
+    }
+    poll_bg_compiles(context);
 }
 
 /// Blocks until all in-flight background T2 jobs for `context` complete and installs them.

@@ -135,13 +135,7 @@ impl AllocCand {
         }
     }
 
-    fn analyze(
-        self,
-        func: &Func,
-        dom: &DomTree,
-        preds: &[Vec<BlockId>],
-        rpo_pos: &[Option<usize>],
-    ) -> Option<EscapeInfo> {
+    fn analyze(self, func: &Func, dom: &DomTree, preds: &[Vec<BlockId>]) -> Option<EscapeInfo> {
         let (mut uses, mut stores, mut offsets) = (
             HashSet::from([self.alloc_blk]),
             HashSet::new(),
@@ -191,9 +185,16 @@ impl AllocCand {
         let stores_local = stores.iter().all(|&b| b == self.alloc_blk);
         let mut region = HashSet::new();
         if !stores_local {
-            // Collect the minimal acyclic CFG subgraph from `alloc_blk` covering every use and
-            // store. Requiring every incoming edge `p -> cur` inside the region to satisfy
-            // `rpo_pos[p] < rpo_pos[cur]` guarantees both acyclicity and topological RPO order.
+            // Ensure `alloc_blk` is not itself a loop header of a cycle dominated by `alloc_blk`,
+            // so every execution of `alloc_blk` starts a fresh, non-overlapping object lifetime
+            // while still allowing dominated inner sub-loops inside `region` (e.g. `ev` updated
+            // across inner capture/bubble loops in `eventBus`).
+            if preds[self.alloc_blk.index()]
+                .iter()
+                .any(|&p| dom.dominates(self.alloc_blk, p))
+            {
+                return None;
+            }
             region.insert(self.alloc_blk);
             let mut work: Vec<BlockId> = uses
                 .iter()
@@ -204,14 +205,12 @@ impl AllocCand {
                 region.insert(b);
             }
             while let Some(cur) = work.pop() {
-                let cur_pos = rpo_pos[cur.index()]?;
                 let cur_preds = &preds[cur.index()];
                 if cur_preds.is_empty() {
                     return None;
                 }
                 for &p in cur_preds {
-                    let p_pos = rpo_pos[p.index()]?;
-                    if p_pos >= cur_pos || !dom.dominates(self.alloc_blk, p) {
+                    if !dom.dominates(self.alloc_blk, p) {
                         return None;
                     }
                     if region.insert(p) {
@@ -268,6 +267,7 @@ impl AllocCand {
 
         let mut out_slots: HashMap<BlockId, BTreeMap<u32, PlanVal>> =
             HashMap::from([(self.alloc_blk, slots)]);
+        let mut incomplete_phis: Vec<(BlockId, u32, usize)> = Vec::new();
         for &bid in dom.rpo() {
             if bid == self.alloc_blk || !info.region.contains(&bid) {
                 continue;
@@ -275,11 +275,117 @@ impl AllocCand {
             let cur_preds = &preds[bid.index()];
             let mut cur_slots = if cur_preds.len() == 1 {
                 out_slots.get(&cur_preds[0])?.clone()
-            } else {
+            } else if cur_preds.iter().all(|p| out_slots.contains_key(p)) {
                 merge_pred_slots(func, bid, cur_preds, &info.offsets, &out_slots, &mut plan)?
+            } else {
+                // Dominated inner loop header inside `region`: create placeholder field phis from
+                // already-visited forward predecessors and seal their back-edge inputs after RPO.
+                let visited_preds: Vec<BlockId> = cur_preds
+                    .iter()
+                    .copied()
+                    .filter(|p| out_slots.contains_key(p))
+                    .collect();
+                if visited_preds.is_empty() {
+                    return None;
+                }
+                let mut hdr_slots = BTreeMap::new();
+                let mut added_for_blk = 0usize;
+                for &off in &info.offsets {
+                    if plan.phis.len() >= MAX_SRA_FIELD_PHIS
+                        || func.blocks[bid].params.len() + added_for_blk >= usize::from(u16::MAX)
+                    {
+                        return None;
+                    }
+                    let mut repr_opt: Option<Repr> = None;
+                    let mut has_undef = false;
+                    for &vp in &visited_preds {
+                        let pv = out_slots[&vp]
+                            .get(&off)
+                            .copied()
+                            .unwrap_or(PlanVal::Existing(FsValue::Undefined));
+                        match pv {
+                            PlanVal::Existing(FsValue::Value(v)) => {
+                                let r = func.values[v].repr;
+                                if repr_opt.is_some_and(|prev| prev != r) {
+                                    return None;
+                                }
+                                repr_opt = Some(r);
+                            }
+                            PlanVal::Phi(pidx) => {
+                                let r = plan.phis[pidx].repr;
+                                if repr_opt.is_some_and(|prev| prev != r) {
+                                    return None;
+                                }
+                                repr_opt = Some(r);
+                            }
+                            PlanVal::Existing(FsValue::Undefined) => has_undef = true,
+                            PlanVal::Existing(_) => return None,
+                        }
+                    }
+                    let repr = repr_opt.unwrap_or(Repr::Tagged);
+                    if has_undef && repr != Repr::Tagged {
+                        return None;
+                    }
+                    let phi_idx = plan.phis.len();
+                    plan.phis.push(FieldPhiSpec {
+                        blk: bid,
+                        repr,
+                        ty: TypeSet::empty(),
+                        incoming: BTreeMap::new(),
+                    });
+                    added_for_blk += 1;
+                    incomplete_phis.push((bid, off, phi_idx));
+                    hdr_slots.insert(off, PlanVal::Phi(phi_idx));
+                }
+                hdr_slots
             };
             self.sim_block(func, bid, false, &info.offsets, &mut cur_slots, &mut plan)?;
             out_slots.insert(bid, cur_slots);
+        }
+
+        // Seal placeholder field phis on dominated inner loop headers once all back-edges ran.
+        for (hdr_bid, off, phi_idx) in incomplete_phis {
+            let expected_repr = plan.phis[phi_idx].repr;
+            let mut incoming = BTreeMap::new();
+            let mut ty = TypeSet::empty();
+            for &pred in &preds[hdr_bid.index()] {
+                let pv = out_slots
+                    .get(&pred)?
+                    .get(&off)
+                    .copied()
+                    .unwrap_or(PlanVal::Existing(FsValue::Undefined));
+                match pv {
+                    PlanVal::Existing(FsValue::Value(v)) => {
+                        let vd = func.values[v];
+                        if vd.repr != expected_repr {
+                            return None;
+                        }
+                        ty = ty.union(vd.ty);
+                    }
+                    PlanVal::Phi(other_idx) => {
+                        let spec = &plan.phis[other_idx];
+                        if spec.repr != expected_repr {
+                            return None;
+                        }
+                        if other_idx != phi_idx {
+                            ty = ty.union(spec.ty);
+                        }
+                    }
+                    PlanVal::Existing(FsValue::Undefined) => {
+                        if expected_repr != Repr::Tagged {
+                            return None;
+                        }
+                        ty = ty.union(TypeSet::UNDEFINED);
+                    }
+                    PlanVal::Existing(_) => return None,
+                }
+                incoming.insert(pred, pv);
+            }
+            if ty.is_empty() {
+                ty = TypeSet::ANY_JS;
+            }
+            plan.phis[phi_idx].ty = ty;
+            plan.phis[phi_idx].incoming = incoming;
         }
         Some(plan)
     }
@@ -472,10 +578,6 @@ fn run_scalar_replacement(func: &mut Func) -> PassStats {
         DomTree::compute(func),
         func.blocks.len(),
     );
-    let mut rpo_pos = vec![None; n];
-    for (idx, &bid) in dom.rpo().iter().enumerate() {
-        rpo_pos[bid.index()] = Some(idx);
-    }
     let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for (bid, blk) in func.blocks.iter_enumerated() {
         blk.term.visit_edges(|dst, _| preds[dst.index()].push(bid));
@@ -497,7 +599,7 @@ fn run_scalar_replacement(func: &mut Func) -> PassStats {
         }
     }
     for cand in cands {
-        if let Some(info) = cand.analyze(func, &dom, &preds, &rpo_pos)
+        if let Some(info) = cand.analyze(func, &dom, &preds)
             && let Some(plan) = cand.plan_sra(func, &dom, &preds, &info)
         {
             commit_sra(func, cand, &info.offsets, plan, &mut stats);

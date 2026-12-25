@@ -936,6 +936,38 @@ impl JsString {
         }
     }
 
+    /// Allocates a Latin-1 [`JsString`] of exact length `len` and initializes its buffer in place
+    /// via `fill`, avoiding intermediate heap allocations and extra copies.
+    ///
+    /// # Safety
+    ///
+    /// `fill` must initialize all `len` bytes in the provided mutable buffer before returning.
+    #[inline]
+    #[must_use]
+    pub unsafe fn from_latin1_uninit_with<F: FnOnce(&mut [u8])>(len: usize, fill: F) -> Self {
+        if len == 0 {
+            return StaticJsStrings::EMPTY_STRING;
+        }
+        if len == 1 {
+            let mut b = [0u8; 1];
+            fill(&mut b);
+            return StaticJsStrings::latin1_char(b[0]);
+        }
+        let ptr = SequenceString::<Latin1>::allocate(len);
+        // SAFETY: `SequenceString::<Latin1>::allocate(len)` allocates a valid writable buffer of
+        // `len` bytes at `size_of::<SequenceString<Latin1>>()`. `fill` is required by our safety
+        // contract to write all `len` bytes before returning.
+        let data = unsafe {
+            let start = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(size_of::<SequenceString<Latin1>>());
+            std::slice::from_raw_parts_mut(start, len)
+        };
+        fill(data);
+        Self { ptr: ptr.cast() }
+    }
+
     /// Creates a new [`JsString`] from the concatenation of every element of
     /// `strings`.
     #[inline]

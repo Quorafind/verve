@@ -298,6 +298,7 @@ impl GraphCtx {
                     | MonoIc::OwnDynamicLoad { .. }
                     | MonoIc::ProtoLoad { .. }
             ) | IcPlan::Poly(_)
+                | IcPlan::MegaPoly(_)
         ) {
             return self.emit_get_named_from_val(dst, obj, slot, pc, None, None);
         }

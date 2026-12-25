@@ -63,10 +63,17 @@ impl Lowerer<'_, '_> {
                     extra, reg_params, ..
                 } => match *i {
                     0 => reg_params[0],
-                    1 => reg_params[1],
+                    1 if extra != super::FastRegExtra::EnvAndThis => reg_params[1],
                     2 if extra == super::FastRegExtra::None => reg_params[2],
                     14 if extra == super::FastRegExtra::Env => reg_params[2],
-                    15 if extra == super::FastRegExtra::This => reg_params[2],
+                    14 if extra == super::FastRegExtra::EnvAndThis => reg_params[1],
+                    15 if matches!(
+                        extra,
+                        super::FastRegExtra::This | super::FastRegExtra::EnvAndThis
+                    ) =>
+                    {
+                        reg_params[2]
+                    }
                     _ => return Err(LowerError::UnsupportedOp("FastReg Param out of range")),
                 },
             }),
@@ -454,10 +461,18 @@ impl Lowerer<'_, '_> {
             }
             IntrinsicOp::StringChar(s, idx) => self.lower_string_char(s, idx, req_fs(fs)?),
             IntrinsicOp::StringEqShortLatin1(v, len, packed) => {
-                self.lower_string_eq_short_latin1(v, len, packed)
+                self.lower_string_short_latin1_cmp(v, len, packed, false)
+            }
+            IntrinsicOp::Latin1StartsWithConst(v, len, packed) => {
+                self.lower_string_short_latin1_cmp(v, len, packed, true)
             }
             IntrinsicOp::TestTypeTag(v, tag) => self.lower_test_type_tag(v, tag),
             IntrinsicOp::TestObjKind(v, kind) => self.lower_test_obj_kind(v, kind),
+            IntrinsicOp::LoadIterSecondVal => Ok(self.load_t(
+                I64,
+                self.jcx,
+                jcx_offset(jit_context_offsets::ITER_SECOND_VAL),
+            )),
         }
     }
 
@@ -573,7 +588,13 @@ impl Lowerer<'_, '_> {
         Ok(self.b.block_params(done_bb)[0])
     }
 
-    fn lower_string_eq_short_latin1(&mut self, v: ValueId, len: u8, packed: u64) -> ValRes {
+    fn lower_string_short_latin1_cmp(
+        &mut self,
+        v: ValueId,
+        len: u8,
+        packed: u64,
+        is_prefix: bool,
+    ) -> ValRes {
         let raw = self.clif_val(v)?;
         let ptr = self.untag_pointer(raw);
         let top16 = self.b.ins().ushr_imm_s(raw, 48);
@@ -584,6 +605,12 @@ impl Lowerer<'_, '_> {
         let c0 = self.b.ins().iconst(I32, 0);
         let c1 = self.b.ins().iconst(I32, 1);
         let c2 = self.b.ins().iconst(I32, 2);
+        let len_cc = if is_prefix {
+            IntCC::UnsignedGreaterThanOrEqual
+        } else {
+            IntCC::Equal
+        };
+        let non_str_res = if is_prefix { c2 } else { c0 };
 
         let hs_bb = self.b.create_block();
         let hs_chk_bb = self.b.create_block();
@@ -599,10 +626,7 @@ impl Lowerer<'_, '_> {
         // Heap StringCell path.
         self.b.switch_to_block(hs_bb);
         let hs_len = self.load_t(I32, ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
-        let hs_len_ok = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, hs_len, i64::from(len));
+        let hs_len_ok = self.b.ins().icmp_imm_s(len_cc, hs_len, i64::from(len));
         self.b
             .ins()
             .brif(hs_len_ok, hs_chk_bb, &[], done_bb, &[BlockArg::Value(c0)]);
@@ -628,19 +652,21 @@ impl Lowerer<'_, '_> {
             self.b.ins().jump(done_bb, &[BlockArg::Value(res)]);
         }
 
-        // External JsString tag check; all non-string tags immediately return 0 (false).
+        // External JsString tag check (`startsWith` falls back to slow path on non-strings for
+        // `RequireObjectCoercible` / `ToString`; `===` returns 0 immediately).
         self.b.switch_to_block(ext_chk_bb);
         let is_ext = self.b.ins().icmp_imm_s(IntCC::Equal, top16, ext_hi);
-        self.b
-            .ins()
-            .brif(is_ext, ext_bb, &[], done_bb, &[BlockArg::Value(c0)]);
+        self.b.ins().brif(
+            is_ext,
+            ext_bb,
+            &[],
+            done_bb,
+            &[BlockArg::Value(non_str_res)],
+        );
 
         self.b.switch_to_block(ext_bb);
         let ext_len = self.load_t(I64, ptr, STRING_LENGTH_OFFSET);
-        let ext_len_ok = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, ext_len, i64::from(len));
+        let ext_len_ok = self.b.ins().icmp_imm_s(len_cc, ext_len, i64::from(len));
         self.b.ins().brif(
             ext_len_ok,
             ext_kind_bb,

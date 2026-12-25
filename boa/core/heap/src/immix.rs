@@ -652,11 +652,13 @@ impl ImmixSpace {
         let b = self.blocks.get_mut(&id).expect("active immix block");
         let alloc_bitmap = &b.side.alloc_bitmap;
         let mut addr = start;
-        // 2-entry header-word -> byte_size cache for fixed-size & heap-shaped cells (`ObjectCell`
+        // 4-entry header-word -> byte_size cache for fixed-size & heap-shaped cells (`ObjectCell`
         // sizes are uniquely determined by their `ShapeCell` header word), plus word-coalesced
         // `alloc_bitmap` writes to cut per-object metadata traffic during TLAB flush.
         let (mut c0_hdr, mut c0_sz) = (0usize, 0usize);
         let (mut c1_hdr, mut c1_sz) = (0usize, 0usize);
+        let (mut c2_hdr, mut c2_sz) = (0usize, 0usize);
+        let (mut c3_hdr, mut c3_sz) = (0usize, 0usize);
         let mut cur_word_idx = usize::MAX;
         let mut cur_word_mask = 0u64;
         while addr < end {
@@ -668,12 +670,20 @@ impl ImmixSpace {
             } else if hdr == c1_hdr {
                 debug_assert_eq!(c1_sz, cell.as_cell_ref().byte_size());
                 c1_sz
+            } else if hdr == c2_hdr {
+                debug_assert_eq!(c2_sz, cell.as_cell_ref().byte_size());
+                c2_sz
+            } else if hdr == c3_hdr {
+                debug_assert_eq!(c3_sz, cell.as_cell_ref().byte_size());
+                c3_sz
             } else {
                 let cell_ref = cell.as_cell_ref();
                 let sz = cell_ref.byte_size();
                 let cacheable = (hdr & HEAP_SHAPE_BIT) != 0
                     || matches!(cell_ref.kind().size, SizeRule::Fixed(_));
                 if cacheable {
+                    (c3_hdr, c3_sz) = (c2_hdr, c2_sz);
+                    (c2_hdr, c2_sz) = (c1_hdr, c1_sz);
                     (c1_hdr, c1_sz) = (c0_hdr, c0_sz);
                     (c0_hdr, c0_sz) = (hdr, sz);
                 }

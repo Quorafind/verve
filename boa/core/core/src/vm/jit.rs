@@ -355,6 +355,16 @@ pub struct JitHooks {
     pub create_direct_callback: fn(JsObject) -> Option<Box<dyn DirectT2Callback>>,
     pub try_for_each_dense_t2:
         fn(&JsObject, u64, &JsObject, &JsValue, &mut Context) -> JsResult<u64>,
+    pub try_regexp_replace_t2: fn(
+        &crate::JsString,
+        usize,
+        &[u32],
+        usize,
+        &JsObject,
+        &mut Vec<u8>,
+        &mut usize,
+        &mut Context,
+    ) -> JsResult<(usize, Option<crate::JsString>)>,
     pub try_call_js_fast:
         fn(&JsObject, &JsValue, &[JsValue], &mut Context) -> Option<JsResult<JsValue>>,
 }
@@ -415,6 +425,18 @@ pub const fn noop_hooks() -> JitHooks {
     ) -> JsResult<u64> {
         Ok(0)
     }
+    fn try_regexp_replace_t2(
+        _: &crate::JsString,
+        _: usize,
+        _: &[u32],
+        start_match_idx: usize,
+        _: &JsObject,
+        _: &mut Vec<u8>,
+        _: &mut usize,
+        _: &mut Context,
+    ) -> JsResult<(usize, Option<crate::JsString>)> {
+        Ok((start_match_idx, None))
+    }
     fn try_call_js_fast(
         _: &JsObject,
         _: &JsValue,
@@ -430,6 +452,7 @@ pub const fn noop_hooks() -> JitHooks {
         clear_thread_caches,
         create_direct_callback,
         try_for_each_dense_t2,
+        try_regexp_replace_t2,
         try_call_js_fast,
     }
 }

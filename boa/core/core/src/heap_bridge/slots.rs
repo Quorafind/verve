@@ -112,6 +112,20 @@ impl HeapVal {
         Self(TracedValue::null())
     }
 
+    /// Creates a slot holding the internal `HOLE` tombstone sentinel (never exposed to JS).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn hole() -> Self {
+        Self(TracedValue::hole())
+    }
+
+    /// Returns `true` if the stored slot holds the internal `HOLE` sentinel.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_hole(&self) -> bool {
+        self.0.raw().tag() == ValueTag::Hole
+    }
+
     /// Returns `true` if the stored value is JavaScript `undefined`.
     #[inline]
     #[must_use]

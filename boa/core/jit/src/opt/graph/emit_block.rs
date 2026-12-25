@@ -44,7 +44,9 @@ impl GraphCtx {
             }
             self.frame.pending_poly_method = None;
             self.frame.vstack.clear();
+            self.deferred_typeof = None;
             self.recent_typeof_fs = None;
+            self.fresh_nursery_objs.clear();
 
             if let Some(ref va) = self.frame.virtual_args
                 && va.cold_escape_blocks.contains(&leader_pc)
@@ -101,6 +103,32 @@ impl GraphCtx {
                     return Err(BuildFailure::Unsupported);
                 }
                 self.maybe_activate_ctor_tail_frame(item.pc);
+                if self.deferred_typeof.is_some() && !self.can_keep_deferred_typeof(&item.instr) {
+                    self.flush_deferred_typeof();
+                }
+                if !self.fresh_nursery_objs.is_empty()
+                    && !matches!(
+                        item.instr,
+                        Instruction::InitInObjectSlot { .. }
+                            | Instruction::Move { .. }
+                            | Instruction::StoreUndefined { .. }
+                            | Instruction::StoreNull { .. }
+                            | Instruction::StoreTrue { .. }
+                            | Instruction::StoreFalse { .. }
+                            | Instruction::StoreZero { .. }
+                            | Instruction::StoreOne { .. }
+                            | Instruction::StoreInt8 { .. }
+                            | Instruction::StoreInt16 { .. }
+                            | Instruction::StoreInt32 { .. }
+                            | Instruction::StoreFloat { .. }
+                            | Instruction::StoreDouble { .. }
+                            | Instruction::StoreLiteral { .. }
+                            | Instruction::GetArgument { .. }
+                            | Instruction::This { .. }
+                    )
+                {
+                    self.fresh_nursery_objs.clear();
+                }
                 terminated =
                     self.emit_instr(&item.instr, item.pc, item.next_pc, &block_slice[idx + 1..])?;
             }
@@ -321,20 +349,28 @@ impl GraphCtx {
                     self.string_consts.push(s.clone());
                     let v = self.c_val(ConstVal::Raw(raw));
                     self.const_str_vals.insert(v, s);
-                    v
+                    self.set_reg(value, v, TypeSet::STRING);
+                    None
                 } else {
                     let pre_fs = (self.frame.snap.deopt_count == 0)
                         .then(|| self.frame_state(pc))
                         .flatten();
                     let v = self.reg_val(value);
-                    let res = self
-                        .b
-                        .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), None);
-                    self.typeof_src_vals.insert(res, v);
-                    self.recent_typeof_fs = pre_fs.map(|fs| (res, fs));
-                    res
+                    if self.is_typeof_immediately_compared(value, block_tail) {
+                        self.deferred_typeof = Some((usize::from(value), v, pre_fs));
+                        None
+                    } else {
+                        let res = self
+                            .b
+                            .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), None);
+                        self.typeof_src_vals.insert(res, v);
+                        self.recent_typeof_fs = pre_fs.map(|fs| (res, fs));
+                        Some(res)
+                    }
                 };
-                self.set_reg(value, res, TypeSet::STRING);
+                if let Some(res) = res {
+                    self.set_reg(value, res, TypeSet::STRING);
+                }
             }
             Instruction::In { dst, lhs, rhs } => {
                 self.is_pure_read_only = false;

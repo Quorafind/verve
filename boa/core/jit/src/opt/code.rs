@@ -97,6 +97,9 @@ pub(crate) struct OptCode {
     pub(crate) may_gc: bool,
     /// True when the compiled function contains lowered synchronous array `for-of` handlers.
     pub(crate) has_for_of_handlers: bool,
+    /// True when this OSR entry starts directly at an active `for-of` `IteratorNext` header
+    /// reusing the caller VM frame's top `iterators` slot.
+    pub(crate) osr_entry_for_of: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,

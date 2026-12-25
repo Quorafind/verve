@@ -39,17 +39,20 @@ const SMALL_LEAF_MAX_LEN: usize = 320;
 /// Maximum callee bytecode size in bytes eligible for inlining.
 const MAX_INLINE_BYTECODE_LEN: usize = 1200;
 /// Maximum callee virtual registers eligible for inlining.
-const MAX_INLINE_REGISTERS: u32 = 32;
+const MAX_INLINE_REGISTERS: u32 = 48;
 /// Total bytecode-byte budget inlined into a single top-level T2 function.
-pub(super) const MAX_TOTAL_INLINE_BYTECODE: usize = 3600;
+pub(super) const MAX_TOTAL_INLINE_BYTECODE: usize = 4200;
 /// Outer-function bytecode size at or below which a higher polymorphic-dispatch budget applies.
 pub(super) const MEDIUM_CALLER_BYTECODE_LEN: usize = 800;
 /// Expanded bytecode-byte budget for compact dispatch-loop callers (e.g. scheduler loops).
-pub(super) const MAX_MEDIUM_CALLER_INLINE_BYTECODE: usize = 5200;
+pub(super) const MAX_MEDIUM_CALLER_INLINE_BYTECODE: usize = 4800;
 /// Maximum bytecode length for a tiny single-loop helper inlined into a compact loop-free caller.
-const SMALL_LOOP_CALLEE_IN_COMPACT_CALLER: usize = 160;
-/// Maximum bytecode length for loop-containing callees inlined into loop-free or large callers.
-const MAX_LOOP_CALLEE_IN_LARGE_CALLER: usize = 320;
+const SMALL_LOOP_CALLEE_IN_COMPACT_CALLER: usize = 280;
+/// Maximum bytecode length for a single-loop helper inlined at depth `<= 1` inside a compact
+/// dispatch-loop caller (e.g. `RichardsWorkerTask.run` inside `schedule -> tcb.run`).
+const MEDIUM_LOOP_CALLEE_IN_DISPATCH_CALLER: usize = 800;
+/// Maximum bytecode length for loop-containing callees inlined into loop-containing callers.
+const MAX_LOOP_CALLEE_IN_LARGE_CALLER: usize = 1100;
 /// Outer-function bytecode size above which large loop callees compile independently instead of
 /// being duplicated into the outer CFG (preventing giant CFGs & deopt-slot blowups).
 const LARGE_CALLER_BYTECODE_LEN: usize = 1200;
@@ -58,10 +61,14 @@ const DEOPT_SLOT_HEADROOM: usize = 64;
 /// Minimum MIR instruction ceiling for non-leaf inlining in compact callers (scaled up for
 /// larger callers like `raytrace::trace` up to `MAX_INLINE_MIR_INSTS_CAP`).
 const MIN_INLINE_MIR_INSTS: usize = 720;
-const MAX_INLINE_MIR_INSTS_CAP: usize = 1200;
+/// Expanded MIR instruction ceiling for compact dispatch-loop callers (`bc <= 800` with loops,
+/// e.g. `richards::schedule`), letting all polymorphic branches inline cleanly.
+const DISPATCH_CALLER_MIR_INSTS: usize = 1150;
+const MAX_INLINE_MIR_INSTS_CAP: usize = 850;
 /// Extra MIR instruction headroom granted to loop-free small helpers (`<= SMALL_LEAF_MAX_LEN`,
-/// e.g. `Vec3` arithmetic methods) so scalar replacement (SRA) still eliminates temporary objects.
-const SMALL_HELPER_MIR_HEADROOM: usize = 360;
+/// e.g. `Vec3`/`RgbColor` arithmetic methods) so scalar replacement (SRA) still eliminates temporary
+/// objects across large compute kernels like `raytrace::trace`.
+const SMALL_HELPER_MIR_HEADROOM: usize = 350;
 
 /// Outcome of attempting to inline a call or constructor at the current MIR site.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,10 +245,15 @@ impl GraphCtx {
     /// helpers (`<= MAX_LOOP_CALLEE_IN_LARGE_CALLER`) inside loop-containing callers.
     #[inline]
     const fn skip_loop_callee(&self, has_loop: bool, multi_loop: bool, bc_len: usize) -> bool {
+        let dispatch_loop_depth1_ok = self.caller_has_loop
+            && self.outer_bytecode_len <= MEDIUM_CALLER_BYTECODE_LEN
+            && self.frame.inline_depth == 1
+            && bc_len <= MEDIUM_LOOP_CALLEE_IN_DISPATCH_CALLER;
         multi_loop
             || (has_loop
                 && self.frame.inline_depth >= 1
-                && bc_len > SMALL_LOOP_CALLEE_IN_COMPACT_CALLER)
+                && bc_len > SMALL_LOOP_CALLEE_IN_COMPACT_CALLER
+                && !dispatch_loop_depth1_ok)
             || (has_loop
                 && !self.caller_has_loop
                 && (bc_len > SMALL_LOOP_CALLEE_IN_COMPACT_CALLER
@@ -254,7 +266,11 @@ impl GraphCtx {
     #[inline]
     fn can_fit_mir_budget(&self, has_loop: bool, bc_len: usize) -> bool {
         let base_cap =
-            (self.outer_bytecode_len / 2).clamp(MIN_INLINE_MIR_INSTS, MAX_INLINE_MIR_INSTS_CAP);
+            if self.caller_has_loop && self.outer_bytecode_len <= MEDIUM_CALLER_BYTECODE_LEN {
+                DISPATCH_CALLER_MIR_INSTS
+            } else {
+                (self.outer_bytecode_len / 2).clamp(MIN_INLINE_MIR_INSTS, MAX_INLINE_MIR_INSTS_CAP)
+            };
         let limit = if !has_loop && bc_len <= SMALL_LEAF_MAX_LEN {
             base_cap + SMALL_HELPER_MIR_HEADROOM
         } else {

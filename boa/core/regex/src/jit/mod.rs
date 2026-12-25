@@ -130,6 +130,36 @@ impl JitRegex {
         max_steps: u64,
         bt_buf: &mut Vec<u64>,
     ) -> Result<Option<(usize, usize)>, RegexError> {
+        let prog = self.fallback.program();
+        if prog.flags.contains(Flags::STICKY)
+            && prog.capture_count == 0
+            && prog.mark_count == 0
+            && self.has_top_dispatch
+        {
+            if start > input.len() {
+                return Ok(None);
+            }
+            if bt_buf.len() < DEFAULT_BT_CAP {
+                bt_buf.resize(DEFAULT_BT_CAP, 0);
+            }
+            let mut state = Self::make_state(
+                input,
+                start,
+                &mut [],
+                &mut [],
+                &mut bt_buf[..DEFAULT_BT_CAP],
+                max_steps,
+            );
+            return match trampoline::invoke(&self.latin1, &mut state) {
+                JitStatus::Matched => Ok(Some((state.match_start, state.match_end))),
+                JitStatus::NoMatch => Ok(None),
+                JitStatus::StepLimit => Err(RegexError::StepLimitExceeded),
+                JitStatus::StackOverflow => self
+                    .fallback
+                    .search(input, start, state.steps_left)
+                    .map(|m| m.map(|mv| mv.range)),
+            };
+        }
         self.search_into_with_bt(input, start, max_steps, bt_buf, None)
     }
 

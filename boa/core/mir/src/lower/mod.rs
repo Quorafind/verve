@@ -116,7 +116,7 @@ pub struct DeoptLayout {
     pub value_reprs: Vec<Repr>,
 }
 
-/// Extra context carried in the 4th register (`a2`) of a `fast_reg` leaf entry.
+/// Extra context carried in the 3rd/4th registers (`a1`, `a2`) of a `fast_reg` leaf entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastRegExtra {
     /// 4th register carries positional argument `a2` (`Param(2)`).
@@ -125,6 +125,8 @@ pub enum FastRegExtra {
     Env,
     /// 4th register carries receiver `this` bits (`Param(15)`).
     This,
+    /// 3rd register carries captured environment (`Param(14)`), 4th carries `this` (`Param(15)`).
+    EnvAndThis,
 }
 
 /// Complete pure-data (`Send`) output of MIR lowering and native compilation.
@@ -324,16 +326,20 @@ fn is_fast_reg_eligible(func: &Func) -> Option<FastRegExtra> {
                 Op::Param(idx) => match *idx {
                     0..3 => max_arg = max_arg.max(*idx + 1),
                     ENV_PARAM_IDX => {
-                        if extra == FastRegExtra::This {
-                            return None;
-                        }
-                        extra = FastRegExtra::Env;
+                        extra = match extra {
+                            FastRegExtra::None | FastRegExtra::Env => FastRegExtra::Env,
+                            FastRegExtra::This | FastRegExtra::EnvAndThis => {
+                                FastRegExtra::EnvAndThis
+                            }
+                        };
                     }
                     THIS_PARAM_IDX => {
-                        if extra == FastRegExtra::Env {
-                            return None;
-                        }
-                        extra = FastRegExtra::This;
+                        extra = match extra {
+                            FastRegExtra::None | FastRegExtra::This => FastRegExtra::This,
+                            FastRegExtra::Env | FastRegExtra::EnvAndThis => {
+                                FastRegExtra::EnvAndThis
+                            }
+                        };
                     }
                     _ => return None,
                 },
@@ -366,7 +372,9 @@ fn is_fast_reg_eligible(func: &Func) -> Option<FastRegExtra> {
             }
         }
     }
-    if extra != FastRegExtra::None && max_arg > 2 {
+    if (extra == FastRegExtra::EnvAndThis && max_arg > 1)
+        || (matches!(extra, FastRegExtra::Env | FastRegExtra::This) && max_arg > 2)
+    {
         return None;
     }
     if any_store {
@@ -550,6 +558,10 @@ pub(super) struct Lowerer<'a, 'b> {
     pub(super) jcx: Value,
     pub(super) args_ptr: Value,
     pub(super) out_ret: Value,
+    /// Entry-cached `JitContext::requests_flags_ptr` for functions that cannot attach new host
+    /// interrupt handles mid-execution (no `CallJs`/`CallNative`/`ConstructGeneric`), saving a
+    /// dependent pointer load on every loop back-edge poll.
+    pub(super) cached_req_ptr: Option<Value>,
     pub(super) blocks: Vec<Option<Block>>,
     pub(super) values: Vec<Option<Value>>,
     pub(super) const_map: HashMap<HeapRef, usize>,
@@ -558,6 +570,17 @@ pub(super) struct Lowerer<'a, 'b> {
     pub(super) exception_block: Option<Block>,
     pub(super) sigs: SigCache,
     pub(super) meta: LowerMeta,
+}
+
+fn func_may_attach_requests(func: &Func) -> bool {
+    func.insts.iter_enumerated().any(|(_, inst)| {
+        matches!(
+            inst.op,
+            Op::CallJs(..)
+                | Op::CallNative(..)
+                | Op::CallRuntime(boa_jit_abi::RuntimeFn::ConstructGeneric, _)
+        )
+    })
 }
 
 fn lower_to_clif(
@@ -569,6 +592,7 @@ fn lower_to_clif(
     let mut sig = Signature::new(call_conv);
     sig.params.extend([AbiParam::new(ptr_ty); 3]);
     sig.returns.push(AbiParam::new(I32));
+    let cache_req = !func_may_attach_requests(func);
 
     let mut clif_func = Function::with_name_signature(UserFuncName::default(), sig);
     let mut build_with = |bctx: &mut FunctionBuilderContext| -> Result<LowerMeta, LowerError> {
@@ -579,6 +603,14 @@ fn lower_to_clif(
         builder.switch_to_block(prologue);
         let p = builder.block_params(prologue);
         let (jcx, args_ptr, out_ret) = (p[0], p[1], p[2]);
+        let cached_req_ptr = cache_req.then(|| {
+            builder.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                jcx,
+                jcx_offset(jit_context_offsets::REQUESTS_FLAGS_PTR),
+            )
+        });
 
         let lowerer = Lowerer {
             func,
@@ -590,6 +622,7 @@ fn lower_to_clif(
             jcx,
             args_ptr,
             out_ret,
+            cached_req_ptr,
             blocks: vec![None; func.blocks.len()],
             values: vec![None; func.values.len()],
             const_map: HashMap::new(),
@@ -649,6 +682,12 @@ fn lower_to_clif_fast_reg(
         builder.switch_to_block(prologue);
         let p = builder.block_params(prologue);
         let (jcx, a0, a1, a2) = (p[0], p[1], p[2], p[3]);
+        let cached_req_ptr = Some(builder.ins().load(
+            ptr_ty,
+            MemFlagsData::trusted(),
+            jcx,
+            jcx_offset(jit_context_offsets::REQUESTS_FLAGS_PTR),
+        ));
 
         let lowerer = Lowerer {
             func,
@@ -664,6 +703,7 @@ fn lower_to_clif_fast_reg(
             jcx,
             args_ptr: jcx,
             out_ret: jcx,
+            cached_req_ptr,
             blocks: vec![None; func.blocks.len()],
             values: vec![None; func.values.len()],
             const_map,

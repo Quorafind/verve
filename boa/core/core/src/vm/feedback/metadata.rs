@@ -7,25 +7,28 @@ use core::slice;
 
 use boa_heap::{
     CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, Heap, SizeRule, Visitor,
-    cell_prefix_ref, untyped_cell_type_id,
+    WeakSlot, cell_prefix_ref, mark_dirty_cell, untyped_cell_type_id, weak_slot_ref,
 };
 use boa_jit_abi::FeedbackSlotKind;
 
 const METADATA_LEN_OFFSET: usize = 8;
-const METADATA_KINDS_OFFSET: usize = 16;
+const METADATA_REP_FV_OFFSET: usize = 16;
+const METADATA_KINDS_OFFSET: usize = 24;
 
-/// Fixed 16-byte header prefix of an in-heap `FeedbackMetadataCell`.
+/// Fixed 24-byte header prefix of an in-heap `FeedbackMetadataCell`.
 #[repr(C)]
 struct FeedbackMetadataHeader {
     header: CellHeader,
     len: u32,
     _pad: u32,
+    representative_fv: WeakSlot,
 }
 
 const _: () = {
     assert!(size_of::<FeedbackMetadataHeader>() == METADATA_KINDS_OFFSET);
     assert!(align_of::<FeedbackMetadataHeader>() == CELL_ALIGN);
     assert!(offset_of!(FeedbackMetadataHeader, len) == METADATA_LEN_OFFSET);
+    assert!(offset_of!(FeedbackMetadataHeader, representative_fv) == METADATA_REP_FV_OFFSET);
 };
 
 fn metadata_cell_size(cell: CellRef<'_>) -> usize {
@@ -41,7 +44,12 @@ fn metadata_cell_size(cell: CellRef<'_>) -> usize {
     raw.next_multiple_of(CELL_ALIGN)
 }
 
-fn trace_metadata_cell(_cell: CellRef<'_>, _visitor: &mut Visitor) {}
+fn trace_metadata_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    visitor.note_weak_container();
+    // SAFETY: Invoked by STW GC on a live, initialized `FeedbackMetadataCell`.
+    let hdr = unsafe { cell_prefix_ref::<FeedbackMetadataHeader>(cell.cell_ptr()) };
+    visitor.visit_weak_slot(weak_slot_ref(&hdr.representative_fv));
+}
 
 static FEEDBACK_METADATA_KIND: CellKind = CellKind {
     name: "FeedbackMetadataCell",
@@ -112,12 +120,37 @@ impl FeedbackMetadata {
             unsafe {
                 base.add(METADATA_LEN_OFFSET).cast::<u32>().write(len);
                 base.add(METADATA_LEN_OFFSET + 4).cast::<u32>().write(0);
+                base.add(METADATA_REP_FV_OFFSET)
+                    .cast::<WeakSlot>()
+                    .write(WeakSlot::new(None));
                 let dst = base.add(METADATA_KINDS_OFFSET);
                 for (i, kind) in slots.iter().enumerate() {
                     dst.add(i).write(*kind as u8);
                 }
             }
         })
+    }
+
+    /// Reads the weakly-referenced representative `FeedbackVector` attached to this SFI's metadata,
+    /// allowing multi-closure `MONOMORPHIC_SFI` inlining to reuse warm sibling IC feedback.
+    #[inline]
+    #[must_use]
+    pub fn cell_representative_fv(cell: CellPtr) -> Option<CellPtr> {
+        // SAFETY: Caller passes a live `FeedbackMetadataCell`.
+        let hdr = unsafe { cell_prefix_ref::<FeedbackMetadataHeader>(cell) };
+        hdr.representative_fv.get()
+    }
+
+    /// Records a representative `FeedbackVector` for this SFI's metadata when empty or `replace`
+    /// is set (e.g. once a sibling closure warms up past the feedback threshold).
+    #[inline]
+    pub fn cell_update_representative_fv(cell: CellPtr, fv: CellPtr, replace: bool) {
+        // SAFETY: Caller passes a live `FeedbackMetadataCell`.
+        let hdr = unsafe { cell_prefix_ref::<FeedbackMetadataHeader>(cell) };
+        if replace || hdr.representative_fv.get().is_none() {
+            hdr.representative_fv.set(Some(fv));
+            mark_dirty_cell(cell);
+        }
     }
 
     /// Reads the slot count of a materialized `FeedbackMetadataCell`.

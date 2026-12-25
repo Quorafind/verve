@@ -421,6 +421,7 @@ impl ObjectTemplate {
         start: usize,
         end: usize,
         caps: &[Option<(usize, usize)>],
+        skip_group0: bool,
         bump: &mut boa_jit_abi::Bump,
         perm_latin1_chars: *const boa_heap::RawValue,
     ) -> Option<CellPtr> {
@@ -465,7 +466,9 @@ impl ObjectTemplate {
                 None
             }
         };
-        total_bytes += sub_alloc_size(start, end)?;
+        if !skip_group0 {
+            total_bytes += sub_alloc_size(start, end)?;
+        }
         for &(cs, ce) in caps.iter().flatten() {
             total_bytes += sub_alloc_size(cs, ce)?;
         }
@@ -475,7 +478,7 @@ impl ObjectTemplate {
         }
         let orig_cursor = bump.cursor;
 
-        // 1. Allocate `m[0]` and participating capture substrings directly from `bump`.
+        // 1. Allocate `m[0]` (unless caller proved `m[0]` is unread) and participating captures.
         let mut elem_raws = [RawValue::UNDEFINED; 17];
         let bump_sub = |s: usize, e: usize, bump: &mut boa_jit_abi::Bump| -> Option<RawValue> {
             let n = e - s;
@@ -497,7 +500,9 @@ impl ObjectTemplate {
                 dst.copy_from_slice(&bytes[s..e]);
             })
         };
-        elem_raws[0] = bump_sub(start, end, bump)?;
+        if !skip_group0 {
+            elem_raws[0] = bump_sub(start, end, bump)?;
+        }
         for (i, cap) in caps.iter().copied().enumerate() {
             if let Some((cs, ce)) = cap {
                 elem_raws[i + 1] = bump_sub(cs, ce, bump)?;
@@ -537,7 +542,9 @@ impl ObjectTemplate {
             |_| TracedValue::from_js_value(JsValue::from(start)),
             TracedValue::from_i32,
         );
-        let (input_val, need_slots_fin) = if input_raw.tag() == ValueTag::HeapString {
+        let (input_val, need_slots_fin) = if skip_group0 {
+            (TracedValue::undefined(), false)
+        } else if input_raw.tag() == ValueTag::HeapString {
             (TracedValue::clone_from_raw(input_raw), false)
         } else {
             let tv = TracedValue::clone_from_raw(input_raw);

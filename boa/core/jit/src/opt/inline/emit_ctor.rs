@@ -48,6 +48,15 @@ impl GraphCtx {
                 .insert(target_cell.addr(), CtorSnap::Ready(ctor));
             return Ok(InlineOutcome::NotInlined);
         }
+        let is_non_micro_ctor =
+            has_tail || ctor.stages.len() > 1 || ctor.stages[0].decoded.len() > 20;
+        if is_non_micro_ctor && !self.can_fit_mir_budget(false, 320) {
+            self.frame
+                .snap
+                .inline_ctors
+                .insert(target_cell.addr(), CtorSnap::Ready(ctor));
+            return Ok(InlineOutcome::NotInlined);
+        }
         let (_pc, next_pc) = pc_span;
         let caller_after_fs = if has_tail {
             if self.in_inline_ctor() {

@@ -205,7 +205,7 @@ impl GraphCtx {
         Ok(false)
     }
 
-    pub(super) fn emit_ic_name_const(
+    pub(in crate::opt) fn emit_ic_name_const(
         &mut self,
         ic_index: IndexOperand,
     ) -> Result<ValueId, BuildFailure> {
@@ -232,7 +232,7 @@ impl GraphCtx {
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
         let slot_idx = u32::from(index);
         let off = fixed_slot_off(slot_idx)?;
-        let wb = self.may_be_object(value);
+        let wb = self.may_be_object(value) && !self.fresh_nursery_objs.contains(&obj);
         if !self.may_be_rc(value) {
             self.b
                 .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);

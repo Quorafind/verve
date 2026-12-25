@@ -267,6 +267,7 @@ pub(in crate::opt) fn snapshot_inline_ctor(
             stage_warm,
             stage.env_cell,
             Some(stage.fn_cell),
+            false,
         );
         if !ctor_snapshot_ready(
             &stage.decoded,
@@ -956,6 +957,7 @@ fn ctor_snapshot_ready(
                                 | MonoIc::OwnDynamicLoad { .. }
                                 | MonoIc::ProtoLoad { .. }
                         ) | IcPlan::Poly(_)
+                            | IcPlan::MegaPoly(_)
                     )
                 );
                 if !ic_ok {
@@ -998,7 +1000,7 @@ fn ctor_snapshot_ready(
             | Instruction::GetLengthProperty { ic_index, slot, .. } => {
                 let plan = snap.ic_entries.get(usize::from(slot));
                 let ready = match plan {
-                    Some(IcPlan::Poly(v)) => !v.is_empty(),
+                    Some(IcPlan::Poly(v) | IcPlan::MegaPoly(v)) => !v.is_empty(),
                     Some(IcPlan::Mono(MonoIc::Uninitialized)) => snap
                         .builtin_dict_slots
                         .get(usize::from(ic_index))
@@ -1013,7 +1015,7 @@ fn ctor_snapshot_ready(
             Instruction::GetPropertyByValue { slot, .. }
             | Instruction::GetPropertyByValuePush { slot, .. } => {
                 let ready = match snap.ic_entries.get(usize::from(slot)) {
-                    Some(IcPlan::Poly(v)) => !v.is_empty(),
+                    Some(IcPlan::Poly(v) | IcPlan::MegaPoly(v)) => !v.is_empty(),
                     Some(IcPlan::Mono(MonoIc::Uninitialized | MonoIc::Unsupported)) | None => false,
                     Some(IcPlan::Mono(_)) => true,
                 };

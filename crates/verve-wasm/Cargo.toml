@@ -3,7 +3,7 @@ name = "verve-wasm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "WebAssembly sandbox for running the real pure-Rust Verve browser engine (Bushtit + verve-dom + verve-layout + tiny-skia) inside a web page canvas."
+description = "WebAssembly sandbox for running the real pure-Rust Verve browser engine (Verve JS engine + verve-dom + verve-layout + tiny-skia) inside a web page canvas."
 publish = false
 
 [workspace]

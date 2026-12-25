@@ -144,15 +144,19 @@ impl MonoIc {
     }
 }
 
-/// Snapshot of a property/element IC site: monomorphic or 2–4 shape polymorphic dispatch chain.
+/// Snapshot of a property/element IC site: monomorphic, 2–4 shape polymorphic, or up to 8-shape
+/// megamorphic-cache-backed polymorphic dispatch chain with zero-deopt generic miss fallback.
 #[derive(Clone)]
 pub(crate) enum IcPlan {
     Mono(MonoIc),
     Poly(Vec<MonoIc>),
+    MegaPoly(Vec<MonoIc>),
 }
 
 /// Maximum number of distinct shapes inlined in a T2 polymorphic IC chain.
 const MAX_POLY_SHAPES: usize = 4;
+/// Maximum number of live megamorphic-cache shapes materialized for a `FeedbackIcState::Megamorphic` slot.
+const MAX_MEGA_POLY_SHAPES: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(crate) enum GlobalConstVal {
@@ -255,6 +259,8 @@ pub(crate) struct OptSnapshot {
     pub(crate) call_entries: Vec<(u8, Option<CellPtr>)>,
     /// Live example closures for `call_state::POLYMORPHIC` call slots (2–4 distinct SFIs).
     pub(crate) poly_call_entries: Vec<Vec<CellPtr>>,
+    /// Recorded receiver JS function targets for `Function.prototype.call` sites (`h.call(...)`).
+    pub(crate) fn_call_recv_entries: Vec<(u8, Vec<CellPtr>)>,
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) builtin_dict_slots: Vec<Vec<DictSlot>>,
@@ -335,9 +341,19 @@ impl OptSnapshot {
         fb_cell: Option<CellPtr>,
         warm_for_cold_deopt: bool,
     ) -> Self {
-        Self::capture_with_depth_and_env(context, code, fb_cell, 0, warm_for_cold_deopt, None, None)
+        Self::capture_with_depth_and_env(
+            context,
+            code,
+            fb_cell,
+            0,
+            warm_for_cold_deopt,
+            None,
+            None,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture_with_depth_and_env(
         context: &mut Context,
         code: &CodeBlock,
@@ -346,27 +362,95 @@ impl OptSnapshot {
         warm_for_cold_deopt: bool,
         callee_env_cell: Option<CellPtr>,
         callee_fn: Option<CellPtr>,
+        sfi_mode: bool,
     ) -> Self {
+        let function_proto_obj = context.intrinsics().constructors().function().prototype();
+        let function_call_fn = snapshot_builtin_method(
+            &function_proto_obj,
+            "call",
+            boa_core::builtins::function::BuiltInFunctionObject::call,
+        );
         let mut fb_bits = Vec::new();
         let mut ic_entries = Vec::new();
         let mut call_entries = Vec::new();
         let mut poly_call_entries = Vec::new();
+        let mut fn_call_recv_entries = Vec::new();
         let invocation_count = fb_cell.map_or(0, FeedbackVector::invocation_count);
         let profiler_ticks = fb_cell.map_or(0, FeedbackVector::profiler_ticks);
         if let Some(fb) = fb_cell {
             let slots = FeedbackVector::slots(fb);
+            let mut slot_named_site: Vec<Option<(bool, usize)>> = Vec::new();
+            let has_megamorphic = slots.iter().any(|s| {
+                s.kind == boa_jit_abi::FeedbackSlotKind::Ic as u8
+                    && FeedbackIcState::from_u8(s.bits.get()) == FeedbackIcState::Megamorphic
+            });
+            if has_megamorphic {
+                slot_named_site.resize(slots.len(), None);
+                let bytes = &code.bytecode.bytes;
+                let mut pc = 0usize;
+                while pc < bytes.len() {
+                    let (instr, next_pc) = code.bytecode.next_instruction(pc);
+                    match instr {
+                        boa_core::vm::opcode::Instruction::GetPropertyByName {
+                            ic_index,
+                            slot,
+                            ..
+                        }
+                        | boa_core::vm::opcode::Instruction::GetNameGlobal {
+                            ic_index, slot, ..
+                        } => {
+                            let idx = usize::from(slot);
+                            if idx < slot_named_site.len() {
+                                slot_named_site[idx] = Some((false, usize::from(ic_index)));
+                            }
+                        }
+                        boa_core::vm::opcode::Instruction::SetPropertyByName {
+                            ic_index,
+                            slot,
+                            ..
+                        } => {
+                            let idx = usize::from(slot);
+                            if idx < slot_named_site.len() {
+                                slot_named_site[idx] = Some((true, usize::from(ic_index)));
+                            }
+                        }
+                        _ => {}
+                    }
+                    pc = next_pc;
+                }
+            }
             fb_bits.reserve(slots.len());
             ic_entries.reserve(slots.len());
             call_entries.reserve(slots.len());
             poly_call_entries.reserve(slots.len());
+            fn_call_recv_entries.reserve(slots.len());
             for (idx, s) in slots.iter().enumerate() {
                 fb_bits.push(s.bits.get());
                 #[allow(clippy::cast_possible_truncation)]
                 let slot_u32 = idx as u32;
-                ic_entries.push(snapshot_ic_slot(fb, slot_u32));
-                let (cstate, ctarget, _) = FeedbackVector::call_feedback(fb, slot_u32);
+                let is_ic = s.kind == boa_jit_abi::FeedbackSlotKind::Ic as u8;
+                let is_call = s.kind == boa_jit_abi::FeedbackSlotKind::Call as u8;
+                ic_entries.push(if is_ic {
+                    let named_site =
+                        slot_named_site
+                            .get(idx)
+                            .copied()
+                            .flatten()
+                            .and_then(|(is_set, ic_idx)| {
+                                code.ic.get(ic_idx).map(|name| (is_set, name))
+                            });
+                    snapshot_ic_slot(context, fb, slot_u32, named_site)
+                } else {
+                    IcPlan::Mono(MonoIc::Unsupported)
+                });
+                let (cstate, ctarget) = if is_call {
+                    let (st, tgt, _) = FeedbackVector::call_feedback(fb, slot_u32);
+                    (st, tgt)
+                } else {
+                    (call_state::UNINITIALIZED, None)
+                };
                 call_entries.push((cstate, ctarget));
-                if cstate == call_state::POLYMORPHIC {
+                if is_call && cstate == call_state::POLYMORPHIC {
                     let targets: Vec<CellPtr> = FeedbackVector::poly_call_targets(fb, slot_u32)
                         .into_iter()
                         .flatten()
@@ -375,9 +459,20 @@ impl OptSnapshot {
                 } else {
                     poly_call_entries.push(Vec::new());
                 }
+                if is_call
+                    && cstate == call_state::MONOMORPHIC_FN
+                    && ctarget.is_some()
+                    && ctarget == function_call_fn
+                {
+                    let (rstate, rtargets) = FeedbackVector::call_receiver_feedback(fb, slot_u32);
+                    let list: Vec<CellPtr> = rtargets.into_iter().flatten().collect();
+                    fn_call_recv_entries.push((rstate, list));
+                } else {
+                    fn_call_recv_entries.push((call_state::UNINITIALIZED, Vec::new()));
+                }
             }
         }
-        let self_fn = callee_fn.or_else(|| {
+        let self_fn = (!sfi_mode).then_some(callee_fn).flatten().or_else(|| {
             (depth == 0)
                 .then(|| {
                     context
@@ -391,7 +486,8 @@ impl OptSnapshot {
                 .flatten()
         });
         let super_meta = self_fn.and_then(|f| snapshot_super_meta(code, f));
-        let bindings = snapshot_bindings(context, code, depth, callee_env_cell);
+        let bindings =
+            snapshot_bindings(context, code, depth, callee_env_cell, callee_fn, sfi_mode);
         let is_length_ic: Vec<bool> = code
             .ic
             .iter()
@@ -428,6 +524,7 @@ impl OptSnapshot {
             context,
             &call_entries,
             &poly_call_entries,
+            &fn_call_recv_entries,
             &ic_entries,
             super_meta.as_ref(),
             self_fn,
@@ -543,12 +640,6 @@ impl OptSnapshot {
         let reflect_get_fn = fast_fns
             .reflect_get
             .and_then(|fp| snapshot_builtin_method(&reflect_obj, "get", fp));
-        let function_proto_obj = context.intrinsics().constructors().function().prototype();
-        let function_call_fn = snapshot_builtin_method(
-            &function_proto_obj,
-            "call",
-            boa_core::builtins::function::BuiltInFunctionObject::call,
-        );
         let map_ctor_fn = Some(map_ctor.constructor().cell_ptr());
         let set_ctor_fn = Some(set_ctor.constructor().cell_ptr());
         let math_fns = snapshot_math_fns(context);
@@ -583,6 +674,7 @@ impl OptSnapshot {
             fallback_named_set_ic,
             call_entries,
             poly_call_entries,
+            fn_call_recv_entries,
             global_object,
             global_dict_slots,
             builtin_dict_slots,
@@ -710,35 +802,80 @@ fn snapshot_bindings(
     code: &CodeBlock,
     depth: u8,
     callee_env_cell: Option<CellPtr>,
+    binding_fn: Option<CellPtr>,
+    sfi_mode: bool,
 ) -> Vec<BindingMeta> {
     const MAX_PARENT_HOPS: u8 = 8;
     let env = context.vm.frame().realm.environment();
     let global_env = (!env.poisoned()).then(|| env.kind().as_global()).flatten();
     let frame_envs = &context.vm.frame().environments;
+    let active_frame_fn = context
+        .vm
+        .frames
+        .last()
+        .filter(|f| f.function_index() < context.vm.stack.len())
+        .and_then(|f| context.vm.stack.get_function(f))
+        .map(|o| o.cell_ptr());
+    // When compiling an off-frame closure synchronously (e.g. `compile_callee_t2_sync` from a
+    // native builtin), `depth == 0` but `context.vm.frame()` belongs to the outer caller, so
+    // lexical stack bindings must be inspected from `binding_fn`'s own captured environments.
+    let off_frame_fn = if depth == 0 {
+        binding_fn.filter(|&f| active_frame_fn != Some(f))
+    } else {
+        None
+    };
 
     // Choose the deepest live `ContextCell`-backed stack environment referenced by `code.bindings`
     // as `base_env_idx` so outer stack scopes are reached via `ContextHeader::parent` hops.
     let base_env_idx = if depth == 0 {
-        code.bindings
-            .iter()
-            .filter_map(|b| match b.scope() {
-                BindingLocatorScope::Stack(idx) => {
-                    let decl = frame_envs.get(idx as usize)?.as_declarative()?;
-                    (!decl.poisoned() && decl.context_cell().is_some()).then_some(idx)
-                }
-                _ => None,
-            })
-            .max()
+        if let Some(fn_cell) = off_frame_fn {
+            code.bindings
+                .iter()
+                .filter_map(|b| match b.scope() {
+                    BindingLocatorScope::Stack(idx) => {
+                        boa_core::object::cell::with_cell_function_declarative_env(
+                            fn_cell,
+                            idx,
+                            |decl| {
+                                (!decl.poisoned() && decl.context_cell().is_some()).then_some(idx)
+                            },
+                        )
+                        .flatten()
+                    }
+                    _ => None,
+                })
+                .max()
+        } else {
+            code.bindings
+                .iter()
+                .filter_map(|b| match b.scope() {
+                    BindingLocatorScope::Stack(idx) => {
+                        let decl = frame_envs.get(idx as usize)?.as_declarative()?;
+                        (!decl.poisoned() && decl.context_cell().is_some()).then_some(idx)
+                    }
+                    _ => None,
+                })
+                .max()
+        }
     } else {
         None
     };
     let base_ctx = if depth == 0 {
-        base_env_idx.and_then(|idx| {
-            frame_envs
-                .get(idx as usize)
-                .and_then(|e| e.as_declarative())
-                .and_then(|d| d.context_cell())
-        })
+        if let Some(fn_cell) = off_frame_fn {
+            base_env_idx.and_then(|idx| {
+                boa_core::object::cell::with_cell_function_declarative_env(fn_cell, idx, |d| {
+                    d.context_cell()
+                })
+                .flatten()
+            })
+        } else {
+            base_env_idx.and_then(|idx| {
+                frame_envs
+                    .get(idx as usize)
+                    .and_then(|e| e.as_declarative())
+                    .and_then(|d| d.context_cell())
+            })
+        }
     } else {
         callee_env_cell
     };
@@ -768,92 +905,112 @@ fn snapshot_bindings(
             }
             BindingLocatorScope::Stack(env_idx) => {
                 let slot_idx = b.binding_index();
-                let target_decl = if depth == 0 {
-                    frame_envs
-                        .get(env_idx as usize)
-                        .and_then(|e| e.as_declarative())
-                } else if let Some(target_ctx) = callee_env_cell {
-                    (0..frame_envs.len()).find_map(|i| {
-                        let d = frame_envs.get(i).and_then(|e| e.as_declarative())?;
-                        (d.context_cell() == Some(target_ctx)).then_some(d)
-                    })
-                } else {
-                    None
-                };
-                if let Some(decl) = target_decl
-                    && let Some(mod_env) = decl.kind().as_module()
-                {
-                    if decl.poisoned() {
-                        return BindingMeta::Other;
-                    }
-                    if let Some((raw, validity)) = mod_env.const_slot_snapshot(slot_idx)
-                        && let Some(val) = global_const_val_from_raw(raw)
+                let eval_decl = |decl: Option<
+                    &boa_core::heap::HeapBox<boa_core::environments::DeclarativeEnvironment>,
+                >| {
+                    if let Some(decl) = decl
+                        && let Some(mod_env) = decl.kind().as_module()
                     {
-                        return BindingMeta::GlobalConst { val, validity };
-                    }
-                    return BindingMeta::ModuleDeclarative {
-                        env_cell: decl.cell_ptr(),
-                        slot_idx,
-                    };
-                }
-                let (resolved_env_idx, parent_hops) = if depth == 0 {
-                    if let (Some(base_idx), Some(t_ctx)) =
-                        (base_env_idx, target_decl.and_then(|d| d.context_cell()))
-                    {
-                        let Some(hops) = find_hops(t_ctx) else {
+                        if decl.poisoned() {
                             return BindingMeta::Other;
+                        }
+                        if !sfi_mode
+                            && let Some((raw, validity)) = mod_env.const_slot_snapshot(slot_idx)
+                            && let Some(val) = global_const_val_from_raw(raw)
+                        {
+                            return BindingMeta::GlobalConst { val, validity };
+                        }
+                        return BindingMeta::ModuleDeclarative {
+                            env_cell: decl.cell_ptr(),
+                            slot_idx,
                         };
-                        (base_idx, hops)
+                    }
+                    let (resolved_env_idx, parent_hops) = if depth == 0 {
+                        if let (Some(base_idx), Some(t_ctx)) =
+                            (base_env_idx, decl.and_then(|d| d.context_cell()))
+                        {
+                            let Some(hops) = find_hops(t_ctx) else {
+                                return BindingMeta::Other;
+                            };
+                            (base_idx, hops)
+                        } else {
+                            (env_idx, 0)
+                        }
                     } else {
                         (env_idx, 0)
+                    };
+                    let allow_stack_const = !sfi_mode
+                        && (depth > 0
+                            || code.sfi.get().is_none_or(|sfi| {
+                                boa_core::vm::sfi::SharedFunctionInfo::from_cell(sfi).deopt_count()
+                                    == 0
+                            }));
+                    if allow_stack_const
+                        && let Some(decl) = decl
+                        && !decl.poisoned()
+                        && let Some(func_env) = decl.kind().as_function()
+                        && let Some((raw, validity)) = func_env.const_slot_snapshot(slot_idx)
+                        && let Some(val @ GlobalConstVal::Object(_)) =
+                            global_const_val_from_raw(raw)
+                    {
+                        return BindingMeta::StackConst {
+                            env_idx: resolved_env_idx,
+                            parent_hops,
+                            expected_ctx: func_env.context_cell(),
+                            val,
+                            validity,
+                        };
                     }
-                } else {
-                    (env_idx, 0)
-                };
-                let allow_stack_const = depth > 0
-                    || code.sfi.get().is_none_or(|sfi| {
-                        boa_core::vm::sfi::SharedFunctionInfo::from_cell(sfi).deopt_count() == 0
+                    let is_lexical = decl.is_some_and(|d| d.is_lexical());
+                    let can_store = decl.is_some_and(|d| {
+                        !d.poisoned()
+                            && !d.is_deleted_binding(slot_idx)
+                            && (is_lexical || d.is_function())
                     });
-                // Only pin `expected_ctx` for captured objects (e.g. module-IIFE helper functions
-                // or classes enabling static inlining) and drop pinning after any deopt. Scalar
-                // captures (`Int32`/`Float64`/etc.) are cheaper and factory-closure-safe via a
-                // single `[env + slot]` load (`StackDeclarative`).
-                if allow_stack_const
-                    && let Some(decl) = target_decl
-                    && !decl.poisoned()
-                    && let Some(func_env) = decl.kind().as_function()
-                    && let Some((raw, validity)) = func_env.const_slot_snapshot(slot_idx)
-                    && let Some(val @ GlobalConstVal::Object(_)) = global_const_val_from_raw(raw)
-                {
-                    return BindingMeta::StackConst {
+                    let mutated_ctx = if !sfi_mode && can_store && !is_lexical {
+                        decl.and_then(|d| d.kind().as_function())
+                            .filter(|f| f.is_slot_mutated(slot_idx))
+                            .map(|f| f.context_cell())
+                    } else {
+                        None
+                    };
+                    BindingMeta::StackDeclarative {
                         env_idx: resolved_env_idx,
                         parent_hops,
-                        expected_ctx: func_env.context_cell(),
-                        val,
-                        validity,
-                    };
-                }
-                let is_lexical = target_decl.is_some_and(|d| d.is_lexical());
-                let can_store = target_decl.is_some_and(|d| {
-                    !d.poisoned()
-                        && !d.is_deleted_binding(slot_idx)
-                        && (is_lexical || d.is_function())
-                });
-                let mutated_ctx = if can_store && !is_lexical {
-                    target_decl
-                        .and_then(|d| d.kind().as_function())
-                        .filter(|f| f.is_slot_mutated(slot_idx))
-                        .map(|f| f.context_cell())
-                } else {
-                    None
+                        slot_idx,
+                        is_lexical,
+                        can_store,
+                        mutated_ctx,
+                    }
                 };
-                BindingMeta::StackDeclarative {
-                    env_idx: resolved_env_idx,
-                    parent_hops,
-                    slot_idx,
-                    is_lexical,
-                    can_store,
-                    mutated_ctx,
+                if let Some(fn_cell) = off_frame_fn {
+                    boa_core::object::cell::with_cell_function_declarative_env(
+                        fn_cell,
+                        env_idx,
+                        |d| eval_decl(Some(d)),
+                    )
+                    .unwrap_or(BindingMeta::Other)
+                } else if depth == 0 {
+                    let target_decl = frame_envs
+                        .get(env_idx as usize)
+                        .and_then(|e| e.as_declarative());
+                    eval_decl(target_decl)
+                } else if let Some(fn_cell) = binding_fn
+                    && let Some(meta) = boa_core::object::cell::with_cell_function_declarative_env(
+                        fn_cell,
+                        env_idx,
+                        |d| eval_decl(Some(d)),
+                    )
+                {
+                    meta
+                } else {
+                    let target_decl = callee_env_cell.and_then(|target_ctx| {
+                        (0..frame_envs.len()).find_map(|i| {
+                            let d = frame_envs.get(i).and_then(|e| e.as_declarative())?;
+                            (d.context_cell() == Some(target_ctx)).then_some(d)
+                        })
+                    });
+                    eval_decl(target_decl)
                 }
             }
             BindingLocatorScope::GlobalObject => BindingMeta::Other,
@@ -999,6 +1156,7 @@ fn snapshot_inline_callees(
     context: &mut Context,
     call_entries: &[(u8, Option<CellPtr>)],
     poly_call_entries: &[Vec<CellPtr>],
+    fn_call_recv_entries: &[(u8, Vec<CellPtr>)],
     ic_entries: &[IcPlan],
     super_meta: Option<&SuperMeta>,
     self_fn: Option<CellPtr>,
@@ -1065,6 +1223,32 @@ fn snapshot_inline_callees(
             }
         }
     }
+    for (rstate, targets) in fn_call_recv_entries {
+        match *rstate {
+            call_state::MONOMORPHIC_FN => {
+                if let Some(&target) = targets.first() {
+                    try_add(context, target);
+                }
+            }
+            call_state::MONOMORPHIC_SFI | call_state::POLYMORPHIC => {
+                for &example in targets {
+                    if !sfi_map.contains_key(&example.addr())
+                        && boa_core::object::cell::cell_function_sfi(example) != self_sfi
+                        && let Some(callee) = snapshot_inline_callee_sfi(
+                            context,
+                            example,
+                            global_object,
+                            depth,
+                            warm_for_cold_deopt,
+                        )
+                    {
+                        sfi_map.insert(example.addr(), callee);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for plan in ic_entries {
         match plan {
             IcPlan::Mono(MonoIc::ProtoLoad {
@@ -1077,7 +1261,7 @@ fn snapshot_inline_callees(
                     try_add(context, fn_cell);
                 }
             }
-            IcPlan::Poly(entries) => {
+            IcPlan::Poly(entries) | IcPlan::MegaPoly(entries) => {
                 for entry in entries {
                     if let MonoIc::ProtoLoad {
                         holder,
@@ -1686,12 +1870,90 @@ fn snapshot_math_fns(context: &Context) -> Vec<(MathIntrinsic, CellPtr)> {
     out
 }
 
-fn snapshot_ic_slot(fb: CellPtr, slot: u32) -> IcPlan {
+fn snapshot_ic_slot(
+    context: &Context,
+    fb: CellPtr,
+    slot: u32,
+    named_site: Option<(bool, &JsString)>,
+) -> IcPlan {
     let state = FeedbackVector::ic_state(fb, slot);
     if state == FeedbackIcState::Uninitialized {
         return IcPlan::Mono(MonoIc::Uninitialized);
     }
     if state == FeedbackIcState::Megamorphic {
+        if let Some((is_set, name)) = named_site {
+            let live = context
+                .vm
+                .megamorphic_cache
+                .collect_live_for_key(name, MAX_MEGA_POLY_SHAPES);
+            if !live.is_empty() {
+                let mut entries: Vec<MonoIc> = Vec::with_capacity(live.len());
+                for (shape, hit, validity) in live {
+                    if ShapeView::from_cell(shape).is_unique() {
+                        continue;
+                    }
+                    let entry = if is_set {
+                        match hit.kind {
+                            boa_core::vm::cache_ir::MegamorphicKind::OwnFixed => {
+                                Some(MonoIc::OwnFixedStore {
+                                    shape,
+                                    slot_index: hit.slot_index,
+                                })
+                            }
+                            boa_core::vm::cache_ir::MegamorphicKind::OwnDynamic => {
+                                Some(MonoIc::OwnDynamicStore {
+                                    shape,
+                                    dynamic_index: hit.slot_index,
+                                })
+                            }
+                            boa_core::vm::cache_ir::MegamorphicKind::ProtoFixed
+                            | boa_core::vm::cache_ir::MegamorphicKind::ProtoDynamic => None,
+                        }
+                    } else {
+                        match hit.kind {
+                            boa_core::vm::cache_ir::MegamorphicKind::OwnFixed => {
+                                Some(MonoIc::OwnFixedLoad {
+                                    shape,
+                                    slot_index: hit.slot_index,
+                                })
+                            }
+                            boa_core::vm::cache_ir::MegamorphicKind::OwnDynamic => {
+                                Some(MonoIc::OwnDynamicLoad {
+                                    shape,
+                                    dynamic_index: hit.slot_index,
+                                })
+                            }
+                            boa_core::vm::cache_ir::MegamorphicKind::ProtoFixed => hit
+                                .holder
+                                .zip(validity)
+                                .map(|(holder, validity)| MonoIc::ProtoLoad {
+                                    shape,
+                                    validity,
+                                    holder,
+                                    slot_index: hit.slot_index,
+                                    in_object: true,
+                                }),
+                            boa_core::vm::cache_ir::MegamorphicKind::ProtoDynamic => hit
+                                .holder
+                                .zip(validity)
+                                .map(|(holder, validity)| MonoIc::ProtoLoad {
+                                    shape,
+                                    validity,
+                                    holder,
+                                    slot_index: hit.slot_index,
+                                    in_object: false,
+                                }),
+                        }
+                    };
+                    if let Some(ic) = entry {
+                        entries.push(ic);
+                    }
+                }
+                if !entries.is_empty() {
+                    return IcPlan::MegaPoly(entries);
+                }
+            }
+        }
         return IcPlan::Mono(MonoIc::Unsupported);
     }
     let Some(mut cur_opt) = FeedbackVector::ic_stub_head(fb, slot) else {

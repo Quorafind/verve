@@ -1,7 +1,7 @@
 //! A Rust API wrapper for Boa's `ArrayBuffer` Builtin ECMAScript Object
 use crate::array_buffer::ArrayBufferBuiltin;
 #[doc(inline)]
-pub use boa_core::builtins::array_buffer::AlignedVec;
+pub use boa_core::builtins::array_buffer::{AlignedVec, alloc_pooled_aligned_vec};
 use boa_core::object::{Ref, RefMut};
 use boa_core::{
     Context, JsResult, JsValue,

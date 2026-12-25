@@ -210,13 +210,12 @@ impl MapIterator {
         if require_entry && !matches!(item_kind, PropertyNameKind::KeyAndValue) {
             return RawMapStep::NotApplicable;
         }
-        if let Some(obj) = map_iterator.iterated_map.take() {
+        if let Some(ref obj) = map_iterator.iterated_map {
             let entry = {
                 let map_ref = obj.map.as_ref().expect("a taken lock is still held here");
                 let Some(entries) = crate::object::cell::cell_try_downcast_ref::<OrderedMap<JsValue>>(
                     map_ref.cell_ptr(),
                 ) else {
-                    map_iterator.iterated_map = Some(obj);
                     return RawMapStep::NotApplicable;
                 };
                 let len = entries.full_len();
@@ -229,15 +228,15 @@ impl MapIterator {
                 }
             };
             if let Some((key, value)) = entry {
-                let step = match item_kind {
+                return match item_kind {
                     PropertyNameKind::Key => RawMapStep::Next(key, None),
                     PropertyNameKind::Value => RawMapStep::Next(value, None),
                     PropertyNameKind::KeyAndValue => RawMapStep::Next(key, Some(value)),
                 };
-                map_iterator.iterated_map = Some(obj);
-                return step;
             }
-            obj.release();
+            if let Some(obj) = map_iterator.iterated_map.take() {
+                obj.release();
+            }
         }
         RawMapStep::Done
     }

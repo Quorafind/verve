@@ -24,7 +24,6 @@ use super::graph::{BuildFailure, DecodedInst, GraphCtx, branch_target};
 use super::helpers::{
     ITER_STEP_DEOPT_BITS, ITER_STEP_MODE_DISCARD, ITER_STEP_MODE_ENTRY_BOTH,
     ITER_STEP_MODE_ENTRY_KEY, ITER_STEP_MODE_ENTRY_VALUE, ITER_STEP_MODE_NORMAL,
-    ITER_STEP_MODE_TAKE_VAL,
 };
 use super::snapshot::u32_off;
 
@@ -761,13 +760,9 @@ impl GraphCtx {
         self.b.switch_to_block(body_jump_bb);
         let mut body_state = self.frame.state.clone();
         if both_live {
-            let take_mode = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(
-                ITER_STEP_MODE_TAKE_VAL,
-            )));
-            let val_v = self.b.emit_val(
-                Op::CallRuntime(RuntimeFn::IterStep, vec![idx_tagged, take_mode]),
-                Some(done_fs),
-            );
+            let val_v = self
+                .b
+                .emit_val(Op::Intrinsic(IntrinsicOp::LoadIterSecondVal), None);
             body_state[k_idx] = gen_val;
             body_state[v_idx] = val_v;
         } else {

@@ -336,8 +336,10 @@ fn fold_intrinsic(iop: IntrinsicOp, consts: &HashMap<ValueId, ConstVal>) -> Opti
         | IntrinsicOp::StringChar(_, _)
         | IntrinsicOp::Latin1CharByte(_)
         | IntrinsicOp::StringEqShortLatin1(_, _, _)
+        | IntrinsicOp::Latin1StartsWithConst(_, _, _)
         | IntrinsicOp::TestTypeTag(_, _)
-        | IntrinsicOp::TestObjKind(_, _) => {
+        | IntrinsicOp::TestObjKind(_, _)
+        | IntrinsicOp::LoadIterSecondVal => {
             return None;
         }
     };

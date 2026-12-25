@@ -73,8 +73,7 @@ pub(super) const MAX_T2_NATIVE_DEPTH: usize = 48;
 /// Maximum external RC leaves pinned per active T2 frame before soft-deoptimizing to drain them.
 const MAX_RC_PIN_POOL: usize = 16384;
 /// Maximum cumulative bytes of pinned external RC strings per active T2 frame before triggering a
-/// lightweight `rc_pin_spill` drain so large temporary buffers (e.g. 4KB/64KB `TextDecoder` or
-/// `Buffer.toString`) stay L2/L3 cache-resident instead of accumulating tens of megabytes.
+/// lightweight `rc_pin_spill` drain so large temporary buffers stay within L2 cache and low RSS.
 const MAX_RC_PIN_BYTES: usize = 512 * 1024;
 
 /// Uniform C ABI entry signature emitted by `boa_mir::lower`.
@@ -791,50 +790,96 @@ extern "C" fn rt_t2_construct_generic(
         exec.jcx.pending_exception = 1;
         return UNDEFINED_BITS;
     };
-    let fast_ctor = cell_try_downcast_ref::<NativeFunctionObject>(ctor_cell)
-        .and_then(|nf| nf.same_realm_ctor_fn_ptr(context.realm()));
-    let ctor_obj = cell_to_js_object::<ErasedObjectData>(ctor_cell);
-    let ctor_res = if args_slice.len() <= 4 {
-        let mut stack_args = [
-            JsValue::undefined(),
-            JsValue::undefined(),
-            JsValue::undefined(),
-            JsValue::undefined(),
-        ];
-        for (dst, &bits) in stack_args.iter_mut().zip(args_slice) {
-            *dst = t2_raw_to_js_value(context, bits);
-        }
-        let slice = &stack_args[..args_slice.len()];
-        if let Some((fp, name, kind)) = fast_ctor {
-            boa_core::native_function::construct_native_fn_ptr_direct(
-                ctor_obj,
+    let (fast_cell_ctor, fast_ctor) =
+        if let Some(nf) = cell_try_downcast_ref::<NativeFunctionObject>(ctor_cell) {
+            (
+                nf.same_realm_fast_cell_ctor(context.realm()),
+                nf.same_realm_ctor_fn_ptr(context.realm()),
+            )
+        } else {
+            (None, None)
+        };
+    let ctor_res = if let Some((fp, name)) = fast_cell_ctor {
+        if args_slice.len() <= 4 {
+            let mut stack_args = [
+                JsValue::undefined(),
+                JsValue::undefined(),
+                JsValue::undefined(),
+                JsValue::undefined(),
+            ];
+            for (dst, &bits) in stack_args.iter_mut().zip(args_slice) {
+                *dst = t2_raw_to_js_value(context, bits);
+            }
+            boa_core::native_function::construct_native_fast_cell_direct(
+                ctor_cell,
                 fp,
                 name,
-                kind,
-                slice,
+                &stack_args[..args_slice.len()],
                 boa_core::vm::NativeSourceInfo::caller(),
                 context,
             )
         } else {
-            ctor_obj.construct(slice, None, context)
-        }
-    } else {
-        let mut js_args = Vec::with_capacity(args_slice.len());
-        for &bits in args_slice {
-            js_args.push(t2_raw_to_js_value(context, bits));
-        }
-        if let Some((fp, name, kind)) = fast_ctor {
-            boa_core::native_function::construct_native_fn_ptr_direct(
-                ctor_obj,
+            let mut js_args = Vec::with_capacity(args_slice.len());
+            for &bits in args_slice {
+                js_args.push(t2_raw_to_js_value(context, bits));
+            }
+            boa_core::native_function::construct_native_fast_cell_direct(
+                ctor_cell,
                 fp,
                 name,
-                kind,
                 &js_args,
                 boa_core::vm::NativeSourceInfo::caller(),
                 context,
             )
+        }
+    } else {
+        let ctor_obj = cell_to_js_object::<ErasedObjectData>(ctor_cell);
+        if args_slice.len() <= 4 {
+            let mut stack_args = [
+                JsValue::undefined(),
+                JsValue::undefined(),
+                JsValue::undefined(),
+                JsValue::undefined(),
+            ];
+            for (dst, &bits) in stack_args.iter_mut().zip(args_slice) {
+                *dst = t2_raw_to_js_value(context, bits);
+            }
+            let slice = &stack_args[..args_slice.len()];
+            if let Some((fp, name, kind)) = fast_ctor {
+                boa_core::native_function::construct_native_cell_ptr_direct(
+                    ctor_obj,
+                    fp,
+                    name,
+                    kind,
+                    slice,
+                    boa_core::vm::NativeSourceInfo::caller(),
+                    context,
+                )
+            } else {
+                ctor_obj
+                    .construct(slice, None, context)
+                    .map(|o| o.cell_ptr())
+            }
         } else {
-            ctor_obj.construct(&js_args, None, context)
+            let mut js_args = Vec::with_capacity(args_slice.len());
+            for &bits in args_slice {
+                js_args.push(t2_raw_to_js_value(context, bits));
+            }
+            if let Some((fp, name, kind)) = fast_ctor {
+                boa_core::native_function::construct_native_cell_ptr_direct(
+                    ctor_obj,
+                    fp,
+                    name,
+                    kind,
+                    &js_args,
+                    boa_core::vm::NativeSourceInfo::caller(),
+                    context,
+                )
+            } else {
+                ctor_obj
+                    .construct(&js_args, None, context)
+                    .map(|o| o.cell_ptr())
+            }
         }
     };
 
@@ -843,8 +888,7 @@ extern "C" fn rt_t2_construct_generic(
     exec.jcx.perm_latin1_chars = context.perm_latin1_chars_ptr_or_null();
 
     match ctor_res {
-        Ok(obj) => obj
-            .cell_ptr()
+        Ok(cell) => cell
             .to_raw_value()
             .map_or(UNDEFINED_BITS, RawValue::to_bits),
         Err(err) => {
@@ -895,6 +939,7 @@ fn try_direct_regexp_exec_fast(
                     start,
                     end,
                     &caps[..cap_count],
+                    false,
                     context,
                     &mut exec.jcx.bump,
                 ) {
@@ -1717,6 +1762,7 @@ struct OptLaunch {
     uses_this: bool,
     has_alloc: bool,
     has_for_of_handlers: bool,
+    osr_entry_for_of: bool,
     env_idx: Option<u32>,
     init_self_depth: u32,
 }
@@ -1779,6 +1825,7 @@ fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch
             uses_this: opt.uses_this,
             has_alloc: opt.has_alloc,
             has_for_of_handlers: opt.has_for_of_handlers,
+            osr_entry_for_of: opt.osr_entry_for_of,
             env_idx: opt.env_stack_idx,
             init_self_depth,
         })
@@ -1824,6 +1871,7 @@ pub(crate) fn execute_osr_frame(
         launch.max_args,
         launch.uses_this,
         launch.env_idx,
+        launch.osr_entry_for_of,
     ) {
         return None;
     }
@@ -1843,7 +1891,15 @@ fn invoke_opt_code(
     let rc_base = crate::baseline::state::jit_state(context)
         .t2_rc_pin_pool
         .len();
-    let base_iter_len = context.vm.frame().iterators.len();
+    let (base_iter_len, init_active_generic_iters) = if is_osr && launch.osr_entry_for_of {
+        let len = context.vm.frame().iterators.len();
+        if len == 0 {
+            return None;
+        }
+        (len - 1, 1u32)
+    } else {
+        (context.vm.frame().iterators.len(), 0u32)
+    };
     let cur_global_raw = context
         .vm
         .frame()
@@ -1884,7 +1940,7 @@ fn invoke_opt_code(
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
         rc_pin_base: rc_base,
-        active_generic_iters: 0,
+        active_generic_iters: init_active_generic_iters,
         native_sp_head: ptr::null(),
         shadow_synced_head: ptr::null(),
         cur_global_bits: core::cell::Cell::new(cur_global_raw),
@@ -2055,11 +2111,13 @@ fn populate_osr_args(
     max_args: usize,
     uses_this: bool,
     env_idx: Option<u32>,
+    osr_entry_for_of: bool,
 ) -> bool {
     let frame = context.vm.frame();
     let reg_count = frame.code_block.register_count as usize;
     let slot_count = reg_count + 1;
-    let needed = slot_count + 2 + max_args.min(MAX_T2_ARGS as usize);
+    let capped_args = max_args.min(MAX_T2_ARGS as usize);
+    let needed = slot_count + 2 + capped_args + usize::from(osr_entry_for_of);
     if needed > OSR_BUF_LEN {
         return false;
     }
@@ -2081,12 +2139,22 @@ fn populate_osr_args(
         osr_buf[slot_count + 1] = bits;
     }
     let raw_args = context.vm.stack.get_arguments_raw(frame);
-    let copy_len = raw_args.len().min(max_args.min(MAX_T2_ARGS as usize));
+    let copy_len = raw_args.len().min(capped_args);
     for (dst, src) in osr_buf[slot_count + 2..slot_count + 2 + copy_len]
         .iter_mut()
         .zip(&raw_args[..copy_len])
     {
         *dst = src.to_bits();
+    }
+    if osr_entry_for_of {
+        let iter_len = frame.iterators.len();
+        let Ok(iter_len_i32) = i32::try_from(iter_len) else {
+            return false;
+        };
+        if iter_len_i32 <= 0 {
+            return false;
+        }
+        osr_buf[slot_count + 2 + capped_args] = RawValue::from_i32(-iter_len_i32).to_bits();
     }
     true
 }

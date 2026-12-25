@@ -170,6 +170,24 @@ pub(crate) fn try_enter_t2(
     }
 
     let flags = FeedbackVector::flags(fb_cell);
+    if (flags & feedback_flags::T2_QUEUED) != 0
+        && frame.code_block.has_osr_rejected()
+        && FeedbackVector::profiler_ticks(fb_cell) >= 128
+    {
+        let fb_root = TempRoot::new(fb_cell);
+        bg::wait_and_poll_bg_compiles(context, std::time::Duration::from_millis(2));
+        let fb_live = fb_root.cell_ptr();
+        if let Some(opt_cell) = FeedbackVector::optimized_code(fb_live) {
+            // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`.
+            let valid = !unsafe { OptCode::from_cell(opt_cell) }.is_invalidated();
+            if valid {
+                jit_state_mut(context).baseline.record_t2_entry(false);
+                return runtime::execute_opt_frame(context, opt_cell);
+            }
+            FeedbackVector::set_optimized_code(fb_live, None);
+        }
+        return None;
+    }
     if (flags & feedback_flags::NO_SPECULATION) == 0
         && let Some(base) = base_code_cell
     {
@@ -298,7 +316,14 @@ pub(crate) fn try_enter_osr(
                     sync_osr_head(context, fb_cell, new_head);
                 }
                 jit_state_mut(context).baseline.record_t2_entry(true);
-                return runtime::execute_osr_frame(context, opt_cell);
+                let res = runtime::execute_osr_frame(context, opt_cell);
+                if let Some(live_fb) = context.vm.frames.last().and_then(|f| f.feedback.get())
+                    && FeedbackVector::optimized_code(live_fb).is_none()
+                    && FeedbackVector::t2_retry_after_invoc(live_fb) > 0
+                {
+                    FeedbackVector::reset_budget(live_fb, 1);
+                }
+                return res;
             }
             if let Some(outer_pc) = pc
                 && outer_pc < loop_pc
@@ -339,7 +364,7 @@ pub(crate) fn try_enter_osr(
         let retry_after = FeedbackVector::t2_retry_after_invoc(fb_cell);
         if from_backedge
             && use_bg
-            && FeedbackVector::profiler_ticks(fb_cell) >= 2048
+            && FeedbackVector::profiler_ticks(fb_cell) >= 64
             && (retry_after == 0 || invocs >= retry_after)
             && FeedbackVector::optimized_code(fb_cell).is_none()
             && (flags
@@ -438,7 +463,13 @@ fn should_compile_t2(
     let ticks = FeedbackVector::profiler_ticks(fb_cell);
     if ticks >= T2_TICK_THRESHOLD.saturating_mul(backoff_u16) {
         let enough_invocs = if deopts == 0 {
-            FeedbackVector::osr_code(fb_cell).is_none() || has_osr_rejected || invocs >= 3
+            FeedbackVector::osr_code(fb_cell).is_none()
+                || has_osr_rejected
+                || invocs >= 3
+                || (ticks >= 64 && invocs >= 2)
+        } else if deopts == 1 && (FeedbackVector::flags(fb_cell) & feedback_flags::OSR_FAILED) == 0
+        {
+            invocs >= 2
         } else {
             invocs >= 8u32.saturating_mul(backoff_u32)
         };
@@ -504,11 +535,18 @@ fn compile_and_install_t2(
             if invocs >= MAX_NEEDS_FB_INVOCATIONS {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
             } else if context.vm.jit_options.tier != TierMode::T2Eager {
-                let step = if context.vm.frame().pc == 0 { 8 } else { 1 };
+                let step = if context.vm.frame().pc == 0 {
+                    if ticks >= 128 { 2 } else { 8 }
+                } else {
+                    1
+                };
                 FeedbackVector::set_t2_retry_after_invoc(
                     fb_root.cell_ptr(),
                     invocs.saturating_add(step),
                 );
+                if ticks >= 128 {
+                    FeedbackVector::reset_budget(fb_root.cell_ptr(), 1);
+                }
             }
             return None;
         }
@@ -686,6 +724,161 @@ fn compile_and_install_t2(
     Some(live_opt)
 }
 
+/// Synchronously compiles and installs whole-function T2 for a warm small callback closure
+/// (`bc_len <= 512`) invoked from a native batch loop (e.g. `RegExp.prototype[@@replace]`),
+/// avoiding slow interpreter/T1 fallback while an async background job lags behind.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn compile_callee_t2_sync(
+    context: &mut Context,
+    callee_cell: CellPtr,
+) -> Option<CellPtr> {
+    use boa_core::object::cell::{
+        cell_function_feedback_cell, cell_function_inline_info, cell_function_sfi,
+    };
+    use boa_core::vm::feedback::FeedbackCell;
+
+    let callee_root = TempRoot::new(callee_cell);
+    let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+    let (cb, fn_global, env_clean) = cell_function_inline_info(callee_root.cell_ptr())?;
+    if fn_global != cur_global
+        || !env_clean
+        || !cb.is_ordinary()
+        || cb.is_class_constructor()
+        || cb.is_derived_constructor()
+        || cb.bytecode.bytes.is_empty()
+        || cb.bytecode.bytes.len() > 512
+    {
+        return None;
+    }
+    let fc_cell = cell_function_feedback_cell(callee_root.cell_ptr())?;
+    let fb_cell = FeedbackCell::from_cell(fc_cell).vector()?;
+    let flags = FeedbackVector::flags(fb_cell);
+    if (flags
+        & (feedback_flags::T2_QUEUED | feedback_flags::T2_FAILED | feedback_flags::NO_SPECULATION))
+        != 0
+    {
+        return None;
+    }
+    if FeedbackVector::optimized_code(fb_cell).is_some() {
+        return FeedbackVector::optimized_code(fb_cell);
+    }
+    let fb_root = TempRoot::new(fb_cell);
+    let sfi_cell = cell_function_sfi(callee_root.cell_ptr()).unwrap_or_else(|| {
+        CodeBlock::shared_function_info_for_cell(cb.cell_ptr(), &mut context.heap)
+    });
+    let sfi_root = TempRoot::new(sfi_cell);
+    let base_root = SharedFunctionInfo::from_cell(sfi_root.cell_ptr())
+        .baseline_code_cell()
+        .map(TempRoot::new);
+
+    let global_env = context.vm.frame().realm.environment().clone();
+    DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
+    ensure_packed_array_shapes(context);
+
+    let start = Instant::now();
+    let built = match graph::build_mir_from_bytecode_with_self(
+        context,
+        &cb,
+        Some(fb_root.cell_ptr()),
+        true,
+        Some(callee_root.cell_ptr()),
+    ) {
+        Ok(b) => b,
+        Err(graph::BuildFailure::NeedsFeedback) => {
+            if opt_trace_enabled() {
+                eprintln!(
+                    "[t2] kind=fn_sync status=needs_fb bc={} total_us={} fn={}",
+                    cb.bytecode.bytes.len(),
+                    start.elapsed().as_micros(),
+                    format_cb_loc(&cb)
+                );
+            }
+            return None;
+        }
+        Err(graph::BuildFailure::Unsupported) => {
+            if opt_trace_enabled() {
+                eprintln!(
+                    "[t2] kind=fn_sync status=unsupported bc={} total_us={} fn={}",
+                    cb.bytecode.bytes.len(),
+                    start.elapsed().as_micros(),
+                    format_cb_loc(&cb)
+                );
+            }
+            FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+            jit_state_mut(context).baseline.record_t2_rejected();
+            return None;
+        }
+    };
+    let mut meta = built.meta;
+    let env_is_top_ctx = meta.env_stack_idx.is_some()
+        && !meta.flags.has(OptMetaFlags::USES_NON_STACK_ENV)
+        && !meta.flags.has(OptMetaFlags::USES_PARENT_ENV)
+        && meta.global_env_len.is_none()
+        && built.expected_fn.is_none()
+        && !cb.has_function_scope()
+        && {
+            let fn_cell = callee_root.cell_ptr();
+            boa_core::object::cell::cell_function_context(fn_cell)
+                .and_then(CellPtr::to_raw_value)
+                .map(RawValue::to_bits)
+                .is_some_and(|top_bits| {
+                    boa_core::object::cell::cell_function_direct_info(fn_cell, meta.env_stack_idx)
+                        .is_some_and(|(fg, clean, env_bits)| {
+                            clean && fg == cur_global && env_bits == top_bits
+                        })
+                })
+        };
+    meta.flags = meta
+        .flags
+        .with(OptMetaFlags::ENV_IS_TOP_CTX, env_is_top_ctx);
+
+    if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        jit_state_mut(context).baseline.record_t2_rejected();
+        return None;
+    }
+
+    let Some(compiled) = optimize_and_lower_mir(built.func, default_lower_opts()) else {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        jit_state_mut(context).baseline.record_t2_rejected();
+        return None;
+    };
+    let Some((opt, const_cells, _code_b, _fast_reg)) = finalize_opt_code(
+        compiled,
+        |href| built.consts.resolve(href),
+        &cb,
+        meta,
+        built.expected_fn.is_some(),
+        context,
+        None,
+    ) else {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        jit_state_mut(context).baseline.record_t2_rejected();
+        return None;
+    };
+
+    let global_cell = context.vm.frame().realm.global_object().cell_ptr();
+    let opt_ptr = alloc_opt_code_in_heap(
+        opt,
+        const_cells,
+        global_cell,
+        built.expected_fn,
+        &mut context.heap,
+    );
+    let opt_root = TempRoot::new(opt_ptr);
+    let live_opt = opt_root.cell_ptr();
+    FeedbackVector::set_t2_retry_after_invoc(fb_root.cell_ptr(), 0);
+    FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(live_opt));
+    if let Some(base) = base_root.as_ref() {
+        CodeCell::set_opt_code(base.cell_ptr(), Some(live_opt));
+    }
+    SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
+    jit_state_mut(context)
+        .baseline
+        .record_t2_compiled(start.elapsed(), false);
+    Some(live_opt)
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn compile_and_install_osr(
     context: &mut Context,
@@ -707,8 +900,8 @@ fn compile_and_install_osr(
     let invocs = FeedbackVector::invocation_count(fb_root.cell_ptr());
     let ticks = FeedbackVector::profiler_ticks(fb_root.cell_ptr());
     let deopts = SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).deopt_count();
-    let warm_for_cold_deopt =
-        context.vm.jit_options.tier != TierMode::T2Eager && ticks >= T2_OSR_TICK_THRESHOLD + 2;
+    let warm_for_cold_deopt = context.vm.jit_options.tier != TierMode::T2Eager
+        && (ticks >= T2_OSR_TICK_THRESHOLD + 2 || deopts >= 1);
     let built = match osr::build_osr_mir_from_bytecode(
         context,
         &cb,
@@ -752,6 +945,29 @@ fn compile_and_install_osr(
             // function (e.g. a compute loop after a closure-creating setup loop) remain OSR-eligible.
             if cb.record_osr_rejected(loop_pc) {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+            }
+            let opts = context.vm.jit_options;
+            let use_bg = opts.tier == TierMode::Default
+                && !opts.t2_sync
+                && opts.background
+                && bg::bg_jit_enabled();
+            let fb_live = fb_root.cell_ptr();
+            let flags = FeedbackVector::flags(fb_live);
+            let retry_after = FeedbackVector::t2_retry_after_invoc(fb_live);
+            if use_bg
+                && ticks >= 64
+                && deopts == 0
+                && (retry_after == 0 || invocs >= retry_after)
+                && FeedbackVector::optimized_code(fb_live).is_none()
+                && (flags
+                    & (feedback_flags::T2_QUEUED
+                        | feedback_flags::T2_FAILED
+                        | feedback_flags::NO_SPECULATION))
+                    == 0
+            {
+                let base_code =
+                    SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell();
+                let _ = compile_and_install_t2(context, fb_live, base_code);
             }
             return None;
         }
@@ -1074,6 +1290,7 @@ pub(super) struct OptCompileMeta {
     pub(super) string_consts: Vec<boa_string::JsString>,
     pub(super) osr_end_pc: u32,
     pub(super) osr_enclosing_pc: Option<u32>,
+    pub(super) osr_entry_for_of: bool,
 }
 
 /// Runs the MIR optimization pipeline and Cranelift lowering on a pure-`Send` [`boa_mir::Func`].
@@ -1564,6 +1781,9 @@ fn finalize_opt_code(
         match fast_reg_extra {
             FastRegExtra::Env => fast_flags |= code::OPT_FAST_REG_ENV,
             FastRegExtra::This => fast_flags |= code::OPT_FAST_REG_THIS,
+            FastRegExtra::EnvAndThis => {
+                fast_flags |= code::OPT_FAST_REG_ENV | code::OPT_FAST_REG_THIS;
+            }
             FastRegExtra::None => {}
         }
     }
@@ -1603,6 +1823,7 @@ fn finalize_opt_code(
             has_alloc,
             may_gc,
             has_for_of_handlers,
+            osr_entry_for_of: meta.osr_entry_for_of,
             env_stack_idx: meta.env_stack_idx,
             global_env_len: meta.global_env_len,
             osr_pc,

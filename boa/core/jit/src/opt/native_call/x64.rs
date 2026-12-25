@@ -47,6 +47,7 @@ struct X64Labels {
     dispatch: Label,
     fast_reg: Label,
     fr_args_done: Label,
+    fr_env_only: Label,
     fr_env_done: Label,
     fr_this_done: Label,
     fr_ret: Label,
@@ -83,6 +84,7 @@ impl X64TrampolineEmitter {
             dispatch: asm.new_label(),
             fast_reg: asm.new_label(),
             fr_args_done: asm.new_label(),
+            fr_env_only: asm.new_label(),
             fr_env_done: asm.new_label(),
             fr_this_done: asm.new_label(),
             fr_ret: asm.new_label(),
@@ -628,7 +630,15 @@ impl X64TrampolineEmitter {
         let _ = self.asm.bind(self.lbl.fr_args_done);
         self.asm.test32_ri(Gpr::Rax, OPT_FAST_REG_ENV);
         self.asm.jcc(Cond::E, self.lbl.fr_env_done);
+        self.asm.test32_ri(Gpr::Rax, OPT_FAST_REG_THIS);
+        self.asm.jcc(Cond::E, self.lbl.fr_env_only);
+        self.asm.mov_rr(fr_arg2, Gpr::R11);
+        self.asm.mov_rr(fr_arg3, Gpr::R13);
+        self.asm.jmp(self.lbl.fr_this_done);
+
+        let _ = self.asm.bind(self.lbl.fr_env_only);
         self.asm.mov_rr(fr_arg3, Gpr::R11);
+        self.asm.jmp(self.lbl.fr_this_done);
 
         let _ = self.asm.bind(self.lbl.fr_env_done);
         self.asm.test32_ri(Gpr::Rax, OPT_FAST_REG_THIS);

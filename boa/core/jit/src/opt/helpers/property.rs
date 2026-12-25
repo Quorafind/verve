@@ -279,7 +279,7 @@ fn try_tlab_dense_array_push_grow(
             )
         };
         // Reject COW (`bit 0`) and HAS_RC (`bit 1`) backing stores.
-        if (old_flags & 3) != 0 || len > old_cap || old_cap > 256 {
+        if (old_flags & 3) != 0 || len > old_cap || old_cap > 1024 {
             return None;
         }
         if len < old_cap {
@@ -359,7 +359,7 @@ fn try_tlab_dense_array_push_grow(
     if bump.cursor == 0 {
         return None;
     }
-    let new_cap = 4u32;
+    let new_cap = 8u32;
     let total_bytes = ELEMENTS_DATA_OFFSET + (new_cap as usize) * size_of::<RawValue>();
     let needed_end = bump.cursor.checked_add(total_bytes)?;
     if needed_end > bump.limit {
@@ -379,9 +379,9 @@ fn try_tlab_dense_array_push_grow(
         new_base.add(ELEMENTS_FLAGS_OFFSET).cast::<u32>().write(0);
         let dst = new_base.add(ELEMENTS_DATA_OFFSET).cast::<RawValue>();
         dst.add(0).write(val_raw);
-        dst.add(1).write(RawValue::HOLE);
-        dst.add(2).write(RawValue::HOLE);
-        dst.add(3).write(RawValue::HOLE);
+        for i in 1..(new_cap as usize) {
+            dst.add(i).write(RawValue::HOLE);
+        }
     }
     let new_raw = CellPtr::from_addr(new_addr)?.to_raw_value()?;
     hdr.set_elements(arr_cell, new_raw);

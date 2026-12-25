@@ -121,7 +121,8 @@ pub(in crate::opt) extern "C" fn rt_t2_new_set(jcx: *mut JitContext) -> u64 {
         .map_or(UNDEFINED_BITS, RawValue::to_bits)
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn set_collection_type_error(
     exec: &mut T2ExecCtx,
     context: &mut Context,

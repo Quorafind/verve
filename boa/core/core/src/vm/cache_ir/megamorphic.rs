@@ -172,6 +172,60 @@ impl MegamorphicCache {
         }
     }
 
+    /// Collects up to `max` live entries matching `key` for T2 polymorphic megamorphic snapshots.
+    ///
+    /// Returns an empty `Vec` if more than `max` distinct live shapes are cached for `key`, so
+    /// truly megamorphic call sites avoid emitting oversized shape-check chains.
+    #[must_use]
+    pub fn collect_live_for_key(
+        &self,
+        key: &JsString,
+        max: usize,
+    ) -> Vec<(CellPtr, MegamorphicHit, Option<CellPtr>)> {
+        let key_hash = Self::hash_key(key);
+        let mut out: Vec<(CellPtr, MegamorphicHit, Option<CellPtr>)> = Vec::new();
+        for entry in self.entries.iter().flatten() {
+            if entry.key_hash != key_hash || entry.key != *key {
+                continue;
+            }
+            let Some(shape) = entry.shape.get() else {
+                continue;
+            };
+            if out.iter().any(|(s, _, _)| *s == shape) {
+                continue;
+            }
+            let (holder, validity) = match entry.kind {
+                MegamorphicKind::OwnFixed | MegamorphicKind::OwnDynamic => (None, None),
+                MegamorphicKind::ProtoFixed | MegamorphicKind::ProtoDynamic => {
+                    let Some(v) = entry
+                        .validity
+                        .get()
+                        .filter(|&vc| ValidityCell::is_valid_cell(vc))
+                    else {
+                        continue;
+                    };
+                    let Some(h) = entry.holder.get() else {
+                        continue;
+                    };
+                    (Some(h), Some(v))
+                }
+            };
+            if out.len() >= max {
+                return Vec::new();
+            }
+            out.push((
+                shape,
+                MegamorphicHit {
+                    kind: entry.kind,
+                    holder,
+                    slot_index: entry.slot_index,
+                },
+                validity,
+            ));
+        }
+        out
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub const fn stats(&self) -> (u64, u64) {

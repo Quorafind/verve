@@ -154,18 +154,32 @@ impl ParsedVal<'_> {
     }
 }
 
+/// Cached object key layout and pre-formatted `"<key>":` raw prefixes for fast speculative matching.
+struct ShapeCacheEntry {
+    keys: Vec<JsString>,
+    raw_key_colons: Vec<Box<[u8]>>,
+    shape: Shape,
+}
+
 /// A container whose members are still being read. `nodes` stays empty unless the reader keeps
 /// the tree.
-enum Container<'a> {
+enum Container {
     Array {
-        elements: Vec<ParsedVal<'a>>,
+        base: usize,
         nodes: Vec<JsonNode>,
     },
     Object {
-        props: Vec<(JsString, ParsedVal<'a>)>,
+        base: usize,
         /// The key of the member being read, once it has been read and its value has not.
         key: Option<JsString>,
         nodes: FxHashMap<JsString, JsonNode>,
+    },
+    /// Speculative MRU shape-matched object streaming values into `val_scratch[base..]` without
+    /// `key_cache` lookups or `JsString` clones; demotes seamlessly to `Object` on any mismatch.
+    FastObject {
+        base: usize,
+        cache_idx: usize,
+        next_field: usize,
     },
 }
 
@@ -177,8 +191,14 @@ pub(super) struct Reader<'a> {
     /// Reuses `JsString` allocations for repeated unescaped Latin-1 property keys.
     key_cache: FxHashMap<&'a [u8], JsString>,
     /// Small ring cache mapping recently seen object key layouts to their shared [`Shape`].
-    shape_cache: Vec<(Vec<JsString>, Shape)>,
+    shape_cache: Vec<ShapeCacheEntry>,
     shape_cache_next: usize,
+    /// Index of the most recently matched/inserted [`ShapeCacheEntry`] for O(1) MRU speculation.
+    last_shape_idx: usize,
+    /// Flat reusable scratch buffers eliminating per-container `Vec` heap allocations.
+    elem_scratch: Vec<ParsedVal<'a>>,
+    prop_scratch: Vec<(JsString, ParsedVal<'a>)>,
+    val_scratch: Vec<ParsedVal<'a>>,
 }
 
 impl<'a> Reader<'a> {
@@ -192,6 +212,10 @@ impl<'a> Reader<'a> {
             key_cache: FxHashMap::default(),
             shape_cache: Vec::new(),
             shape_cache_next: 0,
+            last_shape_idx: 0,
+            elem_scratch: Vec::new(),
+            prop_scratch: Vec::new(),
+            val_scratch: Vec::new(),
         }
     }
 
@@ -212,7 +236,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_nodes(&mut self, context: &mut Context) -> JsResult<(JsValue, Option<JsonNode>)> {
-        let mut stack: Vec<Container<'a>> = Vec::new();
+        let mut stack: Vec<Container> = Vec::new();
 
         loop {
             self.skip_whitespace();
@@ -228,10 +252,25 @@ impl<'a> Reader<'a> {
                             .keep_nodes
                             .then(|| JsonNode::Object(FxHashMap::default()));
                         ParsedVal::Js(Self::new_empty_ordinary_object(context).into())
+                    } else if !self.keep_nodes
+                        && let Some(bytes) = self.input.as_latin1()
+                        && let Some(entry) = self.shape_cache.get(self.last_shape_idx)
+                        && let Some(first_pat) = entry.raw_key_colons.first()
+                        && bytes
+                            .get(self.pos..)
+                            .is_some_and(|rest| rest.starts_with(first_pat))
+                    {
+                        self.pos += first_pat.len();
+                        stack.push(Container::FastObject {
+                            base: self.val_scratch.len(),
+                            cache_idx: self.last_shape_idx,
+                            next_field: 1,
+                        });
+                        continue;
                     } else {
                         let key = self.read_key()?;
                         stack.push(Container::Object {
-                            props: Vec::with_capacity(8),
+                            base: self.prop_scratch.len(),
                             key: Some(key),
                             nodes: FxHashMap::default(),
                         });
@@ -246,7 +285,7 @@ impl<'a> Reader<'a> {
                         ParsedVal::Js(Array::create_array_from_list(Vec::new(), context).into())
                     } else {
                         stack.push(Container::Array {
-                            elements: Vec::new(),
+                            base: self.elem_scratch.len(),
                             nodes: Vec::new(),
                         });
                         continue;
@@ -293,16 +332,19 @@ impl<'a> Reader<'a> {
                 };
 
                 match container {
-                    Container::Array { elements, nodes } => {
-                        elements.push(value);
+                    Container::Array { nodes, .. } => {
+                        self.elem_scratch.push(value);
                         nodes.extend(node.take());
                     }
-                    Container::Object { props, key, nodes } => {
+                    Container::Object { key, nodes, .. } => {
                         let key = key.take().expect("a member's key is read before its value");
                         if let Some(node) = node.take() {
                             nodes.insert(key.clone(), node);
                         }
-                        props.push((key, value));
+                        self.prop_scratch.push((key, value));
+                    }
+                    Container::FastObject { .. } => {
+                        self.val_scratch.push(value);
                     }
                 }
 
@@ -317,6 +359,44 @@ impl<'a> Reader<'a> {
                 match self.peek() {
                     Some(unit) if unit == u16::from(b',') => {
                         self.pos += 1;
+                        if let Some(Container::FastObject {
+                            base,
+                            cache_idx,
+                            next_field,
+                        }) = stack.last_mut()
+                        {
+                            let (base, cache_idx, nf) = (*base, *cache_idx, *next_field);
+                            self.skip_whitespace();
+                            if let Some(bytes) = self.input.as_latin1()
+                                && let Some(pat) =
+                                    self.shape_cache[cache_idx].raw_key_colons.get(nf)
+                                && bytes
+                                    .get(self.pos..)
+                                    .is_some_and(|rest| rest.starts_with(pat))
+                            {
+                                self.pos += pat.len();
+                                if let Some(Container::FastObject { next_field, .. }) =
+                                    stack.last_mut()
+                                {
+                                    *next_field = nf + 1;
+                                }
+                                break;
+                            }
+                            // Demote seamlessly to general `Container::Object` on any prefix mismatch.
+                            let prop_base = self.prop_scratch.len();
+                            let keys = &self.shape_cache[cache_idx].keys;
+                            for (i, v) in self.val_scratch.drain(base..).enumerate() {
+                                self.prop_scratch.push((keys[i].clone(), v));
+                            }
+                            let next_key = self.read_key()?;
+                            *stack.last_mut().expect("FastObject is on stack") =
+                                Container::Object {
+                                    base: prop_base,
+                                    key: Some(next_key),
+                                    nodes: FxHashMap::default(),
+                                };
+                            break;
+                        }
                         if let Some(Container::Object { key, .. }) = stack.last_mut() {
                             self.skip_whitespace();
                             *key = Some(self.read_key()?);
@@ -325,19 +405,34 @@ impl<'a> Reader<'a> {
                     }
                     Some(unit) if unit == u16::from(b']') && is_array => {
                         self.pos += 1;
-                        let Some(Container::Array { elements, nodes }) = stack.pop() else {
+                        let Some(Container::Array { base, nodes }) = stack.pop() else {
                             unreachable!("an array closes only an array")
                         };
                         node = self.keep_nodes.then_some(JsonNode::Array(nodes));
-                        value = ParsedVal::Js(Self::build_array(elements, context).into());
+                        value = ParsedVal::Js(self.build_array_from_scratch(base, context).into());
                     }
                     Some(unit) if unit == u16::from(b'}') && !is_array => {
                         self.pos += 1;
-                        let Some(Container::Object { props, nodes, .. }) = stack.pop() else {
-                            unreachable!("an object closes only an object")
-                        };
-                        node = self.keep_nodes.then_some(JsonNode::Object(nodes));
-                        value = ParsedVal::Js(self.build_object(props, context)?.into());
+                        match stack.pop() {
+                            Some(Container::Object { base, nodes, .. }) => {
+                                node = self.keep_nodes.then_some(JsonNode::Object(nodes));
+                                value = ParsedVal::Js(
+                                    self.build_object_from_scratch(base, context)?.into(),
+                                );
+                            }
+                            Some(Container::FastObject {
+                                base,
+                                cache_idx,
+                                next_field,
+                            }) => {
+                                node = None;
+                                value = ParsedVal::Js(
+                                    self.finish_fast_object(base, cache_idx, next_field, context)?
+                                        .into(),
+                                );
+                            }
+                            _ => unreachable!("an object closes only an object"),
+                        }
                     }
                     _ => return Err(self.at(separator)),
                 }
@@ -345,23 +440,26 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn build_array(elements: Vec<ParsedVal<'a>>, context: &mut Context) -> JsObject {
-        if elements.is_empty() {
+    fn build_array_from_scratch(&mut self, base: usize, context: &mut Context) -> JsObject {
+        let len_usize = self.elem_scratch.len() - base;
+        if len_usize == 0 {
             return Array::create_array_from_list(Vec::new(), context);
         }
-        if !elements
+        let has_short = self.elem_scratch[base..]
             .iter()
-            .any(|v| matches!(v, ParsedVal::ShortLatin1(_)))
-        {
+            .any(|v| matches!(v, ParsedVal::ShortLatin1(_)));
+        if !has_short {
             return Array::create_array_from_list(
-                elements.into_iter().map(ParsedVal::into_js_value),
+                self.elem_scratch
+                    .drain(base..)
+                    .map(ParsedVal::into_js_value),
                 context,
             );
         }
-        let len = u32::try_from(elements.len()).expect("JSON array length fits in u32");
+        let len = u32::try_from(len_usize).expect("JSON array length fits in u32");
         let elems = Elements::alloc_in(len, &mut context.heap);
         let elem_root = TempRoot::new(elems.cell_ptr());
-        for (i, val) in elements.into_iter().enumerate() {
+        for (i, val) in self.elem_scratch.drain(base..).enumerate() {
             let traced = val.into_traced_in(&mut context.heap);
             #[allow(clippy::cast_possible_truncation)]
             Elements::from_cell(elem_root.cell_ptr()).set_raw(i as u32, traced);
@@ -382,6 +480,50 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
+    fn finish_fast_object(
+        &mut self,
+        base: usize,
+        cache_idx: usize,
+        next_field: usize,
+        context: &mut Context,
+    ) -> JsResult<JsObject> {
+        let entry = &self.shape_cache[cache_idx];
+        if next_field == entry.keys.len() {
+            let shape_ptr = entry.shape.cell_ptr();
+            // SAFETY: `entry.shape` is a rooted `Shape` handle holding a live `ShapeCell`.
+            let cap = usize::from(
+                unsafe { ShapeCell::from_cell(shape_ptr) }
+                    .inobject_capacity
+                    .get(),
+            );
+            if cap >= next_field {
+                let has_deferred = self.val_scratch[base..]
+                    .iter()
+                    .any(|v| matches!(v, ParsedVal::ShortLatin1(_)));
+                let cell = alloc_ordinary_cell_in(shape_ptr, ObjectFlags::EMPTY, &mut context.heap);
+                if !has_deferred {
+                    for (i, val) in self.val_scratch.drain(base..).enumerate() {
+                        cell_set_inobject(cell, i, TracedValue::from_js_value(val.into_js_value()));
+                    }
+                    return Ok(cell_to_js_object::<OrdinaryObject>(cell).upcast());
+                }
+                let obj_root = TempRoot::new(cell);
+                for (i, val) in self.val_scratch.drain(base..).enumerate() {
+                    let traced = val.into_traced_in(&mut context.heap);
+                    cell_set_inobject(obj_root.cell_ptr(), i, traced);
+                }
+                return Ok(cell_to_js_object::<OrdinaryObject>(obj_root.cell_ptr()).upcast());
+            }
+        }
+        let prop_base = self.prop_scratch.len();
+        let keys = &self.shape_cache[cache_idx].keys;
+        for (i, v) in self.val_scratch.drain(base..).enumerate() {
+            self.prop_scratch.push((keys[i].clone(), v));
+        }
+        self.build_object_from_scratch(prop_base, context)
+    }
+
+    #[inline]
     fn new_empty_ordinary_object(context: &mut Context) -> JsObject {
         context
             .vm
@@ -395,48 +537,48 @@ impl<'a> Reader<'a> {
     /// Materializes a JSON object onto a shared [`ShapeCell`] with direct in-object slot writes
     /// when all keys are distinct non-index strings within the fast-object property limit, falling
     /// back to standard `CreateDataProperty` on a shared-shape empty object otherwise.
-    fn build_object(
+    fn build_object_from_scratch(
         &mut self,
-        props: Vec<(JsString, ParsedVal<'a>)>,
+        base: usize,
         context: &mut Context,
     ) -> JsResult<JsObject> {
-        let len = props.len();
+        let len = self.prop_scratch.len() - base;
         if len == 0 {
             return Ok(Self::new_empty_ordinary_object(context));
         }
 
         if len <= MAX_FAST_OBJECT_PROPS {
-            if let Some(shape_ptr) = self.lookup_cached_shape(&props) {
-                return Ok(Self::alloc_fast_object(shape_ptr, props, context));
+            if let Some(shape_ptr) = self.lookup_cached_shape(base) {
+                return Ok(self.alloc_fast_object_from_scratch(shape_ptr, base, context));
             }
-            if let Some(shape_ptr) = self.try_build_shared_shape(&props, context) {
-                return Ok(Self::alloc_fast_object(shape_ptr, props, context));
+            if let Some(shape_ptr) = self.try_build_shared_shape(base, context) {
+                return Ok(self.alloc_fast_object_from_scratch(shape_ptr, base, context));
             }
         }
 
         let object = Self::new_empty_ordinary_object(context);
-        for (key, val) in props {
+        for (key, val) in self.prop_scratch.drain(base..) {
             object.create_data_property(key, val.into_js_value(), context)?;
         }
         Ok(object)
     }
 
-    fn lookup_cached_shape(
-        &self,
-        props: &[(JsString, ParsedVal<'a>)],
-    ) -> Option<boa_heap::CellPtr> {
+    fn lookup_cached_shape(&mut self, base: usize) -> Option<boa_heap::CellPtr> {
+        let props = &self.prop_scratch[base..];
         let len = props.len();
-        for (keys, shape) in &self.shape_cache {
-            if keys.len() == len
-                && keys
+        for (idx, entry) in self.shape_cache.iter().enumerate() {
+            if entry.keys.len() == len
+                && entry
+                    .keys
                     .iter()
                     .zip(props.iter())
                     .all(|(cached, (key, _))| cached == key)
             {
-                let ptr = shape.cell_ptr();
-                // SAFETY: `shape` is a rooted `Shape` handle holding a live `ShapeCell`.
+                let ptr = entry.shape.cell_ptr();
+                // SAFETY: `entry.shape` is a rooted `Shape` handle holding a live `ShapeCell`.
                 let cap = usize::from(unsafe { ShapeCell::from_cell(ptr) }.inobject_capacity.get());
                 if cap >= len {
+                    self.last_shape_idx = idx;
                     return Some(ptr);
                 }
             }
@@ -446,9 +588,10 @@ impl<'a> Reader<'a> {
 
     fn try_build_shared_shape(
         &mut self,
-        props: &[(JsString, ParsedVal<'a>)],
+        base: usize,
         context: &mut Context,
     ) -> Option<boa_heap::CellPtr> {
+        let props = &self.prop_scratch[base..];
         let len = props.len();
         let cap = u16::try_from(len).ok()?;
 
@@ -495,37 +638,66 @@ impl<'a> Reader<'a> {
             return None;
         }
 
-        let entry = (
-            props.iter().map(|(k, _)| k.clone()).collect(),
-            Shape::from_cell_ptr(shape),
-        );
-        if self.shape_cache.len() < MAX_SHAPE_CACHE {
-            self.shape_cache.push(entry);
-        } else {
-            self.shape_cache[self.shape_cache_next] = entry;
-            self.shape_cache_next = (self.shape_cache_next + 1) % MAX_SHAPE_CACHE;
+        let keys: Vec<JsString> = props.iter().map(|(k, _)| k.clone()).collect();
+        let mut raw_key_colons = Vec::with_capacity(keys.len());
+        let mut all_simple_latin1 = true;
+        for k in &keys {
+            if let JsStrVariant::Latin1(kb) = k.as_str().variant()
+                && kb.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
+            {
+                let mut pat = Vec::with_capacity(kb.len() + 3);
+                pat.push(b'"');
+                pat.extend_from_slice(kb);
+                pat.push(b'"');
+                pat.push(b':');
+                raw_key_colons.push(pat.into_boxed_slice());
+            } else {
+                all_simple_latin1 = false;
+                break;
+            }
         }
+        if !all_simple_latin1 {
+            raw_key_colons.clear();
+        }
+
+        let entry = ShapeCacheEntry {
+            keys,
+            raw_key_colons,
+            shape: Shape::from_cell_ptr(shape),
+        };
+        let slot_idx = if self.shape_cache.len() < MAX_SHAPE_CACHE {
+            let idx = self.shape_cache.len();
+            self.shape_cache.push(entry);
+            idx
+        } else {
+            let idx = self.shape_cache_next;
+            self.shape_cache[idx] = entry;
+            self.shape_cache_next = (idx + 1) % MAX_SHAPE_CACHE;
+            idx
+        };
+        self.last_shape_idx = slot_idx;
         Some(shape)
     }
 
     #[inline]
-    fn alloc_fast_object(
+    fn alloc_fast_object_from_scratch(
+        &mut self,
         shape: boa_heap::CellPtr,
-        props: Vec<(JsString, ParsedVal<'a>)>,
+        base: usize,
         context: &mut Context,
     ) -> JsObject {
-        let has_deferred_strings = props
+        let has_deferred_strings = self.prop_scratch[base..]
             .iter()
             .any(|(_, val)| matches!(val, ParsedVal::ShortLatin1(_)));
         let cell = alloc_ordinary_cell_in(shape, ObjectFlags::EMPTY, &mut context.heap);
         if !has_deferred_strings {
-            for (i, (_, val)) in props.into_iter().enumerate() {
+            for (i, (_, val)) in self.prop_scratch.drain(base..).enumerate() {
                 cell_set_inobject(cell, i, TracedValue::from_js_value(val.into_js_value()));
             }
             return cell_to_js_object::<OrdinaryObject>(cell).upcast();
         }
         let obj_root = TempRoot::new(cell);
-        for (i, (_, val)) in props.into_iter().enumerate() {
+        for (i, (_, val)) in self.prop_scratch.drain(base..).enumerate() {
             let traced = val.into_traced_in(&mut context.heap);
             cell_set_inobject(obj_root.cell_ptr(), i, traced);
         }
@@ -609,6 +781,7 @@ impl<'a> Reader<'a> {
             self.pos += 1;
             let start = self.pos;
             let len = bytes.len();
+            self.pos = scan_plain_json_latin1_swar(bytes, self.pos);
 
             while self.pos < len {
                 let b = bytes[self.pos];
@@ -692,6 +865,7 @@ impl<'a> Reader<'a> {
         self.pos += 1;
         let start = self.pos;
         let len = bytes.len();
+        self.pos = scan_plain_json_latin1_swar(bytes, self.pos);
 
         while self.pos < len {
             let b = bytes[self.pos];
@@ -1116,6 +1290,34 @@ fn parse_ascii_float(bytes: &[u8]) -> JsValue {
             .expect("the number grammar is a valid float")
     });
     JsValue::from(f)
+}
+
+/// Advances `pos` across 8-byte pure printable ASCII spans containing no `"`, `\`, or `< 0x20`.
+#[inline]
+fn scan_plain_json_latin1_swar(bytes: &[u8], mut pos: usize) -> usize {
+    const HI_MASK: u64 = 0x8080_8080_8080_8080;
+    const LO_ONES: u64 = 0x0101_0101_0101_0101;
+    const SPACE_SPLAT: u64 = 0x2020_2020_2020_2020;
+    const QUOTE_SPLAT: u64 = 0x2222_2222_2222_2222;
+    const SLASH_SPLAT: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let len = bytes.len();
+    while pos + 8 <= len {
+        let chunk: [u8; 8] = bytes[pos..pos + 8].try_into().expect("8-byte slice");
+        let w = u64::from_ne_bytes(chunk);
+        // Stop on any non-ASCII byte (`>= 0x80`), control byte (`< 0x20`), `"` or `\`.
+        let has_non_ascii = w & HI_MASK;
+        let has_ctrl = w.wrapping_sub(SPACE_SPLAT) & !w & HI_MASK;
+        let q = w ^ QUOTE_SPLAT;
+        let has_quote = q.wrapping_sub(LO_ONES) & !q & HI_MASK;
+        let s = w ^ SLASH_SPLAT;
+        let has_slash = s.wrapping_sub(LO_ONES) & !s & HI_MASK;
+        if (has_non_ascii | has_ctrl | has_quote | has_slash) != 0 {
+            break;
+        }
+        pos += 8;
+    }
+    pos
 }
 
 #[inline]

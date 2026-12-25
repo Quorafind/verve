@@ -20,8 +20,9 @@ use boa_core::object::cell::{
     cell_function_inline_info, cell_function_sfi, cell_shape_ptr,
 };
 use boa_core::object::shape::ShapeView;
-use boa_core::vm::feedback::FeedbackCell;
+use boa_core::vm::feedback::{FeedbackCell, FeedbackMetadata, FeedbackVector};
 use boa_core::vm::opcode::Instruction;
+use boa_core::vm::sfi::SharedFunctionInfo;
 
 use super::{
     CALLEE_FLAG_DYNAMIC_TOP_ENV, CALLEE_FLAG_HAS_LOOP, CALLEE_FLAG_MULTI_LOOP,
@@ -123,7 +124,7 @@ fn snapshot_inline_callee_inner(
     } else {
         None
     };
-    let (env_cell, dynamic_top_env) = if let Some(idx) = single_env_idx {
+    let (env_cell, snap_env_cell, dynamic_top_env) = if let Some(idx) = single_env_idx {
         let (_, direct_clean, env_bits) = cell_function_direct_info(target_cell, Some(idx))?;
         if !direct_clean {
             return None;
@@ -137,12 +138,12 @@ fn snapshot_inline_callee_inner(
             if top_ctx.addr() != cell.addr() {
                 return None;
             }
-            (None, true)
+            (None, Some(cell), true)
         } else {
-            (Some(cell), false)
+            (Some(cell), Some(cell), false)
         }
     } else {
-        (None, false)
+        (None, None, false)
     };
 
     let scanned = scan_for_inline_callee(bytes, code.strict())?;
@@ -156,7 +157,7 @@ fn snapshot_inline_callee_inner(
     if back_edges >= 2 {
         return None;
     }
-    let fb_cell = cell_function_feedback_cell(target_cell)
+    let mut fb_cell = cell_function_feedback_cell(target_cell)
         .and_then(|fc| FeedbackCell::from_cell(fc).vector());
     let has_virtual_args_cand = code.strict()
         && scanned
@@ -170,10 +171,20 @@ fn snapshot_inline_callee_inner(
     } else {
         boa_jit_abi::feedback_flags::NO_SPECULATION | boa_jit_abi::feedback_flags::T2_FAILED
     };
-    if fb_cell
-        .is_some_and(|fb| (boa_core::vm::feedback::FeedbackVector::flags(fb) & blocked_flags) != 0)
-    {
+    if fb_cell.is_some_and(|fb| (FeedbackVector::flags(fb) & blocked_flags) != 0) {
         return None;
+    }
+    if sfi_mode && let Some((_, sfi)) = sfi_guard {
+        let own_invocs = fb_cell.map_or(0, FeedbackVector::invocation_count);
+        if own_invocs < 8
+            && let Some(rep_fb) = SharedFunctionInfo::from_cell(sfi)
+                .feedback_metadata_cell()
+                .and_then(FeedbackMetadata::cell_representative_fv)
+            && (FeedbackVector::flags(rep_fb) & blocked_flags) == 0
+            && FeedbackVector::invocation_count(rep_fb) > own_invocs
+        {
+            fb_cell = Some(rep_fb);
+        }
     }
     let has_loop = back_edges > 0;
     let has_call = scanned.decoded.iter().any(|d| match d.instr {
@@ -201,17 +212,18 @@ fn snapshot_inline_callee_inner(
         return None;
     }
 
-    let invocation_count =
-        fb_cell.map_or(0, boa_core::vm::feedback::FeedbackVector::invocation_count);
-    let callee_warm = warm_for_cold_deopt || invocation_count >= 16;
+    let invocation_count = fb_cell.map_or(0, FeedbackVector::invocation_count);
+    let callee_warm =
+        warm_for_cold_deopt || invocation_count >= 16 || (sfi_mode && invocation_count >= 2);
     let snap = OptSnapshot::capture_with_depth_and_env(
         context,
         &code,
         fb_cell,
         depth + 1,
         callee_warm,
-        env_cell,
-        (!sfi_mode).then_some(target_cell),
+        snap_env_cell,
+        Some(target_cell),
+        sfi_mode,
     );
     if !callee_snapshot_ready(
         &scanned,
@@ -269,9 +281,16 @@ pub(super) fn is_fast_builtin_call_site(fb_cell: Option<CellPtr>, slot: u32) -> 
         return false;
     };
     let fast_fns = boa_core::builtins::hooks::hooks().fast_builtin_fns;
-    let builtins: [Option<NativeFunctionPointer>; 9] = [
+    let builtins: [Option<NativeFunctionPointer>; 16] = [
         fast_fns.array_push,
         fast_fns.array_pop,
+        fast_fns.array_is_array,
+        fast_fns.regexp_test,
+        fast_fns.string_starts_with,
+        fast_fns.map_get,
+        fast_fns.map_set,
+        fast_fns.map_has,
+        fast_fns.map_delete,
         fast_fns.math_abs,
         fast_fns.math_sqrt,
         fast_fns.math_floor,
@@ -730,6 +749,7 @@ fn callee_snapshot_ready(
                                     | MonoIc::OwnDynamicLoad { .. }
                                     | MonoIc::ProtoLoad { .. }
                             ) | IcPlan::Poly(_)
+                                | IcPlan::MegaPoly(_)
                         )
                     );
                     if !ic_ok {
@@ -750,6 +770,21 @@ fn callee_snapshot_ready(
                         } else if !allow_cold_deopt {
                             return false;
                         }
+                    }
+                }
+                Instruction::SetName { binding_index, .. } => {
+                    let ok = match snap.bindings.get(usize::from(binding_index)) {
+                        Some(BindingMeta::GlobalDeclarative(_)) => true,
+                        Some(BindingMeta::StackDeclarative {
+                            can_store: true,
+                            is_lexical,
+                            mutated_ctx,
+                            ..
+                        }) => *is_lexical || mutated_ctx.is_some(),
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
                     }
                 }
                 Instruction::CallReg {
@@ -838,7 +873,7 @@ fn callee_snapshot_ready(
                         continue;
                     }
                     let ready = match snap.ic_entries.get(usize::from(slot)) {
-                        Some(IcPlan::Poly(v)) => !v.is_empty(),
+                        Some(IcPlan::Poly(v) | IcPlan::MegaPoly(v)) => !v.is_empty(),
                         Some(IcPlan::Mono(MonoIc::Uninitialized)) => {
                             snap.builtin_dict_slots
                                 .get(usize::from(ic_index))
@@ -872,7 +907,7 @@ fn callee_snapshot_ready(
                 }
                 Instruction::SetPropertyByName { ic_index, slot, .. } => {
                     let ready = match snap.ic_entries.get(usize::from(slot)) {
-                        Some(IcPlan::Poly(v)) => !v.is_empty(),
+                        Some(IcPlan::Poly(v) | IcPlan::MegaPoly(v)) => !v.is_empty(),
                         Some(IcPlan::Mono(MonoIc::Uninitialized)) => {
                             snap.is_length_ic(ic_index) || allow_cold_deopt
                         }

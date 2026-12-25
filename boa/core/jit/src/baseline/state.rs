@@ -181,6 +181,44 @@ fn try_for_each_dense_t2(
     }
 }
 
+fn try_regexp_replace_t2(
+    subject: &boa_core::JsString,
+    stride: usize,
+    flat_spans: &[u32],
+    start_match_idx: usize,
+    callable: &JsObject,
+    out_latin1: &mut Vec<u8>,
+    next_source_pos: &mut usize,
+    context: &mut Context,
+) -> JsResult<(usize, Option<boa_core::JsString>)> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        crate::opt::direct::try_regexp_replace_latin1_t2(
+            subject,
+            stride,
+            flat_spans,
+            start_match_idx,
+            callable,
+            out_latin1,
+            next_source_pos,
+            context,
+        )
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (
+            subject,
+            stride,
+            flat_spans,
+            callable,
+            out_latin1,
+            next_source_pos,
+            context,
+        );
+        Ok((start_match_idx, None))
+    }
+}
+
 fn try_call_js_fast(
     callee: &JsObject,
     this: &JsValue,
@@ -208,6 +246,7 @@ pub(crate) const fn boa_jit_hooks() -> JitHooks {
         clear_thread_caches,
         create_direct_callback,
         try_for_each_dense_t2,
+        try_regexp_replace_t2,
         try_call_js_fast,
     }
 }

@@ -9,6 +9,8 @@
 //! [spec]: https://tc39.es/ecma262/#sec-regexp-constructor
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp
 
+#[cfg(feature = "jit")]
+use crate::object::cell::cell_with_native_downcast_ref;
 use crate::{
     Context, JsData, JsResult, JsString,
     builtins::array::Array,
@@ -460,27 +462,24 @@ impl RegExp {
         let slots = SlotArray::from_raw_value(cell_header(rx_cell).slots.get())?;
         let raw_li = slots.get_raw(0);
         let last_index = raw_li.as_i32()?.max(0) as usize;
-        let rx_ref = cell_try_downcast_ref::<Self>(rx_cell)?;
-        let flags = rx_ref.flags;
-        let global = flags.contains(RegExpFlags::GLOBAL);
-        let sticky = flags.contains(RegExpFlags::STICKY);
-        let start = if global || sticky { last_index } else { 0 };
+        let (global_or_sticky, outcome) =
+            cell_with_native_downcast_ref::<Self, _>(rx_cell, |rx| {
+                let flags = rx.flags;
+                let global_or_sticky =
+                    flags.contains(RegExpFlags::GLOBAL) || flags.contains(RegExpFlags::STICKY);
+                let start = if global_or_sticky { last_index } else { 0 };
+                let outcome = if start > input.len() {
+                    matcher::FastMatchRange::NoMatch
+                } else {
+                    rx.matcher
+                        .find_range_fast(input, start, &mut context.vm.regex_bt_stack)
+                };
+                (global_or_sticky, outcome)
+            })?;
 
-        if start > input.len() {
-            drop(rx_ref);
-            if global || sticky {
-                slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
-            }
-            return Some(false);
-        }
-
-        match rx_ref
-            .matcher
-            .find_range_fast(input, start, &mut context.vm.regex_bt_stack)
-        {
+        match outcome {
             matcher::FastMatchRange::Matched(_, end) => {
-                drop(rx_ref);
-                if global || sticky {
+                if global_or_sticky {
                     if let Ok(end_i32) = i32::try_from(end) {
                         slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(end_i32));
                     } else {
@@ -490,8 +489,7 @@ impl RegExp {
                 Some(true)
             }
             matcher::FastMatchRange::NoMatch => {
-                drop(rx_ref);
-                if global || sticky {
+                if global_or_sticky {
                     slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
                 }
                 Some(false)
@@ -517,29 +515,29 @@ impl RegExp {
         }
         let slots = SlotArray::from_raw_value(cell_header(rx_cell).slots.get())?;
         let last_index = slots.get_raw(0).as_i32()?.max(0) as usize;
-        let rx_ref = cell_try_downcast_ref::<Self>(rx_cell)?;
-        let flags = rx_ref.flags;
-        let global = flags.contains(RegExpFlags::GLOBAL);
-        let sticky = flags.contains(RegExpFlags::STICKY);
-        let start = if global || sticky { last_index } else { 0 };
-
-        // SAFETY: No GC runs while probing the live string input with `find_range_fast_str`.
-        let outcome = unsafe {
-            crate::object::string_cell::with_raw_js_str(input_raw, |s| {
-                if start > s.len() {
-                    matcher::FastMatchRange::NoMatch
-                } else {
-                    rx_ref
-                        .matcher
-                        .find_range_fast_str(s, start, &mut context.vm.regex_bt_stack)
-                }
-            })?
-        };
-        drop(rx_ref);
+        let (global_or_sticky, outcome) = cell_with_native_downcast_ref::<Self, _>(rx_cell, |rx| {
+            let flags = rx.flags;
+            let global_or_sticky =
+                flags.contains(RegExpFlags::GLOBAL) || flags.contains(RegExpFlags::STICKY);
+            let start = if global_or_sticky { last_index } else { 0 };
+            // SAFETY: No GC runs while probing the live string input with `find_range_fast_str`.
+            let outcome = unsafe {
+                crate::object::string_cell::with_raw_js_str(input_raw, |s| {
+                    if start > s.len() {
+                        matcher::FastMatchRange::NoMatch
+                    } else {
+                        rx.matcher
+                            .find_range_fast_str(s, start, &mut context.vm.regex_bt_stack)
+                    }
+                })
+            };
+            outcome.map(|o| (global_or_sticky, o))
+        })
+        .flatten()?;
 
         match outcome {
             matcher::FastMatchRange::Matched(_, end) => {
-                if global || sticky {
+                if global_or_sticky {
                     if let Ok(end_i32) = i32::try_from(end) {
                         slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(end_i32));
                     } else {
@@ -549,7 +547,7 @@ impl RegExp {
                 Some(true)
             }
             matcher::FastMatchRange::NoMatch => {
-                if global || sticky {
+                if global_or_sticky {
                     slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
                 }
                 Some(false)
@@ -584,41 +582,40 @@ impl RegExp {
         let Some(last_index) = slots.get_raw(0).as_i32().map(|v| v.max(0) as usize) else {
             return FastExecRawMatch::Fallback;
         };
-        let Some(rx_ref) = cell_try_downcast_ref::<Self>(rx_cell) else {
-            return FastExecRawMatch::Fallback;
-        };
-        let flags = rx_ref.flags;
-        if flags.contains(RegExpFlags::HAS_INDICES) {
-            return FastExecRawMatch::Fallback;
-        }
-        let global = flags.contains(RegExpFlags::GLOBAL);
-        let sticky = flags.contains(RegExpFlags::STICKY);
-        let start = if global || sticky { last_index } else { 0 };
-
-        // SAFETY: No GC runs while probing the live string input with `find_into_fast_str`.
-        let probe = unsafe {
-            crate::object::string_cell::with_raw_js_str(input_raw, |s| {
-                if start > s.len() {
-                    Some((None, 0usize))
-                } else {
-                    rx_ref.matcher.find_into_fast_str(
-                        s,
-                        start,
-                        &mut context.vm.regex_bt_stack,
-                        caps_out,
-                    )
+        let Some((global_or_sticky, found, cap_count)) =
+            cell_with_native_downcast_ref::<Self, _>(rx_cell, |rx| {
+                let flags = rx.flags;
+                if flags.contains(RegExpFlags::HAS_INDICES) {
+                    return None;
                 }
+                let global_or_sticky =
+                    flags.contains(RegExpFlags::GLOBAL) || flags.contains(RegExpFlags::STICKY);
+                let start = if global_or_sticky { last_index } else { 0 };
+                // SAFETY: No GC runs while probing the live string input with `find_into_fast_str`.
+                let (found, cap_count) = unsafe {
+                    crate::object::string_cell::with_raw_js_str(input_raw, |s| {
+                        if start > s.len() {
+                            Some((None, 0usize))
+                        } else {
+                            rx.matcher.find_into_fast_str(
+                                s,
+                                start,
+                                &mut context.vm.regex_bt_stack,
+                                caps_out,
+                            )
+                        }
+                    })
+                    .flatten()?
+                };
+                Some((global_or_sticky, found, cap_count))
             })
             .flatten()
-        };
-        drop(rx_ref);
-
-        let Some((found, cap_count)) = probe else {
+        else {
             return FastExecRawMatch::Fallback;
         };
         match found {
             Some((m_start, m_end)) => {
-                if global || sticky {
+                if global_or_sticky {
                     if let Ok(end_i32) = i32::try_from(m_end) {
                         slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(end_i32));
                     } else {
@@ -632,7 +629,7 @@ impl RegExp {
                 }
             }
             None => {
-                if global || sticky {
+                if global_or_sticky {
                     slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
                 }
                 FastExecRawMatch::NoMatch
@@ -646,12 +643,13 @@ impl RegExp {
     #[cfg(feature = "jit")]
     #[inline]
     #[doc(hidden)]
-    #[allow(missing_docs)]
+    #[allow(missing_docs, clippy::too_many_arguments)]
     pub fn try_bump_match_cell_from_raw(
         input_raw: boa_heap::RawValue,
         start: usize,
         end: usize,
         caps: &[Option<(usize, usize)>],
+        skip_group0: bool,
         context: &Context,
         bump: &mut boa_jit_abi::Bump,
     ) -> Option<CellPtr> {
@@ -675,6 +673,7 @@ impl RegExp {
                     start,
                     end,
                     caps,
+                    skip_group0,
                     bump,
                     perm_chars,
                 )

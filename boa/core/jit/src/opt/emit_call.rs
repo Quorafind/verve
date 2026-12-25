@@ -73,7 +73,7 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !((self.frame.snap.invocation_count >= 64 || self.frame.snap.profiler_ticks >= 2048)
+            if !((self.frame.snap.invocation_count >= 32 || self.frame.snap.profiler_ticks >= 512)
                 && !self.in_osr_tail
                 && !self.in_inline_ctor())
             {
@@ -132,20 +132,29 @@ impl GraphCtx {
                     .ok_or(BuildFailure::Unsupported)?;
                 let this_val = self.reg_val(this_reg);
                 let input_val = self.frame.state[start];
-                let rt = if is_result_only_null_or_bool_tested(
+                let ret = if is_result_only_null_or_bool_tested(
                     block_tail,
                     dst,
                     &self.frame.live_in,
                     self.frame.reg_count,
                 ) {
-                    RuntimeFn::ToBoolean
+                    self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::ToBoolean, vec![this_val, input_val]),
+                        Some(after_fs),
+                    )
                 } else {
-                    RuntimeFn::RegExpExec
+                    let skip_g0 = i32::from(
+                        self.frame.inline_frame.is_none() && self.no_group0_exec_pcs.contains(&pc),
+                    );
+                    let flags_val = self.c_val(ConstVal::Raw(RawValue::from_i32(skip_g0)));
+                    self.b.emit_val(
+                        Op::CallRuntime(
+                            RuntimeFn::RegExpExec,
+                            vec![this_val, input_val, flags_val],
+                        ),
+                        Some(after_fs),
+                    )
                 };
-                let ret = self.b.emit_val(
-                    Op::CallRuntime(rt, vec![this_val, input_val]),
-                    Some(after_fs),
-                );
                 self.set_reg(dst, ret, TypeSet::ANY_JS);
                 return Ok(false);
             }
@@ -200,6 +209,59 @@ impl GraphCtx {
                     } else {
                         self.c_val(ConstVal::Undefined)
                     };
+                    if rt == RuntimeFn::StringStartsWith
+                        && argc == 1
+                        && let Some(lit) = self.const_str_vals.get(&arg0)
+                        && let Some(bytes) = lit.as_str().as_latin1()
+                        && (1..=8).contains(&bytes.len())
+                    {
+                        let mut packed = 0u64;
+                        for (i, &b) in bytes.iter().enumerate() {
+                            packed |= u64::from(b) << (i * 8);
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let plen = bytes.len() as u8;
+                        let code = self.b.emit_val(
+                            Op::Intrinsic(IntrinsicOp::Latin1StartsWithConst(
+                                this_val, plen, packed,
+                            )),
+                            None,
+                        );
+                        let two = self.c_i32(2);
+                        let is_slow = self.b.emit_val(Op::CmpI32(IntCmp::Eq, code, two), None);
+                        let (fast_bb, slow_bb, merge_bb) = (
+                            self.b.create_block(),
+                            self.b.create_block(),
+                            self.b.create_block(),
+                        );
+                        let out_val = self
+                            .b
+                            .add_block_param(merge_bb, Repr::Tagged, TypeSet::BOOL);
+                        self.b.br(is_slow, slow_bb, fast_bb);
+
+                        self.b.switch_to_block(fast_bb);
+                        let one = self.c_i32(1);
+                        let matched = self.b.emit_val(Op::CmpI32(IntCmp::Eq, code, one), None);
+                        let boxed = self.box_bool_inverted(matched, false);
+                        self.b.terminate(Terminator::Jump {
+                            target: merge_bb,
+                            args: vec![boxed],
+                        });
+
+                        self.b.switch_to_block(slow_bb);
+                        let slow_ret = self.b.emit_val(
+                            Op::CallRuntime(rt, vec![this_val, arg0, arg1]),
+                            Some(after_fs),
+                        );
+                        self.b.terminate(Terminator::Jump {
+                            target: merge_bb,
+                            args: vec![slow_ret],
+                        });
+
+                        self.b.switch_to_block(merge_bb);
+                        self.set_reg(dst, out_val, TypeSet::BOOL);
+                        return Ok(false);
+                    }
                     let ret = self.b.emit_val(
                         Op::CallRuntime(rt, vec![this_val, arg0, arg1]),
                         Some(after_fs),
@@ -260,13 +322,39 @@ impl GraphCtx {
                 return Ok(false);
             }
 
-            // Fast path 1l: lower `fn.call(thisArg, ...args)` directly to `Op::CallJs` on
-            // `this_reg`, bypassing `Function.prototype.call`'s native bridge overhead while
-            // preserving `TypeError` on non-callable receivers inside `rt_t2_call_generic`.
+            // Fast path 1l: lower `fn.call(thisArg, ...args)` — first trying to inline a
+            // monomorphic / same-SFI JS receiver directly, otherwise falling back to `Op::CallJs`
+            // on `this_reg` (bypassing `Function.prototype.call`'s native bridge while preserving
+            // `TypeError` on non-callable receivers inside `rt_t2_call_generic`).
             if self.frame.snap.function_call_fn == Some(target_cell) && !self.in_inline_ctor() {
                 self.is_pure_read_only = false;
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
+                if let Some((rstate, rtarget)) = self
+                    .frame
+                    .snap
+                    .fn_call_recv_entries
+                    .get(usize::from(slot))
+                    .and_then(|(st, list)| list.first().copied().map(|t| (*st, t)))
+                    && matches!(
+                        rstate,
+                        call_state::MONOMORPHIC_FN | call_state::MONOMORPHIC_SFI
+                    )
+                {
+                    match self.try_emit_fn_call_inlined(
+                        dst,
+                        this_reg,
+                        (start, argc),
+                        (pc, next_pc),
+                        fs,
+                        rstate,
+                        rtarget,
+                    )? {
+                        InlineOutcome::Continued => return Ok(false),
+                        InlineOutcome::Terminated => return Ok(true),
+                        InlineOutcome::NotInlined => {}
+                    }
+                }
                 let after_fs = self
                     .after_call_frame_state(next_pc, dst)
                     .ok_or(BuildFailure::Unsupported)?;
@@ -571,6 +659,7 @@ impl GraphCtx {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let sref = self.consts.intern(shape);
         let obj = self.b.emit_val(Op::Allocate(sref, words), Some(fs));
+        self.fresh_nursery_objs.insert(obj);
         self.set_reg(dst, obj, TypeSet::OBJECT);
         Ok(())
     }
@@ -595,6 +684,7 @@ impl GraphCtx {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let sref = self.consts.intern(shape);
         let obj = self.b.emit_val(Op::Allocate(sref, words), Some(fs));
+        self.fresh_nursery_objs.insert(obj);
         self.set_reg(dst, obj, TypeSet::OBJECT);
         Ok(false)
     }
@@ -700,6 +790,7 @@ impl GraphCtx {
         // instructions initializing this array literal (`[a, b, c, d, e, ...]`), avoiding mid-literal
         // slow-path reallocations while capping inline TLAB zero-init at 32 slots.
         let mut literal_pushes = 0u16;
+        let mut has_method_call = false;
         let dst_bit = super::graph::reg_bit(dst, self.frame.reg_count);
         for next in block_tail {
             match next.instr {
@@ -707,6 +798,9 @@ impl GraphCtx {
                     if u32::from(array) == u32::from(dst) =>
                 {
                     literal_pushes = literal_pushes.saturating_add(1);
+                }
+                Instruction::CallReg { this, .. } if u32::from(this) == u32::from(dst) => {
+                    has_method_call = true;
                 }
                 _ => {
                     let (_, writes) =
@@ -720,6 +814,8 @@ impl GraphCtx {
         if literal_pushes > 4 {
             let cap = literal_pushes.next_power_of_two().min(32);
             self.array_init_cap.insert(arr, cap);
+        } else if literal_pushes == 0 && has_method_call {
+            self.array_init_cap.insert(arr, 8);
         }
         self.set_reg(dst, arr, TypeSet::OBJECT);
         Ok(())
@@ -1050,58 +1146,205 @@ impl GraphCtx {
             .b
             .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
 
-        let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
-        let chk_elems = self.b.create_block();
-        let try_empty = self.b.create_block();
-        self.b.br(is_arr, chk_elems, try_empty);
-
-        self.b.switch_to_block(chk_elems);
-        let elems = self.b.emit_val(
-            Op::LoadField(
-                arr,
-                FieldKind::Fixed,
-                u32_off(OBJECT_ELEMENTS_OFFSET),
-                Repr::Tagged,
-            ),
-            None,
-        );
-        let null_v = self.c_val(ConstVal::Null);
-        let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
-        let chk_store = self.b.create_block();
-        let try_reused_empty = self.b.create_block();
-        self.b.br(is_null, try_reused_empty, chk_store);
-
-        // Fast path for arrays truncated to `length = 0` (`elements == NULL`, already `PackedAny`).
-        self.b.switch_to_block(try_reused_empty);
-        if let Some(packed_any) = self.frame.snap.packed_array_shapes[2] {
-            let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
-            let init_cap = self
-                .array_init_cap
-                .get(&arr)
-                .copied()
-                .unwrap_or(if self.caller_has_loop { 8 } else { 4 });
-            self.emit_empty_array_tlab_push(
-                arr,
-                val,
-                val_wb,
-                packed_any,
-                None,
-                init_cap,
-                fs,
-                slow_bb,
-                merge_bb,
-                Some(boxed_one),
-            );
+        // Compact single in-capacity fast path per `arr.push(v)` site: keeps large parsers within
+        // 32 KiB L1i and fast Cranelift compile times while retaining inline TLAB empty-array
+        // initialization for compact functions (`outer_bytecode_len <= 1200`) and delegating
+        // `ElementsKind` widening, 2x growth, and large-function empty-array init to zero-safepoint
+        // `try_tlab_dense_array_push_grow` inside `rt_t2_array_push_slow(mode = 0)`.
+        let inline_empty_bb = if (self.outer_bytecode_len <= 1200 || val_ty == TypeSet::OBJECT)
+            && self.frame.snap.empty_array_shape.is_some()
+            && self.target_packed_array_shape(val_ty).is_some()
+        {
+            Some(self.b.create_block())
         } else {
-            self.b.jmp(slow_bb);
+            None
+        };
+        let shape_miss_bb = inline_empty_bb.unwrap_or(slow_bb);
+
+        let use_packed_any_lane = self.frame.snap.packed_array_shapes[2].is_some()
+            && val_ty != TypeSet::INT32
+            && val_ty != TypeSet::DOUBLE;
+        if use_packed_any_lane && let Some(packed_any) = self.frame.snap.packed_array_shapes[2] {
+            let pa_ref = self.consts.intern(packed_any);
+            let is_pa = self.b.emit_val(Op::TestShape(arr, pa_ref), None);
+            let pa_bb = self.b.create_block();
+            self.b.br(is_pa, pa_bb, shape_miss_bb);
+
+            self.b.switch_to_block(pa_bb);
+            let val_may_be_rc = !self.perm_str_vals.contains(&val)
+                && val_ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT);
+            if val_may_be_rc {
+                let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+                let pa_non_rc_bb = self.b.create_block();
+                self.b.br(not_rc, pa_non_rc_bb, slow_bb);
+                self.b.switch_to_block(pa_non_rc_bb);
+            }
+            let pa_elems = self.b.emit_val(
+                Op::LoadField(
+                    arr,
+                    FieldKind::Fixed,
+                    u32_off(OBJECT_ELEMENTS_OFFSET),
+                    Repr::Tagged,
+                ),
+                None,
+            );
+            let null_v = self.c_val(ConstVal::Null);
+            let pa_null = self
+                .b
+                .emit_val(Op::CmpTaggedIdentity(pa_elems, null_v), None);
+            let pa_flags_bb = self.b.create_block();
+            self.b.br(pa_null, slow_bb, pa_flags_bb);
+
+            self.b.switch_to_block(pa_flags_bb);
+            let oflags = self.b.emit_val(
+                Op::LoadField(
+                    arr,
+                    FieldKind::Fixed,
+                    u32_off(OBJECT_FLAGS_OFFSET),
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let eflags = self.b.emit_val(
+                Op::LoadField(
+                    pa_elems,
+                    FieldKind::Fixed,
+                    u32_off(boa_jit_abi::ELEMENTS_FLAGS_OFFSET),
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let aflags = self.b.emit_val(
+                Op::LoadField(
+                    arr,
+                    FieldKind::Fixed,
+                    u32_off(ARRAY_FLAGS_OFFSET),
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let forb = self.c_i32(
+                (ObjectFlags::NOT_EXTENSIBLE.bits()
+                    | ObjectFlags::IS_PROTOTYPE.bits()
+                    | ObjectFlags::WATCHED.bits()) as i32,
+            );
+            let one = self.c_i32(1);
+            let zero = self.c_i32(0);
+            let bad_o = self
+                .b
+                .emit_val(Op::BitOpI32(BitOp::And, oflags, forb), None);
+            let bad_e = self.b.emit_val(Op::BitOpI32(BitOp::And, eflags, one), None);
+            let bad_oe = self.b.emit_val(Op::BitOpI32(BitOp::Or, bad_o, bad_e), None);
+            let not_w = self.b.emit_val(Op::BitOpI32(BitOp::Xor, aflags, one), None);
+            let bad_w = self.b.emit_val(Op::BitOpI32(BitOp::And, not_w, one), None);
+            let bad_all = self
+                .b
+                .emit_val(Op::BitOpI32(BitOp::Or, bad_oe, bad_w), None);
+            let flags_ok = self.b.emit_val(Op::CmpI32(IntCmp::Eq, bad_all, zero), None);
+            let pa_cap_bb = self.b.create_block();
+            self.b.br(flags_ok, pa_cap_bb, slow_bb);
+
+            self.b.switch_to_block(pa_cap_bb);
+            let pa_len = self
+                .b
+                .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+            let pa_cap = self.b.emit_val(
+                Op::LoadField(
+                    pa_elems,
+                    FieldKind::Fixed,
+                    u32_off(ELEMENTS_CAPACITY_OFFSET),
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let pa_in_cap = self
+                .b
+                .emit_val(Op::CmpI32(IntCmp::Ult, pa_len, pa_cap), None);
+            let pa_store_bb = self.b.create_block();
+            self.b.br(pa_in_cap, pa_store_bb, slow_bb);
+
+            self.b.switch_to_block(pa_store_bb);
+            self.b
+                .emit_void(Op::StoreElement(pa_elems, pa_len, val, val_wb), None);
+            let pa_new_len = self
+                .b
+                .emit_val(Op::AddI32(pa_len, one, OnOverflow::Wrap), None);
+            let _ = self.b.emit_val(
+                Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, pa_new_len)),
+                None,
+            );
+            let pa_boxed = self.b.emit_val(Op::BoxInt32(pa_new_len), None);
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![pa_boxed],
+            });
+        } else {
+            let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
+            let chk_elems = self.b.create_block();
+            self.b.br(is_arr, chk_elems, shape_miss_bb);
+
+            self.b.switch_to_block(chk_elems);
+            let elems = self.b.emit_val(
+                Op::LoadField(
+                    arr,
+                    FieldKind::Fixed,
+                    u32_off(OBJECT_ELEMENTS_OFFSET),
+                    Repr::Tagged,
+                ),
+                None,
+            );
+            let null_v = self.c_val(ConstVal::Null);
+            let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+            let chk_store = self.b.create_block();
+            self.b.br(is_null, slow_bb, chk_store);
+
+            self.b.switch_to_block(chk_store);
+            let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);
+            let chk_cap = self.b.create_block();
+            self.b.br(store_ok, chk_cap, slow_bb);
+
+            self.b.switch_to_block(chk_cap);
+            let len = self
+                .b
+                .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+            let cap = self.b.emit_val(
+                Op::LoadField(
+                    elems,
+                    FieldKind::Fixed,
+                    u32_off(ELEMENTS_CAPACITY_OFFSET),
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, len, cap), None);
+            let fast_bb = self.b.create_block();
+            self.b.br(in_cap, fast_bb, slow_bb);
+
+            self.b.switch_to_block(fast_bb);
+            self.b
+                .emit_void(Op::StoreElement(elems, len, val, val_wb), None);
+            let one = self.c_i32(1);
+            let new_len = self
+                .b
+                .emit_val(Op::AddI32(len, one, OnOverflow::Wrap), None);
+            let _ = self.b.emit_val(
+                Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
+                None,
+            );
+            let boxed = self.b.emit_val(Op::BoxInt32(new_len), None);
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![boxed],
+            });
         }
 
-        // Fast path for fresh empty arrays (`ElementsKind::Empty`, `[]` -> `arr.push(v)`).
-        self.b.switch_to_block(try_empty);
-        if let (Some(empty_shape), Some(target_shape)) = (
-            self.frame.snap.empty_array_shape,
-            self.target_packed_array_shape(val_ty),
-        ) {
+        if let Some(try_empty) = inline_empty_bb
+            && let (Some(empty_shape), Some(target_shape)) = (
+                self.frame.snap.empty_array_shape,
+                self.target_packed_array_shape(val_ty),
+            )
+        {
+            self.b.switch_to_block(try_empty);
             let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
             let init_cap = self
                 .array_init_cap
@@ -1120,48 +1363,7 @@ impl GraphCtx {
                 merge_bb,
                 Some(boxed_one),
             );
-        } else {
-            self.b.jmp(slow_bb);
         }
-
-        self.b.switch_to_block(chk_store);
-        let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);
-        let chk_cap = self.b.create_block();
-        self.b.br(store_ok, chk_cap, slow_bb);
-
-        self.b.switch_to_block(chk_cap);
-        let len = self
-            .b
-            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
-        let cap = self.b.emit_val(
-            Op::LoadField(
-                elems,
-                FieldKind::Fixed,
-                u32_off(ELEMENTS_CAPACITY_OFFSET),
-                Repr::Int32,
-            ),
-            None,
-        );
-        let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, len, cap), None);
-        let fast_bb = self.b.create_block();
-        self.b.br(in_cap, fast_bb, slow_bb);
-
-        self.b.switch_to_block(fast_bb);
-        self.b
-            .emit_void(Op::StoreElement(elems, len, val, val_wb), None);
-        let one = self.c_i32(1);
-        let new_len = self
-            .b
-            .emit_val(Op::AddI32(len, one, OnOverflow::Wrap), None);
-        let _ = self.b.emit_val(
-            Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
-            None,
-        );
-        let boxed = self.b.emit_val(Op::BoxInt32(new_len), None);
-        self.b.terminate(Terminator::Jump {
-            target: merge_bb,
-            args: vec![boxed],
-        });
 
         self.b.switch_to_block(slow_bb);
         let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
@@ -1324,7 +1526,7 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !((self.frame.snap.invocation_count >= 64 || self.frame.snap.profiler_ticks >= 2048)
+            if !((self.frame.snap.invocation_count >= 32 || self.frame.snap.profiler_ticks >= 512)
                 && !self.in_osr_tail
                 && !self.in_inline_ctor())
             {

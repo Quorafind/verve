@@ -2,13 +2,62 @@
 use crate::iter::CodePointsIter;
 use crate::r#type::InternalStringType;
 use crate::vtable::JsStringVTable;
-use crate::{JsStr, JsString, alloc_overflow};
+use crate::{JsStr, JsString, JsStringKind, alloc_overflow};
 use std::alloc::{Layout, alloc, dealloc};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::process::abort;
 use std::ptr;
 use std::ptr::NonNull;
+
+const LARGE_SEQ_MIN_SIZE: usize = 4096;
+const LARGE_SEQ_MAX_SIZE: usize = 262_144;
+const LARGE_SEQ_PAGE: usize = 4096;
+const LARGE_SEQ_POOL_CAP: usize = 8;
+const LARGE_SEQ_POOL_MAX_BYTES: usize = 1024 * 1024;
+
+struct LargeSeqPool {
+    entries: Vec<(usize, NonNull<u8>)>,
+    total_bytes: usize,
+}
+
+impl LargeSeqPool {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+impl Drop for LargeSeqPool {
+    fn drop(&mut self) {
+        let align = align_of::<SequenceString<crate::r#type::Latin1>>();
+        for (size, ptr) in self.entries.drain(..) {
+            if let Ok(layout) = Layout::from_size_align(size, align) {
+                // SAFETY: Every pooled block was allocated with `Layout::from_size_align(size, align)`.
+                unsafe { dealloc(ptr.as_ptr(), layout) };
+            }
+        }
+        self.total_bytes = 0;
+    }
+}
+
+thread_local! {
+    static LARGE_LATIN1_SEQ_POOL: RefCell<LargeSeqPool> = const { RefCell::new(LargeSeqPool::new()) };
+}
+
+#[inline]
+const fn pooled_latin1_size(kind: JsStringKind, raw_size: usize) -> Option<usize> {
+    if matches!(kind, JsStringKind::Latin1Sequence)
+        && raw_size >= LARGE_SEQ_MIN_SIZE
+        && raw_size <= LARGE_SEQ_MAX_SIZE
+    {
+        Some((raw_size + LARGE_SEQ_PAGE - 1) & !(LARGE_SEQ_PAGE - 1))
+    } else {
+        None
+    }
+}
 
 /// A sequential memory array of `T::Char` elements.
 ///
@@ -68,24 +117,47 @@ impl<T: InternalStringType> SequenceString<T> {
     /// Returns `Err(None)` on integer overflows `usize::MAX`.
     /// Returns `Err(Some(Layout))` on allocation error.
     pub(crate) fn try_allocate(len: usize) -> Result<NonNull<Self>, Option<Layout>> {
-        let (layout, offset) = Layout::array::<T::Byte>(len)
+        let (base_layout, offset) = Layout::array::<T::Byte>(len)
             .and_then(|arr| T::base_layout().extend(arr))
             .map(|(layout, offset)| (layout.pad_to_align(), offset))
             .map_err(|_| None)?;
 
         debug_assert_eq!(offset, T::DATA_OFFSET);
-        debug_assert_eq!(layout.align(), align_of::<Self>());
+        debug_assert_eq!(base_layout.align(), align_of::<Self>());
 
-        #[allow(clippy::cast_ptr_alignment)]
-        // SAFETY:
-        // The layout size of `SequenceString` is never zero, since it has to store
-        // the length of the string and the reference count.
-        let inner = unsafe { alloc(layout).cast::<Self>() };
+        let (layout, pooled_ptr) =
+            if let Some(psize) = pooled_latin1_size(T::KIND, base_layout.size()) {
+                let pooled_layout =
+                    Layout::from_size_align(psize, align_of::<Self>()).map_err(|_| None)?;
+                let cached = LARGE_LATIN1_SEQ_POOL
+                    .try_with(|cell| {
+                        let mut pool = cell.borrow_mut();
+                        let idx = pool.entries.iter().position(|&(sz, _)| sz == psize)?;
+                        let (sz, p) = pool.entries.swap_remove(idx);
+                        pool.total_bytes = pool.total_bytes.saturating_sub(sz);
+                        Some(p)
+                    })
+                    .ok()
+                    .flatten();
+                (pooled_layout, cached)
+            } else {
+                (base_layout, None)
+            };
 
-        // We need to verify that the pointer returned by `alloc` is not null, otherwise
-        // we should abort, since an allocation error is pretty unrecoverable for us
-        // right now.
-        let inner = NonNull::new(inner).ok_or(Some(layout))?;
+        let inner = if let Some(p) = pooled_ptr {
+            p.cast::<Self>()
+        } else {
+            #[allow(clippy::cast_ptr_alignment)]
+            // SAFETY:
+            // The layout size of `SequenceString` is never zero, since it has to store
+            // the length of the string and the reference count.
+            let raw = unsafe { alloc(layout).cast::<Self>() };
+
+            // We need to verify that the pointer returned by `alloc` is not null, otherwise
+            // we should abort, since an allocation error is pretty unrecoverable for us
+            // right now.
+            NonNull::new(raw).ok_or(Some(layout))?
+        };
 
         // SAFETY:
         // `NonNull` verified for us that the pointer returned by `alloc` is valid,
@@ -149,7 +221,7 @@ fn seq_drop<T: InternalStringType>(vtable: NonNull<JsStringVTable>) {
     }
 
     // SAFETY: All the checks for the validity of the layout have already been made on allocation.
-    let layout = unsafe {
+    let base_layout = unsafe {
         Layout::for_value(this)
             .extend(Layout::array::<T::Byte>(this.vtable.len).unwrap_unchecked())
             .unwrap_unchecked()
@@ -157,9 +229,34 @@ fn seq_drop<T: InternalStringType>(vtable: NonNull<JsStringVTable>) {
             .pad_to_align()
     };
 
+    if let Some(psize) = pooled_latin1_size(T::KIND, base_layout.size()) {
+        let recycled = LARGE_LATIN1_SEQ_POOL
+            .try_with(|cell| {
+                let mut pool = cell.borrow_mut();
+                if pool.entries.len() < LARGE_SEQ_POOL_CAP
+                    && pool.total_bytes.saturating_add(psize) <= LARGE_SEQ_POOL_MAX_BYTES
+                {
+                    pool.entries.push((psize, vtable.cast()));
+                    pool.total_bytes += psize;
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+        if recycled {
+            return;
+        }
+        // SAFETY: Matches the exact `Layout::from_size_align(psize, align_of::<Self>())` used on alloc.
+        unsafe {
+            let layout = Layout::from_size_align_unchecked(psize, align_of::<SequenceString<T>>());
+            dealloc(vtable.as_ptr().cast(), layout);
+        }
+        return;
+    }
+
     // SAFETY: If refcount is 0, this is the last reference, so deallocating is safe.
     unsafe {
-        dealloc(vtable.as_ptr().cast(), layout);
+        dealloc(vtable.as_ptr().cast(), base_layout);
     }
 }
 

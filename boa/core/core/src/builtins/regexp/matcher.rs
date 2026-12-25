@@ -333,6 +333,86 @@ impl CompiledMatcher {
         }
     }
 
+    /// Collects all Latin-1 matches (up to 15 capture groups, no named groups) into a single flat
+    /// `Vec<u32>` of `(start, end)` pairs (`u32::MAX` sentinel for unmatched optional captures),
+    /// eliminating per-match `RegexMatch` + inner `Vec` heap allocations.
+    ///
+    /// Returns `Some((capture_count, flat_spans))` when handled by the R2 JIT `Fast` backend,
+    /// or `None` to fall back to [`Self::collect_matches`].
+    #[inline]
+    pub fn collect_latin1_spans_fast(
+        &self,
+        bytes: &[u8],
+        global: bool,
+        sticky: bool,
+        start: usize,
+        bt_buf: &mut Vec<u64>,
+    ) -> Option<(usize, Vec<u32>)> {
+        let Self::Fast(fast) = self else {
+            return None;
+        };
+        if bytes.len() >= u32::MAX as usize {
+            return None;
+        }
+        // Eagerly compile R2 JIT on large global scans (e.g. multi-kilobyte `str.replace(re, fn)`).
+        if global && bytes.len() >= 1024 && fast.hits.get() < REGEX_JIT_HIT_THRESHOLD {
+            fast.hits.set(REGEX_JIT_HIT_THRESHOLD);
+        }
+        let jit = get_or_compile_jit(fast)?;
+        let cap_count = jit.capture_count();
+        if cap_count > 15 {
+            return None;
+        }
+        let stride = (cap_count + 1) * 2;
+        let mut caps_buf = [None; 16];
+        let mut spans = Vec::with_capacity(if global {
+            (bytes.len() / 32).clamp(16, 4096) * stride
+        } else {
+            stride
+        });
+        let mut pos = start;
+        let len = bytes.len();
+        while pos <= len {
+            let found = jit
+                .find_latin1_into(
+                    bytes,
+                    pos,
+                    DEFAULT_MAX_STEPS,
+                    bt_buf,
+                    &mut caps_buf[..cap_count],
+                )
+                .ok()?;
+            let Some((m_start, m_end)) = found else {
+                break;
+            };
+            if sticky && m_start != pos {
+                break;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                spans.push(m_start as u32);
+                spans.push(m_end as u32);
+                for &g in &caps_buf[..cap_count] {
+                    match g {
+                        Some((gs, ge)) => {
+                            spans.push(gs as u32);
+                            spans.push(ge as u32);
+                        }
+                        None => {
+                            spans.push(u32::MAX);
+                            spans.push(u32::MAX);
+                        }
+                    }
+                }
+            }
+            if !global {
+                break;
+            }
+            pos = if m_start == m_end { m_end + 1 } else { m_end };
+        }
+        Some((cap_count, spans))
+    }
+
     /// Collects one (non-global) or all (global) matches starting from `start`.
     pub fn collect_matches(
         &self,
@@ -589,6 +669,9 @@ fn to_boa_regex_flags(flags: RegExpFlags) -> BoaFlags {
 
 #[inline]
 fn get_or_compile_jit(fast: &FastMatcher) -> Option<&JitRegex> {
+    if let Some(jit) = fast.jit.get() {
+        return jit.as_deref();
+    }
     let count = fast.hits.get();
     if count < REGEX_JIT_HIT_THRESHOLD {
         let next = count + 1;

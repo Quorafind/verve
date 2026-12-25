@@ -9,9 +9,10 @@ use boa_heap::RawValue;
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use boa_heap::ValueTag;
 
-use boa_core::{Context, JsObject, JsResult, JsValue, object::elements::value_to_element_traced};
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
-use boa_core::{heap::TracedValue, object::elements::Elements};
+use boa_core::{
+    Context, JsObject, JsResult, JsValue, heap::TracedValue, object::elements::Elements,
+    object::elements::value_to_element_traced,
+};
 use boa_jit_abi::ElementsKind;
 
 use super::fast::array_species_is_default;
@@ -1519,4 +1520,149 @@ fn finish_filter_slow(
         }
     }
     Ok(a.into())
+}
+
+/// Checks in O(1) whether `array_like` is an ordinary object with no own indexed properties
+/// inheriting directly from untouched `Object.prototype` while `NoElements` protector is intact.
+#[inline]
+fn is_empty_plain_array_like(
+    array_like: &JsObject,
+    obj_proto_addr: usize,
+    context: &Context,
+) -> bool {
+    if !array_like.is_ordinary()
+        || !context
+            .protectors()
+            .is_intact(boa_core::object::protectors::ProtectorKind::NoElements)
+    {
+        return false;
+    }
+    let guard = array_like.borrow();
+    let props = guard.properties();
+    !props.is_dictionary_elements()
+        && props.dense_elements().is_none()
+        && props.prototype_cell_addr() == obj_proto_addr
+}
+
+/// Fast path for `Array.from({ length: N }[, mapfn[, thisArg]])` when constructing a default
+/// `Array` from a plain empty-indexed array-like object. Pre-allocates the dense `Elements`
+/// backing once, skips `N` prototype-chain `[[Get]]` lookups when `array_like` stays index-free,
+/// and invokes pure / nursery-string T2 `mapfn` callbacks via zero-frame `DirectT2Batch`.
+pub(super) fn try_from_empty_array_like_fast(
+    this: &JsValue,
+    array_like: &JsObject,
+    len: u64,
+    mapping: Option<&JsObject>,
+    this_arg: &JsValue,
+    context: &mut Context,
+) -> JsResult<Option<JsValue>> {
+    const MAX_FAST_FROM_LEN: u64 = 1_000_000;
+    if len > MAX_FAST_FROM_LEN {
+        return Ok(None);
+    }
+    let array_ctor = context.intrinsics().constructors().array().constructor();
+    let is_default_array = this.as_constructor().is_none_or(|c| c == array_ctor);
+    if !is_default_array {
+        return Ok(None);
+    }
+    let obj_proto_addr = context
+        .intrinsics()
+        .constructors()
+        .object()
+        .prototype()
+        .cell_ptr()
+        .addr();
+    if !is_empty_plain_array_like(array_like, obj_proto_addr, context) {
+        return Ok(None);
+    }
+    if len == 0 {
+        return Ok(Some(Array::array_create(0, None, context)?.into()));
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    let len_u32 = len as u32;
+    let elems = Elements::alloc_in(len_u32, &mut context.heap);
+    let elem_root = boa_core::object::shape::v2::TempRoot::new(elems.cell_ptr());
+
+    let Some(mapfn) = mapping else {
+        let live = Elements::from_cell(elem_root.cell_ptr());
+        for k in 0..len_u32 {
+            live.set_raw(k, TracedValue::undefined());
+        }
+        let arr = context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
+            .array()
+            .create_array_in(
+                len_u32,
+                Some(live),
+                ElementsKind::PackedAny,
+                &mut context.heap,
+            );
+        return Ok(Some(arr.into()));
+    };
+
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let mut fast_cb = this_arg.is_undefined().then(|| FastCallback::new(mapfn));
+
+    let mut k = 0u32;
+    while k < len_u32 {
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if (k == 0 || (k & 31) == 0)
+            && let Some(ref mut cb) = fast_cb
+            && is_empty_plain_array_like(array_like, obj_proto_addr, context)
+            && let Some(mut batch) = cb.begin_batch_with_alloc(context)
+        {
+            let elems_live = Elements::from_cell(elem_root.cell_ptr());
+            let mut deopted = false;
+            while k < len_u32 {
+                #[allow(clippy::cast_possible_wrap)]
+                let idx_raw = RawValue::from_i32(k as i32);
+                let Some(ret_raw) = batch.call_2(RawValue::UNDEFINED, idx_raw) else {
+                    deopted = !batch.is_tlab_exhausted();
+                    break;
+                };
+                if batch.is_tlab_exhausted() {
+                    break;
+                }
+                let traced = TracedValue::clone_from_raw(ret_raw);
+                elems_live.set_raw(k, traced);
+                k += 1;
+            }
+            drop(batch);
+            if deopted {
+                cb.note_deopt();
+            }
+            if k >= len_u32 {
+                break;
+            }
+        }
+
+        let k_val = if is_empty_plain_array_like(array_like, obj_proto_addr, context) {
+            JsValue::undefined()
+        } else {
+            array_like.get(k, context)?
+        };
+        let mapped = mapfn.call(this_arg, &[k_val, k.into()], context)?;
+        let traced = value_to_element_traced(&mapped);
+        Elements::from_cell(elem_root.cell_ptr()).set_raw(k, traced);
+        k += 1;
+    }
+
+    let live_elems = Elements::from_cell(elem_root.cell_ptr());
+    let arr = context
+        .vm
+        .realm()
+        .intrinsics()
+        .templates()
+        .array()
+        .create_array_in(
+            len_u32,
+            Some(live_elems),
+            ElementsKind::PackedAny,
+            &mut context.heap,
+        );
+    Ok(Some(arr.into()))
 }

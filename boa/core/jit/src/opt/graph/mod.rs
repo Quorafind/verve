@@ -222,6 +222,7 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         warm_for_cold_deopt,
         None,
         self_fn_override,
+        false,
     );
     let has_loop = scanned
         .decoded
@@ -261,6 +262,11 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         &ctx.frame.snap,
         0,
     );
+    ctx.no_group0_exec_pcs = find_no_group0_exec_pcs(
+        &scanned.decoded,
+        &ctx.frame.snap,
+        code.register_count as usize,
+    );
     ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
         func: ctx.b.finish(),
@@ -278,6 +284,7 @@ pub(crate) fn build_mir_from_bytecode_with_self(
             string_consts: ctx.string_consts,
             osr_end_pc: 0,
             osr_enclosing_pc: None,
+            osr_entry_for_of: false,
         },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
@@ -331,6 +338,12 @@ pub(in crate::opt) struct PendingPolyMethod {
     pub(super) recv_val: ValueId,
     pub(super) get_fs: FsId,
     pub(super) entries: Vec<PolyMethodEntry>,
+    /// True when originating from `IcPlan::MegaPoly` (5–8 shapes), gating method inlining to tiny
+    /// leaf getters/setters even when `mega_fallback` is `None`.
+    pub(super) is_mega: bool,
+    /// When originating from an unexhausted or previously-deopted `IcPlan::MegaPoly`, holds
+    /// `(ic_index, next_pc)` for zero-deopt generic lookup + dynamic call fallback.
+    pub(super) mega_fallback: Option<(IndexOperand, u32)>,
 }
 
 /// Per-frame SSA lowering state swapped as a single unit when entering/exiting an inlined callee.
@@ -417,6 +430,9 @@ pub(in crate::opt) struct GraphCtx {
     /// Set of top-level `Add` instruction PCs proven to append onto a uniquely-owned local string
     /// accumulator (`let s = <str_lit>; loop { s += rhs; }`, unaliased while accumulating).
     pub(super) owned_str_append_pcs: FxHashSet<u32>,
+    /// Set of `CallReg` PCs whose `RegExp.prototype.exec` match array result never escapes and
+    /// never reads `m[0]`, `m.input`, or `m.groups` (only `null` checks, `.index`, and `m[1..=15]`).
+    pub(super) no_group0_exec_pcs: FxHashSet<u32>,
     /// SSA `ValueId`s known to hold immortal `PermSpace` `StringCell`s (`HEAP_STRING_TAG`):
     /// neither external RC leaves nor young GC pointers (skip `TestNotRc`, `StoreFieldRc`, and WB).
     pub(super) perm_str_vals: FxHashSet<ValueId>,
@@ -428,6 +444,10 @@ pub(in crate::opt) struct GraphCtx {
     pub(super) latin1_char_reg_in: FxHashMap<u32, u128>,
     /// Maps dynamic `CallRuntime(RuntimeFn::TypeOf, [v])` results back to `v` for `typeof v === <lit>` fusion.
     pub(super) typeof_src_vals: FxHashMap<ValueId, ValueId>,
+    /// Deferred `Instruction::TypeOf { value }` `(dst_reg, src_val, pre_fs)` that avoids emitting
+    /// `Op::CallRuntime(RuntimeFn::TypeOf)` into `FrameState` when immediately consumed by
+    /// `try_emit_typeof_cmp` (`typeof x === "<lit>"`).
+    pub(super) deferred_typeof: Option<(usize, ValueId, Option<FsId>)>,
     /// Pre-`TypeOf` `(typeof_res, pre_typeof_fs)` valid within the same block across pure loads
     /// so `typeof x === "object"` can emit a straight-line `Deopt(pre_typeof_fs)` without retaining
     /// the dead `CallRuntime(RuntimeFn::TypeOf)` in the deopt frame state.
@@ -437,6 +457,9 @@ pub(in crate::opt) struct GraphCtx {
     pub(super) bool_conds: FxHashMap<ValueId, (ValueId, bool)>,
     /// Maps compile-time string-literal SSA values to their `JsString` content for `typeof` fusion.
     pub(super) const_str_vals: FxHashMap<ValueId, JsString>,
+    /// Intra-block freshly `Op::Allocate`d young nursery objects with no intervening GC point:
+    /// fixed-slot initialization stores into these objects can safely omit the generational WB.
+    pub(super) fresh_nursery_objs: FxHashSet<ValueId>,
     /// Verified synchronous array `for-of` loop lowering plan for the outer function.
     pub(super) for_of: ForOfPlan,
     /// Enclosing outer-frame `try/catch/finally` handler ranges `[start, end)` (empty when none).
@@ -474,13 +497,16 @@ impl GraphCtx {
             inline_budget: super::inline::MAX_TOTAL_INLINE_BYTECODE,
             inline_stack: Vec::new(),
             owned_str_append_pcs: FxHashSet::default(),
+            no_group0_exec_pcs: FxHashSet::default(),
             perm_str_vals: FxHashSet::default(),
             latin1_char_vals: FxHashMap::default(),
             latin1_char_reg_in: FxHashMap::default(),
             typeof_src_vals: FxHashMap::default(),
+            deferred_typeof: None,
             recent_typeof_fs: None,
             bool_conds: FxHashMap::default(),
             const_str_vals: FxHashMap::default(),
+            fresh_nursery_objs: FxHashSet::default(),
             for_of,
             try_handler_ranges,
             cur_outer_pc: 0,
@@ -889,4 +915,149 @@ impl GraphCtx {
     pub(super) fn param_val(&self, idx: u16) -> Option<ValueId> {
         self.frame.params.get(usize::from(idx)).copied()
     }
+}
+
+/// Conservatively identifies `CallReg` PCs whose `RegExp.prototype.exec` match array result
+/// never escapes the function and is only ever consumed by identity/`null`/truthiness tests,
+/// `.index` reads, or positive constant capture-group reads `m[1..=15]` (so `m[0]`, `m.input`,
+/// and `m.groups` can be skipped safely on the TLAB match-array fast path).
+pub(in crate::opt) fn find_no_group0_exec_pcs(
+    decoded: &[DecodedInst],
+    snap: &OptSnapshot,
+    reg_count: usize,
+) -> FxHashSet<u32> {
+    let mut out = FxHashSet::default();
+    if reg_count == 0 || reg_count > 128 {
+        return out;
+    }
+    let is_reg_safe_for_skip0 = |target_reg: usize| -> bool {
+        let target_bit = 1u128 << target_reg;
+        for (i, item) in decoded.iter().enumerate() {
+            let (reads, _) = instr_reg_rw(&item.instr, reg_count, 0);
+            if (reads & target_bit) == 0 {
+                continue;
+            }
+            let allowed = match item.instr {
+                Instruction::StrictEq { .. }
+                | Instruction::StrictNotEq { .. }
+                | Instruction::Eq { .. }
+                | Instruction::NotEq { .. }
+                | Instruction::JumpIfNotEqual { .. }
+                | Instruction::JumpIfTrue { .. }
+                | Instruction::JumpIfFalse { .. }
+                | Instruction::JumpIfNullOrUndefined { .. }
+                | Instruction::LogicalNot { .. } => true,
+                Instruction::GetPropertyByName {
+                    value, ic_index, ..
+                } if usize::from(value) == target_reg => snap
+                    .ic_names
+                    .get(usize::from(ic_index))
+                    .is_some_and(|s| s.as_str().as_latin1() == Some(b"index")),
+                Instruction::GetPropertyByValue {
+                    key,
+                    receiver,
+                    object,
+                    ..
+                }
+                | Instruction::GetPropertyByValuePush {
+                    key,
+                    receiver,
+                    object,
+                    ..
+                } if usize::from(object) == target_reg
+                    && usize::from(receiver) == target_reg
+                    && usize::from(key) != target_reg =>
+                {
+                    let key_reg = usize::from(key);
+                    i > 0
+                        && matches!(
+                            decoded[i - 1].instr,
+                            Instruction::StoreOne { dst } if usize::from(dst) == key_reg
+                        )
+                        || (i > 0
+                            && matches!(
+                                decoded[i - 1].instr,
+                                Instruction::StoreInt8 { dst, value }
+                                    if usize::from(dst) == key_reg && (1..=15).contains(&value)
+                            ))
+                        || (i > 0
+                            && matches!(
+                                decoded[i - 1].instr,
+                                Instruction::StoreInt16 { dst, value }
+                                    if usize::from(dst) == key_reg && (1..=15).contains(&value)
+                            ))
+                        || (i > 0
+                            && matches!(
+                                decoded[i - 1].instr,
+                                Instruction::StoreInt32 { dst, value }
+                                    if usize::from(dst) == key_reg && (1..=15).contains(&value)
+                            ))
+                }
+                _ => false,
+            };
+            if !allowed {
+                return false;
+            }
+        }
+        true
+    };
+
+    for (idx, item) in decoded.iter().enumerate() {
+        let Instruction::CallReg {
+            dst,
+            argument_count,
+            ..
+        } = item.instr
+        else {
+            continue;
+        };
+        if usize::from(argument_count) != 1 {
+            continue;
+        }
+        let call_dst = usize::from(dst);
+        if call_dst >= reg_count {
+            continue;
+        }
+        if is_reg_safe_for_skip0(call_dst) {
+            out.insert(item.pc);
+            continue;
+        }
+        if let Some(next) = decoded.get(idx + 1)
+            && let Instruction::Move {
+                dst: m_dst,
+                src: m_src,
+            } = next.instr
+            && usize::from(m_src) == call_dst
+            && usize::from(m_dst) != call_dst
+            && usize::from(m_dst) < reg_count
+        {
+            let m_reg = usize::from(m_dst);
+            let call_bit = 1u128 << call_dst;
+            let temp_only_moved_or_tested = decoded.iter().enumerate().all(|(j, d)| {
+                if j == idx + 1 {
+                    return true;
+                }
+                let (reads, _) = instr_reg_rw(&d.instr, reg_count, 0);
+                if (reads & call_bit) == 0 {
+                    return true;
+                }
+                matches!(
+                    d.instr,
+                    Instruction::StrictEq { .. }
+                        | Instruction::StrictNotEq { .. }
+                        | Instruction::Eq { .. }
+                        | Instruction::NotEq { .. }
+                        | Instruction::JumpIfNotEqual { .. }
+                        | Instruction::JumpIfTrue { .. }
+                        | Instruction::JumpIfFalse { .. }
+                        | Instruction::JumpIfNullOrUndefined { .. }
+                        | Instruction::LogicalNot { .. }
+                )
+            });
+            if temp_only_moved_or_tested && is_reg_safe_for_skip0(m_reg) {
+                out.insert(item.pc);
+            }
+        }
+    }
+    out
 }

@@ -28,6 +28,7 @@ use boa_jit_abi::{
 
 use crate::object::cell::{cell_function_sfi, cell_is_function};
 use crate::object::shape::v2::TempRoot;
+use crate::vm::sfi::SharedFunctionInfo;
 
 use super::FeedbackMetadata;
 
@@ -98,6 +99,20 @@ static POLY_CALL_CELL_SHAPE: CellShape = CellShape {
 };
 
 impl PolyCallCell {
+    fn alloc_single_in(first: CellPtr, heap: &mut Heap) -> CellPtr {
+        heap.alloc_fixed(
+            &POLY_CALL_CELL_SHAPE,
+            Self {
+                header: CellHeader::new(&POLY_CALL_CELL_SHAPE),
+                targets: [
+                    WeakSlot::new(Some(first)),
+                    WeakSlot::new(None),
+                    WeakSlot::new(None),
+                ],
+            },
+        )
+    }
+
     fn alloc_in(first: CellPtr, second: CellPtr, heap: &mut Heap) -> CellPtr {
         heap.alloc_fixed(
             &POLY_CALL_CELL_SHAPE,
@@ -341,12 +356,15 @@ impl FeedbackVector {
             unsafe { init_feedback_vector_raw(base, initial_budget, kinds) };
         });
         if let Some(root) = sfi_root {
-            let raw = root
-                .cell_ptr()
-                .to_raw_value()
-                .expect("SFI cell fits in RawValue");
+            let sfi_cell = root.cell_ptr();
+            let raw = sfi_cell.to_raw_value().expect("SFI cell fits in RawValue");
             Self::header(vec_cell).sfi.set(raw);
             mark_dirty_cell(vec_cell);
+            if let Some(meta_cell) =
+                SharedFunctionInfo::from_cell(sfi_cell).feedback_metadata_cell()
+            {
+                FeedbackMetadata::cell_update_representative_fv(meta_cell, vec_cell, false);
+            }
         }
         vec_cell
     }
@@ -411,6 +429,13 @@ impl FeedbackVector {
         let hdr = Self::header(cell);
         let next = hdr.invocation_count.get().saturating_add(1);
         hdr.invocation_count.set(next);
+        if next == 16
+            && let Some(sfi_cell) = cell_ptr_from_raw_value(hdr.sfi.get())
+            && let Some(meta_cell) =
+                SharedFunctionInfo::from_cell(sfi_cell).feedback_metadata_cell()
+        {
+            FeedbackMetadata::cell_update_representative_fv(meta_cell, cell, true);
+        }
         next
     }
 
@@ -628,6 +653,20 @@ impl FeedbackVector {
         callee: Option<CellPtr>,
         heap: &mut Heap,
     ) {
+        Self::record_call_target_with_recv_in(cell, index, callee, None, heap);
+    }
+
+    /// Variant of [`Self::record_call_target_in`] that also records weak receiver JS function
+    /// targets (via `entry.aux` + `PolyCallCell`) when calling a monomorphic native function such
+    /// as `Function.prototype.call`.
+    #[inline]
+    pub fn record_call_target_with_recv_in(
+        cell: CellPtr,
+        index: u32,
+        callee: Option<CellPtr>,
+        receiver_js_fn: Option<CellPtr>,
+        heap: &mut Heap,
+    ) {
         let Some(entry) = Self::slot(cell, index) else {
             return;
         };
@@ -640,17 +679,32 @@ impl FeedbackVector {
             entry.bits.set(call_state::MEGAMORPHIC);
             entry.weak.set(None);
             entry.strong.set(RawValue::NULL);
+            entry.aux.set(0);
             return;
         };
         match state {
             call_state::UNINITIALIZED => {
                 entry.weak.set(Some(callee_cell));
                 entry.bits.set(call_state::MONOMORPHIC_FN);
+                entry.aux.set(0);
                 mark_dirty_cell(cell);
+                if let Some(recv) = receiver_js_fn
+                    && !cell_is_function(callee_cell)
+                {
+                    Self::record_native_call_receiver(cell, index, recv, heap);
+                }
             }
             call_state::MONOMORPHIC_FN | call_state::MONOMORPHIC_SFI => {
                 let prev = entry.weak.get();
                 if prev == Some(callee_cell) {
+                    if state == call_state::MONOMORPHIC_FN && !cell_is_function(callee_cell) {
+                        if let Some(recv) = receiver_js_fn {
+                            Self::record_native_call_receiver(cell, index, recv, heap);
+                        } else if entry.aux.get() != 4 {
+                            entry.aux.set(4);
+                            entry.strong.set(RawValue::NULL);
+                        }
+                    }
                     return;
                 }
                 let prev_js = prev.filter(|&c| cell_is_function(c));
@@ -663,6 +717,7 @@ impl FeedbackVector {
                         if state == call_state::MONOMORPHIC_FN {
                             entry.weak.set(Some(callee_cell));
                             entry.bits.set(call_state::MONOMORPHIC_SFI);
+                            entry.aux.set(0);
                             mark_dirty_cell(cell);
                         }
                         return;
@@ -681,6 +736,7 @@ impl FeedbackVector {
                             live_entry.strong.set(raw);
                             live_entry.weak.set(None);
                             live_entry.bits.set(call_state::POLYMORPHIC);
+                            live_entry.aux.set(0);
                             mark_dirty_cell(fb_live);
                         }
                         return;
@@ -689,6 +745,7 @@ impl FeedbackVector {
                 entry.bits.set(call_state::MEGAMORPHIC);
                 entry.weak.set(None);
                 entry.strong.set(RawValue::NULL);
+                entry.aux.set(0);
             }
             call_state::POLYMORPHIC => {
                 let Some(new_sfi) = cell_is_function(callee_cell)
@@ -758,6 +815,129 @@ impl FeedbackVector {
         Self::slot(cell, index).map_or((call_state::UNINITIALIZED, None, 0), |entry| {
             (entry.bits.get(), entry.weak.get(), entry.count.get())
         })
+    }
+
+    fn record_native_call_receiver(cell: CellPtr, index: u32, recv: CellPtr, heap: &mut Heap) {
+        let Some(entry) = Self::slot(cell, index) else {
+            return;
+        };
+        let aux = entry.aux.get();
+        if aux == 4 {
+            return;
+        }
+        if aux == 0 {
+            let fb_root = TempRoot::new(cell);
+            let recv_root = TempRoot::new(recv);
+            let poly = PolyCallCell::alloc_single_in(recv_root.cell_ptr(), heap);
+            let fb_live = fb_root.cell_ptr();
+            if let Some(live_entry) = Self::slot(fb_live, index)
+                && live_entry.bits.get() == call_state::MONOMORPHIC_FN
+                && live_entry.aux.get() == 0
+            {
+                let raw = poly.to_raw_value().expect("PolyCallCell fits in RawValue");
+                live_entry.strong.set(raw);
+                // Record as same-SFI (`aux = 2`) from the start so shared methods like
+                // `EventEmitter.prototype.emit` inline sibling listener closures without a
+                // `GuardFail` deopt across repeated emitter instances.
+                live_entry.aux.set(2);
+                mark_dirty_cell(fb_live);
+            }
+            return;
+        }
+        let Some(poly_cell) = cell_ptr_from_raw_value(entry.strong.get()) else {
+            entry.aux.set(4);
+            entry.strong.set(RawValue::NULL);
+            return;
+        };
+        let poly = PolyCallCell::from_cell(poly_cell);
+        let Some(new_sfi) = cell_function_sfi(recv) else {
+            entry.aux.set(4);
+            entry.strong.set(RawValue::NULL);
+            return;
+        };
+        if aux == 1 {
+            let Some(prev) = poly.targets[0].get() else {
+                poly.targets[0].set(Some(recv));
+                mark_dirty_cell(poly_cell);
+                return;
+            };
+            if prev == recv {
+                return;
+            }
+            if cell_is_function(prev) && cell_function_sfi(prev) == Some(new_sfi) {
+                poly.targets[0].set(Some(recv));
+                entry.aux.set(2);
+                mark_dirty_cell(poly_cell);
+                return;
+            }
+            poly.targets[1].set(Some(recv));
+            entry.aux.set(3);
+            mark_dirty_cell(poly_cell);
+            return;
+        }
+        if aux == 2 {
+            let Some(prev) = poly.targets[0].get() else {
+                poly.targets[0].set(Some(recv));
+                mark_dirty_cell(poly_cell);
+                return;
+            };
+            if cell_is_function(prev) && cell_function_sfi(prev) == Some(new_sfi) {
+                return;
+            }
+            poly.targets[1].set(Some(recv));
+            entry.aux.set(3);
+            mark_dirty_cell(poly_cell);
+            return;
+        }
+        // `aux == 3`: up to 3 polymorphic receiver SFIs.
+        let mut empty_slot: Option<usize> = None;
+        for (i, slot) in poly.targets.iter().enumerate() {
+            if let Some(t) = slot.get() {
+                if cell_is_function(t) && cell_function_sfi(t) == Some(new_sfi) {
+                    return;
+                }
+            } else if empty_slot.is_none() {
+                empty_slot = Some(i);
+            }
+        }
+        if let Some(idx) = empty_slot {
+            poly.targets[idx].set(Some(recv));
+            mark_dirty_cell(poly_cell);
+        } else {
+            entry.aux.set(4);
+            entry.strong.set(RawValue::NULL);
+        }
+    }
+
+    /// Reads recorded receiver JS function targets on a `MONOMORPHIC_FN` native call site
+    /// (e.g. `h.call(this, a1)`): returns `(call_state, targets)`.
+    #[inline]
+    #[must_use]
+    pub fn call_receiver_feedback(cell: CellPtr, index: u32) -> (u8, [Option<CellPtr>; 3]) {
+        let Some(entry) = Self::slot(cell, index) else {
+            return (call_state::UNINITIALIZED, [None; 3]);
+        };
+        if entry.bits.get() != call_state::MONOMORPHIC_FN {
+            return (call_state::UNINITIALIZED, [None; 3]);
+        }
+        let state = match entry.aux.get() {
+            1 => call_state::MONOMORPHIC_FN,
+            2 => call_state::MONOMORPHIC_SFI,
+            3 => call_state::POLYMORPHIC,
+            _ => return (call_state::UNINITIALIZED, [None; 3]),
+        };
+        let Some(poly_cell) = cell_ptr_from_raw_value(entry.strong.get()) else {
+            return (call_state::UNINITIALIZED, [None; 3]);
+        };
+        let poly = PolyCallCell::from_cell(poly_cell);
+        (
+            state,
+            [
+                poly.targets[0].get(),
+                poly.targets[1].get(),
+                poly.targets[2].get(),
+            ],
+        )
     }
 
     /// Returns the shared [`FeedbackCell`] cached at `Closure` slot `index`, creating one on first

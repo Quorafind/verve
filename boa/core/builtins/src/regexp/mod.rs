@@ -1247,6 +1247,170 @@ impl RegExpBuiltin {
                 return Ok(result.into());
             }
 
+            // Fast flat-span + stateful T2 batch path for Latin-1 subject with functional replacer
+            // and no named captures: avoids per-match `RegexMatch` + inner `Vec` heap allocations
+            // and runs compiled T2 replacer closures directly in one TLAB-backed batch session.
+            if let CallableOrString::FunctionalReplace(ref callable) = replace_value
+                && let boa_core::string::JsStrVariant::Latin1(hay_bytes) = s.as_str().variant()
+                && let Some((n_caps, flat_spans)) = matcher.collect_latin1_spans_fast(
+                    hay_bytes,
+                    global,
+                    sticky,
+                    start,
+                    &mut context.vm.regex_bt_stack,
+                )
+            {
+                let stride = (n_caps + 1) * 2;
+                let total_matches = flat_spans.len() / stride;
+                if global {
+                    write_fast_last_index(&rx, 0);
+                } else if sticky {
+                    write_fast_last_index(
+                        &rx,
+                        if total_matches > 0 {
+                            flat_spans[1] as usize
+                        } else {
+                            0
+                        },
+                    );
+                }
+                if total_matches == 0 {
+                    return Ok(s.into());
+                }
+                // Drop any borrow on `rx` before invoking user JS replacer callbacks.
+                let mut out_latin1 = Vec::with_capacity(hay_bytes.len());
+                let mut out_utf16: Option<CommonJsStringBuilder<'_>> = None;
+                let mut next_source_position = 0usize;
+                let mut replacer_args = Vec::with_capacity(n_caps + 3);
+                let mut match_idx = 0usize;
+                #[cfg(feature = "jit")]
+                let try_t2 = boa_core::vm::jit::hooks().try_regexp_replace_t2;
+
+                while match_idx < total_matches {
+                    #[cfg(feature = "jit")]
+                    if out_utf16.is_none()
+                        && (match_idx == 0 || match_idx == 8 || (match_idx & 15) == 0)
+                    {
+                        let (done_idx, pending_utf16) = try_t2(
+                            &s,
+                            stride,
+                            &flat_spans,
+                            match_idx,
+                            callable,
+                            &mut out_latin1,
+                            &mut next_source_position,
+                            context,
+                        )?;
+                        if let Some(repl_str) = pending_utf16 {
+                            let base = done_idx * stride;
+                            let position = flat_spans[base] as usize;
+                            let match_end = flat_spans[base + 1] as usize;
+                            let mut builder = CommonJsStringBuilder::with_capacity(
+                                (total_matches - done_idx) * 2 + 3,
+                            );
+                            if !out_latin1.is_empty() {
+                                let prefix =
+                                    JsString::from(boa_core::string::JsStr::latin1(&out_latin1));
+                                builder.push(prefix);
+                                out_latin1.clear();
+                            }
+                            if position >= next_source_position {
+                                builder.push(boa_core::string::JsStr::latin1(
+                                    &hay_bytes[next_source_position..position],
+                                ));
+                                builder.push(repl_str);
+                                next_source_position = match_end;
+                            }
+                            out_utf16 = Some(builder);
+                            match_idx = done_idx + 1;
+                            continue;
+                        }
+                        if done_idx > match_idx {
+                            match_idx = done_idx;
+                            continue;
+                        }
+                    }
+
+                    let base = match_idx * stride;
+                    let position = flat_spans[base] as usize;
+                    let match_end = flat_spans[base + 1] as usize;
+                    let matched = s.get_expect(position..match_end);
+                    let replacement = if n_caps == 0 {
+                        let call_args = [JsValue::new(matched), position.into(), s.clone().into()];
+                        callable
+                            .call(&JsValue::undefined(), &call_args, context)?
+                            .to_string(context)?
+                    } else {
+                        replacer_args.clear();
+                        replacer_args.push(JsValue::new(matched));
+                        for g in 1..=n_caps {
+                            let gs = flat_spans[base + g * 2];
+                            if gs == u32::MAX {
+                                replacer_args.push(JsValue::undefined());
+                            } else {
+                                let ge = flat_spans[base + g * 2 + 1] as usize;
+                                replacer_args.push(JsValue::new(s.get_expect(gs as usize..ge)));
+                            }
+                        }
+                        replacer_args.push(position.into());
+                        replacer_args.push(s.clone().into());
+                        callable
+                            .call(&JsValue::undefined(), &replacer_args, context)?
+                            .to_string(context)?
+                    };
+                    if position >= next_source_position {
+                        if let Some(ref mut builder) = out_utf16 {
+                            builder.push(boa_core::string::JsStr::latin1(
+                                &hay_bytes[next_source_position..position],
+                            ));
+                            builder.push(replacement);
+                        } else if let boa_core::string::JsStrVariant::Latin1(rb) =
+                            replacement.as_str().variant()
+                        {
+                            out_latin1
+                                .extend_from_slice(&hay_bytes[next_source_position..position]);
+                            out_latin1.extend_from_slice(rb);
+                        } else {
+                            let mut builder = CommonJsStringBuilder::with_capacity(
+                                (total_matches - match_idx) * 2 + 3,
+                            );
+                            if !out_latin1.is_empty() {
+                                let prefix =
+                                    JsString::from(boa_core::string::JsStr::latin1(&out_latin1));
+                                builder.push(prefix);
+                                out_latin1.clear();
+                            }
+                            builder.push(boa_core::string::JsStr::latin1(
+                                &hay_bytes[next_source_position..position],
+                            ));
+                            builder.push(replacement);
+                            out_utf16 = Some(builder);
+                        }
+                        next_source_position = match_end;
+                    }
+                    match_idx += 1;
+                }
+
+                if let Some(mut builder) = out_utf16 {
+                    if next_source_position < length_s {
+                        builder.push(boa_core::string::JsStr::latin1(
+                            &hay_bytes[next_source_position..],
+                        ));
+                    }
+                    return Ok(builder.build().into());
+                }
+                if next_source_position < length_s {
+                    out_latin1.extend_from_slice(&hay_bytes[next_source_position..]);
+                }
+                // SAFETY: `copy_from_slice` initializes all `out_latin1.len()` bytes.
+                let final_str = unsafe {
+                    JsString::from_latin1_uninit_with(out_latin1.len(), |dst| {
+                        dst.copy_from_slice(&out_latin1);
+                    })
+                };
+                return Ok(final_str.into());
+            }
+
             let found_matches = matcher.collect_matches(&s, global, sticky, full_unicode, start);
             if global {
                 write_fast_last_index(&rx, 0);

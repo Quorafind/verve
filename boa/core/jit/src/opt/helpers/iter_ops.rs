@@ -35,7 +35,7 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_exec_bool(
     arg_bits: u64,
 ) -> u64 {
     // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
-    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let (_, context) = unsafe { unpack_exec(jcx) };
 
     // Fast path: zero GC, zero `T2SafepointGuard`, zero `sync_jit_bump`, zero `RawGlobalSlot`,
     // zero `HeapString` copy when `rx` is an unmodified template `RegExp` on `boa_regex` R2 JIT.
@@ -51,6 +51,14 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_exec_bool(
         };
     }
 
+    rt_t2_regexp_exec_bool_slow(jcx, rx_bits, arg_bits)
+}
+
+#[cold]
+#[inline(never)]
+fn rt_t2_regexp_exec_bool_slow(jcx: *mut JitContext, rx_bits: u64, arg_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
         sync_jit_bump(exec, &mut context.heap);
@@ -124,10 +132,12 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_exec(
     jcx: *mut JitContext,
     rx_bits: u64,
     arg_bits: u64,
+    flags_bits: u64,
 ) -> u64 {
     // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
     let (exec, context) = unsafe { unpack_exec(jcx) };
     let arg_raw = RawValue::from_bits(arg_bits);
+    let skip_group0 = (flags_bits & 1) != 0;
     let mut caps = [None; 16];
     let matched = if arg_raw.is_any_string()
         && let Some(rx_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(rx_bits))
@@ -144,6 +154,7 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_exec(
                     start,
                     end,
                     &caps[..cap_count],
+                    skip_group0,
                     context,
                     &mut exec.jcx.bump,
                 ) {
@@ -159,6 +170,21 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_exec(
         None
     };
 
+    rt_t2_regexp_exec_slow(jcx, rx_bits, arg_bits, matched, &caps)
+}
+
+#[cold]
+#[inline(never)]
+fn rt_t2_regexp_exec_slow(
+    jcx: *mut JitContext,
+    rx_bits: u64,
+    arg_bits: u64,
+    matched: Option<(usize, usize, usize)>,
+    caps: &[Option<(usize, usize)>; 16],
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let arg_raw = RawValue::from_bits(arg_bits);
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
         sync_jit_bump(exec, &mut context.heap);
@@ -222,7 +248,7 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_test(
     arg_bits: u64,
 ) -> u64 {
     // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
-    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let (_, context) = unsafe { unpack_exec(jcx) };
     let arg_raw = RawValue::from_bits(arg_bits);
     if context.protectors().is_intact(ProtectorKind::RegExpExec)
         && arg_raw.is_any_string()
@@ -232,6 +258,14 @@ pub(in crate::opt) extern "C" fn rt_t2_regexp_test(
         return RawValue::from_bool(matched).to_bits();
     }
 
+    rt_t2_regexp_test_slow(jcx, rx_bits, arg_bits)
+}
+
+#[cold]
+#[inline(never)]
+fn rt_t2_regexp_test_slow(jcx: *mut JitContext, rx_bits: u64, arg_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
         sync_jit_bump(exec, &mut context.heap);
@@ -454,6 +488,11 @@ pub(in crate::opt) extern "C" fn rt_t2_iter_step(
                             rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
                         }
                         if mode == ITER_STEP_MODE_ENTRY_BOTH {
+                            let v_bits = v_raw.to_bits();
+                            if is_external_rc_bits(v_bits) {
+                                pin_rc_return(exec, context, TracedValue::clone_from_raw(v_raw));
+                            }
+                            exec.jcx.iter_second_val = v_bits;
                             exec.iter_entry_val.set(v_raw);
                         }
                         let out = if mode == ITER_STEP_MODE_ENTRY_VALUE {
@@ -721,6 +760,30 @@ pub(in crate::opt) extern "C" fn rt_t2_to_number(_jcx: *mut JitContext, arg_bits
         ValueTag::Null => RawValue::from_i32(0).to_bits(),
         ValueTag::Undefined => RawValue::from_f64(f64::NAN).to_bits(),
         ValueTag::HeapString | ValueTag::String => {
+            // Fast path: 1..=9 ASCII decimal digits (e.g. `"0"`, `"42"`, `"34993"` from regex
+            // capture groups / CSV fields) -> exact `Int32` without float parsing or trim scans.
+            // SAFETY: No GC runs while reading string bytes directly out of the live operand.
+            let fast_i32 = unsafe {
+                with_raw_js_str(raw, |s| {
+                    let bytes = s.as_latin1()?;
+                    if bytes.is_empty() || bytes.len() > 9 {
+                        return None;
+                    }
+                    let mut acc = 0i32;
+                    for &b in bytes {
+                        let d = b.wrapping_sub(b'0');
+                        if d > 9 {
+                            return None;
+                        }
+                        acc = acc * 10 + i32::from(d);
+                    }
+                    Some(acc)
+                })
+                .flatten()
+            };
+            if let Some(n) = fast_i32 {
+                return RawValue::from_i32(n).to_bits();
+            }
             // SAFETY: No GC runs while parsing bytes directly out of the live string operand.
             let f = unsafe { with_raw_js_str(raw, |s| s.to_number()).unwrap_or(f64::NAN) };
             #[allow(clippy::cast_possible_truncation)]

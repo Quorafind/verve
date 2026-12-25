@@ -888,6 +888,7 @@ impl CompiledRealmSnapshot {
                 let obj = nf_template.create_native_function_in(
                     NativeFunctionObject {
                         f: NativeFunction::from_fn_ptr(*ptr),
+                        fast_cell_ctor: None,
                         name: fn_name.clone(),
                         constructor: None,
                         call_behavior: NativeCallBehavior::Default,
@@ -1056,6 +1057,7 @@ fn allocate_node(kind: &CompiledObjectKind, heap: &mut boa_heap::Heap) -> JsResu
             None,
             NativeFunctionObject {
                 f: NativeFunction::from_fn_ptr(*ptr),
+                fast_cell_ctor: None,
                 name: name.clone(),
                 constructor: *constructor,
                 call_behavior: *call_behavior,

@@ -941,6 +941,9 @@ pub struct JitContext {
     /// Pointer to the 256-entry table of immortal `PermSpace` 1-byte Latin-1 `StringCell` raw
     /// values (`HEAP_STRING_TAG`), or `0` if not yet initialized.
     pub perm_latin1_chars: usize,
+    /// Secondary value written by single-call paired iterator helpers (e.g. `Map` `[k, v]` entry
+    /// stepping) so T2 loads `value` directly from `JitContext` without a second FFI call.
+    pub iter_second_val: u64,
 }
 
 impl Default for JitContext {
@@ -962,6 +965,7 @@ impl Default for JitContext {
             self_entry: 0,
             requests_flags_ptr: core::ptr::from_ref(&ZERO_REQUEST_FLAG) as usize,
             perm_latin1_chars: 0,
+            iter_second_val: UNDEFINED_BITS,
         }
     }
 }
@@ -1008,6 +1012,8 @@ pub mod jit_context_offsets {
     pub const REQUESTS_FLAGS_PTR: usize = offset_of!(JitContext, requests_flags_ptr);
     /// Byte offset of `JitContext::perm_latin1_chars`.
     pub const PERM_LATIN1_CHARS: usize = offset_of!(JitContext, perm_latin1_chars);
+    /// Byte offset of `JitContext::iter_second_val`.
+    pub const ITER_SECOND_VAL: usize = offset_of!(JitContext, iter_second_val);
 }
 
 const _: () = {
@@ -1030,6 +1036,8 @@ const _: () = {
     assert!(jit_context_offsets::REQUESTS_FLAGS_PTR == 12 * WORD);
     #[cfg(target_pointer_width = "64")]
     assert!(jit_context_offsets::PERM_LATIN1_CHARS == 13 * WORD);
+    #[cfg(target_pointer_width = "64")]
+    assert!(jit_context_offsets::ITER_SECOND_VAL == 14 * WORD);
 
     assert!(HEAP_SHAPE_BIT == 0x4);
     assert!((FORWARDING_BIT & HEAP_SHAPE_BIT) == 0);

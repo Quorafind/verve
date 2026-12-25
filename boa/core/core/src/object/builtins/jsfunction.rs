@@ -140,6 +140,7 @@ impl JsFunction {
                 None,
                 NativeFunctionObject {
                     f: NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
+                    fast_cell_ctor: None,
                     name: js_string!(),
                     constructor: constructor.then_some(ConstructorKind::Base),
                     call_behavior: NativeCallBehavior::Default,

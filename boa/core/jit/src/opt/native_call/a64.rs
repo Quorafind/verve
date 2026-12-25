@@ -43,6 +43,7 @@ struct A64Labels {
     dispatch: Label,
     fast_reg: Label,
     fr_args_done: Label,
+    fr_env_only: Label,
     fr_env_done: Label,
     fr_this_done: Label,
     fr_ret: Label,
@@ -78,6 +79,7 @@ impl A64TrampolineEmitter {
             dispatch: asm.new_label(),
             fast_reg: asm.new_label(),
             fr_args_done: asm.new_label(),
+            fr_env_only: asm.new_label(),
             fr_env_done: asm.new_label(),
             fr_this_done: asm.new_label(),
             fr_ret: asm.new_label(),
@@ -692,7 +694,15 @@ impl A64TrampolineEmitter {
         self.asm.bind(self.lbl.fr_args_done)?;
         self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG_ENV);
         self.asm.b_cond(A64Cond::Eq, self.lbl.fr_env_done);
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG_THIS);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fr_env_only);
+        self.asm.mov_rr(A64Gpr::X2, A64Gpr::X11);
+        self.asm.mov_rr(A64Gpr::X3, A64Gpr::X21);
+        self.asm.b(self.lbl.fr_this_done);
+
+        self.asm.bind(self.lbl.fr_env_only)?;
         self.asm.mov_rr(A64Gpr::X3, A64Gpr::X11);
+        self.asm.b(self.lbl.fr_this_done);
 
         self.asm.bind(self.lbl.fr_env_done)?;
         self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG_THIS);

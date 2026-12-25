@@ -19,10 +19,10 @@ exclude = [
 edition = "2024"
 version = "0.22.0"
 rust-version = "1.91.0"
-authors = ["boa-dev"]
-repository = "https://github.com/boa-dev/boa"
+authors = ["Quorafind", "boa-dev"]
+repository = "https://github.com/Quorafind/verve"
 license = "Unlicense OR MIT"
-description = "Boa is a Javascript lexer, parser and compiler written in Rust. Currently, it has support for some of the language."
+description = "Verve standalone JavaScript engine workspace (Immix moving GC, NaN-boxed RawValue, T0/T1/T2 Cranelift JIT, and regex JIT)."
 
 [workspace.dependencies]
 

@@ -28,7 +28,9 @@ const _: () = {
 
 impl Lowerer<'_, '_> {
     pub(super) fn emit_requests_poll(&mut self) {
-        let req_ptr = self.load_jcx_ptr(jit_context_offsets::REQUESTS_FLAGS_PTR);
+        let req_ptr = self
+            .cached_req_ptr
+            .unwrap_or_else(|| self.load_jcx_ptr(jit_context_offsets::REQUESTS_FLAGS_PTR));
         let flag = self
             .b
             .ins()
@@ -150,18 +152,62 @@ impl Lowerer<'_, '_> {
         Ok(self.b.inst_results(call)[0])
     }
 
+    /// Emits a GC-free runtime call that may only set `pending_exception` (never triggers GC or
+    /// runs JS code that could invalidate `OptCode`, e.g. `Map`/`Set`/`WeakMap` helpers).
+    fn lower_nogc_fallible_runtime_call(
+        &mut self,
+        rt_fn: RuntimeFn,
+        args: &[ValueId],
+        fs: FsId,
+    ) -> ValRes {
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(self.jcx);
+        for &a in args {
+            call_args.push(self.clif_val(a)?);
+        }
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let fn_ptr = self.load_t(self.ptr_ty, table, jcx_offset(rt_fn.table_byte_offset()));
+        let sig_ref = self.runtime_call_sig(args.len());
+        let call = self.b.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+        let ret = self.b.inst_results(call)[0];
+        self.meta.call_frame_states.push(None);
+        self.emit_exception_check(fs)?;
+        Ok(ret)
+    }
+
     pub(super) fn lower_call_runtime(
         &mut self,
         rt_fn: RuntimeFn,
         args: &[ValueId],
         fs: FsId,
     ) -> ValRes {
+        if matches!(
+            rt_fn,
+            RuntimeFn::MapGet
+                | RuntimeFn::MapSet
+                | RuntimeFn::MapHas
+                | RuntimeFn::MapDelete
+                | RuntimeFn::SetAdd
+                | RuntimeFn::SetHas
+                | RuntimeFn::SetDelete
+                | RuntimeFn::WeakMapGet
+                | RuntimeFn::WeakMapSet
+                | RuntimeFn::WeakMapHas
+                | RuntimeFn::WeakMapDelete
+        ) {
+            return self.lower_nogc_fallible_runtime_call(rt_fn, args, fs);
+        }
         if rt_fn == RuntimeFn::ConstructGeneric {
             let (&ctor_vid, rest) = args.split_first().ok_or_else(|| {
                 LowerError::Cranelift("ConstructGeneric requires constructor operand".to_owned())
             })?;
             let ctor = self.clif_val(ctor_vid)?;
             return self.emit_generic_construct(ctor, rest, fs);
+        }
+        if matches!(rt_fn, RuntimeFn::ConcatSlice | RuntimeFn::AddChain)
+            && (args.len() == 3 || args.len() == 4)
+        {
+            return self.lower_inline_concat_short(rt_fn, args, fs);
         }
         if matches!(
             rt_fn,
@@ -170,10 +216,14 @@ impl Lowerer<'_, '_> {
             let (args_ptr, arg_len) = self.pack_stack_args(args, "ConcatSlice")?;
             return self.emit_runtime_call_raw(rt_fn, &[args_ptr, arg_len], fs);
         }
+        if rt_fn == RuntimeFn::ToNumber {
+            if args.len() == 1 {
+                return self.lower_inline_to_number(args[0]);
+            }
+            return self.lower_pure_runtime_call(rt_fn, args);
+        }
         if rt_fn == RuntimeFn::AddGeneric && args.len() == 2 {
-            let lhs = self.clif_val(args[0])?;
-            let rhs = self.clif_val(args[1])?;
-            return self.lower_inline_add_generic(lhs, rhs, fs);
+            return self.lower_inline_add_generic(args[0], args[1], fs);
         }
         if rt_fn == RuntimeFn::StringSlice && args.len() == 3 {
             let this = self.clif_val(args[0])?;
@@ -214,6 +264,110 @@ impl Lowerer<'_, '_> {
         self.emit_runtime_call_raw(rt_fn, &raw_args, fs)
     }
 
+    /// Inline fast path for `RuntimeFn::ToNumber(arg)`: passes through `Int32` directly and
+    /// parses 1..=8 digit Latin-1 `HeapString` decimal integers (`'0'..'9'`, value `0..=99_999_999`)
+    /// into boxed `Int32` in registers without FFI overhead, falling back to `RuntimeFn::ToNumber`
+    /// on any other value or non-digit byte (preserving exact ECMA-262 `StringToNumber` semantics).
+    fn lower_inline_to_number(&mut self, arg_vid: ValueId) -> ValRes {
+        let arg = self.clif_val(arg_vid)?;
+        #[allow(clippy::cast_possible_truncation)]
+        let i32_hi = i64::from((INT32_TAG >> 48) as u16);
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+
+        let chk_str_bb = self.b.create_block();
+        let hs_bb = self.b.create_block();
+        let loop_bb = self.b.create_block();
+        self.b.append_block_param(loop_bb, self.ptr_ty);
+        self.b.append_block_param(loop_bb, I32);
+        self.b.append_block_param(loop_bb, I32);
+        let step_bb = self.b.create_block();
+        let box_bb = self.b.create_block();
+        let slow_bb = self.cold_block();
+        let done_bb = self.b.create_block();
+        self.b.append_block_param(done_bb, I64);
+
+        let top = self.b.ins().ushr_imm_s(arg, 48);
+        let is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, top, i32_hi);
+        self.b
+            .ins()
+            .brif(is_i32, done_bb, &[BlockArg::Value(arg)], chk_str_bb, &[]);
+
+        self.b.switch_to_block(chk_str_bb);
+        let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top, hs_hi);
+        self.b.ins().brif(is_hs, hs_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(hs_bb);
+        let ptr = self.untag_pointer(arg);
+        let flags = self.load_t(I32, ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+        let is_u16 = self
+            .b
+            .ins()
+            .band_imm_s(flags, i64::from(STRING_CELL_FLAG_UTF16));
+        let is_l1 = self.b.ins().icmp_imm_s(IntCC::Equal, is_u16, 0);
+        let len = self.load_t(I32, ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let len_m1 = self.b.ins().iadd_imm_s(len, -1);
+        let len_ok = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, len_m1, 8);
+        let ok = self.b.ins().band(is_l1, len_ok);
+        let data_ptr = self
+            .b
+            .ins()
+            .iadd_imm_s(ptr, i64::try_from(STRING_CELL_DATA_OFFSET).unwrap_or(16));
+        let zero32 = self.b.ins().iconst(I32, 0);
+        self.b.ins().brif(
+            ok,
+            loop_bb,
+            &[
+                BlockArg::Value(data_ptr),
+                BlockArg::Value(len),
+                BlockArg::Value(zero32),
+            ],
+            slow_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(loop_bb);
+        let cur_p = self.b.block_params(loop_bb)[0];
+        let rem = self.b.block_params(loop_bb)[1];
+        let acc = self.b.block_params(loop_bb)[2];
+        let ch8 = self.load_t(I8, cur_p, 0);
+        let ch32 = self.b.ins().uextend(I32, ch8);
+        let digit = self.b.ins().iadd_imm_s(ch32, -i64::from(b'0'));
+        let is_digit = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, digit, 10);
+        self.b.ins().brif(is_digit, step_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(step_bb);
+        let acc10 = self.b.ins().imul_imm_s(acc, 10);
+        let next_acc = self.b.ins().iadd(acc10, digit);
+        let next_p = self.b.ins().iadd_imm_s(cur_p, 1);
+        let next_rem = self.b.ins().iadd_imm_s(rem, -1);
+        let more = self.b.ins().icmp_imm_s(IntCC::NotEqual, next_rem, 0);
+        self.b.ins().brif(
+            more,
+            loop_bb,
+            &[
+                BlockArg::Value(next_p),
+                BlockArg::Value(next_rem),
+                BlockArg::Value(next_acc),
+            ],
+            box_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(box_bb);
+        let acc64 = self.b.ins().uextend(I64, next_acc);
+        let tag = self.iconst64(INT32_TAG);
+        let boxed = self.b.ins().bor(tag, acc64);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(boxed)]);
+
+        self.b.switch_to_block(slow_bb);
+        let slow_res = self.lower_pure_runtime_call(RuntimeFn::ToNumber, &[arg_vid])?;
+        self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
     /// O25 inline TLAB fast paths for `RuntimeFn::AddGeneric`:
     /// - `HeapString(Latin1, 1..=8B) + Int32(0..=999_999)` (e.g. `'k' + i`, `'item ' + idx`)
     /// - `HeapString(Latin1, 1..=8B) + HeapString(Latin1, 1..=8B)` (e.g. `path + '/'`, `a + b`)
@@ -221,17 +375,31 @@ impl Lowerer<'_, '_> {
     /// Allocates the resulting `StringCell` directly from the live `JitContext::bump` window with
     /// zero FFI overhead and falls back to `RuntimeFn::AddGeneric` on any mismatch or TLAB miss.
     #[allow(clippy::too_many_lines)]
-    fn lower_inline_add_generic(&mut self, lhs: Value, rhs: Value, fs: FsId) -> ValRes {
+    fn lower_inline_add_generic(&mut self, lhs_vid: ValueId, rhs_vid: ValueId, fs: FsId) -> ValRes {
+        let lhs = self.clif_val(lhs_vid)?;
+        let rhs = self.clif_val(rhs_vid)?;
         #[allow(clippy::cast_possible_truncation)]
         let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
         #[allow(clippy::cast_possible_truncation)]
         let i32_hi = i64::from((INT32_TAG >> 48) as u16);
 
+        let const_lhs_ptr = match self.func.values[lhs_vid].def {
+            Def::Inst(iid) => match self.func.insts[iid].op {
+                Op::Const(ConstVal::Raw(raw)) if raw.tag() == boa_jit_abi::ValueTag::HeapString => {
+                    raw.as_pointer_addr()
+                }
+                _ => None,
+            },
+            Def::Param(..) => None,
+        };
+
         let lhs_check_bb = self.b.create_block();
         let rhs_dispatch_bb = self.b.create_block();
         let int_check_bb = self.b.create_block();
         let int_alloc_bb = self.b.create_block();
-        let int_loop_bb = self.b.create_block();
+        let int_pair_bb = self.b.create_block();
+        let int_tail_bb = self.b.create_block();
+        let int_last_bb = self.b.create_block();
         let str_check_bb = self.b.create_block();
         let str_len_bb = self.b.create_block();
         let str_alloc_bb = self.b.create_block();
@@ -239,19 +407,29 @@ impl Lowerer<'_, '_> {
         let slow_bb = self.cold_block();
         let done_bb = self.b.create_block();
 
-        self.b.append_block_param(int_loop_bb, I32);
-        self.b.append_block_param(int_loop_bb, I64);
+        self.b.append_block_param(int_pair_bb, I32);
+        self.b.append_block_param(int_pair_bb, I64);
+        self.b.append_block_param(int_tail_bb, I32);
+        self.b.append_block_param(int_tail_bb, I64);
         self.b.append_block_param(done_bb, I64);
 
-        let lhs_top = self.b.ins().ushr_imm_s(lhs, 48);
-        let lhs_is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, lhs_top, hs_hi);
-        self.b
-            .ins()
-            .brif(lhs_is_hs, lhs_check_bb, &[], slow_bb, &[]);
+        if const_lhs_ptr.is_some() {
+            self.b.ins().jump(lhs_check_bb, &[]);
+        } else {
+            let lhs_top = self.b.ins().ushr_imm_s(lhs, 48);
+            let lhs_is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, lhs_top, hs_hi);
+            self.b
+                .ins()
+                .brif(lhs_is_hs, lhs_check_bb, &[], slow_bb, &[]);
+        }
 
         // Validate `lhs` is a Latin-1 `StringCell` with `1 <= len <= 8`.
         self.b.switch_to_block(lhs_check_bb);
-        let lhs_ptr = self.untag_pointer(lhs);
+        let lhs_ptr = if let Some(addr) = const_lhs_ptr {
+            self.iconst64(addr as u64)
+        } else {
+            self.untag_pointer(lhs)
+        };
         let lhs_flags = self.load_t(I32, lhs_ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
         let lhs_utf16 = self
             .b
@@ -343,32 +521,68 @@ impl Lowerer<'_, '_> {
         let int_end_ptr = self.b.ins().iadd(int_data_base, int_total64);
         let hs_tag = self.iconst64(HEAP_STRING_TAG);
         let int_tagged = self.b.ins().bor(int_cursor, hs_tag);
-        self.b.ins().jump(
-            int_loop_bb,
+        let int_stop_p1 = self.b.ins().iadd_imm_s(int_stop_ptr, 1);
+        let has_pair = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, int_end_ptr, int_stop_p1);
+        self.b.ins().brif(
+            has_pair,
+            int_pair_bb,
+            &[BlockArg::Value(n), BlockArg::Value(int_end_ptr)],
+            int_tail_bb,
             &[BlockArg::Value(n), BlockArg::Value(int_end_ptr)],
         );
 
-        self.b.switch_to_block(int_loop_bb);
-        let cur_n = self.b.block_params(int_loop_bb)[0];
-        let cur_p = self.b.block_params(int_loop_bb)[1];
-        let p_next = self.b.ins().iadd_imm_s(cur_p, -1);
-        let q = self.b.ins().udiv_imm_u(cur_n, 10);
-        let q10 = self.b.ins().imul_imm_s(q, 10);
-        let rem = self.b.ins().isub(cur_n, q10);
-        let ch32 = self.b.ins().iadd_imm_s(rem, i64::from(b'0'));
-        let ch8 = self.b.ins().ireduce(I8, ch32);
-        self.store_t(ch8, p_next, 0);
-        let more = self
+        // Emit 2 decimal digits per iteration (`div 100`) to halve loop iterations and mispredicts.
+        self.b.switch_to_block(int_pair_bb);
+        let p_n = self.b.block_params(int_pair_bb)[0];
+        let p_cur = self.b.block_params(int_pair_bb)[1];
+        let p_next2 = self.b.ins().iadd_imm_s(p_cur, -2);
+        let q100 = self.b.ins().udiv_imm_u(p_n, 100);
+        let q100_mul = self.b.ins().imul_imm_s(q100, 100);
+        let rem100 = self.b.ins().isub(p_n, q100_mul);
+        let d1 = self.b.ins().udiv_imm_u(rem100, 10);
+        let d1_10 = self.b.ins().imul_imm_s(d1, 10);
+        let d0 = self.b.ins().isub(rem100, d1_10);
+        let ch1 = self.b.ins().iadd_imm_s(d1, i64::from(b'0'));
+        let ch0 = self.b.ins().iadd_imm_s(d0, i64::from(b'0'));
+        let ch1_8 = self.b.ins().ireduce(I8, ch1);
+        let ch0_8 = self.b.ins().ireduce(I8, ch0);
+        self.store_t(ch1_8, p_next2, 0);
+        self.store_t(ch0_8, p_next2, 1);
+        let more_pair = self
             .b
             .ins()
-            .icmp(IntCC::UnsignedGreaterThan, p_next, int_stop_ptr);
+            .icmp(IntCC::UnsignedGreaterThan, p_next2, int_stop_p1);
         self.b.ins().brif(
-            more,
-            int_loop_bb,
-            &[BlockArg::Value(q), BlockArg::Value(p_next)],
+            more_pair,
+            int_pair_bb,
+            &[BlockArg::Value(q100), BlockArg::Value(p_next2)],
+            int_tail_bb,
+            &[BlockArg::Value(q100), BlockArg::Value(p_next2)],
+        );
+
+        self.b.switch_to_block(int_tail_bb);
+        let t_n = self.b.block_params(int_tail_bb)[0];
+        let t_p = self.b.block_params(int_tail_bb)[1];
+        let has_last = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, t_p, int_stop_ptr);
+        self.b.ins().brif(
+            has_last,
+            int_last_bb,
+            &[],
             done_bb,
             &[BlockArg::Value(int_tagged)],
         );
+
+        self.b.switch_to_block(int_last_bb);
+        let last_ch = self.b.ins().iadd_imm_s(t_n, i64::from(b'0'));
+        let last_ch8 = self.b.ins().ireduce(I8, last_ch);
+        self.store_t(last_ch8, int_stop_ptr, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(int_tagged)]);
 
         // Fast path B: `HeapString(Latin1, 1..=8) + HeapString(Latin1, 1..=8)`.
         self.b.switch_to_block(str_check_bb);
@@ -468,6 +682,398 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(slow_bb);
         let slow_res = self.emit_runtime_call_raw(RuntimeFn::AddGeneric, &[lhs, rhs], fs)?;
+        self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
+    /// Inline TLAB fast path for 3–4 segment `RuntimeFn::ConcatSlice` / `RuntimeFn::AddChain`
+    /// combining short Latin-1 `HeapString`s (`0..=32B`) and non-negative `Int32`s (`0..=999_999`)
+    /// into a single nursery `StringCell` (`2..=64B`) with zero FFI overhead.
+    ///
+    /// For left-associative `RuntimeFn::AddChain`, segment 0 MUST be a `HeapString` so numeric
+    /// prefixes like `1 + 2 + "x"` always fall back to `slow_bb` (`"3x"`, never `"12x"`).
+    #[allow(clippy::too_many_lines)]
+    fn lower_inline_concat_short(
+        &mut self,
+        rt_fn: RuntimeFn,
+        args: &[ValueId],
+        fs: FsId,
+    ) -> ValRes {
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+        #[allow(clippy::cast_possible_truncation)]
+        let i32_hi = i64::from((INT32_TAG >> 48) as u16);
+        let data_off = i64::try_from(STRING_CELL_DATA_OFFSET).unwrap_or(16);
+        let is_add_chain = rt_fn == RuntimeFn::AddChain;
+
+        let raw_args: Vec<Value> = args
+            .iter()
+            .map(|&a| self.clif_val(a))
+            .collect::<Result<_, _>>()?;
+
+        let slow_bb = self.cold_block();
+        let done_bb = self.b.create_block();
+        self.b.append_block_param(done_bb, I64);
+
+        let mut hdr_val = self.iconst64(0);
+        let mut total = self.b.ins().iconst(I32, 0);
+        // `(is_int: I8, payload: I64, seg_len: I32, known_str: bool)`
+        let mut parts: Vec<(Value, Value, Value, bool)> = Vec::with_capacity(raw_args.len());
+
+        for (idx, &arg_val) in raw_args.iter().enumerate() {
+            if idx == 0 && is_add_chain {
+                let top = self.b.ins().ushr_imm_s(arg_val, 48);
+                let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top, hs_hi);
+                let chk_bb = self.b.create_block();
+                self.b.ins().brif(is_hs, chk_bb, &[], slow_bb, &[]);
+
+                self.b.switch_to_block(chk_bb);
+                let ptr = self.untag_pointer(arg_val);
+                let flags = self.load_t(I32, ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+                let is_u16 = self
+                    .b
+                    .ins()
+                    .band_imm_s(flags, i64::from(STRING_CELL_FLAG_UTF16));
+                let is_l1 = self.b.ins().icmp_imm_s(IntCC::Equal, is_u16, 0);
+                let len = self.load_t(I32, ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+                let len_ok = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, len, 32);
+                let ok = self.b.ins().band(is_l1, len_ok);
+                let cont_bb = self.b.create_block();
+                self.b.ins().brif(ok, cont_bb, &[], slow_bb, &[]);
+
+                self.b.switch_to_block(cont_bb);
+                let hdr_raw = self.load_t(I64, ptr, 0);
+                hdr_val = self.b.ins().band_imm_s(hdr_raw, !7i64);
+                let data_ptr = self.b.ins().iadd_imm_s(ptr, data_off);
+                let zero8 = self.b.ins().iconst(I8, 0);
+                parts.push((zero8, data_ptr, len, true));
+                total = len;
+                continue;
+            }
+
+            let need_hdr = !is_add_chain;
+            let hs_bb = self.b.create_block();
+            let int_chk_bb = self.b.create_block();
+            let int_range_bb = self.b.create_block();
+            let int_len_bb = self.b.create_block();
+            let seg_merge_bb = self.b.create_block();
+            self.b.append_block_param(seg_merge_bb, I8);
+            self.b.append_block_param(seg_merge_bb, I64);
+            self.b.append_block_param(seg_merge_bb, I32);
+            if need_hdr {
+                self.b.append_block_param(seg_merge_bb, I64);
+            }
+
+            let top = self.b.ins().ushr_imm_s(arg_val, 48);
+            let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top, hs_hi);
+            self.b.ins().brif(is_hs, hs_bb, &[], int_chk_bb, &[]);
+
+            self.b.switch_to_block(hs_bb);
+            let ptr = self.untag_pointer(arg_val);
+            let flags = self.load_t(I32, ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+            let is_u16 = self
+                .b
+                .ins()
+                .band_imm_s(flags, i64::from(STRING_CELL_FLAG_UTF16));
+            let is_l1 = self.b.ins().icmp_imm_s(IntCC::Equal, is_u16, 0);
+            let len = self.load_t(I32, ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+            let len_ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, len, 32);
+            let hs_ok = self.b.ins().band(is_l1, len_ok);
+            let hs_ok_bb = self.b.create_block();
+            self.b.ins().brif(hs_ok, hs_ok_bb, &[], slow_bb, &[]);
+
+            self.b.switch_to_block(hs_ok_bb);
+            let data_ptr = self.b.ins().iadd_imm_s(ptr, data_off);
+            let zero8 = self.b.ins().iconst(I8, 0);
+            if need_hdr {
+                let hdr_raw = self.load_t(I64, ptr, 0);
+                let new_hdr = self.b.ins().band_imm_s(hdr_raw, !7i64);
+                self.b.ins().jump(
+                    seg_merge_bb,
+                    &[
+                        BlockArg::Value(zero8),
+                        BlockArg::Value(data_ptr),
+                        BlockArg::Value(len),
+                        BlockArg::Value(new_hdr),
+                    ],
+                );
+            } else {
+                self.b.ins().jump(
+                    seg_merge_bb,
+                    &[
+                        BlockArg::Value(zero8),
+                        BlockArg::Value(data_ptr),
+                        BlockArg::Value(len),
+                    ],
+                );
+            }
+
+            self.b.switch_to_block(int_chk_bb);
+            let is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, top, i32_hi);
+            self.b.ins().brif(is_i32, int_range_bb, &[], slow_bb, &[]);
+
+            self.b.switch_to_block(int_range_bb);
+            let n = self.b.ins().ireduce(I32, arg_val);
+            let n_ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThan, n, 1_000_000);
+            self.b.ins().brif(n_ok, int_len_bb, &[], slow_bb, &[]);
+
+            self.b.switch_to_block(int_len_bb);
+            let mut digits = self.b.ins().iconst(I32, 1);
+            for thresh in [10i64, 100, 1_000, 10_000, 100_000] {
+                let ge = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, n, thresh);
+                let inc = self.b.ins().uextend(I32, ge);
+                digits = self.b.ins().iadd(digits, inc);
+            }
+            let one8 = self.b.ins().iconst(I8, 1);
+            let n64 = self.b.ins().uextend(I64, n);
+            if need_hdr {
+                self.b.ins().jump(
+                    seg_merge_bb,
+                    &[
+                        BlockArg::Value(one8),
+                        BlockArg::Value(n64),
+                        BlockArg::Value(digits),
+                        BlockArg::Value(hdr_val),
+                    ],
+                );
+            } else {
+                self.b.ins().jump(
+                    seg_merge_bb,
+                    &[
+                        BlockArg::Value(one8),
+                        BlockArg::Value(n64),
+                        BlockArg::Value(digits),
+                    ],
+                );
+            }
+
+            self.b.switch_to_block(seg_merge_bb);
+            let p_is_int = self.b.block_params(seg_merge_bb)[0];
+            let p_payload = self.b.block_params(seg_merge_bb)[1];
+            let p_len = self.b.block_params(seg_merge_bb)[2];
+            if need_hdr {
+                hdr_val = self.b.block_params(seg_merge_bb)[3];
+            }
+            parts.push((p_is_int, p_payload, p_len, false));
+            total = if idx == 0 {
+                p_len
+            } else {
+                self.b.ins().iadd(total, p_len)
+            };
+        }
+
+        // Require `2 <= total <= 64` (empty / 1-byte results fall back to canonical static strings),
+        // valid `StringCell` header word, and live TLAB headroom.
+        let total_m2 = self.b.ins().iadd_imm_s(total, -2);
+        let mut fit_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, total_m2, 62);
+        if !is_add_chain {
+            let has_hdr = self.b.ins().icmp_imm_s(IntCC::NotEqual, hdr_val, 0);
+            fit_ok = self.b.ins().band(fit_ok, has_hdr);
+        }
+        let total64 = self.b.ins().uextend(I64, total);
+        let bytes_raw = self.b.ins().iadd_imm_s(
+            total64,
+            i64::try_from(STRING_CELL_DATA_OFFSET + 7).unwrap_or(23),
+        );
+        let alloc_bytes = self.b.ins().band_imm_s(bytes_raw, !7i64);
+        let cursor = self.load_jcx_ptr(jit_context_offsets::CURSOR);
+        let limit = self.load_jcx_ptr(jit_context_offsets::LIMIT);
+        let next = self.b.ins().iadd(cursor, alloc_bytes);
+        let cur_nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, cursor, 0);
+        let cur_ge = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, next, cursor);
+        let cur_le = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, next, limit);
+        fit_ok = self.b.ins().band(fit_ok, cur_nz);
+        fit_ok = self.b.ins().band(fit_ok, cur_ge);
+        fit_ok = self.b.ins().band(fit_ok, cur_le);
+
+        let write_bb = self.b.create_block();
+        self.b.ins().brif(fit_ok, write_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(write_bb);
+        self.store_t(next, self.jcx, jcx_offset(jit_context_offsets::CURSOR));
+        self.store_t(hdr_val, cursor, 0);
+        self.store_t(total, cursor, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let zero32 = self.b.ins().iconst(I32, 0);
+        self.store_t(zero32, cursor, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+
+        let mut dst_ptr = self.b.ins().iadd_imm_s(cursor, data_off);
+        for (is_int, payload, seg_len, known_str) in parts {
+            let seg_done_bb = self.b.create_block();
+            self.b.append_block_param(seg_done_bb, I64);
+
+            let str_bb = self.b.create_block();
+            if known_str {
+                self.b.ins().jump(str_bb, &[]);
+            } else {
+                let int_bb = self.b.create_block();
+                let int_loop_bb = self.b.create_block();
+                self.b.append_block_param(int_loop_bb, I32);
+                self.b.append_block_param(int_loop_bb, I64);
+                self.b.ins().brif(is_int, int_bb, &[], str_bb, &[]);
+
+                self.b.switch_to_block(int_bb);
+                let seg_len64 = self.b.ins().uextend(I64, seg_len);
+                let seg_end = self.b.ins().iadd(dst_ptr, seg_len64);
+                let n0 = self.b.ins().ireduce(I32, payload);
+                self.b.ins().jump(
+                    int_loop_bb,
+                    &[BlockArg::Value(n0), BlockArg::Value(seg_end)],
+                );
+
+                self.b.switch_to_block(int_loop_bb);
+                let cur_n = self.b.block_params(int_loop_bb)[0];
+                let cur_p = self.b.block_params(int_loop_bb)[1];
+                let p_next = self.b.ins().iadd_imm_s(cur_p, -1);
+                let q = self.b.ins().udiv_imm_u(cur_n, 10);
+                let q10 = self.b.ins().imul_imm_s(q, 10);
+                let rem = self.b.ins().isub(cur_n, q10);
+                let ch32 = self.b.ins().iadd_imm_s(rem, i64::from(b'0'));
+                let ch8 = self.b.ins().ireduce(I8, ch32);
+                self.store_t(ch8, p_next, 0);
+                let more = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, p_next, dst_ptr);
+                self.b.ins().brif(
+                    more,
+                    int_loop_bb,
+                    &[BlockArg::Value(q), BlockArg::Value(p_next)],
+                    seg_done_bb,
+                    &[BlockArg::Value(seg_end)],
+                );
+            }
+
+            self.b.switch_to_block(str_bb);
+            let copy8_bb = self.b.create_block();
+            let tail_chk_bb = self.b.create_block();
+            let copy1_bb = self.b.create_block();
+            for bb in [copy8_bb, tail_chk_bb, copy1_bb] {
+                self.b.append_block_param(bb, I64);
+                self.b.append_block_param(bb, I64);
+                self.b.append_block_param(bb, I32);
+            }
+            let ge8 = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, seg_len, 8);
+            self.b.ins().brif(
+                ge8,
+                copy8_bb,
+                &[
+                    BlockArg::Value(payload),
+                    BlockArg::Value(dst_ptr),
+                    BlockArg::Value(seg_len),
+                ],
+                tail_chk_bb,
+                &[
+                    BlockArg::Value(payload),
+                    BlockArg::Value(dst_ptr),
+                    BlockArg::Value(seg_len),
+                ],
+            );
+
+            self.b.switch_to_block(copy8_bb);
+            let s8 = self.b.block_params(copy8_bb)[0];
+            let d8 = self.b.block_params(copy8_bb)[1];
+            let r8 = self.b.block_params(copy8_bb)[2];
+            let word = self.load_t(I64, s8, 0);
+            self.store_t(word, d8, 0);
+            let s8_n = self.b.ins().iadd_imm_s(s8, 8);
+            let d8_n = self.b.ins().iadd_imm_s(d8, 8);
+            let r8_n = self.b.ins().iadd_imm_s(r8, -8);
+            let more8 = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, r8_n, 8);
+            self.b.ins().brif(
+                more8,
+                copy8_bb,
+                &[
+                    BlockArg::Value(s8_n),
+                    BlockArg::Value(d8_n),
+                    BlockArg::Value(r8_n),
+                ],
+                tail_chk_bb,
+                &[
+                    BlockArg::Value(s8_n),
+                    BlockArg::Value(d8_n),
+                    BlockArg::Value(r8_n),
+                ],
+            );
+
+            self.b.switch_to_block(tail_chk_bb);
+            let st = self.b.block_params(tail_chk_bb)[0];
+            let dt = self.b.block_params(tail_chk_bb)[1];
+            let rt = self.b.block_params(tail_chk_bb)[2];
+            let has_tail = self.b.ins().icmp_imm_s(IntCC::NotEqual, rt, 0);
+            self.b.ins().brif(
+                has_tail,
+                copy1_bb,
+                &[
+                    BlockArg::Value(st),
+                    BlockArg::Value(dt),
+                    BlockArg::Value(rt),
+                ],
+                seg_done_bb,
+                &[BlockArg::Value(dt)],
+            );
+
+            self.b.switch_to_block(copy1_bb);
+            let s1 = self.b.block_params(copy1_bb)[0];
+            let d1 = self.b.block_params(copy1_bb)[1];
+            let r1 = self.b.block_params(copy1_bb)[2];
+            let byte = self.load_t(I8, s1, 0);
+            self.store_t(byte, d1, 0);
+            let s1_n = self.b.ins().iadd_imm_s(s1, 1);
+            let d1_n = self.b.ins().iadd_imm_s(d1, 1);
+            let r1_n = self.b.ins().iadd_imm_s(r1, -1);
+            let more1 = self.b.ins().icmp_imm_s(IntCC::NotEqual, r1_n, 0);
+            self.b.ins().brif(
+                more1,
+                copy1_bb,
+                &[
+                    BlockArg::Value(s1_n),
+                    BlockArg::Value(d1_n),
+                    BlockArg::Value(r1_n),
+                ],
+                seg_done_bb,
+                &[BlockArg::Value(d1_n)],
+            );
+
+            self.b.switch_to_block(seg_done_bb);
+            dst_ptr = self.b.block_params(seg_done_bb)[0];
+        }
+
+        let hs_tag = self.iconst64(HEAP_STRING_TAG);
+        let tagged = self.b.ins().bor(cursor, hs_tag);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(tagged)]);
+
+        self.b.switch_to_block(slow_bb);
+        let (args_ptr, arg_len) = self.pack_stack_args(args, "ConcatSlice")?;
+        let slow_res = self.emit_runtime_call_raw(rt_fn, &[args_ptr, arg_len], fs)?;
         self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
 
         self.b.switch_to_block(done_bb);
@@ -1333,8 +1939,10 @@ impl Lowerer<'_, '_> {
             self.b.ins().brif(is_gc, bb, &[], cont_bb, &[]);
             Some(bb)
         };
-        let (no_mask_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb) = (
+        let (no_mask_bb, side_bb, bmp_bb, val_chk_bb, val_bmp_bb, wb_bb, inv_bb, call_bb) = (
             self.cold_block(),
+            self.b.create_block(),
+            self.b.create_block(),
             self.b.create_block(),
             self.b.create_block(),
             self.cold_block(),
@@ -1378,7 +1986,33 @@ impl Lowerer<'_, '_> {
         let unlogged_old = self.b.ins().band_not(mark_word, log_word);
         let shifted = self.b.ins().ushr(unlogged_old, bit_shift);
         let need_wb = self.b.ins().band_imm_s(shifted, 1);
-        self.br_nz(need_wb, wb_bb, cont_bb);
+        self.br_nz(need_wb, val_chk_bb, cont_bb);
+
+        // Filter `old -> old` edges inline so writes of already-marked Immix targets never spill
+        // registers or enter C-ABI `rt_t2_write_barrier` (which leaves `owner` unlogged).
+        self.b.switch_to_block(val_chk_bb);
+        let val_ptr = self.untag_pointer(value);
+        let val_hdr = self.load_t(I64, val_ptr, 0);
+        let val_special = self.b.ins().band_imm_s(val_hdr, WB_SPECIAL_MASK);
+        self.br_nz(val_special, wb_bb, val_bmp_bb);
+
+        self.b.switch_to_block(val_bmp_bb);
+        let val_block = self.b.ins().band(val_ptr, block_mask);
+        let val_side = self.load_t(
+            self.ptr_ty,
+            val_block,
+            jcx_offset(IMMIX_SIDE_TABLE_PTR_OFFSET),
+        );
+        let val_off = self.b.ins().band_imm_s(val_ptr, BLOCK_OFF_MASK);
+        let val_word_idx = self.b.ins().ushr_imm_s(val_off, 9);
+        let val_word_byte = self.b.ins().ishl_imm_s(val_word_idx, 3);
+        let val_bit_idx = self.b.ins().ushr_imm_s(val_off, 3);
+        let val_bit_shift = self.b.ins().band_imm_s(val_bit_idx, 63);
+        let val_word_base = self.b.ins().iadd(val_side, val_word_byte);
+        let val_mark_word = self.load_t(I64, val_word_base, jcx_offset(IMMIX_MARK_BITMAP_OFFSET));
+        let val_shifted = self.b.ins().ushr(val_mark_word, val_bit_shift);
+        let val_marked = self.b.ins().band_imm_s(val_shifted, 1);
+        self.br_nz(val_marked, cont_bb, wb_bb);
 
         self.b.switch_to_block(wb_bb);
         let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
@@ -1405,7 +2039,9 @@ impl Lowerer<'_, '_> {
     /// Compact inline Immix write barrier for live engine execution: constant `IMMIX_BLOCK_MASK`,
     /// optional tag-check elision when `val_known_gc`, and a single out-of-line cold call block.
     fn emit_write_barrier_compact(&mut self, owner: Value, value: Value, val_known_gc: bool) {
-        let (bmp_bb, cold_bb, cont_bb) = (
+        let (bmp_bb, val_chk_bb, val_bmp_bb, cold_bb, cont_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
             self.b.create_block(),
             self.cold_block(),
             self.b.create_block(),
@@ -1438,7 +2074,32 @@ impl Lowerer<'_, '_> {
         let unlogged_old = self.b.ins().band_not(mark_word, log_word);
         let shifted = self.b.ins().ushr(unlogged_old, bit_shift);
         let need_wb = self.b.ins().band_imm_s(shifted, 1);
-        self.br_nz(need_wb, cold_bb, cont_bb);
+        self.br_nz(need_wb, val_chk_bb, cont_bb);
+
+        // Filter `old -> old` edges inline so stores of already-marked Immix targets avoid
+        // repeated `cold_bb` C-ABI `rt_t2_write_barrier` calls on unlogged old owners.
+        self.b.switch_to_block(val_chk_bb);
+        let val_ptr = self.untag_pointer(value);
+        let val_hdr = self.load_t(I64, val_ptr, 0);
+        let val_special = self.b.ins().band_imm_s(val_hdr, WB_SPECIAL_MASK);
+        self.br_nz(val_special, cold_bb, val_bmp_bb);
+
+        self.b.switch_to_block(val_bmp_bb);
+        let val_block = self.b.ins().band_imm_s(val_ptr, !BLOCK_OFF_MASK);
+        let val_side = self.load_t(
+            self.ptr_ty,
+            val_block,
+            jcx_offset(IMMIX_SIDE_TABLE_PTR_OFFSET),
+        );
+        let val_off = self.b.ins().band_imm_s(val_ptr, BLOCK_OFF_MASK);
+        let val_word_byte = self.b.ins().ushr_imm_s(val_off, 6);
+        let val_word_byte = self.b.ins().band_imm_s(val_word_byte, !7);
+        let val_bit_shift = self.b.ins().ushr_imm_s(val_off, 3);
+        let val_word_base = self.b.ins().iadd(val_side, val_word_byte);
+        let val_mark_word = self.load_t(I64, val_word_base, jcx_offset(IMMIX_MARK_BITMAP_OFFSET));
+        let val_shifted = self.b.ins().ushr(val_mark_word, val_bit_shift);
+        let val_marked = self.b.ins().band_imm_s(val_shifted, 1);
+        self.br_nz(val_marked, cont_bb, cold_bb);
 
         self.b.switch_to_block(cold_bb);
         let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);

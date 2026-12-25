@@ -465,7 +465,11 @@ fn load_pure_opt_meta(opt_cell: CellPtr, context: &Context) -> Option<OptMeta> {
         }
         Some(OptMeta {
             entry_ptr: opt.entry_ptr(),
-            fast_reg_entry: if pure_ro && opt.fast_reg_extra != boa_mir::lower::FastRegExtra::This {
+            fast_reg_entry: if pure_ro
+                && matches!(
+                    opt.fast_reg_extra,
+                    boa_mir::lower::FastRegExtra::None | boa_mir::lower::FastRegExtra::Env
+                ) {
                 opt.fast_reg_entry
             } else {
                 0
@@ -1135,13 +1139,23 @@ pub(crate) fn try_call_js_fast(
     // zero `T2ActiveExecGuard`, zero bump sync; returns `None` on `HOLE_BITS` so standard call retries.
     if (meta.fast_flags & OPT_FAST_REG) != 0 && meta.fast_reg_entry != 0 {
         let a0 = args.first().map_or(UNDEFINED_BITS, js_value_fresh_bits);
-        let a1 = args.get(1).map_or(UNDEFINED_BITS, js_value_fresh_bits);
-        let a2 = if (meta.fast_flags & OPT_FAST_REG_ENV) != 0 {
-            meta.env_bits
-        } else if (meta.fast_flags & OPT_FAST_REG_THIS) != 0 {
-            js_value_fresh_bits(this)
-        } else {
-            args.get(2).map_or(UNDEFINED_BITS, js_value_fresh_bits)
+        let (a1, a2) = match (
+            (meta.fast_flags & OPT_FAST_REG_ENV) != 0,
+            (meta.fast_flags & OPT_FAST_REG_THIS) != 0,
+        ) {
+            (true, true) => (meta.env_bits, js_value_fresh_bits(this)),
+            (true, false) => (
+                args.get(1).map_or(UNDEFINED_BITS, js_value_fresh_bits),
+                meta.env_bits,
+            ),
+            (false, true) => (
+                args.get(1).map_or(UNDEFINED_BITS, js_value_fresh_bits),
+                js_value_fresh_bits(this),
+            ),
+            (false, false) => (
+                args.get(1).map_or(UNDEFINED_BITS, js_value_fresh_bits),
+                args.get(2).map_or(UNDEFINED_BITS, js_value_fresh_bits),
+            ),
         };
         let mut leaf_jcx = JitContext {
             side_table_base: 1,
@@ -1330,4 +1344,443 @@ pub(crate) fn try_call_js_fast(
         0,
         0,
     ))
+}
+
+/// Zero-`CallFrame` stateful batch T2 execution for `RegExp.prototype[@@replace]` with a JS
+/// replacer function on Latin-1 subjects and pre-collected flat capture spans.
+///
+/// Shares a single `T2ExecCtx`, `DirectShadowGuard`, `T2ActiveExecGuard`, and open nursery TLAB
+/// across thousands of matches, allocating short Latin-1 capture slices directly into the TLAB
+/// (`StringCell`) and streaming Latin-1 string return values straight into `out_latin1`.
+///
+/// Returns `(completed_idx, pending_utf16_replacement)`. When `pending_utf16_replacement` is
+/// `Some(repl)`, callback `completed_idx` has already executed and produced a non-Latin-1
+/// replacement `JsString` that the caller must emit at `completed_idx` before resuming at
+/// `completed_idx + 1`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn try_regexp_replace_latin1_t2(
+    subject: &boa_core::JsString,
+    stride: usize,
+    flat_spans: &[u32],
+    start_match_idx: usize,
+    callable: &JsObject,
+    out_latin1: &mut Vec<u8>,
+    next_source_pos: &mut usize,
+    context: &mut Context,
+) -> boa_core::JsResult<(usize, Option<boa_core::JsString>)> {
+    use boa_core::object::string_cell::{
+        MAX_HEAP_STRING_BYTES, string_cell_as_js_str, try_bump_alloc_latin1_string_cell,
+    };
+    use boa_core::string::{JsStr, JsStrVariant, StaticJsStrings};
+
+    if stride < 2 || !flat_spans.len().is_multiple_of(stride) {
+        return Ok((start_match_idx, None));
+    }
+    let total_matches = flat_spans.len() / stride;
+    if start_match_idx >= total_matches {
+        return Ok((start_match_idx, None));
+    }
+    let JsStrVariant::Latin1(bytes) = subject.as_str().variant() else {
+        return Ok((start_match_idx, None));
+    };
+
+    let opts = context.vm.jit_options;
+    if !opts.enabled
+        || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
+        || opts.deopt_stress != DeoptStress::Off
+        || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+        || jit_state(context).active_t2_safepoints.len() >= MAX_T2_NATIVE_DEPTH
+        || context.vm.host_call_depth >= MAX_T2_NATIVE_DEPTH
+    {
+        return Ok((start_match_idx, None));
+    }
+    let avail = context
+        .runtime_limits()
+        .recursion_limit()
+        .saturating_sub(context.vm.frames.len());
+    if avail <= usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) {
+        return Ok((start_match_idx, None));
+    }
+    if jit_state(context).bg_opt.has_ready() {
+        super::bg::poll_bg_compiles(context);
+    }
+    let Some(mut meta) = resolve_stateful_t2_meta(callable, false, context).or_else(|| {
+        if total_matches.saturating_sub(start_match_idx) >= 32 && start_match_idx >= 8 {
+            if let Some(fc) = cell_function_feedback_cell(callable.cell_ptr())
+                && let Some(fb) = FeedbackCell::from_cell(fc).vector()
+                && (FeedbackVector::flags(fb) & feedback_flags::T2_QUEUED) != 0
+            {
+                super::bg::wait_and_poll_bg_compiles(context, std::time::Duration::from_millis(2));
+            } else {
+                let _ = super::compile_callee_t2_sync(context, callable.cell_ptr());
+            }
+            resolve_stateful_t2_meta(callable, false, context)
+        } else {
+            None
+        }
+    }) else {
+        return Ok((start_match_idx, None));
+    };
+
+    let table_ptr = jit_state_mut(context)
+        .baseline
+        .ensure_t2_runtime_table_ptr();
+    let init_self_depth =
+        MAX_T2_SELF_RECURSION.saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
+    let cur_global_raw = context
+        .vm
+        .frame()
+        .realm
+        .global_object()
+        .cell_ptr()
+        .to_raw_value()
+        .unwrap_or(RawValue::UNDEFINED);
+    let prot_mask_ptr = context.protectors().intact_mask_ptr();
+    let env_poison_ptr = context
+        .vm
+        .frame()
+        .realm
+        .environment()
+        .global_poisoned_flag_ptr()
+        .unwrap_or(ptr::null());
+    let fast_call_limit = compute_fast_call_limit(context, 0);
+    let rc_base = jit_state(context).t2_rc_pin_pool.len();
+    let _ = context.perm_latin1_char_table();
+    let perm_chars = context.perm_latin1_chars_ptr_or_null();
+    let empty_str_bits =
+        boa_core::value::inner::pack_string_leaf(StaticJsStrings::EMPTY_STRING).to_bits();
+
+    let n_caps = stride / 2 - 1;
+    let needed_args = meta.max_args.min(MAX_T2_ARGS as usize);
+    let needs_subject_arg = needed_args > n_caps + 2;
+    let _pinned_subject = needs_subject_arg
+        .then(|| boa_core::heap::TracedValue::from_js_value(JsValue::from(subject.clone())));
+    let subject_bits = _pinned_subject
+        .as_ref()
+        .map_or(UNDEFINED_BITS, boa_core::heap::TracedValue::to_bits);
+
+    let mut deopt_buf = [0u64; MAX_DEOPT_SLOTS];
+    let mut args_buf = [UNDEFINED_BITS; ARGS_BUF_LEN];
+    args_buf[usize::from(THIS_PARAM_IDX)] = UNDEFINED_BITS;
+    args_buf[usize::from(ENV_PARAM_IDX)] = meta.env_bits;
+
+    let mut exec_ctx = T2ExecCtx {
+        jcx: JitContext {
+            side_table_base: 1,
+            block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
+            runtime_table: table_ptr,
+            deopt_buf: deopt_buf.as_mut_ptr() as usize,
+            const_pool: meta.const_pool_ptr,
+            code_invalidated: meta.inv_ptr,
+            self_depth: init_self_depth,
+            self_entry: meta.entry_ptr as usize,
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: perm_chars,
+            ..JitContext::default()
+        },
+        context: ptr::from_mut(context),
+        opt_cell: meta.opt_cell.addr(),
+        bump_start: 0,
+        safepoint_ret_pc: 0,
+        safepoint_caller_sp: 0,
+        last_deopt_id: u32::MAX,
+        rc_pin_spill: false,
+        rc_pin_base: rc_base,
+        active_generic_iters: 0,
+        native_sp_head: ptr::null(),
+        shadow_synced_head: ptr::null(),
+        cur_global_bits: Cell::new(cur_global_raw),
+        protectors_mask_ptr: prot_mask_ptr,
+        global_env_poisoned_ptr: env_poison_ptr,
+        fast_call_depth: 0,
+        fast_call_limit,
+        iter_entry_val: Cell::new(RawValue::UNDEFINED),
+        rc_pin_bytes: 0,
+    };
+    refresh_jit_bump(&mut exec_ctx, &context.heap);
+
+    let shadow_guard = DirectShadowGuard::push(context, meta.source_info_ptr);
+    let exec_guard = T2ActiveExecGuard::push(context, &raw const exec_ctx);
+    let mut gc_epoch = context.heap.stats().collections;
+    let mut completed = start_match_idx;
+    let mut exit_err: Option<boa_core::JsError> = None;
+    let mut pending_utf16: Option<boa_core::JsString> = None;
+    let mut deopt_info: Option<(usize, u32, bool)> = None;
+    let mut non_latin1_ret: Option<(usize, RawValue)> = None;
+
+    for match_idx in start_match_idx..total_matches {
+        let cur_gc = context.heap.stats().collections;
+        if cur_gc != gc_epoch {
+            gc_epoch = cur_gc;
+            let Some(refreshed) = resolve_stateful_t2_meta(callable, false, context) else {
+                break;
+            };
+            if refreshed.opt_cell != meta.opt_cell {
+                break;
+            }
+            meta = refreshed;
+            exec_ctx.jcx.const_pool = meta.const_pool_ptr;
+            exec_ctx.jcx.code_invalidated = meta.inv_ptr;
+            exec_ctx.jcx.self_entry = meta.entry_ptr as usize;
+            args_buf[usize::from(ENV_PARAM_IDX)] = meta.env_bits;
+        }
+        // SAFETY: `meta.inv_ptr` points to live `OptCode::invalidated`.
+        if unsafe { *(meta.inv_ptr as *const u8) != 0 } {
+            break;
+        }
+
+        let base = match_idx * stride;
+        let m_start = flat_spans[base] as usize;
+        let m_end = flat_spans[base + 1] as usize;
+
+        // Pre-compute required TLAB bytes before writing any `HEAP_STRING_TAG` into `args_buf`
+        // so zero GC can run mid-argument-pack.
+        let mut need_tlab = 0usize;
+        let cap_args_limit = needed_args.min(n_caps + 1);
+        for g in 0..cap_args_limit {
+            let gs = flat_spans[base + g * 2];
+            if gs != u32::MAX {
+                let glen = (flat_spans[base + g * 2 + 1] - gs) as usize;
+                if glen >= 2 && glen <= MAX_HEAP_STRING_BYTES {
+                    need_tlab += (16 + glen + 7) & !7;
+                }
+            }
+        }
+        if need_tlab > 0 {
+            if exec_ctx.bump_start == 0 {
+                refresh_jit_bump(&mut exec_ctx, &context.heap);
+            }
+            if exec_ctx
+                .jcx
+                .bump
+                .limit
+                .saturating_sub(exec_ctx.jcx.bump.cursor)
+                < need_tlab
+            {
+                sync_jit_bump(&mut exec_ctx, &mut context.heap);
+                // Break back to outer loop when nursery bump window is exhausted so standard
+                // allocation can advance Immix lines / collect cleanly before re-entering batch.
+                refresh_jit_bump(&mut exec_ctx, &context.heap);
+                if exec_ctx
+                    .jcx
+                    .bump
+                    .limit
+                    .saturating_sub(exec_ctx.jcx.bump.cursor)
+                    < need_tlab
+                {
+                    break;
+                }
+            }
+        } else if meta.has_alloc && exec_ctx.bump_start == 0 {
+            refresh_jit_bump(&mut exec_ctx, &context.heap);
+        }
+
+        // Pack only `0..needed_args` into `args_buf` with zero GC in this loop.
+        for g in 0..cap_args_limit {
+            let gs = flat_spans[base + g * 2];
+            if gs == u32::MAX {
+                args_buf[g] = UNDEFINED_BITS;
+            } else {
+                let sub = &bytes[gs as usize..flat_spans[base + g * 2 + 1] as usize];
+                args_buf[g] = match sub.len() {
+                    0 => empty_str_bits,
+                    1 => {
+                        if perm_chars != 0 {
+                            // SAFETY: `perm_chars` points to 256 immortal Latin-1 `HeapString`s.
+                            unsafe { *(perm_chars as *const u64).add(usize::from(sub[0])) }
+                        } else {
+                            boa_core::value::inner::pack_string_leaf(StaticJsStrings::latin1_char(
+                                sub[0],
+                            ))
+                            .to_bits()
+                        }
+                    }
+                    n if n <= MAX_HEAP_STRING_BYTES => {
+                        let Some(raw) =
+                            try_bump_alloc_latin1_string_cell(&mut exec_ctx.jcx.bump, n, |dst| {
+                                dst.copy_from_slice(sub)
+                            })
+                        else {
+                            unreachable!("pre-checked TLAB headroom covers all short captures")
+                        };
+                        raw.to_bits()
+                    }
+                    _ => {
+                        let traced = boa_core::heap::TracedValue::from_js_value(
+                            boa_core::JsString::from(JsStr::latin1(sub)).into(),
+                        );
+                        let bits = traced.to_bits();
+                        jit_state_mut(context).t2_rc_pin_pool.push(traced);
+                        bits
+                    }
+                };
+            }
+        }
+        if needed_args > n_caps + 1 {
+            #[allow(clippy::cast_possible_wrap)]
+            let pos_bits = if let Ok(i) = i32::try_from(m_start) {
+                RawValue::from_i32(i).to_bits()
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                RawValue::from_f64(m_start as f64).to_bits()
+            };
+            args_buf[n_caps + 1] = pos_bits;
+        }
+        if needs_subject_arg {
+            args_buf[n_caps + 2] = subject_bits;
+        }
+
+        let mut out_ret = UNDEFINED_BITS;
+        // SAFETY: `meta.entry_ptr` points to verified T2 code; `exec_ctx` is registered in
+        // `active_t2_execs` pinning `opt_cell` & `const_pool`, and `args_buf`/`out_ret` live here.
+        let status = unsafe {
+            let func: T2EntryFn = core::mem::transmute(meta.entry_ptr);
+            func(&raw mut exec_ctx.jcx, args_buf.as_ptr(), &raw mut out_ret)
+        };
+
+        if status == Status::Ok as u32 {
+            let ret_raw = RawValue::from_bits(out_ret);
+            let appended = if let Some(scell) = boa_heap::heap_string_ptr_from_raw_value(ret_raw) {
+                // SAFETY: `scell` is a live `StringCell` returned by T2 with no intervening GC.
+                let js_str = unsafe { string_cell_as_js_str(scell) };
+                if let JsStrVariant::Latin1(rb) = js_str.variant() {
+                    if m_start >= *next_source_pos {
+                        out_latin1.extend_from_slice(&bytes[*next_source_pos..m_start]);
+                        out_latin1.extend_from_slice(rb);
+                        *next_source_pos = m_end;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else if ret_raw.tag() == boa_heap::ValueTag::String
+                && let Some(addr) = ret_raw.as_pointer_addr()
+                && let Some(p) = ptr::NonNull::new(ptr::with_exposed_provenance_mut(addr))
+            {
+                // SAFETY: `ret_raw` is a live `STRING_TAG` `JsString` pinned in `t2_rc_pin_pool` or static.
+                let s = unsafe { core::mem::ManuallyDrop::new(boa_core::JsString::from_raw(p)) };
+                if let JsStrVariant::Latin1(rb) = s.as_str().variant() {
+                    if m_start >= *next_source_pos {
+                        out_latin1.extend_from_slice(&bytes[*next_source_pos..m_start]);
+                        out_latin1.extend_from_slice(rb);
+                        *next_source_pos = m_end;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if appended {
+                let rc_pool = &mut jit_state_mut(context).t2_rc_pin_pool;
+                if rc_pool.len() != rc_base {
+                    rc_pool.truncate(rc_base);
+                }
+                completed = match_idx + 1;
+                continue;
+            }
+            // Non-Latin-1 or non-string return value: convert after tearing down batch guards.
+            non_latin1_ret = Some((match_idx, ret_raw));
+            break;
+        }
+
+        let rc_pool = &mut jit_state_mut(context).t2_rc_pin_pool;
+        if rc_pool.len() != rc_base {
+            rc_pool.truncate(rc_base);
+        }
+
+        if status == Status::Exception as u32 {
+            exit_err = context.vm.pending_exception.take();
+            break;
+        }
+        deopt_info = Some((match_idx, exec_ctx.last_deopt_id, exec_ctx.rc_pin_spill));
+        break;
+    }
+
+    drop(exec_guard);
+    drop(shadow_guard);
+    if exec_ctx.bump_start != 0 {
+        sync_jit_bump(&mut exec_ctx, &mut context.heap);
+    }
+
+    if let Some((match_idx, ret_raw)) = non_latin1_ret {
+        let js_val = boa_core::heap::TracedValue::clone_from_raw(ret_raw).into_js_value();
+        let rc_pool = &mut jit_state_mut(context).t2_rc_pin_pool;
+        if rc_pool.len() != rc_base {
+            rc_pool.truncate(rc_base);
+        }
+        let repl_str = js_val.to_string(context)?;
+        if let JsStrVariant::Latin1(rb) = repl_str.as_str().variant() {
+            let base = match_idx * stride;
+            let m_start = flat_spans[base] as usize;
+            let m_end = flat_spans[base + 1] as usize;
+            if m_start >= *next_source_pos {
+                out_latin1.extend_from_slice(&bytes[*next_source_pos..m_start]);
+                out_latin1.extend_from_slice(rb);
+                *next_source_pos = m_end;
+            }
+            return Ok((match_idx + 1, None));
+        }
+        pending_utf16 = Some(repl_str);
+        return Ok((match_idx, pending_utf16));
+    }
+
+    let rc_pool = &mut jit_state_mut(context).t2_rc_pin_pool;
+    if rc_pool.len() != rc_base {
+        rc_pool.truncate(rc_base);
+    }
+
+    if let Some(err) = exit_err {
+        return Err(err);
+    }
+
+    if let Some((match_idx, deopt_id, spill)) = deopt_info {
+        let base = match_idx * stride;
+        let m_start = flat_spans[base] as usize;
+        let m_end = flat_spans[base + 1] as usize;
+        let live_opt = cell_function_feedback_cell(callable.cell_ptr())
+            .and_then(|fc| FeedbackCell::from_cell(fc).vector())
+            .and_then(FeedbackVector::optimized_code)
+            .unwrap_or(meta.opt_cell);
+        let opt_root = boa_core::object::shape::v2::TempRoot::new(live_opt);
+        // Re-materialize rooted arguments from the immutable `subject` so Moving GC cannot stale them.
+        let mut fresh_vals = Vec::with_capacity(n_caps + 3);
+        for g in 0..=n_caps {
+            let gs = flat_spans[base + g * 2];
+            if gs == u32::MAX {
+                fresh_vals.push(JsValue::undefined());
+            } else {
+                let ge = flat_spans[base + g * 2 + 1] as usize;
+                fresh_vals.push(JsValue::new(subject.get_expect(gs as usize..ge)));
+            }
+        }
+        fresh_vals.push(JsValue::from(m_start));
+        fresh_vals.push(JsValue::from(subject.clone()));
+        let fresh_bits: Vec<u64> = fresh_vals.iter().map(js_value_fresh_bits).collect();
+        let ret_val = resume_deopted_direct_t2(
+            context,
+            callable.cell_ptr(),
+            UNDEFINED_BITS,
+            &fresh_bits,
+            &opt_root,
+            deopt_id,
+            &deopt_buf,
+            spill,
+            0,
+            0,
+        )?;
+        let repl_str = ret_val.to_string(context)?;
+        if let JsStrVariant::Latin1(rb) = repl_str.as_str().variant() {
+            if m_start >= *next_source_pos {
+                out_latin1.extend_from_slice(&bytes[*next_source_pos..m_start]);
+                out_latin1.extend_from_slice(rb);
+                *next_source_pos = m_end;
+            }
+            return Ok((match_idx + 1, None));
+        }
+        return Ok((match_idx, Some(repl_str)));
+    }
+
+    Ok((completed, pending_utf16))
 }

@@ -232,6 +232,194 @@ impl GraphCtx {
         Ok(InlineOutcome::Continued)
     }
 
+    /// Attempts to inline `target_fn.call(thisArg, ...args)` when the `Function.prototype.call`
+    /// call site observed a monomorphic closure (`MONOMORPHIC_FN`) or monomorphic SFI
+    /// (`MONOMORPHIC_SFI`) receiver.
+    ///
+    /// Caller has already emitted `GuardFn(callee, Function.prototype.call)` with `call_fs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::opt) fn try_emit_fn_call_inlined(
+        &mut self,
+        dst: RegisterOperand,
+        target_fn_reg: RegisterOperand,
+        arg_span: (usize, usize),
+        pc_span: (u32, u32),
+        call_fs: FsId,
+        recv_state: u8,
+        recv_target: CellPtr,
+    ) -> Result<InlineOutcome, BuildFailure> {
+        let (args_start, argc) = arg_span;
+        let (_pc, next_pc) = pc_span;
+        let actual_argc = argc.saturating_sub(1);
+        if self.frame.inline_depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
+            || !self.frame.vstack.is_empty()
+            || self.in_inline_ctor()
+        {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let target_fn_val = self.reg_val(target_fn_reg);
+        let new_this_val = if argc > 0 {
+            self.frame.state[args_start]
+        } else {
+            self.c_val(ConstVal::Undefined)
+        };
+        let raw_args: Vec<ValueId> = (0..actual_argc)
+            .map(|i| self.frame.state[args_start + 1 + i])
+            .collect();
+        let raw_arg_tys: Vec<TypeSet> = (0..actual_argc)
+            .map(|i| self.frame.state_ty[args_start + 1 + i])
+            .collect();
+
+        if recv_state == boa_jit_abi::call_state::MONOMORPHIC_FN {
+            if self.inline_stack.contains(&recv_target.addr()) {
+                return Ok(InlineOutcome::NotInlined);
+            }
+            let Some((bc_len, callee_regs, has_loop, multi_loop, is_small_leaf)) = self
+                .frame
+                .snap
+                .inline_callees
+                .get(&recv_target.addr())
+                .map(|c| {
+                    (
+                        c.bytecode_len,
+                        c.reg_count,
+                        c.has_loop(),
+                        c.has_multi_loop(),
+                        c.is_small_leaf(),
+                    )
+                })
+            else {
+                return Ok(InlineOutcome::NotInlined);
+            };
+            if (!is_small_leaf && self.frame.inline_depth >= MAX_INLINE_DEPTH)
+                || self.skip_loop_callee(has_loop, multi_loop, bc_len)
+                || !self.can_fit_mir_budget(has_loop, bc_len)
+                || !self.can_fit_deopt_slots(callee_regs, actual_argc)
+            {
+                return Ok(InlineOutcome::NotInlined);
+            }
+            let cost = if is_small_leaf { bc_len / 2 } else { bc_len };
+            if cost > self.inline_budget {
+                return Ok(InlineOutcome::NotInlined);
+            }
+            let Some(outer_fs) = self.after_call_frame_state(next_pc, dst) else {
+                return Ok(InlineOutcome::NotInlined);
+            };
+            let Some(callee) = self.frame.snap.inline_callees.remove(&recv_target.addr()) else {
+                return Ok(InlineOutcome::NotInlined);
+            };
+            let fref = self.emit_guard_fn(target_fn_val, recv_target, call_fs);
+            let ret_opt = self.emit_inlined_callee_body(
+                callee,
+                recv_target,
+                fref,
+                None,
+                new_this_val,
+                &raw_args,
+                &raw_arg_tys,
+                call_fs,
+                outer_fs,
+            )?;
+            let Some((ret_val, ret_ty)) = ret_opt else {
+                return Ok(InlineOutcome::Terminated);
+            };
+            self.set_reg(dst, ret_val, ret_ty);
+            return Ok(InlineOutcome::Continued);
+        }
+
+        if recv_state == boa_jit_abi::call_state::MONOMORPHIC_SFI {
+            let Some((
+                bc_len,
+                callee_regs,
+                has_loop,
+                multi_loop,
+                is_small_leaf,
+                fn_shape,
+                expected_sfi,
+            )) = self
+                .frame
+                .snap
+                .sfi_inline_callees
+                .get(&recv_target.addr())
+                .and_then(|c| {
+                    let (fn_shape, sfi) = c.sfi_guard?;
+                    Some((
+                        c.bytecode_len,
+                        c.reg_count,
+                        c.has_loop(),
+                        c.has_multi_loop(),
+                        c.is_small_leaf(),
+                        fn_shape,
+                        sfi,
+                    ))
+                })
+            else {
+                return Ok(InlineOutcome::NotInlined);
+            };
+            if self.inline_stack.contains(&expected_sfi.addr())
+                || (!is_small_leaf && self.frame.inline_depth >= MAX_INLINE_DEPTH)
+                || self.skip_loop_callee(has_loop, multi_loop, bc_len)
+                || !self.can_fit_mir_budget(has_loop, bc_len)
+                || !self.can_fit_deopt_slots(callee_regs, actual_argc)
+            {
+                return Ok(InlineOutcome::NotInlined);
+            }
+            let cost = if is_small_leaf { bc_len / 2 } else { bc_len };
+            if cost > self.inline_budget {
+                return Ok(InlineOutcome::NotInlined);
+            }
+            let Some(outer_fs) = self.after_call_frame_state(next_pc, dst) else {
+                return Ok(InlineOutcome::NotInlined);
+            };
+            let Some(callee) = self
+                .frame
+                .snap
+                .sfi_inline_callees
+                .remove(&recv_target.addr())
+            else {
+                return Ok(InlineOutcome::NotInlined);
+            };
+            let shape_ref = self.consts.intern(fn_shape);
+            self.b
+                .emit_void(Op::GuardShape(target_fn_val, shape_ref), Some(call_fs));
+            let actual_sfi = self.b.emit_val(
+                Op::LoadField(
+                    target_fn_val,
+                    FieldKind::Fixed,
+                    u32_off(FUNCTION_SFI_OFFSET),
+                    Repr::Tagged,
+                ),
+                None,
+            );
+            let sfi_ref = self.consts.intern(expected_sfi);
+            let exp_sfi = self.c_val(ConstVal::Heap(sfi_ref));
+            let same_sfi = self
+                .b
+                .emit_val(Op::CmpTaggedIdentity(actual_sfi, exp_sfi), None);
+            self.emit_deopt_if_false(same_sfi, call_fs, DeoptReason::GuardFail);
+
+            let fref = self.consts.intern(recv_target);
+            let ret_opt = self.emit_inlined_callee_body(
+                callee,
+                recv_target,
+                fref,
+                Some(target_fn_val),
+                new_this_val,
+                &raw_args,
+                &raw_arg_tys,
+                call_fs,
+                outer_fs,
+            )?;
+            let Some((ret_val, ret_ty)) = ret_opt else {
+                return Ok(InlineOutcome::Terminated);
+            };
+            self.set_reg(dst, ret_val, ret_ty);
+            return Ok(InlineOutcome::Continued);
+        }
+
+        Ok(InlineOutcome::NotInlined)
+    }
+
     /// Attempts to devirtualize and inline a 2–4 target polymorphic SFI (`call_state::POLYMORPHIC`)
     /// call site by guarding function shape(s) and dispatching on `SharedFunctionInfo` identity.
     #[allow(clippy::too_many_arguments)]
@@ -722,6 +910,7 @@ impl GraphCtx {
             })
             .sum();
 
+        let is_mega_poly = pending.is_mega;
         for group in groups {
             let rep = group[0];
             let share_body = group.len() >= 2
@@ -777,6 +966,7 @@ impl GraphCtx {
                     (get_fs, outer_fs),
                     merge_bb,
                     &mut merged_ty,
+                    is_mega_poly,
                 )?;
                 self.b.switch_to_block(next_miss_bb);
                 continue;
@@ -812,15 +1002,38 @@ impl GraphCtx {
                     (get_fs, outer_fs),
                     merge_bb,
                     &mut merged_ty,
+                    is_mega_poly,
                 )?;
                 self.b.switch_to_block(miss_bb);
             }
         }
 
-        self.b.terminate(Terminator::Deopt {
-            fs: get_fs,
-            reason: DeoptReason::ShapeMismatch,
-        });
+        if let Some((ic_index, _)) = pending.mega_fallback
+            && let Ok(name_val) = self.emit_ic_name_const(ic_index)
+        {
+            merged_ty = TypeSet::ANY_JS;
+            let mode = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(3)));
+            let fallback_fn = self.b.emit_val(
+                Op::CallRuntime(
+                    boa_jit_abi::RuntimeFn::GetKeyedGeneric,
+                    vec![this_val, name_val, mode],
+                ),
+                Some(get_fs),
+            );
+            let fallback_ret = self.b.emit_val(
+                Op::CallJs(CallTarget::Dynamic(fallback_fn), this_val, raw_args),
+                Some(outer_fs),
+            );
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![fallback_ret],
+            });
+        } else {
+            self.b.terminate(Terminator::Deopt {
+                fs: get_fs,
+                reason: DeoptReason::ShapeMismatch,
+            });
+        }
         self.b.switch_to_block(merge_bb);
         let final_ty = if merged_ty.is_empty() {
             TypeSet::ANY_JS
@@ -842,6 +1055,7 @@ impl GraphCtx {
         fs_pair: (FsId, FsId),
         merge_bb: BlockId,
         merged_ty: &mut TypeSet,
+        is_mega_poly: bool,
     ) -> Result<(), BuildFailure> {
         let (get_fs, outer_fs) = fs_pair;
         let argc = raw_args.len();
@@ -856,6 +1070,11 @@ impl GraphCtx {
                 .inline_callees
                 .get(&fn_cell.addr())
                 .is_some_and(|c| {
+                    // For 5–8 shape `MegaPoly` sites, inline only tiny leaf getters/setters to
+                    // prevent recursive CFG blowup across class hierarchies (e.g. `DeltaBlue`).
+                    if is_mega_poly && (!c.is_small_leaf() || c.bytecode_len > 160) {
+                        return false;
+                    }
                     let cost = if c.is_small_leaf() {
                         c.bytecode_len / 2
                     } else {

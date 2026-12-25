@@ -1343,6 +1343,18 @@ impl<T: NativeObject> JsObject<T> {
         alloc_object_in(shape.cell_ptr(), ObjectFlags::EMPTY, data, heap)
     }
 
+    /// Allocates a typed object cell directly from a rooted cached shape [`boa_heap::CellPtr`],
+    /// returning the bare [`boa_heap::CellPtr`] with zero `GlobalSlot` handle allocation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn alloc_cell_from_cached_shape_ptr_and_data_in(
+        shape: CellPtr,
+        data: T,
+        heap: &mut boa_heap::Heap,
+    ) -> CellPtr {
+        alloc_object_cell_in(shape, ObjectFlags::EMPTY, data, heap)
+    }
+
     /// Allocates a typed `JsObject<T>` directly from a rooted cached shape [`boa_heap::CellPtr`],
     /// avoiding a temporary `Shape` (`GlobalSlot`) clone when the caller already roots the shape.
     #[doc(hidden)]

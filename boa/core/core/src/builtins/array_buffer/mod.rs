@@ -305,9 +305,96 @@ impl Clone for TrackedBytes {
     }
 }
 
+const ALIGNED_POOL_MIN_CAP: usize = 16 * 1024;
+const ALIGNED_POOL_MAX_CAP: usize = 16 * 1024 * 1024;
+const ALIGNED_POOL_MAX_ENTRIES: usize = 8;
+const ALIGNED_POOL_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+struct AlignedVecPool {
+    entries: Vec<AlignedVec<u8>>,
+    total_bytes: usize,
+}
+
+impl AlignedVecPool {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+thread_local! {
+    static ALIGNED_VEC_POOL: std::cell::RefCell<AlignedVecPool> =
+        const { std::cell::RefCell::new(AlignedVecPool::new()) };
+}
+
+/// Attempts to reuse a warm thread-local [`AlignedVec<u8>`] backing block with capacity in
+/// `[min_cap, max(2 * min_cap, min_cap + 64 KiB)]`, avoiding OS soft page faults on repeated
+/// large `ArrayBuffer` / `Buffer` allocations.
+#[inline]
+#[must_use]
+pub fn take_pooled_aligned_vec(min_cap: usize) -> Option<AlignedVec<u8>> {
+    if !(ALIGNED_POOL_MIN_CAP..=ALIGNED_POOL_MAX_CAP).contains(&min_cap) {
+        return None;
+    }
+    let max_acceptable = min_cap.saturating_mul(2).max(min_cap.saturating_add(65536));
+    ALIGNED_VEC_POOL
+        .try_with(|cell| {
+            let mut pool = cell.borrow_mut();
+            let mut best_idx: Option<usize> = None;
+            let mut best_cap = usize::MAX;
+            for (idx, v) in pool.entries.iter().enumerate() {
+                let cap = v.capacity();
+                if cap >= min_cap && cap <= max_acceptable && cap < best_cap {
+                    best_cap = cap;
+                    best_idx = Some(idx);
+                }
+            }
+            let idx = best_idx?;
+            let mut vec = pool.entries.swap_remove(idx);
+            pool.total_bytes = pool.total_bytes.saturating_sub(vec.capacity());
+            vec.clear();
+            Some(vec)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Returns a warm pooled [`AlignedVec<u8>`] with at least `min_cap` capacity, or allocates a
+/// fresh one when the pool misses.
+#[inline]
+#[must_use]
+pub fn alloc_pooled_aligned_vec(min_cap: usize) -> AlignedVec<u8> {
+    take_pooled_aligned_vec(min_cap).unwrap_or_else(|| AlignedVec::<u8>::with_capacity(0, min_cap))
+}
+
+#[inline]
+fn recycle_aligned_vec(mut vec: AlignedVec<u8>) {
+    let cap = vec.capacity();
+    if !(ALIGNED_POOL_MIN_CAP..=ALIGNED_POOL_MAX_CAP).contains(&cap) {
+        return;
+    }
+    vec.clear();
+    let _ = ALIGNED_VEC_POOL.try_with(|cell| {
+        let mut pool = cell.borrow_mut();
+        if pool.entries.len() < ALIGNED_POOL_MAX_ENTRIES
+            && pool.total_bytes.saturating_add(cap) <= ALIGNED_POOL_MAX_BYTES
+        {
+            pool.total_bytes += cap;
+            pool.entries.push(vec);
+        }
+    });
+}
+
 impl Drop for TrackedBytes {
     fn drop(&mut self) {
         boa_heap::record_external_free(self.0.len());
+        let cap = self.0.capacity();
+        if (ALIGNED_POOL_MIN_CAP..=ALIGNED_POOL_MAX_CAP).contains(&cap) {
+            let vec = std::mem::replace(&mut self.0, AlignedVec::new(0));
+            recycle_aligned_vec(vec);
+        }
     }
 }
 
@@ -728,17 +815,33 @@ pub fn create_byte_data_block(
         JsNativeError::range().with_message(format!("couldn't allocate the data block: {e}"))
     })?;
 
-    let mut data_block = AlignedVec::<u8>::new(64);
-    data_block.try_reserve_exact(alloc_size).map_err(|_| {
-        // V8's words for it; the layout or overflow behind it is the engine's business.
-        JsNativeError::range().with_message("Array buffer allocation failed")
-    })?;
+    let mut data_block = if let Some(pooled) = take_pooled_aligned_vec(alloc_size) {
+        pooled
+    } else {
+        let mut vec = AlignedVec::<u8>::new(64);
+        vec.try_reserve_exact(alloc_size).map_err(|_| {
+            // V8's words for it; the layout or overflow behind it is the engine's business.
+            JsNativeError::range().with_message("Array buffer allocation failed")
+        })?;
+        vec
+    };
 
     // since size <= alloc_size, then `size` must also fit inside a `usize`.
     let size = size as usize;
 
     // 2. Set all of the bytes of db to 0.
-    data_block.resize(size, 0);
+    if size > 0 {
+        if data_block.is_empty() && data_block.capacity() >= size {
+            // SAFETY: `data_block` has allocated capacity `>= size` and `u8` has no drop glue;
+            // writing `size` zero bytes initializes `[0..size)` before setting length to `size`.
+            unsafe {
+                std::ptr::write_bytes(data_block.as_mut_ptr(), 0, size);
+                data_block.set_len(size);
+            }
+        } else {
+            data_block.resize(size, 0);
+        }
+    }
 
     // 3. Return db.
     Ok(data_block)

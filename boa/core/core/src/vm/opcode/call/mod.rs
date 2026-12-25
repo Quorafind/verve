@@ -241,10 +241,21 @@ impl CallReg {
             return Err(Call::handle_not_callable());
         };
         if let Some(fb) = context.vm.frame().feedback.get() {
-            crate::vm::feedback::FeedbackVector::record_call_target_in(
+            let callee_cell = object.cell_ptr();
+            let recv_js_fn = (!crate::object::cell::cell_is_function(callee_cell))
+                .then(|| {
+                    context
+                        .vm
+                        .get_register_slot(this.into())
+                        .as_cell_ptr()
+                        .filter(|&c| crate::object::cell::cell_is_function(c))
+                })
+                .flatten();
+            crate::vm::feedback::FeedbackVector::record_call_target_with_recv_in(
                 fb,
                 u32::from(slot),
-                Some(object.cell_ptr()),
+                Some(callee_cell),
+                recv_js_fn,
                 &mut context.heap,
             );
         }

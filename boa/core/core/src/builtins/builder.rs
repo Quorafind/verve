@@ -492,6 +492,7 @@ impl BuiltInCallable<'_, '_> {
             .create_native_function_in(
                 NativeFunctionObject {
                     f: NativeFunction::from_fn_ptr(self.function),
+                    fast_cell_ctor: None,
                     name: self.name.clone(),
                     constructor: None,
                     call_behavior: NativeCallBehavior::Default,

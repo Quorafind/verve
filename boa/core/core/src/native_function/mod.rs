@@ -86,6 +86,11 @@ pub enum NativeCallBehavior {
     RejectNative,
 }
 
+/// Zero-`GlobalSlot` native constructor function pointer invoked directly by JIT `ConstructGeneric`
+/// when `new_target == ctor` in the active realm, returning the allocated object's [`boa_heap::CellPtr`].
+pub type FastCellCtorFn =
+    fn(boa_heap::CellPtr, &[JsValue], &mut Context) -> JsResult<boa_heap::CellPtr>;
+
 #[derive(Clone, Debug)]
 /// The data of an object containing a `NativeFunction`.
 pub struct NativeFunctionObject {
@@ -93,6 +98,9 @@ pub struct NativeFunctionObject {
     #[doc(hidden)]
     #[allow(missing_docs)]
     pub f: NativeFunction,
+
+    /// Optional zero-handle fast constructor returning a raw [`boa_heap::CellPtr`].
+    pub(crate) fast_cell_ctor: Option<FastCellCtorFn>,
 
     /// JavaScript name of the function.
     pub(crate) name: JsString,
@@ -108,6 +116,30 @@ pub struct NativeFunctionObject {
 }
 
 impl NativeFunctionObject {
+    /// Attaches a zero-handle fast constructor pointer for same-realm `new Ctor(...)` calls.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_fast_cell_ctor(&mut self, fast_ctor: FastCellCtorFn) {
+        self.fast_cell_ctor = Some(fast_ctor);
+    }
+
+    /// Returns `(fast_cell_ctor, name)` when this same-realm constructor provides a zero-handle
+    /// cell-returning fast path.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn same_realm_fast_cell_ctor(
+        &self,
+        active_realm: &Realm,
+    ) -> Option<(FastCellCtorFn, JsString)> {
+        self.constructor?;
+        let fp = self.fast_cell_ctor?;
+        if self.realm.as_ref().is_none_or(|r| r == active_realm) {
+            Some((fp, self.name.clone()))
+        } else {
+            None
+        }
+    }
     /// Returns `(fn_ptr, name)` when this native callable is a non-constructor pure function
     /// pointer belonging to `active_realm` (or realm-less).
     #[doc(hidden)]
@@ -567,6 +599,117 @@ pub fn call_native_fn_ptr_direct(
     let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, false);
 
     let result = fp(this, args, context).map_err(|err| err.inject_realm(context.realm().clone()));
+    context.sample_native_return();
+
+    context.vm.native_constructing = prev_constructing;
+    context.vm.native_active_function = prev_active;
+    if prev_caller.is_some() {
+        context.vm.caller_realm = prev_caller;
+    }
+
+    context.vm.shadow_stack.pop();
+
+    result
+}
+
+/// Zero-`GlobalSlot` fast path for constructing a same-realm native constructor directly from JIT
+/// `rt_t2_construct_generic`, avoiding allocating temporary `GlobalSlot` handles for `ctor`,
+/// `new_target`, or the returned object.
+#[doc(hidden)]
+#[inline]
+pub fn construct_native_fast_cell_direct(
+    ctor_cell: boa_heap::CellPtr,
+    fp: FastCellCtorFn,
+    name: JsString,
+    args: &[JsValue],
+    native_source_info: crate::vm::NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<boa_heap::CellPtr> {
+    context.check_runtime_limits()?;
+
+    let pc = context.vm.frame().pc;
+    context
+        .vm
+        .shadow_stack
+        .push_native(pc, name, native_source_info);
+
+    let prev_caller = if context.vm.caller_realm.is_some() {
+        context.vm.caller_realm.take()
+    } else {
+        None
+    };
+    let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, true);
+
+    let result =
+        fp(ctor_cell, args, context).map_err(|err| err.inject_realm(context.realm().clone()));
+    context.sample_native_return();
+
+    context.vm.native_constructing = prev_constructing;
+    if prev_caller.is_some() {
+        context.vm.caller_realm = prev_caller;
+    }
+
+    context.vm.shadow_stack.pop();
+
+    result
+}
+
+/// Fast path for constructing a same-realm plain [`NativeFunctionPointer`] constructor directly
+/// from JIT `rt_t2_construct_generic`, returning the raw [`boa_heap::CellPtr`] directly without
+/// cloning the returned [`JsObject`] handle.
+#[doc(hidden)]
+#[inline]
+pub fn construct_native_cell_ptr_direct(
+    obj: JsObject,
+    fp: NativeFunctionPointer,
+    name: JsString,
+    constructor: ConstructorKind,
+    args: &[JsValue],
+    native_source_info: crate::vm::NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<boa_heap::CellPtr> {
+    context.check_runtime_limits()?;
+
+    let pc = context.vm.frame().pc;
+    context
+        .vm
+        .shadow_stack
+        .push_native(pc, name, native_source_info);
+
+    let prev_caller = if context.vm.caller_realm.is_some() {
+        context.vm.caller_realm.take()
+    } else {
+        None
+    };
+    let new_target_val = JsValue::from(obj.clone());
+    let prev_active = context.vm.native_active_function.replace(obj);
+    let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, true);
+
+    let result = fp(&new_target_val, args, context)
+        .map_err(|err| err.inject_realm(context.realm().clone()))
+        .and_then(|v| {
+            if let Some(cell) = v.with_object(JsObject::cell_ptr) {
+                return Ok(cell);
+            }
+            if constructor.is_base() || v.is_undefined() {
+                let prototype = get_prototype_from_constructor(
+                    &new_target_val,
+                    StandardConstructors::object,
+                    context,
+                )?;
+                Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+                    &context.root_shape,
+                    prototype,
+                    OrdinaryObject,
+                    &mut context.heap,
+                )
+                .cell_ptr())
+            } else {
+                Err(JsNativeError::typ()
+                    .with_message("derived constructor can only return an Object or undefined")
+                    .into())
+            }
+        });
     context.sample_native_return();
 
     context.vm.native_constructing = prev_constructing;
