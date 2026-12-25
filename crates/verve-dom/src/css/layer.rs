@@ -13,7 +13,7 @@ use crate::dom::NodeId;
 
 /// Where every layer of every sheet of a cascade stands, as one number each, the first of
 /// them lowest.
-pub(super) struct LayerOrder {
+pub(crate) struct LayerOrder {
     /// For each sheet, the place of each of its layers.
     places: Vec<Vec<u32>>,
     count: u32,
@@ -24,7 +24,7 @@ impl LayerOrder {
     /// one layer across the sheets of a tree, ordered by where the tree's sheets first name it;
     /// a sublayer comes before the rules of the layer it is in, which are that layer's last
     /// sublayer; and a layer written without a name is a layer of its own.
-    pub(super) fn new(sheets: &[(NodeId, &Sheet)]) -> Self {
+    pub(crate) fn new(sheets: &[(NodeId, &Sheet)]) -> Self {
         let mut trees: Vec<(NodeId, Names)> = Vec::new();
         for (ordinal, (tree, sheet)) in sheets.iter().enumerate() {
             let at = trees
@@ -65,7 +65,7 @@ impl LayerOrder {
     }
 
     /// The place of layer `layer` of sheet number `sheet`; [`LAYERLESS`] stays as it is.
-    pub(super) fn place(&self, sheet: usize, layer: u32) -> u32 {
+    pub(crate) fn place(&self, sheet: usize, layer: u32) -> u32 {
         if layer == LAYERLESS {
             LAYERLESS
         } else {

@@ -271,3 +271,109 @@ fn ready_waits_for_the_faces_a_sheet_started_before_any_script_asked() {
         );
     });
 }
+
+#[test]
+fn layered_font_face_precedence_survives_out_of_order_loads_and_appended_sheets() {
+    on_page(|| {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut page = Page::new(Options::default());
+        let active = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let sink = Rc::clone(&active);
+        page.document.set_font_provider(Some(Box::new(move |font| {
+            if font.family.eq_ignore_ascii_case("custom-font") {
+                *sink.borrow_mut() = font.bytes.to_vec();
+            }
+            true
+        })));
+        let ahem_bytes = vec![0xAA; 16];
+        let noto_bytes = vec![0xBB; 24];
+
+        // Case 1: unlayered overrides @layer even when the lower-precedence font finishes later.
+        page.eval(
+            r#"window.s1 = document.createElement('style');
+               s1.textContent = `
+                 @font-face { font-family: custom-font; src: url('https://site.example/Ahem.ttf'); }
+                 @layer { @font-face { font-family: custom-font; src: url('https://site.example/Noto.ttf'); } }
+               `;
+               document.head.append(s1);
+               document.fonts.load('20px/1 custom-font');"#,
+        );
+        let reqs = page.document.take_requests();
+        let mut ahem_id = None;
+        let mut noto_id = None;
+        for req in &reqs {
+            if let Request::LoadFont { face, url } = req {
+                if url.ends_with("Ahem.ttf") {
+                    ahem_id = Some(*face);
+                } else if url.ends_with("Noto.ttf") {
+                    noto_id = Some(*face);
+                }
+            }
+        }
+        // Deliver higher-precedence Ahem first, then late-arriving lower-precedence Noto.
+        page.document
+            .settle_font_bytes(&mut page.runtime, ahem_id.unwrap(), ahem_bytes.clone());
+        page.document
+            .settle_font_bytes(&mut page.runtime, noto_id.unwrap(), noto_bytes.clone());
+        assert_eq!(
+            *active.borrow(),
+            ahem_bytes,
+            "unlayered @font-face must stay active after late lower-layer load"
+        );
+
+        // Case 2: appended lower-priority @layer base sheet must not clobber @layer override.
+        page.eval("s1.remove();");
+        page.eval(
+            r#"window.s2 = document.createElement('style');
+               s2.textContent = `
+                 @layer base, override;
+                 @layer override {
+                   @font-face { font-family: custom-font; src: url('https://site.example/Ahem2.ttf'); }
+                 }
+               `;
+               document.head.append(s2);
+               document.fonts.load('20px/1 custom-font');"#,
+        );
+        let reqs = page.document.take_requests();
+        let [
+            Request::LoadFont {
+                face: override_face,
+                ..
+            },
+        ] = &reqs[..]
+        else {
+            panic!("expected single override font request: {reqs:?}");
+        };
+        page.document
+            .settle_font_bytes(&mut page.runtime, *override_face, ahem_bytes.clone());
+        assert_eq!(*active.borrow(), ahem_bytes);
+
+        page.eval(
+            r#"window.s3 = document.createElement('style');
+               s3.textContent = `
+                 @layer base {
+                   @font-face { font-family: custom-font; src: url('https://site.example/Noto2.ttf'); }
+                 }
+               `;
+               document.head.append(s3);
+               document.fonts.load('20px/1 custom-font');"#,
+        );
+        let reqs = page.document.take_requests();
+        let [
+            Request::LoadFont {
+                face: base_face, ..
+            },
+        ] = &reqs[..]
+        else {
+            panic!("expected single base font request: {reqs:?}");
+        };
+        page.document
+            .settle_font_bytes(&mut page.runtime, *base_face, noto_bytes);
+        assert_eq!(
+            *active.borrow(),
+            ahem_bytes,
+            "appended @layer base @font-face must not override @layer override"
+        );
+    });
+}

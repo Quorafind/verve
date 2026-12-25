@@ -32,8 +32,11 @@ use super::{
     Accessor, Method, WebIdlClass, call_method, constructor_of, dom_error, prototype_of_target,
     webidl_class,
 };
-use crate::css::{FontFaceRule, call_arguments, split_slices, unquote, words};
-use crate::state::shared;
+use crate::css::{
+    FontFaceRule, LayerOrder, Origin, Sheet, call_arguments, split_slices, unquote, words,
+};
+use crate::dom::NodeId;
+use crate::state::{SheetOwner, shared};
 use crate::{FaceDescriptors, FontData, FontFaceId, FontOutcome, Request, Slant, stretch_percent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +100,10 @@ struct Face {
     /// and a script can neither delete it nor add it again.
     #[boa_heap(ignore)]
     css: bool,
+    /// Unpacked font bytes cached once a CSS-connected face loads, so higher-precedence `@layer`
+    /// faces can be re-applied deterministically regardless of async fetch completion order.
+    #[boa_heap(ignore)]
+    bytes: Option<Arc<[u8]>>,
     /// The promise of `loaded`, and what settles it.
     loaded: HeapVal,
     resolve: HeapObj,
@@ -209,6 +216,7 @@ fn new_face(
         status: FaceStatus::Unloaded,
         source,
         css,
+        bytes: None,
         loaded: HeapVal::from_js_value(promise.into()),
         resolve: HeapObj::from_js_object(resolvers.resolve.into()),
         reject: HeapObj::from_js_object(resolvers.reject.into()),
@@ -358,14 +366,28 @@ pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
         let state = shared(context);
         let state = state.borrow();
         let document = state.base_url();
-        state
-            .sheets
-            .iter()
-            .flat_map(|record| {
-                let base = record.sheet.base().unwrap_or(&document).clone();
-                let faces = record.sheet.font_faces().iter();
-                faces.map(move |rule| (Arc::clone(rule), base.clone()))
-            })
+        let sheet_trees: Vec<(NodeId, &Sheet)> =
+            state.sheets.iter().map(|r| (r.tree, &r.sheet)).collect();
+        let order = LayerOrder::new(&sheet_trees);
+        let mut ordinal = 0usize;
+        let mut ranked: Vec<((Origin, u32, usize), Arc<FontFaceRule>, Url)> = Vec::new();
+        for (sheet_idx, record) in state.sheets.iter().enumerate() {
+            let origin = match record.owner {
+                SheetOwner::UserAgent => Origin::UserAgent,
+                SheetOwner::User(_) => Origin::User,
+                _ => Origin::Author,
+            };
+            let base = record.sheet.base().unwrap_or(&document).clone();
+            for rule in record.sheet.font_faces() {
+                let place = order.place(sheet_idx, rule.layer());
+                ranked.push(((origin, place, ordinal), Arc::clone(rule), base.clone()));
+                ordinal += 1;
+            }
+        }
+        ranked.sort_by_key(|(key, _, _)| *key);
+        ranked
+            .into_iter()
+            .map(|(_, rule, base)| (rule, base))
             .collect()
     };
     let mut old = std::mem::take(&mut shared(context).borrow_mut().fonts.css);
@@ -411,6 +433,7 @@ pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
         (state.font_hook.is_some(), state.dom.revision)
     };
     if !same {
+        reapply_loaded_css_faces(context, None);
         refresh(context, false)?;
     }
     if !shows || unloaded.is_empty() {
@@ -477,18 +500,74 @@ fn settle(context: &mut Context, face: &JsObject, outcome: FontOutcome) -> JsRes
     refresh(context, !ok)
 }
 
+/// Re-applies already-loaded CSS `@font-face` entries to the host `font_hook` in cascade order
+/// (lowest to highest `@layer` precedence). When `after` is `Some((face, family_lower))`, only
+/// higher-precedence loaded faces of the same family are re-applied so a late-arriving lower-layer
+/// fetch cannot clobber a higher-layer face without adding redundant hook calls on normal loads.
+fn reapply_loaded_css_faces(context: &Context, after: Option<(&JsObject, &str)>) {
+    let Some(hook) = shared(context).borrow().font_hook.clone() else {
+        return;
+    };
+    let to_apply: Vec<FontData> = {
+        let state = shared(context);
+        let state = state.borrow();
+        let css = &state.fonts.css;
+        let start = match after {
+            Some((face, _)) => match css.iter().position(|c| c.face == *face) {
+                Some(pos) => pos + 1,
+                None => return,
+            },
+            None => 0,
+        };
+        let family_filter = after.map(|(_, family)| family);
+        css[start..]
+            .iter()
+            .filter_map(|entry| {
+                with_face(&entry.face.clone().into(), |f| {
+                    let bytes = f.bytes.as_ref()?;
+                    let data = font_data(&f.descriptors, Arc::clone(bytes));
+                    if family_filter.is_some_and(|want| !data.family.eq_ignore_ascii_case(want)) {
+                        return None;
+                    }
+                    Some(data)
+                })
+                .ok()
+                .flatten()
+            })
+            .collect()
+    };
+    if to_apply.is_empty() {
+        return;
+    }
+    for data in to_apply {
+        let _ = hook(data);
+    }
+    shared(context).borrow_mut().laid = None;
+}
+
 /// A face's bytes are in: a WOFF or WOFF2 file is unpacked, the page's text takes the font if it
 /// can (see [`crate::Document::set_font_provider`]), and the face loads or fails by its answer.
 /// The layout is stale after a font it uses.
 fn accept(context: &mut Context, face: &JsObject, bytes: Arc<[u8]>) -> JsResult<()> {
-    let Ok(bytes) = crate::woff::unpack(bytes) else {
+    let Ok(unpacked) = crate::woff::unpack(bytes) else {
         return settle(context, face, FontOutcome::Failed);
     };
-    let data = with_face(&face.clone().into(), |f| font_data(&f.descriptors, bytes))?;
+    let (data, css_face) = with_face(&face.clone().into(), |f| {
+        (font_data(&f.descriptors, Arc::clone(&unpacked)), f.css)
+    })?;
+    let family_lower = data.family.to_ascii_lowercase();
     let hook = shared(context).borrow().font_hook.clone();
     let ok = hook.as_ref().is_none_or(|hook| hook(data));
-    if ok && hook.is_some() {
-        shared(context).borrow_mut().laid = None;
+    if ok {
+        if css_face {
+            with_face(&face.clone().into(), |f| f.bytes = Some(unpacked))?;
+        }
+        if hook.is_some() {
+            shared(context).borrow_mut().laid = None;
+            if css_face {
+                reapply_loaded_css_faces(context, Some((face, &family_lower)));
+            }
+        }
     }
     let outcome = if ok {
         FontOutcome::Loaded

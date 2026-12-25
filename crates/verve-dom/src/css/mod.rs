@@ -111,6 +111,7 @@ pub(crate) use interpolate::{
     Composite, canonical_hyphenate_limit_chars, canonical_shadow, eval_transform_4x4,
     font_stretch_computed, format_mat4, parse_transform_origin_triple,
 };
+pub(crate) use layer::LayerOrder;
 pub(crate) use logical::computed_with as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;

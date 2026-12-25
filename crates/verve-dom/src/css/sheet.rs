@@ -161,18 +161,25 @@ pub struct RegisteredProperty {
 pub struct FontFaceRule {
     /// Its descriptors as written, by lower-case name: `font-family`, `src`, `unicode-range`…
     descriptors: Vec<(String, String)>,
+    /// Index of the enclosing `@layer` inside its stylesheet, or [`LAYERLESS`] when unlayered.
+    layer: u32,
 }
 
 impl FontFaceRule {
     /// The rule whose body is `body`; `None` without a family or a source, which make no face.
-    fn parse(body: &str) -> Option<Self> {
+    fn parse(body: &str, layer: u32) -> Option<Self> {
         let descriptors: Vec<(String, String)> = raw_declarations(body)
             .into_iter()
             .map(|d| (d.name.to_ascii_lowercase(), d.value.trim().to_owned()))
             .collect();
-        let rule = Self { descriptors };
+        let rule = Self { descriptors, layer };
         (rule.descriptor("font-family").is_some() && rule.descriptor("src").is_some())
             .then_some(rule)
+    }
+
+    /// The sheet-local `@layer` index of this `@font-face` rule, or [`LAYERLESS`] when unlayered.
+    pub(crate) fn layer(&self) -> u32 {
+        self.layer
     }
 
     /// The value of the descriptor `name` (lower case), the last given; `None` when absent or
@@ -510,7 +517,11 @@ impl SheetParser {
             }
             // A face is the page's whatever media it is under: it loads only when text uses it.
             "font-face" => {
-                if let Some(rule) = FontFaceRule::parse(body) {
+                let layer = match path.strip_suffix('.') {
+                    Some(name) => self.declare(name),
+                    None => LAYERLESS,
+                };
+                if let Some(rule) = FontFaceRule::parse(body, layer) {
                     self.font_faces.push(Arc::new(rule));
                 }
             }
