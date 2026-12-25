@@ -17,7 +17,7 @@ on:
       build:
         description: "N of the version 39.2.0-verve.N (a positive whole number)"
         required: true
-        default: "3"
+        default: "4"
 
 permissions:
   contents: read
@@ -230,7 +230,11 @@ jobs:
           notes=$(cat <<EOF
           ## Verve Electron v${VERSION}
 
-          Drop-in Electron 39.2.0 replacement powered by Rust, Boa JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, and GPUI — single binary under 50 MiB, zero Chromium.
+          Drop-in Electron 39.2.0 replacement powered by Rust, standalone Verve JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, and GPUI 0.3 — single binary under 50 MiB, zero Chromium.
+
+          ### Highlights
+          - **CSS & Layout Compatibility**: 80.3%+ W3C CSS WPT coverage across 17 core suites plus CSS Values 5 \`if()\`, \`safe\` alignment fallback, CSS Grid first/last baseline alignment, Grid vertical writing modes, and CSS Text 4 \`text-spacing-trim\` with OpenType \`halt\`/\`vhal\` support.
+          - **JS Engine, Runtime & Memory**: Major JIT v2 and Node built-in throughput gains (8/14 P60 benchmarks and Classic \`splay\` faster than Node.js v22.21.1), real OS memory telemetry in \`process.memoryUsage()\`, GPUI 0.3 migration, and halved video playback memory usage.
 
           ### Included Assets
           - Six-platform Electron archives (\`electron-v${VERSION}-<platform>-<arch>.zip\`) compatible with \`ELECTRON_MIRROR\` / \`@electron/get\`

@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading 'v' (e.g. 0.1.0)"
+        description: "Release version without leading 'v' (e.g. 0.2.1)"
         required: true
-        default: "0.1.0"
+        default: "0.2.1"
 
 permissions:
   contents: read
@@ -174,8 +174,8 @@ jobs:
           Lightweight pure-Rust JavaScript & TypeScript runtime targeting Node 22 + Web API compatibility, with zero-config \`.ts\` execution, Node-API (N-API v10) native addons, built-in \`verve install\`, zero-trust permission sandbox, 3-tier JIT v2 (T0/T1/T2 Cranelift + Immix GC), and persistent bytecode caching.
 
           ### Verve vs Node.js v22 (V8) Highlights
-          - **Throughput (JIT v2 O19, Windows x64)**: All 14/14 P60 benchmarks within **0.3×–2.5× of Node.js v22.21.1** (5/14 faster than V8: \`oo\` 0.8 vs 2.8 ms, \`template\` 0.1 vs 0.2 ms, \`concat\` 0.4 vs 0.7 ms, \`fib\` 4.7 vs 5.4 ms, \`json\` 126.0 vs 140.7 ms; Classic 5/5 within 2.4×–6.7×); **47,536/47,536** official \`test262\` differential tests pass with 0 differences.
-          - **Footprint & Startup**: Single ~31.4 MiB binary (win32-x64) with ~30 ms cold start vs ~67 ms on Node.js, built-in \`oxc\` TypeScript execution, \`verve install\`, and default zero-trust permissions.
+          - **Throughput (JIT v2, Windows x64, median of 5 runs)**: **8/14** P60 JS throughput benchmarks beat Node.js v22.21.1 outright (\`oo\` 1.0 vs 2.1 ms, \`sort\` 86.9 vs 166.0 ms, \`regex\` 0.8 vs 1.3 ms, \`closure\` 15.7 vs 18.5 ms, \`json\` 107.2 vs 124.6 ms, \`tokenize\` 2.5 vs 2.9 ms, \`fib\` 4.5 vs 5.2 ms, \`mapset\` 3.1 vs 3.2 ms), Classic \`splay\` beats V8 (**8.7 vs 11.8 ms**), and native Crypto+Gzip runs **2.7× faster** (0.71 vs 1.93 ms).
+          - **Footprint & Startup**: Single ~32.8 MiB binary (win32-x64) with **32.7 ms** cold start vs **101.1 ms** on Node.js (**3.1× faster**), **29.6 MiB** showcase RSS vs **53.3 MiB** on Node.js (**44.5% less RAM**), real OS memory telemetry in \`process.memoryUsage()\`, built-in \`oxc\` TypeScript execution, \`verve install\`, and default zero-trust permissions.
 
           ### Included Assets
           - Six-platform \`verve\` CLI archives (\`verve-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)

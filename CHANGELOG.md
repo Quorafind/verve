@@ -4,6 +4,34 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [v0.2.1 / electron v39.2.0-verve.4 / browser v0.1.5] — 2026-12-25
+
+Cross-product release bringing substantial JS engine, JIT v2, and CLI standard library throughput gains alongside CSS Grid baseline alignment, vertical grid writing modes, CSS Values 5 `if()`, and CJK `text-spacing-trim` typography.
+
+### JS Engine & JIT v2 (`boa/*`, `verve`)
+- **Built-in hot paths**: Added reusable `JSON.parse` reader state with speculative raw-key matching and 8-byte SWAR scanning, flat span scanning with stateful T2 callback batching for `RegExp.prototype.replace`, fast `Array.from({ length }, mapFn)` mapping, compact 24-byte `OrderedMap` entries with single-probe `HashTable::entry()` insertion, and per-thread large Latin-1 `SequenceString` pooling.
+- **Compiler & GC optimizations**: Added inline `old -> old` edge filtering in MIR generational write barriers, extended scalar replacement of aggregates (SRA) to dominated inner loops, inlined integer and Latin-1 `ToNumber`, added `FastRegExtra::EnvAndThis` register calling with loop-invariant pointer caching, shared representative `FeedbackVector`s across sibling closures, omitted dead generic safepoints on closed megamorphic caches, tightened inlining budgets, and scaled background T2 compilation to 4 worker threads.
+- **Standalone engine workspace**: Decoupled the `boa/` engine sub-workspace metadata and repository history cleanly from upstream Boa.
+
+### CLI Runtime & Node Built-ins (`verve`)
+- **Real OS memory telemetry**: Replaced static placeholder numbers in `process.memoryUsage()`, `process.memoryUsage.rss()`, `process.resourceUsage()`, and diagnostic reports with live OS working-set and `boa_heap` GC counters across Windows, Linux, and macOS.
+- **Standard library throughput**: Eliminated redundant zero-initialization and added temporary buffer pooling across `Buffer` base64/hex codecs, `TextEncoder`, `TextDecoder`, and symmetric `node:crypto` helpers; added lookup-table parsing and fast cell construction for ASCII `URL`s.
+- **Benchmarks vs Node.js v22.21.1 (Windows x64, median of 5 runs)**:
+  - **Showcase**: Cold start **32.7 ms** vs 101.1 ms (**3.1× faster**), Crypto+Gzip **0.71 ms** vs 1.93 ms (**2.7× faster**), RSS **29.6 MiB** vs 53.3 MiB (**44.5% less RAM**), JSON 10k **6.56 ms** vs 6.42 ms.
+  - **P60 JS Throughput (8/14 faster than Node.js)**: `oo` **1.0** vs 2.1 ms, `sort` **86.9** vs 166.0 ms, `regex` **0.8** vs 1.3 ms, `closure` **15.7** vs 18.5 ms, `json` **107.2** vs 124.6 ms, `tokenize` **2.5** vs 2.9 ms, `fib` **4.5** vs 5.2 ms, `mapset` **3.1** vs 3.2 ms.
+  - **Classic**: `splay` **8.7** vs 11.8 ms (**1.36× faster** than V8); `navierstokes` **4.5** vs 3.9 ms; `raytrace` **19.6** ms (1.86× faster than prior build); `deltablue` **50.0** ms (2.65× faster than prior build).
+
+### CSS, Layout & Typography (`verve-dom`, `verve-layout`, `verve-webview`, `patches/taffy`)
+- **CSS Values 5 & alignment**: Added computed-value `if()` conditional substitution and `safe` alignment fallback behavior.
+- **CSS Grid baseline & vertical writing modes**: Implemented first/last baseline sharing groups and container baseline export without polluting CSSOM margins, plus full `vertical-rl`, `vertical-lr`, and `sideways-lr` Grid track sizing, placement, and logical-to-physical axis transposition with isolated layout caches.
+- **CJK `text-spacing-trim`**: Added OpenType `GPOS`/`GSUB` `halt` and `vhal` table parsing in `verve-webview` (with DirectWrite font-table access on Windows and web-font parsing on all platforms) and CSS Text 4 `text-spacing-trim` trimming across fullwidth CJK punctuation runs and line edges.
+
+### Verve Electron & Verve Browser (`electron v39.2.0-verve.4`, `browser v0.1.5`)
+- **Electron v39.2.0-verve.4**: Consolidates the full CSS WPT 80.3%+ compliance leap, Grid baseline/vertical writing modes, `text-spacing-trim`, GPUI 0.3 migration, halved video playback RAM, and all JS engine / JIT v2 throughput gains since `v39.2.0-verve.3`.
+- **Browser v0.1.5**: Ships the new CSS `if()`, `safe` alignment, Grid baseline/vertical writing modes, `text-spacing-trim`, and JS/JIT v2 performance gains on top of the Arc-style browser chrome.
+
+---
+
 ## [browser v0.1.4] — 2026-12-25
 
 Arc-style browser chrome redesign and another CSS compatibility batch across the DOM, layout, and Taffy layers.
@@ -43,9 +71,9 @@ Milestone CSS standards compliance, browser architecture, and JIT v2 throughput 
 - **Typography, Multi-column, Painting & Web Animations**: `column-span: all` & `column-rule`, `text-wrap: nowrap|balance|pretty`, `::first-line`, unprefixed `line-clamp`, `white-space-collapse`, `text-indent: hanging|each-line`, `tab-size`, `border-image-width`/`outset`/`repeat`, software-screenshot wavy text decorations, `@property` typed interpolation, synchronous `getAnimations()`, standard `AnimationEffect` / `KeyframeEffect` API, WebIDL `AnimationEvent`/`TransitionEvent` coercion, overshooting easing extrapolation, and canonical shadow/3D-transform interpolation.
 
 ### Browser Performance & Rendering (`verve-dom`, `verve-layout`, `verve-page`, `verve-webview`, `verve-browser`)
-- **Four optimization pillars & Phase 2**: HTML string interning, cousin style sharing, O(subtree) incremental layout, lazy `NodeList`, faster selector/restyle hot paths, reduced layout/paint allocations, and preload improvements.
+- **DOM, layout & preload fast paths**: HTML string interning, cousin style sharing, O(subtree) incremental layout, lazy `NodeList`, faster selector/restyle hot paths, reduced layout/paint allocations, and preload improvements.
 
-### JS Engine & Runtime Throughput — Rounds 4–7 (`boa_engine`, `boa_jit`, `verve`)
+### JS Engine & Runtime Throughput (`boa_engine`, `boa_jit`, `verve`)
 - **JIT v2 & Immix GC**: OSR (On-Stack Replacement), polymorphic SFI inlining, Immix young pool, `for..of` native trampoline, inline `String.slice` / `indexOf` / `includes`, TLAB array growth, small-dict fast lookup, and fast-mode `Buffer.prototype` / `Buffer.length` (286.9× faster), `FastAsciiUrl`, and fast `EventEmitter.emit` / `PassThrough` streams.
 
 ---
@@ -66,7 +94,7 @@ Major browser and Electron performance, networking, rendering, and engine stabil
 - **Incremental DOM, CSS & layout**: Added sibling style sharing, COW inherited styles, isolated subtree incremental relayout (`Step::Subtree`), intrinsic image-size fast path, and segmented spatial hit-testing.
 
 ### JS Engine, JIT v2 & Host Hardening (`verve`, `boa_engine`, `verve-electron`, `verve-browser`)
-- **JIT v2 & parser throughput (O20–O23b, P1–P2, E1–E2, H1–H1c)**: Background T2 Cranelift compilation, lazy zero-AST PreParser, zero-copy UTF-8 lexer, fast `structuredClone`, SSE2 `TextEncoder.encodeInto`, zero-copy WebAssembly memory, proxy-free N-API callbacks, and persistent disk bytecode code cache in `verve-browser`.
+- **JIT v2 & parser throughput**: Background T2 Cranelift compilation, lazy zero-AST PreParser, zero-copy UTF-8 lexer, fast `structuredClone`, SSE2 `TextEncoder.encodeInto`, zero-copy WebAssembly memory, proxy-free N-API callbacks, and persistent disk bytecode code cache in `verve-browser`.
 - **Node.js & Web Streams compatibility**: Added `crypto.X509Certificate`, `stream.Readable` / `Writable` / `Duplex` `toWeb()` & `fromWeb()` interop, `fs` read/write support for standard file descriptors (`0`/`1`/`2`), inherited executable permissions for self-spawned `child_process`, and spec-compliant handled rejection marking on Web Streams.
 - **Correctness fixes**: Eliminated mixed-type strict-equality JIT deoptimization loops, drained background JIT compiles before GC, cleared dead register call slots so N-API external Buffers collect reliably, added COW Scope forking for sloppy direct `eval`, and guarded `String.prototype.replace` substitution against OOM allocation aborts (1,483/1,483 `test262` staging passing with 0 panics).
 

@@ -15,7 +15,7 @@
 
 传统 JavaScript 服务端与桌面端方案动辄引入数百 MB 的 C++ 运行时与整套 Chromium。Verve 用 **Rust** 重构了整条核心技术栈（无 Chromium、无 V8/libuv/OpenSSL/Skia C++、零 JS 垫片，仅底层调用系统窗口/GPU FFI 及 `ring` 密码学原语）：
 
-- **零 JS 垫片**：全部 Node.js 模块、Web API、DOM 节点、CSS 层叠引擎、布局引擎与 Electron API 均为 Rust 原生实现，运行在深度重构的 [Boa](https://github.com/boa-dev/boa) 引擎之上，内置三层 **JIT v2**（T0 解释器 + `boa_masm` T1 模板 JIT + `boa_mir`/Cranelift T2 SSA 优化编译器）、自研 Immix 分代移动 GC（`boa_heap`）与持久化字节码代码缓存。
+- **零 JS 垫片**：全部 Node.js 模块、Web API、DOM 节点、CSS 层叠引擎、布局引擎与 Electron API 均为 Rust 原生实现，运行在 Verve 独立演进的内置 Rust JS 引擎（`boa/*`）之上，内置三层 **JIT v2**（T0 解释器 + `boa_masm` T1 模板 JIT + `boa_mir`/Cranelift T2 SSA 优化编译器）、自研 Immix 分代移动 GC（`boa_heap`）与持久化字节码代码缓存。
 - **零 Chromium**：桌面端应用由 `verve-dom`（DOM + CSS 层叠）→ `verve-layout`（Taffy + 渲染线程行内/CJK 排版）→ [GPUI](https://www.gpui.rs/) GPU 硬件加速绘制完成。
 - **单进程多线程 Isolate 架构**：Electron 主进程与每个渲染页面各自运行在独立的 Rust 线程（`verve::isolate`）中，拥有独立堆内存、崩溃隔离与结构化克隆线程间 IPC，大幅降低内存占用与通信延迟。
 
@@ -25,7 +25,7 @@
 
 ### 1. `verve` —— 轻量级 Node.js / TypeScript 替代运行时
 
-单文件 Rust 可执行程序（冷启动 ~30 ms vs Node.js ~67 ms），开箱即可安全运行现代 JS / TS 脚本与服务：
+单文件 Rust 可执行程序（冷启动 ~32.7 ms vs Node.js ~101.1 ms），开箱即可安全运行现代 JS / TS 脚本与服务：
 
 - **原生 Node 22 + Web API**：支持 CommonJS 与 ESM 双向互操作（`exports`/`imports`、条件导出、`require(esm)`）、Node-API（N-API v10）`.node` 原生插件，完整内置 `fs`、`path`、`os`、`crypto`（摘要、HMAC、PBKDF2/HKDF/scrypt、AES、RSA、ECDSA/ECDH P-256/P-384、Ed25519、X25519）、`zlib`（gzip/deflate/brotli）、`stream`、`buffer`、`http`/`https`、`tls`（rustls）、`net`、`dgram`、`dns`、`child_process`、`worker_threads`、`vm`、`util`、`assert`、`async_hooks`、`readline`，以及 `fetch`、`WebSocket`、Web Streams、WebCrypto、`URL`/`URLPattern`、`Origin`、`MessageChannel`/`BroadcastChannel`、`Blob`/`File`、`Intl`、`WebAssembly`（wasmi）与 `indexedDB`。
 - **零配置运行 TypeScript**：直接运行 `.ts`、`.mts`、`.cts`（基于 `oxc` 原地类型擦除，遇到 `enum` / 构造参数属性自动降级转译）。
@@ -68,37 +68,39 @@
 | 中日韩/Emoji/SVG/异步 I/O 综合压测 | **378 ms** | 542 ms | **−30.3%** |
 | 2,000 行大 DOM 列表（`list2000.asar`） | **502 ms** | 558 ms | **−10.0%** |
 
-### Verve CLI（`v0.2.0`，JIT v2 O19）对比 Node.js `v22.21.1`（V8）
+### Verve CLI（`v0.2.1`，JIT v2）对比 Node.js `v22.21.1`（V8）
 
-测试环境：Windows 10 x64（Ryzen 9 7950X，Rust 1.95，`--no-code-cache`，5 轮中位数，完整记录见 [docs/electron/perf-js.md](docs/electron/perf-js.md)）：
+测试环境：Windows 10 x64（Ryzen 9 7950X，Rust 1.95，5 轮中位数，完整记录见 [docs/electron/perf-js.md](docs/electron/perf-js.md)）：
 
-#### P60 JS 吞吐基准套件（全部 14/14 进入 V8 的 0.3×–2.5×，其中 5 项超越 Node.js）
+#### P60 JS 吞吐基准套件（**8/14 项全面超越 Node.js v22.21.1**）
 
-| 基准项 | Node.js v22 (V8) | Verve JIT v2 | Verve T0 解释器 | JIT / Node |
-|---|---:|---:|---:|---:|
-| `oo`（100 万次方法调用） | 2.8 ms | **0.8 ms** | 1,106.7 ms | **0.3×（快 3.5 倍）** |
-| `template`（千行模板渲染） | 0.2 ms | **0.1 ms** | 0.7 ms | **0.5×（快 2.0 倍）** |
-| `concat`（2 万次字符串拼接） | 0.7 ms | **0.4 ms** | 3.9 ms | **0.6×（快 1.8 倍）** |
-| `fib`（`fib(30)`） | 5.4 ms | **4.7 ms** | 576.5 ms | **0.9×（快 1.1 倍）** |
-| `json`（5.4 MB 解析/序列化） | 140.7 ms | **126.0 ms** | 211.5 ms | **0.9×（快 1.1 倍）** |
-| `typed`（100 万 × 5 TypedArray） | 4.2 ms | **4.7 ms** | 3,371.3 ms | **1.1×** |
-| `closure`（100 万次 map/filter/reduce） | 18.5 ms | **21.8 ms** | 659.0 ms | **1.2×** |
-| `splitjoin`（2 万段切分与拼接） | 2.7 ms | **3.4 ms** | 13.9 ms | **1.3×** |
-| `mapset`（2 万次 Map/Set 读写删） | 4.0 ms | **5.2 ms** | 30.0 ms | **1.3×** |
-| `tokenize`（200 KB 粘性正则词法） | 2.5 ms | **3.3 ms** | 108.0 ms | **1.3×** |
-| `sort`（100 万数字排序） | 168.9 ms | **305.4 ms** | 6,070.0 ms | **1.8×** |
-| `regex`（5 千行正则匹配） | 1.7 ms | **3.7 ms** | 4.9 ms | **2.2×** |
-| `vdom`（2 千节点 diff × 5） | 4.0 ms | **8.7 ms** | 55.7 ms | **2.2×** |
-| `alloc`（30 万对象分配） | 9.2 ms | **23.0 ms** | 284.0 ms | **2.5×** |
+| 基准项 | Node.js v22 (V8) | Verve v0.2.1 (JIT v2) | Verve / Node |
+|---|---:|---:|---:|
+| `oo`（100 万次方法调用） | 2.1 ms | **1.0 ms** | **0.48×（快 2.1 倍）** |
+| `sort`（100 万数字排序） | 166.0 ms | **86.9 ms** | **0.52×（快 1.9 倍）** |
+| `regex`（5 千行正则匹配） | 1.3 ms | **0.8 ms** | **0.62×（快 1.6 倍）** |
+| `closure`（100 万次 map/filter/reduce） | 18.5 ms | **15.7 ms** | **0.85×（快 1.2 倍）** |
+| `json`（5.4 MB 解析/序列化） | 124.6 ms | **107.2 ms** | **0.86×（快 1.2 倍）** |
+| `tokenize`（200 KB 粘性正则词法） | 2.9 ms | **2.5 ms** | **0.86×（快 1.2 倍）** |
+| `fib`（`fib(30)`） | 5.2 ms | **4.5 ms** | **0.87×（快 1.2 倍）** |
+| `mapset`（2 万次 Map/Set 读写删） | 3.2 ms | **3.1 ms** | **0.97×（反超）** |
+| `splitjoin`（2 万段切分与拼接） | 2.2 ms | 2.4 ms | 1.09× |
+| `vdom`（2 千节点 diff × 5） | 2.8 ms | 3.2 ms | 1.14× |
+| `typed`（100 万 × 5 TypedArray） | 4.3 ms | 5.3 ms | 1.23× |
+| `alloc`（30 万对象分配） | 8.9 ms | 12.6 ms | 1.42× |
+| `concat`（2 万次字符串拼接） | 0.4 ms | 0.6 ms | 1.50× |
+| `template`（千行模板渲染） | 0.1 ms | 0.3 ms | 3.00× |
 
-#### Classic 经典基准与运行时维度对比
+#### Showcase、Classic 经典基准与运行时维度对比
 
-| 维度 / 基准 | Node.js v22 (V8) | Verve v0.2.0 (JIT v2) | 对比结论 |
+| 维度 / 基准 | Node.js v22.21.1 (V8) | Verve v0.2.1 (JIT v2) | 对比结论 |
 |---|---:|---:|---|
-| `splay` / `navierstokes` / `raytrace` | 8.6 / 3.9 / 5.9 ms | **20.6 / 9.7 / 20.6 ms** | **V8 的 2.4× / 2.5× / 3.5×** |
-| `richards` / `deltablue` | 10.6 / 6.1 ms | **46.9 / 41.0 ms** | **V8 的 4.4× / 6.7×** |
-| 进程冷启动（`-e 0`） | ~67 ms | **~30 ms** | **冷启动快约 2.2 倍** |
-| 发行体积（win32-x64） | ~80+ MiB（含 npm） | **31.38 MiB**（单文件） | **单可执行文件、零 C++ 运行时** |
+| 进程冷启动（`-e 1+1`，Showcase） | 101.11 ms | **32.70 ms** | **冷启动快 3.1 倍** |
+| Showcase Crypto+Gzip（256 KiB 原生） | 1.93 ms | **0.71 ms** | **快 2.7 倍** |
+| Showcase RSS 驻留内存 | 53.3 MiB | **29.6 MiB** | **省内存 44.5%** |
+| Classic `splay` / `navierstokes` / `raytrace` | 11.8 / 3.9 / 5.1 ms | **8.7** / 4.5 / 19.6 ms | **`splay` 快 1.36 倍**；1.15× / 3.84× |
+| Classic `richards` / `deltablue` | 10.1 / 5.7 ms | 42.5 / 50.0 ms | V8 的 4.21× / 8.77× |
+| 发行体积（win32-x64） | ~80+ MiB（含 npm） | **32.81 MiB**（单文件） | **单可执行文件、零 C++ 运行时** |
 | 原生 TypeScript（`.ts/.mts/.cts`） | 需实验开关 | **零配置原生内置（`oxc`）** | 原地擦除 + 自动转译兜底 |
 | 依赖安装与安全沙盒 | 依赖外部 `npm`、默认放行 | **内置 `verve install`、默认零信任** | 绝不执行 `postinstall` 脚本 |
 | `test262` JIT 差分回归（`t0` vs `t2-eager`） | — | **47,536 / 47,536（0 差异 / 0 panic）** | 覆盖全部 `language` 与 `built-ins` |
@@ -194,7 +196,7 @@ cargo test --locked -p verve-browser
 
 ```text
 src/                       Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
-boa/                       硬分叉 Boa 0.22.0 工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
+boa/                       Verve 独立内置 JS 引擎工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
 crates/
   verve-dom/               无头 DOM、CSS 层叠、Canvas 2D（tiny-skia）与可选 WebGL/WebGPU
   verve-gpu/               基于 wgpu 的跨平台 WebGPU 与 WebGL 1/2 引擎
@@ -213,7 +215,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 ---
 
-## 已知限制（v0.2.0 / v39.2.0-verve.3 / browser v0.1.4）
+## 已知限制（v0.2.1 / v39.2.0-verve.4 / browser v0.1.5）
 
 - **JIT v2 的 AArch64 后端**：T1/T2 原生代码生成目前覆盖 `x86_64`；`aarch64` 构建会自动安全运行在 T0 解释器模式。
 - **Chromium 专有特性**：WebRTC、`printToPDF`、`desktopCapturer`、Chrome 扩展、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议不在支持范围内（`WebGL 1/2` 与 `WebGPU` 已在 `verve-browser` 默认启用，亦可通过 `verve-dom` 的 `gpu` feature 按需开启；性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。

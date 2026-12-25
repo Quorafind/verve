@@ -15,7 +15,7 @@
 
 Traditional JavaScript desktop and server stacks pull in hundreds of megabytes of C++ runtime and Chromium. Verve rebuilds the stack in **Rust** (zero Chromium, zero V8/libuv/OpenSSL/Skia C++, zero JS polyfills — only OS window/GPU FFI and `ring`'s audited crypto primitives underneath):
 
-- **Zero JS polyfills**: Every Node.js module, Web API, DOM node, CSS cascade rule, layout box, and Electron API is implemented natively in Rust on top of a heavily customized [Boa](https://github.com/boa-dev/boa) fork featuring **JIT v2** (T0 interpreter + `boa_masm` T1 template JIT + `boa_mir`/Cranelift T2 SSA optimizing compiler), an Immix generational moving GC (`boa_heap`), and a persistent bytecode code cache.
+- **Zero JS polyfills**: Every Node.js module, Web API, DOM node, CSS cascade rule, layout box, and Electron API is implemented natively in Rust on top of Verve's standalone JS engine (`boa/*`) featuring **JIT v2** (T0 interpreter + `boa_masm` T1 template JIT + `boa_mir`/Cranelift T2 SSA optimizing compiler), an Immix generational moving GC (`boa_heap`), and a persistent bytecode code cache.
 - **Zero Chromium**: Desktop apps render via `verve-dom` (DOM + CSS cascade) → `verve-layout` (Taffy + inline/CJK text shaping on the renderer thread) → [GPUI](https://www.gpui.rs/) GPU-accelerated painting.
 - **Single-process, multi-threaded isolates**: Electron's main process and each renderer run in isolated Rust threads (`verve::isolate`) with independent heaps, structured-clone IPC, and crash isolation — cutting memory and IPC overhead dramatically.
 
@@ -25,7 +25,7 @@ Traditional JavaScript desktop and server stacks pull in hundreds of megabytes o
 
 ### 1. `verve` — Lightweight Node.js & TypeScript Runtime
 
-A single-binary Rust runtime (~30 ms cold start vs ~67 ms on Node.js) built for running modern JS/TS scripts, services, and tools safely:
+A single-binary Rust runtime (~32.7 ms cold start vs ~101.1 ms on Node.js) built for running modern JS/TS scripts, services, and tools safely:
 
 - **Native Node 22 + Web APIs**: CommonJS & ESM interop (`exports`/`imports`, `require(esm)`), Node-API (N-API v10) `.node` native addons, `fs`, `path`, `os`, `crypto` (hashes, HMAC, PBKDF2/HKDF/scrypt, AES, RSA, ECDSA/ECDH P-256/P-384, Ed25519, X25519), `zlib` (gzip/deflate/brotli), `stream`, `buffer`, `http`/`https`, `tls` (rustls), `net`, `dgram`, `dns`, `child_process`, `worker_threads`, `vm`, `util`, `assert`, `async_hooks`, `readline`, plus `fetch`, `WebSocket`, Web Streams, WebCrypto, `URL`/`URLPattern`, `Origin`, `MessageChannel`/`BroadcastChannel`, `Blob`/`File`, `Intl`, `WebAssembly` (wasmi), and `indexedDB`.
 - **Zero-config TypeScript**: Run `.ts`, `.mts`, and `.cts` directly (in-place type stripping via `oxc` with automatic transform fallback for `enum` / parameter properties).
@@ -68,37 +68,39 @@ Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, stripped release build wit
 | CJK + Emoji + SVG + Async I/O stress (`cjk-js-stress.asar`) | **378 ms** | 542 ms | **−30.3%** |
 | 2,000-row large DOM (`list2000.asar`) | **502 ms** | 558 ms | **−10.0%** |
 
-### Verve CLI (`v0.2.0`, JIT v2 O19) vs Node.js `v22.21.1` (V8)
+### Verve CLI (`v0.2.1`, JIT v2) vs Node.js `v22.21.1` (V8)
 
-Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, `--no-code-cache`, median of 5 runs; full methodology and logs in [docs/electron/perf-js.md](docs/electron/perf-js.md)):
+Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, median of 5 runs; full methodology and logs in [docs/electron/perf-js.md](docs/electron/perf-js.md)):
 
-#### P60 JS Throughput Suite (14/14 within 0.3×–2.5× of V8; 5/14 faster than Node.js)
+#### P60 JS Throughput Suite (**8/14 faster than Node.js v22.21.1**)
 
-| Benchmark | Node.js v22 (V8) | Verve JIT v2 | Verve T0 Interp | JIT / Node |
-|---|---:|---:|---:|---:|
-| `oo` (1M method calls) | 2.8 ms | **0.8 ms** | 1,106.7 ms | **0.3× (3.5× faster)** |
-| `template` (1k-row table) | 0.2 ms | **0.1 ms** | 0.7 ms | **0.5× (2.0× faster)** |
-| `concat` (20k appends) | 0.7 ms | **0.4 ms** | 3.9 ms | **0.6× (1.8× faster)** |
-| `fib` (`fib(30)`) | 5.4 ms | **4.7 ms** | 576.5 ms | **0.9× (1.1× faster)** |
-| `json` (5.4 MB parse/stringify) | 140.7 ms | **126.0 ms** | 211.5 ms | **0.9× (1.1× faster)** |
-| `typed` (1M × 5 TypedArray) | 4.2 ms | **4.7 ms** | 3,371.3 ms | **1.1×** |
-| `closure` (1M map/filter/reduce) | 18.5 ms | **21.8 ms** | 659.0 ms | **1.2×** |
-| `splitjoin` (20k parts) | 2.7 ms | **3.4 ms** | 13.9 ms | **1.3×** |
-| `mapset` (20k Map/Set churn) | 4.0 ms | **5.2 ms** | 30.0 ms | **1.3×** |
-| `tokenize` (200 KB sticky regex) | 2.5 ms | **3.3 ms** | 108.0 ms | **1.3×** |
-| `sort` (1M numbers) | 168.9 ms | **305.4 ms** | 6,070.0 ms | **1.8×** |
-| `regex` (5k lines) | 1.7 ms | **3.7 ms** | 4.9 ms | **2.2×** |
-| `vdom` (2k-node diff × 5) | 4.0 ms | **8.7 ms** | 55.7 ms | **2.2×** |
-| `alloc` (300k objects) | 9.2 ms | **23.0 ms** | 284.0 ms | **2.5×** |
+| Benchmark | Node.js v22 (V8) | Verve v0.2.1 (JIT v2) | Verve / Node |
+|---|---:|---:|---:|
+| `oo` (1M method calls) | 2.1 ms | **1.0 ms** | **0.48× (2.1× faster)** |
+| `sort` (1M numbers) | 166.0 ms | **86.9 ms** | **0.52× (1.9× faster)** |
+| `regex` (5k lines) | 1.3 ms | **0.8 ms** | **0.62× (1.6× faster)** |
+| `closure` (1M map/filter/reduce) | 18.5 ms | **15.7 ms** | **0.85× (1.2× faster)** |
+| `json` (5.4 MB parse/stringify) | 124.6 ms | **107.2 ms** | **0.86× (1.2× faster)** |
+| `tokenize` (200 KB sticky regex) | 2.9 ms | **2.5 ms** | **0.86× (1.2× faster)** |
+| `fib` (`fib(30)`) | 5.2 ms | **4.5 ms** | **0.87× (1.2× faster)** |
+| `mapset` (20k Map/Set churn) | 3.2 ms | **3.1 ms** | **0.97× (faster)** |
+| `splitjoin` (20k parts) | 2.2 ms | 2.4 ms | 1.09× |
+| `vdom` (2k-node diff × 5) | 2.8 ms | 3.2 ms | 1.14× |
+| `typed` (1M × 5 TypedArray) | 4.3 ms | 5.3 ms | 1.23× |
+| `alloc` (300k objects) | 8.9 ms | 12.6 ms | 1.42× |
+| `concat` (20k appends) | 0.4 ms | 0.6 ms | 1.50× |
+| `template` (1k-row table) | 0.1 ms | 0.3 ms | 3.00× |
 
-#### Classic Benchmarks & Runtime Comparison
+#### Showcase, Classic Benchmarks & Runtime Comparison
 
-| Benchmark / Dimension | Node.js v22 (V8) | Verve v0.2.0 (JIT v2) | Comparison |
+| Benchmark / Dimension | Node.js v22.21.1 (V8) | Verve v0.2.1 (JIT v2) | Comparison |
 |---|---:|---:|---|
-| `splay` / `navierstokes` / `raytrace` | 8.6 / 3.9 / 5.9 ms | **20.6 / 9.7 / 20.6 ms** | **2.4× / 2.5× / 3.5× of V8** |
-| `richards` / `deltablue` | 10.6 / 6.1 ms | **46.9 / 41.0 ms** | **4.4× / 6.7× of V8** |
-| Cold start (`-e 0`, showcase bench) | ~67 ms | **~30 ms** | **~2.2× faster cold start** |
-| Distribution footprint (win32-x64) | ~80+ MiB (Node + npm) | **31.38 MiB** (single binary) | **Single file, zero C++ runtime** |
+| Cold start (`-e 1+1`, showcase bench) | 101.11 ms | **32.70 ms** | **3.1× faster cold start** |
+| Showcase Crypto+Gzip (native, 256 KiB) | 1.93 ms | **0.71 ms** | **2.7× faster** |
+| Showcase RSS | 53.3 MiB | **29.6 MiB** | **44.5% less RAM** |
+| Classic `splay` / `navierstokes` / `raytrace` | 11.8 / 3.9 / 5.1 ms | **8.7** / 4.5 / 19.6 ms | **`splay` 1.36× faster**; 1.15× / 3.84× |
+| Classic `richards` / `deltablue` | 10.1 / 5.7 ms | 42.5 / 50.0 ms | 4.21× / 8.77× of V8 |
+| Distribution footprint (win32-x64) | ~80+ MiB (Node + npm) | **32.81 MiB** (single binary) | **Single file, zero C++ runtime** |
 | Native TypeScript (`.ts/.mts/.cts`) | Experimental / flag | **Zero-config built-in (`oxc`)** | Strip + auto transform fallback |
 | Package installer & permissions | External `npm`, permissive default | **Built-in `verve install`, zero-trust default** | Never runs lifecycle scripts |
 | `test262` JIT differential (`t0` vs `t2-eager`) | — | **47,536 / 47,536 (0 diffs, 0 panics)** | Verified across `language` & `built-ins` |
@@ -213,7 +215,7 @@ cargo test --locked -p verve-browser
 
 ```text
 src/                       Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
-boa/                       Hard-forked Boa 0.22.0 workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
+boa/                       Verve standalone JS engine workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
 crates/
   verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia), optional WebGL/WebGPU
   verve-gpu/               Cross-platform wgpu-backed WebGPU & WebGL 1/2 engine
@@ -232,7 +234,7 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 
 ---
 
-## Known Limitations (v0.2.0 / v39.2.0-verve.3 / browser v0.1.4)
+## Known Limitations (v0.2.1 / v39.2.0-verve.4 / browser v0.1.5)
 
 - **JIT v2 AArch64 codegen**: T1/T2 native code generation currently targets `x86_64`; `aarch64` builds run safely on the T0 interpreter until AArch64 codegen lands.
 - **Chromium-only features**: WebRTC, `printToPDF`, `desktopCapturer`, Chrome extensions, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol remain out of scope (`WebGL 1/2` and `WebGPU` are enabled in `verve-browser` and opt-in via `verve-dom`'s `gpu` feature; use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling, see [docs/electron/perf.md](docs/electron/perf.md)).
