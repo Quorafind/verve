@@ -6,52 +6,90 @@
 //! about a property that is not a custom one, a malformed test — makes the function invalid at
 //! computed-value time, which the caller turns into an invalid declaration.
 
-use super::calc::{angle, length_calc, milliseconds, number};
+use super::calc::{Metrics, angle, length_calc, math_number, milliseconds, number};
 use super::color::color;
 use super::media::{Environment, MediaQuery, split_keyword_top};
+use super::sheet::{RegisteredProperty, matches_property_syntax};
+use super::style::Style;
 use super::supports;
 use super::syntax::split_slices;
-use super::variables::{Lookup, substitute_env};
+use super::variables::{Lookup, LookupResult, StyleLookup, SubOutcome, substitute_env_outcome};
+use crate::fxhash::FxHashMap;
 
-/// The value the first holding test of the `if(...)` whose inside is `inner` gives, before
-/// `var()` and `if()` inside it are substituted. `None` when the function is invalid or no
-/// test holds and there is no `else`.
-pub(super) fn choose_branch<L: Lookup + ?Sized>(
-    inner: &str,
-    custom: &L,
-    env: &Environment,
-    depth: usize,
-) -> Option<String> {
-    if depth >= 64 {
-        return None;
-    }
-    for part in split_slices(inner, |c| c == ';') {
-        let (test, value) = split_once_top(part, ':')?;
-        let value = value.trim_start();
-        if test.trim().eq_ignore_ascii_case("else") {
-            return Some(value.to_owned());
-        }
-        if eval_condition(test.trim(), custom, env, depth) == Some(true) {
-            return Some(value.to_owned());
-        }
-    }
-    None
+/// Result of selecting an `if()` branch.
+pub(super) enum BranchOutcome {
+    Chosen(String),
+    None,
+    Cycle,
 }
 
-/// Evaluates an `if()` test: `Some(true)` or `Some(false)`, and `None` when it is not one the
-/// specification has (which makes the whole `if()` invalid).
-fn eval_condition<L: Lookup + ?Sized>(
-    text: &str,
-    custom: &L,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvalOutcome {
+    True,
+    False,
+    Unknown,
+    Cycle,
+}
+
+/// The value the first holding test of the `if(...)` whose inside is `inner` gives, before
+/// `var()` and `if()` inside it are substituted. `Cycle` when a condition triggers a custom
+/// property cycle (invalidating the whole declaration instead of falling through to `else`).
+pub(super) fn choose_branch<L: Lookup + ?Sized>(
+    inner: &str,
+    custom: &mut L,
     env: &Environment,
     depth: usize,
-) -> Option<bool> {
+) -> BranchOutcome {
     if depth >= 64 {
-        return None;
+        return BranchOutcome::None;
+    }
+    for part in split_slices(inner, |c| c == ';') {
+        let Some((test, value)) = split_once_top(part, ':') else {
+            return BranchOutcome::None;
+        };
+        let value = value.trim_start();
+        if test.trim().eq_ignore_ascii_case("else") {
+            return BranchOutcome::Chosen(value.to_owned());
+        }
+        match eval_condition(test.trim(), custom, env, depth) {
+            EvalOutcome::True => return BranchOutcome::Chosen(value.to_owned()),
+            EvalOutcome::Cycle => return BranchOutcome::Cycle,
+            EvalOutcome::False | EvalOutcome::Unknown => {}
+        }
+    }
+    BranchOutcome::None
+}
+
+/// Evaluates `@container style(<expr>)` using the same typed comparison, range, CSS-wide keyword,
+/// and `@property` engine as `if(style(...))`.
+pub(super) fn eval_container_style(
+    expr: &str,
+    container_style: Option<&Style>,
+    parent_style: Option<&Style>,
+    properties: Option<&FxHashMap<String, RegisteredProperty>>,
+    env: &Environment,
+) -> bool {
+    let mut lookup = StyleLookup {
+        style: container_style,
+        inherited: parent_style,
+        properties,
+    };
+    eval_style(expr, &mut lookup, env, 0) == EvalOutcome::True
+}
+
+/// Evaluates an `if()` test.
+fn eval_condition<L: Lookup + ?Sized>(
+    text: &str,
+    custom: &mut L,
+    env: &Environment,
+    depth: usize,
+) -> EvalOutcome {
+    if depth >= 64 {
+        return EvalOutcome::Unknown;
     }
     let text = text.trim();
     if text.is_empty() {
-        return None;
+        return EvalOutcome::Unknown;
     }
     let or_parts = split_keyword_top(text, "or");
     if or_parts.len() > 1 {
@@ -59,12 +97,19 @@ fn eval_condition<L: Lookup + ?Sized>(
         let mut unknown = false;
         for part in or_parts {
             match eval_condition(part, custom, env, depth + 1) {
-                Some(true) => holds = true,
-                Some(false) => {}
-                None => unknown = true,
+                EvalOutcome::Cycle => return EvalOutcome::Cycle,
+                EvalOutcome::True => holds = true,
+                EvalOutcome::False => {}
+                EvalOutcome::Unknown => unknown = true,
             }
         }
-        return (!unknown).then_some(holds);
+        return if holds {
+            EvalOutcome::True
+        } else if unknown {
+            EvalOutcome::Unknown
+        } else {
+            EvalOutcome::False
+        };
     }
     let and_parts = split_keyword_top(text, "and");
     if and_parts.len() > 1 {
@@ -72,25 +117,50 @@ fn eval_condition<L: Lookup + ?Sized>(
         let mut unknown = false;
         for part in and_parts {
             match eval_condition(part, custom, env, depth + 1) {
-                Some(false) => holds = false,
-                Some(true) => {}
-                None => unknown = true,
+                EvalOutcome::Cycle => return EvalOutcome::Cycle,
+                EvalOutcome::False => holds = false,
+                EvalOutcome::True => {}
+                EvalOutcome::Unknown => unknown = true,
             }
         }
-        return (!unknown).then_some(holds);
+        return if !holds {
+            EvalOutcome::False
+        } else if unknown {
+            EvalOutcome::Unknown
+        } else {
+            EvalOutcome::True
+        };
     }
     if let Some(rest) = not_operand(text) {
-        return eval_condition(rest, custom, env, depth + 1).map(|holds| !holds);
+        return match eval_condition(rest, custom, env, depth + 1) {
+            EvalOutcome::True => EvalOutcome::False,
+            EvalOutcome::False => EvalOutcome::True,
+            other => other,
+        };
     }
     if let Some((name, inner)) = function_call(text) {
         return match name.to_ascii_lowercase().as_str() {
             "style" => eval_style(inner, custom, env, depth + 1),
-            "media" => Some(MediaQuery::new(inner).matches(env)),
-            "supports" => Some(supports::evaluate_bare(inner)),
-            _ => None,
+            "media" => {
+                if MediaQuery::new(inner).matches(env) {
+                    EvalOutcome::True
+                } else {
+                    EvalOutcome::False
+                }
+            }
+            "supports" => {
+                if supports::evaluate_bare(inner) {
+                    EvalOutcome::True
+                } else {
+                    EvalOutcome::False
+                }
+            }
+            _ => EvalOutcome::Unknown,
         };
     }
-    let inner = strip_outer_parens(text)?;
+    let Some(inner) = strip_outer_parens(text) else {
+        return EvalOutcome::Unknown;
+    };
     eval_condition(inner, custom, env, depth + 1)
 }
 
@@ -199,16 +269,16 @@ fn split_once_top(text: &str, separator: char) -> Option<(&str, &str)> {
 /// The style queries of `style(...)`: a custom property has a value, or one it holds.
 fn eval_style<L: Lookup + ?Sized>(
     text: &str,
-    custom: &L,
+    custom: &mut L,
     env: &Environment,
     depth: usize,
-) -> Option<bool> {
+) -> EvalOutcome {
     if depth >= 64 {
-        return None;
+        return EvalOutcome::Unknown;
     }
     let text = text.trim();
     if text.is_empty() {
-        return None;
+        return EvalOutcome::Unknown;
     }
     let or_parts = split_keyword_top(text, "or");
     if or_parts.len() > 1 {
@@ -216,12 +286,19 @@ fn eval_style<L: Lookup + ?Sized>(
         let mut unknown = false;
         for part in or_parts {
             match eval_style(part, custom, env, depth + 1) {
-                Some(true) => holds = true,
-                Some(false) => {}
-                None => unknown = true,
+                EvalOutcome::Cycle => return EvalOutcome::Cycle,
+                EvalOutcome::True => holds = true,
+                EvalOutcome::False => {}
+                EvalOutcome::Unknown => unknown = true,
             }
         }
-        return (!unknown).then_some(holds);
+        return if holds {
+            EvalOutcome::True
+        } else if unknown {
+            EvalOutcome::Unknown
+        } else {
+            EvalOutcome::False
+        };
     }
     let and_parts = split_keyword_top(text, "and");
     if and_parts.len() > 1 {
@@ -229,15 +306,26 @@ fn eval_style<L: Lookup + ?Sized>(
         let mut unknown = false;
         for part in and_parts {
             match eval_style(part, custom, env, depth + 1) {
-                Some(false) => holds = false,
-                Some(true) => {}
-                None => unknown = true,
+                EvalOutcome::Cycle => return EvalOutcome::Cycle,
+                EvalOutcome::False => holds = false,
+                EvalOutcome::True => {}
+                EvalOutcome::Unknown => unknown = true,
             }
         }
-        return (!unknown).then_some(holds);
+        return if !holds {
+            EvalOutcome::False
+        } else if unknown {
+            EvalOutcome::Unknown
+        } else {
+            EvalOutcome::True
+        };
     }
     if let Some(rest) = not_operand(text) {
-        return eval_style(rest, custom, env, depth + 1).map(|holds| !holds);
+        return match eval_style(rest, custom, env, depth + 1) {
+            EvalOutcome::True => EvalOutcome::False,
+            EvalOutcome::False => EvalOutcome::True,
+            other => other,
+        };
     }
     if let Some(inner) = strip_outer_parens(text) {
         return eval_style(inner, custom, env, depth + 1);
@@ -245,61 +333,173 @@ fn eval_style<L: Lookup + ?Sized>(
     if let Some((name, value)) = split_once_top(text, ':') {
         let name = name.trim();
         if !name.starts_with("--") || name.chars().any(char::is_whitespace) {
-            return None;
+            return EvalOutcome::Unknown;
         }
-        let want = substitute_env(value.trim(), custom, env, depth + 1)?;
-        let actual = custom.custom(name).map(|v| v.trim());
-        if actual.is_none() && !is_css_wide(want.trim()) {
-            // Nothing to compare: a property with no value is not a value that differs.
-            return None;
-        }
-        return Some(matches_value(actual, want.trim(), env));
+        let want = match substitute_env_outcome(value.trim(), custom, env, depth + 1) {
+            SubOutcome::Value(val) => val,
+            SubOutcome::Cycle => return EvalOutcome::Cycle,
+            SubOutcome::Invalid => return EvalOutcome::False,
+        };
+        let actual = match custom.lookup_custom(name) {
+            LookupResult::Found(val) => Some(val),
+            LookupResult::Missing => None,
+            LookupResult::Cycle => return EvalOutcome::Cycle,
+        };
+        let actual_ref = actual.as_deref().map(str::trim);
+        let want_trimmed = want.trim();
+        let reg = custom.registered(name).cloned();
+        let inherited = custom.inherited_custom(name).map(|v| v.trim().to_owned());
+        let matched = matches_value_ctx(
+            actual_ref,
+            want_trimmed,
+            inherited.as_deref(),
+            reg.as_ref(),
+            env,
+        );
+        return if matched {
+            EvalOutcome::True
+        } else {
+            EvalOutcome::False
+        };
     }
     if let Some(range) = range_test(text) {
-        return Some(match range {
-            Range::Custom { name, op, operand } => {
-                let want = substitute_env(operand.trim(), custom, env, depth + 1)?;
-                let actual = custom.custom(name).map(|v| v.trim())?;
-                compare_values(actual, op, want.trim(), env)
-            }
-            Range::Values { left, op, right } => {
-                let left = substitute_env(left.trim(), custom, env, depth + 1)?;
-                let right = substitute_env(right.trim(), custom, env, depth + 1)?;
-                compare_values(left.trim(), op, right.trim(), env)
-            }
-        });
+        return eval_range(range, custom, env, depth);
     }
     let name = text;
     if !name.starts_with("--") || name.chars().any(char::is_whitespace) {
-        return None;
+        return EvalOutcome::Unknown;
     }
-    Some(
-        custom
-            .custom(name)
-            .is_some_and(|value| !value.trim().is_empty()),
-    )
+    match custom.lookup_custom(name) {
+        LookupResult::Cycle => EvalOutcome::Cycle,
+        LookupResult::Found(value) => {
+            if !value.trim().is_empty() {
+                EvalOutcome::True
+            } else {
+                EvalOutcome::False
+            }
+        }
+        LookupResult::Missing => EvalOutcome::False,
+    }
 }
 
-/// A range test: `--name <op> value`, `value <op> --name`, or two values compared.
+fn eval_range<L: Lookup + ?Sized>(
+    range: Range<'_>,
+    custom: &mut L,
+    env: &Environment,
+    depth: usize,
+) -> EvalOutcome {
+    let eval_side = |side: &str,
+                     custom: &mut L|
+     -> Result<Option<(String, Option<RegisteredProperty>)>, EvalOutcome> {
+        let side = side.trim();
+        if side.starts_with("--") && !side.chars().any(char::is_whitespace) {
+            let reg = custom.registered(side).cloned();
+            match custom.lookup_custom(side) {
+                LookupResult::Cycle => Err(EvalOutcome::Cycle),
+                LookupResult::Missing => Ok(None),
+                LookupResult::Found(val) => Ok(Some((val.trim().to_owned(), reg))),
+            }
+        } else {
+            match substitute_env_outcome(side, custom, env, depth + 1) {
+                SubOutcome::Cycle => Err(EvalOutcome::Cycle),
+                SubOutcome::Invalid => Ok(None),
+                SubOutcome::Value(val) => Ok(Some((val.trim().to_owned(), None))),
+            }
+        }
+    };
+    let check_pair = |lhs: &str,
+                      lhs_reg: Option<&RegisteredProperty>,
+                      op: &str,
+                      rhs: &str,
+                      rhs_reg: Option<&RegisteredProperty>| {
+        if let Some(reg) = lhs_reg
+            && !matches_registered_syntax(&reg.syntax, rhs, env)
+        {
+            return false;
+        }
+        if let Some(reg) = rhs_reg
+            && !matches_registered_syntax(&reg.syntax, lhs, env)
+        {
+            return false;
+        }
+        compare_values(lhs, op, rhs, env)
+    };
+    match range {
+        Range::Binary { left, op, right } => {
+            let lhs = match eval_side(left, custom) {
+                Ok(Some(v)) => v,
+                Ok(None) => return EvalOutcome::False,
+                Err(e) => return e,
+            };
+            let rhs = match eval_side(right, custom) {
+                Ok(Some(v)) => v,
+                Ok(None) => return EvalOutcome::False,
+                Err(e) => return e,
+            };
+            if check_pair(&lhs.0, lhs.1.as_ref(), op, &rhs.0, rhs.1.as_ref()) {
+                EvalOutcome::True
+            } else {
+                EvalOutcome::False
+            }
+        }
+        Range::Chained {
+            left,
+            op1,
+            mid,
+            op2,
+            right,
+        } => {
+            let lhs = match eval_side(left, custom) {
+                Ok(Some(v)) => v,
+                Ok(None) => return EvalOutcome::False,
+                Err(e) => return e,
+            };
+            let m = match eval_side(mid, custom) {
+                Ok(Some(v)) => v,
+                Ok(None) => return EvalOutcome::False,
+                Err(e) => return e,
+            };
+            let rhs = match eval_side(right, custom) {
+                Ok(Some(v)) => v,
+                Ok(None) => return EvalOutcome::False,
+                Err(e) => return e,
+            };
+            let ok = check_pair(&lhs.0, lhs.1.as_ref(), op1, &m.0, m.1.as_ref())
+                && check_pair(&m.0, m.1.as_ref(), op2, &rhs.0, rhs.1.as_ref());
+            if ok {
+                EvalOutcome::True
+            } else {
+                EvalOutcome::False
+            }
+        }
+    }
+}
+
+/// A binary (`a <op> b`) or chained (`a <op1> b <op2> c`) range test.
 enum Range<'a> {
-    Custom {
-        name: &'a str,
-        op: &'static str,
-        operand: &'a str,
-    },
-    Values {
+    Binary {
         left: &'a str,
         op: &'static str,
         right: &'a str,
     },
+    Chained {
+        left: &'a str,
+        op1: &'static str,
+        mid: &'a str,
+        op2: &'static str,
+        right: &'a str,
+    },
 }
 
-/// `--name <op> value`, `value <op> --name` or `left <op> right`.
+/// Parses binary (`--a > 10px`, `10px <= --a`) or chained (`10px < --a < 30px`) range tests.
 fn range_test(text: &str) -> Option<Range<'_>> {
     let mut depth = 0i32;
     let mut quote = None;
     let bytes = text.as_bytes();
     let mut i = 0usize;
+    let mut start = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    let mut ops: Vec<&'static str> = Vec::new();
     while i < bytes.len() {
         let c = text[i..].chars().next()?;
         if let Some(q) = quote {
@@ -321,58 +521,182 @@ fn range_test(text: &str) -> Option<Range<'_>> {
                     (_, true) => ">=",
                     (_, false) => ">",
                 };
-                let end = i + if inclusive { 2 } else { 1 };
-                return range_operands(&text[..i], op, &text[end..]);
+                parts.push(text[start..i].trim());
+                ops.push(op);
+                i += if inclusive { 2 } else { 1 };
+                start = i;
+                continue;
             }
-            '=' if depth <= 0 => return range_operands(&text[..i], "=", &text[i + 1..]),
+            '=' if depth <= 0 => {
+                parts.push(text[start..i].trim());
+                ops.push("=");
+                i += 1;
+                start = i;
+                continue;
+            }
             _ => {}
         }
         i += c.len_utf8();
     }
-    None
-}
-
-fn range_operands<'a>(left: &'a str, op: &'static str, right: &'a str) -> Option<Range<'a>> {
-    let left = left.trim();
-    let right = right.trim();
-    let is_custom = |side: &str| side.starts_with("--") && !side.chars().any(char::is_whitespace);
-    match (is_custom(left), is_custom(right)) {
-        (true, false) => Some(Range::Custom {
-            name: left,
-            op,
-            operand: right,
-        }),
-        (false, true) => Some(Range::Custom {
-            name: right,
-            op: flip_op(op),
-            operand: left,
-        }),
-        _ if !left.is_empty() && !right.is_empty() => Some(Range::Values { left, op, right }),
+    if ops.is_empty() {
+        return None;
+    }
+    parts.push(text[start..].trim());
+    match (parts.as_slice(), ops.as_slice()) {
+        ([left, right], [op]) if !left.is_empty() && !right.is_empty() => {
+            Some(Range::Binary { left, op, right })
+        }
+        ([left, mid, right], [op1, op2])
+            if !left.is_empty() && !mid.is_empty() && !right.is_empty() =>
+        {
+            let same_dir = (matches!(*op1, "<" | "<=") && matches!(*op2, "<" | "<="))
+                || (matches!(*op1, ">" | ">=") && matches!(*op2, ">" | ">="));
+            same_dir.then_some(Range::Chained {
+                left,
+                op1,
+                mid,
+                op2,
+                right,
+            })
+        }
         _ => None,
     }
 }
 
-fn flip_op(op: &'static str) -> &'static str {
-    match op {
-        "<" => ">",
-        "<=" => ">=",
-        ">" => "<",
-        ">=" => "<=",
-        _ => "=",
-    }
-}
-
-/// Whether a custom property's computed `actual` is `want`, as `style(--x: value)` asks it.
-fn matches_value(actual: Option<&str>, want: &str, env: &Environment) -> bool {
-    if is_css_wide(want) {
-        return match actual {
-            None => true,
-            Some(value) => value.eq_ignore_ascii_case(want),
-        };
+/// Whether a custom property's computed `actual` matches `want`, taking into account CSS-wide
+/// keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`) and `@property` syntax.
+fn matches_value_ctx(
+    actual: Option<&str>,
+    want: &str,
+    inherited: Option<&str>,
+    reg: Option<&RegisteredProperty>,
+    env: &Environment,
+) -> bool {
+    let lower = want.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "inherit" => return compare_optional(actual, inherited, reg, env),
+        "initial" => {
+            let initial = reg.and_then(|r| r.initial_value.as_deref()).map(str::trim);
+            return compare_optional(actual, initial, reg, env);
+        }
+        "unset" | "revert" | "revert-layer" => {
+            let inherits = reg.is_none_or(|r| r.inherits);
+            let target = if inherits {
+                inherited
+            } else {
+                reg.and_then(|r| r.initial_value.as_deref()).map(str::trim)
+            };
+            return compare_optional(actual, target, reg, env);
+        }
+        _ => {}
     }
     let Some(actual) = actual else {
         return false;
     };
+    if let Some(reg) = reg
+        && reg.syntax.trim() != "*"
+    {
+        if !matches_registered_syntax(&reg.syntax, want, env) {
+            return false;
+        }
+        return values_equal_registered(actual, want, &reg.syntax, env);
+    }
+    values_equal(actual, want, env)
+}
+
+fn compare_optional(
+    actual: Option<&str>,
+    target: Option<&str>,
+    reg: Option<&RegisteredProperty>,
+    env: &Environment,
+) -> bool {
+    match (actual, target) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            if let Some(reg) = reg
+                && reg.syntax.trim() != "*"
+            {
+                values_equal_registered(a, b, &reg.syntax, env)
+            } else {
+                values_equal(a, b, env)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn matches_registered_syntax(syntax: &str, value: &str, env: &Environment) -> bool {
+    let syntax = syntax.trim();
+    if syntax == "*" || matches_property_syntax(syntax, value) {
+        return true;
+    }
+    let metrics = Metrics::from_fonts(16., 16.);
+    for alt in syntax.split('|') {
+        let tok = alt.trim().trim_end_matches(['+', '#']);
+        let ok = match tok {
+            "<length>" => length_of(value, env).is_some_and(|l| !l.has_percent),
+            "<percentage>" => length_of(value, env).is_some_and(|l| l.has_percent && l.px == 0.),
+            "<length-percentage>" => length_of(value, env).is_some(),
+            "<number>" | "<integer>" => {
+                number(value).is_some() || math_number(value, metrics, env).is_some()
+            }
+            "<angle>" => angle(value).is_some(),
+            "<time>" => milliseconds(value).is_some(),
+            "<resolution>" => resolution(value).is_some(),
+            "<color>" => color(value).is_some(),
+            _ => false,
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn values_equal_registered(actual: &str, want: &str, syntax: &str, env: &Environment) -> bool {
+    let metrics = Metrics::from_fonts(16., 16.);
+    let as_num = |s: &str| number(s).or_else(|| math_number(s, metrics, env));
+    for alt in syntax.split('|') {
+        let tok = alt.trim().trim_end_matches(['+', '#']);
+        match tok {
+            "<integer>" => {
+                if let (Some(a), Some(b)) = (as_num(actual), as_num(want)) {
+                    return a.round() == b.round();
+                }
+            }
+            "<number>" => {
+                if let (Some(a), Some(b)) = (as_num(actual), as_num(want)) {
+                    return (a - b).abs() < 1e-4;
+                }
+            }
+            "<length>" | "<percentage>" | "<length-percentage>" => {
+                if let (Some(a), Some(b)) = (length_of(actual, env), length_of(want, env)) {
+                    return (a.px - b.px).abs() < 0.01 && (a.percent - b.percent).abs() < 0.01;
+                }
+            }
+            "<color>" => {
+                if let (Some(a), Some(b)) = (color(actual), color(want)) {
+                    return a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.005);
+                }
+            }
+            "<angle>" => {
+                if let (Some(a), Some(b)) = (angle(actual), angle(want)) {
+                    return (a - b).abs() < 1e-4;
+                }
+            }
+            "<time>" => {
+                if let (Some(a), Some(b)) = (milliseconds(actual), milliseconds(want)) {
+                    return (a - b).abs() < 1e-3;
+                }
+            }
+            "<resolution>" => {
+                if let (Some(a), Some(b)) = (resolution(actual), resolution(want)) {
+                    return (a - b).abs() < 0.01;
+                }
+            }
+            _ => {}
+        }
+    }
     values_equal(actual, want, env)
 }
 
@@ -463,19 +787,15 @@ fn zero_length(text: &str, env: &Environment) -> bool {
 }
 
 /// A bare number against a `calc()` of numbers, which has no unit of its own: `calc(5 + 1)`
-/// against `3`.
+/// against `3`, or two math-number expressions such as `calc(10px / 2px)` against `5`.
 fn number_against_math(actual: &str, want: &str, env: &Environment) -> Option<(f32, f32)> {
-    let math_of = |text: &str| {
-        text.contains('(')
-            .then(|| length_of(text, env))
-            .flatten()
-            .filter(|l| !l.has_percent)
-            .map(|l| l.px)
-    };
+    let metrics = Metrics::from_fonts(16., 16.);
+    let num_or_math = |text: &str| number(text).or_else(|| math_number(text, metrics, env));
     match (number(actual), number(want)) {
-        (Some(a), None) => math_of(want).map(|b| (a, b)),
-        (None, Some(b)) => math_of(actual).map(|a| (a, b)),
-        _ => None,
+        (Some(a), None) => math_number(want, metrics, env).map(|b| (a, b)),
+        (None, Some(b)) => math_number(actual, metrics, env).map(|a| (a, b)),
+        (None, None) => num_or_math(actual).zip(num_or_math(want)),
+        (Some(_), Some(_)) => None,
     }
 }
 
@@ -495,11 +815,4 @@ fn resolution(text: &str) -> Option<f32> {
         .strip_suffix("dpcm")
         .and_then(|n| n.trim().parse::<f32>().ok())
         .map(|dpcm| dpcm * 2.54 / 96.)
-}
-
-fn is_css_wide(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-    )
 }

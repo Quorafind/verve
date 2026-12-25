@@ -15,14 +15,17 @@ pub use verve_dom::{FaceDescriptors, Slant};
 #[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
 pub struct FontKey(pub u64);
 
-/// What text asks of a font beyond its families: its `font-weight`, `font-style` and
-/// `font-stretch`.
+/// What text asks of a font beyond its families: its `font-weight`, `font-style`,
+/// `font-stretch`, and resolved OpenType language system tag (for `locl` glyph selection).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FontRequest {
     pub weight: f32,
     pub slant: Slant,
     /// The width, in percent of normal.
     pub stretch: f32,
+    /// 4-byte ASCII OpenType language system tag (space-padded, e.g. `b"ZHS "`, `b"JAN "`),
+    /// or `[0; 4]` when no element language applies.
+    pub lang: [u8; 4],
 }
 
 impl Default for FontRequest {
@@ -31,6 +34,7 @@ impl Default for FontRequest {
             weight: 400.,
             slant: Slant::Normal,
             stretch: 100.,
+            lang: [0; 4],
         }
     }
 }
@@ -50,7 +54,7 @@ impl FontRequest {
     }
 
     /// The request as bits, for a key: equal requests, equal bits.
-    pub fn bits(&self) -> [u32; 4] {
+    pub fn bits(&self) -> [u32; 5] {
         let (kind, angle) = match self.slant {
             Slant::Normal => (0, 0.),
             Slant::Italic => (1, 0.),
@@ -61,7 +65,72 @@ impl FontRequest {
             kind,
             angle.to_bits(),
             self.stretch.to_bits(),
+            u32::from_be_bytes(self.lang),
         ]
+    }
+}
+
+/// Maps an HTML `lang` attribute (BCP-47 tag) and optional CSS `font-language-override` string
+/// to a 4-byte OpenType Language System Tag (for `locl` localized glyph variants), or `[0; 4]`
+/// when unspecified.
+pub fn ot_lang_tag(lang: Option<&str>, lang_override: Option<&str>) -> [u8; 4] {
+    if let Some(raw) = lang_override.map(str::trim)
+        && !raw.is_empty()
+        && !raw.eq_ignore_ascii_case("normal")
+    {
+        let unquoted = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(raw);
+        let bytes = unquoted.as_bytes();
+        if (1..=4).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_graphic()) {
+            let mut tag = [b' '; 4];
+            tag[..bytes.len()].copy_from_slice(bytes);
+            return tag;
+        }
+    }
+    let Some(lang) = lang.map(str::trim).filter(|l| !l.is_empty()) else {
+        return [0; 4];
+    };
+    let lower = lang.to_ascii_lowercase();
+    let mut parts = lower.split(['-', '_']);
+    match parts.next() {
+        Some("zh") => {
+            let subtags: Vec<&str> = parts.collect();
+            if subtags.iter().any(|p| *p == "hk" || *p == "mo") {
+                *b"ZHH "
+            } else if subtags.iter().any(|p| *p == "tw" || *p == "hant") {
+                *b"ZHT "
+            } else {
+                *b"ZHS "
+            }
+        }
+        Some("ja") => *b"JAN ",
+        Some("ko") => *b"KOR ",
+        Some("sr") => *b"SRB ",
+        Some("bg") => *b"BGR ",
+        Some("mk") => *b"MKD ",
+        Some("tr") => *b"TRK ",
+        Some("az") => *b"AZE ",
+        Some("ro") => *b"ROM ",
+        Some("vi") => *b"VIT ",
+        Some("pl") => *b"PLK ",
+        Some("nl") => *b"NLD ",
+        Some("ca") => *b"CAT ",
+        Some("cs") => *b"CSY ",
+        Some("sk") => *b"SKY ",
+        Some("de") => *b"DEU ",
+        Some("fr") => *b"FRA ",
+        Some("ru") => *b"RUS ",
+        Some("ar") => *b"ARA ",
+        Some("fa") => *b"FAR ",
+        Some("ur") => *b"URD ",
+        Some("he" | "iw") => *b"IWR ",
+        Some("hi") => *b"HIN ",
+        Some("th") => *b"THA ",
+        Some("en") => *b"ENG ",
+        _ => [0; 4],
     }
 }
 
@@ -570,7 +639,9 @@ impl TextMeasurer for HeadlessMeasurer {
     }
 
     fn resolve(&self, _families: &[String], request: FontRequest) -> FontKey {
-        FontKey((u64::from(request.weight.round() as u32) << 1) | u64::from(request.slanted()))
+        let low = (u64::from(request.weight.round() as u32) << 1) | u64::from(request.slanted());
+        let lang = u64::from(u32::from_be_bytes(request.lang));
+        FontKey((lang << 32) | low)
     }
 
     fn metrics(&self, _font: FontKey, size: f32) -> FontMetrics {
@@ -650,6 +721,25 @@ mod tests {
             plain,
             measurer.resolve(&["a".into()], FontRequest::default())
         );
+        let ja = FontRequest {
+            lang: ot_lang_tag(Some("ja"), None),
+            ..FontRequest::default()
+        };
+        let zhs = FontRequest {
+            lang: ot_lang_tag(Some("zh-Hans"), None),
+            ..FontRequest::default()
+        };
+        let zht = FontRequest {
+            lang: ot_lang_tag(Some("zh-Hant"), None),
+            ..FontRequest::default()
+        };
+        assert_eq!(ja.lang, *b"JAN ");
+        assert_eq!(zhs.lang, *b"ZHS ");
+        assert_eq!(zht.lang, *b"ZHT ");
+        assert_eq!(ot_lang_tag(Some("zh-HK"), None), *b"ZHH ");
+        assert_eq!(ot_lang_tag(Some("ja"), Some("\"SRB\"")), *b"SRB ");
+        assert_ne!(measurer.resolve(&[], ja), measurer.resolve(&[], zhs));
+        assert_ne!(measurer.resolve(&[], zhs), measurer.resolve(&[], zht));
     }
 
     #[test]

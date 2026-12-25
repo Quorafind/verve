@@ -1,8 +1,11 @@
 //! `@media` and `matchMedia`: what the viewport and the window's preferences answer.
 
 use super::calc::length_calc;
+use super::sheet::RegisteredProperty;
+use super::style::Style;
 use super::syntax::{split_outside, stands_at};
 use super::values::ROOT_FONT_SIZE;
+use crate::fxhash::FxHashMap;
 
 /// A media query, as `@media` and `matchMedia` give it.
 #[derive(Clone, Debug, PartialEq)]
@@ -299,20 +302,31 @@ impl ContainerQuery {
         }
     }
 
-    /// Evaluates size and `style(--*)` queries against a container's optional size metrics and
-    /// custom property lookup function.
-    pub fn matches<'a>(
+    /// Evaluates size and `style(--*)` queries with full container/parent styles and `@property`
+    /// registrations, reusing `if_fn`'s typed comparison & range engine.
+    pub(super) fn matches_with_styles(
         &self,
         width: Option<f32>,
         height: Option<f32>,
         env: &Environment,
-        style_lookup: &dyn Fn(&str) -> Option<&'a str>,
+        container_style: Option<&Style>,
+        parent_style: Option<&Style>,
+        properties: &FxHashMap<String, RegisteredProperty>,
     ) -> bool {
         let cond = self.condition.trim();
         if cond.is_empty() {
             return true;
         }
-        eval_container_expr(cond, width, height, env, style_lookup)
+        let style_eval = |expr: &str| {
+            super::if_fn::eval_container_style(
+                expr,
+                container_style,
+                parent_style,
+                Some(properties),
+                env,
+            )
+        };
+        eval_container_expr(cond, width, height, env, &style_eval)
     }
 
     /// Whether this query contains any `style(...)` function predicate.
@@ -321,12 +335,12 @@ impl ContainerQuery {
     }
 }
 
-fn eval_container_expr<'a>(
+fn eval_container_expr(
     expr: &str,
     width: Option<f32>,
     height: Option<f32>,
     env: &Environment,
-    style_lookup: &dyn Fn(&str) -> Option<&'a str>,
+    style_eval: &dyn Fn(&str) -> bool,
 ) -> bool {
     let trimmed = expr.trim();
     // Handle top-level `or` disjunctions first.
@@ -334,14 +348,14 @@ fn eval_container_expr<'a>(
     if or_parts.len() > 1 {
         return or_parts
             .iter()
-            .any(|part| eval_container_expr(part, width, height, env, style_lookup));
+            .any(|part| eval_container_expr(part, width, height, env, style_eval));
     }
     // Handle top-level `and` conjunctions.
     let and_parts = split_keyword_top(trimmed, "and");
     if and_parts.len() > 1 {
         return and_parts
             .iter()
-            .all(|part| eval_container_expr(part, width, height, env, style_lookup));
+            .all(|part| eval_container_expr(part, width, height, env, style_eval));
     }
     // Handle leading `not`.
     let lower = trimmed.to_ascii_lowercase();
@@ -350,12 +364,12 @@ fn eval_container_expr<'a>(
         .or_else(|| lower.strip_prefix("not(").map(|_| &lower[3..]))
     {
         let start = trimmed.len() - rest.len();
-        return !eval_container_expr(trimmed[start..].trim(), width, height, env, style_lookup);
+        return !eval_container_expr(trimmed[start..].trim(), width, height, env, style_eval);
     }
     // Handle `style(...)` container style queries (CSS Containment 3).
     if lower.starts_with("style(") && trimmed.ends_with(')') {
         let inner = trimmed[6..trimmed.len() - 1].trim();
-        return eval_style_query(inner, style_lookup);
+        return style_eval(inner);
     }
     // Strip outer parens.
     let inner = match trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -371,61 +385,12 @@ fn eval_container_expr<'a>(
         || split_keyword_top(inner, "and").len() > 1
         || split_keyword_top(inner, "or").len() > 1
     {
-        return eval_container_expr(inner, width, height, env, style_lookup);
+        return eval_container_expr(inner, width, height, env, style_eval);
     }
     let Some(width) = width else {
         return false;
     };
     container_feature_matches(inner, width, height, env)
-}
-
-fn eval_style_query<'a>(expr: &str, style_lookup: &dyn Fn(&str) -> Option<&'a str>) -> bool {
-    let trimmed = expr.trim();
-    let or_parts = split_keyword_top(trimmed, "or");
-    if or_parts.len() > 1 {
-        return or_parts
-            .iter()
-            .any(|part| eval_style_query(part, style_lookup));
-    }
-    let and_parts = split_keyword_top(trimmed, "and");
-    if and_parts.len() > 1 {
-        return and_parts
-            .iter()
-            .all(|part| eval_style_query(part, style_lookup));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("not ")
-        .or_else(|| lower.strip_prefix("not(").map(|_| &lower[3..]))
-    {
-        let start = trimmed.len() - rest.len();
-        return !eval_style_query(trimmed[start..].trim(), style_lookup);
-    }
-    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        return eval_style_query(inner, style_lookup);
-    }
-    if let Some((prop, want)) = trimmed.split_once(':') {
-        let prop = prop.trim();
-        let want = want.trim();
-        if !prop.starts_with("--") {
-            return false;
-        }
-        match style_lookup(prop) {
-            Some(actual) => {
-                if want.eq_ignore_ascii_case("initial") {
-                    false
-                } else {
-                    actual.trim() == want
-                }
-            }
-            None => want.eq_ignore_ascii_case("initial"),
-        }
-    } else {
-        let prop = trimmed;
-        prop.starts_with("--")
-            && style_lookup(prop)
-                .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("initial"))
-    }
 }
 
 pub(super) fn split_keyword_top<'a>(text: &'a str, kw: &str) -> Vec<&'a str> {

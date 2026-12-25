@@ -136,7 +136,11 @@ pub(super) const LAYERLESS: u32 = u32::MAX;
 #[derive(Clone, Debug)]
 pub(super) struct ScopeBound {
     pub(super) root: Option<SelectorList>,
+    pub(super) root_text: Option<String>,
     pub(super) limit: Option<SelectorList>,
+    /// Whether `<scope-end>` explicitly mentions `:scope` or `&` (allowing it to exclude the
+    /// scoping root itself rather than only strict descendants).
+    pub(super) limit_has_scope: bool,
 }
 
 /// A style rule of a sheet, with the media queries and the layer it is in.
@@ -586,7 +590,10 @@ impl SheetParser {
                 self.containers.pop();
             }
             "scope" => {
-                if let Some(bound) = parse_scope_prelude(condition) {
+                let outer_root_text = self.scopes.last().and_then(|s| s.root_text.as_deref());
+                if let Some(bound) =
+                    parse_scope_prelude(condition, !self.scopes.is_empty(), outer_root_text, None)
+                {
                     self.scopes.push(bound);
                     self.block(body, media, path);
                     self.scopes.pop();
@@ -604,7 +611,16 @@ impl SheetParser {
     }
 
     fn style_rule(&mut self, prelude: &str, body: &str, media: &[MediaQuery], path: &str) {
-        let Ok(mut selectors) = SelectorList::parse(prelude) else {
+        let scoped_prelude = if self.scopes.is_empty() {
+            None
+        } else {
+            expand_scoped_selector(
+                prelude,
+                self.scopes.last().and_then(|s| s.root_text.as_deref()),
+            )
+        };
+        let effective_prelude = scoped_prelude.as_deref().unwrap_or(prelude);
+        let Ok(mut selectors) = SelectorList::parse(effective_prelude) else {
             return;
         };
         if !selectors.resolve_namespaces(&self.namespaces) {
@@ -619,7 +635,7 @@ impl SheetParser {
             self.push_rule(selectors, declarations, media, path);
             return;
         }
-        self.parse_style_body(prelude, &selectors, body, media, path, 0);
+        self.parse_style_body(effective_prelude, &selectors, body, media, path, 0);
     }
 
     fn push_rule(
@@ -780,7 +796,13 @@ impl SheetParser {
                 }
             }
             "scope" => {
-                if let Some(bound) = parse_scope_prelude(condition) {
+                let outer_root_text = self.scopes.last().and_then(|s| s.root_text.as_deref());
+                if let Some(bound) = parse_scope_prelude(
+                    condition,
+                    !self.scopes.is_empty(),
+                    outer_root_text,
+                    Some(parent),
+                ) {
                     self.scopes.push(bound);
                     self.parse_style_body(parent, selectors, body, media, path, depth + 1);
                     self.scopes.pop();
@@ -825,26 +847,119 @@ fn at_rule_parts(at_rule: &str) -> (&str, &str) {
     (&at_rule[..end], &at_rule[end..])
 }
 
-/// Parses `@scope [(<root>)] [to (<limit>)]` prelude.
-fn parse_scope_prelude(prelude: &str) -> Option<ScopeBound> {
+/// Expands `&` and leading relative combinators (`>`, `+`, `~`) inside a `@scope` style rule.
+fn expand_scoped_selector(prelude: &str, root_text: Option<&str>) -> Option<String> {
+    let scope_ref = match root_text {
+        Some(root) if !root.is_empty() => format!(":where(:scope):is({root})"),
+        _ => ":scope".to_owned(),
+    };
+    let mut changed = false;
+    let mut out = Vec::new();
+    for raw in split_slices(prelude, |c| c == ',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(replaced) = replace_ampersand(trimmed, &scope_ref) {
+            changed = true;
+            out.push(replaced);
+        } else if trimmed.starts_with(['>', '+', '~']) {
+            changed = true;
+            out.push(format!(":where(:scope) {trimmed}"));
+        } else {
+            out.push(trimmed.to_owned());
+        }
+    }
+    changed.then(|| out.join(", "))
+}
+
+/// Normalizes a relative selector list inside `<scope-end>` (or nested `<scope-start>`): replaces
+/// `&` with `amp_ref` (`:scope` or enclosing style rule), prepends `:scope ` before leading
+/// combinators (`>`, `+`, `~`), and reports whether any branch explicitly referenced `:scope`/`&`.
+fn normalize_scope_selector(raw: &str, amp_ref: &str, allow_leading_comb: bool) -> (String, bool) {
+    let mut has_scope = false;
+    let mut parts = Vec::new();
+    for item in split_slices(raw, |c| c == ',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut sel = if let Some(replaced) = replace_ampersand(trimmed, amp_ref) {
+            has_scope = true;
+            replaced
+        } else {
+            trimmed.to_owned()
+        };
+        if sel.to_ascii_lowercase().contains(":scope") {
+            has_scope = true;
+        }
+        if allow_leading_comb && sel.starts_with(['>', '+', '~']) {
+            sel = format!(":scope {sel}");
+        }
+        parts.push(sel);
+    }
+    (parts.join(", "), has_scope)
+}
+
+/// Parses `@scope [(<root>)] [to (<limit>)]` prelude, supporting `&` and implicit `:scope` in
+/// `<scope-end>` and nested `<scope-start>`.
+fn parse_scope_prelude(
+    prelude: &str,
+    outer_scope: bool,
+    outer_root_text: Option<&str>,
+    parent_sel: Option<&str>,
+) -> Option<ScopeBound> {
     let mut rest = prelude.trim();
     if rest.is_empty() {
         return Some(ScopeBound {
             root: None,
+            root_text: None,
             limit: None,
+            limit_has_scope: false,
         });
     }
-    let root = if rest.starts_with('(') {
+    let (root, root_text) = if rest.starts_with('(') {
         let close = super::syntax::matching_parenthesis(rest, 0)?;
         let inner = rest[1..close].trim();
-        let parsed = SelectorList::parse(inner).ok()?;
+        let amp_ref = match parent_sel {
+            Some(p) => format!(":is({p})"),
+            None => ":scope".to_owned(),
+        };
+        let (normalized, _) =
+            normalize_scope_selector(inner, &amp_ref, outer_scope || parent_sel.is_some());
+        let parsed = SelectorList::parse(&normalized).ok()?;
+        // For `&` expansion inside this scope's style rules, resolve any outer `:scope` reference
+        // against the outer scope's root selector text so `:scope` is not re-bound to the inner root.
+        let rule_root_text = if normalized.to_ascii_lowercase().contains(":scope") {
+            match outer_root_text {
+                Some(outer) => {
+                    let (resolved, _) =
+                        normalize_scope_selector(inner, &format!(":is({outer})"), false);
+                    if resolved.to_ascii_lowercase().contains(":scope")
+                        || resolved.starts_with(['>', '+', '~'])
+                    {
+                        None
+                    } else {
+                        Some(resolved)
+                    }
+                }
+                None => None,
+            }
+        } else {
+            Some(normalized)
+        };
         rest = rest[close + 1..].trim();
-        Some(parsed)
+        (Some(parsed), rule_root_text)
     } else {
-        None
+        (None, None)
     };
     if rest.is_empty() {
-        return Some(ScopeBound { root, limit: None });
+        return Some(ScopeBound {
+            root,
+            root_text,
+            limit: None,
+            limit_has_scope: false,
+        });
     }
     let after_to = rest
         .get(..2)
@@ -861,10 +976,14 @@ fn parse_scope_prelude(prelude: &str) -> Option<ScopeBound> {
     if !after_to[close + 1..].trim().is_empty() {
         return None;
     }
-    let limit = SelectorList::parse(after_to[1..close].trim()).ok()?;
+    let limit_raw = after_to[1..close].trim();
+    let (limit_norm, limit_has_scope) = normalize_scope_selector(limit_raw, ":scope", true);
+    let limit = SelectorList::parse(&limit_norm).ok()?;
     Some(ScopeBound {
         root,
+        root_text,
         limit: Some(limit),
+        limit_has_scope,
     })
 }
 

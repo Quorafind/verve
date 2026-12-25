@@ -161,6 +161,30 @@ fn element_matches_tag(node: &Node, wanted: &str) -> bool {
 }
 
 impl Dom {
+    /// 1-based element index and total element sibling count for `id` among its parent's element
+    /// children (CSS Values 5 `sibling-index()` / `sibling-count()`). Returns `(1, 1)` when `id`
+    /// has no parent or is not an element child of its parent.
+    pub(crate) fn sibling_position(&self, id: NodeId) -> (u32, u32) {
+        let Some(parent) = self.parent(id) else {
+            return (1, 1);
+        };
+        let mut index = 0u32;
+        let mut count = 0u32;
+        for &child in self.children(parent) {
+            if self.get(child).is_some_and(|node| node.is_element()) {
+                count += 1;
+                if child == id {
+                    index = count;
+                }
+            }
+        }
+        if index == 0 {
+            (1, count.max(1))
+        } else {
+            (index, count)
+        }
+    }
+
     /// First element under `root` matching `selector`, returning a parse error for invalid syntax.
     pub(crate) fn query_checked(
         &self,

@@ -27,12 +27,82 @@ pub(super) fn math(part: &str) -> Option<String> {
         return None;
     }
     if has_relative_length(&lower) || lower.contains("cq") {
-        if name == "calc" {
-            return simplify_calc_sum_order(&lower);
-        }
-        return None;
+        return match name {
+            "calc" => simplify_calc_sum_order(&lower),
+            "round" | "mod" | "rem" | "abs" | "sign" | "min" | "max" | "clamp" | "hypot"
+            | "atan2" => simplify_math_call(name, &lower),
+            _ => None,
+        };
     }
     specified_math_text(&lower)
+}
+
+/// Canonicalizes a CSS math function call whose arguments retain relative/viewport/container units
+/// (`round(nearest, 1em, 2px)` -> `round(1em, 2px)`, `round(up, 2em + 3em, calc(1px + 2px))` ->
+/// `round(up, 5em, 3px)`, `abs(calc(10em / 2))` -> `abs(5em)`).
+fn simplify_math_call(name: &str, lower: &str) -> Option<String> {
+    let prefix = format!("{name}(");
+    let inner = lower.strip_prefix(&prefix)?.strip_suffix(')')?.trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let raw_args = split_outside(inner, ',');
+    if raw_args.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    let mut out_args: Vec<String> = Vec::with_capacity(raw_args.len());
+    for (idx, raw) in raw_args.iter().enumerate() {
+        let arg = raw.trim();
+        if name == "round" && idx == 0 {
+            if arg == "nearest" {
+                // CSS Values 4 §10.10: default `nearest` rounding strategy is omitted on serialization.
+                changed = true;
+                continue;
+            }
+            if matches!(arg, "up" | "down" | "to-zero") {
+                out_args.push(arg.to_owned());
+                continue;
+            }
+        }
+        let simplified = simplify_math_arg(arg);
+        if simplified != arg {
+            changed = true;
+        }
+        out_args.push(simplified);
+    }
+    if !changed {
+        return None;
+    }
+    Some(format!("{name}({})", out_args.join(", ")))
+}
+
+fn simplify_math_arg(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if !has_relative_length(trimmed) && !trimmed.contains("cq") {
+        let wrapped = if trimmed.contains('(') {
+            trimmed.to_owned()
+        } else {
+            format!("calc({trimmed})")
+        };
+        if let Some(eval) = specified_math_text(&wrapped)
+            && let Some(unwrapped) = eval.strip_prefix("calc(").and_then(|s| s.strip_suffix(')'))
+        {
+            return unwrapped.to_owned();
+        }
+    }
+    if let Some(sub) = math(trimmed) {
+        if let Some(unwrapped) = sub.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
+            return unwrapped.to_owned();
+        }
+        return sub;
+    }
+    if let Some(sum) = simplify_calc_sum_order(&format!("calc({trimmed})"))
+        && let Some(unwrapped) = sum.strip_prefix("calc(").and_then(|s| s.strip_suffix(')'))
+    {
+        return unwrapped.to_owned();
+    }
+    trimmed.to_owned()
 }
 
 /// `calc-mix()` as specified (CSS Values 5): its shares brought to 100% and its items without one
@@ -83,48 +153,93 @@ fn is_operator(word: &str) -> bool {
     matches!(word, "+" | "-" | "*" | "/")
 }
 
-/// Canonicalizes a linear `calc(term1 + term2 ...)` sum containing relative/viewport/container
-/// units per CSS Values 4 §10.10: `%` first, then dimensions sorted ASCII case-insensitively by
-/// unit name, folding absolute length units (`cm`/`in`/`mm`/`pc`/`pt`/`q`) into `px`.
+/// Canonicalizes a linear `calc(term1 + term2 ...)` sum (with optional scalar `*`/`/` factors)
+/// containing relative/viewport/container units per CSS Values 4 §10.10: `%` first, then
+/// dimensions sorted ASCII case-insensitively by unit name, folding absolute length units
+/// (`cm`/`in`/`mm`/`pc`/`pt`/`q`) into `px`.
 fn simplify_calc_sum_order(lower: &str) -> Option<String> {
     let inner = lower.strip_prefix("calc(")?.strip_suffix(')')?.trim();
-    if inner.is_empty() || inner.contains(['(', ')', '*', '/']) {
+    if inner.is_empty() || inner.contains(['(', ')']) {
         return None;
     }
     let mut terms: Vec<(String, f64)> = Vec::new();
     let tokens: Vec<&str> = inner.split_whitespace().collect();
+    let mut i = 0usize;
     let mut sign = 1.0f64;
-    let mut expect_term = true;
-    for tok in tokens {
-        if !expect_term {
-            match tok {
-                "+" => sign = 1.0,
-                "-" => sign = -1.0,
-                _ => return None,
+    let mut raw_term_count = 0usize;
+    let mut had_mul_div = false;
+    while i < tokens.len() {
+        let mut factor = sign;
+        let mut unit_slot: Option<&str> = None;
+        loop {
+            let tok = *tokens.get(i)?;
+            i += 1;
+            if let Ok(num) = tok.parse::<f64>()
+                && num.is_finite()
+            {
+                factor *= num;
+            } else if let Some((val, unit)) = split_dim_token(tok) {
+                if unit_slot.is_some() {
+                    return None;
+                }
+                let (canonical_unit, scaled) = canonicalize_dim_unit(val, unit);
+                factor *= scaled;
+                unit_slot = Some(canonical_unit);
+            } else {
+                return None;
             }
-            expect_term = true;
-            continue;
+            loop {
+                match tokens.get(i).copied() {
+                    Some("*") => {
+                        had_mul_div = true;
+                        i += 1;
+                        break;
+                    }
+                    Some("/") => {
+                        had_mul_div = true;
+                        i += 1;
+                        let denom = tokens
+                            .get(i)?
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite())?;
+                        if denom == 0.0 {
+                            return None;
+                        }
+                        factor /= denom;
+                        i += 1;
+                    }
+                    _ => {
+                        // Done with this multiplicative term.
+                        break;
+                    }
+                }
+            }
+            if !matches!(tokens.get(i.saturating_sub(1)).copied(), Some("*")) {
+                break;
+            }
         }
-        let (val, unit) = split_dim_token(tok)?;
-        let (canonical_unit, scaled) = match unit {
-            "px" => ("px", val),
-            "pt" => ("px", val * (4.0 / 3.0)),
-            "pc" => ("px", val * 16.0),
-            "in" => ("px", val * 96.0),
-            "cm" => ("px", val * (96.0 / 2.54)),
-            "mm" => ("px", val * (96.0 / 25.4)),
-            "q" => ("px", val * (96.0 / 25.4 / 4.0)),
-            other => (other, val),
-        };
-        let signed = scaled * sign;
-        if let Some(slot) = terms.iter_mut().find(|(u, _)| u == canonical_unit) {
-            slot.1 += signed;
+        let unit = unit_slot?;
+        raw_term_count += 1;
+        if let Some(slot) = terms.iter_mut().find(|(u, _)| u == unit) {
+            slot.1 += factor;
         } else {
-            terms.push((canonical_unit.to_owned(), signed));
+            terms.push((unit.to_owned(), factor));
         }
-        expect_term = false;
+        if i >= tokens.len() {
+            break;
+        }
+        match tokens[i] {
+            "+" => sign = 1.0,
+            "-" => sign = -1.0,
+            _ => return None,
+        }
+        i += 1;
+        if i >= tokens.len() {
+            return None;
+        }
     }
-    if expect_term || terms.len() < 2 {
+    if terms.is_empty() || (terms.len() < 2 && raw_term_count < 2 && !had_mul_div) {
         return None;
     }
     terms.sort_by(|(ua, _), (ub, _)| match (ua == "%", ub == "%") {
@@ -149,6 +264,19 @@ fn simplify_calc_sum_order(lower: &str) -> Option<String> {
     }
     out.push(')');
     Some(out)
+}
+
+fn canonicalize_dim_unit(val: f64, unit: &str) -> (&str, f64) {
+    match unit {
+        "px" => ("px", val),
+        "pt" => ("px", val * (4.0 / 3.0)),
+        "pc" => ("px", val * 16.0),
+        "in" => ("px", val * 96.0),
+        "cm" => ("px", val * (96.0 / 2.54)),
+        "mm" => ("px", val * (96.0 / 25.4)),
+        "q" => ("px", val * (96.0 / 25.4 / 4.0)),
+        other => (other, val),
+    }
 }
 
 fn split_dim_token(tok: &str) -> Option<(f64, &str)> {

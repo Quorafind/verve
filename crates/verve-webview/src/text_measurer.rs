@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::{
-    CustomFontBatch, Font, FontFallbacks, FontId, FontStyle, FontWeight, Hsla, TextRun, TextSystem,
-    WindowTextSystem, px,
+    CustomFontBatch, Font, FontFallbacks, FontFeatureTag, FontFeatures, FontId, FontStyle,
+    FontWeight, Hsla, TextRun, TextSystem, WindowTextSystem, px,
 };
 use verve_layout::{
     FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphHalt, PlacedGlyph, ShapedRun,
@@ -108,8 +108,35 @@ struct Candidate {
     /// The weight asked of the system, as bits.
     weight: u32,
     italic: bool,
+    /// Resolved 4-byte OpenType language system tag (`[0; 4]` when default).
+    lang: [u8; 4],
     /// The characters it draws, from its face's `unicode-range`: empty for every one.
     range: Vec<RangeInclusive<u32>>,
+}
+
+/// Builds OpenType font features selecting `locl` (and localized CJK variant forms where the
+/// underlying platform shaper does not expose a separate BCP-47 locale attribute on `gpui::Font`).
+fn lang_features(lang: [u8; 4]) -> FontFeatures {
+    if lang == [0; 4] {
+        return FontFeatures::default();
+    }
+    let mut tags: Vec<(FontFeatureTag, u32)> = Vec::with_capacity(2);
+    if let Some(locl) = FontFeatureTag::new(*b"locl") {
+        tags.push((locl, 1));
+    }
+    let variant = match &lang {
+        b"ZHS " => Some(*b"smpl"),
+        b"ZHT " => Some(*b"trad"),
+        b"ZHH " => Some(*b"hkna"),
+        b"JAN " => Some(*b"jp04"),
+        _ => None,
+    };
+    if let Some(raw) = variant
+        && let Some(tag) = FontFeatureTag::new(raw)
+    {
+        tags.push((tag, 1));
+    }
+    FontFeatures::new(tags)
 }
 
 impl Candidate {
@@ -126,6 +153,9 @@ impl Candidate {
         } else {
             FontStyle::Normal
         };
+        if self.lang != [0; 4] {
+            font.features = lang_features(self.lang);
+        }
         font_with_fallbacks(&font, fallbacks)
     }
 }
@@ -147,27 +177,27 @@ struct Page {
 #[derive(Clone)]
 struct ResolveKey {
     families: Vec<String>,
-    request: [u32; 4],
+    request: [u32; 5],
 }
 
 /// Borrowed view for probing `HashMap<ResolveKey, FontKey>` without cloning `families`.
 struct ResolveLookup<'a> {
     families: &'a [String],
-    request: [u32; 4],
+    request: [u32; 5],
 }
 
 trait ResolveKeyRef {
-    fn key_parts(&self) -> (&[String], [u32; 4]);
+    fn key_parts(&self) -> (&[String], [u32; 5]);
 }
 
 impl ResolveKeyRef for ResolveKey {
-    fn key_parts(&self) -> (&[String], [u32; 4]) {
+    fn key_parts(&self) -> (&[String], [u32; 5]) {
         (&self.families, self.request)
     }
 }
 
 impl ResolveKeyRef for ResolveLookup<'_> {
-    fn key_parts(&self) -> (&[String], [u32; 4]) {
+    fn key_parts(&self) -> (&[String], [u32; 5]) {
         (self.families, self.request)
     }
 }
@@ -423,6 +453,7 @@ impl GpuiMeasurer {
                         family: face.font.family.clone(),
                         weight: weight.to_bits(),
                         italic,
+                        lang: request.lang,
                         range: face.descriptors.unicode_range.clone(),
                     });
                 }
@@ -431,6 +462,7 @@ impl GpuiMeasurer {
                     family: family.clone(),
                     weight: request.weight.to_bits(),
                     italic: request.slanted(),
+                    lang: request.lang,
                     range: Vec::new(),
                 });
             }
@@ -772,7 +804,7 @@ fn primary_font(stack: &[Candidate], request: FontRequest) -> Font {
     }
 }
 
-/// The system's default font at the request's weight and slant.
+/// The system's default font at the request's weight, slant, and language features.
 fn default_font(request: FontRequest) -> Font {
     let base = Font::default();
     Font {
@@ -782,6 +814,7 @@ fn default_font(request: FontRequest) -> Font {
         } else {
             base.style
         },
+        features: lang_features(request.lang),
         ..base
     }
 }
@@ -951,6 +984,7 @@ impl TextMeasurer for GpuiMeasurer {
                 family: String::new(),
                 weight: request.weight.to_bits(),
                 italic: request.slanted(),
+                lang: request.lang,
                 range: Vec::new(),
             });
         }

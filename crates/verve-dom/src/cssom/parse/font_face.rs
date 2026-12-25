@@ -34,14 +34,14 @@ pub(crate) fn font_face_descriptor(name: &str, value: &str) -> Option<String> {
             });
             Some(written.collect::<Vec<_>>().join(", "))
         }
-        "font-weight" => range(&parts, |part| {
+        "font-weight" => range("font-weight", &parts, |part| {
             matches!(part.to_ascii_lowercase().as_str(), "normal" | "bold")
                 || number_calc(part)
                 || part
                     .parse::<f64>()
                     .is_ok_and(|n| (1.0..=1000.0).contains(&n))
         }),
-        "font-stretch" | "font-width" => range(&parts, |part| {
+        "font-stretch" | "font-width" => range("font-stretch", &parts, |part| {
             WIDTH_KEYWORDS.contains(&part.to_ascii_lowercase().as_str()) || is_percentage(part)
         }),
         "font-style" => font_face_style(&parts),
@@ -192,9 +192,9 @@ const TECHNOLOGIES: &[&str] = &[
 
 fn font_format(text: &str) -> Option<String> {
     match unquote(text) {
-        Some(name) => {
-            (keyword(&name, FORMATS).or_else(|| keyword(&name, VARIABLE_FORMATS))).map(|_| name)
-        }
+        Some(name) => keyword(&name, FORMATS)
+            .or_else(|| keyword(&name, VARIABLE_FORMATS))
+            .map(|_| name),
         None => keyword(text, FORMATS),
     }
 }
@@ -305,23 +305,23 @@ const WIDTH_KEYWORDS: &[&str] = &[
 ];
 
 /// `auto`, or one or two values `each` takes; two the same are written once.
-fn range(parts: &[String], each: impl Fn(&str) -> bool) -> Option<String> {
+fn range(property: &str, parts: &[String], each: impl Fn(&str) -> bool) -> Option<String> {
     match parts {
         [one] if one.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
-        [one] if each(one) => Some(simplified(one)),
-        [low, high] if each(low) && each(high) => Some(if low == high {
-            simplified(low)
-        } else {
-            format!("{} {}", simplified(low), simplified(high))
-        }),
+        [one] if each(one) => Some(simplified(property, one)),
+        [low, high] if each(low) && each(high) => {
+            let a = simplified(property, low);
+            let b = simplified(property, high);
+            Some(if a == b { a } else { format!("{a} {b}") })
+        }
         _ => None,
     }
 }
 
 /// A `calc()` with what can be worked out of it worked out; anything else as it is.
-fn simplified(part: &str) -> String {
+fn simplified(property: &str, part: &str) -> String {
     let math = part.contains('(');
-    math.then(|| crate::css::specified_text("font-stretch", part))
+    math.then(|| crate::css::specified_text(property, part))
         .flatten()
         .unwrap_or_else(|| part.to_owned())
 }
@@ -354,10 +354,25 @@ fn font_face_style(parts: &[String]) -> Option<String> {
             let mut degrees = Vec::new();
             for (angle, written) in angles.iter().zip(&parts[1..]) {
                 if let Some(inner) = angle.strip_prefix("calc(") {
-                    if !(inner.contains("deg") || inner.contains("rad") || inner.contains("turn")) {
+                    if !(inner.contains("deg")
+                        || inner.contains("rad")
+                        || inner.contains("grad")
+                        || inner.contains("turn"))
+                    {
                         return None;
                     }
-                    degrees.push((None, written.clone()));
+                    let folded =
+                        crate::css::specified_math_text(written).unwrap_or_else(|| written.clone());
+                    let folded_deg = folded
+                        .strip_prefix("calc(")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .and_then(angle_degrees);
+                    if let Some(val) = folded_deg
+                        && !(-90.0..=90.0).contains(&val)
+                    {
+                        return None;
+                    }
+                    degrees.push((folded_deg, folded));
                     continue;
                 }
                 let value = angle_degrees(angle)?;

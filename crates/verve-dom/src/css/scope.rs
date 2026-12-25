@@ -14,7 +14,7 @@ use super::selector::{
     Compound, MatchCache, MatchContext, MatchMemo, Parser, Pseudo, Selector, SelectorError,
     SelectorList,
 };
-use super::sheet::{Declaration, ScopeBound};
+use super::sheet::{Declaration, RegisteredProperty, ScopeBound};
 use super::styler::{BucketEntry, Styler};
 use super::values::ROOT_FONT_SIZE;
 use crate::dom::{Dom, NodeId};
@@ -351,6 +351,7 @@ pub(super) struct ContainerBox {
     pub(super) width: Option<f32>,
     pub(super) height: Option<f32>,
     pub(super) style: Option<std::sync::Arc<Style>>,
+    pub(super) parent_style: Option<std::sync::Arc<Style>>,
 }
 
 fn ancestor_container_bounds(
@@ -469,6 +470,7 @@ pub(super) fn record_container_box(
     dom: &Dom,
     id: NodeId,
     style: &std::sync::Arc<Style>,
+    parent_style: Option<&std::sync::Arc<Style>>,
     env: &Environment,
     measured: &FxHashMap<NodeId, [f32; 2]>,
     containers: &mut FxHashMap<NodeId, ContainerBox>,
@@ -512,6 +514,7 @@ pub(super) fn record_container_box(
             width,
             height,
             style: Some(std::sync::Arc::clone(style)),
+            parent_style: parent_style.map(std::sync::Arc::clone),
         },
     );
 }
@@ -522,6 +525,7 @@ fn matches_container_queries(
     queries: &[ContainerQuery],
     containers: &FxHashMap<NodeId, ContainerBox>,
     parent_style: Option<&Style>,
+    properties: &FxHashMap<String, RegisteredProperty>,
     env: &Environment,
 ) -> bool {
     for query in queries {
@@ -544,21 +548,34 @@ fn matches_container_queries(
         }
         match found {
             Some(cbox) => {
-                let lookup = |prop: &str| {
-                    cbox.style
-                        .as_deref()
-                        .or(parent_style)
-                        .and_then(|s| s.get(prop).map(String::as_str))
-                };
-                if !query.matches(cbox.width, cbox.height, env, &lookup) {
+                let c_style = cbox.style.as_deref().or(parent_style);
+                let p_style = cbox.parent_style.as_deref();
+                if !query.matches_with_styles(
+                    cbox.width,
+                    cbox.height,
+                    env,
+                    c_style,
+                    p_style,
+                    properties,
+                ) {
                     return false;
                 }
             }
             None if wants_style && query.name.is_none() => {
                 // Every parent element is implicitly a style container for unnamed `style(...)` queries.
-                let lookup =
-                    |prop: &str| parent_style.and_then(|s| s.get(prop).map(String::as_str));
-                if !query.matches(None, None, env, &lookup) {
+                let grand_style = dom
+                    .flat_parent(id)
+                    .and_then(|p| dom.flat_parent(p))
+                    .and_then(|gp| containers.get(&gp))
+                    .and_then(|cb| cb.style.as_deref());
+                if !query.matches_with_styles(
+                    None,
+                    None,
+                    env,
+                    parent_style,
+                    grand_style,
+                    properties,
+                ) {
                     return false;
                 }
             }
@@ -604,6 +621,10 @@ pub(super) fn query_container_sizes(
 
 /// Checks whether `id` falls within every enclosing `@scope` boundary and returns the innermost
 /// scope root together with its hop distance (for CSS Cascading 6 proximity ranking).
+///
+/// `@scope` is strictly tree-scoped: ancestor traversal walks `dom.parent` (never crossing Shadow
+/// DOM boundaries via `flat_parent`), and nested `@scope` roots must lie within the enclosing
+/// scope's active subtree.
 fn match_scopes(
     dom: &Dom,
     id: NodeId,
@@ -611,67 +632,90 @@ fn match_scopes(
     implicit_root: Option<NodeId>,
 ) -> Option<(Option<NodeId>, u32)> {
     let mut chain = vec![id];
-    let mut cur = dom.flat_parent(id);
+    let mut cur = dom.parent(id);
     while let Some(parent) = cur {
         chain.push(parent);
-        cur = dom.flat_parent(parent);
+        cur = dom.parent(parent);
     }
-    let mut active_root = None;
-    let mut active_hops = 0u32;
-    let plain = MatchContext::default();
-    for bound in scopes {
-        let Some(root_sel) = &bound.root else {
-            // Implicit `@scope`: scoped to the parent of the owning `<style>` element (CSS Cascading 6).
-            if let Some(root_node) = implicit_root {
-                let hop = chain.iter().position(|&n| n == root_node)?;
-                let blocked = bound.limit.as_ref().is_some_and(|limit_sel| {
-                    let ctx = MatchContext {
-                        scope: Some(root_node),
-                        hover_probe: None,
-                    };
-                    chain[..hop]
-                        .iter()
-                        .any(|&node| limit_sel.matches_with(dom, node, &ctx))
-                });
-                if blocked {
-                    return None;
-                }
-                active_root = Some(root_node);
-                active_hops = hop as u32;
-            } else if let Some(limit_sel) = &bound.limit
-                && chain
-                    .iter()
-                    .any(|&n| limit_sel.matches_with(dom, n, &plain))
+    match_scope_chain(dom, &chain, scopes, implicit_root, chain.len() - 1, None)
+}
+
+fn scope_limit_blocks(
+    dom: &Dom,
+    chain: &[NodeId],
+    hop: usize,
+    bound: &ScopeBound,
+    cand_root: NodeId,
+) -> bool {
+    let Some(limit_sel) = &bound.limit else {
+        return false;
+    };
+    let ctx = MatchContext {
+        scope: Some(cand_root),
+        hover_probe: None,
+    };
+    // Explicit `:scope`/`&` in `<scope-end>` can match the scoping root itself (`chain[..=hop]`);
+    // otherwise `<scope-end>` is implicitly scoped to descendants (`chain[..hop]`) so donut scopes
+    // like `@scope (.a) to (.a)` keep the outer `.a` in scope.
+    let end = if bound.limit_has_scope { hop + 1 } else { hop };
+    chain[..end]
+        .iter()
+        .any(|&node| limit_sel.matches_with(dom, node, &ctx))
+}
+
+fn match_scope_chain(
+    dom: &Dom,
+    chain: &[NodeId],
+    scopes: &[ScopeBound],
+    implicit_root: Option<NodeId>,
+    outer_hop: usize,
+    outer_root: Option<NodeId>,
+) -> Option<(Option<NodeId>, u32)> {
+    let Some((bound, rest)) = scopes.split_first() else {
+        return Some((outer_root, outer_hop as u32));
+    };
+    let Some(root_sel) = &bound.root else {
+        // Implicit `@scope`: scoped to the parent of the owning `<style>` element (CSS Cascading 6),
+        // which may be an element or a `ShadowRoot` in the same tree.
+        if let Some(root_node) = implicit_root {
+            let hop = chain[..=outer_hop].iter().position(|&n| n == root_node)?;
+            if scope_limit_blocks(dom, chain, hop, bound, root_node) {
+                return None;
+            }
+            return match_scope_chain(dom, chain, rest, implicit_root, hop, Some(root_node));
+        }
+        if let Some(limit_sel) = &bound.limit {
+            let ctx = MatchContext {
+                scope: outer_root,
+                hover_probe: None,
+            };
+            if chain[..=outer_hop]
+                .iter()
+                .any(|&n| limit_sel.matches_with(dom, n, &ctx))
             {
                 return None;
             }
-            continue;
-        };
-        let mut matched_one = None;
-        for (hop, &cand_root) in chain.iter().enumerate() {
-            if !root_sel.matches_with(dom, cand_root, &plain) {
-                continue;
-            }
-            let blocked = bound.limit.as_ref().is_some_and(|limit_sel| {
-                let ctx = MatchContext {
-                    scope: Some(cand_root),
-                    hover_probe: None,
-                };
-                // Lower boundary excludes limit elements and their descendants, but never the scope root itself.
-                chain[..hop]
-                    .iter()
-                    .any(|&node| limit_sel.matches_with(dom, node, &ctx))
-            });
-            if !blocked {
-                matched_one = Some((cand_root, hop as u32));
-                break;
-            }
         }
-        let (root_node, hops) = matched_one?;
-        active_root = Some(root_node);
-        active_hops = hops;
+        return match_scope_chain(dom, chain, rest, implicit_root, outer_hop, outer_root);
+    };
+    let root_ctx = MatchContext {
+        scope: outer_root,
+        hover_probe: None,
+    };
+    for (hop, &cand_root) in chain[..=outer_hop].iter().enumerate() {
+        if !root_sel.matches_with(dom, cand_root, &root_ctx) {
+            continue;
+        }
+        if scope_limit_blocks(dom, chain, hop, bound, cand_root) {
+            continue;
+        }
+        if let Some(matched) =
+            match_scope_chain(dom, chain, rest, implicit_root, hop, Some(cand_root))
+        {
+            return Some(matched);
+        }
     }
-    Some((active_root, active_hops))
+    None
 }
 
 /// Populates `matched` with the declarations of the rules that match `id`, reusing its buffers.
@@ -721,6 +765,7 @@ pub(super) fn matched_rules_into<'a>(
                 &entry.rule.containers,
                 containers,
                 parent_style,
+                &styler.properties,
                 styler.environment(),
             )
         {

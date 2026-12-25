@@ -673,3 +673,385 @@ fn an_if_that_asks_of_the_window_is_asked_again_when_it_changes() {
         assert_eq!(sizes(1000., false), "2px 4px");
     });
 }
+
+#[test]
+fn sibling_index_and_sibling_count_compute_and_invalidate_on_dom_mutations() {
+    on_page(|| {
+        let mut page = styled(
+            r#"
+            .item {
+                order: sibling-index();
+                z-index: sibling-count();
+                width: calc(sibling-index() * 10px);
+                height: calc(sibling-count() * 20px);
+            }
+            "#,
+            r#"<div id="list"><div id="a" class="item"></div><div id="b" class="item"></div><div id="c" class="item"></div></div>"#,
+        );
+        assert_eq!(style(&mut page, "a", "order"), "1");
+        assert_eq!(style(&mut page, "b", "order"), "2");
+        assert_eq!(style(&mut page, "c", "order"), "3");
+        assert_eq!(style(&mut page, "a", "width"), "10px");
+        assert_eq!(style(&mut page, "b", "width"), "20px");
+        assert_eq!(style(&mut page, "c", "width"), "30px");
+        assert_eq!(style(&mut page, "a", "z-index"), "3");
+        assert_eq!(style(&mut page, "a", "height"), "60px");
+
+        // Append a 4th item at the end: earlier siblings must update `sibling-count()`.
+        page.eval(
+            "const d = document.createElement('div'); d.id = 'd'; d.className = 'item'; \
+             document.getElementById('list').appendChild(d);",
+        );
+        page.document.update();
+        assert_eq!(style(&mut page, "a", "z-index"), "4");
+        assert_eq!(style(&mut page, "a", "height"), "80px");
+        assert_eq!(style(&mut page, "d", "order"), "4");
+        assert_eq!(style(&mut page, "d", "width"), "40px");
+
+        // Remove the first item: remaining siblings shift indices and decrement count.
+        page.eval("document.getElementById('a').remove();");
+        page.document.update();
+        assert_eq!(style(&mut page, "b", "order"), "1");
+        assert_eq!(style(&mut page, "b", "width"), "10px");
+        assert_eq!(style(&mut page, "c", "order"), "2");
+        assert_eq!(style(&mut page, "d", "order"), "3");
+        assert_eq!(style(&mut page, "d", "z-index"), "3");
+    });
+}
+
+#[test]
+fn calc_typed_arithmetic_and_math_serialization_and_folding() {
+    on_page(|| {
+        let mut page = styled(
+            r#"
+            #typed {
+                width: calc(10px * 20px / 5px);
+                height: calc(10px / 2s * 4s);
+                z-index: calc(10px / 2px);
+                margin-top: calc(10px * 10px);
+                padding-left: round(up, 10px, 3px);
+                padding-right: mod(-10px, 3px);
+                padding-top: rem(-10px, 3px);
+                padding-bottom: abs(-7px);
+                opacity: calc(sign(-10px) + 1.5);
+                flex-grow: calc(pow(2, 3) + sin(90deg) + cos(0deg) + tan(45deg));
+            }
+            "#,
+            r#"<div id="typed"></div>"#,
+        );
+        assert_eq!(style(&mut page, "typed", "width"), "40px");
+        assert_eq!(style(&mut page, "typed", "height"), "20px");
+        assert_eq!(style(&mut page, "typed", "z-index"), "5");
+        // Unresolved `px^2` is rejected by grammar and remains initial `0px`.
+        assert_eq!(style(&mut page, "typed", "margin-top"), "0px");
+        assert_eq!(style(&mut page, "typed", "padding-left"), "12px");
+        assert_eq!(style(&mut page, "typed", "padding-right"), "2px");
+        assert_eq!(style(&mut page, "typed", "padding-top"), "0px");
+        assert_eq!(style(&mut page, "typed", "padding-bottom"), "7px");
+        assert_eq!(style(&mut page, "typed", "opacity"), "0.5");
+        assert_eq!(style(&mut page, "typed", "flex-grow"), "11");
+
+        // Specified-value serialization of math functions and relative unit simplification.
+        assert_eq!(
+            page.eval(
+                "const d = document.createElement('div'); \
+                 d.style.width = 'calc(2em + 3em)'; \
+                 const a = d.style.width; \
+                 d.style.width = 'calc(10em / 2)'; \
+                 const b = d.style.width; \
+                 d.style.width = 'round(nearest, 1em, calc(1px + 2px))'; \
+                 const c = d.style.width; \
+                 d.style.width = 'round(up, 10px, 3px)'; \
+                 const e = d.style.width; \
+                 [a, b, c, e].join('|')"
+            ),
+            "calc(5em)|calc(5em)|round(1em, 3px)|calc(12px)"
+        );
+    });
+}
+
+#[test]
+fn inline_if_cycles_keywords_and_registered_property_comparisons() {
+    on_page(|| {
+        let mut page = styled(
+            r#"
+            @property --len {
+                syntax: "<length>";
+                inherits: false;
+                initial-value: 16px;
+            }
+            @property --col {
+                syntax: "<color>";
+                inherits: true;
+                initial-value: rgb(255, 0, 0);
+            }
+            @property --cnt {
+                syntax: "<integer>";
+                inherits: true;
+                initial-value: 3;
+            }
+            #self_cycle {
+                --x: if(style(--x: 1): 2; else: 3);
+            }
+            #mutual_cycle {
+                --a: if(style(--b: 1): 2; else: 3);
+                --b: if(style(--a: 3): 1; else: 0);
+            }
+            #untaken_ok {
+                --flag: 0;
+                --v: if(style(--flag: 1): var(--v); else: safe);
+            }
+            #parent {
+                --p: 10px;
+                --len: 32px;
+                --col: #ff0000;
+                --cnt: 3;
+            }
+            #child_same {
+                --inherit_ok: if(style(--p: inherit): yes; else: no);
+                --unset_inh: if(style(--p: unset): yes; else: no);
+                --len_init: if(style(--len: initial): yes; else: no);
+                --len_unset: if(style(--len: unset): yes; else: no);
+                --len_em: if(style(--len: 1em): yes; else: no);
+                --len_bad: if(style(--len: red): yes; else: no);
+                --col_eq: if(style(--col: red): yes; else: no);
+                --col_bad: if(style(--col: 16px): yes; else: no);
+                --cnt_calc: if(style(--cnt: calc(1 + 2)): yes; else: no);
+            }
+            #child_diff {
+                --p: 20px;
+                --len: 32px;
+                --inherit_diff: if(style(--p: inherit): yes; else: no);
+                --len_inh: if(style(--len: inherit): yes; else: no);
+            }
+            "#,
+            r#"<div id="self_cycle"></div>
+               <div id="mutual_cycle"></div>
+               <div id="untaken_ok"></div>
+               <div id="parent">
+                 <div id="child_same"></div>
+                 <div id="child_diff"></div>
+               </div>"#,
+        );
+        // Cycles inside `if()` conditions invalidate rather than falling through to `else`.
+        assert_eq!(style(&mut page, "self_cycle", "--x"), "");
+        assert_eq!(style(&mut page, "mutual_cycle", "--a"), "");
+        assert_eq!(style(&mut page, "mutual_cycle", "--b"), "");
+        assert_eq!(style(&mut page, "untaken_ok", "--v"), "safe");
+
+        // `inherit` / `unset` / `initial` and `@property` typed comparisons.
+        assert_eq!(style(&mut page, "child_same", "--inherit_ok"), "yes");
+        assert_eq!(style(&mut page, "child_same", "--unset_inh"), "yes");
+        assert_eq!(style(&mut page, "child_same", "--len_init"), "yes");
+        assert_eq!(style(&mut page, "child_same", "--len_unset"), "yes");
+        assert_eq!(style(&mut page, "child_same", "--len_em"), "yes");
+        assert_eq!(style(&mut page, "child_same", "--len_bad"), "no");
+        assert_eq!(style(&mut page, "child_same", "--col_eq"), "yes");
+        assert_eq!(style(&mut page, "child_same", "--col_bad"), "no");
+        assert_eq!(style(&mut page, "child_same", "--cnt_calc"), "yes");
+        assert_eq!(style(&mut page, "child_diff", "--inherit_diff"), "no");
+        assert_eq!(style(&mut page, "child_diff", "--len_inh"), "yes");
+    });
+}
+
+#[test]
+fn viewport_units_vertical_vi_vb_and_scrollbar_gutter() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (1000., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            "document.head.innerHTML = '<style>#box { width: 10vi; height: 10vb; left: 100vw; }</style>'; \
+             document.body.innerHTML = '<div id=box></div>';",
+        );
+        page.document.update();
+        assert_eq!(style(&mut page, "box", "width"), "100px");
+        assert_eq!(style(&mut page, "box", "height"), "60px");
+        assert_eq!(style(&mut page, "box", "left"), "1000px");
+
+        // Vertical root writing-mode swaps `vi` (height) and `vb` (width).
+        page.eval("document.documentElement.style.writingMode = 'vertical-rl';");
+        page.document.update();
+        assert_eq!(style(&mut page, "box", "width"), "60px");
+        assert_eq!(style(&mut page, "box", "height"), "100px");
+
+        // `scrollbar-gutter: stable` reduces inline viewport axis; `both-edges` doubles it;
+        // `scrollbar-width: thin` uses 8px; `none` uses 0px.
+        page.eval(
+            "document.documentElement.style.writingMode = 'horizontal-tb'; \
+             document.documentElement.style.scrollbarGutter = 'stable';",
+        );
+        page.document.update();
+        assert_eq!(style(&mut page, "box", "left"), "985px");
+        assert_eq!(style(&mut page, "box", "width"), "98.5px");
+
+        page.eval("document.documentElement.style.scrollbarGutter = 'stable both-edges';");
+        page.document.update();
+        assert_eq!(style(&mut page, "box", "left"), "970px");
+
+        page.eval("document.documentElement.style.scrollbarWidth = 'thin';");
+        page.document.update();
+        assert_eq!(style(&mut page, "box", "left"), "984px");
+
+        page.eval("document.documentElement.style.scrollbarWidth = 'none';");
+        page.document.update();
+        assert_eq!(style(&mut page, "box", "left"), "1000px");
+    });
+}
+
+#[test]
+fn at_scope_nesting_limit_ampersand_and_shadow_dom_encapsulation() {
+    on_page(|| {
+        let mut page = styled(
+            r#"
+            @scope (.outer) {
+                @scope (& > .inner) to (& > .stop) {
+                    & { border-top-style: solid; border-top-width: 2px; }
+                    > p { color: rgb(0, 128, 0); }
+                }
+            }
+            @scope (.donut) to (.hole) {
+                p { margin-left: 5px; }
+            }
+            @scope (.card) to (&.skip) {
+                p { padding-top: 7px; }
+            }
+            @scope (.shadow-leak) {
+                .probe { color: rgb(255, 0, 0); }
+            }
+            "#,
+            r#"
+            <div class="outer">
+              <div id="in_inner" class="inner">
+                <p id="in_p"></p>
+                <div class="stop"><p id="stopped_p"></p></div>
+              </div>
+            </div>
+            <div id="stray_inner" class="inner"><p id="stray_p"></p></div>
+            <div class="donut"><p id="d_outer"></p><div class="hole"><p id="d_inner"></p><div class="donut"><p id="d_reentered"></p></div></div></div>
+            <div class="card"><p id="card_ok"></p></div>
+            <div class="card skip"><p id="card_skip"></p></div>
+            <div id="host" class="shadow-leak"></div>
+            "#,
+        );
+        // Nested `@scope (& > .inner) to (& > .stop)` with `&` and leading `>`.
+        assert_eq!(style(&mut page, "in_inner", "border-top-width"), "2px");
+        assert_eq!(style(&mut page, "in_p", "color"), "rgb(0, 128, 0)");
+        assert_eq!(style(&mut page, "stopped_p", "color"), "rgb(0, 0, 0)");
+        assert_eq!(style(&mut page, "stray_p", "color"), "rgb(0, 0, 0)");
+        // Donut `@scope (.donut) to (.hole)` styles `.donut`, excludes `.hole`, and re-enters on nested `.donut`.
+        assert_eq!(style(&mut page, "d_outer", "margin-left"), "5px");
+        assert_eq!(style(&mut page, "d_inner", "margin-left"), "0px");
+        assert_eq!(style(&mut page, "d_reentered", "margin-left"), "5px");
+        // Explicit `&` in `<scope-end>` (`to (&.skip)`) excludes the root itself when matching.
+        assert_eq!(style(&mut page, "card_ok", "padding-top"), "7px");
+        assert_eq!(style(&mut page, "card_skip", "padding-top"), "0px");
+
+        // Shadow DOM encapsulation: outer `@scope (.shadow-leak)` must not match inside shadow
+        // tree, and implicit `@scope` inside ShadowRoot scopes strictly to the shadow tree.
+        page.eval(
+            "const sr = document.getElementById('host').attachShadow({ mode: 'open' }); \
+             sr.innerHTML = '<style>@scope { .probe { padding-left: 9px; } }</style><div id=sp class=probe></div>';",
+        );
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                "const s = getComputedStyle(document.getElementById('host').shadowRoot.getElementById('sp')); \
+                 s.color + '|' + s.paddingLeft"
+            ),
+            "rgb(0, 0, 0)|9px"
+        );
+    });
+}
+
+#[test]
+fn at_container_style_reuses_typed_and_range_comparison_engine() {
+    on_page(|| {
+        let mut page = styled(
+            r#"
+            @property --gap {
+                syntax: "<length>";
+                inherits: true;
+                initial-value: 16px;
+            }
+            #outer { --p: 20px; container-name: box; --size: 150px; --col: rgb(255, 0, 0); --gap: 1em; --n: 5; }
+            #inner { container-name: sub; --p: 20px; --size: 50px; }
+            @container box style(--size > 100px) and style(--col: red) and style(--gap: 16px) {
+                #t1 { width: 11px; }
+            }
+            @container box style(100px < --size <= 200px) and style(--n: calc(2 + 3)) {
+                #t2 { width: 22px; }
+            }
+            @container sub style(--p: inherit) and style(--size < 100px) {
+                #t3 { width: 33px; }
+            }
+            @container box style(--size > 200px) {
+                #t4 { width: 44px; }
+            }
+            "#,
+            r#"<div id="outer">
+                 <div id="t1"></div>
+                 <div id="t2"></div>
+                 <div id="t4"></div>
+                 <div id="inner"><div id="t3"></div></div>
+               </div>"#,
+        );
+        assert_eq!(style(&mut page, "t1", "width"), "11px");
+        assert_eq!(style(&mut page, "t2", "width"), "22px");
+        assert_eq!(style(&mut page, "t3", "width"), "33px");
+        assert_eq!(style(&mut page, "t4", "width"), "auto");
+    });
+}
+
+#[test]
+fn has_complex_incremental_invalidation_for_is_not_siblings_and_host() {
+    on_page(|| {
+        let mut page = styled(
+            r#"
+            .card:has(:is(.a, .b)) { border-top-width: 4px; }
+            .box:has(:not(.off)) { border-left-width: 3px; }
+            .item:has(+ .flag) { color: rgb(0, 128, 0); }
+            .item:has(~ .tail) { padding-left: 6px; }
+            "#,
+            r#"
+            <div id="card" class="card"><span id="s1"></span></div>
+            <div id="box" class="box"><span id="s2" class="off"></span></div>
+            <div id="sibs"><div id="item" class="item"></div><div id="flag" class="flag"></div><div id="tail" class="tail"></div></div>
+            <div id="host"><span id="light"></span></div>
+            "#,
+        );
+        // Attach shadow root with `:host:has(.hot)` rule.
+        page.eval(
+            "const sr = document.getElementById('host').attachShadow({ mode: 'open' }); \
+             sr.innerHTML = '<style>:host:has(.hot) { color: rgb(1, 2, 3); }</style><slot></slot>';",
+        );
+        page.document.update();
+        assert_eq!(style(&mut page, "card", "border-top-width"), "0px");
+        assert_eq!(style(&mut page, "box", "border-left-width"), "0px");
+        assert_eq!(style(&mut page, "item", "color"), "rgb(0, 128, 0)");
+        assert_eq!(style(&mut page, "item", "padding-left"), "6px");
+        assert_eq!(style(&mut page, "host", "color"), "rgb(0, 0, 0)");
+
+        // Mutate `:is()` / `:not()` inside `:has()`, remove `+ .flag` / `~ .tail`, and toggle
+        // `.hot` on a light child of `:host:has(.hot)`.
+        page.eval(
+            "document.getElementById('s1').classList.add('b'); \
+             document.getElementById('s2').classList.remove('off'); \
+             document.getElementById('flag').remove(); \
+             document.getElementById('tail').remove(); \
+             document.getElementById('light').classList.add('hot');",
+        );
+        page.document.update();
+        assert_eq!(style(&mut page, "card", "border-top-width"), "4px");
+        assert_eq!(style(&mut page, "box", "border-left-width"), "3px");
+        assert_eq!(style(&mut page, "item", "color"), "rgb(0, 0, 0)");
+        assert_eq!(style(&mut page, "item", "padding-left"), "0px");
+        assert_eq!(style(&mut page, "host", "color"), "rgb(1, 2, 3)");
+
+        // Remove `.hot` light child completely: `:host:has(.hot)` must revert.
+        page.eval("document.getElementById('light').remove();");
+        page.document.update();
+        assert_eq!(style(&mut page, "host", "color"), "rgb(0, 0, 0)");
+    });
+}

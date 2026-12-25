@@ -377,3 +377,37 @@ fn layered_font_face_precedence_survives_out_of_order_loads_and_appended_sheets(
         );
     });
 }
+
+#[test]
+fn font_face_src_format_tech_filtering_and_range_descriptors() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            const st = document.createElement('style');
+            st.textContent = `
+              @font-face {
+                font-family: "Filtered";
+                src: url("bad.svg") format(svg),
+                     url("bad-eot.eot") format("embedded-opentype"),
+                     url("bad-tech.woff2") format(woff2) tech(incremental),
+                     url("good.woff2") format("woff2") tech(variations, color-colrv1);
+                font-weight: calc(200 + 100) 700;
+                font-stretch: 75% 125%;
+                font-style: oblique calc(10grad) 20deg;
+              }
+            `;
+            document.head.append(st);
+            "#,
+        );
+        let summary = page.eval(
+            "const r = document.styleSheets[0].cssRules[0].style; \
+             [r.getPropertyValue('src'), r.getPropertyValue('font-weight'), \
+              r.getPropertyValue('font-stretch'), r.getPropertyValue('font-style')].join('|')",
+        );
+        assert_eq!(
+            summary,
+            "url(\"good.woff2\") format(\"woff2\") tech(variations, color-colrv1)|calc(300) 700|75% 125%|oblique calc(9deg) 20deg"
+        );
+    });
+}

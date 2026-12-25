@@ -103,10 +103,12 @@ impl Rank {
 
 /// The value of `range` nearest `want`: `want` itself when it is inside.
 fn nearest(range: [f32; 2], want: f32) -> f32 {
-    if want < range[0] {
-        range[0]
-    } else if want > range[1] {
-        range[1]
+    let lo = range[0].min(range[1]);
+    let hi = range[0].max(range[1]);
+    if want < lo {
+        lo
+    } else if want > hi {
+        hi
     } else {
         want
     }
@@ -145,26 +147,49 @@ fn weight_rank(range: [f32; 2], want: f32) -> Rank {
     }
 }
 
-/// A slant. Upright text takes upright faces, then oblique ones from the least slanted, then
-/// italic ones, then those slanted backwards. Italic text takes italic faces, then oblique ones,
-/// then upright ones. Oblique text at 11 degrees or more takes the faces at its angle or steeper,
-/// then the less slanted, then italic ones, then upright ones; below 11 degrees the less slanted
-/// come first. A backwards angle is the same, mirrored.
+/// Normalizes a face's slant range (`lo <= hi`).
+fn normalized_slant(slant: Slant) -> Slant {
+    match slant {
+        Slant::Oblique(a, b) => {
+            let (lo, hi) = (a.min(b), a.max(b));
+            if lo == 0. && hi == 0. {
+                Slant::Normal
+            } else {
+                Slant::Oblique(lo, hi)
+            }
+        }
+        other => other,
+    }
+}
+
+/// A slant (CSS Fonts 4 §5.2):
+/// - `normal` (or `oblique 0deg`): upright / ranges covering `0deg`, then positive oblique angles
+///   ascending from `0deg`, then `italic`, then negative oblique angles descending from `0deg`.
+/// - `italic`: `italic`, then oblique `>= 11deg` ascending from `11deg`, then `0deg < a < 11deg`
+///   descending from `11deg`, then `0deg`/`normal`, then `< 0deg` descending from `0deg`.
+/// - `oblique <angle>` (`angle >= 11deg`): ranges containing `angle`, then `> angle` ascending,
+///   then `0deg < a < angle` descending, then `italic`, then `0deg`/`normal`, then `< 0deg`.
+/// - `oblique <angle>` (`0 < angle < 11deg`): ranges containing `angle`, then `0deg <= a < angle`
+///   descending (including `normal` = `0deg`), then `> angle` ascending, then `italic`, then `< 0deg`.
+/// - Negative oblique angles mirror the positive rules.
 fn slant_rank(face: Slant, want: Slant) -> Rank {
+    let face = normalized_slant(face);
+    let want = normalized_slant(want);
     match want {
         Slant::Normal => match face {
             Slant::Normal => Rank::INSIDE,
-            Slant::Oblique(low, high) if high >= 0. => Rank(1, low.max(0.)),
+            Slant::Oblique(low, high) if low <= 0. && high >= 0. => Rank::INSIDE,
+            Slant::Oblique(low, _) if low > 0. => Rank(1, low),
             Slant::Italic => Rank(2, 0.),
             Slant::Oblique(_, high) => Rank(3, -high),
         },
         Slant::Italic => match face {
             Slant::Italic => Rank::INSIDE,
-            Slant::Oblique(low, high) if high >= 0. => {
-                Rank(1, (14. - nearest([low, high], 14.)).abs())
-            }
-            Slant::Normal => Rank(2, 0.),
-            Slant::Oblique(_, high) => Rank(3, -high),
+            Slant::Oblique(low, high) if high >= 11. => Rank(1, (low - 11.).max(0.)),
+            Slant::Oblique(_, high) if high > 0. => Rank(2, 11. - high),
+            Slant::Normal => Rank(3, 0.),
+            Slant::Oblique(_, high) if high == 0. => Rank(3, 0.),
+            Slant::Oblique(_, high) => Rank(4, -high),
         },
         Slant::Oblique(angle, _) => {
             // A backwards request is a forwards one with every face mirrored.
@@ -172,17 +197,25 @@ fn slant_rank(face: Slant, want: Slant) -> Rank {
                 Slant::Oblique(low, high) if angle < 0. => (-angle, Slant::Oblique(-high, -low)),
                 other => (angle.abs(), other),
             };
-            match face {
-                Slant::Oblique(low, high) if (low..=high).contains(&angle) => Rank::INSIDE,
-                Slant::Oblique(low, high) if high >= 0. => {
-                    let steeper = low > angle;
-                    let first = if angle >= 11. { steeper } else { !steeper };
-                    let distance = if steeper { low - angle } else { angle - high };
-                    Rank(if first { 1 } else { 2 }, distance)
+            if angle >= 11. {
+                match face {
+                    Slant::Oblique(low, high) if (low..=high).contains(&angle) => Rank::INSIDE,
+                    Slant::Oblique(low, _) if low > angle => Rank(1, low - angle),
+                    Slant::Oblique(_, high) if high > 0. => Rank(2, angle - high),
+                    Slant::Italic => Rank(3, 0.),
+                    Slant::Normal => Rank(4, 0.),
+                    Slant::Oblique(_, high) if high == 0. => Rank(4, 0.),
+                    Slant::Oblique(_, high) => Rank(5, -high),
                 }
-                Slant::Italic => Rank(3, 0.),
-                Slant::Normal => Rank(4, 0.),
-                Slant::Oblique(_, high) => Rank(5, -high),
+            } else {
+                match face {
+                    Slant::Oblique(low, high) if (low..=high).contains(&angle) => Rank::INSIDE,
+                    Slant::Oblique(_, high) if high >= 0. && high < angle => Rank(1, angle - high),
+                    Slant::Normal => Rank(1, angle),
+                    Slant::Oblique(low, _) if low > angle => Rank(2, low - angle),
+                    Slant::Italic => Rank(3, 0.),
+                    Slant::Oblique(_, high) => Rank(4, -high),
+                }
             }
         }
     }
@@ -463,6 +496,7 @@ mod tests {
             weight,
             slant,
             stretch,
+            lang: [0; 4],
         }
     }
 
@@ -570,5 +604,36 @@ mod tests {
         let bold = face([700.; 2], n, [100.; 2]);
         let faces = [latin, bold, greek];
         assert_eq!(matched(&faces, request(400., n, 100.)), [2, 0]);
+    }
+
+    #[test]
+    fn css_fonts_4_slant_and_reversed_range_matching_edges() {
+        let oblique = |low, high| face([400.; 2], Slant::Oblique(low, high), [100.; 2]);
+        // `oblique 0deg` is equivalent to `normal`, and a range covering 0deg matches `normal`.
+        let faces = [
+            face([400.; 2], Slant::Italic, [100.; 2]),
+            face([400.; 2], Slant::Normal, [100.; 2]),
+            oblique(-10., 10.),
+        ];
+        assert_eq!(
+            matched(&faces[..2], request(400., Slant::Oblique(0., 0.), 100.)),
+            [1]
+        );
+        assert_eq!(matched(&faces, request(400., Slant::Normal, 100.)), [2, 1]);
+        // `italic` prefers oblique >= 11deg (ascending) over oblique < 11deg.
+        let ital_fb = [oblique(10., 10.), oblique(20., 20.)];
+        assert_eq!(matched(&ital_fb, request(400., Slant::Italic, 100.)), [1]);
+        // `oblique 5deg` (< 11deg) prefers `normal` (0deg) over `oblique 20deg`.
+        let shallow = [oblique(20., 20.), face([400.; 2], Slant::Normal, [100.; 2])];
+        assert_eq!(
+            matched(&shallow, request(400., Slant::Oblique(5., 5.), 100.)),
+            [1]
+        );
+        // Reversed weight/stretch range endpoints are normalized safely.
+        let rev = [
+            face([700., 300.], Slant::Normal, [125., 75.]),
+            face([900.; 2], Slant::Normal, [100.; 2]),
+        ];
+        assert_eq!(matched(&rev, request(500., Slant::Normal, 100.)), [0]);
     }
 }

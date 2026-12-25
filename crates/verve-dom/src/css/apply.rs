@@ -7,12 +7,13 @@ use super::cascade::{Precedence, Rank};
 use super::layer::{History, Place};
 use super::logical::{LOGICAL, WritingMode, is_pair, maybe_logical, physical};
 use super::media::Environment;
-use super::sheet::Declaration;
+use super::sheet::{Declaration, RegisteredProperty};
 use super::shorthand::{expansion, longhands, note_var, pending};
 use super::style::Style;
 use super::values::{CssKeyword, css_keyword, is_inherited, set_declared};
-use super::variables::{MAX_VARIABLE_BYTES, resolve_custom_into, substitute_env};
+use super::variables::{MAX_VARIABLE_BYTES, StyleLookup, resolve_custom_into, substitute_env};
 use crate::cssom::shorthand::FONT_RESET_ONLY;
+use crate::fxhash::FxHashMap;
 
 /// Whether a declaration's value is the keyword `revert` or `revert-layer`.
 pub(super) fn says_revert(declaration: &Declaration) -> bool {
@@ -431,6 +432,7 @@ fn is_reopened_shorthand(property: &str) -> bool {
 pub(super) fn resolve_variables(
     style: &mut Style,
     inherited: &Style,
+    properties: &FxHashMap<String, RegisteredProperty>,
     env: &Environment,
     takes: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Vec<(String, CssKeyword)> {
@@ -441,7 +443,7 @@ pub(super) fn resolve_variables(
     // other properties then read `style` itself.
     let own = take_own_customs(style);
     if !own.is_empty() {
-        resolve_custom_into(&own, style, env);
+        resolve_custom_into(&own, style, inherited, properties, env);
     }
     let mut keywords: Vec<(String, CssKeyword)> = own
         .keys()
@@ -457,20 +459,37 @@ pub(super) fn resolve_variables(
     let mut resolutions: Vec<(String, Option<String>, bool)> =
         too_long.map(|name| (name.clone(), None, false)).collect();
     let substituted = |value: &str| value.contains("var(") || value.contains("if(");
+    let mut lookup = StyleLookup {
+        style: Some(&*style),
+        inherited: Some(inherited),
+        properties: Some(properties),
+    };
     if style.shares_inherited_with(inherited) {
         resolutions.extend(
             style
                 .own()
                 .iter()
                 .filter(|(_, value)| substituted(value))
-                .map(|(key, value)| (key.clone(), substitute_env(value, &*style, env, 0), true)),
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        substitute_env(value, &mut lookup, env, 0),
+                        true,
+                    )
+                }),
         );
     } else {
         resolutions.extend(
             style
                 .plain_iter()
                 .filter(|(_, value)| substituted(value))
-                .map(|(key, value)| (key.clone(), substitute_env(value, &*style, env, 0), true)),
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        substitute_env(value, &mut lookup, env, 0),
+                        true,
+                    )
+                }),
         );
     }
     let mut reopen = Vec::new();

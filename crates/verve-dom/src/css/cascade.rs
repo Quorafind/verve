@@ -129,6 +129,8 @@ pub struct Computed {
     uses_viewport: bool,
     /// Whether any cascaded color used `light-dark()`.
     uses_color_scheme: bool,
+    /// Whether any cascaded declaration used `sibling-index()` or `sibling-count()`.
+    uses_sibling_fn: bool,
     /// Whether any cascaded element established a CSS size container (`container-type`), or is
     /// an iframe with a document, whose viewport it is.
     has_containers: bool,
@@ -343,6 +345,7 @@ impl Computed {
         out.boxes.count(dom, &out.styles);
         out.uses_viewport = pass.walk.used_viewport;
         out.uses_color_scheme = pass.walk.used_color_scheme;
+        out.uses_sibling_fn = pass.walk.used_sibling_fn;
         out.has_containers = pass.walk.saw_container;
         out.memo.0 = pass.walk.memo;
         out
@@ -380,6 +383,7 @@ impl Computed {
             self.boxes.clear();
             self.uses_viewport = false;
             self.uses_color_scheme = false;
+            self.uses_sibling_fn = false;
             self.has_containers = false;
             self.key = Some(key);
             let mut pass = Pass::new(
@@ -400,6 +404,7 @@ impl Computed {
             );
             self.uses_viewport = pass.walk.used_viewport;
             self.uses_color_scheme = pass.walk.used_color_scheme;
+            self.uses_sibling_fn = pass.walk.used_sibling_fn;
             self.has_containers = pass.walk.saw_container;
             self.memo.0 = pass.walk.memo;
             self.boxes.count(dom, &self.styles);
@@ -413,7 +418,14 @@ impl Computed {
         {
             self.boxes.mark_dirty();
         }
-        let roots = reach::roots(dom, styler.features(), changed, touched, child_from);
+        let roots = reach::roots(
+            dom,
+            styler.features(),
+            self.uses_sibling_fn,
+            changed,
+            touched,
+            child_from,
+        );
         if !roots.is_empty() {
             let mut pass = Pass::new(
                 dom,
@@ -423,6 +435,7 @@ impl Computed {
                 Arc::clone(&self.measured_containers),
             );
             pass.walk.root_style = self.styles.get(dom.html).cloned();
+            pass.walk.sync_root_viewport();
             for (root, mode) in roots {
                 if styler.has_container_queries || self.has_containers {
                     seed_ancestor_containers(&mut pass.walk, root, &self.styles);
@@ -446,6 +459,7 @@ impl Computed {
             }
             self.uses_viewport |= pass.walk.used_viewport;
             self.uses_color_scheme |= pass.walk.used_color_scheme;
+            self.uses_sibling_fn |= pass.walk.used_sibling_fn;
             self.has_containers |= pass.walk.saw_container;
             self.memo.0 = pass.walk.memo;
             refreshed.compared = pass.compared;
@@ -650,7 +664,9 @@ impl Computed {
                 .markers
                 .entry(Arc::as_ptr(style))
                 .or_insert_with(|| {
-                    let marker = pass.walk.part_style_shared(None, &[], style, (None, None));
+                    let marker = pass
+                        .walk
+                        .part_style_shared(None, None, &[], style, (None, None));
                     (Arc::clone(style), marker)
                 })
                 .1

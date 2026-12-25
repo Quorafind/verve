@@ -75,7 +75,7 @@ impl Reached {
 
     /// Resolves all deferred per-parent structural and attribute sibling expansions once per
     /// parent, eliminating O(N*M) rescans when many children change in the same parent.
-    fn resolve_siblings(&mut self, dom: &Dom, features: &Features) {
+    fn resolve_siblings(&mut self, dom: &Dom, features: &Features, uses_sibling_fn: bool) {
         let mut parents: Vec<NodeId> = self.children_from.keys().copied().collect();
         for &parent in self.attr_siblings.keys() {
             if !self.children_from.contains_key(&parent) {
@@ -102,10 +102,25 @@ impl Reached {
                 struct_split = Some(elements.len());
             }
             let split_limit = if let Some(split) = struct_split {
-                self.earlier(dom, features, &elements[..split]);
-                elements[split..]
-                    .iter()
-                    .for_each(|child| self.whole(*child));
+                if features.sibling_count || uses_sibling_fn {
+                    elements[..split]
+                        .iter()
+                        .for_each(|child| self.whole(*child));
+                } else {
+                    self.earlier(dom, features, &elements[..split]);
+                    if features.has_before {
+                        for &sib in &elements[..split] {
+                            if features.is_has_subject(dom, sib) {
+                                self.subject(dom, features, sib);
+                            }
+                        }
+                    }
+                }
+                if features.sibling || uses_sibling_fn {
+                    elements[split..]
+                        .iter()
+                        .for_each(|child| self.whole(*child));
+                }
                 split
             } else {
                 elements.len()
@@ -199,7 +214,8 @@ impl Reached {
     }
 
     /// What `:has()` can make `id` change for: every element it is in, and with `:has(+ x)` the
-    /// siblings before it and before each of them.
+    /// siblings before it and before each of them. Also steps across ShadowRoot -> host so shadow
+    /// mutations invalidate `:host:has(...)`.
     fn above(&mut self, dom: &Dom, features: &Features, id: NodeId) {
         if !features.has {
             return;
@@ -208,12 +224,12 @@ impl Reached {
         // Matching reads the tree a node is in, and styles pass down the flat tree: both ways
         // up reach the host of a shadow tree, and each may reach a node the other does not.
         for up in [Dom::parent, Dom::flat_parent] {
-            let mut at = up(dom, id);
+            let mut at = up(dom, id).or_else(|| dom.shadow_host(id));
             while let Some(ancestor) = at {
                 if !chain.contains(&ancestor) {
                     chain.push(ancestor);
                 }
-                at = up(dom, ancestor);
+                at = up(dom, ancestor).or_else(|| dom.shadow_host(ancestor));
             }
         }
         for (n, &node) in chain.iter().enumerate() {
@@ -261,6 +277,7 @@ fn select_of(dom: &Dom, id: NodeId) -> Option<NodeId> {
 pub(super) fn roots(
     dom: &Dom,
     features: &Features,
+    uses_sibling_fn: bool,
     changed: &[NodeId],
     touched: &HashMap<NodeId, Touch>,
     child_from: &HashMap<NodeId, usize>,
@@ -309,7 +326,7 @@ pub(super) fn roots(
             Some(Touch::Children) => {
                 // The new child, if there is one, is a changed node of its own; the ones that
                 // were there are counted differently, and the element may be empty or not.
-                if features.sibling {
+                if features.sibling || features.has_before || uses_sibling_fn {
                     let from = child_from.get(&id).copied().unwrap_or(0);
                     out.children_from
                         .entry(id)
@@ -331,11 +348,15 @@ pub(super) fn roots(
         {
             out.subject(dom, features, parent);
         }
-        if element || features.empty {
+        if element
+            || features.empty
+            || touch == Some(Touch::Children)
+            || dom.shadow_host(id).is_some()
+        {
             out.above(dom, features, id);
         }
     }
-    out.resolve_siblings(dom, features);
+    out.resolve_siblings(dom, features, uses_sibling_fn);
     order(dom, out)
 }
 
@@ -407,7 +428,7 @@ pub(super) fn clean_cached_ancestor(
     if dom.is_node_changed(node) && dom.touch_of(node) != Some(Touch::Children) {
         return None;
     }
-    if features.sibling
+    if (features.sibling || features.has_before)
         && let Some(parent) = dom.parent(node)
     {
         if dom.is_node_changed(parent) {

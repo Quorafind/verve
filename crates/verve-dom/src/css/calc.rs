@@ -30,8 +30,9 @@ pub struct LengthCalc {
     pub has_percent: bool,
 }
 
-/// Font, line-height, and query-container metrics used to resolve relative units
-/// (`em`, `rem`, `lh`, `rlh`, `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
+/// Font, line-height, viewport, sibling, and query-container metrics used to resolve relative
+/// units (`em`, `rem`, `lh`, `rlh`, `vi`, `vb`, `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`) and
+/// tree-counting functions (`sibling-index()`, `sibling-count()`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Metrics {
     pub font_size: f32,
@@ -43,6 +44,14 @@ pub(super) struct Metrics {
     /// What the font measures, and the root's.
     pub units: FontUnits,
     pub root_units: FontUnits,
+    /// Whether the root element has a vertical `writing-mode` (swaps `vi`/`vb` axes).
+    pub root_vertical: bool,
+    /// Reserved root scrollbar gutter `[width, height]` subtracted from viewport length units.
+    pub viewport_gutter: [f32; 2],
+    /// 1-based element index among its parent's element children (`sibling-index()`).
+    pub sibling_index: u32,
+    /// Total element children under its parent (`sibling-count()`).
+    pub sibling_count: u32,
 }
 
 impl Metrics {
@@ -56,8 +65,40 @@ impl Metrics {
             container_height: None,
             units: FontUnits::of_size(font_size),
             root_units: FontUnits::of_size(root_font_size),
+            root_vertical: false,
+            viewport_gutter: [0., 0.],
+            sibling_index: 1,
+            sibling_count: 1,
         }
     }
+}
+
+/// Zero-allocation ASCII case-insensitive check for `sibling-index(` or `sibling-count(`.
+#[inline]
+pub(super) fn has_sibling_fn(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 14
+        && bytes.contains(&b'(')
+        && bytes
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"sibling-"))
+        && (bytes
+            .windows(14)
+            .any(|w| w.eq_ignore_ascii_case(b"sibling-index("))
+            || bytes
+                .windows(14)
+                .any(|w| w.eq_ignore_ascii_case(b"sibling-count(")))
+}
+
+/// Zero-allocation ASCII case-insensitive check for `sibling-count(`.
+#[inline]
+pub(super) fn has_sibling_count_fn(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 14
+        && bytes.contains(&b'(')
+        && bytes
+            .windows(14)
+            .any(|w| w.eq_ignore_ascii_case(b"sibling-count("))
 }
 
 /// A length in pixels: `12px`, `0.5em` against `font_size`, `1rem` against 16, `pt`, a bare
@@ -87,12 +128,28 @@ pub(super) fn length_calc_with_metrics(
 ) -> Option<LengthCalc> {
     match value(text, metrics, env, &[])? {
         Amount::Length(length) => Some(length),
-        Amount::Number(number) if number == 0. || !text.contains(['e', 'E']) => Some(LengthCalc {
-            px: number,
-            percent: 0.,
-            has_percent: false,
-        }),
-        Amount::Number(_) | Amount::Angle(_) | Amount::Time(_) => None,
+        Amount::Number(number)
+            if !is_function(text.trim()) && (number == 0. || !text.contains(['e', 'E'])) =>
+        {
+            Some(LengthCalc {
+                px: number,
+                percent: 0.,
+                has_percent: false,
+            })
+        }
+        Amount::Number(_) | Amount::Angle(_) | Amount::Time(_) | Amount::Typed(..) => None,
+    }
+}
+
+/// Evaluates a CSS math function that resolves to a plain `<number>` (including typed arithmetic
+/// ratios such as `calc(10px / 2px)`).
+pub(super) fn math_number(text: &str, metrics: Metrics, env: &Environment) -> Option<f32> {
+    if !is_function(text.trim()) {
+        return None;
+    }
+    match value(text, metrics, env, &[])? {
+        Amount::Number(n) => Some(n),
+        _ => None,
     }
 }
 
@@ -120,7 +177,7 @@ pub(super) fn math_text_with_metrics(
 /// Evaluates a CSS math function for CSSOM specified-value serialization, preserving `calc(...)`
 /// wrappers and CSS Values 4 §10.9 `NaN`/`infinity` canonical forms (`calc(NaN * 1px)`,
 /// `calc(NaN * 1deg)`, `calc(infinity)`).
-pub(super) fn specified_math_text(text: &str) -> Option<String> {
+pub(crate) fn specified_math_text(text: &str) -> Option<String> {
     if !is_function(text.trim()) {
         return None;
     }
@@ -192,6 +249,7 @@ pub(super) fn specified_math_text(text: &str) -> Option<String> {
                     format!("calc({}% - {}px)", fmt_f(percent), fmt_f(-px))
                 }
             }
+            Amount::Typed(..) => return None,
         },
     )
 }
@@ -262,6 +320,7 @@ pub(super) fn math_text_with_vars(
                 format!("{}s", decimal(seconds))
             }
         }
+        Amount::Typed(..) => return None,
     })
 }
 
@@ -298,7 +357,70 @@ fn is_function(text: &str) -> bool {
                 | "atan2"
                 | "progress"
                 | "calc-mix"
+                | "sibling-index"
+                | "sibling-count"
         )
+}
+
+/// Dimension exponents for CSS Values 4 typed arithmetic (`10px / 2px` -> `<number>`,
+/// `10px * 20px / 5px` -> `<length>`, `10px / 2s * 4s` -> `<length>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DimPowers {
+    length: i8,
+    angle: i8,
+    time: i8,
+    percent: i8,
+}
+
+impl DimPowers {
+    const NUMBER: Self = Self {
+        length: 0,
+        angle: 0,
+        time: 0,
+        percent: 0,
+    };
+    const LENGTH: Self = Self {
+        length: 1,
+        angle: 0,
+        time: 0,
+        percent: 0,
+    };
+    const ANGLE: Self = Self {
+        length: 0,
+        angle: 1,
+        time: 0,
+        percent: 0,
+    };
+    const TIME: Self = Self {
+        length: 0,
+        angle: 0,
+        time: 1,
+        percent: 0,
+    };
+    const PERCENT: Self = Self {
+        length: 0,
+        angle: 0,
+        time: 0,
+        percent: 1,
+    };
+
+    fn add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            length: self.length.checked_add(other.length)?,
+            angle: self.angle.checked_add(other.angle)?,
+            time: self.time.checked_add(other.time)?,
+            percent: self.percent.checked_add(other.percent)?,
+        })
+    }
+
+    fn sub(self, other: Self) -> Option<Self> {
+        Some(Self {
+            length: self.length.checked_sub(other.length)?,
+            angle: self.angle.checked_sub(other.angle)?,
+            time: self.time.checked_sub(other.time)?,
+            percent: self.percent.checked_sub(other.percent)?,
+        })
+    }
 }
 
 /// What a mathematical value comes to.
@@ -311,9 +433,45 @@ enum Amount {
     Angle(f32),
     /// Seconds.
     Time(f32),
+    /// Intermediate typed product/quotient of dimensions that must cancel out to a canonical CSS
+    /// type before leaving the top-level math expression.
+    Typed(f32, DimPowers),
 }
 
 impl Amount {
+    fn to_typed(self) -> Option<(f32, DimPowers)> {
+        match self {
+            Amount::Number(n) => Some((n, DimPowers::NUMBER)),
+            Amount::Length(l) if !l.has_percent => Some((l.px, DimPowers::LENGTH)),
+            Amount::Length(l) if l.has_percent && l.px == 0. => {
+                Some((l.percent, DimPowers::PERCENT))
+            }
+            Amount::Length(_) => None,
+            Amount::Angle(a) => Some((a, DimPowers::ANGLE)),
+            Amount::Time(t) => Some((t, DimPowers::TIME)),
+            Amount::Typed(v, p) => Some((v, p)),
+        }
+    }
+
+    fn from_typed(v: f32, p: DimPowers) -> Self {
+        match p {
+            DimPowers::NUMBER => Amount::Number(v),
+            DimPowers::LENGTH => Amount::Length(LengthCalc {
+                px: v,
+                percent: 0.,
+                has_percent: false,
+            }),
+            DimPowers::PERCENT => Amount::Length(LengthCalc {
+                px: 0.,
+                percent: v,
+                has_percent: true,
+            }),
+            DimPowers::ANGLE => Amount::Angle(v),
+            DimPowers::TIME => Amount::Time(v),
+            other => Amount::Typed(v, other),
+        }
+    }
+
     fn add(self, other: Self) -> Option<Self> {
         Some(match (self, other) {
             (Amount::Length(a), Amount::Length(b)) => Amount::Length(LengthCalc {
@@ -324,8 +482,31 @@ impl Amount {
             (Amount::Number(a), Amount::Number(b)) => Amount::Number(a + b),
             (Amount::Angle(a), Amount::Angle(b)) => Amount::Angle(a + b),
             (Amount::Time(a), Amount::Time(b)) => Amount::Time(a + b),
+            (Amount::Typed(a, pa), Amount::Typed(b, pb)) if pa == pb => Amount::Typed(a + b, pa),
             _ => return None,
         })
+    }
+
+    fn mul(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Amount::Number(by), rest) | (rest, Amount::Number(by)) => Some(rest.scale(by)),
+            (a, b) => {
+                let (va, pa) = a.to_typed()?;
+                let (vb, pb) = b.to_typed()?;
+                Some(Self::from_typed(va * vb, pa.add(pb)?))
+            }
+        }
+    }
+
+    fn div(self, other: Self) -> Option<Self> {
+        match other {
+            Amount::Number(by) => Some(self.scale(1. / by)),
+            b => {
+                let (va, pa) = self.to_typed()?;
+                let (vb, pb) = b.to_typed()?;
+                Some(Self::from_typed(va / vb, pa.sub(pb)?))
+            }
+        }
     }
 
     fn scale(self, by: f32) -> Self {
@@ -349,6 +530,7 @@ impl Amount {
             Amount::Number(a) => Amount::Number(a * by),
             Amount::Angle(a) => Amount::Angle(a * by),
             Amount::Time(a) => Amount::Time(a * by),
+            Amount::Typed(a, p) => Amount::Typed(a * by, p),
         }
     }
 
@@ -357,13 +539,16 @@ impl Amount {
     fn plain(self) -> Option<f32> {
         match self {
             Amount::Length(a) if !a.has_percent => Some(a.px),
-            Amount::Number(a) | Amount::Angle(a) | Amount::Time(a) => Some(a),
+            Amount::Number(a) | Amount::Angle(a) | Amount::Time(a) | Amount::Typed(a, _) => Some(a),
             Amount::Length(_) => None,
         }
     }
 
     fn same_kind(self, other: Self) -> bool {
-        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+        match (self, other) {
+            (Amount::Typed(_, pa), Amount::Typed(_, pb)) => pa == pb,
+            _ => std::mem::discriminant(&self) == std::mem::discriminant(&other),
+        }
     }
 
     /// `value` as the kind of amount `self` is.
@@ -377,6 +562,7 @@ impl Amount {
             }),
             Amount::Angle(_) => Amount::Angle(value),
             Amount::Time(_) => Amount::Time(value),
+            Amount::Typed(_, p) => Amount::Typed(value, p),
         }
     }
 }
@@ -410,6 +596,8 @@ enum Basis {
     RootLineHeight,
     ViewportWidth,
     ViewportHeight,
+    ViewportInline,
+    ViewportBlock,
     ViewportMin,
     ViewportMax,
     ContainerWidth,
@@ -463,12 +651,10 @@ fn unit(name: &str) -> Option<Unit> {
         "ric" => length(Basis::RootFont(FontUnit::Ic), 1.),
         "lh" => length(Basis::LineHeight, 1.),
         "rlh" => length(Basis::RootLineHeight, 1.),
-        "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => {
-            length(Basis::ViewportWidth, 1.)
-        }
-        "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => {
-            length(Basis::ViewportHeight, 1.)
-        }
+        "vw" | "svw" | "lvw" | "dvw" => length(Basis::ViewportWidth, 1.),
+        "vh" | "svh" | "lvh" | "dvh" => length(Basis::ViewportHeight, 1.),
+        "vi" | "svi" | "lvi" | "dvi" => length(Basis::ViewportInline, 1.),
+        "vb" | "svb" | "lvb" | "dvb" => length(Basis::ViewportBlock, 1.),
         "vmin" | "svmin" | "lvmin" | "dvmin" => length(Basis::ViewportMin, 1.),
         "vmax" | "svmax" | "lvmax" | "dvmax" => length(Basis::ViewportMax, 1.),
         "cqw" | "cqi" => length(Basis::ContainerWidth, 1.),
@@ -497,7 +683,7 @@ fn value(text: &str, metrics: Metrics, env: &Environment, vars: &[(&str, f32)]) 
     };
     let amount = reader.unary()?;
     reader.skip_space();
-    (reader.at == reader.text.len()).then_some(amount)
+    (reader.at == reader.text.len() && !matches!(amount, Amount::Typed(..))).then_some(amount)
 }
 
 struct Reader<'a> {
@@ -568,17 +754,9 @@ impl Reader<'_> {
             self.at += 1;
             let right = self.unary()?;
             left = if divide {
-                // Only a number divides: `10px / 2px` is not a length (Chrome drops it as invalid), and
-                // dividing by zero is infinity.
-                match right {
-                    Amount::Number(by) => left.scale(1. / by),
-                    _ => return None,
-                }
+                left.div(right)?
             } else {
-                match (left, right) {
-                    (Amount::Number(by), other) | (other, Amount::Number(by)) => other.scale(by),
-                    _ => return None,
-                }
+                left.mul(right)?
             };
         }
     }
@@ -650,6 +828,8 @@ impl Reader<'_> {
                 has_percent: true,
             }),
             Unit::Length { basis, scale } => {
+                let vw = (self.env.width - self.metrics.viewport_gutter[0]).max(0.);
+                let vh = (self.env.height - self.metrics.viewport_gutter[1]).max(0.);
                 let basis = match basis {
                     Basis::Pixel => 1.,
                     Basis::FontSize => self.metrics.font_size,
@@ -658,10 +838,16 @@ impl Reader<'_> {
                     Basis::RootFont(unit) => unit.of(&self.metrics.root_units),
                     Basis::LineHeight => self.metrics.line_height,
                     Basis::RootLineHeight => self.metrics.root_line_height,
-                    Basis::ViewportWidth => self.env.width / 100.,
-                    Basis::ViewportHeight => self.env.height / 100.,
-                    Basis::ViewportMin => self.env.width.min(self.env.height) / 100.,
-                    Basis::ViewportMax => self.env.width.max(self.env.height) / 100.,
+                    Basis::ViewportWidth => vw / 100.,
+                    Basis::ViewportHeight => vh / 100.,
+                    Basis::ViewportInline => {
+                        (if self.metrics.root_vertical { vh } else { vw }) / 100.
+                    }
+                    Basis::ViewportBlock => {
+                        (if self.metrics.root_vertical { vw } else { vh }) / 100.
+                    }
+                    Basis::ViewportMin => vw.min(vh) / 100.,
+                    Basis::ViewportMax => vw.max(vh) / 100.,
                     Basis::ContainerWidth => {
                         self.metrics.container_width.unwrap_or(self.env.width) / 100.
                     }
@@ -698,11 +884,30 @@ impl Reader<'_> {
             self.at += 1;
         }
         let mut name = self.text[start..self.at].to_ascii_lowercase();
-        // The one name here with a hyphen in it, which is a minus after any other.
-        let mix = self.text.as_bytes().get(self.at..self.at + 5);
-        if name == "calc" && mix.is_some_and(|rest| rest.eq_ignore_ascii_case(b"-mix(")) {
+        // Hyphenated math function names (`calc-mix(`, `sibling-index(`, `sibling-count(`),
+        // without consuming `-` as a subtraction operator after identifiers such as `pi`.
+        let rest_bytes = &self.text.as_bytes()[self.at..];
+        if name == "calc"
+            && rest_bytes
+                .get(..5)
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b"-mix("))
+        {
             self.at += 4;
             name.push_str("-mix");
+        } else if name == "sibling"
+            && rest_bytes
+                .get(..7)
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b"-index("))
+        {
+            self.at += 6;
+            name.push_str("-index");
+        } else if name == "sibling"
+            && rest_bytes
+                .get(..7)
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b"-count("))
+        {
+            self.at += 6;
+            name.push_str("-count");
         }
         // The constants of CSS Values 4 §10.7: `infinity` is what Tailwind's `rounded-full`
         // multiplies a length by.
@@ -726,6 +931,18 @@ impl Reader<'_> {
         self.skip_space();
         if !self.eat(b'(') {
             return None;
+        }
+        if name == "sibling-index" {
+            self.skip_space();
+            return self
+                .eat(b')')
+                .then(|| Amount::Number(self.metrics.sibling_index.max(1) as f32));
+        }
+        if name == "sibling-count" {
+            self.skip_space();
+            return self
+                .eat(b')')
+                .then(|| Amount::Number(self.metrics.sibling_count.max(1) as f32));
         }
         if name == "round" {
             return self.round_call();
@@ -917,9 +1134,11 @@ fn modulus(name: &str, a: f32, b: f32) -> f32 {
             a
         }
     } else if name == "mod" {
-        a - b * (a / b).floor()
+        let r = a - b * (a / b).floor();
+        if r == 0. { 0_f32.copysign(b) } else { r }
     } else {
-        a % b
+        let r = a % b;
+        if r == 0. { 0_f32.copysign(a) } else { r }
     }
 }
 
@@ -1079,7 +1298,7 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
         // The value held between the bounds, and the lower bound when they cross (CSS Values 4
         // §10.3: `clamp(MIN, VAL, MAX)` is `max(MIN, min(VAL, MAX))`).
         ("clamp", &[low, value, high]) => Some(kind.of_kind(most(low, least(value, high)))),
-        ("abs", &[one]) => Some(kind.of_kind(one.abs())),
+        ("abs", &[one]) => Some(kind.of_kind(if one == 0. { 0. } else { one.abs() })),
         ("hypot", _) => Some(kind.of_kind(numbers.iter().map(|n| n * n).sum::<f32>().sqrt())),
         // `sign(0)` is 0 and `sign(-0)` is −0, where `signum` gives ±1.
         ("sign", &[one]) => Some(Amount::Number(if one == 0. || one.is_nan() {
@@ -1094,15 +1313,75 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
 }
 
 fn apply_trig(name: &str, args: &[Amount]) -> Option<Amount> {
+    let exact_deg = |arg: Amount| match arg {
+        Amount::Angle(deg) if deg.is_finite() => Some(deg),
+        _ => None,
+    };
     let radians = |arg: Amount| match arg {
         Amount::Angle(deg) => Some(deg.to_radians()),
         Amount::Number(rad) => Some(rad),
         _ => None,
     };
     match (name, args) {
-        ("sin", &[arg]) => Some(Amount::Number(radians(arg)?.sin())),
-        ("cos", &[arg]) => Some(Amount::Number(radians(arg)?.cos())),
-        ("tan", &[arg]) => Some(Amount::Number(radians(arg)?.tan())),
+        ("sin", &[arg]) => {
+            if let Some(deg) = exact_deg(arg) {
+                if deg == 0. {
+                    return Some(Amount::Number(deg));
+                }
+                let rem = deg.rem_euclid(360.);
+                if (rem - 0.).abs() < 1e-6 || (rem - 180.).abs() < 1e-6 || (rem - 360.).abs() < 1e-6
+                {
+                    return Some(Amount::Number(0.));
+                }
+                if (rem - 90.).abs() < 1e-6 {
+                    return Some(Amount::Number(1.));
+                }
+                if (rem - 270.).abs() < 1e-6 {
+                    return Some(Amount::Number(-1.));
+                }
+            }
+            Some(Amount::Number(radians(arg)?.sin()))
+        }
+        ("cos", &[arg]) => {
+            if let Some(deg) = exact_deg(arg) {
+                let rem = deg.rem_euclid(360.);
+                if (rem - 0.).abs() < 1e-6 || (rem - 360.).abs() < 1e-6 {
+                    return Some(Amount::Number(1.));
+                }
+                if (rem - 90.).abs() < 1e-6 || (rem - 270.).abs() < 1e-6 {
+                    return Some(Amount::Number(0.));
+                }
+                if (rem - 180.).abs() < 1e-6 {
+                    return Some(Amount::Number(-1.));
+                }
+            }
+            Some(Amount::Number(radians(arg)?.cos()))
+        }
+        ("tan", &[arg]) => {
+            if let Some(deg) = exact_deg(arg) {
+                if deg == 0. {
+                    return Some(Amount::Number(deg));
+                }
+                let rem = deg.rem_euclid(360.);
+                if (rem - 0.).abs() < 1e-6 || (rem - 180.).abs() < 1e-6 || (rem - 360.).abs() < 1e-6
+                {
+                    return Some(Amount::Number(0.));
+                }
+                if (rem - 45.).abs() < 1e-6 || (rem - 225.).abs() < 1e-6 {
+                    return Some(Amount::Number(1.));
+                }
+                if (rem - 135.).abs() < 1e-6 || (rem - 315.).abs() < 1e-6 {
+                    return Some(Amount::Number(-1.));
+                }
+                if (rem - 90.).abs() < 1e-6 {
+                    return Some(Amount::Number(f32::INFINITY));
+                }
+                if (rem - 270.).abs() < 1e-6 {
+                    return Some(Amount::Number(f32::NEG_INFINITY));
+                }
+            }
+            Some(Amount::Number(radians(arg)?.tan()))
+        }
         ("asin", &[Amount::Number(n)]) => Some(Amount::Angle(n.asin().to_degrees())),
         ("acos", &[Amount::Number(n)]) => Some(Amount::Angle(n.acos().to_degrees())),
         ("atan", &[Amount::Number(n)]) => Some(Amount::Angle(n.atan().to_degrees())),
@@ -1180,130 +1459,5 @@ pub(super) fn milliseconds(token: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn math(text: &str) -> Option<String> {
-        math_text_with_vars(
-            text,
-            Metrics::from_fonts(16., 16.),
-            &Environment::default(),
-            &[],
-        )
-    }
-
-    #[test]
-    fn progress_and_the_exponential_functions_come_to_numbers() {
-        assert_eq!(math("progress(50px, 0px, 100px)").as_deref(), Some("0.5"));
-        assert_eq!(math("progress(200px, 0px, 100px)").as_deref(), Some("1"));
-        assert_eq!(
-            math("progress(no-clamp 200px, 0px, 100px)").as_deref(),
-            Some("2")
-        );
-        assert_eq!(
-            math("progress(1%, (10% - 10%), 100%)").as_deref(),
-            Some("0.01")
-        );
-        assert_eq!(math("progress(10em, 0px, 10rem)").as_deref(), Some("1"));
-        assert_eq!(math("progress(2rad, 1rad, 1rad)").as_deref(), Some("0"));
-        assert_eq!(math("progress(50px, 0px, 100%)"), None);
-        assert_eq!(math("pow(2, 10)").as_deref(), Some("1024"));
-        assert_eq!(math("sqrt(16)").as_deref(), Some("4"));
-        assert_eq!(math("hypot(3px, 4px)").as_deref(), Some("5px"));
-        assert_eq!(math("log(8, 2)").as_deref(), Some("3"));
-        assert_eq!(math("exp(0)").as_deref(), Some("1"));
-        assert_eq!(math("calc(1px * pow(2, 3))").as_deref(), Some("8px"));
-    }
-
-    #[test]
-    fn calc_mix_is_the_sum_of_the_shares() {
-        for (mix, want) in [
-            ("calc-mix(1)", "1"),
-            ("calc-mix(1 25%, 3 25%, 7 0%, 5 50%)", "3.5"),
-            ("calc-mix(1, 3, 5 50%)", "3.5"),
-            ("calc-mix(1 75%, 3 75%, 5, 7)", "2"),
-            ("calc-mix(1 25%, 3 25%)", "1"),
-            ("calc-mix(1 calc(-50%), 3 100%)", "3"),
-            ("calc-mix(10em 50%, 30px 50%)", "95px"),
-            ("calc-mix(1% 0%, 3px 0%)", "0%"),
-            (
-                "calc(10px + calc-mix(10% 50%, 30% 50%))",
-                "calc(20% + 10px)",
-            ),
-        ] {
-            assert_eq!(math(mix).as_deref(), Some(want), "{mix}");
-        }
-        for wrong in [
-            "calc-mix()",
-            "calc-mix(1 50, 3)",
-            "calc-mix(1 1px, 3)",
-            "calc-mix(1, 2px)",
-        ] {
-            assert_eq!(math(wrong), None, "{wrong}");
-        }
-    }
-
-    #[test]
-    fn min_and_max_order_negative_zero_below_zero() {
-        assert_eq!(
-            apply("max", &[Amount::Number(-0.), Amount::Number(0.)])
-                .map(|a| a.plain().unwrap().is_sign_positive()),
-            Some(true)
-        );
-        assert_eq!(
-            apply("min", &[Amount::Number(0.), Amount::Number(-0.)])
-                .map(|a| a.plain().unwrap().is_sign_negative()),
-            Some(true)
-        );
-        assert_eq!(
-            apply("sign", &[Amount::Number(-0.)]).map(|a| a.plain().unwrap().is_sign_negative()),
-            Some(true)
-        );
-        assert_eq!(
-            apply("sign", &[Amount::Number(0.)]).and_then(Amount::plain),
-            Some(0.)
-        );
-    }
-
-    #[test]
-    fn an_angle_may_be_written_with_an_exponent() {
-        // CSS Syntax 3 section 4.3.12: a number token takes `e` and an exponent.
-        assert_eq!(degrees("1e2deg"), Some(100.));
-        assert_eq!(degrees("1e1"), Some(10.));
-        assert_eq!(degrees("0.25turn"), Some(90.));
-        assert_eq!(degrees("deg"), None);
-        let hue = |text: &str| crate::css::color(text).unwrap();
-        assert_eq!(hue("hsl(1e2deg 50% 50%)"), hue("hsl(100deg 50% 50%)"));
-    }
-
-    #[test]
-    fn a_token_with_a_multibyte_character_is_no_angle_and_no_panic() {
-        for text in ["45\u{b0}", "\u{ff11}\u{ff12}deg", "45\u{e9}", "45\u{a0}deg"] {
-            assert_eq!(degrees(text), None, "{text}");
-        }
-        let hue = |text: &str| crate::css::color(text).unwrap();
-        let (odd, zero) = (hue("hsl(45\u{b0} 50% 50%)"), hue("hsl(0 50% 50%)"));
-        assert!(
-            odd.iter().zip(zero).all(|(a, b)| (a - b).abs() < 1e-5),
-            "{odd:?}"
-        );
-    }
-
-    #[test]
-    fn angle_wants_a_unit() {
-        assert_eq!(angle("1e2deg"), Some(100.));
-        assert_eq!(angle("0.25turn"), Some(90.));
-        assert_eq!(angle("5"), None);
-        assert_eq!(angle("45 deg"), None);
-        assert_eq!(angle("45\tdeg"), None);
-        assert_eq!(angle("45deg "), Some(45.));
-        assert_eq!(angle("1e39deg"), None);
-    }
-
-    #[test]
-    fn an_angle_that_overflows_is_none() {
-        // `1e39` is past f32; it was no angle before the exponent was read and is none now.
-        assert_eq!(degrees("1e39deg"), None);
-        assert_eq!(degrees("1e39"), None);
-    }
-}
+#[path = "calc_tests.rs"]
+mod tests;

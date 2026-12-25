@@ -280,6 +280,7 @@ impl LayoutEngine {
             weight: query.weight,
             slant: query.slant,
             stretch: query.stretch,
+            lang: [0; 4],
         };
         let font = self.measurer.resolve(&families, request);
         let metrics = self.measurer.metrics(font, query.size);

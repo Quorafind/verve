@@ -472,6 +472,7 @@ fn from_reader(
             .or_else(|| reader.text("font-width"))
             .and_then(verve_dom::stretch_percent)
             .unwrap_or(100.),
+        lang: crate::measure::ot_lang_tag(lang, reader.text("font-language-override")),
     };
     let wrap = reader.text("overflow-wrap").unwrap_or("normal");
     let mut word_break = reader.text_or("word-break", "normal").trim();
@@ -767,13 +768,16 @@ fn is_rtl_of(snapshot: &Snapshot, node: NodeId, style: Option<&Style>) -> bool {
     false
 }
 
-/// The language of the nearest ancestor (or the element itself) with a `lang` attribute.
+/// The language of the nearest ancestor (or the element itself) with a `lang` or `xml:lang`
+/// attribute.
 pub(crate) fn lang_of(snapshot: &Snapshot, node: NodeId) -> Option<&str> {
     let mut at = Some(node);
     while let Some(id) = at {
-        if let Some(lang) = (snapshot.dom.get(id))
-            .and_then(|found| found.attr("lang"))
-            .filter(|lang| !lang.is_empty())
+        if let Some(found) = snapshot.dom.get(id)
+            && let Some(lang) = found
+                .attr("lang")
+                .or_else(|| found.attr("xml:lang"))
+                .filter(|lang| !lang.is_empty())
         {
             return Some(lang);
         }

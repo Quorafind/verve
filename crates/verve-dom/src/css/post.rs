@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use super::calc::{Metrics, length, length_calc_with_metrics, math_text_with_metrics};
+use super::calc::{
+    Metrics, has_sibling_fn, length, length_calc_with_metrics, math_text_with_metrics,
+};
 use super::color::{color_text_with_current, color_text_with_scheme};
 use super::font_units::{FontTable, SharedFontTable, has_font_unit};
 use super::media::Environment;
@@ -16,9 +18,9 @@ use crate::fxhash::FxHashMap;
 const MAX_MEMO_COLORS: usize = 4096;
 const MAX_MEMO_MATH: usize = 4096;
 
-/// The font size, the root's, the line height, the root's, the container's width and height, and
-/// the viewport's.
-type MathKey = [u32; 8];
+/// The font size, the root's, the line height, the root's, the container's width and height,
+/// the viewport's, the root scrollbar gutter, and whether the root writing mode is vertical.
+type MathKey = [u32; 11];
 type MathMemo = FxHashMap<MathKey, FxHashMap<String, Option<String>>>;
 
 /// The computed text of colors and math functions already worked out, reused across refreshes.
@@ -75,6 +77,52 @@ impl Memo {
     }
 }
 
+/// Root element viewport state affecting viewport-percentage units (`vi`/`vb` axis orientation
+/// and `scrollbar-gutter: stable` viewport adjustment).
+pub(super) fn root_viewport_state(style: &Style) -> (bool, [f32; 2]) {
+    let vertical = style.get("writing-mode").is_some_and(|w| {
+        matches!(
+            w.trim().to_ascii_lowercase().as_str(),
+            "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+        )
+    });
+    let gutter_prop = style
+        .get("scrollbar-gutter")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let gutter = if let Some(ref sg) = gutter_prop
+        && sg.split_whitespace().any(|w| w == "stable")
+    {
+        let overflow_prop = if vertical { "overflow-x" } else { "overflow-y" };
+        let clipped = style
+            .get(overflow_prop)
+            .or_else(|| style.get("overflow"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "clip" | "hidden"));
+        if clipped {
+            0.
+        } else {
+            let width = match style
+                .get("scrollbar-width")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("none") => 0.,
+                Some("thin") => 8.,
+                _ => 15.,
+            };
+            let edges = if sg.split_whitespace().any(|w| w == "both-edges") {
+                2.
+            } else {
+                1.
+            };
+            width * edges
+        }
+    } else {
+        0.
+    };
+    let viewport_gutter = if vertical { [0., gutter] } else { [gutter, 0.] };
+    (vertical, viewport_gutter)
+}
+
 /// What the lengths of an element are worked out in, beside its own font.
 pub(super) struct Setting<'a> {
     pub(super) env: &'a Environment,
@@ -85,6 +133,12 @@ pub(super) struct Setting<'a> {
     pub(super) root_sizes: (f32, f32),
     /// The width and the height of the element's query containers.
     pub(super) container: (Option<f32>, Option<f32>),
+    /// Whether the root element has a vertical writing mode (`vi`/`vb`).
+    pub(super) root_vertical: bool,
+    /// Reserved root scrollbar gutter `[width, height]`.
+    pub(super) viewport_gutter: [f32; 2],
+    /// `(sibling_index, sibling_count)` for `sibling-index()` / `sibling-count()`.
+    pub(super) sibling_pos: (u32, u32),
 }
 
 impl Setting<'_> {
@@ -94,6 +148,10 @@ impl Setting<'_> {
             root_line_height: self.root_sizes.1,
             container_width: self.container.0,
             container_height: self.container.1,
+            root_vertical: self.root_vertical,
+            viewport_gutter: self.viewport_gutter,
+            sibling_index: self.sibling_pos.0,
+            sibling_count: self.sibling_pos.1,
             ..Metrics::from_fonts(font_size, self.root_sizes.0)
         }
     }
@@ -157,12 +215,16 @@ impl Surroundings {
         let initial = Style::new();
         let style = style.unwrap_or(&initial);
         let root_size = self.root_font();
+        let (root_vertical, viewport_gutter) = root_viewport_state(&self.root);
         let setting = Setting {
             env: &self.env,
             fonts: &self.fonts,
             root: Some(&self.root),
             root_sizes: (root_size, resolved_line_height(&self.root, root_size)),
             container: (None, None),
+            root_vertical,
+            viewport_gutter,
+            sibling_pos: (1, 1),
         };
         let font_size = font_size_of(Some(style));
         let metrics = setting.metrics(font_size, resolved_line_height(style, font_size));
@@ -670,6 +732,9 @@ pub(super) fn compute_math(
         metrics.container_height.map_or(u32::MAX, f32::to_bits),
         env.width.to_bits(),
         env.height.to_bits(),
+        metrics.viewport_gutter[0].to_bits(),
+        metrics.viewport_gutter[1].to_bits(),
+        u32::from(metrics.root_vertical),
     ];
     let own_inherited = !style.shares_inherited_with(inherited) && style.has_inherited();
     let mut font_units = false;
@@ -735,6 +800,12 @@ impl Folder<'_> {
     fn fold(&mut self, property: &str, value: &mut String, memo: Option<(&mut Memo, MathKey)>) {
         if value.contains('(') {
             self.note_viewport(value);
+            if has_sibling_fn(value) {
+                if let Some(text) = self.folded(property, value) {
+                    *value = text;
+                }
+                return;
+            }
             let Some((memo, key)) = memo else {
                 if let Some(text) = self.folded(property, value) {
                     *value = text;

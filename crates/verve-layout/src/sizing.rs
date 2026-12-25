@@ -1093,24 +1093,158 @@ fn apply_calc_size_box(
             freeze_indefinite_child_percent_heights(tree, index);
         }
     }
-    if let Some(cs) = &cs_box.flex_basis {
-        let is_col = tree.boxes[index].parent().is_some_and(|p| {
-            tree.style_of(p).is_some_and(|ps| {
-                matches!(
-                    ps.flex_direction,
-                    taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
-                )
-            })
-        });
-        let px = if is_col {
-            eval_calc_size_height(tree, laid, index, cs, style, false, measurer)
-        } else {
-            eval_calc_size_width(tree, laid, index, cs, style, false, measurer)
-        };
-        if let Some(px) = px {
-            style.flex_basis = length(px);
-        }
+    if let Some(cs) = &cs_box.flex_basis
+        && let Some(px) = eval_calc_size_flex_basis(tree, laid, index, cs, style, measurer)
+    {
+        style.flex_basis = length(px);
     }
+}
+
+/// Evaluates `flex-basis: calc-size(<basis>, <expr>)` along the flex container's physical main
+/// axis: `auto` resolves to the item's definite main-axis size (`width`/`height`) when present
+/// and falls back to unconstrained `content` size otherwise, while `content`/`min-content`/
+/// `max-content`/`fit-content` always measure unconstrained intrinsic content size.
+fn eval_calc_size_flex_basis(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    index: usize,
+    cs: &verve_dom::css::CalcSize,
+    current: &taffy::Style,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    use verve_dom::css::BasisKeyword;
+
+    let is_col = tree.boxes[index].parent().is_some_and(|p| {
+        tree.style_of(p).is_some_and(|ps| {
+            matches!(
+                ps.flex_direction,
+                taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
+            )
+        })
+    });
+    let main_dim = if is_col {
+        current.size.height
+    } else {
+        current.size.width
+    };
+    let cb_main: Option<f64> = match tree.boxes[index].parent() {
+        None => Some(f64::from(if is_col {
+            tree.viewport.1
+        } else {
+            tree.viewport.0
+        })),
+        Some(parent) => {
+            let p_props = &tree.boxes[parent].props;
+            let p_style = tree.style_of(parent)?;
+            let definite = !is_col
+                || !p_style.size.height.is_auto()
+                || Some(parent) == tree.html
+                || p_props.position.is_out_of_flow();
+            if !definite {
+                None
+            } else if is_col {
+                let [bt, _, bb, _] = laid.border[parent];
+                let [pt, _, pb, _] = laid.padding[parent];
+                Some(f64::from(
+                    (laid.size[parent][1] - bt - bb - pt - pb).max(0.),
+                ))
+            } else {
+                let [_, br, _, bl] = laid.border[parent];
+                let [_, pr, _, pl] = laid.padding[parent];
+                Some(f64::from(
+                    (laid.size[parent][0] - bl - br - pl - pr).max(0.),
+                ))
+            }
+        }
+    };
+    let definite_main_px: Option<f64> = {
+        let raw = main_dim.into_raw();
+        if raw.is_auto() {
+            None
+        } else if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+            Some(f64::from(raw.value()))
+        } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
+            cb_main.map(|cb| f64::from(raw.value()) * cb)
+        } else if raw.is_calc() {
+            cb_main.map(|cb| f64::from(tree.taffy.resolve_calc(raw.calc_value(), cb as f32)))
+        } else {
+            None
+        }
+    };
+    let [bt, br, bb, bl] = laid.border[index];
+    let [pt, pr, pb, pl] = laid.padding[index];
+    let around = if is_col {
+        bt + bb + pt + pb
+    } else {
+        bl + br + pl + pr
+    };
+    let border_box = current.box_sizing == taffy::BoxSizing::BorderBox;
+    let natural_main = tree.boxes[index]
+        .props
+        .picture()
+        .map(|p| if is_col { p.natural[1] } else { p.natural[0] })
+        .filter(|&v| v > 0.);
+    let mut measure = |kw: BasisKeyword| -> Option<f64> {
+        if matches!(kw, BasisKeyword::Auto)
+            && let Some(px) = definite_main_px
+        {
+            return Some(px);
+        }
+        if let Some(nat) = natural_main
+            && !matches!(kw, BasisKeyword::Stretch)
+        {
+            return Some(f64::from(if border_box { nat + around } else { nat }));
+        }
+        if is_col {
+            let natural_box = |border_h: f32| -> f64 {
+                if border_box {
+                    f64::from(border_h)
+                } else {
+                    f64::from((border_h - around).max(0.))
+                }
+            };
+            match kw {
+                BasisKeyword::Stretch => {
+                    let bh = stretch_border_height(tree, laid, index, current, false)
+                        .unwrap_or(laid.size[index][1]);
+                    Some(natural_box(bh))
+                }
+                _ => {
+                    let measured_h = without_own_size(tree, index, false, |tree| {
+                        let width = taffy::AvailableSpace::Definite(laid.size[index][0]);
+                        tree.layout_alone(index, width, measurer);
+                        tree.taffy
+                            .layout(tree.boxes[index].taffy)
+                            .map_or(laid.size[index][1], |l| l.size.height)
+                    });
+                    Some(natural_box(measured_h))
+                }
+            }
+        } else {
+            let kind = match kw {
+                BasisKeyword::MinContent => IntrinsicSize::Min,
+                BasisKeyword::MaxContent | BasisKeyword::Content | BasisKeyword::Auto => {
+                    IntrinsicSize::Max
+                }
+                BasisKeyword::FitContent => IntrinsicSize::Fit,
+                BasisKeyword::Stretch => IntrinsicSize::Stretch,
+            };
+            let px = if kind == IntrinsicSize::Stretch {
+                measure_intrinsic_kind(tree, laid, index, kind, None, measurer)
+            } else {
+                without_own_size(tree, index, true, |tree| {
+                    measure_intrinsic_kind(tree, laid, index, kind, None, measurer)
+                })
+            };
+            Some(f64::from(px?))
+        }
+    };
+    let val = cs.eval(&mut measure, cb_main)? as f32;
+    Some(if border_box {
+        val.max(around)
+    } else {
+        val.max(0.)
+    })
 }
 
 fn basis_is_indefinite_content(basis: &verve_dom::css::CalcSizeBasis) -> bool {

@@ -33,6 +33,36 @@ fn resolve_lookup_matches_owned_key_without_cloning() {
         request: FontRequest::weight(700.).bits(),
     };
     assert_eq!(map.get(&miss as &dyn ResolveKeyRef), None);
+    let ja_req = FontRequest {
+        lang: *b"JAN ",
+        ..FontRequest::default()
+    };
+    let ja_miss = ResolveLookup {
+        families: &families,
+        request: ja_req.bits(),
+    };
+    assert_eq!(map.get(&ja_miss as &dyn ResolveKeyRef), None);
+    let ja_feats = lang_features(*b"JAN ");
+    assert!(
+        ja_feats
+            .tag_value_list()
+            .iter()
+            .any(|(t, v)| *t == FontFeatureTag::new(*b"locl").expect("locl") && *v == 1)
+    );
+    assert!(
+        ja_feats
+            .tag_value_list()
+            .iter()
+            .any(|(t, v)| *t == FontFeatureTag::new(*b"jp04").expect("jp04") && *v == 1)
+    );
+    let zhs_feats = lang_features(*b"ZHS ");
+    assert!(
+        zhs_feats
+            .tag_value_list()
+            .iter()
+            .any(|(t, v)| *t == FontFeatureTag::new(*b"smpl").expect("smpl") && *v == 1)
+    );
+    assert!(lang_features([0; 4]).tag_value_list().is_empty());
 }
 
 #[test]

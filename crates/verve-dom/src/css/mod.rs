@@ -102,6 +102,7 @@ pub(crate) use animate::{
     Outcome as AnimationOutcome, PlayState, Running, Timing,
 };
 pub use animate::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
+pub(crate) use calc::specified_math_text;
 pub use calc::{LengthCalc, angle, length, length_calc, number};
 pub use calc_size::{
     BasisKeyword, CalcSize, CalcSizeBasis, has_calc_size, is_calc_size_property,

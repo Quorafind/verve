@@ -1467,3 +1467,6 @@ fn content_visibility_hidden_paints_own_box_and_skips_subtree_paint_and_hits() {
         );
     });
 }
+
+#[path = "css_features/values.rs"]
+mod values;

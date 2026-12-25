@@ -4,8 +4,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::media::Environment;
+use super::sheet::RegisteredProperty;
 use super::style::Style;
 use super::syntax::split_slices;
+use crate::fxhash::FxHashMap;
 
 /// A custom property's value as it is kept: without the white space around it, or one space
 /// when that is all there is (CSS Variables 1 §2.1).
@@ -155,52 +157,173 @@ fn waits(value: &str) -> bool {
     false
 }
 
+/// Whether a custom property lookup succeeded, was unset, or hit a dependency cycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LookupResult {
+    Found(String),
+    Missing,
+    Cycle,
+}
+
+/// Outcome of substituting `var()` and `if()` in a declaration value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SubOutcome {
+    Value(String),
+    Invalid,
+    Cycle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvalState {
+    Visiting,
+    Done,
+    Cycle,
+}
+
+/// Demand-driven resolver for an element's own custom properties containing `var()` or `if()`.
+/// Detects cycles across both `var()` references and `if(style(...))` conditions while never
+/// falsely cycling on untaken `if()` branches.
+struct CustomResolver<'a> {
+    raw: &'a HashMap<String, String>,
+    resolved: &'a mut Style,
+    inherited: &'a Style,
+    properties: &'a FxHashMap<String, RegisteredProperty>,
+    env: &'a Environment,
+    state: HashMap<String, EvalState>,
+    stack: Vec<String>,
+}
+
+impl<'a> CustomResolver<'a> {
+    fn resolve_one(&mut self, name: &str) -> LookupResult {
+        if !self.raw.contains_key(name) {
+            return self
+                .resolved
+                .get(name)
+                .cloned()
+                .map_or(LookupResult::Missing, LookupResult::Found);
+        }
+        match self.state.get(name).copied() {
+            Some(EvalState::Visiting) => {
+                if let Some(pos) = self.stack.iter().position(|n| n == name) {
+                    for cyclic in &self.stack[pos..] {
+                        self.state.insert(cyclic.clone(), EvalState::Cycle);
+                    }
+                } else {
+                    self.state.insert(name.to_owned(), EvalState::Cycle);
+                }
+                return LookupResult::Cycle;
+            }
+            Some(EvalState::Cycle) => return LookupResult::Cycle,
+            Some(EvalState::Done) => {
+                return self
+                    .resolved
+                    .get(name)
+                    .cloned()
+                    .map_or(LookupResult::Missing, LookupResult::Found);
+            }
+            None => {}
+        }
+        let value = self.raw[name].clone();
+        self.state.insert(name.to_owned(), EvalState::Visiting);
+        self.stack.push(name.to_owned());
+        let env = self.env;
+        let outcome = substitute_env_outcome(&value, self, env, 0);
+        self.stack.pop();
+        if self.state.get(name) == Some(&EvalState::Cycle) || matches!(outcome, SubOutcome::Cycle) {
+            self.state.insert(name.to_owned(), EvalState::Cycle);
+            return LookupResult::Cycle;
+        }
+        self.state.insert(name.to_owned(), EvalState::Done);
+        match outcome {
+            SubOutcome::Value(val) => {
+                self.resolved.insert(name.to_owned(), val.clone());
+                LookupResult::Found(val)
+            }
+            SubOutcome::Invalid => LookupResult::Missing,
+            SubOutcome::Cycle => LookupResult::Cycle,
+        }
+    }
+}
+
+impl Lookup for CustomResolver<'_> {
+    fn lookup_custom(&mut self, name: &str) -> LookupResult {
+        self.resolve_one(name)
+    }
+
+    fn inherited_custom(&self, name: &str) -> Option<&str> {
+        self.inherited.get(name).map(String::as_str)
+    }
+
+    fn registered(&self, name: &str) -> Option<&RegisteredProperty> {
+        self.properties.get(name)
+    }
+}
+
+/// Read-only lookup backed by a resolved style, its inherited style, and `@property` metadata.
+pub(super) struct StyleLookup<'a> {
+    pub(super) style: Option<&'a Style>,
+    pub(super) inherited: Option<&'a Style>,
+    pub(super) properties: Option<&'a FxHashMap<String, RegisteredProperty>>,
+}
+
+impl Lookup for StyleLookup<'_> {
+    fn lookup_custom(&mut self, name: &str) -> LookupResult {
+        self.style
+            .and_then(|s| s.get(name))
+            .cloned()
+            .map_or(LookupResult::Missing, LookupResult::Found)
+    }
+
+    fn inherited_custom(&self, name: &str) -> Option<&str> {
+        self.inherited.and_then(|s| s.get(name)).map(String::as_str)
+    }
+
+    fn registered(&self, name: &str) -> Option<&RegisteredProperty> {
+        self.properties.and_then(|props| props.get(name))
+    }
+}
+
 /// `custom`, worked out among themselves and against what `resolved` holds already, which they
-/// are added to as they come out: the ones that read each other in a cycle, or a `var()` that
-/// cannot be filled, are left out.
+/// are added to as they come out: the ones that read each other in a cycle (through `var()` or
+/// through `if()` conditions), or a `var()` that cannot be filled, are left out.
 ///
-/// A value with an `if()` in it is worked out after the others: which branch it takes may read
-/// them, and only the branch taken is read at all, so a cycle in a branch not taken is none.
+/// A value with an `if()` in it is evaluated demand-driven so only the condition(s) tested and
+/// the branch taken are read, so a cycle in a branch not taken is none.
 pub(super) fn resolve_custom_into(
     custom: &HashMap<String, String>,
     resolved: &mut Style,
+    inherited: &Style,
+    properties: &FxHashMap<String, RegisteredProperty>,
     env: &Environment,
 ) {
-    let plain: HashMap<String, String> = custom
-        .iter()
-        .filter(|(_, value)| !waits(value))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    let dependencies = var_dependencies(&plain);
-    let order = finishing_order(&plain, &dependencies);
-    let invalid = cyclic_names(&order, &dependencies);
-    for name in order {
-        if !invalid.contains(&name)
-            && let Some(value) = substitute(&plain[&name], &*resolved, 0)
-        {
-            resolved.insert(name, value);
-        }
-    }
-    let mut pending: Vec<&String> = custom
-        .iter()
-        .filter_map(|(name, value)| (waits(value) && resolved.get(name).is_none()).then_some(name))
-        .collect();
-    loop {
-        let mut progress = false;
-        let mut still = Vec::new();
-        for name in pending {
-            match substitute_env(&custom[name], &*resolved, env, 0) {
-                Some(value) => {
-                    resolved.insert(name.clone(), value);
-                    progress = true;
-                }
-                None => still.push(name),
+    let has_waiter = custom.values().any(|value| waits(value));
+    if !has_waiter {
+        // Fast path for the common case (no `if()` or indirect `var()` names).
+        let dependencies = var_dependencies(custom);
+        let order = finishing_order(custom, &dependencies);
+        let invalid = cyclic_names(&order, &dependencies);
+        for name in order {
+            if !invalid.contains(&name)
+                && let Some(value) = substitute(&custom[&name], &*resolved, 0)
+            {
+                resolved.insert(name, value);
             }
         }
-        pending = still;
-        if !progress {
-            break;
-        }
+        return;
+    }
+    let mut names: Vec<&String> = custom.keys().collect();
+    names.sort_unstable();
+    let mut resolver = CustomResolver {
+        raw: custom,
+        resolved,
+        inherited,
+        properties,
+        env,
+        state: HashMap::with_capacity(custom.len()),
+        stack: Vec::new(),
+    };
+    for name in names {
+        let _ = resolver.resolve_one(name);
     }
 }
 
@@ -307,75 +430,161 @@ fn component_of(
     component
 }
 
-/// Where a custom property is looked up when a `var()` is read: a style, or a map of them.
+/// Where a custom property is looked up when a `var()` or `if()` is read.
 pub(super) trait Lookup {
-    fn custom(&self, name: &str) -> Option<&String>;
+    fn lookup_custom(&mut self, name: &str) -> LookupResult;
+
+    fn inherited_custom(&self, _name: &str) -> Option<&str> {
+        None
+    }
+
+    fn registered(&self, _name: &str) -> Option<&RegisteredProperty> {
+        None
+    }
 }
 
 impl Lookup for HashMap<String, String> {
-    fn custom(&self, name: &str) -> Option<&String> {
+    fn lookup_custom(&mut self, name: &str) -> LookupResult {
         self.get(name)
+            .cloned()
+            .map_or(LookupResult::Missing, LookupResult::Found)
     }
 }
 
 impl Lookup for Style {
-    fn custom(&self, name: &str) -> Option<&String> {
+    fn lookup_custom(&mut self, name: &str) -> LookupResult {
+        self.get(name)
+            .cloned()
+            .map_or(LookupResult::Missing, LookupResult::Found)
+    }
+}
+
+/// Read-only custom property source for callers that only have `&HashMap` or `&Style`.
+pub(super) trait ReadLookup {
+    fn get_custom(&self, name: &str) -> Option<&String>;
+}
+
+impl ReadLookup for HashMap<String, String> {
+    fn get_custom(&self, name: &str) -> Option<&String> {
         self.get(name)
     }
 }
 
-pub(super) fn substitute<L: Lookup + ?Sized>(
+impl ReadLookup for Style {
+    fn get_custom(&self, name: &str) -> Option<&String> {
+        self.get(name)
+    }
+}
+
+struct RefLookup<'a, L: ReadLookup + ?Sized>(&'a L);
+
+impl<L: ReadLookup + ?Sized> Lookup for RefLookup<'_, L> {
+    fn lookup_custom(&mut self, name: &str) -> LookupResult {
+        self.0
+            .get_custom(name)
+            .cloned()
+            .map_or(LookupResult::Missing, LookupResult::Found)
+    }
+}
+
+pub(super) fn substitute<L: ReadLookup + ?Sized>(
     value: &str,
     custom: &L,
     depth: usize,
 ) -> Option<String> {
-    substitute_env(value, custom, &Environment::default(), depth)
+    let mut adapter = RefLookup(custom);
+    substitute_env(value, &mut adapter, &Environment::default(), depth)
 }
 
 /// [`substitute`], with the environment an `if()`'s `media()` tests are asked of: `var()` is
 /// filled in from `custom`, and `if()` is replaced by the branch of its first test that holds.
 pub(super) fn substitute_env<L: Lookup + ?Sized>(
     value: &str,
-    custom: &L,
+    custom: &mut L,
     env: &Environment,
     depth: usize,
 ) -> Option<String> {
+    match substitute_env_outcome(value, custom, env, depth) {
+        SubOutcome::Value(out) => Some(out),
+        SubOutcome::Invalid | SubOutcome::Cycle => None,
+    }
+}
+
+pub(super) fn substitute_env_outcome<L: Lookup + ?Sized>(
+    value: &str,
+    custom: &mut L,
+    env: &Environment,
+    depth: usize,
+) -> SubOutcome {
     if value.len() > MAX_VARIABLE_BYTES || depth >= 64 {
-        return None;
+        return SubOutcome::Invalid;
     }
     let mut out = String::new();
     let mut from = 0;
     while let Some((start, is_if)) = next_substitution(value, from) {
         push_tokens(&mut out, &value[from..start]);
         let inner_start = start + if is_if { 3 } else { 4 };
-        let end = super::if_fn::matching_close(value, inner_start)?;
+        let Some(end) = super::if_fn::matching_close(value, inner_start) else {
+            return SubOutcome::Invalid;
+        };
         let inner = &value[inner_start..end];
         let replacement = if is_if {
-            let chosen = super::if_fn::choose_branch(inner, custom, env, depth)?;
-            substitute_env(&chosen, custom, env, depth + 1)?
+            match super::if_fn::choose_branch(inner, custom, env, depth) {
+                super::if_fn::BranchOutcome::Chosen(chosen) => {
+                    match substitute_env_outcome(&chosen, custom, env, depth + 1) {
+                        SubOutcome::Value(val) => val,
+                        other => return other,
+                    }
+                }
+                super::if_fn::BranchOutcome::Cycle => return SubOutcome::Cycle,
+                super::if_fn::BranchOutcome::None => return SubOutcome::Invalid,
+            }
         } else {
             let (written, fallback) = var_arguments(inner);
             // The name may itself be substituted, and one that comes to no name is not set.
             let name = if next_substitution(written, 0).is_some() {
-                substitute_env(written, custom, env, depth + 1).unwrap_or_default()
+                match substitute_env_outcome(written, custom, env, depth + 1) {
+                    SubOutcome::Value(val) => val,
+                    SubOutcome::Cycle => return SubOutcome::Cycle,
+                    SubOutcome::Invalid => String::new(),
+                }
             } else {
                 written.to_owned()
             };
             let name = unbraced(name.trim());
-            match custom.custom(name).filter(|_| is_custom_name(name)) {
-                Some(value) => value.clone(),
-                None => substitute_env(fallback?, custom, env, depth + 1)?,
+            if is_custom_name(name) {
+                match custom.lookup_custom(name) {
+                    LookupResult::Found(value) => value,
+                    LookupResult::Cycle => return SubOutcome::Cycle,
+                    LookupResult::Missing => {
+                        let Some(fb) = fallback else {
+                            return SubOutcome::Invalid;
+                        };
+                        match substitute_env_outcome(fb, custom, env, depth + 1) {
+                            SubOutcome::Value(val) => val,
+                            other => return other,
+                        }
+                    }
+                }
+            } else {
+                let Some(fb) = fallback else {
+                    return SubOutcome::Invalid;
+                };
+                match substitute_env_outcome(fb, custom, env, depth + 1) {
+                    SubOutcome::Value(val) => val,
+                    other => return other,
+                }
             }
         };
         if out.len().saturating_add(replacement.len()) > MAX_VARIABLE_BYTES {
-            return None;
+            return SubOutcome::Invalid;
         }
         push_tokens(&mut out, &replacement);
         from = end + 1;
     }
     if out.len().saturating_add(value.len() - from) > MAX_VARIABLE_BYTES {
-        return None;
+        return SubOutcome::Invalid;
     }
     push_tokens(&mut out, &value[from..]);
-    Some(out)
+    SubOutcome::Value(out)
 }

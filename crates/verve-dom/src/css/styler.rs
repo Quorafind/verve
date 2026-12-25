@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::animate::Keyframes;
 use super::apply::says_revert;
 use super::bloom::{Bloom, bit_positions};
+use super::calc::{has_sibling_count_fn, has_sibling_fn};
 use super::cascade::Origin;
 use super::font_units::{FontTable, SharedFontTable};
 use super::layer::LayerOrder;
@@ -233,9 +234,12 @@ impl SiblingTarget {
 #[derive(Clone, Debug, Default)]
 pub struct Features {
     /// A selector reads the siblings of its subject, or how many there are (`+`, `~`, `:nth-*`,
-    /// `:first-child`): a change can reach the siblings of an element, and a child coming or
-    /// going those of the other children.
+    /// `:first-child`), or a declaration uses `sibling-index()` / `sibling-count()`: a change can
+    /// reach the siblings of an element, and a child coming or going those of the other children.
     pub(super) sibling: bool,
+    /// A declaration uses `sibling-count()`: adding or removing any child under a parent changes
+    /// `sibling-count()` for all earlier siblings as well as later ones.
+    pub(super) sibling_count: bool,
     /// A selector uses `:nth-*(... of S)` outside `:has()`: attribute/class changes on a sibling
     /// can change counts for both earlier and later siblings.
     pub(super) sibling_nth_of: bool,
@@ -325,6 +329,12 @@ impl Features {
 
     fn note_declarations(&mut self, declarations: &[Declaration]) {
         for decl in declarations {
+            if has_sibling_fn(&decl.value) {
+                self.sibling = true;
+                if has_sibling_count_fn(&decl.value) {
+                    self.sibling_count = true;
+                }
+            }
             if decl.name == "content"
                 && decl.value.contains("attr(")
                 && decl.value.to_ascii_lowercase().contains("style")
@@ -508,6 +518,7 @@ impl Styler {
         let index = self.rules.len();
         let author = origin == Origin::Author;
         let has_scopes = !rule.scopes.is_empty();
+        let uses_sibling_fn = rule.declarations.iter().any(|d| has_sibling_fn(&d.value));
         for (k, selector) in rule.selectors.0.iter().enumerate() {
             let required = &rule.required[k];
             if !required.is_empty() {
@@ -540,7 +551,8 @@ impl Styler {
                     continue;
                 }
                 let key = selector.key_with(class_freq);
-                if (has_scopes || selector.is_sibling_sensitive()) && !matches!(key, RuleKey::Root)
+                if (has_scopes || uses_sibling_fn || selector.is_sibling_sensitive())
+                    && !matches!(key, RuleKey::Root)
                 {
                     self.sibling_buckets.push(key.clone(), entry);
                     self.has_sibling_buckets = true;
