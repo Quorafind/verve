@@ -259,6 +259,7 @@ fn a_clip_keeps_a_scrolled_box_inside_its_container() {
             node: 9,
             viewport: port,
             content: [40., 100.],
+            back: [false; 2],
             scrollbar: false,
         },
     ]);

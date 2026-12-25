@@ -10,15 +10,16 @@ use taffy::{
 use verve_dom::NodeId;
 
 use super::{
-    Clip, Display, Follow, IntrinsicSize, MARGIN_SIDES, PADDING_SIDES, Position, ReadContext,
-    Reader, VerticalPadding, WRITING_CIS_AUTO_H, WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H,
-    WRITING_CIS_SKIP_W, WRITING_FLEX_CROSS_FLIP, WRITING_VERTICAL, WRITING_VERTICAL_RL,
-    floats_right, logical_side, overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
+    CalcSizeBox, Clip, Display, Follow, IntrinsicLimits, IntrinsicSize, MARGIN_SIDES,
+    PADDING_SIDES, Position, ReadContext, Reader, VerticalPadding, WRITING_CIS_AUTO_H,
+    WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H, WRITING_CIS_SKIP_W, WRITING_FLEX_CROSS_FLIP,
+    WRITING_VERTICAL, WRITING_VERTICAL_RL, floats_right, logical_side, overflow_pair,
+    parse_fit_content_dim, parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
 use crate::props_anchor::{MultiCol, apply_flow_modes, intrinsic_svg, read_multicol};
 use crate::replaced::{self, Replaced};
-use crate::value::{DimVal, Units, call_arguments, number, pixels};
+use crate::value::{Dim, DimVal, Units, call_arguments, number, pixels};
 
 pub(super) fn read_layout_style(
     reader: &mut Reader,
@@ -304,6 +305,38 @@ fn read_calc_size_dim(
     Some(auto())
 }
 
+/// Where a limit's keyword goes, and the argument of its `fit-content()` if that is kept.
+type LimitSlots<'a> = (&'a mut Option<IntrinsicSize>, Option<&'a mut Option<Dim>>);
+
+/// A `min-*` or `max-*` `property`. One that is of the content is `auto` until the content has
+/// been measured (`crate::sizing`): its keyword goes into the `keyword` slot, with the argument of
+/// a `fit-content()`, which on the block axis comes to the content's size whatever it is.
+fn limit(
+    reader: &mut Reader,
+    property: &str,
+    calc_size: fn(&mut CalcSizeBox) -> &mut Option<verve_dom::css::CalcSize>,
+    keyword: fn(&mut IntrinsicLimits) -> LimitSlots<'_>,
+) -> Dimension {
+    if let Some(dimension) = read_calc_size_dim(reader, property, calc_size) {
+        return dimension;
+    }
+    let kind = reader.text(property).and_then(parse_intrinsic_size);
+    let fit_arg = reader
+        .text(property)
+        .and_then(|text| parse_fit_content_dim(text, &reader.units));
+    let Some(kind) = kind.or_else(|| fit_arg.map(|_| IntrinsicSize::Fit)) else {
+        let dim = reader.dim(property);
+        return reader.dimension_of(dim);
+    };
+    let limits = reader.intrinsic_limits.get_or_insert_with(Default::default);
+    let (slot, argument) = keyword(limits);
+    *slot = Some(kind);
+    if let Some(argument) = argument {
+        *argument = fit_arg;
+    }
+    auto()
+}
+
 fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
     let width = if let Some(d) = read_calc_size_dim(reader, "width", |c| &mut c.width) {
         d
@@ -347,82 +380,30 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         let dim = reader.dim("height");
         reader.dimension_of(dim)
     };
-    let min_w = if let Some(d) = read_calc_size_dim(reader, "min-width", |c| &mut c.min_width) {
-        d
-    } else if let Some(kind) = reader.text("min-width").and_then(parse_intrinsic_size) {
-        reader
-            .intrinsic_limits
-            .get_or_insert_with(Default::default)
-            .min_width = Some(kind);
-        auto()
-    } else if reader
-        .text("min-width")
-        .and_then(|t| parse_fit_content_dim(t, &reader.units))
-        .is_some()
-    {
-        auto()
-    } else {
-        let dim = reader.dim("min-width");
-        reader.dimension_of(dim)
-    };
-    let min_h = if let Some(d) = read_calc_size_dim(reader, "min-height", |c| &mut c.min_height) {
-        d
-    } else if let Some(kind) = reader.text("min-height").and_then(parse_intrinsic_size) {
-        if kind == IntrinsicSize::Stretch {
-            reader
-                .intrinsic_limits
-                .get_or_insert_with(Default::default)
-                .stretch_min_height = true;
-        }
-        auto()
-    } else if reader
-        .text("min-height")
-        .and_then(|t| parse_fit_content_dim(t, &reader.units))
-        .is_some()
-    {
-        auto()
-    } else {
-        let dim = reader.dim("min-height");
-        reader.dimension_of(dim)
-    };
-    let max_w = if let Some(d) = read_calc_size_dim(reader, "max-width", |c| &mut c.max_width) {
-        d
-    } else if let Some(kind) = reader.text("max-width").and_then(parse_intrinsic_size) {
-        reader
-            .intrinsic_limits
-            .get_or_insert_with(Default::default)
-            .max_width = Some(kind);
-        auto()
-    } else if reader
-        .text("max-width")
-        .and_then(|t| parse_fit_content_dim(t, &reader.units))
-        .is_some()
-    {
-        auto()
-    } else {
-        let dim = reader.dim("max-width");
-        reader.dimension_of(dim)
-    };
-    let max_h = if let Some(d) = read_calc_size_dim(reader, "max-height", |c| &mut c.max_height) {
-        d
-    } else if let Some(kind) = reader.text("max-height").and_then(parse_intrinsic_size) {
-        if kind == IntrinsicSize::Stretch {
-            reader
-                .intrinsic_limits
-                .get_or_insert_with(Default::default)
-                .stretch_max_height = true;
-        }
-        auto()
-    } else if reader
-        .text("max-height")
-        .and_then(|t| parse_fit_content_dim(t, &reader.units))
-        .is_some()
-    {
-        auto()
-    } else {
-        let dim = reader.dim("max-height");
-        reader.dimension_of(dim)
-    };
+    let min_w = limit(
+        reader,
+        "min-width",
+        |c| &mut c.min_width,
+        |limits| (&mut limits.min_width, Some(&mut limits.min_fit_arg)),
+    );
+    let min_h = limit(
+        reader,
+        "min-height",
+        |c| &mut c.min_height,
+        |limits| (&mut limits.min_height, None),
+    );
+    let max_w = limit(
+        reader,
+        "max-width",
+        |c| &mut c.max_width,
+        |limits| (&mut limits.max_width, Some(&mut limits.max_fit_arg)),
+    );
+    let max_h = limit(
+        reader,
+        "max-height",
+        |c| &mut c.max_height,
+        |limits| (&mut limits.max_height, None),
+    );
     style.size = Size { width, height };
     style.min_size = Size {
         width: min_w,

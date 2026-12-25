@@ -233,6 +233,9 @@ pub struct State {
     /// Takes the bytes of a font a page declared, if the page's text can use them
     /// ([`crate::Document::set_font_provider`]).
     pub font_hook: Option<crate::window_state::FontHook>,
+    /// What the fonts of the document's elements measure
+    /// ([`crate::Document::set_font_unit_provider`]).
+    pub font_table: crate::css::SharedFontTable,
     /// `[scrollWidth, scrollHeight]` of each box, as the provider last worked them out.
     pub scroll_extents: HashMap<NodeId, [f32; 2]>,
     /// The revision and viewport the provider last laid the document out for.
@@ -425,6 +428,7 @@ impl State {
             list_hook: None,
             svg_hook: None,
             font_hook: None,
+            font_table: crate::css::SharedFontTable::default(),
             scroll_extents: HashMap::new(),
             laid: None,
             rects_stale: false,
@@ -922,6 +926,15 @@ impl State {
         }
     }
 
+    /// A font was added, so the text laid out in another one is stale, and with it the lengths
+    /// that are measures of the font.
+    pub(crate) fn fonts_changed(&mut self) {
+        self.laid = None;
+        if self.font_table.forget() {
+            self.sheets_changed();
+        }
+    }
+
     /// The button is held down on `now` (or let go, `None`): `:active` follows. The elements it
     /// is in are marked too when a rule says `:active`, as it is true for each of them.
     pub fn set_active(&mut self, now: Option<NodeId>) {
@@ -949,7 +962,9 @@ impl State {
                 (origin, &r.sheet, r.tree)
             })
             .collect();
-        let styler = Rc::new(Styler::new(&sheets, &self.env));
+        let mut styler = Styler::new(&sheets, &self.env);
+        styler.set_fonts(Rc::clone(&self.font_table));
+        let styler = Rc::new(styler);
         self.focus_within = styler.focus_within();
         self.styler = Some((self.sheets_key, styler.clone()));
         styler

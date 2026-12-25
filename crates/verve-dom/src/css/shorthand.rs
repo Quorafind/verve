@@ -256,37 +256,53 @@ fn text_spacing(style: &mut Style, key: &str, value: &str) {
     let varied = value.contains("var(");
     note_var(style, "text-autospace", varied);
     note_var(style, "text-spacing-trim", varied);
-    let trimmed = value.trim().to_ascii_lowercase();
-    let (auto, trim) = if varied || trimmed == "normal" {
+    let (autospace, trim) = if varied {
         ("normal".to_owned(), "normal".to_owned())
-    } else if trimmed == "none" {
-        ("no-autospace".to_owned(), "space-all".to_owned())
-    } else if trimmed == "auto" {
-        ("auto".to_owned(), "auto".to_owned())
     } else {
-        let mut auto_parts = Vec::new();
-        let mut trim_part = "normal".to_owned();
-        for tok in words(value) {
-            let lower = tok.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "space-all" | "trim-start" | "space-first" | "trim-both" | "trim-all"
-            ) {
-                trim_part = lower;
-            } else {
-                auto_parts.push(lower);
-            }
-        }
-        let auto_str = if auto_parts.is_empty() {
-            "normal".to_owned()
-        } else {
-            auto_parts.join(" ")
-        };
-        (auto_str, trim_part)
+        text_spacing_longhands(value)
     };
-    style.insert("text-autospace".to_owned(), auto);
+    style.insert("text-autospace".to_owned(), autospace);
     style.insert("text-spacing-trim".to_owned(), trim);
     style.insert(key.to_owned(), value.to_owned());
+}
+
+/// The `text-autospace` and `text-spacing-trim` a `text-spacing` stands for (CSS Text 4 §8.3):
+/// a `normal` beside another keyword says nothing.
+fn text_spacing_longhands(value: &str) -> (String, String) {
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "none" => return ("no-autospace".to_owned(), "space-all".to_owned()),
+        "auto" => return ("auto".to_owned(), "auto".to_owned()),
+        _ => {}
+    }
+    let mut autospace = Vec::new();
+    let mut trim = "normal";
+    for word in lower.split_whitespace() {
+        match word {
+            "space-all" | "trim-start" | "space-first" | "trim-both" | "trim-all" => trim = word,
+            "normal" => {}
+            _ => autospace.push(word),
+        }
+    }
+    let autospace = if autospace.is_empty() {
+        "normal".to_owned()
+    } else {
+        autospace.join(" ")
+    };
+    (autospace, trim.to_owned())
+}
+
+/// `text-spacing` as CSSOM writes it: the keyword for both longhands when there is one, and
+/// otherwise the trim before the autospace, a `normal` one left out.
+pub(super) fn text_spacing_text(value: &str) -> String {
+    let (autospace, trim) = text_spacing_longhands(value);
+    match (autospace.as_str(), trim.as_str()) {
+        ("no-autospace", "space-all") => "none".to_owned(),
+        ("auto", "auto") => "auto".to_owned(),
+        (autospace, "normal") => autospace.to_owned(),
+        ("normal", trim) => trim.to_owned(),
+        (autospace, trim) => format!("{trim} {autospace}"),
+    }
 }
 
 fn columns(style: &mut Style, key: &str, value: &str) {

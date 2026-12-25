@@ -542,7 +542,7 @@ fn reapply_loaded_css_faces(context: &Context, after: Option<(&JsObject, &str)>)
     for data in to_apply {
         let _ = hook(data);
     }
-    shared(context).borrow_mut().laid = None;
+    shared(context).borrow_mut().fonts_changed();
 }
 
 /// A face's bytes are in: a WOFF or WOFF2 file is unpacked, the page's text takes the font if it
@@ -563,7 +563,7 @@ fn accept(context: &mut Context, face: &JsObject, bytes: Arc<[u8]>) -> JsResult<
             with_face(&face.clone().into(), |f| f.bytes = Some(unpacked))?;
         }
         if hook.is_some() {
-            shared(context).borrow_mut().laid = None;
+            shared(context).borrow_mut().fonts_changed();
             if css_face {
                 reapply_loaded_css_faces(context, Some((face, &family_lower)));
             }

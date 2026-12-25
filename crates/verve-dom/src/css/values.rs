@@ -1,7 +1,5 @@
 //! Property values: shorthands opened up, `var()`, the initial values, the user agent's sheet.
 
-use std::collections::{HashMap, HashSet};
-
 use super::calc::{length, length_calc};
 use super::cascade::Style;
 use super::media::Environment;
@@ -470,6 +468,9 @@ pub(crate) fn computed_length_value<'a>(
     if name.starts_with("--") || name == "font-size" {
         return Cow::Borrowed(value);
     }
+    if super::serialize::is_time_property(name) {
+        return Cow::Owned(super::serialize::times_in_seconds(value));
+    }
     if name == "font" {
         if let Some(longhands) = font_longhands(value) {
             let mut root = Some(root);
@@ -645,6 +646,18 @@ pub(super) enum CssKeyword {
     RevertLayer,
 }
 
+impl CssKeyword {
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Initial => "initial",
+            Self::Unset => "unset",
+            Self::Revert => "revert",
+            Self::RevertLayer => "revert-layer",
+        }
+    }
+}
+
 pub(super) fn css_keyword(value: &str) -> Option<CssKeyword> {
     let trimmed = value.trim();
     if trimmed.len() < 5 || trimmed.len() > 12 {
@@ -771,269 +784,6 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
             style.insert(key.to_owned(), value.to_owned());
         }
     }
-}
-
-// One substitution yields at most 64 KiB; a cycle or an overrun makes the value invalid, so
-// the blow-up is never passed on to descendants.
-pub(super) const MAX_VARIABLE_BYTES: usize = 64 * 1024;
-
-fn next_var(value: &str, from: usize) -> Option<usize> {
-    next_substitution(value, from).and_then(|(at, is_if)| (!is_if).then_some(at))
-}
-
-/// The next place in `value`, from `from` on, where `var(` or `if(` starts: its index and
-/// whether it is `if(`.
-fn next_substitution(value: &str, from: usize) -> Option<(usize, bool)> {
-    let mut quote = None;
-    let mut escaped = false;
-    for (offset, c) in value[from..].char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-        } else if matches!(c, '\'' | '"') {
-            quote = Some(c);
-        } else if value[from + offset..].starts_with("var(") {
-            return Some((from + offset, false));
-        } else if value[from + offset..].starts_with("if(") {
-            return Some((from + offset, true));
-        }
-    }
-    None
-}
-
-/// `custom`, worked out among themselves and against what `resolved` holds already, which they
-/// are added to as they come out: the ones that read each other in a cycle, or a `var()` that
-/// cannot be filled, are left out.
-///
-/// A value with an `if()` in it is worked out after the others: which branch it takes may read
-/// them, and only the branch taken is read at all, so a cycle in a branch not taken is none.
-pub(super) fn resolve_custom_into(
-    custom: &HashMap<String, String>,
-    resolved: &mut Style,
-    env: &Environment,
-) {
-    let plain: HashMap<String, String> = custom
-        .iter()
-        .filter(|(_, value)| !value.contains("if("))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    let dependencies = var_dependencies(&plain);
-    let order = finishing_order(&plain, &dependencies);
-    let invalid = cyclic_names(&order, &dependencies);
-    for name in order {
-        if !invalid.contains(&name)
-            && let Some(value) = substitute(&plain[&name], &*resolved, 0)
-        {
-            resolved.insert(name, value);
-        }
-    }
-    let mut pending: Vec<&String> = custom
-        .iter()
-        .filter_map(|(name, value)| {
-            (value.contains("if(") && resolved.get(name).is_none()).then_some(name)
-        })
-        .collect();
-    loop {
-        let mut progress = false;
-        let mut still = Vec::new();
-        for name in pending {
-            match substitute_env(&custom[name], &*resolved, env, 0) {
-                Some(value) => {
-                    resolved.insert(name.clone(), value);
-                    progress = true;
-                }
-                None => still.push(name),
-            }
-        }
-        pending = still;
-        if !progress {
-            break;
-        }
-    }
-}
-
-/// For each custom property, the custom properties its value reads through `var()`.
-fn var_dependencies(custom: &HashMap<String, String>) -> HashMap<String, Vec<String>> {
-    custom
-        .iter()
-        .map(|(name, value)| {
-            let mut dependencies = Vec::new();
-            let mut from = 0;
-            while let Some(start) = next_var(value, from) {
-                from = start + 4;
-                let name = value[from..].split([',', ')']).next().unwrap_or("").trim();
-                if custom.contains_key(name) {
-                    dependencies.push(name.to_owned());
-                }
-            }
-            (name.clone(), dependencies)
-        })
-        .collect()
-}
-
-/// The names in the order a depth-first walk over `dependencies` finishes them: what a name
-/// reads before it, unless they read each other.
-fn finishing_order(
-    custom: &HashMap<String, String>,
-    dependencies: &HashMap<String, Vec<String>>,
-) -> Vec<String> {
-    let mut visited = HashSet::new();
-    let mut order = Vec::new();
-    for name in custom.keys() {
-        if visited.insert(name.clone()) {
-            finish_from(name, dependencies, &mut visited, &mut order);
-        }
-    }
-    order
-}
-
-/// The depth-first walk from `start`: each name is pushed on `order` once all it reads is.
-fn finish_from(
-    start: &str,
-    dependencies: &HashMap<String, Vec<String>>,
-    visited: &mut HashSet<String>,
-    order: &mut Vec<String>,
-) {
-    let mut stack = vec![(start.to_owned(), 0)];
-    while let Some((name, index)) = stack.last().cloned() {
-        let Some(next) = dependencies[&name].get(index) else {
-            stack.pop();
-            order.push(name);
-            continue;
-        };
-        stack.last_mut().expect("the stack was just read from").1 += 1;
-        if visited.insert(next.clone()) {
-            stack.push((next.clone(), 0));
-        }
-    }
-}
-
-/// The names that read themselves, directly or through others: each strongly connected component
-/// of more than one name, or of one that reads itself. Walks back over the whole component, not
-/// only the path one back edge came along.
-fn cyclic_names(order: &[String], dependencies: &HashMap<String, Vec<String>>) -> HashSet<String> {
-    let mut reversed = HashMap::<String, Vec<String>>::new();
-    for (name, dependencies) in dependencies {
-        for dependency in dependencies {
-            reversed
-                .entry(dependency.clone())
-                .or_default()
-                .push(name.clone());
-        }
-    }
-    let mut visited = HashSet::new();
-    let mut invalid = HashSet::new();
-    for name in order.iter().rev() {
-        if !visited.insert(name.clone()) {
-            continue;
-        }
-        let component = component_of(name, &reversed, &mut visited);
-        if component.len() > 1 || dependencies[name].contains(name) {
-            invalid.extend(component);
-        }
-    }
-    invalid
-}
-
-/// Everything that can reach `start` by reading, not yet `visited`: its strongly connected
-/// component, when the walk goes in finishing order.
-fn component_of(
-    start: &str,
-    reversed: &HashMap<String, Vec<String>>,
-    visited: &mut HashSet<String>,
-) -> Vec<String> {
-    let mut component = Vec::new();
-    let mut stack = vec![start.to_owned()];
-    while let Some(at) = stack.pop() {
-        component.push(at.clone());
-        for next in reversed.get(&at).into_iter().flatten() {
-            if visited.insert(next.clone()) {
-                stack.push(next.clone());
-            }
-        }
-    }
-    component
-}
-
-/// Where a custom property is looked up when a `var()` is read: a style, or a map of them.
-pub(super) trait Lookup {
-    fn custom(&self, name: &str) -> Option<&String>;
-}
-
-impl Lookup for HashMap<String, String> {
-    fn custom(&self, name: &str) -> Option<&String> {
-        self.get(name)
-    }
-}
-
-impl Lookup for Style {
-    fn custom(&self, name: &str) -> Option<&String> {
-        self.get(name)
-    }
-}
-
-pub(super) fn substitute<L: Lookup + ?Sized>(
-    value: &str,
-    custom: &L,
-    depth: usize,
-) -> Option<String> {
-    substitute_env(value, custom, &Environment::default(), depth)
-}
-
-/// [`substitute`], with the environment an `if()`'s `media()` tests are asked of: `var()` is
-/// filled in from `custom`, and `if()` is replaced by the branch of its first test that holds.
-pub(super) fn substitute_env<L: Lookup + ?Sized>(
-    value: &str,
-    custom: &L,
-    env: &Environment,
-    depth: usize,
-) -> Option<String> {
-    if value.len() > MAX_VARIABLE_BYTES || depth >= 64 {
-        return None;
-    }
-    let mut out = String::new();
-    let mut from = 0;
-    while let Some((start, is_if)) = next_substitution(value, from) {
-        out.push_str(&value[from..start]);
-        let inner_start = start + if is_if { 3 } else { 4 };
-        let end = super::if_fn::matching_close(value, inner_start)?;
-        let inner = &value[inner_start..end];
-        let replacement = if is_if {
-            let chosen = super::if_fn::choose_branch(inner, custom, env, depth)?;
-            substitute_env(&chosen, custom, env, depth + 1)?
-        } else {
-            let (name, fallback) = match inner.split_once(',') {
-                Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
-                None => (inner.trim(), None),
-            };
-            if !name.starts_with("--") || name.chars().any(char::is_whitespace) {
-                return None;
-            }
-            match custom.custom(name) {
-                Some(value) => value.clone(),
-                None => substitute_env(fallback?, custom, env, depth + 1)?,
-            }
-        };
-        if out.len().saturating_add(replacement.len()) > MAX_VARIABLE_BYTES {
-            return None;
-        }
-        out.push_str(&replacement);
-        from = end + 1;
-    }
-    if out.len().saturating_add(value.len() - from) > MAX_VARIABLE_BYTES {
-        return None;
-    }
-    out.push_str(&value[from..]);
-    Some(out)
 }
 
 /// `property` of `style`, or its initial value for an element of `tag` when nothing set it.

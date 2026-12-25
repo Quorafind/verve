@@ -388,6 +388,13 @@ fn apply_local_scroll(
     state: &mut crate::state::State,
     request: &crate::ScrollRequest,
 ) -> Option<Option<NodeId>> {
+    // A box that runs the other way (`rtl`, `row-reverse`) scrolls to what is before its start,
+    // at a negative offset. The layout, if there is one, holds this to what can be reached.
+    let least = if state.layout_hook.is_some() {
+        f32::NEG_INFINITY
+    } else {
+        0.
+    };
     match request {
         crate::ScrollRequest::To { node, left, top }
         | crate::ScrollRequest::SmoothTo { node, left, top } => {
@@ -400,7 +407,10 @@ fn apply_local_scroll(
             if left.is_none_or(|l| l == at[0]) && top.is_none_or(|t| t == at[1]) {
                 return None;
             }
-            let to = [left.unwrap_or(at[0]).max(0.), top.unwrap_or(at[1]).max(0.)];
+            let to = [
+                left.unwrap_or(at[0]).max(least),
+                top.unwrap_or(at[1]).max(least),
+            ];
             state.scroll_offsets.insert(*node, to);
             Some(Some(*node))
         }
@@ -414,10 +424,20 @@ fn apply_local_scroll(
             let at = state.scroll_offsets.get(node).copied().unwrap_or([0., 0.]);
             state
                 .scroll_offsets
-                .insert(*node, [(at[0] + left).max(0.), (at[1] + top).max(0.)]);
+                .insert(*node, [(at[0] + left).max(least), (at[1] + top).max(least)]);
             Some(Some(*node))
         }
         crate::ScrollRequest::Reveal { .. } => Some(None),
+    }
+}
+
+/// A number `scrollLeft` or `scrollTop` is set to, an offset: 0 for one that is not finite (CSSOM
+/// View §5, "normalize non-finite values").
+fn scroll_position(number: f64) -> f32 {
+    if number.is_finite() {
+        number as f32
+    } else {
+        0.
     }
 }
 
@@ -658,7 +678,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| scrolled(this, cx, 1)),
         Some(|this, args, cx| {
             let node = node_of(this)?;
-            let top = arg(args, 0).to_number(cx)? as f32;
+            let top = scroll_position(arg(args, 0).to_number(cx)?);
             request_scroll(
                 cx,
                 crate::ScrollRequest::To {
@@ -675,7 +695,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| scrolled(this, cx, 0)),
         Some(|this, args, cx| {
             let node = node_of(this)?;
-            let left = arg(args, 0).to_number(cx)? as f32;
+            let left = scroll_position(arg(args, 0).to_number(cx)?);
             request_scroll(
                 cx,
                 crate::ScrollRequest::To {

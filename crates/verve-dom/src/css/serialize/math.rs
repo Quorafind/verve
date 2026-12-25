@@ -1,13 +1,13 @@
 //! Specified-value math simplification and CSS Values 5 `<position>` computed-value resolution.
 
-use super::super::calc::{Metrics, length_calc_with_metrics, specified_math_text};
+use super::super::calc::{Metrics, length_calc_with_metrics, mix_shares, specified_math_text};
 use super::super::color_value::has_relative_length;
 use super::super::media::Environment;
-use super::super::syntax::{css_words, decimal};
+use super::super::syntax::{css_words, decimal, split_outside};
 
 pub(super) const MATH_FUNCTIONS: &[&str] = &[
     "calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan",
-    "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "progress",
+    "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "progress", "calc-mix",
 ];
 
 /// Evaluates a mathematical function of absolute values for CSSOM specified-value serialization
@@ -16,6 +16,9 @@ pub(super) const MATH_FUNCTIONS: &[&str] = &[
 pub(super) fn math(part: &str) -> Option<String> {
     let lower = part.to_ascii_lowercase();
     let name = lower.split('(').next()?;
+    if name == "calc-mix" {
+        return mix(&lower);
+    }
     if !MATH_FUNCTIONS.contains(&name)
         || lower.contains("sibling-")
         || lower.contains("random")
@@ -30,6 +33,54 @@ pub(super) fn math(part: &str) -> Option<String> {
         return None;
     }
     specified_math_text(&lower)
+}
+
+/// `calc-mix()` as specified (CSS Values 5): its shares brought to 100% and its items without one
+/// left out, or what it comes to when that needs no element. A share that is a function is not
+/// worked out before computed-value time, and the shares beside it stay as they are written.
+fn mix(lower: &str) -> Option<String> {
+    let inner = lower.strip_prefix("calc-mix(")?.strip_suffix(')')?;
+    let (mut values, mut weights) = (Vec::new(), Vec::new());
+    for item in split_outside(inner, ',') {
+        let words = css_words(item.trim());
+        let last = words.last()?;
+        let weight = match last.strip_suffix('%') {
+            Some(share) if words.len() > 1 => Some(share.parse::<f32>().ok()?),
+            _ if words.len() > 1 && last.contains('%') && !is_operator(words[words.len() - 2]) => {
+                return None;
+            }
+            _ => None,
+        };
+        let value = &words[..words.len() - usize::from(weight.is_some())];
+        values.push(value.join(" "));
+        weights.push(weight);
+    }
+    let shares = mix_shares(&weights);
+    let mut kept: Vec<String> = values
+        .iter()
+        .zip(&shares)
+        .filter(|(_, share)| **share > 0.)
+        .map(|(value, share)| format!("{value} {}%", decimal(*share)))
+        .collect();
+    if kept.is_empty() {
+        // A zero of what the first value is.
+        let first = css_words(values.first()?).first()?.to_ascii_lowercase();
+        let unit = match split_dim_token(&first) {
+            Some((_, "%")) => "%",
+            Some(_) => "px",
+            None => "",
+        };
+        kept.push(format!("0{unit} 100%"));
+    }
+    let text = format!("calc-mix({})", kept.join(", "));
+    if text.contains("sibling-") || has_relative_length(&text) || text.contains("cq") {
+        return Some(text);
+    }
+    specified_math_text(&text)
+}
+
+fn is_operator(word: &str) -> bool {
+    matches!(word, "+" | "-" | "*" | "/")
 }
 
 /// Canonicalizes a linear `calc(term1 + term2 ...)` sum containing relative/viewport/container

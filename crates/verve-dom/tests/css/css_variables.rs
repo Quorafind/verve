@@ -4,7 +4,7 @@
 //! as an app's stylesheet does.
 
 use crate::common;
-use crate::common::{Page, on_page};
+use crate::common::{Page, on_page, styled};
 use verve_dom::Options;
 
 #[test]
@@ -77,6 +77,117 @@ fn custom_properties_inherit_reset_and_are_read_back() {
         ]
         .join(" ; ");
         assert_eq!(got, want);
+    });
+}
+
+/// Reads `property` of `#t` under each of `cases`, a declaration block apiece.
+fn computed_under(page: &mut Page, property: &str, cases: &[&str]) -> Vec<String> {
+    cases
+        .iter()
+        .map(|block| {
+            page.eval(&format!(
+                "(() => {{ const t = document.getElementById('t');
+                   t.setAttribute('style', {block:?});
+                   return getComputedStyle(t).getPropertyValue({property:?}); }})()"
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn a_value_that_a_var_cannot_make_is_unset_and_not_kept() {
+    on_page(|| {
+        let mut page = styled(
+            ":root { --px: px; --n: 20; --len: 7px; --name: --len } p { color: blue }",
+            "<p id=t></p>",
+        );
+        // Two tokens never make one, so `20` and `px` are no length; nor is `25%` a color.
+        assert_eq!(
+            computed_under(
+                &mut page,
+                "border-top-left-radius",
+                &[
+                    "border-top-left-radius: var(--n)var(--px)",
+                    "border-top-left-radius: var(--len)",
+                    "border-top-left-radius: var(--none, {4px})",
+                    "border-top-left-radius: var(var(--name))",
+                ],
+            ),
+            ["0px", "7px", "4px", "7px"]
+        );
+        assert_eq!(
+            computed_under(
+                &mut page,
+                "background-color",
+                &[
+                    "background-color: red; background-color: var(--c); --c: 25%",
+                    "background-color: red; background-color: var(--c); --c: lime",
+                    // Not one that parses, so the declaration before it stands.
+                    "background-color: red; background-color: var()",
+                ],
+            ),
+            ["rgba(0, 0, 0, 0)", "rgb(0, 255, 0)", "rgb(255, 0, 0)"]
+        );
+    });
+}
+
+#[test]
+fn a_css_wide_keyword_a_var_falls_back_to_is_that_keyword() {
+    on_page(|| {
+        let mut page = styled(
+            "@property --r { syntax: '<color>'; inherits: false; initial-value: lime }
+                     div { --i: red; --r: red; display: block; color: blue }
+                     @layer a { #t { opacity: 0.25 } }
+                     @layer b { #t { opacity: var(--none, revert-layer) } }",
+            "<div><p id=t></p></div>",
+        );
+        assert_eq!(
+            computed_under(
+                &mut page,
+                "color",
+                &[
+                    "color: red; color: var(--none, inherit)",
+                    "color: var(--none, initial)",
+                    "color: var(--i, black); --i: var(--none, initial)",
+                    "color: var(--i, black); --i: var(--none, inherit)",
+                    "color: var(--r); --r: initial",
+                    "color: var(--r); --r: unset",
+                    "color: var(--r); --r: inherit",
+                ],
+            ),
+            [
+                "rgb(0, 0, 255)",
+                "rgb(0, 0, 0)",
+                "rgb(0, 0, 0)",
+                "rgb(255, 0, 0)",
+                "rgb(0, 255, 0)",
+                "rgb(0, 255, 0)",
+                "rgb(255, 0, 0)",
+            ]
+        );
+        assert_eq!(
+            computed_under(&mut page, "display", &["display: var(--none, revert)"]),
+            ["block"]
+        );
+        assert_eq!(computed_under(&mut page, "opacity", &[""]), ["0.25"]);
+    });
+}
+
+#[test]
+fn an_empty_custom_property_is_one_space() {
+    on_page(|| {
+        let mut page = styled("", "<p id=t style='--a:; --b: ; --: 1px'></p>");
+        assert_eq!(
+            page.eval(
+                "(() => { const s = document.getElementById('t').style;
+                   const out = [s.length, s.getPropertyValue('--a'), s.getPropertyValue('--b'), s.cssText];
+                   s.setProperty('--a', '');
+                   s.setProperty('--c', ' ');
+                   out.push(s.cssText);
+                   return JSON.stringify(out); })()"
+            ),
+            r#"[2," "," ","--a: ; --b: ;","--b: ; --c: ;"]"#
+        );
     });
 }
 

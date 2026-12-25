@@ -47,10 +47,36 @@ fn block_of(this: &JsValue) -> JsResult<Block> {
         .ok_or_else(|| type_error("Illegal invocation: not a CSSStyleDeclaration"))
 }
 
+/// The longhands the declarations `names` set, each where it was last set (CSSOM 1 §6.6): a block
+/// is indexed by these, though it keeps a shorthand as it was written.
+fn longhands_of<'a>(names: impl DoubleEndedIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for name in names.rev() {
+        let own = [name];
+        let set = match shorthand_longhands(name) {
+            [] => &own[..],
+            longhands => longhands,
+        };
+        for longhand in set.iter().rev() {
+            if !out.contains(longhand) {
+                out.push(*longhand);
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
 fn length_of(context: &Context, block: Block) -> usize {
     match block {
-        Block::Inline(id) => read_dom(context, |dom| dom.get(id).map_or(0, |n| n.style().len())),
-        Block::Rule(id) => shared(context).borrow().cssom.decls(id).map_or(0, Vec::len),
+        Block::Inline(id) => read_dom(context, |dom| {
+            dom.get(id).map_or(0, |n| {
+                longhands_of(n.style().iter().map(|(name, _)| &**name)).len()
+            })
+        }),
+        Block::Rule(id) => shared(context).borrow().cssom.decls(id).map_or(0, |decls| {
+            longhands_of(decls.iter().map(|d| d.name.as_str())).len()
+        }),
         Block::Computed(id, target) => computed_len(context, id, target),
     }
 }
@@ -58,16 +84,13 @@ fn length_of(context: &Context, block: Block) -> usize {
 fn item_at(context: &Context, block: Block, at: usize) -> Option<String> {
     match block {
         Block::Inline(id) => read_dom(context, |dom| {
-            dom.get(id)
-                .and_then(|n| n.style().get(at))
-                .map(|(k, _)| k.to_string())
+            let names = dom.get(id)?.style().iter().map(|(name, _)| &**name);
+            longhands_of(names).get(at).map(|name| (*name).to_owned())
         }),
-        Block::Rule(id) => shared(context)
-            .borrow()
-            .cssom
-            .decls(id)
-            .and_then(|decls| decls.get(at))
-            .map(|d| d.name.clone()),
+        Block::Rule(id) => shared(context).borrow().cssom.decls(id).and_then(|decls| {
+            let names = decls.iter().map(|d| d.name.as_str());
+            longhands_of(names).get(at).map(|name| (*name).to_owned())
+        }),
         Block::Computed(id, target) => property_at(context, id, target, at),
     }
 }
@@ -630,7 +653,8 @@ pub(super) const STYLE_METHODS: &[Method] = &[
         if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
             return Ok(JsValue::undefined());
         }
-        if value.trim().is_empty() {
+        // White space is a value of a custom property's; only nothing at all takes one out.
+        if value.is_empty() || (value.trim().is_empty() && !name.starts_with("--")) {
             put(cx, block, &name, "", false);
             return Ok(JsValue::undefined());
         }

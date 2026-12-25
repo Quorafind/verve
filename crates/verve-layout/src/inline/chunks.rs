@@ -6,8 +6,8 @@
 //! between two places: the line builder puts it on a line whole, or starts a new line for it.
 
 use super::breaks::{
-    Hyphens, LineBreak, WordBreak, hyphenation_points, is_cj_starter, is_combining,
-    is_opening_punctuation, opportunities, splits_letters,
+    Hyphens, LineBreak, WordBreak, hyphenation_points, is_combining, is_opening_punctuation,
+    opportunities, splits_letters,
 };
 use super::ifc::{Item, Span, TextItem};
 use super::space::WhiteSpace;
@@ -409,9 +409,8 @@ impl Builder<'_> {
         if before.line_break == LineBreak::Anywhere && !is_combining(ch) {
             allowed = true;
         }
-        if matches!(before.line_break, LineBreak::Normal | LineBreak::Loose)
-            && before.word_break != WordBreak::KeepAll
-            && is_cj_starter(ch)
+        if before.word_break != WordBreak::KeepAll
+            && before.line_break.loosens(before.ch, ch)
             && !is_opening_punctuation(before.ch)
             && !before.ch.is_whitespace()
             && !matches!(before.ch, '\u{00A0}' | '\u{2060}' | '\u{FEFF}')

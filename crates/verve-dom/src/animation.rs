@@ -181,6 +181,14 @@ pub(crate) fn cascaded(context: &Context, node: NodeId) -> Arc<Style> {
         .unwrap_or_default()
 }
 
+/// The viewport of the frame `node` is in the document of; `None` in the window's own document.
+pub(crate) fn frame_viewport(context: &Context, node: NodeId) -> Option<[f32; 2]> {
+    let document = Document::at(context)?;
+    let state = document.state.borrow();
+    let view = document.view.borrow();
+    view.computed.frame_viewport(&state.dom, node)
+}
+
 /// [`cascaded`] for a node the cascade holds a style of; `None` for one it does not (a node that
 /// is not in the document).
 pub(crate) fn cached_cascade(context: &Context, node: NodeId) -> Option<Arc<Style>> {

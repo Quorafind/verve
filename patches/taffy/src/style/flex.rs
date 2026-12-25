@@ -1,6 +1,8 @@
 //! Style types for Flexbox layout
-use super::{AlignContent, AlignItems, AlignSelf, CoreStyle, Dimension, JustifyContent, LengthPercentage, Style};
-use crate::geometry::Size;
+use super::{
+    AlignContent, AlignItems, AlignSelf, CoreStyle, Dimension, Direction, JustifyContent, LengthPercentage, Style,
+};
+use crate::geometry::{Point, Size};
 
 /// The set of styles required for a Flexbox container
 pub trait FlexboxContainerStyle: CoreStyle {
@@ -144,6 +146,20 @@ crate::util::parse::impl_parse_for_keyword_enum!(FlexDirection,
     "row-reverse" => RowReverse,
     "column-reverse" => ColumnReverse,
 );
+
+/// On which axes a flex container's content overflows towards the left or the top, which is where
+/// it then scrolls to: those whose start edge its direction or its wrapping turns round.
+pub fn flex_overflow_reversed(
+    flex_direction: FlexDirection,
+    is_wrap_reverse: bool,
+    direction: Direction,
+) -> Point<bool> {
+    if flex_direction.is_row() {
+        Point { x: direction.is_rtl() ^ flex_direction.is_reverse(), y: is_wrap_reverse }
+    } else {
+        Point { x: direction.is_rtl() ^ is_wrap_reverse, y: flex_direction.is_reverse() }
+    }
+}
 
 impl FlexDirection {
     #[inline]

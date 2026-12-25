@@ -135,12 +135,27 @@ use crate::style::{AvailableSpace, CoreStyle};
 use crate::style::{FlexboxContainerStyle, FlexboxItemStyle};
 #[cfg(feature = "grid")]
 use crate::style::{GridContainerStyle, GridItemStyle};
+#[cfg(feature = "grid")]
+use crate::util::sys::Vec;
 use crate::CheapCloneStr;
 #[cfg(feature = "block_layout")]
 use crate::{BlockContainerStyle, BlockContext, BlockItemStyle};
 
 #[cfg(all(feature = "grid", feature = "detailed_layout_info"))]
 use crate::compute::grid::DetailedGridInfo;
+
+/// The tracks one axis of a CSS Grid container came to, in the order its lines are numbered and
+/// without the gutters between them.
+#[cfg(feature = "grid")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedGridTracks {
+    /// The size of every track, the implicit ones among them.
+    pub sizes: Vec<f32>,
+    /// How many implicit tracks stand before the first explicit one.
+    pub explicit_start: usize,
+    /// How many tracks the grid template made.
+    pub explicit: usize,
+}
 
 /// Taffy's abstraction for downward tree traversal.
 ///
@@ -282,9 +297,8 @@ pub trait LayoutGridContainer: LayoutPartialTree {
         debug_log!("LayoutGridContainer::set_detailed_grid_info called");
     }
 
-    /// Stores the resolved track sizes `(columns, rows)` computed by CSS Grid layout in logical
-    /// track order (excluding gutters).
-    fn set_grid_track_sizes(&mut self, _node_id: NodeId, _columns: Vec<f32>, _rows: Vec<f32>) {}
+    /// Stores the resolved tracks of both axes computed by CSS Grid layout.
+    fn set_grid_track_sizes(&mut self, _node_id: NodeId, _columns: ResolvedGridTracks, _rows: ResolvedGridTracks) {}
 
     /// Stores the containing grid-area origin `(left, top)` relative to the grid container's
     /// border box for an absolutely positioned child of this grid container.

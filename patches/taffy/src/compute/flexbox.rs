@@ -1,6 +1,7 @@
 //! Computes the [flexbox](https://css-tricks.com/snippets/css/a-guide-to-flexbox/) layout algorithm on [`TaffyTree`](crate::TaffyTree) according to the [spec](https://www.w3.org/TR/css-flexbox-1/)
 use crate::compute::common::alignment::{compute_alignment_offset, resolve_self_alignment_safety};
 use crate::geometry::{Line, Point, Rect, Size};
+use crate::style::flex_overflow_reversed;
 use crate::style::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, FlexWrap,
     JustifyContent, LengthPercentageAuto, Overflow, Position,
@@ -16,8 +17,7 @@ use crate::util::{MaybeResolve, ResolveOrZero};
 use crate::{BoxGenerationMode, BoxSizing, Direction, RequestedAxis};
 
 use super::common::alignment::apply_alignment_fallback;
-#[cfg(feature = "content_size")]
-use super::common::content_size::compute_content_size_contribution;
+use super::common::content_size::{ContentEdges, ContentExtent};
 
 /// The intermediate results of a flexbox calculation for a single item
 struct FlexItem {
@@ -118,6 +118,25 @@ struct FlexLine<'a> {
     offset_cross: f32,
 }
 
+impl AlgoConstants {
+    /// What the content of the container is measured from.
+    fn content_edges(&self) -> ContentEdges {
+        let is_rtl = self.layout_direction.is_rtl();
+        ContentEdges {
+            container: self.container_size,
+            border: self.border,
+            scrollbars: Rect {
+                left: if is_rtl { self.scrollbar_gutter.x } else { 0.0 },
+                right: if is_rtl { 0.0 } else { self.scrollbar_gutter.x },
+                top: 0.0,
+                bottom: self.scrollbar_gutter.y,
+            },
+            reversed: flex_overflow_reversed(self.dir, self.is_wrap_reverse, self.layout_direction),
+            scrolls: self.overflow.x.is_scroll_container() || self.overflow.y.is_scroll_container(),
+        }
+    }
+}
+
 /// Values that can be cached during the flexbox algorithm
 struct AlgoConstants {
     /// The direction of the current segment being laid out
@@ -141,6 +160,10 @@ struct AlgoConstants {
     margin: Rect<f32>,
     /// The border of this section
     border: Rect<f32>,
+    /// The padding of this section
+    padding: Rect<f32>,
+    /// What the container does with its overflow
+    overflow: Point<Overflow>,
     /// The space between the content box and the border box.
     /// This consists of padding + border + scrollbar_gutter.
     content_box_inset: Rect<f32>,
@@ -214,18 +237,14 @@ pub fn compute_flexbox_layout(
     // css-sizing-4: a definite size in one axis (e.g. stretched width passed in by a block parent)
     // transfers through `aspect-ratio` to determine the indefinite axis, respecting box-sizing.
     let styled_based_known_dimensions = {
-        let base = known_dimensions
-            .or(min_max_definite_size.or(clamped_style_size).maybe_max(padding_border_sum));
+        let base = known_dimensions.or(min_max_definite_size.or(clamped_style_size).maybe_max(padding_border_sum));
         let derived = base
             .maybe_sub(box_sizing_adjustment)
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment)
             .maybe_clamp(min_size, max_size)
             .maybe_max(padding_border_sum);
-        Size {
-            width: base.width.or(derived.width),
-            height: base.height.or(derived.height),
-        }
+        Size { width: base.width.or(derived.width), height: base.height.or(derived.height) }
     };
 
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
@@ -522,6 +541,8 @@ fn compute_constants(
             .maybe_add(box_sizing_adjustment),
         margin,
         border,
+        padding,
+        overflow: style.overflow(),
         gap,
         content_box_inset,
         scrollbar_gutter,
@@ -1627,11 +1648,7 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
                 0.0
             };
             let max_last_baseline: f32 = if last_count > 1 {
-                line.items
-                    .iter()
-                    .filter(|c| is_last(c))
-                    .map(|child| child.last_baseline)
-                    .fold(0.0, |acc, x| acc.max(x))
+                line.items.iter().filter(|c| is_last(c)).map(|child| child.last_baseline).fold(0.0, |acc, x| acc.max(x))
             } else {
                 0.0
             };
@@ -2001,7 +2018,11 @@ fn align_flex_items_along_cross_axis(
         AlignItemsKeyword::Baseline => {
             if constants.is_row {
                 if !has_first_baseline_group {
-                    if constants.is_wrap_reverse { free_space } else { 0.0 }
+                    if constants.is_wrap_reverse {
+                        free_space
+                    } else {
+                        0.0
+                    }
                 } else if constants.is_wrap_reverse {
                     // In a wrap-reverse container the cross axis is flipped, so the baseline-aligned
                     // group of items is aligned to the cross-start edge, which is the bottom of the line.
@@ -2024,7 +2045,11 @@ fn align_flex_items_along_cross_axis(
         AlignItemsKeyword::LastBaseline => {
             if constants.is_row {
                 if !has_last_baseline_group {
-                    if constants.is_wrap_reverse { 0.0 } else { free_space }
+                    if constants.is_wrap_reverse {
+                        0.0
+                    } else {
+                        free_space
+                    }
                 } else if constants.is_wrap_reverse {
                     // In a wrap-reverse container, cross-end is the top of the line.
                     max_last_baseline - child.last_baseline
@@ -2121,8 +2146,8 @@ fn calculate_flex_item(
     total_offset_main: &mut f32,
     total_offset_cross: f32,
     line_offset_cross: f32,
-    #[cfg(feature = "content_size")] total_content_size: &mut Size<f32>,
-    #[cfg(feature = "content_size")] border: Rect<f32>,
+    extent: &mut ContentExtent,
+    edges: &ContentEdges,
     container_size: Size<f32>,
     node_inner_size: Size<Option<f32>>,
     direction: FlexDirection,
@@ -2203,40 +2228,30 @@ fn calculate_flex_item(
         height: if item.overflow.x == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
     };
 
-    tree.set_unrounded_layout(
-        item.node,
-        &Layout {
-            order: item.order,
-            size,
-            #[cfg(feature = "content_size")]
-            content_size,
-            scrollbar_size,
-            location,
-            padding: item.padding,
-            border: item.border,
-            margin: item.margin,
-        },
-    );
+    let layout = Layout {
+        order: item.order,
+        size,
+        #[cfg(feature = "content_size")]
+        content_size,
+        scrollbar_size,
+        location,
+        padding: item.padding,
+        border: item.border,
+        margin: item.margin,
+    };
+    tree.set_unrounded_layout(item.node, &layout);
+    let main_offset = if is_rtl_row { -main_relative_inset } else { main_relative_inset };
+    let offset = if direction.is_row() {
+        Point { x: main_offset, y: cross_relative_inset }
+    } else {
+        Point { x: cross_relative_inset, y: main_offset }
+    };
+    extent.add_in_flow(edges, &layout, item.overflow, offset);
 
     if is_rtl_row {
         *total_offset_main -= item.offset_main + item.margin.main_axis_sum(direction) + size.main(direction);
     } else {
         *total_offset_main += item.offset_main + item.margin.main_axis_sum(direction) + size.main(direction);
-    }
-
-    #[cfg(feature = "content_size")]
-    {
-        let contribution_location = if layout_direction.is_rtl() {
-            Point { x: container_size.width - (location.x + size.width) - border.right, y: location.y - border.top }
-        } else {
-            Point { x: location.x - border.left, y: location.y - border.top }
-        };
-        *total_content_size = total_content_size.f32_max(compute_content_size_contribution(
-            contribution_location,
-            size,
-            content_size,
-            item.overflow,
-        ));
     }
 }
 
@@ -2246,8 +2261,8 @@ fn calculate_layout_line(
     tree: &mut impl LayoutFlexboxContainer,
     line: &mut FlexLine,
     total_offset_cross: &mut f32,
-    #[cfg(feature = "content_size")] content_size: &mut Size<f32>,
-    #[cfg(feature = "content_size")] border: Rect<f32>,
+    extent: &mut ContentExtent,
+    edges: &ContentEdges,
     container_size: Size<f32>,
     node_inner_size: Size<Option<f32>>,
     padding_border: Rect<f32>,
@@ -2274,10 +2289,8 @@ fn calculate_layout_line(
                 &mut total_offset_main,
                 *total_offset_cross,
                 line_offset_cross,
-                #[cfg(feature = "content_size")]
-                content_size,
-                #[cfg(feature = "content_size")]
-                border,
+                extent,
+                edges,
                 container_size,
                 node_inner_size,
                 direction,
@@ -2292,10 +2305,8 @@ fn calculate_layout_line(
                 &mut total_offset_main,
                 *total_offset_cross,
                 line_offset_cross,
-                #[cfg(feature = "content_size")]
-                content_size,
-                #[cfg(feature = "content_size")]
-                border,
+                extent,
+                edges,
                 container_size,
                 node_inner_size,
                 direction,
@@ -2322,8 +2333,8 @@ fn final_layout_pass(
         constants.content_box_inset.cross_start(constants.dir)
     };
 
-    #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
-    let mut content_size = Size::ZERO;
+    let mut extent = ContentExtent::ZERO;
+    let edges = constants.content_edges();
 
     if constants.is_wrap_reverse {
         for line in flex_lines.iter_mut().rev() {
@@ -2331,10 +2342,8 @@ fn final_layout_pass(
                 tree,
                 line,
                 &mut total_offset_cross,
-                #[cfg(feature = "content_size")]
-                &mut content_size,
-                #[cfg(feature = "content_size")]
-                constants.border,
+                &mut extent,
+                &edges,
                 constants.container_size,
                 constants.node_inner_size,
                 constants.content_box_inset,
@@ -2348,10 +2357,8 @@ fn final_layout_pass(
                 tree,
                 line,
                 &mut total_offset_cross,
-                #[cfg(feature = "content_size")]
-                &mut content_size,
-                #[cfg(feature = "content_size")]
-                constants.border,
+                &mut extent,
+                &edges,
                 constants.container_size,
                 constants.node_inner_size,
                 constants.content_box_inset,
@@ -2361,14 +2368,7 @@ fn final_layout_pass(
         }
     }
 
-    content_size.width += if constants.layout_direction.is_rtl() {
-        constants.content_box_inset.left - constants.border.left - constants.scrollbar_gutter.x
-    } else {
-        constants.content_box_inset.right - constants.border.right - constants.scrollbar_gutter.x
-    };
-    content_size.height += constants.content_box_inset.bottom - constants.border.bottom - constants.scrollbar_gutter.y;
-
-    content_size
+    extent.content_size(&edges, constants.padding)
 }
 
 /// Perform absolute layout on all absolutely positioned children.
@@ -2383,8 +2383,8 @@ fn perform_absolute_layout_on_absolute_children(
     let inset_relative_size =
         constants.container_size - constants.border.sum_axes() - constants.scrollbar_gutter.into();
 
-    #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
-    let mut content_size = Size::ZERO;
+    let mut extent = ContentExtent::ZERO;
+    let edges = constants.content_edges();
 
     for order in 0..tree.child_count(node) {
         let child = tree.get_child_id(node, order);
@@ -2402,10 +2402,8 @@ fn perform_absolute_layout_on_absolute_children(
         let is_table = child_style.is_table();
         let raw_align_self = child_style.align_self();
         let raw_justify_self = child_style.justify_self();
-        let fit_content_width =
-            is_table || matches!(raw_justify_self, Some(a) if a != AlignSelf::STRETCH);
-        let fit_content_height =
-            is_table || matches!(raw_align_self, Some(a) if a != AlignSelf::STRETCH);
+        let fit_content_width = is_table || matches!(raw_justify_self, Some(a) if a != AlignSelf::STRETCH);
+        let fit_content_height = is_table || matches!(raw_align_self, Some(a) if a != AlignSelf::STRETCH);
         let align_self = raw_align_self.unwrap_or(constants.align_items).resolve_self_relative(
             child_style.direction(),
             constants.layout_direction,
@@ -2460,7 +2458,8 @@ fn perform_absolute_layout_on_absolute_children(
         //   - Alignment/box-type does not request fit-content sizing (CSS Position 3 §3.5)
         if let (None, Some(left), Some(right)) = (known_dimensions.width, left, right) {
             if !fit_content_width {
-                let new_width_raw = inset_relative_size.width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
+                let new_width_raw =
+                    inset_relative_size.width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
                 known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
                 known_dimensions =
                     known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
@@ -2514,8 +2513,7 @@ fn perform_absolute_layout_on_absolute_children(
             );
             known_dimensions.width =
                 Some(f32_max(f32_min(max_w, avail_w), min_w)).maybe_clamp(min_size.width, max_size.width);
-            known_dimensions =
-                known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
         }
 
         let measured_size = tree.measure_child_size_both(
@@ -2780,57 +2778,22 @@ fn perform_absolute_layout_on_absolute_children(
             width: if overflow.y == Overflow::Scroll { scrollbar_width } else { 0.0 },
             height: if overflow.x == Overflow::Scroll { scrollbar_width } else { 0.0 },
         };
-        tree.set_unrounded_layout(
-            child,
-            &Layout {
-                order: order as u32,
-                size: final_size,
-                #[cfg(feature = "content_size")]
-                content_size: layout_output.content_size,
-                scrollbar_size,
-                location,
-                padding,
-                border,
-                margin: resolved_margin,
-            },
-        );
-
-        #[cfg(feature = "content_size")]
-        {
-            let size_content_size_contribution = Size {
-                width: match overflow.x {
-                    Overflow::Visible => f32_max(final_size.width, layout_output.content_size.width),
-                    _ => final_size.width,
-                },
-                height: match overflow.y {
-                    Overflow::Visible => f32_max(final_size.height, layout_output.content_size.height),
-                    _ => final_size.height,
-                },
-            };
-            if size_content_size_contribution.has_non_zero_area() {
-                let absolute_area_offset = Point {
-                    x: constants.border.left
-                        + if constants.layout_direction.is_rtl() { constants.scrollbar_gutter.x } else { 0.0 },
-                    y: constants.border.top,
-                };
-                let relative_location =
-                    Point { x: location.x - absolute_area_offset.x, y: location.y - absolute_area_offset.y };
-                let content_size_contribution = Size {
-                    width: if constants.layout_direction.is_rtl() {
-                        let overflow_extra_width =
-                            f32_max(size_content_size_contribution.width - final_size.width, 0.0);
-                        f32_max(inset_relative_size.width - relative_location.x, 0.0) + overflow_extra_width
-                    } else {
-                        relative_location.x + size_content_size_contribution.width
-                    },
-                    height: relative_location.y + size_content_size_contribution.height,
-                };
-                content_size = content_size.f32_max(content_size_contribution);
-            }
-        }
+        let layout = Layout {
+            order: order as u32,
+            size: final_size,
+            #[cfg(feature = "content_size")]
+            content_size: layout_output.content_size,
+            scrollbar_size,
+            location,
+            padding,
+            border,
+            margin: resolved_margin,
+        };
+        tree.set_unrounded_layout(child, &layout);
+        extent.add(&edges, &layout, overflow);
     }
 
-    content_size
+    extent.content_size(&edges, Rect::ZERO)
 }
 
 /// Computes the total space taken up by gaps in an axis given:

@@ -435,6 +435,8 @@ impl Load {
         self.linked.retain(|node, _| !gone.contains(node));
         self.import_ranks
             .retain(|(node, _), _| !gone.contains(node));
+        self.import_scopes
+            .retain(|(node, _), _| !gone.contains(node));
         self.imports_coming.retain(|node, _| !gone.contains(node));
         self.link_events.retain(|node, _| !gone.contains(node));
         self.pending
@@ -492,6 +494,8 @@ pub(crate) struct Load {
     /// How many `@import`s each sheet of a `<link>` (by its path) has asked for: the order their
     /// sheets go in.
     import_ranks: HashMap<(crate::dom::NodeId, Vec<usize>), usize>,
+    /// What the rule that asked for each sheet still coming puts around it, by its path.
+    import_scopes: HashMap<(crate::dom::NodeId, Vec<usize>), crate::css::ImportScope>,
     /// How many `@import`s of each `<link>` are still coming.
     imports_coming: HashMap<crate::dom::NodeId, usize>,
     /// The `<link>`s whose own sheet is in and whose event waits for the imports: which event.

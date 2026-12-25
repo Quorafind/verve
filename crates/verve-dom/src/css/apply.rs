@@ -11,9 +11,9 @@ use super::sheet::Declaration;
 use super::shorthand::{expansion, longhands, note_var, pending};
 use super::style::Style;
 use super::values::{
-    CssKeyword, FONT_LONGHANDS, MAX_VARIABLE_BYTES, css_keyword, font_longhands, is_inherited,
-    resolve_custom_into, set_declared, substitute_env,
+    CssKeyword, FONT_LONGHANDS, css_keyword, font_longhands, is_inherited, set_declared,
 };
+use super::variables::{MAX_VARIABLE_BYTES, resolve_custom_into, substitute_env};
 
 /// Whether a declaration's value is the keyword `revert` or `revert-layer`.
 pub(super) fn says_revert(declaration: &Declaration) -> bool {
@@ -120,7 +120,8 @@ pub(super) fn apply<'a>(
                     let (rtl, wm) = logical_axes.unwrap_or((false, WritingMode::HorizontalTb));
                     style.insert(
                         format!("{LOGICAL}{}", declaration.name),
-                        format!("{}{}{}", u8::from(rtl), wm.code(), text),
+                        // The space keeps a `var(` at the start of the text a word of its own.
+                        format!("{}{} {}", u8::from(rtl), wm.code(), text),
                     );
                 }
             }
@@ -456,8 +457,16 @@ fn is_reopened_shorthand(property: &str) -> bool {
 }
 
 /// `var()` resolved against what `style` holds, custom properties included; a value that
-/// cannot be falls back to what it inherits, if it is inherited.
-pub(super) fn resolve_variables(style: &mut Style, inherited: &Style, env: &Environment) {
+/// cannot be falls back to what it inherits, if it is inherited. Answers the properties whose
+/// value came to a CSS-wide keyword, which only the cascade can say the meaning of. `takes`
+/// says whether a property takes a value: one it does not is as good as one that cannot be
+/// substituted (CSS Variables 1 §3.1, "invalid at computed-value time").
+pub(super) fn resolve_variables(
+    style: &mut Style,
+    inherited: &Style,
+    env: &Environment,
+    takes: &mut dyn FnMut(&str, &str) -> bool,
+) -> Vec<(String, CssKeyword)> {
     // What a node inherits is resolved already (no `var()` left in a custom property): a custom
     // property is substituted on the node that declares it, and its children take that value.
     // So only the custom properties with a `var()` in them are the node's own to work out, among
@@ -467,6 +476,10 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style, env: &Envi
     if !own.is_empty() {
         resolve_custom_into(&own, style, env);
     }
+    let mut keywords: Vec<(String, CssKeyword)> = own
+        .keys()
+        .filter_map(|name| Some((name.clone(), css_keyword(style.get(name)?)?)))
+        .collect();
     // Only the node's own custom properties can be too long to be substituted: they are dropped,
     // as they are when resolved.
     let too_long = style.touched().iter().filter(|name| {
@@ -495,8 +508,10 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style, env: &Envi
     }
     let mut reopen = Vec::new();
     for (key, resolved, varied) in resolutions {
+        let resolved = resolved.filter(|value| !varied || takes(&key, value));
         match resolved {
             Some(value) => {
+                keywords.extend(css_keyword(&value).map(|keyword| (key.clone(), keyword)));
                 // What a `var()` stood for may be several words of a shorthand's, which can be
                 // told apart only now.
                 if varied && is_reopened_shorthand(&key) {
@@ -551,6 +566,44 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style, env: &Envi
     }
     map_waiting_logical(style);
     style.retain_own(|k| !k.starts_with('\u{0}'));
+    keywords
+}
+
+/// `matched` with the declaration that gave each of `keywords` its value saying the keyword
+/// itself: what a `var()` or `if()` that comes to one means (CSS Values 5 §9.4). `None` when no
+/// declaration of `matched` gave one.
+pub(super) fn with_keywords(
+    matched: &[(Rank, &Declaration)],
+    keywords: &[(String, CssKeyword)],
+) -> Option<Vec<(Rank, Declaration)>> {
+    // A keyword read through a custom property was that property's own to say first.
+    let reads = |name: &str| {
+        let mut own = matched.iter().filter(|(_, d)| d.name == name);
+        own.next_back().is_some_and(|(_, d)| {
+            keywords.iter().any(|(other, _)| {
+                other != name && other.starts_with("--") && d.value.contains(other.as_str())
+            })
+        })
+    };
+    if keywords.iter().all(|(name, _)| reads(name)) {
+        return None;
+    }
+    let mut found = false;
+    let mut said: Vec<(Rank, Declaration)> = matched
+        .iter()
+        .map(|(rank, declaration)| (*rank, (*declaration).clone()))
+        .collect();
+    for (name, keyword) in keywords.iter().filter(|(name, _)| !reads(name)) {
+        let substituted = |value: &str| value.contains("var(") || value.contains("if(");
+        if let Some((_, declaration)) = said
+            .iter_mut()
+            .rfind(|(_, d)| d.name == *name && substituted(&d.value))
+        {
+            keyword.text().clone_into(&mut declaration.value);
+            found = true;
+        }
+    }
+    found.then_some(said)
 }
 
 /// The logical shorthands with a `var()` in them, mapped now that the `var()` is read: their two
@@ -568,7 +621,7 @@ fn map_waiting_logical(style: &mut Style) {
         let wm = chars
             .next()
             .map_or(WritingMode::HorizontalTb, WritingMode::from_code);
-        let value = chars.as_str();
+        let value = chars.as_str().trim_start();
         let names = physical(&name, "", rtl, wm).unwrap_or_default();
         let values = physical(&name, value, rtl, wm).unwrap_or_default();
         for (at, (edge, _)) in names.iter().enumerate() {

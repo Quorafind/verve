@@ -30,7 +30,7 @@ mod borders;
 mod filters;
 mod skia;
 
-pub(crate) use filters::{apply_filters, filter_group_len, filter_margin};
+pub(crate) use filters::{apply_filters, filter_backdrop, filter_group_len, filter_margin};
 pub(crate) use skia::rounded;
 use skia::{bgra_to_pixmap, linear, ring, rounded_elliptical, skia_blend, solid};
 
@@ -1260,8 +1260,8 @@ impl<'a> Painter<'a> {
             let dy = row * dst_stride;
             dst[dy..dy + dst_stride].copy_from_slice(&src[sy..sy + dst_stride]);
         }
-        apply_filters(&mut crop, filters);
-        let Some(path) = rounded(bounds, radii) else {
+        let (Some(crop), Some(path)) = (filter_backdrop(&crop, filters), rounded(bounds, radii))
+        else {
             return;
         };
         let paint = Paint {

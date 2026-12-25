@@ -7,7 +7,7 @@ use url::Url;
 
 use super::{Destination, Document, LoadResult, Wait, net};
 use crate::charset::read_style_sheet;
-use crate::css::{MediaQuery, Sheet};
+use crate::css::{ImportScope, MediaQuery, Sheet, imports};
 use crate::dom::NodeId;
 use crate::state::{SheetOwner, SheetRecord, State, shared};
 
@@ -252,7 +252,8 @@ fn sync_link_sheet(state: &mut State, node: NodeId, blocking_imports: bool) {
     // Where its element is in the page, not when it came.
     state.order_sheets();
     state.sheets_changed();
-    request_imports(state, node, &[], &text, &url, blocking_imports);
+    let top = ImportScope::default();
+    request_imports(state, (node, &[]), &text, &url, &top, blocking_imports);
 }
 
 /// A `<style>` joined the document, or its text changed: the sheets it `@import`s are asked
@@ -264,7 +265,8 @@ pub(super) fn style_updated(context: &mut Context, node: NodeId) {
     let base = state.base_url();
     let coming = |state: &State| state.load.imports_coming.get(&node).copied().unwrap_or(0);
     let before = coming(&state);
-    request_imports(&mut state, node, &[], &text, &base, false);
+    let top = ImportScope::default();
+    request_imports(&mut state, (node, &[]), &text, &base, &top, false);
     if coming(&state) > before {
         state.load.link_events.insert(node, "load");
     } else if !state.load.link_events.contains_key(&node) {
@@ -351,6 +353,9 @@ fn take_import(
     result: &LoadResult,
     blocking: bool,
 ) {
+    let scope = (state.load.import_scopes)
+        .remove(&(node, rank.clone()))
+        .unwrap_or_default();
     let Ok(bytes) = &result.body else { return };
     // A `<style>`'s sheet is read when the styles are next worked out: its element stands
     // for it.
@@ -366,31 +371,33 @@ fn take_import(
     let environment = state.dom.encoding_of(node);
     let text = read_style_sheet(bytes, result.mime.as_deref(), environment);
     let tree = state.dom.root_of(node);
-    let sheet = Sheet::parse(&text).with_base(result.url.clone());
+    let sheet = Sheet::imported(&text, &scope).with_base(result.url.clone());
     let owner = SheetOwner::Import(node, rank.clone());
     state.sheets.push(SheetRecord { owner, sheet, tree });
     state.order_sheets();
     state.sheets_changed();
-    request_imports(state, node, &rank, &text, &result.url, blocking);
+    request_imports(state, (node, &rank), &text, &result.url, &scope, blocking);
 }
 
 /// Asks for the sheets `text` `@import`s, relative to `from`, for the `<link>` `node`; `parent`
-/// is the path of the sheet that names them.
+/// is the path of the sheet that names them, and `inside` what it was itself imported under.
 fn request_imports(
     state: &mut State,
-    node: NodeId,
-    parent: &[usize],
+    (node, parent): (NodeId, &[usize]),
     text: &str,
     from: &Url,
+    inside: &ImportScope,
     blocking: bool,
 ) {
-    // A statement the sheet's end closes (`@import url(a.css)` with no `;`) is one too.
-    let closed = format!("{text}\n;");
-    for rule in crate::css::split_rules(&closed) {
-        let Some(url) = import_of(&rule).and_then(|href| from.join(&href).ok()) else {
+    let ranks: Vec<String> = parent.iter().map(usize::to_string).collect();
+    // A layer without a name is one of its own: no author writes a name with a space in it.
+    let unnamed = |nth| format!("import {node} {} {nth}", ranks.join(" "));
+    for import in imports(text, inside, unnamed) {
+        let Ok(url) = from.join(&import.href) else {
             continue;
         };
-        if !state.load.requested.insert(format!("import:{node}:{url}")) {
+        let key = format!("import:{node}:{url} {}", import.rule);
+        if !state.load.requested.insert(key) {
             continue;
         }
         let count = state
@@ -402,25 +409,13 @@ fn request_imports(
         let mut path = parent.to_vec();
         path.push(*count);
         *state.load.imports_coming.entry(node).or_default() += 1;
+        // A sheet for another medium holds nothing back.
+        let blocking = blocking && import.scope.applies(&state.env);
         state.load.blocking_sheets += usize::from(blocking);
+        (state.load.import_scopes).insert((node, path.clone()), import.scope);
         state
             .load
             .wanted
             .push((url, Wait::Import(node, path, blocking)));
     }
-}
-
-/// The address an `@import` rule names: `@import url("a.css") screen;`, `@import 'a.css';`.
-fn import_of(rule: &str) -> Option<String> {
-    let rest = rule.strip_prefix("@import")?.trim_start();
-    let rest = match rest.strip_prefix("url(") {
-        Some(inner) => inner.trim_start(),
-        None => rest,
-    };
-    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
-    let end = match quote {
-        Some(q) => rest[1..].find(q).map(|end| (1, end + 1)),
-        None => rest.find(')').map(|end| (0, end)),
-    }?;
-    Some(rest[end.0..end.1].trim().to_owned()).filter(|href| !href.is_empty())
 }

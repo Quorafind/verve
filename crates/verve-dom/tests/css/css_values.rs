@@ -1,7 +1,8 @@
 //! Values: what each colour notation comes to in sRGB, what `getComputedStyle` writes back, and
 //! how `calc()` folds into pixels or a `calc()` the drawer resolves.
 
-use crate::common::{on_page, style, styled};
+use crate::common::{Page, on_page, style, styled};
+use verve_dom::Options;
 use verve_dom::css::{color, color_with};
 
 /// Asserts two colours are the same, channel by channel.
@@ -646,5 +647,29 @@ fn inline_if_tests_choose_a_branch_and_cycles_invalidate() {
         // No test holds and there is no `else`: the declaration is invalid at computed-value
         // time, and an inherited property falls back to what it inherits.
         assert_eq!(style(&mut page, "none", "color"), "rgb(0, 0, 0)");
+    });
+}
+
+#[test]
+fn an_if_that_asks_of_the_window_is_asked_again_when_it_changes() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            "document.head.innerHTML = '<style>#b { width: if(media(width < 600px): 1px; else: 2px); \
+               height: if(media(prefers-color-scheme: dark): 3px; else: 4px) }</style>'; \
+             document.body.innerHTML = '<div id=b></div>';",
+        );
+        let mut sizes = |width: f32, dark: bool| {
+            page.document.set_viewport(&mut page.runtime, width, 700.);
+            page.document.set_color_scheme(&mut page.runtime, dark);
+            page.document.update();
+            page.eval(
+                "(s => s.width + ' ' + s.height)(getComputedStyle(document.getElementById('b')))",
+            )
+        };
+        assert_eq!(sizes(1000., false), "2px 4px");
+        assert_eq!(sizes(500., false), "1px 4px");
+        assert_eq!(sizes(500., true), "1px 3px");
+        assert_eq!(sizes(1000., false), "2px 4px");
     });
 }

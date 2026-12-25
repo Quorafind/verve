@@ -159,8 +159,76 @@ VERVE_BENCH_CSS=E:/verve-test/obsidian/obsidian-src/app.css cargo test --locked 
   - `perf_cd_bench`：`bench_c1_revert_2000_rows` **1.15 ms**、`bench_c1_sibling_cards` **1.95 ms**、`el.style` **5.06 ms**、`classList` **4.81 ms**、`getElementById` **5.01 ms**、`querySelector` **1.95 ms**。
   - Obsidian `app.css`（540,731 B，2,030 元素）：构建 Styler **2.63 ms**，全量级联 **10.81 / 10.33 / 10.56 ms**（最佳 **10.33 ms**），首次 restyle **16.37 ms**，单元素 class 变更 **0.16–0.28 ms**，body class 切换 **15.53–15.79 ms**，增加 50 行 **1.14–1.19 ms**（与前两轮基线处于同一量级，无实质回归）。
 
+## 第四轮：路线图 Tier 1（T1-1 … T1-9）
+
+按 [`css-compat-survey.md`](css-compat-survey.md) 的 Tier 1 施工，对标 Chromium 142。以下数字均为同一台机器上「未改动的 `main` 对本轮」的同环境对比。
+
+### 1. 完成内容
+
+- **T1-1 Grid 隐式轨道与 resolved value**：Taffy 的网格信息带上起始侧/末尾侧隐式轨道数，`getComputedStyle().gridTemplate{Rows,Columns}` 按 CSS Grid 1 §7.2.1 列出全部已用轨道，行名按显式网格的偏移对齐。
+- **T1-2 `min/max-width`、`min/max-height` 内在尺寸关键字**：`IntrinsicLimits` 补齐块轴与 `fit-content()` 参数；测量时去掉盒子自身在该轴的尺寸，并以盒子实际宽度测内容高度。子项的百分比高度仍按盒子自己的 `height` 求值，不会因为限制值尚未求出而塌成 0。
+- **T1-3 `font-weight` 计算值、`<time>` / `<angle>` 规范化**：`bold`/`lighter`/`bolder` 求为数值，时间统一为 `s`、角度统一为 `deg`。
+- **T1-4 `line-break: loose` 与 `text-spacing` 简写**。
+- **T1-5 `calc-mix()`**：解析、类型检查、折叠与序列化；`if(media(…))` 在窗口尺寸或配色变化时重新求值。
+- **T1-6 iframe 视口单位与字体单位**：iframe 内的 `vw`/`vh`/`vi`/`vb`/`vmin`/`vmax` 按 iframe 内容盒求值，`@keyframes` 与 `element.animate()` 中的长度同样如此，并随窗口变化更新（此前固定按 1280×800 求值）。`ch`/`ex`/`cap`/`ic` 及其 `r*` 版本取真实字体度量（`Document::set_font_unit_provider`）；`min(65ch, 100%)` 这类保留百分比的函数也用真实度量。
+- **T1-7 显式 `halt` / `vhal`**：`font-feature-settings` 打开时按字体给出的半宽字形排版；其他改变字宽的特性（`palt`、`vpal`、`valt`、`hwid`、`pwid`、`qwid`、`twid`，以及 `font-variant-east-asian: proportional-width`）打开时停用自动修剪。半宽括号与引号也参与相邻判断（`）)` 修剪前者，`(（` 修剪后者）。
+- **T1-8 Cascade / Variables / Selectors**：`CSSStyleDeclaration` 可迭代，且按长属性列出（`margin` 列为四个边）；`@import` 支持 `layer()`/`supports()`/媒体条件；`var()` 的空白、宽关键字与回退值；`An+B` 严格解析。
+- **T1-9 滚动范围、`sticky` 与白底**：反向容器（`rtl`、`row-reverse`、`column-reverse`、`wrap-reverse`）可滚到起点之前，脚本可读写负的 `scrollLeft`/`scrollTop`；末端 padding 计入滚动范围；空盒不撑大滚动范围（规则与 Chromium 的 `scrollable_overflow_calculator` 一致）；`sticky` 过约束时保起始侧；`backdrop-filter` 与 `mix-blend-mode` 不再以白色为底。
+
+### 2. WPT 结果
+
+Release `verve-wpt`，macOS arm64，`--web-fonts --install-fonts`；左为未改动的 `60a6022e`，右为本轮。本机基线与前几轮的 Windows 数字不可直接比较。
+
+- **17 个核心 CSS 规范合计**：**81,000/91,267（88.8%）→ 83,095/91,766（90.6%）**，净 **+2,095**（分母变大是因为以前中途报错的文件现在能跑完）。
+
+| 规范 | 基线 | 本轮 | 净增 |
+|---|---:|---:|---:|
+| `css-cascade` | 465 | 1,205 / 1,398 | +740 |
+| `css-values` | 8,713 | 9,152 / 10,587 | +439 |
+| `css-grid` | 13,197 | 13,391 / 16,052 | +194 |
+| `css-sizing` | 6,205 | 6,372 / 6,770 | +167 |
+| `css-flexbox` | 4,112 | 4,265 / 4,946 | +153 |
+| `css-text` | 5,519 | 5,630 / 5,874 | +111 |
+| `css-variables` | 404 | 505 / 594 | +101 |
+| `css-fonts` | 8,076 | 8,150 / 8,732 | +74 |
+| `css-transitions` | 3,273 | 3,305 / 3,474 | +32 |
+| `selectors` | 5,523 | 5,553 / 6,107 | +30 |
+| `css-transforms` | 5,039 | 5,060 / 5,423 | +21 |
+| `cssom` | 4,051 | 4,065 / 4,438 | +14 |
+| `css-position` | 1,430 | 1,443 / 1,610 | +13 |
+| `css-animations` | 1,129 | 1,135 / 1,466 | +6 |
+| `css-color`、`css-display`、`css-box` | — | — | 0 |
+
+- **17 规范之外**：`css-overflow` 379 → 440（+61），`cssom-view` 1,084 → 1,623（+539）；另外 28 个相邻目录（`CSS2`、`css-conditional`、`css-ui` 等）合计 25,982 → 26,093（+111），4 个文件各丢 1 项。这一项与 `backdrop-filter` reftest 测于最后一批改动（`text-spacing-trim` 规则与级联函数拆分）之前，之后未重跑。
+- **`text-spacing-trim` reftest**：30 → 45 / 81。`backdrop-filter` reftest 另增 4 项。
+  - 剩余 36 项中：26 项为竖排，reftest 渲染器仍把竖排文字画成横排；8 项需要按 `lang` 选字形（`locl`），文本整形接口尚未传入语言；2 项是 `trim-all-001`，测试页本身没有设置 `trim-all`。
+
+### 3. 已知的下降项
+
+均已逐项核对，不是待修的回归，除非注明：
+
+- `grid-template-columns-rows-resolved-values-001.tentative.html` 与其 inline 版共 **−72**：与同名非 tentative 文件的期望相反，两者只能取一；后者现为 38/38。
+- `scrollWidthHeight-contain-layout.html` **−24**：Chromium 142 自己也不通过这 24 项。
+- `single-axis-scroll-apis-programmatic.html` **−1**：测试描述的是比 Chromium 142 更新的单轴滚动规则。
+- `scroll-markers-computed.html` **−1**：长属性枚举不再包含未实现的 `scroll-marker-group`。
+- `text-spacing-trim` reftest 中 13 项由过转败：以前 `halt` 不生效，测试页与参考页同样未修剪而碰巧一致。
+- **已知缺口**：`negative-overflow-004-no-padding.html` 4 项（竖排 + `rtl` + `nowrap`，该文件净 +8）；`variable-reference-name-substitution-attr-taint.html` 2 项；脚本删除 `@import` 之前的 `@layer` 语句后，层序不更新（1 项）；媒体查询里的 `ex` 仍按 0.5em 估算（1 项）。
+
+另外，`text-spacing-trim: normal` 不再在软换行后的行首修剪开括号。上一轮的测试按「会修剪」断言，而 Chromium 142 的 `ShouldTrimStartOfWrappedLine` 只对 `space-first` 与 `trim-start` 成立，已改正。
+
+### 4. 验证
+
+- 单元测试：`verve-dom` + `verve-layout` **1,423 passed，0 failed**；`verve-page` **64 passed**；`verve-webview` **161 passed，6 ignored**；内存体积断言全部通过。
+- `scripts/style-check.sh`：通过。clippy（Rust 1.99）：`verve-dom`、`verve-layout`、`verve-page` 相对 `main` 无新增告警，总数 105 → 102；`main` 本身在该版本下就不是零告警。未用 CI 固定的 1.95 复查，Windows 与 Linux 未在本机构建。
+- 性能（release，同机交替运行，合成的 529 KB 主题样式表 + 2,030 个元素；本机没有 Obsidian 的 `app.css`）：全量级联 5.42 → 5.60 ms，首次 restyle 9.50 → 9.72 ms，单元素改 class 0.15 → 0.15 ms，`body` 切换 class 5.56 → 5.71 ms，解析样式表 20.29 → 21.13 ms。各项变化在 −2% ~ +4% 之间。
+
+macOS 本地构建备注：没有安装 Metal toolchain 时，webview 测试需加 `--features gpui_platform/runtime_shaders`。
+
 ## 下一步候选
 
-1. 补齐 `if()` 长尾（约 54 个子测试）：条件里的循环检测、`inherit` / `unset` 比较、注册类型（`@property`）比较、`attr()` 安全与 `else` 分支语法校验。
-2. `calc-mix()` 与 `random()`（约 182 + 417 个子测试）：前者可先在数学求值中折叠，后者需要按元素缓存的随机值语义。
-3. 跟进渲染侧 `font-feature-settings: 'halt'/'vhal'` 支持，以进一步拉高 `text-spacing-trim` reftest 通过率。
+1. 路线图 Tier 2（垂直/正交基线、`:has()` 增量失效、`@scope` 边界等）。
+2. `if()` 长尾：条件里的循环检测、`inherit` / `unset` 比较、注册类型（`@property`）比较。
+3. `viewport-units` 剩余项：滚动条占位（34 项）与竖排下的 `vi`/`vb`（8 项）。
+4. 文本整形接口传入 `lang`，以取得 `locl` 字形；reftest 渲染器支持竖排绘制。
+5. 没有 `halt` 表的字体（如部分 Windows 中文字体）：Chromium 完全不修剪标点，Verve 目前按合成的半宽修剪，需决定是否对齐。
+6. `random()`：需要按元素缓存的随机值语义。

@@ -634,8 +634,8 @@ impl DisplayList {
         Some(chain.into_iter().find_map(|node| {
             let scroller = scrollers.iter().find(|scroller| scroller.node == node)?;
             let to = [
-                (scroller.offset[0] + delta[0]).clamp(0., scroller.most[0]),
-                (scroller.offset[1] + delta[1]).clamp(0., scroller.most[1]),
+                (scroller.offset[0] + delta[0]).clamp(scroller.least[0], scroller.most[0]),
+                (scroller.offset[1] + delta[1]).clamp(scroller.least[1], scroller.most[1]),
             ];
             (to != scroller.offset).then_some((node, to))
         }))
@@ -852,23 +852,30 @@ impl Placed<'_> {
             node,
             viewport,
             content,
+            back,
             scrollbar,
         } = self.item
         else {
             return None;
         };
-        let most = [
+        let range = [
             (content[0] - viewport.width).max(0.),
             (content[1] - viewport.height).max(0.),
         ];
+        let ends = |axis: usize| match back[axis] {
+            true => (-range[axis], 0.),
+            false => (0., range[axis]),
+        };
+        let ((left, right), (top, bottom)) = (ends(0), ends(1));
         let wanted = offset_of(*node).unwrap_or(self.listed);
         Some(ResolvedScroller {
             node: *node,
             viewport: self.in_window(*viewport),
             clip: self.clip,
             content: *content,
-            offset: [wanted[0].clamp(0., most[0]), wanted[1].clamp(0., most[1])],
-            most,
+            offset: [wanted[0].clamp(left, right), wanted[1].clamp(top, bottom)],
+            least: [left, top],
+            most: [right, bottom],
             scrollbar: *scrollbar,
             opacity: self.opacity,
         })
@@ -895,7 +902,9 @@ pub struct ResolvedScroller {
     pub content: [f32; 2],
     /// How far it is scrolled now: the shell's if it has one, else the list's.
     pub offset: [f32; 2],
-    /// How far it can be scrolled.
+    /// The offsets it can be scrolled to: from here…
+    pub least: [f32; 2],
+    /// …to here.
     pub most: [f32; 2],
     pub scrollbar: bool,
     pub opacity: f32,
@@ -1147,34 +1156,15 @@ pub struct StickyItem {
 impl StickyItem {
     /// Evaluates the sticky compensation `[dx, dy]` at scroll offset `scroll`.
     pub fn shift(&self, scroll: [f32; 2]) -> [f32; 2] {
-        let stick_axis =
-            |at: f32, len: f32, insets: [Option<f32>; 2], port: [f32; 2], lim: [f32; 2]| {
-                let mut shift = 0.;
-                if let Some(start) = insets[0]
-                    && at < port[0] + start
-                {
-                    shift = port[0] + start - at;
-                }
-                if let Some(end) = insets[1]
-                    && at + shift > port[1] - end - len
-                {
-                    shift = port[1] - end - len - at;
-                }
-                if lim[1] >= lim[0] {
-                    shift.clamp(lim[0], lim[1])
-                } else {
-                    shift
-                }
-            };
         [
-            stick_axis(
+            stick(
                 self.natural[0] - scroll[0],
                 self.size[0],
                 [self.insets[3], self.insets[1]],
                 [self.port[0], self.port[2]],
                 [self.clamp[0], self.clamp[1]],
             ),
-            stick_axis(
+            stick(
                 self.natural[1] - scroll[1],
                 self.size[1],
                 [self.insets[0], self.insets[2]],
@@ -1183,6 +1173,21 @@ impl StickyItem {
             ),
         ]
     }
+}
+
+/// One axis of [`StickyItem::shift`]: the box at `at` of length `len`, with the insets from the
+/// start and end of the scrollport, moved by no more than `limits`. A box already past a limit is
+/// not pushed back to it.
+fn stick(at: f32, len: f32, insets: [Option<f32>; 2], port: [f32; 2], limits: [f32; 2]) -> f32 {
+    let mut shift = 0.;
+    if let Some(end) = insets[1] {
+        shift = (port[1] - end - len - at).min(0.).max(limits[0].min(0.));
+    }
+    if let Some(start) = insets[0] {
+        let room = (limits[1] - shift).max(0.);
+        shift += (port[0] + start - at - shift).max(0.).min(room);
+    }
+    shift
 }
 
 /// Payload of [`PaintItem::PushTransform`], boxed out of the enum.
@@ -1315,6 +1320,8 @@ pub enum PaintItem {
         node: NodeId,
         viewport: Rect,
         content: [f32; 2],
+        /// Whether it scrolls to the left, and to the top: its offsets go below zero.
+        back: [bool; 2],
         /// Whether the thin scrollbars are drawn (`scrollbar-width: none` leaves them out).
         scrollbar: bool,
     },

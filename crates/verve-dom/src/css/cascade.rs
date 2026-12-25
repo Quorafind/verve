@@ -129,7 +129,8 @@ pub struct Computed {
     uses_viewport: bool,
     /// Whether any cascaded color used `light-dark()`.
     uses_color_scheme: bool,
-    /// Whether any cascaded element established a CSS size container (`container-type`).
+    /// Whether any cascaded element established a CSS size container (`container-type`), or is
+    /// an iframe with a document, whose viewport it is.
     has_containers: bool,
     /// Post-layout content-box sizes `[w, h]` measured for size containers (shared copy-on-write).
     measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
@@ -138,9 +139,20 @@ pub struct Computed {
 }
 
 impl Computed {
-    /// Whether any element in this cascade established a CSS size container (`container-type`).
+    /// Whether any element in this cascade is one the layout has to say the size of: a CSS size
+    /// container (`container-type`), or an iframe with a document.
     pub fn has_containers(&self) -> bool {
         self.has_containers
+    }
+
+    /// The viewport of the frame `id` is in the document of, as it was last laid out; `None` in
+    /// the window's own document.
+    pub(crate) fn frame_viewport(&self, dom: &Dom, id: NodeId) -> Option<[f32; 2]> {
+        if !self.has_containers {
+            return None;
+        }
+        let host = dom.iframe_host(dom.node_document(id))?;
+        self.measured_containers.get(&host).copied()
     }
 
     /// Updates layout-measured content-box sizes `[w, h]` for size containers and returns the
@@ -168,6 +180,7 @@ impl Computed {
         }
         changed
     }
+
     /// The value of `property` on `node`, after the cascade and `var()` — and the animation
     /// that drives it, if one does.
     pub fn get(&self, node: NodeId, property: &str) -> Option<&str> {
@@ -409,16 +422,10 @@ impl Computed {
                 memo,
                 Arc::clone(&self.measured_containers),
             );
+            pass.walk.root_style = self.styles.get(dom.html).cloned();
             for (root, mode) in roots {
                 if styler.has_container_queries || self.has_containers {
-                    seed_ancestor_containers(
-                        dom,
-                        root,
-                        &self.styles,
-                        styler.environment(),
-                        &self.measured_containers,
-                        &mut pass.walk.containers,
-                    );
+                    seed_ancestor_containers(&mut pass.walk, root, &self.styles);
                 }
                 let inherited = if dom.is_iframe_document_root(root) {
                     Arc::clone(&empty)
@@ -834,6 +841,11 @@ pub(crate) fn styles_along(
                 computed.root_metrics(dom)
             });
         let mut walk = Walk::new(dom, styler, root_metrics);
+        if let Some(computed) = cached {
+            walk.root_style = computed.styles.get(dom.html).cloned();
+            walk.measured_containers = Arc::clone(&computed.measured_containers);
+            seed_ancestor_containers(&mut walk, chain[start], &computed.styles);
+        }
         for &node in &chain[start..] {
             if dom.is_iframe_document_root(node) {
                 parent = Arc::new(Style::new());

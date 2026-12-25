@@ -4,7 +4,8 @@ use super::cascade::Style;
 use super::color_value;
 use super::grammar;
 use super::sheet::RegisteredProperty;
-use super::values::{is_inherited, substitute};
+use super::values::is_inherited;
+use super::variables::substitute;
 use crate::dom::Node;
 use crate::fxhash::FxHashMap;
 

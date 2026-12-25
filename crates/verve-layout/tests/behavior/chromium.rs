@@ -324,6 +324,23 @@ fn sticky_follows_scroll() {
 }
 
 #[test]
+fn a_sticky_box_with_no_room_for_both_insets_keeps_the_first() {
+    on_page(|| {
+        let mut page = lay_out(
+            r###"<style>html,body{margin:0;padding:0}</style>
+<div id="scroller" style="overflow:auto;scrollbar-width:none;width:200px;height:100px">
+  <div style="height:50px"></div>
+  <div id="stick" style="position:sticky;top:30px;bottom:30px;height:80px"></div>
+  <div style="height:600px"></div>
+</div>"###,
+            "",
+        );
+        page.scroll_to("scroller", 0., 100.);
+        page.expect_rects(&[("stick", [0., 30., 200., 80.])]);
+    });
+}
+
+#[test]
 fn display_contents_and_none() {
     on_page(|| {
         let page = lay_out(

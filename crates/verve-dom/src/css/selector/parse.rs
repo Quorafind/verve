@@ -683,29 +683,45 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        // Give back the space before `of`.
-        let text: String = text.split_whitespace().collect();
-        let text = text.to_ascii_lowercase();
-        match text.as_str() {
-            "odd" => return Ok((2, 1)),
-            "even" => return Ok((2, 0)),
-            _ => {}
-        }
-        let parse = |t: &str| -> Option<i32> {
-            match t {
-                "" | "+" => Some(1),
-                "-" => Some(-1),
-                t => t.parse().ok(),
-            }
-        };
-        let parsed = match text.split_once('n') {
-            Some((a, b)) => parse(a).zip(if b.is_empty() {
-                Some(0)
-            } else {
-                b.parse::<i32>().ok()
-            }),
-            None => text.parse::<i32>().ok().map(|b| (0, b)),
-        };
-        parsed.ok_or_else(|| self.error())
+        an_plus_b(&text).ok_or_else(|| self.error())
     }
+}
+
+/// `text` as the step and offset of an `An+B` (CSS Syntax 3 §6.2). White space may stand only
+/// around the sign between the two: `2 n` and `+ 2n` are none.
+fn an_plus_b(text: &str) -> Option<(i32, i32)> {
+    let text = text.trim().to_ascii_lowercase();
+    let integer = |text: &str| {
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let is_one = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        // One too large to keep is as far as an index can be from any element's.
+        let bound = if text.starts_with('-') {
+            -i32::MAX
+        } else {
+            i32::MAX
+        };
+        is_one.then(|| text.parse().unwrap_or(bound))
+    };
+    match text.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    let Some((step, offset)) = text.split_once('n') else {
+        return Some((0, integer(&text)?));
+    };
+    let step = match step {
+        "" | "+" => 1,
+        "-" => -1,
+        step => integer(step)?,
+    };
+    let offset = offset.trim_start();
+    if offset.is_empty() {
+        return Some((step, 0));
+    }
+    let digits = offset.strip_prefix(['+', '-'])?.trim_start();
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
+    Some((step, integer(&format!("{}{digits}", &offset[..1]))?))
 }

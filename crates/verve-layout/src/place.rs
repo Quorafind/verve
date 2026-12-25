@@ -563,13 +563,12 @@ pub(crate) fn place(
         let mut shift = [0.; 2];
         let mut has_dyn_spec = false;
         if node.props.position == Position::Sticky {
-            shift = sticky_shift(tree, laid, &placed, &screen, index, natural);
+            let held = sticky_item(tree, laid, &placed, &screen, index, natural);
+            shift = held.as_ref().map_or([0.; 2], |held| held.shift([0.; 2]));
             at = [at[0] + shift[0], at[1] + shift[1]];
-            let my_dyn_spec = if !parent_in_dyn && !parent_non_trans && !subtree_has_mask[index] {
-                try_dynamic_sticky(tree, laid, &placed, &screen, index, natural)
-            } else {
-                None
-            };
+            let my_dyn_spec = held
+                .filter(|_| !parent_in_dyn && !parent_non_trans && !subtree_has_mask[index])
+                .and_then(|held| try_dynamic_sticky(tree, &placed, index, &held));
             if shift != [0.; 2] {
                 placed.sticky.insert(index as u32, shift);
             }
@@ -644,6 +643,16 @@ pub(crate) fn place(
     placed
 }
 
+/// On which axes a scroll container's offsets are below zero. The page itself is laid out from
+/// the left whatever its direction.
+pub(crate) fn scrolls_back_at(tree: &BoxTree, index: usize) -> [bool; 2] {
+    if Some(index) == tree.html {
+        [false; 2]
+    } else {
+        crate::layout::scrolls_back(tree, index)
+    }
+}
+
 /// Clamps a wanted scroll offset `[x, y]` for box `index` to its valid scrollable range.
 pub(crate) fn clamp_scroll_offset(
     tree: &BoxTree,
@@ -668,11 +677,14 @@ pub(crate) fn clamp_scroll_offset(
             node.props.overflow[1].is_scroll_container(),
         ]
     };
+    let back = scrolls_back_at(tree, index);
     let clamp = |axis: usize| {
-        if axes_scroll[axis] {
-            wants[axis].clamp(0., most[axis])
-        } else {
+        if !axes_scroll[axis] {
             0.
+        } else if back[axis] {
+            wants[axis].clamp(-most[axis], 0.)
+        } else {
+            wants[axis].clamp(0., most[axis])
         }
     };
     ([clamp(0), clamp(1)], most, size)
@@ -731,75 +743,11 @@ fn frames_within(tree: &BoxTree, placed: &Placed, inside: &[[f32; 2]], index: us
     }
 }
 
-/// How far a sticky box is pushed from where its place in the flow puts it: far enough to stay
-/// `top`/`bottom`/`left`/`right` inside the scrollport of the nearest scroll container, and no
-/// further than the edges of its parent.
-fn sticky_shift(
-    tree: &BoxTree,
-    laid: &Laid,
-    placed: &Placed,
-    screen: &[[f32; 2]],
-    index: usize,
-    natural: [f32; 2],
-) -> [f32; 2] {
-    let node = &tree.boxes[index];
-    let sticky = node.props.sticky();
-    let port = scrollport(tree, laid, screen, node.parent());
-    let resolve = |dim: Option<crate::value::Dim>, basis: f32| match dim? {
-        crate::value::Dim::Px(px) => Some(px),
-        crate::value::Dim::Percent(share) => Some(share * basis),
-        crate::value::Dim::Auto => None,
-    };
-    let [top, right, bottom, left] = [
-        resolve(sticky[0], port.height),
-        resolve(sticky[1], port.width),
-        resolve(sticky[2], port.height),
-        resolve(sticky[3], port.width),
-    ];
-    let Some(parent) = node.parent() else {
-        return [0.; 2];
-    };
-    let [bt, br, bb, bl] = laid.border[parent];
-    let [pt, pr, pb, pl] = laid.padding[parent];
-    let outer = laid.size[parent];
-    let scrolled = if Some(parent) == tree.html {
-        [0.; 2]
-    } else {
-        placed.offset_of(parent)
-    };
-    let start = [
-        screen[parent][0] + bl + pl - scrolled[0],
-        screen[parent][1] + bt + pt - scrolled[1],
-    ];
-    // What the parent holds: all of its scrollable content when it scrolls, else its content box.
-    let span = if placed.scrolls(tree, parent) && Some(parent) != tree.html {
-        let parent_content = placed.content_of(parent);
-        [parent_content[0] - pl - pr, parent_content[1] - pt - pb]
-    } else {
-        [outer[0] - bl - br - pl - pr, outer[1] - bt - bb - pt - pb]
-    };
-    let size = laid.size[index];
-    [
-        stick(
-            natural[0],
-            size[0],
-            [left, right],
-            [port.x, port.x + port.width],
-            [start[0], start[0] + span[0].max(0.)],
-        ),
-        stick(
-            natural[1],
-            size[1],
-            [top, bottom],
-            [port.y, port.y + port.height],
-            [start[1], start[1] + span[1].max(0.)],
-        ),
-    ]
-}
-
-/// Builds a replay-evaluated [`StickyItem`] when `index` sticks solely against the root page
-/// scroll frame (`tree.html`) with no intervening scroll containers or nested sticky ancestors.
-fn try_dynamic_sticky(
+/// What holds a sticky box: it is pushed from where its place in the flow puts it far enough to
+/// stay `top`/`bottom`/`left`/`right` inside the scrollport of the nearest scroll container, and
+/// no further than its margins are inside its parent (CSS Positioned Layout 3 §3.5). `None` for
+/// a box without a parent.
+fn sticky_item(
     tree: &BoxTree,
     laid: &Laid,
     placed: &Placed,
@@ -807,85 +755,117 @@ fn try_dynamic_sticky(
     index: usize,
     natural: [f32; 2],
 ) -> Option<StickyItem> {
-    let html = tree.html?;
-    if !placed.is_frame(html) {
-        return None;
-    }
-    let parent = tree.boxes[index].parent()?;
-    let mut cur = Some(parent);
-    let mut reached_html = false;
-    while let Some(anc) = cur {
-        if anc == html {
-            reached_html = true;
-            break;
-        }
-        if tree.boxes[anc].props.is_scroll_container()
-            || tree.boxes[anc].props.position == Position::Sticky
-        {
-            return None;
-        }
-        cur = tree.boxes[anc].parent();
-    }
-    if !reached_html {
-        return None;
-    }
-    let port = Rect::new(0., 0., tree.viewport.0, tree.viewport.1);
-    let sticky = tree.boxes[index].props.sticky();
+    let node = &tree.boxes[index];
+    let parent = node.parent()?;
+    let port = scrollport(tree, laid, screen, Some(parent));
+    let ends = [
+        [port.x, port.x + port.width],
+        [port.y, port.y + port.height],
+    ];
     let resolve = |dim: Option<crate::value::Dim>, basis: f32| match dim? {
         crate::value::Dim::Px(px) => Some(px),
         crate::value::Dim::Percent(share) => Some(share * basis),
         crate::value::Dim::Auto => None,
     };
-    let insets = [
-        resolve(sticky[0], port.height),
-        resolve(sticky[1], port.width),
-        resolve(sticky[2], port.height),
-        resolve(sticky[3], port.width),
-    ];
-    let [bt, br, bb, bl] = laid.border[parent];
-    let [pt, pr, pb, pl] = laid.padding[parent];
-    let outer = laid.size[parent];
-    let start = [screen[parent][0] + bl + pl, screen[parent][1] + bt + pt];
-    let span = [outer[0] - bl - br - pl - pr, outer[1] - bt - bb - pt - pb];
-    let size = laid.size[index];
-    let html_scroll = placed.offset_of(html);
-    let lim_x = [start[0], start[0] + span[0].max(0.)];
-    let lim_y = [start[1], start[1] + span[1].max(0.)];
-    Some(StickyItem {
-        scroller: tree.boxes[html].node,
-        natural: [natural[0] + html_scroll[0], natural[1] + html_scroll[1]],
-        size,
-        insets,
-        port: [port.x, port.y, port.x + port.width, port.y + port.height],
-        clamp: [
-            lim_x[0] - natural[0],
-            lim_x[1] - size[0] - natural[0],
-            lim_y[0] - natural[1],
-            lim_y[1] - size[1] - natural[1],
+    let sticky = node.props.sticky();
+    let mut insets = [
+        [
+            resolve(sticky[3], port.width),
+            resolve(sticky[1], port.width),
         ],
+        [
+            resolve(sticky[0], port.height),
+            resolve(sticky[2], port.height),
+        ],
+    ];
+    let [border_top, border_right, border_bottom, border_left] = laid.border[parent];
+    let [pad_top, pad_right, pad_bottom, pad_left] = laid.padding[parent];
+    let edge = [border_left + pad_left, border_top + pad_top];
+    let pads = [pad_left + pad_right, pad_top + pad_bottom];
+    let borders = [border_left + border_right, border_top + border_bottom];
+    let margin = (tree.taffy.layout(node.taffy)).map_or([[0.; 2]; 2], |layout| {
+        let margin = layout.margin;
+        [[margin.left, margin.right], [margin.top, margin.bottom]]
+    });
+    // What a parent that scrolls holds is all of its content, wherever it is scrolled to.
+    let scrolled = placed.scrolls(tree, parent) && Some(parent) != tree.html;
+    let back = scrolls_back_at(tree, parent);
+    let rtl = tree
+        .style_of(parent)
+        .is_some_and(|style| style.direction == taffy::Direction::Rtl);
+    let size = laid.size[index];
+    let mut limits = [[0.; 2]; 2];
+    for axis in 0..2 {
+        keep_start_inset(
+            &mut insets[axis],
+            ends[axis][1] - ends[axis][0] - size[axis],
+            axis == 0 && rtl,
+        );
+        let mut start = screen[parent][axis] + edge[axis];
+        let mut span = laid.size[parent][axis] - borders[axis] - pads[axis];
+        if scrolled {
+            let content = placed.content_of(parent)[axis];
+            start -= placed.offset_of(parent)[axis];
+            if back[axis] {
+                start -= content - pads[axis] - span;
+            }
+            span = content - pads[axis];
+        }
+        limits[axis] = [
+            start + margin[axis][0] - natural[axis],
+            start + span.max(0.) - margin[axis][1] - size[axis] - natural[axis],
+        ];
+    }
+    Some(StickyItem {
+        scroller: node.node,
+        natural,
+        size,
+        insets: [insets[1][0], insets[0][1], insets[1][1], insets[0][0]],
+        port: [ends[0][0], ends[1][0], ends[0][1], ends[1][1]],
+        clamp: [limits[0][0], limits[0][1], limits[1][0], limits[1][1]],
     })
 }
 
-/// One axis of [`sticky_shift`]: the box at `at` of length `len`, with the insets from the start
-/// and end of the scrollport, kept inside the parent's `limits`.
-fn stick(at: f32, len: f32, insets: [Option<f32>; 2], port: [f32; 2], limits: [f32; 2]) -> f32 {
-    let mut shift = 0.;
-    if let Some(start) = insets[0]
-        && at < port[0] + start
-    {
-        shift = port[0] + start - at;
+/// Of the two insets of an axis whose scrollport has `room` left beside the box, the end one gives
+/// way when both do not fit; `end_is_first` when the axis starts at the right.
+fn keep_start_inset(insets: &mut [Option<f32>; 2], room: f32, end_is_first: bool) {
+    if let [Some(first), Some(second)] = insets {
+        if end_is_first {
+            *first = first.min(room - *second);
+        } else {
+            *second = second.min(room - *first);
+        }
     }
-    if let Some(end) = insets[1]
-        && at + shift > port[1] - end - len
-    {
-        shift = port[1] - end - len - at;
+}
+
+/// The [`StickyItem`] `held` evaluated as the page is replayed, when box `index` sticks solely
+/// against the root page scroll frame (`tree.html`) with no intervening scroll containers or
+/// nested sticky ancestors.
+fn try_dynamic_sticky(
+    tree: &BoxTree,
+    placed: &Placed,
+    index: usize,
+    held: &StickyItem,
+) -> Option<StickyItem> {
+    let html = tree.html?;
+    if !placed.is_frame(html) {
+        return None;
     }
-    let (low, high) = (limits[0] - at, limits[1] - len - at);
-    if high >= low {
-        shift.clamp(low, high)
-    } else {
-        shift
+    let mut cur = tree.boxes[index].parent()?;
+    while cur != html {
+        if tree.boxes[cur].props.is_scroll_container()
+            || tree.boxes[cur].props.position == Position::Sticky
+        {
+            return None;
+        }
+        cur = tree.boxes[cur].parent()?;
     }
+    let scrolled = placed.offset_of(html);
+    Some(StickyItem {
+        scroller: tree.boxes[html].node,
+        natural: [held.natural[0] + scrolled[0], held.natural[1] + scrolled[1]],
+        ..held.clone()
+    })
 }
 
 /// The part of the screen a scroll container shows its content in: the padding box of the

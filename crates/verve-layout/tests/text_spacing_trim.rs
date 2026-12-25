@@ -101,6 +101,10 @@ fn text_spacing_trim_modes_pairs_spans_and_line_edges() {
             <div id="squeeze-normal" class="box" style="text-spacing-trim: normal">漢字漢。</div>
             <div id="squeeze-space-all" class="box" style="text-spacing-trim: space-all">漢字漢。</div>
             <div id="wrap-normal" style="width: 60px; text-spacing-trim: normal">漢字漢「漢</div>
+            <div id="wrap-space-first" style="width: 60px; text-spacing-trim: space-first">漢字漢「漢</div>
+            <div id="narrow-close" class="fit">漢）)漢</div>
+            <div id="narrow-open" class="fit">漢(（漢</div>
+            <div id="narrow-apart" class="fit">漢）(漢)（漢</div>
             <div id="br-normal" style="width: 200px; text-spacing-trim: normal">漢<br>「漢</div>
             <div id="br-trim-start" style="width: 200px; text-spacing-trim: trim-start">漢<br>「漢</div>
             <div id="co-pair" class="fit" style="text-spacing-trim: normal">」「</div>
@@ -129,6 +133,10 @@ fn text_spacing_trim_modes_pairs_spans_and_line_edges() {
             ("shorthand-none", 80.),
             ("span-zero", 70.),
             ("span-pad", 84.),
+            // A narrow bracket is not trimmed, and trims the fullwidth one that turns to it.
+            ("narrow-close", 60.),
+            ("narrow-open", 60.),
+            ("narrow-apart", 120.),
         ] {
             let got = laid.rect(id)[2];
             assert!(
@@ -167,7 +175,8 @@ fn text_spacing_trim_modes_pairs_spans_and_line_edges() {
             "missing trimmed glyph run for #trim-start"
         );
 
-        // Soft-wrap continuation trims `「` under `normal`; `<br>` stays fullwidth under `normal` and trims under `trim-start`.
+        // A line a soft wrap starts trims `「` under `space-first` and not under `normal`, as in
+        // Chromium 142 (`ShouldTrimStartOfWrappedLine`); one after a `<br>` only under `trim-start`.
         let second_line_x = |id: &str| -> f32 {
             let children = laid.snapshot.dom.children(laid.node(id));
             let mut xs: Vec<(f32, f32)> = laid
@@ -188,7 +197,8 @@ fn text_spacing_trim_modes_pairs_spans_and_line_edges() {
             xs.sort_by(|a, b| a.0.total_cmp(&b.0));
             xs.last().expect("second line").1
         };
-        assert!((second_line_x("wrap-normal") + 10.).abs() < 0.1);
+        assert!(second_line_x("wrap-normal").abs() < 0.1);
+        assert!((second_line_x("wrap-space-first") + 10.).abs() < 0.1);
         assert!(second_line_x("br-normal").abs() < 0.1);
         assert!((second_line_x("br-trim-start") + 10.).abs() < 0.1);
 
@@ -223,5 +233,39 @@ fn text_spacing_trim_modes_pairs_spans_and_line_edges() {
                 && (v1[0].y - (v0[0].y + 20.)).abs() < 0.5,
             "vertical-rl range_rects must expose trimmed vertical advances: v0={v0:?}, v1={v1:?}"
         );
+    });
+}
+
+#[test]
+fn a_font_asked_for_its_half_width_forms_gives_those_it_has() {
+    on_page(|| {
+        let html = format!(
+            r#"{RESET}<style>
+                body {{ font-size: 20px; line-height: 20px; }}
+                .fit {{ display: inline-block; }}
+            </style>
+            <div id="halt" class="fit" style="font-feature-settings: 'halt'">漢「漢。</div>
+            <div id="off" class="fit" style="font-feature-settings: 'halt' 0">漢「漢。</div>
+            <div id="other-axis" class="fit" style="font-feature-settings: 'vhal'">漢「漢。</div>
+            <div id="palt" class="fit" style="font-feature-settings: 'palt'">。「</div>
+            <div id="proportional" class="fit"
+                 style="font-variant-east-asian: proportional-width">。「</div>
+            <div id="wrap" style="width: 60px; font-feature-settings: 'halt' 1">「漢「漢</div>"#
+        );
+        let laid = common::lay_out_with(&html, "", std::sync::Arc::new(FullwidthCjkMeasurer));
+        // The mock font has such a form of `「` alone. The features that set the widths of the
+        // glyphs leave no pair to trim.
+        for (id, want) in [
+            ("halt", 70.),
+            ("off", 80.),
+            ("other-axis", 80.),
+            ("palt", 40.),
+            ("proportional", 40.),
+        ] {
+            let got = laid.rect(id)[2];
+            assert!((got - want).abs() < 0.5, "{id}: expected {want}, got {got}");
+        }
+        // Two brackets of 10 and two ideographs of 20 are one line of 60.
+        assert_eq!(laid.rect("wrap")[3], 20.);
     });
 }

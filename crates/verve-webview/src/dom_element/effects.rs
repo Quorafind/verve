@@ -190,14 +190,7 @@ impl DomElement {
         if !self.shows(bounds, clip, ctx.origin, window) {
             return;
         }
-        let margin = screenshot::filter_margin(filters);
-        let sample = Rect::new(
-            bounds.x - margin,
-            bounds.y - margin,
-            bounds.width + 2. * margin,
-            bounds.height + 2. * margin,
-        );
-        let under = effects_bake::backdrop_slice(prior, sample);
+        let under = effects_bake::backdrop_slice(prior, bounds);
         let scale = window.scale_factor();
         let baked = self.state.borrow_mut().pictures.backdrop_filtered(
             ctx.list,

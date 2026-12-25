@@ -8,6 +8,7 @@ use super::animate::Keyframes;
 use super::apply::says_revert;
 use super::bloom::{Bloom, bit_positions};
 use super::cascade::Origin;
+use super::font_units::{FontTable, SharedFontTable};
 use super::layer::LayerOrder;
 use super::logical::{WritingMode, maybe_logical, physical};
 use super::media::Environment;
@@ -175,6 +176,8 @@ pub struct Styler {
     has_cousin_buckets: bool,
     scope: ScopeIndex,
     env: Environment,
+    /// What the fonts of the elements measure.
+    fonts: SharedFontTable,
     /// If every author rule belongs to a single tree, that tree's root: allows skipping per-rule
     /// tree checks in the common non-shadow-DOM case.
     single_tree: Option<NodeId>,
@@ -195,6 +198,8 @@ pub struct Styler {
     features: Features,
     /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
     keyframes: FxHashMap<String, Arc<Keyframes>>,
+    /// Whether any of them has a length in a unit of the viewport.
+    viewport_keyframes: bool,
     /// Every valid `@property` definition across active sheets, keyed by custom property name.
     pub(super) properties: FxHashMap<String, RegisteredProperty>,
     /// Whether any active rule is enclosed in a `@container` query.
@@ -413,6 +418,7 @@ impl Styler {
     pub fn new(sheets: &[(Origin, &Sheet, NodeId)], env: &Environment) -> Self {
         let mut out = Styler {
             env: env.clone(),
+            fonts: SharedFontTable::default(),
             ..Styler::default()
         };
         let order = LayerOrder::new(
@@ -425,6 +431,7 @@ impl Styler {
         for (_, sheet, _) in sheets {
             out.keyframes
                 .extend(sheet.keyframes.iter().map(|(n, k)| (n.clone(), k.clone())));
+            out.viewport_keyframes |= sheet.keyframes.iter().any(|(_, k)| k.uses_viewport());
             for prop in &sheet.properties {
                 out.properties.insert(prop.name.clone(), prop.clone());
             }
@@ -610,6 +617,24 @@ impl Styler {
 
     pub fn environment(&self) -> &Environment {
         &self.env
+    }
+
+    pub(super) fn fonts(&self) -> &FontTable {
+        &self.fonts
+    }
+
+    pub(super) fn shared_fonts(&self) -> SharedFontTable {
+        SharedFontTable::clone(&self.fonts)
+    }
+
+    /// Whether what an `@keyframes` rule comes to depends on the size of the window.
+    pub(crate) fn viewport_keyframes(&self) -> bool {
+        self.viewport_keyframes
+    }
+
+    /// Measures the fonts of the elements with `fonts` from here on.
+    pub(crate) fn set_fonts(&mut self, fonts: SharedFontTable) {
+        self.fonts = fonts;
     }
 
     /// Updates the stored environment in place when no `@media` query flipped.

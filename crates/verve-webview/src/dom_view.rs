@@ -366,14 +366,16 @@ impl DomView {
             stats: FrameStats::from_env(),
             ..DomState::default()
         };
-        Self {
+        let mut view = Self {
             state: Rc::new(RefCell::new(state)),
-            background,
+            background: None,
             regions: Vec::new(),
             drawn: None,
             highlight: None,
             picker: None,
-        }
+        };
+        view.set_background(background);
+        view
     }
 
     /// Returns a read-only handle into the current display list and predicted scroll offsets.
@@ -566,6 +568,8 @@ impl DomView {
     /// The color under the page, `None` for none.
     pub fn set_background(&mut self, background: Option<Rgba>) {
         self.background = background;
+        self.state.borrow_mut().pictures.backing =
+            background.map_or([0.; 4], |color| [color.r, color.g, color.b, color.a]);
     }
 
     /// The parts of the window that drag it: they come from the display list's hitboxes.

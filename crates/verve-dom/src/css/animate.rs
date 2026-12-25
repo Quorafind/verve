@@ -23,16 +23,15 @@ pub(crate) use events::{Event, EventKind, Outcome};
 pub(crate) use keyframes::Keyframes;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 
-use super::calc::length;
 use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
 use super::interpolate::{
     Composite, can_interpolate_property_ex, interpolate_property_ex, is_not_animatable,
 };
+use super::post::{Surroundings, font_size_of};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::shorthand::expansion as shorthand_expansion;
 use super::styler::Styler;
-use super::values::ROOT_FONT_SIZE;
 use crate::dom::{Dom, NodeId};
 
 pub(crate) type RestartInputs<'a> = (
@@ -531,6 +530,11 @@ impl AnimationStore {
         self.running.is_empty()
     }
 
+    /// The nodes something runs on, one of them as many times as there are things running on it.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.running.iter().map(|r| r.node)
+    }
+
     /// How many nodes restyles have looked at: only the ones they restyled.
     #[cfg(test)]
     pub(crate) fn examined(&self) -> usize {
@@ -607,10 +611,10 @@ impl AnimationStore {
         raw: Arc<Keyframes>,
         base: Arc<Style>,
         parent: Option<&Style>,
-        root_font: f32,
+        surroundings: &Surroundings,
         timing: Timing,
     ) -> u32 {
-        let keyframes = raw.in_context(&base, parent, root_font);
+        let keyframes = raw.in_context(&base, parent, surroundings);
         self.push(node, None, Drives::Script { raw, keyframes }, timing, base)
     }
 
@@ -975,11 +979,9 @@ impl AnimationStore {
         } else {
             nodes
         };
-        let root_font = after
-            .cascaded_ref(dom.html)
-            .and_then(|s| s.get("font-size"))
-            .and_then(|v| length(v, ROOT_FONT_SIZE))
-            .unwrap_or(ROOT_FONT_SIZE);
+        let root = after.cascaded_ref(dom.html);
+        let root_font = font_size_of(root.map(Arc::as_ref));
+        let root = root.cloned().unwrap_or_default();
         for &node in ordered {
             self.examined += 1;
             let Some(base) = after.cascaded_ref(node) else {
@@ -1003,12 +1005,14 @@ impl AnimationStore {
                     .is_some_and(|n| n.trim() != "none")
             {
                 let parent_style = parent(node);
+                let viewport = after.frame_viewport(dom, node);
+                let surroundings = Surroundings::new(styler, Arc::clone(&root), viewport);
                 self.restart_animations(
                     styler,
                     (node, None),
                     base,
                     parent_style.as_deref(),
-                    root_font,
+                    &surroundings,
                 );
                 if has_any_running {
                     for r in &mut self.running {
@@ -1017,7 +1021,8 @@ impl AnimationStore {
                             && let Drives::Script { raw, keyframes } = &mut r.drives
                         {
                             r.base = base.clone();
-                            *keyframes = raw.in_context(base, parent_style.as_deref(), root_font);
+                            *keyframes =
+                                raw.in_context(base, parent_style.as_deref(), &surroundings);
                         }
                     }
                 }
@@ -1068,7 +1073,9 @@ impl AnimationStore {
         };
         let prev = before_pseudo.get(&(node, part)).map(|b| &*b.style);
         self.restart_transitions(dom, styler, target, &pbase, prev, before, after, root_font);
-        self.restart_animations(styler, target, &pbase, Some(host_base), root_font);
+        let root = after.cascaded_ref(dom.html).cloned().unwrap_or_default();
+        let surroundings = Surroundings::new(styler, root, after.frame_viewport(dom, node));
+        self.restart_animations(styler, target, &pbase, Some(host_base), &surroundings);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1305,7 +1312,7 @@ impl AnimationStore {
         target: (NodeId, Option<PseudoElement>),
         base: &Arc<Style>,
         parent: Option<&Style>,
-        root_font: f32,
+        surroundings: &Surroundings,
     ) {
         let has_running = self
             .running
@@ -1341,19 +1348,29 @@ impl AnimationStore {
             timeline,
         } in wanted
         {
-            let running = self.running.iter().find(|r| {
+            let running = self.running.iter_mut().find(|r| {
                 (r.node, r.pseudo) == target
                     && matches!(&r.drives, Drives::Animation { name: n, .. } if *n == name)
+            });
+            let rule = styler.keyframes(&name);
+            // The values it moves between are of the element as it is now, in the window as it is.
+            let running = running.map(|r| {
+                if let Drives::Animation { keyframes, .. } = &mut r.drives
+                    && let Some(rule) = &rule
+                {
+                    *keyframes = rule.in_context(base, parent, surroundings);
+                }
+                &*r
             });
             match running.map(|r| (r.id, r.state)) {
                 Some((id, PlayState::Running)) if paused => self.pause(id),
                 Some((id, PlayState::Paused)) if !paused => self.play(id),
                 Some(_) => {}
                 None => {
-                    let Some(keyframes) = styler.keyframes(&name) else {
+                    let Some(rule) = rule else {
                         continue;
                     };
-                    let keyframes = keyframes.in_context(base, parent, root_font);
+                    let keyframes = rule.in_context(base, parent, surroundings);
                     if timeline.is_some() {
                         if timing.duration <= 0. {
                             timing.duration = 1000.;

@@ -228,12 +228,12 @@ fn fallback_math_type(name: &str, text: &str) -> MathType {
     MathType::Invalid
 }
 
-/// The type of `calc-mix( [ <value> <percentage [0,100]>? ]# )`: two values or more, all of
+/// The type of `calc-mix( [ <value> <percentage [0,100]>? ]# )`: values that are all of
 /// one type (a length and a percentage come to a length-percentage).
 fn calc_mix_type(text: &str) -> Option<MathType> {
     let inner = text.get(text.find('(')? + 1..)?.strip_suffix(')')?;
     let items = super::syntax::split_outside(inner, ',');
-    if items.len() < 2 {
+    if items.is_empty() || inner.trim_end().ends_with(',') {
         return None;
     }
     let mut kind = MathType::Unknown;
@@ -663,6 +663,11 @@ fn unordered(
             used[index] = false;
         }
     }
+}
+
+/// The properties that have a grammar.
+pub(super) fn property_names() -> impl Iterator<Item = &'static str> {
+    PROPERTIES.iter().map(|(name, _)| *name)
 }
 
 /// Whether `value` is one `property` takes: `Some(true)` or `Some(false)`, and `None` when the

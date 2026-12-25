@@ -252,6 +252,7 @@ fn a_frame_moves_what_is_in_it_and_opacity_fades_it() {
             node: 9,
             viewport: Rect::new(0., 0., 200., 100.),
             content: [200., 400.],
+            back: [false; 2],
             scrollbar: true,
         },
     ];
@@ -307,6 +308,7 @@ fn text_in_a_frame_moves_with_it_and_fades_with_its_group() {
             node: 9,
             viewport: Rect::new(0., 0., 200., 100.),
             content: [200., 400.],
+            back: [false; 2],
             scrollbar: false,
         },
     ];

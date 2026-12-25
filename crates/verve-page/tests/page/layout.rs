@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use verve::Runtime;
 use verve_dom::{Document, Options};
-use verve_layout::HeadlessMeasurer;
+use verve_layout::{FontKey, FontMetrics, FontRequest, HeadlessMeasurer, ShapedRun, TextMeasurer};
 use verve_page::PageLayout;
 
 fn on_page(run: impl FnOnce() + Send + 'static) {
@@ -16,6 +16,10 @@ fn on_page(run: impl FnOnce() + Send + 'static) {
 }
 
 fn setup(html: &str) -> (Runtime, Document, PageLayout) {
+    setup_with(Arc::new(HeadlessMeasurer), html)
+}
+
+fn setup_with(measurer: Arc<dyn TextMeasurer>, html: &str) -> (Runtime, Document, PageLayout) {
     let mut runtime = Runtime::new();
     let document = verve_dom::install(
         &mut runtime,
@@ -25,7 +29,7 @@ fn setup(html: &str) -> (Runtime, Document, PageLayout) {
         },
     )
     .expect("installs dom");
-    let layout = PageLayout::install(&document, Arc::new(HeadlessMeasurer));
+    let layout = PageLayout::install(&document, measurer);
     document.load_html(&mut runtime, "http://page.test/", html);
     (runtime, document, layout)
 }
@@ -192,5 +196,205 @@ fn range_rects_hit_test_and_font_policy_work_through_page_layout() {
             range_width > 0.0,
             "range width should be positive: {range_width}"
         );
+    });
+}
+
+#[test]
+fn a_box_made_to_scroll_and_back_is_as_far_to_scroll_as_a_new_one() {
+    on_page(|| {
+        let (mut runtime, _document, _layout) = setup(
+            r#"<!doctype html>
+            <style>
+              body { margin: 0; }
+              .box { width: 0; height: 0; padding: 2px; }
+            </style>
+            <div id="kept" class="box"><div style="height: 2000px"></div></div>
+            <div id="fresh"></div>"#,
+        );
+        // What the kept box says is held against a copy made in that state: what it was before
+        // must not be seen.
+        let wrong = eval_text(
+            &mut runtime,
+            r#"(() => {
+                const kept = document.getElementById('kept');
+                const size = box => box.scrollWidth + 'x' + box.scrollHeight;
+                const wrong = [];
+                for (const display of ['flex', 'block', 'flow-root', 'inline-block', 'grid']) {
+                    for (const overflow of ['visible', 'hidden', 'clip', 'auto', 'visible']) {
+                        kept.style.display = display;
+                        kept.style.overflow = overflow;
+                        const got = size(kept);
+                        const copy = kept.cloneNode(true);
+                        copy.id = '';
+                        kept.after(copy);
+                        const want = size(copy);
+                        copy.remove();
+                        if (got !== want) {
+                            wrong.push(`${display} ${overflow}: ${got}, new ${want}`);
+                        }
+                    }
+                }
+                return wrong.join('\n');
+            })()"#,
+        );
+        assert_eq!(wrong, "");
+    });
+}
+
+#[test]
+fn the_units_of_a_frame_are_of_its_own_viewport() {
+    on_page(|| {
+        let (mut runtime, _document, _layout) = setup(
+            r#"<!doctype html>
+            <style>body { margin: 0 } iframe { width: 200px; height: 100px; border: 0 }</style>
+            <div id="outer" style="width: 50vw"></div>
+            <iframe id="frame"></iframe>"#,
+        );
+        let got = eval_text(
+            &mut runtime,
+            r#"(() => {
+                const frame = document.getElementById('frame');
+                const doc = frame.contentDocument;
+                doc.body.innerHTML = '<div style="width: 50vw; height: 100vmax"></div>'
+                    + '<div style="width: min(25vw, 90%)"></div>';
+                const [own, least] = doc.querySelectorAll('div');
+                const said = () => {
+                    const style = frame.contentWindow.getComputedStyle(own);
+                    const width = least.getBoundingClientRect().width;
+                    return [style.width, style.height, width].join(' ');
+                };
+                const before = said();
+                frame.style.width = '300px';
+                const after = said();
+                const outer = getComputedStyle(document.getElementById('outer')).width;
+                return [before, after, outer].join('; ');
+            })()"#,
+        );
+        assert_eq!(got, "100px 200px 50; 150px 300px 75; 200px");
+    });
+}
+
+/// Every character three tenths of an em wide, and a capital as high as the ascent.
+struct NarrowMeasurer;
+
+impl TextMeasurer for NarrowMeasurer {
+    fn for_page(self: Arc<Self>) -> Arc<dyn TextMeasurer> {
+        self
+    }
+
+    fn resolve(&self, families: &[String], request: FontRequest) -> FontKey {
+        HeadlessMeasurer.resolve(families, request)
+    }
+
+    fn metrics(&self, font: FontKey, size: f32) -> FontMetrics {
+        FontMetrics {
+            x_height: size * 0.4,
+            cap_height: 0.,
+            ..HeadlessMeasurer.metrics(font, size)
+        }
+    }
+
+    fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun> {
+        let run = HeadlessMeasurer.shape(text, font, size);
+        Arc::new(ShapedRun {
+            width: run.width * 0.6,
+            ..(*run).clone()
+        })
+    }
+}
+
+#[test]
+fn the_units_of_a_font_are_what_the_measurer_says_of_it() {
+    on_page(|| {
+        let (mut runtime, _document, _layout) = setup_with(
+            Arc::new(NarrowMeasurer),
+            r#"<!doctype html>
+            <style>
+              html { font-size: 20px } body { margin: 0; font-size: 10px }
+              #plain { width: 10ch; height: 10ex }
+              #root { width: 10rch; height: 1cap }
+              #least { width: min(20ch, 90%); height: calc(1ch + 1px) }
+              #size { font-size: 5ch; width: 1em }
+            </style>
+            <div id="plain"></div><div id="root"></div><div id="least"></div>
+            <div id="size"></div>"#,
+        );
+        let got = eval_text(
+            &mut runtime,
+            r#"['plain', 'root', 'least', 'size'].map(id => {
+                const box = document.getElementById(id).getBoundingClientRect();
+                return [box.width, box.height].map(Math.round).join('x');
+            }).join(' ')"#,
+        );
+        assert_eq!(got, "30x40 60x8 60x4 15x0");
+        // A font size that an animation moves takes the lengths in the font's units with it.
+        let moved = eval_text(
+            &mut runtime,
+            r#"(() => {
+                const box = document.getElementById('plain');
+                box.animate({ fontSize: ['20px', '20px'] }, { duration: 1000, fill: 'both' });
+                const style = getComputedStyle(box);
+                return style.width + ' ' + style.height;
+            })()"#,
+        );
+        assert_eq!(moved, "60px 80px");
+    });
+}
+
+#[test]
+fn a_box_scrolls_to_what_is_before_its_start_when_its_items_run_the_other_way() {
+    on_page(|| {
+        let (mut runtime, _document, _layout) = setup(
+            r#"<!doctype html>
+            <style>
+              body { margin: 0 }
+              .port { width: 100px; height: 50px; overflow: auto; scrollbar-width: none }
+              .port > div { flex: none; width: 80px; height: 20px }
+              #padded { padding: 10px }
+              #padded > div { width: 200px; height: 200px }
+            </style>
+            <div class="port" id="reversed" style="display: flex; flex-direction: row-reverse">
+              <div></div><div></div><div></div>
+            </div>
+            <div class="port" id="padded"><div></div></div>"#,
+        );
+        let got = eval_text(
+            &mut runtime,
+            r#"(() => {
+                const reversed = document.getElementById('reversed');
+                const padded = document.getElementById('padded');
+                const ends = [-1000, NaN, -30, 1000].map(left => {
+                    reversed.scrollLeft = left;
+                    return reversed.scrollLeft;
+                });
+                return [reversed.scrollWidth, ...ends, padded.scrollWidth, padded.scrollHeight]
+                    .join(' ');
+            })()"#,
+        );
+        assert_eq!(got, "240 -140 0 -30 0 220 220");
+    });
+}
+
+/// CSS Grid 1 §7.2.1: the resolved value lists every track the grid has, the implicit ones too.
+#[test]
+fn the_tracks_of_a_grid_include_those_its_items_made() {
+    on_page(|| {
+        let (mut runtime, _document, _layout) = setup(
+            r#"<!doctype html>
+            <style>
+              #grid { display: grid; width: 100px; grid-template-columns: 40px;
+                      grid-template-rows: 20px; grid-auto-rows: 30px; grid-auto-columns: 15px }
+              #far { grid-area: 3 / 2 }
+            </style>
+            <div id="grid"><div></div><div id="far"></div></div>"#,
+        );
+        let got = eval_text(
+            &mut runtime,
+            r#"(() => {
+                const style = getComputedStyle(document.getElementById('grid'));
+                return style.gridTemplateRows + ' / ' + style.gridTemplateColumns;
+            })()"#,
+        );
+        assert_eq!(got, "20px 30px 30px / 40px 15px");
     });
 }

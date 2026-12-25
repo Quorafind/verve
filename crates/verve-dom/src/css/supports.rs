@@ -16,6 +16,12 @@ pub(crate) fn evaluate(condition: &str) -> bool {
     parser.done() && result
 }
 
+/// What the `supports()` of an `@import` or an `if()` holds: a condition, or a declaration
+/// without the parentheses it has in one.
+pub(crate) fn evaluate_bare(condition: &str) -> bool {
+    evaluate(condition) || evaluate(&format!("({condition})"))
+}
+
 /// Evaluates whether a single `(property: value)` declaration is supported by this engine.
 pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
     let prop = property.trim();
@@ -29,6 +35,9 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
         val = val[..at].trim();
     }
     if !balanced_delimiters(val) {
+        return false;
+    }
+    if !super::variables::substitutions_parse(val) {
         return false;
     }
     if prop.starts_with("--") {
@@ -51,6 +60,51 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
         return true;
     }
     value_supported(canonical, &lower_val)
+}
+
+/// The formats of font file that load (`font-format()`, CSS Conditional 5 §2.1).
+const FONT_FORMATS: &[&str] = &["collection", "opentype", "truetype", "woff", "woff2"];
+
+/// What of a font file text is drawn with on every platform (`font-tech()`).
+const FONT_TECHS: &[&str] = &["color-colrv0", "features-opentype", "variations"];
+
+/// The at-rules a sheet's rules are read from (`at-rule()`).
+const AT_RULES: &[&str] = &[
+    "container",
+    "counter-style",
+    "font-face",
+    "font-feature-values",
+    "import",
+    "keyframes",
+    "layer",
+    "media",
+    "namespace",
+    "page",
+    "property",
+    "scope",
+    "starting-style",
+    "supports",
+];
+
+/// Every longhand there is a computed value of, in the order `getComputedStyle` lists them
+/// (CSSOM §7.2): the same ones whatever sets them.
+pub(crate) fn longhands() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names: Vec<&'static str> = super::grammar::property_names()
+            .chain(KNOWN_PROPERTIES.iter().copied())
+            .filter(|name| {
+                *name != "all"
+                    && *name == canonical_property(name)
+                    && expansion(name).is_none()
+                    && !maybe_logical(name)
+                    && !crate::cssom::shorthand::is_cssom_shorthand(name)
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    })
 }
 
 const KNOWN_PROPERTIES: &[&str] = &[
@@ -498,12 +552,17 @@ impl<'a> Parser<'a> {
         }
         self.at += open;
         let inner = self.take_parens()?;
-        if fn_name.eq_ignore_ascii_case("selector") {
-            let sel = inner.trim();
-            Some(!sel.is_empty() && SelectorList::parse(sel).is_ok())
-        } else {
-            Some(false)
-        }
+        let inner = inner.trim();
+        let word = inner.to_ascii_lowercase();
+        Some(match fn_name.to_ascii_lowercase().as_str() {
+            "selector" => !inner.is_empty() && SelectorList::parse(inner).is_ok(),
+            "font-format" => FONT_FORMATS.contains(&word.as_str()),
+            "font-tech" => FONT_TECHS.contains(&word.as_str()),
+            "at-rule" => word
+                .strip_prefix('@')
+                .is_some_and(|name| AT_RULES.contains(&name)),
+            _ => false,
+        })
     }
 
     fn take_parens(&mut self) -> Option<&'a str> {

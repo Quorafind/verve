@@ -12,8 +12,7 @@ use crate::tree::{Layout, LayoutPartialTreeExt, NodeId, SizingMode};
 use crate::util::sys::f32_max;
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 
-#[cfg(feature = "content_size")]
-use crate::compute::common::content_size::compute_content_size_contribution;
+use crate::compute::common::content_size::{ContentEdges, ContentExtent};
 use crate::{BoxSizing, Direction, LayoutGridContainer};
 
 /// Align the grid tracks within the grid according to the align-content (rows) or
@@ -77,8 +76,6 @@ pub(super) fn align_tracks(
 
 /// Final geometry and baseline metrics returned by [`align_and_position_item`].
 pub(super) struct PositionedItem {
-    /// Content size contribution to the grid container.
-    pub content_size_contribution: Size<f32>,
     /// Final border-box Y coordinate relative to container border box.
     pub y_position: f32,
     /// Final border-box width.
@@ -117,7 +114,8 @@ fn resolve_self_axis_alignment(align: AlignItems, flip: bool) -> AlignItems {
     AlignItems { keyword, safety: align.safety }
 }
 
-/// Align and size a grid item into it's final position
+/// Align and size a grid item into it's final position, and count it in the `extent` of what is in
+/// the container
 #[allow(clippy::too_many_arguments)]
 pub(super) fn align_and_position_item(
     tree: &mut impl LayoutGridContainer,
@@ -128,8 +126,7 @@ pub(super) fn align_and_position_item(
     baseline_shims: Point<f32>,
     axis_dirs: InBothAbsAxis<Direction>,
     container_is_vertical: bool,
-    container_border_box: Size<f32>,
-    container_border: Rect<f32>,
+    (extent, edges): (&mut ContentExtent, &ContentEdges),
 ) -> PositionedItem {
     let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
 
@@ -147,12 +144,8 @@ pub(super) fn align_and_position_item(
     let justify_self = style.justify_self().map(|align| resolve_self_axis_alignment(align, flip_x));
     let align_self = style.align_self().map(|align| resolve_self_axis_alignment(align, flip_y));
     let container_alignment_styles = InBothAbsAxis {
-        horizontal: container_alignment_styles
-            .horizontal
-            .map(|align| resolve_self_axis_alignment(align, flip_x)),
-        vertical: container_alignment_styles
-            .vertical
-            .map(|align| resolve_self_axis_alignment(align, flip_y)),
+        horizontal: container_alignment_styles.horizontal.map(|align| resolve_self_axis_alignment(align, flip_x)),
+        vertical: container_alignment_styles.vertical.map(|align| resolve_self_axis_alignment(align, flip_y)),
     };
 
     let position = style.position();
@@ -167,10 +160,8 @@ pub(super) fn align_and_position_item(
     // CSS Box Model 3 / Grid 1: percentage margins, padding, and borders resolve against the
     // containing block's inline size (`width` in horizontal writing modes, `height` in vertical).
     let inline_basis = if container_is_vertical { grid_area_size.height } else { grid_area_size.width };
-    let padding =
-        style.padding().map(|p| p.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis)));
-    let border =
-        style.border().map(|p| p.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis)));
+    let padding = style.padding().map(|p| p.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis)));
+    let border = style.border().map(|p| p.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis)));
     let padding_border_size = (padding + border).sum_axes();
 
     let box_sizing_adjustment =
@@ -309,7 +300,7 @@ pub(super) fn align_and_position_item(
     // Resolve final size
     let Size { width, height } = size.unwrap_or(layout_output.size).maybe_clamp(min_size, max_size);
 
-    let (x, x_margin) = align_item_within_area(
+    let (x, x_margin, x_offset) = align_item_within_area(
         Line { start: grid_area.left, end: grid_area.right },
         justify_self.unwrap_or(alignment_styles.horizontal),
         width,
@@ -319,7 +310,7 @@ pub(super) fn align_and_position_item(
         baseline_shims.x,
         axis_dirs.horizontal,
     );
-    let (y, y_margin) = align_item_within_area(
+    let (y, y_margin, y_offset) = align_item_within_area(
         Line { start: grid_area.top, end: grid_area.bottom },
         align_self.unwrap_or(alignment_styles.vertical),
         height,
@@ -337,49 +328,25 @@ pub(super) fn align_and_position_item(
 
     let resolved_margin = Rect { left: x_margin.start, right: x_margin.end, top: y_margin.start, bottom: y_margin.end };
 
-    tree.set_unrounded_layout(
-        node,
-        &Layout {
-            order,
-            location: Point { x, y },
-            size: Size { width, height },
-            #[cfg(feature = "content_size")]
-            content_size: layout_output.content_size,
-            scrollbar_size,
-            padding,
-            border,
-            margin: resolved_margin,
-        },
-    );
-
-    #[cfg(feature = "content_size")]
-    let contribution = {
-        // Contributions to the container's content size are measured from the container's
-        // padding-box origin (mirrored along reversed axes), matching the scrollable overflow region.
-        let contribution_location = Point {
-            x: if axis_dirs.horizontal.is_rtl() {
-                container_border_box.width - (x + width) - container_border.right
-            } else {
-                x - container_border.left
-            },
-            y: if axis_dirs.vertical.is_rtl() {
-                container_border_box.height - (y + height) - container_border.bottom
-            } else {
-                y - container_border.top
-            },
-        };
-        compute_content_size_contribution(
-            contribution_location,
-            Size { width, height },
-            layout_output.content_size,
-            overflow,
-        )
+    let layout = Layout {
+        order,
+        location: Point { x, y },
+        size: Size { width, height },
+        #[cfg(feature = "content_size")]
+        content_size: layout_output.content_size,
+        scrollbar_size,
+        padding,
+        border,
+        margin: resolved_margin,
     };
-    #[cfg(not(feature = "content_size"))]
-    let contribution = Size::ZERO;
+    tree.set_unrounded_layout(node, &layout);
+    if position == Position::Absolute {
+        extent.add(edges, &layout, overflow);
+    } else {
+        extent.add_in_flow(edges, &layout, overflow, Point { x: x_offset, y: y_offset });
+    }
 
     PositionedItem {
-        content_size_contribution: contribution,
         y_position: y,
         width,
         height,
@@ -400,7 +367,7 @@ pub(super) fn align_item_within_area(
     margin: Line<Option<f32>>,
     baseline_shim: f32,
     direction: Direction,
-) -> (f32, Line<f32>) {
+) -> (f32, Line<f32>, f32) {
     // Calculate grid area dimension in the axis
     let non_auto_margin = Line { start: margin.start.unwrap_or(0.0), end: margin.end.unwrap_or(0.0) };
     let grid_area_size = f32_max(grid_area.end - grid_area.start, 0.0);
@@ -472,15 +439,16 @@ pub(super) fn align_item_within_area(
         alignment_based_offset
     };
 
-    let mut start = grid_area.start + offset_within_area;
+    let start = grid_area.start + offset_within_area;
+    let mut relative_offset = 0.0;
     if position == Position::Relative {
         let relative_inset = if direction.is_rtl() {
             inset.end.map(|pos| -pos).or(inset.start)
         } else {
             inset.start.or(inset.end.map(|pos| -pos))
         };
-        start += relative_inset.unwrap_or(0.0);
+        relative_offset = relative_inset.unwrap_or(0.0);
     }
 
-    (start, resolved_margin)
+    (start + relative_offset, resolved_margin, relative_offset)
 }

@@ -271,16 +271,20 @@ pub(crate) struct CalcSizeBox {
 pub(crate) struct IntrinsicLimits {
     /// Argument of `width: fit-content(<length-percentage>)`.
     pub fit_arg: Option<Dim>,
+    /// The same of `min-width`, whose keyword is then `fit-content`.
+    pub min_fit_arg: Option<Dim>,
+    /// The same of `max-width`.
+    pub max_fit_arg: Option<Dim>,
     /// Intrinsic keyword on `min-width` (`min-content` / `max-content` / `fit-content` / `stretch`).
     pub min_width: Option<IntrinsicSize>,
     /// Intrinsic keyword on `max-width` (`min-content` / `max-content` / `fit-content` / `stretch`).
     pub max_width: Option<IntrinsicSize>,
     /// Whether `height` is `stretch` / `-webkit-fill-available` / `-moz-available`.
     pub stretch_height: bool,
-    /// Whether `min-height` is `stretch` / `-webkit-fill-available` / `-moz-available`.
-    pub stretch_min_height: bool,
-    /// Whether `max-height` is `stretch` / `-webkit-fill-available` / `-moz-available`.
-    pub stretch_max_height: bool,
+    /// Intrinsic keyword on `min-height`.
+    pub min_height: Option<IntrinsicSize>,
+    /// Intrinsic keyword on `max-height`.
+    pub max_height: Option<IntrinsicSize>,
 }
 
 impl BoxExtras {

@@ -13,11 +13,15 @@ use taffy::{
 };
 use verve_dom::Rect;
 
+mod scroll;
+
 use crate::inline::Ifc;
 use crate::layout_tree::LayoutTree;
 use crate::measure::TextMeasurer;
 use crate::props::{AnchorSide, Display, Follow, Position, VerticalPadding, default_svg_box};
 use crate::tree::{BoxTree, TreeFeatures};
+
+pub(crate) use scroll::scrolls_back;
 
 /// Where taffy put each box, by box index.
 pub(crate) struct Laid {
@@ -338,7 +342,7 @@ fn read_box_parts(
         [layout.size.width, layout.size.height],
         [b.top, b.right, b.bottom, b.left],
         [p.top + lowered, p.right, p.bottom, p.left],
-        scroll_extent(tree, index, layout),
+        scroll::scroll_extent(tree, index, layout),
     )
 }
 
@@ -376,80 +380,6 @@ pub(crate) fn lowering(centre: Option<f32>, layout: &taffy::Layout) -> f32 {
         layout.size.height - b.top - b.bottom - p.top - p.bottom - line
     });
     if free > 0.5 { free / 2. } else { 0. }
-}
-
-/// What a box can scroll to, in its padding box's coordinates. As Chromium has it (Electron
-/// 39.8.10): the far edge of what is in it, and in a scroll container the end padding after it
-/// when that edge is past the padding box, but not after what a relative offset moved. Taffy adds
-/// the end padding always, so it is taken off the extent and put back where it belongs.
-fn scroll_extent(tree: &BoxTree, index: usize, layout: &taffy::Layout) -> [f32; 2] {
-    let node = &tree.boxes[index];
-    let (b, p) = (layout.border, layout.padding);
-    let end = [p.right, p.bottom];
-    let reach = [
-        layout.size.width - b.left - b.right,
-        layout.size.height - b.top - b.bottom,
-    ];
-    // A control's own content size is how big it is made to look, not what is in it.
-    let seen = if node.props.draws_itself {
-        [0.; 2]
-    } else {
-        [layout.content_size.width, layout.content_size.height]
-    };
-    let mut far = [seen[0] - end[0], seen[1] - end[1]];
-    if let Some(lines) = &tree.inline[index] {
-        far[0] = far[0].max(p.left + lines.width);
-        far[1] = far[1].max(p.top + lines.height);
-    }
-    let moved = shifted_children(tree, index, layout);
-    let mut extent = [0.; 2];
-    for axis in 0..2 {
-        let flow = moved.map_or(far[axis], |(flow, _)| flow[axis]);
-        // The end padding follows what is past the padding box in a scroll container only.
-        let padded = if node.props.clips() && flow > reach[axis] {
-            flow + end[axis]
-        } else {
-            flow
-        };
-        extent[axis] = padded.max(moved.map_or(0., |(_, shifted)| shifted[axis]));
-    }
-    extent
-}
-
-/// Where the children of a box that has a relative child that is offset end, as they lie in the
-/// flow and as they are offset, in the padding box's coordinates; `None` when none is offset.
-fn shifted_children(
-    tree: &BoxTree,
-    index: usize,
-    layout: &taffy::Layout,
-) -> Option<([f32; 2], [f32; 2])> {
-    if !tree.features.has(TreeFeatures::RELATIVE) {
-        return None;
-    }
-    let children = tree.children(index);
-    if !children
-        .iter()
-        .any(|&c| offset_of(tree, c as usize) != [0.; 2])
-    {
-        return None;
-    }
-    let (mut flow, mut shifted) = ([0.; 2], [0.; 2]);
-    for &child in children {
-        let child = child as usize;
-        let Ok(at) = tree.taffy.layout(tree.boxes[child].taffy) else {
-            continue;
-        };
-        let offset = offset_of(tree, child);
-        let far = [
-            at.location.x + at.size.width - layout.border.left,
-            at.location.y + at.size.height - layout.border.top,
-        ];
-        for axis in 0..2 {
-            shifted[axis] = f32::max(shifted[axis], far[axis]);
-            flow[axis] = f32::max(flow[axis], far[axis] - offset[axis]);
-        }
-    }
-    Some((flow, shifted))
 }
 
 /// How far a relative box is moved from where it lies in the flow, by its `left`/`right` and

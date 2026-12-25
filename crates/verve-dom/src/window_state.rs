@@ -193,6 +193,20 @@ impl Document {
             provider.map(|provider| std::rc::Rc::from(provider) as FontHook);
     }
 
+    /// Makes `provider` the one that measures the fonts `ex`, `ch`, `cap` and `ic` are written
+    /// against. Without one they are what the spec assumes of a font that does not say:
+    /// half an em, and an em for `ic`.
+    pub fn set_font_unit_provider(&self, provider: Option<crate::css::FontUnitProvider>) {
+        let mut state = self.state.borrow_mut();
+        let used = state.font_table.forget();
+        state.font_table = std::rc::Rc::new(crate::css::FontTable::new(provider));
+        if used {
+            state.sheets_changed();
+        } else {
+            state.styler = None;
+        }
+    }
+
     /// The two ends of the first range of the window's selection: what a drawer paints as
     /// selected. `None` when nothing is selected.
     pub fn selection_boundaries(

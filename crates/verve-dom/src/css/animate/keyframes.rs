@@ -14,13 +14,15 @@ use crate::css::interpolate::{
 };
 use crate::css::logical::{WritingMode, maybe_logical, physical};
 use crate::css::media::Environment;
+use crate::css::post::{Surroundings, font_size_of, has_viewport_unit, mentions_cascade_unit};
 use crate::css::sheet::{Declaration, declarations};
 use crate::css::shorthand::expansion;
 use crate::css::syntax::{decimal, matching_brace, matching_parenthesis, split_outside};
 use crate::css::values::{
-    ROOT_FONT_SIZE, computed_length_value, font_size_px, initial_value, is_inherited, substitute,
+    ROOT_FONT_SIZE, computed_length_value, font_size_px, initial_value, is_inherited,
     unprefix_property,
 };
+use crate::css::variables::substitute;
 
 /// One keyframe: where it falls, what it sets, how it composites, and how it moves on to the next.
 #[derive(Clone, Debug)]
@@ -101,7 +103,7 @@ impl Keyframes {
         self: &Arc<Self>,
         base: &Style,
         parent: Option<&Style>,
-        root_font: f32,
+        surroundings: &Surroundings,
     ) -> Arc<Self> {
         let needs_resolve = |d: &Declaration| {
             d.value.contains("var(")
@@ -109,6 +111,7 @@ impl Keyframes {
                 || d.value.to_ascii_lowercase().contains("calc(")
                 || crate::css::calc_size::has_calc_size(&d.value)
                 || maybe_logical(&d.name)
+                || mentions_cascade_unit(&d.value)
                 || d.name == "font-size"
                 || matches!(d.name.as_str(), "text-shadow" | "box-shadow")
         };
@@ -125,14 +128,9 @@ impl Keyframes {
             .filter(|(name, _)| name.starts_with("--"))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        let font_size = base
-            .get("font-size")
-            .and_then(|s| length(s, ROOT_FONT_SIZE))
-            .unwrap_or(ROOT_FONT_SIZE);
-        let parent_font = parent
-            .and_then(|p| p.get("font-size"))
-            .and_then(|s| length(s, ROOT_FONT_SIZE))
-            .unwrap_or(ROOT_FONT_SIZE);
+        let root_font = surroundings.root_font();
+        let font_size = font_size_of(Some(base));
+        let parent_font = font_size_of(parent);
         let current_color = base.get("color").map_or("rgb(0, 0, 0)", String::as_str);
         let rtl = base
             .get("direction")
@@ -163,6 +161,14 @@ impl Keyframes {
                     vec![(declaration.name, declaration.value)]
                 };
                 for (name, mut value) in expanded {
+                    let measured = if name == "font-size" {
+                        parent
+                    } else {
+                        Some(base)
+                    };
+                    if let Some(pixels) = surroundings.with_pixels(&value, measured) {
+                        value = pixels;
+                    }
                     if crate::css::calc_size::has_calc_size(&value) {
                         if let Some(computed) =
                             crate::css::calc_size::compute(&name, &value, metrics, &env)
@@ -319,6 +325,14 @@ impl Keyframes {
         out
     }
 
+    /// Whether a value of it has a length in a unit of the viewport.
+    pub(crate) fn uses_viewport(&self) -> bool {
+        self.frames
+            .iter()
+            .flat_map(|frame| &frame.declarations)
+            .any(|declaration| has_viewport_unit(&declaration.value))
+    }
+
     /// Snapshot of keyframe offsets, `(property, value)` pairs, per-frame easing CSS text, and
     /// per-frame composite operation for `KeyframeEffect.prototype.getKeyframes()`.
     pub(crate) fn raw_frames(&self) -> Vec<KeyframeSnapshot> {
@@ -377,9 +391,7 @@ fn fold_keyframe_calcs(value: &str, font_size: f32, root_font: f32) -> String {
             return out;
         };
         let expr = &value[start..=close];
-        if !has_viewport_unit(&expr[5..expr.len() - 1])
-            && let Some(folded) = math_text_with_metrics(expr, metrics, &env)
-        {
+        if let Some(folded) = math_text_with_metrics(expr, metrics, &env) {
             out.push_str(&folded);
         } else {
             out.push_str(expr);
@@ -388,18 +400,6 @@ fn fold_keyframe_calcs(value: &str, font_size: f32, root_font: f32) -> String {
     }
     out.push_str(&value[at..]);
     out
-}
-
-fn has_viewport_unit(inner: &str) -> bool {
-    let lower = inner.to_ascii_lowercase();
-    for unit in [
-        "vw", "vh", "vmin", "vmax", "vi", "vb", "cqw", "cqh", "cqi", "cqb",
-    ] {
-        if lower.contains(unit) {
-            return true;
-        }
-    }
-    false
 }
 
 /// The CSS-wide keyword `value` is, in lower case: `initial`, `inherit` or `unset`.

@@ -11,7 +11,7 @@ use super::color::color;
 use super::media::{Environment, MediaQuery, split_keyword_top};
 use super::supports;
 use super::syntax::split_slices;
-use super::values::{Lookup, substitute_env};
+use super::variables::{Lookup, substitute_env};
 
 /// The value the first holding test of the `if(...)` whose inside is `inner` gives, before
 /// `var()` and `if()` inside it are substituted. `None` when the function is invalid or no
@@ -86,19 +86,12 @@ fn eval_condition<L: Lookup + ?Sized>(
         return match name.to_ascii_lowercase().as_str() {
             "style" => eval_style(inner, custom, env, depth + 1),
             "media" => Some(MediaQuery::new(inner).matches(env)),
-            "supports" => Some(supports_query(inner)),
+            "supports" => Some(supports::evaluate_bare(inner)),
             _ => None,
         };
     }
     let inner = strip_outer_parens(text)?;
     eval_condition(inner, custom, env, depth + 1)
-}
-
-/// A `supports(...)` test: a condition as `@supports` takes it, or a bare declaration, which
-/// `if()` also allows.
-fn supports_query(inner: &str) -> bool {
-    let inner = inner.trim();
-    supports::evaluate(inner) || supports::evaluate(&format!("({inner})"))
 }
 
 /// The argument of a leading `not`, when `text` has one.

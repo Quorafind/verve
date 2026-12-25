@@ -751,7 +751,8 @@ pub(crate) fn serialize_block_with_shorthands(decls: &[Decl]) -> String {
 
 fn format_one_decl(decl: &Decl) -> String {
     let value = if decl.name.starts_with("--") {
-        decl.value.clone()
+        // Of an empty value only the space after the colon is written.
+        decl.value.trim().to_owned()
     } else {
         shown_value(&decl.name, &decl.value)
     };

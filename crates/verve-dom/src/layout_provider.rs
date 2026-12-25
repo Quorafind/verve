@@ -91,10 +91,21 @@ pub struct ResolvedLayout {
     pub transform: Option<[f32; 6]>,
     /// Resolved `transform-origin` `[ox, oy]` in px relative to the border box.
     pub transform_origin: [f32; 2],
-    /// Resolved CSS Grid column track sizes in px (`None` when not a grid container).
-    pub grid_columns: Option<Vec<f32>>,
-    /// Resolved CSS Grid row track sizes in px (`None` when not a grid container).
-    pub grid_rows: Option<Vec<f32>>,
+    /// Resolved CSS Grid columns (`None` when not a grid container).
+    pub grid_columns: Option<GridTracks>,
+    /// Resolved CSS Grid rows (`None` when not a grid container).
+    pub grid_rows: Option<GridTracks>,
+}
+
+/// One axis' resolved tracks of a CSS grid container, in the order its lines are numbered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTracks {
+    /// Every track's size in px, the implicit ones among them.
+    pub sizes: Vec<f32>,
+    /// How many implicit tracks stand before the first explicit one.
+    pub explicit_start: usize,
+    /// How many tracks `grid-template-*` made.
+    pub explicit: usize,
 }
 
 /// Answer to a [`BoxQuery`].

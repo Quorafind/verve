@@ -175,10 +175,7 @@ fn a_name_that_ends_in_s_is_not_read_as_a_time() {
             page.eval("getComputedStyle(box).animationName"),
             "spin-forms"
         );
-        assert_eq!(
-            page.eval("getComputedStyle(box).animationDuration"),
-            "100ms"
-        );
+        assert_eq!(page.eval("getComputedStyle(box).animationDuration"), "0.1s");
         frames(&mut page, &[0., 50.]);
         assert_eq!(page.eval("seen.join()"), "spin-forms");
         near(number(&mut page, "getComputedStyle(box).opacity"), 0.5);
@@ -493,10 +490,7 @@ fn keyframes_read_their_variables_where_the_animation_runs() {
              #other { animation: enter 100ms linear }",
             "<div id=box></div>",
         );
-        assert_eq!(
-            page.eval("getComputedStyle(box).animationDuration"),
-            "100ms"
-        );
+        assert_eq!(page.eval("getComputedStyle(box).animationDuration"), "0.1s");
         frames(&mut page, &[0., 50.]);
         near(number(&mut page, "getComputedStyle(box).opacity"), 0.5);
         // Without the variable, the fallback.
@@ -977,11 +971,8 @@ fn a_longhand_that_won_over_a_shorthand_with_a_var_keeps_its_value() {
              #box { animation: var(--a); animation-delay: 1000ms }",
             "<div id=box></div>",
         );
-        assert_eq!(page.eval("getComputedStyle(box).animationDelay"), "1000ms");
-        assert_eq!(
-            page.eval("getComputedStyle(box).animationDuration"),
-            "500ms"
-        );
+        assert_eq!(page.eval("getComputedStyle(box).animationDelay"), "1s");
+        assert_eq!(page.eval("getComputedStyle(box).animationDuration"), "0.5s");
         page.eval("box.style.animationPlayState = 'paused'");
         page.document.update();
         assert_eq!(
@@ -1308,6 +1299,31 @@ fn web_animations_composite_overlay_and_cssom_shorthand_regressions() {
                 })()"
             ),
             "margin: 4px 8px;|4px|8px|12px sans-serif|"
+        );
+    });
+}
+
+#[test]
+fn keyframes_in_units_of_the_viewport_follow_the_window() {
+    on_page(|| {
+        let mut page = box_page(
+            "@keyframes grow { from { width: 10vw } to { width: calc(20vw + 10px) } }
+             #box { animation: grow 100ms linear both }",
+            "<div id=box></div>",
+        );
+        page.document.set_viewport(&mut page.runtime, 1000., 700.);
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        near(
+            number(&mut page, "parseFloat(getComputedStyle(box).width)"),
+            155.,
+        );
+        page.document.set_viewport(&mut page.runtime, 500., 700.);
+        page.document.update();
+        frames(&mut page, &[50.]);
+        near(
+            number(&mut page, "parseFloat(getComputedStyle(box).width)"),
+            80.,
         );
     });
 }

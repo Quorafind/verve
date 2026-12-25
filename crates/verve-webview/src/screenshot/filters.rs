@@ -63,6 +63,52 @@ pub(crate) fn apply_filters(pixmap: &mut Pixmap, filters: &[FilterOp]) {
     }
 }
 
+/// The most pixels a backdrop is carried on for beyond each of its edges.
+const MOST_MIRRORED: f32 = 512.;
+
+/// `backdrop` as `backdrop-filter` shows it. What is past its edges is the backdrop mirrored, so
+/// that nothing of what is around the element, or of what is not there at all, is blurred into
+/// it (Filter Effects 2 §2, `edgeMode="mirror"`).
+pub(crate) fn filter_backdrop(backdrop: &Pixmap, filters: &[FilterOp]) -> Option<Pixmap> {
+    let blurs: f32 = filters
+        .iter()
+        .map(|op| match op {
+            FilterOp::Blur(radius) => (radius * 3.).ceil().max(0.),
+            _ => 0.,
+        })
+        .sum();
+    let margin = blurs.min(MOST_MIRRORED) as usize;
+    if margin == 0 {
+        let mut out = backdrop.clone();
+        apply_filters(&mut out, filters);
+        return Some(out);
+    }
+    let (width, height) = (backdrop.width() as usize, backdrop.height() as usize);
+    let (wide, high) = (width + 2 * margin, height + 2 * margin);
+    // Where pixel `at` of the wider picture comes from, on an axis `len` pixels long.
+    let mirrored = |at: usize, len: usize| {
+        let period = 2 * len;
+        let turn = (at + period - margin % period) % period;
+        if turn < len { turn } else { period - 1 - turn }
+    };
+    let mut around = Pixmap::new(wide as u32, high as u32)?;
+    for (y, row) in around.data_mut().chunks_exact_mut(wide * 4).enumerate() {
+        let from = mirrored(y, height) * width * 4;
+        let source = &backdrop.data()[from..from + width * 4];
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let from = mirrored(x, width) * 4;
+            pixel.copy_from_slice(&source[from..from + 4]);
+        }
+    }
+    apply_filters(&mut around, filters);
+    let mut out = Pixmap::new(width as u32, height as u32)?;
+    for (y, row) in out.data_mut().chunks_exact_mut(width * 4).enumerate() {
+        let from = ((y + margin) * wide + margin) * 4;
+        row.copy_from_slice(&around.data()[from..from + width * 4]);
+    }
+    Some(out)
+}
+
 fn apply_drop_shadow(pixmap: &mut Pixmap, offset: [f32; 2], blur: f32, color: [f32; 4]) {
     let (w, h) = (pixmap.width(), pixmap.height());
     let Some(mut shadow) = Pixmap::new(w, h) else {

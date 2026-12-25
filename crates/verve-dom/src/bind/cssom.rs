@@ -444,7 +444,12 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
         .get(js_string!("prototype"), context)?
         .to_object(context)?
         .get(js_string!("values"), context)?;
-    for name in ["StyleSheetList", "CSSRuleList", "MediaList"] {
+    for name in [
+        "StyleSheetList",
+        "CSSRuleList",
+        "MediaList",
+        "CSSStyleDeclaration",
+    ] {
         let prototype = crate::state::class_prototype(context, name);
         prototype.define_property_or_throw(
             boa_engine::JsSymbol::iterator(),

@@ -905,16 +905,16 @@ pub fn animate_element(
         (dom.parent(node), dom.html)
     };
     let parent_style = parent_node.map(|p| crate::animation::cascaded(context, p));
-    let root_font = crate::animation::cascaded(context, html_node)
-        .get("font-size")
-        .and_then(|v| crate::css::length(v, crate::css::ROOT_FONT_SIZE))
-        .unwrap_or(crate::css::ROOT_FONT_SIZE);
+    let root = crate::animation::cascaded(context, html_node);
+    let styler = shared(context).borrow_mut().styler();
+    let viewport = crate::animation::frame_viewport(context, node);
+    let surroundings = crate::css::Surroundings::new(&styler, root, viewport);
     let id = shared(context).borrow_mut().animations.start_script(
         node,
         Arc::new(keyframes),
         base,
         parent_style.as_deref(),
-        root_font,
+        &surroundings,
         timing,
     );
     let object = object_of(context, id);

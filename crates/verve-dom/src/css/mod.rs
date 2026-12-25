@@ -61,9 +61,11 @@ mod color;
 pub(crate) mod color_value;
 mod counters;
 mod easing;
+mod font_units;
 mod grammar;
 mod hints;
 mod if_fn;
+mod import;
 mod interpolate;
 mod layer;
 mod logical;
@@ -90,6 +92,7 @@ mod text_transform;
 mod transform;
 mod validity;
 mod values;
+mod variables;
 
 pub(crate) use animate::{
     AnimationStore, Direction, Event as AnimationEvent, Fill, Keyframes,
@@ -106,7 +109,10 @@ pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
 pub(crate) use color_value::checked as checked_color;
 pub(crate) use easing::Easing;
+pub use font_units::{FontQuery, FontUnitProvider, FontUnits};
+pub(crate) use font_units::{FontTable, SharedFontTable};
 pub(crate) use grammar::checked as checked_grammar;
+pub(crate) use import::{ImportScope, imports};
 pub(crate) use interpolate::{
     Composite, canonical_hyphenate_limit_chars, canonical_shadow, eval_transform_4x4,
     font_stretch_computed, format_mat4, parse_transform_origin_triple,
@@ -115,6 +121,7 @@ pub(crate) use layer::LayerOrder;
 pub(crate) use logical::computed_with as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
+pub(crate) use post::Surroundings;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
 pub(crate) use serialize::{
@@ -136,6 +143,7 @@ pub(crate) use values::{
     value_or_initial,
 };
 pub use values::{USER_AGENT_SHEET, initial_value, is_inherited};
+pub(crate) use variables::{custom_value, substitutions_parse};
 
 #[cfg(test)]
 mod tests {

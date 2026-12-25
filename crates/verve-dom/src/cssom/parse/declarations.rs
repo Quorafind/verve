@@ -23,14 +23,16 @@ pub(super) fn split_important(text: &str) -> (&str, bool) {
 /// does not take it.
 pub(crate) fn valid_declaration(name: &str, value: &str) -> Option<String> {
     if name.starts_with("--") {
-        return (name.len() > 2).then(|| value.trim().to_owned());
+        return (name.len() > 2 && crate::css::substitutions_parse(value))
+            .then(|| crate::css::custom_value(value).to_owned());
     }
     let value = value.trim();
     // A value that refers to a custom property is checked once it is substituted: any the
     // property is known for stands, an unclosed `var(` at the end of the sheet and all.
     if refers_to_custom(value) {
-        return crate::css::supports::declaration_supported(name, "inherit")
-            .then(|| value.to_owned());
+        return (crate::css::supports::declaration_supported(name, "inherit")
+            && crate::css::substitutions_parse(value))
+        .then(|| value.to_owned());
     }
     if value.is_empty() || !crate::css::supports::declaration_supported(name, value) {
         return None;
@@ -511,11 +513,14 @@ pub(crate) fn parse_declarations(text: &str) -> Vec<Decl> {
 /// standing in for a later it cannot read.
 pub(crate) fn split_declarations(text: &str) -> Vec<Decl> {
     let check = |name: &str, value: &str| {
+        if name == "--" || !crate::css::substitutions_parse(value) {
+            return None;
+        }
+        if name.starts_with("--") {
+            return Some(crate::css::custom_value(value).to_owned());
+        }
         let value = value.trim();
-        let custom = name.starts_with("--");
-        if (value.is_empty() && !custom)
-            || (name == "float" && !crate::css::valid_float_value(value))
-        {
+        if value.is_empty() || (name == "float" && !crate::css::valid_float_value(value)) {
             return None;
         }
         Some(value.to_owned())

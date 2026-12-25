@@ -1138,11 +1138,12 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
         } else {
             (view.width, scroller.content[0])
         };
-        if scroller.most[axis] <= 0. || content <= 0. {
+        let (least, most) = (scroller.least[axis], scroller.most[axis]);
+        if most <= least || content <= 0. {
             continue;
         }
         let length = (port * port / content).clamp(SHORTEST.min(port), port);
-        let at = scroller.offset[axis] / scroller.most[axis] * (port - length);
+        let at = (scroller.offset[axis] - least) / (most - least) * (port - length);
         let bounds = if vertical {
             Rect::new(
                 view.x + view.width - THUMB - GAP,

@@ -23,33 +23,125 @@ impl WordBreak {
     }
 }
 
-/// CSS Text 3 §5.3 `line-break`.
+/// CSS Text 3 §5.3 `line-break`. The levels that let a line start with more characters come in
+/// two forms, since some of those characters are only let through in Chinese and Japanese text.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum LineBreak {
     #[default]
     Auto,
     Loose,
+    /// `loose`, in Chinese or Japanese.
+    LooseCj,
     Normal,
+    /// `normal`, in Chinese or Japanese.
+    NormalCj,
     Strict,
     Anywhere,
 }
 
 impl LineBreak {
-    pub(crate) fn parse(text: &str) -> Self {
+    /// The level `text` names, for content in the language `lang`.
+    pub(crate) fn parse(text: &str, lang: Option<&str>) -> Self {
+        let cj = || {
+            lang.and_then(|lang| lang.split(['-', '_']).next())
+                .is_some_and(|primary| {
+                    primary.eq_ignore_ascii_case("ja") || primary.eq_ignore_ascii_case("zh")
+                })
+        };
         match text.trim().to_ascii_lowercase().as_str() {
+            "loose" if cj() => Self::LooseCj,
             "loose" => Self::Loose,
+            "normal" if cj() => Self::NormalCj,
             "normal" => Self::Normal,
             "strict" => Self::Strict,
             "anywhere" => Self::Anywhere,
             _ => Self::Auto,
         }
     }
+
+    /// Whether this level allows a break between `before` and `after` that UAX #14 forbids.
+    pub(crate) fn loosens(self, before: char, after: char) -> bool {
+        let (loose, cj) = match self {
+            Self::Loose => (true, false),
+            Self::LooseCj => (true, true),
+            Self::Normal => (false, false),
+            Self::NormalCj => (false, true),
+            Self::Auto | Self::Strict | Self::Anywhere => return false,
+        };
+        is_cj_starter(after)
+            || (cj && is_cj_hyphen(after))
+            || (loose && (is_iteration_mark(after) || is_inseparable(after)))
+            || (loose
+                && cj
+                && (is_centered_punctuation(after)
+                    || is_wide_postfix(after)
+                    || is_wide_prefix(before)))
+    }
+}
+
+/// The hyphens of Chinese and Japanese: the wave dash and the katakana-hiragana double hyphen.
+fn is_cj_hyphen(ch: char) -> bool {
+    matches!(ch, '\u{301C}' | '\u{30A0}')
+}
+
+/// `々`, `〻` and the kana iteration marks.
+fn is_iteration_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3005}' | '\u{303B}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}'
+    )
+}
+
+/// Leaders and ellipses: UAX #14's class `IN`.
+fn is_inseparable(ch: char) -> bool {
+    matches!(ch, '\u{2024}'..='\u{2026}' | '\u{22EF}' | '\u{FE19}')
+}
+
+/// The centred punctuation CSS Text lists: middle dots, colons, and exclamation and question marks.
+fn is_centered_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{FF65}' | '\u{203C}' | '\u{2047}'
+            ..='\u{2049}' | '\u{FF01}' | '\u{FF1F}'
+    )
+}
+
+/// Suffixes (UAX #14's `PO`) that are East Asian ambiguous, fullwidth or wide.
+fn is_wide_postfix(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00B0}'
+            | '\u{2030}'
+            | '\u{2032}'
+            | '\u{2033}'
+            | '\u{2035}'
+            | '\u{2103}'
+            | '\u{2109}'
+            | '\u{FE6A}'
+            | '\u{FF05}'
+            | '\u{FFE0}'
+    )
+}
+
+/// Prefixes (UAX #14's `PR`) that are East Asian ambiguous, fullwidth or wide.
+fn is_wide_prefix(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00B1}'
+            | '\u{20AC}'
+            | '\u{2116}'
+            | '\u{FE69}'
+            | '\u{FF04}'
+            | '\u{FFE1}'
+            | '\u{FFE5}'
+            | '\u{FFE6}'
+    )
 }
 
 /// UAX #14 Conditional Japanese Starter (`CJ`) characters: small kana and prolonged sound marks
 /// that CSS Text 3 §5.3 allows at line start under `line-break: normal` and `line-break: loose`,
 /// while prohibiting under `line-break: strict`.
-pub(crate) fn is_cj_starter(ch: char) -> bool {
+fn is_cj_starter(ch: char) -> bool {
     matches!(
         ch as u32,
         0x3041
@@ -375,6 +467,30 @@ mod tests {
         assert!(!splits_letters(' ', 'a'));
         assert!(!splits_letters('a', '.'));
         assert!(!splits_letters('(', 'a'));
+    }
+
+    #[test]
+    fn looser_levels_let_more_characters_start_a_line() {
+        let loosens =
+            |text, lang, before, after| LineBreak::parse(text, lang).loosens(before, after);
+        // Small kana: `normal` and `loose`, in any language.
+        assert!(loosens("normal", None, '文', 'ょ') && loosens("loose", Some("de"), '文', 'ょ'));
+        assert!(!loosens("strict", Some("ja"), '文', 'ょ') && !loosens("auto", None, '文', 'ょ'));
+        // The wave dash: `normal` and `loose`, in Chinese and Japanese.
+        assert!(
+            loosens("normal", Some("ja"), '文', '〜')
+                && loosens("loose", Some("zh-Hant"), '文', '〜')
+        );
+        assert!(!loosens("normal", Some("de"), '文', '〜'));
+        // Iteration marks and leaders: `loose`, in any language.
+        assert!(loosens("loose", None, '文', '々') && loosens("loose", Some("de"), '文', '…'));
+        assert!(!loosens("normal", Some("ja"), '文', '々'));
+        // Centred punctuation, suffixes and prefixes: `loose`, in Chinese and Japanese.
+        for (before, after) in [('文', '！'), ('文', '％'), ('￥', '文')] {
+            assert!(loosens("loose", Some("ja"), before, after));
+            assert!(!loosens("loose", None, before, after));
+            assert!(!loosens("normal", Some("ja"), before, after));
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use verve::native::js_text;
 use super::{Handle, Kind};
 use crate::css::{PseudoElement, Style, style_of, style_of_part};
 use crate::dom::NodeId;
-use crate::layout_provider::{BoxAnswer, BoxQuery, ResolvedLayout, fresh_unscrolled};
+use crate::layout_provider::{BoxAnswer, BoxQuery, GridTracks, ResolvedLayout, fresh_unscrolled};
 use crate::state::shared;
 
 /// What a computed style declaration is about.
@@ -153,18 +153,6 @@ impl ComputedSource {
                 }
                 val
             }
-        }
-    }
-
-    fn len(&self, context: &Context, id: NodeId, target: Target) -> usize {
-        match self {
-            Self::Borrowed {
-                cascaded,
-                shown: None,
-                animated: None,
-            } => cascaded.len(),
-            Self::Owned(style) => style.len(),
-            Self::Borrowed { .. } => style_of_target(context, id, target).len(),
         }
     }
 }
@@ -721,92 +709,66 @@ fn expand_declared_repeats(raw: &str, total_tracks: usize) -> String {
     expanded
 }
 
-/// Formats resolved grid track pixel sizes, preserving any explicit `[line-name]` lists declared
-/// in `declared` when track counts match (CSS Grid 1 §7.2.3.2).
-fn format_grid_tracks(tracks: &[f32], declared: Option<&str>) -> String {
-    if tracks.is_empty() {
+/// A grid container's tracks as `grid-template-columns` / `-rows` resolve to (CSS Grid 1
+/// §7.2.5): every track's used size, the implicit ones among them, with the `[line-name]`s
+/// `declared` gives the explicit grid's lines.
+fn format_grid_tracks(tracks: &GridTracks, declared: Option<&str>) -> String {
+    if tracks.sizes.is_empty() {
         return "none".to_owned();
     }
-    if let Some(raw_decl) = declared
-        && raw_decl.contains('[')
-    {
-        let expanded = if raw_decl.to_ascii_lowercase().contains("repeat(") {
-            expand_declared_repeats(raw_decl, tracks.len())
-        } else {
-            raw_decl.to_owned()
-        };
-        let raw = expanded.as_str();
-        if raw.to_ascii_lowercase().contains("repeat(") {
-            return tracks
-                .iter()
-                .map(|&t| fmt_px(t))
-                .collect::<Vec<_>>()
-                .join(" ");
-        }
-        // Extract `[...]` line name groups before/between/after track tokens.
-        let mut line_names: Vec<Option<String>> = vec![None; tracks.len() + 1];
-        let mut slot = 0usize;
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        let mut parsed_tracks = 0usize;
-        while i < bytes.len() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            if bytes[i] == b'[' {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() && bytes[end] != b']' {
-                    end += 1;
-                }
-                let inner: Vec<&str> = raw[start..end].split_whitespace().collect();
-                if !inner.is_empty() && slot < line_names.len() {
-                    let text = format!("[{}]", inner.join(" "));
-                    line_names[slot] = Some(match line_names[slot].take() {
-                        Some(prev) => format!("{} {}", prev.trim_end_matches(']'), &text[1..]),
-                        None => text,
-                    });
-                }
-                i = (end + 1).min(bytes.len());
-            } else {
-                // Skip one track token (respecting parentheses like `minmax(...)`).
-                let mut depth = 0i32;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        b'[' if depth == 0 => break,
-                        c if c.is_ascii_whitespace() && depth == 0 => break,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                parsed_tracks += 1;
-                slot = parsed_tracks;
-            }
-        }
-        if parsed_tracks == tracks.len() {
-            let mut parts = Vec::with_capacity(tracks.len() * 2 + 1);
-            for (idx, &t) in tracks.iter().enumerate() {
-                if let Some(names) = &line_names[idx] {
-                    parts.push(names.clone());
-                }
-                parts.push(fmt_px(t));
-            }
-            if let Some(names) = &line_names[tracks.len()] {
-                parts.push(names.clone());
-            }
-            return parts.join(" ");
-        }
+    let names = declared
+        .and_then(|declared| declared_line_names(declared, tracks.explicit))
+        .unwrap_or_default();
+    let name = |line: usize| {
+        let line = line.checked_sub(tracks.explicit_start)?;
+        names.get(line).filter(|names| !names.is_empty())
+    };
+    let mut parts = Vec::with_capacity(tracks.sizes.len() + names.len());
+    for (at, &size) in tracks.sizes.iter().enumerate() {
+        parts.extend(name(at).map(|names| format!("[{}]", names.join(" "))));
+        parts.push(fmt_px(size));
     }
-    tracks
-        .iter()
-        .map(|&t| fmt_px(t))
-        .collect::<Vec<_>>()
-        .join(" ")
+    parts.extend(name(tracks.sizes.len()).map(|names| format!("[{}]", names.join(" "))));
+    parts.join(" ")
+}
+
+/// The names of each of the `explicit + 1` lines the track list `declared` makes, or `None` when
+/// it names none or does not come to that many tracks.
+fn declared_line_names(declared: &str, explicit: usize) -> Option<Vec<Vec<String>>> {
+    if !declared.contains('[') {
+        return None;
+    }
+    let expanded = if declared.to_ascii_lowercase().contains("repeat(") {
+        expand_declared_repeats(declared, explicit)
+    } else {
+        declared.to_owned()
+    };
+    let mut lines = vec![Vec::new()];
+    let mut rest = expanded.trim_start();
+    while !rest.is_empty() {
+        if let Some(group) = rest.strip_prefix('[') {
+            let (names, after) = group.split_once(']').unwrap_or((group, ""));
+            let line = lines.last_mut()?;
+            line.extend(names.split_whitespace().map(str::to_owned));
+            rest = after.trim_start();
+            continue;
+        }
+        // One track: up to the next space or name outside its parentheses.
+        let mut depth = 0i32;
+        let end = rest
+            .find(|c: char| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && (c == '[' || c.is_whitespace())
+            })
+            .unwrap_or(rest.len());
+        lines.push(Vec::new());
+        rest = rest[end..].trim_start();
+    }
+    (lines.len() == explicit + 1).then_some(lines)
 }
 
 fn format_resolved_property(
@@ -1098,7 +1060,18 @@ impl LegacyPlatformObject for ComputedStyleProperties {
 
 /// Number of computed properties on `(id, target)` (used by `CSSStyleDeclaration.prototype.length`).
 pub(crate) fn computed_len(context: &Context, id: NodeId, target: Target) -> usize {
-    ComputedSource::for_target(context, id, target).len(context, id, target)
+    if target == Target::Nothing || !in_document(context, id) {
+        return 0;
+    }
+    let own = custom_names(&style_of_target(context, id, target)).len();
+    crate::css::supports::longhands().len() + own
+}
+
+/// The custom properties `style` has, which are listed after the longhands.
+fn custom_names(style: &Style) -> Vec<&String> {
+    let mut names: Vec<&String> = style.keys().filter(|k| k.starts_with("--")).collect();
+    names.sort_unstable();
+    names
 }
 
 /// `getComputedStyle(element[, pseudo])`: the element's — or one of its parts' — style after
@@ -1143,8 +1116,14 @@ pub(crate) fn property_at(
     target: Target,
     at: usize,
 ) -> Option<String> {
+    if target == Target::Nothing || !in_document(context, id) {
+        return None;
+    }
+    let longhands = crate::css::supports::longhands();
+    if let Some(name) = longhands.get(at) {
+        return Some((*name).to_owned());
+    }
     let style = style_of_target(context, id, target);
-    let mut names: Vec<&String> = style.keys().collect();
-    names.sort();
-    names.get(at).map(|name| (*name).clone())
+    let name = *custom_names(&style).get(at - longhands.len())?;
+    Some(name.clone())
 }

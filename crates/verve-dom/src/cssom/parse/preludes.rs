@@ -403,33 +403,57 @@ fn parenthesized(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// What an `@import` says after its name.
+pub(crate) struct ImportPrelude {
+    pub href: String,
+    /// The request modifiers in its `url()`.
+    pub modifiers: Vec<String>,
+    /// `layer` (`Some("")`) or `layer(name)`.
+    pub layer: Option<String>,
+    pub supports: Option<String>,
+    pub media: Vec<String>,
+}
+
 pub(super) fn import_rule(prelude: &str) -> Option<Body> {
-    let (href, modifiers, mut rest) = url_with_modifiers(prelude)?;
-    let mut layer = None;
-    let mut supports = None;
-    let trimmed = rest.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("layer(") {
-        let (name, after) = parenthesized(&trimmed[5..])?;
-        layer = Some(layer_name(name)?);
-        rest = after;
-    } else if lower == "layer" || lower.starts_with("layer ") {
-        layer = Some(String::new());
-        rest = &trimmed[5..];
-    }
-    let trimmed = rest.trim_start();
-    if trimmed.to_ascii_lowercase().starts_with("supports(") {
-        let (condition, after) = parenthesized(&trimmed[8..])?;
-        supports = Some(collapse_space(condition.trim()));
-        rest = after;
-    }
+    let import = ImportPrelude::parse(prelude)?;
     Some(Body::Import {
-        href,
-        modifiers,
-        layer,
-        supports,
-        media: parse_media_list(rest),
+        href: import.href,
+        modifiers: import.modifiers,
+        layer: import.layer,
+        supports: import.supports,
+        media: import.media,
     })
+}
+
+impl ImportPrelude {
+    pub(crate) fn parse(prelude: &str) -> Option<Self> {
+        let (href, modifiers, mut rest) = url_with_modifiers(prelude)?;
+        let mut layer = None;
+        let mut supports = None;
+        let trimmed = rest.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("layer(") {
+            let (name, after) = parenthesized(&trimmed[5..])?;
+            layer = Some(layer_name(name)?);
+            rest = after;
+        } else if lower == "layer" || lower.starts_with("layer ") {
+            layer = Some(String::new());
+            rest = &trimmed[5..];
+        }
+        let trimmed = rest.trim_start();
+        if trimmed.to_ascii_lowercase().starts_with("supports(") {
+            let (condition, after) = parenthesized(&trimmed[8..])?;
+            supports = Some(collapse_space(condition.trim()));
+            rest = after;
+        }
+        Some(Self {
+            href,
+            modifiers,
+            layer,
+            supports,
+            media: parse_media_list(rest),
+        })
+    }
 }
 
 pub(super) fn namespace_rule(prelude: &str) -> Option<Body> {

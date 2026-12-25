@@ -81,6 +81,14 @@ impl Document {
             }
             restyled.sort_unstable();
         }
+        // The keyframes of an animation may be in units of a viewport that is not what it was,
+        // though the style of its element is.
+        if styler.viewport_keyframes() && !initial_full {
+            let moved = |id: &NodeId| full || before.contains_key(id);
+            restyled.extend(state.animations.nodes().filter(moved));
+            restyled.sort_unstable();
+            restyled.dedup();
+        }
         view.changed.reserve(changes.nodes.len());
         for id in &changes.nodes {
             if dom.exists(*id) {

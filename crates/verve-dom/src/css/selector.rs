@@ -969,7 +969,7 @@ fn nth(a: i32, b: i32, index: i32) -> bool {
     if a == 0 {
         return index == b;
     }
-    let n = index - b;
+    let (n, a) = (i64::from(index) - i64::from(b), i64::from(a));
     n % a == 0 && n / a >= 0
 }
 

@@ -1249,8 +1249,14 @@ fn grid_vertical_writing_modes_track_transpose_and_placement() {
             .engine
             .resolved_layout(page.node("vrl"))
             .expect("vrl resolved layout");
-        assert_eq!(resolved.grid_columns.as_deref(), Some(&[40., 60.][..]));
-        assert_eq!(resolved.grid_rows.as_deref(), Some(&[80., 50.][..]));
+        assert_eq!(
+            resolved.grid_columns.map(|tracks| tracks.sizes),
+            Some(vec![40., 60.])
+        );
+        assert_eq!(
+            resolved.grid_rows.map(|tracks| tracks.sizes),
+            Some(vec![80., 50.])
+        );
 
         // vertical-lr: rows run left-to-right along X.
         let vlr = page.rect("vlr");

@@ -1,10 +1,14 @@
 //! Post-declaration value normalization for the cascade: reusable color/math parse memos,
 //! `currentcolor` resolution, computed `font-size`, and CSS math folding.
 
+use std::sync::Arc;
+
 use super::calc::{Metrics, length, length_calc_with_metrics, math_text_with_metrics};
 use super::color::{color_text_with_current, color_text_with_scheme};
+use super::font_units::{FontTable, SharedFontTable, has_font_unit};
 use super::media::Environment;
 use super::style::{CustomsPool, Style};
+use super::styler::Styler;
 use super::values::format_px;
 use super::{ROOT_FONT_SIZE, font_size_px};
 use crate::fxhash::FxHashMap;
@@ -12,7 +16,9 @@ use crate::fxhash::FxHashMap;
 const MAX_MEMO_COLORS: usize = 4096;
 const MAX_MEMO_MATH: usize = 4096;
 
-type MathKey = (u32, u32, u32, u32, u32, u32);
+/// The font size, the root's, the line height, the root's, the container's width and height, and
+/// the viewport's.
+type MathKey = [u32; 8];
 type MathMemo = FxHashMap<MathKey, FxHashMap<String, Option<String>>>;
 
 /// The computed text of colors and math functions already worked out, reused across refreshes.
@@ -28,9 +34,33 @@ pub(super) struct Memo {
     math_env: Option<(u32, u32, u32)>,
     /// Weak intern pool for `Customs` layers so unchanged `--*` maps reuse their `Arc` pointer.
     pub(super) customs: CustomsPool,
+    /// Whether a property takes a value, by property and then value: a theme sets the same few
+    /// through `var()` on every element.
+    taken: FxHashMap<String, FxHashMap<String, bool>>,
 }
 
 impl Memo {
+    /// Whether `property` takes `value`, judged as a declaration written with it is.
+    pub(super) fn takes(&mut self, property: &str, value: &str) -> bool {
+        if let Some(taken) = self
+            .taken
+            .get(property)
+            .and_then(|values| values.get(value))
+        {
+            return *taken;
+        }
+        let taken = super::sheet::takes(property, value);
+        if !self.taken.contains_key(property) {
+            self.taken.insert(property.to_owned(), FxHashMap::default());
+        }
+        if let Some(values) = self.taken.get_mut(property)
+            && values.len() < MAX_MEMO_COLORS
+        {
+            values.insert(value.to_owned(), taken);
+        }
+        taken
+    }
+
     pub(super) fn sync_env(&mut self, env: &Environment) {
         let now = (
             env.width.to_bits(),
@@ -43,6 +73,116 @@ impl Memo {
             self.math_env = Some(now);
         }
     }
+}
+
+/// What the lengths of an element are worked out in, beside its own font.
+pub(super) struct Setting<'a> {
+    pub(super) env: &'a Environment,
+    pub(super) fonts: &'a FontTable,
+    /// The root element's style; `None` for the root element itself.
+    pub(super) root: Option<&'a Style>,
+    /// The font size and the line height of the root element.
+    pub(super) root_sizes: (f32, f32),
+    /// The width and the height of the element's query containers.
+    pub(super) container: (Option<f32>, Option<f32>),
+}
+
+impl Setting<'_> {
+    pub(super) fn metrics(&self, font_size: f32, line_height: f32) -> Metrics {
+        Metrics {
+            line_height,
+            root_line_height: self.root_sizes.1,
+            container_width: self.container.0,
+            container_height: self.container.1,
+            ..Metrics::from_fonts(font_size, self.root_sizes.0)
+        }
+    }
+
+    /// `metrics` with what the font of `style` measures, and the root's.
+    fn measured(&self, metrics: Metrics, style: &Style) -> Metrics {
+        let root = self.root.unwrap_or(style);
+        Metrics {
+            units: self.fonts.units(style, metrics.font_size),
+            root_units: self.fonts.units(root, metrics.root_font_size),
+            ..metrics
+        }
+    }
+
+    /// [`Setting::measured`] if `text` has a unit that asks for it.
+    fn measured_for(&self, text: &str, metrics: Metrics, style: &Style) -> Metrics {
+        if has_font_unit(text) {
+            self.measured(metrics, style)
+        } else {
+            metrics
+        }
+    }
+}
+
+/// What the lengths of a keyframe are worked out in: the window, or the frame, the element is in,
+/// and the root element.
+pub(crate) struct Surroundings {
+    env: Environment,
+    fonts: SharedFontTable,
+    root: Arc<Style>,
+}
+
+impl Surroundings {
+    /// Those of an element of a document with `root`, in the `viewport` of a frame if it is in one.
+    pub(crate) fn new(styler: &Styler, root: Arc<Style>, viewport: Option<[f32; 2]>) -> Self {
+        let mut env = styler.environment().clone();
+        if let Some([width, height]) = viewport {
+            [env.width, env.height] = [width, height];
+        }
+        Self {
+            env,
+            fonts: styler.shared_fonts(),
+            root,
+        }
+    }
+
+    pub(super) fn root_font(&self) -> f32 {
+        font_size_of(Some(&self.root))
+    }
+
+    /// `text` with its lengths in pixels, as [`Folder::with_pixels`] has it, on an element or for
+    /// the size of a font below one, of `style`.
+    pub(super) fn with_pixels(&self, text: &str, style: Option<&Style>) -> Option<String> {
+        if !mentions_cascade_unit(text) {
+            return None;
+        }
+        let initial = Style::new();
+        let style = style.unwrap_or(&initial);
+        let root_size = self.root_font();
+        let setting = Setting {
+            env: &self.env,
+            fonts: &self.fonts,
+            root: Some(&self.root),
+            root_sizes: (root_size, resolved_line_height(&self.root, root_size)),
+            container: (None, None),
+        };
+        let font_size = font_size_of(Some(style));
+        let metrics = setting.metrics(font_size, resolved_line_height(style, font_size));
+        let folder = Folder {
+            metrics: setting.measured_for(text, metrics, style),
+            env: &self.env,
+            used_viewport: &mut false,
+        };
+        folder.with_pixels(text)
+    }
+}
+
+/// The computed `font-size` of `style`, or the initial one.
+pub(super) fn font_size_of(style: Option<&Style>) -> f32 {
+    style
+        .and_then(|style| style.get("font-size"))
+        .and_then(|size| length(size, ROOT_FONT_SIZE))
+        .unwrap_or(ROOT_FONT_SIZE)
+}
+
+/// Whether `text` has a length in it that only the cascade can work out: in a unit of the font, of
+/// the line height, of the viewport or of a container.
+pub(super) fn mentions_cascade_unit(text: &str) -> bool {
+    has_foldable_bare_unit(text) || has_font_unit(text)
 }
 
 /// Whether `property` is a color's: what `getComputedStyle` answers as `rgb()`.
@@ -207,7 +347,7 @@ fn resolve_plain_currentcolor(
 }
 
 /// Whether `text` mentions a viewport-relative length unit (`vw`, `vh`, `vi`, `vb`, `vmin`, `vmax`).
-fn has_viewport_unit(text: &str) -> bool {
+pub(super) fn has_viewport_unit(text: &str) -> bool {
     let bytes = text.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         if !b.eq_ignore_ascii_case(&b'v') {
@@ -281,6 +421,7 @@ fn computed_font_size(
         || lower.ends_with("lh")
         || has_container_unit(value)
         || has_foldable_unit_suffix(&lower)
+        || has_font_unit(value)
     {
         if has_viewport_unit(value) || has_container_unit(value) {
             *used_viewport = true;
@@ -296,9 +437,7 @@ fn computed_font_size(
 pub(super) fn compute_font_size(
     style: &mut Style,
     inherited: &Style,
-    (root_font, root_lh): (f32, f32),
-    (container_width, container_height): (Option<f32>, Option<f32>),
-    env: &Environment,
+    setting: &Setting<'_>,
     used_viewport: &mut bool,
 ) -> f32 {
     let parent_size = inherited
@@ -309,17 +448,12 @@ pub(super) fn compute_font_size(
         return parent_size;
     }
     let parent_lh = resolved_line_height(inherited, parent_size);
-    let metrics = Metrics {
-        font_size: parent_size,
-        root_font_size: root_font,
-        line_height: parent_lh,
-        root_line_height: root_lh,
-        container_width,
-        container_height,
-    };
-    let own = style
-        .get("font-size")
-        .and_then(|size| computed_font_size(size, metrics, env, used_viewport));
+    let metrics = setting.metrics(parent_size, parent_lh);
+    // The size of a font is not measured in the font: its units are the parent's.
+    let own = style.get("font-size").and_then(|size| {
+        let metrics = setting.measured_for(size, metrics, inherited);
+        computed_font_size(size, metrics, setting.env, used_viewport)
+    });
     if let Some(px) = own {
         style.insert("font-size".into(), format_px(px));
         return px;
@@ -331,6 +465,50 @@ pub(super) fn compute_font_size(
         .unwrap_or(parent_size)
 }
 
+/// `font-weight` computed to its number (CSS Fonts 4 §2.2): `normal` is 400 and `bold` 700, a
+/// number is held to `[1, 1000]`, and `bolder` and `lighter` step from the parent's weight, so
+/// that what inherits them inherits the step taken and not the word to take it again.
+pub(super) fn compute_font_weight(style: &mut Style, inherited: &Style) {
+    if style.shares_inherited_with(inherited) {
+        return;
+    }
+    let Some(text) = style.get("font-weight").map(|text| text.trim()) else {
+        return;
+    };
+    let parent = || {
+        inherited
+            .get("font-weight")
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .unwrap_or(400.)
+    };
+    let weight = if let Ok(number) = text.parse::<f32>() {
+        if (1. ..=1000.).contains(&number) {
+            return;
+        }
+        number.clamp(1., 1000.)
+    } else if text.eq_ignore_ascii_case("normal") {
+        400.
+    } else if text.eq_ignore_ascii_case("bold") {
+        700.
+    } else if text.eq_ignore_ascii_case("bolder") {
+        match parent() {
+            w if w < 350. => 400.,
+            w if w < 550. => 700.,
+            w => w.max(900.),
+        }
+    } else if text.eq_ignore_ascii_case("lighter") {
+        match parent() {
+            w if w < 100. => w,
+            w if w < 550. => 100.,
+            w if w < 750. => 400.,
+            _ => 700.,
+        }
+    } else {
+        return;
+    };
+    style.insert("font-weight".into(), super::syntax::decimal(weight));
+}
+
 /// Resolves the element's `line-height` to pixels for `lh` / `rlh` unit evaluation.
 /// If `line-height` itself references `lh` / `rlh` / `cq*`, it resolves against the parent's
 /// line height / query container and writes back the computed pixel value.
@@ -338,9 +516,7 @@ pub(super) fn compute_line_height(
     style: &mut Style,
     inherited: &Style,
     font_size: f32,
-    (root_font, root_lh): (f32, f32),
-    (container_width, container_height): (Option<f32>, Option<f32>),
-    env: &Environment,
+    setting: &Setting<'_>,
     used_viewport: &mut bool,
 ) -> f32 {
     if style.shares_inherited_with(inherited) {
@@ -372,15 +548,8 @@ pub(super) fn compute_line_height(
         .and_then(|v| length(v, ROOT_FONT_SIZE))
         .unwrap_or(ROOT_FONT_SIZE);
     let parent_lh = resolved_line_height(inherited, parent_font);
-    let metrics = Metrics {
-        font_size,
-        root_font_size: root_font,
-        line_height: parent_lh,
-        root_line_height: root_lh,
-        container_width,
-        container_height,
-    };
-    let Some(amount) = length_calc_with_metrics(trimmed, metrics, env) else {
+    let metrics = setting.measured_for(trimmed, setting.metrics(font_size, parent_lh), style);
+    let Some(amount) = length_calc_with_metrics(trimmed, metrics, setting.env) else {
         return font_size * 1.2;
     };
     let px = amount.px + amount.percent / 100. * font_size;
@@ -403,8 +572,8 @@ fn has_foldable_unit_suffix(lower: &str) -> bool {
         || lower.ends_with("cap")
         || lower.ends_with("ric")
         || lower.ends_with("ic")
-        || lower.ends_with("rex")
-        || lower.ends_with("rch")
+        || lower.ends_with("ex")
+        || lower.ends_with("ch")
         || lower.ends_with("vw")
         || lower.ends_with("vh")
         || lower.ends_with("vi")
@@ -446,92 +615,232 @@ fn has_foldable_bare_unit(text: &str) -> bool {
 
 /// A value that is a mathematical function is computed: what is all absolute folds into
 /// pixels, what has a percentage in it keeps a `calc()` for the drawer to resolve against its
-/// basis. Bare `lh` / `rlh` and container-query (`cq*`) lengths are resolved to computed pixels
-/// here as well.
+/// basis. Bare `lh` / `rlh`, container-query (`cq*`) and viewport lengths, and those in a unit of
+/// the font, are resolved to computed pixels here as well.
 pub(super) fn compute_math(
     style: &mut Style,
     inherited: &Style,
     metrics: Metrics,
-    env: &Environment,
+    setting: &Setting<'_>,
     memo: &mut Memo,
     used_viewport: &mut bool,
 ) {
-    let key = (
+    let env = setting.env;
+    let key = [
         metrics.font_size.to_bits(),
         metrics.root_font_size.to_bits(),
         metrics.line_height.to_bits(),
         metrics.root_line_height.to_bits(),
         metrics.container_width.map_or(u32::MAX, f32::to_bits),
         metrics.container_height.map_or(u32::MAX, f32::to_bits),
-    );
-    let inherited_shared = style.shares_inherited_with(inherited);
-    let mut fold_entry = |property: &String, value: &mut String| {
+        env.width.to_bits(),
+        env.height.to_bits(),
+    ];
+    let own_inherited = !style.shares_inherited_with(inherited) && style.has_inherited();
+    let mut font_units = false;
+    let mut folder = Folder {
+        metrics,
+        env,
+        used_viewport,
+    };
+    let mut fold = |property: &String, value: &mut String| {
+        if has_font_unit(value) {
+            font_units = true;
+        } else {
+            folder.fold(property, value, Some((memo, key)));
+        }
+    };
+    for (property, value) in style.own_iter_mut() {
+        fold(property, value);
+    }
+    if own_inherited {
+        for (property, value) in style.inherited_iter_mut() {
+            fold(property, value);
+        }
+    }
+    if !font_units {
+        return;
+    }
+    // Few values are written in the font's units, and only they need it measured.
+    folder.metrics = setting.measured(metrics, style);
+    for (property, value) in style.own_iter_mut() {
+        if !has_font_unit(value) {
+            continue;
+        }
+        match folder
+            .of_font_size(value)
+            .filter(|_| !property.starts_with("--"))
+        {
+            Some(text) => *value = text,
+            None => folder.fold(property, value, None),
+        }
+    }
+    let mut fold = |property: &String, value: &mut String| {
+        if has_font_unit(value) {
+            folder.fold(property, value, None);
+        }
+    };
+    if own_inherited {
+        for (property, value) in style.inherited_iter_mut() {
+            fold(property, value);
+        }
+    }
+}
+
+/// Computes the lengths in the values of one element.
+struct Folder<'a> {
+    metrics: Metrics,
+    env: &'a Environment,
+    used_viewport: &'a mut bool,
+}
+
+impl Folder<'_> {
+    /// Folds what is math in `value`, remembering in the memo, if there is one for it, what its
+    /// text comes to with the metrics that are the key.
+    fn fold(&mut self, property: &str, value: &mut String, memo: Option<(&mut Memo, MathKey)>) {
         if value.contains('(') {
-            if has_viewport_unit(value) || has_container_unit(value) {
-                *used_viewport = true;
-            }
+            self.note_viewport(value);
+            let Some((memo, key)) = memo else {
+                if let Some(text) = self.folded(property, value) {
+                    *value = text;
+                }
+                return;
+            };
             let by_metrics = memo.math.entry(key).or_default();
             if let Some(cached) = by_metrics.get(value.as_str()) {
                 if let Some(text) = cached {
                     value.clone_from(text);
                 }
-            } else {
-                let computed = if super::calc_size::has_calc_size(value) {
-                    super::calc_size::compute(property, value, metrics, env)
-                } else {
-                    math_text_with_metrics(value, metrics, env)
-                        .map(|s| match s.as_str() {
-                            "NaN" => "0".to_owned(),
-                            "infinity" => "33554400".to_owned(),
-                            "-infinity" => "-33554400".to_owned(),
-                            _ => s,
-                        })
-                        .or_else(|| {
-                            (!property.starts_with("--"))
-                                .then(|| fold_embedded_math(value, metrics, env))
-                                .flatten()
-                        })
-                };
-                if memo.math_entries < MAX_MEMO_MATH {
-                    by_metrics.insert(value.clone(), computed.clone());
-                    memo.math_entries += 1;
-                }
-                if let Some(text) = computed {
-                    *value = text;
-                }
+                return;
             }
-        } else if !property.starts_with("--") && has_foldable_bare_unit(value) {
-            if has_viewport_unit(value) || has_container_unit(value) {
-                *used_viewport = true;
+            let computed = self.folded(property, value);
+            if memo.math_entries < MAX_MEMO_MATH {
+                by_metrics.insert(value.clone(), computed.clone());
+                memo.math_entries += 1;
             }
-            let mut changed = false;
-            let words: Vec<String> = value
-                .split_whitespace()
-                .map(|word| {
-                    let bare = word.trim_end_matches(',');
-                    let lower = bare.to_ascii_lowercase();
-                    if has_foldable_unit_suffix(&lower)
-                        && let Some(calc) = length_calc_with_metrics(bare, metrics, env)
-                        && calc.percent == 0.
-                    {
-                        changed = true;
-                        return format!("{}{}", format_px(calc.px), &word[bare.len()..]);
-                    }
-                    word.to_owned()
-                })
-                .collect();
-            if changed {
-                *value = words.join(" ");
+            if let Some(text) = computed {
+                *value = text;
+            }
+        } else if !property.starts_with("--")
+            && mentions_cascade_unit(value)
+            // What is in a string is not a length.
+            && !value.contains(['"', '\''])
+        {
+            self.note_viewport(value);
+            if let Some(text) = self.folded_words(value) {
+                *value = text;
             }
         }
-    };
-    for (property, value) in style.own_iter_mut() {
-        fold_entry(property, value);
     }
-    if !inherited_shared && style.has_inherited() {
-        for (property, value) in style.inherited_iter_mut() {
-            fold_entry(property, value);
+
+    /// A `value` that is one length in a unit of the element's own font, in `em`: it is as many
+    /// of the font's size at any size, and so follows a `font-size` that an animation moves.
+    fn of_font_size(&self, value: &str) -> Option<String> {
+        let word = value.trim();
+        let unit = word.trim_start_matches(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+        let own = ["ex", "ch", "cap", "ic"]
+            .iter()
+            .any(|own| unit.eq_ignore_ascii_case(own));
+        if !own || self.metrics.font_size <= 0. {
+            return None;
         }
+        let length = length_calc_with_metrics(word, self.metrics, self.env)?;
+        Some(format!("{}em", length.px / self.metrics.font_size))
+    }
+
+    fn note_viewport(&mut self, value: &str) {
+        if has_viewport_unit(value) || has_container_unit(value) {
+            *self.used_viewport = true;
+        }
+    }
+
+    /// The text of a `value` with a function in it, if there is math in it to fold.
+    fn folded(&self, property: &str, value: &str) -> Option<String> {
+        let (metrics, env) = (self.metrics, self.env);
+        if super::calc_size::has_calc_size(value) {
+            return super::calc_size::compute(property, value, metrics, env);
+        }
+        if let Some(folded) = math_text_with_metrics(value, metrics, env) {
+            return Some(match folded.as_str() {
+                "NaN" => "0".to_owned(),
+                "infinity" => "33554400".to_owned(),
+                "-infinity" => "-33554400".to_owned(),
+                _ => folded,
+            });
+        }
+        if property.starts_with("--") {
+            return None;
+        }
+        let folded = fold_embedded_math(value, metrics, env);
+        let rest = folded.as_deref().unwrap_or(value);
+        self.with_pixels(rest).or(folded)
+    }
+
+    /// `text` with every length in it that only the cascade can work out in pixels: what is left of
+    /// a function that has a percentage in it, `min(65ch, 100%)`, is the drawer's to resolve.
+    fn with_pixels(&self, text: &str) -> Option<String> {
+        if !mentions_cascade_unit(text) {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let is_word =
+            |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') || b >= 128;
+        let mut out = String::with_capacity(text.len());
+        let (mut at, mut copied) = (0, 0);
+        while at < bytes.len() {
+            let start = at;
+            match bytes[at] {
+                quote @ (b'"' | b'\'') => {
+                    at += 1;
+                    while at < bytes.len() && bytes[at] != quote {
+                        at += if bytes[at] == b'\\' { 2 } else { 1 };
+                    }
+                    at += 1;
+                }
+                b if is_word(b) || matches!(b, b'#' | b'+') => {
+                    at += 1;
+                    while at < bytes.len() && is_word(bytes[at]) {
+                        at += 1;
+                    }
+                    let word = &text[start..at];
+                    if word.eq_ignore_ascii_case("url") && bytes.get(at) == Some(&b'(') {
+                        at += text[at..].find(')').unwrap_or(text.len() - at);
+                    } else if has_foldable_unit_suffix(&word.to_ascii_lowercase())
+                        && let Some(length) = length_calc_with_metrics(word, self.metrics, self.env)
+                    {
+                        out.push_str(&text[copied..start]);
+                        out.push_str(&format_px(length.px));
+                        copied = at;
+                    }
+                }
+                _ => at += 1,
+            }
+        }
+        (copied > 0).then(|| {
+            out.push_str(&text[copied..]);
+            out
+        })
+    }
+
+    /// The text of a `value` of bare words, if a length in it is one to fold.
+    fn folded_words(&self, value: &str) -> Option<String> {
+        let mut changed = false;
+        let words: Vec<String> = value
+            .split_whitespace()
+            .map(|word| {
+                let bare = word.trim_end_matches(',');
+                let lower = bare.to_ascii_lowercase();
+                if has_foldable_unit_suffix(&lower)
+                    && let Some(calc) = length_calc_with_metrics(bare, self.metrics, self.env)
+                    && calc.percent == 0.
+                {
+                    changed = true;
+                    return format!("{}{}", format_px(calc.px), &word[bare.len()..]);
+                }
+                word.to_owned()
+            })
+            .collect();
+        changed.then(|| words.join(" "))
     }
 }
 

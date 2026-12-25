@@ -11,8 +11,11 @@
 //! whole; anything else is written back as it was set.
 
 mod math;
+mod units;
 pub(crate) use math::computed_position;
 use math::{MATH_FUNCTIONS, math};
+use units::{angles_in_degrees, is_angle};
+pub(crate) use units::{is_time_property, times_in_seconds};
 
 use super::color_value::number_text;
 
@@ -70,6 +73,7 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
                 &["insert", "replace"],
             ],
         ),
+        "text-spacing" => Some(super::shorthand::text_spacing_text(value)),
         "text-indent" => text_indent(&parts),
         "flex" => flex(&parts),
         "white-space" => white_space(&parts),
@@ -122,6 +126,9 @@ pub(crate) fn computed(property: &str, value: &str) -> Option<String> {
     if property == "font-palette" {
         return super::palette::serialize_font_palette(value, true);
     }
+    if property == "rotate" {
+        return specified(property, value).map(|text| angles_in_degrees(&text));
+    }
     if super::calc_size::has_calc_size(value) {
         return super::calc_size::serialize_specified(property, value);
     }
@@ -132,12 +139,12 @@ pub(crate) fn computed(property: &str, value: &str) -> Option<String> {
         "font-size-adjust",
         "text-transform",
         "text-autospace",
+        "text-spacing",
         "flex",
         "white-space",
         "text-wrap",
         "display",
         "aspect-ratio",
-        "rotate",
         "scale",
         "translate",
         "grid-row",
@@ -638,15 +645,6 @@ fn font_with(parts: &[String], families: fn(&[String]) -> Option<String>) -> Opt
     }
     out.push(family);
     Some(out.join(" "))
-}
-
-fn is_angle(part: &str) -> bool {
-    let lower = part.to_ascii_lowercase();
-    ["deg", "grad", "rad", "turn"].iter().any(|unit| {
-        lower
-            .strip_suffix(unit)
-            .is_some_and(|n| plain_number(n).is_some())
-    }) || MATH_FUNCTIONS.contains(&lower.split('(').next().unwrap_or(""))
 }
 
 /// The families as they were written, one space between words and `, ` between families.

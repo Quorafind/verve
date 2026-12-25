@@ -15,6 +15,7 @@ use declarations::{
     valid_declaration,
 };
 pub(crate) use declarations::{checker, declarations_checked, family_names, split_declarations};
+pub(crate) use preludes::ImportPrelude;
 use preludes::{
     balanced, collapse_space, ident_name, import_rule, layer_name, namespace_rule, scope_rule,
     split_commas, supports_condition, unquote,

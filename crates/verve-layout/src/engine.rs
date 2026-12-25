@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use verve_dom::{Changes, NodeId, Rect, Snapshot};
+use verve_dom::{Changes, FontQuery, FontUnits, NodeId, Rect, Snapshot};
 
 use crate::cache::LayoutCache;
 use crate::chunks;
@@ -16,7 +16,7 @@ use crate::engine_helpers::{
     placements, rects_of, reread_markers,
 };
 use crate::engine_paint::{build_located, scroll_steady};
-use crate::fonts::FontRegistry;
+use crate::fonts::{self, FontRegistry, Platform};
 use crate::incremental::{
     PreparedPatch, Reread, Step, UpdateStats, classify, install, install_patch, prepare_patch,
     reread,
@@ -24,7 +24,7 @@ use crate::incremental::{
 use crate::inline::InlineLayout;
 use crate::inline::query::{self, Placement};
 use crate::layout::{Laid, settle, settle_into, try_settle_subtree};
-use crate::measure::TextMeasurer;
+use crate::measure::{FontRequest, TextMeasurer};
 use crate::paint::{self, Text};
 use crate::place::{self, Placed, ScrollMap, Scrollers, place};
 use crate::props::Position;
@@ -269,6 +269,30 @@ impl LayoutEngine {
     /// lays everything out again (text laid out in a fallback font is shaped again).
     pub fn register_font(&mut self, family: &str, face: &crate::FaceDescriptors) -> bool {
         self.fonts.register(family, face)
+    }
+
+    /// What the CSS units that are measures of a font come to in the one `query` asks for: the
+    /// first of its families there is, or the one text falls back to.
+    pub fn font_units(&self, query: &FontQuery<'_>) -> FontUnits {
+        let declared = fonts::split_families(query.families);
+        let families = fonts::stack(Platform::current(), &declared, None, &self.fonts);
+        let request = FontRequest {
+            weight: query.weight,
+            slant: query.slant,
+            stretch: query.stretch,
+        };
+        let font = self.measurer.resolve(&families, request);
+        let metrics = self.measurer.metrics(font, query.size);
+        let advance = |text: &str| self.measurer.shape(text, font, query.size).width;
+        let assumed = FontUnits::of_size(query.size);
+        // A font without the character, or that does not say, is assumed to be as the spec has it.
+        let or = |measured: f32, assumed: f32| if measured > 0. { measured } else { assumed };
+        FontUnits {
+            ex: or(metrics.x_height, assumed.ex),
+            ch: or(advance("0"), assumed.ch),
+            cap: or(metrics.cap_height, metrics.ascent),
+            ic: or(advance("\u{6c34}"), assumed.ic),
+        }
     }
 
     /// The measurer text is shaped with.

@@ -979,6 +979,7 @@ impl Painter<'_> {
         let Some((cols, _)) = self.tree.taffy.grid_tracks(taffy_node) else {
             return;
         };
+        let cols = &cols.sizes;
         if cols.len() < 2 {
             return;
         }
@@ -1215,6 +1216,7 @@ impl Painter<'_> {
             node: node.node,
             viewport,
             content: self.placed.content_of(index),
+            back: crate::place::scrolls_back_at(tree, index),
             scrollbar: node.props.input.scrollbar,
         });
     }

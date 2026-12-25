@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use verve_dom::{Align, NodeId, OffsetBox, Rect, ResolvedLayout, ScrollRequest};
+use verve_dom::{Align, GridTracks, NodeId, OffsetBox, Rect, ResolvedLayout, ScrollRequest};
 
 use crate::edit;
 use crate::engine::{LayoutEngine, State};
@@ -76,7 +76,8 @@ impl LayoutEngine {
     }
 
     /// Content-box `[width, height]` of every element establishing a CSS size container
-    /// (`container-type: inline-size | size`), for feeding real layout widths back into `@container`.
+    /// (`container-type: inline-size | size`) and of every iframe with a document, for feeding real
+    /// layout widths back into `@container` and into the viewport units of the document.
     pub fn size_container_rects(&self) -> Vec<(NodeId, [f32; 2])> {
         let Some(state) = self.state.as_ref() else {
             return Vec::new();
@@ -95,7 +96,7 @@ impl LayoutEngine {
                         "inline-size" | "size"
                     )
                 });
-            if is_container {
+            if is_container || state.snapshot.dom.iframe_document(b.node).is_some() {
                 let border = state.laid.border[index];
                 let padding = state.laid.padding[index];
                 let size = state.laid.size[index];
@@ -247,13 +248,18 @@ impl LayoutEngine {
             ],
             None => [size[0] * 0.5, size[1] * 0.5],
         };
+        let resolved = |tracks: &taffy::ResolvedGridTracks| GridTracks {
+            sizes: tracks.sizes.clone(),
+            explicit_start: tracks.explicit_start,
+            explicit: tracks.explicit,
+        };
         let (grid_columns, grid_rows) = if matches!(
             box_node.props.display,
             crate::props::Display::Grid | crate::props::Display::InlineGrid
         ) {
             match tree.taffy.grid_tracks(box_node.taffy) {
-                Some((cols, rows)) => (Some(cols.to_vec()), Some(rows.to_vec())),
-                None => (Some(Vec::new()), Some(Vec::new())),
+                Some((cols, rows)) => (Some(resolved(cols)), Some(resolved(rows))),
+                None => (Some(GridTracks::default()), Some(GridTracks::default())),
             }
         } else {
             (None, None)

@@ -530,3 +530,50 @@ fn login_tip_fit_content_height_and_svg_auto_intrinsic_size() {
         );
     });
 }
+
+/// CSS Sizing 3 §5.1: a content size is as good a limit as a length, on a box with a size of its
+/// own too.
+#[test]
+fn a_content_size_limits_a_box_that_has_a_size_of_its_own() {
+    on_page(|| {
+        let page = page(
+            r#"<style>.in { width: 60px; height: 30px }</style>
+            <div id="most" style="width: 200px; max-width: min-content"><div class="in"></div></div>
+            <div id="least" style="width: 10px; min-width: max-content"><div class="in"></div></div>
+            <div id="low" style="height: 5px; min-height: min-content"><div class="in"></div></div>
+            <div id="high" style="height: 90px; max-height: max-content"><div class="in"></div></div>
+            <div id="loose" style="width: 200px; max-width: max-content; min-width: 80px"><div class="in"></div></div>"#,
+        );
+        assert_eq!(page.rect("most")[2], 60.);
+        assert_eq!(page.rect("least")[2], 60.);
+        assert_eq!(page.rect("low")[3], 30.);
+        assert_eq!(page.rect("high")[3], 30.);
+        assert_eq!(page.rect("loose")[2], 80., "a least width wins over a most");
+    });
+}
+
+/// A limit that is the height of the content is measured at the box's own width, and a child that
+/// is as high as a share of the box's `height` is still that: it is not nothing for being asked
+/// about while the limit is not known.
+#[test]
+fn the_height_of_the_content_limits_a_box_as_it_is_laid_out() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+              .all { height: 100% } .deep { height: 40px } .cut { max-height: max-content }
+            </style>
+            <div style="height: 400px; width: 400px; position: relative">
+              <div id="px" class="cut" style="float: left; height: 300px"><div class="all"><div class="deep"></div></div></div>
+              <div id="share" class="cut" style="position: absolute; height: 50%"><div class="all"><div class="deep"></div></div></div>
+              <div id="auto" class="cut" style="position: absolute"><div class="all"><div class="deep"></div></div></div>
+            </div>
+            <div style="width: 200px">
+              <div id="half" style="width: 50%; height: 300px; max-height: max-content"><div style="float: left; width: 50px; height: 20px"></div><div style="float: left; width: 50px; height: 20px"></div><div style="clear: both"></div></div>
+            </div>"#,
+        );
+        assert_eq!(page.rect("px")[3], 300.);
+        assert_eq!(page.rect("share")[3], 200.);
+        assert_eq!(page.rect("auto")[3], 40.);
+        assert_eq!(page.rect("half")[3], 20., "both floats fit side by side");
+    });
+}

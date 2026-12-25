@@ -25,6 +25,22 @@ pub(super) enum PunctClass {
     Colon,
     /// Fullwidth middle dot (`・` U+30FB, `·` U+00B7, `･` U+FF65).
     MiddleDot,
+    /// An opening bracket or quote that is not fullwidth: never trimmed itself.
+    OpenNarrow,
+    /// A closing bracket or quote that is not fullwidth: never trimmed itself.
+    CloseNarrow,
+}
+
+impl PunctClass {
+    /// Whether a fullwidth opening bracket is set half-width after this one (CSS Text 4 §8.2.1).
+    fn trims_open_after(self) -> bool {
+        self != Self::CloseNarrow
+    }
+
+    /// Whether a fullwidth closing bracket is set half-width before this one.
+    fn trims_close_before(self) -> bool {
+        !matches!(self, Self::Open | Self::OpenNarrow)
+    }
 }
 
 /// One trimmed character inside a [`TextItem`], keyed by its processed UTF-8 byte offset.
@@ -86,7 +102,9 @@ pub(super) fn classify(ch: char) -> Option<PunctClass> {
 pub(super) fn may_have_cjk_punct(texts: &[TextItem]) -> bool {
     texts.iter().any(|t| {
         let s = &t.processed.text;
-        !s.is_ascii() && s.chars().any(|ch| classify(ch).is_some())
+        !s.is_ascii()
+            && (t.style.text_spacing_trim == TextSpacingTrim::Halt
+                || s.chars().any(|ch| classify(ch).is_some()))
     })
 }
 
@@ -117,10 +135,45 @@ fn single_glyph_advance(
 #[inline]
 fn is_fullwidth_char(text: &TextItem, byte: usize, ch: char) -> bool {
     let size = text.style.size;
-    if size <= 0. {
+    // A font that was asked for its half-width forms has no fullwidth punctuation.
+    if size <= 0. || text.style.text_spacing_trim == TextSpacingTrim::Halt {
         return false;
     }
     single_glyph_advance(text, byte, ch).is_some_and(|(_, _, adv)| adv >= size * FULLWIDTH_RATIO)
+}
+
+/// What the character at `byte` is to the fullwidth punctuation beside it, as the font has it.
+fn class_in_font(text: &TextItem, byte: usize, ch: char) -> Option<PunctClass> {
+    let class = classify(ch);
+    if class.is_some()
+        && (text.style.text_spacing_trim == TextSpacingTrim::Halt
+            || is_fullwidth_char(text, byte, ch))
+    {
+        return class;
+    }
+    match (class, ch) {
+        (Some(PunctClass::Open), _) | (None, '(' | '[' | '{') => Some(PunctClass::OpenNarrow),
+        (Some(PunctClass::Close), '\u{2019}' | '\u{201D}') | (None, ')' | ']' | '}') => {
+            Some(PunctClass::CloseNarrow)
+        }
+        _ => None,
+    }
+}
+
+/// The half-width form the font has for the character at `byte`, if `font-feature-settings` asks
+/// for them. No other is made up: a character without one is as wide as it is.
+fn feature_halt(
+    text: &TextItem,
+    byte: usize,
+    ch: char,
+    measurer: &dyn TextMeasurer,
+    vertical: bool,
+) -> Option<GlyphHalt> {
+    if text.style.text_spacing_trim != TextSpacingTrim::Halt || ch.is_ascii() {
+        return None;
+    }
+    let (gid, font, _) = single_glyph_advance(text, byte, ch)?;
+    measurer.glyph_halt(text.style.font, font, gid, text.style.size, vertical)
 }
 
 /// Resolves the half-width [`GlyphHalt`] adjustment for a fullwidth `Open` or `Close` punctuation
@@ -164,7 +217,7 @@ fn resolve_trim(
             advance_delta: delta,
             offset_delta: 0.,
         }),
-        PunctClass::Colon | PunctClass::MiddleDot => None,
+        _ => None,
     }
 }
 
@@ -188,8 +241,8 @@ struct LineToken {
 fn trims_line_start(mode: TextSpacingTrim, first: bool, after_forced: bool) -> bool {
     match mode {
         TextSpacingTrim::TrimStart | TextSpacingTrim::TrimBoth | TextSpacingTrim::TrimAll => true,
-        TextSpacingTrim::Normal | TextSpacingTrim::SpaceFirst => !first && !after_forced,
-        TextSpacingTrim::SpaceAll => false,
+        TextSpacingTrim::SpaceFirst => !first && !after_forced,
+        TextSpacingTrim::Normal | TextSpacingTrim::SpaceAll | TextSpacingTrim::Halt => false,
     }
 }
 
@@ -206,8 +259,7 @@ fn trailing_neighbor(ifc: &Ifc, placed: &[Placed]) -> (Option<PunctClass>, bool)
                 let slice = &text.processed.text[a as usize..b as usize];
                 if let Some((rel, ch)) = slice.char_indices().next_back() {
                     let byte = a as usize + rel;
-                    let cls = classify(ch).filter(|_| is_fullwidth_char(text, byte, ch));
-                    return (cls, barrier);
+                    return (class_in_font(text, byte, ch), barrier);
                 }
             }
             Piece::Atomic(_) | Piece::Break => return (None, true),
@@ -284,8 +336,8 @@ pub(super) fn chunk_trim_adjustment(
                 let mode = text.style.text_spacing_trim;
                 for (rel, ch) in text.processed.text[a_u..b_u].char_indices() {
                     let byte = a_u + rel;
-                    let class = classify(ch);
-                    let fullwidth = class.is_some() && is_fullwidth_char(text, byte, ch);
+                    let class = class_in_font(text, byte, ch);
+                    let fullwidth = classify(ch).is_some() && is_fullwidth_char(text, byte, ch);
                     tokens.push(LineToken {
                         placed_idx: p_idx,
                         item_idx: item,
@@ -355,6 +407,15 @@ pub(super) fn chunk_trim_adjustment(
         }
     };
 
+    for tok in &tokens {
+        if let Some(text) = item_text(ifc, tok.item_idx)
+            && let Some(halt) =
+                feature_halt(text, tok.byte as usize, tok.ch, measurer, ifc.vertical)
+        {
+            always_delta += halt.advance_delta;
+        }
+    }
+
     // Rule D (TrimAll) + Rule B (line start) + Rule A (adjacent pairs).
     for i in 0..tokens.len() {
         let tok = tokens[i];
@@ -382,30 +443,16 @@ pub(super) fn chunk_trim_adjustment(
         if cls == PunctClass::Open && !tok.barrier_before {
             let prev = if i == 0 {
                 if !prev_barrier { prev_cls } else { None }
-            } else if tokens[i - 1].fullwidth {
-                tokens[i - 1].class
             } else {
-                None
+                tokens[i - 1].class
             };
-            if matches!(
-                prev,
-                Some(
-                    PunctClass::Open
-                        | PunctClass::Close
-                        | PunctClass::Colon
-                        | PunctClass::MiddleDot
-                )
-            ) {
+            if prev.is_some_and(PunctClass::trims_open_after) {
                 apply_trim(i, &mut trimmed, &mut always_delta);
             }
         } else if cls == PunctClass::Close
             && i + 1 < tokens.len()
             && !tokens[i + 1].barrier_before
-            && tokens[i + 1].fullwidth
-            && matches!(
-                tokens[i + 1].class,
-                Some(PunctClass::Close | PunctClass::Colon | PunctClass::MiddleDot)
-            )
+            && (tokens[i + 1].class).is_some_and(PunctClass::trims_close_before)
         {
             apply_trim(i, &mut trimmed, &mut always_delta);
         }
@@ -418,11 +465,7 @@ pub(super) fn chunk_trim_adjustment(
         && !prev_barrier
         && !tokens[0].barrier_before
         && prev_cls == Some(PunctClass::Close)
-        && tokens[0].fullwidth
-        && matches!(
-            tokens[0].class,
-            Some(PunctClass::Close | PunctClass::Colon | PunctClass::MiddleDot)
-        )
+        && (tokens[0].class).is_some_and(PunctClass::trims_close_before)
         && let Some(save) = trailing_close_delta(ifc, measurer, &current.placed)
     {
         always_delta += save;
@@ -472,7 +515,10 @@ fn trailing_close_delta(ifc: &Ifc, measurer: &dyn TextMeasurer, placed: &[Placed
             Piece::Text { item, a, b } => {
                 let text = item_text(ifc, item)?;
                 let mode = text.style.text_spacing_trim;
-                if matches!(mode, TextSpacingTrim::SpaceAll | TextSpacingTrim::TrimAll) {
+                if matches!(
+                    mode,
+                    TextSpacingTrim::SpaceAll | TextSpacingTrim::TrimAll | TextSpacingTrim::Halt
+                ) {
                     return None;
                 }
                 let slice = &text.processed.text[a as usize..b as usize];
@@ -519,8 +565,8 @@ pub(super) fn compute_line_trims(
                 let mode = text.style.text_spacing_trim;
                 for (rel, ch) in text.processed.text[a_u..b_u].char_indices() {
                     let byte = a_u + rel;
-                    let class = classify(ch);
-                    let fullwidth = class.is_some() && is_fullwidth_char(text, byte, ch);
+                    let class = class_in_font(text, byte, ch);
+                    let fullwidth = classify(ch).is_some() && is_fullwidth_char(text, byte, ch);
                     tokens.push(LineToken {
                         placed_idx: p_idx,
                         item_idx: item,
@@ -553,10 +599,26 @@ pub(super) fn compute_line_trims(
     }
 
     let len = tokens.len();
-    let mut trimmed = vec![false; len];
+    let trim = |tok: LineToken, halt: GlyphHalt, acc: &mut Acc, trims: &mut LineTrims| {
+        trims.per_placed[tok.placed_idx].push(CharTrim {
+            byte: tok.byte,
+            halt,
+        });
+        let width = &mut acc.placed[tok.placed_idx].width;
+        *width = (*width + halt.advance_delta).max(0.);
+    };
 
     for i in 0..len {
         let tok = tokens[i];
+        if tok.mode == TextSpacingTrim::Halt {
+            if let Some(text) = item_text(ifc, tok.item_idx)
+                && let Some(halt) =
+                    feature_halt(text, tok.byte as usize, tok.ch, measurer, ifc.vertical)
+            {
+                trim(tok, halt, acc, &mut trims);
+            }
+            continue;
+        }
         if !tok.fullwidth || tok.mode == TextSpacingTrim::SpaceAll {
             continue;
         }
@@ -569,25 +631,12 @@ pub(super) fn compute_line_trims(
             true
         } else if i == 0 && !tok.barrier_before && cls == PunctClass::Open {
             trims_line_start(tok.mode, acc.first, acc.after_forced)
-        } else if cls == PunctClass::Open && i > 0 && !tok.barrier_before && tokens[i - 1].fullwidth
-        {
-            matches!(
-                tokens[i - 1].class,
-                Some(
-                    PunctClass::Open
-                        | PunctClass::Close
-                        | PunctClass::Colon
-                        | PunctClass::MiddleDot
-                )
-            )
+        } else if cls == PunctClass::Open && i > 0 && !tok.barrier_before {
+            (tokens[i - 1].class).is_some_and(PunctClass::trims_open_after)
         } else if cls == PunctClass::Close {
             let pair_after = i + 1 < len
                 && !tokens[i + 1].barrier_before
-                && tokens[i + 1].fullwidth
-                && matches!(
-                    tokens[i + 1].class,
-                    Some(PunctClass::Close | PunctClass::Colon | PunctClass::MiddleDot)
-                );
+                && (tokens[i + 1].class).is_some_and(PunctClass::trims_close_before);
             let line_end = i + 1 == len
                 && !trailing_barrier
                 && acc.trailing_hyphen.is_none()
@@ -598,18 +647,11 @@ pub(super) fn compute_line_trims(
         };
 
         if should_trim
-            && !trimmed[i]
             && let Some(text) = item_text(ifc, tok.item_idx)
             && let Some(halt) =
                 resolve_trim(text, tok.byte as usize, tok.ch, cls, measurer, ifc.vertical)
         {
-            trimmed[i] = true;
-            trims.per_placed[tok.placed_idx].push(CharTrim {
-                byte: tok.byte,
-                halt,
-            });
-            acc.placed[tok.placed_idx].width =
-                (acc.placed[tok.placed_idx].width + halt.advance_delta).max(0.);
+            trim(tok, halt, acc, &mut trims);
         }
     }
 

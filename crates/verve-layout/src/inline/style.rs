@@ -75,9 +75,39 @@ pub(crate) enum TextSpacingTrim {
     TrimStart,
     TrimBoth,
     TrimAll,
+    /// The font's own half-width forms, wherever it has one: the feature `halt`, or `vhal` in
+    /// vertical text.
+    Halt,
 }
 
 impl TextSpacingTrim {
+    /// What the `text-spacing-trim` of `raw` is where `features` (`font-feature-settings`) and
+    /// `east_asian` (`font-variant-east-asian`) hold. A feature that sets the widths of the glyphs
+    /// itself leaves nothing to trim (CSS Text 4 §8.2).
+    fn with_features(raw: &str, features: &str, east_asian: &str, vertical: bool) -> Self {
+        let is_on = |name: &str| {
+            features.split(',').any(|setting| {
+                let mut words = setting.split_whitespace();
+                let tag = words.next().unwrap_or("").trim_matches(['"', '\'']);
+                tag == name && !matches!(words.next(), Some("0" | "off"))
+            })
+        };
+        let widths = [
+            "halt", "vhal", "palt", "vpal", "valt", "hwid", "pwid", "qwid", "twid",
+        ];
+        if is_on(if vertical { "vhal" } else { "halt" }) {
+            Self::Halt
+        } else if widths.into_iter().any(is_on)
+            || east_asian
+                .split_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("proportional-width"))
+        {
+            Self::SpaceAll
+        } else {
+            Self::parse(raw)
+        }
+    }
+
     pub(crate) fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "space-all" => Self::SpaceAll,
@@ -520,7 +550,7 @@ fn from_reader(
         line_height: line_height(reader),
         white_space,
         word_break: WordBreak::parse(word_break),
-        line_break: LineBreak::parse(reader.text_or("line-break", "auto")),
+        line_break: LineBreak::parse(reader.text_or("line-break", "auto"), lang),
         overflow_wrap,
         hyphens: Hyphens::parse(
             reader
@@ -531,7 +561,14 @@ fn from_reader(
         align: text_align(reader.text_or("text-align", "start")),
         align_last: text_align_last(reader.text_or("text-align-last", "auto")),
         text_wrap_style,
-        text_spacing_trim: TextSpacingTrim::parse(reader.text_or("text-spacing-trim", "normal")),
+        text_spacing_trim: TextSpacingTrim::with_features(
+            reader.text_or("text-spacing-trim", "normal"),
+            reader.text_or("font-feature-settings", "normal"),
+            reader.text_or("font-variant-east-asian", "normal"),
+            reader
+                .text_or("writing-mode", "horizontal-tb")
+                .starts_with("vertical"),
+        ),
         indent,
         indent_hanging,
         indent_each_line,

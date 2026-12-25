@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use crate::dom::NodeId;
 
 pub(crate) use media_text::{media_text, parse_media_list, parse_medium};
-pub(crate) use parse::split_declarations;
+pub(crate) use parse::{ImportPrelude, split_declarations};
 pub(crate) use write::declarations_text;
 
 /// A sheet's or a rule's number in the store.
@@ -1314,7 +1314,14 @@ fn find_matching_paren(text: &str, from: usize) -> Option<usize> {
 
 /// Validates a CSS declaration value and returns the trimmed slice on success without allocating.
 pub(crate) fn checked_value_str<'a>(property: &str, value: &'a str) -> Option<&'a str> {
+    if property.starts_with("--") {
+        let valid = property.len() > 2 && crate::css::substitutions_parse(value);
+        return valid.then(|| crate::css::custom_value(value));
+    }
     let value = value.trim();
+    if !crate::css::substitutions_parse(value) {
+        return None;
+    }
     if fast_valid_declaration(property, value) {
         return Some(value);
     }

@@ -395,6 +395,76 @@ fn container_border_width(style: &Style, side: &str, cb_w: f32, font_size: f32) 
     container_len(style, &format!("border-{side}-width"), cb_w, font_size).unwrap_or(0.)
 }
 
+/// The content box of `id` as its style alone tells it, before any layout: a width of `auto` is
+/// what the box it is in leaves it, a height of `auto` is not known.
+fn content_box(
+    dom: &Dom,
+    id: NodeId,
+    style: &Style,
+    env: &Environment,
+    containers: &FxHashMap<NodeId, ContainerBox>,
+) -> (f32, Option<f32>) {
+    let font_size = style
+        .get("font-size")
+        .and_then(|s| length(s, ROOT_FONT_SIZE))
+        .unwrap_or(ROOT_FONT_SIZE);
+    let (cb_w, cb_h) = ancestor_container_bounds(dom, id, env, containers);
+    let border_box = style
+        .get("box-sizing")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
+    let pad = |p| container_len(style, p, cb_w, font_size).unwrap_or(0.);
+    let (pad_l, pad_r, pad_t, pad_b) = (
+        pad("padding-left"),
+        pad("padding-right"),
+        pad("padding-top"),
+        pad("padding-bottom"),
+    );
+    let (bl, br, bt, bb) = (
+        container_border_width(style, "left", cb_w, font_size),
+        container_border_width(style, "right", cb_w, font_size),
+        container_border_width(style, "top", cb_w, font_size),
+        container_border_width(style, "bottom", cb_w, font_size),
+    );
+    let width = match container_len(style, "width", cb_w, font_size) {
+        Some(w) if border_box => (w - pad_l - pad_r - bl - br).max(0.),
+        Some(w) => w.max(0.),
+        None => (cb_w - pad("margin-left") - pad("margin-right") - pad_l - pad_r - bl - br).max(0.),
+    };
+    let height = container_len(style, "height", cb_h, font_size).map(|h| {
+        if border_box {
+            (h - pad_t - pad_b - bt - bb).max(0.)
+        } else {
+            h.max(0.)
+        }
+    });
+    (width, height)
+}
+
+/// The viewport of the document in the iframe `id`: its content box as it was `measured`, or as
+/// its style tells it, 300 by 150 being what an `auto` one is (CSS 2 §10.3.2).
+pub(super) fn frame_viewport(
+    dom: &Dom,
+    id: NodeId,
+    style: &Style,
+    env: &Environment,
+    measured: &FxHashMap<NodeId, [f32; 2]>,
+    containers: &FxHashMap<NodeId, ContainerBox>,
+) -> [f32; 2] {
+    if let Some(size) = measured.get(&id) {
+        return *size;
+    }
+    let (width, height) = content_box(dom, id, style, env, containers);
+    let auto = |property: &str| {
+        style
+            .get(property)
+            .is_none_or(|value| value.trim().eq_ignore_ascii_case("auto"))
+    };
+    [
+        if auto("width") { 300. } else { width },
+        height.unwrap_or(150.),
+    ]
+}
+
 pub(super) fn record_container_box(
     dom: &Dom,
     id: NodeId,
@@ -429,44 +499,8 @@ pub(super) fn record_container_box(
         if let Some(&[mw, mh]) = measured.get(&id) {
             (Some(mw), tracks_block.then_some(mh))
         } else {
-            let font_size = style
-                .get("font-size")
-                .and_then(|s| length(s, ROOT_FONT_SIZE))
-                .unwrap_or(ROOT_FONT_SIZE);
-            let (cb_w, cb_h) = ancestor_container_bounds(dom, id, env, containers);
-            let border_box = style
-                .get("box-sizing")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
-            let pad = |p| container_len(style, p, cb_w, font_size).unwrap_or(0.);
-            let (pad_l, pad_r, pad_t, pad_b) = (
-                pad("padding-left"),
-                pad("padding-right"),
-                pad("padding-top"),
-                pad("padding-bottom"),
-            );
-            let (bl, br, bt, bb) = (
-                container_border_width(style, "left", cb_w, font_size),
-                container_border_width(style, "right", cb_w, font_size),
-                container_border_width(style, "top", cb_w, font_size),
-                container_border_width(style, "bottom", cb_w, font_size),
-            );
-            let width = match container_len(style, "width", cb_w, font_size) {
-                Some(w) if border_box => (w - pad_l - pad_r - bl - br).max(0.),
-                Some(w) => w.max(0.),
-                None => (cb_w - pad("margin-left") - pad("margin-right") - pad_l - pad_r - bl - br)
-                    .max(0.),
-            };
-            let height = tracks_block
-                .then(|| container_len(style, "height", cb_h, font_size))
-                .flatten()
-                .map(|h| {
-                    if border_box {
-                        (h - pad_t - pad_b - bt - bb).max(0.)
-                    } else {
-                        h.max(0.)
-                    }
-                });
-            (Some(width), height)
+            let (width, height) = content_box(dom, id, style, env, containers);
+            (Some(width), tracks_block.then_some(height).flatten())
         }
     } else {
         (None, None)
@@ -558,6 +592,10 @@ pub(super) fn query_container_sizes(
             if width.is_some() && height.is_some() {
                 break;
             }
+        }
+        // The containers of the page are none to the document in an iframe.
+        if dom.is_iframe_document_root(p) {
+            break;
         }
         anc = dom.flat_parent(p);
     }

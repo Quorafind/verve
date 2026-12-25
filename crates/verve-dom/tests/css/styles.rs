@@ -120,7 +120,7 @@ fn the_font_shorthand_opens_into_its_longhands_after_var() {
         assert_eq!(style(&mut page, "child", "font-weight"), "500");
         assert_eq!(style(&mut page, "later", "font-size"), "20px");
         assert_eq!(style(&mut page, "later", "font-style"), "italic");
-        assert_eq!(style(&mut page, "earlier", "font-weight"), "normal");
+        assert_eq!(style(&mut page, "earlier", "font-weight"), "400");
         assert_eq!(style(&mut page, "earlier", "font-size"), "14px");
         let snapshot = page.document.update().snapshot;
         assert_eq!(
@@ -208,7 +208,7 @@ fn rules_inline_styles_and_inheritance_cascade_into_computed_style() {
         assert_eq!(snapshot.style(deep, "color"), Some("rgb(0, 128, 0)"));
         // A relative size computed to pixels before it is inherited: the heading's 1.5em of 14px.
         assert_eq!(snapshot.style(deep, "font-size"), Some("21px"));
-        assert_eq!(snapshot.style(deep, "font-weight"), Some("bold"));
+        assert_eq!(snapshot.style(deep, "font-weight"), Some("700"));
         assert_eq!(snapshot.style(deep, "padding-top"), None);
         // The user agent's own sheet under the page's.
         assert_eq!(snapshot.style(main, "display"), Some("block"));
@@ -756,6 +756,24 @@ fn computed_style_fast_path_covers_relative_logical_box_and_min_size() {
                 })()"#
             ),
             "0px 20px 20px 5px|20px|15px|0px|auto"
+        );
+    });
+}
+
+/// CSSOM 1 §6.6.1: a declaration block is indexed and iterated by the longhands it holds.
+#[test]
+fn a_declaration_block_lists_its_longhands() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            "document.body.innerHTML = '<div id=b style=\"margin: 1px 2px; color: red\"></div>'; \
+             window.style = document.getElementById('b').style;",
+        );
+        let names = "margin-top,margin-right,margin-bottom,margin-left,color";
+        assert_eq!(page.eval("[...style].join()"), names);
+        assert_eq!(
+            page.eval("Array.from({ length: style.length }, (_, i) => style.item(i)).join()"),
+            names
         );
     });
 }

@@ -202,7 +202,8 @@ fn newer_values_browsers_take_are_taken() {
 }
 
 #[test]
-fn calc_mix_takes_two_values_of_one_type() {
+fn calc_mix_takes_values_of_one_type() {
+    assert_eq!(checked("scale", "calc-mix(1 25%)"), Some(true));
     assert_eq!(checked("scale", "calc-mix(1 25%, 3 75%)"), Some(true));
     assert_eq!(
         checked("text-indent", "calc-mix(10px 25%, 3em 25%)"),

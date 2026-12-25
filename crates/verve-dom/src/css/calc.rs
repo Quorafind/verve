@@ -8,6 +8,7 @@
 //! mathematical function is read at all: `16 / 9` and `1 / -1`, a `grid-column` and an
 //! `aspect-ratio`, are not arithmetic.
 
+use super::font_units::FontUnits;
 use super::media::Environment;
 use super::syntax::{decimal, matching_parenthesis};
 use super::values::ROOT_FONT_SIZE;
@@ -39,6 +40,9 @@ pub(super) struct Metrics {
     pub root_line_height: f32,
     pub container_width: Option<f32>,
     pub container_height: Option<f32>,
+    /// What the font measures, and the root's.
+    pub units: FontUnits,
+    pub root_units: FontUnits,
 }
 
 impl Metrics {
@@ -50,6 +54,8 @@ impl Metrics {
             root_line_height: root_font_size * 1.2,
             container_width: None,
             container_height: None,
+            units: FontUnits::of_size(font_size),
+            root_units: FontUnits::of_size(root_font_size),
         }
     }
 }
@@ -291,6 +297,7 @@ fn is_function(text: &str) -> bool {
                 | "atan"
                 | "atan2"
                 | "progress"
+                | "calc-mix"
         )
 }
 
@@ -397,6 +404,8 @@ enum Basis {
     Pixel,
     FontSize,
     RootFontSize,
+    Font(FontUnit),
+    RootFont(FontUnit),
     LineHeight,
     RootLineHeight,
     ViewportWidth,
@@ -407,6 +416,26 @@ enum Basis {
     ContainerHeight,
     ContainerMin,
     ContainerMax,
+}
+
+/// A unit that is a measure of a font.
+#[derive(Clone, Copy)]
+enum FontUnit {
+    Ex,
+    Ch,
+    Cap,
+    Ic,
+}
+
+impl FontUnit {
+    fn of(self, units: &FontUnits) -> f32 {
+        match self {
+            Self::Ex => units.ex,
+            Self::Ch => units.ch,
+            Self::Cap => units.cap,
+            Self::Ic => units.ic,
+        }
+    }
 }
 
 /// The one table of units.
@@ -423,14 +452,15 @@ fn unit(name: &str) -> Option<Unit> {
         "mm" => length(Basis::Pixel, 96. / 25.4),
         "q" => length(Basis::Pixel, 96. / 25.4 / 4.),
         "em" => length(Basis::FontSize, 1.),
-        // Approximations for font metrics when cascade runs without a font handle.
-        "ex" | "ch" => length(Basis::FontSize, 0.5),
-        "cap" => length(Basis::FontSize, 0.7),
-        "ic" => length(Basis::FontSize, 1.),
+        "ex" => length(Basis::Font(FontUnit::Ex), 1.),
+        "ch" => length(Basis::Font(FontUnit::Ch), 1.),
+        "cap" => length(Basis::Font(FontUnit::Cap), 1.),
+        "ic" => length(Basis::Font(FontUnit::Ic), 1.),
         "rem" => length(Basis::RootFontSize, 1.),
-        "rex" | "rch" => length(Basis::RootFontSize, 0.5),
-        "rcap" => length(Basis::RootFontSize, 0.7),
-        "ric" => length(Basis::RootFontSize, 1.),
+        "rex" => length(Basis::RootFont(FontUnit::Ex), 1.),
+        "rch" => length(Basis::RootFont(FontUnit::Ch), 1.),
+        "rcap" => length(Basis::RootFont(FontUnit::Cap), 1.),
+        "ric" => length(Basis::RootFont(FontUnit::Ic), 1.),
         "lh" => length(Basis::LineHeight, 1.),
         "rlh" => length(Basis::RootLineHeight, 1.),
         "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => {
@@ -624,6 +654,8 @@ impl Reader<'_> {
                     Basis::Pixel => 1.,
                     Basis::FontSize => self.metrics.font_size,
                     Basis::RootFontSize => self.metrics.root_font_size,
+                    Basis::Font(unit) => unit.of(&self.metrics.units),
+                    Basis::RootFont(unit) => unit.of(&self.metrics.root_units),
                     Basis::LineHeight => self.metrics.line_height,
                     Basis::RootLineHeight => self.metrics.root_line_height,
                     Basis::ViewportWidth => self.env.width / 100.,
@@ -665,7 +697,13 @@ impl Reader<'_> {
         while self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
             self.at += 1;
         }
-        let name = self.text[start..self.at].to_ascii_lowercase();
+        let mut name = self.text[start..self.at].to_ascii_lowercase();
+        // The one name here with a hyphen in it, which is a minus after any other.
+        let mix = self.text.as_bytes().get(self.at..self.at + 5);
+        if name == "calc" && mix.is_some_and(|rest| rest.eq_ignore_ascii_case(b"-mix(")) {
+            self.at += 4;
+            name.push_str("-mix");
+        }
         // The constants of CSS Values 4 §10.7: `infinity` is what Tailwind's `rounded-full`
         // multiplies a length by.
         let constant = match name.as_str() {
@@ -691,6 +729,9 @@ impl Reader<'_> {
         }
         if name == "round" {
             return self.round_call();
+        }
+        if name == "calc-mix" {
+            return self.mix_call();
         }
         // `progress([no-clamp]? value, start, end)`: how far `value` is from `start` to `end`.
         let mut clamped = true;
@@ -721,6 +762,43 @@ impl Reader<'_> {
             return progress(&args, clamped);
         }
         apply(&name, &args)
+    }
+
+    /// Reads `calc-mix([<value> <percentage>?]#)`: the sum of each value's share.
+    fn mix_call(&mut self) -> Option<Amount> {
+        let (mut values, mut weights) = (Vec::new(), Vec::new());
+        loop {
+            values.push(self.sum()?);
+            self.skip_space();
+            weights.push(match self.peek()? {
+                b',' | b')' => None,
+                _ => match self.unary()? {
+                    Amount::Length(share) if share.has_percent && share.px == 0. => {
+                        Some(share.percent.clamp(0., 100.))
+                    }
+                    _ => return None,
+                },
+            });
+            self.skip_space();
+            if self.eat(b')') {
+                break;
+            }
+            if !self.eat(b',') {
+                return None;
+            }
+        }
+        let shares = mix_shares(&weights);
+        // With no share at all it is a zero of what the first value is.
+        let mut mixed = values.first()?.scale(shares.first()? / 100.);
+        for (value, share) in values.iter().zip(&shares).skip(1) {
+            if !value.same_kind(mixed) {
+                return None;
+            }
+            if *share > 0. {
+                mixed = mixed.add(value.scale(share / 100.))?;
+            }
+        }
+        Some(mixed)
     }
 
     /// Reads `round([nearest | up | down | to-zero,] value[, step])`.
@@ -770,6 +848,20 @@ impl Reader<'_> {
     }
 }
 
+/// The share of each item of a `calc-mix()` in percent (CSS Values 5 §"calc-mix()"): an item
+/// without one has an equal part of what the others leave of 100, and shares that come to more
+/// than 100 are scaled down to it. Shares that come to less stay as they are.
+pub(super) fn mix_shares(weights: &[Option<f32>]) -> Vec<f32> {
+    let given: f32 = weights.iter().flatten().sum();
+    let open = weights.iter().filter(|weight| weight.is_none()).count();
+    let rest = (100. - given).max(0.) / open.max(1) as f32;
+    let scale = if given > 100. { 100. / given } else { 1. };
+    weights
+        .iter()
+        .map(|weight| weight.map_or(rest, |weight| weight * scale))
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum RoundStrategy {
     Nearest,
@@ -783,18 +875,56 @@ fn apply_round(strategy: RoundStrategy, args: &[Amount]) -> Option<Amount> {
     let (val, step) = match *vals.as_slice() {
         // CSS Values 4 §10.6: omitting the step defaults to `1` only for `<number>` values.
         [v] if matches!(kind, Amount::Number(_)) => (v, 1.),
-        [v, s] if s != 0. => (v, s.abs()),
+        [v, s] => (v, s.abs()),
         _ => return None,
     };
-    let q = val / step;
-    let rounded = match strategy {
-        // CSS Values 4 §10.6: half-way rounds toward +infinity.
-        RoundStrategy::Nearest => (q + 0.5).floor(),
-        RoundStrategy::Up => q.ceil(),
-        RoundStrategy::Down => q.floor(),
-        RoundStrategy::ToZero => q.trunc(),
+    let rounded = if step.is_nan() {
+        f32::NAN
+    } else if step.is_infinite() {
+        round_to_infinite_step(strategy, val)
+    } else if val.is_infinite() && step != 0. {
+        val
+    } else {
+        // A step of zero is NaN, which dividing by it comes to for zero but not for the rest.
+        let q = if step == 0. { f32::NAN } else { val / step };
+        step * match strategy {
+            // CSS Values 4 §10.6: half-way rounds toward +infinity.
+            RoundStrategy::Nearest => (q + 0.5).floor(),
+            RoundStrategy::Up => q.ceil(),
+            RoundStrategy::Down => q.floor(),
+            RoundStrategy::ToZero => q.trunc(),
+        }
     };
-    Some(kind.of_kind(rounded * step))
+    Some(kind.of_kind(rounded))
+}
+
+/// `round()` by an infinite step (CSS Values 4 §10.6.1): a zero of the value's sign, unless the
+/// strategy rounds away from it.
+fn round_to_infinite_step(strategy: RoundStrategy, val: f32) -> f32 {
+    match strategy {
+        _ if val.is_infinite() || val.is_nan() => f32::NAN,
+        RoundStrategy::Up if val > 0. => f32::INFINITY,
+        RoundStrategy::Down if val < 0. => f32::NEG_INFINITY,
+        _ => 0_f32.copysign(val),
+    }
+}
+
+/// `mod()` and `rem()` (CSS Values 4 §10.6.1): NaN of an infinite value or by zero; by an
+/// infinite divisor the value itself, except that `mod()` of the other sign is NaN.
+fn modulus(name: &str, a: f32, b: f32) -> f32 {
+    if b == 0. || a.is_infinite() {
+        f32::NAN
+    } else if b.is_infinite() {
+        if name == "mod" && a.is_sign_negative() != b.is_sign_negative() {
+            f32::NAN
+        } else {
+            a
+        }
+    } else if name == "mod" {
+        a - b * (a / b).floor()
+    } else {
+        a % b
+    }
 }
 
 /// The lesser of two numbers as CSS Values 4 § 10.9 orders them: −0 is less than 0, and NaN
@@ -962,8 +1092,7 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
             one.signum()
         })),
         // `round()` is read by `round_call`, strategy and all, so it never gets here.
-        ("mod", &[a, b]) if b != 0. => Some(kind.of_kind(a - b * (a / b).floor())),
-        ("rem", &[a, b]) if b != 0. => Some(kind.of_kind(a % b)),
+        ("mod" | "rem", &[a, b]) => Some(kind.of_kind(modulus(name, a, b))),
         _ => None,
     }
 }
@@ -1088,6 +1217,34 @@ mod tests {
         assert_eq!(math("log(8, 2)").as_deref(), Some("3"));
         assert_eq!(math("exp(0)").as_deref(), Some("1"));
         assert_eq!(math("calc(1px * pow(2, 3))").as_deref(), Some("8px"));
+    }
+
+    #[test]
+    fn calc_mix_is_the_sum_of_the_shares() {
+        for (mix, want) in [
+            ("calc-mix(1)", "1"),
+            ("calc-mix(1 25%, 3 25%, 7 0%, 5 50%)", "3.5"),
+            ("calc-mix(1, 3, 5 50%)", "3.5"),
+            ("calc-mix(1 75%, 3 75%, 5, 7)", "2"),
+            ("calc-mix(1 25%, 3 25%)", "1"),
+            ("calc-mix(1 calc(-50%), 3 100%)", "3"),
+            ("calc-mix(10em 50%, 30px 50%)", "95px"),
+            ("calc-mix(1% 0%, 3px 0%)", "0%"),
+            (
+                "calc(10px + calc-mix(10% 50%, 30% 50%))",
+                "calc(20% + 10px)",
+            ),
+        ] {
+            assert_eq!(math(mix).as_deref(), Some(want), "{mix}");
+        }
+        for wrong in [
+            "calc-mix()",
+            "calc-mix(1 50, 3)",
+            "calc-mix(1 1px, 3)",
+            "calc-mix(1, 2px)",
+        ] {
+            assert_eq!(math(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

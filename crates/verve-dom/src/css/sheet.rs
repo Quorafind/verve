@@ -8,6 +8,7 @@ static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::animate::Keyframes;
 use super::apply::says_revert;
+use super::import::ImportScope;
 use super::media::{ContainerQuery, Environment, MediaQuery};
 use super::selector::{Pseudo, SelectorList, TargetedKey};
 use super::supports;
@@ -48,6 +49,10 @@ fn parse_declaration(declaration: &str, validate: bool) -> Option<Declaration> {
         return None;
     }
     let is_custom = name.starts_with("--");
+    // `--` alone is kept for CSS itself: no custom property has that name.
+    if name == "--" || !super::variables::substitutions_parse(raw_value) {
+        return None;
+    }
     let name = if is_custom {
         name.to_owned()
     } else {
@@ -62,20 +67,9 @@ fn parse_declaration(declaration: &str, validate: bool) -> Option<Declaration> {
         raw = &raw[..at];
     }
     if is_custom {
-        // CSS Variables 1 §2: `--foo:;` (empty token stream) is invalid; `--foo: ;` (whitespace
-        // only) is valid and evaluates to a single space `" "`.
-        if raw.is_empty() {
-            return None;
-        }
-        let trimmed = raw.trim();
-        let value = if trimmed.is_empty() {
-            " ".to_owned()
-        } else {
-            trimmed.to_owned()
-        };
         return Some(Declaration {
             name,
-            value,
+            value: super::variables::custom_value(raw).to_owned(),
             important,
         });
     }
@@ -83,22 +77,20 @@ fn parse_declaration(declaration: &str, validate: bool) -> Option<Declaration> {
     if value.is_empty() {
         return None;
     }
-    if name == "float" && !valid_float_value(value) {
+    if name == "float" && !valid_float_value(value) || validate && !takes(&name, value) {
         return None;
-    }
-    if validate {
-        if matches!(super::color_value::checked(&name, value), Some(None)) {
-            return None;
-        }
-        if super::grammar::checked(&name, value) == Some(false) {
-            return None;
-        }
     }
     Some(Declaration {
         name,
         value: value.to_owned(),
         important,
     })
+}
+
+/// Whether nothing this engine knows of `property` refuses `value`.
+pub(super) fn takes(property: &str, value: &str) -> bool {
+    !matches!(super::color_value::checked(property, value), Some(None))
+        && super::grammar::checked(property, value) != Some(false)
 }
 
 pub(crate) fn valid_float_value(value: &str) -> bool {
@@ -225,6 +217,11 @@ pub struct Sheet {
 
 impl Sheet {
     pub fn parse(text: &str) -> Self {
+        Self::imported(text, &ImportScope::default())
+    }
+
+    /// Reads a sheet an `@import` brought, with what that puts around its rules.
+    pub(crate) fn imported(text: &str, scope: &ImportScope) -> Self {
         let source = text.to_owned();
         let trimmed = text.trim();
         let unwrapped = trimmed
@@ -232,7 +229,13 @@ impl Sheet {
             .and_then(|s| s.strip_suffix("]]>"))
             .unwrap_or(text);
         let mut parser = SheetParser::default();
-        parser.block(&strip_comments(unwrapped), &[], "");
+        for layer in &scope.before {
+            parser.declare(layer);
+        }
+        if let Some(layer) = scope.path.strip_suffix('.') {
+            parser.declare(layer);
+        }
+        parser.block(&strip_comments(unwrapped), &scope.media, &scope.path);
         Self {
             id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
             base: None,
@@ -386,16 +389,12 @@ pub fn split_rules(css: &str) -> Vec<String> {
             break;
         }
         // A statement at-rule: `@import …;`, `@charset …;`.
-        if trimmed.starts_with('@') {
-            let semi = trimmed.find(';');
-            let brace = trimmed.find('{');
-            if let Some(semi) = semi
-                && brace.is_none_or(|b| semi < b)
-            {
-                out.push(trimmed[..=semi].trim().to_owned());
-                rest = &trimmed[semi + 1..];
-                continue;
-            }
+        if trimmed.starts_with('@')
+            && let Some((semi, b';')) = next_body_stop(trimmed)
+        {
+            out.push(trimmed[..=semi].trim().to_owned());
+            rest = &trimmed[semi + 1..];
+            continue;
         }
         let Some(open) = trimmed.find('{') else { break };
         let close = matching_brace(trimmed, open).unwrap_or(trimmed.len() - 1);
@@ -446,17 +445,16 @@ impl SheetParser {
         }
     }
 
-    /// A statement at-rule, which ends at its `;`: `@layer a, b;` names layers without rules,
-    /// `@import …;` and the rest are dropped. Answers where the `;` is, `None` when `text` does
+    /// A statement at-rule, which ends at its `;`: `@layer a, b;` names layers without rules, as
+    /// `@import … layer(a);` does; the rest are dropped. Answers where the `;` is, `None` when `text` does
     /// not start with one.
     fn statement(&mut self, text: &str, path: &str) -> Option<usize> {
         if !text.starts_with('@') {
             return None;
         }
-        let semi = text.find(';')?;
-        if text.find('{').is_some_and(|brace| brace < semi) {
+        let (semi, b';') = next_body_stop(text)? else {
             return None;
-        }
+        };
         let (name, names) = at_rule_parts(&text[1..semi]);
         if name.eq_ignore_ascii_case("layer") {
             for name in split_outside(names, ',') {
@@ -464,6 +462,10 @@ impl SheetParser {
                 if !name.is_empty() {
                     self.declare(&format!("{path}{name}"));
                 }
+            }
+        } else if name.eq_ignore_ascii_case("import") {
+            if let Some(layer) = super::import::named_layer(names) {
+                self.declare(&format!("{path}{layer}"));
             }
         } else if name.eq_ignore_ascii_case("namespace") {
             let mut parts = names.split_whitespace();

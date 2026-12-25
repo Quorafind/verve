@@ -13,7 +13,8 @@ use web_time::Instant;
 
 use verve::Runtime;
 use verve_dom::{
-    BoxAnswer, BoxQuery, Document, FontData, Layout, ListRows, NodeId, Request, ScrollRequest,
+    BoxAnswer, BoxQuery, Document, FontData, FontUnits, Layout, ListRows, NodeId, Request,
+    ScrollRequest,
 };
 use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 
@@ -137,6 +138,13 @@ impl PageLayout {
             }
         })));
         document.set_style_offset_parent(true);
+        let units = Rc::clone(&engine);
+        document.set_font_unit_provider(Some(Box::new(move |query| {
+            units.try_borrow().map_or_else(
+                |_| FontUnits::of_size(query.size),
+                |engine| engine.font_units(query),
+            )
+        })));
         let svgs = Rc::clone(&engine);
         document.set_svg_provider(Some(Box::new(move |node| svgs.borrow_mut().svg_box(node))));
         // A range's boxes come from the same lines. The provider is asked after the layout is up

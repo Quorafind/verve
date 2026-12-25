@@ -11,8 +11,8 @@ use taffy::{
     CompactLength, CoreStyle, Dimension, Direction, Display, GridItemStyle, GridPlacement, Layout,
     LayoutBlockContainer, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput,
     LayoutPartialTree, LeafOutput, LengthPercentage, LengthPercentageAuto, Line, NodeId, Overflow,
-    Point, Position, Rect, RequestedAxis, RunMode, Size, Style, TaffyError, TaffyResult,
-    TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
+    Point, Position, Rect, RequestedAxis, ResolvedGridTracks, RunMode, Size, Style, TaffyError,
+    TaffyResult, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
     compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
     compute_leaf_layout_with_baselines, compute_root_layout,
 };
@@ -480,8 +480,8 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     leaf_floats: FxHashMap<u32, Box<[taffy::FloatBand]>>,
     /// Optional CSS `shape-outside` specs keyed by floated taffy node index.
     float_shapes: FxHashMap<u32, crate::shapes::ShapeOutside>,
-    /// Resolved CSS Grid track sizes `(columns, rows)` in px keyed by grid container node index.
-    grid_tracks: FxHashMap<u32, (Vec<f32>, Vec<f32>)>,
+    /// Resolved CSS Grid tracks `(columns, rows)` keyed by grid container node index.
+    grid_tracks: FxHashMap<u32, (ResolvedGridTracks, ResolvedGridTracks)>,
     /// Containing grid-area origin `(left, top)` relative to the grid container's border box,
     /// keyed by absolutely positioned grid child node index.
     abspos_grid_area_origins: FxHashMap<u32, [f32; 2]>,
@@ -507,10 +507,11 @@ impl<NodeContext> LayoutTree<NodeContext> {
     }
 
     #[inline]
-    pub(crate) fn grid_tracks(&self, node: NodeId) -> Option<(&[f32], &[f32])> {
-        self.grid_tracks
-            .get(&(usize::from(node) as u32))
-            .map(|(cols, rows)| (cols.as_slice(), rows.as_slice()))
+    pub(crate) fn grid_tracks(
+        &self,
+        node: NodeId,
+    ) -> Option<&(ResolvedGridTracks, ResolvedGridTracks)> {
+        self.grid_tracks.get(&(usize::from(node) as u32))
     }
 
     #[inline]
@@ -1387,7 +1388,12 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutGridContainer
         }
     }
 
-    fn set_grid_track_sizes(&mut self, node_id: NodeId, columns: Vec<f32>, rows: Vec<f32>) {
+    fn set_grid_track_sizes(
+        &mut self,
+        node_id: NodeId,
+        columns: ResolvedGridTracks,
+        rows: ResolvedGridTracks,
+    ) {
         self.tree
             .grid_tracks
             .insert(usize::from(node_id) as u32, (columns, rows));

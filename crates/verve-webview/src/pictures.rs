@@ -35,7 +35,7 @@ use effect_key::{
     hash_viewport_if_clipped,
 };
 
-use crate::effects_bake::{self, BorderImageSpec, ShadowSpec, StyledBorderSpec};
+use crate::effects_bake::{self, Backdrop, BorderImageSpec, ShadowSpec, StyledBorderSpec};
 use crate::glyph_raster::GlyphRasterizer;
 use crate::masked::BakeSurface;
 use crate::plan::{Command, MaskPlan, Paint, TextClipPlan};
@@ -57,6 +57,9 @@ pub(crate) struct Pictures {
     by_mask: HashMap<u64, BakedEntry>,
     /// Lazy software glyph rasterizer for offscreen text effects.
     glyphs: GlyphRasterizer,
+    /// The color under the page, transparent where the window is: what `backdrop-filter` and
+    /// `mix-blend-mode` find where nothing is painted.
+    pub(crate) backing: [f32; 4],
     table: Arc<ImageTable>,
     videos: Arc<VideoFrameTable>,
     retired: Vec<Arc<RenderImage>>,
@@ -291,6 +294,8 @@ impl Pictures {
         radii.map(f32::to_bits).hash(&mut hasher);
         hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
         hash_filters(&mut hasher, filters);
+        let backing = self.backing;
+        backing.map(f32::to_bits).hash(&mut hasher);
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
             let ctx = glyphs.is_available().then_some(GlyphCtx {
@@ -304,8 +309,9 @@ impl Pictures {
                 videos,
                 scale,
             };
+            let behind = Backdrop { under, backing };
             effects_bake::bake_backdrop_filter(
-                surface, under, bounds, radii, filters, viewport, ctx,
+                surface, behind, bounds, radii, filters, viewport, ctx,
             )
         })
     }
@@ -334,6 +340,8 @@ impl Pictures {
             scale,
         );
         (mode as u8).hash(&mut hasher);
+        let backing = self.backing;
+        backing.map(f32::to_bits).hash(&mut hasher);
         if let Some(bounds) = full {
             hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
         } else {
@@ -352,7 +360,8 @@ impl Pictures {
                 videos,
                 scale,
             };
-            effects_bake::bake_blend(surface, under, mode, group, viewport, ctx)
+            let behind = Backdrop { under, backing };
+            effects_bake::bake_blend(surface, behind, mode, group, viewport, ctx)
         })
     }
 

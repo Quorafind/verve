@@ -283,11 +283,31 @@ pub(crate) fn bake_transform(
     })
 }
 
-/// Bakes a CSS `backdrop-filter` region by replaying intersecting prior commands into an
-/// expanded local backdrop, applying `filters`, and masking to the rounded `bounds`.
+/// What is behind an element: what was painted before it, over the window's own color.
+#[derive(Clone, Copy)]
+pub(crate) struct Backdrop<'a> {
+    pub under: &'a [Command],
+    /// The color under the page, transparent where the window is.
+    pub backing: [f32; 4],
+}
+
+impl Backdrop<'_> {
+    /// A picture of the window's own color, for `under` to be painted on.
+    fn canvas(&self, width: u32, height: u32) -> Option<Pixmap> {
+        let mut canvas = Pixmap::new(width, height)?;
+        let [r, g, b, a] = self.backing;
+        if let Some(color) = Color::from_rgba(r, g, b, a) {
+            canvas.fill(color);
+        }
+        Some(canvas)
+    }
+}
+
+/// Bakes a CSS `backdrop-filter` region by replaying the prior commands that intersect it,
+/// applying `filters`, and masking to the rounded `bounds`.
 pub(crate) fn bake_backdrop_filter(
     surface: BakeSurface<'_>,
-    under: &[Command],
+    behind: Backdrop<'_>,
     bounds: Rect,
     radii: [f32; 4],
     filters: &[FilterOp],
@@ -302,21 +322,12 @@ pub(crate) fn bake_backdrop_filter(
     } = surface;
     let clipped = bounds.intersection(&viewport)?;
     let (ox, oy, ow, oh) = device_rect(clipped, scale)?;
-    let margin = filter_margin(filters);
-    let ctx_rect = Rect::new(
-        clipped.x - margin,
-        clipped.y - margin,
-        clipped.width + 2. * margin,
-        clipped.height + 2. * margin,
-    );
-    let (cx, cy, cw, ch) = device_rect(ctx_rect, scale)?;
-    let mut bg = Pixmap::new(cw, ch)?;
-    bg.fill(Color::WHITE);
-    let mut painter = Painter::over_with_glyphs(bg, list, images, videos, glyph_ctx);
-    painter.run(&moved_all(under, (cx, cy), scale));
+    let canvas = behind.canvas(ow, oh)?;
+    let mut painter = Painter::over_with_glyphs(canvas, list, images, videos, glyph_ctx);
+    painter.run(&moved_all(behind.under, (ox, oy), scale));
     let mut scaled_filters = filters.to_vec();
     scale_filters(&mut scaled_filters, scale);
-    apply_filters(&mut painter.picture, &scaled_filters);
+    let filtered = screenshot::filter_backdrop(&painter.picture, &scaled_filters)?;
 
     let local_bounds = Rect::new(
         bounds.x * scale - ox as f32,
@@ -329,11 +340,11 @@ pub(crate) fn bake_backdrop_filter(
     let mut out = Pixmap::new(ow, oh)?;
     let paint = SkiaPaint {
         shader: Pattern::new(
-            painter.picture.as_ref(),
+            filtered.as_ref(),
             SpreadMode::Pad,
             FilterQuality::Nearest,
             1.,
-            Transform::from_translate((cx - ox) as f32, (cy - oy) as f32),
+            Transform::identity(),
         ),
         anti_alias: true,
         ..SkiaPaint::default()
@@ -356,7 +367,7 @@ pub(crate) fn bake_backdrop_filter(
 /// pixels covered by `group` so unaffected native window pixels remain untouched.
 pub(crate) fn bake_blend(
     surface: BakeSurface<'_>,
-    under: &[Command],
+    behind: Backdrop<'_>,
     mode: BlendMode,
     group: &[Command],
     viewport: Rect,
@@ -371,17 +382,15 @@ pub(crate) fn bake_blend(
     let raw = commands_bounds(group)?;
     let clipped = raw.intersection(&viewport)?;
     let (x, y, width, height) = device_rect(clipped, scale)?;
-    let mut bg = Pixmap::new(width, height)?;
-    bg.fill(Color::WHITE);
     let mut blended_pix = {
         let mut blended = Painter::over_with_glyphs(
-            bg,
+            behind.canvas(width, height)?,
             list,
             images,
             videos,
             glyph_ctx.as_mut().map(GlyphCtx::reborrow),
         );
-        blended.run(&moved_all(under, (x, y), scale));
+        blended.run(&moved_all(behind.under, (x, y), scale));
         let mut wrapped = Vec::with_capacity(group.len() + 2);
         wrapped.push(Command {
             clip: None,
@@ -814,7 +823,10 @@ mod tests {
         let under = backdrop_slice(&prior, Rect::new(0., 0., 40., 40.));
         let baked = bake_backdrop_filter(
             test_surface(&list, &images, &videos),
-            &under,
+            Backdrop {
+                under: &under,
+                backing: [0.; 4],
+            },
             bounds,
             [10.; 4],
             &[FilterOp::Blur(4.)],
@@ -837,6 +849,39 @@ mod tests {
     }
 
     #[test]
+    fn a_dark_backdrop_is_blurred_without_any_white_at_its_edges() {
+        let list = DisplayList::default();
+        let images = ImageTable::default();
+        let videos = VideoFrameTable::default();
+        let dark = [0.1, 0.1, 0.1, 1.];
+        // The page is 40 pixels wide and the element goes to its corner; what is around the
+        // element is white, and is no part of its backdrop.
+        let around = [
+            solid_fill(Rect::new(0., 0., 40., 40.), [1.; 4]),
+            solid_fill(Rect::new(20., 20., 20., 20.), dark),
+        ];
+        for (under, backing) in [(&around[..], [1.; 4]), (&[][..], dark)] {
+            let baked = bake_backdrop_filter(
+                test_surface(&list, &images, &videos),
+                Backdrop { under, backing },
+                Rect::new(20., 20., 20., 20.),
+                [0.; 4],
+                &[FilterOp::Blur(6.)],
+                Rect::new(0., 0., 40., 40.),
+                None,
+            )
+            .expect("backdrop bake");
+            for at in [[0, 0], [19, 0], [10, 10], [0, 19], [19, 19]] {
+                let pixel = baked.pixmap.pixel(at[0], at[1]).expect("a pixel");
+                assert!(
+                    pixel.red().abs_diff(26) <= 4 && pixel.alpha() >= 250,
+                    "at {at:?}: {pixel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bake_blend_multiplies_against_backdrop_and_clears_uncovered() {
         let list = DisplayList::default();
         let images = ImageTable::default();
@@ -846,7 +891,10 @@ mod tests {
         let under = backdrop_slice(&prior, Rect::new(10., 10., 20., 20.));
         let baked = bake_blend(
             test_surface(&list, &images, &videos),
-            &under,
+            Backdrop {
+                under: &under,
+                backing: [1.; 4],
+            },
             BlendMode::Multiply,
             &group,
             Rect::new(0., 0., 40., 40.),

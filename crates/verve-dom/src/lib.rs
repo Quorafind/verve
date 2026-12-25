@@ -74,8 +74,8 @@ mod xml;
 
 pub use layout_provider::{
     Boundary, BoxAnswer, BoxQuery, BoxQueryProvider, FieldPositionProvider, Geometry,
-    GeometryProvider, HitProvider, Layout, LayoutProvider, ListRowProvider, ListRows, OffsetBox,
-    PositionProvider, RangeProvider, ResolvedLayout, SvgBox, SvgProvider,
+    GeometryProvider, GridTracks, HitProvider, Layout, LayoutProvider, ListRowProvider, ListRows,
+    OffsetBox, PositionProvider, RangeProvider, ResolvedLayout, SvgBox, SvgProvider,
 };
 pub use update::{Changes, Update};
 pub use window_state::{
@@ -98,7 +98,7 @@ pub use controls::media_controls::{
 };
 pub use controls::select_keys::TypeAhead;
 pub use cookies::{CookieBackend, cookie_expires};
-pub use css::{Computed, Environment, Style};
+pub use css::{Computed, Environment, FontQuery, FontUnitProvider, FontUnits, Style};
 pub use dom::{Direction, RangeData, RangeError};
 pub use dom::{Dom, Namespace, Node, NodeId, NodeKind};
 pub use drag::{DropEffect, ExternalDrag};

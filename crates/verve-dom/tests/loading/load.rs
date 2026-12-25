@@ -843,6 +843,29 @@ fn imports_go_in_the_order_they_are_written_before_the_sheet_that_imports_them()
     assert_eq!(margin(&mut page), "2px");
 }
 
+/// CSS Cascade 5 §2: an import goes in the layer it names, and only where what it asks is so.
+#[test]
+fn an_import_goes_in_its_layer_and_only_where_its_conditions_hold() {
+    let files = [
+        (
+            "s.css",
+            "@import \"a.css\" layer(low); @import \"b.css\" supports(display: nonsense); \
+             @import \"c.css\" supports(display: grid) (width < 1px); p { margin-bottom: 4px }",
+        ),
+        ("a.css", "p { margin-top: 1px; margin-bottom: 1px }"),
+        ("b.css", "p { margin-top: 2px }"),
+        ("c.css", "p { margin-top: 3px }"),
+    ];
+    let html = "<link rel=stylesheet href=s.css><p id=p>x";
+    let (mut page, held) = held_page(&files, html);
+    settle_reversed(&mut page, &held);
+    assert_eq!(margin(&mut page), "1px");
+    assert_eq!(
+        page.eval("getComputedStyle(document.getElementById('p')).marginBottom"),
+        "4px"
+    );
+}
+
 #[test]
 fn a_sheet_that_comes_late_keeps_the_place_of_its_element() {
     let files = [("l.css", "p { margin-top: 9px }")];
