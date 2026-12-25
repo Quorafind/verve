@@ -170,8 +170,8 @@ fn classify_replaced_box(
         .map(|parent| &tree.boxes[parent].props);
     let areas = container.and_then(|props| props.grid_areas());
     let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-    let grid = container.map_or(crate::props::GridContext::None, |props| {
-        crate::props::GridContext::from_box(props.display, props.is_vertical_writing_mode())
+    let grid = container.map_or(crate::props::ParentFlow::Other, |props| {
+        crate::props::ParentFlow::from_box(props.display, props.is_vertical_writing_mode())
     });
     let next_props = read_props(
         snapshot,

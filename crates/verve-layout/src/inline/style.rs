@@ -8,9 +8,11 @@
 
 use std::sync::Arc;
 
+use taffy::WritingMode;
 use verve_dom::css::{Style, color_with};
 use verve_dom::{NodeId, Snapshot};
 
+use super::axes;
 use super::breaks::{Hyphens, LineBreak, OverflowWrap, WordBreak};
 use super::space::{Transform, WhiteSpace};
 use crate::cache::{LayoutCache, is_cacheable_text};
@@ -129,6 +131,8 @@ pub(crate) enum VerticalAlign {
     TextTop,
     TextBottom,
     Middle,
+    /// The middle of the box on the baseline (`align=middle` of a picture).
+    BaselineMiddle,
     Top,
     Bottom,
     /// Raised by this many pixels.
@@ -469,11 +473,7 @@ fn from_reader(
             .and_then(verve_dom::stretch_percent)
             .unwrap_or(100.),
     };
-    let wrap = reader
-        .text("overflow-wrap")
-        .filter(|text| *text != "normal")
-        .or_else(|| reader.text("word-wrap"))
-        .unwrap_or("normal");
+    let wrap = reader.text("overflow-wrap").unwrap_or("normal");
     let mut word_break = reader.text_or("word-break", "normal").trim();
     let mut overflow_wrap = OverflowWrap::parse(wrap);
     // The old `word-break: break-word` is `overflow-wrap: anywhere` with the normal word-break.
@@ -587,12 +587,7 @@ fn from_reader(
             .and_then(|tok| tok.parse::<u32>().ok())
             .filter(|lines| *lines > 0),
         default_paint,
-        select_none: matches!(
-            reader
-                .text("user-select")
-                .or_else(|| reader.text("-webkit-user-select")),
-            Some("none")
-        ),
+        select_none: reader.text("user-select") == Some("none"),
     }
 }
 
@@ -695,6 +690,7 @@ fn vertical_align(reader: &Reader) -> VerticalAlign {
         "text-top" => VerticalAlign::TextTop,
         "text-bottom" => VerticalAlign::TextBottom,
         "middle" => VerticalAlign::Middle,
+        "-webkit-baseline-middle" => VerticalAlign::BaselineMiddle,
         "top" => VerticalAlign::Top,
         "bottom" => VerticalAlign::Bottom,
         other => match length_percent(other, &reader.units) {
@@ -825,7 +821,7 @@ fn decorations(reader: &Reader, current: Rgba) -> Vec<TextDecoration> {
             "auto" => thickness = None,
             "from-font" => thickness = Some((reader.units.font_size / 14.).max(1.)),
             other => {
-                if let Some(pct) = other.strip_suffix('%').and_then(|p| number(p)) {
+                if let Some(pct) = other.strip_suffix('%').and_then(number) {
                     thickness = Some((pct / 100. * reader.units.font_size).max(0.));
                 } else if let Some(px) = pixels(other, &reader.units) {
                     thickness = Some(px);
@@ -942,8 +938,9 @@ pub(crate) fn margins_of(env: &Env, node: NodeId) -> [Dim; 4] {
     })
 }
 
-/// The margins, paddings and border widths of an inline element; `None` when all sides are zero.
-pub(crate) fn edges_of(env: &Env, node: NodeId) -> Option<Box<Edges>> {
+/// The margins, paddings and border widths of an inline element on a line of `mode`: over it, at
+/// its right, under it and at its left. `None` when all are zero.
+pub(crate) fn edges_of(env: &Env, node: NodeId, mode: WritingMode) -> Option<Box<Edges>> {
     let reader = unit_reader(env, node);
     let margin = std::array::from_fn(|side| {
         reader
@@ -965,9 +962,9 @@ pub(crate) fn edges_of(env: &Env, node: NodeId) -> Option<Box<Edges>> {
         )
     });
     let edges = Edges {
-        margin,
-        padding,
-        border,
+        margin: axes::line_sides(mode, margin),
+        padding: axes::line_sides(mode, padding),
+        border: axes::line_sides(mode, border),
     };
     (!edges.is_zero()).then(|| Box::new(edges))
 }

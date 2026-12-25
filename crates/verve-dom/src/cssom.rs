@@ -18,7 +18,10 @@ use std::collections::{HashMap, HashSet};
 use crate::dom::NodeId;
 
 pub(crate) use media_text::{media_text, parse_media_list, parse_medium};
-pub(crate) use parse::{ImportPrelude, split_declarations};
+pub(crate) use parse::{
+    FontSource, ImportPrelude, font_face_descriptor, font_sources, split_declarations,
+    unicode_ranges,
+};
 pub(crate) use write::declarations_text;
 
 /// A sheet's or a rule's number in the store.
@@ -1187,8 +1190,7 @@ fn canonicalize_cssom_tokens(property: &str, value: &str) -> String {
             }
             continue;
         }
-        if trimmed[i..].len() >= 4
-            && trimmed[i..i + 4].eq_ignore_ascii_case("url(")
+        if crate::css::stands_at(trimmed, i, "url(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             && let Some(end) = find_matching_paren(trimmed, i + 4)
         {
@@ -1223,8 +1225,7 @@ fn canonicalize_cssom_tokens(property: &str, value: &str) -> String {
                 continue;
             }
         }
-        if trimmed[i..].len() >= 8
-            && trimmed[i..i + 8].eq_ignore_ascii_case("counter(")
+        if crate::css::stands_at(trimmed, i, "counter(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             && let Some(end) = find_matching_paren(trimmed, i + 8)
         {
@@ -1322,6 +1323,7 @@ pub(crate) fn checked_value_str<'a>(property: &str, value: &'a str) -> Option<&'
     if !crate::css::substitutions_parse(value) {
         return None;
     }
+    let property = crate::css::grammar_name(property);
     if fast_valid_declaration(property, value) {
         return Some(value);
     }

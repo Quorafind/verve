@@ -48,7 +48,8 @@ pub(super) fn legacy_rgb([r, g, b]: [f64; 3], alpha: f64) -> String {
         if v.is_nan() {
             0
         } else {
-            (v * 255.).round().clamp(0., 255.) as u8
+            // A half that fell short in the arithmetic before it is still a half.
+            (v * 255. + 1e-4).round().clamp(0., 255.) as u8
         }
     };
     if alpha >= 1. {

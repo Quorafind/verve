@@ -109,7 +109,7 @@ fn fill_lines(
         ifc.root.indent.resolve(block_width)
     };
     let has_floats = !bands.is_empty() && wrap_width.is_finite();
-    let (above, below) = vertical::extents(&ifc.root);
+    let (above, below) = vertical::extents(&ifc.root, ifc.mode);
     let est_h = (above + below).max(1.);
     let first_slot = if has_floats {
         floats::slot_at(bands, wrap_width, 0., est_h)

@@ -8,7 +8,7 @@
 
 use crate::css::split_slices;
 use crate::css::{Environment, MediaQuery, length_calc};
-use crate::dom::NodeId;
+use crate::dom::{Dom, NodeId};
 use crate::state::State;
 
 /// One entry of a `srcset`.
@@ -155,41 +155,52 @@ fn supported_type(mime: &str) -> bool {
     )
 }
 
+/// The `<source>` of its `<picture>` that the `<img>` `node` shows a picture of, with the address
+/// and the density of that; `None` when it shows its own.
+pub(crate) fn chosen_source(
+    dom: &Dom,
+    env: &Environment,
+    node: NodeId,
+) -> Option<(NodeId, (String, f32))> {
+    let parent = dom.parent(node)?;
+    if dom.get(parent)?.tag() != Some("picture") {
+        return None;
+    }
+    for &sibling in dom.children(parent) {
+        if sibling == node {
+            break;
+        }
+        if dom.get(sibling).and_then(|n| n.tag()) != Some("source") {
+            continue;
+        }
+        let attr = |name: &str| dom.get_attr(sibling, name);
+        if attr("type").is_some_and(|t| !supported_type(&t)) {
+            continue;
+        }
+        if attr("media").is_some_and(|m| !MediaQuery::new(&m).matches(env)) {
+            continue;
+        }
+        let srcset = attr("srcset").unwrap_or_default();
+        if srcset.trim().is_empty() {
+            continue;
+        }
+        let sizes = attr("sizes").unwrap_or_default();
+        if let Some(chosen) = choose(None, &srcset, &sizes, env)
+            && !is_unsupported_image_url(&chosen.0)
+        {
+            return Some((sibling, chosen));
+        }
+    }
+    None
+}
+
 /// What the `<img>` `node` shows now: the address as written (not yet resolved against the
 /// document) and its density. `None` when it names nothing.
 pub(crate) fn current(state: &State, node: NodeId) -> Option<(String, f32)> {
     let dom = &state.dom;
     let env = &state.env;
-    if let Some(parent) = dom
-        .parent(node)
-        .filter(|p| dom.get(*p).is_some_and(|n| n.tag() == Some("picture")))
-    {
-        for &sibling in dom.children(parent) {
-            if sibling == node {
-                break;
-            }
-            if dom.get(sibling).and_then(|n| n.tag()) != Some("source") {
-                continue;
-            }
-            let attr = |name: &str| dom.get_attr(sibling, name);
-            if attr("type").is_some_and(|t| !supported_type(&t)) {
-                continue;
-            }
-            if attr("media").is_some_and(|m| !MediaQuery::new(&m).matches(env)) {
-                continue;
-            }
-            let srcset = attr("srcset").unwrap_or_default();
-            if srcset.trim().is_empty() {
-                continue;
-            }
-            let sizes = attr("sizes").unwrap_or_default();
-            if let Some(chosen) = choose(None, &srcset, &sizes, env) {
-                if is_unsupported_image_url(&chosen.0) {
-                    continue;
-                }
-                return Some(chosen);
-            }
-        }
+    if let Some((_, chosen)) = chosen_source(dom, env, node) {
+        return Some(chosen);
     }
     let srcset = dom.get_attr(node, "srcset").unwrap_or_default();
     let sizes = dom.get_attr(node, "sizes").unwrap_or_default();

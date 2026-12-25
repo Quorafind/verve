@@ -41,12 +41,12 @@ pub(super) const PRODUCTIONS: &[(&str, &str)] = &[
         "easing-function",
         "linear | ease | ease-in | ease-out | ease-in-out | step-start | step-end \
          | cubic-bezier( <number [0,1]> , <number> , <number [0,1]> , <number> ) \
-         | steps( <integer [1,∞]> [ , <step-position> ]? ) \
+         | steps( <integer [1,∞]> [ , <step-position> ]? ) | steps( <integer [2,∞]> , jump-none ) \
          | linear( [ <number> && <percentage>{0,2} ]# )",
     ),
     (
         "step-position",
-        "jump-start | jump-end | jump-none | jump-both | start | end",
+        "jump-start | jump-end | jump-both | start | end",
     ),
     ("single-transition-property", "all | <property-ident>"),
     ("transition-behavior-value", "normal | allow-discrete"),
@@ -154,7 +154,7 @@ pub(super) const PRODUCTIONS: &[(&str, &str)] = &[
         "self-position",
         "center | start | end | self-start | self-end | flex-start | flex-end",
     ),
-    ("baseline-position", "[ first | last ]? && baseline"),
+    ("baseline-position", "[ first | last ]? baseline"),
     ("display-outside", "block | inline | run-in"),
     (
         "display-inside",
@@ -362,7 +362,7 @@ pub(super) const PROPERTIES: &[(&str, &str)] = &[
         "outline",
         "<'outline-color'> || <'outline-style'> || <'outline-width'>",
     ),
-    ("outline-color", "auto | invert | <color>"),
+    ("outline-color", "auto | <color>"),
     ("border-collapse", "separate | collapse"),
     ("border-spacing", "<length [0,∞]>{1,2}"),
     // Display and positioning.
@@ -631,7 +631,8 @@ pub(super) const PROPERTIES: &[(&str, &str)] = &[
     ),
     (
         "vertical-align",
-        "baseline | sub | super | text-top | text-bottom | middle | top | bottom | <length-percentage>",
+        "baseline | sub | super | text-top | text-bottom | middle | top | bottom \
+         | -webkit-baseline-middle | <length-percentage>",
     ),
     (
         "text-decoration-line",
@@ -676,7 +677,7 @@ pub(super) const PROPERTIES: &[(&str, &str)] = &[
         "container-type",
         "normal | [ [ size | inline-size ] || scroll-state ]",
     ),
-    ("container-name", "none | <custom-ident>+"),
+    ("container-name", "none | <container-ident>+"),
     ("scroll-behavior", "auto | smooth"),
     ("overscroll-behavior-x", "contain | none | auto"),
     ("overscroll-behavior-y", "contain | none | auto"),
@@ -695,6 +696,11 @@ pub(super) const PROPERTIES: &[(&str, &str)] = &[
     (
         "pointer-events",
         "auto | none | visiblepainted | visiblefill | visiblestroke | visible | painted | fill | stroke | all | bounding-box",
+    ),
+    (
+        "background-blend-mode",
+        "[ normal | multiply | screen | overlay | darken | lighten | color-dodge | color-burn \
+         | hard-light | soft-light | difference | exclusion | hue | saturation | color | luminosity ]#",
     ),
     (
         "mix-blend-mode",

@@ -1,7 +1,7 @@
 //! `@media` and `matchMedia`: what the viewport and the window's preferences answer.
 
 use super::calc::length_calc;
-use super::syntax::split_outside;
+use super::syntax::{split_outside, stands_at};
 use super::values::ROOT_FONT_SIZE;
 
 /// A media query, as `@media` and `matchMedia` give it.
@@ -439,10 +439,7 @@ pub(super) fn split_keyword_top<'a>(text: &'a str, kw: &str) -> Vec<&'a str> {
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth -= 1,
-            _ if depth == 0
-                && i + kw_len <= bytes.len()
-                && text[i..i + kw_len].eq_ignore_ascii_case(kw) =>
-            {
+            _ if depth == 0 && stands_at(text, i, kw) => {
                 let prev_ok =
                     i > start && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')');
                 let next_ok = i + kw_len < bytes.len()

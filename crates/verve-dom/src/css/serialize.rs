@@ -11,9 +11,17 @@
 //! whole; anything else is written back as it was set.
 
 mod math;
+mod names;
+mod painting;
+mod strings;
 mod units;
-pub(crate) use math::computed_position;
 use math::{MATH_FUNCTIONS, math};
+pub(crate) use math::{computed_edge, computed_position};
+use names::{LENGTH_PROPERTIES, SAME_AS_SPECIFIED};
+pub(crate) use painting::computed_images;
+pub(super) use painting::held_amount;
+pub(crate) use strings::{is_local_or_whole, resolved_address, with_urls};
+use strings::{string_text, string_value};
 use units::{angles_in_degrees, is_angle};
 pub(crate) use units::{is_time_property, times_in_seconds};
 
@@ -39,6 +47,7 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
     let parts = parts(value);
     match property {
         "font" => font(&parts),
+        "clip" => painting::clip(&parts),
         "font-family" => family_list(&parts),
         "font-style" => font_style(&parts),
         "font-stretch" | "font-width" => font_stretch_specified(&parts),
@@ -84,7 +93,9 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "translate" => translate(&parts),
         "transform" => transform(&parts),
         "aspect-ratio" => aspect_ratio(&parts),
-        "object-position" | "perspective-origin" => position(&parts),
+        "object-position" | "perspective-origin" | "offset-anchor" | "offset-position" => {
+            position(&parts)
+        }
         "grid-row" | "grid-column" => grid_lines(&parts, 2),
         "grid-area" => grid_lines(&parts, 4),
         "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
@@ -101,15 +112,26 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "transition-timing-function" | "animation-timing-function" => timing_list(&parts),
         "transition" => transition(&parts),
         _ if LENGTH_PROPERTIES.contains(&property) => lengths(&parts),
-        _ => {
-            if parts.len() == 1
-                && let Some(simplified) = math(&parts[0])
-            {
-                Some(simplified)
-            } else {
-                None
-            }
-        }
+        // Keywords are written in lower case (`NoWrap` is `nowrap`), and the first baseline as
+        // the baseline.
+        _ if super::grammar::is_keywords(property) => painting::specified(property, &parts)
+            .or_else(|| {
+                let text = join(&parts).to_ascii_lowercase();
+                Some(match text.as_str() {
+                    "first baseline" => "baseline".to_owned(),
+                    // `legacy` is said before the side it keeps to.
+                    "left legacy" => "legacy left".to_owned(),
+                    "right legacy" => "legacy right".to_owned(),
+                    "center legacy" => "legacy center".to_owned(),
+                    _ => text,
+                })
+            }),
+        _ => painting::specified(property, &parts).or_else(|| {
+            let [one] = parts.as_slice() else {
+                return None;
+            };
+            math(one)
+        }),
     }
 }
 
@@ -132,37 +154,19 @@ pub(crate) fn computed(property: &str, value: &str) -> Option<String> {
     if super::calc_size::has_calc_size(value) {
         return super::calc_size::serialize_specified(property, value);
     }
-    const SAME_AS_SPECIFIED: &[&str] = &[
-        "font-synthesis",
-        "font-feature-settings",
-        "font-variation-settings",
-        "font-size-adjust",
-        "text-transform",
-        "text-autospace",
-        "text-spacing",
-        "flex",
-        "white-space",
-        "text-wrap",
-        "display",
-        "aspect-ratio",
-        "scale",
-        "translate",
-        "grid-row",
-        "grid-column",
-        "grid-area",
-        "grid-row-start",
-        "grid-row-end",
-        "grid-column-start",
-        "grid-column-end",
-        "grid-template-areas",
-        "animation-range",
-        "animation-range-start",
-        "animation-range-end",
-        "animation-name",
-        "transition",
-        "transition-timing-function",
-        "animation-timing-function",
-    ];
+    if property == "contain" {
+        return specified(property, value).map(|text| match text.as_str() {
+            "size layout style paint" => "strict".to_owned(),
+            "layout style paint" => "content".to_owned(),
+            _ => text,
+        });
+    }
+    if matches!(property, "clip-path" | "offset-path" | "shape-outside") {
+        return painting::computed_shape(&parts(value));
+    }
+    if matches!(property, "filter" | "backdrop-filter") {
+        return painting::computed_filters(&parts(value));
+    }
     if !SAME_AS_SPECIFIED.contains(&property) {
         return None;
     }
@@ -220,7 +224,7 @@ pub(crate) fn sides_text([top, right, bottom, left]: [&str; 4]) -> String {
 
 /// The parts of a value as written: words, strings, functions and `[…]` blocks whole, `/` and
 /// `,` parts of their own, comments gone.
-fn parts(text: &str) -> Vec<String> {
+pub(super) fn parts(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut depth = 0usize;
@@ -299,12 +303,12 @@ fn parts(text: &str) -> Vec<String> {
 }
 
 /// The parts split at the top-level commas.
-fn by_commas(parts: &[String]) -> Vec<&[String]> {
+pub(super) fn by_commas(parts: &[String]) -> Vec<&[String]> {
     parts.split(|p| p == ",").collect()
 }
 
 /// The parts split at the top-level slashes.
-fn by_slashes(parts: &[String]) -> Vec<&[String]> {
+pub(super) fn by_slashes(parts: &[String]) -> Vec<&[String]> {
     parts.split(|p| p == "/").collect()
 }
 
@@ -347,57 +351,6 @@ fn is_ident(word: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
 }
 
-/// The text of a CSS string token (`"a\"b"` is `a"b`), escapes read.
-fn string_value(part: &str) -> Option<String> {
-    let quote = part.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let inner = part.strip_prefix(quote)?.strip_suffix(quote)?;
-    let mut out = String::new();
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let mut hex = String::new();
-        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
-            hex.push(chars.next()?);
-        }
-        if hex.is_empty() {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            if chars.peek().is_some_and(|c| c.is_whitespace()) {
-                chars.next();
-            }
-            let code = u32::from_str_radix(&hex, 16).ok()?;
-            out.push(
-                char::from_u32(code)
-                    .filter(|c| *c != '\0')
-                    .unwrap_or('\u{fffd}'),
-            );
-        }
-    }
-    Some(out)
-}
-
-/// A string as CSSOM writes one: in double quotes, `"` and `\` escaped.
-fn string_text(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if c.is_control() => out.push_str(&format!("\\{:x} ", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// A length as it is written back: a unitless zero as `0px`, a mathematical function worked
 /// out, the rest in lower case.
 fn length_text(part: &str) -> String {
@@ -428,7 +381,7 @@ fn lengths(parts: &[String]) -> Option<String> {
 }
 
 /// The parts joined with spaces, a comma only after the word before it.
-fn join(parts: &[String]) -> String {
+pub(super) fn join(parts: &[String]) -> String {
     let mut out = String::new();
     for part in parts {
         if part == "," {
@@ -442,82 +395,6 @@ fn join(parts: &[String]) -> String {
     }
     out
 }
-
-/// The properties whose every value is lengths and keywords.
-const LENGTH_PROPERTIES: &[&str] = &[
-    "width",
-    "height",
-    "min-width",
-    "min-height",
-    "max-width",
-    "max-height",
-    "inline-size",
-    "block-size",
-    "min-inline-size",
-    "min-block-size",
-    "max-inline-size",
-    "max-block-size",
-    "margin",
-    "margin-top",
-    "margin-right",
-    "margin-bottom",
-    "margin-left",
-    "margin-block",
-    "margin-inline",
-    "margin-block-start",
-    "margin-block-end",
-    "margin-inline-start",
-    "margin-inline-end",
-    "padding",
-    "padding-top",
-    "padding-right",
-    "padding-bottom",
-    "padding-left",
-    "padding-block",
-    "padding-inline",
-    "padding-block-start",
-    "padding-block-end",
-    "padding-inline-start",
-    "padding-inline-end",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "inset",
-    "inset-block",
-    "inset-inline",
-    "inset-block-start",
-    "inset-block-end",
-    "inset-inline-start",
-    "inset-inline-end",
-    "border-width",
-    "border-top-width",
-    "border-right-width",
-    "border-bottom-width",
-    "border-left-width",
-    "outline-width",
-    "outline-offset",
-    "column-width",
-    "column-gap",
-    "row-gap",
-    "gap",
-    "letter-spacing",
-    "word-spacing",
-    "flex-basis",
-    "font-size",
-    "border-radius",
-    "border-top-left-radius",
-    "border-top-right-radius",
-    "border-bottom-right-radius",
-    "border-bottom-left-radius",
-    "border-spacing",
-    "perspective",
-    "text-underline-offset",
-    "text-decoration-thickness",
-    "shape-margin",
-    "scroll-margin",
-    "scroll-padding",
-];
 
 /// Keyword parts put in the order of `groups`, one from each at most: what `||` and `&&`
 /// grammars write back. A part in no group (a length) goes first.
@@ -956,8 +833,24 @@ fn aspect_ratio(parts: &[String]) -> Option<String> {
     })
 }
 
+/// Whether `word`, in lower case, can be one of a position's.
+pub(super) fn is_position_word(word: &str) -> bool {
+    matches!(
+        word,
+        "left" | "right" | "top" | "bottom" | "center" | "x-start" | "x-end" | "y-start" | "y-end"
+    ) || word.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+        || math(word).is_some()
+        || word.starts_with("var(")
+}
+
 /// `<position>`: the horizontal part first, and `center` for the one left out.
 fn position(parts: &[String]) -> Option<String> {
+    // `auto` and `normal`, where a property takes them, are no place on an axis.
+    if let [one] = parts
+        && is_keyword(one, &["auto", "normal"])
+    {
+        return Some(one.to_ascii_lowercase());
+    }
     const HORIZONTAL: &[&str] = &["left", "right", "x-start", "x-end"];
     const VERTICAL: &[&str] = &["top", "bottom", "y-start", "y-end"];
     let lower: Vec<String> = parts.iter().map(|p| length_text(p)).collect();
@@ -967,6 +860,13 @@ fn position(parts: &[String]) -> Option<String> {
         [one] => format!("{one} center"),
         [a, b] if is(a, VERTICAL) || is(b, HORIZONTAL) => format!("{b} {a}"),
         [a, b] => format!("{a} {b}"),
+        // An edge with an offset from it, and an edge or `center` (`background-position`).
+        [a, x, b] if is(a, VERTICAL) && !is(x, HORIZONTAL) && x != "center" => {
+            format!("{b} {a} {x}")
+        }
+        [a, b, x] if is(a, VERTICAL) || (a == "center" && is(b, HORIZONTAL)) => {
+            format!("{b} {x} {a}")
+        }
         [a, x, b, y] if is(a, VERTICAL) => format!("{b} {y} {a} {x}"),
         other => other.join(" "),
     })
@@ -1080,12 +980,10 @@ fn transform(parts: &[String]) -> Option<String> {
             out.push(part.to_ascii_lowercase());
             continue;
         };
-        let lower = name.to_ascii_lowercase();
-        let name = if lower.starts_with("scale") || lower.starts_with("skew") {
-            lower
-        } else {
-            name.to_owned()
-        };
+        let name = names::TRANSFORMS
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(name))
+            .map_or_else(|| name.to_ascii_lowercase(), |known| (*known).to_owned());
         let inner = rest.strip_suffix(')')?;
         let args: Vec<String> = by_commas(&self::parts(inner))
             .into_iter()
@@ -1364,17 +1262,37 @@ fn easing_text(part: &str) -> String {
     {
         let args: Vec<&str> = inner.split(',').map(str::trim).collect();
         return match args.as_slice() {
-            [n] | [n, "end" | "jump-end"] => format!("steps({n})"),
-            [n, position] => format!("steps({n}, {position})"),
+            [n] | [n, "end" | "jump-end"] => format!("steps({})", step_count(n, 1.)),
+            [n, "jump-none"] => format!("steps({}, jump-none)", step_count(n, 2.)),
+            [n, position] => format!("steps({}, {position})", step_count(n, 1.)),
             _ => lower,
         };
     }
     if let Some((name, rest)) = lower.split_once('(') {
         let inner = rest.trim_end_matches(')');
-        let args: Vec<&str> = inner.split(',').map(str::trim).collect();
+        let mut args: Vec<String> = inner.split(',').map(|n| n.trim().to_owned()).collect();
+        if name == "cubic-bezier" {
+            // The times of its points are between 0 and 1, whatever a function comes to.
+            for (at, arg) in args.iter_mut().enumerate() {
+                if at % 2 == 0
+                    && let Some(time) = plain_number(arg)
+                {
+                    *arg = number_text(time.clamp(0., 1.));
+                }
+            }
+        }
         return format!("{name}({})", args.join(", "));
     }
     lower
+}
+
+/// How many steps `text` says, a whole number and at least `least`; as written when it is not
+/// known yet.
+fn step_count(text: &str, least: f64) -> String {
+    plain_number(text).map_or_else(
+        || text.to_owned(),
+        |n| number_text((n + 0.5).floor().max(least)),
+    )
 }
 
 fn timing_list(parts: &[String]) -> Option<String> {

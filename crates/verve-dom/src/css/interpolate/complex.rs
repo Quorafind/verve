@@ -3,6 +3,7 @@
 //! `rotate`), 2D matrix decomposition fallback for `transform`, and filter list padding.
 
 use super::super::color::{color, srgb_text};
+use super::super::serialize::held_amount;
 use super::super::syntax::{css_words, decimal, function_parts, split_outside, split_trimmed};
 use super::super::transform::parse_angle_rad;
 use super::matrix3d::{
@@ -10,13 +11,41 @@ use super::matrix3d::{
     quat_to_axis_angle,
 };
 use super::{
-    angle_measure, identity, linear_px_pct_info, measure, measured, mixed_px_percent, structure,
-    tint,
+    angle_measure, identity, length_percentage, linear_px_pct_info, measure, measured,
+    mixed_px_percent, structure, tint,
 };
+
+/// `value` of a `property` that casts shadows with each of them written whole, its colour first
+/// and computed: `box-shadow`, `text-shadow`, and the `drop-shadow()`s of a filter. `None` for
+/// any other property, and for a value that is no list of shadows.
+pub(crate) fn computed_shadows(property: &str, value: &str, current_color: &str) -> Option<String> {
+    match property {
+        "box-shadow" | "text-shadow" => {
+            canonical_shadow(value, current_color, property == "box-shadow")
+        }
+        "filter" | "backdrop-filter" => {
+            let mut cast = false;
+            let words: Option<Vec<String>> = css_words(value)
+                .into_iter()
+                .map(|word| match function_parts(word) {
+                    Some((name, shadow)) if name.eq_ignore_ascii_case("drop-shadow") => {
+                        cast = true;
+                        let shadow = canonical_shadow(shadow, current_color, false)?;
+                        Some(format!("drop-shadow({shadow})"))
+                    }
+                    _ => Some(word.to_owned()),
+                })
+                .collect();
+            words.filter(|_| cast).map(|words| words.join(" "))
+        }
+        _ => None,
+    }
+}
 
 /// Dispatches property-specific interpolation before falling back to generic [`super::interpolate`].
 pub(super) fn interpolate_special(property: &str, from: &str, to: &str, t: f32) -> Option<String> {
     match property {
+        "visibility" => super::visibility(from, to, t),
         "box-shadow" => interpolate_shadows(from, to, t, true),
         "text-shadow" => interpolate_shadows(from, to, t, false),
         "scale" => interpolate_scale(from, to, t),
@@ -73,20 +102,11 @@ fn interpolate_vertical_align(from: &str, to: &str, t: f32) -> Option<String> {
     let (a, b) = (norm(from), norm(to));
     let (a_px, a_pct, a_has_pct) = linear_px_pct_info(a)?;
     let (b_px, b_pct, b_has_pct) = linear_px_pct_info(b)?;
-    let has_pct = a_has_pct || b_has_pct;
-    let px = a_px + (b_px - a_px) * t;
-    let pct = a_pct + (b_pct - a_pct) * t;
-    if !has_pct {
-        return Some(format!("{}px", decimal(px)));
-    }
-    if px.abs() < 1e-4 {
-        return Some(format!("{}%", decimal(pct)));
-    }
-    if px >= 0. {
-        Some(format!("calc({}% + {}px)", decimal(pct), decimal(px)))
-    } else {
-        Some(format!("calc({}% - {}px)", decimal(pct), decimal(-px)))
-    }
+    Some(length_percentage(
+        a_px + (b_px - a_px) * t,
+        a_pct + (b_pct - a_pct) * t,
+        a_has_pct || b_has_pct,
+    ))
 }
 
 fn interpolate_spacing(
@@ -270,11 +290,7 @@ fn interpolate_transform_origin(from: &str, to: &str, t: f32) -> Option<String> 
 }
 
 /// Canonicalizes a `box-shadow` / `text-shadow` computed value with color first in `rgb()` form.
-pub(crate) fn canonical_shadow(
-    text: &str,
-    current_color: &str,
-    has_spread: bool,
-) -> Option<String> {
+fn canonical_shadow(text: &str, current_color: &str, has_spread: bool) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("none") {
         return Some("none".to_owned());
@@ -1260,7 +1276,7 @@ fn lerp_filter_fn(a: &str, b: &str, t: f32) -> Option<String> {
         .or_else(|| angle_measure(ia, ib, t))
         .or_else(|| measure(ia, ib, t))
         .or_else(|| tint(ia, ib, t))?;
-    Some(format!("{na}({inner})"))
+    Some(format!("{na}({})", held_amount(na, inner)))
 }
 
 fn filter_words(s: &str) -> Vec<&str> {

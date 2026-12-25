@@ -369,6 +369,10 @@ fn complex(tokens: &[Tok], relative: bool) -> String {
     }
     loop {
         let (text, next) = compound(tokens, at);
+        // What is no selector, which `:is()` forgives, is kept the way it was written.
+        if next == at && tokens.get(at).is_some_and(|t| combinator(t).is_none()) {
+            return as_written(tokens);
+        }
         out.push_str(&text);
         at = next;
         let mut spaced = false;
@@ -595,6 +599,29 @@ fn attribute(tokens: &[Tok]) -> String {
     out
 }
 
+/// The tokens one after the other, the text they were read from.
+fn as_written(tokens: &[Tok]) -> String {
+    tokens
+        .iter()
+        .map(|token| match token {
+            Tok::Ident(word) => serialize_identifier(word),
+            Tok::Function(name) => format!("{}(", serialize_identifier(name)),
+            Tok::Str(text) => serialize_string(text),
+            Tok::Numeric(number) => number.clone(),
+            Tok::Hash(name) => format!("#{}", serialize_identifier(name)),
+            Tok::AnyNamespace => "*|".to_owned(),
+            Tok::Delim(c) => c.to_string(),
+            Tok::Space => " ".to_owned(),
+            Tok::Colon => ":".to_owned(),
+            Tok::Comma => ",".to_owned(),
+            Tok::OpenSquare => "[".to_owned(),
+            Tok::CloseSquare => "]".to_owned(),
+            Tok::OpenParen => "(".to_owned(),
+            Tok::CloseParen => ")".to_owned(),
+        })
+        .collect()
+}
+
 /// A functional pseudo-class's or pseudo-element's arguments written out.
 fn pseudo_arguments(name: &str, args: &[Tok]) -> String {
     let args = trim(args);
@@ -620,21 +647,7 @@ fn pseudo_arguments(name: &str, args: &[Tok]) -> String {
         }
         _ => split_commas(args)
             .into_iter()
-            .map(|part| {
-                trim(part)
-                    .iter()
-                    .map(|token| match token {
-                        Tok::Ident(word) => serialize_identifier(word),
-                        Tok::Str(text) => serialize_string(text),
-                        Tok::Numeric(number) => number.clone(),
-                        Tok::Hash(name) => format!("#{}", serialize_identifier(name)),
-                        Tok::Space => " ".to_owned(),
-                        Tok::Delim(c) => c.to_string(),
-                        Tok::Colon => ":".to_owned(),
-                        _ => String::new(),
-                    })
-                    .collect::<String>()
-            })
+            .map(|part| as_written(trim(part)))
             .collect::<Vec<_>>()
             .join(", "),
     }
@@ -717,6 +730,10 @@ mod tests {
             ("#\\-", "#\\-"),
             (":lang(\"en\", fr)", ":lang(\"en\", fr)"),
             ("a /* c */ b", "a b"),
+            // What `:is()` forgives is no selector, and stays as it was written.
+            (":is(a || b, #d)", ":is(a || b, #d)"),
+            (":is(3, .a)", ":is(3, .a)"),
+            (":where(a>b, x(y [z]) | 2)", ":where(a > b, x(y [z]) | 2)"),
         ];
         for (text, want) in cases {
             let none = crate::cssom::parse::Namespaces::default();

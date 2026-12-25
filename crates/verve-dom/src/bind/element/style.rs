@@ -109,6 +109,7 @@ fn is_css_wide_keyword(value: &str) -> bool {
 }
 
 fn is_important(context: &Context, block: Block, name: &str) -> bool {
+    let name = crate::css::unaliased(name);
     if matches!(block, Block::Computed(..)) {
         return false;
     }
@@ -202,6 +203,7 @@ fn entries(context: &Context, block: Block) -> Vec<Decl> {
 
 /// A property's value as kept, if it is declared (honoring `all` and CSSOM shorthands).
 fn value_of(context: &Context, block: Block, name: &str) -> Option<String> {
+    let name = crate::css::unaliased(name);
     if let Block::Computed(id, target) = block {
         return Some(computed_value(context, id, target, name.trim()));
     }
@@ -345,6 +347,7 @@ fn expand_existing_rule_parent_shorthands(context: &mut Context, id: u32, longha
 /// Sets a property (`value` empty: takes it out). A set property goes last, as CSSOM's "set a
 /// CSS declaration" puts it.
 fn put(context: &mut Context, block: Block, name: &str, value: &str, important: bool) {
+    let name = crate::css::unaliased(name);
     if name == "all" {
         if !value.is_empty() && !is_css_wide_keyword(value) {
             return;
@@ -538,6 +541,7 @@ fn upsert_decl(out: &mut Vec<Decl>, prop: &str, val: &str, imp: bool) {
 }
 
 fn apply_decl_into_vec(out: &mut Vec<Decl>, name: &str, value: &str, important: bool) {
+    let name = crate::css::unaliased(name);
     if name == "all" {
         if !is_css_wide_keyword(value) {
             return;

@@ -380,7 +380,7 @@ impl Builder<'_> {
             color: text.color,
             bullet,
             rtl: read.rtl,
-            baseline: vertical::extents(&text).0,
+            baseline: vertical::extents(&text, taffy::WritingMode::HorizontalTb).0,
         })
     }
 }

@@ -4,10 +4,11 @@
 
 use super::calc::{length, milliseconds};
 use super::cascade::Style;
-use super::color::color;
 use super::easing::Easing;
+use super::layers::Layered;
 use super::syntax::{split_outside, words};
-use super::values::ROOT_FONT_SIZE;
+use super::values::{ROOT_FONT_SIZE, font_longhands};
+use crate::cssom::shorthand::{FONT_ALL_LONGHANDS, FONT_RESET_ONLY};
 
 /// Opens one shorthand: writes its longhands and itself into the style.
 type Expand = fn(&mut Style, &str, &str);
@@ -23,7 +24,8 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "border-image" => border_image,
         "background" => background,
         "mask" => mask,
-        "gap" | "grid-gap" => gap,
+        "text-decoration" => text_decoration,
+        "gap" => gap,
         "grid-template" => grid_template,
         "grid" => grid,
         "grid-row" => grid_line_shorthand,
@@ -42,6 +44,7 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "text-wrap" => text_wrap,
         "white-space" => white_space,
         "contain-intrinsic-size" => contain_intrinsic_size,
+        "font" => font,
         "font-synthesis" => font_synthesis,
         "font-variant" => font_variant,
         "text-spacing" => text_spacing,
@@ -52,6 +55,11 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
 /// The properties a declaration of `name` sets: `name` itself, and what it opens into when it is
 /// a shorthand.
 pub(super) fn longhands(name: &str) -> Vec<String> {
+    if name == "font" {
+        // No one value opens it into all it resets.
+        let set = FONT_ALL_LONGHANDS.iter().chain(&["font-variant", "font"]);
+        return set.map(|&longhand| longhand.to_owned()).collect();
+    }
     let mut opened = Style::new();
     if let Some(expand) = expansion(name) {
         expand(&mut opened, name, "0");
@@ -158,6 +166,28 @@ fn white_space(style: &mut Style, key: &str, value: &str) {
         style.insert("white-space-collapse".into(), "collapse".into());
         style.insert("text-wrap-mode".into(), "wrap".into());
         style.insert("white-space-trim".into(), "none".into());
+    }
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+/// `font` sets the longhands it can name and puts every other property of the font back to its
+/// initial value (CSS Fonts 4 §2.9).
+fn font(style: &mut Style, key: &str, value: &str) {
+    if value.contains("var(") {
+        for longhand in FONT_ALL_LONGHANDS.iter().chain(&["font-variant"]) {
+            note_var(style, longhand, true);
+        }
+    } else if let Some(opened) = font_longhands(value) {
+        for (longhand, _) in FONT_RESET_ONLY {
+            note_var(style, longhand, false);
+            if style.contains_key(*longhand) {
+                style.remove(longhand);
+            }
+        }
+        for (longhand, value) in opened {
+            note_var(style, longhand, false);
+            style.insert(longhand.to_owned(), value);
+        }
     }
     style.insert(key.to_owned(), value.to_owned());
 }
@@ -570,214 +600,58 @@ fn border_image(style: &mut Style, key: &str, value: &str) {
     );
 }
 
-/// One layer of a `background` shorthand, as the longhands it sets.
-struct Layer {
-    image: String,
-    position: Vec<String>,
-    size: Vec<String>,
-    repeat: Vec<String>,
-    boxes: Vec<String>,
-    /// A `mask`'s `mask-composite` and `mask-mode` words.
-    composite: Vec<String>,
-    mode: Vec<String>,
+fn background(style: &mut Style, key: &str, value: &str) {
+    layered(style, key, value, Layered::Background);
 }
 
-/// Whether a word after the `/` of a `background` is part of its size.
-fn is_size_word(word: &str) -> bool {
-    matches!(word, "auto" | "cover" | "contain")
-        || word.starts_with("calc(")
-        || word.ends_with('%')
-        || word.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-')
-}
-
-fn background_layer(text: &str) -> Layer {
-    let mut layer = Layer {
-        image: "none".into(),
-        position: Vec::new(),
-        size: Vec::new(),
-        repeat: Vec::new(),
-        boxes: Vec::new(),
-        composite: Vec::new(),
-        mode: Vec::new(),
-    };
-    let mut sizing = false;
-    // `center/cover` is three words: a `/` outside a function stands alone.
-    let words = split_outside(text, ' ').into_iter().flat_map(|word| {
-        let word = word.trim().to_owned();
-        if word.contains('(') || !word.contains('/') {
-            return vec![word];
-        }
-        let mut pieces = Vec::new();
-        for (at, piece) in word.split('/').enumerate() {
-            if at > 0 {
-                pieces.push("/".to_owned());
-            }
-            pieces.push(piece.to_owned());
-        }
-        pieces
-    });
-    for token in words {
-        match token.as_str() {
-            "" => {}
-            "/" => sizing = true,
-            "repeat" | "repeat-x" | "repeat-y" | "no-repeat" | "space" | "round" => {
-                layer.repeat.push(token);
-            }
-            "border-box" | "padding-box" | "content-box" | "text" => layer.boxes.push(token),
-            "scroll" | "fixed" | "local" => {}
-            "add" | "subtract" | "intersect" | "exclude" | "source-over" | "source-in"
-            | "source-out" | "xor" | "destination-out" => layer.composite.push(token),
-            "alpha" | "luminance" | "match-source" => layer.mode.push(token),
-            _ if token.starts_with("url(") || token.contains("gradient(") => layer.image = token,
-            "none" => {}
-            _ if sizing && is_size_word(&token) => {
-                sizing = layer.size.is_empty() && token != "cover" && token != "contain";
-                layer.size.push(token);
-            }
-            _ if color(&token).is_some() || token == "currentcolor" => {}
-            _ => {
-                sizing = false;
-                layer.position.push(token);
-            }
-        }
-    }
-    layer
-}
-
-fn background(style: &mut Style, _: &str, value: &str) {
-    const INITIAL: [&str; 7] = [
-        "transparent",
-        "none",
-        "0% 0%",
-        "auto",
-        "repeat",
-        "padding-box",
-        "border-box",
-    ];
-    const LONGHANDS: [&str; 7] = [
-        "background-color",
-        "background-image",
-        "background-position",
-        "background-size",
-        "background-repeat",
-        "background-origin",
-        "background-clip",
-    ];
-    style.insert("background".into(), value.to_owned());
-    // A `var()` cannot be split before it is read: the longhands hold their initial values, marked
-    // as a guess, until the cascade reads the variable and opens the shorthand again.
-    let varied = value.contains("var(");
-    for longhand in LONGHANDS {
-        note_var(style, longhand, varied);
-    }
-    if varied {
-        for (longhand, initial) in LONGHANDS.iter().zip(INITIAL) {
-            style.insert((*longhand).into(), initial.into());
-        }
-        return;
-    }
-    let layers: Vec<Layer> = split_outside(value, ',')
-        .iter()
-        .map(|layer| background_layer(layer))
-        .collect();
-    // The color is what a drawer reads: the last word of the last layer that is one.
-    let color = split_outside(value, ' ')
-        .into_iter()
-        .map(|p| p.trim().to_owned())
-        .rfind(|p| color(p).is_some() || p == "currentcolor")
-        .unwrap_or_else(|| "transparent".to_owned());
-    style.insert("background-color".into(), color);
-    let join =
-        |part: &dyn Fn(&Layer) -> String| layers.iter().map(part).collect::<Vec<_>>().join(", ");
-    let or = |words: &[String], default: &str| {
-        if words.is_empty() {
-            default.to_owned()
-        } else {
-            words.join(" ")
-        }
-    };
-    style.insert("background-image".into(), join(&|l| l.image.clone()));
-    style.insert(
-        "background-position".into(),
-        join(&|l| or(&l.position, "0% 0%")),
-    );
-    style.insert("background-size".into(), join(&|l| or(&l.size, "auto")));
-    style.insert(
-        "background-repeat".into(),
-        join(&|l| or(&l.repeat, "repeat")),
-    );
-    let origin = |l: &Layer| or(&l.boxes[..l.boxes.len().min(1)], "padding-box");
-    style.insert("background-origin".into(), join(&origin));
-    let clip = |l: &Layer| match l.boxes.as_slice() {
-        [] => "border-box".to_owned(),
-        [only] => only.clone(),
-        [_, clip, ..] => clip.clone(),
-    };
-    style.insert("background-clip".into(), join(&clip));
-}
-
-/// `mask`: the layers of a `background` with `mask-composite` and `mask-mode` words as well. Its
-/// boxes start from the border box, and the `-webkit-mask` names reach here as `mask`.
+/// `mask`, which `-webkit-mask` reaches here as.
 fn mask(style: &mut Style, key: &str, value: &str) {
-    const LONGHANDS: [(&str, &str); 8] = [
-        ("mask-image", "none"),
-        ("mask-position", "0% 0%"),
-        ("mask-size", "auto"),
-        ("mask-repeat", "repeat"),
-        ("mask-origin", "border-box"),
-        ("mask-clip", "border-box"),
-        ("mask-composite", "add"),
-        ("mask-mode", "match-source"),
-    ];
-    style.insert(key.to_owned(), value.to_owned());
-    let varied = value.contains("var(");
-    for (longhand, initial) in LONGHANDS {
-        note_var(style, longhand, varied);
-        if varied {
-            style.insert(longhand.into(), initial.into());
+    layered(style, key, value, Layered::Mask);
+}
+
+fn layered(style: &mut Style, key: &str, value: &str, kind: Layered) {
+    // A `var()` cannot be split before it is read: the longhands hold their initial values,
+    // marked as a guess, until the cascade reads the variable and opens the shorthand again.
+    if value.contains("var(") {
+        for (longhand, initial) in kind.longhands().iter().zip(kind.initial()) {
+            note_var(style, longhand, true);
+            style.insert((*longhand).to_owned(), (*initial).to_owned());
+        }
+    } else {
+        for (longhand, text) in super::layers::expand(kind, value) {
+            note_var(style, longhand, false);
+            style.insert(longhand.to_owned(), text);
         }
     }
-    if varied {
-        return;
+    if kind == Layered::Background {
+        super::values::forget_position_axes(style);
     }
-    let layers: Vec<Layer> = split_outside(value, ',')
-        .iter()
-        .map(|layer| background_layer(layer))
-        .collect();
-    let join = |part: &dyn Fn(&Layer) -> Option<String>, initial: &str| {
-        let words: Vec<String> = layers
-            .iter()
-            .map(|l| part(l).unwrap_or_else(|| initial.to_owned()))
-            .collect();
-        words.join(", ")
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn text_decoration(style: &mut Style, key: &str, value: &str) {
+    const INITIAL: [(&str, &str); 4] = [
+        ("text-decoration-line", "none"),
+        ("text-decoration-thickness", "auto"),
+        ("text-decoration-style", "solid"),
+        ("text-decoration-color", "currentcolor"),
+    ];
+    let varied = value.contains("var(");
+    let read = if varied {
+        None
+    } else {
+        crate::cssom::shorthand::expand_shorthand(key, value)
     };
-    let words = |list: &[String]| (!list.is_empty()).then(|| list.join(" "));
-    style.insert(
-        "mask-image".into(),
-        join(&|l| Some(l.image.clone()), "none"),
-    );
-    style.insert(
-        "mask-position".into(),
-        join(&|l| words(&l.position), "0% 0%"),
-    );
-    style.insert("mask-size".into(), join(&|l| words(&l.size), "auto"));
-    style.insert("mask-repeat".into(), join(&|l| words(&l.repeat), "repeat"));
-    style.insert(
-        "mask-origin".into(),
-        join(&|l| l.boxes.first().cloned(), "border-box"),
-    );
-    style.insert(
-        "mask-clip".into(),
-        join(&|l| l.boxes.last().cloned(), "border-box"),
-    );
-    style.insert(
-        "mask-composite".into(),
-        join(&|l| words(&l.composite), "add"),
-    );
-    style.insert(
-        "mask-mode".into(),
-        join(&|l| words(&l.mode), "match-source"),
-    );
+    for (longhand, initial) in INITIAL {
+        note_var(style, longhand, varied);
+        let text = read
+            .iter()
+            .flatten()
+            .find(|(name, _)| *name == longhand)
+            .map_or(initial, |(_, text)| text.as_str());
+        style.insert(longhand.to_owned(), text.to_owned());
+    }
+    style.insert(key.to_owned(), value.to_owned());
 }
 
 fn gap(style: &mut Style, _: &str, value: &str) {
@@ -789,7 +663,6 @@ fn gap(style: &mut Style, _: &str, value: &str) {
         .map_or_else(|| row.clone(), str::to_owned);
     style.insert("row-gap".into(), row);
     style.insert("column-gap".into(), column);
-    // `grid-gap` is the old name of `gap`.
     style.insert("gap".into(), value.to_owned());
 }
 
@@ -1006,6 +879,8 @@ fn flex(style: &mut Style, key: &str, value: &str) {
 }
 
 fn flex_flow(style: &mut Style, key: &str, value: &str) {
+    style.insert("flex-direction".into(), "row".into());
+    style.insert("flex-wrap".into(), "nowrap".into());
     for part in value.split_whitespace() {
         if part.contains("wrap") {
             style.insert("flex-wrap".into(), part.to_owned());
@@ -1027,9 +902,7 @@ fn overflow(style: &mut Style, key: &str, value: &str) {
 
 fn place(style: &mut Style, key: &str, value: &str) {
     let part = key.trim_start_matches("place-");
-    let mut parts = value.split_whitespace();
-    let align = parts.next().unwrap_or("normal").to_owned();
-    let justify = parts.next().map_or_else(|| align.clone(), str::to_owned);
+    let (align, justify) = crate::cssom::shorthand::split_alignment(key, value);
     style.insert(format!("align-{part}"), align);
     style.insert(format!("justify-{part}"), justify);
     style.insert(key.to_owned(), value.to_owned());
@@ -1371,7 +1244,8 @@ mod tests {
 
     #[test]
     fn grid_gap_is_gap() {
-        let style = opened("grid-gap", "4px 8px");
+        let mut style = Style::new();
+        super::super::values::set_declared(&mut style, "grid-gap", "4px 8px", &Style::new());
         assert_eq!(style["gap"], "4px 8px");
         assert_eq!(
             (style["row-gap"].as_str(), style["column-gap"].as_str()),

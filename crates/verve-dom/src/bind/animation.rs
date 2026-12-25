@@ -15,13 +15,13 @@
 use std::sync::Arc;
 
 use boa_engine::object::builtins::JsPromise;
-use boa_engine::{Context, JsObject, JsResult, JsValue, NativeFunction};
+use boa_engine::{Context, JsObject, JsResult, JsValue};
 use verve::native::{
     self, arg, coded_error, get, illegal_constructor, js_text, list_of, text_of, type_error,
 };
 
 use super::node::with_dom;
-use super::{Accessor, Method, WebIdlClass, node_of, queue_microtask, webidl_class};
+use super::{Accessor, Method, WebIdlClass, mark_handled, node_of, queue_microtask, webidl_class};
 use crate::css::{
     AnimationOutcome, Composite, Declaration, Direction, Easing, Fill, Keyframes, PlayState, Timing,
 };
@@ -93,15 +93,6 @@ fn effect_id_of(this: &JsValue) -> JsResult<u32> {
 fn effect_object_of(context: &mut Context, id: u32) -> JsObject {
     let prototype = crate::state::class_prototype(context, "KeyframeEffect");
     verve::dom_events::host_target_in(prototype, EFFECT_TAG | u64::from(id), context.heap_mut())
-}
-
-/// Gives `promise` a handler that does nothing, so that its rejection is not reported as one
-/// nobody handled. The promise `catch` returns is of no use to anyone, so it is dropped.
-fn mark_handled(promise: &JsPromise, context: &mut Context) {
-    let realm = context.realm().clone();
-    let ignore = NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()))
-        .to_js_function_in(&realm, context.heap_mut());
-    let _ = promise.catch(ignore, context);
 }
 
 /// A `finished` promise, and how to settle it. Cancelling rejects it, which is no mistake of a

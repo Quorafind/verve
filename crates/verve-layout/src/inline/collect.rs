@@ -4,10 +4,12 @@
 
 use std::sync::Arc;
 
+use taffy::WritingMode;
 use verve_dom::css::{PseudoElement, Style};
 use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, Snapshot};
 
+use super::axes;
 use super::ifc::{Atom, Item, Parts, Span, TextItem};
 use super::space::{ByteMap, Flow, Processed, Segment, WhiteSpace, process};
 use super::style::{self, Env, TextDecoration, TextPaint, TextStyle};
@@ -94,6 +96,8 @@ pub(crate) struct Collector<'a> {
     env: &'a Env<'a>,
     owner: NodeId,
     root: Arc<TextStyle>,
+    /// How the block's lines run on the page.
+    mode: WritingMode,
     /// What the ancestors of the block draw through its text.
     inherited: Vec<TextDecoration>,
     /// Lazy per-inline-element text styles; `owner` uses `root` directly with zero allocation.
@@ -137,6 +141,7 @@ impl<'a> Collector<'a> {
             env,
             owner,
             root,
+            mode: crate::props::writing_mode_of(env.snapshot, owner),
             inherited,
             styles: None,
             flow: Flow::new(),
@@ -246,7 +251,7 @@ impl<'a> Collector<'a> {
             node,
             parent: self.stack.last().copied(),
             style,
-            edges: style::edges_of(self.env, node),
+            edges: style::edges_of(self.env, node, self.mode),
             paint: style::span_paint(self.env, node),
         };
         if resumes {
@@ -274,7 +279,7 @@ impl<'a> Collector<'a> {
             node,
             box_index,
             style,
-            margin: style::margins_of(self.env, node),
+            margin: axes::line_sides(self.mode, style::margins_of(self.env, node)),
             size: [0.; 2],
             baseline: None,
             max_width: 0.,

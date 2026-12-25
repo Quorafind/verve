@@ -17,8 +17,12 @@ use taffy::{
     compute_leaf_layout_with_baselines, compute_root_layout,
 };
 
+mod fieldset;
+mod natural;
 mod style_pool;
 
+pub(crate) use fieldset::Legend;
+pub(crate) use natural::Natural;
 pub(crate) use style_pool::StylePool;
 
 use crate::calc_expr::{CalcExpr, decode_calc_handle, encode_calc_handle};
@@ -196,8 +200,14 @@ impl FinalCache {
     }
 
     #[inline]
-    fn first_baseline_y(&self) -> Option<f32> {
-        (!self.is_empty() && (self.flags & CACHE_HAS_BASELINE_Y != 0)).then_some(self.baseline_y)
+    fn baseline(&self, last: bool, vertical: bool) -> Option<f32> {
+        let (flag, at) = match (last, vertical) {
+            (false, false) => (CACHE_HAS_BASELINE_Y, self.baseline_y),
+            (false, true) => (CACHE_HAS_BASELINE_X, self.baseline_x),
+            (true, false) => (CACHE_HAS_LAST_BASELINE_Y, self.last_baseline_y),
+            (true, true) => (CACHE_HAS_LAST_BASELINE_X, self.last_baseline_x),
+        };
+        (!self.is_empty() && (self.flags & flag != 0)).then_some(at)
     }
 
     #[inline]
@@ -485,6 +495,10 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     /// Containing grid-area origin `(left, top)` relative to the grid container's border box,
     /// keyed by absolutely positioned grid child node index.
     abspos_grid_area_origins: FxHashMap<u32, [f32; 2]>,
+    /// The legends of the fieldsets that have one, keyed by the fieldset's node index.
+    legends: FxHashMap<u32, Legend>,
+    /// What the replaced boxes whose size layout finds are by themselves, keyed by node index.
+    naturals: FxHashMap<u32, Natural>,
     /// Count of dead entries left in `child_pool` after child-list replacements and node frees.
     dead_child_slots: usize,
 }
@@ -502,6 +516,8 @@ impl<NodeContext> LayoutTree<NodeContext> {
             float_shapes: FxHashMap::default(),
             grid_tracks: FxHashMap::default(),
             abspos_grid_area_origins: FxHashMap::default(),
+            legends: FxHashMap::default(),
+            naturals: FxHashMap::default(),
             dead_child_slots: 0,
         }
     }
@@ -627,6 +643,8 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.leaf_floats.remove(&(idx as u32));
         self.float_shapes.remove(&(idx as u32));
         self.grid_tracks.remove(&(idx as u32));
+        self.legends.remove(&(idx as u32));
+        self.naturals.remove(&(idx as u32));
         self.free_list.push(idx as u32);
     }
 
@@ -703,6 +721,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
             self.nodes[parent_idx].children_start = new_start;
             self.nodes[parent_idx].children_len = children.len() as u32;
         }
+        self.keep_legend_last(parent_idx);
         self.mark_dirty(parent)
     }
 
@@ -767,10 +786,12 @@ impl<NodeContext> LayoutTree<NodeContext> {
         Ok(&self.nodes[idx].layout)
     }
 
-    /// Cached horizontal first baseline (`y` from border-box top) computed for `node`, if any.
+    /// The cached baseline of the first line of `node`, or of its last, if any: from the top of its
+    /// border box, or from its left for `vertical` lines.
     #[inline]
-    pub(crate) fn first_baseline_y(&self, node: NodeId) -> Option<f32> {
-        self.nodes.get(usize::from(node))?.cache.first_baseline_y()
+    pub(crate) fn baseline(&self, node: NodeId, last: bool, vertical: bool) -> Option<f32> {
+        let cache = &self.nodes.get(usize::from(node))?.cache;
+        cache.baseline(last, vertical)
     }
 
     #[inline]
@@ -1103,14 +1124,31 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
                     0.
                 }
             };
-            let pt = res(style.padding.top) + res(style.border.top);
-            let pl = res(style.padding.left) + res(style.border.left);
-            let pr = res(style.padding.right) + res(style.border.right);
-            let outer_w = inputs
-                .known_dimensions
-                .width
-                .or_else(|| inputs.available_space.width.into_option())
-                .unwrap_or(0.);
+            // The floats are where a tree whose lines are horizontal would have them.
+            let mode = style.writing_mode;
+            let (padding, border) = (style.padding, style.border);
+            let top = res(padding.top) + res(border.top);
+            let [pt, pl, pr] = if mode.is_vertical() {
+                let first = if mode.is_block_rtl() {
+                    res(padding.right) + res(border.right)
+                } else {
+                    res(padding.left) + res(border.left)
+                };
+                [first, top, res(padding.bottom) + res(border.bottom)]
+            } else {
+                [
+                    top,
+                    res(padding.left) + res(border.left),
+                    res(padding.right) + res(border.right),
+                ]
+            };
+            let (known, room) = (inputs.known_dimensions, inputs.available_space);
+            let outer_w = if mode.is_vertical() {
+                known.height.or_else(|| room.height.into_option())
+            } else {
+                known.width.or_else(|| room.width.into_option())
+            }
+            .unwrap_or(0.);
             let content_w = (outer_w - pl - pr).max(0.);
             if self.tree.float_shapes.is_empty() {
                 ctx.collect_float_bands(pt, pl, content_w, &mut bands);
@@ -1125,10 +1163,18 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
                 );
             }
         }
-        let context = self.tree.contexts[idx].as_deref_mut();
         let run_mode = inputs.run_mode;
-        let measure = |known, available| {
-            (self.measure_function)(known, available, node_id, context, style, &bands, run_mode)
+        let natural = self.tree.natural_content(idx, &inputs);
+        let context = self.tree.contexts[idx].as_deref_mut();
+        let measure = |known, available| match natural {
+            Some(size) => LeafOutput {
+                size,
+                first_baselines: Point::NONE,
+                last_baselines: Point::NONE,
+            },
+            None => {
+                (self.measure_function)(known, available, node_id, context, style, &bands, run_mode)
+            }
         };
         let out = compute_leaf_layout_with_baselines(
             inputs,
@@ -1151,7 +1197,7 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
     fn compute_child(
         &mut self,
         node_id: NodeId,
-        inputs: LayoutInput,
+        mut inputs: LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
@@ -1160,7 +1206,9 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
         let idx = usize::from(node_id);
         let display_mode = self.tree.nodes[idx].style.display;
         let has_children = self.tree.nodes[idx].children_len != 0;
-        let has_context = self.tree.contexts[idx].is_some();
+        if has_children && let Some(size) = self.tree.natural_box(idx, &inputs) {
+            inputs.known_dimensions = size.map(Some);
+        }
         let has_floats = block_ctx.as_deref().is_some_and(BlockContext::has_floats);
         if has_floats && display_mode != Display::None {
             if !has_children && display_mode != Display::Grid {
@@ -1177,18 +1225,33 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
             return self.compute_leaf(node_id, inputs, block_ctx);
         }
         compute_cached_layout(self, node_id, inputs, |view, node_id, inputs| {
-            match (display_mode, has_children) {
-                (Display::None, _) => compute_hidden_layout(view, node_id),
-                (Display::Block, true) => compute_block_layout(view, node_id, inputs, block_ctx),
-                (Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, None),
-                (Display::Flex, true) => compute_flexbox_layout(view, node_id, inputs),
-                (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
-                (Display::Grid, false) if !has_context => {
-                    compute_grid_layout(view, node_id, inputs)
-                }
-                (_, false) => view.compute_leaf(node_id, inputs, block_ctx),
+            if display_mode != Display::None && view.tree.legend(node_id).is_some() {
+                view.compute_fieldset(node_id, inputs)
+            } else {
+                view.compute_own(node_id, inputs, block_ctx)
             }
         })
+    }
+
+    /// Lays out a box the way its `display` says.
+    fn compute_own(
+        &mut self,
+        node_id: NodeId,
+        inputs: LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> LayoutOutput {
+        let idx = usize::from(node_id);
+        let node = &self.tree.nodes[idx];
+        let has_context = self.tree.contexts[idx].is_some();
+        match (node.style.display, node.children_len != 0) {
+            (Display::None, _) => compute_hidden_layout(self, node_id),
+            (Display::Block, true) => compute_block_layout(self, node_id, inputs, block_ctx),
+            (Display::FlowRoot, true) => compute_block_layout(self, node_id, inputs, None),
+            (Display::Flex, true) => compute_flexbox_layout(self, node_id, inputs),
+            (Display::Grid, true) => compute_grid_layout(self, node_id, inputs),
+            (Display::Grid, false) if !has_context => compute_grid_layout(self, node_id, inputs),
+            (_, false) => self.compute_leaf(node_id, inputs, block_ctx),
+        }
     }
 }
 
@@ -1292,7 +1355,11 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutPartialTree
 
     #[inline(always)]
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        self.tree.nodes[usize::from(node_id)].layout = *layout;
+        let mut layout = *layout;
+        if let Some(legend) = self.tree.legend(node_id) {
+            layout.border = layout.border + legend.raised;
+        }
+        self.tree.nodes[usize::from(node_id)].layout = layout;
     }
 
     #[inline(always)]

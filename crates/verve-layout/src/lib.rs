@@ -19,6 +19,7 @@ mod engine;
 mod engine_helpers;
 mod engine_paint;
 mod engine_query;
+mod fieldset;
 mod flow;
 pub mod fonts;
 mod geometry;

@@ -4,7 +4,7 @@ use super::calc::{length, length_calc};
 use super::cascade::Style;
 use super::media::Environment;
 use super::shorthand::{expansion, pending};
-use super::syntax::{decimal, split_outside};
+use super::syntax::{decimal, matching_parenthesis, split_outside};
 
 /// The properties a child takes from its parent unless something says otherwise.
 #[cfg(test)]
@@ -58,7 +58,6 @@ const INHERITED: &[&str] = &[
     "white-space-collapse",
     "white-space-trim",
     "word-break",
-    "word-wrap",
     "overflow-wrap",
     "line-break",
     "hyphens",
@@ -72,6 +71,7 @@ const INHERITED: &[&str] = &[
     "visibility",
     "cursor",
     "caret-color",
+    "accent-color",
     "list-style",
     "list-style-type",
     "list-style-position",
@@ -86,7 +86,6 @@ const INHERITED: &[&str] = &[
     "-webkit-font-smoothing",
     "-moz-osx-font-smoothing",
     "user-select",
-    "-webkit-user-select",
     // SVG's painting properties are inherited, from an HTML ancestor too: Electron 39.8.10 paints
     // a `<rect>` red under `.btn { fill: red }` on a `<div>`, and `getComputedStyle(rect).fill`
     // is `rgb(255, 0, 0)`.
@@ -120,6 +119,7 @@ pub(crate) fn is_plain_inherited(property: &str) -> bool {
         return false;
     };
     match first {
+        b'a' => property == "accent-color",
         b'b' => matches!(property, "border-collapse" | "border-spacing"),
         b'c' => matches!(
             property,
@@ -235,12 +235,11 @@ pub(crate) fn is_plain_inherited(property: &str) -> bool {
                 | "white-space-trim"
                 | "word-spacing"
                 | "word-break"
-                | "word-wrap"
                 | "writing-mode"
         ),
         b'-' => matches!(
             property,
-            "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "-webkit-user-select"
+            "-webkit-font-smoothing" | "-moz-osx-font-smoothing"
         ),
         _ => false,
     }
@@ -253,16 +252,6 @@ pub fn is_inherited(property: &str) -> bool {
 }
 
 /// What the `font` shorthand sets.
-pub(super) const FONT_LONGHANDS: &[&str] = &[
-    "font-style",
-    "font-variant",
-    "font-weight",
-    "font-stretch",
-    "font-size",
-    "line-height",
-    "font-family",
-];
-
 /// The `font` shorthand opened into its longhands: `[style] [variant] [weight] [stretch]
 /// size[/line-height] family`, every longhand it leaves out reset to `normal`. A system font
 /// (`caption`, `menu`…) or a value with no size answers `None`, and the shorthand is left as
@@ -545,7 +534,11 @@ pub(crate) fn computed_length_value<'a>(
         return Cow::Borrowed(value);
     }
     if value.contains(['(', '"', '\'']) {
-        return Cow::Borrowed(value);
+        // A grid's tracks and names are resolved with its layout.
+        if name.starts_with("grid") || !value.contains('(') {
+            return Cow::Borrowed(value);
+        }
+        return pixels_within(value, font_size, root).map_or(Cow::Borrowed(value), Cow::Owned);
     }
     if name == "line-height"
         && let Ok(number) = value.trim().parse::<f32>()
@@ -592,6 +585,40 @@ pub(crate) fn computed_length_value<'a>(
     current
 }
 
+/// `value` with the lengths in its functions in pixels (`circle(2em)` is `circle(32px)`), its
+/// strings and addresses left alone; `None` when none needs it.
+fn pixels_within(value: &str, font_size: f32, root: impl FnOnce() -> f32) -> Option<String> {
+    let mut root = Some(root);
+    let mut root_size = None;
+    let mut out = String::with_capacity(value.len());
+    let mut changed = false;
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        let word = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '/' | '"' | '\''))
+            .unwrap_or(rest.len());
+        let end = if matches!(c, '"' | '\'') {
+            rest[1..].find(c).map_or(rest.len(), |at| at + 2)
+        } else if rest[word..].starts_with('(') && rest[..word].eq_ignore_ascii_case("url") {
+            matching_parenthesis(rest, word).map_or(rest.len(), |at| at + 1)
+        } else {
+            word.max(c.len_utf8())
+        };
+        let (text, after) = rest.split_at(end);
+        rest = after;
+        if is_relative_length(text) {
+            let root = *root_size.get_or_insert_with(|| root.take().map_or(font_size, |f| f()));
+            if let Some(px) = absolute_length(text, font_size, root) {
+                out.push_str(&px);
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(text);
+    }
+    changed.then_some(out)
+}
+
 pub(super) fn format_px(px: f32) -> String {
     format!("{}px", decimal(px))
 }
@@ -613,6 +640,8 @@ fn takes_lengths(name: &str) -> bool {
             | "gap"
             | "row-gap"
             | "column-gap"
+            | "column-width"
+            | "column-rule-width"
             | "outline-width"
             | "outline-offset"
             | "letter-spacing"
@@ -634,6 +663,8 @@ fn takes_lengths(name: &str) -> bool {
     ) || name.starts_with("margin-")
         || name.starts_with("padding-")
         || name.starts_with("inset-")
+        || name.starts_with("scroll-margin")
+        || name.starts_with("scroll-padding")
         || (name.starts_with("border-") && (name.ends_with("-width") || name.ends_with("-radius")))
 }
 
@@ -678,32 +709,24 @@ pub(super) fn css_keyword(value: &str) -> Option<CssKeyword> {
     }
 }
 
-/// Strips legacy `-webkit-` prefixes for properties that alias directly to their unprefixed
-/// standard counterparts in Chromium/WebKit.
-pub(crate) fn unprefix_property(key: &str) -> &str {
-    key.strip_prefix("-webkit-")
-        .filter(|rest| {
-            rest.starts_with("mask")
-                || rest.starts_with("transition")
-                || rest.starts_with("animation")
-                || rest.starts_with("transform")
-                || matches!(
-                    *rest,
-                    "background-clip"
-                        | "backdrop-filter"
-                        | "clip-path"
-                        | "filter"
-                        | "perspective"
-                        | "backface-visibility"
-                )
-        })
-        .unwrap_or(key)
-}
-
 /// Writes a declaration, opening up the shorthands this engine reads as their longhands, and
 /// the keywords every property takes.
+/// Makes `key` its initial value, which a style that says nothing of it has: except for the
+/// properties whose value then is what the user agent gives the element.
+fn forget(style: &mut Style, key: &str) {
+    match key {
+        "display" => style.insert(key.to_owned(), "inline".to_owned()),
+        "unicode-bidi" => style.insert(key.to_owned(), "normal".to_owned()),
+        _ => style.remove(key),
+    };
+}
+
 pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited: &Style) {
-    let key = unprefix_property(key);
+    let key = super::aliases::unaliased(key);
+    if let Some(axis) = key.strip_prefix("background-position-") {
+        set_position_axis(style, key, axis, value, inherited);
+        return;
+    }
     // A longhand declared after a shorthand with a `var()` in it is not for that shorthand to
     // set again when the `var()` is read.
     if style.contains_key(super::shorthand::VARIED) {
@@ -730,11 +753,7 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
             }
             CssKeyword::Initial | CssKeyword::Revert | CssKeyword::RevertLayer => {
                 style.clear_explicit_inherit(key);
-                if key == "display" {
-                    style.insert("display".to_owned(), "inline".to_owned());
-                } else {
-                    style.remove(key);
-                }
+                forget(style, key);
             }
             CssKeyword::Unset => {
                 style.clear_explicit_inherit(key);
@@ -743,10 +762,8 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
                         Some(parent) => style.insert(key.to_owned(), parent.clone()),
                         None => style.remove(key),
                     };
-                } else if key == "display" {
-                    style.insert("display".to_owned(), "inline".to_owned());
                 } else {
-                    style.remove(key);
+                    forget(style, key);
                 }
             }
         }
@@ -781,9 +798,43 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
             {
                 style.remove(&pending(key));
             }
+            if key == "background-position" {
+                forget_position_axes(style);
+            }
             style.insert(key.to_owned(), value.to_owned());
         }
     }
+}
+
+/// `background-position` is set whole: an axis declared before it says nothing any more.
+pub(super) fn forget_position_axes(style: &mut Style) {
+    for axis in ["background-position-x", "background-position-y"] {
+        if style.contains_key(axis) {
+            style.remove(axis);
+        }
+    }
+}
+
+/// `background-position-x` or `-y`: the axis's own place in each layer of
+/// `background-position`, which is what is drawn by, and the other axis as it was.
+fn set_position_axis(style: &mut Style, key: &str, axis: &str, value: &str, inherited: &Style) {
+    const WHOLE: &str = "background-position";
+    let axes = |style: &Style| super::layers::axes(value_or_initial(style, WHOLE, None));
+    let of = |(x, y): (String, String)| if axis == "x" { x } else { y };
+    let value = match css_keyword(value) {
+        Some(CssKeyword::Inherit) => of(axes(inherited)),
+        Some(_) => "0%".to_owned(),
+        None => value.to_owned(),
+    };
+    let (x, y) = axes(style);
+    let whole = if axis == "x" {
+        super::layers::position_of_axes(&value, &y)
+    } else {
+        super::layers::position_of_axes(&x, &value)
+    };
+    style.clear_explicit_inherit(WHOLE);
+    style.insert(WHOLE.to_owned(), whole);
+    style.insert(key.to_owned(), value);
 }
 
 /// `property` of `style`, or its initial value for an element of `tag` when nothing set it.
@@ -792,6 +843,38 @@ pub(crate) fn value_or_initial<'a>(style: &'a Style, property: &str, tag: Option
     declared
         .or_else(|| initial_value(property, tag))
         .unwrap_or("")
+}
+
+/// How wide a `medium` line is.
+pub(crate) const MEDIUM: &str = "3px";
+
+/// How wide an outline or a column's rule is until something says: `medium` when it has a style
+/// to be drawn in, and nothing without one. `None` for any other property.
+pub(crate) fn unset_line_width<'a>(
+    property: &str,
+    style: impl Fn(&str) -> Option<&'a str>,
+) -> Option<&'static str> {
+    let line = match property {
+        "outline-width" => "outline-style",
+        "column-rule-width" => "column-rule-style",
+        _ => return None,
+    };
+    let drawn = style(line).is_some_and(|s| !matches!(s, "none" | "hidden"));
+    Some(if drawn { MEDIUM } else { "0px" })
+}
+
+/// The colours that are the text's own until something sets them.
+pub(crate) fn starts_at_current_color(property: &str) -> bool {
+    matches!(
+        property,
+        "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "column-rule-color"
+            | "outline-color"
+            | "text-decoration-color"
+    )
 }
 
 /// What a property is when nothing set it, as `getComputedStyle` answers it.
@@ -803,6 +886,7 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
             Some("table") => "table",
             Some("tr") => "table-row",
             Some("td" | "th") => "table-cell",
+            Some("slot") => "contents",
             Some("thead") => "table-header-group",
             Some("tbody") => "table-row-group",
             Some("tfoot") => "table-footer-group",
@@ -820,6 +904,7 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "background-repeat" => "repeat",
         "background-origin" => "padding-box",
         "background-clip" => "border-box",
+        "background-attachment" => "scroll",
         "mask-image" => "none",
         "mask-size" => "auto",
         "mask-position" => "0% 0%",
@@ -833,7 +918,7 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "font-style" => "normal",
         "line-height" => "normal",
         "overflow" | "overflow-x" | "overflow-y" => "visible",
-        "float" | "-webkit-app-region" | "app-region" => "none",
+        "float" | "app-region" => "none",
         "z-index" | "width" | "height" | "top" | "left" | "right" | "bottom" => "auto",
         "box-sizing" => "content-box",
         "pointer-events" | "cursor" => "auto",
@@ -870,8 +955,8 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "flex-shrink" => "1",
         "flex-basis" => "auto",
         "order" => "0",
-        "align-items" | "justify-items" | "align-self" | "justify-self" | "align-content"
-        | "justify-content" => "normal",
+        "align-self" | "justify-self" => "auto",
+        "align-items" | "justify-items" | "align-content" | "justify-content" => "normal",
         "gap" | "row-gap" | "column-gap" => "normal",
         "grid-template-columns" | "grid-template-rows" | "grid-template-areas" => "none",
         "grid-auto-flow" => "row",
@@ -884,7 +969,10 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "caption-side" => "top",
         "empty-cells" => "show",
         "writing-mode" => "horizontal-tb",
-        "unicode-bidi" => "normal",
+        "unicode-bidi" => match tag {
+            Some(tag) if ISOLATED_TAGS.contains(&tag) => "isolate",
+            _ => "normal",
+        },
         "text-orientation" => "mixed",
         "object-fit" => "fill",
         "mix-blend-mode" | "background-blend-mode" => "normal",
@@ -920,7 +1008,6 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         | "word-spacing"
         | "word-break"
         | "overflow-wrap"
-        | "word-wrap"
         | "content"
         | "color-scheme"
         | "font-variant"
@@ -990,8 +1077,12 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         | "caret-color"
         | "font-kerning"
         | "image-rendering" => "auto",
+        "clip" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width" => "auto",
+        "clip-rule" | "fill-rule" => "nonzero",
+        "scroll-snap-align" | "scroll-snap-type" | "scroll-timeline" | "view-timeline" => "none",
+        "content-visibility" => "visible",
         "column-fill" => "balance",
-        "appearance" | "-webkit-appearance" => "none",
+        "appearance" => "none",
         "border-image-slice" => "100%",
         "border-image-width" => "1",
         "border-image-outset" => "0",
@@ -1020,6 +1111,60 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         _ => return None,
     })
 }
+
+/// The elements whose text is laid out by itself among text of the other direction (HTML §15.3.5).
+const ISOLATED_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "bdi",
+    "blockquote",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "legend",
+    "li",
+    "listing",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "output",
+    "p",
+    "plaintext",
+    "pre",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+    "xmp",
+];
 
 const BLOCK_TAGS: &[&str] = &[
     "html",
@@ -1063,27 +1208,44 @@ const BLOCK_TAGS: &[&str] = &[
     "optgroup",
 ];
 
+/// What a document in quirks mode has besides, as Chromium 142 has it: tables start afresh and do
+/// not inherit the font and the alignment of what they are in (HTML §15.3.11).
+pub(crate) const QUIRKS_SHEET: &str = r#"
+img[align=left i] { margin-right: 3px }
+img[align=right i] { margin-left: 3px }
+table { white-space: normal; line-height: normal; font-weight: normal; font-size: medium; font-variant: normal; font-style: normal; text-align: start }
+input:not([type=image i]), textarea { box-sizing: border-box }
+form { margin-block-end: 1em }
+"#;
+
 /// The user agent's own sheet: what an element looks like before any author says otherwise —
 /// enough of a browser's for a drawer to lay a page out by (`display`, the headings' sizes, the
 /// lists' indents, what is never drawn).
 pub const USER_AGENT_SHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, blockquote, section, article,
 aside, header, footer, nav, main, form, fieldset, figure, figcaption, address, details, summary,
-hr, legend, menu, dir, dialog, search, hgroup, center, optgroup { display: block }
-head, script, style, template, title, meta, link, base, noscript, datalist, param, area, rp, source, track { display: none }
-[hidden] { display: none }
-dialog:not([open]) { display: none }
-dialog:modal { position: fixed; inset: 0; margin: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
+hr, legend, menu, dir, dialog, search, hgroup, center, optgroup, listing, plaintext, xmp, frameset,
+frame { display: block }
+head, script, style, template, title, meta, link, base, noscript, datalist, param, area, rp, basefont, noembed, noframes { display: none }
+[hidden]:not(embed) { display: none }
+slot { display: contents }
+marquee { display: inline-block; width: -webkit-fill-available }
+dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: Canvas; color: CanvasText }
+[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; background-color: Canvas; color: CanvasText }
+dialog:not([open]), [popover]:where(:not(:popover-open)) { display: none }
+dialog:modal { position: fixed; inset-block: 0; overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
 :fullscreen { position: fixed !important; top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; margin: 0 !important; transform: none !important; z-index: 2147483647 !important }
 li { display: list-item }
-table { display: table; border-collapse: separate; border-spacing: 2px; text-align: initial }
-caption { display: table-caption; text-align: center }
-thead { display: table-header-group }
-tbody { display: table-row-group }
-tfoot { display: table-footer-group }
-tr { display: table-row }
-td, th { display: table-cell; padding: 1px }
-th { font-weight: bold; text-align: center }
+table { display: table; border-collapse: separate; border-spacing: 2px; border-color: gray; box-sizing: border-box; text-indent: initial }
+caption { display: table-caption; text-align: -webkit-center }
+thead { display: table-header-group; vertical-align: middle; border-color: inherit }
+tbody { display: table-row-group; vertical-align: middle; border-color: inherit }
+tfoot { display: table-footer-group; vertical-align: middle; border-color: inherit }
+table > tr { vertical-align: middle }
+tr { display: table-row; vertical-align: inherit; border-color: inherit }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px }
+th { font-weight: bold; text-align: -internal-center }
+table > form, thead > form, tbody > form, tfoot > form, tr > form { display: none !important }
 col { display: table-column }
 colgroup { display: table-column-group }
 input, select, textarea, button, img, video, canvas, iframe, svg, audio, progress, meter { display: inline-block }
@@ -1117,17 +1279,31 @@ small { font-size: smaller }
 big { font-size: larger }
 sub { vertical-align: sub; font-size: smaller }
 sup { vertical-align: super; font-size: smaller }
-code, kbd, samp, tt, pre { font-family: monospace }
-pre { white-space: pre; margin-block: 1em }
+code, kbd, samp, tt, pre, listing, plaintext, xmp { font-family: monospace }
+pre, listing, plaintext, xmp { white-space: pre; margin-block: 1em }
+nobr { white-space: nowrap }
 textarea { white-space: pre-wrap }
-a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer }
-mark { background-color: yellow; color: black }
-hr { border: 1px inset; margin-block: 0.5em }
+a:any-link { color: LinkText; text-decoration: underline; cursor: pointer }
+a:any-link:active { color: ActiveText }
+mark { background-color: Mark; color: MarkText }
+hr { border: 1px inset; margin-block: 0.5em; margin-inline: auto; overflow: hidden; color: gray }
+iframe { border: 2px inset }
+bdo { unicode-bidi: isolate-override }
+[dir=ltr i], [dir=rtl i], [dir=auto i] { unicode-bidi: isolate }
+bdo[dir] { unicode-bidi: isolate-override }
+textarea[dir=auto i], pre[dir=auto i] { unicode-bidi: plaintext }
+fieldset { margin-inline: 2px; border: 2px groove ThreeDFace; padding-block: 0.35em 0.625em; padding-inline: 0.75em; min-inline-size: min-content }
+legend { padding-inline: 2px }
+legend[align=left i] { justify-self: left }
+legend[align=center i] { justify-self: center }
+legend[align=right i] { justify-self: right }
 button { cursor: default }
 center { text-align: -webkit-center }
-input[type=hidden] { display: none }
+input, button, select, textarea, meter, progress { appearance: auto }
+input[type=image i], input[type=file i] { appearance: none }
+input[type=hidden i] { appearance: none; display: none }
 input, select, textarea, button { font-size: 13.3333px; font-family: Arial; font-weight: 400; font-style: normal; line-height: normal; color: #000; letter-spacing: normal; word-spacing: normal; text-align: start; text-indent: 0; text-transform: none; margin: 0 }
-input { padding: 1px 2px; border: 2px inset #767676; background-color: #fff; white-space: pre }
+input { padding-block: 1px; padding-inline: 2px; border: 2px inset #767676; background-color: #fff; white-space: pre }
 input:not([type=image]):not([type=range]):not([type=checkbox]):not([type=radio]) { overflow: clip !important }
 input[type=search] { box-sizing: border-box }
 input[type=image] { padding: 0; border: 0 none }
@@ -1138,7 +1314,7 @@ input[type=color] { box-sizing: border-box; padding: 1px 2px; border: 1px solid 
 input[type=date], input[type=time], input[type=datetime-local] { font-family: monospace; padding: 0 0 0 1px }
 input[type=file] { padding: 0; border: 0 none; background-color: transparent }
 input[type=button], input[type=submit], input[type=reset] { white-space: pre }
-input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding: 1px 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center }
+input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding-block: 1px; padding-inline: 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center }
 textarea { padding: 2px; border: 1px solid #767676; background-color: #fff; font-family: monospace; overflow: auto }
 textarea[wrap=off i] { white-space: pre }
 select { box-sizing: border-box; padding: 0; border: 1px solid #767676; background-color: #fff; white-space: pre }

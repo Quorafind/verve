@@ -1089,3 +1089,43 @@ fn absolute_inset_inline_end_with_auto_margins_pins_to_right_edge() {
         );
     });
 }
+
+#[test]
+fn iframe_contains_fixed_and_absolute_descendants() {
+    on_page(|| {
+        let laid = lay_out(
+            r#"<style>body { margin: 0; }</style>
+               <div style="margin: 80px 0 0 100px">
+                 <iframe id="host" style="display:block;border:0;width:240px;height:160px"></iframe>
+               </div>"#,
+            r#"
+            const doc = document.getElementById('host').contentDocument;
+            doc.body.style.margin = '0';
+            doc.body.innerHTML =
+              '<div id="fix" style="position:fixed;left:10px;top:20px;width:30px;height:25px"></div>' +
+              '<div id="abs" style="position:absolute;right:10px;bottom:20px;width:40px;height:30px"></div>';
+            "#,
+        );
+        let iframe = laid.node("host");
+        let subdoc = laid
+            .document
+            .update()
+            .snapshot
+            .dom
+            .iframe_document(iframe)
+            .expect("iframe subdocument");
+        let snap = laid.document.update().snapshot;
+        let fix = snap.dom.query(subdoc, "#fix").expect("#fix in iframe");
+        let abs = snap.dom.query(subdoc, "#abs").expect("#abs in iframe");
+        let fix_rect = laid.engine.rect(fix).expect("fix rect");
+        let abs_rect = laid.engine.rect(abs).expect("abs rect");
+        assert!(
+            (fix_rect.x - 110.).abs() < 0.5 && (fix_rect.y - 100.).abs() < 0.5,
+            "expected fixed box at (110, 100) inside iframe (100, 80), got {fix_rect:?}"
+        );
+        assert!(
+            (abs_rect.x - 290.).abs() < 0.5 && (abs_rect.y - 190.).abs() < 0.5,
+            "expected abs box at (290, 190) inside iframe (100, 80, 240, 160), got {abs_rect:?}"
+        );
+    });
+}

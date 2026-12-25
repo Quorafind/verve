@@ -8,13 +8,15 @@ use super::media_text::parse_media_list;
 use super::{Body, Cssom, Decl, Id, Refusal};
 
 mod declarations;
+mod font_face;
 mod preludes;
 use declarations::{
-    COUNTER_STYLE, PALETTE, PROPERTY, declarations_with, descriptor, feature_values_rule,
-    font_face_descriptor, page_declaration, parse_declarations, put, split_important,
-    valid_declaration,
+    COUNTER_STYLE, PROPERTY, declarations_with, descriptor, feature_values_rule, page_declaration,
+    parse_declarations, put, split_important, valid_declaration,
 };
 pub(crate) use declarations::{checker, declarations_checked, family_names, split_declarations};
+use font_face::palette_descriptor;
+pub(crate) use font_face::{FontSource, font_face_descriptor, font_sources, unicode_ranges};
 pub(crate) use preludes::ImportPrelude;
 use preludes::{
     balanced, collapse_space, ident_name, import_rule, layer_name, namespace_rule, scope_rule,
@@ -644,7 +646,7 @@ fn build(store: &mut Cssom, raw: Raw, place: Place) -> Option<Id> {
                 }
                 ("font-palette-values", Some(block)) => Body::FontPaletteValues {
                     name: ident_name(&prelude).filter(|n| n.starts_with("--"))?,
-                    decls: declarations_with(&block, &descriptor(PALETTE), put),
+                    decls: declarations_with(&block, &palette_descriptor, put),
                 },
                 ("import", None) if place == Place::Top => import_rule(&prelude)?,
                 ("namespace", None) if place == Place::Top => namespace_rule(&prelude)?,

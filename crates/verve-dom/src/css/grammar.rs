@@ -18,7 +18,9 @@ use super::media::Environment;
 
 mod components;
 mod definition;
+mod painting;
 mod productions;
+mod svg_path;
 use components::{Token, tokens};
 use definition::{Node, parse_grammar};
 use productions::{PRODUCTIONS, PROPERTIES};
@@ -423,6 +425,17 @@ fn basic(name: &str, token: &Token, range: Option<(f64, f64)>) -> Option<bool> {
             if !CSS_WIDE.contains(&word.as_str()) && word != "none"),
         "color" => color(token),
         "image" => image(token),
+        // What a counter may be named: any identifier but `none`.
+        "counter-name" => matches!(token, Token::Ident(word)
+            if !CSS_WIDE.contains(&word.as_str()) && word != "none"),
+        // A container's name, which the words of a container query cannot be.
+        "container-ident" => matches!(token, Token::Ident(word)
+            if !CSS_WIDE.contains(&word.as_str())
+                && !matches!(word.as_str(), "none" | "and" | "or" | "not")),
+        "change-hint" => matches!(token, Token::Ident(word)
+            if !CSS_WIDE.contains(&word.as_str())
+                && !matches!(word.as_str(), "none" | "all" | "auto" | "will-change")),
+        "svg-path" => matches!(token, Token::String(data) if svg_path::is_path_data(data)),
         "line-names" => match token {
             Token::Block('[', inner) => inner.iter().all(|t| {
                 matches!(t, Token::Ident(word)
@@ -457,12 +470,6 @@ const IMAGE_FUNCTIONS: &[&str] = &[
     "-moz-element",
     "paint",
     "src",
-    "linear-gradient",
-    "radial-gradient",
-    "conic-gradient",
-    "repeating-linear-gradient",
-    "repeating-radial-gradient",
-    "repeating-conic-gradient",
     "-webkit-linear-gradient",
     "-webkit-radial-gradient",
     "-webkit-repeating-linear-gradient",
@@ -477,6 +484,10 @@ const IMAGE_FUNCTIONS: &[&str] = &[
 fn image(token: &Token) -> bool {
     match token {
         Token::Url => true,
+        Token::Function(name, ..) if name.ends_with("gradient") && !name.starts_with('-') => {
+            grammar_of("gradient", false)
+                .is_some_and(|gradient| !ends(gradient, std::slice::from_ref(token), 0).is_empty())
+        }
         Token::Function(name, args, _) => {
             IMAGE_FUNCTIONS.contains(&name.as_str()) && !args.is_empty()
         }
@@ -489,10 +500,10 @@ fn grammar_of(name: &str, property: bool) -> Option<&'static Node> {
     static PARSED: OnceLock<HashMap<String, Node>> = OnceLock::new();
     let parsed = PARSED.get_or_init(|| {
         let mut out = HashMap::new();
-        for (name, text) in PRODUCTIONS {
+        for (name, text) in PRODUCTIONS.iter().chain(painting::PRODUCTIONS) {
             out.insert(format!("<{name}>"), parse_grammar(text));
         }
-        for (name, text) in PROPERTIES {
+        for (name, text) in properties() {
             out.insert((*name).to_owned(), parse_grammar(text));
         }
         out
@@ -665,9 +676,66 @@ fn unordered(
     }
 }
 
+/// The properties that have a grammar, and the grammar of each.
+fn properties() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    PROPERTIES.iter().chain(painting::PROPERTIES)
+}
+
 /// The properties that have a grammar.
 pub(super) fn property_names() -> impl Iterator<Item = &'static str> {
-    PROPERTIES.iter().map(|(name, _)| *name)
+    properties().map(|(name, _)| *name)
+}
+
+/// Whether every value of `property` is keywords, which are written back in lower case.
+pub(super) fn is_keywords(property: &str) -> bool {
+    fn keywords(node: &Node) -> bool {
+        match node {
+            Node::Keyword(_) => true,
+            Node::Type(name, _) => grammar_of(name, false).is_some_and(keywords),
+            Node::Property(name) => grammar_of(name, true).is_some_and(keywords),
+            Node::Literal(_) | Node::Function(..) => false,
+            Node::Sequence(items) | Node::All(items) | Node::Any(items) | Node::One(items) => {
+                items.iter().all(keywords)
+            }
+            Node::Repeat { node, .. } | Node::Required(node) => keywords(node),
+        }
+    }
+    grammar_of(property, true).is_some_and(keywords)
+}
+
+/// Whether no number `property` takes is below zero, so that what a mathematical function comes
+/// to is held to that (CSS Values 4 §10.12): `padding-top` but not `margin-top`.
+pub(super) fn is_non_negative(property: &str) -> bool {
+    /// Whether every number in `node` is; `None` when there is none in it.
+    fn floor(node: &Node) -> Option<bool> {
+        let all = |items: &[Node]| items.iter().filter_map(floor).reduce(|all, one| all && one);
+        match node {
+            Node::Type(name, range) => match grammar_of(name, false) {
+                Some(production) => floor(production),
+                None if NUMERIC.contains(&name.as_str()) => {
+                    Some(range.is_some_and(|(low, _)| low >= 0.))
+                }
+                None => None,
+            },
+            Node::Property(name) => grammar_of(name, true).and_then(floor),
+            Node::Keyword(_) | Node::Literal(_) => None,
+            Node::Function(_, node) | Node::Repeat { node, .. } | Node::Required(node) => {
+                floor(node)
+            }
+            Node::Sequence(items) | Node::All(items) | Node::Any(items) | Node::One(items) => {
+                all(items)
+            }
+        }
+    }
+    const NUMERIC: &[&str] = &[
+        "length",
+        "length-percentage",
+        "percentage",
+        "number",
+        "integer",
+        "time",
+    ];
+    grammar_of(property, true).and_then(floor) == Some(true)
 }
 
 /// Whether `value` is one `property` takes: `Some(true)` or `Some(false)`, and `None` when the

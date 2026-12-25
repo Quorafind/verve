@@ -170,7 +170,7 @@ impl FlexDirection {
 
     #[inline]
     /// Is the direction [`FlexDirection::Column`] or [`FlexDirection::ColumnReverse`]?
-    pub(crate) const fn is_column(self) -> bool {
+    pub const fn is_column(self) -> bool {
         matches!(self, Self::Column | Self::ColumnReverse)
     }
 

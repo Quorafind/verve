@@ -96,6 +96,7 @@ pub use controls::file_input::FileRequest;
 pub use controls::media_controls::{
     MEDIA_THUMB_RADIUS, MediaBarHit, MediaBarLayout, VIDEO_BAR_HEIGHT,
 };
+pub use controls::range_drag::SliderRun;
 pub use controls::select_keys::TypeAhead;
 pub use cookies::{CookieBackend, cookie_expires};
 pub use css::{Computed, Environment, FontQuery, FontUnitProvider, FontUnits, Style};

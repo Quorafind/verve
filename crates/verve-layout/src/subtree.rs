@@ -676,11 +676,7 @@ fn build_new_taffy_nodes(
             });
         }
         new_holders.push(container);
-        let mut ifc = Ifc::new(parts);
-        ifc.box_index = container as u32;
-        ifc.vertical = tree.boxes[container].props.is_vertical_writing_mode();
-        ifc.vertical_rl = tree.boxes[container].props.is_vertical_rl();
-        ifc.set_intrinsic(tree.boxes[container].props.intrinsic);
+        let ifc = Ifc::of_box(parts, container, &tree.boxes[container].props);
         let _ = tree.taffy.set_node_context(container_taffy, Some(ifc));
     }
 
@@ -704,11 +700,7 @@ fn build_new_taffy_nodes(
                     });
                 }
                 new_holders.push(global);
-                let mut ifc = Ifc::new(parts);
-                ifc.box_index = global as u32;
-                ifc.vertical = prepared.boxes[local].props.is_vertical_writing_mode();
-                ifc.vertical_rl = prepared.boxes[local].props.is_vertical_rl();
-                ifc.set_intrinsic(prepared.boxes[local].props.intrinsic);
+                let ifc = Ifc::of_box(parts, global, &prepared.boxes[local].props);
                 tree.taffy.new_leaf_with_context(style, ifc)
             }
             None => tree.taffy.new_leaf(style),
@@ -717,6 +709,8 @@ fn build_new_taffy_nodes(
         if let Some(shape) = prepared.boxes[local].props.shape_outside() {
             tree.taffy.set_float_shape(taffy_node, Some(shape.clone()));
         }
+        let natural = prepared.boxes[local].props.follow.natural();
+        tree.taffy.set_natural(taffy_node, natural);
         prepared.boxes[local].taffy = taffy_node;
     }
     for (local, placement) in std::mem::take(&mut prepared.cell_placements) {
@@ -770,6 +764,17 @@ fn join_new_taffy_children(
     for (local, list) in lists.into_iter().enumerate().skip(1) {
         if !list.is_empty() {
             let _ = tree.taffy.set_children(prepared.boxes[local].taffy, &list);
+        }
+    }
+    for node in &prepared.boxes[1..] {
+        if node.props.rendered_legend
+            && let Some(fieldset) = node.parent()
+        {
+            let fieldset = match fieldset {
+                0 => container_taffy,
+                local => prepared.boxes[local].taffy,
+            };
+            tree.taffy.set_legend(fieldset, node.taffy);
         }
     }
 }

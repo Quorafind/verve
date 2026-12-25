@@ -70,6 +70,10 @@ pub(crate) fn serialize_shorthand(shorthand: &str, decls: &[Decl]) -> Option<(St
         found.push((lh, decl));
     }
     let imp = important.unwrap_or(false);
+    // Longhands that wait for a `var()` each have a value the shorthand cannot say (§6.7.2).
+    if found.iter().any(|(_, d)| d.value.contains("var(")) {
+        return None;
+    }
     // CSS-wide keyword: valid only when every longhand has the exact same keyword.
     if found.iter().any(|(_, d)| is_css_wide(&d.value)) {
         let first = found[0].1.value.trim().to_ascii_lowercase();
@@ -184,7 +188,7 @@ pub(crate) fn serialize_shorthand_from_fn(
                 crate::css::sides_text([&v[0], &v[1], &v[2], &v[3]])
             }
         }
-        "gap" | "grid-gap" => {
+        "gap" => {
             let (r, c) = (val("row-gap"), val("column-gap"));
             if r == c { r } else { format!("{r} {c}") }
         }
@@ -292,7 +296,7 @@ pub(crate) fn serialize_shorthand_from_fn(
         }
         "transition" => serialize_transition(val)?,
         "animation" => serialize_animation(val)?,
-        _ => return None,
+        _ => super::groups::serialize(shorthand, val)?,
     };
     Some(serialized)
 }
@@ -707,7 +711,11 @@ pub(crate) fn serialize_block_with_shorthands(decls: &[Decl]) -> String {
         name_to_idx.insert(d.name.as_str(), idx);
     }
     let mut replacements: Vec<(usize, String)> = Vec::new();
-    for &sh in BLOCK_SHORTHANDS {
+    for sh in BLOCK_SHORTHANDS
+        .iter()
+        .copied()
+        .chain(super::groups::names())
+    {
         let lhs = shorthand_longhands(sh);
         // Quick presence + unconsumed + matching-priority check before invoking serializer.
         let mut indices = Vec::with_capacity(lhs.len());

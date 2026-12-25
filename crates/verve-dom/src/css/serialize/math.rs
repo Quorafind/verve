@@ -264,6 +264,33 @@ pub(crate) fn computed_position(
     Some(format!("{x} {y}"))
 }
 
+/// [`computed_position`] for one axis of it, `x` or `y` (`background-position-x`): the other
+/// axis is left at its start.
+pub(crate) fn computed_edge(
+    value: &str,
+    axis: &str,
+    writing_mode: &str,
+    direction: &str,
+) -> Option<String> {
+    let value = value.trim();
+    // An offset alone is on either axis; an edge with one names its own.
+    let both = match (value.contains(' '), axis) {
+        (true, "x") => format!("{value} top 0px"),
+        (true, _) => format!("left 0px {value}"),
+        (false, "x") => format!("{value} top"),
+        (false, _) => format!("left {value}"),
+    };
+    if value.starts_with("calc(") || value.contains('(') {
+        return Some(value.to_owned());
+    }
+    let position = computed_position(&both, writing_mode, direction)?;
+    let (x, y) = position.split_at(match position.strip_prefix("calc(") {
+        Some(rest) => rest.find(')')? + "calc(".len() + 1,
+        None => position.find(' ')?,
+    });
+    Some(if axis == "x" { x } else { y.trim_start() }.to_owned())
+}
+
 fn kw_to_pct(kw: &str) -> String {
     match kw {
         "left" | "top" => "0%".to_owned(),

@@ -224,11 +224,55 @@ Release `verve-wpt`，macOS arm64，`--web-fonts --install-fonts`；左为未改
 
 macOS 本地构建备注：没有安装 Metal toolchain 时，webview 测试需加 `--features gpui_platform/runtime_shaders`。
 
-## 下一步候选
+## 第五轮：Tier 2 前段（布局基线/垂直书写、解析序列化、表单渲染与 Quirks Mode）
 
-1. 路线图 Tier 2（垂直/正交基线、`:has()` 增量失效、`@scope` 边界等）。
-2. `if()` 长尾：条件里的循环检测、`inherit` / `unset` 比较、注册类型（`@property`）比较。
-3. `viewport-units` 剩余项：滚动条占位（34 项）与竖排下的 `vi`/`vb`（8 项）。
-4. 文本整形接口传入 `lang`，以取得 `locl` 字形；reftest 渲染器支持竖排绘制。
-5. 没有 `halt` 表的字体（如部分 Windows 中文字体）：Chromium 完全不修剪标点，Verve 目前按合成的半宽修剪，需决定是否对齐。
-6. `random()`：需要按元素缓存的随机值语义。
+本轮推进 Tier 2 布局、CSS 语法/序列化/动画端点与 HTML 表单渲染基础能力，补齐一批影响真实页面和 WPT `html/rendering` 的核心差异。
+
+### 1. 完成内容
+
+- **垂直书写模式与正交基线（`patches/taffy` + `verve-layout`）**：
+  - `patches/taffy` 新增 `compute/common/{baseline.rs,turned.rs}`，统一物理轴基线共享组与垂直块/弹性/网格树的转置布局路径；`verve-layout` 新增 `inline/axes.rs` 与 `props/display.rs`、`layout_tree/natural.rs`（百分比高度替换元素的布局期自然尺寸求值）、`layout/anchor.rs`（`anchor()` 定位边）、`fieldset.rs` / `layout_tree/fieldset.rs`（`<fieldset>` + `<legend>` 边框穿插布局）及 `tree/tables.rs` 拆分。
+  - 修复 `patches/taffy/src/compute/grid/placement.rs` 单测中遗留的 `InBothAbsAxis` 签名失配并清除 Taffy 全部编译告警。
+- **CSS 语法、别名、序列化与动画端点（`verve-dom`）**：
+  - 新增 `css/aliases.rs`（`-webkit-*` / `grid-gap` 等旧别名在解析阶段归一到规范属性名）、`css/layers.rs`（`background`/`mask` 多图层拆分与回写）、`css/grammar/{painting.rs,svg_path.rs}`、`css/serialize/{names.rs,painting.rs,strings.rs}`（梯度、滤镜、形状、路径、URL 相对解析与字符串转义）、`css/interpolate/endpoints.rs`、`cssom/parse/font_face.rs`（`@font-face` / `@font-palette-values` 描述符校验）及 `cssom/shorthand/groups.rs`。
+  - **`font: inherit`**：移除 `apply.rs` 中滞后的 `Font` 延迟展开路径，按钮与输入框声明 `font: inherit` 时即使父元素仅使用长属性（`font-size`/`font-weight`/`font-style`/`font-family`）也能正确继承。
+- **表单控件、基线、Quirks Mode 与 iframe 包含块（`verve-dom` + `verve-layout` + `verve-webview`）**：
+  - **高按钮内容居中**：`<button>` 内容在高度大于单行时垂直居中，不再贴顶。
+  - **Quirks Mode**：无 doctype 或触发怪异模式的文档记录 `quirky` 状态，`document.compatMode` 返回 `"BackCompat"`，并注入对标 Chromium 142 的 `QUIRKS_SHEET`（`table` 字体/对齐重置、`input`/`textarea` `border-box`、`form` 底部外边距等）。
+  - **`field-sizing: content`**：支持 `<input>`、`<textarea>` 与 `<select>`（下拉框随选中项收缩、列表框按选项行数自适应），同时在 `controls.rs` 中接入 `cis_skips()` 尺寸遏制判断，保证 `contain: size` 与 `field-sizing: content` 共存时 `<select>` 按无子项宽度求值，修复该回归子测试。
+  - **表单基线对齐**：`<button>`、`<input type=color>`（按 `4px + border-bottom + padding-bottom`）与 `appearance: none` 复选框/单选框（按 margin-box 底部）与周围行内文字基线对齐。
+  - **iframe 包含块**：`<iframe>` 自身建立 `contains_fixed` 边界，其子文档中的 `position: fixed` 与 `position: absolute` 盒相对于 iframe 内容盒而非外层窗口定位。
+- **新增回归单测与风格整理**：
+  - `crates/verve-dom/tests/css/styles.rs` 新增 `font: inherit` 与 Quirks Mode 单测；`crates/verve-layout/tests/flow/controls.rs` 新增 `field-sizing: content`（含 `contain: size` 组合）、高按钮垂直居中与表单基线对齐单测；`crates/verve-layout/tests/behavior.rs` 新增 iframe `fixed`/`absolute` 定位单测。
+  - 将 `crates/verve-dom/src/dom.rs` 内联单元测试拆至 `dom/tests.rs`（使 `dom.rs` 保持 1,500 行以内），并将 `css/serialize/painting.rs` 的本地辅助函数改名为 `call_parts`。
+
+### 2. WPT 实测记录
+
+- `html/rendering`：**7,944 → 9,492** 个通过子测试（本轮后段修复前测得；`contain: size` + `field-sizing: content` 下拉框丢分项已于提交前修复）。
+- 布局套件保持 **43,707** 通过，未受最新表单/iframe/quirks 修复影响。
+- **尚未重跑**：全量 17 规范 WPT 与视觉 reftest（待下一轮基线重测统一补齐）。
+
+### 3. 验证
+
+- `bash scripts/style-check.sh`、`git diff --check`、`rustfmt --edition 2024 --check`（全部修改/新增 workspace `.rs` 文件）：全部通过。
+- `verve-dom`：`--lib` **230**、`css` **220**（5 ignored）、`dom` **97**、`events` **131**（3 ignored）、`canvas_media` **69**；`loading` 非本地回环端口用例 **143**、`web_apis` 非本地回环端口用例 **49**（均 0 failed；`stream::` 5 项与 `cors::`/`xhr::` 33 项因沙盒禁止绑定 `127.0.0.1` 未运行）。
+- `verve-layout`：**460 passed，0 failed，2 ignored**（`--lib` 132、`flow` 166、`behavior` 70、`incremental` 59、`css_features` 21、`css_feature_matrix` 9、`text_spacing_trim` 2、`memory_budget` 1，内存体积断言全部通过）。
+- `verve-page`：非本地回环端口用例 **61 passed，0 failed**（`--lib` 47、`page` 14；3 项本地 HTTP 206/200 流测试受沙盒端口限制未运行）。
+- `verve-webview`（`--features gpui_platform/runtime_shaders`）：**161 passed，0 failed，6 ignored**。
+- `patches/taffy`（`--offline --lib`）：**117 passed，0 failed**，0 warnings。
+- `cargo clippy`（Rust 1.99，`--no-deps --all-targets`）：已修复本轮新增代码中的 `painting.rs`、`inline/style.rs`、`table.rs` 告警；除 `too_many_lines` 外 `verve-dom`、`verve-layout`、`verve-page`、`verve-webview` 无新增 clippy 告警。未用 CI 固定的 Rust 1.95、Windows 与 Linux 环境复查（已人工核对本轮 diff 未使用 1.95 之后才稳定的标准库 API）。
+
+### 4. 已知缺口
+
+- 表单控件高度目前仍基于 Arial 测得的比例系数估算，尚未接入真实字体度量，非 Arial 字体可能存在约 1px 偏差。
+- 竖排文本（`vertical-rl`/`vertical-lr`）的排版度量已到位，但绘制器与 reftest 渲染器仍将其横向绘制。
+- Popover API 目前仅为最小桩实现（UA 样式与基础属性）。
+- `content-visibility: hidden` 的子树跳过尺寸贡献，但绘制阶段尚未跳过其内容。
+
+## 下一步候选（Tier 2 余项与已知缺口排期）
+
+1. **表单与布局收尾**：表单控件真实字体度量高度；RTL / 竖排页面滚动；`:focus-visible` 默认焦点环；Grid / Subgrid 剩余边界（`auto-repeat`、垂直百分比、正交基线长尾）。
+2. **已知渲染/行为缺口修复**：`content-visibility: hidden` 跳过子树绘制；竖排文本真正竖向绘制（含 reftest 渲染器）；Popover API 完整行为（`showPopover`/`hidePopover`/`togglePopover`、light-dismiss 与 top-layer 栈）。
+3. **CSS Values 深化**：`sibling-index()`/`sibling-count()`、`calc()` typed arithmetic 与插值、数学函数序列化、`calc-size(flex-basis)`、`if()` 长尾（条件内环检测、`inherit`/`unset` 与 `@property` 注册类型比较）、`viewport-units` 滚动条占位与竖排 `vi`/`vb`。
+4. **字体、选择器与容器查询**：`@font-face` 变体匹配/`format()`/`tech()`、文本整形接口传入 `lang`（`locl` 字形）；`:has()` 复杂增量失效、`@scope` 嵌套/Shadow 边界、`@container style()` 复用 `if_fn.rs` 类型比较引擎。
+5. **动画、视觉与全量复测**：`KeyframeEffect` 构造器/`getKeyframes()`/`getAnimations()`、3D 变换合成与命中；现代视觉专项（`scrollbar-color`/`thin`、`color-scheme: dark` 原生控件、同文档 SVG `url(#id)`、`light-dark(<image>)`）；补跑全量 17 规范 WPT、视觉 reftest 与 Rust 1.95 CI 复查。

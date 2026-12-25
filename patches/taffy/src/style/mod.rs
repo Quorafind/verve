@@ -41,7 +41,7 @@ pub use self::grid::{GridTemplateArea, GridTemplateAreas, NamedGridLine, Templat
 #[cfg(feature = "grid")]
 pub(crate) use self::grid::{NonNamedGridPlacement, OriginZeroGridPlacement};
 
-use crate::geometry::{Point, Rect, Size};
+use crate::geometry::{AbsoluteAxis, Point, Rect, Size};
 use crate::style_helpers::TaffyAuto as _;
 use core::fmt::Debug;
 
@@ -438,12 +438,17 @@ pub enum WritingMode {
     /// Horizontal inline axis, top-to-bottom block axis (`horizontal-tb`).
     #[default]
     HorizontalTb,
-    /// Vertical inline axis (top-to-bottom in LTR), right-to-left block axis (`vertical-rl`, `sideways-rl`).
+    /// Vertical inline axis (top-to-bottom in LTR), right-to-left block axis (`vertical-rl`).
     VerticalRl,
     /// Vertical inline axis (top-to-bottom in LTR), left-to-right block axis (`vertical-lr`).
     VerticalLr,
     /// Vertical inline axis (bottom-to-top in LTR), left-to-right block axis (`sideways-lr`).
     SidewaysLr,
+    /// `VerticalRl` whose letters all lie on their side (`sideways-rl`, or `vertical-rl` with
+    /// `text-orientation: sideways`).
+    SidewaysRl,
+    /// `VerticalLr` whose letters all lie on their side (`text-orientation: sideways`).
+    TurnedLr,
 }
 
 impl WritingMode {
@@ -456,7 +461,44 @@ impl WritingMode {
     /// Returns true if the block axis progresses right-to-left (`vertical-rl` / `sideways-rl`).
     #[inline]
     pub const fn is_block_rtl(self) -> bool {
-        matches!(self, Self::VerticalRl)
+        matches!(self, Self::VerticalRl | Self::SidewaysRl)
+    }
+
+    /// Returns true if boxes stand on the middle of a line rather than on the foot of its
+    /// letters, as they do where letters are upright on a vertical line.
+    /// <https://www.w3.org/TR/css-writing-modes-4/#text-baselines>
+    #[inline]
+    pub const fn has_central_baseline(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::VerticalLr)
+    }
+
+    /// Returns true if boxes stack towards the same side, along lines that run the same way: a
+    /// block that does not is a formatting context of its own.
+    /// <https://www.w3.org/TR/css-writing-modes-4/#block-flow>
+    #[inline]
+    pub const fn flows_like(self, other: Self) -> bool {
+        self.is_vertical() == other.is_vertical()
+            && self.is_block_rtl() == other.is_block_rtl()
+            && matches!(self, Self::SidewaysLr) == matches!(other, Self::SidewaysLr)
+    }
+
+    /// Returns which way across the page a flex container with CSS `direction` runs. Its flex direction is one
+    /// of the page's, so for vertical lines only their stacking is left to say, where that is the cross axis.
+    #[inline]
+    pub const fn flex_layout_direction(self, is_column: bool, direction: Direction) -> Direction {
+        match (self.is_vertical(), is_column) {
+            (true, false) => Direction::Ltr,
+            _ => self.physical_x_direction(direction),
+        }
+    }
+
+    /// Returns the direction of this writing mode and CSS `direction` along an axis of the page.
+    #[inline]
+    pub const fn direction_along(self, axis: AbsoluteAxis, direction: Direction) -> Direction {
+        match axis {
+            AbsoluteAxis::Horizontal => self.physical_x_direction(direction),
+            AbsoluteAxis::Vertical => self.physical_y_direction(direction),
+        }
     }
 
     /// Returns the physical X-axis direction for this writing mode and CSS `direction`.
@@ -906,6 +948,12 @@ impl<S: CheapCloneStr> BlockContainerStyle for Style<S> {
     fn align_content(&self) -> Option<AlignContent> {
         self.align_content
     }
+
+    #[cfg(feature = "grid")]
+    #[inline(always)]
+    fn justify_items(&self) -> Option<AlignItems> {
+        self.justify_items
+    }
 }
 
 #[cfg(feature = "block_layout")]
@@ -918,6 +966,11 @@ impl<T: BlockContainerStyle> BlockContainerStyle for &'_ T {
     #[inline(always)]
     fn align_content(&self) -> Option<AlignContent> {
         (*self).align_content()
+    }
+
+    #[inline(always)]
+    fn justify_items(&self) -> Option<AlignItems> {
+        (*self).justify_items()
     }
 }
 

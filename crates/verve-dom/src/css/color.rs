@@ -59,7 +59,11 @@ pub(super) fn color_with_scheme(text: &str, current: Current, dark: bool) -> Opt
 /// spaces — which keeps the text it was written with, its own space and all.
 /// The computed text of a colour that has `currentcolor` inside it (a mix, a relative colour),
 /// with the element's own computed colour `current` standing for it.
-pub(super) fn color_text_with_current(text: &str, current: &str, dark: bool) -> Option<String> {
+pub(in crate::css) fn color_text_with_current(
+    text: &str,
+    current: &str,
+    dark: bool,
+) -> Option<String> {
     let value = color_value::parse(text)?;
     let current = color_value::parse(current).and_then(|c| color_value::resolve(&c, None, dark));
     color_value::computed_text(&value, current, dark)
@@ -131,7 +135,8 @@ fn light_dark_parts(args: &str) -> Option<(&str, &str)> {
 
 /// `rgb(r, g, b)`, or `rgba(r, g, b, a)` when it is not opaque.
 pub(super) fn srgb_text(r: f32, g: f32, b: f32, a: f32) -> String {
-    let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    // A half that fell short by the rounding of the arithmetic before it is still a half.
+    let channel = |v: f32| (f64::from(v.clamp(0., 1.)) * 255. + 1e-4).round() as u8;
     let (r, g, b) = (channel(r), channel(g), channel(b));
     if a >= 1. {
         return format!("rgb({r}, {g}, {b})");

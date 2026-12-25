@@ -17,13 +17,13 @@ use std::sync::Arc;
 use taffy::Dimension;
 use taffy::style_helpers::{TaffyAuto, length};
 use verve_dom::css::{PseudoElement, Style, color_with};
-use verve_dom::{NodeId, Rect, Snapshot};
+use verve_dom::{NodeId, Rect, SliderRun, Snapshot};
 
 use crate::display_list::Rgba;
 use crate::inline::query::x_at;
 use crate::inline::{Fragment, InlineLayout, LineBox, TextFragment};
 use crate::measure::{FontRequest, Glyphs, TextMeasurer};
-use crate::props::{BaselineRule, BoxProps};
+use crate::props::{BaselineRule, BoxProps, Display, IntrinsicSize};
 use crate::value::{Units, pixels};
 
 /// The font size the measurements below were taken at: `font: 13.3333px Arial`.
@@ -85,6 +85,8 @@ pub enum ControlKind {
         min: f64,
         max: f64,
         value: f64,
+        /// Which way the thumb goes as the value grows.
+        run: SliderRun,
     },
     /// `None` is a bar whose progress is not known.
     Progress {
@@ -451,20 +453,39 @@ pub(crate) fn adjust(
             .filter(|count| *count > 0)
     };
     let line = line_height(snapshot, node, size);
+    let fits = fits_content(snapshot, node);
     let (mut width, mut height) = (None, None);
     let list = matches!(sort, Sort::Select) && is_list(snapshot, node);
-    props.baseline = match sort {
+    let rule = match sort {
+        Sort::Checkbox | Sort::Radio if is_plain(snapshot, node) => BaselineRule::MarginBottom,
         Sort::Checkbox | Sort::Radio | Sort::Range => BaselineRule::BorderBottom,
-        // Observed in Electron 39.8.10: 21 of 27 for a colour well, and the last row of a list
-        // box (67 of 70, 33 of 36 with `size=2`).
-        Sort::Color => BaselineRule::FromBottom(6.),
+        // Observed in Electron 39.8.10: 21 of 27 for a colour well, whose swatch has 4px round it
+        // inside the content box, and the last row of a list box (67 of 70, 33 of 36 with
+        // `size=2`).
+        Sort::Color => BaselineRule::FromBottom(
+            4. + edge(snapshot, node, "border-bottom-width")
+                + edge(snapshot, node, "padding-bottom"),
+        ),
         Sort::Select if list => BaselineRule::FromBottom(3.),
-        Sort::Text { .. } | Sort::Push | Sort::Date(_) | Sort::Select | Sort::File => {
-            BaselineRule::Text
-        }
+        Sort::Push => BaselineRule::Content,
+        Sort::Text { .. } | Sort::Date(_) | Sort::Select | Sort::File => BaselineRule::Text,
         _ => BaselineRule::Last,
     };
+    // `baseline-source` has the last word on what the box stands on.
+    if props.baseline == BaselineRule::Last {
+        props.baseline = rule;
+    }
+    let (skip_w, skip_h) = props.cis_skips();
+    let (skip_inline, skip_block) = if props.writing_mode.is_vertical() {
+        (skip_h, skip_w)
+    } else {
+        (skip_w, skip_h)
+    };
     match sort {
+        Sort::Text { .. } | Sort::Textarea if fits => {
+            height = Some(line);
+            props.fits_text = true;
+        }
         Sort::Text { .. } => {
             let count = attribute("size").unwrap_or(20) as f32;
             width = Some((count * size * CHARACTER + size * FIELD_EXTRA).round());
@@ -478,7 +499,17 @@ pub(crate) fn adjust(
             width = Some((columns * zero).ceil() + SCROLLBAR);
             height = Some(rows * line);
         }
-        Sort::Select => (width, height) = select_size(snapshot, measurer, node, size, line),
+        Sort::Select => {
+            (width, height) = select_size(
+                snapshot,
+                measurer,
+                node,
+                size,
+                line,
+                skip_inline,
+                skip_block,
+            );
+        }
         // A check box with no appearance has nothing to be the size of (Electron 39.8.10: 0 by 0).
         Sort::Checkbox if is_plain(snapshot, node) => (width, height) = (Some(0.), Some(0.)),
         Sort::Checkbox | Sort::Radio => (width, height) = (Some(13.), Some(13.)),
@@ -494,8 +525,29 @@ pub(crate) fn adjust(
         }
         _ => {}
     }
+    // What a control is by itself is as long along its lines and as thick across them.
+    if props.writing_mode.is_vertical() {
+        std::mem::swap(&mut width, &mut height);
+    }
     props.intrinsic = [width, height];
+    if props.fits_text {
+        // A block fills the line it is on; a field on one of its own does not.
+        let is_auto =
+            props.style().size.width == Dimension::AUTO && props.intrinsic_width.is_none();
+        let is_on_a_line = matches!(
+            props.display,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+        );
+        if is_auto && !grows && !is_on_a_line {
+            props.intrinsic_width = Some(IntrinsicSize::Fit);
+        }
+        props.style_mut().item_is_replaced = true;
+        return;
+    }
     let style = props.style_mut();
+    // A button holds what is in it open; the others are compressed like a picture (CSS Sizing 3
+    // §5.2.2).
+    style.item_is_replaced = !matches!(sort, Sort::Push);
     let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
     if grows {
         // A flex or grid item does not shrink below its content (`min-width: auto`), which a
@@ -510,6 +562,11 @@ pub(crate) fn adjust(
     }
 }
 
+/// Whether a field is to be as big as what is in it (CSS Basic User Interface 4 §5.5).
+fn fits_content(snapshot: &Snapshot, node: NodeId) -> bool {
+    snapshot.style(node, "field-sizing").map(str::trim) == Some("content")
+}
+
 /// The content width and height of a drop-down or list box.
 fn select_size(
     snapshot: &Snapshot,
@@ -517,6 +574,8 @@ fn select_size(
     node: NodeId,
     size: f32,
     line: f32,
+    skip_inline: bool,
+    skip_block: bool,
 ) -> (Option<f32>, Option<f32>) {
     let multiple = snapshot
         .dom
@@ -530,6 +589,17 @@ fn select_size(
         .filter(|count| *count > 0);
     let rows = count.unwrap_or(if multiple { 4 } else { 1 });
     let list = multiple || rows > 1;
+    // One that fits what is in it has a row for each option, and no use for `size`, unless block
+    // size containment treats it as empty (CSS Contain 2 §3.1).
+    let rows = if list && fits_content(snapshot, node) {
+        if skip_block {
+            1
+        } else {
+            snapshot.dom.listed_options(node).len().max(1) as u32
+        }
+    } else {
+        rows
+    };
     // A drop-down's line is the font's normal one rounded half down: 22px at 20px, so the box is
     // 26 high, and 15px at 13.3333px (Electron 39.8.10, `p32g/pick`); its own `line-height` and
     // the rows of a list box keep the rounding of `line_height`. `LINE` is a shade over the exact
@@ -541,10 +611,12 @@ fn select_size(
         line
     };
     let height = if list { rows as f32 } else { 1. } * (line + 2.);
-    (
-        Some(select_width(snapshot, measurer, node, size, list)),
-        Some(height),
-    )
+    let width = if skip_inline {
+        if list { SELECT_LIST_BAR } else { SELECT_ARROW }
+    } else {
+        select_width(snapshot, measurer, node, size, list)
+    };
+    (Some(width), Some(height))
 }
 
 /// Makes the content sizes of a control the `width` and `height` of its style, where the style
@@ -738,9 +810,12 @@ fn select_width(
     let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
     let font = measurer.resolve(&families, FontRequest::default());
     let dom = &snapshot.dom;
+    let shown = dom.selected_option(node);
+    let is_whole = list || !fits_content(snapshot, node);
     let widest = dom
         .options(node)
         .into_iter()
+        .filter(|option| is_whole || Some(*option) == shown)
         .map(|option| {
             let label = option_label(snapshot, option);
             let grouped = dom
@@ -798,15 +873,12 @@ pub(crate) fn look(snapshot: &Snapshot, node: NodeId) -> ControlLook {
     }
 }
 
-/// Whether the style of `node` makes it a plain box: `appearance: none`.
+/// Whether the style of `node` makes it a plain box: `appearance: none`. A file field has that
+/// from the start: what is drawn of it is the button in it.
 pub(crate) fn is_plain(snapshot: &Snapshot, node: NodeId) -> bool {
-    matches!(
-        snapshot.style(node, "appearance").map(str::trim),
-        Some("none")
-    ) || matches!(
-        snapshot.style(node, "-webkit-appearance").map(str::trim),
-        Some("none")
-    )
+    let kind = |node| snapshot.dom.get(node).and_then(|node| node.attr("type"));
+    snapshot.style(node, "appearance").map(str::trim) == Some("none")
+        && !kind(node).is_some_and(|kind| kind.eq_ignore_ascii_case("file"))
 }
 
 /// Whether `node` is a `<video controls>` or `<audio controls>` and should paint a built-in bar.
@@ -877,6 +949,7 @@ pub(crate) fn kind_of(
                 min,
                 max,
                 value: dom.value(node).trim().parse().unwrap_or(min),
+                run: SliderRun::of(|property| snapshot.style(node, property)),
             }
         }
         Sort::Progress => {

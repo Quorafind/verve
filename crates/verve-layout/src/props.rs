@@ -13,13 +13,17 @@ use taffy::{BoxSizing, Dimension, LengthPercentage, LengthPercentageAuto};
 use verve_dom::css::{Style, color_with, initial_value};
 use verve_dom::{NodeId, Snapshot};
 
+mod display;
 mod taffy_style;
 
+pub(crate) use display::Display;
 use taffy_style::read_layout_style;
+pub(crate) use taffy_style::writing_mode_of;
 
 use crate::calc_expr::{CalcExpr, encode_calc_handle};
 use crate::display_list::{AppRegionKind, Cursor, Rgba};
 use crate::grid;
+use crate::layout_tree::Natural;
 use crate::paint_style::{Paint, border_side_width};
 use crate::props_anchor::read_anchor_spec;
 pub(crate) use crate::props_anchor::{AnchorSide, AnchorSpec, MultiCol};
@@ -27,130 +31,6 @@ use crate::replaced::Replaced;
 use crate::shapes::ShapeOutside;
 use crate::transform::{BoxTransform, parse_box_transform};
 use crate::value::{Dim, DimVal, Units, length_percent, length_percent_calc, number, pixels};
-
-/// CSS's `display`, reduced to what layout tells apart.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum Display {
-    None,
-    /// The element has no box and its children take its place.
-    Contents,
-    /// An inline box: until P31's line layout it has no box, and its children are lifted as for
-    /// `contents`.
-    Inline,
-    Block,
-    FlowRoot,
-    ListItem,
-    Flex,
-    Grid,
-    InlineBlock,
-    InlineFlex,
-    InlineGrid,
-    Table,
-    TableHeaderGroup,
-    TableRowGroup,
-    TableFooterGroup,
-    TableRow,
-    TableCell,
-    TableCaption,
-    /// `table-column` and `table-column-group`: no box of their own.
-    TableColumn,
-}
-
-impl Display {
-    pub(crate) fn parse(text: &str) -> Self {
-        let mut words = text.split_whitespace();
-        let w0 = words.next();
-        let w1 = words.next();
-        let w2 = words.next();
-        let w3 = words.next();
-        match (w0, w1, w2, w3) {
-            (Some("none"), None, None, None) => Display::None,
-            (Some("contents"), None, None, None) => Display::Contents,
-            (Some("inline"), None, None, None) | (Some("inline"), Some("flow"), None, None) => {
-                Display::Inline
-            }
-            (Some("block" | "-webkit-box"), None, None, None)
-            | (Some("block"), Some("flow"), None, None) => Display::Block,
-            (Some("flow-root"), None, None, None)
-            | (Some("block"), Some("flow-root"), None, None) => Display::FlowRoot,
-            (Some("list-item"), None, None, None)
-            | (Some("block"), Some("flow"), Some("list-item"), None) => Display::ListItem,
-            (Some("flex"), None, None, None) | (Some("block"), Some("flex"), None, None) => {
-                Display::Flex
-            }
-            (Some("grid"), None, None, None) | (Some("block"), Some("grid"), None, None) => {
-                Display::Grid
-            }
-            (Some("inline-block"), None, None, None)
-            | (Some("inline"), Some("flow-root"), None, None) => Display::InlineBlock,
-            (Some("inline-flex" | "-webkit-inline-box"), None, None, None)
-            | (Some("inline"), Some("flex"), None, None) => Display::InlineFlex,
-            (Some("inline-grid"), None, None, None)
-            | (Some("inline"), Some("grid"), None, None) => Display::InlineGrid,
-            (Some("table" | "inline-table"), None, None, None) => Display::Table,
-            (Some("table-header-group"), None, None, None) => Display::TableHeaderGroup,
-            (Some("table-row-group"), None, None, None) => Display::TableRowGroup,
-            (Some("table-footer-group"), None, None, None) => Display::TableFooterGroup,
-            (Some("table-row"), None, None, None) => Display::TableRow,
-            (Some("table-cell"), None, None, None) => Display::TableCell,
-            (Some("table-caption"), None, None, None) => Display::TableCaption,
-            (Some("table-column" | "table-column-group"), None, None, None) => Display::TableColumn,
-            _ => Display::Inline,
-        }
-    }
-
-    /// Whether the element's children take the element's place in the tree.
-    pub(crate) fn is_transparent(self) -> bool {
-        matches!(
-            self,
-            Display::Contents
-                | Display::Inline
-                | Display::TableHeaderGroup
-                | Display::TableRowGroup
-                | Display::TableFooterGroup
-                | Display::TableRow
-        )
-    }
-
-    /// Whether the element is an internal table box that requires a table wrapper when outside
-    /// an explicit `display: table` container.
-    pub(crate) fn is_table_internal(self) -> bool {
-        matches!(
-            self,
-            Display::TableHeaderGroup
-                | Display::TableRowGroup
-                | Display::TableFooterGroup
-                | Display::TableRow
-                | Display::TableCell
-                | Display::TableCaption
-        )
-    }
-
-    /// Whether the element is laid out as a box of its own.
-    pub(crate) fn has_box(self) -> bool {
-        !self.is_transparent() && !matches!(self, Display::None | Display::TableColumn)
-    }
-
-    /// Whether the element lays its children out as flex or grid items.
-    pub(crate) fn is_flex_or_grid(self) -> bool {
-        matches!(
-            self,
-            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-        )
-    }
-
-    /// What the display is for a box that is an item of a flex or grid container, or floats, or is
-    /// out of flow: an inline-level display turns into its block-level twin (CSS Display 3, 2.7).
-    pub(crate) fn blockified(self) -> Self {
-        match self {
-            Display::Inline => Display::Block,
-            Display::InlineBlock => Display::FlowRoot,
-            Display::InlineFlex => Display::Flex,
-            Display::InlineGrid => Display::Grid,
-            other => other,
-        }
-    }
-}
 
 /// CSS's `position`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -435,7 +315,7 @@ pub(crate) struct BoxProps {
     /// one of them: the box starts a stacking context whatever else it is.
     pub isolated: bool,
     /// A box that absolute and fixed descendants are placed in, besides the positioned ones: it
-    /// has a transform, a filter, a perspective or contains layout or paint.
+    /// has a transform, a filter, a perspective or contains layout or paint, or is a frame.
     pub contains_fixed: bool,
     /// `contain: layout | paint | content | strict`: establishes an independent BFC.
     pub contains_bfc: bool,
@@ -444,13 +324,19 @@ pub(crate) struct BoxProps {
     /// Out-of-flow box whose un-blockified `display` was inline-level (CSS 2.1 §10.3.7), so its
     /// hypothetical static position sits at the end of the preceding inline line rather than below.
     pub inline_static_pos: bool,
+    /// The legend that stands on the border of its fieldset (HTML §15.3.13).
+    pub rendered_legend: bool,
     /// CSS Box 4 `margin-trim` bitmask (`1=block-start`, `2=block-end`, `4=inline-start`, `8=inline-end`).
     pub margin_trim: u8,
-    /// Writing-mode layout flags (`WRITING_VERTICAL`, `WRITING_FLEX_CROSS_FLIP`).
+    /// How its lines and blocks run.
+    pub writing_mode: taffy::WritingMode,
+    /// Layout flags that follow from the writing mode (`WRITING_FLEX_CROSS_FLIP`, ...).
     pub writing_flags: u8,
     /// A form control that shows what it shows by itself: what scrolls in it is its own text, not
     /// the intrinsic size layout measures it with.
     pub draws_itself: bool,
+    /// A text field that is as big as its text (`field-sizing: content`), `intrinsic` at least.
+    pub fits_text: bool,
     /// The share (`0.05` for `5%`) or calc index of a percentage/calc `padding-top` and
     /// `padding-bottom`, which taffy resolves against the wrong side and layout puts right afterwards.
     pub padding_percent: [Option<VerticalPadding>; 2],
@@ -479,45 +365,46 @@ pub(crate) struct BoxProps {
 }
 
 /// Bit flags stored on [`BoxProps::writing_flags`].
-pub(crate) const WRITING_VERTICAL: u8 = 1 << 0;
 pub(crate) const WRITING_FLEX_CROSS_FLIP: u8 = 1 << 1;
 pub(crate) const WRITING_CIS_AUTO_W: u8 = 1 << 2;
 pub(crate) const WRITING_CIS_AUTO_H: u8 = 1 << 3;
 pub(crate) const WRITING_CIS_SKIP_W: u8 = 1 << 4;
 pub(crate) const WRITING_CIS_SKIP_H: u8 = 1 << 5;
-pub(crate) const WRITING_VERTICAL_RL: u8 = 1 << 6;
 
-/// Grid parent context for a box (separates horizontal vs vertical grid containers in caches).
+/// What the box a node's box is in lays it out by, as far as the node's own style depends on it:
+/// boxes in the caches are told apart by it.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub(crate) enum GridContext {
+pub(crate) enum ParentFlow {
     #[default]
-    None,
-    Horizontal,
-    Vertical,
+    Other,
+    /// A grid whose columns go across the page.
+    Grid,
+    /// A grid whose columns go down the page.
+    VerticalGrid,
+    /// A block container whose lines go down the page.
+    VerticalBlock,
 }
 
-impl GridContext {
+impl ParentFlow {
     #[inline]
     pub(crate) const fn from_box(display: Display, vertical: bool) -> Self {
-        if matches!(display, Display::Grid | Display::InlineGrid) {
-            if vertical {
-                Self::Vertical
-            } else {
-                Self::Horizontal
-            }
-        } else {
-            Self::None
+        match (display, vertical) {
+            (Display::Grid | Display::InlineGrid, false) => Self::Grid,
+            (Display::Grid | Display::InlineGrid, true) => Self::VerticalGrid,
+            (_, true) if display.is_block_container() => Self::VerticalBlock,
+            _ => Self::Other,
         }
     }
 
     #[inline]
     pub(crate) const fn is_grid(self) -> bool {
-        !matches!(self, Self::None)
+        matches!(self, Self::Grid | Self::VerticalGrid)
     }
 
+    /// Whether the lines of the box go down the page.
     #[inline]
     pub(crate) const fn is_vertical(self) -> bool {
-        matches!(self, Self::Vertical)
+        matches!(self, Self::VerticalGrid | Self::VerticalBlock)
     }
 }
 
@@ -551,8 +438,17 @@ pub(crate) enum BaselineRule {
     /// The last line, even if the box clips: a text input cuts what is too long, and its
     /// baseline is still its text's.
     Text,
+    /// The last line, even if the box clips, or the bottom of the content box of one with no line:
+    /// a button.
+    Content,
     /// The bottom of the border box: a check box, a radio button, a slider.
     BorderBottom,
+    /// The bottom margin edge: a check box or a radio button with no `appearance`.
+    MarginBottom,
+    /// The first line, even if the box clips (`baseline-source: first`, CSS Inline 3 §4.2.1).
+    First,
+    /// The last line, even if the box clips or its first one is the usual (`last`).
+    Final,
 }
 
 /// How the size of a replaced element with a picture follows the picture's ratio (CSS 2.1,
@@ -573,6 +469,23 @@ pub(crate) enum Follow {
     /// An inline `<svg>` with a `viewBox` ratio and no explicit CSS/HTML width or height: fills a
     /// definite container (`100%`) or derives the missing side from its `viewBox` ratio.
     SvgAuto(f32),
+    /// The height given is a percentage, which only layout can tell from none at all.
+    Measured(Natural),
+}
+
+impl Follow {
+    /// Whether the size is put right in passes after a layout.
+    pub(crate) fn is_settled_after(self) -> bool {
+        !matches!(self, Self::Nothing | Self::Measured(_))
+    }
+
+    /// What the box is by itself, if layout finds its size.
+    pub(crate) fn natural(self) -> Option<Natural> {
+        match self {
+            Self::Measured(natural) => Some(natural),
+            _ => None,
+        }
+    }
 }
 
 /// Default object size inside `300x150` preserving `ratio` (CSS Images 3 §5.3.1).
@@ -609,9 +522,12 @@ impl BoxProps {
             contains_bfc: false,
             column_span_all: false,
             inline_static_pos: false,
+            rendered_legend: false,
             margin_trim: 0,
+            writing_mode: taffy::WritingMode::HorizontalTb,
             writing_flags: 0,
             draws_itself: false,
+            fits_text: false,
             padding_percent: [None; 2],
             intrinsic_width: None,
             intrinsic_height: None,
@@ -634,6 +550,31 @@ impl BoxProps {
         ANON.with(Rc::clone)
     }
 
+    /// The props of an anonymous block box in `owner`: its lines run as those of `owner` do, and
+    /// it fills it whatever `justify-items` says (CSS Align 3 §6.1).
+    pub(crate) fn anonymous_in(owner: &Self) -> Rc<Self> {
+        let is_block = owner.display.is_block_container();
+        let vertical = owner.writing_mode.is_vertical();
+        let justified = is_block
+            && owner
+                .style
+                .as_ref()
+                .is_some_and(|s| s.justify_items.is_some());
+        if !vertical && !justified {
+            return Self::anonymous_rc();
+        }
+        let mut props = Self::anonymous();
+        props.writing_mode = owner.writing_mode;
+        let style = props.style_mut();
+        style.writing_mode = owner.writing_mode;
+        if justified && vertical {
+            style.align_self = Some(taffy::AlignItems::STRETCH);
+        } else if justified {
+            style.justify_self = Some(taffy::AlignItems::STRETCH);
+        }
+        Rc::new(props)
+    }
+
     /// An anonymous `display: table` box wrapping orphan table-internal children.
     pub(crate) fn anonymous_table() -> Self {
         let mut props = Self::anonymous();
@@ -645,14 +586,21 @@ impl BoxProps {
         props
     }
 
-    #[inline]
-    pub(crate) fn is_vertical_writing_mode(&self) -> bool {
-        self.writing_flags & WRITING_VERTICAL != 0
+    /// The props of an anonymous cell of `table` (CSS 2.1 §17.2.1).
+    pub(crate) fn anonymous_cell(table: &Self) -> Rc<Self> {
+        let mut props = Self::anonymous();
+        props.display = Display::TableCell;
+        props.writing_mode = table.writing_mode;
+        let direction = table.style().direction;
+        let style = props.style_mut();
+        style.display = taffy::Display::FlowRoot;
+        (style.writing_mode, style.direction) = (table.writing_mode, direction);
+        Rc::new(props)
     }
 
     #[inline]
-    pub(crate) fn is_vertical_rl(&self) -> bool {
-        self.writing_flags & WRITING_VERTICAL_RL != 0
+    pub(crate) fn is_vertical_writing_mode(&self) -> bool {
+        self.writing_mode.is_vertical()
     }
 
     #[inline]
@@ -811,9 +759,12 @@ impl BoxProps {
             contains_bfc,
             column_span_all,
             inline_static_pos,
+            rendered_legend,
             margin_trim,
+            writing_mode,
             writing_flags,
             draws_itself,
+            fits_text,
             padding_percent,
             intrinsic_width,
             intrinsic_height,
@@ -842,9 +793,12 @@ impl BoxProps {
             && *contains_bfc == other.contains_bfc
             && *column_span_all == other.column_span_all
             && *inline_static_pos == other.inline_static_pos
+            && *rendered_legend == other.rendered_legend
             && *margin_trim == other.margin_trim
+            && *writing_mode == other.writing_mode
             && *writing_flags == other.writing_flags
             && *draws_itself == other.draws_itself
+            && *fits_text == other.fits_text
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
             && *centre == other.centre
@@ -877,9 +831,12 @@ impl BoxProps {
             contains_bfc,
             column_span_all,
             inline_static_pos,
+            rendered_legend,
             margin_trim,
+            writing_mode,
             writing_flags,
             draws_itself,
+            fits_text,
             padding_percent,
             intrinsic_width: _,
             intrinsic_height,
@@ -902,9 +859,12 @@ impl BoxProps {
             && *contains_bfc == other.contains_bfc
             && *column_span_all == other.column_span_all
             && *inline_static_pos == other.inline_static_pos
+            && *rendered_legend == other.rendered_legend
             && *margin_trim == other.margin_trim
+            && *writing_mode == other.writing_mode
             && *writing_flags == other.writing_flags
             && *draws_itself == other.draws_itself
+            && *fits_text == other.fits_text
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
             && *centre == other.centre
@@ -925,7 +885,7 @@ pub(crate) struct ReadContext<'a> {
     /// The node is an item of a flex or grid container: its display is blockified.
     pub blockify: bool,
     /// The node's containing grid context (reads `grid-row` / `grid-column` and transposes in vertical grids).
-    pub grid: GridContext,
+    pub grid: ParentFlow,
     /// Last remembered logical `[inline, block]` sizes for `contain-intrinsic-size: auto <len>`.
     pub remembered: Option<&'a verve_dom::fxhash::FxHashMap<NodeId, [f32; 2]>>,
 }
@@ -992,6 +952,7 @@ fn as_laid_out(snapshot: &Snapshot, node: NodeId, display: Display, blockify: bo
     } else {
         display
     };
+    let display = crate::fieldset::used_display(snapshot, node, display);
     if display == Display::Inline && crate::replaced::is_atomic_inline(snapshot, node) {
         Display::InlineBlock
     } else {
@@ -1012,6 +973,7 @@ struct Reader<'a> {
     intrinsic_height: Option<IntrinsicSize>,
     intrinsic_limits: Option<IntrinsicLimits>,
     calc_size: Option<CalcSizeBox>,
+    writing_mode: taffy::WritingMode,
     writing_flags: u8,
 }
 
@@ -1031,6 +993,7 @@ impl<'a> Reader<'a> {
             intrinsic_height: None,
             intrinsic_limits: None,
             calc_size: None,
+            writing_mode: taffy::WritingMode::HorizontalTb,
             writing_flags: 0,
         };
         if let Some(size) = reader
@@ -1192,15 +1155,22 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             raw_display,
             Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
         );
-    let blockify = float || position.is_out_of_flow() || context.blockify;
+    let is_aside = float || position.is_out_of_flow();
+    let blockify = is_aside || context.blockify;
     let display = laid_out_display(&reader, tag, blockify);
-    let (style, subgrid, multicol, picture, follow) =
+    let (mut style, subgrid, multicol, picture, follow) =
         read_layout_style(&mut reader, context, node, tag, display, position, float);
+    let rendered_legend = !is_aside && crate::fieldset::is_rendered_legend(snapshot, node);
+    if rendered_legend {
+        crate::fieldset::settle_legend(snapshot, node, &mut style);
+    }
     let transform = transform_of(&reader);
     reader.unsupported += u32::from(transform.as_ref().is_some_and(|t| t.lossy));
     let paint = Paint::read(snapshot, reader.style, &reader.units, reader.color);
     let (isolated, contains_fixed, contains_bfc) =
         containment(&reader, transform.is_some(), paint.has_clip_or_mask());
+    // A frame is the initial containing block of the document in it.
+    let contains_fixed = contains_fixed || snapshot.dom.iframe_document(node).is_some();
     let grid_areas = if matches!(display, Display::Grid | Display::InlineGrid) {
         grid::areas(reader.text_or("grid-template-areas", "none"))
     } else {
@@ -1255,9 +1225,12 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .text("column-span")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("all")),
         inline_static_pos,
+        rendered_legend,
         margin_trim: parse_margin_trim(reader.text("margin-trim")),
+        writing_mode: reader.writing_mode,
         writing_flags: reader.writing_flags,
         draws_itself: false,
+        fits_text: false,
         padding_percent: reader.padding_percent,
         intrinsic_width: reader.intrinsic_width,
         intrinsic_height: reader.intrinsic_height,
@@ -1266,7 +1239,12 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         style: Some(Rc::new(style)),
         follow,
         intrinsic: [None; 2],
-        baseline: BaselineRule::Last,
+        baseline: match reader.text("baseline-source").map(str::trim) {
+            Some("first") => BaselineRule::First,
+            Some("last") => BaselineRule::Final,
+            _ if tag == Some("button") => BaselineRule::Content,
+            _ => BaselineRule::Last,
+        },
         top_layer,
         subgrid,
         extras,
@@ -1400,7 +1378,7 @@ fn containment(reader: &Reader, transformed: bool, masked: bool) -> (bool, bool,
 
 fn app_region(reader: &Reader) -> Option<AppRegionKind> {
     let text = reader
-        .text("-webkit-app-region")
+        .text("app-region")
         .or_else(|| reader.text("app-region"))?;
     match text.trim() {
         "drag" => Some(AppRegionKind::Drag),

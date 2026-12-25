@@ -185,7 +185,13 @@ where
         height: f32_max(clamped_size.height, aspect_ratio.map(|ratio| clamped_size.width / ratio).unwrap_or(0.0)),
     };
     let size = size.maybe_max(padding_border.sum_axes().map(Some));
-    let baseline_origin = Point { x: padding_border.left, y: padding_border.top };
+    // Lines that start from the right do so from that side of the box, whatever they come to.
+    let from_right = if style.writing_mode().is_block_rtl() {
+        size.width - content_box_inset.horizontal_axis_sum() - measured_size.width
+    } else {
+        0.0
+    };
+    let baseline_origin = Point { x: padding_border.left + from_right, y: padding_border.top };
     let first_baselines = Point {
         x: measured.first_baselines.x.map(|b| baseline_origin.x + b),
         y: measured.first_baselines.y.map(|b| baseline_origin.y + b),

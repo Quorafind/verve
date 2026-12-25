@@ -165,15 +165,80 @@ fn root_font_size(context: &Context) -> f32 {
         .unwrap_or(crate::css::ROOT_FONT_SIZE)
 }
 
+/// A position as `getComputedStyle` writes it, a list of layers having one each: distances from
+/// the top left corner. `None` for what is no position, or none that is worked out here.
+fn computed_places(source: &ComputedSource, property: &str, value: &str) -> Option<String> {
+    let axis = property.strip_prefix("background-position-");
+    if axis.is_none()
+        && !matches!(
+            property,
+            "object-position" | "perspective-origin" | "background-position" | "mask-position"
+        )
+    {
+        return None;
+    }
+    let wm = source.raw("writing-mode").unwrap_or("horizontal-tb");
+    let dir = source.raw("direction").unwrap_or("ltr");
+    let layers: Option<Vec<String>> = crate::css::split_outside(value, ',')
+        .into_iter()
+        .map(|layer| match axis {
+            Some(axis) => crate::css::computed_edge(&layer, axis, wm, dir),
+            None => crate::css::computed_position(&layer, wm, dir),
+        })
+        .collect();
+    Some(layers?.join(", "))
+}
+
+/// The computed value of a border's shorthand: all three of its parts, even those a declaration
+/// leaves out (`0px none rgb(0, 0, 0)`), the colour of an outline first; of `border`, nothing
+/// when its sides differ. `None` for any other property.
+fn border_shorthand(property: &str, value: &mut dyn FnMut(&str) -> String) -> Option<String> {
+    let mut parts =
+        |name: &str, order: [&str; 3]| order.map(|part| value(&format!("{name}-{part}"))).join(" ");
+    const BORDER: [&str; 3] = ["width", "style", "color"];
+    Some(match property {
+        "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule" => {
+            parts(property, BORDER)
+        }
+        "outline" => parts(property, ["color", "style", "width"]),
+        "border" => {
+            let top = parts("border-top", BORDER);
+            let same = ["border-right", "border-bottom", "border-left"]
+                .iter()
+                .all(|side| parts(side, BORDER) == top);
+            if same { top } else { String::new() }
+        }
+        _ => return None,
+    })
+}
+
 /// A node's — or one of its parts' — computed value of `property`: the cascade over every
 /// sheet, `var()` resolved, and the property's initial value when nothing set it.
+///
+/// Addresses are whole and quoted, as those of the document's own sheets are relative to it.
 pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &str) -> String {
+    let value = value_of(context, id, target, property);
+    if property.starts_with("--") {
+        return value;
+    }
+    let resolve = |address: String| {
+        if crate::css::is_local_or_whole(&address) {
+            address
+        } else {
+            super::element::absolute_url(context, id, address)
+        }
+    };
+    crate::css::with_urls(&value, &resolve).unwrap_or(value)
+}
+
+/// [`computed_value`], its addresses as they were declared.
+fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> String {
     if target == Target::Nothing || !in_document(context, id) {
         return String::new();
     }
     let _cause = verve::timing::cause_named("getComputedStyle");
     let _timed = verve::timing::style();
-    let property = crate::css::unprefix_property(property);
+    let property = crate::css::unaliased(property);
     let source = ComputedSource::for_target(context, id, target);
     let font_size = source
         .raw("font-size")
@@ -224,7 +289,14 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
             Some(raw) => crate::css::computed_length_value(prop, raw, font_size, || {
                 *cached_root.get_or_insert_with(|| root_font_size(context))
             }),
-            None => Cow::Borrowed(crate::css::initial_value(prop, tag.as_deref()).unwrap_or("")),
+            None if crate::css::starts_at_current_color(prop) => {
+                Cow::Borrowed(source.raw("color").unwrap_or("rgb(0, 0, 0)"))
+            }
+            None => Cow::Borrowed(
+                crate::css::unset_line_width(prop, |name| source.raw(name))
+                    .or_else(|| crate::css::initial_value(prop, tag.as_deref()))
+                    .unwrap_or(""),
+            ),
         }
     };
     // A logical name reads the physical values its element's direction maps it to.
@@ -382,6 +454,53 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
             return synth;
         }
     }
+    if let Some(axis) = property.strip_prefix("background-position-")
+        && source.raw(property).is_none()
+    {
+        let (x, y) = crate::css::layers::axes(&resolve_one("background-position"));
+        let value = if axis == "x" { x } else { y };
+        return computed_places(&source, property, &value).unwrap_or(value);
+    }
+    if property == "background" {
+        return crate::css::layers::computed_background(&mut |longhand| {
+            value_of(context, id, target, longhand)
+        })
+        .unwrap_or_default();
+    }
+    // `legacy` is what an ancestor said with it, and otherwise `normal` (CSS Box Alignment 3
+    // §6.2).
+    if property == "justify-items"
+        && target == Target::Element
+        && source
+            .raw(property)
+            .is_none_or(|own| own.eq_ignore_ascii_case("legacy"))
+    {
+        let parent = shared(context).borrow().dom.parent_element(id);
+        return parent
+            .map(|parent| value_of(context, parent, target, property))
+            .filter(|value| value.starts_with("legacy "))
+            .unwrap_or_else(|| "normal".to_owned());
+    }
+    // A colour that is the text's goes without saying.
+    if property == "text-decoration" {
+        return crate::cssom::shorthand::serialize_shorthand_from_fn(property, &mut |longhand| {
+            if longhand == "text-decoration-color"
+                && source
+                    .raw(longhand)
+                    .is_none_or(|color| color.eq_ignore_ascii_case("currentcolor"))
+            {
+                return "currentcolor".to_owned();
+            }
+            value_of(context, id, target, longhand)
+        })
+        .unwrap_or_default();
+    }
+    if let Some(text) = border_shorthand(property, &mut |part| {
+        let value = resolve_one(part).into_owned();
+        crate::css::computed_text(part, &value).unwrap_or(value)
+    }) {
+        return text;
+    }
     if matches!(
         property,
         "flex"
@@ -397,20 +516,20 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
             | "animation"
             | "overflow"
             | "gap"
-            | "grid-gap"
             | "place-items"
             | "place-content"
             | "place-self"
+            | "columns"
+            | "container"
+            | "mask"
+            | "scroll-margin"
+            | "scroll-padding"
             | "list-style"
-            | "outline"
-            | "border-top"
-            | "border-right"
-            | "border-bottom"
-            | "border-left"
             | "border-radius"
     ) && let Some(synth) =
         crate::cssom::shorthand::serialize_shorthand_from_fn(property, &mut |lh| {
             let v = resolve_one(lh).into_owned();
+            let v = crate::css::computed_text(lh, &v).unwrap_or(v);
             if lh == "flex-grow" || lh == "flex-shrink" {
                 if let Ok(n) = v.trim().parse::<f32>()
                     && n < 0.
@@ -432,12 +551,23 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
         return synth;
     }
     let value = resolve_one(property);
-    if matches!(property, "text-shadow" | "box-shadow") {
-        let current_color = source.raw("color").unwrap_or("rgb(0, 0, 0)");
-        if let Some(canon) =
-            crate::css::canonical_shadow(&value, current_color, property == "box-shadow")
-        {
-            return canon;
+    let current_color = source.raw("color").unwrap_or("rgb(0, 0, 0)");
+    // The caret is drawn in the text's colour until it is given one of its own.
+    if property == "caret-color" && value.eq_ignore_ascii_case("auto") {
+        return current_color.to_owned();
+    }
+    let value =
+        crate::css::computed_shadows(property, &value, current_color).map_or(value, Cow::Owned);
+    if property.starts_with("--") {
+        return value.into_owned();
+    }
+    if value.contains("gradient(") || value.contains("image-set(") {
+        let current = source.raw("color").unwrap_or("rgb(0, 0, 0)");
+        let dark = source.raw("color-scheme").is_some_and(|scheme| {
+            crate::css::takes_dark(scheme, shared(context).borrow().env.dark)
+        });
+        if let Some(text) = crate::css::computed_images(&value, current, dark) {
+            return text;
         }
     }
     if property == "hyphenate-limit-chars"
@@ -445,12 +575,8 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
     {
         return canon;
     }
-    if matches!(property, "object-position" | "perspective-origin") {
-        let wm = source.raw("writing-mode").unwrap_or("horizontal-tb");
-        let dir = source.raw("direction").unwrap_or("ltr");
-        if let Some(pos) = crate::css::computed_position(&value, wm, dir) {
-            return pos;
-        }
+    if let Some(text) = computed_places(&source, property, &value) {
+        return text;
     }
     // Shorthands and keyword lists are written as CSSOM has them: `flex: none` is `0 0 auto`.
     let value = crate::css::computed_text(property, &value).unwrap_or_else(|| value.into_owned());
@@ -632,8 +758,7 @@ fn expand_declared_repeats(raw: &str, total_tracks: usize) -> String {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if raw[i..].len() >= 7
-            && raw[i..i + 7].eq_ignore_ascii_case("repeat(")
+        if crate::css::stands_at(raw, i, "repeat(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
             let start = i + 7;
@@ -962,7 +1087,13 @@ fn blockify_display(
             })
         })
     };
-    if !(is_root || is_float || is_oof || in_flex_or_grid) {
+    // A legend is a block wherever it is (HTML §15.3.13; Chromium shows it in the computed style).
+    let is_legend = target == Target::Element && {
+        let state = shared(context);
+        let dom = &state.borrow().dom;
+        dom.get(id).and_then(|node| node.tag()) == Some("legend")
+    };
+    if !(is_root || is_float || is_oof || in_flex_or_grid || is_legend) {
         return None;
     }
     Some(match trimmed {

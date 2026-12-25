@@ -790,6 +790,7 @@ impl Painter<'_> {
         if let Some(parent) = node.parent()
             && Some(index) != self.tree.html
             && node.props.paint.clip_path().is_none()
+            && !node.props.rendered_legend
             && self.placed.dynamic_sticky_of(index).is_none()
         {
             if self.cached_parent != Some(parent) {
@@ -834,10 +835,12 @@ impl Painter<'_> {
         }
         self.open_current_around(use_cached);
         let paint = &node.props.paint;
-        let (radii, radii_y) = paint.radii_xy(rect.width, rect.height);
+        // The legend of a fieldset stands in front of its border, which starts lower for it.
+        let (shown, gap) = crate::fieldset::painted(rect, tree.taffy.legend(node.taffy));
+        let (radii, radii_y) = paint.radii_xy(shown.width, shown.height);
         if !paint.backdrop_filters().is_empty() {
             self.items.push(PaintItem::BackdropFilter {
-                bounds: rect,
+                bounds: shown,
                 radii,
                 filters: paint.backdrop_filters().to_vec(),
             });
@@ -849,23 +852,21 @@ impl Painter<'_> {
                 (paint.background_color, Vec::new(), Vec::new())
             } else {
                 let (fills, blends) = paint.fills_and_blends(
-                    [rect.width, rect.height],
+                    [shown.width, shown.height],
                     self.laid.padding[index],
                     self.tree.viewport,
                     &mut self.rasters,
                 );
                 ([0.; 4], fills, blends)
             };
-        let has_border_img = self.push_box_and_border_image(
+        self.push_box_and_border_image(
             index,
-            rect,
-            radii,
-            radii_y,
+            (shown, gap),
+            (radii, radii_y),
             background_color,
             background,
             background_blend,
         );
-        let _ = has_border_img;
         self.picture(index, rect);
         self.control(index, rect);
         self.marker(index, rect);
@@ -884,40 +885,61 @@ impl Painter<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The background, shadows and border of a box, the last not where the `gap` is.
     fn push_box_and_border_image(
         &mut self,
         index: usize,
-        rect: Rect,
-        radii: [f32; 4],
-        radii_y: Option<[f32; 4]>,
+        (rect, gap): (Rect, Option<Rect>),
+        (radii, radii_y): ([f32; 4], Option<[f32; 4]>),
         background_color: [f32; 4],
         background: Vec<Fill>,
         background_blend: Vec<BlendMode>,
-    ) -> bool {
+    ) {
         let node = &self.tree.boxes[index];
         let paint = &node.props.paint;
         let border = paint.border();
         let border_img = paint.border_image().and_then(|spec| {
-            let (img_bounds, img_widths) = spec.resolve_geometry(rect, border.widths);
-            if !img_widths.iter().any(|w| *w > 0.) && !spec.fill_center {
+            let (bounds, widths) = spec.resolve_geometry(rect, border.widths);
+            if !widths.iter().any(|w| *w > 0.) && !spec.fill_center {
                 return None;
             }
             let (fill, slice) =
-                spec.resolve_fill([img_bounds.width, img_bounds.height], &mut self.rasters)?;
-            Some((
-                img_bounds,
-                img_widths,
+                spec.resolve_fill([bounds.width, bounds.height], &mut self.rasters)?;
+            Some(PaintItem::BorderImage(Box::new(BorderImageItem {
+                node: node.node,
+                bounds,
+                widths,
                 fill,
                 slice,
-                spec.fill_center,
-                spec.repeat,
-            ))
+                fill_center: spec.fill_center,
+                repeat: spec.repeat,
+            })))
         });
         let box_border = if border_img.is_some() {
             Border::NONE
         } else {
             border.clone()
+        };
+        let cut = gap.filter(|_| border_img.is_some() || box_border.is_visible());
+        let border_item = cut.map(|_| {
+            border_img.clone().unwrap_or_else(|| {
+                PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
+                    node.node,
+                    rect,
+                    radii,
+                    radii_y,
+                    [0.; 4],
+                    Vec::new(),
+                    Vec::new(),
+                    box_border.clone(),
+                    Vec::new(),
+                )))
+            })
+        });
+        let box_border = if cut.is_some() {
+            Border::NONE
+        } else {
+            box_border
         };
         if background_color[3] > 0.
             || !background.is_empty()
@@ -950,27 +972,25 @@ impl Painter<'_> {
             };
             self.items.push(PaintItem::Box(Box::new(item)));
         }
-        if let Some((img_bounds, img_widths, fill, slice, fill_center, repeat)) = border_img {
-            self.items
-                .push(PaintItem::BorderImage(Box::new(BorderImageItem {
-                    node: node.node,
-                    bounds: img_bounds,
-                    widths: img_widths,
-                    fill,
-                    slice,
-                    fill_center,
-                    repeat,
-                })));
-            return true;
+        if let (Some(gap), Some(item)) = (cut, border_item) {
+            for bounds in crate::fieldset::pieces_round(rect, gap) {
+                self.items.push(PaintItem::PushClip {
+                    bounds,
+                    radii: [0.; 4],
+                });
+                self.items.push(item.clone());
+                self.items.push(PaintItem::PopClip);
+            }
+        } else if let Some(item) = border_img {
+            self.items.push(item);
         }
         if let Some(mc) = node.props.multicol()
             && mc.rule_width > 0.
             && mc.rule_style != crate::display_list::BorderLine::None
             && mc.rule_color[3] > 0.
         {
-            self.paint_column_rules(index, rect, mc);
+            self.paint_column_rules(index, self.placed.paint_rect[index], mc);
         }
-        false
     }
 
     /// Draws CSS Multi-column `column-rule` vertical separators centered inside each column gap.
@@ -1047,18 +1067,17 @@ impl Painter<'_> {
         let Some(marker) = self.tree.markers.get(&index) else {
             return;
         };
-        let [top, right, _, left] = self.laid.border[index];
-        let [pad_top, pad_right, _, pad_left] = self.laid.padding[index];
+        let [top, right, _, left] = self.laid.around_lines(index);
         let first_line = self.tree.inline[index]
             .as_ref()
             .and_then(|layout| layout.lines.first());
-        let from = rect.x + left + pad_left + first_line.map_or(0., |l| l.rect.x);
-        let to = first_line.map_or(rect.x + rect.width - right - pad_right, |l| {
-            rect.x + left + pad_left + l.rect.x + l.rect.width
+        let from = rect.x + left + first_line.map_or(0., |l| l.rect.x);
+        let to = first_line.map_or(rect.x + rect.width - right, |l| {
+            rect.x + left + l.rect.x + l.rect.width
         });
         let baseline = self
             .first_baseline(index)
-            .unwrap_or(rect.y + top + pad_top + marker.baseline);
+            .unwrap_or(rect.y + top + marker.baseline);
         if let Some(bullet) = marker.bullet {
             let x = bullet.outside_at(from, to);
             self.items
@@ -1089,9 +1108,8 @@ impl Painter<'_> {
             .and_then(|layout| layout.lines.first())
         {
             let paint = self.placed.paint_rect[index];
-            let [top, ..] = self.laid.border[index];
-            let [pad_top, ..] = self.laid.padding[index];
-            return Some(paint.y + top + pad_top + line.baseline);
+            let [top, ..] = self.laid.around_lines(index);
+            return Some(paint.y + top + line.baseline);
         }
         tree.children(index).iter().find_map(|&child| {
             let child = child as usize;

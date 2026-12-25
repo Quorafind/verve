@@ -33,15 +33,16 @@ pub fn parse_angle_rad(text: &str) -> Option<f32> {
     if let Some(v) = lower.strip_suffix("deg") {
         return v.trim().parse::<f32>().ok().map(f32::to_radians);
     }
-    if let Some(v) = lower.strip_suffix("rad") {
-        return v.trim().parse::<f32>().ok();
-    }
+    // `grad` before the `rad` it ends in.
     if let Some(v) = lower.strip_suffix("grad") {
         return v
             .trim()
             .parse::<f32>()
             .ok()
             .map(|g| g * std::f32::consts::PI / 200.);
+    }
+    if let Some(v) = lower.strip_suffix("rad") {
+        return v.trim().parse::<f32>().ok();
     }
     if let Some(v) = lower.strip_suffix("turn") {
         return v

@@ -400,7 +400,7 @@ pub(super) fn chunk_trim_adjustment(
             tok.ch,
             class,
             measurer,
-            ifc.vertical,
+            ifc.mode.is_vertical(),
         ) {
             trimmed[idx] = true;
             *acc += halt.advance_delta;
@@ -409,8 +409,13 @@ pub(super) fn chunk_trim_adjustment(
 
     for tok in &tokens {
         if let Some(text) = item_text(ifc, tok.item_idx)
-            && let Some(halt) =
-                feature_halt(text, tok.byte as usize, tok.ch, measurer, ifc.vertical)
+            && let Some(halt) = feature_halt(
+                text,
+                tok.byte as usize,
+                tok.ch,
+                measurer,
+                ifc.mode.is_vertical(),
+            )
         {
             always_delta += halt.advance_delta;
         }
@@ -488,7 +493,7 @@ pub(super) fn chunk_trim_adjustment(
             last.ch,
             PunctClass::Close,
             measurer,
-            ifc.vertical,
+            ifc.mode.is_vertical(),
         )
     {
         if chunk.forced && last.mode == TextSpacingTrim::TrimBoth {
@@ -527,7 +532,14 @@ fn trailing_close_delta(ifc: &Ifc, measurer: &dyn TextMeasurer, placed: &[Placed
                 if classify(ch) != Some(PunctClass::Close) {
                     return None;
                 }
-                let halt = resolve_trim(text, byte, ch, PunctClass::Close, measurer, ifc.vertical)?;
+                let halt = resolve_trim(
+                    text,
+                    byte,
+                    ch,
+                    PunctClass::Close,
+                    measurer,
+                    ifc.mode.is_vertical(),
+                )?;
                 return Some(halt.advance_delta);
             }
             Piece::Open(_) | Piece::Close(_) if p.width == 0. => {}
@@ -612,8 +624,13 @@ pub(super) fn compute_line_trims(
         let tok = tokens[i];
         if tok.mode == TextSpacingTrim::Halt {
             if let Some(text) = item_text(ifc, tok.item_idx)
-                && let Some(halt) =
-                    feature_halt(text, tok.byte as usize, tok.ch, measurer, ifc.vertical)
+                && let Some(halt) = feature_halt(
+                    text,
+                    tok.byte as usize,
+                    tok.ch,
+                    measurer,
+                    ifc.mode.is_vertical(),
+                )
             {
                 trim(tok, halt, acc, &mut trims);
             }
@@ -648,8 +665,14 @@ pub(super) fn compute_line_trims(
 
         if should_trim
             && let Some(text) = item_text(ifc, tok.item_idx)
-            && let Some(halt) =
-                resolve_trim(text, tok.byte as usize, tok.ch, cls, measurer, ifc.vertical)
+            && let Some(halt) = resolve_trim(
+                text,
+                tok.byte as usize,
+                tok.ch,
+                cls,
+                measurer,
+                ifc.mode.is_vertical(),
+            )
         {
             trim(tok, halt, acc, &mut trims);
         }

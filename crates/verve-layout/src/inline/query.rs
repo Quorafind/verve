@@ -9,7 +9,8 @@ use std::sync::{Arc, OnceLock};
 
 use verve_dom::{NodeId, Rect, Snapshot, utf8_offset_to_utf16, utf16_offset_to_utf8};
 
-use super::{Fragment, InlineLayout, LineBox, TextFragment};
+use super::axes::{self, LineAxes};
+use super::{Fragment, InlineLayout, LineBox, TextFragment, vertical};
 use crate::measure::TextMeasurer;
 
 /// The lines of one inline formatting context, placed on the screen.
@@ -22,12 +23,8 @@ pub(crate) struct Placement {
     pub layout: Arc<InlineLayout>,
     /// The block's border box, which a point has to be in to be asked about its text.
     pub bounds: Rect,
-    /// Whether this block formats lines in a vertical writing mode (`vertical-lr` / `vertical-rl`).
-    pub vertical: bool,
-    /// When `vertical` is true, whether lines stack right-to-left (`vertical-rl` / `sideways-rl`).
-    pub vertical_rl: bool,
-    /// Physical content-box width used to mirror `vertical-rl` line positions.
-    pub content_width: f32,
+    /// How the lines run in the content box.
+    pub axes: LineAxes,
 }
 
 /// What the questions are asked of.
@@ -41,20 +38,26 @@ pub(crate) struct View<'a> {
 
 impl Placement {
     fn shifted(&self, rect: Rect) -> Rect {
-        if !self.vertical {
-            return Rect::new(
-                rect.x + self.origin[0],
-                rect.y + self.origin[1],
-                rect.width,
-                rect.height,
-            );
-        }
-        let phys_x = if self.vertical_rl {
-            self.origin[0] + (self.content_width - rect.y - rect.height)
+        let rect = self.axes.on_page(rect);
+        Rect::new(
+            rect.x + self.origin[0],
+            rect.y + self.origin[1],
+            rect.width,
+            rect.height,
+        )
+    }
+
+    /// The letters of `fragment` from `x0` to `x1` along its line, as high as their font.
+    fn letters(&self, view: &View, fragment: &TextFragment, (x0, x1): (f32, f32)) -> Rect {
+        let metrics = view.measurer.metrics(fragment.font, fragment.size);
+        let (above, below) = vertical::letters(&metrics, self.axes.mode);
+        let over = if axes::is_flipped(self.axes.mode) {
+            below
         } else {
-            self.origin[0] + rect.y
+            above
         };
-        Rect::new(phys_x, self.origin[1] + rect.x, rect.height, rect.width)
+        let rect = Rect::new(x0, fragment.baseline - over, x1 - x0, above + below);
+        self.shifted(rect)
     }
 }
 
@@ -261,13 +264,7 @@ fn caret_in(
     offset: usize,
 ) -> Rect {
     let x = x_at(fragment, utf16_offset_to_utf8(source, offset));
-    let metrics = view.measurer.metrics(fragment.font, fragment.size);
-    block.shifted(Rect::new(
-        fragment.x + x,
-        fragment.baseline - metrics.ascent,
-        0.,
-        metrics.ascent + metrics.descent,
-    ))
+    block.letters(view, fragment, (fragment.x + x, fragment.x + x))
 }
 
 /// The part of a text fragment between `from` and `to` (a rank and a UTF-16 offset each), as a
@@ -280,14 +277,7 @@ fn covered(
     span: ((usize, usize), (usize, usize)),
 ) -> Option<Rect> {
     let (x0, x1) = covered_x(view, fragment, rank, span)?;
-    let metrics = view.measurer.metrics(fragment.font, fragment.size);
-    let rect = Rect::new(
-        x0,
-        fragment.baseline - metrics.ascent,
-        (x1 - x0).max(0.),
-        metrics.ascent + metrics.descent,
-    );
-    Some(block.shifted(rect))
+    Some(block.letters(view, fragment, (x0, x1.max(x0))))
 }
 
 /// Where the part of a text fragment between `from` and `to` starts and ends, from the left of

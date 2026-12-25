@@ -21,6 +21,7 @@ use declared::{
 };
 pub(crate) use events::{Event, EventKind, Outcome};
 pub(crate) use keyframes::Keyframes;
+use keyframes::join_position_axes;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 
 use super::cascade::{Computed, Style, starting_style_of};
@@ -875,7 +876,8 @@ impl AnimationStore {
         let mut out = HashMap::new();
         for node in nodes {
             let Some(base) = base(node) else { continue };
-            if let Some(animated) = self.animated(node, now) {
+            if let Some(mut animated) = self.animated(node, now) {
+                join_position_axes(&base, &mut animated);
                 let mut style = (*base).clone();
                 style.extend(animated);
                 out.insert(node, Arc::new(style));
@@ -902,7 +904,8 @@ impl AnimationStore {
             let Some(base) = base(node, part) else {
                 continue;
             };
-            if let Some(animated) = self.animated_pseudo(node, part, now) {
+            if let Some(mut animated) = self.animated_pseudo(node, part, now) {
+                join_position_axes(&base, &mut animated);
                 let mut style = (*base).clone();
                 style.extend(animated);
                 out.insert((node, part), Arc::new(style));

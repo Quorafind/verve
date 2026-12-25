@@ -140,6 +140,10 @@ impl Surroundings {
         }
     }
 
+    pub(super) fn prefers_dark(&self) -> bool {
+        self.env.dark
+    }
+
     pub(super) fn root_font(&self) -> f32 {
         font_size_of(Some(&self.root))
     }
@@ -186,7 +190,7 @@ pub(super) fn mentions_cascade_unit(text: &str) -> bool {
 }
 
 /// Whether `property` is a color's: what `getComputedStyle` answers as `rgb()`.
-fn is_color_property(property: &str) -> bool {
+pub(super) fn is_color_property(property: &str) -> bool {
     !property.starts_with("--")
         && (property == "color"
             || property.ends_with("-color")
@@ -194,10 +198,15 @@ fn is_color_property(property: &str) -> bool {
 }
 
 /// Whether `light-dark()` resolves to its dark branch on an element with `style`.
-fn is_dark_scheme(style: &Style, env_dark: bool) -> bool {
-    let Some(cs) = style.get("color-scheme") else {
-        return false;
-    };
+pub(super) fn is_dark_scheme(style: &Style, env_dark: bool) -> bool {
+    style
+        .get("color-scheme")
+        .is_some_and(|scheme| takes_dark(scheme, env_dark))
+}
+
+/// Whether the `color-scheme` value `scheme` comes to the dark one, where the user prefers it
+/// when `env_dark`.
+pub(crate) fn takes_dark(cs: &str, env_dark: bool) -> bool {
     let mut has_light = false;
     let mut has_dark = false;
     for word in cs.split_whitespace() {
@@ -509,6 +518,32 @@ pub(super) fn compute_font_weight(style: &mut Style, inherited: &Style) {
     style.insert("font-weight".into(), super::syntax::decimal(weight));
 }
 
+/// `text-align` computed to a side where it says to do as the parent does (CSS Text 3 §6.1), and
+/// what a header cell has by the user agent's sheet: the centre unless its parent has an alignment
+/// (HTML §15.3.9).
+pub(super) fn compute_text_align(style: &mut Style, inherited: &Style) {
+    if style.shares_inherited_with(inherited) {
+        return;
+    }
+    let is_header = match style.get("text-align").map(|text| text.trim()) {
+        Some("-internal-center") => true,
+        Some("match-parent" | "-webkit-match-parent") => false,
+        _ => return,
+    };
+    let parent = inherited
+        .get("text-align")
+        .map_or("start", |text| text.trim());
+    let is_rtl = (inherited.get("direction")).is_some_and(|direction| direction.trim() == "rtl");
+    let side = match (parent, is_header) {
+        ("start", true) => "center",
+        ("start", false) => ["left", "right"][usize::from(is_rtl)],
+        ("end", false) => ["right", "left"][usize::from(is_rtl)],
+        _ => parent,
+    };
+    let side = side.to_owned();
+    style.insert("text-align".into(), side);
+}
+
 /// Resolves the element's `line-height` to pixels for `lh` / `rlh` unit evaluation.
 /// If `line-height` itself references `lh` / `rlh` / `cq*`, it resolves against the parent's
 /// line height / query container and writes back the computed pixel value.
@@ -766,6 +801,17 @@ impl Folder<'_> {
                 "infinity" => "33554400".to_owned(),
                 "-infinity" => "-33554400".to_owned(),
                 _ => folded,
+            })
+            .map(|text| match text.strip_prefix('-') {
+                Some(positive)
+                    if !property.starts_with("--") && super::grammar::is_non_negative(property) =>
+                {
+                    let unit = positive.trim_start_matches(|c: char| {
+                        c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-')
+                    });
+                    format!("0{unit}")
+                }
+                _ => text,
             });
         }
         if property.starts_with("--") {

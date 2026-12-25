@@ -8,10 +8,11 @@ use super::transform::parse_angle_rad;
 
 mod complex;
 mod composite;
+mod endpoints;
 mod grid;
 mod matrix3d;
 pub(crate) use complex::{
-    canonical_hyphenate_limit_chars, canonical_shadow, font_stretch_computed,
+    canonical_hyphenate_limit_chars, computed_shadows, font_stretch_computed,
     parse_transform_origin_triple,
 };
 pub(crate) use composite::{Composite, composite_property_ex};
@@ -28,27 +29,15 @@ const LERPS: &[Lerp] = &[
     angle_measure,
     mixed_px_percent,
     tint,
-    visibility,
     structure,
 ];
 
 /// The value part of the way from `from` to `to`. Values of a kind that moves — numbers,
-/// lengths and other measures, colors, `visibility`, lists and functions of those that line up
-/// (a `transform`, a `box-shadow`) — are interpolated; anything else switches at the half.
-/// Colors mix in sRGB, as Chromium mixes the ones written in a legacy notation.
-pub(crate) fn interpolate(from: &str, to: &str, t: f32) -> String {
-    let (from, to) = (from.trim(), to.trim());
-    // Colours go on past either end, and come out computed, at the ends too.
-    if let Some(color) = super::color_value::interpolate(from, to, t) {
-        return color;
-    }
-    if t == 0. {
-        return from.to_owned();
-    }
-    if t == 1. {
-        return to.to_owned();
-    }
-    // Past either end (an easing that overshoots) a value that moves goes on moving.
+/// lengths and other measures, colors, lists and functions of those that line up (a `transform`,
+/// a `box-shadow`) — are interpolated, and go on moving past either end (an easing that
+/// overshoots); anything else switches at the half. Colors mix in sRGB, as Chromium mixes the ones
+/// written in a legacy notation.
+fn interpolate(from: &str, to: &str, t: f32) -> String {
     LERPS
         .iter()
         .find_map(|lerp| lerp(from, to, t))
@@ -69,27 +58,45 @@ pub(crate) fn interpolate_property_ex(
     t: f32,
     allow_keywords: bool,
 ) -> String {
+    let switched = || if t < 0.5 { from } else { to }.trim().to_owned();
     if property == "aspect-ratio" {
-        return aspect_ratio(from, to, t);
+        return aspect_ratio(from, to, t).unwrap_or_else(switched);
     }
-    let (from_t, to_t) = (from.trim(), to.trim());
+    let (from, to) = (
+        endpoints::computed(property, from),
+        endpoints::computed(property, to),
+    );
+    let (from_t, to_t) = (from.as_ref(), to.as_ref());
     if let Some(cs) = super::calc_size::interpolate(property, from_t, to_t, t, allow_keywords) {
         return cs;
     }
     if let Some(special) = complex::interpolate_special(property, from_t, to_t, t) {
         return clamp_property_value(property, special, t);
     }
-    if t == 0. && super::color_value::interpolate(from_t, to_t, t).is_none() {
-        return from_t.to_owned();
+    if endpoints::never_moves(property, from_t, to_t) {
+        return switched();
     }
-    if t == 1. && super::color_value::interpolate(from_t, to_t, t).is_none() {
-        return to_t.to_owned();
+    if (t == 0. || t == 1.)
+        && !endpoints::is_alike_at_the_ends(property)
+        && super::color_value::interpolate(from_t, to_t, t).is_none()
+    {
+        return if t == 0. { from_t } else { to_t }.to_owned();
     }
-    let value = interpolate(from_t, to_t, t);
+    let value = match endpoints::alike(property, from_t, to_t, t) {
+        Some((from, to)) => interpolate(&from, &to, t),
+        None => interpolate(from_t, to_t, t),
+    };
     clamp_property_value(property, value, t)
 }
 
 fn clamp_property_value(property: &str, value: String, t: f32) -> String {
+    // The corners of an `inset()` are never cut the other way.
+    if let Some((sides, radii)) = value.split_once(" round ")
+        && radii.contains('-')
+    {
+        let radii = radii.trim_end_matches(')');
+        return format!("{sides} round {})", held(radii, (0., f32::INFINITY)));
+    }
     if INTEGER_PROPERTIES.contains(&property)
         && let Ok(n) = value.parse::<f32>()
     {
@@ -107,7 +114,12 @@ fn clamp_property_value(property: &str, value: String, t: f32) -> String {
         _ if NON_NEGATIVE_PROPERTIES.contains(&property) => (0., f32::INFINITY),
         _ => return value,
     };
-    let held: Vec<String> = css_words(&value)
+    held(&value, range)
+}
+
+/// `value` with each number and measure in it no less and no more than `range` says.
+fn held(value: &str, range: (f32, f32)) -> String {
+    let words: Vec<String> = css_words(value)
         .into_iter()
         .map(|word| match measured(word) {
             Some((n, unit)) if n < range.0 || n > range.1 => {
@@ -116,12 +128,12 @@ fn clamp_property_value(property: &str, value: String, t: f32) -> String {
             _ => word.to_owned(),
         })
         .collect();
-    held.join(" ")
+    words.join(" ")
 }
 
 /// `aspect-ratio`: the ratio moves as its logarithm does and is written `N / 1`. With `auto`
-/// on one side only, or a ratio of nothing or of infinity, it does not move.
-fn aspect_ratio(from: &str, to: &str, t: f32) -> String {
+/// on one side only, or a ratio of nothing or of infinity, it does not move: `None`.
+fn aspect_ratio(from: &str, to: &str, t: f32) -> Option<String> {
     fn read(value: &str) -> Option<(bool, f32)> {
         let spaced = value.replace('/', " / ");
         let mut auto = false;
@@ -144,13 +156,13 @@ fn aspect_ratio(from: &str, to: &str, t: f32) -> String {
         (Some((auto, a)), Some((other, b))) if auto == other => {
             let ratio = (a.ln() + (b.ln() - a.ln()) * t).exp();
             let ratio = decimal((ratio * 1e5).round() / 1e5);
-            if auto {
+            Some(if auto {
                 format!("auto {ratio} / 1")
             } else {
                 format!("{ratio} / 1")
-            }
+            })
         }
-        _ => if t < 0.5 { from } else { to }.to_owned(),
+        _ => None,
     }
 }
 
@@ -229,7 +241,7 @@ const NON_NEGATIVE_PROPERTIES: &[&str] = &[
 ];
 
 /// Whether a value can move between `from` and `to`, rather than switch.
-pub(crate) fn can_interpolate(from: &str, to: &str) -> bool {
+fn can_interpolate(from: &str, to: &str) -> bool {
     from != to
         && LERPS
             .iter()
@@ -293,11 +305,24 @@ pub(crate) fn can_interpolate_property_ex(
     if is_not_animatable(property) {
         return false;
     }
-    let (from_t, to_t) = (from.trim(), to.trim());
-    from_t != to_t
-        && (super::calc_size::can_interpolate(property, from_t, to_t, allow_keywords)
-            || can_interpolate(from_t, to_t)
-            || complex::can_interpolate_special(property, from_t, to_t))
+    if property == "aspect-ratio" {
+        return from.trim() != to.trim() && aspect_ratio(from, to, 0.5).is_some();
+    }
+    let (from, to) = (
+        endpoints::computed(property, from),
+        endpoints::computed(property, to),
+    );
+    let (from, to) = (from.as_ref(), to.as_ref());
+    if from == to {
+        return false;
+    }
+    super::calc_size::can_interpolate(property, from, to, allow_keywords)
+        || complex::can_interpolate_special(property, from, to)
+        || (!endpoints::never_moves(property, from, to)
+            && match endpoints::alike(property, from, to, 0.5) {
+                Some((from, to)) => can_interpolate(&from, &to),
+                None => can_interpolate(from, to),
+            })
 }
 
 fn number(from: &str, to: &str, t: f32) -> Option<String> {
@@ -325,19 +350,25 @@ pub(super) fn angle_measure(from: &str, to: &str, t: f32) -> Option<String> {
 /// Linearly interpolates between mixed `px`, `%`, and linear `calc(...)` combinations
 /// (CSS Values 4 §10), producing a `px`, `%`, or `calc(...)` expression.
 pub(super) fn mixed_px_percent(from: &str, to: &str, t: f32) -> Option<String> {
-    let (a_px, a_pct) = linear_px_pct(from)?;
-    let (b_px, b_pct) = linear_px_pct(to)?;
-    let px = a_px + (b_px - a_px) * t;
-    let pct = a_pct + (b_pct - a_pct) * t;
+    let (a_px, a_pct, a_has_pct) = linear_px_pct_info(from)?;
+    let (b_px, b_pct, b_has_pct) = linear_px_pct_info(to)?;
+    Some(length_percentage(
+        a_px + (b_px - a_px) * t,
+        a_pct + (b_pct - a_pct) * t,
+        a_has_pct || b_has_pct,
+    ))
+}
+
+/// A length and a percentage as one value. A percentage of nothing is still said beside a length
+/// when there was one to begin with (`calc(0% + 5px)`): what it is of may not be known.
+pub(super) fn length_percentage(px: f32, pct: f32, has_pct: bool) -> String {
     let has_px = px.abs() > 1e-4;
-    let has_pct = pct.abs() > 1e-4;
-    Some(match (has_pct, has_px) {
-        (false, false) => "0px".to_owned(),
-        (false, true) => format!("{}px", decimal(px)),
+    match (has_pct, has_px) {
+        (false, _) => format!("{}px", decimal(px)),
         (true, false) => format!("{}%", decimal(pct)),
         (true, true) if px >= 0. => format!("calc({}% + {}px)", decimal(pct), decimal(px)),
         (true, true) => format!("calc({}% - {}px)", decimal(pct), decimal(-px)),
-    })
+    }
 }
 
 pub(super) fn linear_px_pct(text: &str) -> Option<(f32, f32)> {
@@ -607,9 +638,18 @@ mod tests {
 
     #[test]
     fn visibility_is_visible_while_either_end_is() {
-        assert_eq!(interpolate("visible", "hidden", 0.1), "visible");
-        assert_eq!(interpolate("hidden", "visible", 0.9), "visible");
-        assert!(can_interpolate("visible", "hidden") && !can_interpolate("hidden", "collapse"));
+        let at = |property, from, to, t| interpolate_property(property, from, to, t);
+        assert_eq!(at("visibility", "visible", "hidden", 0.9), "visible");
+        assert_eq!(at("visibility", "hidden", "visible", 0.1), "visible");
+        assert!(can_interpolate_property("visibility", "visible", "hidden"));
+        assert!(!can_interpolate_property(
+            "visibility",
+            "hidden",
+            "collapse"
+        ));
+        // The same words of another property say nothing about what is seen.
+        assert_eq!(at("overflow", "visible", "hidden", 0.9), "hidden");
+        assert!(!can_interpolate_property("overflow", "visible", "hidden"));
     }
 
     #[test]
@@ -651,6 +691,52 @@ mod tests {
             interpolate_property("aspect-ratio", "auto", "2 / 1", 0.6),
             "2 / 1"
         );
+    }
+
+    #[test]
+    fn layers_shapes_and_filters_move_as_they_compute() {
+        let half = |property, from, to| interpolate_property(property, from, to, 0.5);
+        for (property, from, to, want) in [
+            ("background-position", "left top", "right bottom", "50% 50%"),
+            (
+                "background-position",
+                "0% 0%",
+                "20px 20px",
+                "calc(0% + 10px) calc(0% + 10px)",
+            ),
+            (
+                "background-size",
+                "10px 10px",
+                "20px 20px, 0px 0px",
+                "15px 15px, 5px 5px",
+            ),
+            ("filter", "blur()", "blur(10px)", "blur(5px)"),
+            (
+                "clip-path",
+                "inset(0px)",
+                "xywh(10px 10px 50% 50%)",
+                "inset(5px calc(25% - 5px) calc(25% - 5px) 5px)",
+            ),
+        ] {
+            assert_eq!(half(property, from, to), want, "{property}: {from} to {to}");
+        }
+        // A filter's amount stays one it can be, past the ends too.
+        assert_eq!(
+            interpolate_property("filter", "none", "blur(10px)", -1.),
+            "blur(0px)"
+        );
+        assert_eq!(
+            interpolate_property("filter", "none", "sepia(1)", 2.),
+            "sepia(1)"
+        );
+        // `none` is a shape like no other: it switches.
+        assert!(!can_interpolate_property(
+            "clip-path",
+            "none",
+            "inset(20px)"
+        ));
+        assert!(!can_interpolate_property("aspect-ratio", "1 / 0", "1 / 1"));
+        assert!(can_interpolate_property("aspect-ratio", "0.5", "2 / 1"));
     }
 
     #[test]

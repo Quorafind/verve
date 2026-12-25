@@ -4,6 +4,7 @@ use super::cascade::Style;
 use super::color_value;
 use super::grammar;
 use super::sheet::RegisteredProperty;
+use super::syntax::stands_at;
 use super::values::is_inherited;
 use super::variables::substitute;
 use crate::dom::Node;
@@ -358,17 +359,12 @@ fn contains_url_fn(text: &str) -> bool {
             continue;
         }
         let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-');
-        if prev_ok {
-            let rest = &text[i..];
-            if rest.len() >= 4
-                && (rest[..4].eq_ignore_ascii_case("url(")
-                    || rest[..4].eq_ignore_ascii_case("src("))
-                || (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("image("))
-                || (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("image-set("))
-                || (rest.len() >= 18 && rest[..18].eq_ignore_ascii_case("-webkit-image-set("))
-            {
-                return true;
-            }
+        if prev_ok
+            && ["url(", "src(", "image(", "image-set(", "-webkit-image-set("]
+                .iter()
+                .any(|name| stands_at(text, i, name))
+        {
+            return true;
         }
         i += 1;
     }
@@ -415,8 +411,7 @@ fn find_attr_call(text: &str, from: usize) -> Option<usize> {
             i += 1;
             continue;
         }
-        if i + 5 <= bytes.len()
-            && text[i..i + 5].eq_ignore_ascii_case("attr(")
+        if stands_at(text, i, "attr(")
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-'))
         {
             return Some(i);
@@ -536,7 +531,7 @@ fn parse_attr_header(head: &str) -> Option<(&str, AttrType<'_>)> {
     if rest == "%" {
         return Some((attr_name, AttrType::Unit("%")));
     }
-    if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("type(") {
+    if stands_at(rest, 0, "type(") {
         let (inner, after) = scan_call_inner(rest, 5)?;
         if !rest[after..].trim().is_empty() {
             return None;

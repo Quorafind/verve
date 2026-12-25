@@ -14,16 +14,17 @@ pub(crate) fn scrolls_back(tree: &BoxTree, index: usize) -> [bool; 2] {
             let reversed = taffy::flex_overflow_reversed(
                 style.flex_direction,
                 is_wrap_reverse,
-                style.direction,
+                style
+                    .writing_mode
+                    .flex_layout_direction(style.flex_direction.is_column(), style.direction),
             );
             [reversed.x, reversed.y]
         }
-        taffy::Display::Grid => [
+        _ => [
             style.writing_mode.physical_x_direction(style.direction),
             style.writing_mode.physical_y_direction(style.direction),
         ]
         .map(|direction| direction == taffy::Direction::Rtl),
-        _ => [style.direction == taffy::Direction::Rtl, false],
     }
 }
 

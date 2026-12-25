@@ -10,7 +10,7 @@ use crate::css::hints;
 use crate::css::media::Environment;
 use crate::css::post::{
     Memo, Setting, compute_font_size, compute_font_weight, compute_line_height, compute_math,
-    normalize_colors,
+    compute_text_align, normalize_colors,
 };
 use crate::css::profile::{self, Phase};
 use crate::css::pseudo::PseudoElement;
@@ -24,7 +24,7 @@ use crate::css::sheet::Declaration;
 use crate::css::style_table::StyleTable;
 use crate::css::styler::Styler;
 use crate::css::values::{CssKeyword, absolutize_inherited_lengths, css_keyword};
-use crate::dom::{Dom, Namespace, Node, NodeId};
+use crate::dom::{Dom, Node, NodeId};
 use crate::fxhash::FxHashMap;
 
 /// One pass of the cascade over a tree: what it reads, and what it keeps from one node to the
@@ -100,7 +100,6 @@ struct Shared {
     /// HTML presentational hint declarations, by value.
     hints: Vec<(String, String)>,
     root: bool,
-    hidden: bool,
     revert: bool,
     /// The root font size's bits.
     root_font_size: u32,
@@ -145,8 +144,6 @@ pub(super) enum Parts {
 struct Cascading {
     /// It is the root element, whose `rem` is the initial font size.
     root: bool,
-    /// It has the `hidden` attribute, which is the user agent's `display: none`.
-    hidden: bool,
     /// Some declaration of it says `revert-layer`.
     revert: bool,
 }
@@ -222,7 +219,6 @@ impl<'a> Walk<'a> {
         key.hints
             .extend(hints.iter().map(|d| (d.name.clone(), d.value.clone())));
         key.root = cascading.root;
-        key.hidden = cascading.hidden;
         key.revert = cascading.revert;
         key.root_font_size = self.root_font_size.to_bits();
         key.root_line_height = self.root_line_height.to_bits();
@@ -375,7 +371,7 @@ impl<'a> Walk<'a> {
             None
         };
         let inline = inline_declarations(node);
-        let hints = hints::presentational(self.dom, id, node);
+        let hints = hints::presentational(self.dom, &self.env, id, node);
         let (mut matched, part_pool) = self.match_element_rules(
             id,
             !matches!(wanted, Parts::No),
@@ -387,7 +383,6 @@ impl<'a> Walk<'a> {
             || inline.iter().any(says_revert);
         let cascading = Cascading {
             root,
-            hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,
             revert: has_revert,
         };
         let container = query_container_sizes(self.dom, id, &self.containers);
@@ -624,10 +619,6 @@ impl<'a> Walk<'a> {
             inheritable(inherited)
         };
         self.seed_registered_properties(&mut style);
-        // `hidden` is the user agent's `display: none`, under any author rule.
-        if cascading.hidden {
-            style.insert("display".into(), "none".into());
-        }
         // What a node inherits is resolved already, so only a node that declares a custom
         // property or a `var()` has anything to work out; the rest would copy every inherited
         // custom property (a theme has hundreds) to find them unchanged.
@@ -638,16 +629,10 @@ impl<'a> Walk<'a> {
             self.note_window_conditions(matched);
         }
         let has_attr = node.is_some() && matched.iter().any(|(_, d)| has_attr_call(&d.value));
-        let font = {
+        {
             let _time = profile::time(Phase::Declarations);
-            apply(
-                &mut style,
-                matched,
-                inherited,
-                cascading.revert,
-                cascading.hidden,
-            )
-        };
+            apply(&mut style, matched, inherited, cascading.revert);
+        }
         let attr_taint = node
             .filter(|_| has_attr)
             .and_then(|el| crate::css::attr_fn::resolve_attrs(&mut style, inherited, el));
@@ -690,7 +675,6 @@ impl<'a> Walk<'a> {
                 &mut self.used_color_scheme,
             );
         }
-        font.open(&mut style);
         self.note_viewport_keyframes(&style);
         let (font_size, line_height) =
             self.resolve_lengths(&mut style, inherited, cascading.root, container);
@@ -856,6 +840,7 @@ impl<'a> Walk<'a> {
             &mut self.used_viewport,
         );
         compute_font_weight(style, inherited);
+        compute_text_align(style, inherited);
         (font_size, line_height)
     }
 }

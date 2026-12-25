@@ -1,22 +1,14 @@
 //! Contains GridItem used to represent a single grid item during layout
 use super::GridTrack;
+use crate::compute::common::baseline::{BaselineContext, BaselineGroup};
 use crate::compute::grid::OriginZeroLine;
 use crate::geometry::AbstractAxis;
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, Dimension, LengthPercentageAuto, Overflow};
+use crate::style::{AlignItems, AlignSelf, AvailableSpace, Dimension, LengthPercentageAuto, Overflow, WritingMode};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId, SizingMode};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{BoxSizing, GridItemStyle, LengthPercentage};
 use core::ops::Range;
-
-/// Baseline alignment group polarity along a grid axis.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(in super::super) enum BaselineMode {
-    /// Align to first baseline (grouped by track start, aligned toward start).
-    First,
-    /// Align to last baseline (grouped by track end, aligned toward end).
-    Last,
-}
 
 /// Represents a single grid item
 #[derive(Debug)]
@@ -62,17 +54,15 @@ pub(in super::super) struct GridItem {
     pub align_self: AlignSelf,
     /// The item's justify_self property, or the parent's justify_items property is not set
     pub justify_self: AlignSelf,
-    /// The item's first baseline along the vertical (row) axis, relative to border-box top.
-    pub baseline: Option<f32>,
-    /// The item's last baseline along the vertical (row) axis, relative to border-box top.
-    pub last_baseline: Option<f32>,
-    /// Shim for row (vertical) baseline alignment (extra start offset for first baseline,
-    /// extra end offset for last baseline).
-    pub baseline_shim: f32,
-    /// The item's baseline along the horizontal (column) axis, relative to border-box left.
-    pub col_baseline: Option<f32>,
-    /// Shim for column (horizontal) baseline alignment.
-    pub col_baseline_shim: f32,
+    /// The item's writing mode
+    pub writing_mode: WritingMode,
+    /// The items this one shares a baseline with along each axis, when `justify-self` (`x`) or
+    /// `align-self` (`y`) asks for that
+    pub baseline_groups: Point<Option<BaselineGroup>>,
+    /// How far the baseline is from the margin edge each group stands at
+    pub baseline_ascents: Point<f32>,
+    /// How far the item is moved from that edge for its baseline to be that of its group
+    pub baseline_shims: Point<f32>,
 
     /// The item's definite row-start and row-end (same as `row` field, except in a different coordinate system)
     /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
@@ -100,10 +90,8 @@ pub(in super::super) struct GridItem {
     /// Cache for the max-content size
     pub max_content_contribution_cache: Size<Option<f32>>,
 
-    /// Final y position. Used to compute baseline alignment for the container.
-    pub y_position: f32,
-    /// Final height. Used to compute baseline alignment for the container.
-    pub height: f32,
+    /// Where the first and the last baseline of the item are along the block axis of the container
+    pub block_baselines: [f32; 2],
 }
 
 impl GridItem {
@@ -134,11 +122,10 @@ impl GridItem {
             margin: style.margin(),
             align_self: style.align_self().unwrap_or(parent_align_items),
             justify_self: style.justify_self().unwrap_or(parent_justify_items),
-            baseline: None,
-            last_baseline: None,
-            baseline_shim: 0.0,
-            col_baseline: None,
-            col_baseline_shim: 0.0,
+            writing_mode: style.writing_mode(),
+            baseline_groups: Point { x: None, y: None }, // Properly initialised later
+            baseline_ascents: Point::ZERO,
+            baseline_shims: Point::ZERO,
             row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
             column_indexes: Line { start: 0, end: 0 }, // Properly initialised later
             crosses_flexible_row: false,            // Properly initialised later
@@ -149,26 +136,59 @@ impl GridItem {
             min_content_contribution_cache: Size::NONE,
             max_content_contribution_cache: Size::NONE,
             minimum_contribution_cache: Size::NONE,
-            y_position: 0.0,
-            height: 0.0,
+            block_baselines: [0.0; 2],
         }
     }
 
-    /// Returns the baseline alignment mode for this item along `axis`, if it participates in
-    /// baseline alignment. Items with `auto` margins on `axis` opt out of baseline sharing.
-    pub fn baseline_mode(&self, axis: AbstractAxis) -> Option<BaselineMode> {
-        let (align, has_auto_margin) = match axis {
-            AbstractAxis::Block => (self.align_self, self.margin.top.is_auto() || self.margin.bottom.is_auto()),
-            AbstractAxis::Inline => (self.justify_self, self.margin.left.is_auto() || self.margin.right.is_auto()),
+    /// Finds the group the item shares a baseline with along `axis`. One with an `auto` margin
+    /// there is not aligned by its baseline.
+    pub fn join_baseline_group(&mut self, axis: AbstractAxis, context: &BaselineContext) {
+        let (align, start, end) = match axis {
+            AbstractAxis::Block => (self.align_self, self.margin.top, self.margin.bottom),
+            AbstractAxis::Inline => (self.justify_self, self.margin.left, self.margin.right),
         };
-        if has_auto_margin {
-            return None;
+        let group =
+            if start.is_auto() || end.is_auto() { None } else { context.group(align.keyword(), self.writing_mode) };
+        *self.baseline_group_mut(axis) = group;
+    }
+
+    /// The group the item shares a baseline with along `axis`.
+    pub fn baseline_group(&self, axis: AbstractAxis) -> Option<BaselineGroup> {
+        match axis {
+            AbstractAxis::Block => self.baseline_groups.y,
+            AbstractAxis::Inline => self.baseline_groups.x,
         }
-        match align.keyword() {
-            AlignItemsKeyword::Baseline => Some(BaselineMode::First),
-            AlignItemsKeyword::LastBaseline => Some(BaselineMode::Last),
-            _ => None,
+    }
+
+    /// The same, to be set.
+    pub fn baseline_group_mut(&mut self, axis: AbstractAxis) -> &mut Option<BaselineGroup> {
+        match axis {
+            AbstractAxis::Block => &mut self.baseline_groups.y,
+            AbstractAxis::Inline => &mut self.baseline_groups.x,
         }
+    }
+
+    /// The group the item is in along each axis and how far it is moved for the baseline of that.
+    pub fn shared_baselines(&self) -> Point<Option<(BaselineGroup, f32)>> {
+        Point {
+            x: self.baseline_groups.x.map(|group| (group, self.baseline_shims.x)),
+            y: self.baseline_groups.y.map(|group| (group, self.baseline_shims.y)),
+        }
+    }
+
+    /// Whether the item's size along `axis` is a share of the tracks it is in, and those are as
+    /// large as what is in them. If it has no baseline of its own either, its baseline would be
+    /// what its size is worked out from: it is not aligned by it.
+    /// <https://www.w3.org/TR/css-grid-2/#row-align>
+    pub fn sizes_against_its_tracks(&self, axis: AbstractAxis) -> bool {
+        let crosses = match axis {
+            AbstractAxis::Block => self.crosses_intrinsic_row || self.crosses_flexible_row,
+            AbstractAxis::Inline => self.crosses_intrinsic_column || self.crosses_flexible_column,
+        };
+        crosses
+            && [self.size.get(axis), self.min_size.get(axis), self.max_size.get(axis)]
+                .into_iter()
+                .any(|size| size.into_raw().uses_percentage())
     }
 
     /// This item's placement in the specified axis in OriginZero coordinates
@@ -444,13 +464,12 @@ impl GridItem {
         container_is_vertical: bool,
         tree: &impl LayoutPartialTree,
     ) -> Size<f32> {
-        let (h_basis, v_basis) = if container_is_vertical { (inline_basis, Some(0.0)) } else { (Some(0.0), inline_basis) };
+        let (h_basis, v_basis) =
+            if container_is_vertical { (inline_basis, Some(0.0)) } else { (Some(0.0), inline_basis) };
         Rect {
-            left: self.margin.left.resolve_or_zero(h_basis, |val, basis| tree.calc(val, basis))
-                + self.col_baseline_shim,
+            left: self.margin.left.resolve_or_zero(h_basis, |val, basis| tree.calc(val, basis)) + self.baseline_shims.x,
             right: self.margin.right.resolve_or_zero(h_basis, |val, basis| tree.calc(val, basis)),
-            top: self.margin.top.resolve_or_zero(v_basis, |val, basis| tree.calc(val, basis))
-                + self.baseline_shim,
+            top: self.margin.top.resolve_or_zero(v_basis, |val, basis| tree.calc(val, basis)) + self.baseline_shims.y,
             bottom: self.margin.bottom.resolve_or_zero(v_basis, |val, basis| tree.calc(val, basis)),
         }
         .sum_axes()

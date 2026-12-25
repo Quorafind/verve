@@ -7,20 +7,26 @@ use std::sync::Arc;
 
 use crate::css::calc::{Metrics, length, length_calc_with_metrics, math_text_with_metrics};
 use crate::css::cascade::Style;
+use crate::css::color::color_text_with_current;
 use crate::css::easing::Easing;
 use crate::css::interpolate::{
-    Composite, canonical_shadow, composite_property_ex, interpolate_property,
+    Composite, composite_property_ex, computed_shadows, interpolate_property,
     interpolate_property_ex, is_not_animatable,
 };
+use crate::css::layers;
 use crate::css::logical::{WritingMode, maybe_logical, physical};
 use crate::css::media::Environment;
-use crate::css::post::{Surroundings, font_size_of, has_viewport_unit, mentions_cascade_unit};
+use crate::css::post::{
+    Surroundings, font_size_of, has_viewport_unit, is_color_property, is_dark_scheme,
+    mentions_cascade_unit,
+};
 use crate::css::sheet::{Declaration, declarations};
 use crate::css::shorthand::expansion;
 use crate::css::syntax::{decimal, matching_brace, matching_parenthesis, split_outside};
+use crate::css::transform::parse_angle_rad;
 use crate::css::values::{
-    ROOT_FONT_SIZE, computed_length_value, font_size_px, initial_value, is_inherited,
-    unprefix_property,
+    MEDIUM, ROOT_FONT_SIZE, computed_length_value, font_size_px, initial_value, is_inherited,
+    starts_at_current_color, unset_line_width,
 };
 use crate::css::variables::substitute;
 
@@ -51,6 +57,18 @@ pub(crate) type KeyframeSnapshot = (
 );
 
 impl Keyframes {
+    /// Every declaration of its frames.
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = &Declaration> {
+        self.frames.iter().flat_map(|frame| &frame.declarations)
+    }
+
+    /// The declarations of each of its frames, to be changed.
+    pub(crate) fn declarations_mut(&mut self) -> impl Iterator<Item = &mut [Declaration]> {
+        self.frames
+            .iter_mut()
+            .map(|frame| frame.declarations.as_mut_slice())
+    }
+
     /// Reads the body of `@keyframes`: `0%, 50% { … }` into offsets and declarations.
     pub(crate) fn parse(body: &str) -> Self {
         let mut frames = Vec::new();
@@ -113,7 +131,11 @@ impl Keyframes {
                 || maybe_logical(&d.name)
                 || mentions_cascade_unit(&d.value)
                 || d.name == "font-size"
-                || matches!(d.name.as_str(), "text-shadow" | "box-shadow")
+                || is_color_property(&d.name)
+                || matches!(
+                    d.name.as_str(),
+                    "text-shadow" | "box-shadow" | "filter" | "backdrop-filter"
+                )
         };
         if !self
             .frames
@@ -132,6 +154,7 @@ impl Keyframes {
         let font_size = font_size_of(Some(base));
         let parent_font = font_size_of(parent);
         let current_color = base.get("color").map_or("rgb(0, 0, 0)", String::as_str);
+        let dark = is_dark_scheme(base, surroundings.prefers_dark());
         let rtl = base
             .get("direction")
             .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
@@ -185,12 +208,17 @@ impl Keyframes {
                     }
                     // `initial`, `inherit` and `unset` are the values they stand for on this
                     // element: the initial value, or the parent's.
-                    if let Some(word) = css_wide(&value) {
+                    if css_wide(&value).is_some_and(|word| word != "inherit")
+                        && matches!(name.as_str(), "outline-width" | "column-rule-width")
+                    {
+                        value = MEDIUM.to_owned();
+                    } else if let Some(word) = css_wide(&value) {
                         let inherit = word == "inherit" || (word == "unset" && is_inherited(&name));
                         let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(&name));
                         let resolved = from_parent
                             .map(String::as_str)
-                            .or_else(|| initial_value(&name, None));
+                            .or_else(|| initial_value(&name, None))
+                            .or_else(|| starts_at_current_color(&name).then_some(current_color));
                         if let Some(resolved) = resolved {
                             value = resolved.to_owned();
                         }
@@ -200,16 +228,16 @@ impl Keyframes {
                         {
                             value = format!("{}px", decimal(px));
                         }
-                    } else if matches!(name.as_str(), "text-shadow" | "box-shadow")
-                        && !value.is_empty()
-                    {
-                        let len_resolved =
-                            computed_length_value(&name, &value, font_size, || root_font);
-                        if let Some(canon) =
-                            canonical_shadow(&len_resolved, current_color, name == "box-shadow")
-                        {
-                            value = canon;
+                    } else if name != "color" && is_color_property(&name) {
+                        if let Some(color) = color_text_with_current(&value, current_color, dark) {
+                            value = color;
                         }
+                    } else if let Some(shadows) = computed_shadows(
+                        &name,
+                        &computed_length_value(&name, &value, font_size, || root_font),
+                        current_color,
+                    ) {
+                        value = shadows;
                     }
                     if !value.is_empty() {
                         mapped_decls.push(Declaration {
@@ -267,13 +295,8 @@ impl Keyframes {
         for property in properties {
             let current_color = base.get("color").map_or("rgb(0, 0, 0)", String::as_str);
             let under_resolved = value_of(base, property).map(|raw| {
-                let len =
-                    computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE).into_owned();
-                if matches!(property, "text-shadow" | "box-shadow") {
-                    canonical_shadow(&len, current_color, property == "box-shadow").unwrap_or(len)
-                } else {
-                    len
-                }
+                let len = computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE);
+                computed_shadows(property, &len, current_color).unwrap_or_else(|| len.into_owned())
             });
             let mut stops: Vec<(f32, Cow<'_, str>, &Easing)> = self
                 .frames
@@ -402,6 +425,24 @@ fn fold_keyframe_calcs(value: &str, font_size: f32, root_font: f32) -> String {
     out
 }
 
+/// An axis of `background-position` that moves by itself, put into the position it is an axis of,
+/// which is what the background is drawn at: the other one is the element's own.
+pub(super) fn join_position_axes(base: &Style, moved: &mut Style) {
+    let axis = |name: &str| moved.get(name).cloned();
+    let (x, y) = (axis("background-position-x"), axis("background-position-y"));
+    if x.is_none() && y.is_none() {
+        return;
+    }
+    let whole = moved
+        .get("background-position")
+        .map(String::as_str)
+        .or_else(|| value_of(base, "background-position"))
+        .unwrap_or("0% 0%");
+    let own = layers::axes(whole);
+    let whole = layers::position_of_axes(&x.unwrap_or(own.0), &y.unwrap_or(own.1));
+    moved.insert("background-position".to_owned(), whole);
+}
+
 /// The CSS-wide keyword `value` is, in lower case: `initial`, `inherit` or `unset`.
 fn css_wide(value: &str) -> Option<&'static str> {
     let value = value.trim();
@@ -414,25 +455,21 @@ fn css_wide(value: &str) -> Option<&'static str> {
 /// what the cascade set, and a property no rule mentions still has a value to move from or to.
 pub(super) fn value_of<'a>(style: &'a Style, property: &str) -> Option<&'a str> {
     let raw = style.get(property).map(String::as_str);
-    if matches!(
-        property,
-        "border-top-color"
-            | "border-right-color"
-            | "border-bottom-color"
-            | "border-left-color"
-            | "outline-color"
-            | "text-decoration-color"
-            | "column-rule-color"
-    ) && (raw.is_none() || raw.is_some_and(|v| v.eq_ignore_ascii_case("currentcolor")))
+    if starts_at_current_color(property)
+        && raw.is_none_or(|v| v.eq_ignore_ascii_case("currentcolor"))
     {
         return Some(style.get("color").map_or("rgb(0, 0, 0)", String::as_str));
     }
-    if matches!(
-        property,
-        "outline-width" | "gap" | "row-gap" | "column-gap" | "word-spacing"
-    ) && (raw.is_none() || raw.is_some_and(|v| v.eq_ignore_ascii_case("normal")))
-    {
+    if property == "word-spacing" && raw.is_none_or(|v| v.eq_ignore_ascii_case("normal")) {
         return Some("0px");
+    }
+    if raw.is_none()
+        && let Some(width) = unset_line_width(property, |name| style.get(name).map(String::as_str))
+    {
+        return Some(width);
+    }
+    if property.starts_with("background-position-") && raw.is_none() {
+        return Some("0%");
     }
     raw.or_else(|| initial_value(property, None))
 }
@@ -443,7 +480,7 @@ pub(super) fn value_of<'a>(style: &'a Style, property: &str) -> Option<&'a str> 
 fn animatable(declarations: Vec<Declaration>) -> Vec<Declaration> {
     let mut out = Vec::new();
     for mut declaration in declarations {
-        let canonical = unprefix_property(&declaration.name);
+        let canonical = crate::css::unaliased(&declaration.name);
         if canonical != declaration.name {
             declaration.name = canonical.to_owned();
         }
@@ -522,24 +559,9 @@ pub(super) fn interpolate_registered_custom(syntax: &str, from: &str, to: &str, 
     }
 }
 
-fn parse_angle_deg(text: &str) -> Option<f32> {
-    let s = text.trim();
-    if let Some(v) = s.strip_suffix("deg") {
-        v.trim().parse::<f32>().ok()
-    } else if let Some(v) = s.strip_suffix("rad") {
-        v.trim().parse::<f32>().ok().map(f32::to_degrees)
-    } else if let Some(v) = s.strip_suffix("grad") {
-        v.trim().parse::<f32>().ok().map(|g| g * 0.9)
-    } else if let Some(v) = s.strip_suffix("turn") {
-        v.trim().parse::<f32>().ok().map(|n| n * 360.)
-    } else {
-        None
-    }
-}
-
 fn interpolate_angle(from: &str, to: &str, t: f32) -> Option<String> {
-    let a = parse_angle_deg(from)?;
-    let b = parse_angle_deg(to)?;
+    let a = parse_angle_rad(from)?.to_degrees();
+    let b = parse_angle_rad(to)?.to_degrees();
     let v = a + (b - a) * t;
     let rounded = (v * 1000.).round() / 1000.;
     if (rounded - rounded.round()).abs() < 1e-4 {

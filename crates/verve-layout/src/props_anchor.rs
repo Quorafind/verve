@@ -1,11 +1,12 @@
 //! CSS Multi-column、Anchor Positioning 与内联 SVG 尺寸属性解析辅助。
 
 use taffy::style_helpers::{TaffyAuto, length, percent, zero};
-use taffy::{AlignItems, Dimension, FlexDirection, Size};
+use taffy::{AlignItems, Dimension, Size};
 use verve_dom::css::color_with;
 use verve_dom::{NodeId, Snapshot};
 
 use crate::display_list::{BorderLine, Rgba};
+use crate::layout_tree::Natural;
 use crate::props::{Display, Follow};
 use crate::value::{Dim, Units, call_arguments, length_percent, pixels, split_outside, words};
 
@@ -30,6 +31,12 @@ pub(crate) enum AnchorSide {
     Center,
     Start,
     End,
+    SelfStart,
+    SelfEnd,
+    /// The side the inset is on.
+    Inside,
+    /// The side across from the one the inset is on.
+    Outside,
     Percent(f32),
 }
 
@@ -110,38 +117,14 @@ pub(crate) fn read_multicol<'a>(
     })
 }
 
-pub(crate) fn apply_flow_modes<'a>(
-    text: impl Fn(&str) -> Option<&'a str>,
-    display: Display,
-    multicol: Option<MultiCol>,
-    style: &mut taffy::Style,
-) {
-    if let Some(mc) = multicol {
-        style.display = taffy::Display::Grid;
-        style.grid_auto_flow = taffy::GridAutoFlow::Column;
-        style.gap = Size {
-            width: length(mc.gap),
-            height: zero(),
-        };
-    } else if matches!(
-        display,
-        Display::Block | Display::FlowRoot | Display::InlineBlock | Display::ListItem
-    ) && let Some(wm) = text("writing-mode").map(|s| s.trim().to_ascii_lowercase())
-    {
-        match wm.as_str() {
-            "vertical-rl" | "sideways-rl" => {
-                style.display = taffy::Display::Flex;
-                style.flex_direction = FlexDirection::RowReverse;
-                style.align_items = Some(AlignItems::FLEX_START);
-            }
-            "vertical-lr" | "sideways-lr" => {
-                style.display = taffy::Display::Flex;
-                style.flex_direction = FlexDirection::Row;
-                style.align_items = Some(AlignItems::FLEX_START);
-            }
-            _ => {}
-        }
-    }
+/// The columns of a multi-column container are the tracks of a grid.
+pub(crate) fn lay_out_as_columns(multicol: MultiCol, style: &mut taffy::Style) {
+    style.display = taffy::Display::Grid;
+    style.grid_auto_flow = taffy::GridAutoFlow::Column;
+    style.gap = Size {
+        width: length(multicol.gap),
+        height: zero(),
+    };
 }
 
 pub(crate) fn read_anchor_spec<'a>(
@@ -195,8 +178,12 @@ fn parse_anchor_inset(text: &str, units: &Units) -> Option<AnchorInset> {
                 "left" => Some(AnchorSide::Left),
                 "right" => Some(AnchorSide::Right),
                 "center" => Some(AnchorSide::Center),
-                "start" | "self-start" | "inside" => Some(AnchorSide::Start),
-                "end" | "self-end" | "outside" => Some(AnchorSide::End),
+                "start" => Some(AnchorSide::Start),
+                "end" => Some(AnchorSide::End),
+                "self-start" => Some(AnchorSide::SelfStart),
+                "self-end" => Some(AnchorSide::SelfEnd),
+                "inside" => Some(AnchorSide::Inside),
+                "outside" => Some(AnchorSide::Outside),
                 _ => return None,
             };
         }
@@ -435,6 +422,22 @@ pub(crate) fn intrinsic_svg<'a>(
         style.size.width != Dimension::AUTO,
         style.size.height != Dimension::AUTO,
     );
+    let high = style.size.height.into_raw();
+    if high.tag() == taffy::CompactLength::PERCENT_TAG || high.is_calc() {
+        let ratio = ratio.or(style.aspect_ratio.take());
+        let size = match (nat_w, nat_h, ratio) {
+            (Some(width), Some(height), _) => Some([width, height]),
+            (Some(width), None, Some(ratio)) => Some([width, width / ratio]),
+            (None, Some(height), Some(ratio)) => Some([height * ratio, height]),
+            (None, None, Some(_)) => None,
+            _ => Some([nat_w.unwrap_or(300.), nat_h.unwrap_or(150.)]),
+        };
+        return Follow::Measured(Natural {
+            size,
+            ratio,
+            is_border_box: false,
+        });
+    }
     match (known, ratio, style.aspect_ratio) {
         ((true, true), _, _) => Follow::Nothing,
         ((true, false), Some(r), None) => Follow::Height(r, false),

@@ -37,6 +37,8 @@ pub struct SheetRecord {
 pub enum SheetOwner {
     /// The user agent's defaults.
     UserAgent,
+    /// What it adds to them for a document in quirks mode.
+    Quirks,
     /// One the embedder added, by the name it gave.
     Embedder(String),
     /// One the embedder added as the user's own (`webFrame.insertCSS` with `cssOrigin: 'user'`):
@@ -845,7 +847,10 @@ impl State {
     pub(crate) fn order_sheets(&mut self) {
         let dom = &self.dom;
         let group = |owner: &SheetOwner| match owner {
-            SheetOwner::UserAgent | SheetOwner::Embedder(_) | SheetOwner::User(_) => 0,
+            SheetOwner::UserAgent
+            | SheetOwner::Quirks
+            | SheetOwner::Embedder(_)
+            | SheetOwner::User(_) => 0,
             SheetOwner::Element(_) | SheetOwner::Link(_) | SheetOwner::Import(..) => 1,
             SheetOwner::Adopted(_) => 2,
         };
@@ -942,8 +947,37 @@ impl State {
         self.dom.set_active(now, rules);
     }
 
+    /// Adds the user agent's sheet for quirks mode to its own when the document is in that mode,
+    /// and takes it out when it is not.
+    fn settle_quirks(&mut self) {
+        let wanted = self.dom.is_in_quirks_mode(self.dom.document);
+        let at = self
+            .sheets
+            .iter()
+            .position(|r| r.owner == SheetOwner::Quirks);
+        if wanted == at.is_some() {
+            return;
+        }
+        if let Some(at) = at {
+            self.sheets.remove(at);
+        } else if let Some(own) =
+            (self.sheets.iter()).position(|r| r.owner == SheetOwner::UserAgent)
+        {
+            let record = SheetRecord {
+                owner: SheetOwner::Quirks,
+                sheet: crate::install::quirks_sheet(),
+                tree: self.dom.document,
+            };
+            self.sheets.insert(own + 1, record);
+        } else {
+            return;
+        }
+        self.sheets_changed();
+    }
+
     /// The cascade of every sheet now, for the environment now.
     pub fn styler(&mut self) -> Rc<Styler> {
+        self.settle_quirks();
         self.read_style_elements();
         if let Some((key, styler)) = &self.styler
             && *key == self.sheets_key
@@ -955,7 +989,7 @@ impl State {
             .iter()
             .map(|r| {
                 let origin = match r.owner {
-                    SheetOwner::UserAgent => Origin::UserAgent,
+                    SheetOwner::UserAgent | SheetOwner::Quirks => Origin::UserAgent,
                     SheetOwner::User(_) => Origin::User,
                     _ => Origin::Author,
                 };

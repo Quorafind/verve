@@ -96,16 +96,39 @@ pub fn own_style(bytes: &[u8]) -> (f32, bool) {
 
 /// `name` ids that say what family a font is in, or name the font after it: the family and the
 /// full and PostScript names, and the typographic and WWS families with their styles.
-const FAMILY_IDS: [u16; 7] = [1, 4, 6, 16, 17, 21, 22];
+const FAMILY_IDS: [u16; 7] = [1, FULL_NAME, POSTSCRIPT_NAME, 16, 17, 21, 22];
+const FULL_NAME: u16 = 4;
+const POSTSCRIPT_NAME: u16 = 6;
 const SUBFAMILY: u16 = 2;
 /// Unicode BMP, the encoding of Windows' strings.
 const UNICODE_BMP: u16 = 1;
 
-/// The font in `bytes` with `family` as its only family name: its `name` table's family, full
-/// and PostScript names become `family`, and the typographic and WWS families go, so a text
-/// system that finds fonts by family finds this one by `family` and nothing else does. Every
-/// other name (copyright, the names of a variable font's instances) stays. `None` for a
-/// collection, bytes that are not an OpenType font, or names too long to write back.
+/// The names GPUI lets a font without an `m` pass by: it measures its own text by that letter, and
+/// leaves out every other font that has none. On macOS it knows such a font by its full name, on
+/// Linux by its PostScript name; on Windows it asks for no letter.
+const FULL_NAME_WITHOUT_M: &str = "Segoe Fluent Icons";
+const POSTSCRIPT_NAME_WITHOUT_M: &str = "SegoeFluentIcons";
+
+/// The full and the PostScript name of a page's font of the family `family`: ones that let GPUI
+/// load it whatever letters it has. An icon font has no letters, and most parts of a font split by
+/// `unicode-range` have no `m`. GPUI tells the fonts of macOS apart by their PostScript names, so
+/// there that name is the font's own.
+fn names_that_load(family: &str) -> (&str, &str) {
+    if cfg!(target_os = "macos") {
+        (FULL_NAME_WITHOUT_M, family)
+    } else if cfg!(target_os = "linux") {
+        (family, POSTSCRIPT_NAME_WITHOUT_M)
+    } else {
+        (family, family)
+    }
+}
+
+/// The font in `bytes` with `family` as its only family name: its `name` table's family becomes
+/// `family`, its full and PostScript names those of [`names_that_load`], and the typographic and
+/// WWS families go, so a text system that finds fonts by family finds this one by `family` and
+/// nothing else does. Every other name (copyright, the names of a variable font's instances)
+/// stays. `None` for a collection, bytes that are not an OpenType font, or names too long to
+/// write back.
 pub fn renamed(bytes: &[u8], family: &str) -> Option<Vec<u8>> {
     let (flavor, tables) = verve_dom::woff::sfnt_tables(bytes)?;
     // (platform, encoding, language, id, the string's bytes)
@@ -132,8 +155,13 @@ pub fn renamed(bytes: &[u8], family: &str) -> Option<Vec<u8>> {
     }
     let utf16 =
         |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
-    for id in [FAMILY, 4, 6] {
-        records.push((WINDOWS, UNICODE_BMP, ENGLISH_US, id, utf16(family)));
+    let (full, postscript) = names_that_load(family);
+    for (id, name) in [
+        (FAMILY, family),
+        (FULL_NAME, full),
+        (POSTSCRIPT_NAME, postscript),
+    ] {
+        records.push((WINDOWS, UNICODE_BMP, ENGLISH_US, id, utf16(name)));
     }
     if !records
         .iter()

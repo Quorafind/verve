@@ -54,6 +54,7 @@ pub mod xhr;
 use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
+    object::builtins::JsPromise,
     property::{Attribute, PropertyDescriptor},
 };
 use boa_heap::Trace;
@@ -221,6 +222,15 @@ pub fn handle(value: &JsValue) -> Option<(Kind, u32)> {
 }
 pub fn handle_of(value: &JsValue, kind: Kind) -> Option<u32> {
     handle(value).filter(|(k, _)| *k == kind).map(|(_, id)| id)
+}
+
+/// Gives `promise` a handler that does nothing, so that its rejection is not reported as one
+/// nobody handled. The promise `catch` returns is of no use to anyone, so it is dropped.
+pub fn mark_handled(promise: &JsPromise, context: &mut Context) {
+    let realm = context.realm().clone();
+    let ignore = NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()))
+        .to_js_function_in(&realm, context.heap_mut());
+    let _ = promise.catch(ignore, context);
 }
 
 /// A `DOMException` of `name` (`NotFoundError`, `HierarchyRequestError`, `SyntaxError`…).

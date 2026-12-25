@@ -2,6 +2,7 @@
 //! at-rule's block, checked as the rule keeps them; `@font-feature-values`' blocks and
 //! family names.
 
+use super::font_face::{font_face_descriptor, palette_descriptor};
 use super::preludes::{quoted_at, split_commas};
 use super::{Raw, Reader};
 use crate::cssom::{Body, Decl};
@@ -59,130 +60,6 @@ pub(super) fn descriptor(known: &'static [&'static str]) -> impl Fn(&str, &str) 
     }
 }
 
-/// An `@font-face` descriptor's value as kept, or `None` when the descriptor does not take
-/// it. `font-weight`, `font-width` and `font-style` take a range (`100 900`) or `auto`; the
-/// rest are kept as written.
-pub(super) fn font_face_descriptor(name: &str, value: &str) -> Option<String> {
-    let value = value.trim();
-    if !FONT_FACE.contains(&name) || value.is_empty() {
-        return None;
-    }
-    let parts = space_separated(value);
-    match name {
-        "font-weight" => range(&parts, |part| {
-            matches!(part.to_ascii_lowercase().as_str(), "normal" | "bold")
-                || number_calc(part)
-                || part
-                    .parse::<f64>()
-                    .is_ok_and(|n| (1.0..=1000.0).contains(&n))
-        }),
-        "font-stretch" | "font-width" => range(&parts, |part| {
-            WIDTH_KEYWORDS.contains(&part.to_ascii_lowercase().as_str())
-                || percent_calc(part)
-                || part
-                    .strip_suffix('%')
-                    .and_then(|n| n.parse::<f64>().ok())
-                    .is_some_and(|n| n >= 0.0)
-        }),
-        "font-style" => font_face_style(&parts),
-        _ => Some(value.to_owned()),
-    }
-}
-
-const WIDTH_KEYWORDS: &[&str] = &[
-    "ultra-condensed",
-    "extra-condensed",
-    "condensed",
-    "semi-condensed",
-    "normal",
-    "semi-expanded",
-    "expanded",
-    "extra-expanded",
-    "ultra-expanded",
-];
-
-/// `auto`, or one or two values `each` takes; two the same are written once.
-fn range(parts: &[String], each: impl Fn(&str) -> bool) -> Option<String> {
-    match parts {
-        [one] if one.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
-        [one] if each(one) => Some(one.clone()),
-        [low, high] if each(low) && each(high) => Some(if low == high {
-            low.clone()
-        } else {
-            format!("{low} {high}")
-        }),
-        _ => None,
-    }
-}
-
-/// `calc()` of plain numbers.
-fn number_calc(part: &str) -> bool {
-    part.to_ascii_lowercase().starts_with("calc(")
-        && part[5..]
-            .chars()
-            .all(|c| c.is_ascii_digit() || " .+-*/()".contains(c))
-}
-
-/// `calc()` of percentages, and numbers only beside them.
-fn percent_calc(part: &str) -> bool {
-    part.to_ascii_lowercase().starts_with("calc(")
-        && part.contains('%')
-        && part[5..]
-            .chars()
-            .all(|c| c.is_ascii_digit() || " .+-*/()%".contains(c))
-}
-
-/// `@font-face`'s `font-style`: `auto`, `normal`, `italic`, or `oblique` with up to two angles
-/// from -90deg to 90deg (none, or nothing but zero, is `normal`).
-fn font_face_style(parts: &[String]) -> Option<String> {
-    let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
-    let words: Vec<&str> = lower.iter().map(String::as_str).collect();
-    match words.as_slice() {
-        [one @ ("auto" | "normal" | "italic" | "oblique")] => Some((*one).to_owned()),
-        ["oblique", angles @ ..] if !angles.is_empty() && angles.len() <= 2 => {
-            let mut degrees = Vec::new();
-            for (angle, written) in angles.iter().zip(&parts[1..]) {
-                if let Some(inner) = angle.strip_prefix("calc(") {
-                    if !(inner.contains("deg") || inner.contains("rad") || inner.contains("turn")) {
-                        return None;
-                    }
-                    degrees.push((None, written.clone()));
-                    continue;
-                }
-                let value = angle_degrees(angle)?;
-                if !(-90.0..=90.0).contains(&value) {
-                    return None;
-                }
-                degrees.push((Some(value), written.clone()));
-            }
-            if degrees.iter().all(|(d, _)| *d == Some(0.0)) {
-                return Some("normal".to_owned());
-            }
-            if degrees.len() == 2 && degrees[0].1 == degrees[1].1 {
-                degrees.pop();
-            }
-            let angles: Vec<String> = degrees.into_iter().map(|(_, text)| text).collect();
-            Some(format!("oblique {}", angles.join(" ")))
-        }
-        _ => None,
-    }
-}
-
-/// An angle (`20deg`, `0.5rad`, `0.25turn`, `100grad`) in degrees.
-fn angle_degrees(text: &str) -> Option<f64> {
-    let (number, unit) = text
-        .find(|c: char| c.is_ascii_alphabetic())
-        .map(|at| text.split_at(at))?;
-    let number: f64 = number.parse().ok()?;
-    Some(match unit {
-        "deg" => number,
-        "rad" => number.to_degrees(),
-        "grad" => number * 0.9,
-        "turn" => number * 360.0,
-        _ => return None,
-    })
-}
-
 /// `text`'s parts between runs of white space outside parentheses.
 pub(super) fn space_separated(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
@@ -219,7 +96,7 @@ pub(crate) fn checker(body: &Body) -> Check {
         Body::Page { .. } => Box::new(page_declaration),
         Body::CounterStyle { .. } => Box::new(descriptor(COUNTER_STYLE)),
         Body::Property { .. } => Box::new(descriptor(PROPERTY)),
-        Body::FontPaletteValues { .. } => Box::new(descriptor(PALETTE)),
+        Body::FontPaletteValues { .. } => Box::new(palette_descriptor),
         _ => Box::new(valid_declaration),
     }
 }
@@ -408,24 +285,6 @@ pub(crate) fn family_names(text: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-const FONT_FACE: &[&str] = &[
-    "font-family",
-    "src",
-    "font-style",
-    "font-weight",
-    "font-stretch",
-    "font-width",
-    "font-display",
-    "unicode-range",
-    "font-feature-settings",
-    "font-variation-settings",
-    "font-named-instance",
-    "font-language-override",
-    "ascent-override",
-    "descent-override",
-    "line-gap-override",
-    "size-adjust",
-];
 pub(super) const COUNTER_STYLE: &[&str] = &[
     "system",
     "symbols",
@@ -439,7 +298,6 @@ pub(super) const COUNTER_STYLE: &[&str] = &[
     "fallback",
 ];
 pub(super) const PROPERTY: &[&str] = &["syntax", "inherits", "initial-value"];
-pub(super) const PALETTE: &[&str] = &["font-family", "base-palette", "override-colors"];
 
 /// `@page`'s declarations: properties, and its own `size`, `page-orientation`, `marks` and
 /// `bleed`.

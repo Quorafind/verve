@@ -18,8 +18,8 @@ use convert::convert;
 pub(crate) use parse::parse;
 use parse::{Read, Token, clamp_unit, math_text, read, tokens};
 pub(crate) use resolve::{computed_text, resolve};
-pub(crate) use write::number_text;
-use write::{legacy_rgb, modern_text, specified_text};
+use write::{legacy_rgb, modern_text};
+pub(crate) use write::{number_text, specified_text};
 
 /// A space a colour can be written in or mixed in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -305,6 +305,14 @@ pub(crate) enum Value {
     Relative(Box<Relative>),
 }
 
+impl Value {
+    /// Whether the colour is of the notations sRGB had to itself, which a gradient mixes in sRGB
+    /// when it says nothing else (CSS Images 4 §3.1).
+    pub(crate) fn is_legacy(&self) -> bool {
+        !matches!(self, Self::Absolute(_, Notation::Modern) | Self::Calc(..))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Mix {
     /// `None` when not written: OKLab.
@@ -353,7 +361,7 @@ const COLOR_PROPERTIES: &[(&str, &[&str])] = &[
     ("border-block-end-color", &[]),
     ("border-inline-start-color", &[]),
     ("border-inline-end-color", &[]),
-    ("outline-color", &["auto", "invert"]),
+    ("outline-color", &["auto"]),
     ("text-decoration-color", &[]),
     ("text-emphasis-color", &[]),
     ("column-rule-color", &[]),
@@ -460,6 +468,11 @@ const DEFERRED_FUNCTIONS: &[&str] = &[
     "if(",
     "inherit(",
 ];
+
+/// Whether `text` is a colour: a name, a hash, a function, `currentcolor` or a system colour.
+pub(crate) fn is_color(text: &str) -> bool {
+    parse(text).is_some()
+}
 
 /// What a colour property's value is as a declaration keeps it: `None` for a property that is
 /// not one colour (nothing to say), `Some(None)` for a value that is no colour (the declaration

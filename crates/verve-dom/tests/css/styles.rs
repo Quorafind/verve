@@ -777,3 +777,79 @@ fn a_declaration_block_lists_its_longhands() {
         );
     });
 }
+
+#[test]
+fn font_inherit_on_form_controls_inherits_parent_longhands() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.head.innerHTML = `<style>
+              #host {
+                font-size: 24px;
+                font-weight: 700;
+                font-style: italic;
+                font-family: Georgia;
+              }
+              button, input { font: inherit; }
+            </style>`;
+            document.body.innerHTML = '<div id="host"><button id="b">Go</button><input id="i"></div>';
+            "#,
+        );
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                r#"(() => {
+                  const b = getComputedStyle(document.getElementById('b'));
+                  const i = getComputedStyle(document.getElementById('i'));
+                  return [b.fontSize, b.fontWeight, b.fontStyle, b.fontFamily,
+                          i.fontSize, i.fontWeight, i.fontStyle, i.fontFamily].join('|');
+                })()"#
+            ),
+            "24px|700|italic|Georgia|24px|700|italic|Georgia"
+        );
+    });
+}
+
+#[test]
+fn quirks_mode_reports_backcompat_and_applies_quirks_stylesheet() {
+    on_page(|| {
+        let mut quirky = Page::new(Options::default());
+        quirky.document.load_html(
+            &mut quirky.runtime,
+            "https://example.test/quirky.html",
+            r#"<style>body { font-size: 24px; font-weight: 700; }</style>
+               <table id="t"><tr><td>x</td></tr></table>
+               <input id="i"><form id="f"></form>"#,
+        );
+        quirky.document.update();
+        assert_eq!(
+            quirky.eval(
+                r#"(() => {
+                  const t = getComputedStyle(document.getElementById('t'));
+                  const i = getComputedStyle(document.getElementById('i'));
+                  return [document.compatMode, t.fontSize, t.fontWeight, i.boxSizing].join('|');
+                })()"#
+            ),
+            "BackCompat|16px|400|border-box"
+        );
+
+        let mut standard = Page::new(Options::default());
+        standard.document.load_html(
+            &mut standard.runtime,
+            "https://example.test/standard.html",
+            r#"<!doctype html><style>body { font-size: 24px; font-weight: 700; }</style>
+               <table id="t"><tr><td>x</td></tr></table>"#,
+        );
+        standard.document.update();
+        assert_eq!(
+            standard.eval(
+                r#"(() => {
+                  const t = getComputedStyle(document.getElementById('t'));
+                  return [document.compatMode, t.fontSize, t.fontWeight].join('|');
+                })()"#
+            ),
+            "CSS1Compat|24px|700"
+        );
+    });
+}

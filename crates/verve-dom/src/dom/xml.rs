@@ -191,5 +191,6 @@ impl Dom {
         self.xml_names.remove(&id);
         self.xml_documents.remove(&id);
         self.ns_attrs.remove(&id);
+        self.quirky.remove(&id);
     }
 }

@@ -13,12 +13,12 @@
 //! a stand-in with the same insets stays under the flat parent to find where the box would have
 //! stood, for the insets the style leaves `auto` on both sides.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use taffy::Size;
 use taffy::style_helpers::{auto, length};
-use taffy::{LengthPercentage, Size};
 use verve_dom::css::initial_value;
 use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, Snapshot};
@@ -30,8 +30,12 @@ use crate::inline::{Ifc, InlineLayout, Parts, RoomFit, TextDecoration};
 use crate::layout_tree::{CellPlacement, LayoutTree, StylePool};
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
-use crate::props::{BoxProps, Display, Follow, Position, ReadContext, effective_display, read};
+use crate::props::{BoxProps, Display, Position, ReadContext, effective_display, read};
 use crate::value::{Units, pixels};
+
+mod tables;
+
+use tables::{Cell, place_cell};
 
 /// Sentinel for an absent box/taffy/DOM index in compact `u32` fields on [`BoxNode`].
 const NO_INDEX: u32 = u32::MAX;
@@ -152,7 +156,7 @@ impl BoxNode {
     /// the one read, and the box keeps none.
     pub(crate) fn settled(&self) -> bool {
         self.props.padding_percent != [None; 2]
-            || self.props.follow != Follow::Nothing
+            || self.props.follow.is_settled_after()
             || self.follows_ghost != [false; 2]
             || self.props.position.is_out_of_flow()
             || self.props.intrinsic_width.is_some()
@@ -339,7 +343,7 @@ impl TreeFeatures {
         if props.anchor().is_some() {
             self.insert(Self::ANCHOR);
         }
-        if props.follow != Follow::Nothing {
+        if props.follow.is_settled_after() {
             self.insert(Self::FOLLOW);
         }
         if node.follows_ghost != [false; 2] {
@@ -414,17 +418,6 @@ pub(crate) struct BoxTree {
     pub top_layer: Vec<usize>,
     /// Bitflags summarizing layout features present anywhere in this tree.
     pub features: TreeFeatures,
-}
-
-/// Where a table cell goes in the grid a table becomes.
-#[derive(Clone, Copy)]
-struct Cell {
-    row: u16,
-    column: u16,
-    row_span: u16,
-    column_span: u16,
-    /// Whether the cell's width is the least it takes: only where the columns are known.
-    fill_width: bool,
 }
 
 pub(crate) struct Builder<'a> {
@@ -549,7 +542,7 @@ impl<'a> Builder<'a> {
         node: NodeId,
         areas: Option<&Areas>,
         blockify: bool,
-        grid: crate::props::GridContext,
+        grid: crate::props::ParentFlow,
     ) -> Rc<BoxProps> {
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
         if let Some(arc) = self.snapshot.node_style_arc(node)
@@ -592,7 +585,7 @@ pub(crate) fn read_props(
     measurer: &dyn TextMeasurer,
     root_font_size: f32,
     node: NodeId,
-    (areas, flex, grid): (Option<&Areas>, bool, crate::props::GridContext),
+    (areas, flex, grid): (Option<&Areas>, bool, crate::props::ParentFlow),
     remembered: Option<&FxHashMap<NodeId, [f32; 2]>>,
 ) -> BoxProps {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::PROPS);
@@ -647,9 +640,9 @@ impl Builder<'_> {
         if !display.has_box() {
             return;
         }
-        let default_grid = parent.map_or(crate::props::GridContext::None, |p| {
+        let default_grid = parent.map_or(crate::props::ParentFlow::Other, |p| {
             let pp = &self.boxes[p].props;
-            crate::props::GridContext::from_box(pp.display, pp.is_vertical_writing_mode())
+            crate::props::ParentFlow::from_box(pp.display, pp.is_vertical_writing_mode())
         });
         let (grid, cb_areas) = self.grid_context_for(node, default_grid, areas);
         let props = self.read_box_props(node, cb_areas.as_ref().or(areas), flex, grid);
@@ -663,9 +656,9 @@ impl Builder<'_> {
     pub(crate) fn grid_context_for(
         &self,
         node: NodeId,
-        flat_grid: crate::props::GridContext,
+        flat_grid: crate::props::ParentFlow,
         flat_areas: Option<&Areas>,
-    ) -> (crate::props::GridContext, Option<Areas>) {
+    ) -> (crate::props::ParentFlow, Option<Areas>) {
         let pos = Position::parse(self.snapshot.style(node, "position").unwrap_or("static"));
         if !pos.is_out_of_flow() || self.snapshot.dom.is_in_top_layer(node) {
             return (flat_grid, flat_areas.cloned());
@@ -686,17 +679,17 @@ impl Builder<'_> {
             _ => None,
         };
         let Some(cb_idx) = cb else {
-            return (crate::props::GridContext::None, None);
+            return (crate::props::ParentFlow::Other, None);
         };
         let cb_props = &self.boxes[cb_idx].props;
-        let ctx = crate::props::GridContext::from_box(
+        let ctx = crate::props::ParentFlow::from_box(
             cb_props.display,
             cb_props.is_vertical_writing_mode(),
         );
         if ctx.is_grid() {
             (ctx, cb_props.grid_areas().cloned())
         } else {
-            (crate::props::GridContext::None, None)
+            (crate::props::ParentFlow::Other, None)
         }
     }
 
@@ -721,12 +714,7 @@ impl Builder<'_> {
     ) {
         let placement = self.cell.take().map(|cell| {
             place_cell(&mut props, cell);
-            CellPlacement {
-                row: cell.row,
-                column: cell.column,
-                row_span: cell.row_span,
-                column_span: cell.column_span,
-            }
+            cell.placement()
         });
         let index = self.boxes.len();
         if let Some(placement) = placement {
@@ -775,7 +763,16 @@ impl Builder<'_> {
     /// nearest transformed one, else the viewport).
     fn layout_parent(&self, props: &BoxProps, flat_parent: Option<usize>) -> Option<usize> {
         if props.top_layer {
-            return None;
+            let dom = &self.snapshot.dom;
+            let frame = |entry: &&(usize, bool, bool)| {
+                dom.iframe_document(self.boxes[entry.0].node).is_some()
+            };
+            return self
+                .containers
+                .iter()
+                .rev()
+                .find(frame)
+                .map(|entry| entry.0);
         }
         let nearest = |wants: fn(&(usize, bool, bool)) -> bool| {
             self.containers
@@ -791,301 +788,6 @@ impl Builder<'_> {
             Position::Fixed => nearest(|(_, _, transformed)| *transformed),
             _ => flat_parent,
         }
-    }
-
-    /// A table becomes a grid: a column per cell of the widest row, each cell in the row and
-    /// column its place in the table says, `colspan` and `rowspan` as spans.
-    fn visit_table(&mut self, table: NodeId, index: usize, out: &mut Vec<usize>) {
-        let mut parts = crate::table::TableParts::default();
-        let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
-        let children = self.snapshot.dom.flat_children(table);
-        crate::table::collect_table_nodes(
-            self.snapshot,
-            &children,
-            crate::table::TableSection::Body,
-            None,
-            &units,
-            &mut parts,
-        );
-        self.populate_table(Some(table), index, parts, out);
-    }
-
-    /// Populates an anonymous `display: table` grid box from orphan table-internal DOM nodes.
-    pub(crate) fn populate_anonymous_table(
-        &mut self,
-        nodes: &[NodeId],
-        index: usize,
-        out: &mut Vec<usize>,
-    ) {
-        let mut parts = crate::table::TableParts::default();
-        let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
-        crate::table::collect_table_nodes(
-            self.snapshot,
-            nodes,
-            crate::table::TableSection::Body,
-            None,
-            &units,
-            &mut parts,
-        );
-        self.populate_table(None, index, parts, out);
-    }
-
-    fn populate_table(
-        &mut self,
-        table: Option<NodeId>,
-        index: usize,
-        mut parts: crate::table::TableParts,
-        out: &mut Vec<usize>,
-    ) {
-        let mut rows = parts.header_rows;
-        rows.append(&mut parts.body_rows);
-        rows.append(&mut parts.footer_rows);
-
-        let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
-        let kept: Vec<(Option<NodeId>, Option<NodeId>, Vec<NodeId>, Option<f32>)> = rows
-            .into_iter()
-            .map(|entry| {
-                let height = entry.row.and_then(|tr| {
-                    self.snapshot
-                        .style(tr, "height")
-                        .and_then(|value| pixels(value, &units))
-                        .filter(|h| *h > 0.)
-                });
-                (entry.group, entry.row, entry.cells, height)
-            })
-            .filter(|(_, _, cells, height)| !cells.is_empty() || height.is_some())
-            .collect();
-
-        let has_captions = !parts.top_captions.is_empty() || !parts.bottom_captions.is_empty();
-        let (table_box_index, mut grid_children_storage);
-        let grid_out: &mut Vec<usize> = if has_captions {
-            let inner_props = crate::table::split_table_wrapper_props(&mut self.boxes[index].props);
-            let inner_idx = self.boxes.len();
-            self.boxes.push(BoxNode::new(
-                table.unwrap_or(self.boxes[index].node),
-                inner_props,
-                Some(index),
-                Some(index),
-                [false; 2],
-                true,
-                None,
-            ));
-            self.box_children.push(Vec::new());
-            table_box_index = inner_idx;
-            grid_children_storage = Vec::new();
-            &mut grid_children_storage
-        } else {
-            table_box_index = index;
-            grid_children_storage = Vec::new();
-            out
-        };
-
-        let (placed, raw_columns) = self.place_cells(&kept, 0);
-        let columns = raw_columns.max(u16::try_from(parts.cols.len()).unwrap_or(0));
-        let sized_cols = self.sized_table_columns(&placed, columns);
-        let row_mins: Vec<Option<f32>> = kept.iter().map(|(_, _, _, h)| *h).collect();
-        let first_row_widths = kept
-            .first()
-            .map(|(_, _, cells, _)| {
-                crate::table::first_row_column_widths(
-                    self.snapshot,
-                    cells,
-                    columns,
-                    &units,
-                    |cell, attr| self.span_of(cell, attr),
-                )
-            })
-            .unwrap_or_default();
-        self.style_table(
-            table,
-            table_box_index,
-            columns,
-            &sized_cols,
-            &parts.cols,
-            &first_row_widths,
-            &row_mins,
-        );
-
-        let fill_width = table.is_some_and(|node| {
-            self.snapshot
-                .style(node, "width")
-                .is_some_and(|value| value != "auto")
-                || self.snapshot.style(node, "table-layout") == Some("fixed")
-        });
-        let mut placed_boxes = Vec::with_capacity(placed.len());
-        for (cell, slot, tr, group) in placed {
-            let before_len = grid_out.len();
-            self.cell = Some(Cell { fill_width, ..slot });
-            self.visit(cell, Some(table_box_index), None, grid_out);
-            self.cell = None;
-            if let Some(&box_index) = grid_out.get(before_len) {
-                placed_boxes.push(crate::table::PlacedCellBox {
-                    box_index,
-                    node: cell,
-                    row: slot.row.saturating_sub(1),
-                    col: slot.column.saturating_sub(1),
-                    row_span: slot.row_span,
-                    col_span: slot.column_span,
-                    tr,
-                    group,
-                });
-            }
-        }
-        let body_rows = u16::try_from(kept.len()).unwrap_or(0);
-        crate::table::finalize_table(
-            self.snapshot,
-            table,
-            table_box_index,
-            body_rows,
-            columns,
-            &parts.cols,
-            &placed_boxes,
-            &units,
-            &mut self.boxes,
-        );
-
-        if has_captions {
-            for caption in parts.top_captions {
-                self.visit_caption_in_wrapper(caption, index, out);
-            }
-            self.box_children[table_box_index] = grid_children_storage;
-            out.push(table_box_index);
-            for caption in parts.bottom_captions {
-                self.visit_caption_in_wrapper(caption, index, out);
-            }
-        }
-    }
-
-    fn visit_caption_in_wrapper(
-        &mut self,
-        caption: NodeId,
-        wrapper_index: usize,
-        out: &mut Vec<usize>,
-    ) {
-        let before = out.len();
-        self.visit(caption, Some(wrapper_index), None, out);
-        if let Some(&cap_idx) = out.get(before) {
-            let props = Rc::make_mut(&mut self.boxes[cap_idx].props);
-            let style = props.style_mut();
-            if style.size.width.is_auto() {
-                // Start at 0px on pass 1 so long caption text never widens shrink-to-fit tables;
-                // `sizing::fit_table_captions` expands it to match the inner table box on pass 2.
-                style.size.width = taffy::style_helpers::length(0.);
-                style.min_size.width = taffy::style_helpers::length(0.);
-            }
-        }
-    }
-
-    /// Which 1-based table columns have at least one single-column cell with an explicit width.
-    fn sized_table_columns(
-        &self,
-        placed: &[(NodeId, Cell, Option<NodeId>, Option<NodeId>)],
-        columns: u16,
-    ) -> Vec<bool> {
-        let mut sized = vec![false; usize::from(columns.max(1))];
-        for (cell, slot, _, _) in placed {
-            if slot.column_span == 1
-                && let Some(entry) = sized.get_mut(usize::from(slot.column.saturating_sub(1)))
-                && self
-                    .snapshot
-                    .style(*cell, "width")
-                    .is_some_and(|v| !v.trim().eq_ignore_ascii_case("auto"))
-            {
-                *entry = true;
-            }
-        }
-        sized
-    }
-
-    /// Where each cell of `rows` goes, `offset` rows down, and how many columns the table has.
-    fn place_cells(
-        &self,
-        rows: &[(Option<NodeId>, Option<NodeId>, Vec<NodeId>, Option<f32>)],
-        offset: u16,
-    ) -> (Vec<(NodeId, Cell, Option<NodeId>, Option<NodeId>)>, u16) {
-        let mut occupied: HashSet<(u16, u16)> = HashSet::new();
-        let mut columns = 0_u16;
-        let mut placed = Vec::new();
-        for (row, (group, tr, cells, _)) in (0_u16..).zip(rows) {
-            let mut column = 1_u16;
-            for cell in cells {
-                while occupied.contains(&(row, column)) {
-                    column += 1;
-                }
-                let column_span = self.span_of(*cell, "colspan");
-                let row_span = self.span_of(*cell, "rowspan");
-                occupy(&mut occupied, (row, column), (row_span, column_span));
-                let slot = Cell {
-                    row: row + 1 + offset,
-                    column,
-                    row_span,
-                    column_span,
-                    fill_width: false,
-                };
-                placed.push((*cell, slot, *tr, *group));
-                column += column_span;
-                columns = columns.max(column - 1);
-            }
-        }
-        (placed, columns)
-    }
-
-    fn span_of(&self, cell: NodeId, attribute: &str) -> u16 {
-        self.snapshot
-            .dom
-            .get(cell)
-            .and_then(|node| node.attr(attribute))
-            .and_then(|value| value.trim().parse::<u16>().ok())
-            .map_or(1, |span| span.clamp(1, 1000))
-    }
-
-    /// Gives a table its columns, rows, and the gap between its cells (`border-spacing`, none
-    /// when the borders collapse or for anonymous tables).
-    #[allow(clippy::too_many_arguments)]
-    fn style_table(
-        &mut self,
-        table: Option<NodeId>,
-        index: usize,
-        columns: u16,
-        sized_cols: &[bool],
-        cols: &[crate::table::ColSpec],
-        first_row_widths: &[Option<crate::value::Dim>],
-        row_mins: &[Option<f32>],
-    ) {
-        let (column_gap, row_gap, padding) =
-            crate::table::table_spacing_and_padding(self.snapshot, table, self.root_font_size);
-        let fixed_layout =
-            table.is_some_and(|n| self.snapshot.style(n, "table-layout") == Some("fixed"));
-        let style = Rc::make_mut(&mut self.boxes[index].props).style_mut();
-        style.box_sizing = taffy::BoxSizing::BorderBox;
-        if let Some([top, right, bottom, left]) = padding {
-            style.padding = taffy::Rect {
-                top: LengthPercentage::length(top + row_gap),
-                right: LengthPercentage::length(right + column_gap),
-                bottom: LengthPercentage::length(bottom + row_gap),
-                left: LengthPercentage::length(left + column_gap),
-            };
-        }
-        style.grid_template_columns =
-            crate::table::column_tracks(columns, sized_cols, cols, first_row_widths, fixed_layout);
-        if row_mins.iter().any(Option::is_some) {
-            let mut rows = Vec::with_capacity(row_mins.len());
-            for min_h in row_mins {
-                let track = match min_h {
-                    Some(h) => taffy::style_helpers::minmax(
-                        taffy::style_helpers::length(*h),
-                        taffy::style_helpers::auto(),
-                    ),
-                    None => taffy::style_helpers::auto(),
-                };
-                rows.push(taffy::GridTemplateComponent::Single(track));
-            }
-            style.grid_template_rows = rows;
-        }
-        style.gap = Size {
-            width: LengthPercentage::length(column_gap),
-            height: LengthPercentage::length(row_gap),
-        };
     }
 
     /// Creates the taffy nodes and joins them as the boxes are joined.
@@ -1238,14 +940,10 @@ impl Builder<'_> {
                         });
                     }
                     holders.push(index);
-                    let mut ifc = {
+                    let ifc = {
                         let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
-                        Ifc::new(parts)
+                        Ifc::of_box(parts, index, &self.boxes[index].props)
                     };
-                    ifc.box_index = index as u32;
-                    ifc.vertical = self.boxes[index].props.is_vertical_writing_mode();
-                    ifc.vertical_rl = self.boxes[index].props.is_vertical_rl();
-                    ifc.set_intrinsic(self.boxes[index].props.intrinsic);
                     taffy.new_leaf_with_context(style, ifc)
                 }
                 None => taffy.new_leaf(style),
@@ -1254,6 +952,7 @@ impl Builder<'_> {
             if let Some(shape) = self.boxes[index].props.shape_outside() {
                 taffy.set_float_shape(taffy_node, Some(shape.clone()));
             }
+            taffy.set_natural(taffy_node, self.boxes[index].props.follow.natural());
             self.boxes[index].taffy = taffy_node;
         }
         for (index, placement) in std::mem::take(&mut self.cell_placements) {
@@ -1284,7 +983,13 @@ fn join_children(
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
     crate::props_anchor::init_ghosts_and_flipped_flex(boxes, taffy, style_pool);
     let mut reparented: HashMap<usize, Vec<taffy::NodeId>> = HashMap::new();
+    let mut legends = Vec::new();
     for node in boxes.iter() {
+        if node.props.rendered_legend
+            && let Some(fieldset) = node.parent()
+        {
+            legends.push((boxes[fieldset].taffy, node.taffy));
+        }
         if let Some(parent) = node.parent()
             && node.flat_parent() != Some(parent)
         {
@@ -1312,6 +1017,9 @@ fn join_children(
         if !scratch.is_empty() {
             let _ = taffy.set_children(boxes[index].taffy, &scratch);
         }
+    }
+    for (fieldset, legend) in legends {
+        taffy.set_legend(fieldset, legend);
     }
 }
 
@@ -1412,15 +1120,6 @@ fn collect_float_bfc_nodes(
     out
 }
 
-/// Marks the cells a spanning cell covers, `(row, column)` first, as taken.
-fn occupy(taken: &mut HashSet<(u16, u16)>, from: (u16, u16), spans: (u16, u16)) {
-    for r in 0..spans.0 {
-        for c in 0..spans.1 {
-            taken.insert((from.0 + r, from.1 + c));
-        }
-    }
-}
-
 fn scan_box_features(boxes: &[BoxNode]) -> (usize, bool, TreeFeatures) {
     let mut ghosts = 0usize;
     let mut floats = false;
@@ -1444,24 +1143,6 @@ fn flatten_children(boxes: &mut [BoxNode], box_children: &[Vec<usize>]) -> Vec<u
         pool.extend(list.iter().map(|&c| c as u32));
     }
     pool
-}
-
-fn place_cell(props: &mut Rc<BoxProps>, cell: Cell) {
-    // A cell's `width` and `height` are the least it takes: it grows to its column and its row
-    // (Electron 39.8.10: a 50px cell under a 56px one is 56 wide).
-    let auto = taffy::Dimension::auto();
-    let cur = props.style();
-    let move_w = cell.fill_width && cur.size.width != auto;
-    let move_h = cur.size.height != auto;
-    if move_w || move_h {
-        let style = Rc::make_mut(props).style_mut();
-        if move_w {
-            style.min_size.width = std::mem::replace(&mut style.size.width, auto);
-        }
-        if move_h {
-            style.min_size.height = std::mem::replace(&mut style.size.height, auto);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
         return false;
     }
     let lower_prop = prop.to_ascii_lowercase();
-    let canonical = canonical_property(&lower_prop);
+    let canonical = super::aliases::unaliased(&lower_prop);
     if !is_known_property(canonical) {
         return false;
     }
@@ -58,6 +58,11 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
     ) || lower_val.contains("var(")
     {
         return true;
+    }
+    // The prefixed property takes the operators it always had, by their old names.
+    let grammar = super::aliases::grammar_name(&lower_prop);
+    if grammar != canonical {
+        return grammar_allows(grammar, &lower_val);
     }
     value_supported(canonical, &lower_val)
 }
@@ -95,7 +100,10 @@ pub(crate) fn longhands() -> &'static [&'static str] {
             .chain(KNOWN_PROPERTIES.iter().copied())
             .filter(|name| {
                 *name != "all"
-                    && *name == canonical_property(name)
+                    // A grammar alone is no support: what is checked but not drawn or laid out
+                    // has no computed value either.
+                    && is_known_property(name)
+                    && *name == super::aliases::unaliased(name)
                     && expansion(name).is_none()
                     && !maybe_logical(name)
                     && !crate::cssom::shorthand::is_cssom_shorthand(name)
@@ -229,7 +237,6 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "hyphens",
     "-webkit-hyphens",
     "appearance",
-    "-webkit-appearance",
     "accent-color",
     "touch-action",
     "scrollbar-width",
@@ -291,20 +298,11 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "border-bottom-left-radius",
 ];
 
-fn canonical_property(prop: &str) -> &str {
-    prop.strip_prefix("-webkit-")
-        .filter(|rest| {
-            rest.starts_with("mask")
-                || matches!(*rest, "background-clip" | "backdrop-filter" | "clip-path")
-        })
-        .unwrap_or(prop)
-}
-
 /// Whether the engine knows `prop`, a lower-case CSS property name: it has an initial value, is
 /// inherited, is a shorthand or a logical property, or is on the list. A `-webkit-` alias is
 /// known as the property it stands for.
 pub(crate) fn is_known_property(prop: &str) -> bool {
-    let prop = canonical_property(prop);
+    let prop = super::aliases::unaliased(prop);
     if is_inherited(prop)
         || initial_value(prop, None).is_some()
         || expansion(prop).is_some()

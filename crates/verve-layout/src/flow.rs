@@ -17,26 +17,26 @@ use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Parts, Plan, has_content};
 use crate::marker::{self, Look};
-use crate::props::{BoxProps, Display, GridContext, Position, effective_display, is_float_keyword};
+use crate::props::{BoxProps, Display, ParentFlow, Position, effective_display, is_float_keyword};
 use crate::tree::{BoxNode, Builder};
 
 /// Whether the owning container blockifies direct children and its grid container orientation.
 #[derive(Clone, Copy)]
 struct ContainerMode {
     flex: bool,
-    grid: GridContext,
+    grid: ParentFlow,
 }
 
 impl ContainerMode {
     const PLAIN: Self = Self {
         flex: false,
-        grid: GridContext::None,
+        grid: ParentFlow::Other,
     };
 
     fn of(display: Display, vertical: bool) -> Self {
         Self {
             flex: display.is_flex_or_grid(),
-            grid: GridContext::from_box(display, vertical),
+            grid: ParentFlow::from_box(display, vertical),
         }
     }
 }
@@ -104,6 +104,12 @@ impl Builder<'_> {
             if boxy {
                 self.generated(node, PseudoElement::After, (mode, areas), &mut steps);
             }
+        }
+        let legend = steps
+            .iter()
+            .position(|step| matches!(step, Step::Block(_, props) if props.rendered_legend));
+        if let Some(Step::Block(legend, props)) = legend.map(|at| steps.remove(at)) {
+            self.make_box(legend, props, Some(owner), out);
         }
         self.assemble(owner, node, steps, mode.flex, out);
     }
@@ -234,18 +240,50 @@ impl Builder<'_> {
             return;
         }
         for child in snapshot.dom.flat_children(node) {
-            let Some(found) = snapshot.dom.get(child) else {
-                continue;
-            };
-            if found.is_text() {
-                steps.push(Step::Inline(Plan::Text {
-                    node: child,
-                    parent: node,
-                }));
-            } else if found.is_element() {
-                self.element(child, mode, areas, steps);
-            }
+            self.child_steps(child, node, (mode, areas), steps);
         }
+    }
+
+    /// The steps for `child`, a node of the content of `parent`.
+    fn child_steps(
+        &mut self,
+        child: NodeId,
+        parent: NodeId,
+        (mode, areas): (ContainerMode, Option<&Areas>),
+        steps: &mut Vec<Step>,
+    ) {
+        let found = self.snapshot.dom.get(child);
+        if found.is_some_and(|found| found.is_text()) {
+            steps.push(Step::Inline(Plan::Text {
+                node: child,
+                parent,
+            }));
+        } else if found.is_some_and(|found| found.is_element())
+            || verve_dom::dom::is_pseudo_node(child)
+        {
+            self.element(child, mode, areas, steps);
+        }
+    }
+
+    /// Makes the boxes for `nodes`, siblings in the content of a table, in the anonymous cell
+    /// `owner`.
+    pub(crate) fn build_loose(&mut self, nodes: &[NodeId], owner: usize, out: &mut Vec<usize>) {
+        let vertical = self.boxes[owner].props.is_vertical_writing_mode();
+        let mode = ContainerMode::of(Display::Block, vertical);
+        let parent_of = |node| match self.snapshot.pseudo_source(node) {
+            Some((source, _)) => Some(source),
+            None => self.snapshot.dom.flat_parent(node),
+        };
+        let mut steps = Vec::new();
+        let mut owner_node = self.boxes[owner].node;
+        for (at, &node) in nodes.iter().enumerate() {
+            let parent = parent_of(node).unwrap_or(owner_node);
+            if at == 0 {
+                owner_node = parent;
+            }
+            self.child_steps(node, parent, (mode, None), &mut steps);
+        }
+        self.assemble(owner, owner_node, steps, false, out);
     }
 
     fn element(
@@ -559,9 +597,10 @@ impl Builder<'_> {
     fn anonymous_box(&mut self, owner: usize) -> usize {
         let index = self.boxes.len();
         let node = self.boxes[owner].node;
+        let props = BoxProps::anonymous_in(&self.boxes[owner].props);
         self.boxes.push(BoxNode::new(
             node,
-            BoxProps::anonymous_rc(),
+            props,
             Some(owner),
             Some(owner),
             [false; 2],

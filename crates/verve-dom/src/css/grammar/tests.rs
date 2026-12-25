@@ -10,10 +10,10 @@ fn refuses(property: &str, value: &str) -> bool {
 
 #[test]
 fn every_grammar_is_read() {
-    for (name, _) in PRODUCTIONS {
+    for (name, _) in PRODUCTIONS.iter().chain(painting::PRODUCTIONS) {
         assert!(grammar_of(name, false).is_some(), "<{name}>");
     }
-    for (name, _) in PROPERTIES {
+    for (name, _) in properties() {
         assert!(grammar_of(name, true).is_some(), "{name}");
     }
 }

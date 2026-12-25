@@ -1,5 +1,5 @@
-//! Declaration application for the cascade: logical-to-physical mapping, `font` shorthand
-//! deferral, `all` reset shorthand, and `revert` / `revert-layer` history rollback.
+//! Declaration application for the cascade: logical-to-physical mapping, `all` reset shorthand,
+//! and `revert` / `revert-layer` history rollback.
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,10 +10,9 @@ use super::media::Environment;
 use super::sheet::Declaration;
 use super::shorthand::{expansion, longhands, note_var, pending};
 use super::style::Style;
-use super::values::{
-    CssKeyword, FONT_LONGHANDS, css_keyword, font_longhands, is_inherited, set_declared,
-};
+use super::values::{CssKeyword, css_keyword, is_inherited, set_declared};
 use super::variables::{MAX_VARIABLE_BYTES, resolve_custom_into, substitute_env};
+use crate::cssom::shorthand::FONT_RESET_ONLY;
 
 /// Whether a declaration's value is the keyword `revert` or `revert-layer`.
 pub(super) fn says_revert(declaration: &Declaration) -> bool {
@@ -21,61 +20,20 @@ pub(super) fn says_revert(declaration: &Declaration) -> bool {
     trimmed.eq_ignore_ascii_case("revert") || trimmed.eq_ignore_ascii_case("revert-layer")
 }
 
-/// The `font` shorthand is opened up once its `var()`s are resolved: the longhands a node
-/// declares after its own `font` win over it, as later declarations do.
-#[derive(Default)]
-pub(super) struct Font<'a> {
-    own: bool,
-    overridden: Vec<&'a str>,
-}
-
-impl<'a> Font<'a> {
-    fn note(&mut self, property: &'a str, value: &str) {
-        if property == "all" && css_keyword(value).is_some() {
-            self.own = false;
-            self.overridden.clear();
-        } else if property == "font" {
-            self.own = true;
-            self.overridden.clear();
-        } else if self.own && FONT_LONGHANDS.contains(&property) {
-            self.overridden.push(property);
-        }
-    }
-
-    pub(super) fn open(&self, style: &mut Style) {
-        if !self.own {
-            return;
-        }
-        if let Some(longhands) = style.get("font").and_then(|font| font_longhands(font)) {
-            for (name, value) in longhands {
-                if !self.overridden.contains(&name) {
-                    style.insert(name.to_owned(), value);
-                }
-            }
-        }
-    }
-}
-
 /// Sets `style` by `matched`, lowest rank first. With `revert`, what each longhand was is kept
 /// so that `revert` and `revert-layer` can roll it back.
-pub(super) fn apply<'a>(
+pub(super) fn apply(
     style: &mut Style,
-    matched: &[(Rank, &'a Declaration)],
+    matched: &[(Rank, &Declaration)],
     inherited: &Style,
     revert: bool,
-    hidden: bool,
-) -> Font<'a> {
-    let mut font = Font::default();
+) {
     let last_revert_idx = if revert {
         matched.iter().rposition(|(_, d)| says_revert(d))
     } else {
         None
     };
-    let track_revert = last_revert_idx.is_some();
     let mut history = History::default();
-    if track_revert && hidden {
-        history.record("display", (Precedence::UserAgent, 0), Some("none"));
-    }
     // Logical properties are swapped for the physical ones the element's own `direction` and
     // `writing-mode` make of them, so both are settled first over every declaration.
     let logical_axes = matched
@@ -87,7 +45,6 @@ pub(super) fn apply<'a>(
     let mut ua_direction: Option<&str> = None;
     for (idx, &(rank, declaration)) in matched.iter().enumerate() {
         let active_revert = last_revert_idx.is_some_and(|last| idx <= last);
-        font.note(&declaration.name, &declaration.value);
         let mut text = declaration.value.as_str();
         if declaration.name == "direction" {
             if rank.precedence == Precedence::UserAgent {
@@ -153,7 +110,6 @@ pub(super) fn apply<'a>(
     {
         direction.make_ascii_lowercase();
     }
-    font
 }
 
 /// Keeps `style["white-space"]` synchronized when `white-space-collapse` / `text-wrap-mode` /
@@ -376,8 +332,15 @@ fn apply_all(
             }
             keys.insert("display".to_owned());
             style.retain_plain(|k| keep(k));
+            // A shorthand with nothing to go back to resets its longhands, so it goes before
+            // them, the wider one first (`border`, `border-top`, `border-top-width`).
+            let mut keys: Vec<(usize, String)> = keys
+                .into_iter()
+                .map(|key| (longhands(&key).len(), key))
+                .collect();
+            keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let by_origin = keyword == CssKeyword::Revert;
-            for key in keys {
+            for (_, key) in keys {
                 let prev = if by_origin {
                     history
                         .revert_origin(&key, rank.precedence.origin())
@@ -392,6 +355,8 @@ fn apply_all(
                     None => set_declared(style, &key, "unset", inherited),
                 }
             }
+            // The shorthand layout reads says what its longhands went back to.
+            sync_white_space_shorthand(style);
             return;
         }
     }
@@ -449,6 +414,8 @@ fn is_reopened_shorthand(property: &str) -> bool {
             | "grid-area"
             | "white-space"
             | "text-wrap"
+            | "text-decoration"
+            | "font"
             | "font-variant"
             | "font-synthesis"
             | "animation-range"
@@ -553,12 +520,21 @@ pub(super) fn resolve_variables(
             // Only the longhands nothing declared after the shorthand take what it comes to.
             let mut opened = Style::new();
             expand(&mut opened, &key, &value);
+            // A longhand is the shorthand's to set when it marked it last.
+            let is_marked = |style: &Style, longhand: &str| {
+                style
+                    .get(&pending(longhand))
+                    .is_some_and(|owner| owner.is_empty() || *owner == key)
+            };
+            if key == "font" {
+                for (longhand, _) in FONT_RESET_ONLY {
+                    if is_marked(style, longhand) {
+                        style.remove(longhand);
+                    }
+                }
+            }
             for (longhand, text) in opened {
-                // A longhand is the shorthand's to set when it marked it last.
-                let marked = style
-                    .get(&pending(&longhand))
-                    .is_some_and(|owner| owner.is_empty() || *owner == key);
-                if longhand == key || marked {
+                if longhand == key || is_marked(style, &longhand) {
                     style.insert(longhand, text);
                 }
             }

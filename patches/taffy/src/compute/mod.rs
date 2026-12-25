@@ -39,6 +39,9 @@ pub(crate) mod grid;
 pub use leaf::{compute_leaf_layout, compute_leaf_layout_with_baselines, LeafOutput};
 
 #[cfg(feature = "block_layout")]
+pub use self::common::alignment::block_content_offset;
+
+#[cfg(feature = "block_layout")]
 pub use self::block::{compute_block_layout, BlockContext, BlockFormattingContext};
 
 #[cfg(feature = "flexbox")]
@@ -104,10 +107,12 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
                 _ => None,
             });
 
-            // Block nodes automatically stretch fit their width to fit available space if available space is definite
+            // Block nodes automatically stretch fit their width to fit available space if available space is definite,
+            // and their height too when that is what their lines run along
+            let available_height = available_space.height.into_option().filter(|_| style.writing_mode().is_vertical());
             let available_space_based_size = Size {
                 width: available_space.width.into_option().maybe_sub(margin.horizontal_axis_sum()),
-                height: None,
+                height: available_height.maybe_sub(margin.vertical_axis_sum()),
             };
 
             let styled_based_known_dimensions = known_dimensions

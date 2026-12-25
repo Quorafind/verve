@@ -1,6 +1,10 @@
 //! Computes the CSS block layout algorithm in the case that the block container being laid out contains only block-level boxes
-use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AlignSelf, AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
+use super::common::alignment::{place_out_of_flow, resolve_self_alignment_safety, ContainingAxis};
+use super::common::turned::Turned;
+use crate::geometry::{AbsoluteAxis, Line, Point, Rect, Size};
+use crate::style::{
+    AlignItemsKeyword, AlignSelf, AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position, WritingMode,
+};
 use crate::style_helpers::TaffyMaxContent;
 use crate::tree::{CollapsibleMarginSet, Layout, LayoutInput, LayoutOutput, RunMode, SizingMode};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId};
@@ -309,7 +313,7 @@ impl BlockContext<'_> {
     }
 }
 
-use super::common::alignment::{apply_alignment_fallback, compute_alignment_offset};
+use super::common::alignment::block_content_offset;
 use super::common::content_size::{ContentEdges, ContentExtent};
 
 /// Per-child data that is accumulated and modified over the course of the layout algorithm
@@ -321,13 +325,16 @@ struct BlockItem {
     /// and controls the order in which the nodes are placed
     order: u32,
 
-    /// Items that are tables don't have stretch sizing applied to them
-    is_table: bool,
+    /// Whether an `auto` width is as wide as there is room for
+    /// <https://www.w3.org/TR/css-align-3/#justify-block>. That of a table, a replaced element and
+    /// a flow whose lines run the other way is its content's unless `justify-self` is `stretch`.
+    fills: bool,
 
-    /// Items that are replaced elements resolve an auto width to their intrinsic size
-    /// rather than being stretch-sized
-    /// <https://www.w3.org/TR/CSS22/visudet.html#block-replaced-width>
-    is_replaced: bool,
+    /// Where the item stands on the axis of the lines, relative to the container, when it is not
+    /// where the text would start
+    justify_self: Option<AlignSelf>,
+    /// Where a box that would be here stands around that place on the axis blocks stack along
+    align_self: Option<AlignSelf>,
 
     /// Whether the child is a non-independent block or inline node
     is_in_same_bfc: bool,
@@ -377,8 +384,84 @@ struct BlockItem {
     final_layout: Option<Layout>,
 }
 
+/// Which way the lines and the blocks of a box go.
+#[derive(Clone, Copy)]
+struct Writing {
+    /// Its `writing-mode`
+    mode: WritingMode,
+    /// Its `direction`
+    direction: Direction,
+}
+
+impl Writing {
+    /// The axis of the page the lines run along.
+    fn inline_axis(self) -> AbsoluteAxis {
+        if self.mode.is_vertical() {
+            AbsoluteAxis::Vertical
+        } else {
+            AbsoluteAxis::Horizontal
+        }
+    }
+
+    /// Which way it goes along an axis of the page.
+    fn along(self, axis: AbsoluteAxis) -> Direction {
+        self.mode.direction_along(axis, self.direction)
+    }
+
+    /// The `justify-self` of an item written as `item`, with that one's own sides as those of
+    /// this box.
+    fn justify(self, align: AlignSelf, item: Writing) -> AlignSelf {
+        let axis = self.inline_axis();
+        align.resolve_self_relative(item.along(axis), self.along(axis), true)
+    }
+
+    /// The same for its `align-self`.
+    fn align(self, align: AlignSelf, item: Writing) -> AlignSelf {
+        let axis = self.inline_axis().other_axis();
+        align.resolve_self_relative(item.along(axis), self.along(axis), true)
+    }
+}
+
+/// The part of a box that stands on its static position.
+enum Side {
+    /// The left or the top one
+    Start,
+    /// The middle of the box
+    Middle,
+    /// The right or the bottom one
+    End,
+}
+
+/// The side a box aligned by `align` stands on where it would be in the flow.
+fn side_of(align: Option<AlignSelf>, direction: Direction) -> Side {
+    let at_end = match align.map(AlignSelf::keyword) {
+        Some(AlignItemsKeyword::Center) => return Side::Middle,
+        Some(AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd | AlignItemsKeyword::LastBaseline) => true,
+        _ => false,
+    };
+    if at_end == direction.is_rtl() {
+        Side::Start
+    } else {
+        Side::End
+    }
+}
+
 /// Computes the layout of [`LayoutPartialTree`] according to the block layout algorithm
 pub fn compute_block_layout(
+    tree: &mut impl LayoutBlockContainer,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    block_ctx: Option<&mut BlockContext<'_>>,
+) -> LayoutOutput {
+    let mode = tree.get_block_container_style(node_id).writing_mode();
+    if mode.is_vertical() {
+        return Turned::lay_out(tree, mode, inputs, |tree, inputs| lay_out_blocks(tree, node_id, inputs, block_ctx));
+    }
+    lay_out_blocks(tree, node_id, inputs, block_ctx)
+}
+
+/// The same for a tree whose lines are horizontal, or one turned so that they are.
+fn lay_out_blocks(
     tree: &mut impl LayoutBlockContainer,
     node_id: NodeId,
     inputs: LayoutInput,
@@ -484,7 +567,8 @@ fn compute_inner(
     let aspect_ratio = style.aspect_ratio();
     let padding = raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-    let direction = style.direction();
+    let writing = Writing { mode: style.writing_mode(), direction: style.direction() };
+    let direction = writing.along(writing.inline_axis());
 
     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
     // However, the axis are switched (transposed) because a node that scrolls vertically needs
@@ -595,8 +679,10 @@ fn compute_inner(
         known_dimensions.height.or(size.height.maybe_max(min_size.height)).or(min_size.height);
 
     // 3. Perform final item layout and return content height
-    let resolved_padding = raw_padding.resolve_or_zero(Some(container_outer_width), |val, basis| tree.calc(val, basis));
-    let resolved_border = raw_border.resolve_or_zero(Some(container_outer_width), |val, basis| tree.calc(val, basis));
+    // Percentages are of the containing block, or of the box itself where that is not known yet.
+    let basis = parent_size.width.unwrap_or(container_outer_width);
+    let resolved_padding = raw_padding.resolve_or_zero(Some(basis), |val, basis| tree.calc(val, basis));
+    let resolved_border = raw_border.resolve_or_zero(Some(basis), |val, basis| tree.calc(val, basis));
     let resolved_content_box_inset = resolved_padding + resolved_border + scrollbar_gutter;
     // The height is not known yet, and not needed: the content never starts at the bottom.
     let edges = ContentEdges {
@@ -654,8 +740,7 @@ fn compute_inner(
         let free_space = container_inner_height - inflow_content_height;
         let any_in_flow = items.iter().any(|item| item.final_layout.is_some());
         if any_in_flow {
-            let keyword = apply_alignment_fallback(free_space, 1, align_content);
-            let group_offset = compute_alignment_offset(free_space, 1, 0.0, keyword, false, true);
+            let group_offset = block_content_offset(free_space, align_content);
             first_baseline = first_baseline.map(|baseline| baseline + group_offset);
             last_baseline = last_baseline.map(|baseline| baseline + group_offset);
             extent.move_flow(group_offset);
@@ -725,7 +810,7 @@ fn compute_inner(
         &items,
         absolute_position_area,
         absolute_position_offset,
-        direction,
+        writing,
         (&mut extent, &edges),
     );
 
@@ -764,6 +849,10 @@ fn generate_item_list(
     node: NodeId,
     node_inner_size: Size<Option<f32>>,
 ) -> Vec<BlockItem> {
+    let container = tree.get_block_container_style(node);
+    let writing = Writing { mode: container.writing_mode(), direction: container.direction() };
+    let justify_items = container.justify_items();
+    drop(container);
     tree.child_ids(node)
         .map(|child_node_id| (child_node_id, tree.get_block_child_style(child_node_id)))
         .filter(|(_, style)| style.box_generation_mode() != BoxGenerationMode::None)
@@ -790,16 +879,27 @@ fn generate_item_list(
             let is_block = child_style.is_block();
             let is_table = child_style.is_table();
             let is_replaced = child_style.is_compressible_replaced();
+            let own = Writing { mode: child_style.writing_mode(), direction: child_style.direction() };
+            let justify_self = child_style.justify_self().or(justify_items).map(|align| writing.justify(align, own));
+            let align_self = child_style.align_self().map(|align| writing.align(align, own));
             let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
 
-            let is_in_same_bfc: bool =
-                is_block && !is_table && position != Position::Absolute && is_not_floated && !is_scroll_container;
+            let is_in_same_bfc: bool = is_block
+                && !is_table
+                && position != Position::Absolute
+                && is_not_floated
+                && !is_scroll_container
+                && own.mode.flows_like(writing.mode);
 
             BlockItem {
                 node_id: child_node_id,
                 order: order as u32,
-                is_table,
-                is_replaced,
+                fills: match justify_self {
+                    None => !is_table && !is_replaced && own.mode.is_vertical() == writing.mode.is_vertical(),
+                    Some(align) => align.keyword() == AlignItemsKeyword::Stretch,
+                },
+                justify_self,
+                align_self,
                 is_in_same_bfc,
                 #[cfg(feature = "float_layout")]
                 float,
@@ -898,7 +998,7 @@ fn perform_final_layout_on_in_flow_children(
     items: &mut [BlockItem],
     container_outer_width: f32,
     container_percentage_resolution_height: Option<f32>,
-    content_box_inset: Rect<f32>,
+    _content_box_inset: Rect<f32>,
     resolved_content_box_inset: Rect<f32>,
     edges: &ContentEdges,
     text_align: TextAlign,
@@ -956,9 +1056,10 @@ fn perform_final_layout_on_in_flow_children(
 
     for item in items.iter_mut() {
         if item.position == Position::Absolute {
-            let x = match direction {
-                Direction::Ltr => resolved_content_box_inset.left,
-                Direction::Rtl => container_outer_width - resolved_content_box_inset.right,
+            let x = match side_of(item.justify_self, direction) {
+                Side::Start => resolved_content_box_inset.left,
+                Side::Middle => resolved_content_box_inset.left + container_inner_width / 2.0,
+                Side::End => container_outer_width - resolved_content_box_inset.right,
             };
             item.static_position = Point { x, y: y_offset_for_absolute }
         } else {
@@ -1128,10 +1229,8 @@ fn perform_final_layout_on_in_flow_children(
                 }
             };
 
-            // Tables and replaced elements are not stretch-sized: they resolve their own
-            // size (for replaced elements an auto width resolves to the intrinsic size
-            // <https://www.w3.org/TR/CSS22/visudet.html#block-replaced-width>)
-            let known_dimensions = if item.is_table || item.is_replaced {
+            // What does not fill the room resolves its own size, `auto` being that of its content.
+            let known_dimensions = if !item.fills {
                 Size::NONE
             } else {
                 item.size
@@ -1380,24 +1479,30 @@ fn perform_final_layout_on_in_flow_children(
 
             // Apply alignment
             let item_outer_width = item_layout.size.width + resolved_margin.horizontal_axis_sum();
-            if item_outer_width < container_inner_width {
-                let free_x_space = container_inner_width - item_outer_width;
-                match (text_align, direction) {
-                    (TextAlign::Auto, _) => {
-                        // Do nothing
-                    }
-                    (TextAlign::LegacyLeft, Direction::Ltr) => {
-                        // Do nothing. Left aligned by default.
-                    }
-                    (TextAlign::LegacyLeft, Direction::Rtl) => location.x -= free_x_space,
-                    (TextAlign::LegacyRight, Direction::Ltr) => location.x += free_x_space,
-                    (TextAlign::LegacyRight, Direction::Rtl) => {
-                        // Do nothing. Right aligned by default.
-                    }
-                    (TextAlign::LegacyCenter, Direction::Ltr) => location.x += free_x_space / 2.0,
-                    (TextAlign::LegacyCenter, Direction::Rtl) => location.x -= free_x_space / 2.0,
-                }
+            #[allow(unused_mut)]
+            let mut free_x_space = container_inner_width - item_outer_width;
+            #[cfg(feature = "float_layout")]
+            if item_avoids_floats {
+                free_x_space = float_avoiding_width - final_size.width;
             }
+            let has_auto_x_margin = item_margin.left.is_none() || item_margin.right.is_none();
+            let from_start = match item.justify_self {
+                Some(_) if has_auto_x_margin => 0.0,
+                Some(align) => match resolve_self_alignment_safety(align, free_x_space < 0.0) {
+                    AlignItemsKeyword::Center => free_x_space / 2.0,
+                    AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_x_space,
+                    _ => 0.0,
+                },
+                None if free_x_space <= 0.0 => 0.0,
+                None => match (text_align, direction) {
+                    (TextAlign::Auto, _)
+                    | (TextAlign::LegacyLeft, Direction::Ltr)
+                    | (TextAlign::LegacyRight, Direction::Rtl) => 0.0,
+                    (TextAlign::LegacyRight, Direction::Ltr) | (TextAlign::LegacyLeft, Direction::Rtl) => free_x_space,
+                    (TextAlign::LegacyCenter, _) => free_x_space / 2.0,
+                },
+            };
+            location.x += if direction.is_rtl() { -from_start } else { from_start };
 
             // A block container's first baseline is the first baseline of its first in-flow child
             // that has one, and its last baseline is the last baseline of its last in-flow child
@@ -1504,11 +1609,12 @@ fn perform_absolute_layout_on_absolute_children(
     items: &[BlockItem],
     area_size: Size<f32>,
     area_offset: Point<f32>,
-    direction: Direction,
+    writing: Writing,
     (extent, edges): (&mut ContentExtent, &ContentEdges),
 ) {
     let area_width = area_size.width;
     let area_height = area_size.height;
+    let direction = writing.along(writing.inline_axis());
 
     for item in items.iter().filter(|item| item.position == Position::Absolute) {
         let child_style = tree.get_block_child_style(item.node_id);
@@ -1521,8 +1627,9 @@ fn perform_absolute_layout_on_absolute_children(
 
         let aspect_ratio = child_style.aspect_ratio();
         let is_table = child_style.is_table();
-        let justify_self = child_style.justify_self();
-        let align_self = child_style.align_self();
+        let own = Writing { mode: child_style.writing_mode(), direction: child_style.direction() };
+        let justify_self = child_style.justify_self().map(|align| writing.justify(align, own));
+        let align_self = child_style.align_self().map(|align| writing.align(align, own));
         let fit_content_width = is_table || matches!(justify_self, Some(a) if a != AlignSelf::STRETCH);
         let fit_content_height = is_table || matches!(align_self, Some(a) if a != AlignSelf::STRETCH);
         let margin =
@@ -1652,86 +1759,57 @@ fn perform_absolute_layout_on_absolute_children(
             Line::FALSE,
         );
 
-        let non_auto_margin = Rect {
-            left: if left.is_some() { margin.left.unwrap_or(0.0) } else { 0.0 },
-            right: if right.is_some() { margin.right.unwrap_or(0.0) } else { 0.0 },
-            top: if top.is_some() { margin.top.unwrap_or(0.0) } else { 0.0 },
-            bottom: if bottom.is_some() { margin.bottom.unwrap_or(0.0) } else { 0.0 },
-        };
-
-        // Expand auto margins to fill available space
-        // https://www.w3.org/TR/CSS21/visudet.html#abs-non-replaced-width
         // https://drafts.csswg.org/css-position-3/#abspos-margins
-        let auto_margin = {
-            let (auto_left, auto_right) = if let (Some(l), Some(r)) = (left, right) {
-                let free = area_size.width - l - r - final_size.width - non_auto_margin.horizontal_axis_sum();
-                match (margin.left.is_none(), margin.right.is_none()) {
-                    (true, true) => {
-                        if free >= 0.0 {
-                            (free / 2.0, free / 2.0)
-                        } else if direction.is_rtl() {
-                            (free, 0.0)
-                        } else {
-                            (0.0, free)
-                        }
-                    }
-                    (true, false) => (free, 0.0),
-                    (false, true) => (0.0, free),
-                    (false, false) => (0.0, 0.0),
-                }
-            } else {
-                (0.0, 0.0)
-            };
-            let (auto_top, auto_bottom) = if let (Some(t), Some(b)) = (top, bottom) {
-                let free = area_size.height - t - b - final_size.height - non_auto_margin.vertical_axis_sum();
-                match (margin.top.is_none(), margin.bottom.is_none()) {
-                    // CSS 2.1 §10.6.4: when both top and bottom margins are auto, they always get
-                    // equal values (even when negative), unlike the horizontal §10.3.7 rule.
-                    (true, true) => (free / 2.0, free / 2.0),
-                    (true, false) => (free, 0.0),
-                    (false, true) => (0.0, free),
-                    (false, false) => (0.0, 0.0),
-                }
-            } else {
-                (0.0, 0.0)
-            };
-
-            Rect { left: auto_left, right: auto_right, top: auto_top, bottom: auto_bottom }
-        };
-
-        let resolved_margin = Rect {
-            left: margin.left.unwrap_or(auto_margin.left),
-            right: margin.right.unwrap_or(auto_margin.right),
-            top: margin.top.unwrap_or(auto_margin.top),
-            bottom: margin.bottom.unwrap_or(auto_margin.bottom),
-        };
-
-        let x_offset = match (left, right) {
-            (Some(left), Some(right)) => {
-                if direction.is_rtl() {
-                    area_size.width - final_size.width - right - resolved_margin.right
-                } else {
-                    left + resolved_margin.left
-                }
-            }
-            (Some(left), None) => left + resolved_margin.left,
-            (None, Some(right)) => area_size.width - final_size.width - right - resolved_margin.right,
-            (None, None) => {
-                if direction.is_rtl() {
-                    item.static_position.x - final_size.width - resolved_margin.right - area_offset.x
-                } else {
-                    item.static_position.x + resolved_margin.left - area_offset.x
-                }
+        let is_rtl = direction.is_rtl();
+        let (x, x_margin) = match (left, right) {
+            (Some(start), Some(end)) => place_out_of_flow(
+                area_size.width,
+                Line { start, end },
+                margin.horizontal_components(),
+                final_size.width,
+                justify_self,
+                ContainingAxis { is_reversed: is_rtl, is_block_axis: false, scrolls: edges.scrolls },
+            ),
+            (left, right) => {
+                let margin = margin.horizontal_components().map(|margin| margin.unwrap_or(0.0));
+                let outer = margin.start + final_size.width + margin.end;
+                let static_x = item.static_position.x - area_offset.x;
+                let from = match (left, right, side_of(item.justify_self, direction)) {
+                    (Some(left), ..) => left,
+                    (_, Some(right), _) => area_size.width - outer - right,
+                    (.., Side::Start) => static_x,
+                    (.., Side::Middle) => static_x - outer / 2.0,
+                    (.., Side::End) => static_x - outer,
+                };
+                (from + margin.start, margin)
             }
         };
-        let location = Point {
-            x: x_offset + area_offset.x,
-            y: top
-                .map(|top| top + resolved_margin.top)
-                .or(bottom.map(|bottom| area_size.height - final_size.height - bottom - resolved_margin.bottom))
-                .maybe_add(area_offset.y)
-                .unwrap_or(item.static_position.y + resolved_margin.top),
+        let (y, y_margin) = match (top, bottom) {
+            (Some(start), Some(end)) => place_out_of_flow(
+                area_size.height,
+                Line { start, end },
+                margin.vertical_components(),
+                final_size.height,
+                align_self,
+                ContainingAxis { is_reversed: false, is_block_axis: true, scrolls: edges.scrolls },
+            ),
+            (top, bottom) => {
+                let margin = margin.vertical_components().map(|margin| margin.unwrap_or(0.0));
+                let outer = margin.start + final_size.height + margin.end;
+                let static_y = item.static_position.y - area_offset.y;
+                let from = match (top, bottom, side_of(item.align_self, Direction::Ltr)) {
+                    (Some(top), ..) => top,
+                    (_, Some(bottom), _) => area_size.height - outer - bottom,
+                    (.., Side::Start) => static_y,
+                    (.., Side::Middle) => static_y - outer / 2.0,
+                    (.., Side::End) => static_y - outer,
+                };
+                (from + margin.start, margin)
+            }
         };
+        let resolved_margin =
+            Rect { left: x_margin.start, right: x_margin.end, top: y_margin.start, bottom: y_margin.end };
+        let location = Point { x: x + area_offset.x, y: y + area_offset.y };
         // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
         // to the axis in which scrolling is enabled.
         let scrollbar_size = Size {

@@ -596,7 +596,7 @@ mod tests {
         use crate::compute::grid::OriginZeroLine;
         use crate::prelude::*;
         use crate::style::GridAutoFlow;
-        use crate::Direction;
+        use crate::{Direction, InBothAbsAxis};
 
         use super::super::place_grid_items;
 
@@ -852,10 +852,11 @@ mod tests {
             let explicit_row_count = 0;
             let style = (line(-19_005), auto(), auto(), auto()).into_grid_child();
             let children = [(0, style)];
+            let dirs = InBothAbsAxis { horizontal: Direction::Rtl, vertical: Direction::Ltr };
             let estimated_sizes = compute_grid_size_estimate(
                 explicit_col_count,
                 explicit_row_count,
-                Direction::Rtl,
+                dirs,
                 children.iter().map(|(_, style)| style),
             );
             let mut items = Vec::new();
@@ -868,7 +869,7 @@ mod tests {
                 &mut cell_occupancy_matrix,
                 &mut items,
                 || children.iter().map(|(index, style)| (*index, NodeId::from(*index), style)),
-                Direction::Rtl,
+                dirs,
                 GridAutoFlow::Row,
                 AlignSelf::START,
                 AlignSelf::START,
@@ -898,9 +899,11 @@ mod tests {
 
     #[test]
     fn rtl_spans_are_clamped_in_mirrored_coordinates() {
+        let dirs = InBothAbsAxis { horizontal: Direction::Rtl, vertical: Direction::Ltr };
+        let counts = InBothAbsAxis { horizontal: 9_000, vertical: 0 };
         let logical_span = Line { start: OriginZeroLine(-10_000), end: OriginZeroLine(-9_999) };
-        let mirrored_span = maybe_mirror_span(logical_span, AbsoluteAxis::Horizontal, Direction::Rtl, 9_000);
+        let mirrored_span = maybe_mirror_span(logical_span, AbsoluteAxis::Horizontal, dirs, counts);
         assert_eq!(mirrored_span, Line { start: OriginZeroLine(18_999), end: OriginZeroLine(19_000) });
-        assert_eq!(clamp_span_for_axis(mirrored_span, AbsoluteAxis::Horizontal, Direction::Rtl, 9_000), mirrored_span);
+        assert_eq!(clamp_span_for_axis(mirrored_span, AbsoluteAxis::Horizontal, dirs, counts), mirrored_span);
     }
 }

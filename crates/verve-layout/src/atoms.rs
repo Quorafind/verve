@@ -14,9 +14,11 @@ use std::sync::Arc;
 
 use taffy::{
     AvailableSpace, CompactLength, Dimension, LengthPercentage, LengthPercentageAuto, Size,
+    WritingMode,
 };
 
-use crate::inline::{Atom, Fragment, Ifc, RoomFit};
+use crate::inline::{Atom, Fragment, Ifc, RoomFit, along_and_across};
+use crate::layout::room_before_lines;
 use crate::layout_tree::LayoutTree;
 use crate::measure::TextMeasurer;
 use crate::props::{BaselineRule, Display, Follow, default_svg_box};
@@ -51,6 +53,15 @@ fn classify_box_fit(
                 .or_else(|| parent_style.and_then(|ps| ps.align_items)),
             None | Some(taffy::AlignItems::STRETCH)
         );
+    // A block that `justify-self` moves is as wide as its content (CSS Align 3 §6.1).
+    let is_justified = parent_style.is_some_and(|ps| {
+        matches!(ps.display, taffy::Display::Block | taffy::Display::FlowRoot)
+            && !ps.writing_mode.is_vertical()
+            && style
+                .justify_self
+                .or(ps.justify_items)
+                .is_some_and(|align| align.keyword != taffy::AlignItemsKeyword::Stretch)
+    });
     let width_raw = style.size.width.into_raw();
     let is_definite = if width_raw.tag() == CompactLength::LENGTH_TAG {
         true
@@ -67,7 +78,7 @@ fn classify_box_fit(
     } else if parent_flex_or_grid {
         col_flex_stretched && parent_definite
     } else {
-        parent_definite
+        parent_definite && !is_justified
     };
     let fit = if is_definite {
         RoomFit::Fill
@@ -115,24 +126,26 @@ pub(crate) fn has_percentages(style: &taffy::Style) -> bool {
         .any(|value| relative(value.into_raw()))
 }
 
-/// Makes the percentages and deferred `calc()` values of a box's width, margins and padding
-/// lengths of `basis`, the width of the content of the block the box is in, and resolves height
-/// percentages when the enclosing block has a definite content height (`basis_h`).
+/// Makes the percentages and deferred `calc()` values of a box's size lengths of `room`, the
+/// content box of the block the box is in as far as it is definite, and those of its margins and
+/// padding lengths of `basis`, how long the lines of that block are.
 fn resolve_percentages(
     taffy: &LayoutTree<Ifc>,
     style: &mut taffy::Style,
+    room: Size<Option<f32>>,
     basis: f32,
-    basis_h: Option<f32>,
 ) {
     let dimension = |value: &mut Dimension, b: f32| {
         if let Some(px) = taffy.resolve_relative_compact(value.into_raw(), b) {
             *value = Dimension::length(px);
         }
     };
-    dimension(&mut style.size.width, basis);
-    dimension(&mut style.min_size.width, basis);
-    dimension(&mut style.max_size.width, basis);
-    if let Some(bh) = basis_h {
+    if let Some(bw) = room.width {
+        dimension(&mut style.size.width, bw);
+        dimension(&mut style.min_size.width, bw);
+        dimension(&mut style.max_size.width, bw);
+    }
+    if let Some(bh) = room.height {
         dimension(&mut style.size.height, bh);
         dimension(&mut style.min_size.height, bh);
         dimension(&mut style.max_size.height, bh);
@@ -544,11 +557,11 @@ impl BoxTree {
         }
     }
 
-    /// The width of the border box taffy gave a node.
-    pub(crate) fn border_width(&self, node: taffy::NodeId) -> f32 {
+    /// The width and height of the border box taffy gave a node.
+    pub(crate) fn border_size(&self, node: taffy::NodeId) -> [f32; 2] {
         self.taffy
             .layout(node)
-            .map_or(0., |layout| layout.size.width)
+            .map_or([0.; 2], |layout| [layout.size.width, layout.size.height])
     }
 
     /// Sizes every atomic inline for the width its block has now, the deepest first.
@@ -613,7 +626,7 @@ impl BoxTree {
             else {
                 continue;
             };
-            let sized = self.size_atom(node, box_index, before, &mut known[at], measurer);
+            let sized = self.size_atom((box_index, holder), before, &mut known[at], measurer);
             self.atom_sized[at] = Some((avail, avail_h));
             let changed = self
                 .taffy
@@ -627,20 +640,24 @@ impl BoxTree {
         any_changed
     }
 
-    /// The atom with the size its box comes to when its block's content is `atom.avail` wide: as
-    /// wide as the content wants, no wider than the room and no narrower than it can be.
+    /// The atom with the size its box comes to when the lines of its block `holder` are
+    /// `atom.avail` long: as wide as the content wants, no wider than the room and no narrower
+    /// than it can be.
     ///
     /// Taffy lays the box out as a root, and a root's percentages are of the space it is offered,
     /// which is not its block's width. So for the sizing, the percentages that refer to the width
     /// of the block are made lengths of it.
     fn size_atom(
         &mut self,
-        node: taffy::NodeId,
-        box_index: usize,
+        (box_index, holder): (usize, usize),
         atom: Atom,
         known: &mut Option<(f32, f32)>,
         measurer: &dyn TextMeasurer,
     ) -> Atom {
+        let node = self.boxes[box_index].taffy;
+        let lines = self.boxes[holder].props.writing_mode;
+        let [width, height] = along_and_across(lines, [atom.avail, atom.avail_h]);
+        let room = Size { width, height };
         let original = self.taffy.style_rc(node).ok().cloned();
         let follow = self.boxes[box_index].props.follow;
         let fixed = follow == Follow::Nothing
@@ -652,8 +669,8 @@ impl BoxTree {
         let resolved = if let (Some(style), Follow::SvgAuto(ratio)) = (&original, follow) {
             let mut resolved = (**style).clone();
             let [w, h] = match (
-                atom.avail.filter(|w| *w > SAME),
-                atom.avail_h.filter(|h| *h > SAME),
+                room.width.filter(|w| *w > SAME),
+                room.height.filter(|h| *h > SAME),
             ) {
                 (Some(w), Some(h)) => [w, h],
                 (Some(w), None) => [w, w / ratio],
@@ -663,14 +680,14 @@ impl BoxTree {
             resolved.size.width = Dimension::length(w);
             resolved.size.height = Dimension::length(h);
             if let Some(avail) = atom.avail {
-                resolve_percentages(&self.taffy, &mut resolved, avail, atom.avail_h);
+                resolve_percentages(&self.taffy, &mut resolved, room, avail);
             }
             (resolved != **style).then_some(resolved)
         } else {
             match (&original, atom.avail) {
                 (Some(style), Some(avail)) => {
                     let mut resolved = (**style).clone();
-                    resolve_percentages(&self.taffy, &mut resolved, avail, atom.avail_h);
+                    resolve_percentages(&self.taffy, &mut resolved, room, avail);
                     (resolved != **style).then_some(resolved)
                 }
                 _ => None,
@@ -680,51 +697,76 @@ impl BoxTree {
         if let Some(resolved) = resolved {
             let _ = self.taffy.set_style(node, resolved);
         }
-        let sized = self.fit_atom(node, box_index, atom, known, fixed, measurer);
+        let sized = self.fit_atom((box_index, lines), atom, known, fixed, measurer);
         if changed && let Some(style) = original {
             let _ = self.taffy.set_style_rc(node, style);
         }
         sized
     }
 
+    /// The size of an atom on a line of `lines`, found along the lines of the box itself, which
+    /// may run across the ones it is on (CSS Writing Modes 4 §7.3).
     fn fit_atom(
         &mut self,
-        node: taffy::NodeId,
-        box_index: usize,
+        (box_index, lines): (usize, WritingMode),
         mut atom: Atom,
         known: &mut Option<(f32, f32)>,
         fixed: bool,
         measurer: &dyn TextMeasurer,
     ) -> Atom {
-        let before = atom.size;
+        let node = self.boxes[box_index].taffy;
+        let own = self.boxes[box_index].props.writing_mode;
+        // Which of the atom's two lengths, along its line and across it, its own lines are.
+        let side = usize::from(own.is_vertical() != lines.is_vertical());
+        let space = |along: AvailableSpace| {
+            let [width, height] = along_and_across(own, [along, AvailableSpace::MaxContent]);
+            Size { width, height }
+        };
+        let before = atom.size[side];
         // The box's layout in taffy is the one of its last `layout_alone`: only when none ran in
         // this call is it the one at the width it was sized to the round before.
         let mut laid_alone = false;
-        match *known {
-            Some((min, max)) if fixed => (atom.min_width, atom.max_width) = (min, max),
+        let (min, max) = match *known {
+            Some(found) if fixed => found,
             _ => {
                 laid_alone = true;
-                self.layout_alone(box_index, AvailableSpace::MinContent, measurer);
-                atom.min_width = self.border_width(node);
-                self.layout_alone(box_index, AvailableSpace::MaxContent, measurer);
-                atom.max_width = self.border_width(node);
-                *known = fixed.then_some((atom.min_width, atom.max_width));
+                let mut length = |room: AvailableSpace| {
+                    self.layout_alone_size(box_index, space(room), measurer);
+                    along_and_across(own, self.border_size(node))[0]
+                };
+                let found = (
+                    length(AvailableSpace::MinContent),
+                    length(AvailableSpace::MaxContent),
+                );
+                *known = fixed.then_some(found);
+                found
             }
+        };
+        let basis = atom.avail.unwrap_or(0.);
+        let margins = if side == 0 {
+            atom.margin[1].resolve(basis) + atom.margin[3].resolve(basis)
+        } else {
+            atom.margin[0].resolve(basis) + atom.margin[2].resolve(basis)
+        };
+        let room = if side == 0 {
+            atom.avail.unwrap_or(f32::INFINITY)
+        } else {
+            // Across lines whose block is as thick as they come to, the page is the limit.
+            let page = along_and_across(own, [self.viewport.0, self.viewport.1])[0];
+            atom.avail_h.unwrap_or(page)
+        };
+        let fit = max.min((room - margins).max(min));
+        if laid_alone || !fixed || (before - fit).abs() >= SAME || atom.size[1] <= 0. {
+            let room = AvailableSpace::Definite(fit + margins);
+            self.layout_alone_size(box_index, space(room), measurer);
+            atom.size = along_and_across(lines, self.border_size(node));
+            atom.baseline = self.atom_baseline(box_index, lines, measurer);
         }
-        let margins = atom.margin[1].resolve(atom.avail.unwrap_or(0.))
-            + atom.margin[3].resolve(atom.avail.unwrap_or(0.));
-        let room = atom.avail.map_or(f32::INFINITY, |avail| avail - margins);
-        let fit = atom.max_width.min(room.max(atom.min_width));
-        if !laid_alone && fixed && (before[0] - fit).abs() < SAME && before[1] > 0. {
-            // The same width as the round before, and the box is as that round laid it out.
-            return atom;
-        }
-        self.layout_alone(box_index, AvailableSpace::Definite(fit + margins), measurer);
-        atom.size = self
-            .taffy
-            .layout(node)
-            .map_or([0.; 2], |layout| [layout.size.width, layout.size.height]);
-        atom.baseline = self.baseline_of(box_index, measurer);
+        (atom.min_width, atom.max_width) = if side == 0 {
+            (min, max)
+        } else {
+            (atom.size[0], atom.size[0])
+        };
         atom
     }
 
@@ -752,16 +794,22 @@ impl BoxTree {
         (layout.size.height - border.top - border.bottom - padding.top - padding.bottom).max(0.)
     }
 
-    /// Whether `index` has a definite height independent of its own content (CSS 2.1 §10.5).
-    /// A percentage height whose containing block chain terminates in an `auto` height is
-    /// indefinite and must not feed the block's own line height back into an atomic inline child.
-    fn has_definite_height(&self, index: usize) -> bool {
+    /// Whether `index` has a height, or for a vertical box (`turned`) a width, that is definite
+    /// independent of its own content (CSS 2.1 §10.5). A percentage of a containing block whose
+    /// chain terminates in an `auto` size is indefinite and must not feed the block's own line
+    /// height back into an atomic inline child.
+    fn has_definite_thickness(&self, index: usize, turned: bool) -> bool {
         let mut cur = Some(index);
         while let Some(at) = cur {
             let Ok(style) = self.taffy.style(self.boxes[at].taffy) else {
                 return false;
             };
-            let raw = style.size.height.into_raw();
+            let (size, start, end) = if turned {
+                (style.size.width, style.inset.left, style.inset.right)
+            } else {
+                (style.size.height, style.inset.top, style.inset.bottom)
+            };
+            let raw = size.into_raw();
             if raw.tag() == CompactLength::LENGTH_TAG {
                 return true;
             }
@@ -769,89 +817,151 @@ impl BoxTree {
                 cur = self.boxes[at].parent();
                 continue;
             }
-            if style.position == taffy::Position::Absolute
-                && !style.inset.top.is_auto()
-                && !style.inset.bottom.is_auto()
-            {
+            if style.position == taffy::Position::Absolute && !start.is_auto() && !end.is_auto() {
                 return true;
             }
-            return false;
+            // A block fills the block it is in along its lines, which is not its thickness.
+            return turned && !style.writing_mode.is_vertical();
         }
         true
     }
 
-    /// The definite content height of `index`, if its style gives it a definite height.
-    fn definite_content_height(&self, index: usize) -> Option<f32> {
-        if !self.has_definite_height(index) {
+    /// How thick the content box of `index` is across its lines, if its style makes that definite.
+    fn definite_thickness(&self, index: usize) -> Option<f32> {
+        let mode = self.boxes[index].props.writing_mode;
+        if !self.has_definite_thickness(index, mode.is_vertical()) {
             return None;
         }
-        let layout = self.taffy.layout(self.boxes[index].taffy).ok()?;
-        let (border, padding) = (layout.border, layout.padding);
-        let h = (layout.size.height - border.top - border.bottom - padding.top - padding.bottom)
-            .max(0.);
-        (h > SAME).then_some(h)
+        let [_, thickness] = self.content_size(index);
+        (thickness > SAME).then_some(thickness)
     }
 
-    /// The distance from the top of a box's border box to the baseline of its last line: an
-    /// atomic inline sits on it. `None` for a box with no line in flow, and for one that clips
-    /// (its bottom margin edge is its baseline then).
-    fn baseline_of(&mut self, index: usize, measurer: &dyn TextMeasurer) -> Option<f32> {
-        let rule = self.boxes[index].props.baseline;
-        if let BaselineRule::FromBottom(up) = rule {
-            return self
-                .taffy
-                .layout(self.boxes[index].taffy)
-                .ok()
-                .map(|layout| layout.size.height - up);
-        }
-        if rule == BaselineRule::BorderBottom {
-            return self
-                .taffy
-                .layout(self.boxes[index].taffy)
-                .ok()
-                .map(|layout| layout.size.height);
-        }
-        if rule == BaselineRule::Last && self.boxes[index].props.clips() {
+    /// How long the lines of `index` are and how thick its content box is across them.
+    fn content_size(&self, index: usize) -> [f32; 2] {
+        along_and_across(
+            self.boxes[index].props.writing_mode,
+            [self.content_width(index), self.content_height(index)],
+        )
+    }
+
+    /// The distance from the over side of an atom's border box to the baseline it has on a line of
+    /// `lines` (CSS Inline 3 §4.2). `None` for a box that has none to give: one with no line in
+    /// flow, one that clips (its bottom margin edge is its baseline then) and one whose lines run
+    /// another way.
+    fn atom_baseline(
+        &mut self,
+        index: usize,
+        lines: WritingMode,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<f32> {
+        let props = &self.boxes[index].props;
+        let (rule, own) = (props.baseline, props.writing_mode);
+        let size = self.border_size(self.boxes[index].taffy);
+        let [_, thickness] = along_and_across(lines, size);
+        let last = match rule {
+            BaselineRule::FromBottom(up) => return Some(thickness - up),
+            BaselineRule::BorderBottom if lines.has_central_baseline() => {
+                return Some(thickness / 2.);
+            }
+            BaselineRule::BorderBottom => return Some(thickness),
+            BaselineRule::MarginBottom => return None,
+            BaselineRule::Last if props.clips() => return None,
+            // CSS Grid 1 §10.8 / CSS Flexbox 1 §8.5: inline-grid / inline-flex baselines are their
+            // first baseline, not the last in-flow descendant's last line.
+            BaselineRule::Last | BaselineRule::Text | BaselineRule::Content => {
+                !props.display.is_flex_or_grid()
+            }
+            BaselineRule::First => false,
+            BaselineRule::Final => true,
+        };
+        if !own.flows_like(lines) {
             return None;
         }
-        let display = self.boxes[index].props.display;
+        let clips = props.clips();
+        let at = match self.baseline_of(index, last, measurer) {
+            None if rule == BaselineRule::Content && !lines.is_vertical() => {
+                let layout = self.taffy.layout(self.boxes[index].taffy).ok()?;
+                thickness - layout.border.bottom - layout.padding.bottom
+            }
+            found => found?,
+        };
+        // What is scrolled out of a box is not what it stands on (CSS Align 3 §9.1).
+        let at = if clips { at.clamp(0., thickness) } else { at };
+        // Letters have their head on the right of a vertical line, on the left of one going up.
+        let is_from_right = lines.is_vertical() && lines != WritingMode::SidewaysLr;
+        Some(if is_from_right { size[0] - at } else { at })
+    }
+
+    /// Where the baseline of the first line of a box, or of its last, is: from the top of its
+    /// border box, or from its left when its lines are vertical.
+    fn baseline_of(
+        &mut self,
+        index: usize,
+        last: bool,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<f32> {
+        let props = &self.boxes[index].props;
+        let mode = props.writing_mode;
         let node = self.boxes[index].taffy;
-        // CSS Grid 1 §10.8 / CSS Flexbox 1 §8.5: inline-grid / inline-flex baselines are their
-        // first baseline computed by Taffy, not the last in-flow descendant's last line.
-        if matches!(
-            display,
-            Display::Grid | Display::InlineGrid | Display::Flex | Display::InlineFlex
-        ) {
-            return self.taffy.first_baseline_y(node);
+        if props.display.is_flex_or_grid() {
+            return self.taffy.baseline(node, last, mode.is_vertical());
         }
-        let width = self.content_width(index);
+        let [length, thickness] = self.content_size(index);
+        let layout = self.taffy.layout(node).ok();
+        let [left, top, right] = layout.map_or([0.; 3], |l| {
+            // The baseline moves with the lines the box does not start at its edge.
+            let [top, right, _, left] = room_before_lines(self, index);
+            [
+                l.border.left + l.padding.left + left,
+                l.border.top + l.padding.top + top,
+                right,
+            ]
+        });
         if let Some(ifc) = self.taffy.get_node_context_mut(node) {
-            let layout = ifc.layout(width, measurer);
+            let layout = ifc.layout(length, measurer);
+            let line = if last {
+                layout.lines.last()
+            } else {
+                layout.lines.first()
+            };
             // A field with no text stands on the baseline its text would have.
-            let baseline = match layout.lines.last() {
+            let baseline = match line {
                 Some(line) => line.baseline,
                 None => ifc.empty_baseline()?,
             };
-            // The baseline moves with the line a field centres in its box.
-            let centre = self.boxes[index].props.centre;
-            let offset = self.taffy.layout(node).map_or(0., |l| {
-                l.border.top + l.padding.top + crate::layout::lowering(centre, l)
+            return Some(if !mode.is_vertical() {
+                top + baseline
+            } else if mode.is_block_rtl() {
+                left + thickness - right - baseline
+            } else {
+                left + baseline
             });
-            return Some(offset + baseline);
         }
-        let children: Vec<u32> = self.children(index).to_vec();
-        for child in children.into_iter().rev() {
+        let mut children: Vec<u32> = self.children(index).to_vec();
+        if last {
+            children.reverse();
+        }
+        for child in children {
             let child = child as usize;
             let b = &self.boxes[child];
-            if b.atomic || b.props.float || b.props.position.is_out_of_flow() {
+            if b.atomic
+                || b.props.float
+                || b.props.position.is_out_of_flow()
+                || b.props.display == Display::TableCaption
+                || b.props.rendered_legend
+                || !b.props.writing_mode.flows_like(mode)
+            {
                 continue;
             }
-            if let Some(found) = self.baseline_of(child, measurer) {
-                let top = self
-                    .taffy
-                    .layout(self.boxes[child].taffy)
-                    .map_or(0., |layout| layout.location.y);
-                return Some(top + found);
+            if let Some(found) = self.baseline_of(child, last, measurer) {
+                let at = self.taffy.layout(self.boxes[child].taffy).map_or(0., |l| {
+                    if mode.is_vertical() {
+                        l.location.x
+                    } else {
+                        l.location.y
+                    }
+                });
+                return Some(at + found);
             }
         }
         None
@@ -883,8 +993,8 @@ impl BoxTree {
             let (width, height) = match last_holder {
                 Some((h, w, mh)) if h == holder => (w, mh),
                 _ => {
-                    let w = self.content_width(holder);
-                    let mh = self.definite_content_height(holder);
+                    let [w, _] = self.content_size(holder);
+                    let mh = self.definite_thickness(holder);
                     last_holder = Some((holder, w, mh));
                     (w, mh)
                 }
@@ -938,15 +1048,7 @@ impl BoxTree {
         for hi in holder_slice {
             let index = self.holders[hi];
             let node = self.boxes[index].taffy;
-            let width = if self
-                .taffy
-                .get_node_context(node)
-                .is_some_and(|ifc| ifc.vertical)
-            {
-                self.content_height(index)
-            } else {
-                self.content_width(index)
-            };
+            let [width, _] = self.content_size(index);
             let bands_owned: Box<[taffy::FloatBand]> = {
                 let bands = self.taffy.leaf_float_bands(node);
                 if bands.is_empty() {

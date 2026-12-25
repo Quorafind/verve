@@ -16,6 +16,7 @@ mod lines;
 mod spacing_trim;
 pub(crate) mod vertical;
 
+pub(crate) mod axes;
 pub(crate) mod breaks;
 pub(crate) mod query;
 pub(crate) mod space;
@@ -26,6 +27,7 @@ use std::sync::Arc;
 
 use verve_dom::{NodeId, Rect};
 
+pub(crate) use axes::{LineAxes, along_and_across};
 pub(crate) use collect::{Collector, Plan, has_content};
 pub(crate) use ifc::{Atom, Ifc, Parts, RoomFit};
 pub use style::{DecorationStyle, SpanPaint, TextDecoration, TextPaint, TextShadow};

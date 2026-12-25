@@ -217,6 +217,8 @@ const REFLECTED: &[(&str, ReflectedList)] = &[
             ("srcset", "srcset", Text),
             ("sizes", "sizes", Text),
             ("media", "media", Text),
+            ("width", "width", Unsigned(0)),
+            ("height", "height", Unsigned(0)),
         ],
     ),
     (

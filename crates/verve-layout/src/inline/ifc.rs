@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use taffy::{AvailableSpace, Size};
+use taffy::{AvailableSpace, Size, WritingMode};
 use verve_dom::NodeId;
 
 use super::InlineLayout;
+use super::axes;
 use super::breaks::{Hyphens, WordBreak};
 use super::chunks::{self, ChunkPool};
 use super::space::{Processed, WhiteSpace};
@@ -19,6 +20,7 @@ use super::vertical;
 use super::{Fragment, FragmentExtras, LineBox, TextFragment};
 use crate::marker::Bullet;
 use crate::measure::{Glyphs, PlacedGlyph, ShapedRun, TextMeasurer};
+use crate::props::BoxProps;
 use crate::value::Dim;
 use verve_dom::Rect;
 
@@ -350,7 +352,7 @@ impl Span {
             .map_or(0., |e| e.margin[side].resolve(basis))
     }
 
-    /// Top and bottom `(padding_top + border_top, padding_bottom + border_bottom)`.
+    /// The border and padding over the box on its line and under it.
     pub(crate) fn vertical_insets(&self, basis: f32) -> (f32, f32) {
         let Some(e) = self.edges.as_deref() else {
             return (0., 0.);
@@ -362,18 +364,20 @@ impl Span {
     }
 }
 
-/// An atomic inline: a box taffy lays out, which a line holds as one unbreakable thing.
+/// An atomic inline: a box taffy lays out, which a line holds as one unbreakable thing. Its
+/// lengths are those of its line (see [`super::axes`]): a width runs along it.
 #[derive(Clone, Debug)]
 pub(crate) struct Atom {
     pub node: NodeId,
     /// The box of the tree this is.
     pub box_index: usize,
     pub style: Arc<TextStyle>,
+    /// Over the box, at its right, under it and at its left.
     pub margin: [Dim; 4],
-    /// The border box at the width available to it now.
+    /// The border box at the width available to it now: along the line and across it.
     pub size: [f32; 2],
     /// From the top of the border box; `None` puts the bottom margin edge on the baseline
-    /// (CSS 2.1 §10.8.1).
+    /// (CSS 2.1 §10.8.1), or the middle of the margin box where boxes are centred on the line.
     pub baseline: Option<f32>,
     /// The border box's width when the line has room for it all, and when it has none.
     pub max_width: f32,
@@ -386,22 +390,20 @@ pub(crate) struct Atom {
 
 impl Atom {
     /// How far the box reaches above its baseline and below it, margins in.
-    pub(crate) fn extents(&self, basis: f32) -> (f32, f32) {
-        let Some(baseline) = self.baseline else {
-            let height = self.size[1];
-            let (top, bottom) = (self.margin[0].resolve(basis), self.margin[2].resolve(basis));
-            return (top + height + bottom, 0.);
+    pub(crate) fn extents(&self, basis: f32, mode: WritingMode) -> (f32, f32) {
+        let (top, bottom) = (self.margin[0].resolve(basis), self.margin[2].resolve(basis));
+        let whole = top + self.size[1] + bottom;
+        let above = match self.baseline {
+            Some(baseline) => top + baseline,
+            None if mode.has_central_baseline() => whole / 2.,
+            None => whole,
         };
-        (
-            self.margin[0].resolve(basis) + baseline,
-            self.size[1] - baseline + self.margin[2].resolve(basis),
-        )
+        (above, whole - above)
     }
 
     /// The distance from the top of the border box to the baseline the box sits on.
-    pub(crate) fn baseline_from_top(&self, basis: f32) -> f32 {
-        self.baseline
-            .unwrap_or_else(|| self.size[1] + self.margin[2].resolve(basis))
+    pub(crate) fn baseline_from_top(&self, basis: f32, mode: WritingMode) -> f32 {
+        self.extents(basis, mode).0 - self.margin[0].resolve(basis)
     }
 
     /// The width a line gives the box, margins in, when it is `size`, `max_width` or `min_width`.
@@ -474,6 +476,11 @@ impl SizeCache {
 /// [`Ifc`] so ordinary blocks keep compact storage (`<= 144` bytes).
 struct IfcRare {
     intrinsic: [f32; 2],
+    /// The control is as big as its text (`field-sizing: content`): `intrinsic` is the least it
+    /// is, and its lines leave room for the caret.
+    fits_text: bool,
+    /// The control has its one line in the middle rather than its first at the start.
+    centres: bool,
     first_line: Option<Arc<TextStyle>>,
 }
 
@@ -491,10 +498,8 @@ pub(crate) struct Ifc {
     pub clips: bool,
     /// The block is `display: -webkit-box`.
     pub webkit_box: bool,
-    /// The block uses a vertical writing mode (inline axis is physical height).
-    pub vertical: bool,
-    /// When `vertical` is true, lines stack right-to-left (`vertical-rl` / `sideways-rl`).
-    pub vertical_rl: bool,
+    /// How the lines run on the page.
+    pub mode: WritingMode,
     /// True when at least one non-ASCII text item contains a fullwidth punctuation candidate
     /// for CSS Text 4 `text-spacing-trim`. ASCII paragraphs keep this `false` for zero overhead.
     pub(crate) has_cjk_punct: bool,
@@ -526,11 +531,22 @@ pub(crate) struct Parts {
 }
 
 impl Ifc {
+    /// The lines of the box `index`, which `props` describe.
+    pub(crate) fn of_box(parts: Parts, index: usize, props: &BoxProps) -> Self {
+        let mut ifc = Self::new(parts);
+        ifc.box_index = index as u32;
+        ifc.mode = props.writing_mode;
+        ifc.set_intrinsic(props.intrinsic, props.centre.is_some(), props.fits_text);
+        ifc
+    }
+
     pub(crate) fn new(parts: Parts) -> Self {
         let has_cjk_punct = super::spacing_trim::may_have_cjk_punct(&parts.texts);
         let rare = parts.first_line.map(|first_line| {
             Box::new(IfcRare {
                 intrinsic: [f32::NAN; 2],
+                fits_text: false,
+                centres: false,
                 first_line: Some(first_line),
             })
         });
@@ -544,8 +560,7 @@ impl Ifc {
             atoms: parts.atoms.into_boxed_slice(),
             clips: parts.clips,
             webkit_box: parts.webkit_box,
-            vertical: false,
-            vertical_rl: false,
+            mode: WritingMode::HorizontalTb,
             has_cjk_punct,
             chunks: None,
             rare,
@@ -562,7 +577,12 @@ impl Ifc {
     }
 
     #[inline]
-    pub(crate) fn set_intrinsic(&mut self, intrinsic: [Option<f32>; 2]) {
+    pub(crate) fn set_intrinsic(
+        &mut self,
+        intrinsic: [Option<f32>; 2],
+        centres: bool,
+        fits_text: bool,
+    ) {
         if intrinsic[0].is_none() && intrinsic[1].is_none() {
             if let Some(rare) = self.rare.as_deref_mut() {
                 rare.intrinsic = [f32::NAN; 2];
@@ -575,9 +595,13 @@ impl Ifc {
         let rare = self.rare.get_or_insert_with(|| {
             Box::new(IfcRare {
                 intrinsic: [f32::NAN; 2],
+                fits_text: false,
+                centres: false,
                 first_line: None,
             })
         });
+        rare.centres = centres;
+        rare.fits_text = fits_text;
         rare.intrinsic = [
             intrinsic[0].unwrap_or(f32::NAN),
             intrinsic[1].unwrap_or(f32::NAN),
@@ -586,8 +610,24 @@ impl Ifc {
 
     #[inline]
     fn intrinsic_at(&self, axis: usize) -> Option<f32> {
-        let value = self.rare.as_deref()?.intrinsic[axis];
-        (!value.is_nan()).then_some(value)
+        let rare = self.rare.as_deref()?;
+        let value = rare.intrinsic[axis];
+        (!value.is_nan() && !rare.fits_text).then_some(value)
+    }
+
+    /// The least a control that is as big as its text is along `axis`.
+    #[inline]
+    fn least(&self, axis: usize) -> Option<f32> {
+        let rare = self.rare.as_deref()?;
+        let value = rare.intrinsic[axis];
+        (!value.is_nan() && rare.fits_text).then_some(value)
+    }
+
+    /// The room the lines of such a control leave for the caret, which Chromium draws 1px wide.
+    #[inline]
+    fn caret_room(&self) -> f32 {
+        let fits = self.rare.as_deref().is_some_and(|rare| rare.fits_text);
+        if fits { 1. } else { 0. }
     }
 
     /// Builds [`Self::chunks`] on demand if it has not been built yet or was dropped after layout.
@@ -616,13 +656,24 @@ impl Ifc {
         self.sizes.clear();
     }
 
-    /// Where the baseline of a control with no text is: its text's, were it centred in the
-    /// control's height. `None` for a box that is not a control.
+    /// Where the baseline of a control with no text is: the one its first line would have, were it
+    /// centred in a control that does so. `None` for a box that is not a control.
     pub(crate) fn empty_baseline(&self) -> Option<f32> {
-        let height = self.intrinsic_at(1)?;
-        let metrics = self.root.metrics;
-        let content = metrics.ascent + metrics.descent;
-        Some((height - content) / 2. + metrics.ascent)
+        let axis = usize::from(!self.mode.is_vertical());
+        let height = self.intrinsic_at(axis).or_else(|| self.least(axis))?;
+        let centres = self.rare.as_deref().is_some_and(|rare| rare.centres);
+        let (above, below) = if centres {
+            let (above, below) = vertical::letters(&self.root.metrics, self.mode);
+            let half = (height - above - below) / 2.;
+            (above + half, below + half)
+        } else {
+            vertical::extents(&self.root, self.mode)
+        };
+        Some(if axes::is_flipped(self.mode) {
+            below
+        } else {
+            above
+        })
     }
 
     /// Whether `self.laid` already holds the exact `Arc<InlineLayout>` for `width`.
@@ -673,7 +724,7 @@ impl Ifc {
     /// constructing `ChunkPool`, `Filler`, `Acc`, or `vertical::Solver`.
     fn layout_simple_single(&self, text: &TextItem, width: f32) -> InlineLayout {
         let w = text.run.width;
-        let (above, below) = vertical::extents(&self.root);
+        let (above, below) = vertical::extents(&self.root, self.mode);
         let height = above + below;
         let baseline = above;
         let offset = if !width.is_finite() {
@@ -799,7 +850,7 @@ impl Ifc {
         if let Some(text) = self.simple_single_text()
             && text.run.width <= width + 0.01
         {
-            let (above, below) = vertical::extents(&self.root);
+            let (above, below) = vertical::extents(&self.root, self.mode);
             let size = [text.run.width, above + below];
             self.sizes.insert(key, size);
             return size;
@@ -821,8 +872,8 @@ impl Ifc {
         } else {
             self.size(f32::INFINITY, measurer)[0]
         };
-        self.max = width;
-        width
+        self.max = width + self.caret_room();
+        self.max
     }
 
     /// The width of the longest thing that cannot be broken.
@@ -833,7 +884,7 @@ impl Ifc {
         if let Some(text) = self.simple_single_text() {
             let ws = self.root.white_space;
             if matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre) {
-                self.min = text.run.width;
+                self.min = text.run.width + self.caret_room();
                 return self.min;
             }
             if ws == WhiteSpace::Normal
@@ -860,14 +911,13 @@ impl Ifc {
                         widest = widest.max(text.x_at_byte(i) - text.x_at_byte(start));
                     }
                 }
-                self.min = widest;
-                return widest;
+                self.min = widest + self.caret_room();
+                return self.min;
             }
         }
         self.ensure_chunks();
-        let width = super::lines::min_content(self, measurer);
-        self.min = width;
-        width
+        self.min = super::lines::min_content(self, measurer) + self.caret_room();
+        self.min
     }
 
     /// Takes the size an atomic inline now has. Answers whether it is not the one it had, which
@@ -900,7 +950,7 @@ impl Ifc {
         need_baselines: bool,
         measurer: &dyn TextMeasurer,
     ) -> taffy::LeafOutput {
-        if self.vertical {
+        if self.mode.is_vertical() {
             // Vertical writing mode: inline axis is physical height, block axis is physical width.
             let (inline_size, layout_inline) = match known.height.or_else(|| self.intrinsic_at(1)) {
                 Some(h) => (h, h),
@@ -923,10 +973,14 @@ impl Ifc {
                 },
             };
             if !need_baselines {
-                let block_size = known
-                    .width
-                    .or_else(|| self.intrinsic_at(0))
-                    .unwrap_or_else(|| self.size_with_floats(layout_inline, bands, measurer)[1]);
+                let block_size =
+                    known
+                        .width
+                        .or_else(|| self.intrinsic_at(0))
+                        .unwrap_or_else(|| {
+                            let lines = self.size_with_floats(layout_inline, bands, measurer)[1];
+                            lines.max(self.least(0).unwrap_or(0.))
+                        });
                 return taffy::LeafOutput::from_size(Size {
                     width: block_size,
                     height: inline_size,
@@ -937,9 +991,13 @@ impl Ifc {
             let block_size = known
                 .width
                 .or_else(|| self.intrinsic_at(0))
-                .unwrap_or(content_block);
+                .unwrap_or_else(|| content_block.max(self.least(0).unwrap_or(0.)));
             let map_x = |b: f32| {
-                if self.vertical_rl { block_size - b } else { b }
+                if self.mode.is_block_rtl() {
+                    block_size - b
+                } else {
+                    b
+                }
             };
             return taffy::LeafOutput {
                 size: Size {
@@ -993,14 +1051,17 @@ impl Ifc {
             let height = known
                 .height
                 .or_else(|| self.intrinsic_at(1))
-                .unwrap_or_else(|| self.size_with_floats(layout_width, bands, measurer)[1]);
+                .unwrap_or_else(|| {
+                    let lines = self.size_with_floats(layout_width, bands, measurer)[1];
+                    lines.max(self.least(1).unwrap_or(0.))
+                });
             return taffy::LeafOutput::from_size(Size { width, height });
         }
         let (content_h, first_b, last_b) = self.horizontal_metrics(layout_width, bands, measurer);
         let height = known
             .height
             .or_else(|| self.intrinsic_at(1))
-            .unwrap_or(content_h);
+            .unwrap_or_else(|| content_h.max(self.least(1).unwrap_or(0.)));
         taffy::LeafOutput {
             size: Size { width, height },
             first_baselines: taffy::Point {
@@ -1034,7 +1095,7 @@ impl Ifc {
             if let Some(text) = self.simple_single_text()
                 && text.run.width <= width + 0.01
             {
-                let (above, below) = vertical::extents(&self.root);
+                let (above, below) = vertical::extents(&self.root, self.mode);
                 let h = above + below;
                 self.sizes.insert(key, [text.run.width, h]);
                 return (h, Some(above), Some(above));
@@ -1061,7 +1122,8 @@ impl Ifc {
         (made.height, fb, lb)
     }
 
-    /// Computes `(block_size, first_central_baseline, last_central_baseline)` for vertical lines.
+    /// Computes `(block_size, first_baseline, last_baseline)` for vertical lines, from the edge the
+    /// first line is at.
     fn vertical_metrics(
         &mut self,
         inline_len: f32,
@@ -1074,9 +1136,15 @@ impl Ifc {
         } else {
             super::lines::build_with_floats(self, measurer, inline_len, bands, false)
         };
-        let first = made.lines.first().map(|l| l.rect.y + l.rect.height * 0.5);
-        let last = made.lines.last().map(|l| l.rect.y + l.rect.height * 0.5);
-        (made.height, first, last)
+        if made.lines.is_empty() {
+            let empty = self.empty_baseline();
+            return (made.height, empty, empty);
+        }
+        (
+            made.height,
+            Some(made.first_baseline),
+            Some(made.last_baseline),
+        )
     }
 
     /// The content size taffy asks for: a width it knows, or the content's own, and the height

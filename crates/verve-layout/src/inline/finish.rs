@@ -7,6 +7,7 @@ use std::sync::Arc;
 use verve_dom::Rect;
 use verve_dom::fxhash::FxHashMap;
 
+use super::axes;
 use super::breaks::is_cjk;
 use super::chunks::Piece;
 use super::ifc::{Ifc, TextItem};
@@ -161,7 +162,7 @@ fn one(
     let basis = super::lines::basis(block_width);
     let mut solved = vertical::solve(ifc, &acc, basis);
     if let Some(fl) = fl_style {
-        let (fl_above, fl_below) = vertical::extents(fl);
+        let (fl_above, fl_below) = vertical::extents(fl, ifc.mode);
         let cur_below = (solved.height - solved.baseline).max(0.);
         let above = solved.baseline.max(fl_above);
         let below = cur_below.max(fl_below);
@@ -200,13 +201,32 @@ fn one(
     } else {
         (Box::default(), Box::default())
     };
-    let line = LineBox {
+    let mut line = LineBox {
         rect: Rect::new(slot_left, y, line_width, solved.height),
         baseline: y + solved.baseline,
         fragments,
         spans,
     };
+    if axes::is_flipped(ifc.mode) {
+        turn_over(&mut line);
+    }
     (line, end)
+}
+
+/// Turns a line about its middle, for a block whose lines have their foot towards the line before.
+fn turn_over(line: &mut LineBox) {
+    let edges = 2. * line.rect.y + line.rect.height;
+    let turn = |rect: &mut Rect| rect.y = edges - rect.y - rect.height;
+    line.baseline = edges - line.baseline;
+    for fragment in &mut line.fragments {
+        match fragment {
+            Fragment::Text(text) => text.baseline = edges - text.baseline,
+            Fragment::Atomic { rect, .. } => turn(rect),
+        }
+    }
+    for span in &mut line.spans {
+        turn(&mut span.rect);
+    }
 }
 
 /// Where content starts on the line: honors `text-indent` including `hanging` and `each-line`.
@@ -564,7 +584,7 @@ impl Geometry<'_> {
                     let atom = &ifc.atoms[slot as usize];
                     let basis = super::lines::basis(self.width);
                     let left = atom.margin[3].resolve(basis);
-                    let top = atom.baseline_from_top(basis);
+                    let top = atom.baseline_from_top(basis, ifc.mode);
                     let above =
                         self.baseline + solved.atoms.get(&slot).copied().unwrap_or(0.) - top;
                     out.push(Fragment::Atomic {
@@ -707,11 +727,11 @@ impl Geometry<'_> {
     fn span_rect(&self, span: u32, (x0, x1): (f32, f32), solved: &Solved) -> Rect {
         let info = &self.ifc.spans[span as usize];
         let basis = super::lines::basis(self.width);
-        let metrics = &info.style.metrics;
+        let (above, below) = vertical::letters(&info.style.metrics, self.ifc.mode);
         let (inset_top, inset_bottom) = info.vertical_insets(basis);
         let base = self.baseline + solved.of_span(Some(span));
-        let y0 = base - metrics.ascent - inset_top;
-        let y1 = base + metrics.descent + inset_bottom;
+        let y0 = base - above - inset_top;
+        let y1 = base + below + inset_bottom;
         let left = self.left(x0, x1 - x0);
         Rect::new(left, y0, x1 - x0, y1 - y0)
     }

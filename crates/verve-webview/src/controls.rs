@@ -8,7 +8,7 @@
 use std::time::Duration;
 use web_time::Instant;
 
-use verve_dom::{MEDIA_THUMB_RADIUS, MediaBarLayout, Rect};
+use verve_dom::{MEDIA_THUMB_RADIUS, MediaBarLayout, Rect, SliderRun};
 use verve_layout::{
     ControlKind, ControlLook, DateKind, MediaBarState, PaintItem, Placed, Rgba, SelectOption,
 };
@@ -80,8 +80,13 @@ pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
             ..
         } => list_rows(at, (options, *row), look, &mut shapes),
         ControlKind::Select { .. } => arrow(at, look, &mut shapes),
-        ControlKind::Range { min, max, value } => {
-            range(at, (*min, *max, *value), look, &mut shapes)
+        ControlKind::Range {
+            min,
+            max,
+            value,
+            run,
+        } => {
+            range(at, (*min, *max, *value), *run, look, &mut shapes);
         }
         ControlKind::Progress { value } => progress(at, *value, look, &mut shapes),
         ControlKind::Meter {
@@ -343,24 +348,43 @@ fn date_icon(at: Rect, kind: DateKind, look: &ControlLook, out: &mut Vec<Shape>)
     }
 }
 
-fn range(at: Rect, (min, max, value): (f64, f64, f64), look: &ControlLook, out: &mut Vec<Shape>) {
-    let track = Rect::new(at.x, at.y + at.height / 2. - 2., at.width, 4.);
+fn range(
+    at: Rect,
+    (min, max, value): (f64, f64, f64),
+    run: SliderRun,
+    look: &ControlLook,
+    out: &mut Vec<Shape>,
+) {
+    // Everything is worked out along the slider and turned to where it is.
+    let (start, middle, length, thickness) = if run.is_vertical() {
+        (at.y, at.x + at.width / 2., at.height, at.width)
+    } else {
+        (at.x, at.y + at.height / 2., at.width, at.height)
+    };
+    let along = |from: f32, to: f32, thick: f32| {
+        let (from, to) = if run.is_backwards() {
+            (length - to, length - from)
+        } else {
+            (from, to)
+        };
+        if run.is_vertical() {
+            Rect::new(middle - thick / 2., start + from, thick, to - from)
+        } else {
+            Rect::new(start + from, middle - thick / 2., to - from, thick)
+        }
+    };
     let across = if max > min {
         ((value - min) / (max - min)) as f32
     } else {
         0.
     };
-    let diameter = 12_f32.min(at.height);
-    let thumb_x = at.x + diameter / 2. + (at.width - diameter) * across;
+    let diameter = 12_f32.min(thickness);
+    let before = (length - diameter) * across;
+    let track = along(0., length, 4.);
     out.push(fill(track, 2., dimmed(TRACK, look)));
-    let done = Rect::new(track.x, track.y, (thumb_x - track.x).max(0.), track.height);
+    let done = along(0., (before + diameter / 2.).max(0.), 4.);
     out.push(fill(done, 2., dimmed(look.accent, look)));
-    let thumb = Rect::new(
-        thumb_x - diameter / 2.,
-        at.y + (at.height - diameter) / 2.,
-        diameter,
-        diameter,
-    );
+    let thumb = along(before, before + diameter, diameter);
     out.push(fill(thumb, diameter / 2., dimmed(look.accent, look)));
 }
 

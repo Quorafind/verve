@@ -14,7 +14,7 @@ use verve_dom::{NodeId, Rect};
 
 use crate::inline::InlineLayout;
 use crate::inline::query::{self, Placement};
-use crate::layout::Laid;
+use crate::layout::{Laid, line_axes};
 use crate::place::screen_of;
 use crate::tree::BoxTree;
 
@@ -61,6 +61,7 @@ pub(crate) fn changed_boxes(was: &Laid, now: &Laid, tree: &BoxTree) -> Option<Ch
             || was.size[index] != now.size[index]
             || was.border[index] != now.border[index]
             || was.padding[index] != now.padding[index]
+            || was.lowered_lines(index) != now.lowered_lines(index)
         {
             changed.moved.push(index);
             if changed.moved.len() > MOVED_AT_MOST {
@@ -85,17 +86,13 @@ pub(crate) fn placement(
 ) -> Option<Placement> {
     let size = laid.size[index];
     let rect = Rect::new(at[0], at[1], size[0], size[1]);
-    let [top, right, _, left] = laid.border[index];
-    let [pad_top, pad_right, _, pad_left] = laid.padding[index];
-    let props = &tree.boxes[index].props;
+    let [top, _, _, left] = laid.around_lines(index);
     Some(Placement {
         holder: index,
-        origin: [rect.x + left + pad_left, rect.y + top + pad_top],
+        origin: [rect.x + left, rect.y + top],
         layout: tree.inline[index].clone()?,
         bounds: rect,
-        vertical: props.is_vertical_writing_mode(),
-        vertical_rl: props.is_vertical_rl(),
-        content_width: (rect.width - left - right - pad_left - pad_right).max(0.),
+        axes: line_axes(tree, laid, index),
     })
 }
 

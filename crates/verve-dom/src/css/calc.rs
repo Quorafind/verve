@@ -10,7 +10,7 @@
 
 use super::font_units::FontUnits;
 use super::media::Environment;
-use super::syntax::{decimal, matching_parenthesis};
+use super::syntax::{decimal, matching_parenthesis, stands_at};
 use super::values::ROOT_FONT_SIZE;
 
 /// The largest length, in pixels: what an infinite one is, as in Chrome.
@@ -738,11 +738,7 @@ impl Reader<'_> {
         if name == "progress" {
             self.skip_space();
             let rest = &self.text[self.at..];
-            if rest.len() >= 8
-                && rest.is_char_boundary(8)
-                && rest[..8].eq_ignore_ascii_case("no-clamp")
-                && rest[8..].starts_with(char::is_whitespace)
-            {
+            if stands_at(rest, 0, "no-clamp") && rest[8..].starts_with(char::is_whitespace) {
                 clamped = false;
                 self.at += 8;
             }

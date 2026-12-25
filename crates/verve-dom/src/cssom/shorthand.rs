@@ -4,10 +4,12 @@
 //! O(1) via first-byte dispatch in [`is_cssom_shorthand`] and [`parent_shorthands`] so ordinary
 //! `el.style` operations incur zero extra allocations.
 
+mod groups;
 mod serialize;
 
 use super::shown_value;
 use crate::css::{Easing, length, split_outside, words};
+pub(crate) use groups::split_alignment;
 pub(crate) use serialize::{
     font_stretch_to_shorthand_keyword, serialize_block_with_shorthands, serialize_shorthand,
     serialize_shorthand_from_fn,
@@ -19,7 +21,7 @@ pub(crate) fn is_cssom_shorthand(name: &str) -> bool {
     let Some(&first) = name.as_bytes().first() else {
         return false;
     };
-    match first {
+    let known = match first {
         b'a' => matches!(name, "animation" | "animation-range"),
         b'b' => matches!(
             name,
@@ -41,13 +43,7 @@ pub(crate) fn is_cssom_shorthand(name: &str) -> bool {
         ),
         b'g' => matches!(
             name,
-            "gap"
-                | "grid-gap"
-                | "grid"
-                | "grid-template"
-                | "grid-area"
-                | "grid-row"
-                | "grid-column"
+            "gap" | "grid" | "grid-template" | "grid-area" | "grid-row" | "grid-column"
         ),
         b'i' => name == "inset",
         b'l' => name == "list-style",
@@ -60,13 +56,21 @@ pub(crate) fn is_cssom_shorthand(name: &str) -> bool {
         b't' => matches!(name, "transition" | "text-wrap"),
         b'w' => name == "white-space",
         _ => false,
-    }
+    };
+    known || !groups::longhands(name).is_empty()
 }
 
 /// Shorthands that might already exist unexpanded in a parsed HTML `style="..."` attribute and
 /// own `longhand`. Returns `&[]` in O(1) for unrelated properties (`width`, `color`, `opacity`…).
 #[inline]
 pub(crate) fn parent_shorthands(longhand: &str) -> &'static [&'static str] {
+    match physical_parents(longhand) {
+        [] => groups::parents(longhand),
+        found => found,
+    }
+}
+
+fn physical_parents(longhand: &str) -> &'static [&'static str] {
     let Some(&first) = longhand.as_bytes().first() else {
         return &[];
     };
@@ -127,7 +131,7 @@ pub(crate) fn parent_shorthands(longhand: &str) -> &'static [&'static str] {
             _ => &[],
         },
         b'c' => match longhand {
-            "column-gap" => &["gap", "grid-gap"],
+            "column-gap" => &["gap"],
             "contain-intrinsic-width" | "contain-intrinsic-height" => &["contain-intrinsic-size"],
             _ => &[],
         },
@@ -178,7 +182,7 @@ pub(crate) fn parent_shorthands(longhand: &str) -> &'static [&'static str] {
         },
         b'r' => match longhand {
             "right" => &["inset"],
-            "row-gap" => &["gap", "grid-gap"],
+            "row-gap" => &["gap"],
             _ => &[],
         },
         b't' => match longhand {
@@ -362,7 +366,7 @@ pub(crate) fn shorthand_longhands(shorthand: &str) -> &'static [&'static str] {
             "border-bottom-right-radius",
             "border-bottom-left-radius",
         ],
-        "gap" | "grid-gap" => &["row-gap", "column-gap"],
+        "gap" => &["row-gap", "column-gap"],
         "overflow" => &["overflow-x", "overflow-y"],
         "place-items" => &["align-items", "justify-items"],
         "place-content" => &["align-content", "justify-content"],
@@ -394,7 +398,7 @@ pub(crate) fn shorthand_longhands(shorthand: &str) -> &'static [&'static str] {
         ],
         "font-variant" => FONT_VARIANT_LONGHANDS,
         "font" => FONT_ALL_LONGHANDS,
-        _ => &[],
+        _ => groups::longhands(shorthand),
     }
 }
 
@@ -463,7 +467,7 @@ pub(crate) fn expand_shorthand(name: &str, value: &str) -> Option<Vec<(&'static 
             ])
         }
         "border-radius" => Some(expand_border_radius(trimmed)),
-        "gap" | "grid-gap" => {
+        "gap" => {
             let parts = words(trimmed);
             let row = parts.first().copied().unwrap_or("normal").to_owned();
             let col = parts
@@ -485,12 +489,7 @@ pub(crate) fn expand_shorthand(name: &str, value: &str) -> Option<Vec<(&'static 
             Some(vec![("overflow-x", x), ("overflow-y", y)])
         }
         "place-items" | "place-content" | "place-self" => {
-            let parts = words(trimmed);
-            let align = parts.first().copied().unwrap_or("normal").to_owned();
-            let justify = parts
-                .get(1)
-                .copied()
-                .map_or_else(|| align.clone(), str::to_owned);
+            let (align, justify) = split_alignment(name, trimmed);
             Some(vec![(longhands[0], align), (longhands[1], justify)])
         }
         "flex" => Some(expand_flex(trimmed)),
@@ -510,7 +509,7 @@ pub(crate) fn expand_shorthand(name: &str, value: &str) -> Option<Vec<(&'static 
         "font-synthesis" => Some(expand_font_synthesis(trimmed)),
         "font-variant" => Some(expand_font_variant(trimmed)),
         "font" => expand_font(trimmed),
-        _ => None,
+        _ => groups::expand(name, trimmed),
     }
 }
 

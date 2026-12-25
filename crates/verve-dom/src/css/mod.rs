@@ -49,6 +49,7 @@
 //! Lifted from su-editor's Obsidian host (its cascade, `var()` and incremental restyle) with a
 //! selector engine of its own.
 
+mod aliases;
 mod animate;
 mod apply;
 mod attr_fn;
@@ -68,6 +69,7 @@ mod if_fn;
 mod import;
 mod interpolate;
 mod layer;
+pub(crate) mod layers;
 mod logical;
 mod media;
 mod memory;
@@ -94,6 +96,7 @@ mod validity;
 mod values;
 mod variables;
 
+pub(crate) use aliases::{grammar_name, unaliased};
 pub(crate) use animate::{
     AnimationStore, Direction, Event as AnimationEvent, Fill, Keyframes,
     Outcome as AnimationOutcome, PlayState, Running, Timing,
@@ -107,26 +110,26 @@ pub use calc_size::{
 pub(crate) use cascade::style_of_part;
 pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
-pub(crate) use color_value::checked as checked_color;
+pub(crate) use color_value::{checked as checked_color, is_color};
 pub(crate) use easing::Easing;
 pub use font_units::{FontQuery, FontUnitProvider, FontUnits};
 pub(crate) use font_units::{FontTable, SharedFontTable};
 pub(crate) use grammar::checked as checked_grammar;
 pub(crate) use import::{ImportScope, imports};
 pub(crate) use interpolate::{
-    Composite, canonical_hyphenate_limit_chars, canonical_shadow, eval_transform_4x4,
+    Composite, canonical_hyphenate_limit_chars, computed_shadows, eval_transform_4x4,
     font_stretch_computed, format_mat4, parse_transform_origin_triple,
 };
 pub(crate) use layer::LayerOrder;
 pub(crate) use logical::computed_with as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
-pub(crate) use post::Surroundings;
+pub(crate) use post::{Surroundings, takes_dark};
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
 pub(crate) use serialize::{
-    box_sides, computed as computed_text, computed_position, sides_text,
-    specified as specified_text,
+    box_sides, computed as computed_text, computed_edge, computed_images, computed_position,
+    is_local_or_whole, sides_text, specified as specified_text, with_urls,
 };
 pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
 pub(crate) use sheet::{SheetTargets, valid_float_value};
@@ -135,14 +138,15 @@ pub use syntax::{
     call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
     unquote, words,
 };
-pub(crate) use syntax::{family_names, split_outside};
+pub(crate) use syntax::{family_names, split_outside, stands_at};
 pub use text_transform::{apply_text_transform, full_size_kana, full_width, math_auto};
 pub use transform::{TransformArgument, TransformFunction, parse_angle_rad, transform_list};
+pub(crate) use values::QUIRKS_SHEET;
 pub(crate) use values::{
-    ROOT_FONT_SIZE, computed_length_value, font_longhands, font_size_px, unprefix_property,
-    value_or_initial,
+    ROOT_FONT_SIZE, computed_length_value, font_longhands, font_size_px, value_or_initial,
 };
 pub use values::{USER_AGENT_SHEET, initial_value, is_inherited};
+pub(crate) use values::{starts_at_current_color, unset_line_width};
 pub(crate) use variables::{custom_value, substitutions_parse};
 
 #[cfg(test)]

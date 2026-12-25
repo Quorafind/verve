@@ -336,7 +336,7 @@ pub(crate) fn screen_of(
         let natural = match node.parent() {
             Some(parent) => {
                 let p = laid.origin[parent];
-                let moved = if Some(parent) == tree.html {
+                let moved = if Some(parent) == tree.html || node.props.rendered_legend {
                     [0.; 2]
                 } else {
                     offset_of(parent)
@@ -408,8 +408,9 @@ fn natural_origin(
         Some(parent) => {
             let p = laid.origin[parent];
             let ps = parent_screen.unwrap_or([placed.rect[parent].x, placed.rect[parent].y]);
-            // The page's scroll is already in where the root element is.
-            let moved = if Some(parent) == tree.html {
+            // The page's scroll is already in where the root element is, and a legend is on the
+            // border of its fieldset, not in what scrolls.
+            let moved = if Some(parent) == tree.html || node.props.rendered_legend {
                 [0.; 2]
             } else {
                 placed.offset_of(parent)
@@ -726,6 +727,7 @@ fn is_frame(tree: &BoxTree, index: usize, most: [f32; 2]) -> bool {
 fn frames_within(tree: &BoxTree, placed: &Placed, inside: &[[f32; 2]], index: usize) -> [f32; 2] {
     let node = &tree.boxes[index];
     let (base, frame) = match node.parent() {
+        Some(parent) if node.props.rendered_legend => return inside[parent],
         Some(parent) => (inside[parent], parent),
         None if node.props.position == Position::Fixed || Some(index) == tree.html => {
             return [0.; 2];
@@ -792,7 +794,8 @@ fn sticky_item(
     let back = scrolls_back_at(tree, parent);
     let rtl = tree
         .style_of(parent)
-        .is_some_and(|style| style.direction == taffy::Direction::Rtl);
+        .map(|style| style.writing_mode.physical_x_direction(style.direction))
+        .is_some_and(|direction| direction == taffy::Direction::Rtl);
     let size = laid.size[index];
     let mut limits = [[0.; 2]; 2];
     for axis in 0..2 {
@@ -922,6 +925,8 @@ pub(crate) fn around_into(
     }
     let mut root = index;
     let mut at = tree.boxes[index].parent();
+    // A legend is on the border of its fieldset, not in what the fieldset clips and scrolls.
+    let mut is_outside = tree.boxes[index].props.rendered_legend;
     let mut reached_page = false;
     while let Some(ancestor) = at {
         root = ancestor;
@@ -931,7 +936,7 @@ pub(crate) fn around_into(
             if placed.is_frame(ancestor) {
                 list.push(Around::Scroll(node.node));
             }
-        } else if node.props.clips() {
+        } else if node.props.clips() && !is_outside {
             if placed.is_frame(ancestor) {
                 list.push(Around::Scroll(node.node));
             }
@@ -945,6 +950,7 @@ pub(crate) fn around_into(
         if let Some(spec) = placed.dynamic_sticky_of(ancestor) {
             list.push(Around::Sticky(Box::new(spec.clone())));
         }
+        is_outside = node.props.rendered_legend;
         at = node.parent();
     }
     let fixed_to_viewport = tree.boxes[root].props.position == Position::Fixed;

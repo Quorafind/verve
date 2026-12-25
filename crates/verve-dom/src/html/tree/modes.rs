@@ -8,6 +8,12 @@ use crate::dom::{Dom, Namespace, ShadowMode, SlotAssignment};
 use crate::html::tokenizer::{State, Tag, Token};
 
 impl TreeBuilder {
+    /// The document's mode is known, by its doctype or by what came in its place.
+    fn set_quirks(&mut self, dom: &mut Dom, quirks: Quirks) {
+        self.quirks = quirks;
+        dom.set_quirks_mode(self.document, quirks == Quirks::Full);
+    }
+
     pub(super) fn initial(&mut self, dom: &mut Dom, token: Token) -> Flow {
         match token {
             Token::Text(text) => {
@@ -15,7 +21,7 @@ impl TreeBuilder {
                 if rest.is_empty() {
                     return Flow::Done;
                 }
-                self.quirks = Quirks::Full;
+                self.set_quirks(dom, Quirks::Full);
                 self.mode = Mode::BeforeHtml;
                 Flow::Again(Token::Text(rest.to_owned()))
             }
@@ -24,7 +30,7 @@ impl TreeBuilder {
                 Flow::Done
             }
             Token::Doctype(doctype) => {
-                self.quirks = quirks_of(&doctype);
+                self.set_quirks(dom, quirks_of(&doctype));
                 let node = dom.create_doctype(doctype.name.as_deref().unwrap_or(""));
                 dom.set_doctype_ids(
                     node,
@@ -36,7 +42,7 @@ impl TreeBuilder {
                 Flow::Done
             }
             other => {
-                self.quirks = Quirks::Full;
+                self.set_quirks(dom, Quirks::Full);
                 self.mode = Mode::BeforeHtml;
                 Flow::Again(other)
             }

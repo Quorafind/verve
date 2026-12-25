@@ -1,9 +1,10 @@
 //! Implements the track sizing algorithm
 //! <https://www.w3.org/TR/css-grid-1/#layout-algorithm>
-use super::types::{BaselineMode, GridItem, GridTrack, TrackCounts};
-use crate::geometry::{AbstractAxis, Line, Size};
+use super::alignment::{baseline_groups, shim_baselines};
+use super::types::{GridItem, GridTrack, TrackCounts};
+use crate::compute::common::baseline::BaselineContext;
+use crate::geometry::{AbstractAxis, Line, Point, Rect, Size};
 use crate::style::{AlignContent, AlignContentKeyword, AlignSelf, AvailableSpace};
-use crate::style_helpers::TaffyMinContent;
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
 use crate::util::sys::{f32_max, f32_min, Vec};
 use crate::util::{MaybeMath, ResolveOrZero};
@@ -303,7 +304,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     other_axis_tracks: &mut [GridTrack],
     items: &mut [GridItem],
     get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
-    has_baseline_aligned_item: bool,
+    baselines: Option<&BaselineContext>,
     container_is_vertical: bool,
 ) {
     // 11.4 Initialise Track sizes
@@ -312,7 +313,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     initialize_track_sizes(tree, axis_tracks, percentage_basis);
 
     // 11.5.1 Shim item baselines
-    if has_baseline_aligned_item {
+    if let Some(context) = baselines {
         resolve_item_baselines(
             tree,
             axis,
@@ -321,7 +322,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
             items,
             inner_node_size,
             get_track_size_estimate,
-            container_is_vertical,
+            context,
         );
     }
 
@@ -489,56 +490,6 @@ fn initialize_track_sizes(
     }
 }
 
-/// Extracts an item's effective baseline along `axis` (relative to its border-box start edge),
-/// clamping scroll containers to `[0, border_box_size]` per CSSWG #7660 and synthesizing from
-/// the margin box under-edge when no natural baseline exists.
-///
-/// For `AbstractAxis::Inline` (horizontal column baseline alignment), returns `None` when the
-/// item has no natural vertical baseline so purely horizontal items fall back to start/end
-/// alignment rather than forming spurious column baseline shims.
-pub(super) fn resolve_measured_baseline(
-    item: &GridItem,
-    axis: AbstractAxis,
-    mode: BaselineMode,
-    size: Size<f32>,
-    first_baselines: crate::geometry::Point<Option<f32>>,
-    last_baselines: crate::geometry::Point<Option<f32>>,
-    margin_end: f32,
-) -> Option<f32> {
-    match axis {
-        AbstractAxis::Block => {
-            let natural = match mode {
-                BaselineMode::First => first_baselines.y,
-                BaselineMode::Last => last_baselines.y.or(first_baselines.y),
-            };
-            let baseline = match natural {
-                Some(b) => {
-                    if item.overflow.y.is_scroll_container() {
-                        b.clamp(0.0, size.height)
-                    } else {
-                        b
-                    }
-                }
-                None => size.height + margin_end,
-            };
-            Some(baseline)
-        }
-        AbstractAxis::Inline => {
-            let natural = match mode {
-                BaselineMode::First => first_baselines.x,
-                BaselineMode::Last => last_baselines.x.or(first_baselines.x),
-            };
-            natural.map(|b| {
-                if item.overflow.x.is_scroll_container() {
-                    b.clamp(0.0, size.width)
-                } else {
-                    b
-                }
-            })
-        }
-    }
-}
-
 /// 11.5.1 Shim baseline-aligned items so their intrinsic size contributions reflect their baseline alignment.
 #[allow(clippy::too_many_arguments)]
 fn resolve_item_baselines<Tree: LayoutPartialTree>(
@@ -549,191 +500,118 @@ fn resolve_item_baselines<Tree: LayoutPartialTree>(
     items: &mut [GridItem],
     inner_node_size: Size<Option<f32>>,
     get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
-    container_is_vertical: bool,
+    context: &BaselineContext,
 ) {
     // Reset shims for this axis before recomputing.
     for item in items.iter_mut() {
         match axis {
-            AbstractAxis::Block => item.baseline_shim = 0.0,
-            AbstractAxis::Inline => item.col_baseline_shim = 0.0,
+            AbstractAxis::Block => item.baseline_shims.y = 0.0,
+            AbstractAxis::Inline => item.baseline_shims.x = 0.0,
         }
     }
 
-    for mode in [BaselineMode::First, BaselineMode::Last] {
-        // Group participating items by their baseline-sharing track:
-        // first baseline aligns along start track; last baseline aligns along end track.
-        let mut participants: Vec<(i16, usize)> = items
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, item)| {
-                if item.baseline_mode(axis) == Some(mode) {
-                    let placement = item.placement(axis);
-                    let key = match mode {
-                        BaselineMode::First => placement.start.0,
-                        BaselineMode::Last => placement.end.0,
-                    };
-                    Some((key, idx))
-                } else {
-                    None
-                }
-            })
-            .collect();
+    for index in baseline_groups(items, axis).into_iter().flatten() {
+        let item = &items[index];
+        let grid_area_size = item.grid_area_size(
+            axis,
+            axis_tracks,
+            other_axis_tracks,
+            inner_node_size,
+            |track, basis| get_track_size_estimate(track, basis, tree),
+            &|val, basis| tree.calc(val, basis),
+        );
+        let margin_basis = if context.writing_mode.is_vertical() {
+            grid_area_size.height.or(inner_node_size.height)
+        } else {
+            grid_area_size.width.or(inner_node_size.width)
+        };
+        let margin = item.margin.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis));
 
-        if participants.len() <= 1 {
+        let available_space = Size {
+            width: match grid_area_size.width {
+                Some(w) => AvailableSpace::Definite(f32_max(0.0, w - margin.horizontal_axis_sum())),
+                None => AvailableSpace::MinContent,
+            },
+            height: match grid_area_size.height {
+                Some(h) => AvailableSpace::Definite(f32_max(0.0, h - margin.vertical_axis_sum())),
+                None => AvailableSpace::MaxContent,
+            },
+        };
+        let known_dims = Size {
+            width: if axis == AbstractAxis::Block
+                && item.size.width.is_auto()
+                && !item.margin.left.is_auto()
+                && !item.margin.right.is_auto()
+                && item.justify_self == AlignSelf::STRETCH
+            {
+                grid_area_size.width.map(|w| f32_max(0.0, w - margin.horizontal_axis_sum()))
+            } else {
+                None
+            },
+            height: if axis == AbstractAxis::Inline
+                && item.size.height.is_auto()
+                && !item.margin.top.is_auto()
+                && !item.margin.bottom.is_auto()
+                && item.align_self == AlignSelf::STRETCH
+            {
+                grid_area_size.height.map(|h| f32_max(0.0, h - margin.vertical_axis_sum()))
+            } else {
+                None
+            },
+        };
+        let measured = tree.perform_child_layout(
+            item.node,
+            known_dims,
+            grid_area_size.or(inner_node_size),
+            available_space,
+            SizingMode::InherentSize,
+            Line::FALSE,
+        );
+        let item = &mut items[index];
+        let own = match axis {
+            AbstractAxis::Block => measured.first_baselines.y,
+            AbstractAxis::Inline => measured.first_baselines.x,
+        };
+        if own.is_none() && item.sizes_against_its_tracks(axis) {
+            *item.baseline_group_mut(axis) = None;
             continue;
         }
-        participants.sort_by_key(|&(key, _)| key);
+        let baselines = [measured.first_baselines, measured.last_baselines];
+        measure_baseline(item, axis, context, measured.size, baselines, margin);
+    }
 
-        let mut start = 0;
-        while start < participants.len() {
-            let group_key = participants[start].0;
-            let mut end = start + 1;
-            while end < participants.len() && participants[end].0 == group_key {
-                end += 1;
-            }
-            let group = &participants[start..end];
-            start = end;
+    shim_baselines(items, axis);
+    for item in items.iter_mut().filter(|item| item.baseline_group(axis).is_some()) {
+        item.min_content_contribution_cache.set(axis, None);
+        item.max_content_contribution_cache.set(axis, None);
+        item.minimum_contribution_cache.set(axis, None);
+    }
+}
 
-            if group.len() <= 1 {
-                continue;
-            }
-
-            // Measure each participant in this baseline-sharing group.
-            let mut measured: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(group.len());
-            for &(_, idx) in group {
-                let item = &items[idx];
-                let grid_area_size = item.grid_area_size(
-                    axis,
-                    axis_tracks,
-                    other_axis_tracks,
-                    inner_node_size,
-                    |track, basis| get_track_size_estimate(track, basis, tree),
-                    &|val, basis| tree.calc(val, basis),
-                );
-                let margin_basis = if container_is_vertical {
-                    grid_area_size.height.or(inner_node_size.height)
-                } else {
-                    grid_area_size.width.or(inner_node_size.width)
-                };
-                let margin_left = item.margin.left.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis));
-                let margin_right =
-                    item.margin.right.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis));
-                let margin_top = item.margin.top.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis));
-                let margin_bottom =
-                    item.margin.bottom.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis));
-
-                let available_space = Size {
-                    width: match grid_area_size.width {
-                        Some(w) => AvailableSpace::Definite(f32_max(0.0, w - margin_left - margin_right)),
-                        None => AvailableSpace::MinContent,
-                    },
-                    height: match grid_area_size.height {
-                        Some(h) => AvailableSpace::Definite(f32_max(0.0, h - margin_top - margin_bottom)),
-                        None => AvailableSpace::MaxContent,
-                    },
-                };
-                let known_dims = Size {
-                    width: if axis == AbstractAxis::Block
-                        && item.size.width.is_auto()
-                        && !item.margin.left.is_auto()
-                        && !item.margin.right.is_auto()
-                        && item.justify_self == AlignSelf::STRETCH
-                    {
-                        grid_area_size.width.map(|w| f32_max(0.0, w - margin_left - margin_right))
-                    } else {
-                        None
-                    },
-                    height: if axis == AbstractAxis::Inline
-                        && item.size.height.is_auto()
-                        && !item.margin.top.is_auto()
-                        && !item.margin.bottom.is_auto()
-                        && item.align_self == AlignSelf::STRETCH
-                    {
-                        grid_area_size.height.map(|h| f32_max(0.0, h - margin_top - margin_bottom))
-                    } else {
-                        None
-                    },
-                };
-                let layout_out = tree.perform_child_layout(
-                    item.node,
-                    known_dims,
-                    grid_area_size.or(inner_node_size),
-                    available_space,
-                    SizingMode::InherentSize,
-                    Line::FALSE,
-                );
-                let (margin_start, margin_end, item_size) = match axis {
-                    AbstractAxis::Block => (margin_top, margin_bottom, layout_out.size.height),
-                    AbstractAxis::Inline => (margin_left, margin_right, layout_out.size.width),
-                };
-                let Some(baseline) = resolve_measured_baseline(
-                    item,
-                    axis,
-                    mode,
-                    layout_out.size,
-                    layout_out.first_baselines,
-                    layout_out.last_baselines,
-                    margin_end,
-                ) else {
-                    continue;
-                };
-                let item = &mut items[idx];
-                match (axis, mode) {
-                    (AbstractAxis::Block, BaselineMode::First) => item.baseline = Some(baseline),
-                    (AbstractAxis::Block, BaselineMode::Last) => item.last_baseline = Some(baseline),
-                    (AbstractAxis::Inline, _) => item.col_baseline = Some(baseline),
-                }
-                let ascent = margin_start + baseline;
-                let descent = (item_size - baseline) + margin_end;
-                measured.push((idx, ascent, descent, baseline));
-            }
-
-            if measured.len() <= 1 {
-                continue;
-            }
-
-            match mode {
-                BaselineMode::First => {
-                    let max_ascent = measured.iter().map(|&(_, a, _, _)| a).fold(f32::NEG_INFINITY, f32_max);
-                    for &(idx, ascent, _, _) in &measured {
-                        let shim = f32_max(0.0, max_ascent - ascent);
-                        match axis {
-                            AbstractAxis::Block => {
-                                items[idx].baseline_shim = shim;
-                                items[idx].min_content_contribution_cache.height = None;
-                                items[idx].max_content_contribution_cache.height = None;
-                                items[idx].minimum_contribution_cache.height = None;
-                            }
-                            AbstractAxis::Inline => {
-                                items[idx].col_baseline_shim = shim;
-                                items[idx].min_content_contribution_cache.width = None;
-                                items[idx].max_content_contribution_cache.width = None;
-                                items[idx].minimum_contribution_cache.width = None;
-                            }
-                        }
-                    }
-                }
-                BaselineMode::Last => {
-                    let max_descent = measured.iter().map(|&(_, _, d, _)| d).fold(f32::NEG_INFINITY, f32_max);
-                    for &(idx, _, descent, _) in &measured {
-                        let shim = f32_max(0.0, max_descent - descent);
-                        match axis {
-                            AbstractAxis::Block => {
-                                items[idx].baseline_shim = shim;
-                                items[idx].min_content_contribution_cache.height = None;
-                                items[idx].max_content_contribution_cache.height = None;
-                                items[idx].minimum_contribution_cache.height = None;
-                            }
-                            AbstractAxis::Inline => {
-                                items[idx].col_baseline_shim = shim;
-                                items[idx].min_content_contribution_cache.width = None;
-                                items[idx].max_content_contribution_cache.width = None;
-                                items[idx].minimum_contribution_cache.width = None;
-                            }
-                        }
-                    }
-                }
-            }
+/// Notes how far the baseline that `item`, of `size`, brings to its group along `axis` is from its
+/// margin edge.
+pub(super) fn measure_baseline(
+    item: &mut GridItem,
+    axis: AbstractAxis,
+    context: &BaselineContext,
+    size: Size<f32>,
+    [first, last]: [Point<Option<f32>>; 2],
+    margin: Rect<f32>,
+) {
+    let Some(group) = item.baseline_group(axis) else { return };
+    let baselines = if group.last { last } else { first };
+    match axis {
+        AbstractAxis::Block => {
+            let (size, scrolls) = (size.height, item.overflow.y.is_scroll_container());
+            let baseline = context.baseline(item.writing_mode, baselines.y, size, scrolls);
+            let margin = if group.at_end { margin.bottom } else { margin.top };
+            item.baseline_ascents.y = margin + group.ascent(baseline, size);
+        }
+        AbstractAxis::Inline => {
+            let (size, scrolls) = (size.width, item.overflow.x.is_scroll_container());
+            let baseline = context.baseline(item.writing_mode, baselines.x, size, scrolls);
+            let margin = if group.at_end { margin.right } else { margin.left };
+            item.baseline_ascents.x = margin + group.ascent(baseline, size);
         }
     }
 }
@@ -1636,7 +1514,11 @@ fn distribute_space_up_to_limits(
                 // Guard against IEEE-754 ULP stalls where `a + (b - a) < b` leaves a 1-ULP gap
                 // while `(b - a) - (b - a) == 0.0` produces zero increase forever.
                 let ulp_eps = 4.0 * f32::EPSILON * limit.abs().max(1.0);
-                if rem > ulp_eps { rem } else { 0.0 }
+                if rem > ulp_eps {
+                    rem
+                } else {
+                    0.0
+                }
             }
         };
 

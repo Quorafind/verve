@@ -61,9 +61,8 @@ impl Painter<'_> {
         }
         let use_cached = self.fill_content_around(index);
         let paint = self.placed.paint_rect[index];
-        let [top, _, _, left] = self.laid.border[index];
-        let [pad_top, _, _, pad_left] = self.laid.padding[index];
-        let origin = [paint.x + left + pad_left, paint.y + top + pad_top];
+        let [top, _, _, left] = self.laid.around_lines(index);
+        let origin = [paint.x + left, paint.y + top];
         let mut wanted = std::mem::take(&mut self.wanted_buf);
         self.fill_wanted_from_current(use_cached, &mut wanted);
         let own = controls::draws_itself(self.text.snapshot, tree.boxes[owner].node).then(|| {
@@ -156,9 +155,8 @@ impl Painter<'_> {
             return;
         }
         let paint = self.placed.paint_rect[index];
-        let [top, _, _, left] = self.laid.border[index];
-        let [pad_top, _, _, pad_left] = self.laid.padding[index];
-        let origin = [paint.x + left + pad_left, paint.y + top + pad_top];
+        let [top, _, _, left] = self.laid.around_lines(index);
+        let origin = [paint.x + left, paint.y + top];
         let rect = shifted(caret.rect, origin);
         if let Some(wanted) = wanted {
             self.enter(wanted);

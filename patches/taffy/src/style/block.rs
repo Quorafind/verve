@@ -1,5 +1,5 @@
 //! Style types for Block layout
-use crate::style::{AlignContent, AlignSelf};
+use crate::style::{AlignContent, AlignItems, AlignSelf};
 use crate::{CoreStyle, Style};
 
 /// The set of styles required for a Block layout container
@@ -15,6 +15,12 @@ pub trait BlockContainerStyle: CoreStyle {
     fn align_content(&self) -> Option<AlignContent> {
         Style::<Self::CustomIdent>::DEFAULT.align_content
     }
+
+    /// The `justify-self` of the children that have none of their own
+    #[inline(always)]
+    fn justify_items(&self) -> Option<AlignItems> {
+        None
+    }
 }
 
 /// The set of styles required for a Block layout item (child of a Block container)
@@ -25,13 +31,13 @@ pub trait BlockItemStyle: CoreStyle {
         false
     }
 
-    /// Self-alignment along the vertical (block) axis for out-of-flow positioned items.
+    /// Self-alignment along the vertical axis, which in-flow items are not subject to.
     #[inline(always)]
     fn align_self(&self) -> Option<AlignSelf> {
         None
     }
 
-    /// Self-alignment along the horizontal (inline) axis for out-of-flow positioned items.
+    /// Self-alignment along the horizontal axis.
     #[inline(always)]
     fn justify_self(&self) -> Option<AlignSelf> {
         None

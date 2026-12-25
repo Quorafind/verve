@@ -6,7 +6,7 @@ use super::calc::{Metrics, length_calc_with_metrics};
 use super::color_value::number_text;
 use super::interpolate::Composite;
 use super::media::Environment;
-use super::syntax::{matching_parenthesis, split_outside};
+use super::syntax::{matching_parenthesis, split_outside, stands_at};
 
 /// Maximum AST node budget when expanding nested `calc-size()` expressions for interpolation
 /// (prevents exponential blowup; CSSWG #10369).
@@ -161,7 +161,7 @@ pub fn parse(property: &str, text: &str) -> Option<CalcSize> {
         return None;
     }
     let trimmed = text.trim();
-    if trimmed.len() < 11 || !trimmed[..10].eq_ignore_ascii_case("calc-size(") {
+    if !stands_at(trimmed, 0, "calc-size(") {
         return None;
     }
     let close = matching_parenthesis(trimmed, 9)?;

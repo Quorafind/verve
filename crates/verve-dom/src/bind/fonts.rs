@@ -17,7 +17,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use boa_engine::{
-    Context, JsData, JsObject, JsResult, JsSymbol, JsValue,
+    Context, JsData, JsError, JsObject, JsResult, JsSymbol, JsValue,
     heap::{HeapObj, HeapRefCell, HeapVal},
     js_string,
     object::builtins::JsPromise,
@@ -29,12 +29,11 @@ use verve::native::{
 };
 
 use super::{
-    Accessor, Method, WebIdlClass, call_method, constructor_of, dom_error, prototype_of_target,
-    webidl_class,
+    Accessor, Method, WebIdlClass, call_method, constructor_of, dom_error, mark_handled,
+    prototype_of_target, webidl_class,
 };
-use crate::css::{
-    FontFaceRule, LayerOrder, Origin, Sheet, call_arguments, split_slices, unquote, words,
-};
+use crate::css::{FontFaceRule, LayerOrder, Origin, Sheet, unquote};
+use crate::cssom::FontSource;
 use crate::dom::NodeId;
 use crate::state::{SheetOwner, shared};
 use crate::{FaceDescriptors, FontData, FontFaceId, FontOutcome, Request, Slant, stretch_percent};
@@ -61,31 +60,36 @@ impl FaceStatus {
 /// Where a face's font comes from.
 #[derive(Clone, Debug)]
 enum Source {
-    /// The address of the first `url()` of the source string.
-    Url(String),
+    /// The addresses of the `url()`s of a `src` not tried yet, the next one last.
+    Urls(Vec<String>),
     /// Bytes the script gave.
     Bytes,
-    /// No source a `@font-face` rule names is one this can load: loading it fails.
-    Nothing,
 }
 
-/// The descriptors of a `FontFace`, in the order `Face::descriptors` keeps them, each with the
-/// value it has unless given.
-const DESCRIPTORS: [(&str, &str); 13] = [
-    ("family", ""),
-    ("style", "normal"),
-    ("weight", "normal"),
-    ("stretch", "normal"),
-    ("unicodeRange", "U+0-10FFFF"),
-    ("variant", "normal"),
-    ("featureSettings", "normal"),
-    ("variationSettings", "normal"),
-    ("display", "auto"),
-    ("ascentOverride", "normal"),
-    ("descentOverride", "normal"),
-    ("lineGapOverride", "normal"),
-    ("sizeAdjust", "100%"),
+/// The descriptors of a `FontFace`, in the order `Face::descriptors` keeps them: the name a script
+/// gives each, the one a `@font-face` rule does, and the value it has unless given.
+const DESCRIPTORS: [(&str, &str, &str); 13] = [
+    ("family", "font-family", ""),
+    ("style", "font-style", "normal"),
+    ("weight", "font-weight", "normal"),
+    ("stretch", "font-stretch", "normal"),
+    ("unicodeRange", "unicode-range", "U+0-10FFFF"),
+    ("variant", "font-variant", "normal"),
+    ("featureSettings", "font-feature-settings", "normal"),
+    ("variationSettings", "font-variation-settings", "normal"),
+    ("display", "font-display", "auto"),
+    ("ascentOverride", "ascent-override", "normal"),
+    ("descentOverride", "descent-override", "normal"),
+    ("lineGapOverride", "line-gap-override", "normal"),
+    ("sizeAdjust", "size-adjust", "100%"),
 ];
+
+/// The descriptors a face has when none is given.
+fn initial_descriptors() -> Vec<String> {
+    let initial = DESCRIPTORS.iter().map(|(_, _, value)| *value);
+    initial.map(str::to_owned).collect()
+}
+
 #[derive(Trace)]
 struct Face {
     #[boa_heap(ignore)]
@@ -159,44 +163,57 @@ fn with_face<R>(value: &JsValue, f: impl FnOnce(&mut Face) -> R) -> JsResult<R> 
     }
 }
 
-/// The address of the first `url()` of a `src` string.
-fn first_url(source: &str) -> String {
-    let rest = source.split_once("url(").map_or("", |(_, rest)| rest);
-    let inside = rest.split_once(')').map_or(rest, |(inside, _)| inside);
-    inside.trim().trim_matches(['"', '\'']).to_owned()
-}
-
 fn construct_face(
     new_target: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let mut descriptors: Vec<String> = DESCRIPTORS.iter().map(|(_, d)| (*d).to_owned()).collect();
+    let mut descriptors = initial_descriptors();
     descriptors[0] = text_of(&arg(args, 0), context)?;
+    // What does not parse makes a face that has failed already (CSS Font Loading 3 §2.1).
+    let mut refused: Option<String> = None;
     let given = arg(args, 2);
     if given.is_object() {
-        for (at, (name, _)) in DESCRIPTORS.iter().enumerate().skip(1) {
+        for (at, (name, css, _)) in DESCRIPTORS.iter().enumerate().skip(1) {
             let value = get(&given, name, context)?;
-            if !value.is_undefined() {
-                descriptors[at] = text_of(&value, context)?;
+            if value.is_undefined() {
+                continue;
+            }
+            let value = text_of(&value, context)?;
+            match crate::cssom::font_face_descriptor(css, &value) {
+                Some(value) => descriptors[at] = value,
+                None => refused = Some(format!("Failed to set '{value}' as a property value.")),
             }
         }
     }
-    let source = match arg(args, 1).as_string() {
-        Some(source) => Source::Url(first_url(&source.to_std_string_escaped())),
-        None => Source::Bytes,
-    };
     let prototype = prototype_of_target(new_target, context)?;
-    let bytes = match source {
-        Source::Bytes => verve::encoding::bytes_of(&arg(args, 1), context)?.unwrap_or_default(),
-        Source::Url(_) | Source::Nothing => Vec::new(),
+    let Some(src) = arg(args, 1).as_string() else {
+        let bytes = verve::encoding::bytes_of(&arg(args, 1), context)?.unwrap_or_default();
+        let face = new_face(context, prototype, descriptors, Source::Bytes, false);
+        match refused {
+            Some(why) => refuse(context, &face, &why)?,
+            None => accept(context, &face, bytes.into())?,
+        }
+        return Ok(face.into());
     };
-    let has_bytes = matches!(source, Source::Bytes);
-    let object = new_face(context, prototype, descriptors, source, false);
-    if has_bytes {
-        accept(context, &object, bytes.into())?;
+    let src = src.to_std_string_escaped();
+    let sources = crate::cssom::font_sources(&src);
+    if sources.is_empty() {
+        refused = Some(format!(
+            "The source provided ('{src}') could not be parsed as a value list."
+        ));
     }
-    Ok(object.into())
+    let face = new_face(context, prototype, descriptors, urls(sources), false);
+    if let Some(why) = refused {
+        refuse(context, &face, &why)?;
+    }
+    Ok(face.into())
+}
+
+/// The addresses among `sources`. An installed font (`local()`) is not one a page's face is made
+/// of here, so it is passed over like one the system does not have.
+fn urls(sources: Vec<FontSource>) -> Source {
+    Source::Urls(sources.into_iter().rev().filter_map(|s| s.url).collect())
 }
 
 /// A face, not loaded yet, of `descriptors` and its font from `source`; `css` for one a
@@ -209,6 +226,8 @@ fn new_face(
     css: bool,
 ) -> JsObject {
     let (promise, resolvers) = JsPromise::new_pending(context);
+    // A font that fails is no error of the page's: `loaded` counts as looked at from the start.
+    mark_handled(&promise, context);
     let id = FontFaceId(shared(context).borrow_mut().id());
     let face = Face {
         id,
@@ -233,93 +252,20 @@ fn is_css(face: &JsObject) -> bool {
 
 /// The descriptor of `FontFace` (its place in `DESCRIPTORS`) a `@font-face` descriptor sets.
 fn descriptor_at(name: &str) -> Option<usize> {
-    Some(match name {
-        "font-family" => 0,
-        "font-style" => 1,
-        "font-weight" => 2,
-        "font-stretch" | "font-width" => 3,
-        "unicode-range" => 4,
-        "font-variant" => 5,
-        "font-feature-settings" => 6,
-        "font-variation-settings" => 7,
-        "font-display" => 8,
-        "ascent-override" => 9,
-        "descent-override" => 10,
-        "line-gap-override" => 11,
-        "size-adjust" => 12,
-        _ => return None,
-    })
-}
-
-/// The address of the first source of a `src` the text system can read: a TrueType or OpenType
-/// font, or one packed as WOFF or WOFF2 ([`crate::woff`]); not EOT or SVG fonts, nor `local()`
-/// (an installed font by name). The first `url()` when none says it is one.
-fn readable_source(src: &str) -> Option<String> {
-    let sources: Vec<(String, Option<String>)> = split_slices(src, |c| c == ',')
-        .into_iter()
-        .filter_map(|source| {
-            let parts = words(source.trim());
-            let url = call_arguments(parts.first()?, "url")?;
-            let url = unquote(url).unwrap_or_else(|| url.trim().to_owned());
-            let format = parts
-                .iter()
-                .find_map(|part| call_arguments(part, "format"))
-                .map(|format| unquote(format).unwrap_or_else(|| format.trim().to_owned()));
-            Some((url, format))
-        })
-        .collect();
-    let readable = |(url, format): &&(String, Option<String>)| match format {
-        Some(format) => matches!(
-            format.to_ascii_lowercase().as_str(),
-            "truetype"
-                | "opentype"
-                | "collection"
-                | "truetype-variations"
-                | "opentype-variations"
-                | "woff"
-                | "woff-variations"
-                | "woff2"
-                | "woff2-variations"
-        ),
-        None => {
-            let path = url.split(['?', '#']).next().unwrap_or_default();
-            let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-            !matches!(extension.as_deref(), Some("eot" | "svg" | "svgz"))
-        }
+    let name = if name == "font-width" {
+        "font-stretch"
+    } else {
+        name
     };
-    let chosen = sources.iter().find(readable).or_else(|| sources.first());
-    chosen.map(|(url, _)| url.clone())
+    DESCRIPTORS.iter().position(|(_, css, _)| *css == name)
 }
 
-/// The code points a `unicode-range` names (`U+0-7F, U+4??`); empty when it names them all, or
-/// nothing this reads.
+/// The code points a `unicode-range` names; empty when it names them all, or nothing this reads.
 fn unicode_ranges(text: &str) -> Vec<RangeInclusive<u32>> {
-    let hex = |text: &str| u32::from_str_radix(text, 16).ok();
-    let ranges: Vec<RangeInclusive<u32>> = text
-        .split(',')
-        .filter_map(|range| {
-            let range = range.trim();
-            let digits = range
-                .strip_prefix("U+")
-                .or_else(|| range.strip_prefix("u+"))?;
-            let (start, end) = match digits.split_once('-') {
-                Some((start, end)) => (hex(start)?, hex(end)?),
-                None if digits.contains('?') => (
-                    hex(&digits.replace('?', "0"))?,
-                    hex(&digits.replace('?', "F"))?,
-                ),
-                None => (hex(digits)?, hex(digits)?),
-            };
-            (start <= end).then_some(start..=end)
-        })
-        .collect();
-    if ranges
-        .iter()
-        .any(|r| *r.start() == 0 && *r.end() >= 0x10_FFFF)
-    {
-        return Vec::new();
-    }
-    ranges
+    let all = |r: &RangeInclusive<u32>| *r.start() == 0 && *r.end() >= 0x10_FFFF;
+    crate::cssom::unicode_ranges(text)
+        .filter(|ranges| !ranges.iter().any(all))
+        .unwrap_or_default()
 }
 
 /// Whether some character of `text` is in `ranges`.
@@ -330,20 +276,20 @@ fn in_ranges(text: &str, ranges: &[RangeInclusive<u32>]) -> bool {
 
 /// The face `rule` makes, its sources relative to `base`.
 fn css_face(context: &mut Context, rule: Arc<FontFaceRule>, base: Url) -> CssFace {
-    let mut descriptors: Vec<String> = DESCRIPTORS.iter().map(|(_, d)| (*d).to_owned()).collect();
+    let mut descriptors = initial_descriptors();
     for (name, value) in rule.descriptors() {
         if let Some(at) = descriptor_at(name) {
             descriptors[at] = value.to_owned();
         }
     }
-    let source = rule
-        .descriptor("src")
-        .and_then(readable_source)
-        .and_then(|url| base.join(&url).ok())
-        .map_or(Source::Nothing, |url| Source::Url(url.into()));
+    let mut sources = crate::cssom::font_sources(rule.descriptor("src").unwrap_or_default());
+    for source in &mut sources {
+        let url = source.url.take().and_then(|url| base.join(&url).ok());
+        source.url = url.map(String::from);
+    }
     let ranges = unicode_ranges(&descriptors[4]);
     let prototype = crate::state::class_prototype(context, "FontFace");
-    let face = new_face(context, prototype, descriptors, source, true);
+    let face = new_face(context, prototype, descriptors, urls(sources), true);
     CssFace {
         rule,
         base,
@@ -373,7 +319,7 @@ pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
         let mut ranked: Vec<((Origin, u32, usize), Arc<FontFaceRule>, Url)> = Vec::new();
         for (sheet_idx, record) in state.sheets.iter().enumerate() {
             let origin = match record.owner {
-                SheetOwner::UserAgent => Origin::UserAgent,
+                SheetOwner::UserAgent | SheetOwner::Quirks => Origin::UserAgent,
                 SheetOwner::User(_) => Origin::User,
                 _ => Origin::Author,
             };
@@ -476,9 +422,27 @@ pub fn document_fonts(context: &mut Context) -> JsResult<JsValue> {
     font_set(context)
 }
 
-/// A face's loading ended: its `status` and `loaded` follow, and so does the set's.
+/// A face's loading ended: its `status` and `loaded` follow, and so does the set's. One that failed
+/// goes on to its next source if it has another.
 fn settle(context: &mut Context, face: &JsObject, outcome: FontOutcome) -> JsResult<()> {
-    let ok = outcome == FontOutcome::Loaded;
+    if outcome == FontOutcome::Loaded {
+        return finish(context, face, Ok(()));
+    }
+    if request_next(context, face)? {
+        return Ok(());
+    }
+    let why = dom_error(context, "A network error occurred.", "NetworkError");
+    finish(context, face, Err(why))
+}
+
+/// A face whose source or descriptors do not parse, or whose bytes are no font: it has failed.
+fn refuse(context: &mut Context, face: &JsObject, why: &str) -> JsResult<()> {
+    let why = dom_error(context, why, "SyntaxError");
+    finish(context, face, Err(why))
+}
+
+fn finish(context: &mut Context, face: &JsObject, outcome: Result<(), JsError>) -> JsResult<()> {
+    let ok = outcome.is_ok();
     let hook = with_face(&face.clone().into(), |f| {
         f.status = if ok {
             FaceStatus::Loaded
@@ -491,10 +455,9 @@ fn settle(context: &mut Context, face: &JsObject, outcome: FontOutcome) -> JsRes
             f.reject.to_js_object()
         }
     })?;
-    let result: JsValue = if ok {
-        face.clone().into()
-    } else {
-        dom_error(context, "A network error occurred.", "NetworkError").into_opaque(context)?
+    let result: JsValue = match outcome {
+        Ok(()) => face.clone().into(),
+        Err(why) => why.into_opaque(context)?,
     };
     hook.call(&JsValue::undefined(), &[result], context)?;
     refresh(context, !ok)
@@ -550,7 +513,7 @@ fn reapply_loaded_css_faces(context: &Context, after: Option<(&JsObject, &str)>)
 /// The layout is stale after a font it uses.
 fn accept(context: &mut Context, face: &JsObject, bytes: Arc<[u8]>) -> JsResult<()> {
     let Ok(unpacked) = crate::woff::unpack(bytes) else {
-        return settle(context, face, FontOutcome::Failed);
+        return reject_bytes(context, face);
     };
     let (data, css_face) = with_face(&face.clone().into(), |f| {
         (font_data(&f.descriptors, Arc::clone(&unpacked)), f.css)
@@ -569,18 +532,31 @@ fn accept(context: &mut Context, face: &JsObject, bytes: Arc<[u8]>) -> JsResult<
             }
         }
     }
-    let outcome = if ok {
-        FontOutcome::Loaded
+    if ok {
+        settle(context, face, FontOutcome::Loaded)
     } else {
-        FontOutcome::Failed
-    };
-    settle(context, face, outcome)
+        reject_bytes(context, face)
+    }
+}
+
+/// The bytes a face got are no font this can show: a face given them by a script has failed, one
+/// that fetched them tries its next source.
+fn reject_bytes(context: &mut Context, face: &JsObject) -> JsResult<()> {
+    let given = with_face(&face.clone().into(), |f| matches!(f.source, Source::Bytes))?;
+    if given {
+        refuse(context, face, "Invalid font data in ArrayBuffer.")
+    } else {
+        settle(context, face, FontOutcome::Failed)
+    }
 }
 
 /// What a face's descriptors say of the font: its family, and what text it is for.
 fn font_data(descriptors: &[String], bytes: Arc<[u8]>) -> FontData {
     FontData {
-        family: descriptors[0].trim().trim_matches(['"', '\'']).to_owned(),
+        family: unquote(&descriptors[0]).unwrap_or_else(|| {
+            let family = descriptors[0].trim();
+            family.trim_matches(['"', '\'']).to_owned()
+        }),
         face: FaceDescriptors {
             weight: range_of(&descriptors[2], 400., |word| match word {
                 "normal" => Some(400.),
@@ -631,24 +607,33 @@ pub fn settle_face(context: &mut Context, id: FontFaceId, outcome: FontOutcome) 
 /// answers as it is.
 fn load_face(context: &mut Context, face: &JsObject) -> JsResult<JsValue> {
     let value = face.clone().into();
-    let (id, source, loaded, status) = with_face(&value, |f| {
-        (f.id, f.source.clone(), f.loaded.to_js_value(), f.status)
-    })?;
+    let (loaded, status) = with_face(&value, |f| (f.loaded.to_js_value(), f.status))?;
     if status == FaceStatus::Unloaded {
         with_face(&value, |f| f.status = FaceStatus::Loading)?;
-        if let Source::Url(url) = &source {
-            let state = shared(context);
-            let mut state = state.borrow_mut();
-            let url = state.base_url().join(url).map_or(url.clone(), String::from);
-            state.fonts.pending.insert(id, face.clone());
-            state.requests.push(Request::LoadFont { face: id, url });
-        }
+        let asked = request_next(context, face)?;
         refresh(context, false)?;
-        if let Source::Nothing = source {
+        if !asked {
             settle(context, face, FontOutcome::Failed)?;
         }
     }
     Ok(loaded)
+}
+
+/// Asks the host for the next of a face's sources; answers whether there was one.
+fn request_next(context: &Context, face: &JsObject) -> JsResult<bool> {
+    let (id, url) = with_face(&face.clone().into(), |f| match &mut f.source {
+        Source::Urls(urls) => (f.id, urls.pop()),
+        Source::Bytes => (f.id, None),
+    })?;
+    let Some(url) = url else {
+        return Ok(false);
+    };
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let url = state.base_url().join(&url).map_or(url, String::from);
+    state.fonts.pending.insert(id, face.clone());
+    state.requests.push(Request::LoadFont { face: id, url });
+    Ok(true)
 }
 
 fn is_loading(faces: &[JsObject]) -> bool {
@@ -898,7 +883,17 @@ fn set_descriptor<const AT: usize>(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let value = text_of(&arg(args, 0), context)?;
+    let mut value = text_of(&arg(args, 0), context)?;
+    // A family is a name, not a value.
+    if AT != 0 {
+        value = match crate::cssom::font_face_descriptor(DESCRIPTORS[AT].1, &value) {
+            Some(value) => value,
+            None => {
+                let why = format!("Failed to set '{value}' as a property value.");
+                return Err(dom_error(context, &why, "SyntaxError"));
+            }
+        };
+    }
     with_face(this, |f| f.descriptors[AT] = value)?;
     Ok(JsValue::undefined())
 }

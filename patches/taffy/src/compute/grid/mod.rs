@@ -1,9 +1,10 @@
 //! This module is a partial implementation of the CSS Grid Level 1 specification
 //! <https://www.w3.org/TR/css-grid-1>
+use super::common::baseline::BaselineContext;
 use super::common::content_size::{ContentEdges, ContentExtent};
 use crate::geometry::{AbsoluteAxis, AbstractAxis, InBothAbsAxis};
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AlignItems, AlignSelf, AvailableSpace, Overflow, Position};
+use crate::style::{AlignItems, AvailableSpace, Overflow, Position};
 use crate::tree::traits::ResolvedGridTracks;
 use crate::tree::{Layout, LayoutInput, LayoutOutput, LayoutPartialTreeExt, NodeId, RunMode, SizingMode};
 use crate::util::debug::debug_log;
@@ -14,15 +15,15 @@ use crate::{
     style_helpers::*, AlignContent, BoxGenerationMode, BoxSizing, CoreStyle, Direction, GridContainerStyle,
     GridItemStyle, JustifyContent, LayoutGridContainer, RequestedAxis,
 };
-use alignment::{align_and_position_item, align_tracks};
+use alignment::{align_and_position_item, align_tracks, shim_baselines, PositionedItem};
 use explicit_grid::{compute_explicit_grid_size_in_axis, initialize_grid_tracks, AutoRepeatStrategy};
 use implicit_grid::compute_grid_size_estimate;
 use placement::place_grid_items;
 use track_sizing::{
-    determine_if_item_crosses_flexible_or_intrinsic_tracks, resolve_item_track_indexes, resolve_measured_baseline,
+    determine_if_item_crosses_flexible_or_intrinsic_tracks, measure_baseline, resolve_item_track_indexes,
     track_sizing_algorithm,
 };
-use types::{BaselineMode, CellOccupancyMatrix, GridItem, GridTrack, GridTrackKind, NamedLineResolver, TrackCounts};
+use types::{CellOccupancyMatrix, GridItem, GridTrack, GridTrackKind, NamedLineResolver, TrackCounts};
 
 pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine, MAX_GRID_TRACKS, MAX_OZ_LINE, MIN_OZ_LINE};
 
@@ -335,9 +336,17 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // Record this as a boolean (per-axis) on each item for later use in the track-sizing algorithm
     determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut items, &columns, &rows);
 
-    // Determine if the grid has any baseline aligned items in each axis
-    let has_col_baseline_item = items.iter().any(|item| item.baseline_mode(AbstractAxis::Inline).is_some());
-    let has_row_baseline_item = items.iter().any(|item| item.baseline_mode(AbstractAxis::Block).is_some());
+    // Find the items that are aligned by their baselines, in each axis
+    let context_along = |axis: AbsoluteAxis| BaselineContext { axis, writing_mode, direction, reversed: false };
+    let row_context = context_along(AbsoluteAxis::Vertical);
+    let column_context = context_along(AbsoluteAxis::Horizontal);
+    for item in items.iter_mut() {
+        item.join_baseline_group(AbstractAxis::Block, &row_context);
+        item.join_baseline_group(AbstractAxis::Inline, &column_context);
+    }
+    let shares = |axis: AbstractAxis| items.iter().any(|item| item.baseline_group(axis).is_some());
+    let row_baselines = shares(AbstractAxis::Block).then_some(&row_context);
+    let column_baselines = shares(AbstractAxis::Inline).then_some(&column_context);
 
     // CSS Grid 1 §11.1: size the container's CSS inline axis first, then its CSS block axis.
     // In vertical writing modes, physical Y (`rows`, `AbstractAxis::Block`) is the CSS inline axis
@@ -358,7 +367,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             |track: &GridTrack, parent_size: Option<f32>, tree: &Tree| {
                 track.max_track_sizing_function.definite_value(parent_size, |val, basis| tree.calc(val, basis))
             },
-            has_col_baseline_item,
+            column_baselines,
             is_vertical,
         );
         let initial_column_sum = columns.iter().map(|track| track.base_size).sum::<f32>();
@@ -379,7 +388,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             &mut columns,
             &mut items,
             |track: &GridTrack, _, _| Some(track.base_size),
-            has_row_baseline_item,
+            row_baselines,
             is_vertical,
         );
         let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
@@ -401,7 +410,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             |track: &GridTrack, parent_size: Option<f32>, tree: &Tree| {
                 track.max_track_sizing_function.definite_value(parent_size, |val, basis| tree.calc(val, basis))
             },
-            has_row_baseline_item,
+            row_baselines,
             is_vertical,
         );
         let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
@@ -422,7 +431,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             &mut rows,
             &mut items,
             |track: &GridTrack, _, _| Some(track.base_size),
-            has_col_baseline_item,
+            column_baselines,
             is_vertical,
         );
         let initial_column_sum = columns.iter().map(|track| track.base_size).sum::<f32>();
@@ -552,7 +561,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 &mut rows,
                 &mut items,
                 |track: &GridTrack, _, _| Some(track.base_size),
-                has_col_baseline_item,
+                column_baselines,
                 is_vertical,
             );
 
@@ -615,7 +624,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     &mut columns,
                     &mut items,
                     |track: &GridTrack, _, _| Some(track.base_size),
-                    has_row_baseline_item,
+                    row_baselines,
                     is_vertical,
                 );
             }
@@ -678,7 +687,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 &mut columns,
                 &mut items,
                 |track: &GridTrack, _, _| Some(track.base_size),
-                has_row_baseline_item,
+                row_baselines,
                 is_vertical,
             );
 
@@ -741,7 +750,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     &mut rows,
                     &mut items,
                     |track: &GridTrack, _, _| Some(track.base_size),
-                    has_col_baseline_item,
+                    column_baselines,
                     is_vertical,
                 );
             }
@@ -831,6 +840,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     items.sort_by_key(|item| item.source_order);
 
     let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items };
+    let block_context = if is_vertical { &column_context } else { &row_context };
 
     // Position in-flow children (stored in items vector)
     for (index, item) in items.iter_mut().enumerate() {
@@ -846,189 +856,28 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             index as u32,
             grid_area,
             container_alignment_styles,
-            Point { x: item.col_baseline_shim, y: item.baseline_shim },
+            item.shared_baselines(),
             axis_dirs,
             is_vertical,
             (&mut extent, &edges),
         );
-        item.y_position = positioned.y_position;
-        item.height = positioned.height;
-        item.baseline = resolve_measured_baseline(
-            item,
-            AbstractAxis::Block,
-            BaselineMode::First,
-            Size { width: positioned.width, height: positioned.height },
-            positioned.first_baselines,
-            positioned.last_baselines,
-            positioned.margin.bottom,
-        );
-        item.last_baseline = resolve_measured_baseline(
-            item,
-            AbstractAxis::Block,
-            BaselineMode::Last,
-            Size { width: positioned.width, height: positioned.height },
-            positioned.first_baselines,
-            positioned.last_baselines,
-            positioned.margin.bottom,
-        );
-        if let Some(col_mode) = item.baseline_mode(AbstractAxis::Inline) {
-            item.col_baseline = resolve_measured_baseline(
-                item,
-                AbstractAxis::Inline,
-                col_mode,
-                Size { width: positioned.width, height: positioned.height },
-                positioned.first_baselines,
-                positioned.last_baselines,
-                positioned.margin.right,
-            );
+        let baselines = [positioned.first_baselines, positioned.last_baselines];
+        for (axis, context) in [(AbstractAxis::Block, &row_context), (AbstractAxis::Inline, &column_context)] {
+            measure_baseline(item, axis, context, positioned.size, baselines, positioned.margin);
         }
+        item.block_baselines = baselines_in_container(item, &positioned, block_context);
     }
 
-    // Refine final baseline alignment offsets against final grid areas (handles definite tracks
-    // where percentage heights or aspect ratios resolve only once final grid_area is known).
-    if has_row_baseline_item || has_col_baseline_item {
-        let mut needs_reposition = vec![false; items.len()];
-        for (axis, enabled) in
-            [(AbstractAxis::Block, has_row_baseline_item), (AbstractAxis::Inline, has_col_baseline_item)]
-        {
-            if !enabled {
-                continue;
-            }
-            for mode in [BaselineMode::First, BaselineMode::Last] {
-                let mut participants: Vec<(i16, usize)> = items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, item)| {
-                        if item.baseline_mode(axis) == Some(mode) {
-                            let placement = item.placement(axis);
-                            let key = match mode {
-                                BaselineMode::First => placement.start.0,
-                                BaselineMode::Last => placement.end.0,
-                            };
-                            Some((key, idx))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if participants.len() <= 1 {
-                    continue;
-                }
-                participants.sort_by_key(|&(key, _)| key);
-                let mut start = 0;
-                while start < participants.len() {
-                    let group_key = participants[start].0;
-                    let mut end = start + 1;
-                    while end < participants.len() && participants[end].0 == group_key {
-                        end += 1;
-                    }
-                    let group = &participants[start..end];
-                    start = end;
-                    if group.len() <= 1 {
-                        continue;
-                    }
-                    let mut group_metrics: Vec<(usize, f32, f32)> = Vec::with_capacity(group.len());
-                    for &(_, idx) in group {
-                        let item = &items[idx];
-                        let grid_area = Rect {
-                            top: rows[item.row_indexes.start as usize + 1].offset,
-                            bottom: rows[item.row_indexes.end as usize].offset,
-                            left: columns[item.column_indexes.start as usize + 1].offset,
-                            right: columns[item.column_indexes.end as usize].offset,
-                        };
-                        let grid_area_w = grid_area.right - grid_area.left;
-                        let inline_basis = if is_vertical { grid_area.bottom - grid_area.top } else { grid_area_w };
-                        let margin_top =
-                            item.margin.top.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis));
-                        let margin_bottom =
-                            item.margin.bottom.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis));
-                        let margin_left =
-                            item.margin.left.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis));
-                        let margin_right =
-                            item.margin.right.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis));
-                        let (m_start, m_end, item_size, opt_base) = match axis {
-                            AbstractAxis::Block => {
-                                let b = match mode {
-                                    BaselineMode::First => item.baseline,
-                                    BaselineMode::Last => item.last_baseline.or(item.baseline),
-                                };
-                                (margin_top, margin_bottom, item.height, b)
-                            }
-                            AbstractAxis::Inline => {
-                                let b = item.col_baseline;
-                                // Measure width from the child's current layout when needed for last-baseline descent.
-                                let w = if matches!(mode, BaselineMode::Last) && b.is_some() {
-                                    tree.measure_child_size_both(
-                                        item.node,
-                                        Size::NONE,
-                                        Size {
-                                            width: Some(grid_area_w),
-                                            height: Some(grid_area.bottom - grid_area.top),
-                                        },
-                                        Size {
-                                            width: AvailableSpace::Definite(f32_max(
-                                                0.0,
-                                                grid_area_w - margin_left - margin_right,
-                                            )),
-                                            height: AvailableSpace::Definite(f32_max(
-                                                0.0,
-                                                (grid_area.bottom - grid_area.top) - margin_top - margin_bottom,
-                                            )),
-                                        },
-                                        SizingMode::InherentSize,
-                                        Line::FALSE,
-                                    )
-                                    .width
-                                } else {
-                                    0.0
-                                };
-                                (margin_left, margin_right, w, b)
-                            }
-                        };
-                        if let Some(base) = opt_base {
-                            let ascent = m_start + base;
-                            let descent = (item_size - base) + m_end;
-                            group_metrics.push((idx, ascent, descent));
-                        }
-                    }
-                    if group_metrics.len() <= 1 {
-                        continue;
-                    }
-                    match mode {
-                        BaselineMode::First => {
-                            let max_ascent = group_metrics.iter().map(|&(_, a, _)| a).fold(f32::NEG_INFINITY, f32_max);
-                            for &(idx, ascent, _) in &group_metrics {
-                                let new_shim = f32_max(0.0, max_ascent - ascent);
-                                let cur = match axis {
-                                    AbstractAxis::Block => &mut items[idx].baseline_shim,
-                                    AbstractAxis::Inline => &mut items[idx].col_baseline_shim,
-                                };
-                                if (*cur - new_shim).abs() > 0.01 {
-                                    *cur = new_shim;
-                                    needs_reposition[idx] = true;
-                                }
-                            }
-                        }
-                        BaselineMode::Last => {
-                            let max_descent = group_metrics.iter().map(|&(_, _, d)| d).fold(f32::NEG_INFINITY, f32_max);
-                            for &(idx, _, descent) in &group_metrics {
-                                let new_shim = f32_max(0.0, max_descent - descent);
-                                let cur = match axis {
-                                    AbstractAxis::Block => &mut items[idx].baseline_shim,
-                                    AbstractAxis::Inline => &mut items[idx].col_baseline_shim,
-                                };
-                                if (*cur - new_shim).abs() > 0.01 {
-                                    *cur = new_shim;
-                                    needs_reposition[idx] = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // The baselines may be elsewhere now that every item has its size: a percentage of a height is
+    // only known when that of the tracks is. Place the items by them once more.
+    let moved = [(AbstractAxis::Block, row_baselines), (AbstractAxis::Inline, column_baselines)]
+        .into_iter()
+        .filter(|(axis, context)| context.is_some() && shim_baselines(&mut items, *axis))
+        .count()
+        > 0;
+    if moved {
         for (index, item) in items.iter_mut().enumerate() {
-            if !needs_reposition[index] {
+            if item.baseline_groups.x.is_none() && item.baseline_groups.y.is_none() {
                 continue;
             }
             let grid_area = Rect {
@@ -1043,13 +892,12 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 index as u32,
                 grid_area,
                 container_alignment_styles,
-                Point { x: item.col_baseline_shim, y: item.baseline_shim },
+                item.shared_baselines(),
                 axis_dirs,
                 is_vertical,
                 (&mut extent, &edges),
             );
-            item.y_position = positioned.y_position;
-            item.height = positioned.height;
+            item.block_baselines = baselines_in_container(item, &positioned, block_context);
         }
     }
 
@@ -1164,13 +1012,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             drop(child_style);
             tree.set_abspos_grid_area_origin(child, Point { x: grid_area.left, y: grid_area.top });
 
-            let positioned = align_and_position_item(
+            let _positioned = align_and_position_item(
                 tree,
                 child,
                 order,
                 grid_area,
                 container_alignment_styles,
-                Point::ZERO,
+                Point { x: None, y: None },
                 axis_dirs,
                 is_vertical,
                 (&mut extent, &edges),
@@ -1208,36 +1056,81 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         return LayoutOutput::from_outer_size(container_border_box);
     }
 
-    // Determine the grid container first and last baselines (CSS Grid 1 §10.8)
-    let grid_first_baseline: Option<f32> = {
-        items.sort_by_key(|item| (item.row_indexes.start, item.column_indexes.start, item.source_order));
-        let first_row = items[0].row_indexes.start;
-        let first_row_items = items.split(|item| item.row_indexes.start != first_row).next().unwrap_or(&items[..1]);
-        let item = first_row_items
-            .iter()
-            .find(|item| item.baseline_mode(AbstractAxis::Block) == Some(BaselineMode::First))
-            .unwrap_or(&first_row_items[0]);
-        Some(item.y_position + item.baseline.unwrap_or(item.height))
+    let [first, last] = container_baselines(&items, axis_dirs, is_vertical);
+    let along_block_axis = |baseline| {
+        if is_vertical {
+            Point { x: baseline, y: None }
+        } else {
+            Point { x: None, y: baseline }
+        }
     };
-    let grid_last_baseline: Option<f32> = {
-        items.sort_by_key(|item| (item.row_indexes.end, item.column_indexes.end, item.source_order));
-        let last_row = items[items.len() - 1].row_indexes.end;
-        let last_row_items: Vec<&GridItem> = items.iter().filter(|item| item.row_indexes.end == last_row).collect();
-        let item = last_row_items
-            .iter()
-            .rev()
-            .find(|item| item.baseline_mode(AbstractAxis::Block) == Some(BaselineMode::Last))
-            .or_else(|| last_row_items.last())
-            .copied();
-        item.map(|item| item.y_position + item.last_baseline.or(item.baseline).unwrap_or(item.height))
-    };
-
     LayoutOutput::from_sizes_and_all_baselines(
         container_border_box,
         extent.content_size(&edges, padding),
-        Point { x: None, y: grid_first_baseline },
-        Point { x: None, y: grid_last_baseline },
+        along_block_axis(first),
+        along_block_axis(last),
     )
+}
+
+/// Where the first and the last baseline of `item` are in the container, along its block axis.
+fn baselines_in_container(item: &GridItem, placed: &PositionedItem, context: &BaselineContext) -> [f32; 2] {
+    let (start, size, own, last, overflow) = match context.axis {
+        AbsoluteAxis::Vertical => {
+            (placed.position.y, placed.size.height, placed.first_baselines.y, placed.last_baselines.y, item.overflow.y)
+        }
+        AbsoluteAxis::Horizontal => {
+            (placed.position.x, placed.size.width, placed.first_baselines.x, placed.last_baselines.x, item.overflow.x)
+        }
+    };
+    let scrolls = overflow.is_scroll_container();
+    [own, last.or(own)].map(|own| start + context.baseline(item.writing_mode, own, size, scrolls))
+}
+
+/// The first and the last baseline of the container (CSS Grid 1 §10.8): the one the items of the
+/// first or the last row share, or that of the first or the last item there when they share none.
+fn container_baselines(items: &[GridItem], axis_dirs: InBothAbsAxis<Direction>, is_vertical: bool) -> [Option<f32>; 2] {
+    let (block, inline) = if is_vertical {
+        (AbstractAxis::Inline, AbstractAxis::Block)
+    } else {
+        (AbstractAxis::Block, AbstractAxis::Inline)
+    };
+    let is_reversed = |axis: AbstractAxis| match axis {
+        AbstractAxis::Inline => axis_dirs.horizontal.is_rtl(),
+        AbstractAxis::Block => axis_dirs.vertical.is_rtl(),
+    };
+    // Tracks are counted from the left and the top: the first ones are the last of an axis that
+    // runs the other way.
+    let lines = |item: &GridItem, axis: AbstractAxis| {
+        let Line { start, end } = item.placement(axis);
+        if is_reversed(axis) {
+            (-end.0, -start.0)
+        } else {
+            (start.0, end.0)
+        }
+    };
+    let shared = |of_row: &dyn Fn(&&GridItem) -> bool, edges: [bool; 2]| {
+        edges.into_iter().find_map(|at_end| {
+            items.iter().filter(of_row).find_map(|item| {
+                let group = item.baseline_group(block).filter(|group| group.at_end == at_end)?;
+                Some(item.block_baselines[usize::from(group.last)])
+            })
+        })
+    };
+
+    let start_edge = is_reversed(block);
+    let first = items.iter().min_by_key(|item| (lines(item, block).0, lines(item, inline).0));
+    let last = items.iter().max_by_key(|item| (lines(item, block).1, lines(item, inline).1));
+    let first = first.map(|item| {
+        let row = lines(item, block).0;
+        let in_row = |item: &&GridItem| lines(item, block).0 == row;
+        shared(&in_row, [start_edge, !start_edge]).unwrap_or(item.block_baselines[0])
+    });
+    let last = last.map(|item| {
+        let row = lines(item, block).1;
+        let in_row = |item: &&GridItem| lines(item, block).1 == row;
+        shared(&in_row, [!start_edge, start_edge]).unwrap_or(item.block_baselines[1])
+    });
+    [first, last]
 }
 
 /// Where the first of `tracks` starts and the last one ends.

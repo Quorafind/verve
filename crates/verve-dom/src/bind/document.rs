@@ -919,7 +919,15 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "compatMode",
-        Some(|_, _, _| Ok(js_text("CSS1Compat"))),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let is_quirky = read_dom(cx, |dom| dom.is_in_quirks_mode(doc));
+            Ok(js_text(if is_quirky {
+                "BackCompat"
+            } else {
+                "CSS1Compat"
+            }))
+        }),
         None,
     ),
     ("characterSet", Some(character_set), None),

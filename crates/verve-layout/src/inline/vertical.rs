@@ -9,10 +9,13 @@
 
 use verve_dom::fxhash::FxHashMap;
 
+use taffy::WritingMode;
+
 use super::chunks::Piece;
 use super::ifc::Ifc;
 use super::lines::Acc;
 use super::style::{LineHeight, TextStyle, VerticalAlign};
+use crate::measure::FontMetrics;
 
 /// `line-height` in pixels for text in `style`.
 pub(super) fn line_height(style: &TextStyle) -> f32 {
@@ -24,19 +27,31 @@ pub(super) fn line_height(style: &TextStyle) -> f32 {
     }
 }
 
+/// How far the letters of a font reach over the baseline of a line of `mode` and under it. Letters
+/// that stand upright on a vertical line are centred on it (CSS Writing Modes 4 §4.2), a whole
+/// pixel apart when their height is odd, as in Chromium.
+pub(crate) fn letters(metrics: &FontMetrics, mode: WritingMode) -> (f32, f32) {
+    if !mode.has_central_baseline() {
+        return (metrics.ascent, metrics.descent);
+    }
+    let height = metrics.ascent + metrics.descent;
+    let below = (height / 2. + 1e-3).floor();
+    (height - below, below)
+}
+
 /// How far a line-height box reaches above its baseline and below it.
 ///
 /// As Chromium has it: the half of the leading above the box is rounded down to a whole pixel, and
 /// what is below is what is left of the line height. A 24px font with a `line-height` of 20px has
 /// 18 above its baseline and 2 below, not 18.5 and 1.5: the two boxes of a line then add up to
 /// whole pixels when their fonts' metrics are whole.
-pub(crate) fn extents(style: &TextStyle) -> (f32, f32) {
-    let metrics = &style.metrics;
+pub(crate) fn extents(style: &TextStyle, mode: WritingMode) -> (f32, f32) {
+    let (ascent, descent) = letters(&style.metrics, mode);
     let line = line_height(style);
     // The small allowance keeps a sum of metrics that is a hair under a whole number from rounding
     // down a whole pixel.
-    let half = ((line - (metrics.ascent + metrics.descent)) / 2. + 1e-3).floor();
-    (metrics.ascent + half, line - (metrics.ascent + half))
+    let half = ((line - (ascent + descent)) / 2. + 1e-3).floor();
+    (ascent + half, line - (ascent + half))
 }
 
 /// Where each box on a line is.
@@ -67,17 +82,21 @@ enum Shift {
     Bottom,
 }
 
-fn shift(align: VerticalAlign, parent: &TextStyle, (above, below): (f32, f32), lh: f32) -> Shift {
-    let metrics = &parent.metrics;
-    match align {
+/// Where a box of `size` over and under its baseline goes on a line of `mode`, by its style and
+/// that of the element it is in.
+fn shift(style: &TextStyle, parent: &TextStyle, size: (f32, f32), mode: WritingMode) -> Shift {
+    let (above, below) = size;
+    let (ascent, descent) = letters(&parent.metrics, mode);
+    match style.vertical_align {
         VerticalAlign::Baseline => Shift::By(0.),
         VerticalAlign::Sub => Shift::By(parent.size / 5. + 1.),
         VerticalAlign::Super => Shift::By(-(parent.size / 3. + 1.)),
-        VerticalAlign::TextTop => Shift::By(above - metrics.ascent),
-        VerticalAlign::TextBottom => Shift::By(metrics.descent - below),
-        VerticalAlign::Middle => Shift::By(-metrics.x_height / 2. - (below - above) / 2.),
+        VerticalAlign::TextTop => Shift::By(above - ascent),
+        VerticalAlign::TextBottom => Shift::By(descent - below),
+        VerticalAlign::Middle => Shift::By(-parent.metrics.x_height / 2. - (below - above) / 2.),
+        VerticalAlign::BaselineMiddle => Shift::By(-(below - above) / 2.),
         VerticalAlign::Length(px) => Shift::By(-px),
-        VerticalAlign::Percent(share) => Shift::By(-share * lh),
+        VerticalAlign::Percent(share) => Shift::By(-share * line_height(style)),
         VerticalAlign::Top => Shift::Top,
         VerticalAlign::Bottom => Shift::Bottom,
     }
@@ -170,7 +189,7 @@ struct Solver<'a> {
 /// Where each box of the line goes, and how high the line is.
 pub(super) fn solve(ifc: &Ifc, acc: &Acc, basis: f32) -> Solved {
     let found = boxes(acc);
-    let (above, below) = extents(&ifc.root);
+    let (above, below) = extents(&ifc.root, ifc.mode);
     let mut solver = Solver {
         ifc,
         basis,
@@ -222,8 +241,7 @@ impl Solver<'_> {
         size: (f32, f32),
     ) -> Pos {
         let at = self.pos_of(parent);
-        let lh = line_height(style);
-        match shift(style.vertical_align, self.style_of(parent), size, lh) {
+        match shift(style, self.style_of(parent), size, self.ifc.mode) {
             Shift::By(by) => Pos {
                 from: at.from + by,
                 anchor: at.anchor,
@@ -249,7 +267,7 @@ impl Solver<'_> {
         let ifc = self.ifc;
         let info = &ifc.spans[span as usize];
         let style = info.style.clone();
-        let size = extents(&style);
+        let size = extents(&style, ifc.mode);
         let pos = self.align(info.parent, span as usize, &style, size);
         self.spans.insert(span, pos);
         self.reach(pos, size);
@@ -261,14 +279,14 @@ impl Solver<'_> {
             return;
         };
         let pos = self.pos_of(span);
-        self.reach(pos, extents(&text.style));
+        self.reach(pos, extents(&text.style, ifc.mode));
     }
 
     fn atom(&mut self, span: Option<u32>, slot: u32) {
         let ifc = self.ifc;
         let atom = &ifc.atoms[slot as usize];
         let style = atom.style.clone();
-        let size = atom.extents(self.basis);
+        let size = atom.extents(self.basis, ifc.mode);
         // The ids of atomic inlines count down from the top, away from the elements'.
         let pos = self.align(span, usize::MAX - slot as usize, &style, size);
         self.atoms.insert(slot, pos);

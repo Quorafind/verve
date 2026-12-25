@@ -217,18 +217,6 @@ pub(crate) fn size_intrinsic_widths(
                 measure_intrinsic_width(tree, laid, index, kind, fit_arg, measurer)
             {
                 style.size.width = length(target);
-                // Vertical writing-mode block containers are emulated via Taffy Flex Row; prevent
-                // `flex_shrink: 1` from compressing a stretch-sized block child when its collapsed
-                // block-axis margins exceed the container width.
-                if kind == IntrinsicSize::Stretch
-                    && !tree.boxes[index].props.position.is_out_of_flow()
-                    && tree.boxes[index].parent().is_some_and(|p| {
-                        let pp = &tree.boxes[p].props;
-                        pp.display == Display::Block && pp.is_vertical_writing_mode()
-                    })
-                {
-                    style.flex_shrink = 0.;
-                }
             }
         }
         if tree.boxes[index].props.is_vertical_writing_mode()
@@ -369,8 +357,9 @@ fn measure_intrinsic_height(
             tree.layout_alone(index, taffy::AvailableSpace::Definite(outer), measurer);
         });
         let layout = tree.taffy.layout(node).ok()?;
-        let around =
-            layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
+        // The legend of a fieldset is in its height, not in its border.
+        let border = tree.taffy.styled_border(node);
+        let around = border.top + border.bottom + layout.padding.top + layout.padding.bottom;
         Some(if border_box {
             layout.size.height
         } else {
@@ -452,10 +441,15 @@ fn definite_content_height(tree: &BoxTree, laid: &Laid, index: usize) -> Option<
     Some((height - bt - bb - pt - pb).max(0.))
 }
 
-/// CSS 2.1 §17.4: clamps auto-width `display: table-caption` boxes to the used border-box width
-/// of their sibling inner table grid box so long caption text wraps cleanly instead of widening
-/// shrink-to-fit tables (such as Wikipedia `<figure>` image thumbnails).
-pub(crate) fn fit_table_captions(tree: &mut BoxTree, laid: &Laid) -> bool {
+/// CSS 2.1 §17.4: makes auto-width `display: table-caption` boxes as wide as the table they are on,
+/// so that long caption text wraps cleanly instead of widening shrink-to-fit tables (such as
+/// Wikipedia `<figure>` image thumbnails). A table is never narrower than the longest word of its
+/// captions.
+pub(crate) fn fit_table_captions(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    measurer: &dyn TextMeasurer,
+) -> bool {
     let mut changed = false;
     for index in 0..tree.boxes.len() {
         if tree.boxes[index].props.display != Display::TableCaption {
@@ -464,32 +458,35 @@ pub(crate) fn fit_table_captions(tree: &mut BoxTree, laid: &Laid) -> bool {
         let Some(wrapper) = tree.boxes[index].parent() else {
             continue;
         };
-        // Find sibling inner table grid box inside the wrapper.
-        let mut table_width: Option<f32> = None;
-        for &sibling in tree.children(wrapper) {
-            let sibling = sibling as usize;
-            if sibling != index && tree.boxes[sibling].props.display == Display::Table {
-                table_width = Some(laid.size[sibling][0]);
-                break;
-            }
-        }
-        let Some(tw) = table_width.filter(|&w| w > 0.) else {
+        // What the tree builder gives a caption with no width of its own.
+        let is_auto = tree.style_of(index).is_some_and(|style| {
+            style.size.width == length(0.) && style.min_size.width == length(0.)
+        });
+        let has_table = (tree.children(wrapper).iter())
+            .any(|&sibling| tree.boxes[sibling as usize].props.display == Display::Table);
+        let room = laid.size[wrapper][0];
+        if !is_auto || !has_table || room <= 0. {
             continue;
-        };
+        }
         let taffy_node = tree.boxes[index].taffy;
+        let least = without_own_size(tree, index, true, |tree| {
+            tree.layout_alone(index, taffy::AvailableSpace::MinContent, measurer);
+            tree.border_size(taffy_node)[0]
+        });
         let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
             continue;
         };
         let mut style = current.clone();
-        let target = if style.box_sizing == taffy::BoxSizing::BorderBox {
-            tw
+        let margins = resolve_lpa(&tree.taffy, style.margin.left, room)
+            + resolve_lpa(&tree.taffy, style.margin.right, room);
+        let around = if style.box_sizing == taffy::BoxSizing::BorderBox {
+            0.
         } else {
             let [_, br, _, bl] = laid.border[index];
             let [_, pr, _, pl] = laid.padding[index];
-            (tw - bl - br - pl - pr).max(0.)
+            bl + br + pl + pr
         };
-        style.size.width = length(target);
-        style.max_size.width = length(target);
+        style.size.width = length((least.max(room - margins) - around).max(0.));
         if style != current {
             changed |= tree.taffy.set_style(taffy_node, style).is_ok();
         }

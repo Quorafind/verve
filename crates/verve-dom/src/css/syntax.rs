@@ -242,12 +242,20 @@ pub fn function_parts(text: &str) -> Option<(&str, &str)> {
 
 /// A number as CSS writes it: `0.5`, not `0.500000`, and `3`, not `3.0`.
 pub(super) fn decimal(value: f32) -> String {
-    let rounded = (value * 1000.).round() / 1000.;
+    let rounded = (f64::from(value) * 1000.).round() / 1000.;
     if rounded.fract() == 0. {
         format!("{}", rounded as i64)
     } else {
         format!("{rounded}")
     }
+}
+
+/// Whether `prefix`, in any case, stands in `text` at the byte `at`. `at` may be anywhere, inside
+/// a character of more than one byte too, where a slice of `text` would panic.
+pub(crate) fn stands_at(text: &str, at: usize, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(at..at + prefix.len())
+        .is_some_and(|bytes| bytes.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Where the `)` closing the `(` at `open` is.

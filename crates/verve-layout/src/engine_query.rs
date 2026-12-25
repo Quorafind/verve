@@ -131,6 +131,18 @@ impl LayoutEngine {
             if matches!(disp, "none" | "contents") {
                 return None;
             }
+            // A row or a group of rows is as big as its cells (CSS 2.1 §17.5).
+            if matches!(
+                disp,
+                "table-row" | "table-row-group" | "table-header-group" | "table-footer-group"
+            ) && let Some(rect) = self.bounding_rect(node)
+            {
+                return Some(ResolvedLayout {
+                    border_box: rect,
+                    content_box: rect,
+                    ..ResolvedLayout::default()
+                });
+            }
             // Rendered inline element without a dedicated taffy box.
             let cb_box = self.nearest_box_parent(node);
             let cb = cb_box.map_or([tree.viewport.0, tree.viewport.1], |p| {
@@ -495,12 +507,11 @@ impl LayoutEngine {
         let index = state.tree.box_of(node)?;
         let lines = state.tree.inline[index].as_deref()?;
         let rect = state.located().placed.rect[index];
-        let [top, _, _, left] = state.laid.border[index];
-        let [pad_top, _, _, pad_left] = state.laid.padding[index];
+        let [top, _, _, left] = state.laid.around_lines(index);
         let offset = state.offset_of(index);
         let at = (
-            x - (rect.x + left + pad_left) + offset[0],
-            y - (rect.y + top + pad_top) + offset[1],
+            x - (rect.x + left) + offset[0],
+            y - (rect.y + top) + offset[1],
         );
         crate::controls::field_hit(&state.snapshot, node, lines, at)
     }

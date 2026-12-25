@@ -219,8 +219,12 @@ fn shrink_to_fit_ancestors_do_not_stretch_nested_block_leaves() {
 #[test]
 fn html_table_presentational_hints_center_and_auto_columns_match_hn_layout() {
     on_page(|| {
+        // Hacker News has no doctype, and in quirks mode a table does not take the alignment of the
+        // `<center>` it is in. Markup set on a page's body leaves the page's mode alone, so that
+        // rule of the quirks sheet is written out here.
         let page = page(
-            r##"<style>body { margin: 0; font-size: 16px; line-height: 20px; }</style>
+            r##"<style>body { margin: 0; font-size: 16px; line-height: 20px; }
+                       table { text-align: start }</style>
                <center>
                  <table id="hnmain" border="0" cellpadding="0" cellspacing="0" width="85%" bgcolor="#f6f6ef">
                    <tr>

@@ -553,3 +553,143 @@ fn contenteditable_hides_caret_on_range_selection_transparent_color_and_blur() {
         assert_eq!(laid.list().caret_of(ed_node), None);
     });
 }
+
+#[test]
+fn field_sizing_content_sizes_controls_and_respects_size_containment() {
+    on_page(|| {
+        let mut laid = page(
+            r#"<style>
+                 input, textarea, select { font: 16px Arial; }
+                 .fit { field-sizing: content; }
+               </style>
+               <input id="in_s" class="fit" value="a">
+               <input id="in_l" class="fit" value="a much longer text value">
+               <textarea id="ta_1" class="fit">one</textarea>
+               <textarea id="ta_3" class="fit">one&#10;two&#10;three</textarea>
+               <select id="sel_fix"><option>a</option><option>very wide option label</option></select>
+               <select id="sel_fit" class="fit"><option>a</option><option>very wide option label</option></select>
+               <select id="sel_list" class="fit" multiple><option>1</option><option>2</option></select>
+               <select id="sel_empty"></select>
+               <select id="sel_contain" class="fit" style="contain: size"><option>a</option><option>very wide option label</option></select>"#,
+            "",
+        );
+        // Input and textarea grow with their content instead of using the default fixed box.
+        assert!(
+            laid.rect("in_s")[2] < laid.rect("in_l")[2],
+            "short={:?} long={:?}",
+            laid.rect("in_s"),
+            laid.rect("in_l")
+        );
+        assert!(
+            laid.rect("ta_1")[3] < laid.rect("ta_3")[3],
+            "1-line={:?} 3-line={:?}",
+            laid.rect("ta_1"),
+            laid.rect("ta_3")
+        );
+        // Dropdown shrinks to the selected option; list box fits its option count (2 < default 4).
+        assert!(
+            laid.rect("sel_fit")[2] < laid.rect("sel_fix")[2],
+            "fit={:?} fixed={:?}",
+            laid.rect("sel_fit"),
+            laid.rect("sel_fix")
+        );
+        assert!(
+            laid.rect("sel_list")[3] < 4. * 18.,
+            "2-option list box should not default to 4 rows: {:?}",
+            laid.rect("sel_list")
+        );
+        // `contain: size` treats the dropdown as empty even with `field-sizing: content`,
+        // and changing `selectedIndex` must not widen it.
+        let empty_w = laid.rect("sel_empty")[2];
+        let contain_w_before = laid.rect("sel_contain")[2];
+        assert!(
+            close(contain_w_before, empty_w),
+            "contained={contain_w_before} empty={empty_w}"
+        );
+        laid.runtime
+            .eval("document.getElementById('sel_contain').selectedIndex = 1;")
+            .unwrap();
+        let update = laid.document.update();
+        laid.engine.update(&update.snapshot, &update.changes);
+        assert!(
+            close(laid.rect("sel_contain")[2], empty_w),
+            "contained after change={} empty={empty_w}",
+            laid.rect("sel_contain")[2]
+        );
+    });
+}
+
+fn text_glyph_origins(page: &Laid, id: &str) -> Vec<[f32; 2]> {
+    let node = page.node(id);
+    let snap = page.document.update().snapshot;
+    let children = snap.dom.children(node);
+    page.list()
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            PaintItem::Glyphs {
+                node: n,
+                origin,
+                glyphs,
+                ..
+            } if !glyphs.is_empty() && (*n == node || children.contains(n)) => Some(*origin),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn tall_button_centers_its_content_vertically() {
+    on_page(|| {
+        let laid = page(
+            "<button id=b style='height:60px;font:16px Arial;border:0;padding:0'>Hi</button>",
+            "",
+        );
+        let rect = laid.rect("b");
+        let glyphs = text_glyph_origins(&laid, "b");
+        assert!(!glyphs.is_empty(), "expected button glyphs");
+        let baseline_y = glyphs[0][1];
+        // Centered 16px text inside a 60px box sits near the middle, well below the top edge.
+        assert!(
+            baseline_y > rect[1] + 25. && baseline_y < rect[1] + 45.,
+            "expected centered button text baseline, got y={baseline_y} in {rect:?}"
+        );
+    });
+}
+
+#[test]
+fn buttons_color_inputs_and_unstyled_checkboxes_align_baselines_with_text() {
+    on_page(|| {
+        let laid = page(
+            "<span id=s style='font:16px Arial'>Hg</span>\
+             <button id=b style='font:16px Arial;height:40px'>Hg</button>\
+             <input id=col type=color style='border:2px solid;padding:3px'>\
+             <input id=cb type=checkbox style='appearance:none;width:12px;height:12px;margin:0 0 4px 0;border:0;padding:0'>",
+            "",
+        );
+        let span_glyphs = text_glyph_origins(&laid, "s");
+        let btn_glyphs = text_glyph_origins(&laid, "b");
+        assert!(!span_glyphs.is_empty() && !btn_glyphs.is_empty());
+        let baseline = span_glyphs[0][1];
+        // Button text baseline lines up with surrounding inline text even when the button is tall.
+        assert!(
+            (btn_glyphs[0][1] - baseline).abs() < 0.6,
+            "button baseline {} != text baseline {baseline}",
+            btn_glyphs[0][1]
+        );
+        // Color input places its baseline 4px + border-bottom (2px) + padding-bottom (3px) above bottom.
+        let col = laid.rect("col");
+        assert!(
+            ((col[1] + col[3] - 9.) - baseline).abs() < 0.6,
+            "color input {col:?} baseline {} != {baseline}",
+            col[1] + col[3] - 9.
+        );
+        // Unstyled checkbox (`appearance: none`) aligns its margin-box bottom (height + 4px margin) to baseline.
+        let cb = laid.rect("cb");
+        assert!(
+            ((cb[1] + cb[3] + 4.) - baseline).abs() < 0.6,
+            "unstyled checkbox {cb:?} margin bottom {} != {baseline}",
+            cb[1] + cb[3] + 4.
+        );
+    });
+}

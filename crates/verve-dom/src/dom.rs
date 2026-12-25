@@ -83,6 +83,8 @@ pub struct Dom {
     nonces: HashMap<NodeId, String>,
     /// Each doctype's public and system identifiers, for those that have any.
     doctype_ids: HashMap<NodeId, (String, String)>,
+    /// The documents in quirks mode, as their doctype or the want of one put them.
+    quirky: HashSet<NodeId>,
     /// The documents that are no HTML documents, and what each is: see `xml.rs`.
     xml_documents: HashMap<NodeId, xml::XmlDocument>,
     /// The elements with a prefix, or a namespace beyond the four the DOM knows.
@@ -218,6 +220,7 @@ impl Dom {
             parser_made: HashSet::new(),
             nonces: HashMap::new(),
             doctype_ids: HashMap::new(),
+            quirky: HashSet::new(),
             xml_documents: HashMap::new(),
             xml_names: HashMap::new(),
             ns_attrs: HashMap::new(),
@@ -477,8 +480,26 @@ impl Dom {
                 {
                     self.media_changed.insert(parent);
                 }
+                self.mark_pictures_after(id);
             }
             _ => {}
+        }
+    }
+
+    /// Marks the `<img>`s that may show a picture of the `<source>` `id`, which they take their
+    /// `width` and `height` from too (HTML §4.8.4.3.5).
+    fn mark_pictures_after(&mut self, id: NodeId) {
+        let Some(parent) = self.parent(id) else {
+            return;
+        };
+        if self.get(parent).and_then(|n| n.tag()) != Some("picture") {
+            return;
+        }
+        let images: Vec<NodeId> = (self.children(parent).iter().copied())
+            .filter(|&child| self.get(child).and_then(|n| n.tag()) == Some("img"))
+            .collect();
+        for image in images {
+            self.mark(image);
         }
     }
 
@@ -746,6 +767,20 @@ impl Dom {
     /// Forgets the parser's form for `control`: its `form` attribute changed.
     pub(crate) fn unlink_form(&mut self, control: NodeId) {
         self.form_links.remove(&control);
+    }
+
+    /// Puts `document` in quirks mode, or out of it (HTML §13.2.6.4.1).
+    pub(crate) fn set_quirks_mode(&mut self, document: NodeId, on: bool) {
+        if on {
+            self.quirky.insert(document);
+        } else {
+            self.quirky.remove(&document);
+        }
+    }
+
+    /// Whether `document` is in quirks mode.
+    pub fn is_in_quirks_mode(&self, document: NodeId) -> bool {
+        self.quirky.contains(&document)
     }
 
     /// The doctype's public and system identifiers, `""` for those it has not.
@@ -1407,73 +1442,4 @@ pub(crate) fn percent_decode_fragment(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_tree_is_built_moved_and_read() {
-        let mut dom = Dom::new();
-        let div = dom.create_element("DIV");
-        let span = dom.create_element("span");
-        dom.append(dom.body, div);
-        dom.append(div, span);
-        dom.set_text(span, "hi");
-        assert_eq!(dom.text_content(dom.body), "hi");
-        assert!(dom.is_connected(span));
-        // No loops.
-        assert!(!dom.append(span, div));
-        dom.detach(div);
-        assert!(!dom.is_connected(span));
-        let fragment = dom.create_fragment();
-        let a = dom.create_text("a");
-        let b = dom.create_text("b");
-        dom.append(fragment, a);
-        dom.append(fragment, b);
-        dom.append(dom.body, fragment);
-        assert_eq!(dom.text_content(dom.body), "ab");
-        assert!(dom.children(fragment).is_empty());
-    }
-
-    #[test]
-    fn classes_attributes_and_fields() {
-        let mut dom = Dom::new();
-        let input = dom.create_element("input");
-        dom.set_attr(input, "class", "a  b");
-        dom.add_class(input, "c");
-        dom.remove_class(input, "a");
-        assert_eq!(dom.get_attr(input, "class").as_deref(), Some("b c"));
-        dom.set_value(input, "typed");
-        assert_eq!(dom.value(input), "typed");
-        dom.set_attr(input, "style", "display: none; color: red !important");
-        assert_eq!(dom.get(input).unwrap().style_value("color"), Some("red"));
-        assert_eq!(
-            dom.get_attr(input, "style").as_deref(),
-            Some("display: none; color: red !important")
-        );
-        assert_eq!(
-            dom.style_text(input),
-            "display: none; color: red !important;"
-        );
-        assert_eq!(css_name("backgroundColor"), "background-color");
-        assert_eq!(css_name("webkitTransform"), "-webkit-transform");
-        assert_eq!(camel_name("-webkit-transform"), "webkitTransform");
-    }
-
-    #[test]
-    fn mutations_are_recorded_while_asked_for() {
-        let mut dom = Dom::new();
-        let div = dom.create_element("div");
-        dom.append(dom.body, div);
-        assert!(!dom.has_mutations());
-        dom.record_mutations = true;
-        dom.set_attr(div, "id", "x");
-        let text = dom.create_text("t");
-        dom.append(div, text);
-        dom.set_text(text, "u");
-        let found = dom.take_mutations();
-        assert_eq!(found.len(), 3);
-        assert!(matches!(&found[0], Mutation::Attributes { name, old: None, .. } if name == "id"));
-        assert!(matches!(&found[1], Mutation::ChildList { added, .. } if added == &vec![text]));
-        assert!(matches!(&found[2], Mutation::CharacterData { old, .. } if old == "t"));
-    }
-}
+mod tests;

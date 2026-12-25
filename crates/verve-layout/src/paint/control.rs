@@ -56,18 +56,14 @@ impl Painter<'_> {
             return;
         }
         let rect = self.placed.paint_rect[index];
-        let [top, right, bottom, left] = self.laid.border[index];
-        let [pad_top, pad_right, pad_bottom, pad_left] = self.laid.padding[index];
-        let origin = [rect.x + left + pad_left, rect.y + top + pad_top];
+        let [top, right, bottom, left] = self.laid.around_lines(index);
+        let origin = [rect.x + left, rect.y + top];
         let lines = self.tree.inline[index].as_deref();
         let Some(kind) = controls::kind_of(snapshot, node, lines, origin) else {
             return;
         };
         let bounds = if list {
-            let (across, down) = (
-                left + right + pad_left + pad_right,
-                top + bottom + pad_top + pad_bottom,
-            );
+            let (across, down) = (left + right, top + bottom);
             Rect::new(
                 origin[0],
                 origin[1],

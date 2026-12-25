@@ -9,10 +9,10 @@ use super::{Direction, Fill, Timing};
 use crate::css::calc::{length, milliseconds};
 use crate::css::cascade::Style;
 use crate::css::easing::Easing;
-use crate::css::interpolate::canonical_shadow;
+use crate::css::interpolate::computed_shadows;
 use crate::css::shorthand::longhands;
 use crate::css::syntax::split_outside;
-use crate::css::values::{ROOT_FONT_SIZE, computed_length_value};
+use crate::css::values::{MEDIUM, ROOT_FONT_SIZE, computed_length_value};
 
 /// Resolves a transition endpoint's relative font/length units (`em`, `rem`, `pt`, `pc`, …) into
 /// pixels against `style`'s own `font-size` and `root_font`, so implicit changes driven by
@@ -22,19 +22,18 @@ pub(super) fn resolved_transition_value<'a>(
     property: &str,
     root_font: f32,
 ) -> Option<Cow<'a, str>> {
-    let raw = value_of(style, property)?;
+    let raw = match style.get(property) {
+        // It is `medium` before anything sets it, drawn or not.
+        None if property == "column-rule-width" => MEDIUM,
+        _ => value_of(style, property)?,
+    };
     let font_size = style
         .get("font-size")
         .and_then(|v| length(v, ROOT_FONT_SIZE))
         .unwrap_or(ROOT_FONT_SIZE);
     let resolved = computed_length_value(property, raw, font_size, || root_font);
-    if matches!(property, "text-shadow" | "box-shadow") {
-        let current_color = style.get("color").map_or("rgb(0, 0, 0)", String::as_str);
-        if let Some(canon) = canonical_shadow(&resolved, current_color, property == "box-shadow") {
-            return Some(Cow::Owned(canon));
-        }
-    }
-    Some(resolved)
+    let current_color = style.get("color").map_or("rgb(0, 0, 0)", String::as_str);
+    Some(computed_shadows(property, &resolved, current_color).map_or(resolved, Cow::Owned))
 }
 
 pub(super) fn needs_starting_style(previous: Option<&Style>, base: &Style) -> bool {
@@ -201,7 +200,7 @@ pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing, bool)> {
         };
         let allow_discrete =
             at(&behaviors, index).is_some_and(|b| b.trim().eq_ignore_ascii_case("allow-discrete"));
-        let canonical = crate::css::unprefix_property(property);
+        let canonical = crate::css::unaliased(property);
         let rtl = style
             .get("direction")
             .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));

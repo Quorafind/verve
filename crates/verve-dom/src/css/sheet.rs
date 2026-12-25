@@ -15,6 +15,25 @@ use super::supports;
 use super::syntax::{matching_brace, split_outside, split_slices, strip_comments};
 use crate::dom::NodeId;
 
+/// Whether an address of `declaration`'s value is relative to its sheet's.
+fn names_address(declaration: &Declaration) -> bool {
+    !declaration.name.starts_with("--")
+        && (declaration.value.contains('(') && {
+            let lower = declaration.value.to_ascii_lowercase();
+            lower.contains("url(") || lower.contains("image-set(")
+        })
+}
+
+/// Makes the addresses in `declarations` whole, `base` being their sheet's.
+fn resolve_addresses(declarations: &mut [Declaration], base: &url::Url) {
+    for declaration in declarations.iter_mut().filter(|d| names_address(d)) {
+        let resolve = |address| super::serialize::resolved_address(base, address);
+        if let Some(value) = super::serialize::with_urls(&declaration.value, &resolve) {
+            declaration.value = value;
+        }
+    }
+}
+
 /// One declaration of a rule or an inline style.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declaration {
@@ -80,8 +99,9 @@ fn parse_declaration(declaration: &str, validate: bool) -> Option<Declaration> {
     if name == "float" && !valid_float_value(value) || validate && !takes(&name, value) {
         return None;
     }
+    let own = super::aliases::unaliased(&name);
     Some(Declaration {
-        name,
+        name: if own == name { name } else { own.to_owned() },
         value: value.to_owned(),
         important,
     })
@@ -89,6 +109,7 @@ fn parse_declaration(declaration: &str, validate: bool) -> Option<Declaration> {
 
 /// Whether nothing this engine knows of `property` refuses `value`.
 pub(super) fn takes(property: &str, value: &str) -> bool {
+    let property = super::aliases::grammar_name(property);
     !matches!(super::color_value::checked(property, value), Some(None))
         && super::grammar::checked(property, value) != Some(false)
 }
@@ -151,7 +172,7 @@ pub struct RegisteredProperty {
 /// A `@font-face` rule: one face of a family, and where its font comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontFaceRule {
-    /// Its descriptors as written, by lower-case name: `font-family`, `src`, `unicode-range`…
+    /// Its valid descriptors by lower-case name: `font-family`, `src`, `unicode-range`…
     descriptors: Vec<(String, String)>,
     /// Index of the enclosing `@layer` inside its stylesheet, or [`LAYERLESS`] when unlayered.
     layer: u32,
@@ -162,7 +183,11 @@ impl FontFaceRule {
     fn parse(body: &str, layer: u32) -> Option<Self> {
         let descriptors: Vec<(String, String)> = raw_declarations(body)
             .into_iter()
-            .map(|d| (d.name.to_ascii_lowercase(), d.value.trim().to_owned()))
+            .filter_map(|d| {
+                let name = d.name.to_ascii_lowercase();
+                let value = crate::cssom::font_face_descriptor(&name, &d.value)?;
+                Some((name, value))
+            })
             .collect();
         let rule = Self { descriptors, layer };
         (rule.descriptor("font-family").is_some() && rule.descriptor("src").is_some())
@@ -220,15 +245,27 @@ impl Sheet {
         Self::imported(text, &ImportScope::default())
     }
 
+    /// Reads the user agent's own sheet, which may use values no page can (`-internal-center`).
+    pub(crate) fn of_user_agent(text: &str) -> Self {
+        let parser = SheetParser {
+            is_user_agent: true,
+            ..SheetParser::default()
+        };
+        Self::read(text, &ImportScope::default(), parser)
+    }
+
     /// Reads a sheet an `@import` brought, with what that puts around its rules.
     pub(crate) fn imported(text: &str, scope: &ImportScope) -> Self {
+        Self::read(text, scope, SheetParser::default())
+    }
+
+    fn read(text: &str, scope: &ImportScope, mut parser: SheetParser) -> Self {
         let source = text.to_owned();
         let trimmed = text.trim();
         let unwrapped = trimmed
             .strip_prefix("<![CDATA[")
             .and_then(|s| s.strip_suffix("]]>"))
             .unwrap_or(text);
-        let mut parser = SheetParser::default();
         for layer in &scope.before {
             parser.declare(layer);
         }
@@ -259,8 +296,23 @@ impl Sheet {
         self.scope_root
     }
 
-    /// The sheet as fetched from `url`, which its `url()`s are relative to.
+    /// The sheet as fetched from `url`, which its `url()`s are relative to: those of its
+    /// declarations are resolved here, since past the cascade nothing tells whose a value was
+    /// (CSS Values 4 §4.5.1). A custom property's stay as written, being only text until it is
+    /// used.
     pub(crate) fn with_base(mut self, url: url::Url) -> Self {
+        for rule in &mut self.rules {
+            if rule.declarations.iter().any(names_address) {
+                resolve_addresses(&mut Arc::make_mut(rule).declarations, &url);
+            }
+        }
+        for frames in self.keyframes.values_mut() {
+            if frames.declarations().any(names_address) {
+                for declarations in Arc::make_mut(frames).declarations_mut() {
+                    resolve_addresses(declarations, &url);
+                }
+            }
+        }
         self.base = Some(url);
         self
     }
@@ -417,6 +469,7 @@ struct SheetParser {
     namespaces: HashMap<String, String>,
     starting_depth: usize,
     anonymous: usize,
+    is_user_agent: bool,
 }
 
 impl SheetParser {
@@ -558,7 +611,12 @@ impl SheetParser {
             return;
         }
         if !body.contains('{') {
-            self.push_rule(selectors, declarations(body), media, path);
+            let declarations = if self.is_user_agent {
+                raw_declarations(body)
+            } else {
+                declarations(body)
+            };
+            self.push_rule(selectors, declarations, media, path);
             return;
         }
         self.parse_style_body(prelude, &selectors, body, media, path, 0);

@@ -548,8 +548,8 @@ fn read_box_in_tree(
     let container = node.flat_parent().map(|parent| &tree.boxes[parent].props);
     let areas = container.and_then(|props| props.grid_areas());
     let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-    let grid = container.map_or(crate::props::GridContext::None, |props| {
-        crate::props::GridContext::from_box(props.display, props.is_vertical_writing_mode())
+    let grid = container.map_or(crate::props::ParentFlow::Other, |props| {
+        crate::props::ParentFlow::from_box(props.display, props.is_vertical_writing_mode())
     });
     read_props(
         snapshot,
@@ -575,6 +575,12 @@ pub(crate) fn prepare_restyles(
         let node = &tree.boxes[index];
         let props = read_box_in_tree(snapshot, tree, measurer, root, index, remembered);
         if !node.props.same_structure(&props) {
+            return None;
+        }
+        // The anonymous boxes of a block container are made by its `justify-items`.
+        if props.display.is_block_container()
+            && tree.style_of(index)?.justify_items != props.style.as_deref()?.justify_items
+        {
             return None;
         }
         if matches!(node.props.position, Position::Absolute | Position::Fixed) {
@@ -658,6 +664,7 @@ pub(crate) fn install_patch(
         let taffy = tree.boxes[index].taffy;
         tree.taffy
             .set_float_shape(taffy, props.shape_outside().cloned());
+        tree.taffy.set_natural(taffy, props.follow.natural());
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
         tree.record_node_features(index);
@@ -686,6 +693,7 @@ pub(crate) fn install_patch(
         }
         tree.taffy
             .set_float_shape(taffy, props.shape_outside().cloned());
+        tree.taffy.set_natural(taffy, props.follow.natural());
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
         tree.record_node_features(index);
@@ -712,6 +720,7 @@ pub(crate) fn install_patch(
         }
         tree.taffy
             .set_float_shape(taffy, props.shape_outside().cloned());
+        tree.taffy.set_natural(taffy, props.follow.natural());
         install_one_reread(tree, measurer, index, parts, props, &mut dirty);
     }
     if style_changed {
@@ -908,11 +917,7 @@ fn install_one_reread(
     props: Rc<BoxProps>,
     dirty: &mut HashSet<usize>,
 ) {
-    let mut ifc = Ifc::new(parts);
-    ifc.box_index = index as u32;
-    ifc.vertical = props.is_vertical_writing_mode();
-    ifc.vertical_rl = props.is_vertical_rl();
-    ifc.set_intrinsic(props.intrinsic);
+    let mut ifc = Ifc::of_box(parts, index, &props);
     let taffy = tree.boxes[index].taffy;
     if let Some(old) = tree.taffy.get_node_context(taffy)
         && old.atoms.len() == ifc.atoms.len()
@@ -1112,6 +1117,7 @@ pub(crate) fn install(
         let taffy = tree.boxes[index].taffy;
         tree.taffy
             .set_float_shape(taffy, props.shape_outside().cloned());
+        tree.taffy.set_natural(taffy, props.follow.natural());
         install_one_reread(tree, measurer, index, parts, props, &mut dirty);
     }
     dirty.len()

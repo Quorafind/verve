@@ -50,9 +50,7 @@ pub(crate) fn selectable(snapshot: Option<&Snapshot>, node: NodeId) -> bool {
     let Some(snapshot) = snapshot else {
         return false;
     };
-    let own = snapshot
-        .style(node, "user-select")
-        .or_else(|| snapshot.style(node, "-webkit-user-select"));
+    let own = snapshot.style(node, "user-select");
     if own.map(str::trim) == Some("none") {
         return false;
     }

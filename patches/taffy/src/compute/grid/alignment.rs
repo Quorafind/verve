@@ -1,15 +1,17 @@
 //! Alignment of tracks and final positioning of items
-use super::types::GridTrack;
+use super::types::{GridItem, GridTrack};
 use crate::compute::common::alignment::{
-    apply_alignment_fallback, compute_alignment_offset, resolve_self_alignment_safety,
+    apply_alignment_fallback, compute_alignment_offset, place_out_of_flow, resolve_self_alignment_safety,
+    ContainingAxis,
 };
-use crate::geometry::{InBothAbsAxis, Line, Point, Rect, Size};
+use crate::compute::common::baseline::BaselineGroup;
+use crate::geometry::{AbstractAxis, InBothAbsAxis, Line, Point, Rect, Size};
 use crate::style::{
     AlignContent, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, CoreStyle, GridItemStyle, Overflow,
     Position,
 };
 use crate::tree::{Layout, LayoutPartialTreeExt, NodeId, SizingMode};
-use crate::util::sys::f32_max;
+use crate::util::sys::{f32_max, Vec};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 
 use crate::compute::common::content_size::{ContentEdges, ContentExtent};
@@ -76,42 +78,16 @@ pub(super) fn align_tracks(
 
 /// Final geometry and baseline metrics returned by [`align_and_position_item`].
 pub(super) struct PositionedItem {
-    /// Final border-box Y coordinate relative to container border box.
-    pub y_position: f32,
-    /// Final border-box width.
-    pub width: f32,
-    /// Final border-box height.
-    pub height: f32,
+    /// Where its border box would be if `position: relative` did not move it.
+    pub position: Point<f32>,
+    /// The size of its border box.
+    pub size: Size<f32>,
     /// Natural first baselines relative to item's border box.
     pub first_baselines: Point<Option<f32>>,
     /// Natural last baselines relative to item's border box.
     pub last_baselines: Point<Option<f32>>,
     /// Resolved item margins.
     pub margin: Rect<f32>,
-}
-
-/// Resolves `SelfStart`/`SelfEnd` against an axis flip flag (true when item's own flow direction
-/// along this physical axis opposes the container's flow direction along the same physical axis).
-#[inline]
-fn resolve_self_axis_alignment(align: AlignItems, flip: bool) -> AlignItems {
-    let keyword = match align.keyword {
-        AlignItemsKeyword::SelfStart => {
-            if flip {
-                AlignItemsKeyword::End
-            } else {
-                AlignItemsKeyword::Start
-            }
-        }
-        AlignItemsKeyword::SelfEnd => {
-            if flip {
-                AlignItemsKeyword::Start
-            } else {
-                AlignItemsKeyword::End
-            }
-        }
-        other => other,
-    };
-    AlignItems { keyword, safety: align.safety }
 }
 
 /// Align and size a grid item into it's final position, and count it in the `extent` of what is in
@@ -123,7 +99,7 @@ pub(super) fn align_and_position_item(
     order: u32,
     grid_area: Rect<f32>,
     container_alignment_styles: InBothAbsAxis<Option<AlignItems>>,
-    baseline_shims: Point<f32>,
+    baselines: Point<Option<(BaselineGroup, f32)>>,
     axis_dirs: InBothAbsAxis<Direction>,
     container_is_vertical: bool,
     (extent, edges): (&mut ContentExtent, &ContentEdges),
@@ -139,13 +115,15 @@ pub(super) fn align_and_position_item(
     // writing mode and direction along both physical axes.
     let item_wm = style.writing_mode();
     let item_direction = style.direction();
-    let flip_x = item_wm.physical_x_direction(item_direction) != axis_dirs.horizontal;
-    let flip_y = item_wm.physical_y_direction(item_direction) != axis_dirs.vertical;
-    let justify_self = style.justify_self().map(|align| resolve_self_axis_alignment(align, flip_x));
-    let align_self = style.align_self().map(|align| resolve_self_axis_alignment(align, flip_y));
+    let item_dir_x = item_wm.physical_x_direction(item_direction);
+    let item_dir_y = item_wm.physical_y_direction(item_direction);
+    let resolve_x = |align: AlignItems| align.resolve_self_relative(item_dir_x, axis_dirs.horizontal, true);
+    let resolve_y = |align: AlignItems| align.resolve_self_relative(item_dir_y, axis_dirs.vertical, true);
+    let justify_self = style.justify_self().map(resolve_x);
+    let align_self = style.align_self().map(resolve_y);
     let container_alignment_styles = InBothAbsAxis {
-        horizontal: container_alignment_styles.horizontal.map(|align| resolve_self_axis_alignment(align, flip_x)),
-        vertical: container_alignment_styles.vertical.map(|align| resolve_self_axis_alignment(align, flip_y)),
+        horizontal: container_alignment_styles.horizontal.map(resolve_x),
+        vertical: container_alignment_styles.vertical.map(resolve_y),
     };
 
     let position = style.position();
@@ -220,7 +198,7 @@ pub(super) fn align_and_position_item(
     let width = inherent_size.width.or_else(|| {
         // Apply width derived from both the left and right properties of an absolutely
         // positioned element being set
-        if position == Position::Absolute {
+        if position == Position::Absolute && matches!(justify_self, None | Some(AlignSelf::STRETCH)) {
             if let (Some(left), Some(right)) = (inset_horizontal.start, inset_horizontal.end) {
                 return Some(f32_max(grid_area_minus_item_margins_size.width - left - right, 0.0));
             }
@@ -245,7 +223,7 @@ pub(super) fn align_and_position_item(
     let Size { width, height } = Size { width, height: inherent_size.height }.maybe_apply_aspect_ratio(aspect_ratio);
 
     let height = height.or_else(|| {
-        if position == Position::Absolute {
+        if position == Position::Absolute && matches!(align_self, None | Some(AlignSelf::STRETCH)) {
             if let (Some(top), Some(bottom)) = (inset_vertical.start, inset_vertical.end) {
                 return Some(f32_max(grid_area_minus_item_margins_size.height - top - bottom, 0.0));
             }
@@ -302,23 +280,31 @@ pub(super) fn align_and_position_item(
 
     let (x, x_margin, x_offset) = align_item_within_area(
         Line { start: grid_area.left, end: grid_area.right },
-        justify_self.unwrap_or(alignment_styles.horizontal),
+        (justify_self, alignment_styles.horizontal),
         width,
         position,
         inset_horizontal,
         margin.horizontal_components(),
-        baseline_shims.x,
-        axis_dirs.horizontal,
+        baselines.x,
+        ContainingAxis {
+            is_reversed: axis_dirs.horizontal.is_rtl(),
+            is_block_axis: container_is_vertical,
+            scrolls: edges.scrolls,
+        },
     );
     let (y, y_margin, y_offset) = align_item_within_area(
         Line { start: grid_area.top, end: grid_area.bottom },
-        align_self.unwrap_or(alignment_styles.vertical),
+        (align_self, alignment_styles.vertical),
         height,
         position,
         inset_vertical,
         margin.vertical_components(),
-        baseline_shims.y,
-        axis_dirs.vertical,
+        baselines.y,
+        ContainingAxis {
+            is_reversed: axis_dirs.vertical.is_rtl(),
+            is_block_axis: !container_is_vertical,
+            scrolls: edges.scrolls,
+        },
     );
 
     let scrollbar_size = Size {
@@ -347,71 +333,76 @@ pub(super) fn align_and_position_item(
     }
 
     PositionedItem {
-        y_position: y,
-        width,
-        height,
+        position: Point { x: x - x_offset, y: y - y_offset },
+        size: Size { width, height },
         first_baselines: layout_output.first_baselines,
         last_baselines: layout_output.last_baselines,
         margin: resolved_margin,
     }
 }
 
-/// Align and size a grid item along a single axis
+/// Align and size a grid item along a single axis. `own` is the alignment of the item itself, if it has one, and
+/// `alignment_style` the one it has when it is in the flow.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn align_item_within_area(
     grid_area: Line<f32>,
-    alignment_style: AlignSelf,
+    (own, alignment_style): (Option<AlignSelf>, AlignSelf),
     resolved_size: f32,
     position: Position,
     inset: Line<Option<f32>>,
     margin: Line<Option<f32>>,
-    baseline_shim: f32,
-    direction: Direction,
+    baseline: Option<(BaselineGroup, f32)>,
+    axis: ContainingAxis,
 ) -> (f32, Line<f32>, f32) {
+    let is_reversed = axis.is_reversed;
     // Calculate grid area dimension in the axis
     let non_auto_margin = Line { start: margin.start.unwrap_or(0.0), end: margin.end.unwrap_or(0.0) };
     let grid_area_size = f32_max(grid_area.end - grid_area.start, 0.0);
+    if let (Position::Absolute, Line { start: Some(start), end: Some(end) }) = (position, inset) {
+        let inset = Line { start, end };
+        let (offset, margin) = place_out_of_flow(grid_area_size, inset, margin, resolved_size, own, axis);
+        return (grid_area.start + offset, margin, 0.0);
+    }
     let free_space = f32_max(grid_area_size - resolved_size - non_auto_margin.sum(), 0.0);
 
     // Expand auto margins to fill available space
     let auto_margin_count = margin.start.is_none() as u8 + margin.end.is_none() as u8;
     let auto_margin_size = if auto_margin_count > 0 { free_space / auto_margin_count as f32 } else { 0.0 };
-    // Never fold `baseline_shim` into `resolved_margin`: CSSOM resolved margins must reflect real margins.
     let resolved_margin =
         Line { start: margin.start.unwrap_or(auto_margin_size), end: margin.end.unwrap_or(auto_margin_size) };
-    let effective_shim = if position == Position::Absolute || auto_margin_count > 0 { 0.0 } else { baseline_shim };
 
     let overflows = resolved_size + non_auto_margin.sum() > grid_area_size;
     let alignment_keyword = resolve_self_alignment_safety(alignment_style, overflows);
 
+    // A baseline is shared at the edge of the area its group stands at, or, when there is no one
+    // to share it with, the item is where `start` or `end` puts it.
+    let baseline = baseline.filter(|_| {
+        position != Position::Absolute
+            && matches!(alignment_keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
+    });
+
     // Compute offset in the axis
     let alignment_based_offset = match alignment_keyword {
-        AlignItemsKeyword::Start | AlignItemsKeyword::FlexStart | AlignItemsKeyword::Stretch => {
-            if direction.is_rtl() {
+        AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline if baseline.is_some() => match baseline {
+            Some((group, shim)) if group.at_end => grid_area_size - resolved_size - resolved_margin.end - shim,
+            Some((_, shim)) => resolved_margin.start + shim,
+            None => 0.0,
+        },
+        AlignItemsKeyword::Start
+        | AlignItemsKeyword::FlexStart
+        | AlignItemsKeyword::Stretch
+        | AlignItemsKeyword::Baseline => {
+            if is_reversed {
                 grid_area_size - resolved_size - resolved_margin.end
             } else {
                 resolved_margin.start
             }
         }
-        AlignItemsKeyword::Baseline => {
-            if direction.is_rtl() {
-                grid_area_size - resolved_size - resolved_margin.end - effective_shim
-            } else {
-                resolved_margin.start + effective_shim
-            }
-        }
-        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => {
-            if direction.is_rtl() {
+        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd | AlignItemsKeyword::LastBaseline => {
+            if is_reversed {
                 resolved_margin.start
             } else {
                 grid_area_size - resolved_size - resolved_margin.end
-            }
-        }
-        AlignItemsKeyword::LastBaseline => {
-            if direction.is_rtl() {
-                resolved_margin.start + effective_shim
-            } else {
-                grid_area_size - resolved_size - resolved_margin.end - effective_shim
             }
         }
         AlignItemsKeyword::Center => {
@@ -424,14 +415,7 @@ pub(super) fn align_item_within_area(
 
     let offset_within_area = if position == Position::Absolute {
         match (inset.start, inset.end) {
-            (Some(start), Some(end)) => {
-                if direction.is_rtl() {
-                    grid_area_size - end - resolved_size - non_auto_margin.end
-                } else {
-                    start + non_auto_margin.start
-                }
-            }
-            (Some(start), None) => start + non_auto_margin.start,
+            (Some(start), _) => start + non_auto_margin.start,
             (None, Some(end)) => grid_area_size - end - resolved_size - non_auto_margin.end,
             (None, None) => alignment_based_offset,
         }
@@ -442,7 +426,7 @@ pub(super) fn align_item_within_area(
     let start = grid_area.start + offset_within_area;
     let mut relative_offset = 0.0;
     if position == Position::Relative {
-        let relative_inset = if direction.is_rtl() {
+        let relative_inset = if is_reversed {
             inset.end.map(|pos| -pos).or(inset.start)
         } else {
             inset.start.or(inset.end.map(|pos| -pos))
@@ -451,4 +435,48 @@ pub(super) fn align_item_within_area(
     }
 
     (start + relative_offset, resolved_margin, relative_offset)
+}
+
+/// Moves the items that share a baseline along `axis` so that it is one: each by as much as its
+/// ascent is less than the longest in its group. Answers whether any is not where it was.
+pub(super) fn shim_baselines(items: &mut [GridItem], axis: AbstractAxis) -> bool {
+    let ascent = |item: &GridItem| match axis {
+        AbstractAxis::Block => item.baseline_ascents.y,
+        AbstractAxis::Inline => item.baseline_ascents.x,
+    };
+    let mut changed = false;
+    for group in baseline_groups(items, axis) {
+        let furthest = group.iter().map(|&index| ascent(&items[index])).fold(f32::NEG_INFINITY, f32_max);
+        for index in group {
+            let item = &mut items[index];
+            let new = furthest - ascent(item);
+            let shim = match axis {
+                AbstractAxis::Block => &mut item.baseline_shims.y,
+                AbstractAxis::Inline => &mut item.baseline_shims.x,
+            };
+            changed |= (*shim - new).abs() > 0.01;
+            *shim = new;
+        }
+    }
+    changed
+}
+
+/// The indexes of the items that share a baseline along `axis`: those that stand at the same edge
+/// of the same track. One that is alone there has none to share.
+pub(super) fn baseline_groups(items: &[GridItem], axis: AbstractAxis) -> Vec<Vec<usize>> {
+    let mut placed: Vec<((bool, i16), usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let at_end = item.baseline_group(axis)?.at_end;
+            let lines = item.placement(axis);
+            Some(((at_end, if at_end { lines.end.0 } else { lines.start.0 }), index))
+        })
+        .collect();
+    placed.sort_by_key(|&(key, _)| key);
+    placed
+        .chunk_by(|(a, _), (b, _)| a == b)
+        .filter(|group| group.len() > 1)
+        .map(|group| group.iter().map(|&(_, index)| index).collect())
+        .collect()
 }

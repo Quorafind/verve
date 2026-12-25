@@ -131,6 +131,10 @@ pub enum AlignmentSafety {
     /// Falls back to the start edge when the subject would overflow, to avoid data
     /// loss.
     Safe,
+    /// `Unsafe` where the style says so. It is only told from the default for out-of-flow boxes,
+    /// which that keeps in their containing block
+    /// <https://www.w3.org/TR/css-align-3/#auto-safety-position>.
+    Forced,
 }
 
 /// Used to control how child nodes are aligned.
@@ -471,13 +475,13 @@ const ALIGN_ITEMS_NAMES: &[&str] = &[
 impl serde::Serialize for AlignItems {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let name = match (self.keyword, self.safety) {
-            (AlignItemsKeyword::Start, AlignmentSafety::Unsafe) => "Start",
-            (AlignItemsKeyword::End, AlignmentSafety::Unsafe) => "End",
-            (AlignItemsKeyword::FlexStart, AlignmentSafety::Unsafe) => "FlexStart",
-            (AlignItemsKeyword::FlexEnd, AlignmentSafety::Unsafe) => "FlexEnd",
-            (AlignItemsKeyword::SelfStart, AlignmentSafety::Unsafe) => "SelfStart",
-            (AlignItemsKeyword::SelfEnd, AlignmentSafety::Unsafe) => "SelfEnd",
-            (AlignItemsKeyword::Center, AlignmentSafety::Unsafe) => "Center",
+            (AlignItemsKeyword::Start, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "Start",
+            (AlignItemsKeyword::End, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "End",
+            (AlignItemsKeyword::FlexStart, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "FlexStart",
+            (AlignItemsKeyword::FlexEnd, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "FlexEnd",
+            (AlignItemsKeyword::SelfStart, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "SelfStart",
+            (AlignItemsKeyword::SelfEnd, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "SelfEnd",
+            (AlignItemsKeyword::Center, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "Center",
             (AlignItemsKeyword::Baseline, _) => "Baseline",
             (AlignItemsKeyword::LastBaseline, _) => "LastBaseline",
             (AlignItemsKeyword::Stretch, _) => "Stretch",
@@ -553,11 +557,11 @@ const ALIGN_CONTENT_NAMES: &[&str] = &[
 impl serde::Serialize for AlignContent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let name = match (self.keyword, self.safety) {
-            (AlignContentKeyword::Start, AlignmentSafety::Unsafe) => "Start",
-            (AlignContentKeyword::End, AlignmentSafety::Unsafe) => "End",
-            (AlignContentKeyword::FlexStart, AlignmentSafety::Unsafe) => "FlexStart",
-            (AlignContentKeyword::FlexEnd, AlignmentSafety::Unsafe) => "FlexEnd",
-            (AlignContentKeyword::Center, AlignmentSafety::Unsafe) => "Center",
+            (AlignContentKeyword::Start, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "Start",
+            (AlignContentKeyword::End, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "End",
+            (AlignContentKeyword::FlexStart, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "FlexStart",
+            (AlignContentKeyword::FlexEnd, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "FlexEnd",
+            (AlignContentKeyword::Center, AlignmentSafety::Unsafe | AlignmentSafety::Forced) => "Center",
             (AlignContentKeyword::Stretch, _) => "Stretch",
             (AlignContentKeyword::SpaceBetween, _) => "SpaceBetween",
             (AlignContentKeyword::SpaceEvenly, _) => "SpaceEvenly",

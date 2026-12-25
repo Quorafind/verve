@@ -15,12 +15,12 @@ use verve_dom::fxhash::FxHashMap;
 use crate::grid::Areas;
 use crate::inline::style::TextStyle;
 use crate::layout::Laid;
-use crate::props::{BoxProps, Display, GridContext};
+use crate::props::{BoxProps, Display, ParentFlow};
 use crate::tree::{BoxTree, TreeFeatures};
 
 const MAX_ENTRIES: usize = 2048;
 
-type PropsKey = (usize, Display, bool, GridContext);
+type PropsKey = (usize, Display, bool, ParentFlow);
 type TextKey = (usize, bool);
 
 struct TextEntry {
@@ -61,7 +61,7 @@ impl LayoutCache {
         style: &Arc<Style>,
         initial: Display,
         blockify: bool,
-        grid: GridContext,
+        grid: ParentFlow,
     ) -> Option<Rc<BoxProps>> {
         let ptr = Arc::as_ptr(style);
         let (weak, cached) = self.props.get(&(ptr as usize, initial, blockify, grid))?;
@@ -77,7 +77,7 @@ impl LayoutCache {
         style: &Arc<Style>,
         initial: Display,
         blockify: bool,
-        grid: GridContext,
+        grid: ParentFlow,
         props: &Rc<BoxProps>,
     ) {
         if self.props.len() >= MAX_ENTRIES {
@@ -227,6 +227,7 @@ pub(crate) fn is_cacheable_box(
                 | "select"
                 | "progress"
                 | "meter"
+                | "legend"
         )
     ) {
         return false;
@@ -238,6 +239,13 @@ pub(crate) fn is_cacheable_box(
         style.get("clear").map(String::as_str),
         Some("inline-start" | "inline-end")
     ) {
+        return false;
+    }
+    // `left` and `right` are sides of the box it is in.
+    if style
+        .get("justify-self")
+        .is_some_and(|value| value.contains("left") || value.contains("right"))
+    {
         return false;
     }
     if style

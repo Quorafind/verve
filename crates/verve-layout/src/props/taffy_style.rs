@@ -7,17 +7,17 @@ use taffy::{
     Clear, Dimension, FlexDirection, FlexWrap, Float, LengthPercentage, LengthPercentageAuto,
     Overflow, Point, Rect, Size,
 };
-use verve_dom::NodeId;
+use verve_dom::{NodeId, Snapshot};
 
 use super::{
     CalcSizeBox, Clip, Display, Follow, IntrinsicLimits, IntrinsicSize, MARGIN_SIDES,
     PADDING_SIDES, Position, ReadContext, Reader, VerticalPadding, WRITING_CIS_AUTO_H,
     WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H, WRITING_CIS_SKIP_W, WRITING_FLEX_CROSS_FLIP,
-    WRITING_VERTICAL, WRITING_VERTICAL_RL, floats_right, logical_side, overflow_pair,
-    parse_fit_content_dim, parse_intrinsic_size,
+    floats_right, logical_side, overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
-use crate::props_anchor::{MultiCol, apply_flow_modes, intrinsic_svg, read_multicol};
+use crate::layout_tree::Natural;
+use crate::props_anchor::{MultiCol, intrinsic_svg, lay_out_as_columns, read_multicol};
 use crate::replaced::{self, Replaced};
 use crate::value::{Dim, DimVal, Units, call_arguments, number, pixels};
 
@@ -37,14 +37,9 @@ pub(super) fn read_layout_style(
     Follow,
 ) {
     let mut style = taffy::Style::default();
-    let wm = parse_writing_mode(reader.text("writing-mode"));
-    style.writing_mode = wm.into_taffy();
-    if wm.is_vertical() {
-        reader.writing_flags |= WRITING_VERTICAL;
-    }
-    if wm.is_block_rtl() {
-        reader.writing_flags |= WRITING_VERTICAL_RL;
-    }
+    let wm = writing_mode_of(reader.snapshot, reader.node);
+    style.writing_mode = wm;
+    reader.writing_mode = wm;
     let (aspect_has_auto, css_aspect) = reader
         .text("aspect-ratio")
         .map_or((false, None), parse_aspect_ratio);
@@ -80,7 +75,9 @@ pub(super) fn read_layout_style(
         [false; 2]
     };
     let multicol = read_multicol(|k| reader.text(k), &reader.units, display, reader.color);
-    apply_flow_modes(|k| reader.text(k), display, multicol, &mut style);
+    if let Some(multicol) = multicol {
+        lay_out_as_columns(multicol, &mut style);
+    }
     let picture = replaced::read_picture(context.snapshot, node, tag, &reader.units);
     let natural = picture
         .as_ref()
@@ -97,6 +94,12 @@ pub(super) fn read_layout_style(
         css_h_any,
         &mut style,
     );
+    // Of a picture with a ratio, the keywords for the width of its content say what `auto` does.
+    if matches!(follow, Follow::Measured(_))
+        && reader.intrinsic_width != Some(IntrinsicSize::Stretch)
+    {
+        reader.intrinsic_width = None;
+    }
     apply_contain_intrinsic_size(
         reader,
         context,
@@ -125,45 +128,27 @@ pub(super) fn read_layout_style(
     (style, subgrid, multicol, picture, follow)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WritingModeKind {
-    HorizontalTb,
-    VerticalRl,
-    VerticalLr,
-    SidewaysLr,
-}
+/// How the lines and blocks of `node` run. Letters that all lie on their side stand on the
+/// alphabetic baseline; upright ones share the middle of the line (CSS Writing Modes 4 §4.2).
+pub(crate) fn writing_mode_of(snapshot: &Snapshot, node: NodeId) -> taffy::WritingMode {
+    use taffy::WritingMode;
 
-impl WritingModeKind {
-    #[inline]
-    fn is_vertical(self) -> bool {
-        !matches!(self, Self::HorizontalTb)
-    }
-
-    #[inline]
-    fn is_block_rtl(self) -> bool {
-        matches!(self, Self::VerticalRl)
-    }
-
-    #[inline]
-    fn into_taffy(self) -> taffy::WritingMode {
-        match self {
-            Self::HorizontalTb => taffy::WritingMode::HorizontalTb,
-            Self::VerticalRl => taffy::WritingMode::VerticalRl,
-            Self::VerticalLr => taffy::WritingMode::VerticalLr,
-            Self::SidewaysLr => taffy::WritingMode::SidewaysLr,
-        }
-    }
-}
-
-fn parse_writing_mode(raw: Option<&str>) -> WritingModeKind {
-    let Some(raw) = raw else {
-        return WritingModeKind::HorizontalTb;
+    let Some(mode) = snapshot.style(node, "writing-mode") else {
+        return WritingMode::HorizontalTb;
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "vertical-rl" | "sideways-rl" => WritingModeKind::VerticalRl,
-        "vertical-lr" => WritingModeKind::VerticalLr,
-        "sideways-lr" => WritingModeKind::SidewaysLr,
-        _ => WritingModeKind::HorizontalTb,
+    let is_sideways = || {
+        snapshot
+            .style(node, "text-orientation")
+            .is_some_and(|text| text.trim().eq_ignore_ascii_case("sideways"))
+    };
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "vertical-rl" if is_sideways() => WritingMode::SidewaysRl,
+        "vertical-rl" => WritingMode::VerticalRl,
+        "vertical-lr" if is_sideways() => WritingMode::TurnedLr,
+        "vertical-lr" => WritingMode::VerticalLr,
+        "sideways-rl" => WritingMode::SidewaysRl,
+        "sideways-lr" => WritingMode::SidewaysLr,
+        _ => WritingMode::HorizontalTb,
     }
 }
 
@@ -502,7 +487,8 @@ fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
     };
 }
 
-/// Whether the containing block of an out-of-flow box has a vertical writing mode.
+/// Whether the lines of the block container that is the containing block of an out-of-flow box go
+/// down the page.
 fn abspos_containing_block_is_vertical(
     context: &ReadContext,
     node: NodeId,
@@ -524,21 +510,21 @@ fn abspos_containing_block_is_vertical(
             let anc_display = st
                 .and_then(|s| s.get("display"))
                 .map_or(Display::Block, |d| Display::parse(d));
-            if matches!(
-                anc_display,
-                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-            ) {
+            if anc_display.is_flex_or_grid() {
                 return false;
             }
-            return parse_writing_mode(st.and_then(|s| s.get("writing-mode")).map(String::as_str))
-                .is_vertical();
+            return writing_mode_of(context.snapshot, anc).is_vertical();
         }
         cur = context.snapshot.dom.flat_parent(anc);
     }
     false
 }
 
-/// `align-*` and `justify-*`.
+/// What `left` and `right` are along lines that read from the right, or from the left.
+fn line_sides<T>(is_rtl: bool, start: T, end: T) -> [T; 2] {
+    if is_rtl { [end, start] } else { [start, end] }
+}
+
 fn item_alignment(
     reader: &Reader,
     context: &ReadContext,
@@ -546,25 +532,40 @@ fn item_alignment(
     style: &mut taffy::Style,
     display: Display,
     position: Position,
-    wm: WritingModeKind,
+    wm: taffy::WritingMode,
 ) {
     let vertical_grid = matches!(display, Display::Grid | Display::InlineGrid) && wm.is_vertical();
-    let parent_vertical_grid = context.grid.is_vertical();
-    let parent_vertical_abspos =
-        position.is_out_of_flow() && abspos_containing_block_is_vertical(context, node, position);
+    let is_rtl = style.direction == taffy::Direction::Rtl;
+    let item_sides = |is_rtl| line_sides(is_rtl, AlignItemsKeyword::Start, AlignItemsKeyword::End);
+    let is_column = matches!(display, Display::Flex | Display::InlineFlex)
+        && reader
+            .text_or("flex-direction", "row")
+            .trim()
+            .starts_with("column");
+    let content_sides = if is_column && !wm.is_vertical() {
+        // Neither is a side of an axis that goes down the page.
+        [AlignContentKeyword::Start; 2]
+    } else {
+        line_sides(
+            is_rtl && !is_column,
+            AlignContentKeyword::Start,
+            AlignContentKeyword::End,
+        )
+    };
 
+    let own_items = item_sides(is_rtl);
     let logical_align_items = reader
         .text("align-items")
-        .and_then(|t| item_align(t, false));
+        .and_then(|t| item_align(t, own_items));
     let logical_justify_items = reader
         .text("justify-items")
-        .and_then(|t| item_align(t, vertical_grid));
+        .and_then(|t| item_align(t, own_items));
     let logical_align_content = reader
         .text("align-content")
-        .and_then(|t| content_align(t, false));
+        .and_then(|t| content_align(t, content_sides));
     let logical_justify_content = reader
         .text("justify-content")
-        .and_then(|t| content_align(t, vertical_grid));
+        .and_then(|t| content_align(t, content_sides));
 
     if vertical_grid {
         // Vertical grid: CSS inline axis (`justify-*`) maps to physical Y (`align_*`),
@@ -580,14 +581,21 @@ fn item_alignment(
         style.justify_content = logical_justify_content;
     }
 
-    let transpose_self = parent_vertical_grid || parent_vertical_abspos;
-    let logical_align_self = reader.text("align-self").and_then(|t| item_align(t, false));
-    let logical_justify_self = reader
-        .text("justify-self")
-        .and_then(|t| item_align(t, transpose_self));
+    // In a box whose lines go down the page `align-self` is for the axis across it, and
+    // `justify-self` for the one down it.
+    let transpose_self = if position.is_out_of_flow() && !context.grid.is_grid() {
+        abspos_containing_block_is_vertical(context, node, position)
+    } else {
+        context.grid.is_vertical()
+    };
+    let logical_align_self = reader
+        .text("align-self")
+        .and_then(|t| item_align(t, own_items));
+    let logical_justify_self = reader.text("justify-self").and_then(|t| {
+        let names_side = t.contains("left") || t.contains("right");
+        item_align(t, item_sides(names_side && reader.container_is_rtl()))
+    });
     if transpose_self {
-        // In a vertical containing block / grid, block-axis `align-self` governs physical width (`X`)
-        // while inline-axis `justify-self` governs physical height (`Y`).
         style.justify_self = logical_align_self;
         style.align_self = logical_justify_self;
     } else {
@@ -595,7 +603,20 @@ fn item_alignment(
         style.justify_self = logical_justify_self;
     }
 
-    if display == Display::TableCell && style.align_content.is_none() {
+    // A button has what it holds in the middle, whatever its `align-content`: Chromium's sheet
+    // says so in a property of its own.
+    let element = reader.snapshot.dom.get(node);
+    if matches!(display, Display::Block | Display::InlineBlock)
+        && element.is_some_and(|element| element.tag() == Some("button"))
+    {
+        style.align_content = Some(AlignContent::CENTER);
+    }
+
+    // `align-content: baseline` is what `vertical-align: baseline` is to a cell.
+    let is_normal = reader
+        .text("align-content")
+        .is_none_or(|text| matches!(text.trim(), "normal" | "stretch"));
+    if display == Display::TableCell && style.align_content.is_none() && is_normal {
         style.align_content = match reader.text("vertical-align").map(str::trim) {
             Some("top") => Some(AlignContent::START),
             Some("middle") => Some(AlignContent::CENTER),
@@ -605,7 +626,9 @@ fn item_alignment(
     }
 }
 
-fn item_align(text: &str, collapse_left_right_to_start: bool) -> Option<AlignItems> {
+/// Reads the value of an `align-*` or `justify-*` property for items. `left` and `right` are the
+/// `sides`.
+fn item_align(text: &str, sides: [AlignItemsKeyword; 2]) -> Option<AlignItems> {
     let mut words = text.split_whitespace();
     let first = words.next()?;
     let second = words.next();
@@ -613,12 +636,9 @@ fn item_align(text: &str, collapse_left_right_to_start: bool) -> Option<AlignIte
         return None;
     }
     let map_kw = |kw: &str| match kw {
-        "start" | "left" => Some(AlignItemsKeyword::Start),
-        "right" => Some(if collapse_left_right_to_start {
-            AlignItemsKeyword::Start
-        } else {
-            AlignItemsKeyword::End
-        }),
+        "start" => Some(AlignItemsKeyword::Start),
+        "left" => Some(sides[0]),
+        "right" => Some(sides[1]),
         "end" => Some(AlignItemsKeyword::End),
         "flex-start" => Some(AlignItemsKeyword::FlexStart),
         "flex-end" => Some(AlignItemsKeyword::FlexEnd),
@@ -638,7 +658,8 @@ fn item_align(text: &str, collapse_left_right_to_start: bool) -> Option<AlignIte
         }
         let safety = match first {
             "safe" => AlignmentSafety::Safe,
-            "unsafe" | "legacy" => AlignmentSafety::Unsafe,
+            "unsafe" => AlignmentSafety::Forced,
+            "legacy" => AlignmentSafety::Unsafe,
             _ => return None,
         };
         let keyword = match second {
@@ -658,7 +679,8 @@ fn item_align(text: &str, collapse_left_right_to_start: bool) -> Option<AlignIte
     })
 }
 
-fn content_align(text: &str, collapse_left_right_to_start: bool) -> Option<AlignContent> {
+/// The same for the content of a container.
+fn content_align(text: &str, sides: [AlignContentKeyword; 2]) -> Option<AlignContent> {
     let mut words = text.split_whitespace();
     let mut word = words.next()?;
     let safety = match word {
@@ -676,14 +698,9 @@ fn content_align(text: &str, collapse_left_right_to_start: bool) -> Option<Align
         return None;
     }
     let keyword = match word {
-        "start" | "left" => AlignContentKeyword::Start,
-        "right" => {
-            if collapse_left_right_to_start {
-                AlignContentKeyword::Start
-            } else {
-                AlignContentKeyword::End
-            }
-        }
+        "start" => AlignContentKeyword::Start,
+        "left" => sides[0],
+        "right" => sides[1],
         "end" => AlignContentKeyword::End,
         "flex-start" => AlignContentKeyword::FlexStart,
         "flex-end" => AlignContentKeyword::FlexEnd,
@@ -737,12 +754,12 @@ fn flip_align_content(align: AlignContent) -> AlignContent {
     }
 }
 
-fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: WritingModeKind) {
+fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: taffy::WritingMode) {
     let raw_dir = reader.text_or("flex-direction", "row").trim();
     let raw_wrap = reader.text_or("flex-wrap", "nowrap").trim();
     if matches!(display, Display::Flex | Display::InlineFlex) && wm.is_vertical() {
         let rtl = style.direction == taffy::Direction::Rtl;
-        let inline_neg = rtl ^ matches!(wm, WritingModeKind::SidewaysLr);
+        let inline_neg = rtl ^ matches!(wm, taffy::WritingMode::SidewaysLr);
         let block_neg = wm.is_block_rtl();
         let is_logical_row = matches!(raw_dir, "row" | "row-reverse");
         let is_logical_rev = matches!(raw_dir, "row-reverse" | "column-reverse");
@@ -752,11 +769,6 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: Wri
                 FlexDirection::ColumnReverse
             } else {
                 FlexDirection::Column
-            };
-            style.direction = if block_neg {
-                taffy::Direction::Rtl
-            } else {
-                taffy::Direction::Ltr
             };
             style.flex_wrap = match raw_wrap {
                 "wrap" => FlexWrap::Wrap,
@@ -770,7 +782,6 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: Wri
             } else {
                 FlexDirection::Row
             };
-            style.direction = taffy::Direction::Ltr;
             style.flex_wrap = match raw_wrap {
                 "wrap" => {
                     if inline_neg {
@@ -977,6 +988,11 @@ fn intrinsic(
         _ => None,
     };
     let sized_by_natural = natural.is_some();
+    let is_share = |given: Dimension| {
+        let raw = given.into_raw();
+        raw.tag() == taffy::CompactLength::PERCENT_TAG || raw.is_calc()
+    };
+    let is_high_share = css_high && is_share(style.size.height);
     let (default_w, default_h) = match tag {
         Some("canvas") => (None, None),
         Some("video") if natural.is_some() => (None, None),
@@ -986,17 +1002,6 @@ fn intrinsic(
         _ => return Follow::Nothing,
     };
     style.item_is_replaced = true;
-    // The attributes are presentational hints: a declaration of the property, `auto` too, wins.
-    // `<audio>` has no HTML `width`/`height` dimension attributes (HTML §4.8.16); `<canvas>`
-    // uses its `width`/`height` attributes as natural bitmap dimensions, not presentational hints.
-    let said = |name: &str| reader.text(name).is_some();
-    let accepts_size_attrs = !matches!(tag, Some("audio" | "canvas"));
-    let wide = accepts_size_attrs
-        .then(|| attribute("width").filter(|_| !said("width")))
-        .flatten();
-    let high = accepts_size_attrs
-        .then(|| attribute("height").filter(|_| !said("height")))
-        .flatten();
     if let Some([nw, nh]) = natural
         && sized_by_natural
     {
@@ -1008,21 +1013,9 @@ fn intrinsic(
         };
         let override_ratio = !aspect_has_auto && css_aspect.is_some();
         let border_box_ratio = override_ratio && style.box_sizing == BoxSizing::BorderBox;
-        let has_w = css_wide || wide.is_some();
-        let has_h = css_high || high.is_some();
-        if !css_wide && let Some(w) = wide {
-            style.size.width = length(w);
-        }
-        if !css_high && let Some(h) = high {
-            style.size.height = length(h);
-        }
-        return match (has_w, has_h, eff_ratio) {
+        return match (css_wide, css_high, eff_ratio) {
             (true, true, ratio) => {
-                let is_relative = |dim: Dimension| {
-                    let raw = dim.into_raw();
-                    raw.tag() == taffy::CompactLength::PERCENT_TAG || raw.is_calc()
-                };
-                if is_relative(style.size.width) || is_relative(style.size.height) {
+                if is_share(style.size.width) || is_high_share {
                     style.aspect_ratio = ratio;
                 } else {
                     style.aspect_ratio = None;
@@ -1032,6 +1025,18 @@ fn intrinsic(
             (true, false, Some(r)) => {
                 style.aspect_ratio = None;
                 Follow::Height(r, border_box_ratio)
+            }
+            (false, true, Some(r)) if is_high_share => {
+                style.aspect_ratio = None;
+                Follow::Measured(Natural {
+                    size: Some(if override_ratio {
+                        [nw, nw / r]
+                    } else {
+                        [nw, nh]
+                    }),
+                    ratio: Some(r),
+                    is_border_box: border_box_ratio,
+                })
             }
             (false, true, Some(r)) => {
                 style.aspect_ratio = None;
@@ -1073,19 +1078,21 @@ fn intrinsic(
     let has_ratio_override = css_aspect.is_some();
     let border_box_ratio =
         !aspect_has_auto && css_aspect.is_some() && style.box_sizing == BoxSizing::BorderBox;
-    if !css_wide {
-        if let Some(w) = wide {
-            style.size.width = length(w);
-        } else if !(css_high && has_ratio_override) {
-            style.size.width = default_w.map_or(Dimension::AUTO, length);
-        }
+    if is_high_share {
+        style.aspect_ratio = None;
+        let wide = default_w.unwrap_or(0.);
+        let high = css_aspect.map_or(default_h.unwrap_or(0.), |ratio| wide / ratio);
+        return Follow::Measured(Natural {
+            size: Some([wide, high]),
+            ratio: css_aspect,
+            is_border_box: border_box_ratio,
+        });
     }
-    if !css_high {
-        if let Some(h) = high {
-            style.size.height = length(h);
-        } else if !(css_wide && has_ratio_override) {
-            style.size.height = default_h.map_or(Dimension::AUTO, length);
-        }
+    if !css_wide && !(css_high && has_ratio_override) {
+        style.size.width = default_w.map_or(Dimension::AUTO, length);
+    }
+    if !css_high && !(css_wide && has_ratio_override) {
+        style.size.height = default_h.map_or(Dimension::AUTO, length);
     }
     if let Some(r) = css_aspect {
         match (
@@ -1100,7 +1107,9 @@ fn intrinsic(
                 style.aspect_ratio = None;
                 return Follow::Width(r, border_box_ratio);
             }
-            _ => {}
+            // Nothing is left for the ratio to say.
+            (true, true) => style.aspect_ratio = None,
+            (false, false) => {}
         }
     }
     Follow::Nothing

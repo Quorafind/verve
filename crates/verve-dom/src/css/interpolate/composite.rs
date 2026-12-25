@@ -5,15 +5,16 @@ use super::super::color::{color, srgb_text};
 use super::super::syntax::{css_words, decimal, function_parts, split_outside, split_trimmed};
 use super::super::transform::parse_angle_rad;
 use super::complex::{
-    canonical_shadow, font_stretch_percent, parse_font_size_adjust_val, parse_font_style_deg,
+    computed_shadows, font_stretch_percent, parse_font_size_adjust_val, parse_font_style_deg,
     parse_rotate_axis_angle, parse_scale_triple, parse_transform_origin_triple,
     parse_translate_triple,
 };
+use super::endpoints;
 use super::matrix3d::{
     Decomposed3D, decompose_3d, eval_transform_4x4, format_mat4, quat_from_axis_angle, quat_mul,
     quat_to_axis_angle, recompose_3d,
 };
-use super::{linear_px_pct, measured};
+use super::{length_percentage, linear_px_pct_info, measured};
 
 /// Keyframe / effect composite operation (Web Animations 1 §5.2.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,7 +74,11 @@ pub(crate) fn composite_property_ex(
     if op == Composite::Replace {
         return value.to_owned();
     }
-    let (under, val) = (underlying.trim(), value.trim());
+    let (under, val) = (
+        endpoints::computed(property, underlying),
+        endpoints::computed(property, value),
+    );
+    let (under, val) = (under.as_ref(), val.as_ref());
     if under.is_empty() || val.is_empty() {
         return val.to_owned();
     }
@@ -92,11 +97,15 @@ pub(crate) fn composite_property_ex(
         "font-style" => composite_font_style(under, val),
         "font-size-adjust" => composite_font_size_adjust(under, val),
         "font-stretch" | "font-width" => composite_font_stretch(under, val),
-        "font-palette" => None,
+        "font-palette" | "aspect-ratio" => None,
         "grid-template-columns" | "grid-template-rows" => {
             super::grid::composite_grid_template(under, val)
         }
-        _ => composite_generic(under, val),
+        _ if endpoints::never_moves(property, under, val) => None,
+        _ => match endpoints::alike(property, under, val, 0.) {
+            Some((under, val)) => composite_generic(&under, &val),
+            None => composite_generic(under, val),
+        },
     }
     .unwrap_or_else(|| val.to_owned())
 }
@@ -111,19 +120,13 @@ fn add_px_pct(a: &str, b: &str) -> Option<String> {
     if let (Some(aa), Some(ab)) = (parse_angle_rad(a), parse_angle_rad(b)) {
         return Some(format!("{}deg", decimal((aa + ab).to_degrees())));
     }
-    let (apx, apct) = linear_px_pct(a)?;
-    let (bpx, bpct) = linear_px_pct(b)?;
-    let px = apx + bpx;
-    let pct = apct + bpct;
-    let has_px = px.abs() > 1e-4;
-    let has_pct = pct.abs() > 1e-4;
-    Some(match (has_pct, has_px) {
-        (false, false) => "0px".to_owned(),
-        (false, true) => format!("{}px", decimal(px)),
-        (true, false) => format!("{}%", decimal(pct)),
-        (true, true) if px >= 0. => format!("calc({}% + {}px)", decimal(pct), decimal(px)),
-        (true, true) => format!("calc({}% - {}px)", decimal(pct), decimal(-px)),
-    })
+    let (apx, apct, a_has_pct) = linear_px_pct_info(a)?;
+    let (bpx, bpct, b_has_pct) = linear_px_pct_info(b)?;
+    Some(length_percentage(
+        apx + bpx,
+        apct + bpct,
+        a_has_pct || b_has_pct,
+    ))
 }
 
 fn add_colors(under: &str, val: &str) -> Option<String> {
@@ -150,28 +153,37 @@ fn composite_generic(under: &str, val: &str) -> Option<String> {
     if let Some(col) = add_colors(under, val) {
         return Some(col);
     }
-    composite_space_list(under, val)
+    composite_structure(under, val)
 }
 
-fn composite_space_list(under: &str, val: &str) -> Option<String> {
-    let wa = css_words(under);
-    let wb = css_words(val);
-    if wa.len() <= 1 || wa.len() != wb.len() {
-        return None;
+/// Lists, and functions of the same name, whose parts line up: each is added to its fellow, and
+/// a word is only added to itself. `circle(10px at 0% 0%)` and `circle(5px at 50% 0%)` are
+/// `circle(15px at 50% 0%)`.
+fn composite_structure(under: &str, val: &str) -> Option<String> {
+    if under == val && !under.contains(|c: char| c.is_ascii_digit()) {
+        return Some(under.to_owned());
     }
-    let mut out = Vec::with_capacity(wa.len());
-    for (a, b) in wa.iter().zip(&wb) {
-        if let Some(sum) = add_px_pct(a, b) {
-            out.push(sum);
-        } else if let (Ok(na), Ok(nb)) = (a.parse::<f32>(), b.parse::<f32>()) {
-            out.push(decimal(na + nb));
-        } else if a == b {
-            out.push((*a).to_owned());
-        } else {
-            return None;
+    for separator in [',', ' '] {
+        let split = |text| match separator {
+            ',' => split_trimmed(text, ','),
+            _ => css_words(text),
+        };
+        let (a, b) = (split(under), split(val));
+        if a.len() > 1 || b.len() > 1 {
+            if a.len() != b.len() {
+                return None;
+            }
+            let parts: Option<Vec<String>> = a
+                .iter()
+                .zip(&b)
+                .map(|(a, b)| composite_generic(a, b))
+                .collect();
+            return Some(parts?.join(if separator == ',' { ", " } else { " " }));
         }
     }
-    Some(out.join(" "))
+    let ((name, a), (other, b)) = (function_parts(under)?, function_parts(val)?);
+    name.eq_ignore_ascii_case(other).then_some(())?;
+    Some(format!("{name}({})", composite_generic(a, b)?))
 }
 
 fn composite_font_style(under: &str, val: &str) -> Option<String> {
@@ -398,8 +410,13 @@ fn parse_num_or_pct(s: &str) -> Option<f32> {
 }
 
 fn composite_shadows(under: &str, val: &str, op: Composite, has_spread: bool) -> Option<String> {
-    let u = canonical_shadow(under, "rgb(0, 0, 0)", has_spread)?;
-    let v = canonical_shadow(val, "rgb(0, 0, 0)", has_spread)?;
+    let property = if has_spread {
+        "box-shadow"
+    } else {
+        "text-shadow"
+    };
+    let u = computed_shadows(property, under, "rgb(0, 0, 0)")?;
+    let v = computed_shadows(property, val, "rgb(0, 0, 0)")?;
     if u == "none" {
         return Some(v);
     }
@@ -475,10 +492,11 @@ fn composite_filters(under: &str, val: &str, op: Composite) -> Option<String> {
         let arg = if one_based {
             let va = parse_num_or_pct(ia)?;
             let vb = parse_num_or_pct(ib)?;
-            decimal((va + vb - 1.).max(0.))
+            decimal(va + vb - 1.)
         } else {
             add_px_pct(ia.trim(), ib.trim())?
         };
+        // Held to what the filter takes once it has moved, not before.
         out.push(format!("{na}({arg})"));
     }
     Some(out.join(" "))

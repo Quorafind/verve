@@ -121,7 +121,8 @@ fn lengths_and_math_are_written_as_computed_from_what_is_absolute() {
 #[test]
 fn transforms_are_written_in_their_canonical_form() {
     assert_eq!(shown("transform", "scale(250%)"), "scale(2.5)");
-    assert_eq!(shown("transform", "scaleX(720%)"), "scalex(7.2)");
+    // Chromium 142 keeps the capital letter of `scaleX()` and `skewX()`.
+    assert_eq!(shown("transform", "scalex(720%)"), "scaleX(7.2)");
     assert_eq!(
         shown("transform", "translate(10px,20px)"),
         "translate(10px, 20px)"

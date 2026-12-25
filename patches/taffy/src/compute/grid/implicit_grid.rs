@@ -201,7 +201,7 @@ mod tests {
         type S = String;
         use super::super::child_min_line_max_line_span;
         use super::super::OriginZeroLine;
-        use crate::geometry::{InBothAbsAxis, Line};
+        use crate::geometry::Line;
         use crate::style_helpers::*;
 
         #[test]

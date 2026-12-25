@@ -10,7 +10,7 @@ use crate::controls;
 use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
 use crate::inline::query::{self, Placement};
-use crate::layout::Laid;
+use crate::layout::{Laid, line_axes};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, EditableCaret, Text};
 use crate::place::{Placed, Scrollers};
@@ -251,17 +251,13 @@ pub(crate) fn placements(
         .filter_map(|&index| {
             let layout = tree.inline[index].clone()?;
             let rect = rect_of(index);
-            let [top, right, _, left] = laid.border[index];
-            let [pad_top, pad_right, _, pad_left] = laid.padding[index];
-            let props = &tree.boxes[index].props;
+            let [top, _, _, left] = laid.around_lines(index);
             Some(Placement {
                 holder: index,
-                origin: [rect.x + left + pad_left, rect.y + top + pad_top],
+                origin: [rect.x + left, rect.y + top],
                 layout,
                 bounds: rect,
-                vertical: props.is_vertical_writing_mode(),
-                vertical_rl: props.is_vertical_rl(),
-                content_width: (rect.width - left - right - pad_left - pad_right).max(0.),
+                axes: line_axes(tree, laid, index),
             })
         })
         .collect()

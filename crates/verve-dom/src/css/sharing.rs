@@ -415,6 +415,12 @@ fn is_eligible_element(dom: &Dom, styler: &Styler, id: NodeId, node: &Node, tag:
     {
         return false;
     }
+    // A picture is as big as its `<source>` says, which another of the same attributes may not be.
+    let in_picture =
+        |id| dom.parent(id).and_then(|parent| dom.get(parent)?.tag()) == Some("picture");
+    if tag == "img" && in_picture(id) {
+        return false;
+    }
     if dom.shadow_root(id).is_some()
         || dom.assigned_slot(id).is_some()
         || dom.shadow_host(dom.root_of(id)).is_some()
@@ -541,7 +547,7 @@ mod tests {
             .card { color: rgb(10, 10, 10); }\n\
             .card:empty { padding-top: 2px; }\n\
             .card:has(.badge) { border-top-width: 3px; }\n";
-        let ua = Sheet::parse(USER_AGENT_SHEET);
+        let ua = Sheet::of_user_agent(USER_AGENT_SHEET);
         let author = Sheet::parse(css);
         let env = Environment::default();
         let styler = Styler::new(
@@ -597,7 +603,7 @@ mod tests {
             .row:nth-child(even) .badge { color: rgb(200, 0, 0); }\n\
             .row:hover .label { color: rgb(0, 0, 200); }\n\
             .row + .row .label .b { letter-spacing: 2px; }\n";
-        let ua = Sheet::parse(USER_AGENT_SHEET);
+        let ua = Sheet::of_user_agent(USER_AGENT_SHEET);
         let author = Sheet::parse(css);
         let env = Environment::default();
         let styler = Styler::new(

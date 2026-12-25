@@ -11,7 +11,15 @@ use crate::{Document, Environment, Options, bind, css, editing, load, schemes};
 fn user_agent_sheet() -> css::Sheet {
     static SHEET: OnceLock<css::Sheet> = OnceLock::new();
     SHEET
-        .get_or_init(|| css::Sheet::parse(css::USER_AGENT_SHEET))
+        .get_or_init(|| css::Sheet::of_user_agent(css::USER_AGENT_SHEET))
+        .clone()
+}
+
+/// What the user agent's sheet is followed by for a document in quirks mode.
+pub(crate) fn quirks_sheet() -> css::Sheet {
+    static SHEET: OnceLock<css::Sheet> = OnceLock::new();
+    SHEET
+        .get_or_init(|| css::Sheet::of_user_agent(css::QUIRKS_SHEET))
         .clone()
 }
 
