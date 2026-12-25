@@ -34,3 +34,5 @@ mod restyle_oracle;
 mod restyle_oracle_siblings;
 #[path = "css/styles.rs"]
 mod styles;
+#[path = "css/web_animations.rs"]
+mod web_animations;

@@ -197,6 +197,7 @@ impl Compound {
             | Pseudo::Empty
             | Pseudo::Active
             | Pseudo::Hover
+            | Pseudo::PopoverOpen
             | Pseudo::Fullscreen => true,
             Pseudo::Not(list)
             | Pseudo::Is(list)

@@ -74,6 +74,7 @@ impl Dom {
             self.fullscreen = None;
         }
         self.top_layer.retain(|n| !gone.contains(n));
+        self.clean_popovers_on_free(&gone);
         let mut was_changed = false;
         for id in &freed {
             was_changed |= self.changed_set.remove(id);

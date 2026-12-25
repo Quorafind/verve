@@ -113,6 +113,8 @@ impl Document {
         let held = held | pointer.buttons;
         let init = person::fields(pointer, held, 0);
         let pointer_allowed = self.fire(runtime, target, "PointerEvent", "pointerdown", &init);
+        // HTML §6.12.4: light-dismiss `auto` popovers on pointer press outside them.
+        bind::element::light_dismiss_pointer(runtime.context(), target);
         let init = Self::pointer_init(pointer, held);
         let allowed =
             pointer_allowed && self.fire(runtime, target, "MouseEvent", "mousedown", &init);

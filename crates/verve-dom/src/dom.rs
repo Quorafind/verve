@@ -30,6 +30,7 @@ mod mutation;
 mod named_values;
 mod names;
 mod node;
+mod popover;
 mod query;
 mod ranges;
 mod reclaim;
@@ -51,6 +52,7 @@ pub(crate) use mutation::AttrChange;
 pub use mutation::Mutation;
 pub use names::{camel_name, css_name, parse_style};
 pub use node::{ControlState, ElementData, Instruction, Namespace, Node, NodeId, NodeKind};
+pub use popover::PopoverState;
 pub(crate) use query::parse_selector_cached;
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
 pub use ranges::{Direction, RangeData, RangeError};
@@ -188,6 +190,8 @@ pub struct Dom {
     target_fragment: Option<String>,
     /// Elements currently in the HTML Top Layer (e.g. `<dialog>` opened via `showModal()`).
     top_layer: Vec<NodeId>,
+    /// Open HTML popovers and their invoker relationships.
+    pub(crate) popovers: popover::Popovers,
     /// The element currently in fullscreen mode (`:fullscreen`), if any.
     fullscreen: Option<NodeId>,
 }
@@ -270,6 +274,7 @@ impl Dom {
             raw_inline_style: false,
             target_fragment: None,
             top_layer: Vec::new(),
+            popovers: popover::Popovers::default(),
             fullscreen: None,
         };
         let document = dom.create_document();
@@ -1141,6 +1146,7 @@ impl Dom {
             self.fullscreen = None;
             self.remove_top_layer(fs);
         }
+        self.clean_popovers_on_unlink(id);
         self.roots.insert(id);
         self.relinked.push(id);
         if was_connected {

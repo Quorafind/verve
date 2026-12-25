@@ -140,7 +140,7 @@ pub use syntax::{
 };
 pub(crate) use syntax::{family_names, split_outside, stands_at};
 pub use text_transform::{apply_text_transform, full_size_kana, full_width, math_auto};
-pub use transform::{TransformArgument, TransformFunction, parse_angle_rad, transform_list};
+pub use transform::{Mat4, TransformArgument, TransformFunction, parse_angle_rad, transform_list};
 pub(crate) use values::QUIRKS_SHEET;
 pub(crate) use values::{
     ROOT_FONT_SIZE, computed_length_value, font_longhands, font_size_px, value_or_initial,

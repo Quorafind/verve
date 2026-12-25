@@ -648,8 +648,9 @@ impl<'a> Parser<'a> {
             "last-of-type" => structural(0, 1, true, true),
             "only-child" => only(false),
             "only-of-type" => only(true),
-            "visited" | "target-within" | "popover-open" | "autofill" | "-webkit-autofill"
-            | "playing" | "paused" | "picture-in-picture" | "local-link" => Pseudo::Never,
+            "popover-open" => Pseudo::PopoverOpen,
+            "visited" | "target-within" | "autofill" | "-webkit-autofill" | "playing"
+            | "paused" | "picture-in-picture" | "local-link" => Pseudo::Never,
             "indeterminate" => Pseudo::Indeterminate,
             "open" => Pseudo::Open,
             "invalid" | "user-invalid" => Pseudo::Invalid,

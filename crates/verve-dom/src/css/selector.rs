@@ -119,6 +119,7 @@ pub(super) enum Pseudo {
     Scope,
     Target,
     Modal,
+    PopoverOpen,
     Link,
     Defined,
     /// `:default`: a box or option checked by its markup, a form's default button.
@@ -794,7 +795,8 @@ impl Pseudo {
                 }),
             },
             Pseudo::Target => dom.is_target(id),
-            Pseudo::Modal => dom.is_in_top_layer(id),
+            Pseudo::Modal => dom.is_modal(id),
+            Pseudo::PopoverOpen => dom.is_popover_open(id),
             Pseudo::Fullscreen => dom.is_fullscreen(id),
             Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
             Pseudo::Defined => true,

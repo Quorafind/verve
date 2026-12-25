@@ -33,6 +33,11 @@ use crate::css::variables::substitute;
 /// One keyframe: where it falls, what it sets, how it composites, and how it moves on to the next.
 #[derive(Clone, Debug)]
 struct Frame {
+    /// Author-specified offset (`None` when omitted in JS keyframes).
+    specified_offset: Option<f64>,
+    /// Exact computed offset in `[0, 1]` (f64 for Web Animations `getKeyframes()`).
+    computed_offset: f64,
+    /// Computed offset in `[0, 1]` for interpolation sampling.
     offset: f32,
     declarations: Vec<Declaration>,
     easing: Option<Easing>,
@@ -48,9 +53,19 @@ pub(crate) struct Keyframes {
 /// Input tuple for constructing a [`Keyframes`] frame with optional easing and composite mode.
 pub(crate) type KeyframeInput = (f32, Vec<Declaration>, Option<Easing>, Option<Composite>);
 
-/// Snapshot tuple for `KeyframeEffect.prototype.getKeyframes()`.
+/// Script keyframe input preserving author-specified offset (`None` when omitted).
+pub(crate) type ScriptKeyframeInput = (
+    Option<f64>,
+    Vec<Declaration>,
+    Option<Easing>,
+    Option<Composite>,
+);
+
+/// Snapshot tuple `(specified_offset, computed_offset, declarations, easing, composite)` for
+/// `KeyframeEffect.prototype.getKeyframes()`.
 pub(crate) type KeyframeSnapshot = (
-    f32,
+    Option<f64>,
+    f64,
     Vec<(String, String)>,
     Option<String>,
     Option<Composite>,
@@ -98,12 +113,14 @@ impl Keyframes {
         Self::from_frames_with_composite(frames)
     }
 
-    /// Frames a script or `@keyframes` rule gave — offset, declarations, optional per-frame
+    /// Frames a CSS `@keyframes` rule gave — explicit offset, declarations, optional per-frame
     /// easing, and optional per-frame composite mode — sorted by offset.
     pub(crate) fn from_frames_with_composite(frames: Vec<KeyframeInput>) -> Self {
         let mut frames: Vec<Frame> = frames
             .into_iter()
             .map(|(offset, declarations, easing, composite)| Frame {
+                specified_offset: Some(f64::from(offset)),
+                computed_offset: f64::from(offset),
                 offset,
                 declarations: animatable(declarations),
                 easing,
@@ -111,6 +128,88 @@ impl Keyframes {
             })
             .collect();
         frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        Keyframes { frames }
+    }
+
+    /// Script keyframes with optional author-specified offsets, resolving missing offsets per
+    /// Web Animations 1 §5.3 ("Compute missing keyframe offsets").
+    pub(crate) fn from_script_frames(input: Vec<ScriptKeyframeInput>) -> Self {
+        let len = input.len();
+        if len == 0 {
+            return Self::default();
+        }
+        let mut frames: Vec<Frame> = input
+            .into_iter()
+            .map(
+                |(specified_offset, declarations, easing, composite)| Frame {
+                    specified_offset,
+                    computed_offset: specified_offset.unwrap_or(f64::NAN),
+                    offset: specified_offset.map_or(f32::NAN, |o| o as f32),
+                    declarations: animatable(declarations),
+                    easing,
+                    composite,
+                },
+            )
+            .collect();
+        if len == 1 {
+            if frames[0].computed_offset.is_nan() {
+                frames[0].computed_offset = 1.;
+            }
+            frames[0].offset = frames[0].computed_offset as f32;
+            return Keyframes { frames };
+        }
+        if frames[len - 1].computed_offset.is_nan() {
+            frames[len - 1].computed_offset = 1.;
+        }
+        if frames[0].computed_offset.is_nan() {
+            frames[0].computed_offset = 0.;
+        }
+        let mut prev = 0usize;
+        for i in 1..len {
+            if !frames[i].computed_offset.is_nan() {
+                if i > prev + 1 {
+                    let start = frames[prev].computed_offset;
+                    let end = frames[i].computed_offset;
+                    let span = (i - prev) as f64;
+                    for (step, frame) in frames[(prev + 1)..i].iter_mut().enumerate() {
+                        frame.computed_offset = start + (end - start) * (step + 1) as f64 / span;
+                    }
+                }
+                prev = i;
+            }
+        }
+        for frame in &mut frames {
+            frame.offset = frame.computed_offset as f32;
+        }
+        frames.sort_by(|a, b| a.computed_offset.total_cmp(&b.computed_offset));
+        Keyframes { frames }
+    }
+
+    /// Script keyframes from a property-indexed object where offsets are already spaced per
+    /// property, preserving each frame's `specified_offset` and `computed_offset`.
+    pub(crate) fn from_indexed_frames(
+        input: Vec<(
+            Option<f64>,
+            f64,
+            Vec<Declaration>,
+            Option<Easing>,
+            Option<Composite>,
+        )>,
+    ) -> Self {
+        let mut frames: Vec<Frame> = input
+            .into_iter()
+            .map(
+                |(specified_offset, computed_offset, declarations, easing, composite)| Frame {
+                    specified_offset,
+                    computed_offset,
+                    offset: computed_offset as f32,
+                    declarations: animatable(declarations),
+                    easing,
+                    composite,
+                },
+            )
+            .collect();
+        frames.sort_by(|a, b| a.computed_offset.total_cmp(&b.computed_offset));
         Keyframes { frames }
     }
 
@@ -368,7 +467,8 @@ impl Keyframes {
                     .map(|d| (d.name.clone(), d.value.clone()))
                     .collect();
                 (
-                    f.offset,
+                    f.specified_offset,
+                    f.computed_offset,
                     decls,
                     f.easing.as_ref().map(Easing::as_css),
                     f.composite,

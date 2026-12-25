@@ -18,7 +18,7 @@ use verve_dom::{NodeId, Rect};
 use crate::display_list::StickyItem;
 use crate::layout::{Laid, counted_boxes, extent_of};
 use crate::props::{Clip, Position};
-use crate::transform::Affine2D;
+use crate::transform::{Affine2D, Mat4, compose_3d_child};
 use crate::tree::BoxTree;
 
 /// Per-scroller clamped offset, scrollable content size, and whether it is a scroll frame.
@@ -527,7 +527,7 @@ pub(crate) fn place(
         Vec::new()
     };
     let mut screen: Vec<[f32; 2]> = Vec::with_capacity(count);
-    let mut world: Vec<Affine2D> = if any_transform {
+    let mut world: Vec<Mat4> = if any_transform {
         Vec::with_capacity(count)
     } else {
         Vec::new()
@@ -600,21 +600,27 @@ pub(crate) fn place(
             [0.; 2]
         };
         let visual_rect = if any_transform {
-            let parent_world = node.parent().map_or(Affine2D::IDENTITY, |p| world[p]);
-            let pre_world = parent_world
-                * Affine2D::translate(rel_offset[0] + shift[0], rel_offset[1] + shift[1]);
-            let local_affine = node
+            let parent_world = node.parent().map_or(Mat4::IDENTITY, |p| world[p]);
+            let local_mat4 = node
                 .props
                 .transform()
-                .map(|t| t.resolve_affine(size[0], size[1]))
-                .unwrap_or(Affine2D::IDENTITY);
-            let box_world = pre_world * local_affine;
+                .map(|t| t.resolve_mat4(size[0], size[1]))
+                .unwrap_or(Mat4::IDENTITY);
+            let box_world = compose_3d_child(
+                parent_world,
+                [rel_offset[0] + shift[0], rel_offset[1] + shift[1]],
+                local_mat4,
+                false,
+            );
             world.push(box_world);
-            let pure_trans = local_affine.is_pure_translation();
+            let pure_trans = local_mat4.is_pure_translation_2d();
             non_trans_ancestor.push(parent_non_trans || !pure_trans);
             if pure_trans {
-                at = [at[0] + local_affine.m[4], at[1] + local_affine.m[5]];
+                at = [at[0] + local_mat4.m[12], at[1] + local_mat4.m[13]];
             } else {
+                let local_affine = Affine2D {
+                    m: local_mat4.to_affine_2d_at(size[0] * 0.5, size[1] * 0.5),
+                };
                 let paint_origin = [
                     at[0] + within[0] - my_dyn_shift[0],
                     at[1] + within[1] - my_dyn_shift[1],
@@ -624,8 +630,8 @@ pub(crate) fn place(
                     local_affine.around(paint_origin[0], paint_origin[1]).m,
                 );
             }
-            if box_world.is_pure_translation() {
-                Rect::new(box_world.m[4], box_world.m[5], size[0], size[1])
+            if box_world.is_pure_translation_2d() {
+                Rect::new(box_world.m[12], box_world.m[13], size[0], size[1])
             } else {
                 box_world.map_rect(Rect::new(0., 0., size[0], size[1]))
             }

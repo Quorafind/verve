@@ -19,6 +19,7 @@ impl Dom {
             None
         };
         let old_type = self.input_type_before(id, &name);
+        let old_popover = (name == "popover").then(|| self.popover_state(id));
         let Some(node) = self.node_mut(id) else {
             return;
         };
@@ -66,6 +67,9 @@ impl Dom {
         }
         if let Some(old_type) = old_type {
             self.input_type_changed(id, &old_type);
+        }
+        if let Some(old_popover) = old_popover {
+            self.popover_attr_changed(id, old_popover);
         }
         if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
             self.nonces.insert(id, value.to_owned());
@@ -147,6 +151,7 @@ impl Dom {
         }
         self.renamed(id, &name, None);
         let old_type = self.input_type_before(id, &name);
+        let old_popover = (name == "popover").then(|| self.popover_state(id));
         self.attr_ids.forget(id, &name);
         if let Some(node) = self.node_mut(id) {
             match name.as_str() {
@@ -172,6 +177,9 @@ impl Dom {
         }
         if let Some(old_type) = old_type {
             self.input_type_changed(id, &old_type);
+        }
+        if let Some(old_popover) = old_popover {
+            self.popover_attr_changed(id, old_popover);
         }
         if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
             self.nonces.insert(id, String::new());

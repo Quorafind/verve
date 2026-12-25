@@ -276,7 +276,11 @@ const CLASSES: &[EventClass] = &[
     (
         "ToggleEvent",
         "Event",
-        &[&[("oldState", F::Text("")), ("newState", F::Text(""))]],
+        &[&[
+            ("oldState", F::Text("")),
+            ("newState", F::Text("")),
+            ("source", F::Null),
+        ]],
     ),
     (
         "MediaQueryListEvent",
@@ -513,6 +517,7 @@ fn defaults(kind: &str) -> (bool, bool) {
         "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave" | "focus" | "blur"
         | "load" | "unload" | "scroll" | "scrollend" | "resize" | "toggle" | "close" | "play"
         | "pause" | "invalid" => (false, false),
+        "beforetoggle" => (false, true),
         "input" | "change" | "focusin" | "focusout" | "select" | "selectionchange"
         | "compositionend" | "pointercancel" | "gotpointercapture" | "lostpointercapture"
         | "dragend" | "dragleave" => (true, false),
@@ -564,7 +569,15 @@ pub fn fire_with(
     // crosses shadow boundaries.
     let composed = !matches!(
         kind,
-        "load" | "change" | "scroll" | "scrollend" | "select" | "toggle" | "invalid" | "cancel"
+        "load"
+            | "change"
+            | "scroll"
+            | "scrollend"
+            | "select"
+            | "toggle"
+            | "beforetoggle"
+            | "invalid"
+            | "cancel"
     );
     dict.set(js_string!("composed"), composed, false, context)?;
     if class != "Event" && class != "CustomEvent" {
@@ -866,6 +879,7 @@ enum Activation {
     Label,
     Summary,
     Link,
+    Popover,
 }
 
 /// The element whose activation behaviour runs for a click on `id`: the target, or what it is
@@ -882,17 +896,26 @@ fn activator_of(dom: &Dom, id: NodeId) -> Option<(NodeId, Activation)> {
                 "reset" => Some(Activation::Reset),
                 "file" => Some(Activation::File),
                 "color" | "date" | "time" | "datetime-local" => Some(Activation::Picker),
+                "button" if n.is_some_and(|n| n.attr("popovertarget").is_some()) => {
+                    Some(Activation::Popover)
+                }
                 _ => None,
             },
-            Some("button") => match dom
-                .get_attr(node, "type")
-                .map(|t| t.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("button") => None,
-                Some("reset") => Some(Activation::Reset),
-                _ => Some(Activation::Submit),
-            },
+            Some("button") => {
+                if n.is_some_and(|n| n.attr("popovertarget").is_some()) {
+                    Some(Activation::Popover)
+                } else {
+                    match dom
+                        .get_attr(node, "type")
+                        .map(|t| t.to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("button") => None,
+                        Some("reset") => Some(Activation::Reset),
+                        _ => Some(Activation::Submit),
+                    }
+                }
+            }
             Some("label") => Some(Activation::Label),
             Some("summary") => Some(Activation::Summary),
             Some("a") if n.is_some_and(|n| n.attr("href").is_some()) => Some(Activation::Link),
@@ -976,6 +999,9 @@ pub fn click(
         Activation::Label => press_label_control(context, activator, id, props, trusted)?,
         Activation::Summary => toggle_details(context, activator, trusted)?,
         Activation::Link => follow_link(context, activator)?,
+        Activation::Popover => {
+            crate::bind::element::activate_popover_target(context, activator)?;
+        }
         _ => {}
     }
     Ok(allowed)

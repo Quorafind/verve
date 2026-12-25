@@ -235,6 +235,11 @@ impl Document {
                 });
                 self.acted(true);
             }
+            "Escape" => {
+                if bind::element::light_dismiss_escape(runtime.context()) {
+                    self.acted(true);
+                }
+            }
             "Tab" => {
                 let before = self.focused();
                 self.tab(runtime, target, key.modifiers.shift);

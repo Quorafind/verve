@@ -127,6 +127,18 @@ pub struct Pending {
     pub reject: JsFunction,
 }
 
+/// A script-constructed `KeyframeEffect` (`new KeyframeEffect(target, keyframes, options)`),
+/// either standalone or attached to a script [`AnimationRecord`].
+pub struct KeyframeEffectRecord {
+    pub target: Option<NodeId>,
+    pub pseudo: Option<crate::css::PseudoElement>,
+    pub keyframes: std::sync::Arc<crate::css::Keyframes>,
+    pub timing: crate::css::Timing,
+    pub iteration_composite: String,
+    /// Animation store id when attached to an `Animation`.
+    pub animation: Option<u32>,
+}
+
 /// What the realm keeps of an animation's object. While the animation is in the store with its
 /// `finished` unsettled the object is held, since a script may have let go of it and the promise
 /// it made must still settle; once settled only a weak reference is kept, and the record goes
@@ -297,6 +309,9 @@ pub struct State {
     pub animations: AnimationStore,
     /// The objects of the animations a script has been handed, by animation.
     pub animation_records: HashMap<u32, AnimationRecord>,
+    /// Standalone or attached script-constructed `KeyframeEffect` records.
+    pub keyframe_effects: HashMap<u32, KeyframeEffectRecord>,
+    pub next_effect_id: u32,
     /// The time of the last frame, in milliseconds.
     pub now: f64,
     /// Whether any sheet has a `:focus-within` rule, as the last cascade saw the sheets.
@@ -465,6 +480,8 @@ impl State {
             frame_timer: None,
             animations: AnimationStore::default(),
             animation_records: HashMap::new(),
+            keyframe_effects: HashMap::new(),
+            next_effect_id: 1,
             now: 0.,
             focus_within: false,
             woken: 0,

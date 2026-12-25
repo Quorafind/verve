@@ -11,8 +11,11 @@ use taffy::{
 };
 use verve_dom::Rect;
 
+mod abspos;
 mod anchor;
 mod scroll;
+
+use abspos::{follow_ghosts, resolve_abs_negative_imcb, resolve_abs_vertical_auto_margins};
 
 use verve_dom::fxhash::FxHashMap;
 
@@ -141,6 +144,11 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
         tree.compute(measurer);
         read_into(tree, laid);
     }
+    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_negative_imcb(tree, laid) {
+        tree.invalidate_room_fits();
+        tree.compute(measurer);
+        read_into(tree, laid);
+    }
     if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, laid) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
@@ -195,9 +203,8 @@ pub(crate) fn try_settle_subtree(
                 return false;
             }
             tree.taffy.style(node.taffy).is_ok_and(|s| {
-                !s.inset.top.is_auto()
-                    && !s.inset.bottom.is_auto()
-                    && (s.margin.top.is_auto() || s.margin.bottom.is_auto())
+                (!s.inset.left.is_auto() && !s.inset.right.is_auto())
+                    || (!s.inset.top.is_auto() && !s.inset.bottom.is_auto())
             })
         });
         if needs_abs_auto {
@@ -324,7 +331,7 @@ pub(crate) fn line_axes(tree: &BoxTree, laid: &Laid, index: usize) -> LineAxes {
 }
 
 /// Where a box of `size` that the lines of `holder` have at `inside` is in its content box.
-fn on_line(
+pub(super) fn on_line(
     tree: &BoxTree,
     laid: &Laid,
     holder: usize,
@@ -561,7 +568,11 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
     changed
 }
 
-fn resolve_lpa(taffy: &LayoutTree<Ifc>, dim: taffy::LengthPercentageAuto, basis: f32) -> f32 {
+pub(super) fn resolve_lpa(
+    taffy: &LayoutTree<Ifc>,
+    dim: taffy::LengthPercentageAuto,
+    basis: f32,
+) -> f32 {
     taffy.resolve_compact(dim.into_raw(), basis).unwrap_or(0.)
 }
 
@@ -999,67 +1010,6 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
     changed
 }
 
-/// Taffy's block layout ignores `margin-top: auto` / `margin-bottom: auto` on an out-of-flow box
-/// even when both `top` and `bottom` insets are definite (CSS 2.1 §10.6.4). Resolve those vertical
-/// auto margins against the containing block's padding-box height so `top: 0; bottom: 0; margin: auto`
-/// centres vertically. Answers whether any box changed.
-fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
-    let mut changed = false;
-    for (index, node) in tree.boxes.iter().enumerate() {
-        if !node.props.position.is_out_of_flow()
-            || node
-                .parent()
-                .is_some_and(|p| tree.boxes[p].props.display.is_flex_or_grid())
-        {
-            continue;
-        }
-        let Ok(current) = tree.taffy.style(node.taffy) else {
-            continue;
-        };
-        if current.inset.top.is_auto()
-            || current.inset.bottom.is_auto()
-            || (!current.margin.top.is_auto() && !current.margin.bottom.is_auto())
-        {
-            continue;
-        }
-        let (cb_w, cb_h) = node.parent().map_or(tree.viewport, |parent| {
-            let [bt, br, bb, bl] = laid.border[parent];
-            (
-                (laid.size[parent][0] - bl - br).max(0.),
-                (laid.size[parent][1] - bt - bb).max(0.),
-            )
-        });
-        let top_in = resolve_lpa(&tree.taffy, current.inset.top, cb_h);
-        let bottom_in = resolve_lpa(&tree.taffy, current.inset.bottom, cb_h);
-        let top_auto = current.margin.top.is_auto();
-        let bottom_auto = current.margin.bottom.is_auto();
-        let fixed_margin = if top_auto {
-            0.
-        } else {
-            resolve_lpa(&tree.taffy, current.margin.top, cb_w)
-        } + if bottom_auto {
-            0.
-        } else {
-            resolve_lpa(&tree.taffy, current.margin.bottom, cb_w)
-        };
-        let free = cb_h - top_in - bottom_in - laid.size[index][1] - fixed_margin;
-        let mut style = current.clone();
-        match (top_auto, bottom_auto) {
-            (true, true) => {
-                style.margin.top = length(free / 2.);
-                style.margin.bottom = length(free / 2.);
-            }
-            (true, false) => style.margin.top = length(free),
-            (false, true) => style.margin.bottom = length(free),
-            (false, false) => continue,
-        }
-        if style != *current {
-            changed |= tree.taffy.set_style(node.taffy, style).is_ok();
-        }
-    }
-    changed
-}
-
 /// A picture keeps its ratio against the side that was not given. With a width given, the height
 /// is the used width (after `max-width` and the like) over the ratio; with a height given, the
 /// width is the used height times the ratio; with neither, the picture's own size is cut by the
@@ -1250,100 +1200,6 @@ pub(crate) fn constrain(
         (_, _, _, true) => raise_short(),
         _ => natural,
     }
-}
-
-/// Computes the inline hypothetical static position at the end of the preceding anonymous IFC
-/// line box when an out-of-flow box originally had an inline-level `display` (CSS 2.1 §10.3.7).
-fn inline_static_origin(
-    tree: &BoxTree,
-    laid: &Laid,
-    flat: usize,
-    index: usize,
-) -> Option<[f32; 2]> {
-    let siblings = tree.children(flat);
-    let pos = siblings.iter().position(|&c| c as usize == index)?;
-    let prev = siblings[..pos]
-        .iter()
-        .rev()
-        .map(|&c| c as usize)
-        .find(|&sib| !tree.boxes[sib].props.position.is_out_of_flow())?;
-    if !tree.boxes[prev].anonymous {
-        return None;
-    }
-    let lines = tree.inline[prev].as_ref()?;
-    let last = lines.lines.last()?;
-    let end_x = last
-        .fragments
-        .iter()
-        .map(|frag| match frag {
-            crate::inline::Fragment::Text(t) => t.x + t.width,
-            crate::inline::Fragment::Atomic { rect, .. } => rect.x + rect.width,
-        })
-        .fold(0.0_f32, f32::max);
-    let [top, _, _, left] = laid.around_lines(prev);
-    let own = tree.taffy.layout(tree.boxes[index].taffy).ok()?.size;
-    let [x, y] = on_line(tree, laid, prev, [end_x, last.rect.y], own);
-    Some([
-        laid.origin[prev][0] + left + x,
-        laid.origin[prev][1] + top + y,
-    ])
-}
-
-/// An absolute box laid out in its containing block, with no inset on an axis, is put where it
-/// would have stood in its flat parent: its inset becomes the distance from the containing block's
-/// padding box (or grid area for positioned grid descendants) to the ghost it left. Answers
-/// whether any box moved.
-fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
-    let mut moved = false;
-    for index in 0..tree.boxes.len() {
-        let node = &tree.boxes[index];
-        let (Some(ghost), Some(flat)) = (node.ghost(), node.flat_parent()) else {
-            continue;
-        };
-        let Ok(stand_in) = tree.taffy.layout(ghost) else {
-            continue;
-        };
-        let (location, margin) = (stand_in.location, stand_in.margin);
-        let Ok(current) = tree.taffy.style(node.taffy) else {
-            continue;
-        };
-        let mut style = current.clone();
-        let at = if node.props.inline_static_pos {
-            inline_static_origin(tree, laid, flat, index).unwrap_or([
-                laid.origin[flat][0] + location.x,
-                laid.origin[flat][1] + location.y,
-            ])
-        } else {
-            [
-                laid.origin[flat][0] + location.x,
-                laid.origin[flat][1] + location.y,
-            ]
-        };
-        let cb_origin = match (
-            node.parent(),
-            tree.taffy.abspos_grid_area_origin(node.taffy),
-        ) {
-            (Some(parent), Some([gx, gy])) => {
-                [laid.origin[parent][0] + gx, laid.origin[parent][1] + gy]
-            }
-            (Some(parent), None) => [
-                laid.origin[parent][0] + laid.border[parent][3],
-                laid.origin[parent][1] + laid.border[parent][0],
-            ],
-            (None, _) => [0., 0.],
-        };
-        if node.follows_ghost[0] {
-            style.inset.left = length(at[0] - cb_origin[0] - margin.left);
-        }
-        if node.follows_ghost[1] {
-            style.inset.top = length(at[1] - cb_origin[1] - margin.top);
-        }
-        if style != *current {
-            let target = node.taffy;
-            moved |= tree.taffy.set_style(target, style).is_ok();
-        }
-    }
-    moved
 }
 
 /// The boxes that make the page's scrollable content: those no clipping box (but the root

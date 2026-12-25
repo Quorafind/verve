@@ -546,7 +546,7 @@ fn what_cannot_be_laid_out_is_counted_and_left_alone() {
     on_page(|| {
         let page = page(
             r#"<div id="m" style="width:anchor-size(width);height:10px"></div>
-               <div id="r" style="transform:rotateX(10deg);width:20px;height:10px"></div>"#,
+               <div id="r" style="transform:unknown3d(10deg);width:20px;height:10px"></div>"#,
         );
         assert_eq!(
             page.rect("m")[2],
@@ -1126,6 +1126,98 @@ fn iframe_contains_fixed_and_absolute_descendants() {
         assert!(
             (abs_rect.x - 290.).abs() < 0.5 && (abs_rect.y - 190.).abs() < 0.5,
             "expected abs box at (290, 190) inside iframe (100, 80, 240, 160), got {abs_rect:?}"
+        );
+    });
+}
+
+#[test]
+fn three_d_transforms_project_visual_bounds_and_hit_testing() {
+    on_page(|| {
+        let laid = page(
+            r#"<div id="ry" style="width:100px;height:40px;transform-origin:0 0;transform:rotateY(60deg)"></div>
+               <div id="pz" style="width:100px;height:40px;transform-origin:0 0;transform:perspective(500px) translateZ(100px)"></div>
+               <div id="m3" style="width:40px;height:20px;transform-origin:0 0;transform:matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 15,25,0,1)"></div>"#,
+        );
+        // `rotateY(60deg)` foreshortens width to 100 * cos(60deg) = 50px; hits inside [0..50] land on `#ry`, outside [60..90] miss.
+        let ry = laid.rect("ry");
+        assert!(
+            (ry[2] - 50.).abs() < 0.5 && (ry[3] - 40.).abs() < 0.5,
+            "ry={ry:?}"
+        );
+        assert_eq!(laid.engine.hit_test(25., 20.), Some(laid.node("ry")));
+        assert_ne!(laid.engine.hit_test(75., 20.), Some(laid.node("ry")));
+
+        // `perspective(500px) translateZ(100px)` scales width & height by 500 / (500 - 100) = 1.25.
+        let pz = laid.rect("pz");
+        assert!(
+            (pz[2] - 125.).abs() < 0.5 && (pz[3] - 50.).abs() < 0.5,
+            "pz={pz:?}"
+        );
+
+        // `matrix3d` translation offsets x by +15, y by +25.
+        let m3 = laid.rect("m3");
+        assert!(
+            (m3[0] - 15.).abs() < 0.5 && (m3[1] - 105.).abs() < 0.5,
+            "m3={m3:?}"
+        );
+    });
+}
+
+#[test]
+fn abspos_negative_imcb_clamps_to_zero_and_relaxes_end_inset() {
+    on_page(|| {
+        let laid = page(
+            r#"<div id="ltr" style="position:relative;width:100px;height:100px">
+                 <div id="end-x" style="position:absolute;left:80px;right:80px;width:20px;height:10px;justify-self:end"></div>
+                 <div id="ctr-x" style="position:absolute;left:80px;right:80px;width:20px;height:10px;justify-self:center"></div>
+                 <div id="end-y" style="position:absolute;top:80px;bottom:80px;width:10px;height:20px;align-self:end"></div>
+               </div>
+               <div id="rtl" style="position:relative;direction:rtl;width:100px;height:100px">
+                 <div id="rtl-ctr" style="position:absolute;left:100px;right:40px;width:20px;height:10px;justify-self:center"></div>
+               </div>"#,
+        );
+        // LTR: `left:80px; right:80px` in 100px CB -> IMCB clamped at [80, 80] (`right` relaxed to 20px).
+        let end_x = laid.rect("end-x");
+        assert!((end_x[0] - 60.).abs() < 0.5, "end-x={end_x:?}");
+        let ctr_x = laid.rect("ctr-x");
+        assert!((ctr_x[0] - 70.).abs() < 0.5, "ctr-x={ctr_x:?}");
+        // Vertical: `top:80px; bottom:80px` in 100px CB -> IMCB clamped at [80, 80] (`bottom` relaxed to 20px).
+        let end_y = laid.rect("end-y");
+        assert!((end_y[1] - 60.).abs() < 0.5, "end-y={end_y:?}");
+        // RTL: `right:40px` wins -> IMCB clamped at [60, 60] (`left` relaxed to 60px); `center` puts 20px box at x=50.
+        let rtl_ctr = laid.rect("rtl-ctr");
+        assert!((rtl_ctr[0] - 50.).abs() < 0.5, "rtl-ctr={rtl_ctr:?}");
+    });
+}
+
+#[test]
+fn abspos_vertical_writing_mode_and_inline_static_position() {
+    on_page(|| {
+        let laid = page(
+            r#"<div id="cb" style="position:relative;writing-mode:vertical-rl;width:200px;height:120px">
+                 <div style="width:180px;height:120px">
+                   <div id="ghost-abs" style="position:absolute;width:40px;height:30px"></div>
+                 </div>
+               </div>
+               <div id="vlr" style="position:relative;writing-mode:vertical-lr;width:120px;height:60px">
+                 <div id="v-auto" style="position:absolute;top:0;bottom:0;margin-top:auto;margin-bottom:auto;width:20px;height:100px"></div>
+               </div>"#,
+        );
+        // In `vertical-rl`, a reparented abspos box following its block static ghost aligns its
+        // right edge to the block-start edge (inside `cb`'s [0..200] bounds, not overflowing right!).
+        let cb = laid.rect("cb");
+        let ghost_abs = laid.rect("ghost-abs");
+        assert!(
+            ghost_abs[0] >= cb[0] - 0.5 && ghost_abs[0] + ghost_abs[2] <= cb[0] + cb[2] + 0.5,
+            "vertical-rl ghost abspos must stay inside CB: cb={cb:?}, abs={ghost_abs:?}"
+        );
+        // In `vertical-lr`, vertical is the inline axis: overflowing `margin-top:auto; margin-bottom:auto`
+        // clamps start margin (`margin-top`) to 0 instead of splitting negative space equally.
+        let vlr = laid.rect("vlr");
+        let v_auto = laid.rect("v-auto");
+        assert!(
+            (v_auto[1] - vlr[1]).abs() < 0.5,
+            "vertical-lr overflowing auto margins must clamp top margin to 0: vlr={vlr:?}, v_auto={v_auto:?}"
         );
     });
 }

@@ -20,6 +20,8 @@ mod isolate;
 mod layout_provider;
 #[path = "dom/observers.rs"]
 mod observers;
+#[path = "dom/popover.rs"]
+mod popover;
 #[path = "dom/reflection.rs"]
 mod reflection;
 #[path = "dom/shadow.rs"]

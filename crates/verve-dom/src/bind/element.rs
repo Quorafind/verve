@@ -50,6 +50,9 @@ mod anchor;
 pub use anchor::url_parts;
 use anchor::{ANCHOR_ACCESSORS, ANCHOR_METHODS};
 
+mod popover;
+pub(crate) use popover::{activate_popover_target, light_dismiss_escape, light_dismiss_pointer};
+
 mod table;
 use table::*;
 
@@ -1256,9 +1259,9 @@ const HTML_ELEMENT_METHODS: &[Method] = &[
     ("attachInternals", 0, |_, _, cx| {
         Ok(native::object(cx).into())
     }),
-    ("showPopover", 0, |_, _, _| Ok(JsValue::undefined())),
-    ("hidePopover", 0, |_, _, _| Ok(JsValue::undefined())),
-    ("togglePopover", 0, |_, _, _| Ok(false.into())),
+    ("showPopover", 0, popover::show_popover),
+    ("hidePopover", 0, popover::hide_popover),
+    ("togglePopover", 0, popover::toggle_popover),
 ];
 
 fn request_fullscreen(this: &JsValue, cx: &mut Context, prefixed: bool) -> JsResult<JsValue> {

@@ -14,6 +14,7 @@ mod declared;
 mod events;
 mod keyframes;
 mod scroll;
+mod timing;
 
 use declared::{
     CssAnimation, animations, discrete_transition_value, dom_depth, has_font_relative_unit,
@@ -23,12 +24,11 @@ pub(crate) use events::{Event, EventKind, Outcome};
 pub(crate) use keyframes::Keyframes;
 use keyframes::join_position_axes;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
+pub(crate) use timing::{Direction, Fill, PlayState, Timing};
 
 use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
-use super::interpolate::{
-    Composite, can_interpolate_property_ex, interpolate_property_ex, is_not_animatable,
-};
+use super::interpolate::{can_interpolate_property_ex, interpolate_property_ex, is_not_animatable};
 use super::post::{Surroundings, font_size_of};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::shorthand::expansion as shorthand_expansion;
@@ -40,198 +40,6 @@ pub(crate) type RestartInputs<'a> = (
     &'a HashMap<(NodeId, PseudoElement), PseudoBox>,
     &'a Computed,
 );
-
-/// Which way the iterations of an animation run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Direction {
-    Normal,
-    Reverse,
-    Alternate,
-    AlternateReverse,
-}
-
-impl Direction {
-    /// The direction `animation-direction` or an `animate()` option names; `Normal` for any
-    /// other word.
-    pub(crate) fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "reverse" => Self::Reverse,
-            "alternate" => Self::Alternate,
-            "alternate-reverse" => Self::AlternateReverse,
-            _ => Self::Normal,
-        }
-    }
-
-    /// Canonical CSS keyword for `AnimationEffect.getTiming().direction`.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Reverse => "reverse",
-            Self::Alternate => "alternate",
-            Self::AlternateReverse => "alternate-reverse",
-        }
-    }
-}
-
-/// What an animation does before it begins and after it ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fill {
-    None,
-    Forwards,
-    Backwards,
-    Both,
-}
-
-impl Fill {
-    /// The fill mode `animation-fill-mode` or an `animate()` option names; `None` for any
-    /// other word (`auto` too).
-    pub(crate) fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "forwards" => Self::Forwards,
-            "backwards" => Self::Backwards,
-            "both" => Self::Both,
-            _ => Self::None,
-        }
-    }
-
-    fn holds_after(self) -> bool {
-        matches!(self, Self::Forwards | Self::Both)
-    }
-
-    fn holds_before(self) -> bool {
-        matches!(self, Self::Backwards | Self::Both)
-    }
-
-    /// Canonical CSS keyword for `AnimationEffect.getTiming().fill`.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Forwards => "forwards",
-            Self::Backwards => "backwards",
-            Self::Both => "both",
-        }
-    }
-}
-
-/// Where an animation stands, as `Animation.playState` says it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlayState {
-    /// Cancelled: it applies nothing and has no time.
-    Idle,
-    Running,
-    Paused,
-    Finished,
-}
-
-impl PlayState {
-    /// The word `playState` answers.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Running => "running",
-            Self::Paused => "paused",
-            Self::Finished => "finished",
-        }
-    }
-}
-
-/// When an animation goes, and how it moves along. Times are milliseconds.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Timing {
-    /// How long one iteration lasts.
-    pub(crate) duration: f64,
-    /// How long it waits before the first.
-    pub(crate) delay: f64,
-    /// How long it holds after the active phase (`endDelay`).
-    pub(crate) end_delay: f64,
-    /// Where inside an iteration the animation starts (`iterationStart`).
-    pub(crate) iteration_start: f64,
-    /// How the progress of an iteration follows its time.
-    pub(crate) easing: Easing,
-    /// How many times it runs; infinite is `f64::INFINITY`.
-    pub(crate) iterations: f64,
-    pub(crate) direction: Direction,
-    pub(crate) fill: Fill,
-    pub(crate) composite: Composite,
-}
-
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            duration: 0.,
-            delay: 0.,
-            end_delay: 0.,
-            iteration_start: 0.,
-            easing: Easing::Linear,
-            iterations: 1.,
-            direction: Direction::Normal,
-            fill: Fill::None,
-            composite: Composite::Replace,
-        }
-    }
-}
-
-impl Timing {
-    /// When it ends, from the start of its delay; infinite for one that never does.
-    pub(crate) fn end(&self) -> f64 {
-        (self.delay + self.active() + self.end_delay).max(0.)
-    }
-
-    /// How long it is active: all its iterations, without the delay.
-    pub(crate) fn active(&self) -> f64 {
-        if self.iterations == 0. || self.duration == 0. {
-            0.
-        } else {
-            self.duration * self.iterations
-        }
-    }
-
-    /// The progress within an iteration at `local`, `None` when it is applying nothing.
-    pub(crate) fn progress(&self, local: f64) -> Option<f32> {
-        if local < self.delay {
-            return self.fill.holds_before().then(|| {
-                let start = self.iteration_start.max(0.);
-                self.iteration_progress(start.floor(), start.fract())
-            });
-        }
-        let active = self.active();
-        if local >= self.delay + active {
-            if !self.fill.holds_after() {
-                return None;
-            }
-            let total = self.iteration_start.max(0.) + self.iterations.max(0.);
-            let whole = if total > 0. && total.fract() == 0. {
-                (total - 1.).max(0.)
-            } else {
-                total.floor().max(0.)
-            };
-            let frac = if total > 0. && total.fract() == 0. {
-                1.
-            } else {
-                total - whole
-            };
-            return Some(self.iteration_progress(whole, frac));
-        }
-        if self.duration <= 0. {
-            return Some(1.);
-        }
-        let overall = self.iteration_start.max(0.) + (local - self.delay) / self.duration;
-        let whole = overall.floor();
-        Some(self.iteration_progress(whole, overall - whole))
-    }
-
-    fn iteration_progress(&self, iteration: f64, frac: f64) -> f32 {
-        let odd = (iteration as i64) % 2 == 1;
-        let reversed = match self.direction {
-            Direction::Normal => false,
-            Direction::Reverse => true,
-            Direction::Alternate => odd,
-            Direction::AlternateReverse => !odd,
-        };
-        self.easing
-            .at(if reversed { 1. - frac } else { frac } as f32)
-    }
-}
 
 /// What an animation drives.
 enum Drives {
@@ -249,6 +57,8 @@ enum Drives {
         interval: Easing,
         /// Optional scroll-driven timeline (`animation-timeline: scroll(...)`).
         timeline: Option<ScrollTimeline>,
+        /// Position within `animation-name` list for composite ordering.
+        list_index: usize,
     },
     Script {
         raw: Arc<Keyframes>,
@@ -320,27 +130,25 @@ impl Running {
         self.state == PlayState::Running && self.start.is_none()
     }
 
-    /// Pseudo-element selector string for `KeyframeEffect.pseudoElement`, if any.
-    pub(crate) fn pseudo_text(&self) -> Option<&'static str> {
-        match self.pseudo {
-            Some(PseudoElement::Before) => Some("::before"),
-            Some(PseudoElement::After) => Some("::after"),
-            _ => None,
-        }
-    }
-
     /// Snapshot of keyframes for `KeyframeEffect.prototype.getKeyframes()`.
     pub(crate) fn keyframes_snapshot(&self) -> Vec<keyframes::KeyframeSnapshot> {
         match &self.drives {
             Drives::Transition {
                 property, from, to, ..
             } => vec![
-                (0., vec![(property.clone(), from.clone())], None, None),
-                (1., vec![(property.clone(), to.clone())], None, None),
+                (None, 0., vec![(property.clone(), from.clone())], None, None),
+                (None, 1., vec![(property.clone(), to.clone())], None, None),
             ],
-            Drives::Animation { keyframes, .. } | Drives::Script { keyframes, .. } => {
-                keyframes.raw_frames()
-            }
+            Drives::Animation { keyframes, .. } => keyframes.raw_frames(),
+            Drives::Script { raw, .. } => raw.raw_frames(),
+        }
+    }
+
+    /// Position in `animation-name` list for CSS animations, `0` otherwise.
+    fn list_index(&self) -> usize {
+        match self.drives {
+            Drives::Animation { list_index, .. } => list_index,
+            _ => 0,
         }
     }
 
@@ -551,18 +359,48 @@ impl AnimationStore {
         self.running.iter_mut().find(|r| r.id == id)
     }
 
-    /// The animations on `node`, or on any, that have an effect now or may have again.
-    pub(crate) fn of_node(&self, node: Option<NodeId>) -> Vec<u32> {
-        self.running
+    /// The animations on `node` (or its subtree when `subtree` is true), or across the entire
+    /// connected document when `node` is `None`, sorted in Web Animations composite order:
+    /// CSS transitions -> CSS animations -> script animations.
+    pub(crate) fn of_node_ordered(
+        &self,
+        dom: &Dom,
+        node: Option<NodeId>,
+        subtree: bool,
+    ) -> Vec<u32> {
+        let mut matching: Vec<&Running> = self
+            .running
             .iter()
             .filter(|r| {
-                r.pseudo.is_none()
-                    && node.is_none_or(|node| r.node == node)
+                let target_ok = match node {
+                    Some(root) if subtree => dom.contains(root, r.node),
+                    Some(root) => r.node == root,
+                    None => dom.is_connected(r.node),
+                };
+                target_ok
                     && (matches!(r.state, PlayState::Running | PlayState::Paused)
                         || r.values(self.now, &self.registered).is_some())
             })
-            .map(|r| r.id)
-            .collect()
+            .collect();
+        let pseudo_rank = |p: Option<PseudoElement>| match p {
+            None => 0u8,
+            Some(PseudoElement::Before) => 1,
+            Some(PseudoElement::After) => 2,
+            Some(_) => 3,
+        };
+        matching.sort_by(|a, b| {
+            a.layer().cmp(&b.layer()).then_with(|| {
+                if a.layer() < 2 {
+                    dom.order(a.node, b.node)
+                        .then_with(|| pseudo_rank(a.pseudo).cmp(&pseudo_rank(b.pseudo)))
+                        .then_with(|| a.list_index().cmp(&b.list_index()))
+                        .then_with(|| a.id.cmp(&b.id))
+                } else {
+                    a.id.cmp(&b.id)
+                }
+            })
+        });
+        matching.into_iter().map(|r| r.id).collect()
     }
 
     /// Whether something is still moving that is worth a frame: on a node `visible` says is
@@ -575,6 +413,13 @@ impl AnimationStore {
                 && !r.is_scroll_driven()
                 && (visible(r.node) || (r.is_script() && r.timing.iterations.is_finite()))
         })
+    }
+
+    /// Allocates a unique animation id without inserting a running entry (for targetless
+    /// `new Animation()`).
+    pub(crate) fn reserve_id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
     }
 
     fn push(
@@ -619,6 +464,32 @@ impl AnimationStore {
         self.push(node, None, Drives::Script { raw, keyframes }, timing, base)
     }
 
+    /// Creates a script animation in `Idle` state (for `new Animation(effect, timeline)`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_script_idle(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        raw: Arc<Keyframes>,
+        base: Arc<Style>,
+        parent: Option<&Style>,
+        surroundings: &Surroundings,
+        timing: Timing,
+    ) -> u32 {
+        let keyframes = raw.in_context(&base, parent, surroundings);
+        let id = self.push(
+            node,
+            pseudo,
+            Drives::Script { raw, keyframes },
+            timing,
+            base,
+        );
+        if let Some(r) = self.find_mut(id) {
+            r.state = PlayState::Idle;
+        }
+        id
+    }
+
     fn start_transition(
         &mut self,
         target: (NodeId, Option<PseudoElement>),
@@ -649,14 +520,23 @@ impl AnimationStore {
         if r.state == PlayState::Idle {
             return;
         }
-        let event = r.event(r.cancelled(), r.active_at(r.time(now)), now);
+        let emit_event = if r.is_script() {
+            true
+        } else if r.is_transition() {
+            r.begun && r.state != PlayState::Finished
+        } else {
+            r.announced && r.state != PlayState::Finished
+        };
+        let event = emit_event.then(|| r.event(r.cancelled(), r.active_at(r.time(now)), now));
         if r.is_script() {
             (r.state, r.hold, r.start, r.offset) = (PlayState::Idle, None, None, 0.);
             r.announced = false;
         } else {
             self.running.remove(at);
         }
-        self.events.push(event);
+        if let Some(event) = event {
+            self.events.push(event);
+        }
     }
 
     /// Forgets the animations of nodes that are gone. No one is told, bar whoever waits on
@@ -936,7 +816,7 @@ impl AnimationStore {
             .iter()
             .filter(|r| (r.node, r.pseudo) == target)
             .collect();
-        running.sort_by_key(|r| r.layer());
+        running.sort_by_key(|r| (r.layer(), r.list_index(), r.id));
         let mut style: Option<Style> = None;
         let registered = &self.registered;
         for values in running.iter().filter_map(|r| r.values(now, registered)) {
@@ -1279,8 +1159,9 @@ impl AnimationStore {
             return;
         }
         let going = self.transition_of(target, property);
-        // A duration of nothing is no transition, and ends the one that was under way.
-        if timing.duration <= 0. {
+        // A non-positive duration or non-positive combined duration (delay + duration <= 0)
+        // produces no transition (CSS Transitions 1 §3) and cancels any running one.
+        if timing.duration <= 0. || timing.duration + timing.delay <= 0. {
             if let Some((id, ..)) = going {
                 self.cancel(id);
             }
@@ -1343,13 +1224,16 @@ impl AnimationStore {
                 self.cancel(id);
             }
         }
-        for CssAnimation {
-            name,
-            mut timing,
-            interval,
-            paused,
-            timeline,
-        } in wanted
+        for (
+            list_index,
+            CssAnimation {
+                name,
+                mut timing,
+                interval,
+                paused,
+                timeline,
+            },
+        ) in wanted.into_iter().enumerate()
         {
             let running = self.running.iter_mut().find(|r| {
                 (r.node, r.pseudo) == target
@@ -1358,10 +1242,16 @@ impl AnimationStore {
             let rule = styler.keyframes(&name);
             // The values it moves between are of the element as it is now, in the window as it is.
             let running = running.map(|r| {
-                if let Drives::Animation { keyframes, .. } = &mut r.drives
-                    && let Some(rule) = &rule
+                if let Drives::Animation {
+                    keyframes,
+                    list_index: slot_idx,
+                    ..
+                } = &mut r.drives
                 {
-                    *keyframes = rule.in_context(base, parent, surroundings);
+                    *slot_idx = list_index;
+                    if let Some(rule) = &rule {
+                        *keyframes = rule.in_context(base, parent, surroundings);
+                    }
                 }
                 &*r
             });
@@ -1385,6 +1275,7 @@ impl AnimationStore {
                         keyframes,
                         interval,
                         timeline,
+                        list_index,
                     };
                     let id = self.push(target.0, target.1, drives, timing, base.clone());
                     if timeline.is_some()

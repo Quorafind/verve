@@ -6,6 +6,7 @@
 //! `PopTransform` in the display list, and participate in inverse-transformed hit testing.
 
 use verve_dom::Rect;
+pub use verve_dom::css::Mat4;
 use verve_dom::css::{LengthCalc, TransformFunction, length_calc, parse_angle_rad, transform_list};
 
 use crate::value::{Units, words};
@@ -147,38 +148,88 @@ impl std::ops::Mul for Affine2D {
     }
 }
 
-/// One resolved CSS transform operation (percentages resolve against box dimensions).
+/// One resolved CSS 2D/3D transform operation (percentages resolve against box dimensions).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TransformOp {
-    Translate(LengthCalc, LengthCalc),
-    Scale(f32, f32),
-    Rotate(f32),
+    Translate3d(LengthCalc, LengthCalc, f32),
+    Scale3d(f32, f32, f32),
+    Rotate3d(f32, f32, f32, f32),
     Skew(f32, f32),
+    Perspective(f32),
     Matrix([f32; 6]),
+    Matrix3d([f32; 16]),
 }
 
 impl TransformOp {
-    fn to_affine(self, width: f32, height: f32) -> Affine2D {
+    fn to_mat4(self, width: f32, height: f32) -> Mat4 {
         match self {
-            TransformOp::Translate(x, y) => Affine2D::translate(
+            TransformOp::Translate3d(x, y, z) => Mat4::translate3d(
                 x.px + x.percent / 100. * width,
                 y.px + y.percent / 100. * height,
+                z,
             ),
-            TransformOp::Scale(sx, sy) => Affine2D::scale(sx, sy),
-            TransformOp::Rotate(rad) => Affine2D::rotate(rad),
-            TransformOp::Skew(ax, ay) => Affine2D::skew(ax, ay),
-            TransformOp::Matrix(m) => Affine2D { m },
+            TransformOp::Scale3d(sx, sy, sz) => Mat4::scale3d(sx, sy, sz),
+            TransformOp::Rotate3d(x, y, z, rad) => {
+                if x == 0. && y == 0. && z == 1. {
+                    Mat4::rotate_z(rad)
+                } else if x == 1. && y == 0. && z == 0. {
+                    Mat4::rotate_x(rad)
+                } else if x == 0. && y == 1. && z == 0. {
+                    Mat4::rotate_y(rad)
+                } else {
+                    Mat4::rotate3d(x, y, z, rad)
+                }
+            }
+            TransformOp::Skew(ax, ay) => Mat4::skew(ax, ay),
+            TransformOp::Perspective(d) => Mat4::perspective(d),
+            TransformOp::Matrix(m) => Mat4::from_2d(m),
+            TransformOp::Matrix3d(m) => Mat4::from_3d(m),
         }
     }
 }
 
-/// Full 2D transform specification on a box (`translate`, `rotate`, `scale`, `transform`, and
+/// Composes a child's local 3D transform with its parent's accumulated world matrix, respecting
+/// `transform-style: preserve-3d` vs `flat` flattening (CSS Transforms Level 2 §7.1).
+pub fn compose_3d_child(
+    parent_world: Mat4,
+    rel_offset: [f32; 2],
+    local: Mat4,
+    parent_preserve_3d: bool,
+) -> Mat4 {
+    let base = if parent_preserve_3d {
+        parent_world
+    } else {
+        parent_world.flatten()
+    };
+    base * Mat4::translate3d(rel_offset[0], rel_offset[1], 0.) * local
+}
+
+/// Performs 3D projective hit-testing of screen coordinates `(screen_x, screen_y)` against an
+/// element's local `z = 0` plane (`local_rect`) transformed by `world`.
+/// Returns `Some([local_x, local_y])` when the ray hits `local_rect` (and passes backface culling).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn hit_test_3d(
+    world: Mat4,
+    screen_x: f32,
+    screen_y: f32,
+    local_rect: Rect,
+    backface_visible: bool,
+) -> Option<[f32; 2]> {
+    let [lx, ly] = world.unproject_point_to_z0(screen_x, screen_y)?;
+    if !backface_visible && !world.is_front_facing_at(lx, ly) {
+        return None;
+    }
+    local_rect.contains(lx, ly).then_some([lx, ly])
+}
+
+/// Full 2D/3D transform specification on a box (`translate`, `rotate`, `scale`, `transform`, and
 /// `transform-origin`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BoxTransform {
     pub ops: Vec<TransformOp>,
     pub origin: [LengthCalc; 2],
-    /// Whether the list contained an unsupported 3D/unrecognized function.
+    pub origin_z: f32,
+    /// Whether the list contained an unrecognized or perspective-non-affine function.
     pub lossy: bool,
 }
 
@@ -187,6 +238,7 @@ impl Default for BoxTransform {
         Self {
             ops: Vec::new(),
             origin: default_origin(),
+            origin_z: 0.,
             lossy: false,
         }
     }
@@ -208,18 +260,26 @@ const fn default_origin() -> [LengthCalc; 2] {
 }
 
 impl BoxTransform {
-    /// Resolves the box's full 2D affine matrix in its local `(0..width, 0..height)` space.
-    pub(crate) fn resolve_affine(&self, width: f32, height: f32) -> Affine2D {
-        let mut mat = Affine2D::IDENTITY;
+    /// Resolves the box's full 4×4 3D transform matrix in its local `(0..width, 0..height, 0)` space.
+    pub(crate) fn resolve_mat4(&self, width: f32, height: f32) -> Mat4 {
+        let mut mat = Mat4::IDENTITY;
         for op in &self.ops {
-            mat = mat * op.to_affine(width, height);
+            mat = mat * op.to_mat4(width, height);
         }
-        if mat.is_pure_translation() {
+        if mat.is_pure_translation_2d() {
             return mat;
         }
         let ox = self.origin[0].px + self.origin[0].percent / 100. * width;
         let oy = self.origin[1].px + self.origin[1].percent / 100. * height;
-        mat.around(ox, oy)
+        mat.around(ox, oy, self.origin_z)
+    }
+
+    /// Resolves the box's 2D affine matrix in its local `(0..width, 0..height)` space.
+    pub(crate) fn resolve_affine(&self, width: f32, height: f32) -> Affine2D {
+        let mat = self.resolve_mat4(width, height);
+        Affine2D {
+            m: mat.to_affine_2d_at(width * 0.5, height * 0.5),
+        }
     }
 
     /// Resolves the translation component for a box of `width` by `height`.
@@ -231,6 +291,10 @@ impl BoxTransform {
 
 /// Parses `transform-origin` into `(x, y)` `LengthCalc` (defaults to `50% 50%`).
 pub(crate) fn parse_transform_origin(text: &str, units: &Units) -> [LengthCalc; 2] {
+    parse_transform_origin_3d(text, units).0
+}
+
+fn parse_transform_origin_3d(text: &str, units: &Units) -> ([LengthCalc; 2], f32) {
     let parts = words(text);
     let parse_axis = |tok: &str, vertical: bool| -> Option<LengthCalc> {
         match tok.to_ascii_lowercase().as_str() {
@@ -263,7 +327,12 @@ pub(crate) fn parse_transform_origin(text: &str, units: &Units) -> [LengthCalc; 
         }
     };
     let def = default_origin();
-    match parts.as_slice() {
+    let origin_z = parts
+        .get(2)
+        .and_then(|tok| length_calc(tok, units.font_size, units.root_font_size, &units.env))
+        .filter(|len| !len.has_percent)
+        .map_or(0., |len| len.px);
+    let xy = match parts.as_slice() {
         [] => def,
         [one] => {
             if one.eq_ignore_ascii_case("top") || one.eq_ignore_ascii_case("bottom") {
@@ -287,7 +356,8 @@ pub(crate) fn parse_transform_origin(text: &str, units: &Units) -> [LengthCalc; 
                 parse_axis(y_tok, true).unwrap_or(def[1]),
             ]
         }
-    }
+    };
+    (xy, origin_z)
 }
 
 /// Parses CSS `translate`, `rotate`, `scale`, `transform`, and `transform-origin` together in
@@ -339,7 +409,6 @@ pub(crate) fn parse_box_transform(
                         ops.push(op);
                         lossy |= !exact;
                     }
-                    None if is_ignored(&func.name) => {}
                     None => lossy = true,
                 }
             }
@@ -349,21 +418,38 @@ pub(crate) fn parse_box_transform(
     if !any {
         return None;
     }
-    let origin = origin
-        .map(|o| parse_transform_origin(o, units))
-        .unwrap_or_else(default_origin);
-    Some(BoxTransform { ops, origin, lossy })
+    let (origin, origin_z) = origin
+        .map(|o| parse_transform_origin_3d(o, units))
+        .unwrap_or_else(|| (default_origin(), 0.));
+    Some(BoxTransform {
+        ops,
+        origin,
+        origin_z,
+        lossy,
+    })
 }
 
 /// Resolves only the `transform` property (without `transform-origin` or standalone
 /// `translate`/`rotate`/`scale`) into its 2D affine matrix `[a, b, c, d, tx, ty]` for CSSOM
-/// `getComputedStyle(el).transform`.
+/// `getComputedStyle(el).transform` when the composed matrix is 2D.
 pub(crate) fn resolve_transform_property(
     text: &str,
     width: f32,
     height: f32,
     units: &Units,
 ) -> Option<[f32; 6]> {
+    let mat = resolve_transform_matrix3d(text, width, height, units)?;
+    mat.is_2d()
+        .then_some([mat.m[0], mat.m[1], mat.m[4], mat.m[5], mat.m[12], mat.m[13]])
+}
+
+/// Resolves only the `transform` property into its full 4×4 column-major matrix (`Mat4`).
+pub fn resolve_transform_matrix3d(
+    text: &str,
+    width: f32,
+    height: f32,
+    units: &Units,
+) -> Option<Mat4> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return None;
@@ -372,16 +458,13 @@ pub(crate) fn resolve_transform_property(
     if funcs.is_empty() {
         return None;
     }
-    let mut mat = Affine2D::IDENTITY;
+    let mut mat = Mat4::IDENTITY;
     for entry in &funcs {
         let func = entry.as_ref()?;
-        match op_of(func) {
-            Some((op, _)) => mat = mat * op.to_affine(width, height),
-            None if is_ignored(&func.name) => {}
-            None => return None,
-        }
+        let (op, _) = op_of(func)?;
+        mat = mat * op.to_mat4(width, height);
     }
-    Some(mat.m)
+    Some(mat)
 }
 
 /// Parses a standalone `transform` property (test helper / convenience wrapper).
@@ -405,7 +488,12 @@ fn parse_translate_op(text: &str, units: &Units) -> Option<TransformOp> {
         Some(part) => length_calc(part, units.font_size, units.root_font_size, &units.env),
         None => Some(LengthCalc::default()),
     };
-    Some(TransformOp::Translate(amount(0)?, amount(1)?))
+    let z = parts
+        .get(2)
+        .and_then(|part| length_calc(part, units.font_size, units.root_font_size, &units.env))
+        .filter(|len| !len.has_percent)
+        .map_or(0., |len| len.px);
+    Some(TransformOp::Translate3d(amount(0)?, amount(1)?, z))
 }
 
 fn parse_rotate_prop(text: &str) -> Option<(Option<TransformOp>, bool)> {
@@ -415,11 +503,34 @@ fn parse_rotate_prop(text: &str) -> Option<(Option<TransformOp>, bool)> {
     }
     let parts = words(text);
     match parts.as_slice() {
-        [angle] => Some((Some(TransformOp::Rotate(parse_angle_rad(angle)?)), false)),
-        [axis, angle] if axis.eq_ignore_ascii_case("z") => {
-            Some((Some(TransformOp::Rotate(parse_angle_rad(angle)?)), false))
+        [angle] => Some((
+            Some(TransformOp::Rotate3d(0., 0., 1., parse_angle_rad(angle)?)),
+            false,
+        )),
+        [a, b] => {
+            let (axis, angle) = if let Some(ang) = parse_angle_rad(b) {
+                (*a, ang)
+            } else {
+                (*b, parse_angle_rad(a)?)
+            };
+            match axis.to_ascii_lowercase().as_str() {
+                "x" => Some((Some(TransformOp::Rotate3d(1., 0., 0., angle)), false)),
+                "y" => Some((Some(TransformOp::Rotate3d(0., 1., 0., angle)), false)),
+                "z" => Some((Some(TransformOp::Rotate3d(0., 0., 1., angle)), false)),
+                _ => Some((None, true)),
+            }
         }
-        [axis, _angle] if axis.eq_ignore_ascii_case("x") || axis.eq_ignore_ascii_case("y") => {
+        [a, b, c, d] => {
+            if let Some(ang) = parse_angle_rad(d)
+                && let (Ok(x), Ok(y), Ok(z)) = (a.parse(), b.parse(), c.parse())
+            {
+                return Some((Some(TransformOp::Rotate3d(x, y, z, ang)), false));
+            }
+            if let Some(ang) = parse_angle_rad(a)
+                && let (Ok(x), Ok(y), Ok(z)) = (b.parse(), c.parse(), d.parse())
+            {
+                return Some((Some(TransformOp::Rotate3d(x, y, z, ang)), false));
+            }
             Some((None, true))
         }
         _ => Some((None, true)),
@@ -446,36 +557,59 @@ fn parse_scale_prop(text: &str) -> Option<TransformOp> {
         .get(1)
         .and_then(|s| parse_scale_factor(s))
         .unwrap_or(sx);
-    Some(TransformOp::Scale(sx, sy))
-}
-
-/// A function that leaves the 2D plane unchanged without being lossy.
-fn is_ignored(name: &str) -> bool {
-    matches!(name, "perspective" | "translatez")
+    let sz = parts
+        .get(2)
+        .and_then(|s| parse_scale_factor(s))
+        .unwrap_or(1.);
+    Some(TransformOp::Scale3d(sx, sy, sz))
 }
 
 fn op_of(function: &TransformFunction) -> Option<(TransformOp, bool)> {
     let args = &function.arguments;
     let length = |at: usize| args.get(at)?.length;
+    let px_length = |at: usize| {
+        args.get(at)?
+            .length
+            .filter(|len| !len.has_percent)
+            .map(|len| len.px)
+    };
     let factor = |at: usize| args.get(at).and_then(|a| a.number.or(a.percent));
     let angle = |at: usize| args.get(at)?.angle;
     let zero = LengthCalc::default();
     match function.name.as_str() {
-        "translate" | "translate3d" => {
+        "translate" => {
             let y = args.get(1).map_or(Some(zero), |part| part.length)?;
-            Some((TransformOp::Translate(length(0)?, y), true))
+            Some((TransformOp::Translate3d(length(0)?, y, 0.), true))
         }
-        "translatex" => Some((TransformOp::Translate(length(0)?, zero), true)),
-        "translatey" => Some((TransformOp::Translate(zero, length(0)?), true)),
-        "scale" | "scale3d" => {
+        "translate3d" => {
+            let z = px_length(2)?;
+            Some((TransformOp::Translate3d(length(0)?, length(1)?, z), true))
+        }
+        "translatex" => Some((TransformOp::Translate3d(length(0)?, zero, 0.), true)),
+        "translatey" => Some((TransformOp::Translate3d(zero, length(0)?, 0.), true)),
+        "translatez" => Some((TransformOp::Translate3d(zero, zero, px_length(0)?), true)),
+        "scale" => {
             let sx = factor(0)?;
             let sy = factor(1).unwrap_or(sx);
-            Some((TransformOp::Scale(sx, sy), true))
+            Some((TransformOp::Scale3d(sx, sy, 1.), true))
         }
-        "scalex" => Some((TransformOp::Scale(factor(0)?, 1.), true)),
-        "scaley" => Some((TransformOp::Scale(1., factor(0)?), true)),
-        "scalez" => Some((TransformOp::Scale(1., 1.), true)),
-        "rotate" | "rotatez" => Some((TransformOp::Rotate(angle(0)?), true)),
+        "scale3d" => Some((
+            TransformOp::Scale3d(factor(0)?, factor(1)?, factor(2)?),
+            true,
+        )),
+        "scalex" => Some((TransformOp::Scale3d(factor(0)?, 1., 1.), true)),
+        "scaley" => Some((TransformOp::Scale3d(1., factor(0)?, 1.), true)),
+        "scalez" => Some((TransformOp::Scale3d(1., 1., factor(0)?), true)),
+        "rotate" | "rotatez" => Some((TransformOp::Rotate3d(0., 0., 1., angle(0)?), true)),
+        "rotatex" => Some((TransformOp::Rotate3d(1., 0., 0., angle(0)?), true)),
+        "rotatey" => Some((TransformOp::Rotate3d(0., 1., 0., angle(0)?), true)),
+        "rotate3d" => {
+            let x = args.first()?.number?;
+            let y = args.get(1)?.number?;
+            let z = args.get(2)?.number?;
+            let a = angle(3)?;
+            Some((TransformOp::Rotate3d(x, y, z, a), true))
+        }
         "skew" => {
             let ax = angle(0)?;
             let ay = angle(1).unwrap_or(0.);
@@ -483,6 +617,13 @@ fn op_of(function: &TransformFunction) -> Option<(TransformOp, bool)> {
         }
         "skewx" => Some((TransformOp::Skew(angle(0)?, 0.), true)),
         "skewy" => Some((TransformOp::Skew(0., angle(0)?), true)),
+        "perspective" => {
+            let d = px_length(0)?;
+            if d < 0. {
+                return None;
+            }
+            Some((TransformOp::Perspective(d), true))
+        }
         "matrix" => {
             let numbers: Vec<f32> = args.iter().filter_map(|p| p.number).collect();
             let [a, b, c, d, e, f] = numbers.as_slice() else {
@@ -492,21 +633,8 @@ fn op_of(function: &TransformFunction) -> Option<(TransformOp, bool)> {
         }
         "matrix3d" => {
             let n: Vec<f32> = args.iter().filter_map(|p| p.number).collect();
-            if n.len() != 16 {
-                return None;
-            }
-            let exact = n[2] == 0.
-                && n[3] == 0.
-                && n[6] == 0.
-                && n[7] == 0.
-                && n[8] == 0.
-                && n[9] == 0.
-                && n[11] == 0.
-                && n[15] == 1.;
-            Some((
-                TransformOp::Matrix([n[0], n[1], n[4], n[5], n[12], n[13]]),
-                exact,
-            ))
+            let arr: [f32; 16] = n.try_into().ok()?;
+            Some((TransformOp::Matrix3d(arr), true))
         }
         _ => None,
     }
@@ -570,5 +698,76 @@ mod tests {
             [5., 0.]
         );
         assert!(parse_translate("none", &units()).is_none());
+    }
+
+    #[test]
+    fn three_d_composition_preserve_3d_flattening_and_hit_testing() {
+        let u = units();
+        // `perspective(500px) translateZ(100px)` scales x/y by 500 / (500 - 100) = 1.25 around origin (0, 0).
+        let p = parse_box_transform(
+            None,
+            None,
+            None,
+            Some("perspective(500px) translateZ(100px)"),
+            Some("0 0"),
+            &u,
+        )
+        .unwrap();
+        let mat = p.resolve_mat4(100., 100.);
+        let rect = mat.map_rect(Rect::new(0., 0., 100., 100.));
+        assert!((rect.width - 125.).abs() < 1e-2, "{rect:?}");
+        assert!((rect.height - 125.).abs() < 1e-2, "{rect:?}");
+
+        // `rotate3d(0, 1, 0, 60deg)` foreshortens X by cos(60deg) = 0.5 around origin (0, 0).
+        let r3d = parse_box_transform(
+            None,
+            None,
+            None,
+            Some("rotate3d(0, 1, 0, 60deg)"),
+            Some("0 0"),
+            &u,
+        )
+        .unwrap();
+        let rmat = r3d.resolve_mat4(100., 40.);
+        let rrect = rmat.map_rect(Rect::new(0., 0., 100., 40.));
+        assert!((rrect.width - 50.).abs() < 1e-2, "{rrect:?}");
+        assert!((rrect.height - 40.).abs() < 1e-2, "{rrect:?}");
+
+        // 3D hit-testing projection unprojects screen (25, 20) -> local (50, 20) on the 60deg-rotated plane.
+        let hit = hit_test_3d(rmat, 25., 20., Rect::new(0., 0., 100., 40.), true).unwrap();
+        assert!(
+            (hit[0] - 50.).abs() < 1e-2 && (hit[1] - 20.).abs() < 1e-2,
+            "{hit:?}"
+        );
+        assert!(hit_test_3d(rmat, 60., 20., Rect::new(0., 0., 100., 40.), true).is_none());
+
+        // Backface culling rejects hits on a plane rotated 180deg around Y when backface is hidden.
+        let flipped = Mat4::rotate_y(std::f32::consts::PI).around(50., 20., 0.);
+        assert!(hit_test_3d(flipped, 50., 20., Rect::new(0., 0., 100., 40.), true).is_some());
+        assert!(hit_test_3d(flipped, 50., 20., Rect::new(0., 0., 100., 40.), false).is_none());
+
+        // `preserve-3d` keeps parent's 3D Z axis so child `rotateY(-60deg)` cancels parent `rotateY(60deg)`;
+        // `flat` flattens parent first so child's width becomes cos(60)*cos(-60) = 0.25x instead of 1.0x!
+        let parent_3d = Mat4::rotate_y(60f32.to_radians());
+        let child_3d = Mat4::rotate_y(-60f32.to_radians());
+        let preserved = compose_3d_child(parent_3d, [0., 0.], child_3d, true);
+        let flattened = compose_3d_child(parent_3d, [0., 0.], child_3d, false);
+        let p_rect = preserved.map_rect(Rect::new(0., 0., 100., 20.));
+        let f_rect = flattened.map_rect(Rect::new(0., 0., 100., 20.));
+        assert!(
+            (p_rect.width - 100.).abs() < 1e-2,
+            "preserve-3d: {p_rect:?}"
+        );
+        assert!((f_rect.width - 25.).abs() < 1e-2, "flat: {f_rect:?}");
+
+        // `matrix3d` 4×4 composition preserves 3D depth across chained operations.
+        let m3d = resolve_transform_matrix3d(
+            "matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 10,20,30,1) perspective(300px)",
+            100.,
+            100.,
+            &u,
+        )
+        .unwrap();
+        assert!((m3d.m[12] - 10.).abs() < 1e-4 && (m3d.m[14] - 30.).abs() < 1e-4);
     }
 }
