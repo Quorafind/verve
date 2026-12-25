@@ -502,7 +502,15 @@ fn grid_item_track_extent(
     horizontal: bool,
 ) -> Option<f32> {
     let (cols, rows) = tree.taffy.grid_tracks(tree.boxes[parent].taffy)?;
-    let tracks = if horizontal { cols } else { rows };
+    let parent_props = &tree.boxes[parent].props;
+    let parent_vertical = parent_props.is_vertical_writing_mode();
+    // `grid_tracks` stores `(css_cols, css_rows)` in CSS logical order; in vertical writing modes
+    // physical X (`horizontal = true`) corresponds to CSS rows and physical Y to CSS columns.
+    let tracks = if horizontal ^ parent_vertical {
+        cols
+    } else {
+        rows
+    };
     if tracks.is_empty() {
         return None;
     }
@@ -522,8 +530,21 @@ fn grid_item_track_extent(
     } else {
         resolve_lp(&tree.taffy, p_style.gap.height, inner)
     };
+    let reversed = if horizontal {
+        p_style.writing_mode.physical_x_direction(p_style.direction) == taffy::Direction::Rtl
+    } else {
+        p_style.writing_mode.physical_y_direction(p_style.direction) == taffy::Direction::Rtl
+    };
     let origin = if horizontal {
-        laid.origin[child][0] - (laid.origin[parent][0] + bl + pl)
+        if reversed {
+            (laid.origin[parent][0] + laid.size[parent][0] - br - pr)
+                - (laid.origin[child][0] + laid.size[child][0])
+        } else {
+            laid.origin[child][0] - (laid.origin[parent][0] + bl + pl)
+        }
+    } else if reversed {
+        (laid.origin[parent][1] + laid.size[parent][1] - bb - pb)
+            - (laid.origin[child][1] + laid.size[child][1])
     } else {
         laid.origin[child][1] - (laid.origin[parent][1] + bt + pt)
     };

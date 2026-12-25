@@ -83,8 +83,8 @@ pub use inline::{
 pub use marker::{Bullet, Symbol};
 pub use mask::{Composite, MaskItem, MaskLayer};
 pub use measure::{
-    FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphBuf, Glyphs, HeadlessMeasurer,
-    PlacedGlyph, ShapedRun, Slant, TextMeasurer,
+    FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphBuf, GlyphHalt, Glyphs,
+    HeadlessMeasurer, PlacedGlyph, ShapedRun, Slant, TextMeasurer,
 };
 pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;

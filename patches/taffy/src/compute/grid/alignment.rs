@@ -75,6 +75,48 @@ pub(super) fn align_tracks(
     });
 }
 
+/// Final geometry and baseline metrics returned by [`align_and_position_item`].
+pub(super) struct PositionedItem {
+    /// Content size contribution to the grid container.
+    pub content_size_contribution: Size<f32>,
+    /// Final border-box Y coordinate relative to container border box.
+    pub y_position: f32,
+    /// Final border-box width.
+    pub width: f32,
+    /// Final border-box height.
+    pub height: f32,
+    /// Natural first baselines relative to item's border box.
+    pub first_baselines: Point<Option<f32>>,
+    /// Natural last baselines relative to item's border box.
+    pub last_baselines: Point<Option<f32>>,
+    /// Resolved item margins.
+    pub margin: Rect<f32>,
+}
+
+/// Resolves `SelfStart`/`SelfEnd` against an axis flip flag (true when item's own flow direction
+/// along this physical axis opposes the container's flow direction along the same physical axis).
+#[inline]
+fn resolve_self_axis_alignment(align: AlignItems, flip: bool) -> AlignItems {
+    let keyword = match align.keyword {
+        AlignItemsKeyword::SelfStart => {
+            if flip {
+                AlignItemsKeyword::End
+            } else {
+                AlignItemsKeyword::Start
+            }
+        }
+        AlignItemsKeyword::SelfEnd => {
+            if flip {
+                AlignItemsKeyword::Start
+            } else {
+                AlignItemsKeyword::End
+            }
+        }
+        other => other,
+    };
+    AlignItems { keyword, safety: align.safety }
+}
+
 /// Align and size a grid item into it's final position
 #[allow(clippy::too_many_arguments)]
 pub(super) fn align_and_position_item(
@@ -83,11 +125,12 @@ pub(super) fn align_and_position_item(
     order: u32,
     grid_area: Rect<f32>,
     container_alignment_styles: InBothAbsAxis<Option<AlignItems>>,
-    baseline_shim: f32,
-    direction: Direction,
-    container_border_box_width: f32,
+    baseline_shims: Point<f32>,
+    axis_dirs: InBothAbsAxis<Direction>,
+    container_is_vertical: bool,
+    container_border_box: Size<f32>,
     container_border: Rect<f32>,
-) -> (Size<f32>, f32, f32) {
+) -> PositionedItem {
     let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
 
     let style = tree.get_grid_child_style(node);
@@ -96,18 +139,20 @@ pub(super) fn align_and_position_item(
     let scrollbar_width = style.scrollbar_width();
     let aspect_ratio = style.aspect_ratio();
     // Resolve writing-mode-relative self-start/self-end keywords against the item's own
-    // direction. The horizontal axis is the inline axis (Taffy only supports horizontal-tb);
-    // the vertical (block) axis resolves them to plain start/end.
+    // writing mode and direction along both physical axes.
+    let item_wm = style.writing_mode();
     let item_direction = style.direction();
-    let justify_self = style.justify_self().map(|align| align.resolve_self_relative(item_direction, direction, true));
-    let align_self = style.align_self().map(|align| align.resolve_self_relative(item_direction, direction, false));
+    let flip_x = item_wm.physical_x_direction(item_direction) != axis_dirs.horizontal;
+    let flip_y = item_wm.physical_y_direction(item_direction) != axis_dirs.vertical;
+    let justify_self = style.justify_self().map(|align| resolve_self_axis_alignment(align, flip_x));
+    let align_self = style.align_self().map(|align| resolve_self_axis_alignment(align, flip_y));
     let container_alignment_styles = InBothAbsAxis {
         horizontal: container_alignment_styles
             .horizontal
-            .map(|align| align.resolve_self_relative(item_direction, direction, true)),
+            .map(|align| resolve_self_axis_alignment(align, flip_x)),
         vertical: container_alignment_styles
             .vertical
-            .map(|align| align.resolve_self_relative(item_direction, direction, false)),
+            .map(|align| resolve_self_axis_alignment(align, flip_y)),
     };
 
     let position = style.position();
@@ -119,10 +164,13 @@ pub(super) fn align_and_position_item(
         .inset()
         .vertical_components()
         .map(|size| size.resolve_to_option(grid_area_size.height, |val, basis| tree.calc(val, basis)));
+    // CSS Box Model 3 / Grid 1: percentage margins, padding, and borders resolve against the
+    // containing block's inline size (`width` in horizontal writing modes, `height` in vertical).
+    let inline_basis = if container_is_vertical { grid_area_size.height } else { grid_area_size.width };
     let padding =
-        style.padding().map(|p| p.resolve_or_zero(Some(grid_area_size.width), |val, basis| tree.calc(val, basis)));
+        style.padding().map(|p| p.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis)));
     let border =
-        style.border().map(|p| p.resolve_or_zero(Some(grid_area_size.width), |val, basis| tree.calc(val, basis)));
+        style.border().map(|p| p.resolve_or_zero(Some(inline_basis), |val, basis| tree.calc(val, basis)));
     let padding_border_size = (padding + border).sum_axes();
 
     let box_sizing_adjustment =
@@ -167,14 +215,13 @@ pub(super) fn align_and_position_item(
         }),
     };
 
-    // Note: This is not a bug. It is part of the CSS spec that both horizontal and vertical margins
-    // resolve against the WIDTH of the grid area.
+    // Both horizontal and vertical margins resolve against the inline size of the grid area.
     let margin =
-        style.margin().map(|margin| margin.resolve_to_option(grid_area_size.width, |val, basis| tree.calc(val, basis)));
+        style.margin().map(|margin| margin.resolve_to_option(inline_basis, |val, basis| tree.calc(val, basis)));
 
     let grid_area_minus_item_margins_size = Size {
         width: grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right),
-        height: grid_area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom) - baseline_shim,
+        height: grid_area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom),
     };
 
     // If node is absolutely positioned and width is not set explicitly, then deduce it
@@ -269,8 +316,8 @@ pub(super) fn align_and_position_item(
         position,
         inset_horizontal,
         margin.horizontal_components(),
-        0.0,
-        direction,
+        baseline_shims.x,
+        axis_dirs.horizontal,
     );
     let (y, y_margin) = align_item_within_area(
         Line { start: grid_area.top, end: grid_area.bottom },
@@ -279,8 +326,8 @@ pub(super) fn align_and_position_item(
         position,
         inset_vertical,
         margin.vertical_components(),
-        baseline_shim,
-        Direction::Ltr,
+        baseline_shims.y,
+        axis_dirs.vertical,
     );
 
     let scrollbar_size = Size {
@@ -308,11 +355,18 @@ pub(super) fn align_and_position_item(
     #[cfg(feature = "content_size")]
     let contribution = {
         // Contributions to the container's content size are measured from the container's
-        // padding-box origin (mirrored for RTL), matching the scrollable overflow region.
-        let contribution_location = if direction.is_rtl() {
-            Point { x: container_border_box_width - (x + width) - container_border.right, y: y - container_border.top }
-        } else {
-            Point { x: x - container_border.left, y: y - container_border.top }
+        // padding-box origin (mirrored along reversed axes), matching the scrollable overflow region.
+        let contribution_location = Point {
+            x: if axis_dirs.horizontal.is_rtl() {
+                container_border_box.width - (x + width) - container_border.right
+            } else {
+                x - container_border.left
+            },
+            y: if axis_dirs.vertical.is_rtl() {
+                container_border_box.height - (y + height) - container_border.bottom
+            } else {
+                y - container_border.top
+            },
         };
         compute_content_size_contribution(
             contribution_location,
@@ -324,7 +378,15 @@ pub(super) fn align_and_position_item(
     #[cfg(not(feature = "content_size"))]
     let contribution = Size::ZERO;
 
-    (contribution, y, height)
+    PositionedItem {
+        content_size_contribution: contribution,
+        y_position: y,
+        width,
+        height,
+        first_baselines: layout_output.first_baselines,
+        last_baselines: layout_output.last_baselines,
+        margin: resolved_margin,
+    }
 }
 
 /// Align and size a grid item along a single axis
@@ -340,32 +402,35 @@ pub(super) fn align_item_within_area(
     direction: Direction,
 ) -> (f32, Line<f32>) {
     // Calculate grid area dimension in the axis
-    let non_auto_margin = Line { start: margin.start.unwrap_or(0.0) + baseline_shim, end: margin.end.unwrap_or(0.0) };
+    let non_auto_margin = Line { start: margin.start.unwrap_or(0.0), end: margin.end.unwrap_or(0.0) };
     let grid_area_size = f32_max(grid_area.end - grid_area.start, 0.0);
     let free_space = f32_max(grid_area_size - resolved_size - non_auto_margin.sum(), 0.0);
 
     // Expand auto margins to fill available space
     let auto_margin_count = margin.start.is_none() as u8 + margin.end.is_none() as u8;
     let auto_margin_size = if auto_margin_count > 0 { free_space / auto_margin_count as f32 } else { 0.0 };
-    let resolved_margin = Line {
-        start: margin.start.unwrap_or(auto_margin_size) + baseline_shim,
-        end: margin.end.unwrap_or(auto_margin_size),
-    };
+    // Never fold `baseline_shim` into `resolved_margin`: CSSOM resolved margins must reflect real margins.
+    let resolved_margin =
+        Line { start: margin.start.unwrap_or(auto_margin_size), end: margin.end.unwrap_or(auto_margin_size) };
+    let effective_shim = if position == Position::Absolute || auto_margin_count > 0 { 0.0 } else { baseline_shim };
 
     let overflows = resolved_size + non_auto_margin.sum() > grid_area_size;
     let alignment_keyword = resolve_self_alignment_safety(alignment_style, overflows);
 
     // Compute offset in the axis
     let alignment_based_offset = match alignment_keyword {
-        // TODO: Add support for baseline alignment. For now we treat it as "start".
-        AlignItemsKeyword::Start
-        | AlignItemsKeyword::FlexStart
-        | AlignItemsKeyword::Baseline
-        | AlignItemsKeyword::Stretch => {
+        AlignItemsKeyword::Start | AlignItemsKeyword::FlexStart | AlignItemsKeyword::Stretch => {
             if direction.is_rtl() {
                 grid_area_size - resolved_size - resolved_margin.end
             } else {
                 resolved_margin.start
+            }
+        }
+        AlignItemsKeyword::Baseline => {
+            if direction.is_rtl() {
+                grid_area_size - resolved_size - resolved_margin.end - effective_shim
+            } else {
+                resolved_margin.start + effective_shim
             }
         }
         AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => {
@@ -373,6 +438,13 @@ pub(super) fn align_item_within_area(
                 resolved_margin.start
             } else {
                 grid_area_size - resolved_size - resolved_margin.end
+            }
+        }
+        AlignItemsKeyword::LastBaseline => {
+            if direction.is_rtl() {
+                resolved_margin.start + effective_shim
+            } else {
+                grid_area_size - resolved_size - resolved_margin.end - effective_shim
             }
         }
         AlignItemsKeyword::Center => {

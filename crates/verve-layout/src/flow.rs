@@ -17,26 +17,26 @@ use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Parts, Plan, has_content};
 use crate::marker::{self, Look};
-use crate::props::{BoxProps, Display, Position, effective_display, is_float_keyword};
+use crate::props::{BoxProps, Display, GridContext, Position, effective_display, is_float_keyword};
 use crate::tree::{BoxNode, Builder};
 
-/// Whether the owning container blockifies direct children and whether it is a grid container.
+/// Whether the owning container blockifies direct children and its grid container orientation.
 #[derive(Clone, Copy)]
 struct ContainerMode {
     flex: bool,
-    in_grid: bool,
+    grid: GridContext,
 }
 
 impl ContainerMode {
     const PLAIN: Self = Self {
         flex: false,
-        in_grid: false,
+        grid: GridContext::None,
     };
 
-    fn of(display: Display) -> Self {
+    fn of(display: Display, vertical: bool) -> Self {
         Self {
             flex: display.is_flex_or_grid(),
-            in_grid: matches!(display, Display::Grid | Display::InlineGrid),
+            grid: GridContext::from_box(display, vertical),
         }
     }
 }
@@ -65,7 +65,7 @@ impl Builder<'_> {
         out: &mut Vec<usize>,
     ) {
         let display = self.boxes[owner].props.display;
-        let mode = ContainerMode::of(display);
+        let mode = ContainerMode::of(display, self.boxes[owner].props.is_vertical_writing_mode());
         let mut steps = Vec::new();
         // A drawing and a canvas have no boxes inside: what they show is a picture.
         let item = display == Display::ListItem;
@@ -286,8 +286,8 @@ impl Builder<'_> {
         } else if display.is_transparent() {
             self.flatten(child, mode, areas, steps);
         } else if display.has_box() {
-            let (in_grid, cb_areas) = self.grid_context_for(child, mode.in_grid, areas);
-            let props = self.read_box_props(child, cb_areas.as_ref(), mode.flex, in_grid);
+            let (grid, cb_areas) = self.grid_context_for(child, mode.grid, areas);
+            let props = self.read_box_props(child, cb_areas.as_ref(), mode.flex, grid);
             self.unsupported += props.unsupported;
             let out_of_flow = props.position.is_out_of_flow() || props.float;
             let atomic = matches!(

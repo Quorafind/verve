@@ -47,6 +47,8 @@ pub mod keymap;
 mod link;
 mod masked;
 #[cfg(feature = "gpui")]
+mod ot_halt;
+#[cfg(feature = "gpui")]
 mod picker;
 #[cfg(feature = "gpui")]
 mod pictures;

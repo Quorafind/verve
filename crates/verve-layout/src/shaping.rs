@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use verve_dom::fxhash::FxHashMap;
 
-use crate::measure::{FaceDescriptors, FontKey, FontMetrics, FontRequest, ShapedRun, TextMeasurer};
+use crate::measure::{
+    FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphHalt, ShapedRun, TextMeasurer,
+};
 
 /// What the cache weighs at most, in bytes (as [`weight`] counts them).
 const BUDGET: usize = 2 << 20;
@@ -185,6 +187,18 @@ impl TextMeasurer for CachedMeasurer {
             cache.sweep();
         }
         run
+    }
+
+    fn glyph_halt(
+        &self,
+        font: FontKey,
+        glyph_font: FontKey,
+        glyph_id: u32,
+        size: f32,
+        vertical: bool,
+    ) -> Option<GlyphHalt> {
+        self.inner
+            .glyph_halt(font, glyph_font, glyph_id, size, vertical)
     }
 
     fn add_face(&self, family: &str, face: &FaceDescriptors, bytes: Arc<[u8]>) -> bool {

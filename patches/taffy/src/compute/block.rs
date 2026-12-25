@@ -606,6 +606,7 @@ fn compute_inner(
         first_child_top_margin_set,
         last_child_bottom_margin_set,
         mut first_baseline,
+        mut last_baseline,
     ) = perform_final_layout_on_in_flow_children(
         tree,
         run_mode,
@@ -650,6 +651,7 @@ fn compute_inner(
             let keyword = apply_alignment_fallback(free_space, 1, align_content);
             let group_offset = compute_alignment_offset(free_space, 1, 0.0, keyword, false, true);
             first_baseline = first_baseline.map(|baseline| baseline + group_offset);
+            last_baseline = last_baseline.map(|baseline| baseline + group_offset);
             for item in items.iter_mut() {
                 if let Some(layout) = item.final_layout.as_mut() {
                     layout.location.y += group_offset;
@@ -702,6 +704,7 @@ fn compute_inner(
         #[cfg(feature = "content_size")]
         content_size: Size::ZERO,
         first_baselines: Point { x: None, y: first_baseline },
+        last_baselines: Point { x: None, y: last_baseline },
         top_margin: if own_margins_collapse_with_children.start {
             first_child_top_margin_set
         } else {
@@ -924,7 +927,7 @@ fn perform_final_layout_on_in_flow_children(
     direction: Direction,
     own_margins_collapse_with_children: Line<bool>,
     block_ctx: &mut BlockContext<'_>,
-) -> (Size<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>) {
+) -> (Size<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>, Option<f32>) {
     // Resolve container_inner_width for sizing child nodes using initial content_box_inset
     let container_inner_width = container_outer_width - resolved_content_box_inset.horizontal_axis_sum();
     let container_percentage_resolution_height =
@@ -963,6 +966,7 @@ fn perform_final_layout_on_in_flow_children(
     let mut active_collapsible_margin_set = CollapsibleMarginSet::ZERO;
     let mut is_collapsing_with_first_margin_set = true;
     let mut first_baseline: Option<f32> = None;
+    let mut last_baseline: Option<f32> = None;
     // Whether the active margin set contains the margins of a self-collapsing element with
     // clearance. Such margins collapse with the margins of following siblings but the resulting
     // margin does not collapse with the bottom margin of the parent block.
@@ -1438,9 +1442,13 @@ fn perform_final_layout_on_in_flow_children(
             }
 
             // A block container's first baseline is the first baseline of its first in-flow child
+            // that has one, and its last baseline is the last baseline of its last in-flow child
             // that has one.
             if first_baseline.is_none() {
                 first_baseline = item_layout.first_baselines.y.map(|baseline| location.y + baseline);
+            }
+            if let Some(baseline) = item_layout.last_baselines.y.or(item_layout.first_baselines.y) {
+                last_baseline = Some(location.y + baseline);
             }
 
             // Defer `set_unrounded_layout` to the post-loop pass in `compute_inner` so that
@@ -1543,7 +1551,14 @@ fn perform_final_layout_on_in_flow_children(
 
     committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
     let content_height = f32_max(0.0, committed_y_offset);
-    (inflow_content_size, content_height, first_child_top_margin_set, last_child_bottom_margin_set, first_baseline)
+    (
+        inflow_content_size,
+        content_height,
+        first_child_top_margin_set,
+        last_child_bottom_margin_set,
+        first_baseline,
+        last_baseline,
+    )
 }
 
 /// Perform absolute layout on all absolutely positioned children.

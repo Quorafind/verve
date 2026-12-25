@@ -15,7 +15,6 @@ use verve_dom::{NodeId, Snapshot};
 
 use crate::incremental::{Shown, restyle_candidate};
 use crate::measure::TextMeasurer;
-use crate::props::Display;
 use crate::tree::{BoxTree, read_props, root_font_size};
 
 /// Incremental updates required by image map / image-source changes between two snapshots.
@@ -171,14 +170,15 @@ fn classify_replaced_box(
         .map(|parent| &tree.boxes[parent].props);
     let areas = container.and_then(|props| props.grid_areas());
     let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-    let in_grid =
-        container.is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
+    let grid = container.map_or(crate::props::GridContext::None, |props| {
+        crate::props::GridContext::from_box(props.display, props.is_vertical_writing_mode())
+    });
     let next_props = read_props(
         snapshot,
         measurer,
         root,
         box_node.node,
-        (areas, flex, in_grid),
+        (areas, flex, grid),
         None,
     );
     let allow_fixed_flip = box_node.props.contains_fixed == next_props.contains_fixed

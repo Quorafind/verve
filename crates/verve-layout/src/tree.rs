@@ -546,7 +546,7 @@ impl<'a> Builder<'a> {
         node: NodeId,
         areas: Option<&Areas>,
         blockify: bool,
-        in_grid: bool,
+        grid: crate::props::GridContext,
     ) -> Rc<BoxProps> {
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
         if let Some(arc) = self.snapshot.node_style_arc(node)
@@ -554,7 +554,7 @@ impl<'a> Builder<'a> {
             && is_cacheable_box(tag, arc, areas)
         {
             let initial = Display::parse(initial_value("display", tag).unwrap_or("inline"));
-            if let Some(cached) = self.cache.get_props(arc, initial, blockify, in_grid) {
+            if let Some(cached) = self.cache.get_props(arc, initial, blockify, grid) {
                 return cached;
             }
             let props = Rc::new(read_props(
@@ -562,11 +562,11 @@ impl<'a> Builder<'a> {
                 &*self.measurer,
                 self.root_font_size,
                 node,
-                (areas, blockify, in_grid),
+                (areas, blockify, grid),
                 Some(&self.cache.remembered_sizes),
             ));
             self.cache
-                .insert_props(arc, initial, blockify, in_grid, &props);
+                .insert_props(arc, initial, blockify, grid, &props);
             return props;
         }
         Rc::new(read_props(
@@ -574,7 +574,7 @@ impl<'a> Builder<'a> {
             &*self.measurer,
             self.root_font_size,
             node,
-            (areas, blockify, in_grid),
+            (areas, blockify, grid),
             Some(&self.cache.remembered_sizes),
         ))
     }
@@ -589,7 +589,7 @@ pub(crate) fn read_props(
     measurer: &dyn TextMeasurer,
     root_font_size: f32,
     node: NodeId,
-    (areas, flex, in_grid): (Option<&Areas>, bool, bool),
+    (areas, flex, grid): (Option<&Areas>, bool, crate::props::GridContext),
     remembered: Option<&FxHashMap<NodeId, [f32; 2]>>,
 ) -> BoxProps {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::PROPS);
@@ -598,7 +598,7 @@ pub(crate) fn read_props(
         root_font_size,
         parent_areas: areas,
         blockify: flex,
-        in_grid,
+        grid,
         remembered,
     };
     let mut props = read(&context, node);
@@ -644,25 +644,28 @@ impl Builder<'_> {
         if !display.has_box() {
             return;
         }
-        let default_in_grid = matches!(container, Some(Display::Grid | Display::InlineGrid));
-        let (in_grid, cb_areas) = self.grid_context_for(node, default_in_grid, areas);
-        let props = self.read_box_props(node, cb_areas.as_ref().or(areas), flex, in_grid);
+        let default_grid = parent.map_or(crate::props::GridContext::None, |p| {
+            let pp = &self.boxes[p].props;
+            crate::props::GridContext::from_box(pp.display, pp.is_vertical_writing_mode())
+        });
+        let (grid, cb_areas) = self.grid_context_for(node, default_grid, areas);
+        let props = self.read_box_props(node, cb_areas.as_ref().or(areas), flex, grid);
         self.unsupported += props.unsupported;
         self.make_box(node, props, parent, out);
     }
 
-    /// Resolves `(in_grid, containing_block_areas)` for `node`. For out-of-flow positioned boxes
+    /// Resolves `(grid_context, containing_block_areas)` for `node`. For out-of-flow positioned boxes
     /// (`position: absolute` / `fixed`), CSS Grid 1 §9 uses the element's containing block rather
     /// than its flat parent to determine whether grid placement properties apply.
     pub(crate) fn grid_context_for(
         &self,
         node: NodeId,
-        flat_in_grid: bool,
+        flat_grid: crate::props::GridContext,
         flat_areas: Option<&Areas>,
-    ) -> (bool, Option<Areas>) {
+    ) -> (crate::props::GridContext, Option<Areas>) {
         let pos = Position::parse(self.snapshot.style(node, "position").unwrap_or("static"));
         if !pos.is_out_of_flow() || self.snapshot.dom.is_in_top_layer(node) {
-            return (flat_in_grid, flat_areas.cloned());
+            return (flat_grid, flat_areas.cloned());
         }
         let cb = match pos {
             Position::Absolute => self
@@ -680,13 +683,17 @@ impl Builder<'_> {
             _ => None,
         };
         let Some(cb_idx) = cb else {
-            return (false, None);
+            return (crate::props::GridContext::None, None);
         };
         let cb_props = &self.boxes[cb_idx].props;
-        if matches!(cb_props.display, Display::Grid | Display::InlineGrid) {
-            (true, cb_props.grid_areas().cloned())
+        let ctx = crate::props::GridContext::from_box(
+            cb_props.display,
+            cb_props.is_vertical_writing_mode(),
+        );
+        if ctx.is_grid() {
+            (ctx, cb_props.grid_areas().cloned())
         } else {
-            (false, None)
+            (crate::props::GridContext::None, None)
         }
     }
 
@@ -1234,6 +1241,7 @@ impl Builder<'_> {
                     };
                     ifc.box_index = index as u32;
                     ifc.vertical = self.boxes[index].props.is_vertical_writing_mode();
+                    ifc.vertical_rl = self.boxes[index].props.is_vertical_rl();
                     ifc.set_intrinsic(self.boxes[index].props.intrinsic);
                     taffy.new_leaf_with_context(style, ifc)
                 }

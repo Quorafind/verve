@@ -170,17 +170,17 @@ fn grid_track_distribution_terminates_on_f32_ulp_rounding() {
             width: AvailableSpace::Definite(468.11584),
             height: AvailableSpace::MaxContent,
         },
-        |known, available, _, ctx, _, _| {
+        |known, available, _, ctx, _, _, _| {
             let (min_w, max_w) = ctx.copied().unwrap_or((0., 0.));
             let width = known.width.unwrap_or(match available.width {
                 AvailableSpace::MinContent => min_w,
                 AvailableSpace::MaxContent => max_w,
                 AvailableSpace::Definite(w) => w.min(max_w).max(min_w),
             });
-            Size {
+            taffy::LeafOutput::from_size(Size {
                 width,
                 height: known.height.unwrap_or(18.0),
-            }
+            })
         },
     )
     .expect("grid layout must terminate");

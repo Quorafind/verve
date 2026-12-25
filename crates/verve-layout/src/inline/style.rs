@@ -64,6 +64,32 @@ pub(crate) enum TextWrapStyle {
     Pretty,
 }
 
+/// `text-spacing-trim` (CSS Text 4 §8.2).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TextSpacingTrim {
+    #[default]
+    Normal,
+    SpaceAll,
+    SpaceFirst,
+    TrimStart,
+    TrimBoth,
+    TrimAll,
+}
+
+impl TextSpacingTrim {
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "space-all" => Self::SpaceAll,
+            "space-first" => Self::SpaceFirst,
+            "trim-start" => Self::TrimStart,
+            "trim-both" => Self::TrimBoth,
+            "trim-all" => Self::TrimAll,
+            _ => Self::Normal,
+        }
+    }
+}
+
 /// `vertical-align`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum VerticalAlign {
@@ -147,6 +173,7 @@ pub(crate) struct TextStyle {
     pub align: TextAlign,
     pub align_last: TextAlignLast,
     pub text_wrap_style: TextWrapStyle,
+    pub text_spacing_trim: TextSpacingTrim,
     /// `text-indent`: pixels or a share of the containing block.
     pub indent: Dim,
     /// `text-indent: ... hanging`.
@@ -504,6 +531,7 @@ fn from_reader(
         align: text_align(reader.text_or("text-align", "start")),
         align_last: text_align_last(reader.text_or("text-align-last", "auto")),
         text_wrap_style,
+        text_spacing_trim: TextSpacingTrim::parse(reader.text_or("text-spacing-trim", "normal")),
         indent,
         indent_hanging,
         indent_each_line,

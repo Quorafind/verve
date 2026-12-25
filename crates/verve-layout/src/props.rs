@@ -481,6 +481,41 @@ pub(crate) const WRITING_CIS_AUTO_W: u8 = 1 << 2;
 pub(crate) const WRITING_CIS_AUTO_H: u8 = 1 << 3;
 pub(crate) const WRITING_CIS_SKIP_W: u8 = 1 << 4;
 pub(crate) const WRITING_CIS_SKIP_H: u8 = 1 << 5;
+pub(crate) const WRITING_VERTICAL_RL: u8 = 1 << 6;
+
+/// Grid parent context for a box (separates horizontal vs vertical grid containers in caches).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum GridContext {
+    #[default]
+    None,
+    Horizontal,
+    Vertical,
+}
+
+impl GridContext {
+    #[inline]
+    pub(crate) const fn from_box(display: Display, vertical: bool) -> Self {
+        if matches!(display, Display::Grid | Display::InlineGrid) {
+            if vertical {
+                Self::Vertical
+            } else {
+                Self::Horizontal
+            }
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_grid(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub(crate) const fn is_vertical(self) -> bool {
+        matches!(self, Self::Vertical)
+    }
+}
 
 /// Intrinsic width keyword from CSS Sizing Level 3/4 (`min-content`, `max-content`,
 /// `fit-content`, `stretch`).
@@ -609,6 +644,11 @@ impl BoxProps {
     #[inline]
     pub(crate) fn is_vertical_writing_mode(&self) -> bool {
         self.writing_flags & WRITING_VERTICAL != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_vertical_rl(&self) -> bool {
+        self.writing_flags & WRITING_VERTICAL_RL != 0
     }
 
     #[inline]
@@ -880,8 +920,8 @@ pub(crate) struct ReadContext<'a> {
     pub parent_areas: Option<&'a grid::Areas>,
     /// The node is an item of a flex or grid container: its display is blockified.
     pub blockify: bool,
-    /// The node is a direct item of a grid container (reads `grid-row` / `grid-column`).
-    pub in_grid: bool,
+    /// The node's containing grid context (reads `grid-row` / `grid-column` and transposes in vertical grids).
+    pub grid: GridContext,
     /// Last remembered logical `[inline, block]` sizes for `contain-intrinsic-size: auto <len>`.
     pub remembered: Option<&'a verve_dom::fxhash::FxHashMap<NodeId, [f32; 2]>>,
 }

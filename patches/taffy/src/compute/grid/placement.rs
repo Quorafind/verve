@@ -11,8 +11,8 @@ use crate::{CoreStyle, Direction, GridItemStyle};
 
 #[inline]
 /// Returns whether placement/search should run in reverse for this axis.
-fn axis_is_reversed(direction: Direction, axis: AbsoluteAxis) -> bool {
-    direction.is_rtl() && axis == AbsoluteAxis::Horizontal
+fn axis_is_reversed(axis_dirs: InBothAbsAxis<Direction>, axis: AbsoluteAxis) -> bool {
+    axis_dirs.get(axis).is_rtl()
 }
 
 #[inline]
@@ -53,27 +53,27 @@ fn resolve_indefinite_grid_span(position: OriginZeroLine, span: u16, axis_is_rev
 }
 
 #[inline]
-/// Mirrors a horizontal span around the explicit grid width.
-fn mirror_horizontal_span(span: Line<OriginZeroLine>, explicit_col_count: u16) -> Line<OriginZeroLine> {
-    let explicit_col_end_line = explicit_col_count as i16;
+/// Mirrors a span around the explicit grid track count along an axis.
+fn mirror_span(span: Line<OriginZeroLine>, explicit_count: u16) -> Line<OriginZeroLine> {
+    let explicit_end_line = explicit_count as i16;
     Line {
-        start: OriginZeroLine(explicit_col_end_line - span.end.0),
-        end: OriginZeroLine(explicit_col_end_line - span.start.0),
+        start: OriginZeroLine(explicit_end_line - span.end.0),
+        end: OriginZeroLine(explicit_end_line - span.start.0),
     }
 }
 
 #[inline]
-/// Mirrors horizontal spans for RTL while leaving all other spans unchanged.
+/// Mirrors spans along any reversed axis while leaving forward axes unchanged.
 fn maybe_mirror_span(
     span: Line<OriginZeroLine>,
     axis: AbsoluteAxis,
-    direction: Direction,
-    explicit_col_count: u16,
+    axis_dirs: InBothAbsAxis<Direction>,
+    explicit_counts: InBothAbsAxis<u16>,
 ) -> Line<OriginZeroLine> {
-    if axis == AbsoluteAxis::Horizontal && direction.is_rtl() {
+    if axis_is_reversed(axis_dirs, axis) {
         // Clamp into the limited grid before mirroring so that placements outside of the limited
         // grid mirror to the same tracks as their clamped equivalents
-        mirror_horizontal_span(clamp_span_to_limited_grid(span, MIN_OZ_LINE, MAX_OZ_LINE), explicit_col_count)
+        mirror_span(clamp_span_to_limited_grid(span, MIN_OZ_LINE, MAX_OZ_LINE), explicit_counts.get(axis))
     } else {
         span
     }
@@ -88,7 +88,7 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
     cell_occupancy_matrix: &mut CellOccupancyMatrix,
     items: &mut Vec<GridItem>,
     children_iter: impl Fn() -> ChildIter,
-    direction: Direction,
+    axis_dirs: InBothAbsAxis<Direction>,
     grid_auto_flow: GridAutoFlow,
     align_items: AlignItems,
     justify_items: AlignItems,
@@ -100,9 +100,10 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
     let primary_axis = grid_auto_flow.primary_axis();
     let secondary_axis = primary_axis.other_axis();
     let explicit_col_count = cell_occupancy_matrix.track_counts(AbsoluteAxis::Horizontal).explicit;
+    let explicit_row_count = cell_occupancy_matrix.track_counts(AbsoluteAxis::Vertical).explicit;
+    let explicit_counts = InBothAbsAxis { horizontal: explicit_col_count, vertical: explicit_row_count };
 
     let map_child_style_to_origin_zero_placement = {
-        let explicit_row_count = cell_occupancy_matrix.track_counts(AbsoluteAxis::Vertical).explicit;
         move |(index, node, style): (usize, NodeId, S)| -> (_, _, _, S) {
             let origin_zero_placement = InBothAbsAxis {
                 horizontal: named_line_resolver
@@ -127,7 +128,7 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
             println!("Definite Item {idx}\n==============");
 
             let (row_span, col_span) =
-                place_definite_grid_item(child_placement, primary_axis, direction, explicit_col_count);
+                place_definite_grid_item(child_placement, primary_axis, axis_dirs, explicit_counts);
             record_grid_placement(
                 cell_occupancy_matrix,
                 items,
@@ -137,8 +138,8 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
                 align_items,
                 justify_items,
                 primary_axis,
-                direction,
-                explicit_col_count,
+                axis_dirs,
+                explicit_counts,
                 row_span,
                 col_span,
                 CellOccupancyState::DefinitelyPlaced,
@@ -161,8 +162,8 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
                 &*cell_occupancy_matrix,
                 child_placement,
                 grid_auto_flow,
-                direction,
-                explicit_col_count,
+                axis_dirs,
+                explicit_counts,
             );
 
             record_grid_placement(
@@ -174,8 +175,8 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
                 align_items,
                 justify_items,
                 primary_axis,
-                direction,
-                explicit_col_count,
+                axis_dirs,
+                explicit_counts,
                 primary_span,
                 secondary_span,
                 CellOccupancyState::AutoPlaced,
@@ -207,13 +208,14 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
     let primary_axis_grid_end_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_end_line();
     let secondary_axis_grid_start_line = cell_occupancy_matrix.track_counts(secondary_axis).implicit_start_line();
     let secondary_axis_grid_end_line = cell_occupancy_matrix.track_counts(secondary_axis).implicit_end_line();
-    let primary_axis_is_reversed = axis_is_reversed(direction, primary_axis);
+    let primary_axis_is_reversed = axis_is_reversed(axis_dirs, primary_axis);
+    let secondary_axis_is_reversed = axis_is_reversed(axis_dirs, secondary_axis);
     let grid_start_position = (
         search_start_line(primary_axis_grid_start_line, primary_axis_grid_end_line, primary_axis_is_reversed),
         search_start_line(
             secondary_axis_grid_start_line,
             secondary_axis_grid_end_line,
-            axis_is_reversed(direction, secondary_axis),
+            secondary_axis_is_reversed,
         ),
     );
     let mut grid_position = grid_start_position;
@@ -232,8 +234,8 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
                 child_placement,
                 grid_auto_flow,
                 grid_position,
-                direction,
-                explicit_col_count,
+                axis_dirs,
+                explicit_counts,
             );
 
             // Record item
@@ -246,19 +248,24 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
                 align_items,
                 justify_items,
                 primary_axis,
-                direction,
-                explicit_col_count,
+                axis_dirs,
+                explicit_counts,
                 primary_span,
                 secondary_span,
                 CellOccupancyState::AutoPlaced,
             );
 
             // If using the "dense" placement algorithm then reset the grid position back to grid_start_position ready for the next item
-            // Otherwise set it to the position of the current item so that the next item it placed after it.
+            // Otherwise set it to the position of the current item so that the next item is placed after it.
+            let current_secondary_pos = if secondary_axis_is_reversed {
+                OriginZeroLine(secondary_span.end.0.saturating_sub(1))
+            } else {
+                secondary_span.start
+            };
             grid_position = match (grid_auto_flow.is_dense(), primary_axis_is_reversed) {
                 (true, _) => grid_start_position,
-                (false, false) => (primary_span.end, secondary_span.start),
-                (false, true) => (primary_span.start, secondary_span.start),
+                (false, false) => (primary_span.end, current_secondary_pos),
+                (false, true) => (primary_span.start, current_secondary_pos),
             };
         });
 }
@@ -268,21 +275,21 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
 fn place_definite_grid_item(
     placement: InBothAbsAxis<Line<OriginZeroGridPlacement>>,
     primary_axis: AbsoluteAxis,
-    direction: Direction,
-    explicit_col_count: u16,
+    axis_dirs: InBothAbsAxis<Direction>,
+    explicit_counts: InBothAbsAxis<u16>,
 ) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
     // Resolve spans to tracks
     let primary_span = maybe_mirror_span(
         placement.get(primary_axis).resolve_definite_grid_lines(),
         primary_axis,
-        direction,
-        explicit_col_count,
+        axis_dirs,
+        explicit_counts,
     );
     let secondary_span = maybe_mirror_span(
         placement.get(primary_axis.other_axis()).resolve_definite_grid_lines(),
         primary_axis.other_axis(),
-        direction,
-        explicit_col_count,
+        axis_dirs,
+        explicit_counts,
     );
 
     (primary_span, secondary_span)
@@ -294,20 +301,20 @@ fn place_definite_secondary_axis_item(
     cell_occupancy_matrix: &CellOccupancyMatrix,
     placement: InBothAbsAxis<Line<OriginZeroGridPlacement>>,
     auto_flow: GridAutoFlow,
-    direction: Direction,
-    explicit_col_count: u16,
+    axis_dirs: InBothAbsAxis<Direction>,
+    explicit_counts: InBothAbsAxis<u16>,
 ) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
     let primary_axis = auto_flow.primary_axis();
     let secondary_axis = primary_axis.other_axis();
-    let primary_axis_is_reversed = axis_is_reversed(direction, primary_axis);
+    let primary_axis_is_reversed = axis_is_reversed(axis_dirs, primary_axis);
     let primary_axis_grid_start_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_start_line();
     let primary_axis_grid_end_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_end_line();
 
     let secondary_axis_placement = maybe_mirror_span(
         placement.get(secondary_axis).resolve_definite_grid_lines(),
         secondary_axis,
-        direction,
-        explicit_col_count,
+        axis_dirs,
+        explicit_counts,
     );
     let starting_position = match auto_flow.is_dense() {
         true => search_start_line(primary_axis_grid_start_line, primary_axis_grid_end_line, primary_axis_is_reversed),
@@ -360,13 +367,13 @@ fn place_indefinitely_positioned_item(
     placement: InBothAbsAxis<Line<OriginZeroGridPlacement>>,
     auto_flow: GridAutoFlow,
     grid_position: (OriginZeroLine, OriginZeroLine),
-    direction: Direction,
-    explicit_col_count: u16,
+    axis_dirs: InBothAbsAxis<Direction>,
+    explicit_counts: InBothAbsAxis<u16>,
 ) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
     let primary_axis = auto_flow.primary_axis();
     let secondary_axis = primary_axis.other_axis();
-    let primary_axis_is_reversed = axis_is_reversed(direction, primary_axis);
-    let secondary_axis_is_reversed = axis_is_reversed(direction, secondary_axis);
+    let primary_axis_is_reversed = axis_is_reversed(axis_dirs, primary_axis);
+    let secondary_axis_is_reversed = axis_is_reversed(axis_dirs, secondary_axis);
 
     let primary_placement_style = placement.get(primary_axis);
     let secondary_placement_style = placement.get(secondary_axis);
@@ -388,8 +395,8 @@ fn place_indefinitely_positioned_item(
         let primary_span = maybe_mirror_span(
             primary_placement_style.resolve_definite_grid_lines(),
             primary_axis,
-            direction,
-            explicit_col_count,
+            axis_dirs,
+            explicit_counts,
         );
 
         // Compute secondary axis starting position for search
@@ -398,7 +405,7 @@ fn place_indefinitely_positioned_item(
             true => secondary_start_position,
             false => {
                 let should_advance_secondary = if primary_axis_is_reversed {
-                    primary_span.start > primary_idx
+                    primary_span.end > primary_idx
                 } else {
                     primary_span.start < primary_idx
                 };
@@ -509,11 +516,11 @@ fn clamp_span_to_limited_grid(span: Line<OriginZeroLine>, min_line: i16, max_lin
 fn clamp_span_for_axis(
     span: Line<OriginZeroLine>,
     axis: AbsoluteAxis,
-    direction: Direction,
-    explicit_col_count: u16,
+    axis_dirs: InBothAbsAxis<Direction>,
+    explicit_counts: InBothAbsAxis<u16>,
 ) -> Line<OriginZeroLine> {
-    let (min_line, max_line) = if axis == AbsoluteAxis::Horizontal && direction.is_rtl() {
-        let explicit_end = explicit_col_count as i16;
+    let (min_line, max_line) = if axis_is_reversed(axis_dirs, axis) {
+        let explicit_end = explicit_counts.get(axis) as i16;
         (explicit_end - MAX_OZ_LINE, explicit_end - MIN_OZ_LINE)
     } else {
         (MIN_OZ_LINE, MAX_OZ_LINE)
@@ -533,8 +540,8 @@ fn record_grid_placement<S: GridItemStyle>(
     parent_align_items: AlignItems,
     parent_justify_items: AlignItems,
     primary_axis: AbsoluteAxis,
-    direction: Direction,
-    explicit_col_count: u16,
+    axis_dirs: InBothAbsAxis<Direction>,
+    explicit_counts: InBothAbsAxis<u16>,
     primary_span: Line<OriginZeroLine>,
     secondary_span: Line<OriginZeroLine>,
     placement_type: CellOccupancyState,
@@ -546,8 +553,9 @@ fn record_grid_placement<S: GridItemStyle>(
 
     // Clamp placements into the limited grid to prevent arithmetic overflow when growing the
     // implicit grid (https://www.w3.org/TR/css-grid-1/#overlarge-grids)
-    let primary_span = clamp_span_for_axis(primary_span, primary_axis, direction, explicit_col_count);
-    let secondary_span = clamp_span_for_axis(secondary_span, primary_axis.other_axis(), direction, explicit_col_count);
+    let primary_span = clamp_span_for_axis(primary_span, primary_axis, axis_dirs, explicit_counts);
+    let secondary_span =
+        clamp_span_for_axis(secondary_span, primary_axis.other_axis(), axis_dirs, explicit_counts);
 
     // Mark area of grid as occupied
     cell_occupancy_matrix.mark_area_as(primary_axis, primary_span, secondary_span, placement_type);
@@ -605,8 +613,9 @@ mod tests {
             // Setup test
             let children_iter = || children.iter().map(|(index, style, _)| (*index, NodeId::from(*index), style));
             let child_styles_iter = children.iter().map(|(_, style, _)| style);
+            let dirs = InBothAbsAxis { horizontal: Direction::Ltr, vertical: Direction::Ltr };
             let estimated_sizes =
-                compute_grid_size_estimate(explicit_col_count, explicit_row_count, Direction::Ltr, child_styles_iter);
+                compute_grid_size_estimate(explicit_col_count, explicit_row_count, dirs, child_styles_iter);
             let mut items = Vec::new();
             let mut cell_occupancy_matrix =
                 CellOccupancyMatrix::with_track_counts(estimated_sizes.0, estimated_sizes.1);
@@ -619,7 +628,7 @@ mod tests {
                 &mut cell_occupancy_matrix,
                 &mut items,
                 children_iter,
-                Direction::Ltr,
+                dirs,
                 flow,
                 AlignSelf::START,
                 AlignSelf::START,

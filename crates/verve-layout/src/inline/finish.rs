@@ -12,6 +12,7 @@ use super::chunks::Piece;
 use super::ifc::{Ifc, TextItem};
 use super::lines::{Acc, Placed, item_text, trims};
 use super::space::WhiteSpace;
+use super::spacing_trim::{CharTrim, LineTrims, compute_line_trims};
 use super::style::{TextAlign, TextAlignLast, TextStyle};
 use super::vertical::{self, Solved};
 use super::{Fragment, FragmentExtras, InlineLayout, LineBox, SpanBox, Stop, TextFragment};
@@ -134,20 +135,27 @@ fn one(
         }
         acc.x = x;
     }
+    let mut line_trims = if !fl_metrics_differ && ifc.has_cjk_punct {
+        compute_line_trims(ifc, measurer, &mut acc, start)
+    } else {
+        LineTrims::default()
+    };
     let overflow = acc.x > slot_width + EPSILON && slot_width.is_finite();
     if clamped || (overflow && ifc.clips && ifc.root.ellipsis) {
         ellipsize(ifc, measurer, &mut acc, slot_width, start, clamped);
+        if line_trims.has_any() {
+            line_trims.per_placed.truncate(acc.placed.len());
+            if let (Some(last_placed), Some(last_trims)) =
+                (acc.placed.last(), line_trims.per_placed.last_mut())
+                && let Piece::Text { b, .. } = last_placed.piece
+            {
+                last_trims.retain(|t| t.byte < b);
+            }
+        }
     }
     let end = acc.x;
     let align = align_of(ifc, &acc, slot_width, last);
-    let widths = widths_of(
-        ifc,
-        measurer,
-        &acc.placed,
-        &align,
-        block_width,
-        fl_metrics_differ.then_some(fl_style).flatten(),
-    );
+    let widths = widths_of(ifc, &acc.placed, &align);
     // A justified line is as long as its slot; the boxes of its elements end there.
     let end = widths.last().map_or(end, |(x, w)| x + w);
     let basis = super::lines::basis(block_width);
@@ -181,6 +189,7 @@ fn one(
         place.fragments(
             &acc,
             &widths,
+            &line_trims,
             &align,
             &solved,
             y + solved.baseline,
@@ -450,20 +459,12 @@ fn gap_prefix_bytes(gap: Gap, slice: &str, base_byte: usize) -> Vec<(u32, u32)> 
 }
 
 /// The width of each placed piece once the gaps have grown, and where it starts.
-fn widths_of(
-    ifc: &Ifc,
-    measurer: &dyn TextMeasurer,
-    placed: &[Placed],
-    align: &Align,
-    width: f32,
-    first_line: Option<&TextStyle>,
-) -> Vec<(f32, f32)> {
+fn widths_of(ifc: &Ifc, placed: &[Placed], align: &Align) -> Vec<(f32, f32)> {
     let mut x = placed.first().map_or(0., |first| first.x);
     placed
         .iter()
         .map(|placed| {
-            let natural =
-                super::lines::piece_width_for(ifc, measurer, &placed.piece, width, first_line);
+            let natural = placed.width;
             let grown = if align.extra == 0. {
                 0.
             } else {
@@ -508,10 +509,12 @@ impl Geometry<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fragments(
         &self,
         acc: &Acc,
         places: &[(f32, f32)],
+        line_trims: &LineTrims,
         align: &Align,
         solved: &Solved,
         line_baseline: f32,
@@ -546,7 +549,14 @@ impl Geometry<'_> {
                             baseline,
                         )
                     } else {
-                        text_fragment(text, a as usize..b as usize, align, at, baseline)
+                        text_fragment(
+                            text,
+                            a as usize..b as usize,
+                            line_trims.for_placed(index),
+                            align,
+                            at,
+                            baseline,
+                        )
                     };
                     out.push(Fragment::Text(frag));
                 }
@@ -603,6 +613,7 @@ impl Geometry<'_> {
             out.push(Fragment::Text(text_fragment(
                 text,
                 a as usize..b as usize,
+                &[],
                 &none,
                 left,
                 baseline,
@@ -745,7 +756,8 @@ fn every_char_has_glyph(slice: &str, glyphs: &Glyphs) -> bool {
 }
 
 /// Builds explicit caret stops for fragments whose stops cannot be derived directly from `glyphs`
-/// (justified lines, ligatures, reordered glyphs, or zero-glyph characters).
+/// (justified lines, ligatures, reordered glyphs, punctuation trims, or zero-glyph characters).
+#[allow(clippy::too_many_arguments)]
 fn fallback_stops(
     text: &TextItem,
     a: usize,
@@ -754,15 +766,22 @@ fn fallback_stops(
     width: f32,
     extra: f32,
     prefix: Option<&[(u32, u32)]>,
+    char_trims: &[CharTrim],
 ) -> Box<[Stop]> {
     let slice = &text.processed.text[a..b];
     let mut stops = Vec::with_capacity(slice.len() + 1);
+    let mut trim_idx = 0usize;
+    let mut cum_trim = 0.0_f32;
     for (idx, (rel, _)) in slice.char_indices().enumerate() {
         let byte = a + rel;
+        while trim_idx < char_trims.len() && (char_trims[trim_idx].byte as usize) < byte {
+            cum_trim += char_trims[trim_idx].halt.advance_delta;
+            trim_idx += 1;
+        }
         let grown = prefix.map_or(0., |p| extra * p[idx].1 as f32);
         stops.push(Stop {
             byte: text.source(byte),
-            x: text.x_at_byte(byte) - base + grown,
+            x: text.x_at_byte(byte) - base + grown + cum_trim,
         });
     }
     stops.push(Stop {
@@ -840,6 +859,7 @@ fn first_line_fragment(
 fn text_fragment(
     text: &TextItem,
     range: Range<usize>,
+    char_trims: &[CharTrim],
     align: &Align,
     x: f32,
     baseline: f32,
@@ -849,14 +869,16 @@ fn text_fragment(
     let base = text.x_at_byte(a);
     let first_byte = a as u32;
     let justify = align.extra != 0.;
+    let has_trims = !char_trims.is_empty();
     let prefix = justify.then(|| gap_prefix_bytes(align.gap, slice, a));
     let total_gaps = prefix
         .as_deref()
         .and_then(|p| p.last())
         .map_or(0, |&(_, g)| g);
-    // Text without spacing or justification is placed as it was shaped: the fragment reads its
-    // part of the run's glyphs, moved to its own left edge.
-    let shared = (!text.has_shifts() && !justify)
+    let trim_total: f32 = char_trims.iter().map(|t| t.halt.advance_delta).sum();
+    // Text without spacing, justification, or punctuation trims is placed as it was shaped: the
+    // fragment reads its part of the run's glyphs, moved to its own left edge.
+    let shared = (!text.has_shifts() && !justify && !has_trims)
         .then(|| text.glyph_range(a, b))
         .flatten();
     let glyphs = match shared {
@@ -869,23 +891,57 @@ fn text_fragment(
                     let idx = p.partition_point(|&(byte, _)| byte <= glyph.byte);
                     align.extra * p[idx.saturating_sub(1)].1 as f32
                 });
+                let (trim_cum, trim_offset, glyph_id) = if has_trims {
+                    let mut cum = 0.0_f32;
+                    let mut off = 0.0_f32;
+                    let mut id = glyph.id;
+                    for t in char_trims {
+                        if t.byte < glyph.byte {
+                            cum += t.halt.advance_delta;
+                        } else if t.byte == glyph.byte {
+                            id = t.halt.glyph_id;
+                            off = t.halt.offset_delta;
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    (cum, off, id)
+                } else {
+                    (0., 0., glyph.id)
+                };
                 PlacedGlyph {
-                    x: glyph.x + text.shift_at_byte(glyph.byte) - base + grown,
+                    id: glyph_id,
+                    x: glyph.x + text.shift_at_byte(glyph.byte) - base
+                        + grown
+                        + trim_cum
+                        + trim_offset,
                     byte: glyph.byte - first_byte,
                     ..glyph
                 }
             })
             .collect(),
     };
-    let width = text.width(a, b) + align.extra * total_gaps as f32;
+    let width = (text.width(a, b) + trim_total + align.extra * total_gaps as f32).max(0.);
     let bullet = text.bullet();
     let is_marker =
         bullet.is_some() || (text.generated && text.source_len == 0 && text.run.glyphs.is_empty());
     let can_derive_stops = !justify
+        && !has_trims
         && !text.has_order()
         && ((text.ascii_direct && !text.has_shifts()) || every_char_has_glyph(slice, &glyphs));
-    let stops = (!can_derive_stops)
-        .then(|| fallback_stops(text, a, b, base, width, align.extra, prefix.as_deref()));
+    let stops = (!can_derive_stops).then(|| {
+        fallback_stops(
+            text,
+            a,
+            b,
+            base,
+            width,
+            align.extra,
+            prefix.as_deref(),
+            char_trims,
+        )
+    });
     let byte_map = can_derive_stops
         .then(|| text.processed.map.slice_runs(a as u32, b as u32))
         .flatten();

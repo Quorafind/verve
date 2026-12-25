@@ -43,6 +43,22 @@ pub(crate) fn unregister_fallback_hints(font_ids: &[FontId]) {
     let _ = font_ids;
 }
 
+/// Reads OpenType `halt`/`vhal` tables from the platform font face backing `font_id`.
+pub(crate) fn load_platform_halt_table(
+    text_system: Option<&Arc<TextSystem>>,
+    font_id: FontId,
+) -> Option<Arc<crate::ot_halt::HaltTable>> {
+    #[cfg(windows)]
+    {
+        win::load_halt_table(text_system, font_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text_system, font_id);
+        None
+    }
+}
+
 /// A single rasterized glyph as 8-bit coverage alpha, positioned relative to the baseline origin.
 pub(crate) struct GlyphBitmap {
     /// Horizontal offset from the glyph origin in device pixels.
@@ -490,5 +506,90 @@ mod win {
                 alpha,
             })
         }
+    }
+
+    /// RAII guard for a font table pointer obtained via `IDWriteFontFace::TryGetFontTable`.
+    struct DWriteTable<'a> {
+        face: &'a IDWriteFontFace,
+        data: *const u8,
+        size: usize,
+        context: *mut std::ffi::c_void,
+    }
+
+    impl<'a> DWriteTable<'a> {
+        fn get(face: &'a IDWriteFontFace, tag: &[u8; 4]) -> Option<Self> {
+            let dwrite_tag = u32::from_le_bytes(*tag);
+            let mut ptr = std::ptr::null_mut();
+            let mut size = 0u32;
+            let mut ctx = std::ptr::null_mut();
+            let mut exists = windows_core::BOOL(0);
+            // SAFETY: `TryGetFontTable` returns a read-only pointer valid until `ReleaseFontTable`
+            // is called with `ctx` on Drop.
+            let ok = unsafe {
+                face.TryGetFontTable(dwrite_tag, &mut ptr, &mut size, &mut ctx, &mut exists)
+                    .is_ok()
+            };
+            if !ok || !exists.as_bool() || ptr.is_null() || size == 0 {
+                if !ctx.is_null() {
+                    // SAFETY: `ctx` came from `TryGetFontTable` on `face`.
+                    unsafe { face.ReleaseFontTable(ctx) };
+                }
+                return None;
+            }
+            Some(Self {
+                face,
+                data: ptr.cast::<u8>(),
+                size: size as usize,
+                context: ctx,
+            })
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: `self.data` points to `self.size` read-only bytes owned by DirectWrite until Drop.
+            unsafe { std::slice::from_raw_parts(self.data, self.size) }
+        }
+    }
+
+    impl Drop for DWriteTable<'_> {
+        fn drop(&mut self) {
+            if !self.context.is_null() {
+                // SAFETY: `self.context` was returned by `TryGetFontTable` on `self.face`.
+                unsafe { self.face.ReleaseFontTable(self.context) };
+            }
+        }
+    }
+
+    pub(super) fn load_halt_table(
+        text_system: Option<&Arc<TextSystem>>,
+        font_id: FontId,
+    ) -> Option<Arc<crate::ot_halt::HaltTable>> {
+        let state = init_dwrite()?;
+        let face = if let Some(font) = text_system.and_then(|ts| ts.get_font_for_id(font_id)) {
+            match_font_face(&state.font_set, &font)?
+        } else if let Some(hint) = lookup_fallback_hint(font_id) {
+            resolve_fallback_face(&state.font_set, &hint)?
+        } else {
+            return None;
+        };
+        let head = DWriteTable::get(&face, b"head")?;
+        let gpos = DWriteTable::get(&face, b"GPOS");
+        let gsub = DWriteTable::get(&face, b"GSUB");
+        if gpos.is_none() && gsub.is_none() {
+            return None;
+        }
+        let hhea = DWriteTable::get(&face, b"hhea");
+        let hmtx = DWriteTable::get(&face, b"hmtx");
+        let vhea = DWriteTable::get(&face, b"vhea");
+        let vmtx = DWriteTable::get(&face, b"vmtx");
+        let table = crate::ot_halt::HaltTable::from_tables(crate::ot_halt::RawHaltTables {
+            head: head.as_slice(),
+            hhea: hhea.as_ref().map(DWriteTable::as_slice),
+            hmtx: hmtx.as_ref().map(DWriteTable::as_slice),
+            vhea: vhea.as_ref().map(DWriteTable::as_slice),
+            vmtx: vmtx.as_ref().map(DWriteTable::as_slice),
+            gpos: gpos.as_ref().map(DWriteTable::as_slice),
+            gsub: gsub.as_ref().map(DWriteTable::as_slice),
+        })?;
+        Some(Arc::new(table))
     }
 }

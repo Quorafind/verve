@@ -491,6 +491,18 @@ impl PartialEq for Glyphs {
     }
 }
 
+/// OpenType `halt`/`vhal` half-width adjustment for a single fullwidth punctuation glyph.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct GlyphHalt {
+    /// Replacement glyph ID (`GSUB` `halt`/`vhal`), or original glyph ID (`GPOS` `halt`/`vhal`).
+    pub glyph_id: u32,
+    /// Advance width change in CSS pixels (typically negative, e.g. `-0.5 * font_size`).
+    pub advance_delta: f32,
+    /// Visual ink placement shift along the inline axis in CSS pixels (e.g. `-0.5 * font_size` for
+    /// fullwidth opening punctuation whose ink sits in the trailing half).
+    pub offset_delta: f32,
+}
+
 /// A run of text in one font, shaped.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapedRun {
@@ -511,6 +523,19 @@ pub trait TextMeasurer: Send + Sync + 'static {
     fn metrics(&self, font: FontKey, size: f32) -> FontMetrics;
     /// `text` shaped in one font.
     fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun>;
+    /// Queries the OpenType `halt` (horizontal) or `vhal` (vertical) half-width adjustment for
+    /// `glyph_id` drawn in `glyph_font` at `size` CSS pixels. Returns `None` when the font lacks
+    /// an entry for this glyph or the measurer does not expose OpenType tables.
+    fn glyph_halt(
+        &self,
+        _font: FontKey,
+        _glyph_font: FontKey,
+        _glyph_id: u32,
+        _size: f32,
+        _vertical: bool,
+    ) -> Option<GlyphHalt> {
+        None
+    }
     /// Takes the bytes of a face a page declared (`FontFace`, `@font-face`) to draw with as
     /// `family`, for what its descriptors say; answers whether they were a font it can use. The
     /// faces are the page's: another page does not see the name. A measurer with no fonts at all

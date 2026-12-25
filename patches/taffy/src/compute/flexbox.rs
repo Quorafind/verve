@@ -434,11 +434,21 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
             .or_else(|| line.items.iter().next())
             .map(|child| child.baseline)
     });
+    let last_line = if constants.is_wrap_reverse { flex_lines.first() } else { flex_lines.last() };
+    let last_vertical_baseline = last_line.and_then(|line| {
+        line.items
+            .iter()
+            .rev()
+            .find(|item| constants.is_column || item.align_self == AlignSelf::LAST_BASELINE)
+            .or_else(|| line.items.iter().next_back())
+            .map(|child| child.baseline)
+    });
 
-    LayoutOutput::from_sizes_and_baselines(
+    LayoutOutput::from_sizes_and_all_baselines(
         constants.container_size,
         inflow_content_size.f32_max(absolute_content_size),
         Point { x: None, y: first_vertical_baseline },
+        Point { x: None, y: last_vertical_baseline },
     )
 }
 
@@ -1883,7 +1893,7 @@ fn align_flex_items_along_cross_axis(
                 0.0
             }
         }
-        AlignItemsKeyword::End => {
+        AlignItemsKeyword::End | AlignItemsKeyword::LastBaseline => {
             if cross_axis_should_reverse {
                 0.0
             } else {
@@ -2600,14 +2610,20 @@ fn perform_absolute_layout_on_absolute_children(
             // `flex-start`/`flex-end` and the `stretch` fallback are flex-relative.
             let start_position = match cross_keyword {
                 AlignItemsKeyword::Start | AlignItemsKeyword::Baseline => !cross_is_rtl,
-                AlignItemsKeyword::End => cross_is_rtl,
+                AlignItemsKeyword::End | AlignItemsKeyword::LastBaseline => cross_is_rtl,
                 _ => true,
             };
             match (cross_keyword, cross_axis_flex_start_reversed) {
                 // Stretch alignment does not apply to absolutely positioned items
                 // See "Example 3" at https://www.w3.org/TR/css-flexbox-1/#abspos-items
                 // Note: Stretch should be FlexStart not Start when we support both
-                (AlignItemsKeyword::Start | AlignItemsKeyword::End | AlignItemsKeyword::Baseline, _) => {
+                (
+                    AlignItemsKeyword::Start
+                    | AlignItemsKeyword::End
+                    | AlignItemsKeyword::Baseline
+                    | AlignItemsKeyword::LastBaseline,
+                    _,
+                ) => {
                     if start_position {
                         constants.content_box_inset.cross_start(constants.dir)
                             + resolved_margin.cross_start(constants.dir)

@@ -55,6 +55,9 @@ pub(super) struct Acc {
     pub ellipsis: Option<(f32, Arc<ShapedRun>)>,
     /// Whether the most recently placed chunk on this line ended at a soft-hyphen opportunity.
     pub soft_hyphen: bool,
+    /// Whether this line trimmed a trailing fullwidth closing punctuation to avoid wrapping
+    /// (CSS Text 4 `text-spacing-trim: normal | space-first | trim-start`).
+    pub trim_end_punct: bool,
     /// Visible `'-'` appended when this line broke at a soft-hyphen opportunity.
     pub trailing_hyphen: Option<(f32, Arc<ShapedRun>)>,
     /// Line box top coordinate when positioned around floats (`0.` otherwise).
@@ -181,7 +184,7 @@ pub(super) fn build_with_floats(
             TextWrapStyle::Auto => false,
         };
         if should_balance {
-            let mut lo = min_content(ifc).min(width);
+            let mut lo = min_content(ifc, measurer).min(width);
             let mut hi = width;
             let mut best = None;
             for _ in 0..10 {
@@ -263,19 +266,36 @@ impl<'a> Filler<'a> {
                 self.first_line_style(),
             );
             let fit = full - trailing;
+            let (trim_delta, end_save) =
+                if self.ifc.has_cjk_punct && self.first_line_style().is_none() {
+                    super::spacing_trim::chunk_trim_adjustment(
+                        self.ifc,
+                        self.measurer,
+                        &self.current,
+                        chunk,
+                        self.width,
+                    )
+                } else {
+                    (0., 0.)
+                };
+            let eff_fit = (fit + trim_delta).max(0.);
             if !self.current.content && self.cur_intruded {
-                self.drop_below_float_if_needed(fit);
+                self.drop_below_float_if_needed(eff_fit);
             }
             let room = self.slot_width() - self.current.x;
             let hyphen_reserve =
-                if chunk.soft_hyphen && next_fit.is_some_and(|nf| fit + nf > room + EPSILON) {
+                if chunk.soft_hyphen && next_fit.is_some_and(|nf| eff_fit + nf > room + EPSILON) {
                     let root = &self.ifc.root;
                     self.measurer.shape("-", root.font, root.size).width
                 } else {
                     0.
                 };
-            if fit + hyphen_reserve <= room + EPSILON {
-                self.put(chunk);
+            if eff_fit + hyphen_reserve <= room + EPSILON {
+                self.put(chunk, trim_delta, false);
+                return;
+            }
+            if end_save > 0. && eff_fit - end_save + hyphen_reserve <= room + EPSILON {
+                self.put(chunk, trim_delta - end_save, true);
                 return;
             }
             if self.current.content {
@@ -284,12 +304,12 @@ impl<'a> Filler<'a> {
             }
             match split(self.ifc, chunk, room.max(0.), self.width) {
                 Some((head, tail)) => {
-                    self.put(head.as_ref());
+                    self.put(head.as_ref(), 0., false);
                     self.break_line(false);
                     owned = Some(tail);
                 }
                 None => {
-                    self.put(chunk);
+                    self.put(chunk, trim_delta, false);
                     return;
                 }
             }
@@ -297,7 +317,7 @@ impl<'a> Filler<'a> {
     }
 
     /// Adds the pieces of a chunk to the current line, and ends the line if the chunk forces it.
-    fn put(&mut self, chunk: ChunkRef<'_>) {
+    fn put(&mut self, chunk: ChunkRef<'_>, trim_delta: f32, trim_end_punct: bool) {
         let fl = self.first_line_style();
         for piece in chunk.pieces {
             let width = piece_width_for(self.ifc, self.measurer, piece, self.width, fl);
@@ -311,6 +331,12 @@ impl<'a> Filler<'a> {
             }
             self.current.x += width;
             self.track(piece);
+        }
+        if trim_delta != 0. {
+            self.current.x = (self.current.x + trim_delta).max(0.);
+        }
+        if trim_end_punct {
+            self.current.trim_end_punct = true;
         }
         self.current.soft_hyphen = chunk.soft_hyphen;
         if chunk.forced {
@@ -627,12 +653,26 @@ fn cut_at(chunk: ChunkRef<'_>, at: usize, cut: u32) -> (Chunk, Chunk) {
 }
 
 /// The width of the longest thing in the content that a line cannot break: the largest chunk,
-/// without the space at its end.
-pub(super) fn min_content(ifc: &Ifc) -> f32 {
-    ifc.chunks()
-        .iter()
-        .map(|chunk| min_of_chunk(ifc, chunk))
-        .fold(0., f32::max)
+/// without the space at its end (and accounting for `text-spacing-trim` when present).
+pub(super) fn min_content(ifc: &Ifc, measurer: &dyn TextMeasurer) -> f32 {
+    let mut widest = 0.0_f32;
+    let mut prev_forced = false;
+    for (idx, chunk) in ifc.chunks().iter().enumerate() {
+        let mut w = min_of_chunk(ifc, chunk);
+        if ifc.has_cjk_punct {
+            let empty = Acc {
+                first: idx == 0,
+                after_forced: prev_forced,
+                ..Acc::default()
+            };
+            let (trim_delta, end_save) =
+                super::spacing_trim::chunk_trim_adjustment(ifc, measurer, &empty, chunk, 0.);
+            w = (w + trim_delta - end_save).max(0.);
+        }
+        widest = widest.max(w);
+        prev_forced = chunk.forced;
+    }
+    widest
 }
 
 fn min_of_chunk(ifc: &Ifc, chunk: ChunkRef<'_>) -> f32 {

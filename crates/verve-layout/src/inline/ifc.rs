@@ -493,6 +493,11 @@ pub(crate) struct Ifc {
     pub webkit_box: bool,
     /// The block uses a vertical writing mode (inline axis is physical height).
     pub vertical: bool,
+    /// When `vertical` is true, lines stack right-to-left (`vertical-rl` / `sideways-rl`).
+    pub vertical_rl: bool,
+    /// True when at least one non-ASCII text item contains a fullwidth punctuation candidate
+    /// for CSS Text 4 `text-spacing-trim`. ASCII paragraphs keep this `false` for zero overhead.
+    pub(crate) has_cjk_punct: bool,
     /// Flattened line-breaking chunks, built on demand and dropped after layout settles.
     chunks: Option<Box<ChunkPool>>,
     /// Cold metadata (`intrinsic` control dimensions and `::first-line` pseudo-element style).
@@ -522,6 +527,7 @@ pub(crate) struct Parts {
 
 impl Ifc {
     pub(crate) fn new(parts: Parts) -> Self {
+        let has_cjk_punct = super::spacing_trim::may_have_cjk_punct(&parts.texts);
         let rare = parts.first_line.map(|first_line| {
             Box::new(IfcRare {
                 intrinsic: [f32::NAN; 2],
@@ -539,6 +545,8 @@ impl Ifc {
             clips: parts.clips,
             webkit_box: parts.webkit_box,
             vertical: false,
+            vertical_rl: false,
+            has_cjk_punct,
             chunks: None,
             rare,
             sizes: SizeCache::Empty,
@@ -818,7 +826,7 @@ impl Ifc {
     }
 
     /// The width of the longest thing that cannot be broken.
-    pub(crate) fn min_content(&mut self) -> f32 {
+    pub(crate) fn min_content(&mut self, measurer: &dyn TextMeasurer) -> f32 {
         if !self.min.is_nan() {
             return self.min;
         }
@@ -857,7 +865,7 @@ impl Ifc {
             }
         }
         self.ensure_chunks();
-        let width = super::lines::min_content(self);
+        let width = super::lines::min_content(self, measurer);
         self.min = width;
         width
     }
@@ -881,24 +889,24 @@ impl Ifc {
         true
     }
 
-    /// The content size taffy asks for: a width it knows, or the content's own, and the height
-    /// that width makes, wrapping lines around `bands` when active floats intrude into the
-    /// block's content box.
-    pub(crate) fn measure_with_floats(
+    /// Measures the content size and (when `need_baselines` is true) first/last baselines of this
+    /// inline formatting context relative to its content-box origin.
+    pub(crate) fn measure_leaf_with_floats(
         &mut self,
         known: Size<Option<f32>>,
         available: Size<AvailableSpace>,
         fit: RoomFit,
         bands: &[taffy::FloatBand],
+        need_baselines: bool,
         measurer: &dyn TextMeasurer,
-    ) -> Size<f32> {
+    ) -> taffy::LeafOutput {
         if self.vertical {
             // Vertical writing mode: inline axis is physical height, block axis is physical width.
             let (inline_size, layout_inline) = match known.height.or_else(|| self.intrinsic_at(1)) {
                 Some(h) => (h, h),
                 None => match available.height {
                     AvailableSpace::MinContent => {
-                        let h = self.min_content();
+                        let h = self.min_content(measurer);
                         (h, h)
                     }
                     AvailableSpace::MaxContent => {
@@ -906,25 +914,53 @@ impl Ifc {
                         (h, h)
                     }
                     AvailableSpace::Definite(room) => {
-                        let h = self.max_content(measurer).min(room).max(self.min_content());
+                        let h = self
+                            .max_content(measurer)
+                            .min(room)
+                            .max(self.min_content(measurer));
                         (h, h)
                     }
                 },
             };
+            if !need_baselines {
+                let block_size = known
+                    .width
+                    .or_else(|| self.intrinsic_at(0))
+                    .unwrap_or_else(|| self.size_with_floats(layout_inline, bands, measurer)[1]);
+                return taffy::LeafOutput::from_size(Size {
+                    width: block_size,
+                    height: inline_size,
+                });
+            }
+            let (content_block, first_x, last_x) =
+                self.vertical_metrics(layout_inline, bands, measurer);
             let block_size = known
                 .width
                 .or_else(|| self.intrinsic_at(0))
-                .unwrap_or_else(|| self.size_with_floats(layout_inline, bands, measurer)[1]);
-            return Size {
-                width: block_size,
-                height: inline_size,
+                .unwrap_or(content_block);
+            let map_x = |b: f32| {
+                if self.vertical_rl { block_size - b } else { b }
+            };
+            return taffy::LeafOutput {
+                size: Size {
+                    width: block_size,
+                    height: inline_size,
+                },
+                first_baselines: taffy::Point {
+                    x: first_x.map(map_x),
+                    y: None,
+                },
+                last_baselines: taffy::Point {
+                    x: last_x.map(map_x),
+                    y: None,
+                },
             };
         }
         let (width, layout_width) = match known.width.or_else(|| self.intrinsic_at(0)) {
             Some(width) => (width, width),
             None => match available.width {
                 AvailableSpace::MinContent => {
-                    let width = self.min_content();
+                    let width = self.min_content(measurer);
                     (width, width)
                 }
                 AvailableSpace::MaxContent => {
@@ -937,25 +973,126 @@ impl Ifc {
                 AvailableSpace::Definite(room) => match fit {
                     RoomFit::Fill => (room, room),
                     RoomFit::ShrinkWidthWrapRoom => {
-                        let width = self.max_content(measurer).min(room).max(self.min_content());
+                        let width = self
+                            .max_content(measurer)
+                            .min(room)
+                            .max(self.min_content(measurer));
                         (width, room)
                     }
                     RoomFit::ShrinkBoth => {
-                        let width = self.max_content(measurer).min(room).max(self.min_content());
+                        let width = self
+                            .max_content(measurer)
+                            .min(room)
+                            .max(self.min_content(measurer));
                         (width, width)
                     }
                 },
             },
         };
+        if !need_baselines {
+            let height = known
+                .height
+                .or_else(|| self.intrinsic_at(1))
+                .unwrap_or_else(|| self.size_with_floats(layout_width, bands, measurer)[1]);
+            return taffy::LeafOutput::from_size(Size { width, height });
+        }
+        let (content_h, first_b, last_b) = self.horizontal_metrics(layout_width, bands, measurer);
         let height = known
             .height
             .or_else(|| self.intrinsic_at(1))
-            .unwrap_or_else(|| {
-                // A line box wider than the room is still laid out as wide as it is: only an
-                // unbounded width makes the lines not wrap.
-                self.size_with_floats(layout_width, bands, measurer)[1]
-            });
-        Size { width, height }
+            .unwrap_or(content_h);
+        taffy::LeafOutput {
+            size: Size { width, height },
+            first_baselines: taffy::Point {
+                x: None,
+                y: first_b,
+            },
+            last_baselines: taffy::Point { x: None, y: last_b },
+        }
+    }
+
+    /// Computes `(content_height, first_baseline, last_baseline)` for horizontal lines at `width`.
+    fn horizontal_metrics(
+        &mut self,
+        width: f32,
+        bands: &[taffy::FloatBand],
+        measurer: &dyn TextMeasurer,
+    ) -> (f32, Option<f32>, Option<f32>) {
+        if bands.is_empty() {
+            let key = width.to_bits();
+            if let Some((at, found)) = &self.laid
+                && *at == key
+            {
+                let (fb, lb) = if found.lines.is_empty() {
+                    let empty = self.empty_baseline();
+                    (empty, empty)
+                } else {
+                    (Some(found.first_baseline), Some(found.last_baseline))
+                };
+                return (found.height, fb, lb);
+            }
+            if let Some(text) = self.simple_single_text()
+                && text.run.width <= width + 0.01
+            {
+                let (above, below) = vertical::extents(&self.root);
+                let h = above + below;
+                self.sizes.insert(key, [text.run.width, h]);
+                return (h, Some(above), Some(above));
+            }
+            self.ensure_chunks();
+            let made = super::lines::build(self, measurer, width, false);
+            self.sizes.insert(key, [made.width, made.height]);
+            let (fb, lb) = if made.lines.is_empty() {
+                let empty = self.empty_baseline();
+                (empty, empty)
+            } else {
+                (Some(made.first_baseline), Some(made.last_baseline))
+            };
+            return (made.height, fb, lb);
+        }
+        self.ensure_chunks();
+        let made = super::lines::build_with_floats(self, measurer, width, bands, false);
+        let (fb, lb) = if made.lines.is_empty() {
+            let empty = self.empty_baseline();
+            (empty, empty)
+        } else {
+            (Some(made.first_baseline), Some(made.last_baseline))
+        };
+        (made.height, fb, lb)
+    }
+
+    /// Computes `(block_size, first_central_baseline, last_central_baseline)` for vertical lines.
+    fn vertical_metrics(
+        &mut self,
+        inline_len: f32,
+        bands: &[taffy::FloatBand],
+        measurer: &dyn TextMeasurer,
+    ) -> (f32, Option<f32>, Option<f32>) {
+        self.ensure_chunks();
+        let made = if bands.is_empty() {
+            super::lines::build(self, measurer, inline_len, false)
+        } else {
+            super::lines::build_with_floats(self, measurer, inline_len, bands, false)
+        };
+        let first = made.lines.first().map(|l| l.rect.y + l.rect.height * 0.5);
+        let last = made.lines.last().map(|l| l.rect.y + l.rect.height * 0.5);
+        (made.height, first, last)
+    }
+
+    /// The content size taffy asks for: a width it knows, or the content's own, and the height
+    /// that width makes, wrapping lines around `bands` when active floats intrude into the
+    /// block's content box.
+    #[allow(dead_code)]
+    pub(crate) fn measure_with_floats(
+        &mut self,
+        known: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+        fit: RoomFit,
+        bands: &[taffy::FloatBand],
+        measurer: &dyn TextMeasurer,
+    ) -> Size<f32> {
+        self.measure_leaf_with_floats(known, available, fit, bands, false, measurer)
+            .size
     }
 }
 
@@ -1181,6 +1318,7 @@ mod tests {
                 align,
                 align_last: TextAlignLast::Auto,
                 text_wrap_style: TextWrapStyle::Auto,
+                text_spacing_trim: crate::inline::style::TextSpacingTrim::Normal,
                 indent: Dim::Px(0.),
                 indent_hanging: false,
                 indent_each_line: false,
@@ -1242,7 +1380,10 @@ mod tests {
                 fast.max_content(&measurer),
                 lines::build(&general, &measurer, f32::INFINITY, false).width
             );
-            assert_eq!(fast.min_content(), lines::min_content(&general));
+            assert_eq!(
+                fast.min_content(&measurer),
+                lines::min_content(&general, &measurer)
+            );
             for width in [320., f32::INFINITY] {
                 let expected = lines::build(&general, &measurer, width, true);
                 let got_size = fast.size(width, &measurer);

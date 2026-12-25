@@ -528,6 +528,7 @@ mod tests {
             align: TextAlign::Start,
             align_last: crate::inline::style::TextAlignLast::Auto,
             text_wrap_style: crate::inline::style::TextWrapStyle::Auto,
+            text_spacing_trim: crate::inline::style::TextSpacingTrim::Normal,
             indent: crate::value::Dim::Px(0.),
             indent_hanging: false,
             indent_each_line: false,

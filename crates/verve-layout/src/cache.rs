@@ -15,12 +15,12 @@ use verve_dom::fxhash::FxHashMap;
 use crate::grid::Areas;
 use crate::inline::style::TextStyle;
 use crate::layout::Laid;
-use crate::props::{BoxProps, Display};
+use crate::props::{BoxProps, Display, GridContext};
 use crate::tree::{BoxTree, TreeFeatures};
 
 const MAX_ENTRIES: usize = 2048;
 
-type PropsKey = (usize, Display, bool, bool);
+type PropsKey = (usize, Display, bool, GridContext);
 type TextKey = (usize, bool);
 
 struct TextEntry {
@@ -55,18 +55,16 @@ impl LayoutCache {
         }
     }
 
-    /// Returns a shared [`Rc<BoxProps>`] if `style` was already parsed for `(initial, blockify, in_grid)`.
+    /// Returns a shared [`Rc<BoxProps>`] if `style` was already parsed for `(initial, blockify, grid)`.
     pub(crate) fn get_props(
         &self,
         style: &Arc<Style>,
         initial: Display,
         blockify: bool,
-        in_grid: bool,
+        grid: GridContext,
     ) -> Option<Rc<BoxProps>> {
         let ptr = Arc::as_ptr(style);
-        let (weak, cached) = self
-            .props
-            .get(&(ptr as usize, initial, blockify, in_grid))?;
+        let (weak, cached) = self.props.get(&(ptr as usize, initial, blockify, grid))?;
         if Weak::as_ptr(weak) == ptr && weak.strong_count() > 0 {
             Some(Rc::clone(cached))
         } else {
@@ -79,7 +77,7 @@ impl LayoutCache {
         style: &Arc<Style>,
         initial: Display,
         blockify: bool,
-        in_grid: bool,
+        grid: GridContext,
         props: &Rc<BoxProps>,
     ) {
         if self.props.len() >= MAX_ENTRIES {
@@ -88,7 +86,7 @@ impl LayoutCache {
                 self.props.clear();
             }
         }
-        let key = (Arc::as_ptr(style) as usize, initial, blockify, in_grid);
+        let key = (Arc::as_ptr(style) as usize, initial, blockify, grid);
         self.props
             .insert(key, (Arc::downgrade(style), Rc::clone(props)));
     }

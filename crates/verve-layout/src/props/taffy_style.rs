@@ -12,8 +12,8 @@ use verve_dom::NodeId;
 use super::{
     Clip, Display, Follow, IntrinsicSize, MARGIN_SIDES, PADDING_SIDES, Position, ReadContext,
     Reader, VerticalPadding, WRITING_CIS_AUTO_H, WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H,
-    WRITING_CIS_SKIP_W, WRITING_FLEX_CROSS_FLIP, WRITING_VERTICAL, floats_right, logical_side,
-    overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
+    WRITING_CIS_SKIP_W, WRITING_FLEX_CROSS_FLIP, WRITING_VERTICAL, WRITING_VERTICAL_RL,
+    floats_right, logical_side, overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
 use crate::props_anchor::{MultiCol, apply_flow_modes, intrinsic_svg, read_multicol};
@@ -37,8 +37,12 @@ pub(super) fn read_layout_style(
 ) {
     let mut style = taffy::Style::default();
     let wm = parse_writing_mode(reader.text("writing-mode"));
+    style.writing_mode = wm.into_taffy();
     if wm.is_vertical() {
         reader.writing_flags |= WRITING_VERTICAL;
+    }
+    if wm.is_block_rtl() {
+        reader.writing_flags |= WRITING_VERTICAL_RL;
     }
     let (aspect_has_auto, css_aspect) = reader
         .text("aspect-ratio")
@@ -60,14 +64,17 @@ pub(super) fn read_layout_style(
             .calc_size
             .as_ref()
             .is_some_and(|c| c.height.is_some());
-    item_alignment(reader, context, node, &mut style, display, position);
+    item_alignment(reader, context, node, &mut style, display, position, wm);
     flex(reader, &mut style, display, wm);
     let subgrid = if matches!(display, Display::Grid | Display::InlineGrid) {
-        grid_container(reader, &mut style);
-        [
-            grid::is_subgrid(reader.text_or("grid-template-columns", "none")),
-            grid::is_subgrid(reader.text_or("grid-template-rows", "none")),
-        ]
+        grid_container(reader, &mut style, wm.is_vertical());
+        let cols_sub = grid::is_subgrid(reader.text_or("grid-template-columns", "none"));
+        let rows_sub = grid::is_subgrid(reader.text_or("grid-template-rows", "none"));
+        if wm.is_vertical() {
+            [rows_sub, cols_sub]
+        } else {
+            [cols_sub, rows_sub]
+        }
     } else {
         [false; 2]
     };
@@ -106,8 +113,13 @@ pub(super) fn read_layout_style(
     if context.snapshot.dom.is_iframe_document_root(node) && style.size.height == Dimension::AUTO {
         style.size.height = percent(1.);
     }
-    if context.in_grid {
-        grid_item(reader, context.parent_areas, &mut style);
+    if context.grid.is_grid() {
+        grid_item(
+            reader,
+            context.parent_areas,
+            context.grid.is_vertical(),
+            &mut style,
+        );
     }
     (style, subgrid, multicol, picture, follow)
 }
@@ -129,6 +141,16 @@ impl WritingModeKind {
     #[inline]
     fn is_block_rtl(self) -> bool {
         matches!(self, Self::VerticalRl)
+    }
+
+    #[inline]
+    fn into_taffy(self) -> taffy::WritingMode {
+        match self {
+            Self::HorizontalTb => taffy::WritingMode::HorizontalTb,
+            Self::VerticalRl => taffy::WritingMode::VerticalRl,
+            Self::VerticalLr => taffy::WritingMode::VerticalLr,
+            Self::SidewaysLr => taffy::WritingMode::SidewaysLr,
+        }
     }
 }
 
@@ -543,18 +565,47 @@ fn item_alignment(
     style: &mut taffy::Style,
     display: Display,
     position: Position,
+    wm: WritingModeKind,
 ) {
-    style.align_items = reader.text("align-items").and_then(item_align);
-    let logical_align_self = reader.text("align-self").and_then(|t| {
-        if position.is_out_of_flow() && is_last_baseline(t) {
-            Some(AlignItems::END)
-        } else {
-            item_align(t)
-        }
-    });
-    let logical_justify_self = reader.text("justify-self").and_then(item_align);
-    if position.is_out_of_flow() && abspos_containing_block_is_vertical(context, node, position) {
-        // In a vertical containing block, block-axis `align-self` governs physical width (`X`)
+    let vertical_grid = matches!(display, Display::Grid | Display::InlineGrid) && wm.is_vertical();
+    let parent_vertical_grid = context.grid.is_vertical();
+    let parent_vertical_abspos =
+        position.is_out_of_flow() && abspos_containing_block_is_vertical(context, node, position);
+
+    let logical_align_items = reader
+        .text("align-items")
+        .and_then(|t| item_align(t, false));
+    let logical_justify_items = reader
+        .text("justify-items")
+        .and_then(|t| item_align(t, vertical_grid));
+    let logical_align_content = reader
+        .text("align-content")
+        .and_then(|t| content_align(t, false));
+    let logical_justify_content = reader
+        .text("justify-content")
+        .and_then(|t| content_align(t, vertical_grid));
+
+    if vertical_grid {
+        // Vertical grid: CSS inline axis (`justify-*`) maps to physical Y (`align_*`),
+        // CSS block axis (`align-*`) maps to physical X (`justify_*`).
+        style.align_items = logical_justify_items;
+        style.justify_items = logical_align_items;
+        style.align_content = logical_justify_content;
+        style.justify_content = logical_align_content;
+    } else {
+        style.align_items = logical_align_items;
+        style.justify_items = logical_justify_items;
+        style.align_content = logical_align_content;
+        style.justify_content = logical_justify_content;
+    }
+
+    let transpose_self = parent_vertical_grid || parent_vertical_abspos;
+    let logical_align_self = reader.text("align-self").and_then(|t| item_align(t, false));
+    let logical_justify_self = reader
+        .text("justify-self")
+        .and_then(|t| item_align(t, transpose_self));
+    if transpose_self {
+        // In a vertical containing block / grid, block-axis `align-self` governs physical width (`X`)
         // while inline-axis `justify-self` governs physical height (`Y`).
         style.justify_self = logical_align_self;
         style.align_self = logical_justify_self;
@@ -562,8 +613,7 @@ fn item_alignment(
         style.align_self = logical_align_self;
         style.justify_self = logical_justify_self;
     }
-    style.justify_items = reader.text("justify-items").and_then(item_align);
-    style.align_content = reader.text("align-content").and_then(content_align);
+
     if display == Display::TableCell && style.align_content.is_none() {
         style.align_content = match reader.text("vertical-align").map(str::trim) {
             Some("top") => Some(AlignContent::START),
@@ -572,71 +622,62 @@ fn item_alignment(
             _ => None,
         };
     }
-    style.justify_content = reader.text("justify-content").and_then(content_align);
 }
 
-fn is_last_baseline(text: &str) -> bool {
-    let mut has_last = false;
-    let mut last_word = "";
-    for w in text.split_whitespace() {
-        if w == "last" {
-            has_last = true;
-        }
-        last_word = w;
-    }
-    has_last && last_word == "baseline"
-}
-
-fn item_align(text: &str) -> Option<AlignItems> {
+fn item_align(text: &str, collapse_left_right_to_start: bool) -> Option<AlignItems> {
     let mut words = text.split_whitespace();
-    let mut word = words.next()?;
-    let safety = match word {
-        "safe" => {
-            word = words.next()?;
-            AlignmentSafety::Safe
-        }
-        "unsafe" => {
-            word = words.next()?;
-            AlignmentSafety::Unsafe
-        }
-        "legacy" => {
-            word = words.next()?;
-            AlignmentSafety::Unsafe
-        }
-        _ => AlignmentSafety::Unsafe,
-    };
+    let first = words.next()?;
+    let second = words.next();
     if words.next().is_some() {
         return None;
     }
-    let position = match word {
-        "start" | "left" => AlignItemsKeyword::Start,
-        "end" | "right" => AlignItemsKeyword::End,
-        "flex-start" => AlignItemsKeyword::FlexStart,
-        "flex-end" => AlignItemsKeyword::FlexEnd,
-        "self-start" => AlignItemsKeyword::SelfStart,
-        "self-end" => AlignItemsKeyword::SelfEnd,
-        "center" => AlignItemsKeyword::Center,
-        "baseline" | "first" | "last" => {
-            if safety == AlignmentSafety::Safe {
-                return None;
-            }
-            AlignItemsKeyword::Baseline
+    let map_kw = |kw: &str| match kw {
+        "start" | "left" => Some(AlignItemsKeyword::Start),
+        "right" => Some(if collapse_left_right_to_start {
+            AlignItemsKeyword::Start
+        } else {
+            AlignItemsKeyword::End
+        }),
+        "end" => Some(AlignItemsKeyword::End),
+        "flex-start" => Some(AlignItemsKeyword::FlexStart),
+        "flex-end" => Some(AlignItemsKeyword::FlexEnd),
+        "self-start" => Some(AlignItemsKeyword::SelfStart),
+        "self-end" => Some(AlignItemsKeyword::SelfEnd),
+        "center" => Some(AlignItemsKeyword::Center),
+        _ => None,
+    };
+    if let Some(second) = second {
+        // `<baseline-position> = [ first | last ]? && baseline` (no safe/unsafe allowed).
+        if (first == "first" && second == "baseline") || (first == "baseline" && second == "first")
+        {
+            return Some(AlignItems::BASELINE);
         }
-        "stretch" => {
-            if safety == AlignmentSafety::Safe {
-                return None;
-            }
-            AlignItemsKeyword::Stretch
+        if (first == "last" && second == "baseline") || (first == "baseline" && second == "last") {
+            return Some(AlignItems::LAST_BASELINE);
         }
-        _ => return None,
+        let safety = match first {
+            "safe" => AlignmentSafety::Safe,
+            "unsafe" | "legacy" => AlignmentSafety::Unsafe,
+            _ => return None,
+        };
+        let keyword = match second {
+            "stretch" if first == "unsafe" => AlignItemsKeyword::Stretch,
+            other => map_kw(other)?,
+        };
+        return Some(AlignItems { keyword, safety });
+    }
+    let keyword = match first {
+        "baseline" => AlignItemsKeyword::Baseline,
+        "stretch" => AlignItemsKeyword::Stretch,
+        other => map_kw(other)?,
     };
     Some(AlignItems {
-        keyword: position,
-        safety,
+        keyword,
+        safety: AlignmentSafety::Unsafe,
     })
 }
 
-fn content_align(text: &str) -> Option<AlignContent> {
+fn content_align(text: &str, collapse_left_right_to_start: bool) -> Option<AlignContent> {
     let mut words = text.split_whitespace();
     let mut word = words.next()?;
     let safety = match word {
@@ -655,7 +696,14 @@ fn content_align(text: &str) -> Option<AlignContent> {
     }
     let keyword = match word {
         "start" | "left" => AlignContentKeyword::Start,
-        "end" | "right" => AlignContentKeyword::End,
+        "right" => {
+            if collapse_left_right_to_start {
+                AlignContentKeyword::Start
+            } else {
+                AlignContentKeyword::End
+            }
+        }
+        "end" => AlignContentKeyword::End,
         "flex-start" => AlignContentKeyword::FlexStart,
         "flex-end" => AlignContentKeyword::FlexEnd,
         "center" => AlignContentKeyword::Center,
@@ -810,7 +858,7 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: Wri
     };
 }
 
-fn grid_container(reader: &mut Reader, style: &mut taffy::Style) {
+fn grid_container(reader: &mut Reader, style: &mut taffy::Style, is_vertical: bool) {
     let units = reader.units.clone();
     let cols_text = reader.text_or("grid-template-columns", "none").to_owned();
     let rows_text = reader.text_or("grid-template-rows", "none").to_owned();
@@ -819,33 +867,64 @@ fn grid_container(reader: &mut Reader, style: &mut taffy::Style) {
     let columns =
         grid::template_with_calc(&cols_text, &units, &mut |expr| reader.alloc_calc(expr).1);
     let rows = grid::template_with_calc(&rows_text, &units, &mut |expr| reader.alloc_calc(expr).1);
-    let named = !columns.names.iter().all(Vec::is_empty);
-    if named {
-        style.grid_template_column_names = columns.names.clone();
-    }
-    if !rows.names.iter().all(Vec::is_empty) {
-        style.grid_template_row_names = rows.names.clone();
-    }
-    style.grid_template_columns = columns.tracks;
-    style.grid_template_rows = rows.tracks;
-    style.grid_auto_columns = grid::auto_tracks_with_calc(&auto_cols_text, &units, &mut |expr| {
+    let auto_cols = grid::auto_tracks_with_calc(&auto_cols_text, &units, &mut |expr| {
         reader.alloc_calc(expr).1
     });
-    style.grid_auto_rows = grid::auto_tracks_with_calc(&auto_rows_text, &units, &mut |expr| {
+    let auto_rows = grid::auto_tracks_with_calc(&auto_rows_text, &units, &mut |expr| {
         reader.alloc_calc(expr).1
     });
+    let parsed_areas = grid::areas(reader.text_or("grid-template-areas", "none"));
+    style.grid_template_areas = parsed_areas.to_taffy(is_vertical);
     let flow = reader.text_or("grid-auto-flow", "row");
     let dense = flow.contains("dense");
-    style.grid_auto_flow = match (flow.contains("column"), dense) {
-        (true, true) => taffy::GridAutoFlow::ColumnDense,
-        (true, false) => taffy::GridAutoFlow::Column,
-        (false, true) => taffy::GridAutoFlow::RowDense,
-        (false, false) => taffy::GridAutoFlow::Row,
-    };
+    let logical_col_flow = flow.contains("column");
+
+    if is_vertical {
+        // Transpose CSS inline (columns) <-> physical Y (rows) and CSS block (rows) <-> physical X (columns).
+        if !rows.names.iter().all(Vec::is_empty) {
+            style.grid_template_column_names = rows.names;
+        }
+        if !columns.names.iter().all(Vec::is_empty) {
+            style.grid_template_row_names = columns.names;
+        }
+        style.grid_template_columns = rows.tracks;
+        style.grid_template_rows = columns.tracks;
+        style.grid_auto_columns = auto_rows;
+        style.grid_auto_rows = auto_cols;
+        std::mem::swap(&mut style.gap.width, &mut style.gap.height);
+        style.grid_auto_flow = match (!logical_col_flow, dense) {
+            (true, true) => taffy::GridAutoFlow::ColumnDense,
+            (true, false) => taffy::GridAutoFlow::Column,
+            (false, true) => taffy::GridAutoFlow::RowDense,
+            (false, false) => taffy::GridAutoFlow::Row,
+        };
+    } else {
+        if !columns.names.iter().all(Vec::is_empty) {
+            style.grid_template_column_names = columns.names;
+        }
+        if !rows.names.iter().all(Vec::is_empty) {
+            style.grid_template_row_names = rows.names;
+        }
+        style.grid_template_columns = columns.tracks;
+        style.grid_template_rows = rows.tracks;
+        style.grid_auto_columns = auto_cols;
+        style.grid_auto_rows = auto_rows;
+        style.grid_auto_flow = match (logical_col_flow, dense) {
+            (true, true) => taffy::GridAutoFlow::ColumnDense,
+            (true, false) => taffy::GridAutoFlow::Column,
+            (false, true) => taffy::GridAutoFlow::RowDense,
+            (false, false) => taffy::GridAutoFlow::Row,
+        };
+    }
 }
 
 /// A grid item's placement.
-fn grid_item(reader: &Reader, areas: Option<&grid::Areas>, style: &mut taffy::Style) {
+fn grid_item(
+    reader: &Reader,
+    areas: Option<&grid::Areas>,
+    parent_is_vertical: bool,
+    style: &mut taffy::Style,
+) {
     let raw = Raw {
         area: reader.text("grid-area"),
         row: reader.text("grid-row"),
@@ -857,8 +936,13 @@ fn grid_item(reader: &Reader, areas: Option<&grid::Areas>, style: &mut taffy::St
     };
     let none = grid::Areas::default();
     let lines = grid::lines(&raw, areas.unwrap_or(&none));
-    style.grid_row = lines.row;
-    style.grid_column = lines.column;
+    if parent_is_vertical {
+        style.grid_column = lines.row;
+        style.grid_row = lines.column;
+    } else {
+        style.grid_row = lines.row;
+        style.grid_column = lines.column;
+    }
 }
 
 /// The size of a replaced element that its attributes and the web platform give it: `<canvas>`,

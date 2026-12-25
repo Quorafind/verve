@@ -115,6 +115,12 @@ pub trait CoreStyle {
         Direction::Ltr
     }
 
+    /// The CSS `writing-mode` of this box.
+    #[inline(always)]
+    fn writing_mode(&self) -> WritingMode {
+        WritingMode::HorizontalTb
+    }
+
     // Overflow properties
     /// How children overflowing their container should affect layout
     #[inline(always)]
@@ -424,6 +430,64 @@ crate::util::parse::impl_parse_for_keyword_enum!(Direction,
     "rtl" => Rtl,
 );
 
+/// CSS `writing-mode` affecting logical-to-physical axis mapping.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[repr(u8)]
+pub enum WritingMode {
+    /// Horizontal inline axis, top-to-bottom block axis (`horizontal-tb`).
+    #[default]
+    HorizontalTb,
+    /// Vertical inline axis (top-to-bottom in LTR), right-to-left block axis (`vertical-rl`, `sideways-rl`).
+    VerticalRl,
+    /// Vertical inline axis (top-to-bottom in LTR), left-to-right block axis (`vertical-lr`).
+    VerticalLr,
+    /// Vertical inline axis (bottom-to-top in LTR), left-to-right block axis (`sideways-lr`).
+    SidewaysLr,
+}
+
+impl WritingMode {
+    /// Returns true if the inline axis is vertical.
+    #[inline]
+    pub const fn is_vertical(self) -> bool {
+        !matches!(self, Self::HorizontalTb)
+    }
+
+    /// Returns true if the block axis progresses right-to-left (`vertical-rl` / `sideways-rl`).
+    #[inline]
+    pub const fn is_block_rtl(self) -> bool {
+        matches!(self, Self::VerticalRl)
+    }
+
+    /// Returns the physical X-axis direction for this writing mode and CSS `direction`.
+    #[inline]
+    pub const fn physical_x_direction(self, direction: Direction) -> Direction {
+        if self.is_vertical() {
+            if self.is_block_rtl() {
+                Direction::Rtl
+            } else {
+                Direction::Ltr
+            }
+        } else {
+            direction
+        }
+    }
+
+    /// Returns the physical Y-axis direction (`Rtl` means bottom-to-top) for this writing mode and CSS `direction`.
+    #[inline]
+    pub const fn physical_y_direction(self, direction: Direction) -> Direction {
+        if !self.is_vertical() {
+            return Direction::Ltr;
+        }
+        let inline_reversed = matches!(direction, Direction::Rtl) ^ matches!(self, Self::SidewaysLr);
+        if inline_reversed {
+            Direction::Rtl
+        } else {
+            Direction::Ltr
+        }
+    }
+}
+
 /// A typed representation of the CSS style information for a single node.
 ///
 /// The most important idea in flexbox is the notion of a "main" and "cross" axis, which are always perpendicular to each other.
@@ -457,6 +521,8 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     pub box_sizing: BoxSizing,
     /// Sets the direction of text, table and grid columns, and horizontal overflow.
     pub direction: Direction,
+    /// Sets the CSS `writing-mode` of this box.
+    pub writing_mode: WritingMode,
 
     // Overflow properties
     /// How children overflowing their container should affect layout
@@ -604,6 +670,7 @@ impl<S: CheapCloneStr> Style<S> {
         item_is_replaced: false,
         box_sizing: BoxSizing::BorderBox,
         direction: Direction::Ltr,
+        writing_mode: WritingMode::HorizontalTb,
         overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
         scrollbar_width: 0.0,
         #[cfg(feature = "float_layout")]
@@ -706,6 +773,10 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
         self.direction
     }
     #[inline(always)]
+    fn writing_mode(&self) -> WritingMode {
+        self.writing_mode
+    }
+    #[inline(always)]
     fn overflow(&self) -> Point<Overflow> {
         self.overflow
     }
@@ -773,6 +844,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn direction(&self) -> Direction {
         (*self).direction()
+    }
+    #[inline(always)]
+    fn writing_mode(&self) -> WritingMode {
+        (*self).writing_mode()
     }
     #[inline(always)]
     fn overflow(&self) -> Point<Overflow> {
@@ -1282,6 +1357,7 @@ mod tests {
             #[cfg(feature = "float_layout")]
             clear: Default::default(),
             direction: Default::default(),
+            writing_mode: Default::default(),
             overflow: Default::default(),
             scrollbar_width: 0.0,
             position: Default::default(),

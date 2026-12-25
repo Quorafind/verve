@@ -13,6 +13,7 @@ mod finish;
 mod floats;
 mod ifc;
 mod lines;
+mod spacing_trim;
 pub(crate) mod vertical;
 
 pub(crate) mod breaks;

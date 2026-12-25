@@ -3,11 +3,20 @@ use super::GridTrack;
 use crate::compute::grid::OriginZeroLine;
 use crate::geometry::AbstractAxis;
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AlignItems, AlignSelf, AvailableSpace, Dimension, LengthPercentageAuto, Overflow};
+use crate::style::{AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, Dimension, LengthPercentageAuto, Overflow};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId, SizingMode};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{BoxSizing, GridItemStyle, LengthPercentage};
 use core::ops::Range;
+
+/// Baseline alignment group polarity along a grid axis.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in super::super) enum BaselineMode {
+    /// Align to first baseline (grouped by track start, aligned toward start).
+    First,
+    /// Align to last baseline (grouped by track end, aligned toward end).
+    Last,
+}
 
 /// Represents a single grid item
 #[derive(Debug)]
@@ -53,11 +62,17 @@ pub(in super::super) struct GridItem {
     pub align_self: AlignSelf,
     /// The item's justify_self property, or the parent's justify_items property is not set
     pub justify_self: AlignSelf,
-    /// The items first baseline (horizontal)
+    /// The item's first baseline along the vertical (row) axis, relative to border-box top.
     pub baseline: Option<f32>,
-    /// Shim for baseline alignment that acts like an extra top margin
-    /// TODO: Support last baseline and vertical text baselines
+    /// The item's last baseline along the vertical (row) axis, relative to border-box top.
+    pub last_baseline: Option<f32>,
+    /// Shim for row (vertical) baseline alignment (extra start offset for first baseline,
+    /// extra end offset for last baseline).
     pub baseline_shim: f32,
+    /// The item's baseline along the horizontal (column) axis, relative to border-box left.
+    pub col_baseline: Option<f32>,
+    /// Shim for column (horizontal) baseline alignment.
+    pub col_baseline_shim: f32,
 
     /// The item's definite row-start and row-end (same as `row` field, except in a different coordinate system)
     /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
@@ -120,7 +135,10 @@ impl GridItem {
             align_self: style.align_self().unwrap_or(parent_align_items),
             justify_self: style.justify_self().unwrap_or(parent_justify_items),
             baseline: None,
+            last_baseline: None,
             baseline_shim: 0.0,
+            col_baseline: None,
+            col_baseline_shim: 0.0,
             row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
             column_indexes: Line { start: 0, end: 0 }, // Properly initialised later
             crosses_flexible_row: false,            // Properly initialised later
@@ -133,6 +151,23 @@ impl GridItem {
             minimum_contribution_cache: Size::NONE,
             y_position: 0.0,
             height: 0.0,
+        }
+    }
+
+    /// Returns the baseline alignment mode for this item along `axis`, if it participates in
+    /// baseline alignment. Items with `auto` margins on `axis` opt out of baseline sharing.
+    pub fn baseline_mode(&self, axis: AbstractAxis) -> Option<BaselineMode> {
+        let (align, has_auto_margin) = match axis {
+            AbstractAxis::Block => (self.align_self, self.margin.top.is_auto() || self.margin.bottom.is_auto()),
+            AbstractAxis::Inline => (self.justify_self, self.margin.left.is_auto() || self.margin.right.is_auto()),
+        };
+        if has_auto_margin {
+            return None;
+        }
+        match align.keyword() {
+            AlignItemsKeyword::Baseline => Some(BaselineMode::First),
+            AlignItemsKeyword::LastBaseline => Some(BaselineMode::Last),
+            _ => None,
         }
     }
 
@@ -245,18 +280,20 @@ impl GridItem {
         &self,
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,
+        container_is_vertical: bool,
     ) -> Size<Option<f32>> {
-        let margins = self.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree);
+        let inline_basis = if container_is_vertical { grid_area_size.height } else { grid_area_size.width };
+        let margins = self.margins_axis_sums_with_baseline_shims(inline_basis, container_is_vertical, tree);
 
         let aspect_ratio = self.aspect_ratio;
         // CSS resolves percentage padding and border against the inline size of the containing
         // block. For a grid item under intrinsic measurement, that inline-size basis is the grid
-        // area's width when it is definite.
+        // area's inline size (`width` in horizontal writing mode, `height` in vertical).
         // Spec:
         // https://www.w3.org/TR/css-grid-1/#item-margins
         // https://www.w3.org/TR/CSS22/box.html#padding-properties
-        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-        let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
+        let padding = self.padding.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis));
+        let border = self.border.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis));
         let padding_border_size = (padding + border).sum_axes();
         let box_sizing_adjustment =
             if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
@@ -403,15 +440,18 @@ impl GridItem {
     #[inline(always)]
     pub fn margins_axis_sums_with_baseline_shims(
         &self,
-        inner_node_width: Option<f32>,
+        inline_basis: Option<f32>,
+        container_is_vertical: bool,
         tree: &impl LayoutPartialTree,
     ) -> Size<f32> {
+        let (h_basis, v_basis) = if container_is_vertical { (inline_basis, Some(0.0)) } else { (Some(0.0), inline_basis) };
         Rect {
-            left: self.margin.left.resolve_or_zero(Some(0.0), |val, basis| tree.calc(val, basis)),
-            right: self.margin.right.resolve_or_zero(Some(0.0), |val, basis| tree.calc(val, basis)),
-            top: self.margin.top.resolve_or_zero(inner_node_width, |val, basis| tree.calc(val, basis))
+            left: self.margin.left.resolve_or_zero(h_basis, |val, basis| tree.calc(val, basis))
+                + self.col_baseline_shim,
+            right: self.margin.right.resolve_or_zero(h_basis, |val, basis| tree.calc(val, basis)),
+            top: self.margin.top.resolve_or_zero(v_basis, |val, basis| tree.calc(val, basis))
                 + self.baseline_shim,
-            bottom: self.margin.bottom.resolve_or_zero(inner_node_width, |val, basis| tree.calc(val, basis)),
+            bottom: self.margin.bottom.resolve_or_zero(v_basis, |val, basis| tree.calc(val, basis)),
         }
         .sum_axes()
     }
@@ -423,8 +463,9 @@ impl GridItem {
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
+        container_is_vertical: bool,
     ) -> f32 {
-        let known_dimensions = self.known_dimensions(tree, grid_area_size);
+        let known_dimensions = self.known_dimensions(tree, grid_area_size, container_is_vertical);
         // The child sees the grid area as its containing block during intrinsic measurement, so
         // percentage box properties resolve against the grid area when that size is definite.
         // Spec:
@@ -452,9 +493,11 @@ impl GridItem {
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
+        container_is_vertical: bool,
     ) -> f32 {
         self.min_content_contribution_cache.get(axis).unwrap_or_else(|| {
-            let size = self.min_content_contribution(axis, tree, grid_area_size, available_space);
+            let size =
+                self.min_content_contribution(axis, tree, grid_area_size, available_space, container_is_vertical);
             self.min_content_contribution_cache.set(axis, Some(size));
             size
         })
@@ -467,8 +510,9 @@ impl GridItem {
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
+        container_is_vertical: bool,
     ) -> f32 {
-        let known_dimensions = self.known_dimensions(tree, grid_area_size);
+        let known_dimensions = self.known_dimensions(tree, grid_area_size, container_is_vertical);
         // See the min-content path above. Max-content measurement uses the same containing-block
         // basis so percentage-dependent item geometry is measured from the grid area rather than
         // from the container.
@@ -494,9 +538,11 @@ impl GridItem {
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
+        container_is_vertical: bool,
     ) -> f32 {
         self.max_content_contribution_cache.get(axis).unwrap_or_else(|| {
-            let size = self.max_content_contribution(axis, tree, grid_area_size, available_space);
+            let size =
+                self.max_content_contribution(axis, tree, grid_area_size, available_space, container_is_vertical);
             self.max_content_contribution_cache.set(axis, Some(size));
             size
         })
@@ -517,9 +563,11 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        container_is_vertical: bool,
     ) -> f32 {
-        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-        let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
+        let inline_basis = if container_is_vertical { grid_area_size.height } else { grid_area_size.width };
+        let padding = self.padding.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis));
+        let border = self.border.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis));
         let padding_border_size = (padding + border).sum_axes();
         let box_sizing_adjustment =
             if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
@@ -568,8 +616,13 @@ impl GridItem {
 
                 // Otherwise, the automatic minimum size is zero, as usual.
                 if use_content_based_minimum {
-                    let mut minimum_contribution =
-                        self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size);
+                    let mut minimum_contribution = self.min_content_contribution_cached(
+                        axis,
+                        tree,
+                        grid_area_size,
+                        grid_area_size,
+                        container_is_vertical,
+                    );
 
                     // If the item is a compressible replaced element, and has a definite preferred size or maximum size in the
                     // relevant axis, the size suggestion is capped by those sizes; for this purpose, any indefinite percentages
@@ -605,9 +658,17 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        container_is_vertical: bool,
     ) -> f32 {
         self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
-            let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size);
+            let size = self.minimum_contribution(
+                tree,
+                axis,
+                axis_tracks,
+                grid_area_size,
+                inner_node_size,
+                container_is_vertical,
+            );
             self.minimum_contribution_cache.set(axis, Some(size));
             size
         })

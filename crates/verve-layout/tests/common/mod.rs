@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use verve::Runtime;
 use verve_dom::{Document, NodeId, Options, ScrollRequest, Snapshot};
-use verve_layout::{DisplayList, HeadlessMeasurer, LayoutEngine, PaintItem};
+use verve_layout::{DisplayList, HeadlessMeasurer, LayoutEngine, PaintItem, TextMeasurer};
 
 pub mod incremental;
 
@@ -39,6 +39,11 @@ pub fn on_page<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
 /// A page whose body is `html` (set the way a script sets it), then `script` run, laid out in an
 /// 800 by 600 window.
 pub fn lay_out(html: &str, script: &str) -> Laid {
+    lay_out_with(html, script, Arc::new(HeadlessMeasurer))
+}
+
+/// Like [`lay_out`], using a custom [`TextMeasurer`] (e.g. fullwidth CJK test metrics).
+pub fn lay_out_with(html: &str, script: &str, measurer: Arc<dyn TextMeasurer>) -> Laid {
     let mut runtime = Runtime::new();
     let document = verve_dom::install(
         &mut runtime,
@@ -54,7 +59,7 @@ pub fn lay_out(html: &str, script: &str) -> Laid {
         eval(&mut runtime, script);
     }
     let update = document.update();
-    let mut engine = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+    let mut engine = LayoutEngine::new(measurer);
     engine.update(&update.snapshot, &update.changes);
     Laid {
         runtime,

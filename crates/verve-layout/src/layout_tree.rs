@@ -10,11 +10,11 @@ use taffy::{
     AvailableSpace, BlockContext, BoxSizing, CacheTree, ClearState, CollapsibleMarginSet,
     CompactLength, CoreStyle, Dimension, Direction, Display, GridItemStyle, GridPlacement, Layout,
     LayoutBlockContainer, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput,
-    LayoutPartialTree, LengthPercentage, LengthPercentageAuto, Line, NodeId, Overflow, Point,
-    Position, Rect, RequestedAxis, RunMode, Size, Style, TaffyError, TaffyResult,
+    LayoutPartialTree, LeafOutput, LengthPercentage, LengthPercentageAuto, Line, NodeId, Overflow,
+    Point, Position, Rect, RequestedAxis, RunMode, Size, Style, TaffyError, TaffyResult,
     TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
-    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_leaf_layout,
-    compute_root_layout,
+    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
+    compute_leaf_layout_with_baselines, compute_root_layout,
 };
 
 mod style_pool;
@@ -43,6 +43,8 @@ const CACHE_VALID: u8 = 1 << 0;
 const CACHE_COLLAPSE_THROUGH: u8 = 1 << 1;
 const CACHE_HAS_BASELINE_X: u8 = 1 << 2;
 const CACHE_HAS_BASELINE_Y: u8 = 1 << 3;
+const CACHE_HAS_LAST_BASELINE_X: u8 = 1 << 4;
+const CACHE_HAS_LAST_BASELINE_Y: u8 = 1 << 5;
 
 /// Explicit grid placement override for table cells and captions.
 ///
@@ -160,6 +162,8 @@ struct FinalCache {
     content_size: Size<f32>,
     baseline_x: f32,
     baseline_y: f32,
+    last_baseline_x: f32,
+    last_baseline_y: f32,
     top_margin: CollapsibleMarginSet,
     bottom_margin: CollapsibleMarginSet,
     flags: u8,
@@ -178,6 +182,8 @@ impl FinalCache {
             content_size: Size::ZERO,
             baseline_x: 0.0,
             baseline_y: 0.0,
+            last_baseline_x: 0.0,
+            last_baseline_y: 0.0,
             top_margin: CollapsibleMarginSet::ZERO,
             bottom_margin: CollapsibleMarginSet::ZERO,
             flags: 0,
@@ -187,6 +193,11 @@ impl FinalCache {
     #[inline]
     const fn is_empty(&self) -> bool {
         (self.flags & CACHE_VALID) == 0
+    }
+
+    #[inline]
+    fn first_baseline_y(&self) -> Option<f32> {
+        (!self.is_empty() && (self.flags & CACHE_HAS_BASELINE_Y != 0)).then_some(self.baseline_y)
     }
 
     #[inline]
@@ -200,6 +211,10 @@ impl FinalCache {
             first_baselines: Point {
                 x: (self.flags & CACHE_HAS_BASELINE_X != 0).then_some(self.baseline_x),
                 y: (self.flags & CACHE_HAS_BASELINE_Y != 0).then_some(self.baseline_y),
+            },
+            last_baselines: Point {
+                x: (self.flags & CACHE_HAS_LAST_BASELINE_X != 0).then_some(self.last_baseline_x),
+                y: (self.flags & CACHE_HAS_LAST_BASELINE_Y != 0).then_some(self.last_baseline_y),
             },
             top_margin: self.top_margin,
             bottom_margin: self.bottom_margin,
@@ -220,6 +235,14 @@ impl FinalCache {
         if let Some(y) = out.first_baselines.y {
             flags |= CACHE_HAS_BASELINE_Y;
             self.baseline_y = y;
+        }
+        if let Some(x) = out.last_baselines.x {
+            flags |= CACHE_HAS_LAST_BASELINE_X;
+            self.last_baseline_x = x;
+        }
+        if let Some(y) = out.last_baselines.y {
+            flags |= CACHE_HAS_LAST_BASELINE_Y;
+            self.last_baseline_y = y;
         }
         self.key = key;
         self.size = out.size;
@@ -343,6 +366,10 @@ impl CoreStyle for GridChildStyle<'_> {
     #[inline(always)]
     fn direction(&self) -> Direction {
         self.style.direction()
+    }
+    #[inline(always)]
+    fn writing_mode(&self) -> taffy::WritingMode {
+        self.style.writing_mode()
     }
     #[inline(always)]
     fn overflow(&self) -> Point<Overflow> {
@@ -739,6 +766,12 @@ impl<NodeContext> LayoutTree<NodeContext> {
         Ok(&self.nodes[idx].layout)
     }
 
+    /// Cached horizontal first baseline (`y` from border-box top) computed for `node`, if any.
+    #[inline]
+    pub(crate) fn first_baseline_y(&self, node: NodeId) -> Option<f32> {
+        self.nodes.get(usize::from(node))?.cache.first_baseline_y()
+    }
+
     #[inline]
     pub(crate) fn get_node_context(&self, node: NodeId) -> Option<&NodeContext> {
         self.contexts.get(usize::from(node))?.as_deref()
@@ -792,7 +825,8 @@ impl<NodeContext> LayoutTree<NodeContext> {
             Option<&mut NodeContext>,
             &Style,
             &[taffy::FloatBand],
-        ) -> Size<f32>,
+            RunMode,
+        ) -> LeafOutput,
     {
         let _ = self.valid_index(node_id, TaffyError::InvalidInputNode)?;
         let mut view = LayoutView {
@@ -1015,7 +1049,8 @@ pub(crate) trait MeasureFn<NodeContext>:
     Option<&mut NodeContext>,
     &Style,
     &[taffy::FloatBand],
-) -> Size<f32>
+    RunMode,
+) -> LeafOutput
 {
 }
 
@@ -1027,7 +1062,8 @@ impl<NodeContext, F> MeasureFn<NodeContext> for F where
         Option<&mut NodeContext>,
         &Style,
         &[taffy::FloatBand],
-    ) -> Size<f32>
+        RunMode,
+    ) -> LeafOutput
 {
 }
 
@@ -1089,10 +1125,11 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
             }
         }
         let context = self.tree.contexts[idx].as_deref_mut();
+        let run_mode = inputs.run_mode;
         let measure = |known, available| {
-            (self.measure_function)(known, available, node_id, context, style, &bands)
+            (self.measure_function)(known, available, node_id, context, style, &bands, run_mode)
         };
-        let out = compute_leaf_layout(
+        let out = compute_leaf_layout_with_baselines(
             inputs,
             style,
             |val, basis| resolve_calc_in(calcs, val, basis),

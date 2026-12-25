@@ -318,6 +318,8 @@ fn max_track(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Areas {
     areas: HashMap<String, Area>,
+    row_count: u16,
+    column_count: u16,
 }
 
 /// An area's first and one-past-last rows and columns, as line numbers.
@@ -331,8 +333,11 @@ struct Area {
 pub(crate) fn areas(text: &str) -> Areas {
     let mut found: HashMap<String, Area> = HashMap::new();
     let rows = quoted_rows(text);
+    let mut max_cols = 0usize;
     for (r, row) in rows.iter().enumerate() {
+        let mut cols_in_row = 0usize;
         for (c, name) in row.split_whitespace().enumerate() {
+            cols_in_row = c + 1;
             if name.chars().all(|ch| ch == '.') {
                 continue;
             }
@@ -344,8 +349,13 @@ pub(crate) fn areas(text: &str) -> Areas {
             area.row = [area.row[0].min(r), area.row[1].max(r + 1)];
             area.column = [area.column[0].min(c), area.column[1].max(c + 1)];
         }
+        max_cols = max_cols.max(cols_in_row);
     }
-    Areas { areas: found }
+    Areas {
+        areas: found,
+        row_count: rows.len().min(u16::MAX as usize) as u16,
+        column_count: max_cols.min(u16::MAX as usize) as u16,
+    }
 }
 
 fn quoted_rows(text: &str) -> Vec<String> {
@@ -368,6 +378,53 @@ fn quoted_rows(text: &str) -> Vec<String> {
 impl Areas {
     pub(crate) fn is_empty(&self) -> bool {
         self.areas.is_empty()
+    }
+
+    /// Converts parsed areas to Taffy's representation (transposing row/column axes for vertical grids).
+    pub(crate) fn to_taffy(&self, transpose: bool) -> Option<taffy::GridTemplateAreas<String>> {
+        if self.row_count == 0 || self.column_count == 0 {
+            return None;
+        }
+        let mut list: Vec<taffy::GridTemplateArea<String>> = self
+            .areas
+            .iter()
+            .map(|(name, area)| {
+                let (row_start, row_end, column_start, column_end) = if transpose {
+                    (
+                        area.column[0].max(1) as u16,
+                        area.column[1].max(1) as u16,
+                        area.row[0].max(1) as u16,
+                        area.row[1].max(1) as u16,
+                    )
+                } else {
+                    (
+                        area.row[0].max(1) as u16,
+                        area.row[1].max(1) as u16,
+                        area.column[0].max(1) as u16,
+                        area.column[1].max(1) as u16,
+                    )
+                };
+                taffy::GridTemplateArea {
+                    name: name.clone(),
+                    row_start,
+                    row_end,
+                    column_start,
+                    column_end,
+                }
+            })
+            .collect();
+        // Keep deterministic order for StylePool deduplication and hashing.
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        let (row_count, column_count) = if transpose {
+            (self.column_count, self.row_count)
+        } else {
+            (self.row_count, self.column_count)
+        };
+        Some(taffy::GridTemplateAreas {
+            areas: list,
+            row_count,
+            column_count,
+        })
     }
 }
 

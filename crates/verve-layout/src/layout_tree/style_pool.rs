@@ -179,6 +179,7 @@ fn hash_style(style: &Style) -> u64 {
         item_is_replaced,
         box_sizing,
         direction,
+        writing_mode,
         overflow,
         scrollbar_width,
         float,
@@ -224,6 +225,7 @@ fn hash_style(style: &Style) -> u64 {
         *item_is_replaced,
         *box_sizing,
         *direction,
+        *writing_mode,
         *overflow,
         *float,
         *clear,
@@ -277,6 +279,7 @@ fn pack_style_flags(
     item_is_replaced: bool,
     box_sizing: BoxSizing,
     direction: Direction,
+    writing_mode: taffy::WritingMode,
     overflow: Point<Overflow>,
     float: Float,
     clear: Clear,
@@ -305,6 +308,7 @@ fn pack_style_flags(
         | (flex_direction_code(flex_direction) << 19)
         | (flex_wrap_code(flex_wrap) << 21)
         | (grid_auto_flow_code(grid_auto_flow) << 23)
+        | ((writing_mode as u64) << 25)
 }
 
 #[allow(clippy::too_many_arguments)]

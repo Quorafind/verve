@@ -21,7 +21,8 @@ use gpui::{
     WindowTextSystem, px,
 };
 use verve_layout::{
-    FaceDescriptors, FontKey, FontMetrics, FontRequest, PlacedGlyph, ShapedRun, TextMeasurer, fonts,
+    FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphHalt, PlacedGlyph, ShapedRun,
+    TextMeasurer, fonts,
 };
 
 use crate::font_name;
@@ -96,6 +97,8 @@ struct AddedEntry {
     /// `None` for permanent fonts installed via [`GpuiMeasurer::install_font`].
     batch: Option<CustomFontBatch>,
     refcount: usize,
+    /// Parsed OpenType `halt`/`vhal` table for CSS Text 4 `text-spacing-trim`.
+    halt: Option<Arc<crate::ot_halt::HaltTable>>,
 }
 
 /// One font of a resolved stack, in the order they are tried.
@@ -252,6 +255,8 @@ struct Inner {
     run_bytes: usize,
     /// Fallback `FontId`s already reported to `glyph_raster` for offscreen rasterization.
     recorded_fallbacks: HashSet<FontId>,
+    /// Lazily cached OpenType `halt`/`vhal` tables per GPUI `FontId`.
+    halt_by_id: HashMap<FontId, Option<Arc<crate::ot_halt::HaltTable>>>,
 }
 
 /// About what a shaped run costs to keep.
@@ -332,6 +337,7 @@ impl GpuiMeasurer {
                 run_order: VecDeque::new(),
                 run_bytes: 0,
                 recorded_fallbacks: HashSet::new(),
+                halt_by_id: HashMap::new(),
             }),
         };
         Self::over(Arc::new(core))
@@ -544,12 +550,14 @@ impl GpuiMeasurer {
             italic,
             alone,
         };
+        let halt = crate::ot_halt::HaltTable::from_font_bytes(bytes).map(Arc::new);
         inner.added.insert(
             hash,
             AddedEntry {
                 font: added.clone(),
                 batch: Some(batch),
                 refcount: 1,
+                halt,
             },
         );
         Some(added)
@@ -671,6 +679,7 @@ impl GpuiMeasurer {
         };
         inner.added_names.insert(own.to_lowercase());
         let (weight, italic) = font_name::own_style(bytes);
+        let halt = crate::ot_halt::HaltTable::from_font_bytes(bytes).map(Arc::new);
         inner.added.insert(
             hash,
             AddedEntry {
@@ -682,6 +691,7 @@ impl GpuiMeasurer {
                 },
                 batch: None,
                 refcount: 0,
+                halt,
             },
         );
         true
@@ -1134,6 +1144,39 @@ impl TextMeasurer for GpuiMeasurer {
         shaped
     }
 
+    fn glyph_halt(
+        &self,
+        _font: FontKey,
+        glyph_font: FontKey,
+        glyph_id: u32,
+        size: f32,
+        vertical: bool,
+    ) -> Option<GlyphHalt> {
+        let gid = u16::try_from(glyph_id).ok()?;
+        let font_id = Self::font_id(glyph_font);
+        let mut inner = self.lock();
+        if let Some(cached) = inner.halt_by_id.get(&font_id) {
+            return cached.as_ref()?.query(gid, size, vertical);
+        }
+        let custom = self
+            .core
+            .system
+            .get_font_for_id(font_id)
+            .and_then(|gpui_font| {
+                inner
+                    .added
+                    .values()
+                    .find(|entry| entry.font.family.eq_ignore_ascii_case(&gpui_font.family))
+                    .map(|entry| entry.halt.clone())
+            });
+        let table = match custom {
+            Some(found) => found,
+            None => crate::glyph_raster::load_platform_halt_table(Some(&self.core.system), font_id),
+        };
+        inner.halt_by_id.insert(font_id, table.clone());
+        table?.query(gid, size, vertical)
+    }
+
     fn finish_layout(&self) {
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::LayoutFinished);
         let mut inner = self.lock();
@@ -1196,6 +1239,7 @@ fn evict_unloaded_font_caches(inner: &mut Inner, family: &str, removed_ids: &[Fo
         for id in removed_ids {
             inner.primary_variants.remove(id);
             inner.recorded_fallbacks.remove(id);
+            inner.halt_by_id.remove(id);
         }
         crate::glyph_raster::unregister_fallback_hints(removed_ids);
     }

@@ -548,14 +548,15 @@ fn read_box_in_tree(
     let container = node.flat_parent().map(|parent| &tree.boxes[parent].props);
     let areas = container.and_then(|props| props.grid_areas());
     let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-    let in_grid =
-        container.is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
+    let grid = container.map_or(crate::props::GridContext::None, |props| {
+        crate::props::GridContext::from_box(props.display, props.is_vertical_writing_mode())
+    });
     read_props(
         snapshot,
         measurer,
         root,
         node.node,
-        (areas, flex, in_grid),
+        (areas, flex, grid),
         remembered,
     )
 }
@@ -910,6 +911,7 @@ fn install_one_reread(
     let mut ifc = Ifc::new(parts);
     ifc.box_index = index as u32;
     ifc.vertical = props.is_vertical_writing_mode();
+    ifc.vertical_rl = props.is_vertical_rl();
     ifc.set_intrinsic(props.intrinsic);
     let taffy = tree.boxes[index].taffy;
     if let Some(old) = tree.taffy.get_node_context(taffy)
