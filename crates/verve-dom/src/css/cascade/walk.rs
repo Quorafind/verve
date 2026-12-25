@@ -585,9 +585,9 @@ impl<'a> Walk<'a> {
         // What a node inherits is resolved already, so only a node that declares a custom
         // property or a `var()` has anything to work out; the rest would copy every inherited
         // custom property (a theme has hundreds) to find them unchanged.
-        let varied = matched
-            .iter()
-            .any(|(_, d)| d.name.starts_with("--") || d.value.contains("var("));
+        let varied = matched.iter().any(|(_, d)| {
+            d.name.starts_with("--") || d.value.contains("var(") || d.value.contains("if(")
+        });
         let has_attr = node.is_some() && matched.iter().any(|(_, d)| has_attr_call(&d.value));
         let font = {
             let _time = profile::time(Phase::Declarations);
@@ -611,7 +611,8 @@ impl<'a> Walk<'a> {
                 || !self.styler.properties.is_empty()
                 || style.own().keys().any(|key| key.starts_with('\u{0}'))
             {
-                resolve_variables(&mut style, inherited);
+                let env = self.styler.environment().clone();
+                resolve_variables(&mut style, inherited, &env);
             }
         }
         if let Some(taint) = attr_taint {

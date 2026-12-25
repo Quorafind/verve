@@ -6,12 +6,13 @@ use std::collections::{HashMap, HashSet};
 use super::cascade::{Precedence, Rank};
 use super::layer::{History, Place};
 use super::logical::{LOGICAL, WritingMode, is_pair, maybe_logical, physical};
+use super::media::Environment;
 use super::sheet::Declaration;
 use super::shorthand::{expansion, longhands, note_var, pending};
 use super::style::Style;
 use super::values::{
     CssKeyword, FONT_LONGHANDS, MAX_VARIABLE_BYTES, css_keyword, font_longhands, is_inherited,
-    resolve_custom_into, set_declared, substitute,
+    resolve_custom_into, set_declared, substitute_env,
 };
 
 /// Whether a declaration's value is the keyword `revert` or `revert-layer`.
@@ -406,7 +407,11 @@ fn take_own_customs(style: &mut Style) -> HashMap<String, String> {
     names.dedup();
     let varied: Vec<String> = names
         .into_iter()
-        .filter(|name| style.get(name).is_some_and(|value| value.contains("var(")))
+        .filter(|name| {
+            style
+                .get(name)
+                .is_some_and(|value| value.contains("var(") || value.contains("if("))
+        })
         .collect();
     varied
         .into_iter()
@@ -452,7 +457,7 @@ fn is_reopened_shorthand(property: &str) -> bool {
 
 /// `var()` resolved against what `style` holds, custom properties included; a value that
 /// cannot be falls back to what it inherits, if it is inherited.
-pub(super) fn resolve_variables(style: &mut Style, inherited: &Style) {
+pub(super) fn resolve_variables(style: &mut Style, inherited: &Style, env: &Environment) {
     // What a node inherits is resolved already (no `var()` left in a custom property): a custom
     // property is substituted on the node that declares it, and its children take that value.
     // So only the custom properties with a `var()` in them are the node's own to work out, among
@@ -460,7 +465,7 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style) {
     // other properties then read `style` itself.
     let own = take_own_customs(style);
     if !own.is_empty() {
-        resolve_custom_into(&own, style);
+        resolve_custom_into(&own, style, env);
     }
     // Only the node's own custom properties can be too long to be substituted: they are dropped,
     // as they are when resolved.
@@ -471,20 +476,21 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style) {
     });
     let mut resolutions: Vec<(String, Option<String>, bool)> =
         too_long.map(|name| (name.clone(), None, false)).collect();
+    let substituted = |value: &str| value.contains("var(") || value.contains("if(");
     if style.shares_inherited_with(inherited) {
         resolutions.extend(
             style
                 .own()
                 .iter()
-                .filter(|(_, value)| value.contains("var("))
-                .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
+                .filter(|(_, value)| substituted(value))
+                .map(|(key, value)| (key.clone(), substitute_env(value, &*style, env, 0), true)),
         );
     } else {
         resolutions.extend(
             style
                 .plain_iter()
-                .filter(|(_, value)| value.contains("var("))
-                .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
+                .filter(|(_, value)| substituted(value))
+                .map(|(key, value)| (key.clone(), substitute_env(value, &*style, env, 0), true)),
         );
     }
     let mut reopen = Vec::new();

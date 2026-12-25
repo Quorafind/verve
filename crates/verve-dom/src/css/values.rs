@@ -778,6 +778,12 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
 pub(super) const MAX_VARIABLE_BYTES: usize = 64 * 1024;
 
 fn next_var(value: &str, from: usize) -> Option<usize> {
+    next_substitution(value, from).and_then(|(at, is_if)| (!is_if).then_some(at))
+}
+
+/// The next place in `value`, from `from` on, where `var(` or `if(` starts: its index and
+/// whether it is `if(`.
+fn next_substitution(value: &str, from: usize) -> Option<(usize, bool)> {
     let mut quote = None;
     let mut escaped = false;
     for (offset, c) in value[from..].char_indices() {
@@ -796,7 +802,9 @@ fn next_var(value: &str, from: usize) -> Option<usize> {
         } else if matches!(c, '\'' | '"') {
             quote = Some(c);
         } else if value[from + offset..].starts_with("var(") {
-            return Some(from + offset);
+            return Some((from + offset, false));
+        } else if value[from + offset..].starts_with("if(") {
+            return Some((from + offset, true));
         }
     }
     None
@@ -805,15 +813,50 @@ fn next_var(value: &str, from: usize) -> Option<usize> {
 /// `custom`, worked out among themselves and against what `resolved` holds already, which they
 /// are added to as they come out: the ones that read each other in a cycle, or a `var()` that
 /// cannot be filled, are left out.
-pub(super) fn resolve_custom_into(custom: &HashMap<String, String>, resolved: &mut Style) {
-    let dependencies = var_dependencies(custom);
-    let order = finishing_order(custom, &dependencies);
+///
+/// A value with an `if()` in it is worked out after the others: which branch it takes may read
+/// them, and only the branch taken is read at all, so a cycle in a branch not taken is none.
+pub(super) fn resolve_custom_into(
+    custom: &HashMap<String, String>,
+    resolved: &mut Style,
+    env: &Environment,
+) {
+    let plain: HashMap<String, String> = custom
+        .iter()
+        .filter(|(_, value)| !value.contains("if("))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let dependencies = var_dependencies(&plain);
+    let order = finishing_order(&plain, &dependencies);
     let invalid = cyclic_names(&order, &dependencies);
     for name in order {
         if !invalid.contains(&name)
-            && let Some(value) = substitute(&custom[&name], &*resolved, 0)
+            && let Some(value) = substitute(&plain[&name], &*resolved, 0)
         {
             resolved.insert(name, value);
+        }
+    }
+    let mut pending: Vec<&String> = custom
+        .iter()
+        .filter_map(|(name, value)| {
+            (value.contains("if(") && resolved.get(name).is_none()).then_some(name)
+        })
+        .collect();
+    loop {
+        let mut progress = false;
+        let mut still = Vec::new();
+        for name in pending {
+            match substitute_env(&custom[name], &*resolved, env, 0) {
+                Some(value) => {
+                    resolved.insert(name.clone(), value);
+                    progress = true;
+                }
+                None => still.push(name),
+            }
+        }
+        pending = still;
+        if !progress {
+            break;
         }
     }
 }
@@ -943,58 +986,42 @@ pub(super) fn substitute<L: Lookup + ?Sized>(
     custom: &L,
     depth: usize,
 ) -> Option<String> {
+    substitute_env(value, custom, &Environment::default(), depth)
+}
+
+/// [`substitute`], with the environment an `if()`'s `media()` tests are asked of: `var()` is
+/// filled in from `custom`, and `if()` is replaced by the branch of its first test that holds.
+pub(super) fn substitute_env<L: Lookup + ?Sized>(
+    value: &str,
+    custom: &L,
+    env: &Environment,
+    depth: usize,
+) -> Option<String> {
     if value.len() > MAX_VARIABLE_BYTES || depth >= 64 {
         return None;
     }
     let mut out = String::new();
     let mut from = 0;
-    while let Some(start) = next_var(value, from) {
+    while let Some((start, is_if)) = next_substitution(value, from) {
         out.push_str(&value[from..start]);
-        let inner_start = start + 4;
-        let mut paren = 1;
-        let mut end = None;
-        let mut quote = None;
-        let mut escaped = false;
-        for (offset, c) in value[inner_start..].char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if c == '\\' {
-                escaped = true;
-                continue;
-            }
-            if let Some(q) = quote {
-                if c == q {
-                    quote = None;
-                }
-                continue;
-            }
-            match c {
-                '\'' | '"' => quote = Some(c),
-                '(' => paren += 1,
-                ')' => {
-                    paren -= 1;
-                    if paren == 0 {
-                        end = Some(inner_start + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end?;
+        let inner_start = start + if is_if { 3 } else { 4 };
+        let end = super::if_fn::matching_close(value, inner_start)?;
         let inner = &value[inner_start..end];
-        let (name, fallback) = match inner.split_once(',') {
-            Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
-            None => (inner.trim(), None),
-        };
-        if !name.starts_with("--") || name.chars().any(char::is_whitespace) {
-            return None;
-        }
-        let replacement = match custom.custom(name) {
-            Some(value) => value.clone(),
-            None => substitute(fallback?, custom, depth + 1)?,
+        let replacement = if is_if {
+            let chosen = super::if_fn::choose_branch(inner, custom, env, depth)?;
+            substitute_env(&chosen, custom, env, depth + 1)?
+        } else {
+            let (name, fallback) = match inner.split_once(',') {
+                Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
+                None => (inner.trim(), None),
+            };
+            if !name.starts_with("--") || name.chars().any(char::is_whitespace) {
+                return None;
+            }
+            match custom.custom(name) {
+                Some(value) => value.clone(),
+                None => substitute_env(fallback?, custom, env, depth + 1)?,
+            }
         };
         if out.len().saturating_add(replacement.len()) > MAX_VARIABLE_BYTES {
             return None;

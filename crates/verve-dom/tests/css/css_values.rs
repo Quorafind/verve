@@ -617,3 +617,34 @@ fn round2_attr_palette_mix_selectors_text_transform_and_calc_size() {
         );
     });
 }
+
+#[test]
+fn inline_if_tests_choose_a_branch_and_cycles_invalidate() {
+    on_page(|| {
+        let mut page = styled(
+            r#"
+            #target { --x: 3; --p: if(style(--x: 3): one; else: two); --q: if(style(--x: 0): one; else: two); }
+            #media { --m: if(media(min-width: 1px): wide; else: narrow);
+                     background-color: if(supports(display: grid): rgb(1, 2, 3); else: rgb(4, 5, 6)); }
+            #cycle { --x: 3; --p: if(style(--x: 3): var(--p); else: value); }
+            #nested { --x: 3; --a: if(style(--x: 3): if(style(--x: 3): deep; else: shallow); else: no); }
+            #none { color: rgb(255, 0, 0); color: if(style(--x: 0): blue); }
+            "#,
+            r#"<div id="target"></div><div id="media"></div><div id="cycle"></div>
+               <div id="nested"></div><div id="none"></div>"#,
+        );
+        assert_eq!(style(&mut page, "target", "--p"), "one");
+        assert_eq!(style(&mut page, "target", "--q"), "two");
+        assert_eq!(style(&mut page, "media", "--m"), "wide");
+        assert_eq!(
+            style(&mut page, "media", "background-color"),
+            "rgb(1, 2, 3)"
+        );
+        // A branch that reads the property being computed is a cycle: the property is invalid.
+        assert_eq!(style(&mut page, "cycle", "--p"), "");
+        assert_eq!(style(&mut page, "nested", "--a"), "deep");
+        // No test holds and there is no `else`: the declaration is invalid at computed-value
+        // time, and an inherited property falls back to what it inherits.
+        assert_eq!(style(&mut page, "none", "color"), "rgb(0, 0, 0)");
+    });
+}

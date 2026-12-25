@@ -105,6 +105,10 @@ fn eval_media_expr(expr: &str, env: &Environment) -> bool {
         }
         return feature_matches(inner, env);
     }
+    // A bare `<media-feature>` (`media(min-width: 1px)` in `if()`, `height <= 600px`).
+    if trimmed.contains(':') || trimmed.contains(['<', '>', '=']) {
+        return feature_matches(trimmed, env);
+    }
     match trimmed {
         "all" | "" => true,
         "screen" => !env.print,
@@ -424,7 +428,7 @@ fn eval_style_query<'a>(expr: &str, style_lookup: &dyn Fn(&str) -> Option<&'a st
     }
 }
 
-fn split_keyword_top<'a>(text: &'a str, kw: &str) -> Vec<&'a str> {
+pub(super) fn split_keyword_top<'a>(text: &'a str, kw: &str) -> Vec<&'a str> {
     let bytes = text.as_bytes();
     let kw_len = kw.len();
     let mut parts = Vec::new();
