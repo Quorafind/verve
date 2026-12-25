@@ -967,6 +967,7 @@ mod tests {
                 color: [0., 0., 0., 0.],
                 glyphs,
                 bounds: Rect::new(0., 0., 80., 60.),
+                orientation: verve_layout::GlyphOrientation::Horizontal,
             },
         }];
         let baked = bake_text_clip(

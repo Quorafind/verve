@@ -288,6 +288,28 @@ pub(crate) fn aligned(align: Align, start: f32, length: f32, port: f32, current:
     }
 }
 
+/// Like [`aligned`], flipping `Start` and `End` when `reversed` is true (e.g. `direction: rtl` or
+/// `writing-mode: vertical-rl`).
+pub(crate) fn aligned_in(
+    align: Align,
+    start: f32,
+    length: f32,
+    port: f32,
+    current: f32,
+    reversed: bool,
+) -> f32 {
+    let physical = if reversed {
+        match align {
+            Align::Start => Align::End,
+            Align::End => Align::Start,
+            other => other,
+        }
+    } else {
+        align
+    };
+    aligned(physical, start, length, port, current)
+}
+
 /// The offset closest to `current` that is at most `most` and at least `least`: a caret already
 /// in sight moves nothing.
 pub(crate) fn nearest_scroll(current: f32, most: f32, least: f32) -> f32 {

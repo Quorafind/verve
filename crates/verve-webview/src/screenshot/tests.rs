@@ -987,3 +987,162 @@ fn svg_url_clip_path_mask_filter_and_light_dark_image_render_correctly() {
     // 4. light-dark(<image>, <image>) under color-scheme: dark -> green gradient (x=140, y=20).
     assert_eq!(pixel(&pic, 140, 20), [0, 128, 0, 255]);
 }
+
+#[test]
+fn focus_visible_paints_default_ring_unless_author_overrides_outline() {
+    let html = r#"<style>
+        body { margin: 0; background: #ffffff; }
+        button { width: 40px; height: 20px; border: 0; background: #eeeeee; margin: 10px; }
+        #none:focus-visible { outline: none; }
+        a { display: inline; text-decoration: none; color: #000000; }
+    </style>
+    <button id="btn">OK</button>
+    <button id="none">NO</button>
+    <div style="margin: 10px"><a id="lnk" href="https://example.test">Link</a></div>"#;
+    // Focus `#btn` via keyboard navigation (or direct focus before pointer input -> `:focus-visible`).
+    let (list_btn, pic_btn) = layout_and_render_html(
+        html,
+        (160, 80),
+        Some("document.getElementById('btn').focus();"),
+        Some([1.; 4]),
+    );
+    let has_focus_ring = |pic: &Pixmap, x0: u32, y0: u32, x1: u32, y1: u32| {
+        (y0..y1).any(|y| {
+            (x0..x1).any(|x| {
+                let [r, g, b, a] = pixel(pic, x, y);
+                a > 200 && b > 150 && b > r.saturating_add(80) && g < 150
+            })
+        })
+    };
+    assert!(
+        has_focus_ring(&pic_btn, 4, 4, 56, 36),
+        "expected blue :focus-visible ring pixels around focused #btn (items={})",
+        list_btn.items.len()
+    );
+
+    // Author `outline: none` suppresses the ring around `#none`.
+    let (_, pic_none) = layout_and_render_html(
+        html,
+        (160, 80),
+        Some("document.getElementById('none').focus();"),
+        Some([1.; 4]),
+    );
+    assert!(
+        !has_focus_ring(&pic_none, 0, 0, 160, 80),
+        "expected no focus ring when author sets outline: none"
+    );
+
+    // Inline `<a href>` matching `:focus-visible` paints a focus ring around its inline span.
+    let (_, pic_lnk) = layout_and_render_html(
+        html,
+        (160, 80),
+        Some("document.getElementById('lnk').focus();"),
+        Some([1.; 4]),
+    );
+    assert!(
+        has_focus_ring(&pic_lnk, 4, 35, 90, 78),
+        "expected blue :focus-visible ring pixels around focused inline <a>"
+    );
+}
+
+#[test]
+fn vertical_writing_mode_text_paints_vertically_in_screenshot() {
+    struct BlockGlyphRaster;
+    impl GlyphRaster for BlockGlyphRaster {
+        fn glyph(&self, _font: FontKey, _glyph: u32, _size: f32) -> Option<Arc<GlyphMask>> {
+            Some(Arc::new(GlyphMask {
+                left: 1,
+                top: -12,
+                width: 10,
+                height: 12,
+                coverage: vec![255; 10 * 12],
+            }))
+        }
+    }
+
+    let html = r#"<style>
+        body { margin: 0; background: #ffffff; }
+        #vrl {
+            position: absolute; left: 0; top: 0; width: 80px; height: 140px;
+            writing-mode: vertical-rl; font-size: 16px; line-height: 20px; color: #ff0000;
+        }
+        #vlr {
+            position: absolute; left: 90px; top: 0; width: 80px; height: 140px;
+            writing-mode: vertical-lr; font-size: 16px; line-height: 20px; color: #0000ff;
+        }
+        #sw {
+            position: absolute; left: 180px; top: 0; width: 40px; height: 140px;
+            writing-mode: vertical-rl; text-orientation: sideways;
+            font-size: 16px; line-height: 20px; color: #008000;
+        }
+    </style>
+    <div id="vrl">ABCD</div>
+    <div id="vlr">」「「</div>
+    <div id="sw">ABCD</div>"#;
+
+    let (list, _) = layout_and_render_html(html, (240, 140), None, Some([1.; 4]));
+    let orientations: Vec<verve_layout::GlyphOrientation> = list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            PaintItem::Glyphs { orientation, .. } => Some(*orientation),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        orientations.contains(&verve_layout::GlyphOrientation::VerticalUpright)
+            && orientations.contains(&verve_layout::GlyphOrientation::VerticalSideways),
+        "expected vertical glyph orientations in display list, got {orientations:?}"
+    );
+
+    let pic = render_with_text(
+        &list,
+        &ImageTable::default(),
+        &VideoFrameTable::default(),
+        (240, 140),
+        Some([1.; 4]),
+        &|_| None,
+        &BlockGlyphRaster,
+    )
+    .expect("vertical text pixmap");
+
+    // Measure bounding box of red pixels (#vrl: vertical-rl right column) and blue pixels (#vlr: vertical-lr left column).
+    let color_bbox = |pred: &dyn Fn([u8; 4]) -> bool| -> Option<(u32, u32, u32, u32)> {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0, 0);
+        for y in 0..140 {
+            for x in 0..240 {
+                if pred(pixel(&pic, x, y)) {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x <= max_x).then_some((min_x, min_y, max_x, max_y))
+    };
+
+    let (rx0, ry0, rx1, ry1) =
+        color_bbox(&|[r, g, b, _]| r > 200 && g < 50 && b < 50).expect("red #vrl ink");
+    // In vertical-rl, ink must sit in the right column (x >= 55) and extend taller than wide!
+    assert!(
+        rx0 >= 55 && rx1 <= 85 && (ry1 - ry0) > (rx1 - rx0),
+        "vertical-rl text must paint vertically down right column: bbox=({rx0},{ry0})..({rx1},{ry1})"
+    );
+
+    let (bx0, by0, bx1, by1) =
+        color_bbox(&|[r, g, b, _]| b > 200 && r < 50 && g < 50).expect("blue #vlr ink");
+    // In vertical-lr (starting at x=90), ink must sit in the left column (x in 90..115) and extend vertically!
+    assert!(
+        bx0 >= 88 && bx1 <= 115 && (by1 - by0) > (bx1 - bx0),
+        "vertical-lr text must paint vertically down left column: bbox=({bx0},{by0})..({bx1},{by1})"
+    );
+
+    let (gx0, gy0, gx1, gy1) =
+        color_bbox(&|[r, g, b, _]| g > 100 && r < 50 && b < 50).expect("green #sw ink");
+    // Sideways vertical text must also advance vertically downward (taller than wide)!
+    assert!(
+        gx0 >= 180 && (gy1 - gy0) > (gx1 - gx0),
+        "sideways vertical text must paint vertically: bbox=({gx0},{gy0})..({gx1},{gy1})"
+    );
+}

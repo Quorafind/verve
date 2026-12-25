@@ -455,22 +455,23 @@ impl GridItem {
         })
     }
 
-    /// Compute the item's resolved margins for size contributions. Horizontal percentage margins always resolve
-    /// to zero if the container size is indefinite as otherwise this would introduce a cyclic dependency.
+    /// Compute the item's resolved margins for size contributions. Percentage margins resolve
+    /// against `inline_basis` when definite and to zero when indefinite (preventing cyclic
+    /// intrinsic dependencies).
     #[inline(always)]
     pub fn margins_axis_sums_with_baseline_shims(
         &self,
         inline_basis: Option<f32>,
-        container_is_vertical: bool,
+        _container_is_vertical: bool,
         tree: &impl LayoutPartialTree,
     ) -> Size<f32> {
-        let (h_basis, v_basis) =
-            if container_is_vertical { (inline_basis, Some(0.0)) } else { (Some(0.0), inline_basis) };
         Rect {
-            left: self.margin.left.resolve_or_zero(h_basis, |val, basis| tree.calc(val, basis)) + self.baseline_shims.x,
-            right: self.margin.right.resolve_or_zero(h_basis, |val, basis| tree.calc(val, basis)),
-            top: self.margin.top.resolve_or_zero(v_basis, |val, basis| tree.calc(val, basis)) + self.baseline_shims.y,
-            bottom: self.margin.bottom.resolve_or_zero(v_basis, |val, basis| tree.calc(val, basis)),
+            left: self.margin.left.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis))
+                + self.baseline_shims.x,
+            right: self.margin.right.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis)),
+            top: self.margin.top.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis))
+                + self.baseline_shims.y,
+            bottom: self.margin.bottom.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis)),
         }
         .sum_axes()
     }

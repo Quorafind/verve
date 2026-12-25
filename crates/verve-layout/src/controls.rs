@@ -763,6 +763,7 @@ pub(crate) fn empty_glyphs(
         size,
         color,
         glyphs: Glyphs::default(),
+        orientation: crate::display_list::GlyphOrientation::Horizontal,
     })
 }
 

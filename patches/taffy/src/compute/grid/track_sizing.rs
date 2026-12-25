@@ -7,7 +7,7 @@ use crate::geometry::{AbstractAxis, Line, Point, Rect, Size};
 use crate::style::{AlignContent, AlignContentKeyword, AlignSelf, AvailableSpace};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
 use crate::util::sys::{f32_max, f32_min, Vec};
-use crate::util::{MaybeMath, ResolveOrZero};
+use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::CompactLength;
 use core::cmp::Ordering;
 
@@ -527,37 +527,45 @@ fn resolve_item_baselines<Tree: LayoutPartialTree>(
         };
         let margin = item.margin.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis));
 
+        let is_vertical = context.writing_mode.is_vertical();
         let available_space = Size {
             width: match grid_area_size.width {
                 Some(w) => AvailableSpace::Definite(f32_max(0.0, w - margin.horizontal_axis_sum())),
+                None if is_vertical => AvailableSpace::MaxContent,
                 None => AvailableSpace::MinContent,
             },
             height: match grid_area_size.height {
                 Some(h) => AvailableSpace::Definite(f32_max(0.0, h - margin.vertical_axis_sum())),
+                None if is_vertical => AvailableSpace::MinContent,
                 None => AvailableSpace::MaxContent,
             },
         };
+        let resolved_size = item.size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis));
         let known_dims = Size {
-            width: if axis == AbstractAxis::Block
-                && item.size.width.is_auto()
-                && !item.margin.left.is_auto()
-                && !item.margin.right.is_auto()
-                && item.justify_self == AlignSelf::STRETCH
-            {
-                grid_area_size.width.map(|w| f32_max(0.0, w - margin.horizontal_axis_sum()))
-            } else {
-                None
-            },
-            height: if axis == AbstractAxis::Inline
-                && item.size.height.is_auto()
-                && !item.margin.top.is_auto()
-                && !item.margin.bottom.is_auto()
-                && item.align_self == AlignSelf::STRETCH
-            {
-                grid_area_size.height.map(|h| f32_max(0.0, h - margin.vertical_axis_sum()))
-            } else {
-                None
-            },
+            width: resolved_size.width.or_else(|| {
+                if axis == AbstractAxis::Block
+                    && item.size.width.is_auto()
+                    && !item.margin.left.is_auto()
+                    && !item.margin.right.is_auto()
+                    && item.justify_self == AlignSelf::STRETCH
+                {
+                    grid_area_size.width.map(|w| f32_max(0.0, w - margin.horizontal_axis_sum()))
+                } else {
+                    None
+                }
+            }),
+            height: resolved_size.height.or_else(|| {
+                if axis == AbstractAxis::Inline
+                    && item.size.height.is_auto()
+                    && !item.margin.top.is_auto()
+                    && !item.margin.bottom.is_auto()
+                    && item.align_self == AlignSelf::STRETCH
+                {
+                    grid_area_size.height.map(|h| f32_max(0.0, h - margin.vertical_axis_sum()))
+                } else {
+                    None
+                }
+            }),
         };
         let measured = tree.perform_child_layout(
             item.node,

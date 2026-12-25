@@ -169,29 +169,34 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
 
             // If a single repetition already overflows the container then we return 1 as the repetition count
             // (the number of repetitions is floored at 1)
-            if first_repetition_and_non_repeating_tracks_used_space > inner_container_size {
+            const EPS: f32 = 1e-4;
+            if first_repetition_and_non_repeating_tracks_used_space > inner_container_size + EPS {
                 1u32
             } else {
                 let per_repetition_gap_used_space = (repetition_track_count as f32) * gap_size;
                 let per_repetition_used_space = per_repetition_track_used_space + per_repetition_gap_used_space;
-                let num_repetition_that_fit = (inner_container_size
-                    - first_repetition_and_non_repeating_tracks_used_space)
-                    / per_repetition_used_space;
+                if per_repetition_used_space <= 0.0 {
+                    // Avoid `0.0 / 0.0 = NaN`; huge count clamps to `max_repetitions` below.
+                    u32::MAX
+                } else {
+                    let remaining = (inner_container_size - first_repetition_and_non_repeating_tracks_used_space).max(0.0);
+                    let num_repetition_that_fit = remaining / per_repetition_used_space;
 
-                // If the container size is a preferred or maximum size:
-                //   Then we return the maximum number of repetitions that fit into the container without overflowing.
-                // If the container size is a minimum size:
-                //   - Then we return the minimum number of repetitions required to overflow the size.
-                //
-                // In all cases we add the additional repetition that was already accounted for in the special-case computation above
-                // Note: as-casts from f32 to u32 saturate, so a huge or infinite number of repetitions
-                // (e.g. due to zero-sized tracks) resolves to u32::MAX and is clamped below
-                match auto_fit_strategy {
-                    AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow => {
-                        (floor(num_repetition_that_fit) as u32).saturating_add(1)
-                    }
-                    AutoRepeatStrategy::MinRepetitionsThatDoOverflow => {
-                        (ceil(num_repetition_that_fit) as u32).saturating_add(1)
+                    // If the container size is a preferred or maximum size:
+                    //   Then we return the maximum number of repetitions that fit into the container without overflowing.
+                    // If the container size is a minimum size:
+                    //   - Then we return the minimum number of repetitions required to overflow the size.
+                    //
+                    // In all cases we add the additional repetition that was already accounted for in the special-case computation above
+                    // Note: as-casts from f32 to u32 saturate, so a huge or infinite number of repetitions
+                    // (e.g. due to zero-sized tracks) resolves to u32::MAX and is clamped below
+                    match auto_fit_strategy {
+                        AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow => {
+                            (floor(num_repetition_that_fit + EPS) as u32).saturating_add(1)
+                        }
+                        AutoRepeatStrategy::MinRepetitionsThatDoOverflow => {
+                            (ceil((num_repetition_that_fit - EPS).max(0.0)) as u32).saturating_add(1)
+                        }
                     }
                 }
             }

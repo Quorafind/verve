@@ -378,12 +378,14 @@ pub(crate) struct BoxProps {
 }
 
 /// Bit flags stored on [`BoxProps::writing_flags`].
+pub(crate) const WRITING_SUBGRID_OWN_COL_GAP: u8 = 1 << 0;
 pub(crate) const WRITING_FLEX_CROSS_FLIP: u8 = 1 << 1;
 pub(crate) const WRITING_CIS_AUTO_W: u8 = 1 << 2;
 pub(crate) const WRITING_CIS_AUTO_H: u8 = 1 << 3;
 pub(crate) const WRITING_CIS_SKIP_W: u8 = 1 << 4;
 pub(crate) const WRITING_CIS_SKIP_H: u8 = 1 << 5;
 pub(crate) const WRITING_CONTENT_HIDDEN: u8 = 1 << 6;
+pub(crate) const WRITING_SUBGRID_OWN_ROW_GAP: u8 = 1 << 7;
 
 /// What the box a node's box is in lays it out by, as far as the node's own style depends on it:
 /// boxes in the caches are told apart by it.
@@ -620,6 +622,15 @@ impl BoxProps {
     #[inline]
     pub(crate) fn flex_cross_flip(&self) -> bool {
         self.writing_flags & WRITING_FLEX_CROSS_FLIP != 0
+    }
+
+    /// Whether a subgrid explicitly authored a non-`normal` gap along `[phys_x, phys_y]`.
+    #[inline]
+    pub(crate) fn subgrid_own_gap(&self) -> [bool; 2] {
+        [
+            self.writing_flags & WRITING_SUBGRID_OWN_COL_GAP != 0,
+            self.writing_flags & WRITING_SUBGRID_OWN_ROW_GAP != 0,
+        ]
     }
 
     #[inline]

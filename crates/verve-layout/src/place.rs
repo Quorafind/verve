@@ -650,14 +650,10 @@ pub(crate) fn place(
     placed
 }
 
-/// On which axes a scroll container's offsets are below zero. The page itself is laid out from
-/// the left whatever its direction.
+/// On which axes a scroll container's offsets are below zero (including the root document when
+/// `<html>` has `direction: rtl` or a vertical writing mode).
 pub(crate) fn scrolls_back_at(tree: &BoxTree, index: usize) -> [bool; 2] {
-    if Some(index) == tree.html {
-        [false; 2]
-    } else {
-        crate::layout::scrolls_back(tree, index)
-    }
+    crate::layout::scrolls_back(tree, index)
 }
 
 /// Clamps a wanted scroll offset `[x, y]` for box `index` to its valid scrollable range.

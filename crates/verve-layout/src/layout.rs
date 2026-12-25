@@ -7,7 +7,6 @@
 use taffy::style_helpers::length;
 use taffy::{
     GridPlacement, GridTemplateComponent, MaxTrackSizingFunction, MinMax, MinTrackSizingFunction,
-    RepetitionCount,
 };
 use verve_dom::Rect;
 
@@ -93,7 +92,7 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
 pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid: &mut Laid) {
     let features = tree.features;
     if features.has(TreeFeatures::SUBGRID) {
-        let _ = resolve_subgrids(tree);
+        let _ = crate::subgrid::resolve_subgrids(tree);
         tree.invalidate_room_fits();
     }
     if features.has(TreeFeatures::INTRINSIC_HEIGHT) {
@@ -105,6 +104,11 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
     }
     tree.compute(measurer);
     read_into(tree, laid);
+    if features.has(TreeFeatures::SUBGRID) && crate::subgrid::refine_subgrids(tree, laid) {
+        tree.invalidate_room_fits();
+        tree.compute(measurer);
+        read_into(tree, laid);
+    }
     if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, laid) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
@@ -533,13 +537,18 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
             continue;
         }
         let basis = node.parent().map_or(tree.viewport.0, |parent| {
-            let [_, right, _, left] = laid.border[parent];
-            let [_, pad_right, _, pad_left] = laid.padding[parent];
-            let inner = laid.size[parent][0] - left - right;
+            let [top, right, bottom, left] = laid.border[parent];
+            let [pad_top, pad_right, pad_bottom, pad_left] = laid.padding[parent];
+            let vertical = tree.boxes[parent].props.writing_mode.is_vertical();
+            let (inner, pads) = if vertical {
+                (laid.size[parent][1] - top - bottom, pad_top + pad_bottom)
+            } else {
+                (laid.size[parent][0] - left - right, pad_left + pad_right)
+            };
             if node.props.position.is_out_of_flow() {
                 inner
             } else {
-                inner - pad_left - pad_right
+                inner - pads
             }
         });
         let resolve_side = |side: VerticalPadding| match side {
@@ -766,125 +775,6 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextM
         }
     }
     changed
-}
-
-/// Resolves `grid-template-columns: subgrid` / `grid-template-rows: subgrid` by slicing the
-/// parent grid's explicit tracks over the subgrid's placed span (CSS Grid Layout Level 2).
-fn resolve_subgrids(tree: &mut BoxTree) -> bool {
-    let mut changed = false;
-    for index in 0..tree.boxes.len() {
-        let subgrid = tree.boxes[index].props.subgrid;
-        if subgrid == [false; 2] {
-            continue;
-        }
-        let Some(parent) = tree.boxes[index].parent() else {
-            continue;
-        };
-        if !matches!(
-            tree.boxes[parent].props.display,
-            crate::props::Display::Grid | crate::props::Display::InlineGrid
-        ) {
-            continue;
-        }
-        let Ok(parent_style) = tree.taffy.style(tree.boxes[parent].taffy).cloned() else {
-            continue;
-        };
-        let taffy_node = tree.boxes[index].taffy;
-        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
-            continue;
-        };
-        let mut style = current.clone();
-        if subgrid[0] {
-            let expanded = expand_grid_tracks(&parent_style.grid_template_columns);
-            let (s, e) = subgrid_slice_range(&current.grid_column, expanded.len());
-            if e > s {
-                style.grid_template_columns = expanded[s..e]
-                    .iter()
-                    .copied()
-                    .map(GridTemplateComponent::Single)
-                    .collect();
-                if style.gap.width.into_raw().value() == 0. {
-                    style.gap.width = parent_style.gap.width;
-                }
-            }
-        }
-        if subgrid[1] {
-            let expanded = expand_grid_tracks(&parent_style.grid_template_rows);
-            let (s, e) = subgrid_slice_range(&current.grid_row, expanded.len());
-            if e > s {
-                style.grid_template_rows = expanded[s..e]
-                    .iter()
-                    .copied()
-                    .map(GridTemplateComponent::Single)
-                    .collect();
-                if style.gap.height.into_raw().value() == 0. {
-                    style.gap.height = parent_style.gap.height;
-                }
-            }
-        }
-        if style != current {
-            changed |= tree.taffy.set_style(taffy_node, style).is_ok();
-        }
-    }
-    changed
-}
-
-fn expand_grid_tracks(
-    components: &[GridTemplateComponent<String>],
-) -> Vec<taffy::TrackSizingFunction> {
-    let mut out = Vec::new();
-    for comp in components {
-        match comp {
-            GridTemplateComponent::Single(track) => out.push(*track),
-            GridTemplateComponent::Repeat(rep) => {
-                if let RepetitionCount::Count(n) = rep.count {
-                    for _ in 0..n {
-                        out.extend(rep.tracks.iter().copied());
-                    }
-                } else {
-                    out.extend(rep.tracks.iter().copied());
-                }
-            }
-        }
-    }
-    out
-}
-
-fn subgrid_slice_range(line: &taffy::Line<GridPlacement<String>>, total: usize) -> (usize, usize) {
-    if total == 0 {
-        return (0, 0);
-    }
-    let resolve_line = |p: &GridPlacement<String>| -> Option<usize> {
-        match p {
-            GridPlacement::Line(l) => {
-                let raw = l.as_i16();
-                if raw > 0 {
-                    Some((raw as usize).saturating_sub(1).min(total))
-                } else if raw < 0 {
-                    Some(((total as i32 + 1) + i32::from(raw)).clamp(0, total as i32) as usize)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    };
-    let span_of = |p: &GridPlacement<String>| -> Option<usize> {
-        match p {
-            GridPlacement::Span(n) => Some(*n as usize),
-            _ => None,
-        }
-    };
-    let start = resolve_line(&line.start).unwrap_or(0);
-    let end = resolve_line(&line.end)
-        .or_else(|| span_of(&line.end).map(|s| (start + s).min(total)))
-        .or_else(|| span_of(&line.start).map(|s| (start + s).min(total)))
-        .unwrap_or(total);
-    if end > start {
-        (start, end)
-    } else {
-        (0, total)
-    }
 }
 
 /// Resolves CSS Multi-column containers (`column-count` / `column-width` / `column-gap`) into
@@ -1220,12 +1110,25 @@ pub(crate) fn counted_boxes(tree: &BoxTree) -> Vec<usize> {
     counted
 }
 
-/// How far the `counted` boxes reach, at least the viewport.
+/// How far the `counted` boxes reach from the page's scrolling start edges, at least the viewport.
 pub(crate) fn extent_of(tree: &BoxTree, laid: &Laid, counted: &[usize]) -> [f32; 2] {
+    let back = tree
+        .html
+        .map_or([false; 2], |html| crate::layout::scrolls_back(tree, html));
     let mut extent = [tree.viewport.0, tree.viewport.1];
     for &index in counted {
-        extent[0] = extent[0].max(laid.origin[index][0] + laid.size[index][0]);
-        extent[1] = extent[1].max(laid.origin[index][1] + laid.size[index][1]);
+        let reach_x = if back[0] {
+            tree.viewport.0 - laid.origin[index][0]
+        } else {
+            laid.origin[index][0] + laid.size[index][0]
+        };
+        let reach_y = if back[1] {
+            tree.viewport.1 - laid.origin[index][1]
+        } else {
+            laid.origin[index][1] + laid.size[index][1]
+        };
+        extent[0] = extent[0].max(reach_x);
+        extent[1] = extent[1].max(reach_y);
     }
     extent
 }

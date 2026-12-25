@@ -74,10 +74,15 @@ impl BaselineContext {
     /// it `scrolls` ([csswg-drafts#7660](https://github.com/w3c/csswg-drafts/issues/7660)), or
     /// one made up from its edges when it has none.
     pub(crate) fn baseline(&self, child: WritingMode, own: Option<f32>, size: f32, scrolls: bool) -> f32 {
+        let vertical_axis = self.axis == AbsoluteAxis::Horizontal;
         match own {
             Some(own) if scrolls => f32_max(0.0, own.min(size)),
             Some(own) => own,
-            None if self.writing_mode.has_central_baseline() => size / 2.0,
+            None if self.writing_mode.has_central_baseline()
+                || (child.is_vertical() == vertical_axis && child.has_central_baseline()) =>
+            {
+                size / 2.0
+            }
             None => match self.mode_of(child) {
                 WritingMode::HorizontalTb | WritingMode::SidewaysLr => size,
                 _ => 0.0,

@@ -48,8 +48,8 @@ use std::sync::Arc;
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
     BlendMode, BorderLine, ClipPathShape, Composite, DecorationKind, DecorationStyle, DisplayList,
-    Fill, FilterOp, Glyphs, ImageKey, PaintItem, Placed, PlacedMask, ResolvedHitbox,
-    ResolvedScroller, Rgba, ScrollbarWidth, trace,
+    Fill, FilterOp, GlyphOrientation, Glyphs, ImageKey, PaintItem, Placed, PlacedMask,
+    ResolvedHitbox, ResolvedScroller, Rgba, ScrollbarWidth, trace,
 };
 
 mod scopes;
@@ -131,6 +131,7 @@ pub enum Shape {
         color: Rgba,
         glyphs: Glyphs,
         bounds: Rect,
+        orientation: GlyphOrientation,
     },
     /// An underline, overline or line-through: `bounds` is the line itself.
     Decoration {
@@ -817,6 +818,7 @@ fn lower_glyphs(placed: &Placed, out: &mut Vec<Command>) {
         size,
         color,
         glyphs,
+        orientation,
         ..
     } = placed.item
     else {
@@ -824,6 +826,20 @@ fn lower_glyphs(placed: &Placed, out: &mut Vec<Command>) {
     };
     let at = placed.in_window(Rect::new(origin[0], origin[1], 0., 0.));
     let reach = glyphs.last().map_or(0., |glyph| glyph.x) + size * 1.5;
+    let bounds = match orientation {
+        GlyphOrientation::Horizontal => {
+            Rect::new(at.x - size * 0.5, at.y - size * 1.2, reach, size * 1.8)
+        }
+        GlyphOrientation::VerticalUpright | GlyphOrientation::VerticalSideways => {
+            Rect::new(at.x - size * 1.2, at.y - size * 0.5, size * 2.4, reach)
+        }
+        GlyphOrientation::SidewaysLr => Rect::new(
+            at.x - size * 1.2,
+            at.y - reach,
+            size * 2.4,
+            reach + size * 0.5,
+        ),
+    };
     out.push(Command {
         clip: placed.clip,
         shape: Shape::Glyphs {
@@ -831,7 +847,8 @@ fn lower_glyphs(placed: &Placed, out: &mut Vec<Command>) {
             size: *size,
             color: fade(*color, placed.opacity),
             glyphs: glyphs.clone(),
-            bounds: Rect::new(at.x - size * 0.5, at.y - size * 1.2, reach, size * 1.8),
+            bounds,
+            orientation: *orientation,
         },
     });
 }
@@ -845,6 +862,7 @@ fn text_box(placed: &Placed, after: usize) -> Option<TextBox> {
         origin,
         size,
         glyphs,
+        orientation,
         ..
     } = placed.item
     else {
@@ -852,7 +870,20 @@ fn text_box(placed: &Placed, after: usize) -> Option<TextBox> {
     };
     let end = glyphs.last()?;
     let at = placed.in_window(Rect::new(origin[0], origin[1], 0., 0.));
-    let seen = Rect::new(at.x, at.y - size * 0.95, end.x + size * 0.6, size * 1.25);
+    let seen = match orientation {
+        GlyphOrientation::Horizontal => {
+            Rect::new(at.x, at.y - size * 0.95, end.x + size * 0.6, size * 1.25)
+        }
+        GlyphOrientation::VerticalUpright | GlyphOrientation::VerticalSideways => {
+            Rect::new(at.x - size * 0.6, at.y, size * 1.2, end.x + size * 0.6)
+        }
+        GlyphOrientation::SidewaysLr => Rect::new(
+            at.x - size * 0.6,
+            at.y - (end.x + size * 0.6),
+            size * 1.2,
+            end.x + size * 0.6,
+        ),
+    };
     let seen = placed
         .clip
         .map_or(Some(seen), |clip| clip.intersection(&seen))?;

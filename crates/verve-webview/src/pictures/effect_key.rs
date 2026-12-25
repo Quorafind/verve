@@ -191,6 +191,7 @@ fn hash_shape(hasher: &mut impl std::hash::Hasher, ctx: HashCtx<'_>, shape: &Sha
             color,
             glyphs,
             bounds,
+            orientation,
         } => {
             3u8.hash(hasher);
             (
@@ -199,6 +200,7 @@ fn hash_shape(hasher: &mut impl std::hash::Hasher, ctx: HashCtx<'_>, shape: &Sha
                 size.to_bits(),
                 color.map(f32::to_bits),
                 glyphs.len(),
+                *orientation as u8,
             )
                 .hash(hasher);
             hash_rect_shifted(hasher, *bounds, s, sc);

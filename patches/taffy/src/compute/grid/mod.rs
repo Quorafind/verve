@@ -1152,7 +1152,8 @@ fn resolved_tracks(tracks: &[GridTrack], counts: TrackCounts, reversed: bool) ->
     ResolvedGridTracks { sizes, explicit_start, explicit: counts.explicit as usize }
 }
 
-/// Reverses only non-gutter column tracks in-place while preserving line/gutter slots.
+/// Reverses non-gutter tracks in-place while preserving line/gutter slots, then re-synchronizes
+/// collapsed `auto-fit` gutters so every open gutter lies strictly between two uncollapsed tracks.
 fn reverse_non_gutter_tracks(tracks: &mut [GridTrack], track_counts: TrackCounts) {
     // When the explicit grid has 0/1 tracks, visual RTL mirroring is entirely determined by implicit tracks.
     // Reverse all non-gutter tracks in that case.
@@ -1168,6 +1169,7 @@ fn reverse_non_gutter_tracks(tracks: &mut [GridTrack], track_counts: TrackCounts
             left += 2;
             right = right.saturating_sub(2);
         }
+        sync_collapsed_gutters(tracks);
         return;
     }
 
@@ -1182,6 +1184,50 @@ fn reverse_non_gutter_tracks(tracks: &mut [GridTrack], track_counts: TrackCounts
         tracks.swap((2 * left) + 1, (2 * right) + 1);
         left += 1;
         right = right.saturating_sub(1);
+    }
+    sync_collapsed_gutters(tracks);
+}
+
+/// Ensures that after track reversal, collapsed `auto-fit` tracks have no adjacent open gutters
+/// and every pair of adjacent uncollapsed tracks has exactly one uncollapsed gutter between them.
+fn sync_collapsed_gutters(tracks: &mut [GridTrack]) {
+    if tracks.len() < 3 {
+        return;
+    }
+    let has_collapsed_track =
+        tracks.iter().skip(1).step_by(2).any(|track| track.is_collapsed);
+    if !has_collapsed_track {
+        return;
+    }
+    let Some(gap_template) = tracks
+        .iter()
+        .step_by(2)
+        .find(|gutter| !gutter.is_collapsed)
+        .cloned()
+    else {
+        return;
+    };
+    let last_open_track = tracks
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, t)| i % 2 == 1 && !t.is_collapsed)
+        .map(|(i, _)| i);
+    let len = tracks.len();
+    for i in (0..len).step_by(2) {
+        if i == 0 || i + 1 >= len {
+            tracks[i].collapse();
+            continue;
+        }
+        // Keep the gutter immediately following an uncollapsed track open iff another uncollapsed
+        // track follows somewhere after it.
+        let prev_open = !tracks[i - 1].is_collapsed;
+        let has_next_open = last_open_track.is_some_and(|last| last > i);
+        if prev_open && has_next_open {
+            tracks[i] = gap_template.clone();
+        } else {
+            tracks[i].collapse();
+        }
     }
 }
 

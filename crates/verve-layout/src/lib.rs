@@ -49,6 +49,7 @@ mod shapes;
 mod shaping;
 mod sizing;
 mod smooth;
+mod subgrid;
 mod subtree;
 mod svg;
 mod table;
@@ -62,9 +63,9 @@ pub use controls::{
 };
 pub use display_list::{
     AppRegionKind, Border, BorderImageItem, BorderLine, BoxItem, BoxItemExtras, Chunk, ChunkId,
-    ControlItem, Cursor, DecorationKind, DisplayList, Fill, FilterItem, ImageKey, ObjectFit,
-    PaintItem, PaintItems, Placed, PlacedMask, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba,
-    ScrollbarStyle, ScrollbarWidth, Shadow, TransformItem, VectorSpec,
+    ControlItem, Cursor, DecorationKind, DisplayList, Fill, FilterItem, GlyphOrientation, ImageKey,
+    ObjectFit, PaintItem, PaintItems, Placed, PlacedMask, RasterSpec, ResolvedHitbox,
+    ResolvedScroller, Rgba, ScrollbarStyle, ScrollbarWidth, Shadow, TransformItem, VectorSpec,
 };
 pub use edit::Edits;
 pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};

@@ -243,6 +243,7 @@ impl DomElement {
                 size,
                 color,
                 glyphs,
+                orientation,
                 ..
             } = &cmd.shape
             {
@@ -255,7 +256,15 @@ impl DomElement {
                     bounds: in_window(ctx.origin, clip),
                 });
                 window.with_content_mask(mask, |window| {
-                    paint_glyphs(*at, *size, effective, glyphs, ctx.origin, window);
+                    paint_glyphs(
+                        *at,
+                        *size,
+                        effective,
+                        glyphs,
+                        *orientation,
+                        ctx.origin,
+                        window,
+                    );
                 });
             }
         }
@@ -398,6 +407,7 @@ impl DomElement {
                     size,
                     color,
                     glyphs,
+                    orientation,
                     ..
                 } = &command.shape
                 {
@@ -406,7 +416,7 @@ impl DomElement {
                         bounds: in_window(ctx.origin, clip),
                     });
                     window.with_content_mask(mask, |window| {
-                        paint_glyphs(*at, *size, faded, glyphs, ctx.origin, window);
+                        paint_glyphs(*at, *size, faded, glyphs, *orientation, ctx.origin, window);
                     });
                 }
             }

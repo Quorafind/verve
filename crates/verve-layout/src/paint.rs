@@ -1138,6 +1138,7 @@ impl Painter<'_> {
                 size: marker.run.size,
                 color: marker.color,
                 glyphs: Arc::clone(&marker.run.glyphs).into(),
+                orientation: crate::display_list::GlyphOrientation::Horizontal,
             });
         }
     }
@@ -1234,7 +1235,15 @@ impl Painter<'_> {
                 .props
                 .paint
                 .radii(rect.width, rect.height)
-                .map(|radius| if radius > 0. { radius + grow } else { 0. });
+                .map(|radius| {
+                    if radius > 0. {
+                        radius + grow
+                    } else if outline.auto {
+                        2.
+                    } else {
+                        0.
+                    }
+                });
             self.items
                 .push(PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
                     node.node,

@@ -1221,3 +1221,180 @@ fn abspos_vertical_writing_mode_and_inline_static_position() {
         );
     });
 }
+
+#[test]
+fn rtl_and_vertical_writing_mode_scrolling_and_negative_overflow() {
+    on_page(|| {
+        // 1. `negative-overflow-004-no-padding` cases:
+        //    (a) `vertical-rl` + `rtl` + `white-space: nowrap` inline overflow along vertical axis
+        //    (b) `vertical-rl` + `rtl` + `display: flex; flex-direction: column; flex-wrap: nowrap`
+        //    (c) `vertical-lr` + `rtl` block & inline clamping
+        //    (d) `horizontal-tb` + `rtl` negative `scrollLeft` & `scrollIntoView`
+        let mut laid = page(
+            r#"<style>body { margin: 0; }</style>
+               <div id="vrl-inline" style="writing-mode:vertical-rl;direction:rtl;white-space:nowrap;overflow:auto;scrollbar-width:none;width:100px;height:100px">
+                 <div style="display:inline-block;width:40px;height:220px"></div>
+               </div>
+               <div id="vrl-flex" style="display:flex;flex-direction:column;flex-wrap:nowrap;writing-mode:vertical-rl;direction:rtl;overflow:auto;scrollbar-width:none;width:100px;height:100px">
+                 <div id="vrl-flex-item" style="flex:none;width:180px;height:200px"></div>
+               </div>
+               <div id="vlr-rtl" style="writing-mode:vertical-lr;direction:rtl;overflow:auto;scrollbar-width:none;width:100px;height:100px">
+                 <div style="width:160px;height:190px"></div>
+               </div>
+               <div id="rtl-sc" style="direction:rtl;overflow:auto;scrollbar-width:none;width:100px;height:40px">
+                 <div style="width:260px;height:40px;display:flex;flex-direction:row">
+                   <div id="rtl-first" style="flex:none;width:40px;height:40px"></div>
+                   <div style="flex:none;width:180px;height:40px"></div>
+                   <div id="rtl-last" style="flex:none;width:40px;height:40px"></div>
+                 </div>
+               </div>"#,
+        );
+        // (a) vertical-rl + rtl + nowrap inline: inline overflow is vertical (height=220), block fits (width=100).
+        let ext_inline = laid
+            .engine
+            .scroll_extent(laid.node("vrl-inline"))
+            .expect("extent");
+        assert!(
+            (ext_inline[0] - 100.).abs() < 0.5 && (ext_inline[1] - 220.).abs() < 0.5,
+            "vertical-rl rtl nowrap inline extent mismatch: {ext_inline:?}"
+        );
+        laid.scroll_to("vrl-inline", -50., -500.);
+        assert_eq!(
+            laid.engine.scroll_offset(laid.node("vrl-inline")),
+            [0., -120.],
+            "vertical-rl rtl nowrap scrollLeft must clamp to 0 and scrollTop to -120"
+        );
+        // Positive scrollTop must clamp back to 0.
+        laid.scroll_to("vrl-inline", 50., 50.);
+        assert_eq!(laid.engine.scroll_offset(laid.node("vrl-inline")), [0., 0.]);
+
+        // (b) vertical-rl + rtl + column flex + nowrap: both X and Y scroll negative!
+        let sc = laid.rect("vrl-flex");
+        let item = laid.rect("vrl-flex-item");
+        assert!(
+            item[0] < sc[0] && item[1] < sc[1],
+            "vertical-rl rtl column nowrap flex item must overflow towards left and top: sc={sc:?}, item={item:?}"
+        );
+        let ext_flex = laid
+            .engine
+            .scroll_extent(laid.node("vrl-flex"))
+            .expect("extent");
+        assert!(
+            (ext_flex[0] - 180.).abs() < 0.5 && (ext_flex[1] - 200.).abs() < 0.5,
+            "vertical-rl rtl column nowrap flex extent mismatch: {ext_flex:?}"
+        );
+        laid.scroll_to("vrl-flex", -500., -500.);
+        assert_eq!(
+            laid.engine.scroll_offset(laid.node("vrl-flex")),
+            [-80., -100.]
+        );
+        laid.scroll_to("vrl-flex", 50., 50.);
+        assert_eq!(laid.engine.scroll_offset(laid.node("vrl-flex")), [0., 0.]);
+
+        // (c) vertical-lr + rtl: X scrolls positive (+60), Y scrolls negative (-90).
+        laid.scroll_to("vlr-rtl", 500., -500.);
+        assert_eq!(laid.engine.scroll_offset(laid.node("vlr-rtl")), [60., -90.]);
+        laid.scroll_to("vlr-rtl", -50., 50.);
+        assert_eq!(laid.engine.scroll_offset(laid.node("vlr-rtl")), [0., 0.]);
+
+        // (d) RTL scrollIntoView with `inline: Start` aligns box's right edge to scrollport's right edge.
+        laid.engine.apply_scroll(&ScrollRequest::Reveal {
+            node: laid.node("rtl-last"),
+            block: Align::Nearest,
+            inline: Align::Start,
+            smooth: false,
+        });
+        assert_eq!(laid.engine.scroll_offset(laid.node("rtl-sc")), [-160., 0.]);
+    });
+}
+
+#[test]
+fn grid_auto_repeat_rtl_vertical_percent_subgrid_and_orthogonal_baseline() {
+    on_page(|| {
+        let laid = page(
+            r#"<style>body { margin: 0; }</style>
+               <div id="af-rtl" style="display:grid;direction:rtl;width:230px;grid-template-columns:repeat(auto-fit, 50px);column-gap:10px">
+                 <div id="af1" style="height:20px"></div>
+                 <div id="af2" style="height:20px"></div>
+               </div>
+               <div id="pct-rep" style="display:grid;width:300px;grid-template-columns:repeat(auto-fill, 33.333333%)">
+                 <div id="pr1" style="height:10px"></div>
+                 <div id="pr2" style="height:10px"></div>
+                 <div id="pr3" style="height:10px"></div>
+               </div>
+               <div id="vgrid" style="display:grid;writing-mode:vertical-rl;width:100px;height:200px;grid-template-columns:200px;grid-template-rows:100px">
+                 <div id="vm" style="margin:10%"></div>
+               </div>
+               <div id="parent-g" style="display:grid;width:320px;grid-template-columns:[p1] 100px [p2] 1fr [p3] 100px [p4];column-gap:10px">
+                 <div id="sub" style="display:grid;grid-column:1 / 4;grid-template-columns:subgrid [s1] [s2] [s3] [s4];padding-left:20px;padding-right:10px">
+                   <div id="sub-c2" style="grid-column:s2 / s3;height:20px"></div>
+                 </div>
+                 <div id="sub-nogap" style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid;column-gap:0px">
+                   <div id="ng1" style="height:20px"></div>
+                   <div id="ng2" style="height:20px"></div>
+                 </div>
+               </div>
+               <div id="orth-bl" style="display:grid;width:200px;grid-template-columns:100px;justify-items:baseline">
+                 <div id="ob1" style="writing-mode:vertical-rl;width:40px;height:20px"></div>
+                 <div id="ob2" style="writing-mode:vertical-rl;width:20px;height:20px"></div>
+               </div>"#,
+        );
+        // 1. RTL auto-fit: 4 tracks fit (4*50+3*10=230), 2 empty tracks collapse; the 2 occupied
+        //    tracks sit flush at the right edge separated by exactly one 10px gap (no stray gap!).
+        let af_rtl = laid.rect("af-rtl");
+        let af1 = laid.rect("af1");
+        let af2 = laid.rect("af2");
+        assert!(
+            ((af_rtl[0] + af_rtl[2]) - (af1[0] + af1[2])).abs() < 0.5,
+            "RTL auto-fit first item must sit at right edge: grid={af_rtl:?}, af1={af1:?}"
+        );
+        assert!(
+            (af1[0] - (af2[0] + af2[2]) - 10.).abs() < 0.5,
+            "RTL auto-fit occupied items must be separated by exact 10px gap: af1={af1:?}, af2={af2:?}"
+        );
+
+        // 2. Float-precision `repeat(auto-fill, 33.333333%)` fits all 3 columns on one row.
+        let pr1 = laid.rect("pr1");
+        let pr3 = laid.rect("pr3");
+        assert!(
+            (pr1[1] - pr3[1]).abs() < 0.5 && (pr3[0] - 200.).abs() < 1.0,
+            "33.333333% auto-fill must place 3 columns on row 1: pr1={pr1:?}, pr3={pr3:?}"
+        );
+
+        // 3. Vertical writing-mode grid item with `margin: 10%`: percentages resolve against inline
+        //    size (height = 200px -> 20px on all 4 sides), leaving stretched size 60x160.
+        let vm = laid.rect("vm");
+        assert!(
+            (vm[2] - 60.).abs() < 0.5 && (vm[3] - 160.).abs() < 0.5,
+            "vertical-rl grid item 10% margin must resolve against 200px height: vm={vm:?}"
+        );
+
+        // 4. Subgrid named lines + margin/padding alignment: parent tracks are [100, 100, 100] with
+        //    10px gap, so parent track 2 starts at x=110 and is 100px wide. Even with subgrid
+        //    padding-left:20px, subgrid item placed via `s2 / s3` starts at x=110 and is 100px wide!
+        let parent_g = laid.rect("parent-g");
+        let sub_c2 = laid.rect("sub-c2");
+        assert!(
+            ((sub_c2[0] - parent_g[0]) - 110.).abs() < 0.5 && (sub_c2[2] - 100.).abs() < 0.5,
+            "subgrid item in s2/s3 must align with parent track 2: parent={parent_g:?}, c2={sub_c2:?}"
+        );
+        // Explicit `column-gap: 0px` on subgrid must NOT be overwritten by parent's 10px gap.
+        let ng1 = laid.rect("ng1");
+        let ng2 = laid.rect("ng2");
+        assert!(
+            (ng2[0] - (ng1[0] + ng1[2])).abs() < 0.5,
+            "explicit column-gap:0px on subgrid must be preserved: ng1={ng1:?}, ng2={ng2:?}"
+        );
+
+        // 5. Orthogonal `justify-items: baseline` with vertical-rl boxes synthesizes central
+        //    baselines (width/2 = 20px and 10px), so ob2 centers horizontally inside ob1's span!
+        let ob1 = laid.rect("ob1");
+        let ob2 = laid.rect("ob2");
+        let c1 = ob1[0] + ob1[2] * 0.5;
+        let c2 = ob2[0] + ob2[2] * 0.5;
+        assert!(
+            (c1 - c2).abs() < 0.5,
+            "vertical-rl items in justify-items:baseline must share central baseline: ob1={ob1:?}, ob2={ob2:?}"
+        );
+    });
+}

@@ -393,8 +393,9 @@ impl DomElement {
                 size,
                 color,
                 glyphs,
+                orientation,
                 ..
-            } => paint_glyphs(*at, *size, *color, glyphs, origin, window),
+            } => paint_glyphs(*at, *size, *color, glyphs, *orientation, origin, window),
             Shape::Decoration {
                 bounds,
                 color,
@@ -1177,6 +1178,7 @@ fn paint_glyphs(
     size: f32,
     color: Rgba,
     glyphs: &verve_layout::Glyphs,
+    orientation: verve_layout::GlyphOrientation,
     origin: gpui::Point<Pixels>,
     window: &mut Window,
 ) {
@@ -1185,7 +1187,20 @@ fn paint_glyphs(
         if glyph.is_emoji && color.a <= 0.004 {
             continue;
         }
-        let place = point(origin.x + px(at[0] + glyph.x), origin.y + px(at[1]));
+        let place = match orientation {
+            verve_layout::GlyphOrientation::Horizontal => {
+                point(origin.x + px(at[0] + glyph.x), origin.y + px(at[1]))
+            }
+            verve_layout::GlyphOrientation::VerticalUpright
+            | verve_layout::GlyphOrientation::VerticalSideways => point(
+                origin.x + px(at[0] - size * 0.5),
+                origin.y + px(at[1] + glyph.x + size * 0.85),
+            ),
+            verve_layout::GlyphOrientation::SidewaysLr => point(
+                origin.x + px(at[0] - size * 0.5),
+                origin.y + px(at[1] - glyph.x - size * 0.15),
+            ),
+        };
         let font = GpuiMeasurer::font_id(glyph.font);
         // An error is a glyph the platform could not draw; the text goes on without it.
         let _ = if glyph.is_emoji {

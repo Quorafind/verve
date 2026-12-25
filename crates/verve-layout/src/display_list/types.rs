@@ -222,6 +222,30 @@ pub enum AppRegionKind {
     NoDrag,
 }
 
+/// How a [`super::PaintItem::Glyphs`] run is oriented on the page (compact 1-byte enum so
+/// `PaintItem` stays within its 72-byte size budget).
+#[derive(Copy, Clone, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum GlyphOrientation {
+    /// Horizontal left-to-right baseline (`horizontal-tb`).
+    #[default]
+    Horizontal = 0,
+    /// Vertical top-to-bottom upright glyphs (`vertical-rl` / `vertical-lr` with `mixed` or `upright`).
+    VerticalUpright = 1,
+    /// Vertical top-to-bottom rotated 90° clockwise (`sideways-rl`, or `vertical-*` with `text-orientation: sideways`).
+    VerticalSideways = 2,
+    /// Vertical bottom-to-top rotated 90° counter-clockwise (`sideways-lr`).
+    SidewaysLr = 3,
+}
+
+impl GlyphOrientation {
+    /// Whether this glyph run progresses vertically rather than horizontally.
+    #[inline]
+    pub const fn is_vertical(self) -> bool {
+        !matches!(self, Self::Horizontal)
+    }
+}
+
 /// CSS `scrollbar-width` keyword.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum ScrollbarWidth {

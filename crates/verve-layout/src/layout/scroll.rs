@@ -11,12 +11,11 @@ pub(crate) fn scrolls_back(tree: &BoxTree, index: usize) -> [bool; 2] {
     match style.display {
         taffy::Display::Flex => {
             let is_wrap_reverse = style.flex_wrap == taffy::FlexWrap::WrapReverse;
-            let reversed = taffy::flex_overflow_reversed(
+            let reversed = taffy::flex_overflow_reversed_in(
                 style.flex_direction,
                 is_wrap_reverse,
-                style
-                    .writing_mode
-                    .flex_layout_direction(style.flex_direction.is_column(), style.direction),
+                style.writing_mode,
+                style.direction,
             );
             [reversed.x, reversed.y]
         }
@@ -45,9 +44,11 @@ pub(super) fn scroll_extent(tree: &BoxTree, index: usize, layout: &taffy::Layout
     // The one line of a field is scrolled by the field itself, which does not reveal its padding.
     let padded = node.props.is_scroll_container() && node.props.centre.is_none();
     let held = [layout.content_size.width, layout.content_size.height];
-    let lines = tree.inline[index]
-        .as_ref()
-        .map(|lines| [lines.width, lines.height]);
+    let lines = tree.inline[index].as_ref().map(|lines| {
+        crate::inline::axes::along_and_across(node.props.writing_mode, [lines.width, lines.height])
+    });
+    let is_taffy_leaf =
+        tree.taffy.get_node_context(node.taffy).is_some() || tree.children(index).is_empty();
     let mut extent = [0.; 2];
     for axis in 0..2 {
         let [start, end] = pads[axis];
@@ -55,7 +56,7 @@ pub(super) fn scroll_extent(tree: &BoxTree, index: usize, layout: &taffy::Layout
         // A control's own content size is how big it is made to look, not what is in it.
         let held = if node.props.draws_itself {
             0.
-        } else if tree.children(index).is_empty() {
+        } else if is_taffy_leaf {
             // A leaf's is all of its padding and what it was measured to be.
             held[axis] - end + after
         } else {

@@ -27,8 +27,8 @@ use crate::transform::Affine2D;
 
 mod types;
 pub use types::{
-    AppRegionKind, Border, BorderLine, Cursor, DecorationKind, Fill, ImageKey, ObjectFit,
-    RasterSpec, ScrollbarStyle, ScrollbarWidth, Shadow, VectorSpec,
+    AppRegionKind, Border, BorderLine, Cursor, DecorationKind, Fill, GlyphOrientation, ImageKey,
+    ObjectFit, RasterSpec, ScrollbarStyle, ScrollbarWidth, Shadow, VectorSpec,
 };
 
 /// A colour as red, green, blue and alpha, each in `0..=1`.
@@ -698,15 +698,32 @@ impl PaintItem {
                 origin,
                 size,
                 glyphs,
+                orientation,
                 ..
             } => {
                 let reach = glyphs.iter().map(|glyph| glyph.x).fold(0., f32::max) + size * 1.5;
-                Some(Rect::new(
-                    origin[0] - size * 0.5,
-                    origin[1] - size * 1.2,
-                    reach,
-                    size * 1.8,
-                ))
+                Some(match orientation {
+                    GlyphOrientation::Horizontal => Rect::new(
+                        origin[0] - size * 0.5,
+                        origin[1] - size * 1.2,
+                        reach,
+                        size * 1.8,
+                    ),
+                    GlyphOrientation::VerticalUpright | GlyphOrientation::VerticalSideways => {
+                        Rect::new(
+                            origin[0] - size * 1.2,
+                            origin[1] - size * 0.5,
+                            size * 2.4,
+                            reach,
+                        )
+                    }
+                    GlyphOrientation::SidewaysLr => Rect::new(
+                        origin[0] - size * 1.2,
+                        origin[1] - reach,
+                        size * 2.4,
+                        reach + size * 0.5,
+                    ),
+                })
             }
             PaintItem::Decoration { bounds, .. } => Some(grow(bounds, 2.)),
             // A control may draw a focus ring beyond its box.
@@ -1239,6 +1256,7 @@ pub enum PaintItem {
         size: f32,
         color: Rgba,
         glyphs: Glyphs,
+        orientation: GlyphOrientation,
     },
     /// An underline, overline or line-through (P31).
     Decoration {

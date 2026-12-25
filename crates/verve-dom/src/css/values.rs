@@ -1324,6 +1324,7 @@ meter { box-sizing: border-box; width: 5em; height: 1em; vertical-align: -0.2em 
 input:disabled, textarea:disabled, select:disabled { color: rgb(84, 84, 84); cursor: default }
 input:disabled, textarea:disabled { background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3) }
 button:disabled { color: rgba(16, 16, 16, 0.3); cursor: default }
+:focus-visible { outline: auto 1px }
 "#;
 
 #[cfg(test)]

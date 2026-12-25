@@ -55,6 +55,8 @@ pub(crate) struct Outline {
     pub line: BorderLine,
     pub color: Rgba,
     pub offset: f32,
+    /// `outline-style: auto` (UA focus ring styling).
+    pub auto: bool,
 }
 
 /// A `clip-path: inset(top right bottom left [round radii])`, each side/radius stored as
@@ -384,20 +386,21 @@ impl Paint {
         }
     }
 
-    /// Lightweight paint reader for inline spans: skips background layers, masks, shadows and
-    /// outlines, and returns `None` immediately when neither background nor border is visible.
+    /// Lightweight paint reader for inline spans: skips background layers, masks, and shadows,
+    /// returning `None` immediately when background, border, and outline are all invisible.
     pub(crate) fn read_span(
         style: Option<&Style>,
         units: &Units,
         color: Rgba,
-    ) -> Option<(Rgba, Border, [f32; 4])> {
+    ) -> Option<(Rgba, Border, [f32; 4], Option<Outline>)> {
         let style = style?;
         let text = |property: &str| style.get(property).map(String::as_str);
         let background = text("background-color")
             .and_then(|value| color_with(value, color))
             .unwrap_or([0.; 4]);
         let border = read_border(&text, units, color);
-        if background[3] <= 0. && !border.is_visible() {
+        let outline = outline(&text, units, color);
+        if background[3] <= 0. && !border.is_visible() && outline.is_none() {
             return None;
         }
         let radii = RADIUS_CORNERS.map(|prop| {
@@ -405,7 +408,7 @@ impl Paint {
             let px = |dim: Dim| if let Dim::Px(px) = dim { px } else { 0. };
             px(x).min(px(y)).max(0.)
         });
-        Some((background, border, radii))
+        Some((background, border, radii, outline))
     }
 
     /// Whether the corners are the same as `other`'s.
@@ -669,39 +672,11 @@ fn radius(text: Option<&str>, units: &Units) -> (Dim, Dim) {
     (x, read(1).unwrap_or(x))
 }
 
-fn outline<'a>(
-    text: &impl Fn(&str) -> Option<&'a str>,
-    units: &Units,
-    color: Rgba,
-) -> Option<Outline> {
-    // `auto` is the focus ring: drawn as a solid line.
-    let style = text("outline-style").map(|style| {
-        if style.trim() == "auto" {
-            "solid"
-        } else {
-            style
-        }
-    });
-    let line = line_of(style);
-    let width = border_side_width(text("outline-width"), style, units);
-    if line == BorderLine::None || line == BorderLine::Hidden || width <= 0. {
-        return None;
-    }
-    Some(Outline {
-        width,
-        line,
-        color: text("outline-color")
-            .and_then(|value| color_with(value, color))
-            .unwrap_or(color),
-        offset: text("outline-offset")
-            .and_then(|value| pixels(value, units))
-            .unwrap_or(0.),
-    })
-}
+const LIGHT_FOCUS_RING: Rgba = [0.0, 0.373, 0.8, 1.];
+const DARK_FOCUS_RING: Rgba = [0.6, 0.784, 1., 1.];
 
-/// Whether `node`'s computed `color-scheme` resolves to dark (`dark` or `only dark`).
-pub(crate) fn is_dark_color_scheme(snapshot: &Snapshot, node: NodeId) -> bool {
-    let Some(raw) = snapshot.style(node, "color-scheme") else {
+fn color_scheme_is_dark(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
         return false;
     };
     let mut has_light = false;
@@ -714,6 +689,64 @@ pub(crate) fn is_dark_color_scheme(snapshot: &Snapshot, node: NodeId) -> bool {
         }
     }
     has_dark && !has_light
+}
+
+fn outline<'a>(
+    text: &impl Fn(&str) -> Option<&'a str>,
+    units: &Units,
+    color: Rgba,
+) -> Option<Outline> {
+    let raw_style = text("outline-style");
+    let is_auto = raw_style.is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
+    // `auto` is the focus ring: drawn as a solid line.
+    let style = raw_style.map(|style| if is_auto { "solid" } else { style });
+    let line = line_of(style);
+    let raw_width = border_side_width(text("outline-width"), style, units);
+    if line == BorderLine::None || line == BorderLine::Hidden || raw_width <= 0. {
+        return None;
+    }
+    let width = if is_auto {
+        raw_width.max(2.)
+    } else {
+        raw_width
+    };
+    let default_ring = if color_scheme_is_dark(text("color-scheme")) {
+        DARK_FOCUS_RING
+    } else {
+        LIGHT_FOCUS_RING
+    };
+    let resolved_color = match text("outline-color").map(str::trim) {
+        None | Some("") => {
+            if is_auto {
+                default_ring
+            } else {
+                color
+            }
+        }
+        Some(v) if v.eq_ignore_ascii_case("auto") => {
+            if is_auto {
+                default_ring
+            } else {
+                color
+            }
+        }
+        Some(v) if v.eq_ignore_ascii_case("-webkit-focus-ring-color") => default_ring,
+        Some(v) => color_with(v, color).unwrap_or(color),
+    };
+    Some(Outline {
+        width,
+        line,
+        color: resolved_color,
+        offset: text("outline-offset")
+            .and_then(|value| pixels(value, units))
+            .unwrap_or(0.),
+        auto: is_auto,
+    })
+}
+
+/// Whether `node`'s computed `color-scheme` resolves to dark (`dark` or `only dark`).
+pub(crate) fn is_dark_color_scheme(snapshot: &Snapshot, node: NodeId) -> bool {
+    color_scheme_is_dark(snapshot.style(node, "color-scheme"))
 }
 
 /// Resolves `(accent, color, caret, dark)` for [`crate::controls::ControlLook`], applying dark

@@ -7,7 +7,7 @@ use verve_dom::{Align, GridTracks, NodeId, OffsetBox, Rect, ResolvedLayout, Scro
 
 use crate::edit;
 use crate::engine::{LayoutEngine, State};
-use crate::engine_helpers::{aligned, layout_lines, nearest_scroll};
+use crate::engine_helpers::{aligned_in, layout_lines, nearest_scroll};
 use crate::geometry::Geometry;
 use crate::inline::Fragment;
 use crate::inline::query::{self, Placement, View};
@@ -695,20 +695,28 @@ impl LayoutEngine {
             };
             let shown = state.located().placed.rect[target];
             let current = state.offset_of(index);
+            let back = place::scrolls_back_at(&state.tree, index);
+            let (align_x, align_y) = if state.tree.boxes[index].props.writing_mode.is_vertical() {
+                (block, inline)
+            } else {
+                (inline, block)
+            };
             let wanted = [
-                aligned(
-                    inline,
+                aligned_in(
+                    align_x,
                     shown.x - port.x,
                     shown.width,
                     port.width,
                     current[0],
+                    back[0],
                 ),
-                aligned(
-                    block,
+                aligned_in(
+                    align_y,
                     shown.y - port.y,
                     shown.height,
                     port.height,
                     current[1],
+                    back[1],
                 ),
             ];
             self.set_scroll(container, wanted, defer_paint);
@@ -768,20 +776,28 @@ impl LayoutEngine {
                 padding_box(tree, &state.laid, placed.rect[index], index).0
             };
             let current = state.offset_of(index);
+            let back = place::scrolls_back_at(tree, index);
+            let (align_x, align_y) = if tree.boxes[index].props.writing_mode.is_vertical() {
+                (block, inline)
+            } else {
+                (inline, block)
+            };
             let wanted = [
-                aligned(
-                    inline,
+                aligned_in(
+                    align_x,
                     shown.x - port.x,
                     shown.width,
                     port.width,
                     current[0],
+                    back[0],
                 ),
-                aligned(
-                    block,
+                aligned_in(
+                    align_y,
                     shown.y - port.y,
                     shown.height,
                     port.height,
                     current[1],
+                    back[1],
                 ),
             ];
             let (clamped, _, _) =

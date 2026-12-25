@@ -442,7 +442,11 @@ const BORDER_ALL_SIDES: [(&str, &str, &str, &str); 4] = [
 ];
 
 fn border(style: &mut Style, key: &str, value: &str) {
-    let (width, line, color) = border_parts(value);
+    let (width, line, color) = if key == "outline" {
+        outline_parts(value)
+    } else {
+        border_parts(value)
+    };
     let varied = value.contains("var(");
     let single: Option<(&str, &str, &str, &str)> = match key {
         "border-top" => Some(BORDER_ALL_SIDES[0]),
@@ -998,6 +1002,59 @@ fn border_parts(value: &str) -> (String, String, String) {
             color = part.to_owned();
         }
     }
+    if line == "none" {
+        width = "0".to_owned();
+    }
+    (width, line, color)
+}
+
+fn outline_parts(value: &str) -> (String, String, String) {
+    let mut width = "medium".to_owned();
+    let mut line: Option<String> = None;
+    let mut color: Option<String> = None;
+    for part in split_outside(value, ' ') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if length(part, ROOT_FONT_SIZE).is_some()
+            || part.eq_ignore_ascii_case("thin")
+            || part.eq_ignore_ascii_case("medium")
+            || part.eq_ignore_ascii_case("thick")
+        {
+            width = part.to_owned();
+        } else if part.eq_ignore_ascii_case("auto") {
+            if line.is_none() {
+                line = Some("auto".to_owned());
+            } else {
+                color = Some("auto".to_owned());
+            }
+        } else if matches!(
+            part.to_ascii_lowercase().as_str(),
+            "none"
+                | "hidden"
+                | "solid"
+                | "dashed"
+                | "dotted"
+                | "double"
+                | "groove"
+                | "ridge"
+                | "inset"
+                | "outset"
+        ) {
+            line = Some(part.to_ascii_lowercase());
+        } else {
+            color = Some(part.to_owned());
+        }
+    }
+    let line = line.unwrap_or_else(|| "none".to_owned());
+    let color = color.unwrap_or_else(|| {
+        if line == "auto" {
+            "auto".to_owned()
+        } else {
+            "currentcolor".to_owned()
+        }
+    });
     if line == "none" {
         width = "0".to_owned();
     }

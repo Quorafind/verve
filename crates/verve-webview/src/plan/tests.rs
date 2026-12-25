@@ -69,6 +69,7 @@ fn words(node: NodeId, glyphs: &[f32]) -> PaintItem {
                 font: FontKey(3),
             })
             .collect(),
+        orientation: verve_layout::GlyphOrientation::Horizontal,
     }
 }
 
@@ -296,6 +297,7 @@ fn text_in_a_frame_moves_with_it_and_fades_with_its_group() {
             size: 10.,
             color: RED,
             glyphs: vec![glyph(0.), glyph(6.)].into(),
+            orientation: verve_layout::GlyphOrientation::Horizontal,
         },
         PaintItem::Decoration {
             kind: DecorationKind::Underline,

@@ -172,6 +172,8 @@ pub struct SpanPaint {
     pub radii: [f32; 4],
     /// `box-decoration-break: clone`: keep borders and corner radii on every wrapped fragment.
     pub clone_decoration: bool,
+    /// Optional inline outline (including `:focus-visible` focus rings on `<a>` / `<span tabindex>`).
+    pub(crate) outline: Option<crate::paint_style::Outline>,
 }
 
 /// One `text-shadow`.
@@ -981,7 +983,8 @@ pub(crate) fn span_paint(env: &Env, node: NodeId) -> Option<Arc<SpanPaint>> {
         .text("color")
         .and_then(|text| color_with(text, [0., 0., 0., 1.]))
         .unwrap_or([0., 0., 0., 1.]);
-    let (background, border, radii) = Paint::read_span(reader.style, &reader.units, color)?;
+    let (background, border, radii, outline) =
+        Paint::read_span(reader.style, &reader.units, color)?;
     let clone_decoration = reader
         .text("box-decoration-break")
         .or_else(|| reader.text("-webkit-box-decoration-break"))
@@ -991,6 +994,7 @@ pub(crate) fn span_paint(env: &Env, node: NodeId) -> Option<Arc<SpanPaint>> {
         border,
         radii,
         clone_decoration,
+        outline,
     }))
 }
 

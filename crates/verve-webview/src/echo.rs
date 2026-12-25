@@ -222,6 +222,7 @@ fn redraw(
         font,
         size,
         color,
+        orientation,
         ..
     }) = list.items.get(first)
     else {
@@ -257,6 +258,7 @@ fn redraw(
                         size: run.size,
                         color,
                         glyphs: Arc::clone(&run.glyphs).into(),
+                        orientation: *orientation,
                     });
                 }
             }
@@ -381,6 +383,7 @@ mod tests {
                     size,
                     color: verve_layout::PLACEHOLDER,
                     glyphs: verve_layout::Glyphs::default(),
+                    orientation: verve_layout::GlyphOrientation::Horizontal,
                 },
                 field(Rect::new(7., 3., 0., 15.)),
             ]

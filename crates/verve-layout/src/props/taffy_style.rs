@@ -13,8 +13,8 @@ use super::{
     CalcSizeBox, Clip, Display, Follow, IntrinsicLimits, IntrinsicSize, MARGIN_SIDES,
     PADDING_SIDES, Position, ReadContext, Reader, VerticalPadding, WRITING_CIS_AUTO_H,
     WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H, WRITING_CIS_SKIP_W, WRITING_CONTENT_HIDDEN,
-    WRITING_FLEX_CROSS_FLIP, floats_right, logical_side, overflow_pair, parse_fit_content_dim,
-    parse_intrinsic_size,
+    WRITING_SUBGRID_OWN_COL_GAP, WRITING_SUBGRID_OWN_ROW_GAP, floats_right, logical_side,
+    overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
 use crate::layout_tree::Natural;
@@ -740,26 +740,6 @@ fn content_align(text: &str, sides: [AlignContentKeyword; 2]) -> Option<AlignCon
     Some(AlignContent { keyword, safety })
 }
 
-fn flip_align_items(align: AlignItems) -> AlignItems {
-    match align {
-        AlignItems::FLEX_START => AlignItems::FLEX_END,
-        AlignItems::FLEX_END => AlignItems::FLEX_START,
-        AlignItems::START => AlignItems::END,
-        AlignItems::END => AlignItems::START,
-        other => other,
-    }
-}
-
-fn flip_align_content(align: AlignContent) -> AlignContent {
-    match align {
-        AlignContent::FLEX_START => AlignContent::FLEX_END,
-        AlignContent::FLEX_END => AlignContent::FLEX_START,
-        AlignContent::START => AlignContent::END,
-        AlignContent::END => AlignContent::START,
-        other => other,
-    }
-}
-
 fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: taffy::WritingMode) {
     let raw_dir = reader.text_or("flex-direction", "row").trim();
     let raw_wrap = reader.text_or("flex-wrap", "nowrap").trim();
@@ -783,34 +763,18 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: taf
             };
         } else {
             // Main axis is horizontal (`block`), cross axis is vertical (`inline`).
+            // Taffy's `flexbox` natively reverses the vertical cross axis (`is_rtl_cross`)
+            // according to `writing_mode.physical_y_direction(direction)` for `nowrap`, `wrap`,
+            // and `wrap-reverse`, so pass CSS `flex-wrap` straight through without flipping.
             style.flex_direction = if is_logical_rev ^ block_neg {
                 FlexDirection::RowReverse
             } else {
                 FlexDirection::Row
             };
             style.flex_wrap = match raw_wrap {
-                "wrap" => {
-                    if inline_neg {
-                        FlexWrap::WrapReverse
-                    } else {
-                        FlexWrap::Wrap
-                    }
-                }
-                "wrap-reverse" => {
-                    if inline_neg {
-                        FlexWrap::Wrap
-                    } else {
-                        FlexWrap::WrapReverse
-                    }
-                }
-                _ => {
-                    if inline_neg {
-                        reader.writing_flags |= WRITING_FLEX_CROSS_FLIP;
-                        style.align_items = style.align_items.map(flip_align_items);
-                        style.align_content = style.align_content.map(flip_align_content);
-                    }
-                    FlexWrap::NoWrap
-                }
+                "wrap" => FlexWrap::Wrap,
+                "wrap-reverse" => FlexWrap::WrapReverse,
+                _ => FlexWrap::NoWrap,
             };
         }
     } else {
@@ -862,9 +826,34 @@ fn grid_container(reader: &mut Reader, style: &mut taffy::Style, is_vertical: bo
     let rows_text = reader.text_or("grid-template-rows", "none").to_owned();
     let auto_cols_text = reader.text_or("grid-auto-columns", "auto").to_owned();
     let auto_rows_text = reader.text_or("grid-auto-rows", "auto").to_owned();
-    let columns =
+    let mut columns =
         grid::template_with_calc(&cols_text, &units, &mut |expr| reader.alloc_calc(expr).1);
-    let rows = grid::template_with_calc(&rows_text, &units, &mut |expr| reader.alloc_calc(expr).1);
+    let mut rows =
+        grid::template_with_calc(&rows_text, &units, &mut |expr| reader.alloc_calc(expr).1);
+    if grid::is_subgrid(&cols_text) {
+        columns.names = grid::subgrid_line_names(&cols_text);
+    }
+    if grid::is_subgrid(&rows_text) {
+        rows.names = grid::subgrid_line_names(&rows_text);
+    }
+    let has_explicit_gap = |prop: &str| {
+        reader
+            .text(prop)
+            .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("normal"))
+    };
+    let own_col_gap = has_explicit_gap("column-gap");
+    let own_row_gap = has_explicit_gap("row-gap");
+    let (own_phys_x_gap, own_phys_y_gap) = if is_vertical {
+        (own_row_gap, own_col_gap)
+    } else {
+        (own_col_gap, own_row_gap)
+    };
+    if own_phys_x_gap {
+        reader.writing_flags |= WRITING_SUBGRID_OWN_COL_GAP;
+    }
+    if own_phys_y_gap {
+        reader.writing_flags |= WRITING_SUBGRID_OWN_ROW_GAP;
+    }
     let auto_cols = grid::auto_tracks_with_calc(&auto_cols_text, &units, &mut |expr| {
         reader.alloc_calc(expr).1
     });

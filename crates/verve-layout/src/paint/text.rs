@@ -11,9 +11,12 @@ use verve_dom::{NodeId, Rect, Snapshot};
 
 use super::{Effect, Painter};
 use crate::controls::{self, ControlKind, ControlLook, shifted};
-use crate::display_list::{BoxItem, ControlItem, DecorationKind, PaintItem, Rgba};
-use crate::inline::{Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
+use crate::display_list::{
+    Border, BoxItem, ControlItem, DecorationKind, GlyphOrientation, PaintItem, Rgba,
+};
+use crate::inline::{Fragment, LineAxes, LineBox, SpanBox, SpanPaint, TextFragment};
 use crate::measure::{Glyphs, TextMeasurer};
+use crate::paint_style::Outline;
 use crate::place::{Around, clips_in_frame, padding_box};
 
 /// A collapsed caret painted inside a focused `contenteditable` editing host.
@@ -64,6 +67,8 @@ impl Painter<'_> {
         let paint = self.placed.paint_rect[index];
         let [top, _, _, left] = self.laid.around_lines(index);
         let origin = [paint.x + left, paint.y + top];
+        let axes = crate::layout::line_axes(tree, self.laid, index);
+        let orientation = glyph_orientation(axes.mode);
         let mut wanted = std::mem::take(&mut self.wanted_buf);
         self.fill_wanted_from_current(use_cached, &mut wanted);
         let own = controls::draws_itself(self.text.snapshot, tree.boxes[owner].node).then(|| {
@@ -102,7 +107,7 @@ impl Painter<'_> {
             } else {
                 self.around_buf.as_slice()
             };
-            if clipped && !reaches(line, origin, around_slice) {
+            if clipped && !reaches(line, origin, &axes, around_slice) {
                 continue;
             }
             if !opened {
@@ -117,8 +122,10 @@ impl Painter<'_> {
                 }
             }
             for span in &line.spans {
-                if let Some(paint) = &span.paint {
-                    self.items.push(span_box(span, paint, origin));
+                if let Some(paint) = &span.paint
+                    && let Some(item) = span_box(span, paint, origin, &axes)
+                {
+                    self.items.push(item);
                 }
             }
             let line_parts: Vec<Rect> = selected
@@ -145,11 +152,30 @@ impl Painter<'_> {
                     })
                     .unwrap_or(owner_node);
                 let (sel_bg, _) = selection_colors(self.text.snapshot, target);
-                self.selection(shifted(*part, origin), sel_bg.unwrap_or(SELECTION));
+                self.selection(
+                    shifted(axes.on_page(*part), origin),
+                    sel_bg.unwrap_or(SELECTION),
+                );
             }
             for fragment in &line.fragments {
                 if let Fragment::Text(text) = fragment {
-                    self.glyphs_in_line(text, origin, line, &line_parts, owner_node);
+                    self.glyphs_in_line(
+                        text,
+                        origin,
+                        &axes,
+                        orientation,
+                        line,
+                        &line_parts,
+                        owner_node,
+                    );
+                }
+            }
+            for span in &line.spans {
+                if let Some(paint) = &span.paint
+                    && let Some(outline) = &paint.outline
+                {
+                    self.items
+                        .push(span_outline(span, paint, outline, origin, &axes));
                 }
             }
         }
@@ -301,16 +327,19 @@ impl Painter<'_> {
 
     /// Paints `text`, applying authored `::selection { color }` over any part of the fragment
     /// covered by `line_parts`.
+    #[allow(clippy::too_many_arguments)]
     fn glyphs_in_line(
         &mut self,
         text: &TextFragment,
         origin: [f32; 2],
+        axes: &LineAxes,
+        orientation: GlyphOrientation,
         line: &LineBox,
         line_parts: &[Rect],
         owner_node: NodeId,
     ) {
         if line_parts.is_empty() || text.bullet().is_some() || text.glyphs.is_empty() {
-            self.glyphs(text, origin, text.paint.color);
+            self.glyphs(text, origin, axes, orientation, text.paint.color);
             return;
         }
         let frag_left = text.x;
@@ -324,58 +353,68 @@ impl Painter<'_> {
             })
             .collect();
         if ranges.is_empty() {
-            self.glyphs(text, origin, text.paint.color);
+            self.glyphs(text, origin, axes, orientation, text.paint.color);
             return;
         }
         let host = selection_host(self.text.snapshot, text.node, owner_node);
         let (_, sel_fg) = selection_colors(self.text.snapshot, host);
         let Some(sel_color) = sel_fg.filter(|&c| c != text.paint.color) else {
-            self.glyphs(text, origin, text.paint.color);
+            self.glyphs(text, origin, axes, orientation, text.paint.color);
             return;
         };
         ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
         let full_cover =
             ranges.len() == 1 && ranges[0].0 <= frag_left + 0.5 && ranges[0].1 >= frag_right - 0.5;
         if full_cover {
-            self.glyphs(text, origin, sel_color);
+            self.glyphs(text, origin, axes, orientation, sel_color);
             return;
         }
-        // Partial selection: clip each unselected/selected horizontal span so colors never bleed.
-        let clip_y = origin[1] + line.rect.y - text.size;
-        let clip_h = line.rect.height + 2. * text.size;
+        // Partial selection: clip each unselected/selected inline span so colors never bleed.
+        let clip_local_y = line.rect.y - text.size;
+        let clip_local_h = line.rect.height + 2. * text.size;
+        let clip_rect = |a: f32, b: f32| {
+            shifted(
+                axes.on_page(Rect::new(a, clip_local_y, b - a, clip_local_h)),
+                origin,
+            )
+        };
         let mut cursor = frag_left;
         for (l, r) in ranges {
             if l > cursor + 0.01 {
-                let bounds = Rect::new(origin[0] + cursor, clip_y, l - cursor, clip_h);
                 self.items.push(PaintItem::PushClip {
-                    bounds,
+                    bounds: clip_rect(cursor, l),
                     radii: [0.; 4],
                 });
-                self.glyphs(text, origin, text.paint.color);
+                self.glyphs(text, origin, axes, orientation, text.paint.color);
                 self.items.push(PaintItem::PopClip);
             }
-            let bounds = Rect::new(origin[0] + l, clip_y, r - l, clip_h);
             self.items.push(PaintItem::PushClip {
-                bounds,
+                bounds: clip_rect(l, r),
                 radii: [0.; 4],
             });
-            self.glyphs(text, origin, sel_color);
+            self.glyphs(text, origin, axes, orientation, sel_color);
             self.items.push(PaintItem::PopClip);
             cursor = cursor.max(r);
         }
         if frag_right > cursor + 0.01 {
-            let bounds = Rect::new(origin[0] + cursor, clip_y, frag_right - cursor, clip_h);
             self.items.push(PaintItem::PushClip {
-                bounds,
+                bounds: clip_rect(cursor, frag_right),
                 radii: [0.; 4],
             });
-            self.glyphs(text, origin, text.paint.color);
+            self.glyphs(text, origin, axes, orientation, text.paint.color);
             self.items.push(PaintItem::PopClip);
         }
     }
 
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
-    fn glyphs(&mut self, text: &TextFragment, origin: [f32; 2], glyph_color: Rgba) {
+    fn glyphs(
+        &mut self,
+        text: &TextFragment,
+        origin: [f32; 2],
+        axes: &LineAxes,
+        orientation: GlyphOrientation,
+        glyph_color: Rgba,
+    ) {
         if let Some(bullet) = text.bullet() {
             // The bullet of an `inside` list marker is a dot, not glyphs.
             let x = bullet.inside_at(origin[0] + text.x, text.width);
@@ -386,7 +425,21 @@ impl Painter<'_> {
         if text.glyphs.is_empty() {
             return;
         }
-        let at = [origin[0] + text.x, origin[1] + text.baseline];
+        let at = if axes.mode.is_vertical() {
+            let line_x = if axes.mode.is_block_rtl() {
+                origin[0] + axes.room[0] - text.baseline
+            } else {
+                origin[0] + text.baseline
+            };
+            let run_y = if axes.mode == taffy::WritingMode::SidewaysLr {
+                origin[1] + axes.room[1] - text.x
+            } else {
+                origin[1] + text.x
+            };
+            [line_x, run_y]
+        } else {
+            [origin[0] + text.x, origin[1] + text.baseline]
+        };
         let glyphs = &text.glyphs;
         if !text.paint.shadows.is_empty() {
             // A shadow is the text's shape in one colour: an emoji has none of its own.
@@ -404,12 +457,13 @@ impl Painter<'_> {
                     size: text.size,
                     color: shadow.color,
                     glyphs: shaped.clone(),
+                    orientation,
                 });
             }
         }
         // Underlines and overlines go under the glyphs, a line through them over (CSS 2.1
         // Appendix E, 7.2.1.4.1).
-        self.decorations(text, at, true);
+        self.decorations(text, at, axes, true);
         self.items.push(PaintItem::Glyphs {
             node: text.node,
             origin: at,
@@ -417,12 +471,13 @@ impl Painter<'_> {
             size: text.size,
             color: glyph_color,
             glyphs: glyphs.clone(),
+            orientation,
         });
-        self.decorations(text, at, false);
+        self.decorations(text, at, axes, false);
     }
 
     /// The decorations of `text` that go under its glyphs (`under`) or over them.
-    fn decorations(&mut self, text: &TextFragment, at: [f32; 2], under: bool) {
+    fn decorations(&mut self, text: &TextFragment, at: [f32; 2], axes: &LineAxes, under: bool) {
         let size = text.size;
         let metrics = self.text.measurer.metrics(text.font, size);
         for decoration in &text.paint.decorations {
@@ -434,14 +489,44 @@ impl Painter<'_> {
                 .thickness
                 .unwrap_or_else(|| (size / 16.).max(1.))
                 .max(0.5);
-            let top = match decoration.kind {
-                DecorationKind::Underline => at[1] + size * 0.1 + decoration.offset.unwrap_or(0.),
-                DecorationKind::Overline => at[1] - metrics.ascent,
-                DecorationKind::LineThrough => at[1] - metrics.x_height * 0.5 - thickness / 2.,
+            let bounds = if axes.mode.is_vertical() {
+                let y = if axes.mode == taffy::WritingMode::SidewaysLr {
+                    at[1] - text.width
+                } else {
+                    at[1]
+                };
+                let x = match decoration.kind {
+                    DecorationKind::Underline => {
+                        let off = size * 0.5 + decoration.offset.unwrap_or(0.);
+                        if axes.mode == taffy::WritingMode::SidewaysLr {
+                            at[0] + off
+                        } else {
+                            at[0] - off - thickness
+                        }
+                    }
+                    DecorationKind::Overline => {
+                        if axes.mode == taffy::WritingMode::SidewaysLr {
+                            at[0] - size * 0.5 - thickness
+                        } else {
+                            at[0] + size * 0.5
+                        }
+                    }
+                    DecorationKind::LineThrough => at[0] - thickness / 2.,
+                };
+                Rect::new(x, y, thickness, text.width)
+            } else {
+                let top = match decoration.kind {
+                    DecorationKind::Underline => {
+                        at[1] + size * 0.1 + decoration.offset.unwrap_or(0.)
+                    }
+                    DecorationKind::Overline => at[1] - metrics.ascent,
+                    DecorationKind::LineThrough => at[1] - metrics.x_height * 0.5 - thickness / 2.,
+                };
+                Rect::new(at[0], top, text.width, thickness)
             };
             self.items.push(PaintItem::Decoration {
                 kind: decoration.kind,
-                bounds: Rect::new(at[0], top, text.width, thickness),
+                bounds,
                 color: decoration.color,
                 style: decoration.style,
             });
@@ -449,26 +534,39 @@ impl Painter<'_> {
     }
 }
 
+fn glyph_orientation(mode: taffy::WritingMode) -> GlyphOrientation {
+    match mode {
+        taffy::WritingMode::HorizontalTb => GlyphOrientation::Horizontal,
+        taffy::WritingMode::VerticalRl | taffy::WritingMode::VerticalLr => {
+            GlyphOrientation::VerticalUpright
+        }
+        taffy::WritingMode::SidewaysRl | taffy::WritingMode::TurnedLr => {
+            GlyphOrientation::VerticalSideways
+        }
+        taffy::WritingMode::SidewaysLr => GlyphOrientation::SidewaysLr,
+    }
+}
+
 /// Whether anything of `line` can show through the clips it is in: its box, its inline boxes or
 /// the ink of its text, which overflows a line box that is short (`line-height: 0`) or narrow.
 /// The test is a plain intersection, so a box with no area still counts.
-fn reaches(line: &LineBox, origin: [f32; 2], around: &[Around]) -> bool {
+fn reaches(line: &LineBox, origin: [f32; 2], axes: &LineAxes, around: &[Around]) -> bool {
     let shows =
         |rect: Rect| clips_in_frame(around).all(|(clip, _)| rect.intersection(&clip).is_some());
-    shows(shifted(line.rect, origin))
+    shows(shifted(axes.on_page(line.rect), origin))
         || line
             .spans
             .iter()
-            .any(|span| shows(shifted(span.rect, origin)))
+            .any(|span| shows(shifted(axes.on_page(span.rect), origin)))
         || line.fragments.iter().any(|fragment| match fragment {
-            Fragment::Text(text) => shows(ink(text, origin)),
+            Fragment::Text(text) => shows(ink(text, origin, axes)),
             Fragment::Atomic { .. } => false,
         })
 }
 
 /// Where the glyphs and decorations of `text` can reach: from about 1.2 em above the baseline to
 /// 0.6 em below it, and the shadow's offset on top of that.
-fn ink(text: &TextFragment, origin: [f32; 2]) -> Rect {
+fn ink(text: &TextFragment, origin: [f32; 2], axes: &LineAxes) -> Rect {
     let size = text.size;
     let (mut min_dx, mut max_dx, mut min_dy, mut max_dy) = (0_f32, 0_f32, 0_f32, 0_f32);
     for shadow in &text.paint.shadows {
@@ -477,18 +575,27 @@ fn ink(text: &TextFragment, origin: [f32; 2]) -> Rect {
         min_dy = min_dy.min(shadow.offset[1] - shadow.blur);
         max_dy = max_dy.max(shadow.offset[1] + shadow.blur);
     }
-    let baseline = origin[1] + text.baseline;
+    let local = Rect::new(text.x, text.baseline - 1.2 * size, text.width, 1.8 * size);
+    let page = shifted(axes.on_page(local), origin);
     Rect::new(
-        origin[0] + text.x + min_dx,
-        baseline - 1.2 * size + min_dy,
-        text.width + (max_dx - min_dx),
-        1.8 * size + (max_dy - min_dy),
+        page.x + min_dx,
+        page.y + min_dy,
+        page.width + (max_dx - min_dx),
+        page.height + (max_dy - min_dy),
     )
 }
 
 /// The box of an inline element on one line: with `box-decoration-break: slice` (default), a side
 /// belonging to another line has no border or rounded corners; with `clone`, every line keeps them.
-fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
+fn span_box(
+    span: &SpanBox,
+    paint: &SpanPaint,
+    origin: [f32; 2],
+    axes: &LineAxes,
+) -> Option<PaintItem> {
+    if paint.background[3] <= 0. && !paint.border.is_visible() {
+        return None;
+    }
     let mut border = paint.border.clone();
     let mut radii = paint.radii;
     if !paint.clone_decoration {
@@ -508,15 +615,56 @@ fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
     } else {
         [0.; 4]
     };
-    PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
+    Some(PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
         span.node,
-        shifted(span.rect, origin),
+        shifted(axes.on_page(span.rect), origin),
         radii,
         None,
         background_color,
         Vec::new(),
         Vec::new(),
         border,
+        Vec::new(),
+    ))))
+}
+
+/// Outline box for an inline span (`outline` or `:focus-visible` focus ring).
+fn span_outline(
+    span: &SpanBox,
+    paint: &SpanPaint,
+    outline: &Outline,
+    origin: [f32; 2],
+    axes: &LineAxes,
+) -> PaintItem {
+    let rect = shifted(axes.on_page(span.rect), origin);
+    let grow = outline.offset + outline.width;
+    let radii = paint.radii.map(|radius| {
+        if radius > 0. {
+            radius + grow
+        } else if outline.auto {
+            2.
+        } else {
+            0.
+        }
+    });
+    PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
+        span.node,
+        Rect::new(
+            rect.x - grow,
+            rect.y - grow,
+            rect.width + 2. * grow,
+            rect.height + 2. * grow,
+        ),
+        radii,
+        None,
+        [0.; 4],
+        Vec::new(),
+        Vec::new(),
+        Border {
+            widths: [outline.width; 4],
+            colors: [outline.color; 4],
+            styles: [outline.line; 4],
+        },
         Vec::new(),
     )))
 }

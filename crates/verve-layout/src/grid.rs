@@ -36,6 +36,47 @@ pub(crate) fn is_subgrid(text: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("subgrid"))
 }
 
+/// Parses CSS Grid 2 §2.2 `<line-name-list>` trailing a `subgrid` keyword:
+/// `subgrid [a] [b c] repeat(2, [d] [e])`.
+pub(crate) fn subgrid_line_names(text: &str) -> Vec<Vec<String>> {
+    let tokens = track_tokens(text);
+    let Some(first) = tokens.first() else {
+        return Vec::new();
+    };
+    if !first.eq_ignore_ascii_case("subgrid") {
+        return Vec::new();
+    }
+    let mut names: Vec<Vec<String>> = Vec::new();
+    for &tok in &tokens[1..] {
+        if let Some(inner) = tok.strip_prefix('[').and_then(|w| w.strip_suffix(']')) {
+            names.push(inner.split_whitespace().map(str::to_owned).collect());
+        } else if let Some(args) = call_arguments(tok, "repeat") {
+            let Some((count_raw, body)) = args.split_once(',') else {
+                continue;
+            };
+            let count_str = count_raw.trim();
+            let times = if count_str.eq_ignore_ascii_case("auto-fill") {
+                1
+            } else {
+                match count_str.parse::<usize>() {
+                    Ok(n) if (1..=1000).contains(&n) => n,
+                    _ => continue,
+                }
+            };
+            let mut group: Vec<Vec<String>> = Vec::new();
+            for item in track_tokens(body) {
+                if let Some(inner) = item.strip_prefix('[').and_then(|w| w.strip_suffix(']')) {
+                    group.push(inner.split_whitespace().map(str::to_owned).collect());
+                }
+            }
+            for _ in 0..times {
+                names.extend(group.iter().cloned());
+            }
+        }
+    }
+    names
+}
+
 /// Splits a grid track list into tokens, keeping parenthesized functions (`minmax(...)`,
 /// `repeat(...)`, `calc(...)`) and bracketed line-name groups (`[a b c]`) intact.
 fn track_tokens(text: &str) -> Vec<&str> {
@@ -173,10 +214,13 @@ fn repeat(
     if tracks.is_empty() {
         return false;
     }
-    let kind = match count.trim() {
-        "auto-fill" => Some(RepetitionCount::AutoFill),
-        "auto-fit" => Some(RepetitionCount::AutoFit),
-        _ => None,
+    let trimmed_count = count.trim();
+    let kind = if trimmed_count.eq_ignore_ascii_case("auto-fill") {
+        Some(RepetitionCount::AutoFill)
+    } else if trimmed_count.eq_ignore_ascii_case("auto-fit") {
+        Some(RepetitionCount::AutoFit)
+    } else {
+        None
     };
     if let Some(count) = kind {
         push_track(
@@ -190,7 +234,6 @@ fn repeat(
         );
         return true;
     }
-    let trimmed_count = count.trim();
     let Some(times) = trimmed_count
         .parse::<usize>()
         .ok()

@@ -4,7 +4,7 @@ use crate::compute::common::alignment::{
 };
 use crate::compute::common::baseline::{BaselineContext, BaselineGroup};
 use crate::geometry::{AbsoluteAxis, Line, Point, Rect, Size};
-use crate::style::flex_overflow_reversed;
+use crate::style::flex_overflow_reversed_in;
 use crate::style::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, FlexWrap,
     JustifyContent, LengthPercentageAuto, Overflow, Position, WritingMode,
@@ -157,6 +157,17 @@ impl AlgoConstants {
         BaselineContext { axis, ..self.baselines() }
     }
 
+    /// Whether the cross axis starts at the physical right (`is_column`) or bottom (`is_row`)
+    /// due to writing mode and CSS `direction` (independent of `flex-wrap: wrap-reverse`).
+    #[inline]
+    fn is_rtl_cross(&self) -> bool {
+        if self.is_column {
+            self.layout_direction.is_rtl()
+        } else {
+            self.writing_mode.physical_y_direction(self.direction).is_rtl()
+        }
+    }
+
     /// What the content of the container is measured from.
     fn content_edges(&self) -> ContentEdges {
         let is_rtl = self.layout_direction.is_rtl();
@@ -169,7 +180,7 @@ impl AlgoConstants {
                 top: 0.0,
                 bottom: self.scrollbar_gutter.y,
             },
-            reversed: flex_overflow_reversed(self.dir, self.is_wrap_reverse, self.layout_direction),
+            reversed: flex_overflow_reversed_in(self.dir, self.is_wrap_reverse, self.writing_mode, self.direction),
             scrolls: self.overflow.x.is_scroll_container() || self.overflow.y.is_scroll_container(),
         }
     }
@@ -1985,7 +1996,7 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
 ///   if neither of the item's cross-axis margins are `auto`.
 #[inline]
 fn align_flex_items_along_cross_axis(child: &FlexItem, free_space: f32, constants: &AlgoConstants) -> f32 {
-    let cross_axis_should_reverse = constants.is_column && matches!(constants.layout_direction, Direction::Rtl);
+    let cross_axis_should_reverse = constants.is_rtl_cross();
 
     // If align-self uses a "safe" overflow-position keyword and the item would overflow its
     // line cross size, fall back to logical Start to avoid data loss. See CSS Box Alignment 3
@@ -2136,18 +2147,18 @@ fn calculate_flex_item(
     } = layout_output;
 
     let is_rtl_row = direction.is_row() && layout_direction.is_rtl();
-    let is_rtl_column = direction.is_column() && layout_direction.is_rtl();
+    let is_rtl_cross = constants.is_rtl_cross();
     let main_relative_inset = if is_rtl_row {
         item.inset.main_end(direction).or(item.inset.main_start(direction).map(|pos| -pos)).unwrap_or(0.0)
     } else {
         item.inset.main_start(direction).or(item.inset.main_end(direction).map(|pos| -pos)).unwrap_or(0.0)
     };
-    let cross_relative_inset = if is_rtl_column {
+    let cross_relative_inset = if is_rtl_cross {
         item.inset.cross_end(direction).map(|pos| -pos).or(item.inset.cross_start(direction)).unwrap_or(0.0)
     } else {
         item.inset.cross_start(direction).or(item.inset.cross_end(direction).map(|pos| -pos)).unwrap_or(0.0)
     };
-    let effective_line_offset_cross = if is_rtl_column { 0.0 } else { line_offset_cross };
+    let effective_line_offset_cross = if is_rtl_cross { 0.0 } else { line_offset_cross };
 
     let offset_main = if is_rtl_row {
         *total_offset_main - item.offset_main - item.margin.main_end(direction) - main_relative_inset - size.width
@@ -2242,8 +2253,8 @@ fn calculate_layout_line(
     };
     let line_offset_cross = line.offset_cross;
 
-    let is_rtl_column = layout_direction.is_rtl() && direction.is_column();
-    if is_rtl_column {
+    let is_rtl_cross = constants.is_rtl_cross();
+    if is_rtl_cross {
         *total_offset_cross -= line_offset_cross + line.cross_size;
     }
 
@@ -2279,7 +2290,7 @@ fn calculate_layout_line(
         }
     }
 
-    if !is_rtl_column {
+    if !is_rtl_cross {
         *total_offset_cross += line_offset_cross + line.cross_size;
     }
 }
@@ -2291,8 +2302,8 @@ fn final_layout_pass(
     flex_lines: &mut [FlexLine],
     constants: &AlgoConstants,
 ) -> Size<f32> {
-    let mut total_offset_cross = if constants.is_column && constants.layout_direction.is_rtl() {
-        constants.container_size.width - constants.content_box_inset.cross_end(constants.dir)
+    let mut total_offset_cross = if constants.is_rtl_cross() {
+        constants.container_size.cross(constants.dir) - constants.content_box_inset.cross_end(constants.dir)
     } else {
         constants.content_box_inset.cross_start(constants.dir)
     };
@@ -2567,16 +2578,17 @@ fn perform_absolute_layout_on_absolute_children(
         let main_axis_is_horizontal = constants.is_row;
         let cross_axis_is_horizontal = !constants.is_row;
         let main_is_rtl = main_axis_is_horizontal && constants.layout_direction.is_rtl();
-        let cross_is_rtl = cross_axis_is_horizontal && constants.layout_direction.is_rtl();
+        let cross_is_rtl = constants.is_rtl_cross();
+        let cross_scrollbar_is_rtl = cross_axis_is_horizontal && constants.layout_direction.is_rtl();
         let main_axis_flex_start_reversed = constants.dir.is_reverse() ^ main_is_rtl;
         let cross_axis_flex_start_reversed = constants.is_wrap_reverse ^ cross_is_rtl;
         let main_start_scrollbar_offset =
             if main_is_rtl { constants.scrollbar_gutter.main(constants.dir) } else { 0.0 };
         let cross_start_scrollbar_offset =
-            if cross_is_rtl { constants.scrollbar_gutter.cross(constants.dir) } else { 0.0 };
+            if cross_scrollbar_is_rtl { constants.scrollbar_gutter.cross(constants.dir) } else { 0.0 };
         let main_end_scrollbar_offset = if main_is_rtl { 0.0 } else { constants.scrollbar_gutter.main(constants.dir) };
         let cross_end_scrollbar_offset =
-            if cross_is_rtl { 0.0 } else { constants.scrollbar_gutter.cross(constants.dir) };
+            if cross_scrollbar_is_rtl { 0.0 } else { constants.scrollbar_gutter.cross(constants.dir) };
 
         // Apply main-axis alignment
         // let free_main_space = free_space.main(constants.dir) - resolved_margin.main_axis_sum(constants.dir);

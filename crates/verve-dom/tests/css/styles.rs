@@ -853,3 +853,83 @@ fn quirks_mode_reports_backcompat_and_applies_quirks_stylesheet() {
         );
     });
 }
+
+#[test]
+fn focus_visible_ua_outline_and_outline_auto_shorthand() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.document.load_html(
+            &mut page.runtime,
+            "https://example.test/focus.html",
+            r#"<!doctype html><style>
+                #a { outline: auto; }
+                #b { outline: 2px auto rgb(255, 0, 0); }
+                #c { outline: auto 1px; }
+                #suppressed:focus-visible { outline: none; }
+                #zero:focus-visible { outline: 0; }
+               </style>
+               <div id="a"></div>
+               <div id="b"></div>
+               <div id="c"></div>
+               <input id="inp">
+               <input id="suppressed">
+               <input id="zero">"#,
+        );
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                r#"(() => {
+                  const g = id => {
+                    const s = getComputedStyle(document.getElementById(id));
+                    return [s.outlineStyle, s.outlineWidth, s.outlineColor].join('/');
+                  };
+                  return [g('a'), g('b'), g('c')].join('|');
+                })()"#
+            ),
+            "auto/medium/auto|auto/2px/rgb(255, 0, 0)|auto/1px/auto"
+        );
+        // Before focus, input has no outline.
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('inp')).outlineStyle"),
+            "none"
+        );
+        // Focusing an <input> activates `:focus-visible`, applying the UA `outline: auto 1px`.
+        let inp = page.find("#inp");
+        page.document.focus(&mut page.runtime, Some(inp));
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                r#"(() => {
+                  const s = getComputedStyle(document.getElementById('inp'));
+                  return [s.outlineStyle, s.outlineWidth, s.outlineColor].join('/');
+                })()"#
+            ),
+            "auto/1px/auto"
+        );
+        // Author `outline: none` and `outline: 0` override the UA `:focus-visible` ring.
+        let suppressed = page.find("#suppressed");
+        page.document.focus(&mut page.runtime, Some(suppressed));
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                r#"(() => {
+                  const s = getComputedStyle(document.getElementById('suppressed'));
+                  return [s.outlineStyle, s.outlineWidth].join('/');
+                })()"#
+            ),
+            "none/0px"
+        );
+        let zero = page.find("#zero");
+        page.document.focus(&mut page.runtime, Some(zero));
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                r#"(() => {
+                  const s = getComputedStyle(document.getElementById('zero'));
+                  return [s.outlineStyle, s.outlineWidth].join('/');
+                })()"#
+            ),
+            "none/0px"
+        );
+    });
+}

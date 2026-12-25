@@ -603,6 +603,7 @@ impl<'a> Painter<'a> {
                 origin,
                 size,
                 glyphs,
+                orientation,
                 ..
             } = &cmd.shape
             {
@@ -620,6 +621,7 @@ impl<'a> Painter<'a> {
                     *size,
                     [1., 1., 1., 1.],
                     glyphs,
+                    *orientation,
                     clip_mask.as_ref(),
                 );
             }
@@ -725,8 +727,9 @@ impl<'a> Painter<'a> {
                 size,
                 color,
                 glyphs,
+                orientation,
                 ..
-            } => self.draw_glyphs(*origin, *size, *color, glyphs, mask.as_ref()),
+            } => self.draw_glyphs(*origin, *size, *color, glyphs, *orientation, mask.as_ref()),
             Shape::FilterBegin { .. }
             | Shape::FilterEnd
             | Shape::Shadow { .. }
@@ -747,17 +750,18 @@ impl<'a> Painter<'a> {
         size: f32,
         color: Rgba,
         glyphs: &Glyphs,
+        orientation: verve_layout::GlyphOrientation,
         mask: Option<&Mask>,
     ) {
         // A raster the caller lent (`render_with_text`) draws the text; else the painter's own
         // glyph rasterizer does, when it has one.
         if let Some(raster) = self.glyphs {
-            self.draw_lent_glyphs(raster, origin, size, color, glyphs, mask);
+            self.draw_lent_glyphs(raster, origin, size, color, glyphs, orientation, mask);
             return;
         }
         #[cfg(not(feature = "gpui"))]
         {
-            let _ = (origin, size, color, glyphs, mask);
+            let _ = (origin, size, color, glyphs, orientation, mask);
         }
         #[cfg(feature = "gpui")]
         {
@@ -797,21 +801,57 @@ impl<'a> Painter<'a> {
                 let Some(gpix) = Pixmap::from_vec(rgba, int_size) else {
                     continue;
                 };
-                let gx = origin[0] + glyph.x * scale + bmp.left as f32;
-                let gy = origin[1] + bmp.top as f32;
-                if xf.is_identity() {
-                    self.picture.draw_pixmap(
-                        gx.round() as i32,
-                        gy.round() as i32,
-                        gpix.as_ref(),
-                        &paint,
-                        Transform::identity(),
-                        mask,
-                    );
-                } else {
-                    let placed_xf = xf.pre_translate(gx, gy);
-                    self.picture
-                        .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+                match orientation {
+                    verve_layout::GlyphOrientation::Horizontal => {
+                        let gx = origin[0] + glyph.x * scale + bmp.left as f32;
+                        let gy = origin[1] + bmp.top as f32;
+                        if xf.is_identity() {
+                            self.picture.draw_pixmap(
+                                gx.round() as i32,
+                                gy.round() as i32,
+                                gpix.as_ref(),
+                                &paint,
+                                Transform::identity(),
+                                mask,
+                            );
+                        } else {
+                            let placed_xf = xf.pre_translate(gx, gy);
+                            self.picture
+                                .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+                        }
+                    }
+                    verve_layout::GlyphOrientation::VerticalUpright => {
+                        let gx = origin[0] - size * 0.5 + bmp.left as f32;
+                        let gy = origin[1] + glyph.x * scale + size * 0.85 + bmp.top as f32;
+                        if xf.is_identity() {
+                            self.picture.draw_pixmap(
+                                gx.round() as i32,
+                                gy.round() as i32,
+                                gpix.as_ref(),
+                                &paint,
+                                Transform::identity(),
+                                mask,
+                            );
+                        } else {
+                            let placed_xf = xf.pre_translate(gx, gy);
+                            self.picture
+                                .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+                        }
+                    }
+                    verve_layout::GlyphOrientation::VerticalSideways
+                    | verve_layout::GlyphOrientation::SidewaysLr => {
+                        let angle = if orientation == verve_layout::GlyphOrientation::SidewaysLr {
+                            -90.0
+                        } else {
+                            90.0
+                        };
+                        let placed_xf = xf
+                            .pre_translate(origin[0], origin[1])
+                            .pre_rotate(angle)
+                            .pre_translate(glyph.x * scale + bmp.left as f32, bmp.top as f32);
+                        self.picture
+                            .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+                    }
                 }
             }
         }
@@ -820,6 +860,7 @@ impl<'a> Painter<'a> {
     /// Lays each glyph's coverage from `raster`, in `color`, with its pen position on the
     /// baseline at `origin` moved by the glyph's `x`, snapped to the pixel as the coverage was
     /// made for.
+    #[allow(clippy::too_many_arguments)]
     fn draw_lent_glyphs(
         &mut self,
         raster: &dyn GlyphRaster,
@@ -827,6 +868,7 @@ impl<'a> Painter<'a> {
         size: f32,
         [r, g, b, a]: Rgba,
         glyphs: &Glyphs,
+        orientation: verve_layout::GlyphOrientation,
         mask: Option<&Mask>,
     ) {
         let paint = PixmapPaint {
@@ -852,10 +894,34 @@ impl<'a> Painter<'a> {
                 )
                 .unwrap_or(PremultipliedColorU8::TRANSPARENT);
             }
-            let x = (origin[0] + glyph.x).round() as i32 + coverage.left;
-            let y = origin[1].round() as i32 + coverage.top;
-            self.picture
-                .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
+            match orientation {
+                verve_layout::GlyphOrientation::Horizontal => {
+                    let x = (origin[0] + glyph.x).round() as i32 + coverage.left;
+                    let y = origin[1].round() as i32 + coverage.top;
+                    self.picture
+                        .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
+                }
+                verve_layout::GlyphOrientation::VerticalUpright => {
+                    let x = (origin[0] - size * 0.5).round() as i32 + coverage.left;
+                    let y = (origin[1] + glyph.x + size * 0.85).round() as i32 + coverage.top;
+                    self.picture
+                        .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
+                }
+                verve_layout::GlyphOrientation::VerticalSideways
+                | verve_layout::GlyphOrientation::SidewaysLr => {
+                    let angle = if orientation == verve_layout::GlyphOrientation::SidewaysLr {
+                        -90.0
+                    } else {
+                        90.0
+                    };
+                    let placed_xf = transform
+                        .pre_translate(origin[0], origin[1])
+                        .pre_rotate(angle)
+                        .pre_translate(glyph.x + coverage.left as f32, coverage.top as f32);
+                    self.picture
+                        .draw_pixmap(0, 0, tinted.as_ref(), &paint, placed_xf, mask);
+                }
+            }
         }
     }
 

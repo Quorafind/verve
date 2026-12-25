@@ -161,6 +161,30 @@ pub fn flex_overflow_reversed(
     }
 }
 
+/// Like [`flex_overflow_reversed`], taking the container's writing mode and CSS `direction` so
+/// vertical `column` containers whose cross axis runs bottom-to-top (`vertical-rl`/`vertical-lr`
+/// with `rtl`, or `sideways-lr` with `ltr`) report vertical reverse overflow even for `nowrap`.
+pub fn flex_overflow_reversed_in(
+    flex_direction: FlexDirection,
+    is_wrap_reverse: bool,
+    writing_mode: crate::style::WritingMode,
+    direction: Direction,
+) -> Point<bool> {
+    let layout_direction = writing_mode.flex_layout_direction(flex_direction.is_column(), direction);
+    if flex_direction.is_row() {
+        let cross_is_rtl = writing_mode.physical_y_direction(direction).is_rtl();
+        Point {
+            x: layout_direction.is_rtl() ^ flex_direction.is_reverse(),
+            y: cross_is_rtl ^ is_wrap_reverse,
+        }
+    } else {
+        Point {
+            x: layout_direction.is_rtl() ^ is_wrap_reverse,
+            y: flex_direction.is_reverse(),
+        }
+    }
+}
+
 impl FlexDirection {
     #[inline]
     /// Is the direction [`FlexDirection::Row`] or [`FlexDirection::RowReverse`]?
