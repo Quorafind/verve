@@ -370,6 +370,7 @@ pub(crate) const WRITING_CIS_AUTO_W: u8 = 1 << 2;
 pub(crate) const WRITING_CIS_AUTO_H: u8 = 1 << 3;
 pub(crate) const WRITING_CIS_SKIP_W: u8 = 1 << 4;
 pub(crate) const WRITING_CIS_SKIP_H: u8 = 1 << 5;
+pub(crate) const WRITING_CONTENT_HIDDEN: u8 = 1 << 6;
 
 /// What the box a node's box is in lays it out by, as far as the node's own style depends on it:
 /// boxes in the caches are told apart by it.
@@ -619,6 +620,11 @@ impl BoxProps {
             self.writing_flags & WRITING_CIS_SKIP_W != 0,
             self.writing_flags & WRITING_CIS_SKIP_H != 0,
         )
+    }
+
+    #[inline]
+    pub(crate) fn hides_content(&self) -> bool {
+        self.writing_flags & WRITING_CONTENT_HIDDEN != 0
     }
 
     #[inline]
@@ -1234,7 +1240,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         padding_percent: reader.padding_percent,
         intrinsic_width: reader.intrinsic_width,
         intrinsic_height: reader.intrinsic_height,
-        centre: crate::controls::centred_line(snapshot, node),
+        centre: None,
         unsupported: reader.unsupported,
         style: Some(Rc::new(style)),
         follow,
@@ -1347,10 +1353,15 @@ fn containment(reader: &Reader, transformed: bool, masked: bool) -> (bool, bool,
     let turned = set("rotate", "none") || set("scale", "none") || set("perspective", "none");
     let will_change = reader.text_or("will-change", "auto");
     let will = |names: &[&str]| will_change.split(',').any(|w| names.contains(&w.trim()));
-    let contained = reader
-        .text_or("contain", "none")
-        .split_whitespace()
-        .any(|word| matches!(word, "paint" | "layout" | "strict" | "content"));
+    let cv_contained = reader
+        .text("content-visibility")
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("auto"));
+    let contained = cv_contained
+        || reader
+            .text_or("contain", "none")
+            .split_whitespace()
+            .any(|word| matches!(word, "paint" | "layout" | "strict" | "content"));
     let isolated = filtered
         || turned
         || contained

@@ -513,7 +513,7 @@ impl LayoutEngine {
             x - (rect.x + left) + offset[0],
             y - (rect.y + top) + offset[1],
         );
-        crate::controls::field_hit(&state.snapshot, node, lines, at)
+        crate::controls::field_hit(&state.snapshot, &*self.measurer, node, lines, at)
     }
 
     /// Where the rows of the list box `node` are: the top of its first row while it is not
@@ -522,7 +522,7 @@ impl LayoutEngine {
     pub fn list_rows(&self, node: NodeId) -> Option<(f32, f32, f32)> {
         let state = self.state.as_ref()?;
         let index = state.tree.box_of(node)?;
-        let pitch = crate::controls::list_pitch(&state.snapshot, node)?;
+        let pitch = crate::controls::list_pitch(&state.snapshot, &*self.measurer, node)?;
         let rect = state.located().placed.rect[index];
         let [border_top, _, border_bottom, _] = state.laid.border[index];
         let [pad_top, _, pad_bottom, _] = state.laid.padding[index];
@@ -544,7 +544,9 @@ impl LayoutEngine {
             return Vec::new();
         };
         let lines = state.tree.inline[index].as_deref();
-        let Some(caret) = crate::controls::caret_spot(&state.snapshot, node, lines) else {
+        let Some(caret) =
+            crate::controls::caret_spot(&state.snapshot, &*self.measurer, node, lines)
+        else {
             return Vec::new();
         };
         let [pad_top, pad_right, _, pad_left] = state.laid.padding[index];

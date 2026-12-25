@@ -182,6 +182,9 @@ pub(crate) fn build_with_skip(
     painter.context(html);
     painter.enter(&[]);
     for &top_idx in &tree.top_layer {
+        if painter.has_hidden_ancestor(top_idx) {
+            continue;
+        }
         painter.paint_backdrop(top_idx);
         painter.context(top_idx);
         painter.enter(&[]);
@@ -252,11 +255,25 @@ impl<'a> Painter<'a> {
 }
 
 impl Painter<'_> {
+    fn has_hidden_ancestor(&self, index: usize) -> bool {
+        let mut cur = self.tree.boxes[index].flat_parent();
+        while let Some(anc) = cur {
+            if self.tree.boxes[anc].props.hides_content() {
+                return true;
+            }
+            cur = self.tree.boxes[anc].flat_parent();
+        }
+        false
+    }
+
     /// The root element's background, or the body's when the root has none, covers the whole
     /// window and is not painted again by the element.
     fn canvas(&mut self, html: usize) {
         let tree = self.tree;
-        let source = [Some(html), tree.body].into_iter().flatten().find(|index| {
+        let body = (!tree.boxes[html].props.hides_content())
+            .then_some(tree.body)
+            .flatten();
+        let source = [Some(html), body].into_iter().flatten().find(|index| {
             let paint = &tree.boxes[*index].props.paint;
             paint.background_color[3] > 0. || !paint.layers().is_empty()
         });
@@ -390,6 +407,12 @@ impl Painter<'_> {
         // Outlines wait for the end of the context they are painted in, not of an inner one.
         let outer_outlines = std::mem::take(&mut self.outlines);
         self.paint_box(index);
+        if self.tree.boxes[index].props.hides_content() {
+            self.flush_outlines();
+            self.outlines = outer_outlines;
+            self.groups.truncate(groups);
+            return;
+        }
         let mut layers = Layers::default();
         self.gather(index, &mut layers);
         layers.below.sort_by_key(|(z, _)| *z);
@@ -474,6 +497,9 @@ impl Painter<'_> {
     /// floats.
     fn unit(&mut self, index: usize) {
         self.paint_box(index);
+        if self.tree.boxes[index].props.hides_content() {
+            return;
+        }
         self.flow_with_floats(index);
         self.scroller(index);
     }
@@ -573,6 +599,9 @@ impl Painter<'_> {
     }
 
     fn collect_flow_boxes(&self, box_idx: usize, out: &mut Vec<usize>) {
+        if self.tree.boxes[box_idx].props.hides_content() {
+            return;
+        }
         out.push(box_idx);
         for &child in self.tree.children(box_idx) {
             let child = child as usize;
@@ -611,6 +640,9 @@ impl Painter<'_> {
                 self.mark(child, 0);
             }
             self.paint_box(child);
+            if tree.boxes[child].props.hides_content() {
+                continue;
+            }
             holders.push((child, child_top));
             self.flow(child, child_top, floats, holders);
         }
@@ -681,10 +713,13 @@ impl Painter<'_> {
             } else {
                 None
             };
-            let mut child_impure = self.placed.scrollers.contains_key(&(child as u32));
+            let hides = tree.boxes[child].props.hides_content();
+            let mut child_impure = !hides && self.placed.scrollers.contains_key(&(child as u32));
             self.paint_box(child);
-            holders.push(HolderEntry::Box(child, child_top));
-            self.flow_entries(child, child_top, floats, holders, &mut child_impure);
+            if !hides {
+                holders.push(HolderEntry::Box(child, child_top));
+                self.flow_entries(child, child_top, floats, holders, &mut child_impure);
+            }
             *saw_impure |= child_impure;
             if let Some((r0, v0, o0, f0, m0)) = track
                 && let Some(stream) = self.stream.as_mut()
@@ -766,6 +801,9 @@ impl Painter<'_> {
 
     /// Sorts the stacked descendants of `parent` into the layers of the context above them.
     fn gather(&self, parent: usize, layers: &mut Layers) {
+        if self.tree.boxes[parent].props.hides_content() {
+            return;
+        }
         for &child in self.tree.children(parent) {
             let child = child as usize;
             if self.tree.boxes[child].props.top_layer {
@@ -867,9 +905,11 @@ impl Painter<'_> {
             background,
             background_blend,
         );
-        self.picture(index, rect);
-        self.control(index, rect);
-        self.marker(index, rect);
+        if !node.props.hides_content() {
+            self.picture(index, rect);
+            self.control(index, rect);
+            self.marker(index, rect);
+        }
         if paint.outline().is_some() {
             self.outlines.push(index);
         }
@@ -984,7 +1024,8 @@ impl Painter<'_> {
         } else if let Some(item) = border_img {
             self.items.push(item);
         }
-        if let Some(mc) = node.props.multicol()
+        if !node.props.hides_content()
+            && let Some(mc) = node.props.multicol()
             && mc.rule_width > 0.
             && mc.rule_style != crate::display_list::BorderLine::None
             && mc.rule_color[3] > 0.

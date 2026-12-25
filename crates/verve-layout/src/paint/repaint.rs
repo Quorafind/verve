@@ -48,6 +48,7 @@ impl Painter<'_> {
                 || props.paint.clip_shape().is_some()
                 || props.paint.clip_text
                 || props.paint.border_image().is_some()
+                || props.hides_content()
             {
                 return false;
             }
@@ -55,7 +56,10 @@ impl Painter<'_> {
         }
         let mut stack = vec![top];
         while let Some(at) = stack.pop() {
-            if self.is_chunk_parent(at) || tree.boxes[at].props.draws_itself {
+            if self.is_chunk_parent(at)
+                || tree.boxes[at].props.draws_itself
+                || tree.boxes[at].props.hides_content()
+            {
                 return false;
             }
             stack.extend(tree.children(at).iter().map(|&c| c as usize));
@@ -136,8 +140,11 @@ pub(crate) fn repaint(
         painter.open = chunks[at].entry.to_vec();
         painter.paint_box(top);
         let mut floats = Vec::new();
-        let mut holders = vec![(top, Some(top))];
-        painter.flow(top, Some(top), &mut floats, &mut holders);
+        let mut holders = Vec::new();
+        if !painter.tree.boxes[top].props.hides_content() {
+            holders.push((top, Some(top)));
+            painter.flow(top, Some(top), &mut floats, &mut holders);
+        }
         // What the whole painter would leave for later, or for the tables, is not made here.
         let alone = floats.is_empty()
             && painter.outlines.is_empty()

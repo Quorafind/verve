@@ -12,8 +12,9 @@ use verve_dom::{NodeId, Snapshot};
 use super::{
     CalcSizeBox, Clip, Display, Follow, IntrinsicLimits, IntrinsicSize, MARGIN_SIDES,
     PADDING_SIDES, Position, ReadContext, Reader, VerticalPadding, WRITING_CIS_AUTO_H,
-    WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H, WRITING_CIS_SKIP_W, WRITING_FLEX_CROSS_FLIP,
-    floats_right, logical_side, overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
+    WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H, WRITING_CIS_SKIP_W, WRITING_CONTENT_HIDDEN,
+    WRITING_FLEX_CROSS_FLIP, floats_right, logical_side, overflow_pair, parse_fit_content_dim,
+    parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
 use crate::layout_tree::Natural;
@@ -160,10 +161,15 @@ fn box_model(
     position: Position,
     float: bool,
 ) {
-    let contain_bfc = reader
-        .text_or("contain", "none")
-        .split_whitespace()
-        .any(|word| matches!(word, "paint" | "layout" | "strict" | "content"));
+    let cv_contained = reader
+        .text("content-visibility")
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("auto"));
+    let contain_bfc = cv_contained
+        || reader
+            .text_or("contain", "none")
+            .split_whitespace()
+            .any(|word| matches!(word, "paint" | "layout" | "strict" | "content"));
     style.display = match display {
         Display::Flex | Display::InlineFlex => taffy::Display::Flex,
         Display::Grid | Display::InlineGrid | Display::Table => taffy::Display::Grid,
@@ -1165,6 +1171,9 @@ fn apply_contain_intrinsic_size(
     let cv_hidden = reader
         .text("content-visibility")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"));
+    if cv_hidden {
+        reader.writing_flags |= WRITING_CONTENT_HIDDEN;
+    }
     let mut has_size = cv_hidden;
     let mut has_inline_size = false;
     if let Some(contain) = reader.text("contain") {

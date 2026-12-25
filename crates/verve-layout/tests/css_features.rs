@@ -1313,3 +1313,157 @@ fn grid_vertical_writing_modes_track_transpose_and_placement() {
         );
     });
 }
+
+#[test]
+fn content_visibility_hidden_paints_own_box_and_skips_subtree_paint_and_hits() {
+    on_page(|| {
+        let mut page = page(
+            r#"<style>
+                body { margin: 0; font-size: 16px; line-height: 20px; }
+                #host {
+                    content-visibility: hidden; width: 200px; height: 120px;
+                    background: rgb(0, 128, 0); border: 4px solid rgb(0, 0, 255);
+                    outline: 3px solid rgb(255, 0, 0); box-shadow: 2px 2px 0 rgb(0, 0, 0);
+                    overflow: scroll; column-count: 2; column-rule: 2px solid rgb(255, 255, 0);
+                }
+                #child { width: 80px; height: 40px; background: rgb(200, 0, 0); }
+                #flt { float: left; width: 40px; height: 40px; background: rgb(0, 200, 0); }
+                #abs { position: absolute; left: 10px; top: 10px; width: 50px; height: 50px; z-index: 9; background: rgb(0, 0, 200); }
+                #fix { position: fixed; left: 20px; top: 20px; width: 50px; height: 50px; z-index: 10; background: rgb(128, 0, 128); }
+                #hid_svg { content-visibility: hidden; width: 60px; height: 30px; background: rgb(10, 20, 30); border: 2px solid #000; }
+                #hid_inp { content-visibility: hidden; }
+                #hid_li { content-visibility: hidden; width: 100px; height: 30px; background: rgb(5, 6, 7); }
+                #auto_host { content-visibility: auto; width: 200px; }
+                #auto_flt { float: left; width: 60px; height: 70px; background: rgb(9, 8, 7); }
+               </style>
+               <div id="host">
+                 <div id="child">secret</div><div id="flt"></div><div id="abs"></div><div id="fix"></div>
+               </div>
+               <svg id="hid_svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>
+               <input id="hid_inp" type="checkbox">
+               <ul><li id="hid_li">hidden item</li></ul>
+               <div id="auto_host"><div id="auto_flt"></div><span>visible</span></div>"#,
+        );
+        let (host, child, flt, abs, fix) = (
+            page.node("host"),
+            page.node("child"),
+            page.node("flt"),
+            page.node("abs"),
+            page.node("fix"),
+        );
+        let child_text = page.snapshot.dom.children(child)[0];
+        let (hid_svg, hid_inp, hid_li) = (
+            page.node("hid_svg"),
+            page.node("hid_inp"),
+            page.node("hid_li"),
+        );
+        let hid_li_text = page.snapshot.dom.children(hid_li)[0];
+
+        let dl = page.list();
+        let has_box = |list: &verve_layout::DisplayList, n| {
+            list.items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Box(b) if b.node == n))
+        };
+        let has_glyphs = |list: &verve_layout::DisplayList, n| {
+            list.items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Glyphs { node, .. } if *node == n))
+        };
+        let has_image = |list: &verve_layout::DisplayList, n| {
+            list.items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Image { node, .. } if *node == n))
+        };
+        let host_boxes: Vec<_> = dl
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                PaintItem::Box(b) if b.node == host => Some(b.as_ref()),
+                _ => None,
+            })
+            .collect();
+        // #host paints its own box (background/border/shadow), outline, and hitbox,
+        // while skipping column-rules and scroller.
+        assert!(
+            host_boxes
+                .iter()
+                .any(|b| b.background_color[1] > 0.4 && b.border().widths == [4.; 4])
+        );
+        assert!(
+            host_boxes
+                .iter()
+                .any(|b| b.border().widths == [3.; 4] && b.border().colors[0] == [1., 0., 0., 1.])
+        );
+        assert!(
+            !host_boxes
+                .iter()
+                .any(|b| b.border().colors[3] == [1., 1., 0., 1.])
+        );
+        assert!(
+            !dl.items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Scroller { node, .. } if *node == host))
+        );
+        assert!(
+            dl.items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Hitbox { node, .. } if *node == host))
+        );
+
+        // Descendants (flow, text, float, abspos, fixed) emit no boxes, glyphs, or hitboxes.
+        for desc in [child, flt, abs, fix] {
+            assert!(!has_box(&dl, desc) && !has_glyphs(&dl, desc));
+            assert!(
+                !dl.items
+                    .iter()
+                    .any(|i| matches!(i, PaintItem::Hitbox { node, .. } if *node == desc))
+            );
+        }
+        assert!(!has_glyphs(&dl, child_text) && !has_glyphs(&dl, hid_li_text));
+
+        // Hit-testing over child / positioned descendants hits #host itself.
+        let host_rect = page.rect("host");
+        assert_eq!(
+            page.engine.hit_test(host_rect[0] + 25., host_rect[1] + 25.),
+            Some(host)
+        );
+
+        // Replaced content, controls, and list markers are skipped while own boxes paint.
+        assert!(has_box(&dl, hid_svg) && !has_image(&dl, hid_svg));
+        assert!(
+            !dl.items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Control(c) if c.node == hid_inp))
+        );
+        assert!(has_box(&dl, hid_li) && !has_glyphs(&dl, hid_li));
+
+        // `content-visibility: auto` establishes independent BFC (encloses float) and paints children.
+        let auto_host = page.rect("auto_host");
+        assert!(auto_host[3] >= 69.5, "auto BFC mismatch: {auto_host:?}");
+        assert!(has_box(&dl, page.node("auto_flt")));
+
+        // Switching `content-visibility` back to `visible` restores subtree paint, image, and hits.
+        page.runtime
+            .eval(
+                "document.getElementById('host').style.contentVisibility = 'visible';\
+                 document.getElementById('hid_svg').style.contentVisibility = 'visible';",
+            )
+            .expect("toggle content-visibility");
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        let dl_vis = page.list();
+        assert!(
+            has_box(&dl_vis, child)
+                && has_glyphs(&dl_vis, child_text)
+                && has_box(&dl_vis, abs)
+                && has_image(&dl_vis, hid_svg),
+            "visible content-visibility must restore child boxes, text, positioned descendants, and svg image"
+        );
+        assert_eq!(
+            page.engine.hit_test(host_rect[0] + 25., host_rect[1] + 25.),
+            Some(fix),
+            "visible content-visibility must restore descendant hit-testing"
+        );
+    });
+}

@@ -2,9 +2,14 @@
 //! size and stretch, and where their caret and selection are. The Chromium sizes the numbers
 //! come from were observed in Electron 39.8.10 (`tests/electron/apps/forms`).
 
-use crate::common::{Laid, lay_out, on_page};
+use std::sync::Arc;
+
+use crate::common::{Laid, lay_out, lay_out_with, on_page};
 use verve_dom::Rect;
-use verve_layout::{ControlKind, PaintItem};
+use verve_layout::{
+    ControlKind, FontKey, FontMetrics, FontRequest, HeadlessMeasurer, PaintItem, ShapedRun,
+    TextMeasurer,
+};
 
 const BASE: &str = "<style>html,body{margin:0}</style>";
 
@@ -56,9 +61,9 @@ fn fields_stretch_in_a_column_flexbox_and_a_grid_as_they_did_in_chromium() {
             "",
         );
         for (id, width, height) in [
-            ("a", 400., 21.),
-            ("b", 400., 36.),
-            ("c", 400., 19.),
+            ("a", 400., 19.),
+            ("b", 400., 32.),
+            ("c", 400., 17.),
             ("d", 400., 19.3333),
             ("e", 393., 13.),
         ] {
@@ -88,12 +93,12 @@ fn an_input_keeps_its_own_size_in_flow() {
             "<input id=a><input id=b size=5><textarea id=c></textarea>",
             "",
         );
-        assert!(close(flow.rect("a")[2], 177.) && close(flow.rect("a")[3], 21.));
+        assert!(close(flow.rect("a")[2], 177.) && close(flow.rect("a")[3], 19.));
         assert!(close(flow.rect("b")[2], 72.), "{:?}", flow.rect("b"));
         // 20 columns of the headless "0" (6.667px), rounded up as Chromium does (134), the 15px
-        // bar, and 3px of border and padding on each side.
+        // bar, and 3px of border and padding on each side; 2 rows of 13px headless metrics + 6px.
         assert!(
-            close(flow.rect("c")[2], 155.) && close(flow.rect("c")[3], 36.),
+            close(flow.rect("c")[2], 155.) && close(flow.rect("c")[3], 32.),
             "{:?}",
             flow.rect("c")
         );
@@ -356,8 +361,9 @@ fn an_authors_text_indent_pushes_a_file_inputs_button_and_text_along() {
 #[test]
 fn a_tall_input_or_drop_down_centres_its_line_and_its_caret() {
     on_page(|| {
-        // Electron 39.8.10 (`p32g/pick`): a 60px input puts its text 22.5px lower than a 21px one
-        // does, and a 60px drop-down 21.5px down inside its border where a 19px one has its text 1px down.
+        // With the headless measurer (13px line at 13.3333px), a 60px input puts its text 23.5px
+        // lower than a default 19px input, and a 60px drop-down 22.5px down inside its border
+        // where a 17px drop-down has its text 1px down (difference 21.5px).
         let page = page(
             "<input id=a value=x><input id=b value=x style='height:60px'>\
              <select id=c><option>x</select><select id=d style='height:60px'><option>x</select>\
@@ -366,13 +372,13 @@ fn a_tall_input_or_drop_down_centres_its_line_and_its_caret() {
         );
         let top = |id: &str| glyph_items(&page, id)[0].0[1] - page.rect(id)[1];
         assert!(
-            close(top("b") - top("a"), 22.5),
+            close(top("b") - top("a"), 23.5),
             "{} {}",
             top("a"),
             top("b")
         );
         assert!(
-            close(top("d") - top("c"), 20.5),
+            close(top("d") - top("c"), 21.5),
             "{} {}",
             top("c"),
             top("d")
@@ -400,7 +406,7 @@ fn a_field_that_centres_its_line_stands_on_the_baseline_the_line_has_after_it() 
         );
         let baseline = |id: &str| glyph_items(&page, id)[0].0[1];
         assert!(close(baseline("a"), baseline("b")), "{:?}", page.rect("b"));
-        assert!(close(page.rect("a")[1] - page.rect("b")[1], 22.5));
+        assert!(close(page.rect("a")[1] - page.rect("b")[1], 23.5));
         assert!(close(page.rect("c")[1] - page.rect("d")[1], 1.));
     });
 }
@@ -408,17 +414,111 @@ fn a_field_that_centres_its_line_stands_on_the_baseline_the_line_has_after_it() 
 #[test]
 fn a_drop_down_is_19_high_and_26_high_at_20px_but_its_list_rows_stay_25() {
     on_page(|| {
-        // Electron 39.8.10 (`p32g/pick`, `p32b/size`): 19 at 13.3333px, 26 at 20px (not 27); a list
-        // box of four rows at 20px is 102.
+        // With the headless measurer (1.0em normal line): 13 + 4 = 17 at 13.3333px, 20 + 4 = 24
+        // at 20px, and 4 * (20 + 2) + 2 = 90 for a 4-row list box at 20px.
         let page = page(
             "<select id=a><option>Hello</select>\
              <select id=b style='font-size:20px'><option>Hello</select>\
              <select id=c size=4 style='font-size:20px'><option>Hello</select>",
             "",
         );
-        assert!(close(page.rect("a")[3], 19.), "{:?}", page.rect("a"));
-        assert!(close(page.rect("b")[3], 26.), "{:?}", page.rect("b"));
-        assert!(close(page.rect("c")[3], 102.), "{:?}", page.rect("c"));
+        assert!(close(page.rect("a")[3], 17.), "{:?}", page.rect("a"));
+        assert!(close(page.rect("b")[3], 24.), "{:?}", page.rect("b"));
+        assert!(close(page.rect("c")[3], 90.), "{:?}", page.rect("c"));
+    });
+}
+
+/// A custom test measurer with configurable `(ascent, descent, line_gap)` ratios in ems.
+struct MetricMeasurer {
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+}
+
+impl TextMeasurer for MetricMeasurer {
+    fn for_page(self: Arc<Self>) -> Arc<dyn TextMeasurer> {
+        self
+    }
+
+    fn resolve(&self, families: &[String], request: FontRequest) -> FontKey {
+        HeadlessMeasurer.resolve(families, request)
+    }
+
+    fn metrics(&self, _font: FontKey, size: f32) -> FontMetrics {
+        FontMetrics {
+            ascent: size * self.ascent,
+            descent: size * self.descent,
+            line_gap: size * self.line_gap,
+            x_height: size * 0.5,
+            cap_height: size * 0.7,
+        }
+    }
+
+    fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun> {
+        HeadlessMeasurer.shape(text, font, size)
+    }
+}
+
+#[test]
+fn form_control_heights_track_real_font_metrics() {
+    on_page(|| {
+        // Non-Arial tall font: ascent=1.0em, descent=0.35em, line_gap=0.25em -> 1.6em normal line
+        // (32px at 20px, vs 23px for Arial's 1.125 ratio).
+        let tall_measurer = Arc::new(MetricMeasurer {
+            ascent: 1.0,
+            descent: 0.35,
+            line_gap: 0.25,
+        });
+        let html = format!(
+            "{BASE}\
+             <input id=inp style='font-size:20px' value='x'>\
+             <input id=tall style='font-size:20px;height:80px' value='x'>\
+             <textarea id=ta rows=3 style='font-size:20px'></textarea>\
+             <select id=dd style='font-size:20px'><option>One</select>\
+             <select id=lb size=4 style='font-size:20px'><option>One<option>Two</select>"
+        );
+        let laid = lay_out_with(&html, "", tall_measurer);
+        // input: 32px line + 4px border + 2px padding = 38px.
+        assert!(close(laid.rect("inp")[3], 38.), "{:?}", laid.rect("inp"));
+        // textarea (rows=3): 3 * 32px + 2px border + 4px padding = 102px.
+        assert!(close(laid.rect("ta")[3], 102.), "{:?}", laid.rect("ta"));
+        // dropdown: (32px + 2px) + 2px border = 36px.
+        assert!(close(laid.rect("dd")[3], 36.), "{:?}", laid.rect("dd"));
+        // listbox (size=4): 4 * (32px + 2px) + 2px border = 138px, row pitch = 34px.
+        assert!(close(laid.rect("lb")[3], 138.), "{:?}", laid.rect("lb"));
+        let (_, pitch, _) = laid
+            .engine
+            .list_rows(laid.node("lb"))
+            .expect("list_rows for listbox");
+        assert!(close(pitch, 34.), "pitch={pitch}");
+        // Tall input (80px content height) centres its 32px line -> shifted down by (80-32)/2 = 24px.
+        let top = |id: &str| glyph_items(&laid, id)[0].0[1] - laid.rect(id)[1];
+        assert!(
+            close(top("tall") - top("inp"), 24.),
+            "inp={} tall={}",
+            top("inp"),
+            top("tall")
+        );
+
+        // Arial-like 1.125em font: 15px at 13.3333px; at 20px (22.5px raw), dropdown rounds
+        // half-down to 22px (26px box) while listbox rows round to 23px (4 * 25 + 2 = 102px).
+        let arial_measurer = Arc::new(MetricMeasurer {
+            ascent: 0.9,
+            descent: 0.225,
+            line_gap: 0.0,
+        });
+        let arial_html = format!(
+            "{BASE}\
+             <input id=a>\
+             <select id=b><option>Hello</select>\
+             <select id=c style='font-size:20px'><option>Hello</select>\
+             <select id=d size=4 style='font-size:20px'><option>Hello</select>"
+        );
+        let arial = lay_out_with(&arial_html, "", arial_measurer);
+        assert!(close(arial.rect("a")[3], 21.), "{:?}", arial.rect("a"));
+        assert!(close(arial.rect("b")[3], 19.), "{:?}", arial.rect("b"));
+        assert!(close(arial.rect("c")[3], 26.), "{:?}", arial.rect("c"));
+        assert!(close(arial.rect("d")[3], 102.), "{:?}", arial.rect("d"));
     });
 }
 

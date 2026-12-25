@@ -56,7 +56,7 @@ impl Painter<'_> {
         } else {
             index
         };
-        if !tree.boxes[owner].props.input.visible {
+        if !tree.boxes[owner].props.input.visible || tree.boxes[owner].props.hides_content() {
             return;
         }
         let use_cached = self.fill_content_around(index);
@@ -66,7 +66,12 @@ impl Painter<'_> {
         let mut wanted = std::mem::take(&mut self.wanted_buf);
         self.fill_wanted_from_current(use_cached, &mut wanted);
         let own = controls::draws_itself(self.text.snapshot, tree.boxes[owner].node).then(|| {
-            controls::field_selection(self.text.snapshot, tree.boxes[owner].node, &layout)
+            controls::field_selection(
+                self.text.snapshot,
+                self.text.measurer,
+                tree.boxes[owner].node,
+                &layout,
+            )
         });
         let selected = own.as_ref().or_else(|| self.text.selection.get(&index));
         let owner_paint = &tree.boxes[owner].props.paint;
@@ -151,7 +156,7 @@ impl Painter<'_> {
         } else {
             index
         };
-        if !tree.boxes[owner].props.input.visible {
+        if !tree.boxes[owner].props.input.visible || tree.boxes[owner].props.hides_content() {
             return;
         }
         let paint = self.placed.paint_rect[index];

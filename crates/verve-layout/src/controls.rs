@@ -22,7 +22,7 @@ use verve_dom::{NodeId, Rect, SliderRun, Snapshot};
 use crate::display_list::Rgba;
 use crate::inline::query::x_at;
 use crate::inline::{Fragment, InlineLayout, LineBox, TextFragment};
-use crate::measure::{FontRequest, Glyphs, TextMeasurer};
+use crate::measure::{FontKey, FontRequest, Glyphs, TextMeasurer};
 use crate::props::{BaselineRule, BoxProps, Display, IntrinsicSize};
 use crate::value::{Units, pixels};
 
@@ -32,8 +32,8 @@ const BASE_FONT: f32 = 13.3333;
 const CHARACTER: f32 = 7. / BASE_FONT;
 /// What a text field adds to its characters, in font sizes: 29px at the base size.
 const FIELD_EXTRA: f32 = 29. / BASE_FONT;
-/// A line of a text field, in font sizes: 15px at the base size.
-const LINE: f32 = 15. / BASE_FONT;
+/// Fallback line-height ratio when a measurer reports non-positive metrics.
+const FALLBACK_LINE: f32 = 15. / BASE_FONT;
 /// The width of a `<textarea>`'s scrollbar, which its width leaves room for.
 const SCROLLBAR: f32 = 15.;
 /// What a drop-down adds to its widest label: the arrow and the room around the text.
@@ -263,7 +263,11 @@ fn white_space(snapshot: &Snapshot, node: NodeId) -> String {
 }
 
 /// The text the element shows, and the style it takes besides its owner's.
-pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, Arc<Style>)> {
+pub(crate) fn shown_text(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    node: NodeId,
+) -> Option<(String, Arc<Style>)> {
     let sort = sort_of(snapshot, node)?;
     let dom = &snapshot.dom;
     let found = dom.get(node)?;
@@ -291,7 +295,7 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
         Sort::Textarea => (dom.value(node), found.attr("placeholder")),
         Sort::Select if is_list(snapshot, node) => {
             // One line to an option, each a pixel of padding above and below its text.
-            let row = list_row(snapshot, node);
+            let row = list_row(snapshot, measurer, node);
             base.insert("line-height".into(), format!("{row}px"));
             let labels: Vec<String> = (dom.listed_options(node).into_iter())
                 .map(|option| option_label(snapshot, option))
@@ -452,7 +456,8 @@ pub(crate) fn adjust(
             .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|count| *count > 0)
     };
-    let line = line_height(snapshot, node, size);
+    let line = line_height(snapshot, measurer, node, size);
+    props.centre = centred_line(snapshot, measurer, node);
     let fits = fits_content(snapshot, node);
     let (mut width, mut height) = (None, None);
     let list = matches!(sort, Sort::Select) && is_list(snapshot, node);
@@ -600,13 +605,13 @@ fn select_size(
     } else {
         rows
     };
-    // A drop-down's line is the font's normal one rounded half down: 22px at 20px, so the box is
-    // 26 high, and 15px at 13.3333px (Electron 39.8.10, `p32g/pick`); its own `line-height` and
-    // the rows of a list box keep the rounding of `line_height`. `LINE` is a shade over the exact
-    // ratio, so the half is taken with a small margin.
+    // A drop-down's line is the font's normal one rounded half down; its own `line-height` and
+    // the rows of a list box keep the rounding of `line_height`.
     let normal = has_normal_line_height(snapshot, node);
     let line = if normal && !list {
-        (size * LINE - 0.501).ceil()
+        (normal_line(snapshot, measurer, node, size) - 0.501)
+            .ceil()
+            .max(0.)
     } else {
         line
     };
@@ -689,14 +694,18 @@ fn date_height(kind: DateKind, size: f32) -> f32 {
 }
 
 /// The distance between the rows of the list box `node`; `None` if it is not one.
-pub(crate) fn list_pitch(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
+pub(crate) fn list_pitch(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    node: NodeId,
+) -> Option<f32> {
     (sort_of(snapshot, node) == Some(Sort::Select) && is_list(snapshot, node))
-        .then(|| list_row(snapshot, node))
+        .then(|| list_row(snapshot, measurer, node))
 }
 
 /// The distance between the rows of a list box: a line of its font and 2px.
-fn list_row(snapshot: &Snapshot, node: NodeId) -> f32 {
-    line_height(snapshot, node, font_size(snapshot, node)) + 2.
+fn list_row(snapshot: &Snapshot, measurer: &dyn TextMeasurer, node: NodeId) -> f32 {
+    line_height(snapshot, measurer, node, font_size(snapshot, node)) + 2.
 }
 
 /// The item that tells the shell how the text of an empty one-line field would be drawn: no
@@ -720,8 +729,7 @@ pub(crate) fn empty_glyphs(
         return None;
     }
     let size = font_size(snapshot, node);
-    let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, FontRequest::default());
+    let font = resolve_font(snapshot, measurer, node);
     let metrics = measurer.metrics(font, size);
     // The line of the text the field will hold: the inline layout's own, which is the font's
     // normal line unrounded (the rounded one is what a field's height is made of).
@@ -729,7 +737,7 @@ pub(crate) fn empty_glyphs(
     let line = if normal {
         metrics.ascent + metrics.descent + metrics.line_gap
     } else {
-        line_height(snapshot, node, size)
+        line_height(snapshot, measurer, node, size)
     };
     // Half of it above the text is rounded down, as the inline layout does (`vertical::extents`).
     let half_leading = ((line - (metrics.ascent + metrics.descent)) / 2. + 1e-3).floor();
@@ -748,19 +756,19 @@ pub(crate) fn empty_glyphs(
 }
 
 /// The height of the line a text input, drop-down, push button or date field shows, which
-/// Chromium centres in the content box when the box is taller. Observed in Electron 39.8.10:
-/// `p32g/pick` for a 60px input (the text 22.5px down) and a 60px drop-down (21.5px down inside
-/// its border), `p32h/btn` for a 60px `<input type=submit>` and `<input type=button>` (capital
-/// letters from row 25 to 34 of 60, the middle). The date field is not observed and is taken to
-/// be as the input is. `None` for any other element, and for a list box and a textarea, whose
-/// rows start at the top.
-pub(crate) fn centred_line(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
+/// Chromium centres in the content box when the box is taller. `None` for any other element, and
+/// for a list box and a textarea, whose rows start at the top.
+pub(crate) fn centred_line(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    node: NodeId,
+) -> Option<f32> {
     let centres = match sort_of(snapshot, node)? {
         Sort::Text { .. } | Sort::Push | Sort::Date(_) => true,
         Sort::Select => !is_list(snapshot, node),
         _ => false,
     };
-    centres.then(|| line_height(snapshot, node, font_size(snapshot, node)))
+    centres.then(|| line_height(snapshot, measurer, node, font_size(snapshot, node)))
 }
 
 /// Whether `node`'s `line-height` is `normal`, the font's own line.
@@ -770,18 +778,37 @@ fn has_normal_line_height(snapshot: &Snapshot, node: NodeId) -> bool {
         .is_none_or(|text| text.trim() == "normal")
 }
 
+/// Resolves the font for `node` through `measurer`.
+fn resolve_font(snapshot: &Snapshot, measurer: &dyn TextMeasurer, node: NodeId) -> FontKey {
+    let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
+    measurer.resolve(&families, FontRequest::default())
+}
+
+/// The font's normal unrounded line height (`ascent + descent + line_gap`), falling back to
+/// `size * FALLBACK_LINE` when the measurer reports non-positive or non-finite metrics.
+fn normal_line(snapshot: &Snapshot, measurer: &dyn TextMeasurer, node: NodeId, size: f32) -> f32 {
+    let font = resolve_font(snapshot, measurer, node);
+    let metrics = measurer.metrics(font, size);
+    let total = metrics.ascent + metrics.descent + metrics.line_gap;
+    if total.is_finite() && total > 0. {
+        total
+    } else {
+        size * FALLBACK_LINE
+    }
+}
+
 /// The line the text of `node` stands on: its `line-height`, or the font's normal one.
-fn line_height(snapshot: &Snapshot, node: NodeId, size: f32) -> f32 {
+fn line_height(snapshot: &Snapshot, measurer: &dyn TextMeasurer, node: NodeId, size: f32) -> f32 {
     let units = Units::new(size, 16., snapshot.viewport);
-    let normal = (size * LINE).round();
+    let normal = || normal_line(snapshot, measurer, node, size).round();
     match snapshot.style(node, "line-height").map(str::trim) {
-        None | Some("normal") => normal,
+        None | Some("normal") => normal(),
         Some(text) => text
             .parse::<f32>()
             .map(|factor| factor * size)
             .ok()
             .or_else(|| pixels(text, &units))
-            .unwrap_or(normal),
+            .unwrap_or_else(normal),
     }
 }
 
@@ -793,8 +820,7 @@ fn text_width(
     text: &str,
     size: f32,
 ) -> f32 {
-    let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, FontRequest::default());
+    let font = resolve_font(snapshot, measurer, node);
     measurer.shape(text, font, size).width
 }
 
@@ -807,8 +833,7 @@ fn select_width(
     size: f32,
     list: bool,
 ) -> f32 {
-    let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, FontRequest::default());
+    let font = resolve_font(snapshot, measurer, node);
     let dom = &snapshot.dom;
     let shown = dom.selected_option(node);
     let is_whole = list || !fits_content(snapshot, node);
@@ -916,6 +941,7 @@ pub(crate) fn media_bar_kind(snapshot: &Snapshot, node: NodeId) -> Option<Contro
 /// field's rectangles are laid out from `lines` (its text, shaped) with the content origin.
 pub(crate) fn kind_of(
     snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
     node: NodeId,
     lines: Option<&InlineLayout>,
     origin: [f32; 2],
@@ -929,7 +955,7 @@ pub(crate) fn kind_of(
     };
     Some(match sort_of(snapshot, node)? {
         Sort::Text { .. } | Sort::Textarea => {
-            return Some(text_field(snapshot, node, lines, origin));
+            return Some(text_field(snapshot, measurer, node, lines, origin));
         }
         Sort::Checkbox => ControlKind::Checkbox {
             checked: found.checked(),
@@ -941,7 +967,7 @@ pub(crate) fn kind_of(
         Sort::Select => ControlKind::Select {
             options: options_of(snapshot, node),
             multiple: found.attr("multiple").is_some(),
-            list: is_list(snapshot, node).then(|| list_row(snapshot, node)),
+            list: is_list(snapshot, node).then(|| list_row(snapshot, measurer, node)),
         },
         Sort::Range => {
             let (min, max, _) = dom.range_limits(node);
@@ -1044,6 +1070,7 @@ fn options_of(snapshot: &Snapshot, select: NodeId) -> Arc<[SelectOption]> {
 /// here: layout paints it under the glyphs, as it does for the page's own text.
 fn text_field(
     snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
     node: NodeId,
     lines: Option<&InlineLayout>,
     origin: [f32; 2],
@@ -1061,7 +1088,7 @@ fn text_field(
     let Some(draft) = found.and_then(|n| n.draft()) else {
         return none;
     };
-    let field = Field::of(snapshot, node, lines, draft.text());
+    let field = Field::of(snapshot, measurer, node, lines, draft.text());
     // A range selected shows no caret.
     let caret = (focused && draft.selection().is_empty())
         .then(|| field.caret(draft.caret()))
@@ -1094,6 +1121,7 @@ pub(crate) fn shifted(rect: Rect, origin: [f32; 2]) -> Rect {
 /// to a line and piece, as high as the line. Empty unless the field has the focus.
 pub(crate) fn field_selection(
     snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
     node: NodeId,
     lines: &InlineLayout,
 ) -> Vec<Rect> {
@@ -1105,25 +1133,28 @@ pub(crate) fn field_selection(
     if dom.focused != Some(node) || selection.is_empty() {
         return Vec::new();
     }
-    Field::of(snapshot, node, Some(lines), draft.text()).span(selection.start, selection.end)
+    Field::of(snapshot, measurer, node, Some(lines), draft.text())
+        .span(selection.start, selection.end)
 }
 
 /// The bytes of the value of the field `node` that the point `(x, y)` (from the left and top of
 /// its content, scroll included) is nearest to and over.
 pub(crate) fn field_hit(
     snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
     node: NodeId,
     lines: &InlineLayout,
     (x, y): (f32, f32),
 ) -> Option<(usize, usize)> {
     let draft = snapshot.dom.get(node)?.draft()?;
-    Some(Field::of(snapshot, node, Some(lines), draft.text()).hit(x, y))
+    Some(Field::of(snapshot, measurer, node, Some(lines), draft.text()).hit(x, y))
 }
 
 /// Where the caret of the focused field `node` stands, from the left and top of its content: a
 /// zero-width box. A selection has the caret at its moving end.
 pub(crate) fn caret_spot(
     snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
     node: NodeId,
     lines: Option<&InlineLayout>,
 ) -> Option<Rect> {
@@ -1132,7 +1163,7 @@ pub(crate) fn caret_spot(
     if dom.focused != Some(node) {
         return None;
     }
-    let spot = Field::of(snapshot, node, lines, draft.text()).caret(draft.caret());
+    let spot = Field::of(snapshot, measurer, node, lines, draft.text()).caret(draft.caret());
     Some(Rect::new(spot.x, spot.top, 0., spot.height))
 }
 
@@ -1160,6 +1191,7 @@ struct Spot {
 impl<'a> Field<'a> {
     fn of(
         snapshot: &Snapshot,
+        measurer: &dyn TextMeasurer,
         node: NodeId,
         lines: Option<&'a InlineLayout>,
         value: &'a str,
@@ -1178,7 +1210,7 @@ impl<'a> Field<'a> {
             password,
             single,
             value,
-            fallback: line_height(snapshot, node, font_size(snapshot, node)),
+            fallback: line_height(snapshot, measurer, node, font_size(snapshot, node)),
         }
     }
 
@@ -1449,8 +1481,8 @@ mod tests {
             (20. * BASE_FONT * CHARACTER + BASE_FONT * FIELD_EXTRA).round(),
             169.
         );
-        assert_eq!((BASE_FONT * LINE).round(), 15.);
-        // A line of 23 at 20px: a list box row is 25 there, and 4 rows and the border are 102.
-        assert_eq!((20_f32 * LINE).round() + 2., 25.);
+        assert_eq!((BASE_FONT * FALLBACK_LINE).round(), 15.);
+        // Fallback line of 23 at 20px: a list box row is 25 there.
+        assert_eq!((20_f32 * FALLBACK_LINE).round() + 2., 25.);
     }
 }

@@ -91,7 +91,8 @@ impl Builder<'_> {
             if boxy {
                 self.generated(node, PseudoElement::Before, (mode, areas), &mut steps);
             }
-            if let Some((text, style)) = crate::controls::shown_text(self.snapshot, node)
+            if let Some((text, style)) =
+                crate::controls::shown_text(self.snapshot, &*self.measurer, node)
                 && !text.is_empty()
             {
                 // A control shows its value as text of its own box.
