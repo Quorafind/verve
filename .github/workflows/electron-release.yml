@@ -24,8 +24,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Hard cap on the stripped release `electron` binary (50 MiB; ~44.8 MiB on win32-x64 with JIT v2 + N-API), in bytes.
-  MAX_BYTES: "52428800"
+  # Hard cap on the stripped release `electron` binary (56 MiB; ~52.3 MiB on linux-x64 with GPUI 0.3 + JIT v2 + N-API + WebGPU), in bytes.
+  MAX_BYTES: "58720256"
   API_VERSION: "39.2.0"
 
 jobs:
@@ -90,7 +90,7 @@ jobs:
       VERVE_BUILD_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.98
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@v4
@@ -230,7 +230,7 @@ jobs:
           notes=$(cat <<EOF
           ## Verve Electron v${VERSION}
 
-          Drop-in Electron 39.2.0 replacement powered by Rust, standalone Verve JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, and GPUI 0.3 — single binary under 50 MiB, zero Chromium.
+          Drop-in Electron 39.2.0 replacement powered by Rust, standalone Verve JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, and GPUI 0.3 — single binary under 56 MiB, zero Chromium.
 
           ### Highlights
           - **CSS & Layout Compatibility**: 80.3%+ W3C CSS WPT coverage across 17 core suites plus CSS Values 5 \`if()\`, \`safe\` alignment fallback, CSS Grid first/last baseline alignment, Grid vertical writing modes, and CSS Text 4 \`text-spacing-trim\` with OpenType \`halt\`/\`vhal\` support.

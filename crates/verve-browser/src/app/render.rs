@@ -230,7 +230,7 @@ fn render_resize_handles() -> impl IntoElement {
 }
 
 #[cfg(target_os = "linux")]
-fn resize_handle(id: &'static str, edge: ResizeEdge) -> gpui::Div {
+fn resize_handle(id: &'static str, edge: ResizeEdge) -> gpui::Stateful<gpui::Div> {
     let cursor = match edge {
         ResizeEdge::Top | ResizeEdge::Bottom => gpui::CursorStyle::ResizeUpDown,
         ResizeEdge::Left | ResizeEdge::Right => gpui::CursorStyle::ResizeLeftRight,
