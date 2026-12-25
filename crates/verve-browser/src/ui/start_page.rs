@@ -65,7 +65,7 @@ const START_PAGE: &str = r#"<!doctype html>
       <a class="card" href="https://www.rust-lang.org"><div class="card-title">Rust Language</div><div class="card-url">rust-lang.org</div></a>
     </div>
     <div class="panel">
-      <div class="shortcuts"><code>Ctrl+T</code> New tab · <code>Ctrl+W</code> Close · <code>Ctrl+L</code> Address · <code>Ctrl+1–9</code> Switch tab · <code>Alt+←/→</code> Back / Forward</div>
+      <div class="shortcuts"><code>Ctrl+T</code> New tab · <code>Ctrl+W</code> Close · <code>Ctrl+L</code> Address · <code>Ctrl+S</code> Sidebar · <code>Ctrl+1–9</code> Switch tab · <code>Alt+←/→</code> Back / Forward</div>
       <div id="sandbox-status" class="status">Checking web sandbox…</div>
     </div>
   </main>

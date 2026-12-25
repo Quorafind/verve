@@ -21,6 +21,9 @@ use crate::address_bar::{AddressKeyOutcome, UrlEditor, handle_key};
 use crate::cookies::BrowserCookies;
 use crate::discard::{Background, MAX_BACKGROUND_AUDIBLE_TABS, MAX_LIVE_HIDDEN_TABS, Policy};
 use crate::page_guest::{TabAction, TabInit, TabSession};
+use crate::ui::chrome::{
+    DEFAULT_SIDEBAR_WIDTH, FRAME_PAD, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, TOP_FRAME_HEIGHT,
+};
 use crate::url_bar::{START_URL, normalize_input};
 
 /// Background tabs release their GPUI sprite-atlas textures and cached paint/snapshot trees after
@@ -42,9 +45,6 @@ const UI_ACTIVE_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum time to hold back intermediate viewport resizes while the OS window settles into or
 /// out of fullscreen (avoids reflowing once for hidden chrome and a second time for monitor size).
 const FULLSCREEN_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
-
-/// Height of the custom titlebar, navigation toolbar, and loading accent.
-const CHROME_BASE_HEIGHT: f32 = 92.;
 
 struct BrowserTab {
     session: Rc<RefCell<TabSession>>,
@@ -76,6 +76,14 @@ pub struct BrowserWindow {
     scale: f32,
     rendered_win_title: String,
     dom_fullscreen: bool,
+    /// Whether the left Arc vertical sidebar is currently expanded.
+    sidebar_open: bool,
+    /// Current logical width of the left vertical sidebar in pixels.
+    sidebar_width: f32,
+    /// True while dragging the vertical splitter to resize the sidebar.
+    resizing_sidebar: bool,
+    /// Active insertion slot (`0..=tabs.len()`) highlighted while dragging a tab.
+    tab_drop_slot: Option<usize>,
     /// Pending OS fullscreen transition `(target_fullscreen, started_at)`.
     fullscreen_transition: Option<(bool, Instant)>,
     /// When background tabs are discarded, and when a wake-up to look again is already set.
@@ -131,6 +139,10 @@ impl BrowserWindow {
             scale,
             rendered_win_title: String::new(),
             dom_fullscreen: false,
+            sidebar_open: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            resizing_sidebar: false,
+            tab_drop_slot: None,
             fullscreen_transition: None,
             discard: Policy::default(),
             discard_wake_at: None,
@@ -847,6 +859,18 @@ impl BrowserWindow {
         })
     }
 
+    fn chrome_insets(&self) -> (f32, f32) {
+        if self.dom_fullscreen {
+            return (0., 0.);
+        }
+        let left_w = if self.sidebar_open {
+            self.sidebar_width + FRAME_PAD
+        } else {
+            FRAME_PAD
+        };
+        (left_w + FRAME_PAD + 2., TOP_FRAME_HEIGHT + FRAME_PAD + 2.)
+    }
+
     fn current_viewport(&self, window: &Window) -> (f32, f32) {
         if let Some(tab) = self.tabs.get(self.active) {
             let (w, h) = tab.last_viewport;
@@ -855,14 +879,94 @@ impl BrowserWindow {
             }
         }
         let bounds = window.viewport_size();
-        let w = f32::from(bounds.width).max(320.);
-        let chrome_h = if self.dom_fullscreen {
-            0.
-        } else {
-            CHROME_BASE_HEIGHT
-        };
+        let (chrome_w, chrome_h) = self.chrome_insets();
+        let w = (f32::from(bounds.width) - chrome_w).max(320.);
         let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(240.);
         (w, h)
+    }
+
+    /// Toggles the collapsible Arc vertical sidebar (`Ctrl+S` / sidebar icon).
+    pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.resizing_sidebar = false;
+        self.tab_drop_slot = None;
+        self.sync_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    /// Clamps and updates the left sidebar width while resyncing the active tab viewport.
+    pub fn set_sidebar_width(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        if (self.sidebar_width - clamped).abs() < 0.5 {
+            return;
+        }
+        self.sidebar_width = clamped;
+        self.sync_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    /// Updates the hovered insertion slot while a tab drag gesture is active.
+    pub(crate) fn set_tab_drop_slot(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
+        if self.tab_drop_slot != slot {
+            self.tab_drop_slot = slot;
+            cx.notify();
+        }
+    }
+
+    /// Reorders the tab at `from` into insertion `slot` (`0..=tabs.len()`) while preserving the
+    /// active tab identity and every live tab session.
+    pub fn move_tab_to_slot(
+        &mut self,
+        from: usize,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.tab_drop_slot = None;
+        let len = self.tabs.len();
+        if from >= len || len <= 1 {
+            cx.notify();
+            return false;
+        }
+        let target_slot = slot.min(len);
+        let to = target_slot
+            .saturating_sub(usize::from(target_slot > from))
+            .min(len - 1);
+        if from == to {
+            cx.notify();
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = if self.active == from {
+            to
+        } else if from < self.active && self.active <= to {
+            self.active - 1
+        } else if to <= self.active && self.active < from {
+            self.active + 1
+        } else {
+            self.active
+        };
+        self.sync_window_meta(window);
+        cx.notify();
+        true
+    }
+
+    /// Drops `from` onto `target_index`, honoring the live half-row `tab_drop_slot` when present.
+    pub(crate) fn drop_tab_on_item(
+        &mut self,
+        from: usize,
+        target_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let fallback = if from < target_index {
+            target_index + 1
+        } else {
+            target_index
+        };
+        let slot = self.tab_drop_slot.unwrap_or(fallback);
+        self.move_tab_to_slot(from, slot, window, cx)
     }
 
     fn mark_tab_hidden(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1126,6 +1230,17 @@ impl BrowserWindow {
             return;
         }
         let ks = &event.keystroke;
+        let accel = ks.modifiers.control || ks.modifiers.platform;
+        if accel
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && !self.dom_fullscreen
+            && ks.key.eq_ignore_ascii_case("s")
+        {
+            self.toggle_sidebar(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if ks.key == "escape" && self.dom_fullscreen {
             self.exit_active_fullscreen(window, cx);
             cx.stop_propagation();
@@ -1261,12 +1376,8 @@ impl BrowserWindow {
 
     fn expected_viewport(&self, window: &Window) -> (f32, f32) {
         let bounds = window.viewport_size();
-        let w = f32::from(bounds.width);
-        let chrome_h = if self.dom_fullscreen {
-            0.
-        } else {
-            CHROME_BASE_HEIGHT
-        };
+        let (chrome_w, chrome_h) = self.chrome_insets();
+        let w = (f32::from(bounds.width) - chrome_w).max(0.);
         let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(0.);
         (w, h)
     }

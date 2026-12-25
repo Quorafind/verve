@@ -1,6 +1,9 @@
 //! 旧导出入口；外观组件和配色定义位于 `ui` 模块。
 
 pub use crate::ui::chrome::{
-    TabActionCallback, TabIndexCallback, TabStripActions, TabStripItem, nav_button,
-    render_hover_pill, render_loading_bar, render_titlebar, render_toolbar,
+    DEFAULT_SIDEBAR_WIDTH, DraggedTab, FRAME_PAD, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, NavButtons,
+    SidebarProps, TOP_FRAME_HEIGHT, TabActionCallback, TabHoverSlotCallback, TabIndexCallback,
+    TabMoveCallback, TabStripActions, TabStripItem, TopFrameProps, nav_button, render_canvas_frame,
+    render_hover_pill, render_sidebar, render_sidebar_resize_handle, render_top_frame,
 };
+pub use crate::ui::icons::ChromeIcon;

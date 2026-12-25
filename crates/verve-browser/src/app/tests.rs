@@ -23,8 +23,8 @@ fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
     cx.run_until_parked();
     window.update_in(cx, |view, window, cx| view.pump(window, cx));
 
-    // 1. Move, click, release, and scroll inside the embedded webview (below 92px chrome).
-    let in_page = point(px(300.), px(260.));
+    // 1. Move, click, release, and scroll inside the framed web canvas (right of 244px sidebar).
+    let in_page = point(px(360.), px(260.));
     cx.simulate_mouse_move(in_page, None, gpui::Modifiers::default());
     cx.simulate_mouse_down(in_page, MouseButton::Left, gpui::Modifiers::default());
     cx.simulate_mouse_up(in_page, MouseButton::Left, gpui::Modifiers::default());
@@ -39,8 +39,12 @@ fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
     // 2. Typing while the page has focus routes through `DomView::on_keys`.
     cx.simulate_keystrokes("a");
 
-    // 3. Click the address bar, type a URL, and cancel with Escape.
-    let in_addr = point(px(360.), px(56.));
+    // 3. Click the sidebar address bar, type a URL, and cancel with Escape.
+    #[cfg(target_os = "macos")]
+    let addr_y = 82.;
+    #[cfg(not(target_os = "macos"))]
+    let addr_y = 54.;
+    let in_addr = point(px(120.), px(addr_y));
     cx.simulate_mouse_down(in_addr, MouseButton::Left, gpui::Modifiers::default());
     cx.simulate_mouse_up(in_addr, MouseButton::Left, gpui::Modifiers::default());
     cx.simulate_keystrokes("example.com");
@@ -259,5 +263,178 @@ fn active_tab_navigation_back_and_forward_updates_url_bar(cx: &mut TestAppContex
 
         browser.go_forward(window, cx);
         assert_eq!(browser.url_editor.text(), "about:blank");
+    });
+}
+
+#[gpui::test]
+fn chrome_svg_icons_render_through_gpui_pipeline(cx: &mut TestAppContext) {
+    use crate::ui::icons::{ChromeIcon, render_hover_icon, render_icon};
+
+    struct AllChromeIconsView;
+
+    impl gpui::Render for AllChromeIconsView {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let mut row = gpui::div()
+                .id("all-chrome-icons")
+                .group("all-chrome-icons")
+                .flex()
+                .flex_row()
+                .gap(px(4.));
+            for icon in ChromeIcon::ALL {
+                row = row
+                    .child(render_icon(icon, 16., 0x0023_252c))
+                    .child(render_hover_icon(
+                        icon,
+                        14.,
+                        0x0076_7983,
+                        "all-chrome-icons",
+                        0x00ff_ffff,
+                    ));
+            }
+            row
+        }
+    }
+
+    let (_, icon_cx) = cx.add_window_view(|_window, _cx| AllChromeIconsView);
+    icon_cx.run_until_parked();
+
+    let (window, browser_cx) =
+        open_test_browser(vec![START_URL.to_owned(), "about:blank".to_owned()], cx);
+    browser_cx.run_until_parked();
+    #[cfg(feature = "devtools")]
+    window.update_in(browser_cx, |browser, _window, cx| {
+        browser.devtools.state.open = true;
+        cx.notify();
+    });
+    browser_cx.run_until_parked();
+    assert_eq!(
+        window.read_with(browser_cx, |browser, _| browser.tabs.len()),
+        2
+    );
+}
+
+#[gpui::test]
+fn tab_drag_reorder_updates_tab_order_and_tracks_active_tab(cx: &mut TestAppContext) {
+    let (window, cx) = open_test_browser(
+        vec![
+            START_URL.to_owned(),
+            "about:blank".to_owned(),
+            "data:text/html,<title>Third</title>".to_owned(),
+            "data:text/html,<title>Fourth</title>".to_owned(),
+        ],
+        cx,
+    );
+    cx.run_until_parked();
+
+    let tab_ids = |browser: &BrowserWindow| -> Vec<u64> {
+        browser
+            .tabs
+            .iter()
+            .map(|t| t.session.borrow().id())
+            .collect()
+    };
+    let initial = window.read_with(cx, |browser, _| tab_ids(browser));
+    assert_eq!(initial.len(), 4);
+
+    window.update_in(cx, |browser, window, cx| {
+        assert_eq!(browser.active, 0);
+        // No-op drops onto the same tab's own leading/trailing slots.
+        assert!(!browser.move_tab_to_slot(0, 0, window, cx));
+        assert!(!browser.move_tab_to_slot(0, 1, window, cx));
+
+        // Move active tab (0) past index 2 -> becomes index 2.
+        assert!(browser.move_tab_to_slot(0, 3, window, cx));
+        assert_eq!(
+            tab_ids(browser),
+            vec![initial[1], initial[2], initial[0], initial[3]]
+        );
+        assert_eq!(browser.active, 2);
+
+        // Move tab from before active (0) to tail (slot 4) -> active shifts left to 1.
+        assert!(browser.move_tab_to_slot(0, 4, window, cx));
+        assert_eq!(
+            tab_ids(browser),
+            vec![initial[2], initial[0], initial[3], initial[1]]
+        );
+        assert_eq!(browser.active, 1);
+
+        // Move tab from after active (3) to top (slot 0) -> active shifts right to 2.
+        assert!(browser.move_tab_to_slot(3, 0, window, cx));
+        assert_eq!(
+            tab_ids(browser),
+            vec![initial[1], initial[2], initial[0], initial[3]]
+        );
+        assert_eq!(browser.active, 2);
+    });
+    cx.run_until_parked();
+
+    // End-to-end GPUI pointer drag on the vertical sidebar tab list: drag tab 0 onto tab 2.
+    #[cfg(target_os = "macos")]
+    let top_off = 28.;
+    #[cfg(not(target_os = "macos"))]
+    let top_off = 0.;
+    let start = point(px(80.), px(136. + top_off));
+    let mid = point(px(80.), px(176. + top_off));
+    let end = point(px(80.), px(218. + top_off));
+    let before_drag = window.read_with(cx, |browser, _| tab_ids(browser));
+
+    cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(mid, Some(MouseButton::Left), gpui::Modifiers::default());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let after_drag = window.read_with(cx, |browser, _| tab_ids(browser));
+    assert_eq!(
+        after_drag[2], before_drag[0],
+        "dragging tab 0 to the lower half of tab 2 must reorder via GPUI drag-and-drop: before={before_drag:?} after={after_drag:?}"
+    );
+}
+
+#[gpui::test]
+fn sidebar_toggle_and_resize_update_expected_viewport(cx: &mut TestAppContext) {
+    let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
+    cx.run_until_parked();
+
+    let (open_w, init_sidebar_w) = window.update_in(cx, |browser, window, _cx| {
+        assert!(browser.sidebar_open);
+        assert!((browser.sidebar_width - DEFAULT_SIDEBAR_WIDTH).abs() < 0.1);
+        (browser.expected_viewport(window).0, browser.sidebar_width)
+    });
+
+    // Ctrl+S collapses the sidebar and widens the framed canvas viewport by sidebar_width.
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    let collapsed_w = window.update_in(cx, |browser, window, _cx| {
+        assert!(!browser.sidebar_open);
+        browser.expected_viewport(window).0
+    });
+    assert!(
+        ((collapsed_w - open_w) - init_sidebar_w).abs() < 0.5,
+        "collapsing sidebar must widen viewport by sidebar_width ({init_sidebar_w}): open={open_w} collapsed={collapsed_w}"
+    );
+
+    // Ctrl+S expands the sidebar back; width clamping updates the viewport accordingly.
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    window.update_in(cx, |browser, window, cx| {
+        assert!(browser.sidebar_open);
+        browser.set_sidebar_width(80., window, cx);
+        assert!((browser.sidebar_width - MIN_SIDEBAR_WIDTH).abs() < 0.1);
+        let min_vp_w = browser.expected_viewport(window).0;
+
+        browser.set_sidebar_width(600., window, cx);
+        assert!((browser.sidebar_width - MAX_SIDEBAR_WIDTH).abs() < 0.1);
+        let max_vp_w = browser.expected_viewport(window).0;
+
+        let expected_delta = MAX_SIDEBAR_WIDTH - MIN_SIDEBAR_WIDTH;
+        assert!(
+            ((min_vp_w - max_vp_w) - expected_delta).abs() < 0.5,
+            "resizing sidebar from min to max must shrink viewport by {expected_delta}: min_vp_w={min_vp_w} max_vp_w={max_vp_w}"
+        );
     });
 }

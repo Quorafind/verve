@@ -14,6 +14,7 @@ use gpui::{
 
 use crate::address_bar::UrlEditor;
 use crate::diag::{DiagEntry, Verdict};
+use crate::ui::icons::{ChromeIcon, render_hover_icon};
 
 /// Default height of the bottom-docked DevTools console panel.
 pub const PANEL_HEIGHT: f32 = 280.;
@@ -270,11 +271,33 @@ fn render_header<V: 'static>(
             move |this, window, cx| on_clear(this, window, cx),
             cx,
         ))
-        .child(header_action_btn(
+        .child(header_close_btn(on_close, cx))
+}
+
+fn header_close_btn<V: 'static>(
+    on_close: DevToolsCallback<V>,
+    cx: &mut Context<V>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("devtools-btn-close")
+        .group("devtools-btn-close")
+        .w(px(22.))
+        .h(px(22.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x0033_4155)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            on_close(this, window, cx);
+        }))
+        .child(render_hover_icon(
+            ChromeIcon::TabClose,
+            12.,
+            0x00cb_d5e1,
             "devtools-btn-close",
-            "×",
-            move |this, window, cx| on_close(this, window, cx),
-            cx,
+            0x00ff_ffff,
         ))
 }
 

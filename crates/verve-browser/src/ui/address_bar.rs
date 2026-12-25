@@ -5,8 +5,10 @@ use gpui::{
 };
 
 use crate::address_bar::UrlEditor;
+use crate::ui::icons::{ChromeIcon, render_icon};
 use crate::ui::theme::BrowserTheme;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render<V: 'static>(
     editor: &UrlEditor,
     active_url: &str,
@@ -18,7 +20,7 @@ pub fn render<V: 'static>(
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
     let focused = focus.is_focused(window);
-    let (badge_label, badge_bg, badge_fg) = scheme_badge(active_url, theme);
+    let (scheme_icon, scheme_color) = scheme_indicator(active_url, theme);
     let border = if focused { theme.accent } else { theme.border };
     let bg = if focused {
         theme.address_focus
@@ -29,17 +31,17 @@ pub fn render<V: 'static>(
     div()
         .id("address-bar")
         .flex_1()
-        .min_w(px(120.))
-        .h(px(34.))
-        .px(px(12.))
-        .rounded(px(17.))
+        .min_w(px(0.))
+        .h(px(30.))
+        .px(px(10.))
+        .rounded(px(10.))
         .bg(rgb(bg))
         .border_1()
         .border_color(rgb(border))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(9.))
+        .gap(px(8.))
         .overflow_hidden()
         .cursor_text()
         .track_focus(focus)
@@ -48,16 +50,7 @@ pub fn render<V: 'static>(
         })
         .on_click(cx.listener(on_click))
         .on_key_down(cx.listener(on_key))
-        .child(
-            div()
-                .px(px(7.))
-                .py(px(2.))
-                .rounded(px(7.))
-                .bg(rgb(badge_bg))
-                .text_color(rgb(badge_fg))
-                .text_xs()
-                .child(badge_label),
-        )
+        .child(render_icon(scheme_icon, 14., scheme_color))
         .child(render_url_content(editor, focused, theme))
         .into_any_element()
 }
@@ -71,22 +64,22 @@ fn render_url_content(editor: &UrlEditor, focused: bool, theme: BrowserTheme) ->
         .items_center()
         .whitespace_nowrap()
         .overflow_hidden()
-        .text_sm();
+        .text_xs();
 
     if editor.text().is_empty() {
         return if focused {
             container
-                .child(div().w(px(1.5)).h(px(15.)).bg(rgb(theme.accent)))
+                .child(div().w(px(1.5)).h(px(14.)).bg(rgb(theme.accent)))
                 .child(
                     div()
                         .pl(px(2.))
                         .text_color(rgb(theme.muted))
-                        .child("Search or enter address"),
+                        .child("Search or enter URL…"),
                 )
         } else {
             container
                 .text_color(rgb(theme.muted))
-                .child("Search or enter address")
+                .child("Search or enter URL…")
         };
     }
 
@@ -106,7 +99,7 @@ fn render_url_content(editor: &UrlEditor, focused: bool, theme: BrowserTheme) ->
         return container
             .text_color(rgb(theme.text))
             .child(before.to_owned())
-            .child(div().w(px(1.5)).h(px(15.)).bg(rgb(theme.accent)))
+            .child(div().w(px(1.5)).h(px(14.)).bg(rgb(theme.accent)))
             .child(after.to_owned());
     }
 
@@ -115,12 +108,12 @@ fn render_url_content(editor: &UrlEditor, focused: bool, theme: BrowserTheme) ->
         .child(editor.text().to_owned())
 }
 
-fn scheme_badge(url: &str, theme: BrowserTheme) -> (&'static str, u32, u32) {
+fn scheme_indicator(url: &str, theme: BrowserTheme) -> (ChromeIcon, u32) {
     if url.starts_with("https://") {
-        ("HTTPS", 0x0018_593d, theme.positive)
+        (ChromeIcon::Lock, theme.positive)
     } else if url.starts_with("http://") {
-        ("HTTP", 0x0057_341d, 0x00e8_b66f)
+        (ChromeIcon::Globe, 0x00d9_9b43)
     } else {
-        ("VERVE", 0x0039_344f, theme.accent)
+        (ChromeIcon::Sparkles, theme.accent)
     }
 }
