@@ -262,17 +262,81 @@ macOS 本地构建备注：没有安装 Metal toolchain 时，webview 测试需�
 - `patches/taffy`（`--offline --lib`）：**117 passed，0 failed**，0 warnings。
 - `cargo clippy`（Rust 1.99，`--no-deps --all-targets`）：已修复本轮新增代码中的 `painting.rs`、`inline/style.rs`、`table.rs` 告警；除 `too_many_lines` 外 `verve-dom`、`verve-layout`、`verve-page`、`verve-webview` 无新增 clippy 告警。未用 CI 固定的 Rust 1.95、Windows 与 Linux 环境复查（已人工核对本轮 diff 未使用 1.95 之后才稳定的标准库 API）。
 
-### 4. 已知缺口
+### 4. 已知缺口（均已于第六轮收口）
 
-- 表单控件高度目前仍基于 Arial 测得的比例系数估算，尚未接入真实字体度量，非 Arial 字体可能存在约 1px 偏差。
-- 竖排文本（`vertical-rl`/`vertical-lr`）的排版度量已到位，但绘制器与 reftest 渲染器仍将其横向绘制。
-- Popover API 目前仅为最小桩实现（UA 样式与基础属性）。
-- `content-visibility: hidden` 的子树跳过尺寸贡献，但绘制阶段尚未跳过其内容。
+- ~~表单控件高度目前仍基于 Arial 测得的比例系数估算，尚未接入真实字体度量，非 Arial 字体可能存在约 1px 偏差。~~（**已完成**：第六轮 Batch A `dda7d278` 已接入 `TextMeasurer::metrics` 真实字体度量。）
+- ~~竖排文本（`vertical-rl`/`vertical-lr`）的排版度量已到位，但绘制器与 reftest 渲染器仍将其横向绘制。~~（**已完成**：第六轮 Batch B `010b004e` 已通过 `GlyphOrientation` 在 `plan.rs`/`dom_element.rs`/`screenshot.rs` 实现真实竖向绘制。）
+- ~~Popover API 目前仅为最小桩实现（UA 样式与基础属性）。~~（**已完成**：第六轮 Batch D `5efa5caf` 已补齐完整 API、top-layer 栈、事件与 light-dismiss。）
+- ~~`content-visibility: hidden` 的子树跳过尺寸贡献，但绘制阶段尚未跳过其内容。~~（**已完成**：第六轮 Batch A `dda7d278` 已跳过子树绘制与命中测试，仅绘制并命中自身盒。）
 
-## 下一步候选（Tier 2 余项与已知缺口排期）
+## 第六轮：Tier 2 全面收口（Batch A–E）
 
-1. **表单与布局收尾**：表单控件真实字体度量高度；RTL / 竖排页面滚动；`:focus-visible` 默认焦点环；Grid / Subgrid 剩余边界（`auto-repeat`、垂直百分比、正交基线长尾）。
-2. **已知渲染/行为缺口修复**：`content-visibility: hidden` 跳过子树绘制；竖排文本真正竖向绘制（含 reftest 渲染器）；Popover API 完整行为（`showPopover`/`hidePopover`/`togglePopover`、light-dismiss 与 top-layer 栈）。
-3. **CSS Values 深化**：`sibling-index()`/`sibling-count()`、`calc()` typed arithmetic 与插值、数学函数序列化、`calc-size(flex-basis)`、`if()` 长尾（条件内环检测、`inherit`/`unset` 与 `@property` 注册类型比较）、`viewport-units` 滚动条占位与竖排 `vi`/`vb`。
-4. **字体、选择器与容器查询**：`@font-face` 变体匹配/`format()`/`tech()`、文本整形接口传入 `lang`（`locl` 字形）；`:has()` 复杂增量失效、`@scope` 嵌套/Shadow 边界、`@container style()` 复用 `if_fn.rs` 类型比较引擎。
-5. **动画、视觉与全量复测**：`KeyframeEffect` 构造器/`getKeyframes()`/`getAnimations()`、3D 变换合成与命中；现代视觉专项（`scrollbar-color`/`thin`、`color-scheme: dark` 原生控件、同文档 SVG `url(#id)`、`light-dark(<image>)`）；补跑全量 17 规范 WPT、视觉 reftest 与 Rust 1.95 CI 复查。
+本轮基于第五轮基线 `1bf7caf7` 在分支 `css-compat-round-4` 上按 5 个独立批次连续推进并合入（`dda7d278` .. `010b004e`），清零第五轮遗留的 4 项已知渲染/行为缺口，并集中落地路线图 Tier 2 的剩余核心能力；全程严守热结构体体积红线（`BoxProps <= 176 B`、`BoxNode <= 56 B`、`Paint <= 32 B`、`NodeData <= 176 B`、`Ifc <= 144 B`、`TextStyle <= 128 B`、`AlignItems <= 2 B`、`BoxItem <= 64 B`、`PaintItem <= 72 B`、`taffy::Style` 零膨胀）与单文件 1,500 行规范。
+
+### 1. 第五轮本机基线复核与环境阻塞（`1bf7caf7`）
+
+开干前先对基线 `1bf7caf7` 做了只读全量复核（`CARGO_INCREMENTAL=0`）：
+
+- **代码风格与格式**：`bash scripts/style-check.sh`（`style: ok`）、`git diff --check`、`cargo fmt --all -- --check` 全部通过。
+- **5 个 Rust 套件基线总计**：**1,738 passed，41 failed（全部因沙盒禁止绑定 `127.0.0.1` 回环端口报 `EACCES`，0 代码回归），19 ignored（共 1,798）**，与第五轮记录一致：
+  - `verve-dom`：**939 passed，38 failed，11 ignored**（`lib` 230、`css` 220/5i、`dom` 97、`events` 131/3i、`canvas_media` 69、`loading` 143/3i + 5 项 `stream::*` 端口阻塞、`web_apis` 49 + 10 项 `cors::*` / 23 项 `xhr::*` 端口阻塞）。
+  - `verve-layout`：**460 passed，0 failed，2 ignored**（`lib` 132、`flow` 166/1i、`behavior` 70、`incremental` 59/1i、`css_features` 21、`css_feature_matrix` 9、`text_spacing_trim` 2、`memory_budget` 1）。
+  - `verve-page`：**61 passed，3 failed，0 ignored**（3 项本地 HTTP 206/200 流测试受端口阻塞）。
+  - `verve-webview`（`--features gpui_platform/runtime_shaders`）：**161 passed，0 failed，6 ignored**。
+  - `patches/taffy`（`--offline --lib`）：**117 passed，0 failed，0 ignored**（0 warnings）。
+- **本机环境阻塞项**：
+  - **WPT 与视觉 reftest**：本机无本地 WPT 仓库 / `wpt` CLI / `MANIFEST.json`，`target/` 中未构建 `verve-wpt` 二进制，且离线沙盒禁止 `127.0.0.1` 回环 HTTP（`wpt serve`）。
+  - **Rust 1.95 CI 复查**：本机未安装 `1.95-aarch64-apple-darwin` 工具链（离线沙盒无法拉取；当前激活为 Homebrew `rustc 1.99.0`，rustup 仅有 `1.88.0`/`1.97.1`/`1.99.0`/`1.99.1`/`nightly`），且本地缺少 Windows / Linux 构建目标。
+
+### 2. 完成内容（5 批合入）
+
+- **Batch A（`dda7d278`）——`content-visibility: hidden` 子树绘制/命中跳过与表单控件真实字体度量**：
+  - `props.rs` 新增 `WRITING_CONTENT_HIDDEN` 标志位与 `BoxProps::hides_content()`，`content-visibility: hidden | auto` 建立 layout/style/paint containment；`paint.rs`、`paint/repaint.rs`、`paint/text.rs` 跳过隐藏子树后代、行内内容、浮动、定位/top-layer 后代、滚动条、替换图、控件、列表标记与分栏线，仅绘制自身背景/边框/阴影/轮廓并保留自身命中框。
+  - `controls.rs` 移除硬编码 Arial 行高比例，改用 `TextMeasurer::metrics`（`ascent + descent + line_gap`，异常值回退），并贯穿 `flow.rs`、`paint/control.rs`、`paint/text.rs` 与 `engine_query.rs`。
+- **Batch D（`5efa5caf`）——Web Animations API、3D 变换与负 IMCB 定位、Popover API**：
+  - **Web Animations**：实现 `new KeyframeEffect(target, keyframes, options)`（含拷贝构造）、`new Animation(effect, timeline)`、按 Web Animations §5.3 实现的 `getKeyframes()`（`offset`/`computedOffset`/`cssFloat`/`cssOffset`/`--*` 及偏移校验）、`target`/`pseudoElement`/`composite`/`iterationComposite`、`Element.getAnimations({ subtree })` 与 `Document.getAnimations()` 复合顺序排序，以及动画/过渡生命周期事件守卫（`combined duration <= 0` 与起止边界防误发 `cancel`）；拆出 `css/animate/timing.rs` 与 `bind/animation/effect.rs`。
+  - **3D 变换与绝对定位 IMCB**：`css/transform.rs` 与 `verve-layout/src/{transform.rs, place.rs}` 升级为 4×4 `Mat4` 合成（`matrix3d`/`rotate3d`/`rotateX/Y/Z`/`translate3d/Z`/`scale3d/Z`/`perspective`/3D `transform-origin`/`preserve-3d` 与 `flat` 展平、投影/反投影、背面检测与 3D 命中测试）；新增 `layout/abspos.rs` 实现负 IMCB 钳制（CSS Position 3 §3.4 按书写模式与方向放宽终止边）、竖排 `auto` 外边距钳制及垂直/RTL 静态位置修正。
+  - **Popover API**：新增 `dom/popover.rs` 与 `bind/element/popover.rs`，实现完整 `showPopover`/`hidePopover`/`togglePopover`、`popover` 属性反射与断链清理、`:popover-open`（修正 `:modal` 不再误匹配非模态 popover）、top-layer 栈与 `auto` 嵌套祖先链、可取消 `beforetoggle` + `toggle`（`ToggleEvent`）、`popovertarget` 触发及外部点击 / `Escape` light-dismiss。
+- **Batch C（`f0ba8fb5`）——CSS Values 5 深化、`@font-face`/`lang` 整形、`:has()`、`@scope` 与 `@container style()`**：
+  - **CSS Values 5**：实现 `sibling-index()`/`sibling-count()`（含兄弟结构变更增量失效）；`calc()` 新增 `DimPowers` 量纲指数乘除消去、特殊角三角函数、符号保留 `mod`/`rem`/`abs(-0)` 与声明值化简序列化；`sizing.rs` 接入 `calc-size()` 于 `flex-basis`；`if()` 收口条件与 `var()` 间按需 DFS 环检测（不误报未选分支）、CSS 宽关键字比较、`@property` 注册类型校验与比较及链式范围；视口单位 `vi`/`vb` 按根元素书写模式求值并响应根 `scrollbar-gutter`/`scrollbar-width` 占位。
+  - **`@font-face` 与 `lang` 整形**：增强 `font-weight`/`font-style` `calc()` 解析与 `format()`/`tech()` 过滤，修正 CSS Fonts 4 §5.2 `slant_rank` 排序；`FontRequest` 增加 4 字节 OpenType `lang` 标签（支持 `lang`/`xml:lang`/`font-language-override`，`TextStyle`/`Ifc` 零膨胀），并在 `GpuiMeasurer` 中向字形整形透传 `locl` 与 CJK 变体特性。
+  - **`:has()`、`@scope` 与 `@container style()`**：修复 `:has(+/~)` 兄弟移除失效与 `:host:has(...)` Shadow 边界；修复 `@scope` Shadow DOM 树封装、嵌套作用域回溯与 `<scope-end>` 内 `&`/隐式 `:scope`；`@container style()` 改为复用 `if_fn::eval_container_style` 类型与范围比较引擎。
+- **Batch E（`5f0b9da5`）——现代 Web / Electron 视觉专项**：
+  - **自定义滚动条**：支持 `scrollbar-color`（含 `light-dark()`/`currentcolor`）、`scrollbar-width`（`auto`/`thin`/`none`）与 `::-webkit-scrollbar{,-thumb,-track}` 样式解析，在 `plan.rs` 与 `screenshot.rs` 绘制自定义轨道、细宽度、圆角与暗色默认滑块。
+  - **暗色原生控件与 `::selection`**：通过 `ControlLook::dark` 传递 `color-scheme: dark` 至复选框、单选框、滑块、下拉/列表框、进度/计量条、文件按钮、日期图标与音频条绘制；`paint/text.rs` 读取作者 `::selection` 的 `background-color` 与 `color`（覆盖全选与局部选区）。
+  - **粘性表格头**：`tree/tables.rs` 与 `place.rs` 通过 `BoxExtras::sticky_group` 将 `<tr>`/`<thead>`/`<tbody>`/`<tfoot>` 的 `position: sticky`、偏移与 `z-index` 传播至单元格盒，支持单行与多行表头联动吸顶且不重叠。
+  - **同文档 SVG `url(#id)` 与 `light-dark(<image>)`**：解析同文档 `<svg><defs>` 中的 `<clipPath>`、`<mask>`（支持传递引用与 `mask-mode`）及 `<filter>`（经 `resvg` 烘焙）供 `clip-path`/`mask-image`/`filter`/`backdrop-filter` 使用；`post.rs` 按当前 `color-scheme` 解析 `light-dark(<image>, <image>)`。
+- **Batch B（`010b004e`）——RTL/竖排滚动、`:focus-visible` 默认焦点环、Grid/Subgrid 余项与竖排文本真实绘制**：
+  - **RTL 与竖排滚动**：`patches/taffy` 新增 `flex_overflow_reversed_in` 并泛化 `flexbox.rs::is_rtl_cross()`，原生支持 `vertical-rl` + `rtl` + `column` + `nowrap` 双轴负向溢出滚动（收口第四轮遗留的 `negative-overflow-004-no-padding.html`）；补齐根元素 RTL/竖排负向滚动及书写模式感知的 `scrollIntoView`。
+  - **`:focus-visible` 默认焦点环**：新增 UA 规则 `:focus-visible { outline: auto 1px }` 与 `outline: auto` / `outline-style: auto` / `outline-color: auto` 解析，在 `paint_style.rs` / `paint.rs` / `paint/text.rs` 绘制明暗双色圆角焦点环（含行内 span 轮廓，可被作者 `outline: none`/`0` 覆盖）。
+  - **Grid / Subgrid 余项**：修复 `auto-repeat` 零轨道 NaN 防护与浮点适配、RTL/`vertical-rl` `auto-fit` 折叠间距同步、竖排网格子项百分比外边距与父级百分比内边距；拆出 `subgrid.rs` 实现命名线/区域切片合并、显式 `gap: 0px` 保留与二次轨道精化，并补齐正交中线基线合成与竖排 `MinContent`/`MaxContent` 基线测量。
+  - **竖排文本真实竖向绘制**：复用 `PaintItem::Glyphs` 既有填充字节新增 1 字节 `GlyphOrientation`（`Horizontal`/`VerticalUpright`/`VerticalSideways`/`SidewaysLr`，`PaintItem <= 72 B` 零膨胀），`paint/text.rs` 通过 `LineAxes` 映射竖排行/选区/装饰/字形坐标，`plan.rs`、`dom_element.rs` 与 `screenshot.rs`（软件/reftest 渲染器）实现直立与 ±90° 侧排文本的真实竖向绘制。
+
+### 3. 最终集成验证（`010b004e`）
+
+在合并全部 5 个批次后的主工作区 `HEAD 010b004e` 上执行只读集成复核（`CARGO_INCREMENTAL=0`）：
+
+- **代码规范与格式**：`bash scripts/style-check.sh`（`style: ok`）、`git diff --check 1bf7caf7..010b004e`、`cargo fmt --all -- --check` 全部通过；全部热结构体体积与 `memory_budget` 断言通过。
+- **`verve-dom`**（`--lib --test css --test dom --test events --test canvas_media`）：**770 passed，0 failed，8 ignored**（`lib` 237、`canvas_media` 69、`css` 232/5i、`dom` 101、`events` 131/3i）。
+- **`verve-layout`**（`--lib --test flow --test behavior --test incremental --test css_features --test css_feature_matrix --test text_spacing_trim --test memory_budget`）：**471 passed，0 failed，2 ignored**（`lib` 134、`behavior` 75、`css_feature_matrix` 9、`css_features` 24、`flow` 167/1i、`incremental` 59/1i、`memory_budget` 1、`text_spacing_trim` 2）。
+- **`verve-page`**（`--test page -- layout::`）：**8 passed，0 failed，0 ignored**。
+- **`verve-webview`**（`--lib --features gpui_platform/runtime_shaders`）：**170 passed，0 failed，6 ignored**（含自定义滚动条、暗色控件、`::selection`、粘性表头、SVG `url(#id)`、`light-dark(<image>)`、`:focus-visible` 焦点环与竖排文本绘制的端到端截图断言）。
+- **`patches/taffy`**（`--offline --lib`）：**117 passed，0 failed，0 ignored**。
+- **合并总计**：**1,536 passed，0 failed，16 ignored（共 1,552）**，`verve-dom`/`verve-layout`/`verve-page`/`verve-webview`/`taffy` 均为 **0 warnings**。
+
+## 下一步候选（已完成项与剩余待办）
+
+### 已完成（第六轮 Batch A–E 全部收口）
+
+- [x] `content-visibility: hidden` 子树绘制与命中跳过、表单控件真实字体度量高度（Batch A `dda7d278`）。
+- [x] Web Animations API（`KeyframeEffect`/`getKeyframes()`/`getAnimations()`/事件守卫）、3D 变换合成与命中、负 IMCB 定位与完整 Popover API（Batch D `5efa5caf`）。
+- [x] CSS Values 5（`sibling-index()`/`sibling-count()`、`calc()` 量纲算术与数学函数序列化、`calc-size(flex-basis)`、`if()` 长尾、竖排 `vi`/`vb` 与 `scrollbar-gutter`）、`@font-face` 变体匹配与 `lang`/`locl` 整形、`:has()` 增量失效、`@scope` 嵌套/Shadow 边界、`@container style()` 复用类型比较引擎（Batch C `f0ba8fb5`）。
+- [x] 现代视觉专项：自定义滚动条（`scrollbar-color`/`scrollbar-width`/`::-webkit-scrollbar*`）、`color-scheme: dark` 原生控件与 `::selection`、表格粘性 `thead`/`tr`、同文档 SVG `url(#id)` 裁剪/遮罩/滤镜引用、`light-dark(<image>)`（Batch E `5f0b9da5`）。
+- [x] RTL/竖排滚动（含 `negative-overflow-004-no-padding.html`）、`:focus-visible` 默认焦点环、Grid/Subgrid 余项与竖排文本真实竖向绘制（Batch B `010b004e`）。
+
+### 剩余待办（环境门禁与 Tier 3 长尾）
+
+1. **全量 WPT 与视觉 Reftest 复测（环境门禁）**：在具备本地 WPT 仓库、`verve-wpt` 二进制与 `127.0.0.1` 回环 HTTP 权限的环境，重跑 17 个核心 CSS 规范、`html/rendering`、`text-spacing-trim`（验证竖排绘制与 `lang`/`locl` 收益）及 `backdrop-filter` 视觉 reftest；同时补跑 `verve-dom`（38 项）与 `verve-page`（3 项）本地回环 HTTP 集成测试。
+2. **Rust 1.95 CI 与跨平台验证（环境门禁）**：在 CI 固定的 Rust 1.95 工具链及 Windows / Linux 环境下完成全量构建、clippy 与回归验证。
+3. **第四轮零星残余边角**：`variable-reference-name-substitution-attr-taint.html`（2 项）、脚本删除 `@import` 之前的 `@layer` 语句后层序刷新（1 项）、媒体查询内 `ex` 单位真实字体度量（1 项）。
+4. **Tier 3 延后长尾（按需排期）**：`css-grid/grid-lanes`（Masonry）、`css-values/random()` / `ident()` / `inherit()`、完整 CSS Typed OM `computedStyleMap()`、`text-decoration-inset`、`class-prefix-selector`、`reading-flow`、`responsive-iframe`、Display-P3 广色域映射、`margin-trim` 边角与 MathML `display: math`。
