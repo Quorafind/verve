@@ -370,6 +370,11 @@ struct Shared {
     url_params_class: RefCell<Option<JsObject>>,
     url_params_proto: RefCell<Option<JsObject>>,
     url_params_instance_shape: RefCell<Option<boa_engine::object::shape::Shape>>,
+    /// Cached `{ read, written }` shared-shape template object for `TextEncoder.encodeInto`.
+    encode_into_template: RefCell<Option<JsObject>>,
+    /// Cached shared instance shapes for `node:crypto` `Hash` and `Hmac` objects.
+    crypto_hash_shape: RefCell<Option<boa_engine::object::shape::Shape>>,
+    crypto_hmac_shape: RefCell<Option<boa_engine::object::shape::Shape>>,
 }
 
 /// The runtime: one JavaScript realm, its module loader, its timers and its console.
@@ -622,6 +627,9 @@ impl Runtime {
             url_params_class: RefCell::default(),
             url_params_proto: RefCell::default(),
             url_params_instance_shape: RefCell::default(),
+            encode_into_template: RefCell::default(),
+            crypto_hash_shape: RefCell::default(),
+            crypto_hmac_shape: RefCell::default(),
         }));
         let t_globals = trace_init.then(web_time::Instant::now);
         globals::install(&mut context).expect("the globals install");

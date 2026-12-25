@@ -622,8 +622,29 @@ fn position(
 }
 
 fn to_string(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let encoding = encoding_arg(args.first().unwrap_or(&JsValue::undefined()), context)?;
+    let no_bounds = args.get(1).is_none_or(JsValue::is_undefined)
+        && args.get(2).is_none_or(JsValue::is_undefined);
+    if no_bounds
+        && let Some(res) = this
+            .with_object(|obj| {
+                let cell = obj.cell_ptr();
+                if boa_engine::object::cell::cell_is_array_buffer(cell) {
+                    return None;
+                }
+                boa_engine::object::cell::cell_view_byte_slice_with(cell, |bytes| {
+                    if bytes.is_empty() {
+                        JsValue::from(js_string!(""))
+                    } else {
+                        JsValue::from(bytes_string(bytes, encoding))
+                    }
+                })
+            })
+            .flatten()
+    {
+        return Ok(res);
+    }
     let view = this_view(this, context)?;
-    let encoding = encoding_arg(&arg(args, 0), context)?;
     let start = position(&arg(args, 1), 0, view.length, context)?;
     let end = position(&arg(args, 2), view.length, view.length, context)?;
     if end <= start {

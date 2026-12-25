@@ -325,19 +325,24 @@ fn try_pass_through_fast_write(
         }
 
         thread_local! {
-            static TRANSFORM_KEY: PropertyKey = PropertyKey::String(js_string!("_transform"));
-            static FORBIDDEN_METHODS: [PropertyKey; 5] = [
-                PropertyKey::String(js_string!("_write")),
-                PropertyKey::String(js_string!("_transform")),
-                PropertyKey::String(js_string!("push")),
-                PropertyKey::String(js_string!("emit")),
-                PropertyKey::String(js_string!("listenerCount")),
-            ];
-            static PT_STATE_KEYS: [PropertyKey; 3] = [
-                PropertyKey::String(js_string!("_writableState")),
-                PropertyKey::String(js_string!("_readableState")),
-                PropertyKey::String(js_string!("_events")),
-            ];
+            static TRANSFORM_KEY: PropertyKey =
+                const { PropertyKey::String(js_string!("_transform")) };
+            static FORBIDDEN_METHODS: [PropertyKey; 5] = const {
+                [
+                    PropertyKey::String(js_string!("_write")),
+                    PropertyKey::String(js_string!("_transform")),
+                    PropertyKey::String(js_string!("push")),
+                    PropertyKey::String(js_string!("emit")),
+                    PropertyKey::String(js_string!("listenerCount")),
+                ]
+            };
+            static PT_STATE_KEYS: [PropertyKey; 3] = const {
+                [
+                    PropertyKey::String(js_string!("_writableState")),
+                    PropertyKey::String(js_string!("_readableState")),
+                    PropertyKey::String(js_string!("_events")),
+                ]
+            };
         }
         {
             let pt_p_ref = shared.stream_pass_through_proto.borrow();
@@ -534,7 +539,7 @@ fn try_pass_through_fast_write(
     // 4. Must have at least one `'data'` listener; otherwise slow path buffers into `rstate.buffer`.
     // Use version-guarded O(1) dictionary entry read cached in `PassThroughFastIc`.
     thread_local! {
-        static DATA_KEY: PropertyKey = PropertyKey::String(js_string!("data"));
+        static DATA_KEY: PropertyKey = const { PropertyKey::String(js_string!("data")) };
     }
     let data_handler = if events_obj.is_ordinary() {
         let ev_addr = events_obj.cell_ptr().addr();
@@ -598,8 +603,13 @@ fn try_pass_through_fast_write(
     w.borrow_mut()
         .properties_mut()
         .set_slot_value_fast(w_slots[W_WRITING], true.into());
-    let emit_res =
-        crate::events::invoke_listeners(this, &data_handler, std::slice::from_ref(chunk), context);
+    let emit_res = if let Some(handler) = data_handler.as_object().filter(JsObject::is_callable) {
+        handler
+            .call(this, std::slice::from_ref(chunk), context)
+            .map(|_| ())
+    } else {
+        crate::events::invoke_listeners(this, &data_handler, std::slice::from_ref(chunk), context)
+    };
     // Re-check shape before direct write in case the user listener mutated `w`'s shape.
     let w_same_shape = w.borrow().properties().shape_addr()
         == crate::shared(context)

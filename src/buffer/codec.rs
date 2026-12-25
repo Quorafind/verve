@@ -6,29 +6,52 @@ use boa_engine::{
     string::{JsStr, JsStrVariant},
 };
 
-use crate::encoding::base64_bytes;
+use crate::encoding::{base64_encode_into, base64_encoded_len, hex_encode_into};
 use crate::native::text_of;
 
 use super::coded;
 
+/// Fast ASCII case-insensitive encoding lookup with zero heap allocation.
+#[inline]
+fn encoding_name_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.eq_ignore_ascii_case(b"utf8") || bytes.eq_ignore_ascii_case(b"utf-8") {
+        Some("utf8")
+    } else if bytes.eq_ignore_ascii_case(b"base64") {
+        Some("base64")
+    } else if bytes.eq_ignore_ascii_case(b"hex") {
+        Some("hex")
+    } else if bytes.eq_ignore_ascii_case(b"latin1") || bytes.eq_ignore_ascii_case(b"binary") {
+        Some("latin1")
+    } else if bytes.eq_ignore_ascii_case(b"ascii") {
+        Some("ascii")
+    } else if bytes.eq_ignore_ascii_case(b"base64url") {
+        Some("base64url")
+    } else if bytes.eq_ignore_ascii_case(b"ucs2")
+        || bytes.eq_ignore_ascii_case(b"ucs-2")
+        || bytes.eq_ignore_ascii_case(b"utf16le")
+        || bytes.eq_ignore_ascii_case(b"utf-16le")
+    {
+        Some("ucs2")
+    } else {
+        None
+    }
+}
+
 /// An encoding's one name: `utf8`, `ucs2`, `latin1`, `ascii`, `hex`, `base64`, `base64url`.
 pub(crate) fn encoding_name(name: &str) -> Option<&'static str> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "utf8" | "utf-8" => "utf8",
-        "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => "ucs2",
-        "latin1" | "binary" => "latin1",
-        "ascii" => "ascii",
-        "hex" => "hex",
-        "base64" => "base64",
-        "base64url" => "base64url",
-        _ => return None,
-    })
+    encoding_name_bytes(name.as_bytes())
 }
 
 /// The encoding an argument names: `utf8` when it is left out.
 pub(super) fn encoding_arg(value: &JsValue, context: &mut Context) -> JsResult<&'static str> {
     if value.is_null_or_undefined() {
         return Ok("utf8");
+    }
+    if let Some(s) = value.as_string()
+        && let JsStrVariant::Latin1(bytes) = s.as_str().variant()
+        && let Some(enc) = encoding_name_bytes(bytes)
+    {
+        return Ok(enc);
     }
     let name = text_of(value, context)?;
     encoding_name(&name).ok_or_else(|| {
@@ -81,20 +104,43 @@ const HEX_DEC_LUT: [u8; 256] = {
 };
 
 /// Base64 as Node reads it (Latin-1 fast path): either alphabet, padding or none, anything else
-/// skipped. Uses SSSE3 vectorization on x86_64 and decodes directly into an [`AlignedVec`].
+/// skipped. Uses AVX2/SSSE3 vectorization on x86_64 and decodes directly into a pooled [`AlignedVec`].
 fn decode_base64_latin1_to_aligned(bytes: &[u8]) -> AlignedVec<u8> {
-    let max_out = bytes.len() * 3 / 4 + 4;
-    let mut out = AlignedVec::<u8>::with_capacity(0, max_out);
+    let reserve = bytes.len() * 3 / 4 + 8;
+    let mut out = boa_engine::object::builtins::alloc_pooled_aligned_vec(reserve);
     let len = bytes.len();
     let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if len >= 24 && std::arch::is_x86_feature_detected!("ssse3") {
-        let reserve = len * 3 / 4 + 4;
-        out.resize(reserve, 0);
-        // SAFETY: `ssse3` feature verified above; `out` is sized for all decoded bytes + 4B slack.
-        let (consumed, written) = unsafe { crate::encoding::base64_decode_ssse3(bytes, &mut out) };
-        out.truncate(written);
-        i = consumed;
+    {
+        let has_avx2 = len >= 32 && std::arch::is_x86_feature_detected!("avx2");
+        let has_ssse3 = len >= 24 && std::arch::is_x86_feature_detected!("ssse3");
+        if has_avx2 || has_ssse3 {
+            let mut written = 0usize;
+            // SAFETY: `out.capacity() >= reserve` and `MaybeUninit<u8>` allows uninitialized bytes.
+            let spare = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                    out.capacity(),
+                )
+            };
+            if has_avx2 {
+                // SAFETY: `avx2` feature verified above; `spare` has at least `reserve` bytes and
+                // `base64_decode_avx2` only writes to `dst` without reading uninitialized memory.
+                let (c, w) = unsafe { crate::encoding::base64_decode_avx2(bytes, spare) };
+                i = c;
+                written = w;
+            }
+            if has_ssse3 && len - i >= 16 {
+                // SAFETY: `ssse3` feature verified above; `&mut spare[written..]` has slack.
+                let (c, w) = unsafe {
+                    crate::encoding::base64_decode_ssse3(&bytes[i..], &mut spare[written..])
+                };
+                i += c;
+                written += w;
+            }
+            // SAFETY: `base64_decode_{avx2,ssse3}` initialized `out[..written]`.
+            unsafe { out.set_len(written) };
+        }
     }
     let mut buffer = 0u32;
     let mut bits = 0u32;
@@ -279,16 +325,28 @@ pub(crate) fn bytes_string(data: &[u8], encoding: &str) -> JsString {
             }
         }
         "hex" => {
-            let hex = crate::encoding::hex_bytes(data);
-            JsString::from(JsStr::latin1(&hex))
+            // SAFETY: `hex_encode_into` initializes all `data.len() * 2` bytes of `dst`.
+            unsafe {
+                JsString::from_latin1_uninit_with(data.len() * 2, |dst| hex_encode_into(data, dst))
+            }
         }
         "base64" => {
-            let encoded = base64_bytes(data, false);
-            JsString::from(JsStr::latin1(&encoded))
+            let out_len = base64_encoded_len(data.len(), false);
+            // SAFETY: `base64_encode_into` initializes all `out_len` bytes of `dst`.
+            unsafe {
+                JsString::from_latin1_uninit_with(out_len, |dst| {
+                    base64_encode_into(data, dst, false);
+                })
+            }
         }
         "base64url" => {
-            let encoded = base64_bytes(data, true);
-            JsString::from(JsStr::latin1(&encoded))
+            let out_len = base64_encoded_len(data.len(), true);
+            // SAFETY: `base64_encode_into` initializes all `out_len` bytes of `dst`.
+            unsafe {
+                JsString::from_latin1_uninit_with(out_len, |dst| {
+                    base64_encode_into(data, dst, true);
+                })
+            }
         }
         _ => {
             if data.is_ascii() {
@@ -307,6 +365,7 @@ pub(super) fn js_string_arg(value: &JsValue, context: &mut Context) -> JsResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::base64_bytes;
 
     #[test]
     fn hex_and_base64_read_as_node_reads_them() {

@@ -91,8 +91,27 @@ macro_rules! with_hash {
 
 impl HashAlg {
     /// A hash by any of the names Node and the web call it: `sha256`, `SHA-256`, `RSA-SHA256`,
-    /// `sha-256`.
+    /// `sha-256`. Uses a zero-allocation ASCII fast path for standard lowercase/uppercase names.
     pub(super) fn named(name: &str) -> Option<HashAlg> {
+        let b = name.as_bytes();
+        if b.eq_ignore_ascii_case(b"sha256") || b.eq_ignore_ascii_case(b"sha-256") {
+            return Some(HashAlg::Sha256);
+        }
+        if b.eq_ignore_ascii_case(b"sha512") || b.eq_ignore_ascii_case(b"sha-512") {
+            return Some(HashAlg::Sha512);
+        }
+        if b.eq_ignore_ascii_case(b"sha1") || b.eq_ignore_ascii_case(b"sha-1") {
+            return Some(HashAlg::Sha1);
+        }
+        if b.eq_ignore_ascii_case(b"md5") {
+            return Some(HashAlg::Md5);
+        }
+        if b.eq_ignore_ascii_case(b"sha384") || b.eq_ignore_ascii_case(b"sha-384") {
+            return Some(HashAlg::Sha384);
+        }
+        if b.eq_ignore_ascii_case(b"sha224") || b.eq_ignore_ascii_case(b"sha-224") {
+            return Some(HashAlg::Sha224);
+        }
         let lower = name.to_ascii_lowercase();
         let lower = lower.strip_prefix("rsa-").unwrap_or(&lower);
         Some(match lower.replace(['-', '_'], "").as_str() {
@@ -134,49 +153,233 @@ impl HashAlg {
     }
 
     pub(super) fn digest(self, data: &[u8]) -> Vec<u8> {
-        let mut hasher = self.hasher();
-        hasher.update(data);
-        hasher.finalize().into_vec()
+        use sha2::Digest;
+        match self {
+            HashAlg::Sha256 => sha2::Sha256::digest(data).to_vec(),
+            HashAlg::Sha512 => sha2::Sha512::digest(data).to_vec(),
+            HashAlg::Sha1 => sha1::Sha1::digest(data).to_vec(),
+            HashAlg::Md5 => md5::Md5::digest(data).to_vec(),
+            _ => {
+                let mut hasher = self.hasher();
+                hasher.update(data);
+                hasher.finalize().into_vec()
+            }
+        }
     }
 }
 
-/// HMAC over any of the hashes, kept as its two running digests so it can be fed a piece at a
-/// time.
-pub(super) struct Mac {
-    inner: Box<dyn DynDigest>,
-    outer: Box<dyn DynDigest>,
+/// Fixed-capacity stack digest output (`<= 64` bytes for all supported hash algorithms).
+pub(super) struct DigestBuf {
+    pub(super) buf: [u8; 64],
+    pub(super) len: usize,
+}
+
+impl DigestBuf {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// Inline streaming hash avoiding `Box<dyn DynDigest>` allocation for common algorithms.
+pub(super) enum Hasher {
+    Sha256(sha2::Sha256),
+    Sha512(sha2::Sha512),
+    Sha1(sha1::Sha1),
+    Md5(md5::Md5),
+    Dyn(Box<dyn DynDigest>),
+}
+
+impl Hasher {
+    #[inline]
+    pub(super) fn new(alg: HashAlg) -> Self {
+        use sha2::Digest;
+        match alg {
+            HashAlg::Sha256 => Self::Sha256(sha2::Sha256::new()),
+            HashAlg::Sha512 => Self::Sha512(sha2::Sha512::new()),
+            HashAlg::Sha1 => Self::Sha1(sha1::Sha1::new()),
+            HashAlg::Md5 => Self::Md5(md5::Md5::new()),
+            other => Self::Dyn(other.hasher()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Sha256(h) => sha2::Digest::update(h, data),
+            Self::Sha512(h) => sha2::Digest::update(h, data),
+            Self::Sha1(h) => sha2::Digest::update(h, data),
+            Self::Md5(h) => sha2::Digest::update(h, data),
+            Self::Dyn(h) => DynDigest::update(h.as_mut(), data),
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_stack(self) -> DigestBuf {
+        use sha2::Digest;
+        let mut buf = [0u8; 64];
+        let len = match self {
+            Self::Sha256(h) => {
+                let d = h.finalize();
+                buf[..32].copy_from_slice(&d);
+                32
+            }
+            Self::Sha512(h) => {
+                let d = h.finalize();
+                buf[..64].copy_from_slice(&d);
+                64
+            }
+            Self::Sha1(h) => {
+                let d = h.finalize();
+                buf[..20].copy_from_slice(&d);
+                20
+            }
+            Self::Md5(h) => {
+                let d = h.finalize();
+                buf[..16].copy_from_slice(&d);
+                16
+            }
+            Self::Dyn(h) => {
+                let d = h.finalize();
+                let n = d.len().min(64);
+                buf[..n].copy_from_slice(&d[..n]);
+                n
+            }
+        };
+        DigestBuf { buf, len }
+    }
+
+    pub(super) fn copy(&self) -> Self {
+        match self {
+            Self::Sha256(h) => Self::Sha256(h.clone()),
+            Self::Sha512(h) => Self::Sha512(h.clone()),
+            Self::Sha1(h) => Self::Sha1(h.clone()),
+            Self::Md5(h) => Self::Md5(h.clone()),
+            Self::Dyn(h) => Self::Dyn(h.box_clone()),
+        }
+    }
+}
+
+/// HMAC over any of the hashes, with zero-allocation inline variants for common algorithms.
+pub(super) enum Mac {
+    Sha256(hmac::Hmac<sha2::Sha256>),
+    Sha512(hmac::Hmac<sha2::Sha512>),
+    Sha1(hmac::Hmac<sha1::Sha1>),
+    Md5(hmac::Hmac<md5::Md5>),
+    Dyn {
+        inner: Box<dyn DynDigest>,
+        outer: Box<dyn DynDigest>,
+    },
 }
 
 impl Mac {
+    #[inline]
     pub(super) fn new(alg: HashAlg, key: &[u8]) -> Mac {
+        match alg {
+            HashAlg::Sha256 => {
+                if let Ok(m) = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key) {
+                    return Mac::Sha256(m);
+                }
+            }
+            HashAlg::Sha512 => {
+                if let Ok(m) = <hmac::Hmac<sha2::Sha512> as hmac::Mac>::new_from_slice(key) {
+                    return Mac::Sha512(m);
+                }
+            }
+            HashAlg::Sha1 => {
+                if let Ok(m) = <hmac::Hmac<sha1::Sha1> as hmac::Mac>::new_from_slice(key) {
+                    return Mac::Sha1(m);
+                }
+            }
+            HashAlg::Md5 => {
+                if let Ok(m) = <hmac::Hmac<md5::Md5> as hmac::Mac>::new_from_slice(key) {
+                    return Mac::Md5(m);
+                }
+            }
+            _ => {}
+        }
         let block = alg.block_size();
-        let mut key = if key.len() > block {
-            alg.digest(key)
+        let mut key_buf = [0u8; 128];
+        if key.len() > block {
+            let d = alg.digest(key);
+            key_buf[..d.len()].copy_from_slice(&d);
         } else {
-            key.to_vec()
-        };
-        key.resize(block, 0);
+            key_buf[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0u8; 128];
+        let mut opad = [0u8; 128];
+        for i in 0..block {
+            ipad[i] = key_buf[i] ^ 0x36;
+            opad[i] = key_buf[i] ^ 0x5c;
+        }
         let mut inner = alg.hasher();
         let mut outer = alg.hasher();
-        inner.update(&key.iter().map(|b| b ^ 0x36).collect::<Vec<_>>());
-        outer.update(&key.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>());
-        Mac { inner, outer }
+        inner.update(&ipad[..block]);
+        outer.update(&opad[..block]);
+        Mac::Dyn { inner, outer }
     }
 
+    #[inline]
     pub(super) fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
+        match self {
+            Mac::Sha256(m) => hmac::Mac::update(m, data),
+            Mac::Sha512(m) => hmac::Mac::update(m, data),
+            Mac::Sha1(m) => hmac::Mac::update(m, data),
+            Mac::Md5(m) => hmac::Mac::update(m, data),
+            Mac::Dyn { inner, .. } => DynDigest::update(inner.as_mut(), data),
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_stack(self) -> DigestBuf {
+        use hmac::Mac as _;
+        let mut buf = [0u8; 64];
+        let len = match self {
+            Mac::Sha256(m) => {
+                let d = m.finalize().into_bytes();
+                buf[..32].copy_from_slice(&d);
+                32
+            }
+            Mac::Sha512(m) => {
+                let d = m.finalize().into_bytes();
+                buf[..64].copy_from_slice(&d);
+                64
+            }
+            Mac::Sha1(m) => {
+                let d = m.finalize().into_bytes();
+                buf[..20].copy_from_slice(&d);
+                20
+            }
+            Mac::Md5(m) => {
+                let d = m.finalize().into_bytes();
+                buf[..16].copy_from_slice(&d);
+                16
+            }
+            Mac::Dyn { inner, mut outer } => {
+                outer.update(&inner.finalize());
+                let d = outer.finalize();
+                let n = d.len().min(64);
+                buf[..n].copy_from_slice(&d[..n]);
+                n
+            }
+        };
+        DigestBuf { buf, len }
     }
 
     pub(super) fn finish(self) -> Vec<u8> {
-        let Mac { inner, mut outer } = self;
-        outer.update(&inner.finalize());
-        outer.finalize().into_vec()
+        self.finish_stack().as_slice().to_vec()
     }
 
     pub(super) fn copy(&self) -> Mac {
-        Mac {
-            inner: self.inner.box_clone(),
-            outer: self.outer.box_clone(),
+        match self {
+            Mac::Sha256(m) => Mac::Sha256(m.clone()),
+            Mac::Sha512(m) => Mac::Sha512(m.clone()),
+            Mac::Sha1(m) => Mac::Sha1(m.clone()),
+            Mac::Md5(m) => Mac::Md5(m.clone()),
+            Mac::Dyn { inner, outer } => Mac::Dyn {
+                inner: inner.box_clone(),
+                outer: outer.box_clone(),
+            },
         }
     }
 

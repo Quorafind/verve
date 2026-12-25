@@ -394,7 +394,7 @@ fn an_oversized_pack_is_not_read() {
     assert_eq!(stats.hits, 2, "the pack is written afresh: {stats:?}");
     // Larger than any pack: not read, and not merged into the next one.
     let file = std::fs::OpenOptions::new().write(true).open(&pack).unwrap();
-    file.set_len(65 << 20).unwrap();
+    file.set_len(257 << 20).unwrap();
     drop(file);
     let (result, stats) = cached(&fixture);
     assert_eq!(result, expected);

@@ -45,6 +45,7 @@ fn text(bytes: &[u8]) -> String {
 const STACK_PATH_CAP: usize = 512;
 
 /// Inline stack byte buffer with seamless heap fallback for paths longer than 512 bytes.
+#[allow(clippy::large_enum_variant)]
 enum PathBytes {
     Stack {
         buf: [u8; STACK_PATH_CAP],

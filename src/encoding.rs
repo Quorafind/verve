@@ -30,20 +30,71 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-/// Writes `bytes` as lowercase hexadecimal ASCII bytes into a freshly allocated buffer.
-pub(crate) fn hex_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; bytes.len() * 2];
+/// Writes `bytes` as lowercase hexadecimal ASCII bytes directly into `dst` (`dst.len() == bytes.len() * 2`).
+pub(crate) fn hex_encode_into(bytes: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), bytes.len() * 2);
     let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if bytes.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: `ssse3` feature verified above; slices have exact matching bounds.
-        i = unsafe { hex_encode_ssse3(bytes, &mut out) };
+    {
+        if bytes.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` feature verified above; slices have exact matching bounds.
+            i = unsafe { hex_encode_avx2(bytes, dst) };
+        }
+        if bytes.len() - i >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: `ssse3` feature verified above; slices have exact matching bounds.
+            i += unsafe { hex_encode_ssse3(&bytes[i..], &mut dst[i * 2..]) };
+        }
     }
-    for (pair, &byte) in out[i * 2..].chunks_exact_mut(2).zip(&bytes[i..]) {
+    for (pair, &byte) in dst[i * 2..].chunks_exact_mut(2).zip(&bytes[i..]) {
         pair[0] = HEX_DIGITS[(byte >> 4) as usize];
         pair[1] = HEX_DIGITS[(byte & 0x0f) as usize];
     }
+}
+
+/// Writes `bytes` as lowercase hexadecimal ASCII bytes into a freshly allocated buffer.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; bytes.len() * 2];
+    hex_encode_into(bytes, &mut out);
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hex_encode_avx2(src: &[u8], dst: &mut [u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm_setr_epi8, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+        _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
+        _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    };
+    let lut128 = _mm_setr_epi8(
+        b'0' as i8, b'1' as i8, b'2' as i8, b'3' as i8, b'4' as i8, b'5' as i8, b'6' as i8,
+        b'7' as i8, b'8' as i8, b'9' as i8, b'a' as i8, b'b' as i8, b'c' as i8, b'd' as i8,
+        b'e' as i8, b'f' as i8,
+    );
+    let lut = _mm256_broadcastsi128_si256(lut128);
+    let mask = _mm256_set1_epi8(0x0f);
+    let mut i = 0usize;
+    let len = src.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= src.len()` and `(i + 32) * 2 <= dst.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(i).cast::<__m256i>());
+            let lo = _mm256_and_si256(v, mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+            let lo_hex = _mm256_shuffle_epi8(lut, lo);
+            let hi_hex = _mm256_shuffle_epi8(lut, hi);
+            let u0 = _mm256_unpacklo_epi8(hi_hex, lo_hex);
+            let u1 = _mm256_unpackhi_epi8(hi_hex, lo_hex);
+            let out0 = _mm256_permute2x128_si256::<0x20>(u0, u1);
+            let out1 = _mm256_permute2x128_si256::<0x31>(u0, u1);
+            _mm256_storeu_si256(dst_ptr.add(i * 2).cast::<__m256i>(), out0);
+            _mm256_storeu_si256(dst_ptr.add(i * 2 + 32).cast::<__m256i>(), out1);
+        }
+        i += 32;
+    }
+    i
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -86,13 +137,12 @@ pub fn hex(bytes: &[u8]) -> String {
     String::from_utf8(hex_bytes(bytes)).unwrap_or_default()
 }
 
-/// Base64 ASCII bytes as `btoa` and Node write them; `url` for the URL-safe alphabet without
-/// padding.
-pub(crate) fn base64_bytes(data: &[u8], url: bool) -> Vec<u8> {
-    let table = if url { B64_URL } else { B64_STD };
-    let full = data.len() / 3;
-    let rem = data.len() % 3;
-    let out_len = full * 4
+/// Exact output byte length for Base64 encoding `data_len` bytes.
+#[inline]
+pub(crate) const fn base64_encoded_len(data_len: usize, url: bool) -> usize {
+    let full = data_len / 3;
+    let rem = data_len % 3;
+    full * 4
         + match rem {
             0 => 0,
             1 => {
@@ -109,16 +159,31 @@ pub(crate) fn base64_bytes(data: &[u8], url: bool) -> Vec<u8> {
                     4
                 }
             }
-        };
-    let mut out = vec![0u8; out_len];
+        }
+}
+
+/// Encodes `data` into Base64 ASCII bytes directly inside `out`
+/// (`out.len() == base64_encoded_len(data.len(), url)`).
+pub(crate) fn base64_encode_into(data: &[u8], out: &mut [u8], url: bool) {
+    debug_assert_eq!(out.len(), base64_encoded_len(data.len(), url));
+    let table = if url { B64_URL } else { B64_STD };
     let mut i = 0usize;
     let mut o = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if data.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: `ssse3` feature verified above; output has exact capacity for `data`.
-        let (consumed, written) = unsafe { base64_encode_ssse3(data, &mut out, url) };
-        i = consumed;
-        o = written;
+    {
+        if data.len() >= 28 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` feature verified above; output has exact capacity for `data`.
+            let (consumed, written) = unsafe { base64_encode_avx2(data, out, url) };
+            i = consumed;
+            o = written;
+        }
+        if data.len() - i >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: `ssse3` feature verified above; output has exact capacity for `&data[i..]`.
+            let (consumed, written) =
+                unsafe { base64_encode_ssse3(&data[i..], &mut out[o..], url) };
+            i += consumed;
+            o += written;
+        }
     }
     let in_chunks = data[i..].chunks_exact(3);
     let tail = in_chunks.remainder();
@@ -152,7 +217,74 @@ pub(crate) fn base64_bytes(data: &[u8], url: bool) -> Vec<u8> {
         }
         _ => {}
     }
+}
+
+/// Base64 ASCII bytes as `btoa` and Node write them; `url` for the URL-safe alphabet without
+/// padding.
+pub(crate) fn base64_bytes(data: &[u8], url: bool) -> Vec<u8> {
+    let mut out = vec![0u8; base64_encoded_len(data.len(), url)];
+    base64_encode_into(data, &mut out, url);
     out
+}
+
+/// Vectorized AVX2 Base64 encoder (Muła–Lemire algorithm, 24B -> 32B per iteration).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn base64_encode_avx2(src: &[u8], dst: &mut [u8], url: bool) -> (usize, usize) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm_setr_epi8, _mm256_add_epi8, _mm256_and_si256,
+        _mm256_broadcastsi128_si256, _mm256_cmpgt_epi8, _mm256_mulhi_epu16, _mm256_mullo_epi16,
+        _mm256_or_si256, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi32,
+        _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_subs_epu8,
+    };
+    let shuf = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+    ));
+    let mask0 = _mm256_set1_epi32(0x0fc0_fc00_u32 as i32);
+    let mul0 = _mm256_set1_epi32(0x0400_0040_u32 as i32);
+    let mask1 = _mm256_set1_epi32(0x003f_03f0_u32 as i32);
+    let mul1 = _mm256_set1_epi32(0x0100_0010_u32 as i32);
+    let v51 = _mm256_set1_epi8(51);
+    let v26 = _mm256_set1_epi8(26);
+    let v13 = _mm256_set1_epi8(13);
+    let lut128 = if url {
+        _mm_setr_epi8(
+            71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 65, 0, 0,
+        )
+    } else {
+        _mm_setr_epi8(
+            71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0,
+        )
+    };
+    let lut = _mm256_broadcastsi128_si256(lut128);
+    let mut i = 0usize;
+    let mut o = 0usize;
+    let src_len = src.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    while i + 28 <= src_len {
+        // SAFETY: `i + 28 <= src.len()` guarantees `src[i..i+16]` and `src[i+12..i+28]` are valid,
+        // and `o + 32 <= dst.len()`.
+        unsafe {
+            let lo = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            let hi = _mm_loadu_si128(src_ptr.add(i + 12).cast::<__m128i>());
+            let input = _mm256_set_m128i(hi, lo);
+            let v = _mm256_shuffle_epi8(input, shuf);
+            let t0 = _mm256_and_si256(v, mask0);
+            let t1 = _mm256_mulhi_epu16(t0, mul0);
+            let t2 = _mm256_and_si256(v, mask1);
+            let t3 = _mm256_mullo_epi16(t2, mul1);
+            let indices = _mm256_or_si256(t1, t3);
+            let hi_idx = _mm256_subs_epu8(indices, v51);
+            let less = _mm256_cmpgt_epi8(v26, indices);
+            let lut_idx = _mm256_or_si256(hi_idx, _mm256_and_si256(less, v13));
+            let ascii = _mm256_add_epi8(indices, _mm256_shuffle_epi8(lut, lut_idx));
+            _mm256_storeu_si256(dst_ptr.add(o).cast::<__m256i>(), ascii);
+        }
+        i += 24;
+        o += 32;
+    }
+    (i, o)
 }
 
 /// Vectorized SSSE3 Base64 encoder (Muła–Lemire algorithm, 12B -> 16B per iteration).
@@ -215,7 +347,10 @@ unsafe fn base64_encode_ssse3(src: &[u8], dst: &mut [u8], url: bool) -> (usize, 
 /// lenient scalar loop handles it identically to Node.js.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
-pub(crate) unsafe fn base64_decode_ssse3(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
+pub(crate) unsafe fn base64_decode_ssse3(
+    src: &[u8],
+    dst: &mut [std::mem::MaybeUninit<u8>],
+) -> (usize, usize) {
     use std::arch::x86_64::{
         __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_madd_epi16,
         _mm_maddubs_epi16, _mm_movemask_epi8, _mm_set1_epi8, _mm_set1_epi32, _mm_setr_epi8,
@@ -248,7 +383,7 @@ pub(crate) unsafe fn base64_decode_ssse3(src: &[u8], dst: &mut [u8]) -> (usize, 
     let src_len = src.len();
     let dst_len = dst.len();
     let src_ptr = src.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
     // Require `o + 16 <= dst_len` so `_mm_storeu_si128` never writes past `dst`.
     while i + 16 <= src_len && o + 16 <= dst_len {
         // SAFETY: Bounds verified by loop condition above.
@@ -279,6 +414,95 @@ pub(crate) unsafe fn base64_decode_ssse3(src: &[u8], dst: &mut [u8]) -> (usize, 
         }
         i += 16;
         o += 12;
+    }
+    (i, o)
+}
+
+/// Vectorized AVX2 Base64 decoder (32B -> 24B per iteration) for both standard (`+/`) and
+/// URL-safe (`-_`) alphabets.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn base64_decode_avx2(
+    src: &[u8],
+    dst: &mut [std::mem::MaybeUninit<u8>],
+) -> (usize, usize) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_setr_epi8, _mm_storeu_si128, _mm256_add_epi8, _mm256_and_si256,
+        _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+        _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_srli_epi32,
+    };
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let zero = _mm256_setzero_si256();
+    let lo_lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x28, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x30, 0x11, 0x10, 0x12, 0x10,
+        0x54,
+    ));
+    let hi_lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x00, 0x00, 0x07, 0x08, 0x10, 0x60, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ));
+    let shift_hi_lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 0, 16, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0,
+    ));
+    let c_plus = _mm256_set1_epi8(b'+' as i8);
+    let c_minus = _mm256_set1_epi8(b'-' as i8);
+    let c_under = _mm256_set1_epi8(b'_' as i8);
+    let v3 = _mm256_set1_epi8(3);
+    let v1 = _mm256_set1_epi8(1);
+    let v33 = _mm256_set1_epi8(33);
+    let merge0 = _mm256_set1_epi32(0x0140_0140);
+    let merge1 = _mm256_set1_epi32(0x0001_1000);
+    let pack_shuf = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
+    ));
+
+    let mut i = 0usize;
+    let mut o = 0usize;
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    while i + 32 <= src_len && o + 28 <= dst_len {
+        // SAFETY: Loop condition ensures `i + 32 <= src_len` and `o + 28 <= dst_len`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(i).cast::<__m256i>());
+            if _mm256_movemask_epi8(v) != 0 {
+                break;
+            }
+            let lo = _mm256_and_si256(v, mask_0f);
+            let hi = _mm256_and_si256(_mm256_srli_epi32(v, 4), mask_0f);
+            let ok = _mm256_and_si256(
+                _mm256_shuffle_epi8(lo_lut, lo),
+                _mm256_shuffle_epi8(hi_lut, hi),
+            );
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(ok, zero)) != 0 {
+                break;
+            }
+            let base_shift = _mm256_shuffle_epi8(shift_hi_lut, hi);
+            let adj_plus = _mm256_and_si256(_mm256_cmpeq_epi8(v, c_plus), v3);
+            let adj_minus = _mm256_and_si256(_mm256_cmpeq_epi8(v, c_minus), v1);
+            let adj_under = _mm256_and_si256(_mm256_cmpeq_epi8(v, c_under), v33);
+            let shift = _mm256_add_epi8(
+                _mm256_add_epi8(base_shift, adj_plus),
+                _mm256_add_epi8(adj_minus, adj_under),
+            );
+            let vals = _mm256_add_epi8(v, shift);
+            let m0 = _mm256_maddubs_epi16(vals, merge0);
+            let m1 = _mm256_madd_epi16(m0, merge1);
+            let packed = _mm256_shuffle_epi8(m1, pack_shuf);
+            _mm_storeu_si128(
+                dst_ptr.add(o).cast::<__m128i>(),
+                _mm256_castsi256_si128(packed),
+            );
+            _mm_storeu_si128(
+                dst_ptr.add(o + 12).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(packed),
+            );
+        }
+        i += 32;
+        o += 24;
     }
     (i, o)
 }
@@ -635,14 +859,14 @@ fn uint8(context: &mut Context, bytes: &[u8]) -> JsResult<JsValue> {
 /// The object a constructor makes: on `new_target`'s prototype, so `TextDecoder.prototype.decode`
 /// is the method an instance has, and a subclass's methods are found.
 fn instance_of(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
-    let proto = context.intrinsics().constructors().object().prototype();
-    let object = JsObject::with_object_proto_in(proto, context.heap_mut());
-    if let Some(target) = new_target.as_object()
+    let proto = if let Some(target) = new_target.as_object()
         && let Some(prototype) = target.get(js_string!("prototype"), context)?.as_object()
     {
-        object.set_prototype_in(Some(prototype), context.heap_mut());
-    }
-    Ok(object)
+        prototype
+    } else {
+        context.intrinsics().constructors().object().prototype()
+    };
+    Ok(crate::native::object_with_proto(context, proto))
 }
 
 fn construct_encoder(
@@ -655,9 +879,50 @@ fn construct_encoder(
     Ok(encoder.into())
 }
 
-/// Private `{ read, written }` template object held per-`Context` so `TextEncoder.encodeInto`
-/// allocates its result directly from a shared `ShapeCell` without running JS `[[Set]]`.
-struct EncodeIntoTemplate(JsObject);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_latin1_into_avx2(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_storeu_si256,
+    };
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    let mut w = 0usize;
+    'simd: while i + 32 <= src_len && w + 32 <= dst_len {
+        // SAFETY: loop bounds guarantee 32 readable bytes in `src` and 32 writable bytes in `dst`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(i).cast::<__m256i>());
+            let mask = _mm256_movemask_epi8(v) as u32;
+            if mask == 0 {
+                _mm256_storeu_si256(dst_ptr.add(w).cast::<__m256i>(), v);
+                i += 32;
+                w += 32;
+                continue;
+            }
+            let ascii_prefix = mask.trailing_zeros() as usize;
+            if ascii_prefix > 0 {
+                std::ptr::copy_nonoverlapping(src_ptr.add(i), dst_ptr.add(w), ascii_prefix);
+                i += ascii_prefix;
+                w += ascii_prefix;
+            }
+            while i < src_len && w + 2 <= dst_len {
+                let b = *src_ptr.add(i);
+                if b < 0x80 {
+                    continue 'simd;
+                }
+                *dst_ptr.add(w) = 0xC0 | (b >> 6);
+                *dst_ptr.add(w + 1) = 0x80 | (b & 0x3F);
+                w += 2;
+                i += 1;
+            }
+            break;
+        }
+    }
+    (i, w)
+}
 
 /// Single-pass SIMD/SWAR UTF-8 encoder for Latin-1 (`0x00..=0xFF`) strings writing directly into
 /// `dst`. Returns `(read_code_units, written_bytes)`.
@@ -669,6 +934,14 @@ pub(crate) fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
     let dst_ptr = dst.as_mut_ptr();
     let mut i = 0usize;
     let mut w = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    if src_len >= 32 && dst_len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `avx2` feature verified above.
+        let (ai, aw) = unsafe { encode_latin1_into_avx2(src, dst) };
+        i = ai;
+        w = aw;
+    }
 
     #[cfg(target_arch = "x86_64")]
     // SAFETY: x86_64 always supports SSE2; bounds `i + 16 <= src_len` and `w + 16 <= dst_len`
@@ -977,15 +1250,7 @@ pub(crate) fn encode_utf16_into(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
 #[inline]
 fn encode_js_str_into(js_str: &JsString, dst: &mut [u8]) -> (usize, usize) {
     match js_str.as_str().variant() {
-        JsStrVariant::Latin1(latin1) => {
-            if latin1.is_ascii() {
-                let n = latin1.len().min(dst.len());
-                dst[..n].copy_from_slice(&latin1[..n]);
-                (n, n)
-            } else {
-                encode_latin1_into(latin1, dst)
-            }
-        }
+        JsStrVariant::Latin1(latin1) => encode_latin1_into(latin1, dst),
         JsStrVariant::Utf16(u16s) => encode_utf16_into(u16s, dst),
     }
 }
@@ -993,19 +1258,23 @@ fn encode_js_str_into(js_str: &JsString, dst: &mut [u8]) -> (usize, usize) {
 #[inline]
 fn alloc_encode_into_result(read: usize, written: usize, cx: &mut Context) -> JsResult<JsValue> {
     let proto = cx.intrinsics().constructors().object().prototype();
-    if let Some(tpl) = cx.get_data::<EncodeIntoTemplate>().map(|t| t.0.clone())
+    let cached = crate::shared(cx).encode_into_template.borrow().clone();
+    if let Some(tpl) = cached
         && let Some(out) = JsObject::alloc_two_usize_from_template(&tpl, &proto, read, written, cx)
     {
         return Ok(out.into());
     }
-    let tpl = JsObject::with_object_proto_in(proto.clone(), cx.heap_mut());
+    // Must use a shared-shape ordinary object (`crate::native::object`), never a unique dictionary
+    // shape (`with_object_proto_in`), so `alloc_two_usize_from_template` succeeds and callers hit
+    // monomorphic property ICs on `.read` / `.written`.
+    let tpl = crate::native::object(cx);
     tpl.set(js_string!("read"), 0, false, cx)?;
     tpl.set(js_string!("written"), 0, false, cx)?;
     if let Some(out) = JsObject::alloc_two_usize_from_template(&tpl, &proto, read, written, cx) {
-        cx.insert_data(EncodeIntoTemplate(tpl));
+        *crate::shared(cx).encode_into_template.borrow_mut() = Some(tpl);
         return Ok(out.into());
     }
-    let out = JsObject::with_object_proto_in(proto, cx.heap_mut());
+    let out = crate::native::object(cx);
     out.set(js_string!("read"), read, false, cx)?;
     out.set(js_string!("written"), written, false, cx)?;
     Ok(out.into())
@@ -1024,17 +1293,18 @@ fn encoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> 
         };
         match js_str.as_str().variant() {
             JsStrVariant::Latin1(latin1) => {
-                if latin1.is_ascii() {
-                    return uint8(cx, latin1);
-                }
-                let mut buf = vec![0u8; latin1.len() * 2];
+                let mut buf = AlignedVec::<u8>::with_capacity(0, latin1.len() * 2);
+                buf.resize(latin1.len() * 2, 0);
                 let (_, written) = encode_latin1_into(latin1, &mut buf);
-                uint8(cx, &buf[..written])
+                buf.truncate(written);
+                Ok(uint8_array_from_aligned(cx, buf)?.into())
             }
             JsStrVariant::Utf16(u16s) => {
-                let mut buf = vec![0u8; u16s.len() * 3];
+                let mut buf = AlignedVec::<u8>::with_capacity(0, u16s.len() * 3);
+                buf.resize(u16s.len() * 3, 0);
                 let (_, written) = encode_utf16_into(u16s, &mut buf);
-                uint8(cx, &buf[..written])
+                buf.truncate(written);
+                Ok(uint8_array_from_aligned(cx, buf)?.into())
             }
         }
     });
@@ -1078,8 +1348,7 @@ fn with_prototype(
     constructor: &JsObject,
     methods: fn(&mut Context, &JsObject) -> JsResult<()>,
 ) -> JsResult<()> {
-    let proto = context.intrinsics().constructors().object().prototype();
-    let prototype = JsObject::with_object_proto_in(proto, context.heap_mut());
+    let prototype = crate::native::prototype_object(context, None);
     methods(context, &prototype)?;
     prototype.define_property_or_throw(
         js_string!("constructor"),

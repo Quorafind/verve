@@ -23,7 +23,8 @@ use crate::native::{
 };
 use crate::url_fast::{
     FastAsciiUrl, ParamsStorage, UrlRepr, is_canonical_form_query, js_ascii_bytes,
-    js_ascii_or_text, parse_query_storage, scan_query_get, scan_query_has, scan_query_len,
+    js_ascii_or_text, parse_query_storage, parse_query_storage_into, scan_query_get,
+    scan_query_has, scan_query_len,
 };
 
 #[derive(Trace, JsData)]
@@ -43,32 +44,10 @@ struct ParamsData {
 }
 
 impl ParamsData {
-    /// Materializes `LazyOwner` into owned `Inline`/`Heap` storage from `owner.url.query_str()`.
+    /// Materializes `LazyOwner` / `LazyAscii` into owned `Inline`/`Heap` storage.
     fn materialize_if_lazy(&self) {
-        if !matches!(*self.storage.borrow(), ParamsStorage::LazyOwner) {
-            return;
-        }
-        let parsed = self
-            .owner
-            .borrow()
-            .as_ref()
-            .and_then(|o| {
-                let obj = o.to_js_object();
-                let u = obj.downcast_ref::<UrlData>()?;
-                Some(
-                    u.url
-                        .borrow()
-                        .query_str()
-                        .map_or_else(ParamsStorage::empty_inline, parse_query_storage),
-                )
-            })
-            .unwrap_or_else(ParamsStorage::empty_inline);
-        *self.storage.borrow_mut() = parsed;
-    }
-
-    fn clone_materialized(&self) -> ParamsStorage {
-        if matches!(*self.storage.borrow(), ParamsStorage::LazyOwner) {
-            return self
+        let parsed = match &*self.storage.borrow() {
+            ParamsStorage::LazyOwner => self
                 .owner
                 .borrow()
                 .as_ref()
@@ -82,9 +61,35 @@ impl ParamsData {
                             .map_or_else(ParamsStorage::empty_inline, parse_query_storage),
                     )
                 })
-                .unwrap_or_else(ParamsStorage::empty_inline);
+                .unwrap_or_else(ParamsStorage::empty_inline),
+            ParamsStorage::LazyAscii(raw) => {
+                parse_query_storage(ParamsStorage::lazy_ascii_query(raw))
+            }
+            _ => return,
+        };
+        *self.storage.borrow_mut() = parsed;
+    }
+
+    fn clone_materialized(&self) -> ParamsStorage {
+        match &*self.storage.borrow() {
+            ParamsStorage::LazyOwner => self
+                .owner
+                .borrow()
+                .as_ref()
+                .and_then(|o| {
+                    let obj = o.to_js_object();
+                    let u = obj.downcast_ref::<UrlData>()?;
+                    Some(
+                        u.url
+                            .borrow()
+                            .query_str()
+                            .map_or_else(ParamsStorage::empty_inline, parse_query_storage),
+                    )
+                })
+                .unwrap_or_else(ParamsStorage::empty_inline),
+            ParamsStorage::LazyAscii(raw) => ParamsStorage::LazyAscii(raw.clone()),
+            other => other.clone(),
         }
-        self.storage.borrow().clone()
     }
 }
 
@@ -242,6 +247,114 @@ fn parse_url_repr_args(
     };
     Ok(parse(input.as_str(), base.as_ref().map(FastText::as_str))
         .map(|u| UrlRepr::Parsed(Box::new(u))))
+}
+
+fn fast_construct_url_cell(
+    ctor_cell: boa_heap::CellPtr,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<boa_heap::CellPtr> {
+    let repr = parse_url_repr_args(args, context)?.map_err(type_error)?;
+    let data = UrlData {
+        url: RefCell::new(repr),
+        params: HeapRefCell::new(None),
+    };
+    let shape_ptr = {
+        let shared = crate::shared(context);
+        let is_own = shared
+            .url_class
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.cell_ptr().addr() == ctor_cell.addr());
+        is_own
+            .then(|| {
+                shared
+                    .url_instance_shape
+                    .borrow()
+                    .as_ref()
+                    .map(boa_engine::object::shape::Shape::cell_ptr)
+            })
+            .flatten()
+    };
+    if let Some(shape_ptr) = shape_ptr {
+        return Ok(
+            JsObject::<UrlData>::alloc_cell_from_cached_shape_ptr_and_data_in(
+                shape_ptr,
+                data,
+                &mut context.heap,
+            ),
+        );
+    }
+    let proto = crate::shared(context)
+        .url_proto
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+    Ok(crate::native::native_object(context, proto, data).cell_ptr())
+}
+
+fn fast_construct_params_cell(
+    ctor_cell: boa_heap::CellPtr,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<boa_heap::CellPtr> {
+    let storage = if let Some(init) = args.first()
+        && let Some(s) = init.as_string()
+        && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+        && bytes.is_ascii()
+    {
+        if bytes.is_empty() || bytes == b"?" {
+            ParamsStorage::empty_inline()
+        } else {
+            ParamsStorage::LazyAscii(s)
+        }
+    } else if args.is_empty() || args[0].is_undefined() {
+        ParamsStorage::empty_inline()
+    } else {
+        let new_target = JsValue::from(boa_engine::object::cell_to_js_object::<
+            boa_engine::object::ErasedObjectData,
+        >(ctor_cell));
+        let val = construct_params(&new_target, args, context)?;
+        return val
+            .with_object(JsObject::cell_ptr)
+            .ok_or_else(|| type_error("URLSearchParams constructor did not return an object"));
+    };
+    let data = ParamsData {
+        storage: RefCell::new(storage),
+        owner: HeapRefCell::new(None),
+    };
+    let shape_ptr = {
+        let shared = crate::shared(context);
+        let is_own = shared
+            .url_params_class
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.cell_ptr().addr() == ctor_cell.addr());
+        is_own
+            .then(|| {
+                shared
+                    .url_params_instance_shape
+                    .borrow()
+                    .as_ref()
+                    .map(boa_engine::object::shape::Shape::cell_ptr)
+            })
+            .flatten()
+    };
+    if let Some(shape_ptr) = shape_ptr {
+        return Ok(
+            JsObject::<ParamsData>::alloc_cell_from_cached_shape_ptr_and_data_in(
+                shape_ptr,
+                data,
+                &mut context.heap,
+            ),
+        );
+    }
+    let proto = crate::shared(context)
+        .url_params_proto
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+    Ok(crate::native::native_object(context, proto, data).cell_ptr())
 }
 
 fn construct_url(
@@ -707,6 +820,28 @@ fn construct_params(
             "Class constructor URLSearchParams cannot be invoked without 'new'",
         ));
     }
+    // Fast path for the overwhelmingly common `new URLSearchParams("a=1&b=2")` case: keep the
+    // immutable ASCII `JsString` lazily without parsing or allocating any inline/heap backing.
+    if let Some(init) = args.first()
+        && let Some(s) = init.as_string()
+        && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+        && bytes.is_ascii()
+    {
+        let storage = if bytes.is_empty() || bytes == b"?" {
+            ParamsStorage::empty_inline()
+        } else {
+            ParamsStorage::LazyAscii(s)
+        };
+        let obj = alloc_params_with_target(
+            new_target,
+            context,
+            ParamsData {
+                storage: RefCell::new(storage),
+                owner: HeapRefCell::new(None),
+            },
+        )?;
+        return Ok(obj.into());
+    }
     let init = args.first();
     let mut storage = ParamsStorage::empty_inline();
     if let Some(init) = init {
@@ -738,10 +873,21 @@ fn construct_params(
                 }
             }
         } else if !init.is_undefined() {
-            let text = FastText::from_value(init, context)?;
-            let raw = text.as_str().strip_prefix('?').unwrap_or(text.as_str());
-            if !raw.is_empty() {
-                storage = parse_query_storage(raw);
+            if let Some(s) = init.as_string()
+                && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+                && bytes.is_ascii()
+                && let Ok(raw) = std::str::from_utf8(bytes)
+            {
+                let raw = raw.strip_prefix('?').unwrap_or(raw);
+                if !raw.is_empty() {
+                    parse_query_storage_into(raw, &mut storage);
+                }
+            } else {
+                let text = FastText::from_value(init, context)?;
+                let raw = text.as_str().strip_prefix('?').unwrap_or(text.as_str());
+                if !raw.is_empty() {
+                    parse_query_storage_into(raw, &mut storage);
+                }
             }
         }
     }
@@ -849,6 +995,30 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(JsValue::undefined())
     }),
     ("get", 1, |this, args, cx| {
+        if let Some(first) = args.first()
+            && let Some(s) = first.as_string()
+            && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+            && bytes.is_ascii()
+            && let Ok(name) = std::str::from_utf8(bytes)
+        {
+            return with_params_data(this, |data| {
+                let storage = data.storage.borrow();
+                if matches!(*storage, ParamsStorage::LazyOwner) {
+                    return data
+                        .owner
+                        .borrow()
+                        .as_ref()
+                        .and_then(|o| {
+                            let obj = o.to_js_object();
+                            let u = obj.downcast_ref::<UrlData>()?;
+                            let repr = u.url.borrow();
+                            Some(scan_query_get(repr.query_str().unwrap_or(""), name))
+                        })
+                        .unwrap_or(JsValue::null());
+                }
+                storage.get_first(name)
+            });
+        }
         let name = FastText::from_arg(args, 0, cx)?;
         let name = name.as_str();
         with_params_data(this, |data| {
@@ -876,6 +1046,32 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(JsArray::from_iter(values, cx).into())
     }),
     ("has", 2, |this, args, cx| {
+        if args.get(1).is_none_or(JsValue::is_undefined)
+            && let Some(first) = args.first()
+            && let Some(s) = first.as_string()
+            && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+            && bytes.is_ascii()
+            && let Ok(name) = std::str::from_utf8(bytes)
+        {
+            return with_params_data(this, |data| {
+                let storage = data.storage.borrow();
+                if matches!(*storage, ParamsStorage::LazyOwner) {
+                    return data
+                        .owner
+                        .borrow()
+                        .as_ref()
+                        .and_then(|o| {
+                            let obj = o.to_js_object();
+                            let u = obj.downcast_ref::<UrlData>()?;
+                            let repr = u.url.borrow();
+                            Some(scan_query_has(repr.query_str().unwrap_or(""), name, None))
+                        })
+                        .unwrap_or(false)
+                        .into();
+                }
+                storage.has_entry(name, None).into()
+            });
+        }
         let name = FastText::from_arg(args, 0, cx)?;
         let value = match args.get(1) {
             Some(v) if !v.is_undefined() => Some(FastText::from_value(v, cx)?),
@@ -908,8 +1104,8 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     ("toString", 0, |this, _, _| {
         with_params_data(this, |data| {
-            if matches!(*data.storage.borrow(), ParamsStorage::LazyOwner) {
-                let fast = data.owner.borrow().as_ref().and_then(|o| {
+            let fast = match &*data.storage.borrow() {
+                ParamsStorage::LazyOwner => data.owner.borrow().as_ref().and_then(|o| {
                     let obj = o.to_js_object();
                     let u = obj.downcast_ref::<UrlData>()?;
                     let repr = u.url.borrow();
@@ -921,12 +1117,23 @@ const PARAMS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
                     } else {
                         None
                     }
-                });
-                if let Some(val) = fast {
-                    return val;
+                }),
+                ParamsStorage::LazyAscii(raw) => {
+                    let q = ParamsStorage::lazy_ascii_query(raw);
+                    if q.is_empty() {
+                        Some(js_string!("").into())
+                    } else if is_canonical_form_query(q) {
+                        Some(js_ascii_bytes(q.as_bytes()))
+                    } else {
+                        None
+                    }
                 }
-                data.materialize_if_lazy();
+                _ => None,
+            };
+            if let Some(val) = fast {
+                return val;
             }
+            data.materialize_if_lazy();
             data.storage.borrow().serialize_to_js()
         })
     }),
@@ -1003,8 +1210,18 @@ fn install_cached_global_class(
 pub fn install(context: &mut Context) -> JsResult<()> {
     let (url_class, url_proto) =
         install_cached_global_class(context, "URL", construct_url, URL_METHODS)?;
+    if let Some(mut nf) =
+        url_class.downcast_mut::<boa_engine::native_function::NativeFunctionObject>()
+    {
+        nf.set_fast_cell_ctor(fast_construct_url_cell);
+    }
     let (params_class, params_proto) =
         install_cached_global_class(context, "URLSearchParams", construct_params, PARAMS_METHODS)?;
+    if let Some(mut nf) =
+        params_class.downcast_mut::<boa_engine::native_function::NativeFunctionObject>()
+    {
+        nf.set_fast_cell_ctor(fast_construct_params_cell);
+    }
     let url_shape = JsObject::<UrlData>::shared_shape_for_proto_in(
         &context.root_shape,
         url_proto.clone(),

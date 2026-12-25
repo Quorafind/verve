@@ -125,6 +125,58 @@ fn data_bytes(data: &JsValue, encoding: &JsValue, context: &mut Context) -> JsRe
     ))
 }
 
+/// Bytes as Node answers them: a `Buffer`, or a string in `encoding` (stack-buffered for slices).
+fn bytes_out_slice(bytes: &[u8], encoding: &JsValue, context: &mut Context) -> JsResult<JsValue> {
+    if !encoding.is_string() {
+        return crate::encoding::make_buffer(context, bytes.to_vec());
+    }
+    if let Some(s) = encoding.as_string()
+        && let boa_engine::string::JsStrVariant::Latin1(enc) = s.as_str().variant()
+    {
+        if enc.eq_ignore_ascii_case(b"hex") {
+            let out_len = bytes.len() * 2;
+            if out_len <= 128 {
+                let mut stack = [0u8; 128];
+                crate::encoding::hex_encode_into(bytes, &mut stack[..out_len]);
+                return Ok(boa_engine::JsString::from(boa_engine::JsStr::latin1(
+                    &stack[..out_len],
+                ))
+                .into());
+            }
+            // SAFETY: `hex_encode_into` initializes every byte of `dst`.
+            let s = unsafe {
+                boa_engine::JsString::from_latin1_uninit_with(out_len, |dst| {
+                    crate::encoding::hex_encode_into(bytes, dst);
+                })
+            };
+            return Ok(s.into());
+        }
+        if enc.eq_ignore_ascii_case(b"base64") || enc.eq_ignore_ascii_case(b"base64url") {
+            let url = enc.len() == 9;
+            let out_len = crate::encoding::base64_encoded_len(bytes.len(), url);
+            if out_len <= 128 {
+                let mut stack = [0u8; 128];
+                crate::encoding::base64_encode_into(bytes, &mut stack[..out_len], url);
+                return Ok(boa_engine::JsString::from(boa_engine::JsStr::latin1(
+                    &stack[..out_len],
+                ))
+                .into());
+            }
+            // SAFETY: `base64_encode_into` initializes every byte of `dst`.
+            let s = unsafe {
+                boa_engine::JsString::from_latin1_uninit_with(out_len, |dst| {
+                    crate::encoding::base64_encode_into(bytes, dst, url);
+                })
+            };
+            return Ok(s.into());
+        }
+        if enc.eq_ignore_ascii_case(b"buffer") {
+            return crate::encoding::make_buffer(context, bytes.to_vec());
+        }
+    }
+    bytes_out(bytes.to_vec(), encoding, context)
+}
+
 /// Bytes as Node answers them: a `Buffer`, or a string in `encoding`.
 fn bytes_out(bytes: Vec<u8>, encoding: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     if !encoding.is_string() {
@@ -163,6 +215,13 @@ fn number_member(algorithm: &JsValue, key: &str, context: &mut Context) -> JsRes
 }
 
 fn hash_alg_arg(value: &JsValue, context: &mut Context) -> JsResult<HashAlg> {
+    if let Some(s) = value.as_string()
+        && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+        && let Ok(ascii) = std::str::from_utf8(bytes)
+        && let Some(alg) = HashAlg::named(ascii)
+    {
+        return Ok(alg);
+    }
     let name = text_of(value, context)?;
     HashAlg::named(&name).ok_or_else(|| {
         coded_error(
@@ -203,11 +262,9 @@ fn emitter_prototype(
     context: &mut Context,
     list: &[(&str, usize, NativeFunctionPointer)],
 ) -> JsResult<JsObject> {
-    let prototype = object(context);
     let emitter = crate::modules::node_module(context, "events")?;
-    if let Some(parent) = get(&emitter, "prototype", context)?.as_object() {
-        prototype.set_prototype_in(Some(parent), context.heap_mut());
-    }
+    let parent = get(&emitter, "prototype", context)?.as_object();
+    let prototype = crate::native::prototype_object(context, parent);
     methods(context, &prototype, list)?;
     Ok(prototype)
 }

@@ -1195,3 +1195,227 @@ fn t2_round7_for_of_direct_indexof_dict_inline_and_push_tlab_match_t0() {
         .expect("JIT round7 module succeeds");
     assert_eq!(verve::print(&actual), verve::print(&expected));
 }
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn t2_round8_wb_cyclic_sra_tonumber_megapoly_map_and_fastreg_match_t0() {
+    let script = r#"
+        module.exports = (function () {
+            'use strict';
+
+            // 1. Generational write barrier (`old -> old` inline filter + `old -> young` survival
+            // across Minor GCs) on both fixed object slots and dense array elements.
+            const oldHolder = { a: null, b: null, n: 0 };
+            const oldArr = new Array(16);
+            const oldTargets = [];
+            for (let i = 0; i < 16; i++) {
+                oldTargets.push({ id: i + 100, tag: 'old_' + i });
+                oldArr[i] = oldTargets[i];
+            }
+            // Churn nursery allocations to promote `oldHolder`, `oldArr`, and `oldTargets`.
+            let churnSink = 0;
+            for (let g = 0; g < 8000; g++) {
+                const tmp = { x: g, y: g + 1, s: 'tmp_' + (g & 31) };
+                churnSink += tmp.x;
+            }
+            function writeBarrierMix(holder, arr, olds, rounds) {
+                let sum = 0;
+                for (let r = 0; r < rounds; r++) {
+                    // Repeated old -> old writes (filtered inline without C-ABI WB calls).
+                    const o1 = olds[r & 15];
+                    const o2 = olds[(r + 5) & 15];
+                    holder.a = o1;
+                    holder.b = o2;
+                    arr[r & 15] = o1;
+                    sum += holder.a.id + arr[r & 15].id;
+                }
+                // Immediately follow old -> old writes with old -> young writes (must log `owner`).
+                const freshA = { id: 7777, tag: 'young_a' };
+                const freshB = { id: 8888, tag: 'young_b' };
+                holder.a = freshA;
+                arr[3] = freshB;
+                // Trigger nursery collections to verify young targets survive via remembered set.
+                for (let g = 0; g < 8000; g++) {
+                    const junk = { p: g, q: 'junk_' + (g & 15) };
+                    sum += junk.p & 1;
+                }
+                return `${sum}|${holder.a.id}:${holder.a.tag}|${arr[3].id}:${arr[3].tag}`;
+            }
+            const wbRes = writeBarrierMix(oldHolder, oldArr, oldTargets, 400);
+
+            // 2. Dominated inner-loop SRA (`ev` mutated across inner loops) + `representative_fv`
+            // multi-closure SFI feedback sharing + mid-flight deopt materialization.
+            function runCyclicSra(extraDeopt) {
+                const nodes = [];
+                nodes.push({ id: 0, parent: null, cap: null, bub: (e) => { e.hits++; } });
+                for (let i = 1; i < 64; i++) {
+                    nodes.push({
+                        id: i,
+                        parent: nodes[(i - 1) >> 1],
+                        cap: (i & 3) === 0 ? (e) => { e.hits += 2; } : null,
+                        bub: (i & 1) === 0 ? (e) => {
+                            e.hits += 1;
+                            if (e.stopAt === i) e.stopped = true;
+                        } : null,
+                    });
+                }
+                let total = 0;
+                const path = [];
+                for (let r = 0; r < 1200; r++) {
+                    let cur = nodes[32 + (r & 31)];
+                    path.length = 0;
+                    while (cur !== null) {
+                        path.push(cur);
+                        cur = cur.parent;
+                    }
+                    const ev = { hits: 0, stopped: false, stopAt: (r & 7) === 0 ? 4 : -1 };
+                    for (let i = path.length - 1; i >= 0 && !ev.stopped; i--) {
+                        const fn = path[i].cap;
+                        if (fn !== null) fn(ev);
+                    }
+                    for (let i = 0; i < path.length && !ev.stopped; i++) {
+                        const fn = path[i].bub;
+                        if (fn !== null) fn(ev);
+                    }
+                    if (extraDeopt && r === 1199) {
+                        ev.extra = 42;
+                        total += ev.extra;
+                    }
+                    total += ev.hits;
+                }
+                return total;
+            }
+            const cyclicSraRes = `${runCyclicSra(false)}|${runCyclicSra(true)}`;
+
+            // 3. Inline `ToNumber` (1..=8 digit Latin-1 HeapString + Int32 passthrough + all slow
+            // fallbacks) & stateful T2 `RegExp.prototype.replace` + `Latin1StartsWithConst`.
+            function toNumHot(arr) {
+                let sum = 0;
+                let negZeroCount = 0;
+                let nanCount = 0;
+                for (let r = 0; r < 40; r++) {
+                    for (let i = 0; i < arr.length; i++) {
+                        const v = Number(arr[i]);
+                        if (Number.isNaN(v)) nanCount++;
+                        else if (Object.is(v, -0)) negZeroCount++;
+                        else sum += v;
+                    }
+                }
+                return `${sum}|${negZeroCount}|${nanCount}`;
+            }
+            const numInputs = [
+                0, 42, '0', '007', '9', '12345', '99999999', '100000000',
+                '', '-0', '-1', '+5', ' 42 ', '3.14', '1e3', '0x10', '12a',
+                '１２', null, true, false, undefined, { valueOf() { return 17; } },
+            ];
+            const toNumRes = toNumHot(numInputs);
+
+            const rxLines = Array.from(
+                { length: 200 },
+                (_, i) => `2026-12-25 INFO worker-${i % 8} processed=${i * 7}`,
+            ).join('\n');
+            let rxCount = 0;
+            const rxReplaced = rxLines.replace(/worker-(\d+) processed=(\d+)/g, (_, w, p) => {
+                rxCount += Number(w) + Number(p);
+                return `${w}:${p}`;
+            });
+            function startsHot(xs) {
+                let bits = 0;
+                for (let r = 0; r < 60; r++) {
+                    for (let i = 0; i < xs.length; i++) {
+                        const s = xs[i];
+                        if (s.startsWith('```')) bits += 1;
+                        if (s.startsWith('## ')) bits += 2;
+                        if (s.startsWith('abcdefgh')) bits += 4;
+                        if (s.startsWith('中文')) bits += 8;
+                    }
+                }
+                return bits;
+            }
+            const startsRes = startsHot(['```js', '## title', 'abcdefghijk', 'abcdefg', '中文前缀', 'plain']);
+
+            // 4. `OrderedMap::entry()` single-probe insert/update/delete/compaction + locked iter.
+            function mapChurn() {
+                const m = new Map();
+                for (let i = 0; i < 600; i++) m.set('k_' + i, i);
+                for (let i = 0; i < 600; i += 3) m.set('k_' + i, i * 2);
+                m.set(-0, 111);
+                m.set(+0, 222);
+                m.set(NaN, 333);
+                m.set(NaN, 444);
+                let iterSum = 0;
+                for (const [k, v] of m) {
+                    iterSum += v;
+                    if (k === 'k_10') m.delete('k_11');
+                    if (k === 'k_12') m.set('k_extra', 555);
+                }
+                for (let i = 0; i < 450; i++) m.delete('k_' + i);
+                return `${m.size}|${m.get(0)}|${m.get(NaN)}|${m.get('k_500')}|${m.get('k_extra')}|${iterSum}`;
+            }
+            const mapRes = mapChurn();
+
+            // 5. `MegaPoly` 6 subclasses (< 8 deopt-clean) -> dynamic 7..9 subclass expansion +
+            // `FastRegExtra::EnvAndThis` CJS closure class 0..1-arg methods.
+            const MULTIPLIER = 3;
+            class Base {
+                constructor(v) { this.val = v; }
+                getVal() { return this.val; }
+                scaled(k) { return (this.val + k) * MULTIPLIER; }
+                compute(x) {
+                    let s = this.val + x;
+                    for (let i = 0; i < 3; i++) s += i * MULTIPLIER;
+                    return s;
+                }
+            }
+            class Sub1 extends Base { constructor(v) { super(v); this.a = 1; } getVal() { return this.val + 1; } }
+            class Sub2 extends Base { constructor(v) { super(v); this.b = 2; } getVal() { return this.val + 2; } }
+            class Sub3 extends Base { constructor(v) { super(v); this.c = 3; } getVal() { return this.val + 3; } }
+            class Sub4 extends Base { constructor(v) { super(v); this.d = 4; } getVal() { return this.val + 4; } }
+            class Sub5 extends Base { constructor(v) { super(v); this.e = 5; } getVal() { return this.val + 5; } }
+            class Sub6 extends Base { constructor(v) { super(v); this.f = 6; } getVal() { return this.val + 6; } }
+            class Sub7 extends Base { constructor(v) { super(v); this.g = 7; } getVal() { return this.val + 7; } }
+            class Sub8 extends Base { constructor(v) { super(v); this.h = 8; } getVal() { return this.val + 8; } }
+            class Sub9 extends Base { constructor(v) { super(v); this.j = 9; } getVal() { return this.val + 9; } }
+            const group6 = [new Sub1(1), new Sub2(2), new Sub3(3), new Sub4(4), new Sub5(5), new Sub6(6)];
+            const group9 = [...group6, new Sub7(7), new Sub8(8), new Sub9(9)];
+            function runMega(items, rounds) {
+                let acc = 0;
+                for (let r = 0; r < rounds; r++) {
+                    const obj = items[r % items.length];
+                    obj.val = obj.val + 1;
+                    acc += obj.getVal() + obj.scaled(r & 3) + obj.compute(1);
+                }
+                return acc;
+            }
+            const mega6 = runMega(group6, 300);
+            const mega9 = runMega(group9, 300);
+
+            return JSON.stringify({
+                churnSink: churnSink & 1023,
+                wbRes,
+                cyclicSraRes,
+                toNumRes,
+                rxCount,
+                rxLen: rxReplaced.length,
+                startsRes,
+                mapRes,
+                mega6,
+                mega9,
+            });
+        })();
+    "#;
+
+    let path = std::env::temp_dir().join(format!("verve-round8-jit-{}.js", std::process::id()));
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt
+        .load_module(&path, script)
+        .expect("T0 round8 module succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt
+        .load_module(&path, script)
+        .expect("JIT round8 module succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+}

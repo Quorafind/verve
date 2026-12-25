@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use boa_engine::{
     Context, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
-    native_function::NativeFunctionPointer, property::PropertyDescriptor, string::JsStr,
+    native_function::NativeFunctionPointer, property::PropertyDescriptor,
 };
 use boa_heap::Trace;
 use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding};
@@ -62,7 +62,10 @@ impl TextDecoding {
             };
             if slice.is_ascii() {
                 self.decoder = None;
-                return Ok(JsString::from(JsStr::latin1(slice)));
+                // SAFETY: `copy_from_slice` initializes all `slice.len()` bytes of `dst`.
+                return Ok(unsafe {
+                    JsString::from_latin1_uninit_with(slice.len(), |dst| dst.copy_from_slice(slice))
+                });
             }
         }
         let text = self.decode(bytes, stream)?;
@@ -200,6 +203,21 @@ fn with_state<R>(
 /// `TextDecoder.prototype`'s `decode` and its `encoding`, `fatal` and `ignoreBOM` getters.
 pub(super) fn decoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> {
     let decode = function(context, "decode", 0, |this, args, cx| {
+        if args.len() <= 1
+            && let Some(first) = args.first()
+            && !first.is_undefined()
+            && let Some(res) = first
+                .with_object(|obj| {
+                    boa_engine::object::cell::cell_view_byte_slice_with(obj.cell_ptr(), |bytes| {
+                        with_state(this, "decode", |state| state.decode_js(bytes, false))
+                    })
+                })
+                .flatten()
+        {
+            let text = res?
+                .map_err(|()| type_error("TextDecoder.decode: The encoded data was not valid."))?;
+            return Ok(text.into());
+        }
         let input = arg(args, 0);
         let options = arg(args, 1);
         let stream = match options.as_object() {

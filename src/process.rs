@@ -255,10 +255,11 @@ const PROCESS_FUNCTIONS: &[(
     ("resourceUsage", 0, |_, _, cx| {
         let usage = object(cx);
         let micros = (crate::now(cx) * 1000.).floor();
+        let (_, peak_rss) = process_memory_bytes();
         for (key, value) in [
             ("userCPUTime", micros),
             ("systemCPUTime", 0.),
-            ("maxRSS", 0.),
+            ("maxRSS", (peak_rss / 1024) as f64),
         ] {
             usage.set(JsString::from(key), value, false, cx)?;
         }
@@ -477,16 +478,92 @@ fn note_exit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     Ok(JsValue::undefined())
 }
 
-/// `process.memoryUsage()`: Boa does not say how big its heap is, so this is a shape with
-/// plausible numbers for code that only logs them or compares them with a limit.
+/// Queries the OS for this process's `(resident_bytes, peak_resident_bytes)`.
+pub(crate) fn process_memory_bytes() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: `counters` is a valid zero-initialized `PROCESS_MEMORY_COUNTERS` with `cb` set,
+        // and `GetCurrentProcess()` returns the valid pseudo-handle for the current process.
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if ok != 0 {
+            return (
+                counters.WorkingSetSize as u64,
+                counters.PeakWorkingSetSize as u64,
+            );
+        }
+        (0, 0)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let rss = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map_or(0, |pages| pages.saturating_mul(page_size));
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    line.strip_prefix("VmHWM:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+            })
+            .map_or(rss, |kib| kib.saturating_mul(1024));
+        (rss, peak.max(rss))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a valid mutable `libc::rusage` struct.
+        let ok = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        if ok == 0 {
+            let max_rss = if cfg!(target_os = "macos") {
+                usage.ru_maxrss.max(0) as u64
+            } else {
+                (usage.ru_maxrss.max(0) as u64).saturating_mul(1024)
+            };
+            return (max_rss, max_rss);
+        }
+        (0, 0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        (0, 0)
+    }
+}
+
+/// `process.memoryUsage()`: real OS resident set size paired with `boa_heap` GC telemetry.
 fn memory_usage(context: &mut Context) -> JsResult<JsValue> {
+    let stats = context.heap.stats();
+    let heap_total = stats
+        .immix_blocks
+        .saturating_mul(boa_heap::BLOCK_SIZE)
+        .saturating_add(stats.perm_bytes);
+    let heap_used = stats.live_bytes.saturating_add(stats.perm_bytes);
+    let external = boa_heap::thread_external_bytes();
+    let (os_rss, _) = process_memory_bytes();
+    let rss = if os_rss > 0 {
+        os_rss as f64
+    } else {
+        heap_total.saturating_add(external) as f64
+    };
     let usage = object(context);
     for (key, value) in [
-        ("rss", 200_000_000.),
-        ("heapTotal", 100_000_000.),
-        ("heapUsed", 50_000_000.),
-        ("external", 1_000_000.),
-        ("arrayBuffers", 500_000.),
+        ("rss", rss),
+        ("heapTotal", heap_total as f64),
+        ("heapUsed", heap_used as f64),
+        ("external", external as f64),
+        ("arrayBuffers", external as f64),
     ] {
         usage.set(JsString::from(key), value, false, context)?;
     }
@@ -598,7 +675,19 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         .expect("a function")
         .set(js_string!("bigint"), bigint, false, context)?;
     let memory = process.get(js_string!("memoryUsage"), context)?;
-    let rss = function(context, "rss", 0, |_, _, _| Ok(200_000_000.into()));
+    let rss = function(context, "rss", 0, |_, _, cx| {
+        let (os_rss, _) = process_memory_bytes();
+        if os_rss > 0 {
+            return Ok((os_rss as f64).into());
+        }
+        let stats = cx.heap.stats();
+        let fallback = stats
+            .immix_blocks
+            .saturating_mul(boa_heap::BLOCK_SIZE)
+            .saturating_add(stats.perm_bytes)
+            .saturating_add(boa_heap::thread_external_bytes());
+        Ok((fallback as f64).into())
+    });
     memory
         .as_object()
         .expect("a function")

@@ -8,12 +8,15 @@ use boa_engine::{
     native_function::NativeFunctionPointer,
 };
 use boa_heap::Trace;
-use sha2::digest::DynDigest;
 
 use super::node_asym;
 use super::subtle::KeyData;
-use super::symmetric::{Aes, Block, Ctr, Gcm, Mac, cbc_blocks, pad, same_bytes, unpad};
-use super::{bytes_out, data_bytes, emitter_prototype, hash_alg_arg, maker, number_member};
+use super::symmetric::{
+    Aes, Block, Ctr, DigestBuf, Gcm, Hasher, Mac, cbc_blocks, pad, same_bytes, unpad,
+};
+use super::{
+    bytes_out, bytes_out_slice, data_bytes, emitter_prototype, hash_alg_arg, maker, number_member,
+};
 use crate::native::{arg, arg_text, coded_error, get, js_text, type_error};
 
 // ─── Node's crypto: hashes, HMACs, ciphers ──────────────────────────────────────────────────
@@ -29,22 +32,22 @@ struct NodeCrypto {
 }
 
 enum State {
-    Hash(Box<dyn DynDigest>),
+    Hash(Hasher),
     Hmac(Mac),
     Cipher(Box<Cipher>),
     Done,
 }
 
+#[inline]
 fn with_state<R>(this: &JsValue, f: impl FnOnce(&mut State, &mut Vec<u8>) -> R) -> JsResult<R> {
-    let object = this
-        .as_object()
-        .ok_or_else(|| type_error("not a crypto object"))?;
-    let data = object
-        .downcast_ref::<NodeCrypto>()
-        .ok_or_else(|| type_error("not a crypto object"))?;
-    let mut state = data.state.borrow_mut();
-    let mut output = data.output.borrow_mut();
-    Ok(f(&mut state, &mut output))
+    this.with_object(|object| {
+        let data = object.downcast_ref::<NodeCrypto>()?;
+        let mut state = data.state.borrow_mut();
+        let mut output = data.output.borrow_mut();
+        Some(f(&mut state, &mut output))
+    })
+    .flatten()
+    .ok_or_else(|| type_error("not a crypto object"))
 }
 
 fn finalized(context: &mut Context) -> JsError {
@@ -64,15 +67,35 @@ fn node_object(proto: Option<&JsObject>, state: State, context: &mut Context) ->
     crate::native::native_object(context, proto.cloned(), data).into()
 }
 
-fn hash_update(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let data = data_bytes(&arg(args, 0), &arg(args, 1), context)?;
+/// Fast path creating a `Hash` or `Hmac` object using a cached shared [`ShapeCell`].
+#[inline]
+fn alloc_cached_crypto(
+    cached_shape: Option<boa_heap::CellPtr>,
+    proto: &JsObject,
+    state: State,
+    context: &mut Context,
+) -> JsValue {
+    let data = NodeCrypto {
+        state: RefCell::new(state),
+        output: RefCell::new(Vec::new()),
+    };
+    if let Some(shape_ptr) = cached_shape {
+        return JsObject::from_cached_shape_ptr_and_data_in(shape_ptr, data, &mut context.heap)
+            .upcast()
+            .into();
+    }
+    crate::native::native_object(context, proto.clone(), data).into()
+}
+
+#[inline]
+fn feed_hash_state(this: &JsValue, bytes: &[u8], context: &mut Context) -> JsResult<JsValue> {
     let ok = with_state(this, |state, _| match state {
         State::Hash(hasher) => {
-            hasher.update(&data);
+            hasher.update(bytes);
             true
         }
         State::Hmac(mac) => {
-            mac.update(&data);
+            mac.update(bytes);
             true
         }
         _ => false,
@@ -83,11 +106,52 @@ fn hash_update(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     Ok(this.clone())
 }
 
-fn hash_finish(this: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
+fn hash_update(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(first) = args.first() {
+        // Zero-copy fast path for `Buffer` / `TypedArray` / `DataView` / `ArrayBuffer`.
+        if let Some(res) = first
+            .with_object(|obj| {
+                boa_engine::object::cell::cell_view_byte_slice_with(obj.cell_ptr(), |bytes| {
+                    feed_hash_state(this, bytes, context)
+                })
+            })
+            .flatten()
+        {
+            return res;
+        }
+        // Zero-copy fast path for ASCII / Latin-1 strings with default or utf8/latin1 encoding.
+        if let Some(s) = first.as_string()
+            && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
+        {
+            let enc = args.get(1);
+            let default_utf8 = enc.is_none_or(|v| !v.is_string());
+            let fast_bytes = if default_utf8 {
+                bytes.is_ascii()
+            } else if let Some(es) = enc.and_then(JsValue::as_string)
+                && let boa_engine::string::JsStrVariant::Latin1(eb) = es.as_str().variant()
+            {
+                if eb.eq_ignore_ascii_case(b"utf8") || eb.eq_ignore_ascii_case(b"utf-8") {
+                    bytes.is_ascii()
+                } else {
+                    eb.eq_ignore_ascii_case(b"latin1") || eb.eq_ignore_ascii_case(b"binary")
+                }
+            } else {
+                false
+            };
+            if fast_bytes {
+                return feed_hash_state(this, bytes, context);
+            }
+        }
+    }
+    let data = data_bytes(&arg(args, 0), &arg(args, 1), context)?;
+    feed_hash_state(this, &data, context)
+}
+
+fn hash_finish_stack(this: &JsValue, context: &mut Context) -> JsResult<DigestBuf> {
     let state = with_state(this, |state, _| std::mem::replace(state, State::Done))?;
     match state {
-        State::Hash(hasher) => Ok(hasher.finalize().into_vec()),
-        State::Hmac(mac) => Ok(mac.finish()),
+        State::Hash(hasher) => Ok(hasher.finish_stack()),
+        State::Hmac(mac) => Ok(mac.finish_stack()),
         _ => Err(finalized(context)),
     }
 }
@@ -95,12 +159,16 @@ fn hash_finish(this: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
 const HASH_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("update", 2, hash_update),
     ("digest", 1, |this, args, cx| {
-        let bytes = hash_finish(this, cx)?;
-        bytes_out(bytes, &arg(args, 0), cx)
+        let digest = hash_finish_stack(this, cx)?;
+        bytes_out_slice(
+            digest.as_slice(),
+            args.first().unwrap_or(&JsValue::undefined()),
+            cx,
+        )
     }),
     ("copy", 1, |this, _, cx| {
         let copy = with_state(this, |state, _| match state {
-            State::Hash(hasher) => Some(State::Hash(hasher.box_clone())),
+            State::Hash(hasher) => Some(State::Hash(hasher.copy())),
             State::Hmac(mac) => Some(State::Hmac(mac.copy())),
             _ => None,
         })?;
@@ -118,8 +186,10 @@ const HASH_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         if !first.is_undefined() && !first.is_callable() {
             hash_update(this, args, cx)?;
         }
-        let bytes = hash_finish(this, cx)?;
-        with_state(this, |_, output| output.extend(bytes))?;
+        let digest = hash_finish_stack(this, cx)?;
+        with_state(this, |_, output| {
+            output.extend_from_slice(digest.as_slice())
+        })?;
         callback_soon(args, cx);
         Ok(this.clone())
     }),
@@ -526,28 +596,79 @@ pub(super) const KEY_OBJECT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &
 /// `createDecipheriv`/`Decipheriv` onto the `crypto` module object.
 pub(super) fn install_ciphers(context: &mut Context, module: &JsObject) -> JsResult<()> {
     let hash = emitter_prototype(context, HASH_METHODS)?;
+    let hash_shape = JsObject::<NodeCrypto>::shared_shape_for_proto_in(
+        &context.root_shape,
+        hash.clone(),
+        &mut context.heap,
+    );
+    *crate::shared(context).crypto_hash_shape.borrow_mut() = hash_shape;
     maker(
         context,
         module,
         ("createHash", "Hash"),
         &hash,
         |_, args, prototype, cx| {
-            let alg = hash_alg_arg(&arg(args, 0), cx)?;
-            Ok(node_object(Some(prototype), State::Hash(alg.hasher()), cx))
+            let alg = hash_alg_arg(args.first().unwrap_or(&JsValue::undefined()), cx)?;
+            let shape_ptr = crate::shared(cx)
+                .crypto_hash_shape
+                .borrow()
+                .as_ref()
+                .map(boa_engine::object::shape::Shape::cell_ptr);
+            Ok(alloc_cached_crypto(
+                shape_ptr,
+                prototype,
+                State::Hash(Hasher::new(alg)),
+                cx,
+            ))
         },
     )?;
     let hmac = emitter_prototype(context, HASH_METHODS)?;
+    let hmac_shape = JsObject::<NodeCrypto>::shared_shape_for_proto_in(
+        &context.root_shape,
+        hmac.clone(),
+        &mut context.heap,
+    );
+    *crate::shared(context).crypto_hmac_shape.borrow_mut() = hmac_shape;
     maker(
         context,
         module,
         ("createHmac", "Hmac"),
         &hmac,
         |_, args, prototype, cx| {
-            let alg = hash_alg_arg(&arg(args, 0), cx)?;
-            let key = key_bytes(&arg(args, 1), &JsValue::undefined(), cx)?;
-            Ok(node_object(
-                Some(prototype),
-                State::Hmac(Mac::new(alg, &key)),
+            let alg = hash_alg_arg(args.first().unwrap_or(&JsValue::undefined()), cx)?;
+            let key_val = args.get(1);
+            let mac = if let Some(kv) = key_val {
+                if let Some(m) = kv
+                    .with_object(|obj| {
+                        boa_engine::object::cell::cell_view_byte_slice_with(obj.cell_ptr(), |b| {
+                            Mac::new(alg, b)
+                        })
+                    })
+                    .flatten()
+                {
+                    m
+                } else if let Some(s) = kv.as_string()
+                    && let boa_engine::string::JsStrVariant::Latin1(b) = s.as_str().variant()
+                    && b.is_ascii()
+                {
+                    Mac::new(alg, b)
+                } else {
+                    let key = key_bytes(kv, &JsValue::undefined(), cx)?;
+                    Mac::new(alg, &key)
+                }
+            } else {
+                let key = key_bytes(&JsValue::undefined(), &JsValue::undefined(), cx)?;
+                Mac::new(alg, &key)
+            };
+            let shape_ptr = crate::shared(cx)
+                .crypto_hmac_shape
+                .borrow()
+                .as_ref()
+                .map(boa_engine::object::shape::Shape::cell_ptr);
+            Ok(alloc_cached_crypto(
+                shape_ptr,
+                prototype,
+                State::Hmac(mac),
                 cx,
             ))
         },

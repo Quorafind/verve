@@ -8,8 +8,8 @@ use boa_engine::{
 
 use crate::native::js_text;
 
-const INLINE_MAX_PAIRS: usize = 6;
-const INLINE_MAX_BYTES: usize = 64;
+const INLINE_MAX_PAIRS: usize = 8;
+const INLINE_MAX_BYTES: usize = 128;
 
 #[inline]
 pub(crate) fn js_ascii_bytes(bytes: &[u8]) -> JsValue {
@@ -35,61 +35,98 @@ fn is_form_safe(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_')
 }
 
+/// Fast single-pass ASCII URL character-class bitmask table.
+const URL_CHAR_USERINFO: u8 = 1 << 0;
+const URL_CHAR_HOST: u8 = 1 << 1;
+const URL_CHAR_PATH: u8 = 1 << 2;
+const URL_CHAR_QUERY: u8 = 1 << 3;
+const URL_CHAR_HASH: u8 = 1 << 4;
+
+const URL_CHAR_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        let mut flags = 0u8;
+        let is_alnum = c.is_ascii_alphanumeric();
+        if is_alnum
+            || matches!(
+                c,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
+        {
+            flags |= URL_CHAR_USERINFO;
+        }
+        if matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-') {
+            flags |= URL_CHAR_HOST;
+        }
+        if is_alnum
+            || matches!(
+                c,
+                b'/' | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+            )
+        {
+            flags |= URL_CHAR_PATH;
+        }
+        if c >= 0x21 && c <= 0x7E && !matches!(c, b'"' | b'#' | b'\'' | b'<' | b'>') {
+            flags |= URL_CHAR_QUERY;
+        }
+        if c >= 0x21 && c <= 0x7E && !matches!(c, b'"' | b'<' | b'>' | b'`') {
+            flags |= URL_CHAR_HASH;
+        }
+        t[b] = flags;
+        b += 1;
+    }
+    t
+};
+
 #[inline]
 fn is_fast_userinfo_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'-' | b'.'
-                | b'_'
-                | b'~'
-                | b'!'
-                | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-        )
+    (URL_CHAR_LUT[b as usize] & URL_CHAR_USERINFO) != 0
 }
 
 #[inline]
 fn is_fast_path_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'/' | b'-'
-                | b'_'
-                | b'.'
-                | b'~'
-                | b'!'
-                | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b':'
-                | b'@'
-        )
+    (URL_CHAR_LUT[b as usize] & URL_CHAR_PATH) != 0
 }
 
 #[inline]
 fn is_fast_query_byte(b: u8) -> bool {
-    (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b'#' | b'\'' | b'<' | b'>')
+    (URL_CHAR_LUT[b as usize] & URL_CHAR_QUERY) != 0
 }
 
 #[inline]
 fn is_fast_hash_byte(b: u8) -> bool {
-    (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b'`')
+    (URL_CHAR_LUT[b as usize] & URL_CHAR_HASH) != 0
 }
 
 // ─── FastAsciiUrl ───────────────────────────────────────────────────────────────────────────
@@ -190,6 +227,9 @@ impl FastAsciiUrl {
         let mut has_port = false;
         let mut last_label_start = host_start;
         let mut prev_dot = false;
+        let mut label_pos = 0usize;
+        let mut xn_match = 0u8;
+        let mut last_label_has_alpha = false;
         while i < len {
             let b = bytes[i];
             if b == b'/' {
@@ -213,25 +253,36 @@ impl FastAsciiUrl {
                 }
                 prev_dot = true;
                 last_label_start = i + 1;
-            } else if matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
+                label_pos = 0;
+                xn_match = 0;
+                last_label_has_alpha = false;
+            } else if (URL_CHAR_LUT[b as usize] & URL_CHAR_HOST) != 0 {
                 if b == b'-' && i == host_start {
                     return None;
                 }
+                if b >= b'a' {
+                    last_label_has_alpha = true;
+                }
+                // Detect `xn--` punycode prefix in-flight without a second pass.
+                xn_match = match (label_pos, xn_match, b) {
+                    (0, _, b'x') => 1,
+                    (1, 1, b'n') => 2,
+                    (2, 2, b'-') => 3,
+                    (3, 3, b'-') => return None,
+                    _ => 0,
+                };
+                label_pos += 1;
                 prev_dot = false;
             } else {
                 return None;
             }
             i += 1;
         }
-        if host_end <= host_start || prev_dot {
-            return None;
-        }
-        let host = &bytes[host_start..host_end];
-        if host.windows(4).any(|w| w == b"xn--") {
+        if host_end <= host_start || prev_dot || !last_label_has_alpha {
             return None;
         }
         let last_label = &bytes[last_label_start..host_end];
-        if last_label.starts_with(b"0x") || !last_label.iter().any(u8::is_ascii_lowercase) {
+        if last_label.starts_with(b"0x") {
             return None;
         }
 
@@ -502,12 +553,29 @@ impl UrlRepr {
 
 // ─── Compact 8-pair inline URLSearchParams storage ──────────────────────────────────────────
 
-#[derive(Clone)]
+/// Compact inline key/value pair storage avoiding `Vec` and per-string `String` allocations
+/// for up to 8 pairs / 128 total bytes with zero-init-free backing buffer.
 pub(crate) struct CompactInlineParams {
     len: u8,
     buf_len: u8,
     entries: [(u8, u8, u8, u8); INLINE_MAX_PAIRS],
-    buf: [u8; INLINE_MAX_BYTES],
+    buf: [std::mem::MaybeUninit<u8>; INLINE_MAX_BYTES],
+}
+
+impl Clone for CompactInlineParams {
+    #[inline]
+    fn clone(&self) -> Self {
+        let mut out = Self::new();
+        out.len = self.len;
+        out.buf_len = self.buf_len;
+        out.entries = self.entries;
+        let used = usize::from(self.buf_len);
+        // SAFETY: `self.buf[..used]` is initialized; copying into `out.buf[..used]` is valid.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.buf.as_ptr(), out.buf.as_mut_ptr(), used);
+        }
+        out
+    }
 }
 
 impl CompactInlineParams {
@@ -517,20 +585,26 @@ impl CompactInlineParams {
             len: 0,
             buf_len: 0,
             entries: [(0, 0, 0, 0); INLINE_MAX_PAIRS],
-            buf: [0u8; INLINE_MAX_BYTES],
+            buf: [std::mem::MaybeUninit::uninit(); INLINE_MAX_BYTES],
         }
     }
 
     #[inline]
     fn key_bytes(&self, idx: usize) -> &[u8] {
         let (ko, kl, _, _) = self.entries[idx];
-        &self.buf[usize::from(ko)..usize::from(ko) + usize::from(kl)]
+        let start = usize::from(ko);
+        let len = usize::from(kl);
+        // SAFETY: `entries[..self.len]` stores in-bounds initialized slices within `self.buf[..self.buf_len]`.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>().add(start), len) }
     }
 
     #[inline]
     fn val_bytes(&self, idx: usize) -> &[u8] {
         let (_, _, vo, vl) = self.entries[idx];
-        &self.buf[usize::from(vo)..usize::from(vo) + usize::from(vl)]
+        let start = usize::from(vo);
+        let len = usize::from(vl);
+        // SAFETY: `entries[..self.len]` stores in-bounds initialized slices within `self.buf[..self.buf_len]`.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>().add(start), len) }
     }
 
     #[inline]
@@ -554,9 +628,13 @@ impl CompactInlineParams {
             return false;
         }
         let ko = bl;
-        self.buf[ko..ko + kb.len()].copy_from_slice(kb);
         let vo = ko + kb.len();
-        self.buf[vo..vo + vb.len()].copy_from_slice(vb);
+        // SAFETY: `vo + vb.len() == need <= INLINE_MAX_BYTES`.
+        unsafe {
+            let dst = self.buf.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(kb.as_ptr(), dst.add(ko), kb.len());
+            std::ptr::copy_nonoverlapping(vb.as_ptr(), dst.add(vo), vb.len());
+        }
         self.entries[n] = (ko as u8, kb.len() as u8, vo as u8, vb.len() as u8);
         self.len = (n + 1) as u8;
         self.buf_len = need as u8;
@@ -573,26 +651,40 @@ impl CompactInlineParams {
     }
 }
 
-/// Compact inline-or-heap storage for `URLSearchParams` pairs (up to 8 inline pairs / 160 bytes
-/// with zero `Vec` or `String` heap allocations), plus a zero-allocation `LazyOwner` state for
-/// unmodified `url.searchParams` views.
+/// Compact inline-or-heap storage for `URLSearchParams` pairs (up to 8 inline pairs / 128 bytes
+/// with zero `Vec` or `String` heap allocations), plus zero-allocation `LazyOwner` / `LazyAscii`
+/// states for unmodified `url.searchParams` and string-initialized `new URLSearchParams(str)`.
 #[derive(Clone)]
 pub(crate) enum ParamsStorage {
+    Empty,
     LazyOwner,
-    Inline(CompactInlineParams),
+    LazyAscii(JsString),
+    Inline(Box<CompactInlineParams>),
     Heap(Vec<(String, String)>),
 }
 
 impl ParamsStorage {
     #[inline]
     pub(crate) const fn empty_inline() -> Self {
-        Self::Inline(CompactInlineParams::new())
+        Self::Empty
+    }
+
+    #[inline]
+    pub(crate) fn lazy_ascii_query(s: &JsString) -> &str {
+        match s.as_str().variant() {
+            JsStrVariant::Latin1(bytes) => {
+                let raw = std::str::from_utf8(bytes).unwrap_or("");
+                raw.strip_prefix('?').unwrap_or(raw)
+            }
+            JsStrVariant::Utf16(_) => "",
+        }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::LazyOwner => 0,
+            Self::Empty | Self::LazyOwner => 0,
+            Self::LazyAscii(s) => scan_query_len(Self::lazy_ascii_query(s)),
             Self::Inline(c) => usize::from(c.len),
             Self::Heap(v) => v.len(),
         }
@@ -601,7 +693,7 @@ impl ParamsStorage {
     #[inline]
     pub(crate) fn get_pair(&self, idx: usize) -> Option<(&str, &str)> {
         match self {
-            Self::LazyOwner => None,
+            Self::Empty | Self::LazyOwner | Self::LazyAscii(_) => None,
             Self::Inline(c) => (idx < usize::from(c.len)).then(|| (c.key_str(idx), c.val_str(idx))),
             Self::Heap(v) => v.get(idx).map(|(k, val)| (k.as_str(), val.as_str())),
         }
@@ -611,7 +703,8 @@ impl ParamsStorage {
     pub(crate) fn get_first(&self, name: &str) -> JsValue {
         let nb = name.as_bytes();
         match self {
-            Self::LazyOwner => JsValue::null(),
+            Self::Empty | Self::LazyOwner => JsValue::null(),
+            Self::LazyAscii(s) => scan_query_get(Self::lazy_ascii_query(s), name),
             Self::Inline(c) => {
                 for i in 0..usize::from(c.len) {
                     if c.key_bytes(i) == nb {
@@ -630,7 +723,7 @@ impl ParamsStorage {
     pub(crate) fn get_all_values(&self, name: &str) -> Vec<JsValue> {
         let nb = name.as_bytes();
         match self {
-            Self::LazyOwner => Vec::new(),
+            Self::Empty | Self::LazyOwner | Self::LazyAscii(_) => Vec::new(),
             Self::Inline(c) => {
                 let mut out = Vec::new();
                 for i in 0..usize::from(c.len) {
@@ -653,7 +746,8 @@ impl ParamsStorage {
         let nb = name.as_bytes();
         let wb = want.map(str::as_bytes);
         match self {
-            Self::LazyOwner => false,
+            Self::Empty | Self::LazyOwner => false,
+            Self::LazyAscii(s) => scan_query_has(Self::lazy_ascii_query(s), name, want),
             Self::Inline(c) => (0..usize::from(c.len))
                 .any(|i| c.key_bytes(i) == nb && wb.is_none_or(|w| w == c.val_bytes(i))),
             Self::Heap(v) => v
@@ -665,6 +759,14 @@ impl ParamsStorage {
     #[inline]
     pub(crate) fn push_str(&mut self, name: &str, value: &str) {
         match self {
+            Self::Empty | Self::LazyOwner => {
+                let mut c = Box::new(CompactInlineParams::new());
+                if c.try_push(name, value) {
+                    *self = Self::Inline(c);
+                } else {
+                    *self = Self::Heap(vec![(name.to_owned(), value.to_owned())]);
+                }
+            }
             Self::Inline(c) => {
                 if !c.try_push(name, value) {
                     let mut v = c.to_heap_vec();
@@ -673,10 +775,10 @@ impl ParamsStorage {
                 }
             }
             Self::Heap(v) => v.push((name.to_owned(), value.to_owned())),
-            Self::LazyOwner => {
-                let mut s = Self::empty_inline();
-                s.push_str(name, value);
-                *self = s;
+            Self::LazyAscii(raw) => {
+                let mut parsed = parse_query_storage(Self::lazy_ascii_query(raw));
+                parsed.push_str(name, value);
+                *self = parsed;
             }
         }
     }
@@ -692,12 +794,26 @@ impl ParamsStorage {
                     let (ko, kl, vo, vl) = c.entries[first];
                     let updated = if vb.len() <= usize::from(vl) {
                         let start = usize::from(vo);
-                        c.buf[start..start + vb.len()].copy_from_slice(vb);
+                        // SAFETY: `start + vb.len() <= start + vl <= c.buf_len <= INLINE_MAX_BYTES`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                vb.as_ptr(),
+                                c.buf.as_mut_ptr().cast::<u8>().add(start),
+                                vb.len(),
+                            );
+                        }
                         c.entries[first] = (ko, kl, vo, vb.len() as u8);
                         true
                     } else if usize::from(c.buf_len) + vb.len() <= INLINE_MAX_BYTES {
                         let start = usize::from(c.buf_len);
-                        c.buf[start..start + vb.len()].copy_from_slice(vb);
+                        // SAFETY: `start + vb.len() <= INLINE_MAX_BYTES`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                vb.as_ptr(),
+                                c.buf.as_mut_ptr().cast::<u8>().add(start),
+                                vb.len(),
+                            );
+                        }
                         c.entries[first] = (ko, kl, start as u8, vb.len() as u8);
                         c.buf_len = (start + vb.len()) as u8;
                         true
@@ -725,10 +841,15 @@ impl ParamsStorage {
                 }
             }
             Self::Heap(v) => set_heap_vec(v, name, value),
-            Self::LazyOwner => {
-                let mut s = Self::empty_inline();
+            Self::Empty | Self::LazyOwner => {
+                let mut s = Self::Empty;
                 s.push_str(name, value);
                 *self = s;
+            }
+            Self::LazyAscii(raw) => {
+                let mut parsed = parse_query_storage(Self::lazy_ascii_query(raw));
+                parsed.set_str(name, value);
+                *self = parsed;
             }
         }
     }
@@ -756,7 +877,12 @@ impl ParamsStorage {
             Self::Heap(v) => {
                 v.retain(|(k, val)| !(k.as_str() == name && want.is_none_or(|w| w == val.as_str())))
             }
-            Self::LazyOwner => {}
+            Self::Empty | Self::LazyOwner => {}
+            Self::LazyAscii(raw) => {
+                let mut parsed = parse_query_storage(Self::lazy_ascii_query(raw));
+                parsed.delete_str(name, want);
+                *self = parsed;
+            }
         }
     }
 
@@ -765,7 +891,9 @@ impl ParamsStorage {
         match self {
             Self::Inline(c) => {
                 let n = usize::from(c.len);
-                let buf = &c.buf;
+                let used = usize::from(c.buf_len);
+                // SAFETY: `c.buf[..used]` contains initialized UTF-8 slices for all active entries.
+                let buf = unsafe { std::slice::from_raw_parts(c.buf.as_ptr().cast::<u8>(), used) };
                 c.entries[..n].sort_by(|a, b| {
                     let ka = std::str::from_utf8(&buf[usize::from(a.0)..usize::from(a.0 + a.1)])
                         .unwrap_or("");
@@ -777,7 +905,12 @@ impl ParamsStorage {
             Self::Heap(v) => {
                 v.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
             }
-            Self::LazyOwner => {}
+            Self::Empty | Self::LazyOwner => {}
+            Self::LazyAscii(raw) => {
+                let mut parsed = parse_query_storage(Self::lazy_ascii_query(raw));
+                parsed.sort_utf16();
+                *self = parsed;
+            }
         }
     }
 
@@ -880,14 +1013,13 @@ fn set_heap_vec(p: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
-/// Parses an `application/x-www-form-urlencoded` query string (without leading `?`) into compact
-/// inline-or-heap [`ParamsStorage`] (zero heap allocations for up to 8 pairs / 160 bytes).
-pub(crate) fn parse_query_storage(raw: &str) -> ParamsStorage {
+/// Parses an `application/x-www-form-urlencoded` query string (without leading `?`) directly into
+/// `storage` without extra stack clears or moves.
+pub(crate) fn parse_query_storage_into(raw: &str, storage: &mut ParamsStorage) {
     if raw.is_empty() {
-        return ParamsStorage::empty_inline();
+        return;
     }
     let bytes = raw.as_bytes();
-    let mut storage = ParamsStorage::empty_inline();
     if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
         for part in raw.split('&') {
             if part.is_empty() {
@@ -898,11 +1030,18 @@ pub(crate) fn parse_query_storage(raw: &str) -> ParamsStorage {
                 None => storage.push_str(part, ""),
             }
         }
-        return storage;
+        return;
     }
     for (k, v) in form_urlencoded::parse(bytes) {
         storage.push_str(&k, &v);
     }
+}
+
+/// Parses an `application/x-www-form-urlencoded` query string (without leading `?`) into compact
+/// inline-or-heap [`ParamsStorage`] (zero heap allocations for up to 8 pairs / 128 bytes).
+pub(crate) fn parse_query_storage(raw: &str) -> ParamsStorage {
+    let mut storage = ParamsStorage::empty_inline();
+    parse_query_storage_into(raw, &mut storage);
     storage
 }
 

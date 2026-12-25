@@ -419,10 +419,11 @@ pub(crate) fn worker(context: &mut Context) -> JsResult<()> {
 }
 
 type ManifestMap = std::collections::HashMap<PathBuf, Option<Rc<crate::package_json::Json>>>;
+type ResolvingEntry = (Rc<Grants>, Rc<RefCell<ManifestMap>>);
 
 thread_local! {
     /// The grants and per-realm `package.json` cache of the realm resolving a module now; see [`Resolving`].
-    static RESOLVING: RefCell<Vec<(Rc<Grants>, Rc<RefCell<ManifestMap>>)>> = const { RefCell::new(Vec::new()) };
+    static RESOLVING: RefCell<Vec<ResolvingEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Module resolution reads `package.json` files deep in code that has no realm to ask. While

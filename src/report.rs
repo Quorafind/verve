@@ -210,14 +210,17 @@ fn build_report_value(
         }),
     );
     root.insert("nativeStack".to_owned(), json!([]));
+    let (rss, max_rss) = crate::process::process_memory_bytes();
+    let rss_str = rss.to_string();
+    let max_rss_str = max_rss.max(rss).to_string();
     root.insert(
         "resourceUsage".to_owned(),
         json!({
             "free_memory": "8589934592",
             "total_memory": "17179869184",
             "available_memory": "8589934592",
-            "maxRss": "200000000",
-            "rss": "200000000",
+            "maxRss": max_rss_str,
+            "rss": rss_str,
             "userCpuSeconds": 0.0,
             "kernelCpuSeconds": 0.0,
             "cpuConsumptionPercent": 0.0,

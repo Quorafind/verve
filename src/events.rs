@@ -137,7 +137,7 @@ fn fast_own_data_prop(
 #[inline]
 fn fast_events_obj(target: &JsObject, context: &mut Context) -> JsResult<Option<JsObject>> {
     thread_local! {
-        static EVENTS_KEY: PropertyKey = PropertyKey::String(js_string!("_events"));
+        static EVENTS_KEY: PropertyKey = const { PropertyKey::String(js_string!("_events")) };
     }
     if target.is_ordinary() {
         let gc_epoch = context.heap.stats().collections;
