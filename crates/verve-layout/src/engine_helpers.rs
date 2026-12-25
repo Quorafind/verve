@@ -251,13 +251,17 @@ pub(crate) fn placements(
         .filter_map(|&index| {
             let layout = tree.inline[index].clone()?;
             let rect = rect_of(index);
-            let [top, _, _, left] = laid.border[index];
-            let [pad_top, _, _, pad_left] = laid.padding[index];
+            let [top, right, _, left] = laid.border[index];
+            let [pad_top, pad_right, _, pad_left] = laid.padding[index];
+            let props = &tree.boxes[index].props;
             Some(Placement {
                 holder: index,
                 origin: [rect.x + left + pad_left, rect.y + top + pad_top],
                 layout,
                 bounds: rect,
+                vertical: props.is_vertical_writing_mode(),
+                vertical_rl: props.is_vertical_rl(),
+                content_width: (rect.width - left - right - pad_left - pad_right).max(0.),
             })
         })
         .collect()

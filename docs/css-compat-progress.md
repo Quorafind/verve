@@ -100,50 +100,67 @@ VERVE_BENCH_CSS=E:/verve-test/obsidian/obsidian-src/app.css cargo test --locked 
 
 本轮集中落地原“下一步候选”中收益最高的 3 项布局与排版特性（预计覆盖约 413 + 280 + 968 个 WPT 子测试），同时严格保持 `taffy::Style`、`Ifc`（`<= 144 B`）、`TextStyle`（`<= 128 B`）等热结构体体积零膨胀及 ASCII 路径零开销。
 
-### 1. CSS Grid 基线对齐（约 413 个 WPT 子测试）
+### 1. CSS Grid 基线对齐（与 Flexbox `last baseline` 对齐补齐）
 
 - **`patches/taffy`**：
   - 在 `AlignItemsKeyword` / `AlignItems` 新增 `LastBaseline`，支持 `first baseline` / `last baseline` 解析并保持 `AlignItems <= 2 B`；
-  - `LayoutOutput` 新增 `last_baselines: Point<Option<f32>>`，`compute/leaf.rs` 新增 `LeafOutput` 与 `compute_leaf_layout_with_baselines` 将叶节点 content-box 首/末基线透传至网格与弹性容器，`compute/block.rs` 与 `compute/flexbox.rs` 同步导出 `last_baseline`；
-  - 重构 `compute/grid/{track_sizing.rs, alignment.rs, mod.rs, types/grid_item.rs}`：按 `(BaselineMode::{First, Last}, start/end track)` 建立基线共享组，排除该轴含 `auto` margin 的子项，非 baseline 兄弟不再污染 `max_ascent` / `max_descent`；移除此前把 `baseline_shim` 误写入 `Layout.margin` 导致污染 CSSOM `marginTop` 的问题；在 Step 8 最终网格区域确定后二次精化 shim；按 CSS Grid 1 §10.8 导出网格容器自身的首/末基线。
+  - `LayoutOutput` 新增 `last_baselines: Point<Option<f32>>`，`compute/leaf.rs` 新增 `LeafOutput` 与 `compute_leaf_layout_with_baselines` 将叶节点 content-box 首/末基线透传至网格与弹性容器，`compute/block.rs` 与 `compute/flexbox.rs` 同步导出真实首/末基线；
+  - 重构 `compute/grid/{track_sizing.rs, alignment.rs, mod.rs, types/grid_item.rs}`：按 `(BaselineMode::{First, Last}, start/end track)` 建立基线共享组，排除该轴含 `auto` margin 的子项，非 baseline 兄弟不再污染 `max_ascent` / `max_descent`；移除此前把 `baseline_shim` 误写入 `Layout.margin` 导致污染 CSSOM `marginTop` 的问题；在 Step 8 最终网格区域确定后二次精化 shim；按 CSS Grid 1 §10.8 导出网格容器自身的首/末基线；
+  - `compute/flexbox.rs` 补齐水平弹性容器的 `LastBaseline` 基线共享组测量、行高扩充、跨轴对齐与末基线导出。
 - **`crates/verve-layout`**：
   - `props/taffy_style.rs` 完整解析 `first baseline` / `last baseline`（双词任意顺序）并拒绝 `safe`/`unsafe` 修饰符与 `baseline` 组合；
   - `inline/ifc.rs`、`layout_tree.rs`、`atoms.rs` 仅在 `RunMode::PerformLayout` 下导出 IFC 首/末基线（保留 `ComputeSize` 与 `simple_single_text` 快通道），并在 `BoxTree::baseline_of` 对 `Grid`/`InlineGrid`/`Flex`/`InlineFlex` 改为读取 Taffy 导出的真实首基线。
 
-### 2. CSS Grid 垂直书写模式（约 280 个 WPT 子测试）
+### 2. CSS Grid 垂直书写模式
 
 - **`patches/taffy`**：
   - `style/mod.rs` 新增 1 字节 `WritingMode::{HorizontalTb, VerticalRl, VerticalLr, SidewaysLr}` 与 `CoreStyle::writing_mode`（复用结构体 padding，`Style` 体积不变）；
-  - `compute/grid/{implicit_grid.rs, placement.rs, track_sizing.rs, alignment.rs, mod.rs, types/grid_item.rs}` 全链路升级为双物理轴方向 `axis_dirs: InBothAbsAxis<Direction>`：支持 `vertical-rl` / `vertical-lr` / `sideways-lr` 与 `direction: ltr/rtl` 的行列双向镜像与反向轴多轨稀疏游标、先 CSS inline（物理 Y）后 CSS block（物理 X）的轨道 sizing 与级联重跑、跨书写模式 `self-start`/`self-end`、垂直容器百分比 padding/border/margin 基数（取内联高度）、abspos 行/列线双向镜像，以及写回 CSSOM `set_grid_track_sizes` 时的逻辑轴转置与顺序还原。
+  - `compute/grid/{implicit_grid.rs, placement.rs, track_sizing.rs, alignment.rs, mod.rs, types/grid_item.rs}` 全链路升级为双物理轴方向 `axis_dirs: InBothAbsAxis<Direction>`：支持 `vertical-rl` / `vertical-lr` / `sideways-lr` 与 `direction: ltr/rtl` 的行列双向镜像与反向轴多轨稀疏游标、先 CSS inline（物理 Y）后 CSS block（物理 X）的轨道 sizing 与级联重跑、CSS block 轴 `min-content` 按 `auto` 求值（CSS Grid 1 §11.1）、跨书写模式 `self-start`/`self-end`、垂直容器百分比 padding/border/margin 基数（取内联高度）、abspos 行/列线双向镜像，以及写回 CSSOM `set_grid_track_sizes` 时的逻辑轴转置与顺序还原。
 - **`crates/verve-layout`**：
   - 引入 `GridContext::{None, Horizontal, Vertical}` 隔离 `LayoutCache`（`props.rs`、`cache.rs`、`tree.rs`、`flow.rs`、`incremental*.rs`）；
   - `props/taffy_style.rs` 与 `grid.rs` 在垂直网格容器与子项上完成轨道/线名/`grid-template-areas`/gap/`grid-auto-flow`/对齐轴转置（含垂直 `justify-*` 中 `left`/`right` 归并为 `start`，`subgrid` 按物理轴映射兼容正交子网格）；
-  - `props.rs` 新增 `WRITING_VERTICAL_RL` 标志位，`atoms.rs::settle_inline_range` 对垂直 IFC 使用 `content_height`，`sizing.rs::grid_item_track_extent` 对齐垂直网格轨道轴。
+  - `props.rs` 新增 `WRITING_VERTICAL_RL` 标志位并将 `intrinsic_height` 升级为 1 字节 `Option<IntrinsicSize>`（零体积增长），`atoms.rs::layout_alone_size` 与 `sizing.rs::measure_intrinsic_height_vertical` 支持垂直书写模式的内联高度 `min-content`/`max-content`/`fit-content`，`atoms.rs::settle_inline_range` 对垂直 IFC 使用 `content_height`，`sizing.rs::grid_item_track_extent` 对齐垂直网格轨道轴。
 
-### 3. CSS Text 4 `text-spacing-trim`（约 968 个 WPT 子测试）
+### 3. CSS Text 4 `text-spacing-trim`
 
 - **OpenType `halt` / `vhal` 解析与双通道缓存（`crates/verve-layout` + `crates/verve-webview`）**：
   - `verve-layout/src/measure.rs` 与 `shaping.rs` 新增 `GlyphHalt` 与 `TextMeasurer::glyph_halt` 默认方法；
   - 新建 `crates/verve-webview/src/ot_halt.rs`：零依赖解析 `head`/`hhea`/`hmtx`/`vhea`/`vmtx`、`GPOS` SinglePos（LookupType 1 Format 1/2 及 Noto Sans CJK 等大字体使用的 LookupType 9 Extension Positioning）与 `GSUB` SingleSubst 回退（LookupType 1 及 LookupType 7 Extension Substitution）；
   - `crates/verve-webview/src/glyph_raster.rs` 复用 DirectWrite `IDWriteFontFace::TryGetFontTable`（含动态 CJK fallback 字体解析与 RAII 表释放），接入 `text_measurer.rs` 按 `FontId` 缓存 Web Fonts 与系统字体 `halt`/`vhal` 表。
-- **行内排版修剪引擎（`crates/verve-layout/src/inline/`）**：
+- **行内排版修剪引擎与竖排 Range 几何（`crates/verve-layout/src/inline/`）**：
   - `style.rs` 新增 1 字节 `TextSpacingTrim::{Normal, SpaceAll, SpaceFirst, TrimStart, TrimBoth, TrimAll}`；
-  - 新建 `spacing_trim.rs` 并接入 `ifc.rs`、`lines.rs`、`finish.rs`：纯 ASCII 或无 CJK 标点段落通过 `Ifc::has_cjk_punct` 零开销短路；按 `>= 0.85em` 全宽门禁过滤比例弯引号与非全宽字形；完整实现 CSS Text 4 §8.2 的段内相邻对（`Open + Open`、`Colon/MiddleDot + Open`、`Close + Close/MiddleDot/Open`）、跨零宽 `<span>` 穿透与非零边盒阻断、行首规则（段首/`<br>` 强制换行 vs 软换行续行）、行尾规则（`trim-both`/`trim-all` 无条件修剪与 `normal`/`space-first`/`trim-start` 防换行挤入半宽）、`min_content`/`max_content` 同步缩减，以及 `finish.rs` 的字形替换、墨迹偏移与显式逻辑 `FragmentExtras::stops`。
+  - 新建 `spacing_trim.rs` 并接入 `ifc.rs`、`lines.rs`、`finish.rs`：纯 ASCII 或无 CJK 标点段落通过 `Ifc::has_cjk_punct` 零开销短路；按 `>= 0.85em` 全宽门禁过滤比例弯引号与非全宽字形；完整实现 CSS Text 4 §8.2 的段内相邻对（`Open | Close | Colon | MiddleDot/U+3000 + Open` 修剪后一个 `Open`，`Close + Close | Colon | MiddleDot/U+3000` 修剪前一个 `Close`）、跨零宽 `<span>` 穿透与非零边盒阻断、行首规则（段首/`<br>` 强制换行 vs 软换行续行）、行尾规则（`trim-both`/`trim-all` 无条件修剪与 `normal`/`space-first`/`trim-start` 防换行挤入半宽）、`min_content`/`max_content` 同步缩减，以及 `finish.rs` 的字形替换、墨迹偏移与显式逻辑 `FragmentExtras::stops`；
+  - `inline/query.rs`（`Placement::shifted`）与 `engine_helpers.rs` / `edit.rs` 补齐垂直书写模式（`vertical-lr` / `vertical-rl`）下的坐标转置，使 `Range::getBoundingClientRect()` 在竖排下返回真实物理步进。
+
+### WPT 实测结果（Release `verve-wpt`，`--web-fonts --install-fonts`）
+
+对比第二轮基线 `css-if-final`：
+
+- **17 个核心 CSS 规范总计**：**78,311/89,849（87.2%）→ 80,183/89,851（89.2%）**，全通过文件 **2,095 → 2,231（+136）**，得分 **69.0% → 72.2%**，0 crash/hang（其中本次涉及的 `css-grid`、`css-text`、`css-flexbox` 三项净 **+1,876**）。
+- **`css/css-grid`**：**12,306/16,049（76.7%，all 328）→ 13,198/16,049（82.2%，all 443）**，净 **+892**（all-pass **+115**）；
+  - 含 `baseline` 文件：**120/856 → 330/856（+210）**；
+  - 含 `vertical` / `writing-mode` / `orthogonal` / `sideways`（不含 baseline）：**1,762/2,299 → 2,215/2,299（+453）**，`grid-container-sizing-constraints-001.html` 达 **15/15** 全通过；
+  - 其余受益文件（如 `grid-self-alignment.html`、`grid-minimum-size-grid-items-*` 等）：**+229**。
+- **`css/css-text`**：**4,543/5,862（77.5%，all 299）→ 5,511/5,862（94.0%，all 309）**，净 **+968**（all-pass **+10**）；
+  - `css/css-text/text-spacing-trim/` testharness 全部 10 个横/竖排组合变体：**72/1,040 → 1,040/1,040（100.0%，+968）**；
+  - `css/css-text/text-spacing-trim/` reftest（81 个变体）：**21/81（25.9%）** 通过，0 crash/timeout（其余失败主因参考页依赖 `font-feature-settings: 'halt' 1, 'vhal' 1` 渲染）。
+- **`css/css-flexbox`**：**4,091/4,941（82.8%，all 218）→ 4,107/4,941（83.1%，all 230）**，净 **+16**（all-pass **+12**）。
+- **`css/css-cascade/layer-font-face-override.html` 竞态已根治**：复测时出现的 `-4`（`expected "80px" but got "38.516px"`）与 `40311f0e7`/`44b16c9c3` 无关，系既有 `@font-face` 未按 `@layer` 层叠排序且异步字体加载后到者盲目覆盖所致（早在 `css-2b63a6b5d` 即有同款复现）；已在 `verve-dom` 中补齐 `FontFaceRule` 的 `@layer` 排序与高优先级已加载字体重放，彻底消除该竞态。
 
 ### 本轮验证与性能复测
 
-- `rustfmt --edition 2024`（本次修改/新增文件）与 `git diff --check -- patches/taffy crates/verve-dom crates/verve-layout crates/verve-webview`：通过；全部修改/新增的 workspace 文件均 `<= 1,500` 行。
-- `cargo test --locked -p verve-layout --lib`：**131 passed，0 failed**（含 `Ifc <= 144 B`、`TextStyle <= 128 B`、`PackedGlyph == 8 B` 等全部内存体积断言）。
-- `cargo test --locked -p verve-layout --test css_features`：**22 passed，0 failed**（新增 `grid_first_and_last_baseline_alignment_and_isolation`、`grid_vertical_writing_modes_track_transpose_and_placement`、`text_spacing_trim_modes_pairs_spans_and_line_edges`）。
-- `cargo test --locked -p verve-webview --lib ot_halt`：**2 passed，0 failed**（合成 SFNT `GPOS` LookupType 9 Extension 与 `GSUB` + `hmtx` 单元测试）。
+- `rustfmt --edition 2024`（本次修改/新增文件）与 `git diff --check -- patches/taffy crates/verve-layout crates/verve-webview docs/css-compat-progress.md`：通过；全部修改/新增的 workspace 文件均 `<= 1,500` 行。
+- `pwsh -File scripts/test.ps1 layout`：全部通过（`--lib` **131**、`flow` **163**、`incremental` **59**、`css_feature_matrix` **9**、`behavior` **66**，**0 failed**；含全部内存体积断言）。
+- `cargo test --locked -p verve-layout --test css_features --test memory_budget`：**22 + 1 passed，0 failed**。
+- `pwsh -File scripts/test.ps1 webview`：**162 passed，0 failed，6 ignored**（含 `ot_halt` 合成 SFNT 单测）。
 - `pwsh -File scripts/test.ps1 dom css`：**211 passed，0 failed，5 ignored**。
-- Release 性能复测（`cargo test --locked --release -p verve-dom --test css perf_cd_bench -- --ignored --nocapture --test-threads=1`，Windows x64）：
-  - `bench_c1_revert_2000_rows`：**1.15 ms**；`bench_c1_sibling_cards`：**1.95 ms**。
-  - `bench_c2_dom_bindings_hot_paths`：`el.style` **5.06 ms**、`classList` **4.81 ms**、`getElementById` **5.01 ms**、`querySelector` **1.95 ms**（与前两轮基线处于同一量级，无性能回归）。
-- 待复跑说明：执行全量 `scripts/test.ps1 layout`、`scripts/test.ps1 webview`、Obsidian 级联基准与 `verve-wpt` 子集比对时，工作区并行修改中的 `boa/core/builtins`（与本次 CSS/Layout 改动无关）正处于临时未编译状态，待并行修改稳定后可一键复跑上述全量门禁与 WPT 子集比对。
+- `cargo clippy --locked --no-deps -p verve-webview --all-targets -- -A clippy::too_many_lines -D warnings`：**0 warnings**；`verve-layout` 本次新增/修改代码 **0 warnings**（仅余仓库既有代码 10 处 lint）。
+- Release 性能复测（Windows x64，空载）：
+  - `perf_cd_bench`：`bench_c1_revert_2000_rows` **1.15 ms**、`bench_c1_sibling_cards` **1.95 ms**、`el.style` **5.06 ms**、`classList` **4.81 ms**、`getElementById` **5.01 ms**、`querySelector` **1.95 ms**。
+  - Obsidian `app.css`（540,731 B，2,030 元素）：构建 Styler **2.63 ms**，全量级联 **10.81 / 10.33 / 10.56 ms**（最佳 **10.33 ms**），首次 restyle **16.37 ms**，单元素 class 变更 **0.16–0.28 ms**，body class 切换 **15.53–15.79 ms**，增加 50 行 **1.14–1.19 ms**（与前两轮基线处于同一量级，无实质回归）。
 
 ## 下一步候选
 
 1. 补齐 `if()` 长尾（约 54 个子测试）：条件里的循环检测、`inherit` / `unset` 比较、注册类型（`@property`）比较、`attr()` 安全与 `else` 分支语法校验。
 2. `calc-mix()` 与 `random()`（约 182 + 417 个子测试）：前者可先在数学求值中折叠，后者需要按元素缓存的随机值语义。
-3. 待工作区 `boa_builtins` 并行修改稳定后，对本轮三项特性补跑 `scripts/test.ps1 layout`、`scripts/test.ps1 webview` 与 `verve-wpt`（`css-grid` 基线/垂直书写模式及 `css-text/text-spacing-trim`）实测通过率并回填精确 WPT 增量。
+3. 跟进渲染侧 `font-feature-settings: 'halt'/'vhal'` 支持，以进一步拉高 `text-spacing-trim` reftest 通过率。

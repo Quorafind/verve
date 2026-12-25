@@ -22,6 +22,12 @@ pub(crate) struct Placement {
     pub layout: Arc<InlineLayout>,
     /// The block's border box, which a point has to be in to be asked about its text.
     pub bounds: Rect,
+    /// Whether this block formats lines in a vertical writing mode (`vertical-lr` / `vertical-rl`).
+    pub vertical: bool,
+    /// When `vertical` is true, whether lines stack right-to-left (`vertical-rl` / `sideways-rl`).
+    pub vertical_rl: bool,
+    /// Physical content-box width used to mirror `vertical-rl` line positions.
+    pub content_width: f32,
 }
 
 /// What the questions are asked of.
@@ -35,12 +41,20 @@ pub(crate) struct View<'a> {
 
 impl Placement {
     fn shifted(&self, rect: Rect) -> Rect {
-        Rect::new(
-            rect.x + self.origin[0],
-            rect.y + self.origin[1],
-            rect.width,
-            rect.height,
-        )
+        if !self.vertical {
+            return Rect::new(
+                rect.x + self.origin[0],
+                rect.y + self.origin[1],
+                rect.width,
+                rect.height,
+            );
+        }
+        let phys_x = if self.vertical_rl {
+            self.origin[0] + (self.content_width - rect.y - rect.height)
+        } else {
+            self.origin[0] + rect.y
+        };
+        Rect::new(phys_x, self.origin[1] + rect.x, rect.height, rect.width)
     }
 }
 

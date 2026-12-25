@@ -117,13 +117,28 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         .maybe_clamp(min_size, max_size)
         .maybe_max(padding_border_size);
 
-    let available_grid_space = Size {
+    // CSS Grid 1 §11.1 / CSS Sizing 3: `min-content` / `max-content` sizing constraints affect the
+    // container's CSS inline axis, whereas in the CSS block axis they behave as `auto` (unconstrained
+    // max-content sizing).
+    let raw_available_grid_space = Size {
         width: constrained_available_space
             .width
             .map_definite_value(|space| space - content_box_inset.horizontal_axis_sum()),
         height: constrained_available_space
             .height
             .map_definite_value(|space| space - content_box_inset.vertical_axis_sum()),
+    };
+    let available_grid_space = Size {
+        width: if is_vertical && raw_available_grid_space.width == AvailableSpace::MinContent {
+            AvailableSpace::MaxContent
+        } else {
+            raw_available_grid_space.width
+        },
+        height: if !is_vertical && raw_available_grid_space.height == AvailableSpace::MinContent {
+            AvailableSpace::MaxContent
+        } else {
+            raw_available_grid_space.height
+        },
     };
 
     let outer_node_size =

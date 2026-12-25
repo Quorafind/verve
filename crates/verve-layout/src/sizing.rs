@@ -191,6 +191,8 @@ pub(crate) fn size_intrinsic_widths(
         .rev()
         .filter(|&i| {
             tree.boxes[i].props.intrinsic_width.is_some()
+                || (tree.boxes[i].props.is_vertical_writing_mode()
+                    && tree.boxes[i].props.intrinsic_height.is_some())
                 || tree.boxes[i].props.intrinsic_limits().is_some()
                 || tree.boxes[i].props.calc_size().is_some()
         })
@@ -252,6 +254,13 @@ pub(crate) fn size_intrinsic_widths(
                     style.flex_shrink = 0.;
                 }
             }
+        }
+        if tree.boxes[index].props.is_vertical_writing_mode()
+            && let Some(kind) = tree.boxes[index].props.intrinsic_height
+            && let Some(target_h) =
+                measure_intrinsic_height_vertical(tree, laid, index, kind, measurer)
+        {
+            style.size.height = length(target_h);
         }
         if let Some(cs_box) = tree.boxes[index].props.calc_size().cloned() {
             apply_calc_size_box(tree, laid, index, &cs_box, &mut style, measurer);
@@ -761,6 +770,75 @@ fn measure_intrinsic_width(
         fit
     } else {
         (fit - around_h).max(0.)
+    })
+}
+
+/// Measures CSS Sizing 3 intrinsic inline-size keywords (`min-content` / `max-content` /
+/// `fit-content`) on the physical height axis of a vertical writing-mode box.
+fn measure_intrinsic_height_vertical(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    index: usize,
+    kind: IntrinsicSize,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    if kind == IntrinsicSize::Stretch {
+        return None;
+    }
+    let current = tree.style_of(index)?.clone();
+    let taffy_node = tree.boxes[index].taffy;
+    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
+    let cb_h = tree.boxes[index]
+        .parent()
+        .map_or(tree.viewport.1, |parent| {
+            let [bt, _, bb, _] = laid.border[parent];
+            let inner = laid.size[parent][1] - bt - bb;
+            if out_of_flow {
+                inner.max(0.)
+            } else {
+                let [pt, _, pb, _] = laid.padding[parent];
+                (inner - pt - pb).max(0.)
+            }
+        });
+    let [bt, _, bb, _] = laid.border[index];
+    let [pt, _, pb, _] = laid.padding[index];
+    let around_v = bt + bb + pt + pb;
+    let measure_at = |tree: &mut BoxTree, avail_h: taffy::AvailableSpace| -> f32 {
+        tree.layout_alone_size(
+            index,
+            taffy::Size {
+                width: taffy::AvailableSpace::MaxContent,
+                height: avail_h,
+            },
+            measurer,
+        );
+        tree.taffy.layout(taffy_node).map_or(around_v, |l| {
+            let measured_around = l.border.top + l.border.bottom + l.padding.top + l.padding.bottom;
+            (l.size.height - measured_around).max(0.) + around_v
+        })
+    };
+    let mut fit = match kind {
+        IntrinsicSize::Min => measure_at(tree, taffy::AvailableSpace::MinContent),
+        IntrinsicSize::Max => measure_at(tree, taffy::AvailableSpace::MaxContent),
+        IntrinsicSize::Fit => {
+            let min_h = measure_at(tree, taffy::AvailableSpace::MinContent);
+            let max_h = measure_at(tree, taffy::AvailableSpace::MaxContent);
+            max_h.min(cb_h).max(min_h)
+        }
+        IntrinsicSize::Stretch => return None,
+    };
+    let border_box = current.box_sizing == taffy::BoxSizing::BorderBox;
+    let extra = if border_box { 0. } else { around_v };
+    if let Some(max_lim) = resolve_opt_dim(&tree.taffy, current.max_size.height, cb_h) {
+        fit = fit.min(max_lim + extra);
+    }
+    if let Some(min_lim) = resolve_opt_dim(&tree.taffy, current.min_size.height, cb_h) {
+        fit = fit.max(min_lim + extra);
+    }
+    Some(if border_box {
+        fit
+    } else {
+        (fit - around_v).max(0.)
     })
 }
 

@@ -453,7 +453,7 @@ pub(crate) struct BoxProps {
     /// CSS Sizing Level 3 intrinsic width keyword (`min-content`, `max-content`, `fit-content`).
     pub intrinsic_width: Option<IntrinsicSize>,
     /// CSS Sizing Level 3 intrinsic height keyword (`min-content`, `max-content`, `fit-content`).
-    pub intrinsic_height: bool,
+    pub intrinsic_height: Option<IntrinsicSize>,
     /// The height of the one line a field shows when the field centres it in its box (an input,
     /// a drop-down, a push button), which layout does where it reads the padding.
     pub centre: Option<f32>,
@@ -610,7 +610,7 @@ impl BoxProps {
             draws_itself: false,
             padding_percent: [None; 2],
             intrinsic_width: None,
-            intrinsic_height: false,
+            intrinsic_height: None,
             centre: None,
             unsupported: 0,
             follow: Follow::Nothing,
@@ -1005,7 +1005,7 @@ struct Reader<'a> {
     padding_percent: [Option<VerticalPadding>; 2],
     calcs: Vec<CalcExpr>,
     intrinsic_width: Option<IntrinsicSize>,
-    intrinsic_height: bool,
+    intrinsic_height: Option<IntrinsicSize>,
     intrinsic_limits: Option<IntrinsicLimits>,
     calc_size: Option<CalcSizeBox>,
     writing_flags: u8,
@@ -1024,7 +1024,7 @@ impl<'a> Reader<'a> {
             padding_percent: [None; 2],
             calcs: Vec::new(),
             intrinsic_width: None,
-            intrinsic_height: false,
+            intrinsic_height: None,
             intrinsic_limits: None,
             calc_size: None,
             writing_flags: 0,

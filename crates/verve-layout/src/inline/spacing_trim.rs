@@ -74,8 +74,8 @@ pub(super) fn classify(ch: char) -> Option<PunctClass> {
         // Fullwidth colon / semicolon
         '\u{FF1A}' | '\u{FF1B}' | '\u{FE13}' | '\u{FE14}' => Some(PunctClass::Colon),
 
-        // Fullwidth middle dots
-        '\u{30FB}' | '\u{00B7}' | '\u{FF65}' => Some(PunctClass::MiddleDot),
+        // Fullwidth middle dots & ideographic space (CSS Text 4 §8.2)
+        '\u{30FB}' | '\u{00B7}' | '\u{FF65}' | '\u{3000}' => Some(PunctClass::MiddleDot),
 
         _ => None,
     }
@@ -370,11 +370,14 @@ pub(super) fn chunk_trim_adjustment(
             apply_trim(i, &mut trimmed, &mut always_delta);
             continue;
         }
-        if i == 0 && line_empty && !tok.barrier_before && cls == PunctClass::Open {
-            if trims_line_start(tok.mode, current.first, current.after_forced) {
-                apply_trim(i, &mut trimmed, &mut always_delta);
-                continue;
-            }
+        if i == 0
+            && line_empty
+            && !tok.barrier_before
+            && cls == PunctClass::Open
+            && trims_line_start(tok.mode, current.first, current.after_forced)
+        {
+            apply_trim(i, &mut trimmed, &mut always_delta);
+            continue;
         }
         if cls == PunctClass::Open && !tok.barrier_before {
             let prev = if i == 0 {
@@ -386,24 +389,30 @@ pub(super) fn chunk_trim_adjustment(
             };
             if matches!(
                 prev,
-                Some(PunctClass::Open | PunctClass::Colon | PunctClass::MiddleDot)
+                Some(
+                    PunctClass::Open
+                        | PunctClass::Close
+                        | PunctClass::Colon
+                        | PunctClass::MiddleDot
+                )
             ) {
                 apply_trim(i, &mut trimmed, &mut always_delta);
             }
-        } else if cls == PunctClass::Close {
-            if i + 1 < tokens.len() && !tokens[i + 1].barrier_before && tokens[i + 1].fullwidth {
-                if matches!(
-                    tokens[i + 1].class,
-                    Some(PunctClass::Close | PunctClass::MiddleDot | PunctClass::Open)
-                ) {
-                    apply_trim(i, &mut trimmed, &mut always_delta);
-                }
-            }
+        } else if cls == PunctClass::Close
+            && i + 1 < tokens.len()
+            && !tokens[i + 1].barrier_before
+            && tokens[i + 1].fullwidth
+            && matches!(
+                tokens[i + 1].class,
+                Some(PunctClass::Close | PunctClass::Colon | PunctClass::MiddleDot)
+            )
+        {
+            apply_trim(i, &mut trimmed, &mut always_delta);
         }
     }
 
     // Also handle the case where `current` ended with an untrimmed `Close` and this chunk starts
-    // with a fullwidth `Close | MiddleDot | Open` (no barrier between them): placing this chunk
+    // with a fullwidth `Close | Colon | MiddleDot` (no barrier between them): placing this chunk
     // collapses that trailing `Close` on the current line!
     if !line_empty
         && !prev_barrier
@@ -412,12 +421,11 @@ pub(super) fn chunk_trim_adjustment(
         && tokens[0].fullwidth
         && matches!(
             tokens[0].class,
-            Some(PunctClass::Close | PunctClass::MiddleDot | PunctClass::Open)
+            Some(PunctClass::Close | PunctClass::Colon | PunctClass::MiddleDot)
         )
+        && let Some(save) = trailing_close_delta(ifc, measurer, &current.placed)
     {
-        if let Some(save) = trailing_close_delta(ifc, measurer, &current.placed) {
-            always_delta += save;
-        }
+        always_delta += save;
     }
 
     // Rule C (line-end closing punctuation).
@@ -565,7 +573,12 @@ pub(super) fn compute_line_trims(
         {
             matches!(
                 tokens[i - 1].class,
-                Some(PunctClass::Open | PunctClass::Colon | PunctClass::MiddleDot)
+                Some(
+                    PunctClass::Open
+                        | PunctClass::Close
+                        | PunctClass::Colon
+                        | PunctClass::MiddleDot
+                )
             )
         } else if cls == PunctClass::Close {
             let pair_after = i + 1 < len
@@ -573,7 +586,7 @@ pub(super) fn compute_line_trims(
                 && tokens[i + 1].fullwidth
                 && matches!(
                     tokens[i + 1].class,
-                    Some(PunctClass::Close | PunctClass::MiddleDot | PunctClass::Open)
+                    Some(PunctClass::Close | PunctClass::Colon | PunctClass::MiddleDot)
                 );
             let line_end = i + 1 == len
                 && !trailing_barrier

@@ -333,7 +333,7 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
                 .get_or_insert_with(Default::default)
                 .stretch_height = true;
         } else {
-            reader.intrinsic_height = true;
+            reader.intrinsic_height = Some(kind);
         }
         auto()
     } else if reader
@@ -341,7 +341,7 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         .and_then(|t| parse_fit_content_dim(t, &reader.units))
         .is_some()
     {
-        reader.intrinsic_height = true;
+        reader.intrinsic_height = Some(IntrinsicSize::Fit);
         auto()
     } else {
         let dim = reader.dim("height");
@@ -1292,7 +1292,7 @@ fn apply_contain_intrinsic_size(
             && let Some(h) = cis_h_opt
         {
             style.size.height = length(h);
-            reader.intrinsic_height = false;
+            reader.intrinsic_height = None;
         }
         *follow = Follow::Nothing;
         return;
@@ -1332,6 +1332,6 @@ fn apply_contain_intrinsic_size(
         && let Some(h) = cis_h_opt
     {
         style.size.height = length(h);
-        reader.intrinsic_height = false;
+        reader.intrinsic_height = None;
     }
 }

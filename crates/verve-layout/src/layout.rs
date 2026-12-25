@@ -550,7 +550,7 @@ fn resolve_opt_dim(taffy: &LayoutTree<Ifc>, dim: taffy::Dimension, basis: f32) -
 fn resolve_intrinsic_height_alignment(tree: &mut BoxTree) {
     for index in 0..tree.boxes.len() {
         let node = &tree.boxes[index];
-        if !node.props.intrinsic_height || node.props.position.is_out_of_flow() {
+        if node.props.intrinsic_height.is_none() || node.props.position.is_out_of_flow() {
             continue;
         }
         let Some(parent) = node.parent() else {

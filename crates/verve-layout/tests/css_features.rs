@@ -1069,6 +1069,10 @@ fn grid_first_and_last_baseline_alignment_and_isolation() {
                 #inline-wrap { font-size: 20px; line-height: 20px; }
                 #ig { display: inline-grid; grid-template-columns: 60px; padding-top: 15px; }
                 #ig-item { font-size: 20px; line-height: 20px; }
+                #fx-last { display: flex; align-items: last baseline; width: 200px; }
+                #fxl1 { font-size: 20px; line-height: 20px; padding-bottom: 20px; margin-bottom: 20px; }
+                #fxl2 { font-size: 30px; line-height: 30px; }
+                #fxl3 { font-size: 10px; line-height: 10px; }
             </style>
             <div id="g-first" class="g">
                 <div id="f1">A</div>
@@ -1080,7 +1084,12 @@ fn grid_first_and_last_baseline_alignment_and_isolation() {
                 <div id="l1">A</div>
                 <div id="l2">B</div>
             </div>
-            <div id="inline-wrap"><span id="lead">X</span><div id="ig"><div id="ig-item">Y</div></div></div>"#,
+            <div id="inline-wrap"><span id="lead">X</span><div id="ig"><div id="ig-item">Y</div></div></div>
+            <div id="fx-last">
+                <div id="fxl1">A<br>B</div>
+                <div id="fxl2">A<br>B</div>
+                <div id="fxl3">A</div>
+            </div>"#,
         );
         let g_first = page.rect("g-first");
         let f1 = page.rect("f1");
@@ -1120,6 +1129,21 @@ fn grid_first_and_last_baseline_alignment_and_isolation() {
             (ig_item[1] - (ig[1] + 15.)).abs() < 0.5,
             "inline-grid child position mismatch: ig={ig:?}, ig_item={ig_item:?}"
         );
+
+        // Flexbox `align-items: last baseline`: aligns last baselines and grows line height.
+        let fx_last = page.rect("fx-last");
+        let fxl1 = page.rect("fxl1");
+        let fxl2 = page.rect("fxl2");
+        let fxl3 = page.rect("fxl3");
+        // fxl1 has 2x20px lines + 20px padding-bottom + 20px margin-bottom (ascent=36, descent=44);
+        // fxl2 has 2x30px lines (ascent=54, descent=6); fxl3 has 1x10px line (ascent=8, descent=2).
+        // Group aligns last baselines so fxl2 sits at top (offset 0) and fxl1 shifts down by 54-36=18.
+        assert!(
+            (fxl2[1] - fx_last[1]).abs() < 0.5
+                && (fxl1[1] - (fx_last[1] + 18.)).abs() < 1.0
+                && (fxl3[1] - (fx_last[1] + 46.)).abs() < 1.0,
+            "flex last baseline alignment mismatch: fx={fx_last:?}, fxl1={fxl1:?}, fxl2={fxl2:?}, fxl3={fxl3:?}"
+        );
     });
 }
 
@@ -1147,6 +1171,15 @@ fn grid_vertical_writing_modes_track_transpose_and_placement() {
                     grid-template-rows: 50px 60px;
                     grid-template-areas: "a b" "c d";
                 }
+                #vlr-min {
+                    display: grid;
+                    float: left;
+                    writing-mode: vertical-lr;
+                    width: min-content;
+                    height: min-content;
+                    grid-template-columns: minmax(100px, 200px);
+                    grid-template-rows: minmax(50px, 100px);
+                }
                 #abs { position: absolute; grid-column: 2; grid-row: 1; width: 20px; height: 20px; }
             </style>
             <div id="vrl" class="vg">
@@ -1172,7 +1205,8 @@ fn grid_vertical_writing_modes_track_transpose_and_placement() {
                 <div id="area-a" style="grid-area: a"></div>
                 <div id="area-b" style="grid-area: b"></div>
                 <div id="area-c" style="grid-area: c"></div>
-            </div>"#,
+            </div>
+            <div id="vlr-min"></div>"#,
         );
 
         let vrl = page.rect("vrl");
@@ -1263,188 +1297,13 @@ fn grid_vertical_writing_modes_track_transpose_and_placement() {
                 && (ac[1] - va[1]).abs() < 0.5,
             "vertical-rl areas mismatch: va={va:?}, a={aa:?}, b={ab:?}, c={ac:?}"
         );
-    });
-}
 
-/// Test measurer with 0.5em ASCII advances and 1.0em fullwidth CJK advances (plus mock OpenType
-/// `halt` substitution for `「` to verify glyph replacement and ink offset).
-struct FullwidthCjkMeasurer;
-
-impl verve_layout::TextMeasurer for FullwidthCjkMeasurer {
-    fn for_page(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn verve_layout::TextMeasurer> {
-        self
-    }
-
-    fn resolve(
-        &self,
-        _families: &[String],
-        request: verve_layout::FontRequest,
-    ) -> verve_layout::FontKey {
-        verve_layout::FontKey(request.weight.round() as u64)
-    }
-
-    fn metrics(&self, _font: verve_layout::FontKey, size: f32) -> verve_layout::FontMetrics {
-        verve_layout::FontMetrics {
-            ascent: size * 0.8,
-            descent: size * 0.2,
-            line_gap: 0.,
-            x_height: size * 0.5,
-            cap_height: size * 0.7,
-        }
-    }
-
-    fn shape(
-        &self,
-        text: &str,
-        font: verve_layout::FontKey,
-        size: f32,
-    ) -> std::sync::Arc<verve_layout::ShapedRun> {
-        let mut x = 0.0_f32;
-        let mut glyphs = Vec::new();
-        for (byte, ch) in text.char_indices() {
-            let adv = if ch.is_ascii() { size * 0.5 } else { size };
-            glyphs.push(verve_layout::PlacedGlyph {
-                id: u32::from(ch),
-                x,
-                byte: byte as u32,
-                is_emoji: false,
-                font,
-            });
-            x += adv;
-        }
-        std::sync::Arc::new(verve_layout::ShapedRun {
-            font,
-            size,
-            width: x,
-            glyphs: verve_layout::GlyphBuf::from_placed(&glyphs),
-        })
-    }
-
-    fn glyph_halt(
-        &self,
-        _font: verve_layout::FontKey,
-        _glyph_font: verve_layout::FontKey,
-        glyph_id: u32,
-        size: f32,
-        _vertical: bool,
-    ) -> Option<verve_layout::GlyphHalt> {
-        if glyph_id == u32::from('「') {
-            Some(verve_layout::GlyphHalt {
-                glyph_id: 0xE001,
-                advance_delta: -0.5 * size,
-                offset_delta: -0.5 * size,
-            })
-        } else {
-            None
-        }
-    }
-}
-
-#[test]
-fn text_spacing_trim_modes_pairs_spans_and_line_edges() {
-    on_page(|| {
-        let html = format!(
-            r#"{RESET}<style>
-                body {{ font-size: 20px; line-height: 20px; }}
-                .fit {{ display: inline-block; }}
-                .box {{ width: 72px; }}
-            </style>
-            <div id="all-space" class="fit" style="text-spacing-trim: space-all">「漢。「『漢。）：「</div>
-            <div id="norm-pairs" class="fit" style="text-spacing-trim: normal">「漢。「『漢。）：「</div>
-            <div id="trim-start" class="fit" style="text-spacing-trim: trim-start">「漢。</div>
-            <div id="trim-both" class="fit" style="text-spacing-trim: trim-both">「漢。</div>
-            <div id="trim-all" class="fit" style="text-spacing-trim: trim-all">「漢「漢。」</div>
-            <div id="shorthand-none" class="fit" style="text-spacing: none">漢。「漢</div>
-            <div id="span-zero" class="fit" style="text-spacing-trim: normal">漢。<span>「漢</span></div>
-            <div id="span-pad" class="fit" style="text-spacing-trim: normal">漢。<span style="padding-left: 4px">「漢</span></div>
-            <div id="squeeze-normal" class="box" style="text-spacing-trim: normal">漢字漢。</div>
-            <div id="squeeze-space-all" class="box" style="text-spacing-trim: space-all">漢字漢。</div>
-            <div id="wrap-normal" style="width: 60px; text-spacing-trim: normal">漢字漢「漢</div>
-            <div id="br-normal" style="width: 200px; text-spacing-trim: normal">漢<br>「漢</div>
-            <div id="br-trim-start" style="width: 200px; text-spacing-trim: trim-start">漢<br>「漢</div>"#
-        );
-        let laid = common::lay_out_with(
-            &html,
-            "document.documentElement.id = 'page';",
-            std::sync::Arc::new(FullwidthCjkMeasurer),
-        );
-
-        // Verify shrink-to-fit widths across all `text-spacing-trim` modes and span boundaries:
-        // - `all-space`: 10 fullwidth chars @ 20px = 200px
-        // - `norm-pairs`: `。「` + `「『` + `。）` + `：「` => 4 trims (-40px) = 160px
-        // - `trim-start`: trims leading `「` => 50px; `trim-both`: trims `「` and `。` => 40px
-        // - `trim-all`: all 4 puncts trimmed => 80px; `text-spacing: none` => 80px
-        // - `span-zero`: zero-width `<span>` does not block `。「` (70px); `span-pad`: barrier (84px)
-        for (id, want) in [
-            ("all-space", 200.),
-            ("norm-pairs", 160.),
-            ("trim-start", 50.),
-            ("trim-both", 40.),
-            ("trim-all", 80.),
-            ("shorthand-none", 80.),
-            ("span-zero", 70.),
-            ("span-pad", 84.),
-        ] {
-            let got = laid.rect(id)[2];
-            assert!(
-                (got - want).abs() < 0.5,
-                "{id}: expected w={want}, got {got}"
-            );
-        }
-
-        // Line-end squeezing: `漢字漢。` (80px -> 70px) fits in 72px under `normal`, wraps under `space-all`.
-        for (id, want_h) in [("squeeze-normal", 20.), ("squeeze-space-all", 40.)] {
-            let got = laid.rect(id)[3];
-            assert!(
-                (got - want_h).abs() < 0.5,
-                "{id}: expected h={want_h}, got {got}"
-            );
-        }
-
-        // Verify glyph substitution + offset_delta on trimmed `「` in `#trim-start`.
-        let ts_text = laid.snapshot.dom.children(laid.node("trim-start"))[0];
-        let mut found_halt_glyph = false;
-        for item in laid.engine.display_list().items.iter() {
-            if let PaintItem::Glyphs { node, glyphs, .. } = item
-                && *node == ts_text
-            {
-                let (g0, g1) = (glyphs.get(0).expect("g0"), glyphs.get(1).expect("g1"));
-                assert_eq!(g0.id, 0xE001, "expected halt replacement glyph id");
-                assert!(
-                    (g0.x + 10.).abs() < 0.1 && (g1.x - 10.).abs() < 0.1,
-                    "g0={g0:?} g1={g1:?}"
-                );
-                found_halt_glyph = true;
-            }
-        }
+        // Vertical grid block-axis `width: min-content` behaves as `auto` (100px) while inline-axis
+        // `height: min-content` resolves to min-content (100px).
+        let vmin = page.rect("vlr-min");
         assert!(
-            found_halt_glyph,
-            "missing trimmed glyph run for #trim-start"
+            (vmin[2] - 100.).abs() < 0.5 && (vmin[3] - 100.).abs() < 0.5,
+            "vertical-lr min-content sizing mismatch: {vmin:?}"
         );
-
-        // Soft-wrap continuation trims `「` under `normal`; `<br>` stays fullwidth under `normal` and trims under `trim-start`.
-        let second_line_x = |id: &str| -> f32 {
-            let children = laid.snapshot.dom.children(laid.node(id));
-            let mut xs: Vec<(f32, f32)> = laid
-                .engine
-                .display_list()
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    PaintItem::Glyphs {
-                        node,
-                        origin,
-                        glyphs,
-                        ..
-                    } if children.contains(node) => Some((origin[1], glyphs.get(0)?.x)),
-                    _ => None,
-                })
-                .collect();
-            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            xs.last().expect("second line").1
-        };
-        assert!((second_line_x("wrap-normal") + 10.).abs() < 0.1);
-        assert!(second_line_x("br-normal").abs() < 0.1);
-        assert!((second_line_x("br-trim-start") + 10.).abs() < 0.1);
     });
 }

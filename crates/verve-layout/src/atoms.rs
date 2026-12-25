@@ -320,10 +320,24 @@ impl BoxTree {
         width: AvailableSpace,
         measurer: &dyn TextMeasurer,
     ) {
-        let space = Size {
-            width,
-            height: AvailableSpace::MaxContent,
-        };
+        self.layout_alone_size(
+            index,
+            Size {
+                width,
+                height: AvailableSpace::MaxContent,
+            },
+            measurer,
+        );
+    }
+
+    /// Lays out the box `index` as a tree of its own with explicit horizontal and vertical
+    /// `AvailableSpace` constraints.
+    pub(crate) fn layout_alone_size(
+        &mut self,
+        index: usize,
+        space: Size<AvailableSpace>,
+        measurer: &dyn TextMeasurer,
+    ) {
         let node = self.boxes[index].taffy;
         if self.floats && self.subtree_has_float(index) {
             self.dirty_below(index);

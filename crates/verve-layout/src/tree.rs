@@ -322,8 +322,11 @@ impl TreeFeatures {
         {
             self.insert(Self::INTRINSIC_WIDTH);
         }
-        if props.intrinsic_height {
+        if props.intrinsic_height.is_some() {
             self.insert(Self::INTRINSIC_HEIGHT);
+            if props.is_vertical_writing_mode() {
+                self.insert(Self::INTRINSIC_WIDTH);
+            }
         }
         if props.has_cis_auto() {
             self.insert(Self::CIS_AUTO);
