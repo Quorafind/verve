@@ -118,6 +118,45 @@ fn functions_take_what_their_arguments_are() {
 }
 
 #[test]
+fn filter_urls_and_blur_radii_are_validated() {
+    for property in ["filter", "backdrop-filter"] {
+        for value in [
+            "blur(0px)",
+            "blur(calc(1px - 2px))",
+            "drop-shadow(-1px -2px 3px red)",
+            "drop-shadow(red -1px 2px calc(1px - 2px))",
+            "hue-rotate(-10deg)",
+            "url(#a)",
+            "url( #a )",
+            "url(\"#a #b\")",
+            "url(#a\\ #b)",
+        ] {
+            assert!(takes(property, value), "{property}: {value}");
+        }
+        for value in [
+            "blur(-1px)",
+            "drop-shadow(red 10px 10px -1px)",
+            "drop-shadow(-1px -2px -3px red)",
+            "url(#a #b)",
+        ] {
+            assert!(refuses(property, value), "{property}: {value}");
+        }
+    }
+}
+
+#[test]
+fn url_tokens_distinguish_css_whitespace_and_escaped_characters() {
+    for property in ["filter", "background-image"] {
+        for value in ["url(a\u{a0}b)", r"url(#a\20 b)", r"url(a\000020b)"] {
+            assert!(takes(property, value), "{property}: {value}");
+        }
+        for value in ["url(a b)", "url(a\\\nb)", r#"url("a" "b")"#] {
+            assert!(refuses(property, value), "{property}: {value}");
+        }
+    }
+}
+
+#[test]
 fn what_cannot_be_judged_yet_passes() {
     assert_eq!(checked("width", "var(--w)"), None);
     assert_eq!(checked("width", ""), None);
@@ -178,6 +217,10 @@ fn values_grid_tests_set_are_taken() {
     assert!(takes("grid-column", "10"));
     assert!(takes("grid-row", "15"));
     assert!(takes("grid-column", "1 / 3"));
+    for property in ["grid-row", "grid-column", "grid-row-start", "grid-area"] {
+        assert!(refuses(property, "0"), "{property}");
+        assert!(refuses(property, "2 / 0"), "{property}");
+    }
     assert!(takes("grid-template-rows", "repeat(auto-fill, auto)"));
 }
 

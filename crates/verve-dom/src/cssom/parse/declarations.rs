@@ -7,19 +7,6 @@ use super::preludes::{quoted_at, split_commas};
 use super::{Raw, Reader};
 use crate::cssom::{Body, Decl};
 
-/// A value's text and whether it ends in `!important`.
-pub(super) fn split_important(text: &str) -> (&str, bool) {
-    let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(stem) = lower.strip_suffix("important") {
-        let stem = stem.trim_end();
-        if let Some(stem) = stem.strip_suffix('!') {
-            return (trimmed[..stem.len()].trim(), true);
-        }
-    }
-    (trimmed, false)
-}
-
 /// A property declaration's value as a style rule keeps it, or `None` when the property
 /// does not take it.
 pub(crate) fn valid_declaration(name: &str, value: &str) -> Option<String> {

@@ -19,7 +19,7 @@ pub(super) fn maybe_logical(name: &str) -> bool {
         || name.starts_with("border-end-")
 }
 
-/// CSS `writing-mode` simplified to the three physical axis orientations relevant to logical
+/// CSS `writing-mode` simplified to the physical axis orientations relevant to logical
 /// property mapping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum WritingMode {
@@ -27,13 +27,15 @@ pub(super) enum WritingMode {
     HorizontalTb,
     VerticalRl,
     VerticalLr,
+    SidewaysLr,
 }
 
 impl WritingMode {
     pub(super) fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "vertical-rl" | "sideways-rl" => Self::VerticalRl,
-            "vertical-lr" | "sideways-lr" => Self::VerticalLr,
+            "vertical-lr" => Self::VerticalLr,
+            "sideways-lr" => Self::SidewaysLr,
             _ => Self::HorizontalTb,
         }
     }
@@ -47,6 +49,7 @@ impl WritingMode {
             Self::HorizontalTb => 'h',
             Self::VerticalRl => 'r',
             Self::VerticalLr => 'l',
+            Self::SidewaysLr => 's',
         }
     }
 
@@ -54,6 +57,7 @@ impl WritingMode {
         match ch {
             'r' => Self::VerticalRl,
             'l' => Self::VerticalLr,
+            's' => Self::SidewaysLr,
             _ => Self::HorizontalTb,
         }
     }
@@ -77,6 +81,12 @@ fn side(inline: bool, start: bool, rtl: bool, wm: WritingMode) -> &'static str {
         WritingMode::VerticalLr => match (inline, start, rtl) {
             (true, true, false) | (true, false, true) => "top",
             (true, _, _) => "bottom",
+            (false, true, _) => "left",
+            (false, false, _) => "right",
+        },
+        WritingMode::SidewaysLr => match (inline, start, rtl) {
+            (true, true, false) | (true, false, true) => "bottom",
+            (true, _, _) => "top",
             (false, true, _) => "left",
             (false, false, _) => "right",
         },
@@ -454,5 +464,30 @@ mod tests {
             physical("margin-inline-start", "5px", false, vrl).unwrap(),
             [("margin-top".into(), "5px".into())]
         );
+    }
+
+    #[test]
+    fn sideways_lr_reverses_inline_edges_without_reversing_block_edges() {
+        let mode = WritingMode::parse("sideways-lr");
+        assert_eq!(mode, WritingMode::SidewaysLr);
+        assert_eq!(WritingMode::from_code(mode.code()), mode);
+        for (rtl, start, end) in [(false, "bottom", "top"), (true, "top", "bottom")] {
+            assert_eq!(side(true, true, rtl, mode), start);
+            assert_eq!(side(true, false, rtl, mode), end);
+            assert_eq!(side(false, true, rtl, mode), "left");
+            assert_eq!(side(false, false, rtl, mode), "right");
+        }
+        assert_eq!(
+            physical("margin-inline", "3px 7px", false, mode).unwrap(),
+            [
+                ("margin-bottom".into(), "3px".into()),
+                ("margin-top".into(), "7px".into())
+            ]
+        );
+        assert_eq!(
+            physical("border-start-start-radius", "2px", false, mode).unwrap(),
+            [("border-bottom-left-radius".into(), "2px".into())]
+        );
+        assert_eq!(WritingMode::parse("vertical-lr"), WritingMode::VerticalLr);
     }
 }

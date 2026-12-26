@@ -127,6 +127,9 @@ impl<'a> Collector<'a> {
             env.snapshot
                 .pseudo
                 .get(&(owner, pseudo_kind))
+                .filter(|_| {
+                    !crate::props::effective_display(env.snapshot, owner, false).is_flex_or_grid()
+                })
                 .map(|pseudo| {
                     let mut merged = env.snapshot.node_style(owner).cloned().unwrap_or_default();
                     for (k, v) in pseudo.style.iter() {
@@ -428,7 +431,13 @@ impl<'a> Collector<'a> {
         generated: bool,
     ) {
         let measurer = self.env.measurer;
-        let run = measurer.shape(&processed.text, style.font, style.size);
+        let mut run = measurer.shape(&processed.text, style.font, style.size);
+        if self.mode.has_central_baseline()
+            && !style.orientation.sideways(&processed.text)
+            && let Some(glyphs) = measurer.vertical_forms(&run.glyphs)
+        {
+            Arc::make_mut(&mut run).glyphs = glyphs;
+        }
         let paint = self.paint_for(style);
         let idx = self.texts.len() as u32;
         self.texts.push(TextItem::new(

@@ -126,7 +126,7 @@ pub(crate) type BoxQueryHook = Rc<dyn Fn(BoxQuery) -> BoxAnswer>;
 /// What `client*` and the `offset*` properties read for one element, in layout coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Geometry {
-    /// Its padding box (less the scrollbars, none in Verve: they overlay) relative to its border
+    /// Its padding box (less reserved scrollbar gutters) relative to its border
     /// box's top left: `x` and `y` are `clientLeft` and `clientTop`. Unrounded. `None` for an
     /// element with no layout box or an inline one: `client*` and `scroll*` read 0.
     pub client: Option<Rect>,

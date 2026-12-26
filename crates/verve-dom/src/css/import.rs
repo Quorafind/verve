@@ -17,6 +17,8 @@ pub(crate) struct ImportScope {
     pub(super) path: String,
     /// The layers named before the rule was, which come before the ones the sheet names.
     pub(super) before: Vec<String>,
+    /// The scope() modifiers on the path from the owning sheet to this import.
+    pub(super) scopes: Vec<String>,
 }
 
 impl ImportScope {
@@ -74,6 +76,7 @@ pub(crate) fn imports(
                     media: inside.media.clone(),
                     path: inside.path.clone(),
                     before: before.clone(),
+                    scopes: inside.scopes.clone(),
                 };
                 if !import.media.is_empty() {
                     scope
@@ -88,6 +91,9 @@ pub(crate) fn imports(
                         layer.clone()
                     };
                     scope.path = format!("{}{layer}.", inside.path);
+                }
+                if let Some(import_scope) = import.scope {
+                    scope.scopes.push(import_scope);
                 }
                 found.push(Import {
                     href: import.href,
@@ -163,5 +169,32 @@ mod tests {
         let found = read("@import url(data:text/css;charset=utf-8,p%7B%7D) layer(a)");
         assert_eq!(found[0].href, "data:text/css;charset=utf-8,p%7B%7D");
         assert_eq!(found[0].scope.path, "a.");
+    }
+
+    #[test]
+    fn scope_modifiers_are_preserved_and_nested() {
+        let outer = read("@import 'a.css' scope((.outer) to (.limit));").remove(0);
+        assert_eq!(outer.scope.scopes, ["(.outer) to (.limit)"]);
+        let inner = imports("@import 'b.css' scope();", &outer.scope, |_| String::new());
+        assert_eq!(inner[0].scope.scopes, ["(.outer) to (.limit)", ""]);
+        assert!(read("@import 'bad.css' scope(not-a-scope);").is_empty());
+        assert!(read("@import 'bad.css' scope((.root,));").is_empty());
+    }
+
+    #[test]
+    fn import_modifiers_can_appear_in_any_order_once_each() {
+        for tail in [
+            "layer(theme) scope((.root)) supports(display: grid) screen",
+            "supports(display: grid) scope((.root)) layer(theme) screen",
+            "scope((.root)) supports(display: grid) layer(theme) screen",
+        ] {
+            let parsed = ImportPrelude::parse(&format!("'a.css' {tail}"))
+                .expect("valid import modifiers parse");
+            assert_eq!(parsed.layer.as_deref(), Some("theme"));
+            assert_eq!(parsed.scope.as_deref(), Some("(.root)"));
+            assert_eq!(parsed.supports.as_deref(), Some("display: grid"));
+            assert_eq!(parsed.media, ["screen"]);
+        }
+        assert!(ImportPrelude::parse("'a.css' scope((.root)) scope((.other))").is_none());
     }
 }

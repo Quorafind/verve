@@ -62,32 +62,37 @@ fn starts_number(chars: &[char], at: usize) -> bool {
     }
 }
 
+/// 标识符和无引号 URL 共用转义规则；十六进制转义后的一个空白属于转义。
+fn escaped_char(chars: &[char], at: &mut usize) -> char {
+    *at += 1;
+    let start = *at;
+    let mut code = 0;
+    while *at - start < 6
+        && let Some(digit) = chars.get(*at).and_then(|ch| ch.to_digit(16))
+    {
+        code = code * 16 + digit;
+        *at += 1;
+    }
+    if *at == start {
+        *at += 1;
+        return chars[start];
+    }
+    if chars.get(*at).is_some_and(char::is_ascii_whitespace) {
+        *at += 1;
+        if chars[*at - 1] == '\r' && chars.get(*at) == Some(&'\n') {
+            *at += 1;
+        }
+    }
+    char::from_u32(code)
+        .filter(|ch| *ch != '\0')
+        .unwrap_or('\u{fffd}')
+}
+
 fn name(chars: &[char], at: &mut usize) -> String {
     let mut out = String::new();
     while let Some(&c) = chars.get(*at) {
         if c == '\\' && chars.get(*at + 1).is_some() {
-            // An escape: up to six hex digits and one white space after them (`\31 st` is
-            // `1st`), or the character itself.
-            let digits: String = chars[*at + 1..]
-                .iter()
-                .take(6)
-                .take_while(|d| d.is_ascii_hexdigit())
-                .collect();
-            if digits.is_empty() {
-                out.push(chars[*at + 1]);
-                *at += 2;
-            } else {
-                *at += 1 + digits.len();
-                if chars.get(*at).is_some_and(|w| w.is_whitespace()) {
-                    *at += 1;
-                }
-                let code = u32::from_str_radix(&digits, 16).unwrap_or(0xfffd);
-                out.push(
-                    char::from_u32(code)
-                        .filter(|c| *c != '\0')
-                        .unwrap_or('\u{fffd}'),
-                );
-            }
+            out.push(escaped_char(chars, at));
         } else if is_name(c) {
             out.push(c);
             *at += 1;
@@ -174,12 +179,18 @@ fn token_list(chars: &[char], at: &mut usize, close: Option<char>) -> Option<Vec
                 let lower = word.to_ascii_lowercase();
                 let quoted = chars[*at..]
                     .iter()
-                    .find(|d| !d.is_whitespace())
+                    .find(|d| !d.is_ascii_whitespace())
                     .is_some_and(|d| *d == '"' || *d == '\'');
                 if lower == "url" && quoted {
                     // `url("…" cross-origin(anonymous))`: a string, and request modifiers.
                     let inner = token_list(chars, at, Some(')'))?;
-                    if !matches!(inner.first(), Some(Token::String(_))) {
+                    let [Token::String(_), modifiers @ ..] = inner.as_slice() else {
+                        return None;
+                    };
+                    if !modifiers
+                        .iter()
+                        .all(|token| matches!(token, Token::Ident(_) | Token::Function(..)))
+                    {
                         return None;
                     }
                     out.push(Token::Url);
@@ -187,9 +198,28 @@ fn token_list(chars: &[char], at: &mut usize, close: Option<char>) -> Option<Vec
                 }
                 if lower == "url" {
                     // `url(` without quotes: its argument is not tokenized.
+                    while chars.get(*at).is_some_and(char::is_ascii_whitespace) {
+                        *at += 1;
+                    }
                     while *at < chars.len() && chars[*at] != ')' {
                         if chars[*at] == '\\' {
-                            *at += 1;
+                            if matches!(chars.get(*at + 1), None | Some('\n' | '\r' | '\u{c}')) {
+                                return None;
+                            }
+                            escaped_char(chars, at);
+                            continue;
+                        } else if chars[*at].is_ascii_whitespace() {
+                            while chars.get(*at).is_some_and(char::is_ascii_whitespace) {
+                                *at += 1;
+                            }
+                            if chars.get(*at) != Some(&')') {
+                                return None;
+                            }
+                            break;
+                        } else if matches!(chars[*at], '"' | '\'' | '(')
+                            || chars[*at].is_ascii_control()
+                        {
+                            return None;
                         }
                         *at += 1;
                     }

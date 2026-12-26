@@ -32,6 +32,57 @@ fn rounded(rect: verve_dom::Rect) -> [i32; 4] {
 // The sizes below are what Electron 39.8.10 (Chromium 142) laid out for the same markup with a
 // 4x2 picture: `getBoundingClientRect()` of each `<img>`.
 #[test]
+fn flex_images_follow_the_used_main_size_and_respect_explicit_cross_sizes() {
+    on_page(|| {
+        let laid = page(&format!(
+            r#"<style>
+                 div {{ display:flex; width:80px; height:60px; align-items:start }}
+                 img {{ flex:0 0 30px; min-width:0; min-height:0 }}
+               </style>
+               <div><img id="row" src="{P4X2}"><img id="fixed" height="10" src="{P4X2}"></div>
+               <div style="flex-direction:column"><img id="column" src="{P4X2}"></div>
+               <div><img id="grow" style="flex-grow:1" src="{P4X2}"></div>
+               <div><img id="stretch" style="align-self:stretch" src="{P4X2}"></div>"#
+        ));
+        for (id, size) in [
+            ("row", [30., 15.]),
+            ("fixed", [30., 10.]),
+            ("column", [60., 30.]),
+            ("grow", [80., 40.]),
+            ("stretch", [30., 60.]),
+        ] {
+            assert_eq!(laid.rect(id)[2..], size, "{id}");
+        }
+    });
+}
+
+#[test]
+fn flex_basis_ignores_main_limits_but_transfers_cross_limits() {
+    on_page(|| {
+        let laid = page(
+            r#"<style>
+                 section { display:flex; width:300px; height:300px; align-items:start }
+                 section > * { min-width:0; min-height:0 }
+                 article { width:300px; height:300px }
+               </style>
+               <section><canvas id="row" width="300" height="10" style="max-width:100px"></canvas>
+                 <div id="rest"><article></article></div></section>
+               <section style="flex-direction:column">
+                 <canvas id="column" width="10" height="300" style="max-height:100px"></canvas>
+                 <div id="below"><article></article></div></section>
+               <section><canvas id="cross" width="300" height="150" style="max-height:50px"></canvas>
+                 <div id="other"><article></article></div></section>"#,
+        );
+        assert_eq!(laid.rect("row")[2], 100.);
+        assert_eq!(laid.rect("rest")[2], 200.);
+        assert_eq!(laid.rect("column")[3], 100.);
+        assert_eq!(laid.rect("below")[3], 200.);
+        assert_eq!(laid.rect("cross")[2], 75.);
+        assert_eq!(laid.rect("other")[2], 225.);
+    });
+}
+
+#[test]
 fn an_img_is_as_big_as_its_picture_and_keeps_its_ratio() {
     on_page(|| {
         let page = page(&format!(
@@ -248,6 +299,22 @@ fn an_inline_svg_is_a_vector_picture_and_two_copies_are_one_drawing() {
         );
         assert!(text.contains("color:rgb(0, 128, 0)"), "{text}");
         assert_eq!(list.vectors[0].key, keys[0].0);
+    });
+}
+
+#[test]
+fn inline_svg_prefers_cascaded_paint_over_raw_presentation_attributes() {
+    on_page(|| {
+        let page = page(
+            r#"<svg width="20" height="20" fill="red">
+                <rect width="20" height="20" fill="blue" style="fill: red"/>
+               </svg>"#,
+        );
+        let list = page.list();
+        let source = &list.vectors[0].source;
+        let text = std::str::from_utf8(source).expect("SVG");
+        let rect = text.split_once("<rect").expect("rect").1;
+        assert!(rect.contains("style=\"fill:rgb(255, 0, 0);\""), "{text}");
     });
 }
 

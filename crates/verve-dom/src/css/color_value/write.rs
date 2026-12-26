@@ -42,6 +42,19 @@ fn alpha_suffix(alpha: Option<f64>) -> String {
     }
 }
 
+fn legacy_alpha_text(alpha: f64) -> String {
+    let byte = (alpha * 255.).round();
+    if (alpha - byte / 255.).abs() < 1e-12 {
+        for scale in [100., 1000.] {
+            let rounded = (alpha * scale).round() / scale;
+            if (rounded * 255.).round() == byte {
+                return number_text(rounded);
+            }
+        }
+    }
+    number_text(alpha)
+}
+
 /// `rgb(r, g, b)` or `rgba(r, g, b, a)`, channels rounded to bytes.
 pub(super) fn legacy_rgb([r, g, b]: [f64; 3], alpha: f64) -> String {
     let byte = |v: f64| {
@@ -60,7 +73,7 @@ pub(super) fn legacy_rgb([r, g, b]: [f64; 3], alpha: f64) -> String {
             byte(r),
             byte(g),
             byte(b),
-            number_text(alpha)
+            legacy_alpha_text(alpha)
         )
     }
 }

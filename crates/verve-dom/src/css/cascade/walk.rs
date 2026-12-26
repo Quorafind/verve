@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use super::{Rank, Style};
 use crate::css::ROOT_FONT_SIZE;
-use crate::css::apply::{apply, resolve_variables, says_revert, with_keywords};
+use crate::css::apply::{apply, computed_axes, resolve_variables, says_revert, with_keywords};
 use crate::css::calc::has_sibling_fn;
 use crate::css::hints;
+use crate::css::logical::WritingMode;
 use crate::css::media::Environment;
 use crate::css::post::{
     Memo, Setting, compute_font_size, compute_font_weight, compute_line_height, compute_math,
-    compute_text_align, normalize_colors, root_viewport_state,
+    compute_text_align, font_size_of, is_dark_scheme, normalize_colors, resolved_line_height,
+    root_viewport_state,
 };
 use crate::css::profile::{self, Phase};
 use crate::css::pseudo::PseudoElement;
@@ -72,6 +74,8 @@ pub(super) struct Walk<'a> {
     pub(super) saw_container: bool,
     /// The viewports of the documents in iframes, by the iframe.
     pub(super) frames: FxHashMap<NodeId, [f32; 2]>,
+    active_frame: Option<NodeId>,
+    document_roots: FxHashMap<Option<NodeId>, Arc<Style>>,
     /// What the element being worked out is styled in: the window's environment, with the
     /// viewport of the document the element is in.
     env: Environment,
@@ -153,6 +157,7 @@ struct Cascading {
     root: bool,
     /// Some declaration of it says `revert-layer`.
     revert: bool,
+    resolved_axes: Option<(bool, WritingMode)>,
 }
 
 impl<'a> Walk<'a> {
@@ -187,6 +192,8 @@ impl<'a> Walk<'a> {
             root_style: None,
             saw_container: false,
             frames: FxHashMap::default(),
+            active_frame: None,
+            document_roots: FxHashMap::default(),
             env: styler.environment().clone(),
             matched: Matched::default(),
             part_pool: Vec::new(),
@@ -198,11 +205,13 @@ impl<'a> Walk<'a> {
 
     /// Seeds root viewport orientation and scrollbar-gutter from an already-cascaded root style.
     pub(super) fn sync_root_viewport(&mut self) {
-        if let Some(root) = self.root_style.as_deref() {
-            let (vertical, gutter) = root_viewport_state(root);
-            self.root_vertical = vertical;
-            self.viewport_gutter = gutter;
-        }
+        let root = self.root_style.as_deref();
+        self.root_font_size = font_size_of(root);
+        self.root_line_height = root.map_or(ROOT_FONT_SIZE * 1.2, |style| {
+            resolved_line_height(style, self.root_font_size)
+        });
+        (self.root_vertical, self.viewport_gutter) =
+            root.map(root_viewport_state).unwrap_or_default();
     }
 
     fn fill_shared_key(
@@ -221,6 +230,7 @@ impl<'a> Walk<'a> {
                 .any(|(_, d)| has_attr_call(&d.value) || has_sibling_fn(&d.value))
             || inline
                 .iter()
+                .chain(hints)
                 .any(|d| has_attr_call(&d.value) || has_sibling_fn(&d.value))
         {
             return false;
@@ -266,15 +276,24 @@ impl<'a> Walk<'a> {
 
     /// Makes `env` that of the document `id` is in.
     fn enter_document_of(&mut self, id: NodeId) {
-        let window = self.styler.environment();
-        let mut viewport = [window.width, window.height];
-        if !self.frames.is_empty()
-            && let Some(host) = self.dom.iframe_host(self.dom.node_document(id))
-            && let Some(size) = self.frames.get(&host)
-        {
-            viewport = *size;
+        if self.frames.is_empty() {
+            return;
         }
-        [self.env.width, self.env.height] = viewport;
+        let frame = self.dom.iframe_host(self.dom.node_document(id));
+        if self.active_frame == frame {
+            return;
+        }
+        // 跨文档遍历时同步切换根字体、书写方向和滚动条占位。
+        if let Some(root) = self.root_style.take() {
+            self.document_roots.insert(self.active_frame, root);
+        }
+        self.active_frame = frame;
+        self.root_style = self.document_roots.remove(&frame);
+        self.sync_root_viewport();
+        let window = self.styler.environment();
+        [self.env.width, self.env.height] = frame
+            .and_then(|host| self.frames.get(&host).copied())
+            .unwrap_or([window.width, window.height]);
     }
 
     /// The style of one node from what it `inherited`, with those of its `wanted` parts.
@@ -387,7 +406,7 @@ impl<'a> Walk<'a> {
         };
         profile::element();
         self.enter_document_of(id);
-        let root = id == self.dom.html || self.dom.is_iframe_document_root(id);
+        let root = self.dom.is_window_document_root(id);
         let pending_sibling = if matches!(wanted, Parts::Matching) && !include_starting {
             match self.probe_sibling(id, node, inherited, root) {
                 SiblingProbe::Hit(hit) => {
@@ -413,19 +432,23 @@ impl<'a> Walk<'a> {
         );
         let has_revert = (self.styler.revert
             && matched.element.iter().any(|(_, d)| says_revert(d)))
-            || inline.iter().any(says_revert);
+            || inline.iter().chain(&hints).any(says_revert);
         let cascading = Cascading {
             root,
             revert: has_revert,
+            ..Cascading::default()
         };
         let container = query_container_sizes(self.dom, id, &self.containers);
         let has_attr = matched.element.iter().any(|(_, d)| has_attr_call(&d.value))
-            || inline.iter().any(|d| has_attr_call(&d.value));
+            || inline.iter().chain(&hints).any(|d| has_attr_call(&d.value));
         let has_sib = matched
             .element
             .iter()
             .any(|(_, d)| has_sibling_fn(&d.value))
-            || inline.iter().any(|d| has_sibling_fn(&d.value));
+            || inline
+                .iter()
+                .chain(&hints)
+                .any(|d| has_sibling_fn(&d.value));
         let sibling_pos = if has_sib {
             self.used_sibling_fn = true;
             self.dom.sibling_position(id)
@@ -711,10 +734,16 @@ impl<'a> Walk<'a> {
             self.note_window_conditions(matched);
         }
         let has_attr = node.is_some() && matched.iter().any(|(_, d)| has_attr_call(&d.value));
-        {
+        let mapped_axes = {
             let _time = profile::time(Phase::Declarations);
-            apply(&mut style, matched, inherited, cascading.revert);
-        }
+            apply(
+                &mut style,
+                matched,
+                inherited,
+                cascading.revert,
+                cascading.resolved_axes,
+            )
+        };
         let attr_taint = node
             .filter(|_| has_attr)
             .and_then(|el| crate::css::attr_fn::resolve_attrs(&mut style, inherited, el));
@@ -734,6 +763,7 @@ impl<'a> Walk<'a> {
             let revert = cascading.revert || said.iter().any(|(_, d)| says_revert(d));
             let cascading = Cascading {
                 revert,
+                resolved_axes: None,
                 ..cascading
             };
             return self.compute(node, &said, inherited, cascading, container, sibling_pos);
@@ -746,9 +776,32 @@ impl<'a> Walk<'a> {
                 &taint,
             );
         }
+        if let Some(mapped) = mapped_axes
+            && cascading.resolved_axes.is_none()
+        {
+            let axes = computed_axes(&style);
+            if mapped != axes {
+                let cascading = Cascading {
+                    resolved_axes: Some(axes),
+                    ..cascading
+                };
+                return self.compute(node, matched, inherited, cascading, container, sibling_pos);
+            }
+        }
         self.validate_registered_properties(&mut style, inherited);
+        if let Some(areas) = style.get_mut("grid-template-areas")
+            && let Some(normalized) = crate::css::serialize::grid_template_areas(areas)
+        {
+            *areas = normalized;
+        }
         {
             let _time = profile::time(Phase::Colors);
+            if cascading.root
+                && !style.contains_key("color")
+                && is_dark_scheme(&style, self.env.dark)
+            {
+                style.insert("color".into(), "CanvasText".into());
+            }
             normalize_colors(
                 &mut style,
                 inherited,
@@ -1002,6 +1055,10 @@ pub(super) fn seed_ancestor_containers(walk: &mut Walk<'_>, root: NodeId, styles
         if let Some(style) = styles.get(id) {
             let parent_style = dom.flat_parent(id).and_then(|p| styles.get(p));
             walk.enter_document_of(id);
+            if dom.is_window_document_root(id) {
+                walk.root_style = Some(Arc::clone(style));
+                walk.sync_root_viewport();
+            }
             walk.record_container_state(id, style, parent_style);
         }
     }

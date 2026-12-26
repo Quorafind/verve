@@ -499,6 +499,9 @@ fn serialize_font_shorthand(val: &mut dyn FnMut(&str) -> String) -> Option<Strin
     let style = match style_v.to_ascii_lowercase().as_str() {
         "normal" => None,
         "italic" | "oblique" => Some(style_v.to_ascii_lowercase()),
+        _ if style_v.to_ascii_lowercase().starts_with("oblique ") => {
+            Some(style_v.to_ascii_lowercase())
+        }
         _ => return None,
     };
     let weight_v = val("font-weight");

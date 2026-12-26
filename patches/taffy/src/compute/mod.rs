@@ -36,7 +36,7 @@ pub(crate) mod flexbox;
 #[cfg(feature = "grid")]
 pub(crate) mod grid;
 
-pub use leaf::{compute_leaf_layout, compute_leaf_layout_with_baselines, LeafOutput};
+pub use leaf::{compute_leaf_layout, compute_leaf_layout_with_baselines, compute_leaf_layout_with_inline_basis, LeafOutput};
 
 #[cfg(feature = "block_layout")]
 pub use self::common::alignment::block_content_offset;
@@ -54,7 +54,7 @@ pub use self::grid::compute_grid_layout;
 pub use self::float::{BfcSlot, ContentSlot, FloatBand, FloatContext, FloatIntrinsicWidthCalculator, PlacedFloatedBox};
 
 use crate::geometry::{Line, Point, Size};
-use crate::style::{AvailableSpace, CoreStyle, Overflow};
+use crate::style::{AvailableSpace, CoreStyle};
 use crate::tree::{
     Layout, LayoutInput, LayoutOutput, LayoutPartialTree, LayoutPartialTreeExt, NodeId, RoundTree, SizingMode,
 };
@@ -141,10 +141,7 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
         style.border().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
     let margin =
         style.margin().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
-    let scrollbar_size = Size {
-        width: if style.overflow().y == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
-        height: if style.overflow().x == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
-    };
+    let scrollbar_size = common::scrollbar_gutter(&style, style.direction().is_rtl()).sum_axes();
     let location = Point {
         x: if style.direction().is_rtl() {
             available_space.width.into_option().map_or(0.0, |available_width| available_width - output.size.width)

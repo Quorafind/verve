@@ -68,7 +68,8 @@ def manifest_tests(wpt_root, includes, kind="testharness"):
             refs = []
             for ref_url, relation in item[1]:
                 (dmin, dmax), (pmin, pmax) = fuzzy_for(extras.get("fuzzy") or [], ref_url)
-                refs.append(f"{{base}}{ref_url} {relation} {dmin} {dmax} {pmin} {pmax}")
+                reference = ref_url if ref_url.startswith("about:") else f"{{base}}{ref_url}"
+                refs.append(f"{reference} {relation} {dmin} {dmax} {pmin} {pmax}")
             line = "\t".join([f"{{base}}{url}", str(timeout)] + refs)
         else:
             line = f"{{base}}{url}\t{timeout}"
@@ -108,6 +109,8 @@ class Job(threading.Thread):
             command += ["--reftest", "--save-failures", os.path.join(self.args.out, "failures")]
         if self.args.headless_text:
             command.append("--headless-text")
+        if self.args.classic_scrollbars:
+            command.append("--classic-scrollbars")
         if self.args.web_fonts:
             command.append("--web-fonts")
         if self.args.install_fonts:
@@ -268,6 +271,8 @@ def main():
     parser.add_argument("--reftest", action="store_true", help="run reftests, not testharness tests")
     parser.add_argument("--headless-text", action="store_true",
                         help="measure text with fixed advances and draw none")
+    parser.add_argument("--classic-scrollbars", action="store_true",
+                        help="use classic scrollbars for every test and reference in this run")
     parser.add_argument("--web-fonts", action="store_true",
                         help="load pages' @font-face fonts (the browser does not)")
     parser.add_argument("--install-fonts", action="store_true",

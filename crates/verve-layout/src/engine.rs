@@ -264,11 +264,15 @@ impl LayoutEngine {
         }
     }
 
-    /// Notes a face the page registered with `@font-face`; every later layout asks for it by its
-    /// family. Answers whether the face is new, in which case the next [`LayoutEngine::update`]
-    /// lays everything out again (text laid out in a fallback font is shaped again).
+    /// Notes a loaded `@font-face` and returns whether its descriptors are new.
     pub fn register_font(&mut self, family: &str, face: &crate::FaceDescriptors) -> bool {
-        self.fonts.register(family, face)
+        let new = self.fonts.register(family, face);
+        if !new {
+            // 层顺序变化可能让相同描述符指向另一份字库，原先的字形和几何均已失效。
+            self.fonts.source_replaced();
+            self.shapes.clear();
+        }
+        new
     }
 
     /// What the CSS units that are measures of a font come to in the one `query` asks for: the

@@ -33,8 +33,8 @@ pub(crate) struct Geometry<'a> {
 }
 
 impl Geometry<'_> {
-    /// The `client*` box of an element: its padding box (the scrollbars overlay, so they take
-    /// nothing off) relative to its border box. The root element's is the viewport, a table's
+    /// The `client*` box of an element: its padding box less reserved scrollbars,
+    /// relative to its border box. The root element's is the viewport, a table's
     /// takes in its border, and a row's is the row. `None` for an element with no box and an inline
     /// one.
     pub(crate) fn client(&self, node: NodeId) -> Option<Rect> {
@@ -55,7 +55,13 @@ impl Geometry<'_> {
         } else {
             self.laid.client(index)
         };
-        Some(Rect::new(left, top, width, height))
+        let [gutter_top, _, _, gutter_left] = self.laid.gutters(index);
+        Some(Rect::new(
+            left + gutter_left,
+            top + gutter_top,
+            width,
+            height,
+        ))
     }
 
     /// An element's place for `offset*`; `None` for one with no box and nothing on a line (it

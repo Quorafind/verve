@@ -30,6 +30,7 @@ mod net;
 mod preload;
 mod script;
 mod sheets;
+mod svg;
 
 pub(crate) use frame_parse::{begin as begin_frame, begin_xml as begin_xml_frame, ready_of};
 pub use frame_tree::FrameEvent;
@@ -38,6 +39,7 @@ pub(crate) use frames::go as frame_go;
 pub(crate) use frames::mime_essence;
 pub(crate) use frames::navigate as navigate_frame;
 pub(crate) use frames::shown as frame_shown;
+pub(crate) use sheets::link_has_sheet;
 
 pub(crate) fn is_xml_mime(mime: Option<&str>) -> bool {
     frames::Kind::of(mime) == frames::Kind::Xml
@@ -45,7 +47,7 @@ pub(crate) fn is_xml_mime(mime: Option<&str>) -> bool {
 /// Attribute mutation hook for event handler attributes (`on*`) and `<link>` loading attributes.
 pub(crate) fn attribute(context: &mut boa_engine::Context, node: crate::dom::NodeId, name: &str) {
     handlers::attribute(context, node, name);
-    if matches!(name, "href" | "rel" | "media" | "disabled" | "as") {
+    if matches!(name, "href" | "rel" | "media" | "disabled" | "as" | "title") {
         sheets::attribute_changed(context, node, name);
     }
 }
@@ -433,6 +435,8 @@ impl Load {
         self.forced.retain(|node| !gone.contains(node));
         self.ordered.retain(|node| !gone.contains(node));
         self.linked.retain(|node, _| !gone.contains(node));
+        self.explicitly_enabled.retain(|node| !gone.contains(node));
+        self.preferred_styles.retain(|doc, _| !gone.contains(doc));
         self.import_ranks
             .retain(|(node, _), _| !gone.contains(node));
         self.import_scopes
@@ -484,6 +488,8 @@ pub(crate) struct Load {
     /// Scripts a page made and ran: `script.async` stays true for them.
     pub forced: HashSet<crate::dom::NodeId>,
     pub parser: Option<StreamParser>,
+    pub pending_xml_scripts: std::collections::VecDeque<crate::dom::NodeId>,
+    pub pending_xml_templates: Vec<crate::dom::NodeId>,
     inbox: Inbox,
     pieces: Pieces,
     /// The window's document while it arrives.
@@ -504,6 +510,9 @@ pub(crate) struct Load {
     /// switching `rel="preload"` -> `rel="stylesheet"` or toggling `media`/`disabled` reuses the
     /// same fetch without duplicate requests while changing `href` starts a fresh load.
     linked: HashMap<crate::dom::NodeId, String>,
+    /// 显式移除 disabled 的 link；节点断开时仍保留，克隆不继承。
+    explicitly_enabled: HashSet<crate::dom::NodeId>,
+    preferred_styles: HashMap<crate::dom::NodeId, String>,
     /// Dynamic scripts that asked to run in order (`script.async = false`).
     pub ordered: HashSet<crate::dom::NodeId>,
     /// Stylesheets still coming that scripts wait for.
@@ -564,6 +573,8 @@ pub(crate) struct Load {
     pub(super) resume: bool,
     /// When the window's document committed.
     committed_at: Option<Instant>,
+    /// Top-level SVG whose XML tree has been committed and parsed.
+    pub(super) top_level_svg_read_pending: bool,
 }
 
 impl Load {
@@ -745,6 +756,8 @@ impl Document {
             state.history_at = 0;
             state.addresses = vec![url.to_string()];
             state.load.active = true;
+            state.load.preferred_styles.clear();
+            state.load.top_level_svg_read_pending = false;
             // Attribute changes are how a handler or a script's `src` set later is heard.
             state.dom.watch_attrs = true;
             state.load.ready = Ready::Loading;
@@ -1011,7 +1024,7 @@ impl Document {
                 state.load.waiting.remove(&token);
             }
             drop(state);
-            self.document_piece(piece);
+            self.document_piece(runtime, piece);
         }
         did
     }
@@ -1030,7 +1043,7 @@ impl Document {
 
     fn arrived(&self, runtime: &mut verve::Runtime, wait: Wait, result: LoadResult) {
         match wait {
-            Wait::Document => self.document_arrived(result),
+            Wait::Document => self.document_arrived(runtime, result),
             Wait::Frame(iframe, navigation) => {
                 frames::fetched(runtime.context(), iframe, navigation, result)
             }
@@ -1073,14 +1086,18 @@ impl Document {
 
     /// A piece of the window's document, read through the realm's `fetch` as it arrives: it
     /// commits once its encoding is known, and the parser reads each piece as it comes.
-    fn document_piece(&self, piece: Piece) {
+    fn document_piece(&self, runtime: &mut verve::Runtime, piece: Piece) {
         let mut streaming = self.state.borrow_mut().load.streaming.take();
         match piece {
             Piece::Head(head) => {
-                let markup = matches!(
-                    frames::Kind::of(head.mime.as_deref()),
-                    frames::Kind::Html | frames::Kind::Xml | frames::Kind::Other
-                );
+                let markup = !head
+                    .mime
+                    .as_deref()
+                    .is_some_and(|mime| frames::mime_essence(mime) == "image/svg+xml")
+                    && matches!(
+                        frames::Kind::of(head.mime.as_deref()),
+                        frames::Kind::Html | frames::Kind::Xml | frames::Kind::Other
+                    );
                 streaming = Some(Streaming {
                     head,
                     markup,
@@ -1107,7 +1124,7 @@ impl Document {
             }
             Piece::End => {
                 if let Some(stream) = streaming.take() {
-                    self.end_stream(stream);
+                    self.end_stream(runtime, stream);
                 }
             }
             Piece::Failed(error) => {
@@ -1119,7 +1136,7 @@ impl Document {
                     return self.fail(stream.head.url.as_str(), error.code, &error.description);
                 }
                 // What came is the page, as Chromium shows what it had read.
-                self.end_stream(stream);
+                self.end_stream(runtime, stream);
             }
         }
         self.state.borrow_mut().load.streaming = streaming;
@@ -1145,7 +1162,7 @@ impl Document {
 
     /// The document has all come: the parser reads the rest and its end. One that is not markup,
     /// and one too short to have committed, is read whole.
-    fn end_stream(&self, mut stream: Streaming) {
+    fn end_stream(&self, runtime: &mut verve::Runtime, mut stream: Streaming) {
         if stream.markup && stream.decoder.is_none() {
             self.commit_stream(&mut stream);
         }
@@ -1157,7 +1174,7 @@ impl Document {
             None => {
                 let mut result = stream.head;
                 result.body = Ok(stream.held);
-                self.document_arrived(result);
+                self.document_arrived(runtime, result);
             }
         }
     }
@@ -1188,6 +1205,7 @@ impl Document {
             .map(|secs| secs as f64 * 1000.0);
         let mut state = self.state.borrow_mut();
         state.load.committed_at = Some(Instant::now());
+        state.load.top_level_svg_read_pending = false;
         let document = state.dom.document;
         state.dom.set_document_encoding(document, encoding);
         if let Some(ms) = last_modified {
@@ -1197,12 +1215,14 @@ impl Document {
             .load
             .events
             .push(LoadEvent::Committed(url.to_string()));
+        state.load.pending_xml_scripts.clear();
+        state.load.pending_xml_templates.clear();
         // The document is the one at the address it was committed at.
         state.addresses = vec![url.to_string()];
         state.set_url(url);
     }
 
-    fn document_arrived(&self, result: LoadResult) {
+    fn document_arrived(&self, runtime: &mut verve::Runtime, result: LoadResult) {
         if is_attachment(&result.headers) && result.body.is_ok() {
             // The browser saves what it is told to save and shows nothing: the load fails, and
             // the embedder is asked to download the address.
@@ -1221,11 +1241,17 @@ impl Document {
             Ok(bytes) => {
                 let url = result.url;
                 let mime = result.mime.as_deref();
+                if mime.is_some_and(|mime| frames::mime_essence(mime) == "image/svg+xml") {
+                    svg::document_arrived(self, runtime, url, &result.headers, mime, bytes);
+                    return;
+                }
+                let kind = frames::Kind::of(mime);
                 // Text and pictures are shown as Chromium shows them; what it would save is read
                 // as markup still.
-                let kind = match frames::Kind::of(mime) {
-                    frames::Kind::Other | frames::Kind::Xml => frames::Kind::Html,
-                    kind => kind,
+                let kind = if matches!(kind, frames::Kind::Other | frames::Kind::Xml) {
+                    frames::Kind::Html
+                } else {
+                    kind
                 };
                 let (text, encoding) = frames::markup_of(kind, &bytes, mime, &url, None);
                 self.commit(url, &result.headers, encoding);
@@ -1236,6 +1262,7 @@ impl Document {
 
     /// Runs what can run, reads on, and moves the page through its phases.
     fn advance(&self, runtime: &mut verve::Runtime) -> bool {
+        svg::advance_templates(self, runtime);
         // A page that can be shown is shown before the next script runs, unless markup has come
         // that the parser has not read yet: it reads that first, after the script.
         let unread =
@@ -1250,6 +1277,7 @@ impl Document {
             script::execute(self, runtime, script);
             did = true;
         }
+        did |= svg::advance_script(self, runtime);
         did |= self.parse(runtime);
         did |= frame_parse::advance(self, runtime);
         did |= self.phases(runtime);
@@ -1264,7 +1292,7 @@ impl Document {
     /// Whether any fetched script is ready to execute on the next step.
     fn has_ready_script(&self) -> bool {
         let state = self.state.borrow();
-        ready_script_index(&state.load, state.dom.document).is_some()
+        script::ready_index(&state.load, state.dom.document).is_some()
     }
 
     /// The next script that may run now, taken out of the list. Each document's scripts go in
@@ -1273,7 +1301,7 @@ impl Document {
     fn next_script(&self) -> Option<Script> {
         let mut state = self.state.borrow_mut();
         let main = state.dom.document;
-        let at = ready_script_index(&state.load, main)?;
+        let at = script::ready_index(&state.load, main)?;
         Some(state.load.scripts.remove(at))
     }
 
@@ -1393,7 +1421,9 @@ impl Document {
             load.phase >= Phase::Interactive
                 && load.ready == Ready::Interactive
                 && load.scripts.is_empty()
+                && load.pending_xml_scripts.is_empty()
                 && load.frame_parses.is_empty()
+                && load.notices.is_empty()
                 && !load.waiting.values().any(Wait::holds_load)
                 && !load
                     .preloads
@@ -1416,36 +1446,6 @@ impl Document {
         self.state.borrow_mut().load.events.push(LoadEvent::Loaded);
         true
     }
-}
-
-/// Index of the first script eligible to run now in `load.scripts`.
-fn ready_script_index(load: &Load, main: crate::dom::NodeId) -> Option<usize> {
-    let (mut deferred_waits, mut ordered_waits) = (Vec::new(), Vec::new());
-    for (at, script) in load.scripts.iter().enumerate() {
-        let here = script.status != Status::Fetching;
-        let (parsed, sheets) = if script.home == main {
-            (load.phase >= Phase::Read, load.blocking_sheets)
-        } else {
-            let parse = load.frame_parses.get(&script.home);
-            (parse.is_none_or(frame_parse::FrameParse::is_read), 0)
-        };
-        let may = match script.flow {
-            Flow::Async => here,
-            Flow::Blocking => here && sheets == 0,
-            Flow::Defer => parsed && sheets == 0 && here && !deferred_waits.contains(&script.home),
-            Flow::Ordered => here && !ordered_waits.contains(&script.home),
-        };
-        if may {
-            return Some(at);
-        }
-        if !here && script.flow == Flow::Defer {
-            deferred_waits.push(script.home);
-        }
-        if !here && script.flow == Flow::Ordered {
-            ordered_waits.push(script.home);
-        }
-    }
-    None
 }
 
 /// What `decoder` reads `bytes` as; `last` at the end of its input.

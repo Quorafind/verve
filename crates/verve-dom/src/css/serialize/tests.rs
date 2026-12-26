@@ -156,9 +156,37 @@ fn grid_lines_leave_out_what_would_be_filled_in() {
         shown("grid-template", "[] 10px [] / [] auto []"),
         "10px / auto"
     );
+    assert_eq!(
+        shown("grid-template-columns", "repeat(1, [] 10px [])"),
+        "repeat(1, 10px)"
+    );
+    assert_eq!(
+        shown("grid-template-rows", "repeat(2, [a] 10px [] 20px [b])"),
+        "repeat(2, [a] 10px 20px [b])"
+    );
+    assert_eq!(shown("grid-auto-rows", "auto /**/"), "auto");
+    assert_eq!(shown("grid-auto-columns", "10px 20px"), "10px 20px");
     assert_eq!(shown("grid", "\"a\" [a] [b] \"b\""), "\"a\" [a b] \"b\"");
     assert_eq!(shown("grid", "\"a\" auto"), "\"a\"");
     assert_eq!(shown("grid", "\"a\" / 0"), "\"a\" / 0px");
+}
+
+#[test]
+fn grid_tracks_simplify_mixed_calc_sums_divided_by_scalars() {
+    assert_eq!(
+        shown(
+            "grid-template-columns",
+            "6.25rem calc((100% - 6.25rem) / 1)"
+        ),
+        "6.25rem calc(100% - 6.25rem)"
+    );
+    assert_eq!(
+        shown(
+            "grid-template-columns",
+            "6.25rem 60% calc((40% - 6.25rem) / 2) calc((40% - 6.25rem) / 2)"
+        ),
+        "6.25rem 60% calc(20% - 3.125rem) calc(20% - 3.125rem)"
+    );
 }
 
 #[test]

@@ -35,7 +35,7 @@ pub(super) const PRODUCTIONS: &[(&str, &str)] = &[
         "size-keyword",
         "min-content | max-content | fit-content | stretch | -webkit-fill-available \
          | -webkit-min-content | -webkit-max-content | -webkit-fit-content | -moz-available \
-         | stretch( <length-percentage> )",
+         | stretch( <length-percentage [0,∞]> )",
     ),
     (
         "easing-function",
@@ -173,7 +173,7 @@ pub(super) const PRODUCTIONS: &[(&str, &str)] = &[
     (
         "filter-function",
         "blur( <length [0,∞]>? ) | brightness( <number-percentage [0,∞]>? ) | contrast( <number-percentage [0,∞]>? ) \
-         | drop-shadow( <color>? && <length>{2,3} ) | grayscale( <number-percentage [0,∞]>? ) \
+         | drop-shadow( <color>? && [ <length>{2} <length [0,∞]>? ] ) | grayscale( <number-percentage [0,∞]>? ) \
          | hue-rotate( [ <angle> | <zero> ]? ) | invert( <number-percentage [0,∞]>? ) \
          | opacity( <number-percentage [0,∞]>? ) | saturate( <number-percentage [0,∞]>? ) \
          | sepia( <number-percentage [0,∞]>? )",

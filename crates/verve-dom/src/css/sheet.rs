@@ -77,22 +77,14 @@ fn parse_declaration(declaration: &str, validate: bool) -> Option<Declaration> {
     } else {
         name.to_ascii_lowercase()
     };
-    let mut raw = raw_value;
-    let mut important = false;
-    if let Some(at) = raw.to_ascii_lowercase().rfind("!important")
-        && raw[at + "!important".len()..].trim().is_empty()
-    {
-        important = true;
-        raw = &raw[..at];
-    }
+    let (value, important) = super::split_important(raw_value)?;
     if is_custom {
         return Some(Declaration {
             name,
-            value: super::variables::custom_value(raw).to_owned(),
+            value: super::variables::custom_value(value).to_owned(),
             important,
         });
     }
-    let value = raw.trim();
     if value.is_empty() {
         return None;
     }
@@ -275,6 +267,26 @@ impl Sheet {
         }
         if let Some(layer) = scope.path.strip_suffix('.') {
             parser.declare(layer);
+        }
+        for imported_scope in &scope.scopes {
+            if imported_scope.is_empty() {
+                parser.scopes.push(ScopeBound {
+                    root: None,
+                    root_text: None,
+                    limit: None,
+                    limit_has_scope: false,
+                });
+                continue;
+            }
+            let outer_root = parser
+                .scopes
+                .last()
+                .and_then(|bound| bound.root_text.as_deref());
+            if let Some(bound) =
+                parse_scope_prelude(imported_scope, !parser.scopes.is_empty(), outer_root, None)
+            {
+                parser.scopes.push(bound);
+            }
         }
         parser.block(&strip_comments(unwrapped), &scope.media, &scope.path);
         Self {
@@ -876,13 +888,20 @@ fn expand_scoped_selector(prelude: &str, root_text: Option<&str>) -> Option<Stri
 /// Normalizes a relative selector list inside `<scope-end>` (or nested `<scope-start>`): replaces
 /// `&` with `amp_ref` (`:scope` or enclosing style rule), prepends `:scope ` before leading
 /// combinators (`>`, `+`, `~`), and reports whether any branch explicitly referenced `:scope`/`&`.
-fn normalize_scope_selector(raw: &str, amp_ref: &str, allow_leading_comb: bool) -> (String, bool) {
+fn normalize_scope_selector(
+    raw: &str,
+    amp_ref: &str,
+    allow_leading_comb: bool,
+) -> Option<(String, bool)> {
     let mut has_scope = false;
     let mut parts = Vec::new();
+    if raw.trim_end().ends_with(',') {
+        return None;
+    }
     for item in split_slices(raw, |c| c == ',') {
         let trimmed = item.trim();
         if trimmed.is_empty() {
-            continue;
+            return None;
         }
         let mut sel = if let Some(replaced) = replace_ampersand(trimmed, amp_ref) {
             has_scope = true;
@@ -898,7 +917,24 @@ fn normalize_scope_selector(raw: &str, amp_ref: &str, allow_leading_comb: bool) 
         }
         parts.push(sel);
     }
-    (parts.join(", "), has_scope)
+    Some((parts.join(", "), has_scope))
+}
+
+pub(crate) fn scope_selector(
+    raw: &str,
+    amp_ref: &str,
+    relative: bool,
+) -> Option<(SelectorList, String, bool)> {
+    let (normalized, has_scope) = normalize_scope_selector(raw, amp_ref, relative)?;
+    let list = SelectorList::parse(&normalized).ok()?;
+    if list
+        .0
+        .iter()
+        .any(|selector| selector.subject().is_pseudo_element())
+    {
+        return None;
+    }
+    Some((list, normalized, has_scope))
 }
 
 /// Parses `@scope [(<root>)] [to (<limit>)]` prelude, supporting `&` and implicit `:scope` in
@@ -925,16 +961,15 @@ fn parse_scope_prelude(
             Some(p) => format!(":is({p})"),
             None => ":scope".to_owned(),
         };
-        let (normalized, _) =
-            normalize_scope_selector(inner, &amp_ref, outer_scope || parent_sel.is_some());
-        let parsed = SelectorList::parse(&normalized).ok()?;
+        let (parsed, normalized, _) =
+            scope_selector(inner, &amp_ref, outer_scope || parent_sel.is_some())?;
         // For `&` expansion inside this scope's style rules, resolve any outer `:scope` reference
         // against the outer scope's root selector text so `:scope` is not re-bound to the inner root.
         let rule_root_text = if normalized.to_ascii_lowercase().contains(":scope") {
             match outer_root_text {
                 Some(outer) => {
                     let (resolved, _) =
-                        normalize_scope_selector(inner, &format!(":is({outer})"), false);
+                        normalize_scope_selector(inner, &format!(":is({outer})"), false)?;
                     if resolved.to_ascii_lowercase().contains(":scope")
                         || resolved.starts_with(['>', '+', '~'])
                     {
@@ -977,14 +1012,17 @@ fn parse_scope_prelude(
         return None;
     }
     let limit_raw = after_to[1..close].trim();
-    let (limit_norm, limit_has_scope) = normalize_scope_selector(limit_raw, ":scope", true);
-    let limit = SelectorList::parse(&limit_norm).ok()?;
+    let (limit, _, limit_has_scope) = scope_selector(limit_raw, ":scope", true)?;
     Some(ScopeBound {
         root,
         root_text,
         limit: Some(limit),
         limit_has_scope,
     })
+}
+
+pub(crate) fn valid_import_scope(prelude: &str) -> bool {
+    parse_scope_prelude(prelude, false, None, None).is_some()
 }
 
 /// Finds the first top-level `;` or `{` outside strings, parentheses, brackets and escapes.

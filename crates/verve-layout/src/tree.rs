@@ -19,9 +19,9 @@ use std::sync::Arc;
 
 use taffy::Size;
 use taffy::style_helpers::{auto, length};
-use verve_dom::css::initial_value;
+use verve_dom::css::{PseudoElement, ScrollbarPart, initial_value};
 use verve_dom::fxhash::FxHashMap;
-use verve_dom::{NodeId, Snapshot};
+use verve_dom::{Namespace, NodeId, Rect, Snapshot};
 
 use crate::cache::{LayoutCache, is_cacheable_box};
 use crate::fonts::FontRegistry;
@@ -30,7 +30,7 @@ use crate::inline::{Ifc, InlineLayout, Parts, RoomFit, TextDecoration};
 use crate::layout_tree::{CellPlacement, LayoutTree, StylePool};
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
-use crate::props::{BoxProps, Display, Position, ReadContext, effective_display, read};
+use crate::props::{BoxProps, Clip, Display, Position, ReadContext, effective_display, read};
 use crate::value::{Units, pixels};
 
 mod tables;
@@ -181,6 +181,19 @@ impl BoxNode {
 }
 
 impl BoxTree {
+    pub(crate) fn scroll_overflow(&self, index: usize) -> [Clip; 2] {
+        if Some(index) == self.html {
+            self.viewport_overflow
+        } else {
+            self.boxes[index].props.overflow
+        }
+    }
+
+    pub(crate) fn viewport_rect(&self) -> Rect {
+        let [top, _, _, left] = self.viewport_gutters;
+        Rect::new(left, top, self.viewport.0, self.viewport.1)
+    }
+
     /// The style of box `index` as it was read: its own copy, or else taffy's, which is the same
     /// for a box that keeps none.
     pub(crate) fn style_of(&self, index: usize) -> Option<&taffy::Style> {
@@ -291,6 +304,8 @@ impl TreeFeatures {
     pub(crate) const RELATIVE: u16 = 1 << 9;
     pub(crate) const INTRINSIC_HEIGHT: u16 = 1 << 10;
     pub(crate) const CIS_AUTO: u16 = 1 << 11;
+    pub(crate) const CLASSIC_SCROLLBAR: u16 = 1 << 12;
+    pub(crate) const OVERFLOW_CLIP_EDGE: u16 = 1 << 13;
 
     #[inline]
     pub(crate) fn has(self, flag: u16) -> bool {
@@ -335,6 +350,16 @@ impl TreeFeatures {
         if props.has_cis_auto() {
             self.insert(Self::CIS_AUTO);
         }
+        if props
+            .extras
+            .as_ref()
+            .is_some_and(|extras| extras.classic_scrollbar.is_some())
+        {
+            self.insert(Self::CLASSIC_SCROLLBAR);
+        }
+        if props.overflow_clip_edge().is_some() {
+            self.insert(Self::OVERFLOW_CLIP_EDGE);
+        }
         if props.position.is_out_of_flow() {
             self.insert(Self::OUT_OF_FLOW);
         } else if props.position == Position::Relative {
@@ -372,6 +397,9 @@ pub(crate) struct BoxTree {
     /// The initial containing block: the viewport at the origin.
     pub root: taffy::NodeId,
     pub viewport: (f32, f32),
+    pub outer_viewport: (f32, f32),
+    pub viewport_gutters: [f32; 4],
+    viewport_overflow: [Clip; 2],
     /// The box of the root element.
     pub html: Option<usize>,
     /// The box of `<body>`, whose background the page may take over.
@@ -546,8 +574,21 @@ impl<'a> Builder<'a> {
     ) -> Rc<BoxProps> {
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
         if let Some(arc) = self.snapshot.node_style_arc(node)
+            && !self.snapshot.dom.is_window_document_root(node)
             && !self.snapshot.dom.is_in_top_layer(node)
             && is_cacheable_box(tag, arc, areas)
+            && (self.snapshot.pseudo.is_empty()
+                || ![
+                    ScrollbarPart::Scrollbar,
+                    ScrollbarPart::Track,
+                    ScrollbarPart::Thumb,
+                ]
+                .into_iter()
+                .any(|part| {
+                    self.snapshot
+                        .pseudo
+                        .contains_key(&(node, PseudoElement::WebkitScrollbar(part)))
+                }))
         {
             let initial = Display::parse(initial_value("display", tag).unwrap_or("inline"));
             if let Some(cached) = self.cache.get_props(arc, initial, blockify, grid) {
@@ -790,6 +831,71 @@ impl Builder<'_> {
         }
     }
 
+    fn first_body_box(&self) -> Option<usize> {
+        let dom = &self.snapshot.dom;
+        let named = |node, tag| {
+            dom.get(node).is_some_and(|element| {
+                element.namespace == Namespace::Html && element.tag() == Some(tag)
+            })
+        };
+        if !named(dom.html, "html") {
+            return None;
+        }
+        let body = *dom
+            .children(dom.html)
+            .iter()
+            .find(|&&id| named(id, "body"))?;
+        self.boxes
+            .iter()
+            .position(|node| node.node == body && !node.anonymous)
+    }
+
+    fn propagate_to_viewport(&mut self, html: Option<usize>, body: Option<usize>) -> [Clip; 2] {
+        let Some(root) = html else {
+            return [Clip::Auto; 2];
+        };
+        let contained = |index: usize| {
+            let node = &self.boxes[index];
+            node.props.contains_bfc
+                || self
+                    .snapshot
+                    .style(node.node, "contain")
+                    .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"))
+        };
+        let body = body.filter(|&index| !contained(root) && !contained(index));
+        if let Some(index) = body {
+            // 主书写方向采用首个 body 的计算值，不修改根的级联值或继承链。
+            let mode = self.boxes[index].props.writing_mode;
+            let direction = self.boxes[index].props.style().direction;
+            let props = Rc::make_mut(&mut self.boxes[root].props);
+            props.writing_mode = mode;
+            let style = props.style_mut();
+            style.writing_mode = mode;
+            style.direction = direction;
+        }
+        let source = body
+            .filter(|_| self.boxes[root].props.overflow == [Clip::Visible; 2])
+            .unwrap_or(root);
+        let overflow = self.boxes[source].props.overflow;
+        if overflow != [Clip::Visible; 2] {
+            // 传播后只有视口裁剪和滚动，源盒不再建立第二个滚动容器。
+            let props = Rc::make_mut(&mut self.boxes[source].props);
+            props.overflow = [Clip::Visible; 2];
+            props.style_mut().overflow = taffy::Point::default();
+            if let Some(extras) = props.extras.as_mut() {
+                extras.overflow_clip_edge = None;
+                if source != root {
+                    extras.classic_scrollbar = None;
+                }
+            }
+        }
+        overflow.map(|clip| match clip {
+            Clip::Visible => Clip::Auto,
+            Clip::Cut => Clip::Hidden,
+            other => other,
+        })
+    }
+
     /// Creates the taffy nodes and joins them as the boxes are joined.
     fn finish(mut self, viewport: (f32, f32)) -> BoxTree {
         // Room for every node at once (a box, a ghost for the ones that follow one, the root):
@@ -799,13 +905,17 @@ impl Builder<'_> {
         // do not overlap at peak memory.
         let child_pool = flatten_children(&mut self.boxes, &self.box_children);
         self.box_children = Vec::new();
+        let html = self
+            .boxes
+            .iter()
+            .position(|b| b.node == self.snapshot.dom.html);
+        let body = self.first_body_box();
+        let viewport_overflow = self.propagate_to_viewport(html, body);
         let (ghosts, floats, features) = scan_box_features(&self.boxes);
         let mut taffy: LayoutTree<Ifc> = {
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
             LayoutTree::with_capacity(self.boxes.len() + ghosts + 1)
         };
-        let html_node = self.snapshot.dom.html;
-        let html = self.boxes.iter().position(|b| b.node == html_node);
         // The root element starts a block formatting context: nothing collapses through it.
         if let Some(root) = html.map(|i| &mut self.boxes[i])
             && root.props.style().display == taffy::Display::Block
@@ -824,7 +934,7 @@ impl Builder<'_> {
             }
             node.shed_style();
         }
-        let root = Self::create_taffy_root(&mut taffy, &self.boxes, viewport);
+        let root = Self::create_taffy_root(&mut taffy, &self.boxes, html, viewport);
         taffy.shrink_to_fit();
         let mut by_node: FxHashMap<NodeId, u32> =
             FxHashMap::with_capacity_and_hasher(self.boxes.len(), Default::default());
@@ -833,10 +943,6 @@ impl Builder<'_> {
                 by_node.insert(b.node, i as u32);
             }
         }
-        let body = self
-            .boxes
-            .iter()
-            .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
         self.boxes.shrink_to_fit();
         let count = self.boxes.len();
         let float_bfc_nodes = if floats {
@@ -859,6 +965,9 @@ impl Builder<'_> {
             taffy,
             root,
             viewport,
+            outer_viewport: viewport,
+            viewport_gutters: [0.; 4],
+            viewport_overflow,
             html,
             body,
             by_node,
@@ -886,11 +995,16 @@ impl Builder<'_> {
     fn create_taffy_root(
         taffy: &mut LayoutTree<Ifc>,
         boxes: &[BoxNode],
+        html: Option<usize>,
         viewport: (f32, f32),
     ) -> taffy::NodeId {
         let (width, height) = viewport;
+        let document = html.and_then(|index| taffy.style(boxes[index].taffy).ok());
         let root_style = taffy::Style {
             display: taffy::Display::Block,
+            writing_mode: document
+                .map_or(taffy::WritingMode::HorizontalTb, |style| style.writing_mode),
+            direction: document.map_or(taffy::Direction::Ltr, |style| style.direction),
             size: Size {
                 width: length(width),
                 height: length(height),

@@ -80,6 +80,7 @@ pub mod profile;
 mod pseudo;
 mod reach;
 mod scope;
+pub mod scrollbar;
 mod selector;
 mod serialize;
 mod sharing;
@@ -133,13 +134,13 @@ pub(crate) use serialize::{
     is_local_or_whole, sides_text, specified as specified_text, with_urls,
 };
 pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
-pub(crate) use sheet::{SheetTargets, valid_float_value};
+pub(crate) use sheet::{SheetTargets, scope_selector, valid_float_value, valid_import_scope};
 pub use styler::Styler;
 pub use syntax::{
     call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
     unquote, words,
 };
-pub(crate) use syntax::{family_names, split_outside, stands_at};
+pub(crate) use syntax::{family_names, split_important, split_outside, stands_at};
 pub use text_transform::{apply_text_transform, full_size_kana, full_width, math_auto};
 pub use transform::{Mat4, TransformArgument, TransformFunction, parse_angle_rad, transform_list};
 pub(crate) use values::QUIRKS_SHEET;

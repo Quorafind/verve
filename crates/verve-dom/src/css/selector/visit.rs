@@ -107,7 +107,10 @@ impl Selector {
             {
                 f(Visit::StyleAttr, in_has);
             }
-            if !in_has && matches!(combinator, Combinator::Next | Combinator::Subsequent) {
+            // :has() 内嵌的非相对选择器可从候选节点回溯到锚点以外的兄弟。
+            if (!in_has || self.relative.is_none())
+                && matches!(combinator, Combinator::Next | Combinator::Subsequent)
+            {
                 self.emit_sibling_target(at, compound, *combinator, nested, f);
             }
             if !subject && !in_has && compound.reads_state() {

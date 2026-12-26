@@ -15,7 +15,7 @@ fn matching_text(piece: &str, nested: bool, namespaces: &Namespaces) -> String {
     let piece = piece.trim();
     let mut out = String::new();
     if nested && piece.starts_with(['>', '+', '~']) {
-        out.push_str(":is(*) ");
+        out.push_str(":scope ");
     }
     let mut quote = None;
     let mut escaped = false;
@@ -35,7 +35,7 @@ fn matching_text(piece: &str, nested: bool, namespaces: &Namespaces) -> String {
             (None, '[') => brackets += 1,
             (None, ']') => brackets = brackets.saturating_sub(1),
             (None, '&') => {
-                out.push_str(":is(*)");
+                out.push_str(":scope");
                 continue;
             }
             // `svg|a`: a prefix the sheet declares names a namespace; the engine reads the
@@ -132,8 +132,9 @@ pub(in crate::cssom) fn style_selector(
         .map(|piece| matching_text(piece, nested, namespaces))
         .collect::<Vec<_>>()
         .join(", ");
-    crate::css::SelectorList::parse(&probe).ok()?;
-    Some(serialize_selectors(text, nested, namespaces))
+    let mut branches = Vec::new();
+    crate::css::SelectorList::parse_recording(&probe, Some(&mut branches)).ok()?;
+    Some(serialize_selectors(text, nested, namespaces, branches))
 }
 
 /// `@page`'s selector list as written back (`:first`, `name:left`), or `None` when it is not
@@ -411,6 +412,7 @@ pub(crate) struct ImportPrelude {
     /// `layer` (`Some("")`) or `layer(name)`.
     pub layer: Option<String>,
     pub supports: Option<String>,
+    pub scope: Option<String>,
     pub media: Vec<String>,
 }
 
@@ -421,6 +423,7 @@ pub(super) fn import_rule(prelude: &str) -> Option<Body> {
         modifiers: import.modifiers,
         layer: import.layer,
         supports: import.supports,
+        scope: import.scope,
         media: import.media,
     })
 }
@@ -430,27 +433,52 @@ impl ImportPrelude {
         let (href, modifiers, mut rest) = url_with_modifiers(prelude)?;
         let mut layer = None;
         let mut supports = None;
-        let trimmed = rest.trim_start();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("layer(") {
-            let (name, after) = parenthesized(&trimmed[5..])?;
-            layer = Some(layer_name(name)?);
-            rest = after;
-        } else if lower == "layer" || lower.starts_with("layer ") {
-            layer = Some(String::new());
-            rest = &trimmed[5..];
-        }
-        let trimmed = rest.trim_start();
-        if trimmed.to_ascii_lowercase().starts_with("supports(") {
-            let (condition, after) = parenthesized(&trimmed[8..])?;
-            supports = Some(collapse_space(condition.trim()));
-            rest = after;
+        let mut scope = None;
+        loop {
+            let trimmed = rest.trim_start();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("layer(") {
+                if layer.is_some() {
+                    return None;
+                }
+                let (name, after) = parenthesized(&trimmed[5..])?;
+                layer = Some(layer_name(name)?);
+                rest = after;
+            } else if lower == "layer" || lower.starts_with("layer ") {
+                if layer.is_some() {
+                    return None;
+                }
+                layer = Some(String::new());
+                rest = &trimmed[5..];
+            } else if lower.starts_with("supports(") {
+                if supports.is_some() {
+                    return None;
+                }
+                let (condition, after) = parenthesized(&trimmed[8..])?;
+                supports = Some(collapse_space(condition.trim()));
+                rest = after;
+            } else if lower.starts_with("scope(") {
+                if scope.is_some() {
+                    return None;
+                }
+                let (condition, after) = parenthesized(&trimmed[5..])?;
+                let parsed = condition.trim().to_owned();
+                if !crate::css::valid_import_scope(&parsed) {
+                    return None;
+                }
+                scope = Some(parsed);
+                rest = after;
+            } else {
+                rest = trimmed;
+                break;
+            }
         }
         Some(Self {
             href,
             modifiers,
             layer,
             supports,
+            scope,
             media: parse_media_list(rest),
         })
     }
@@ -488,11 +516,13 @@ pub(super) fn scope_rule(
     let mut end = None;
     if rest.starts_with('(') {
         let (inner, after) = parenthesized(rest)?;
+        crate::css::scope_selector(inner, ":scope", children == Place::Nested)?;
         start = Some(inner.trim().to_owned());
         rest = after.trim_start();
     }
     if rest.to_ascii_lowercase().starts_with("to") {
         let (inner, after) = parenthesized(&rest[2..])?;
+        crate::css::scope_selector(inner, ":scope", true)?;
         end = Some(inner.trim().to_owned());
         rest = after;
     }

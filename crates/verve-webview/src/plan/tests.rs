@@ -464,3 +464,132 @@ fn custom_scrollbar_width_color_dark_and_webkit_lower_to_themed_shapes() {
         .is_empty()
     );
 }
+
+#[test]
+fn a_classic_left_scrollbar_draws_in_the_gutter_outside_the_scrollport() {
+    use verve_layout::ScrollbarStyle;
+
+    let shapes = shapes_scrolled(
+        vec![PaintItem::Scroller {
+            node: 9,
+            viewport: Rect::new(15., 0., 85., 100.),
+            content: [85., 200.],
+            back: [false; 2],
+            scrollbar: true,
+            scrollbar_style: Some(Box::new(ScrollbarStyle {
+                gutters: [0., 0., 0., 15.],
+                track: Some(BLUE),
+                thumb: Some(RED),
+                ..ScrollbarStyle::default()
+            })),
+        }],
+        [(9, [0., 100.])],
+    );
+    assert!(matches!(
+        shapes[0],
+        Shape::Fill { bounds, paint: Paint::Solid(color), .. }
+            if bounds == Rect::new(0., 0., 15., 100.) && color == BLUE
+    ));
+    assert!(matches!(
+        shapes[1],
+        Shape::Fill { bounds, paint: Paint::Solid(color), .. }
+            if bounds == Rect::new(1., 50., 13., 50.) && color == RED
+    ));
+}
+
+#[test]
+fn classic_scrollbars_use_only_the_selected_start_gutters() {
+    use verve_layout::ScrollbarStyle;
+
+    let draw = |tracks_on_start, hidden_tracks| {
+        shapes_scrolled(
+            vec![PaintItem::Scroller {
+                node: 9,
+                viewport: Rect::new(15., 10., 180., 80.),
+                content: [360., 160.],
+                back: [false; 2],
+                scrollbar: true,
+                scrollbar_style: Some(Box::new(ScrollbarStyle {
+                    gutters: [10., 15., 10., 15.],
+                    tracks_on_start,
+                    hidden_tracks,
+                    track: Some(BLUE),
+                    thumb: Some(RED),
+                    ..ScrollbarStyle::default()
+                })),
+            }],
+            [(9, [0., 0.])],
+        )
+    };
+    let fills = |shapes: Vec<Shape>| {
+        shapes
+            .into_iter()
+            .map(|shape| match shape {
+                Shape::Fill {
+                    bounds,
+                    paint: Paint::Solid(color),
+                    ..
+                } => (bounds, color),
+                other => panic!("unexpected scrollbar shape: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let start = fills(draw([true, true], [false, false]));
+    assert_eq!(start.len(), 4);
+    assert_eq!(start[0], (Rect::new(0., 10., 15., 80.), BLUE));
+    assert_eq!(start[2], (Rect::new(15., 0., 180., 10.), BLUE));
+    assert!(start[1].0.x >= 0. && start[1].0.x + start[1].0.width <= 15.);
+    assert!(start[3].0.y >= 0. && start[3].0.y + start[3].0.height <= 10.);
+
+    let end = fills(draw([false, false], [false, false]));
+    assert_eq!(end.len(), 4);
+    assert_eq!(end[0], (Rect::new(195., 10., 15., 80.), BLUE));
+    assert_eq!(end[2], (Rect::new(15., 90., 180., 10.), BLUE));
+
+    let horizontal_hidden = fills(draw([true, true], [true, false]));
+    assert_eq!(horizontal_hidden.len(), 2);
+    assert_eq!(horizontal_hidden[0], (Rect::new(0., 10., 15., 80.), BLUE));
+    let vertical_hidden = fills(draw([true, true], [false, true]));
+    assert_eq!(vertical_hidden.len(), 2);
+    assert_eq!(vertical_hidden[0], (Rect::new(15., 0., 180., 10.), BLUE));
+}
+
+#[test]
+fn transparent_scrollbar_colors_do_not_fall_back_to_default_paint() {
+    use verve_layout::ScrollbarStyle;
+
+    let make = |style: ScrollbarStyle| {
+        shapes_scrolled(
+            vec![PaintItem::Scroller {
+                node: 9,
+                viewport: Rect::new(0., 0., 200., 100.),
+                content: [200., 400.],
+                back: [false; 2],
+                scrollbar: true,
+                scrollbar_style: Some(Box::new(style)),
+            }],
+            [(9, [0., 0.])],
+        )
+    };
+    let transparent = [0., 0., 0., 0.];
+    assert!(
+        make(ScrollbarStyle {
+            thumb: Some(transparent),
+            track: Some(transparent),
+            ..ScrollbarStyle::default()
+        })
+        .is_empty()
+    );
+    let thumb = make(ScrollbarStyle {
+        thumb: Some(RED),
+        track: Some(transparent),
+        ..ScrollbarStyle::default()
+    });
+    assert_eq!(thumb.len(), 1);
+    assert!(matches!(
+        thumb[0],
+        Shape::Fill { bounds, paint: Paint::Solid(c), .. }
+            if bounds == Rect::new(194., 0., 6., 25.) && c == RED
+    ));
+}

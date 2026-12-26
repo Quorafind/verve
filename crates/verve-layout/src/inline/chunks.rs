@@ -239,7 +239,20 @@ fn build_general(
     let mut text = String::new();
     for item in items {
         match *item {
-            Item::Text(idx) => text.push_str(&texts[idx as usize].processed.text),
+            Item::Text(idx) => {
+                let item = &texts[idx as usize];
+                let source = &item.processed.text;
+                if item.style.punctuation.chinese_quotes() && !source.is_ascii() {
+                    // 只在断行副本中按中文开闭符处理弯引号，保持 UTF-8 字节位置不变。
+                    text.extend(source.chars().map(|ch| match ch {
+                        '‘' | '“' => '「',
+                        '’' | '”' => '」',
+                        _ => ch,
+                    }));
+                } else {
+                    text.push_str(source);
+                }
+            }
             Item::Atomic(_) => text.push('\u{FFFC}'),
             Item::Break => text.push('\n'),
             Item::WordBreak => text.push('\u{200B}'),
@@ -429,6 +442,12 @@ impl Builder<'_> {
         if before.keeps_spaces && before.ch == ' ' {
             allowed = true;
         }
+        if !wbr
+            && before.word_break != WordBreak::BreakAll
+            && before.line_break.forbids_break_before_prefix(before.ch, ch)
+        {
+            allowed = false;
+        }
         allowed && before.wraps
     }
 
@@ -528,6 +547,8 @@ mod tests {
             align_last: crate::inline::style::TextAlignLast::Auto,
             text_wrap_style: crate::inline::style::TextWrapStyle::Auto,
             text_spacing_trim: crate::inline::style::TextSpacingTrim::Normal,
+            punctuation: Default::default(),
+            orientation: crate::inline::style::TextOrientation::Mixed,
             indent: crate::value::Dim::Px(0.),
             indent_hanging: false,
             indent_each_line: false,

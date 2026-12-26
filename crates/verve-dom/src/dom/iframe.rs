@@ -105,10 +105,17 @@ impl Dom {
         doc == self.document || self.iframe_host(doc).is_some()
     }
 
-    /// Whether `id` is the root element (`<html>`) directly inside an iframe subdocument.
+    /// Whether `id` is the root element directly inside an iframe subdocument.
     pub fn is_iframe_document_root(&self, id: NodeId) -> bool {
-        self.parent(id)
-            .is_some_and(|parent| self.iframe_host(parent).is_some())
+        !self.iframes.hosts.is_empty()
+            && self
+                .parent(id)
+                .is_some_and(|parent| self.iframe_host(parent).is_some())
+    }
+
+    /// 主文档和子文档的根元素都要块化，不依赖标签名或命名空间。
+    pub fn is_window_document_root(&self, element: NodeId) -> bool {
+        element == self.html || self.is_iframe_document_root(element)
     }
 
     /// Returns (creating on demand) the initial `about:blank` subdocument of a connected blank

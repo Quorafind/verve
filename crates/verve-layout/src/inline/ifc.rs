@@ -726,7 +726,11 @@ impl Ifc {
         let w = text.run.width;
         let (above, below) = vertical::extents(&self.root, self.mode);
         let height = above + below;
-        let baseline = above;
+        let baseline = if axes::is_flipped(self.mode) {
+            below
+        } else {
+            above
+        };
         let offset = if !width.is_finite() {
             0.
         } else {
@@ -763,6 +767,7 @@ impl Ifc {
             width: w,
             baseline,
             paint: text.paint.clone(),
+            sideways: text.style.orientation.sideways(&text.processed.text),
             generated: text.generated,
             select_none: text.style.select_none,
             is_marker,
@@ -1098,7 +1103,12 @@ impl Ifc {
                 let (above, below) = vertical::extents(&self.root, self.mode);
                 let h = above + below;
                 self.sizes.insert(key, [text.run.width, h]);
-                return (h, Some(above), Some(above));
+                let baseline = if axes::is_flipped(self.mode) {
+                    below
+                } else {
+                    above
+                };
+                return (h, Some(baseline), Some(baseline));
             }
             self.ensure_chunks();
             let made = super::lines::build(self, measurer, width, false);
@@ -1361,12 +1371,24 @@ mod tests {
         use crate::measure::{FontMetrics, HeadlessMeasurer};
 
         let measurer = HeadlessMeasurer;
-        for (content, align, ws) in [
+        let modes = [
+            WritingMode::HorizontalTb,
+            WritingMode::VerticalRl,
+            WritingMode::VerticalLr,
+            WritingMode::SidewaysRl,
+            WritingMode::TurnedLr,
+            WritingMode::SidewaysLr,
+        ];
+        let cases = [
             ("Item 42", TextAlign::Start, WhiteSpace::Normal),
             ("kind 3", TextAlign::Center, WhiteSpace::Normal),
             ("546 KB", TextAlign::Right, WhiteSpace::Normal),
             ("SingleWord", TextAlign::End, WhiteSpace::Nowrap),
-        ] {
+        ];
+        for (mode, (content, align, ws)) in modes
+            .into_iter()
+            .flat_map(|mode| cases.map(|case| (mode, case)))
+        {
             let root = Arc::new(TextStyle {
                 size: 14.,
                 font: FontKey(0),
@@ -1387,6 +1409,8 @@ mod tests {
                 align_last: TextAlignLast::Auto,
                 text_wrap_style: TextWrapStyle::Auto,
                 text_spacing_trim: crate::inline::style::TextSpacingTrim::Normal,
+                punctuation: Default::default(),
+                orientation: crate::inline::style::TextOrientation::Mixed,
                 indent: Dim::Px(0.),
                 indent_hanging: false,
                 indent_each_line: false,
@@ -1443,6 +1467,8 @@ mod tests {
                 webkit_box: false,
                 first_line: None,
             });
+            fast.mode = mode;
+            general.mode = mode;
             general.ensure_chunks();
             assert_eq!(
                 fast.max_content(&measurer),

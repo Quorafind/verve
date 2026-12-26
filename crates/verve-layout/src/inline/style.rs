@@ -193,6 +193,33 @@ pub struct TextPaint {
     pub shadows: Vec<TextShadow>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TextOrientation {
+    #[default]
+    Mixed,
+    Upright,
+    Sideways,
+}
+
+impl TextOrientation {
+    pub(super) fn sideways(self, text: &str) -> bool {
+        self == Self::Sideways
+            || (self == Self::Mixed
+                && (text.is_ascii() || text.chars().all(|ch| ch.is_ascii() || ch == '\u{a0}')))
+    }
+
+    fn parse(value: &str) -> Self {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("upright") {
+            Self::Upright
+        } else if value.eq_ignore_ascii_case("sideways") {
+            Self::Sideways
+        } else {
+            Self::Mixed
+        }
+    }
+}
+
 /// Everything layout reads of an element to lay its text out.
 #[derive(Clone, Debug)]
 pub(crate) struct TextStyle {
@@ -210,6 +237,8 @@ pub(crate) struct TextStyle {
     pub align_last: TextAlignLast,
     pub text_wrap_style: TextWrapStyle,
     pub text_spacing_trim: TextSpacingTrim,
+    pub punctuation: super::spacing_trim::Punctuation,
+    pub orientation: TextOrientation,
     /// `text-indent`: pixels or a share of the containing block.
     pub indent: Dim,
     /// `text-indent: ... hanging`.
@@ -546,6 +575,11 @@ fn from_reader(
     }
     let text_wrap_style = text_wrap_style(reader);
     let (indent, indent_hanging, indent_each_line) = parse_text_indent(reader);
+    let orientation = TextOrientation::parse(reader.text_or("text-orientation", "mixed"));
+    let vertical = reader
+        .text_or("writing-mode", "horizontal-tb")
+        .starts_with("vertical")
+        && orientation != TextOrientation::Sideways;
     TextStyle {
         size,
         font,
@@ -568,10 +602,10 @@ fn from_reader(
             reader.text_or("text-spacing-trim", "normal"),
             reader.text_or("font-feature-settings", "normal"),
             reader.text_or("font-variant-east-asian", "normal"),
-            reader
-                .text_or("writing-mode", "horizontal-tb")
-                .starts_with("vertical"),
+            vertical,
         ),
+        punctuation: super::spacing_trim::Punctuation::new(request.lang, vertical),
+        orientation,
         indent,
         indent_hanging,
         indent_each_line,

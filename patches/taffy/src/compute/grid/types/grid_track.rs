@@ -43,6 +43,8 @@ pub(in super::super) struct GridTrack {
     /// A temporary scratch value when sizing tracks
     /// Note: can be infinity
     pub growth_limit: f32,
+    /// 仅在定轨时求值；表达式本身仍保留，下一轮基准变化后重新计算。
+    pub fit_content_calc_limit: f32,
 
     /// A temporary scratch value when sizing tracks. Is used as an additional amount to add to the
     /// estimate for the available space in the opposite axis when content sizing items
@@ -54,6 +56,8 @@ pub(in super::super) struct GridTrack {
     pub base_size_planned_increase: f32,
     /// A temporary scratch value when "distributing space" to avoid clobbering the main variable
     pub growth_limit_planned_increase: f32,
+    /// 本轮跨轨项目触及该轨道，即使分配增量为零也要确定增长上限。
+    pub has_planned_growth: bool,
     /// A temporary scratch value when "distributing space"
     /// See: https://www.w3.org/TR/css3-grid-layout/#infinitely-growable
     pub infinitely_growable: bool,
@@ -74,10 +78,12 @@ impl GridTrack {
             offset: 0.0,
             base_size: 0.0,
             growth_limit: 0.0,
+            fit_content_calc_limit: f32::INFINITY,
             content_alignment_adjustment: 0.0,
             item_incurred_increase: 0.0,
             base_size_planned_increase: 0.0,
             growth_limit_planned_increase: 0.0,
+            has_planned_growth: false,
             infinitely_growable: false,
         }
     }
@@ -130,6 +136,7 @@ impl GridTrack {
     pub fn fit_content_limit(&self, axis_available_grid_space: Option<f32>) -> f32 {
         match self.max_track_sizing_function.0.tag() {
             CompactLength::FIT_CONTENT_PX_TAG => self.max_track_sizing_function.0.value(),
+            CompactLength::FIT_CONTENT_CALC_TAG => self.fit_content_calc_limit,
             CompactLength::FIT_CONTENT_PERCENT_TAG => match axis_available_grid_space {
                 Some(space) => space * self.max_track_sizing_function.0.value(),
                 None => f32::INFINITY,

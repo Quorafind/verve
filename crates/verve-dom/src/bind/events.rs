@@ -561,24 +561,30 @@ pub fn fire_with(
     trusted: bool,
     prepare: impl FnOnce(&mut Context, &JsObject) -> JsResult<()>,
 ) -> JsResult<(bool, JsObject)> {
-    let (bubbles, cancelable) = defaults(kind);
+    let resource_error = class == "Event" && kind == "error";
+    let (bubbles, cancelable) = if resource_error {
+        (false, false)
+    } else {
+        defaults(kind)
+    };
     let dict = native::object(context);
     dict.set(js_string!("bubbles"), bubbles, false, context)?;
     dict.set(js_string!("cancelable"), cancelable, false, context)?;
     // What the page itself does (a load, a change) stays where it happened; what a person did
     // crosses shadow boundaries.
-    let composed = !matches!(
-        kind,
-        "load"
-            | "change"
-            | "scroll"
-            | "scrollend"
-            | "select"
-            | "toggle"
-            | "beforetoggle"
-            | "invalid"
-            | "cancel"
-    );
+    let composed = !resource_error
+        && !matches!(
+            kind,
+            "load"
+                | "change"
+                | "scroll"
+                | "scrollend"
+                | "select"
+                | "toggle"
+                | "beforetoggle"
+                | "invalid"
+                | "cancel"
+        );
     dict.set(js_string!("composed"), composed, false, context)?;
     if class != "Event" && class != "CustomEvent" {
         let view = context.global_object();

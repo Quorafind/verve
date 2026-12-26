@@ -55,7 +55,11 @@ impl FontRegistry {
         self.families.contains_key(&key(family))
     }
 
-    /// How many faces were ever registered: a layout made at another number is out of date.
+    pub(crate) fn source_replaced(&mut self) {
+        self.generation += 1;
+    }
+
+    /// The version of the active font sources used by the layout caches.
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -163,18 +167,14 @@ fn normalized_slant(slant: Slant) -> Slant {
 }
 
 /// A slant (CSS Fonts 4 §5.2):
-/// - `normal` (or `oblique 0deg`): upright / ranges covering `0deg`, then positive oblique angles
+/// - `normal`: upright / ranges covering `0deg`, then positive oblique angles
 ///   ascending from `0deg`, then `italic`, then negative oblique angles descending from `0deg`.
 /// - `italic`: `italic`, then oblique `>= 11deg` ascending from `11deg`, then `0deg < a < 11deg`
 ///   descending from `11deg`, then `0deg`/`normal`, then `< 0deg` descending from `0deg`.
-/// - `oblique <angle>` (`angle >= 11deg`): ranges containing `angle`, then `> angle` ascending,
-///   then `0deg < a < angle` descending, then `italic`, then `0deg`/`normal`, then `< 0deg`.
-/// - `oblique <angle>` (`0 < angle < 11deg`): ranges containing `angle`, then `0deg <= a < angle`
-///   descending (including `normal` = `0deg`), then `> angle` ascending, then `italic`, then `< 0deg`.
-/// - Negative oblique angles mirror the positive rules.
+/// - `oblique` 先匹配同向角度，11 度起优先更陡的字形；零度及反向角度均先于
+///   `italic`（CSSWG #9389）。只有斜体的字体族仍按字重选出最后可用的字形。
 fn slant_rank(face: Slant, want: Slant) -> Rank {
     let face = normalized_slant(face);
-    let want = normalized_slant(want);
     match want {
         Slant::Normal => match face {
             Slant::Normal => Rank::INSIDE,
@@ -192,31 +192,25 @@ fn slant_rank(face: Slant, want: Slant) -> Rank {
             Slant::Oblique(_, high) => Rank(4, -high),
         },
         Slant::Oblique(angle, _) => {
-            // A backwards request is a forwards one with every face mirrored.
-            let (angle, face) = match face {
-                Slant::Oblique(low, high) if angle < 0. => (-angle, Slant::Oblique(-high, -low)),
-                other => (angle.abs(), other),
+            let nearest_angle = match face {
+                Slant::Italic => return Rank(4, 0.),
+                Slant::Normal => 0.,
+                Slant::Oblique(low, high) => nearest([low, high], angle),
             };
-            if angle >= 11. {
-                match face {
-                    Slant::Oblique(low, high) if (low..=high).contains(&angle) => Rank::INSIDE,
-                    Slant::Oblique(low, _) if low > angle => Rank(1, low - angle),
-                    Slant::Oblique(_, high) if high > 0. => Rank(2, angle - high),
-                    Slant::Italic => Rank(3, 0.),
-                    Slant::Normal => Rank(4, 0.),
-                    Slant::Oblique(_, high) if high == 0. => Rank(4, 0.),
-                    Slant::Oblique(_, high) => Rank(5, -high),
-                }
-            } else {
-                match face {
-                    Slant::Oblique(low, high) if (low..=high).contains(&angle) => Rank::INSIDE,
-                    Slant::Oblique(_, high) if high >= 0. && high < angle => Rank(1, angle - high),
-                    Slant::Normal => Rank(1, angle),
-                    Slant::Oblique(low, _) if low > angle => Rank(2, low - angle),
-                    Slant::Italic => Rank(3, 0.),
-                    Slant::Oblique(_, high) => Rank(4, -high),
-                }
+            if nearest_angle == angle {
+                return Rank::INSIDE;
             }
+            let mirrored = if angle < 0. {
+                -nearest_angle
+            } else {
+                nearest_angle
+            };
+            if mirrored <= 0. {
+                return Rank(3, -mirrored);
+            }
+            let target = angle.abs();
+            let preferred = (target >= 11.) == (mirrored > target);
+            Rank(if preferred { 1 } else { 2 }, (mirrored - target).abs())
         }
     }
 }
@@ -353,8 +347,8 @@ impl Region {
 }
 
 /// The names to resolve for a `font-family` list: each declared family (a registered face as it
-/// is, a generic family as the platform's names, any other as written), then the fallback chain.
-/// A list that names nothing falls to the platform's `serif`, the standard font.
+/// is, a generic family as the platform's names, any other as written), then the standard
+/// family for unavailable faces, then the script-specific fallback chain.
 pub fn stack(
     platform: Platform,
     declared: &[String],
@@ -376,12 +370,10 @@ pub fn stack(
             push(family);
         }
     }
-    if declared.is_empty() {
-        generic(platform, "serif")
-            .into_iter()
-            .flatten()
-            .for_each(|name| push(name));
-    }
+    generic(platform, "serif")
+        .into_iter()
+        .flatten()
+        .for_each(|name| push(name));
     for name in fallback_chain(platform, lang) {
         push(name);
     }
@@ -429,11 +421,31 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_faces_fall_back_to_the_same_stack_as_an_empty_list() {
+        let registry = FontRegistry::default();
+        for platform in [Platform::Windows, Platform::Linux, Platform::Mac] {
+            let initial = stack(platform, &[], Some("ja"), &registry);
+            let pending = stack(
+                platform,
+                &families("Pending, Missing"),
+                Some("ja"),
+                &registry,
+            );
+            assert_eq!(&pending[..2], ["Pending", "Missing"]);
+            assert_eq!(&pending[2..], initial);
+            let explicit = stack(platform, &families("Pending, serif"), Some("ja"), &registry);
+            assert_eq!(&explicit[1..], initial);
+        }
+    }
+
+    #[test]
     fn the_fallback_chain_follows_the_language() {
         let registry = FontRegistry::default();
         let plain = stack(Platform::Windows, &families("Arial"), None, &registry);
-        assert_eq!(plain[0], "Arial");
-        assert_eq!(plain[1], "Microsoft YaHei UI");
+        assert_eq!(
+            &plain[..3],
+            ["Arial", "Times New Roman", "Microsoft YaHei UI"]
+        );
         assert!(plain.contains(&"Segoe UI Emoji".to_owned()));
         let taiwan = stack(
             Platform::Windows,
@@ -441,7 +453,7 @@ mod tests {
             Some("zh-TW"),
             &registry,
         );
-        assert_eq!(taiwan[1], "Microsoft JhengHei UI");
+        assert_eq!(taiwan[2], "Microsoft JhengHei UI");
         let japan = fallback_chain(Platform::Windows, Some("ja"));
         assert_eq!(japan[0], "Yu Gothic UI");
         assert_eq!(
@@ -585,13 +597,28 @@ mod tests {
         assert_eq!(matched(&mixed, request(400., Slant::Italic, 100.)), [1]);
         assert_eq!(
             matched(&mixed[..2], request(400., Slant::Oblique(20., 20.), 100.)),
-            [1]
+            [0]
         );
         assert_eq!(
             matched(&mixed[..2], request(400., Slant::Oblique(-20., -20.), 100.)),
-            [1]
+            [0]
         );
         assert_eq!(matched(&mixed, request(400., Slant::Normal, 100.)), [0]);
+    }
+
+    #[test]
+    fn oblique_matches_ranges_in_both_directions_before_italic() {
+        let italic = face([400.; 2], Slant::Italic, [100.; 2]);
+        let negative = face([400.; 2], Slant::Oblique(-40., -30.), [100.; 2]);
+        let positive = face([400.; 2], Slant::Oblique(30., 40.), [100.; 2]);
+        let tilted = |angle| request(400., Slant::Oblique(angle, angle), 100.);
+        let faces = [negative, italic, positive];
+        for angle in [0., 5., 11., 20.] {
+            assert_eq!(matched(&faces[..2], tilted(angle)), [0]);
+            assert_eq!(matched(&faces[1..], tilted(-angle)), [1]);
+        }
+        assert_eq!(matched(&faces[1..2], tilted(20.)), [0]);
+        assert_eq!(matched(&faces[..2], FontRequest::default()), [1]);
     }
 
     #[test]
@@ -609,7 +636,7 @@ mod tests {
     #[test]
     fn css_fonts_4_slant_and_reversed_range_matching_edges() {
         let oblique = |low, high| face([400.; 2], Slant::Oblique(low, high), [100.; 2]);
-        // `oblique 0deg` is equivalent to `normal`, and a range covering 0deg matches `normal`.
+        // `oblique 0deg` and `normal` both match a range covering 0deg.
         let faces = [
             face([400.; 2], Slant::Italic, [100.; 2]),
             face([400.; 2], Slant::Normal, [100.; 2]),
@@ -623,11 +650,10 @@ mod tests {
         // `italic` prefers oblique >= 11deg (ascending) over oblique < 11deg.
         let ital_fb = [oblique(10., 10.), oblique(20., 20.)];
         assert_eq!(matched(&ital_fb, request(400., Slant::Italic, 100.)), [1]);
-        // `oblique 5deg` (< 11deg) prefers `normal` (0deg) over `oblique 20deg`.
         let shallow = [oblique(20., 20.), face([400.; 2], Slant::Normal, [100.; 2])];
         assert_eq!(
             matched(&shallow, request(400., Slant::Oblique(5., 5.), 100.)),
-            [1]
+            [0]
         );
         // Reversed weight/stretch range endpoints are normalized safely.
         let rev = [

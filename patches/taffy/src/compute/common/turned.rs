@@ -143,6 +143,9 @@ impl<S: CoreStyle> CoreStyle for TurnedStyle<S> {
     fn scrollbar_width(&self) -> f32 {
         self.style.scrollbar_width()
     }
+    fn scrollbar_gutter(&self) -> Option<Rect<f32>> {
+        self.style.scrollbar_gutter().map(|rect| self.turn.rect(rect))
+    }
     fn position(&self) -> Position {
         self.style.position()
     }

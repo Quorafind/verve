@@ -84,7 +84,7 @@ pub fn ot_lang_tag(lang: Option<&str>, lang_override: Option<&str>) -> [u8; 4] {
             .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
             .unwrap_or(raw);
         let bytes = unquoted.as_bytes();
-        if (1..=4).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_graphic()) {
+        if (1..=4).contains(&bytes.len()) && bytes.iter().all(|byte| (b' '..=b'~').contains(byte)) {
             let mut tag = [b' '; 4];
             tag[..bytes.len()].copy_from_slice(bytes);
             return tag;
@@ -592,6 +592,10 @@ pub trait TextMeasurer: Send + Sync + 'static {
     fn metrics(&self, font: FontKey, size: f32) -> FontMetrics;
     /// `text` shaped in one font.
     fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun>;
+    /// 直立竖排的等宽替代字形；没有替换时沿用原始缓存。
+    fn vertical_forms(&self, _glyphs: &GlyphBuf) -> Option<Arc<GlyphBuf>> {
+        None
+    }
     /// Queries the OpenType `halt` (horizontal) or `vhal` (vertical) half-width adjustment for
     /// `glyph_id` drawn in `glyph_font` at `size` CSS pixels. Returns `None` when the font lacks
     /// an entry for this glyph or the measurer does not expose OpenType tables.
@@ -738,6 +742,8 @@ mod tests {
         assert_eq!(zht.lang, *b"ZHT ");
         assert_eq!(ot_lang_tag(Some("zh-HK"), None), *b"ZHH ");
         assert_eq!(ot_lang_tag(Some("ja"), Some("\"SRB\"")), *b"SRB ");
+        assert_eq!(ot_lang_tag(Some("ja"), Some("\"SRB \"")), *b"SRB ");
+        assert_eq!(ot_lang_tag(None, Some("\" En \"")), *b" En ");
         assert_ne!(measurer.resolve(&[], ja), measurer.resolve(&[], zhs));
         assert_ne!(measurer.resolve(&[], zhs), measurer.resolve(&[], zht));
     }

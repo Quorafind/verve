@@ -14,7 +14,7 @@ use taffy::{
     Point, Position, Rect, RequestedAxis, ResolvedGridTracks, RunMode, Size, Style, TaffyError,
     TaffyResult, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
     compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_leaf_layout_with_baselines, compute_root_layout,
+    compute_leaf_layout_with_inline_basis, compute_root_layout,
 };
 
 mod fieldset;
@@ -107,6 +107,7 @@ impl CacheKey {
         self.kd_w == other.kd_w
             && self.kd_h == other.kd_h
             && (self.parent_w & NON_SIGN_MASK) == (other.parent_w & NON_SIGN_MASK)
+            && (self.parent_h & NON_SIGN_MASK) == (other.parent_h & NON_SIGN_MASK)
     }
 }
 
@@ -352,6 +353,7 @@ impl NodeData {
 struct GridChildStyle<'a> {
     style: &'a Style,
     cell: CellPlacement,
+    has_intrinsic_ratio: bool,
 }
 
 impl CoreStyle for GridChildStyle<'_> {
@@ -388,6 +390,9 @@ impl CoreStyle for GridChildStyle<'_> {
     #[inline(always)]
     fn scrollbar_width(&self) -> f32 {
         self.style.scrollbar_width()
+    }
+    fn scrollbar_gutter(&self) -> Option<taffy::Rect<f32>> {
+        self.style.scrollbar_gutter()
     }
     #[inline(always)]
     fn position(&self) -> Position {
@@ -428,6 +433,10 @@ impl CoreStyle for GridChildStyle<'_> {
 }
 
 impl GridItemStyle for GridChildStyle<'_> {
+    fn has_intrinsic_ratio(&self) -> bool {
+        self.has_intrinsic_ratio
+    }
+
     #[inline(always)]
     fn grid_row(&self) -> Line<GridPlacement<Self::CustomIdent>> {
         if self.cell.is_set() {
@@ -1024,22 +1033,8 @@ fn remap_style_calcs(style: &mut Style, mapped: &[*const ()]) {
     ] {
         remap_lp(side, mapped);
     }
-    let remap_track = |track: &mut taffy::TrackSizingFunction| {
-        let min_raw = track.min.into_raw();
-        if min_raw.is_calc()
-            && let Some(idx) = decode_calc_handle(min_raw.calc_value())
-            && let Some(&ptr) = mapped.get(idx)
-        {
-            track.min = LengthPercentage::calc(ptr).into();
-        }
-        let max_raw = track.max.into_raw();
-        if max_raw.is_calc()
-            && let Some(idx) = decode_calc_handle(max_raw.calc_value())
-            && let Some(&ptr) = mapped.get(idx)
-        {
-            track.max = LengthPercentage::calc(ptr).into();
-        }
-    };
+    let remap_track =
+        |track: &mut taffy::TrackSizingFunction| style_pool::remap_track(track, mapped);
     for list in [
         &mut style.grid_template_columns,
         &mut style.grid_template_rows,
@@ -1107,6 +1102,18 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
         let idx = usize::from(node_id);
         let style = &*self.tree.nodes[idx].style;
         let calcs = &self.tree.calcs;
+        let vertical_grid = self
+            .tree
+            .nodes
+            .get(self.tree.parents[idx] as usize)
+            .is_some_and(|parent| {
+                parent.style.display == Display::Grid && parent.style.writing_mode.is_vertical()
+            });
+        let inline_basis = if vertical_grid {
+            inputs.parent_size.height
+        } else {
+            inputs.parent_size.width
+        };
         let mut bands = Vec::new();
         if let Some(ctx) = block_ctx
             && ctx.has_floats()
@@ -1176,8 +1183,9 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
                 (self.measure_function)(known, available, node_id, context, style, &bands, run_mode)
             }
         };
-        let out = compute_leaf_layout_with_baselines(
+        let out = compute_leaf_layout_with_inline_basis(
             inputs,
+            inline_basis,
             style,
             |val, basis| resolve_calc_in(calcs, val, basis),
             measure,
@@ -1452,6 +1460,12 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutGridContainer
         GridChildStyle {
             style: &data.style,
             cell: data.cell,
+            has_intrinsic_ratio: data.style.item_is_replaced
+                && self
+                    .tree
+                    .naturals
+                    .get(&(usize::from(child_node_id) as u32))
+                    .is_some_and(|natural| natural.ratio.is_some()),
         }
     }
 

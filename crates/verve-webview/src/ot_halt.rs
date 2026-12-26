@@ -18,12 +18,21 @@ struct HaltEntry {
     offset_delta: i16,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LocalizedGlyph {
+    alternate: u16,
+    advance_delta: i32,
+}
+
 /// Cached `halt` (horizontal) and `vhal` (vertical) half-width adjustment tables for one font face.
 #[derive(Clone, Debug)]
 pub(crate) struct HaltTable {
     units_per_em: u16,
     halt: HashMap<u16, HaltEntry>,
     vhal: HashMap<u16, HaltEntry>,
+    vertical: HashMap<u16, u16>,
+    localized: HashMap<[u8; 4], HashMap<u16, LocalizedGlyph>>,
+    origins: HashMap<u16, Option<(u16, i32)>>,
 }
 
 /// Raw OpenType table slices borrowed from a font file or DirectWrite `TryGetFontTable`.
@@ -73,24 +82,65 @@ impl HaltTable {
         }
         let mut halt = HashMap::new();
         let mut vhal = HashMap::new();
+        let mut vertical = HashMap::new();
+        let mut localized = HashMap::new();
 
         if let Some(gpos) = raw.gpos {
             parse_gpos_feature(gpos, *b"halt", false, &mut halt);
             parse_gpos_feature(gpos, *b"vhal", true, &mut vhal);
         }
         if let Some(gsub) = raw.gsub {
+            visit_substitutions(gsub, *b"vert", |original, alternate| {
+                vertical.entry(original).or_insert(alternate);
+            });
             parse_gsub_feature(gsub, *b"halt", raw.hhea, raw.hmtx, units_per_em, &mut halt);
             parse_gsub_feature(gsub, *b"vhal", raw.vhea, raw.vmtx, units_per_em, &mut vhal);
+            localized = parse_localizations(gsub, raw.hhea, raw.hmtx, units_per_em);
         }
 
-        if halt.is_empty() && vhal.is_empty() {
+        if halt.is_empty() && vhal.is_empty() && vertical.is_empty() && localized.is_empty() {
             return None;
         }
+        let origins = localization_origins(&localized);
         Some(Self {
             units_per_em,
             halt,
             vhal,
+            vertical,
+            localized,
+            origins,
         })
+    }
+
+    pub(crate) fn vertical_glyph(&self, glyph_id: u32) -> Option<u32> {
+        let original = u16::try_from(glyph_id).ok()?;
+        self.vertical.get(&original).copied().map(u32::from)
+    }
+
+    pub(crate) fn has_localization(&self, lang: [u8; 4]) -> bool {
+        self.localized.contains_key(&lang)
+    }
+
+    pub(crate) fn localized_glyph(
+        &self,
+        glyph_id: u32,
+        lang: [u8; 4],
+        size: f32,
+    ) -> Option<(u32, f32)> {
+        let original = u16::try_from(glyph_id).ok()?;
+        let language = self.localized.get(&lang)?;
+        let (glyph, previous) = if let Some(glyph) = language.get(&original) {
+            (glyph, 0)
+        } else {
+            // 平台可能已按系统语言替换过字形；只逆推唯一来源，并扣掉已有的进宽变化。
+            let (nominal, previous) = (*self.origins.get(&original)?)?;
+            (language.get(&nominal)?, previous)
+        };
+        if glyph.alternate == original {
+            return None;
+        }
+        let delta = (glyph.advance_delta - previous) as f32 * size / f32::from(self.units_per_em);
+        Some((u32::from(glyph.alternate), delta))
     }
 
     /// Queries the scaled half-width adjustment for `glyph_id` at `size` CSS pixels.
@@ -101,7 +151,8 @@ impl HaltTable {
         Some(GlyphHalt {
             glyph_id: u32::from(entry.glyph_id),
             advance_delta: f32::from(entry.advance_delta) * scale,
-            offset_delta: f32::from(entry.offset_delta) * scale,
+            // OpenType 的 YPlacement 向上为正，竖排行内坐标向下为正。
+            offset_delta: f32::from(entry.offset_delta) * if vertical { -scale } else { scale },
         })
     }
 }
@@ -160,29 +211,143 @@ fn collect_feature_lookups(table: &[u8], tag: [u8; 4]) -> Vec<u16> {
     };
     let mut lookups = Vec::new();
     for i in 0..feat_count {
-        let rec = feat_list_off + 2 + i * 6;
-        let Some(rec_tag) = table.get(rec..rec + 4) else {
-            break;
-        };
-        if rec_tag != tag {
-            continue;
-        }
-        let Some(rel) = read_u16(table, rec + 4).map(usize::from) else {
-            continue;
-        };
-        let feat_off = feat_list_off + rel;
-        let Some(idx_count) = read_u16(table, feat_off + 2).map(usize::from) else {
-            continue;
-        };
-        for j in 0..idx_count {
-            if let Some(lookup_idx) = read_u16(table, feat_off + 4 + j * 2) {
-                lookups.push(lookup_idx);
-            }
-        }
+        append_feature_lookups(table, feat_list_off, i, tag, &mut lookups);
     }
     lookups.sort_unstable();
     lookups.dedup();
     lookups
+}
+
+fn append_feature_lookups(
+    table: &[u8],
+    list: usize,
+    index: usize,
+    tag: [u8; 4],
+    lookups: &mut Vec<u16>,
+) {
+    let record = list + 2 + index * 6;
+    if table.get(record..record + 4) != Some(tag.as_slice()) {
+        return;
+    }
+    let Some(offset) = read_u16(table, record + 4).map(|offset| list + usize::from(offset)) else {
+        return;
+    };
+    let Some(count) = read_u16(table, offset + 2) else {
+        return;
+    };
+    for index in 0..usize::from(count) {
+        if let Some(lookup) = read_u16(table, offset + 4 + index * 2) {
+            lookups.push(lookup);
+        }
+    }
+}
+
+fn language_localizations(table: &[u8]) -> Option<HashMap<[u8; 4], Option<Vec<u16>>>> {
+    let script_list = usize::from(read_u16(table, 4)?);
+    let feature_list = usize::from(read_u16(table, 6)?);
+    let feature_count = read_u16(table, feature_list)?;
+    let script_count = usize::from(read_u16(table, script_list)?);
+    let mut languages = HashMap::new();
+    for script_index in 0..script_count {
+        let record = script_list + 2 + script_index * 6;
+        let script = script_list + usize::from(read_u16(table, record + 4)?);
+        let language_count = usize::from(read_u16(table, script + 2)?);
+        for language_index in 0..language_count {
+            let record = script + 4 + language_index * 6;
+            let tag: [u8; 4] = table.get(record..record + 4)?.try_into().ok()?;
+            let language = script + usize::from(read_u16(table, record + 4)?);
+            let required = read_u16(table, language + 2)?;
+            let count = usize::from(read_u16(table, language + 4)?);
+            let indices = (0..count).map(|index| read_u16(table, language + 6 + index * 2));
+            let mut lookups = Vec::new();
+            for feature in std::iter::once(Some(required)).chain(indices).flatten() {
+                if feature < feature_count {
+                    append_feature_lookups(
+                        table,
+                        feature_list,
+                        usize::from(feature),
+                        *b"locl",
+                        &mut lookups,
+                    );
+                }
+            }
+            lookups.sort_unstable();
+            lookups.dedup();
+            languages
+                .entry(tag)
+                .and_modify(|known: &mut Option<Vec<u16>>| {
+                    if known.as_ref().is_some_and(|known| *known != lookups) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(lookups));
+        }
+    }
+    Some(languages)
+}
+
+fn localization_origins(
+    localized: &HashMap<[u8; 4], HashMap<u16, LocalizedGlyph>>,
+) -> HashMap<u16, Option<(u16, i32)>> {
+    let mut origins = HashMap::new();
+    for language in localized.values() {
+        for (&original, glyph) in language {
+            let entry = (original, glyph.advance_delta);
+            origins
+                .entry(glyph.alternate)
+                .and_modify(|known| {
+                    if *known != Some(entry) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(entry));
+        }
+    }
+    origins
+}
+
+fn parse_localizations(
+    table: &[u8],
+    hhea: Option<&[u8]>,
+    hmtx: Option<&[u8]>,
+    units_per_em: u16,
+) -> HashMap<[u8; 4], HashMap<u16, LocalizedGlyph>> {
+    let Some(languages) = language_localizations(table) else {
+        return HashMap::new();
+    };
+    let mut localized = HashMap::new();
+    for (language, lookups) in languages {
+        let Some(lookups) = lookups else { continue };
+        let mut substitutions = HashMap::new();
+        for lookup in lookups.into_iter().rev() {
+            let mut replacements = HashMap::new();
+            visit_substitution_lookups(table, [lookup], |original, alternate| {
+                let final_glyph = substitutions.get(&alternate).copied().unwrap_or(alternate);
+                replacements.entry(original).or_insert(final_glyph);
+            });
+            substitutions.extend(replacements);
+        }
+        if !substitutions.is_empty() {
+            localized.insert(
+                language,
+                substitutions
+                    .into_iter()
+                    .map(|(original, alternate)| {
+                        let advance = metric_advance(hhea, hmtx, original, units_per_em);
+                        let next = metric_advance(hhea, hmtx, alternate, units_per_em);
+                        (
+                            original,
+                            LocalizedGlyph {
+                                alternate,
+                                advance_delta: i32::from(next) - i32::from(advance),
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+        }
+    }
+    localized
 }
 
 /// Iterates over `(glyph_id, coverage_index)` pairs in an OpenType Coverage table (Format 1 & 2).
@@ -387,13 +552,44 @@ fn parse_gsub_feature(
     units_per_em: u16,
     out: &mut HashMap<u16, HaltEntry>,
 ) {
+    visit_substitutions(gsub, tag, |gid, alt_gid| {
+        if out.contains_key(&gid) {
+            return;
+        }
+        let orig_adv = metric_advance(hea, mtx, gid, units_per_em);
+        let alt_adv = metric_advance(hea, mtx, alt_gid, units_per_em);
+        let delta = i32::from(alt_adv) - i32::from(orig_adv);
+        if delta < 0
+            && let Ok(delta_i16) = i16::try_from(delta)
+        {
+            out.insert(
+                gid,
+                HaltEntry {
+                    glyph_id: alt_gid,
+                    advance_delta: delta_i16,
+                    offset_delta: 0,
+                },
+            );
+        }
+    });
+}
+
+fn visit_substitutions(gsub: &[u8], tag: [u8; 4], record: impl FnMut(u16, u16)) {
+    visit_substitution_lookups(gsub, collect_feature_lookups(gsub, tag), record);
+}
+
+fn visit_substitution_lookups(
+    gsub: &[u8],
+    lookups: impl IntoIterator<Item = u16>,
+    mut record: impl FnMut(u16, u16),
+) {
     let Some(lookup_list_off) = read_u16(gsub, 8).map(usize::from) else {
         return;
     };
     let Some(lookup_count) = read_u16(gsub, lookup_list_off).map(usize::from) else {
         return;
     };
-    for lookup_idx in collect_feature_lookups(gsub, tag) {
+    for lookup_idx in lookups {
         if usize::from(lookup_idx) >= lookup_count {
             continue;
         }
@@ -413,7 +609,7 @@ fn parse_gsub_feature(
             };
             let sub_off = lookup_off + sub_rel;
             match ltype {
-                1 => parse_single_subst(gsub, sub_off, hea, mtx, units_per_em, out),
+                1 => parse_single_subst(gsub, sub_off, &mut record),
                 7 => {
                     // Extension Substitution (LookupType 7) -> SingleSubst (ext_type == 1)
                     if read_u16(gsub, sub_off) == Some(1)
@@ -421,7 +617,7 @@ fn parse_gsub_feature(
                         && let Some(ext_rel) = read_u32(gsub, sub_off + 4).map(|v| v as usize)
                         && let Some(target) = sub_off.checked_add(ext_rel)
                     {
-                        parse_single_subst(gsub, target, hea, mtx, units_per_em, out);
+                        parse_single_subst(gsub, target, &mut record);
                     }
                 }
                 _ => {}
@@ -430,14 +626,7 @@ fn parse_gsub_feature(
     }
 }
 
-fn parse_single_subst(
-    gsub: &[u8],
-    sub_off: usize,
-    hea: Option<&[u8]>,
-    mtx: Option<&[u8]>,
-    units_per_em: u16,
-    out: &mut HashMap<u16, HaltEntry>,
-) {
+fn parse_single_subst(gsub: &[u8], sub_off: usize, record: &mut impl FnMut(u16, u16)) {
     let (Some(format), Some(cov_rel)) = (
         read_u16(gsub, sub_off),
         read_u16(gsub, sub_off + 2).map(usize::from),
@@ -445,26 +634,6 @@ fn parse_single_subst(
         return;
     };
     let cov_off = sub_off + cov_rel;
-    let mut record = |gid: u16, alt_gid: u16| {
-        if out.contains_key(&gid) {
-            return;
-        }
-        let orig_adv = metric_advance(hea, mtx, gid, units_per_em);
-        let alt_adv = metric_advance(hea, mtx, alt_gid, units_per_em);
-        let delta = i32::from(alt_adv) - i32::from(orig_adv);
-        if delta < 0
-            && let Ok(delta_i16) = i16::try_from(delta)
-        {
-            out.insert(
-                gid,
-                HaltEntry {
-                    glyph_id: alt_gid,
-                    advance_delta: delta_i16,
-                    offset_delta: 0,
-                },
-            );
-        }
-    };
     match format {
         1 => {
             let Some(delta) = read_i16(gsub, sub_off + 4) else {
@@ -598,6 +767,109 @@ mod tests {
         assert!((close.advance_delta + 10.).abs() < 0.01);
         assert!(close.offset_delta.abs() < 0.01);
         assert!(parsed.query(99, 20., false).is_none());
+    }
+
+    #[test]
+    fn vertical_forms_use_their_own_positioning_before_half_width_adjustment() {
+        let head = make_head(1000);
+        let mut subst = Vec::new();
+        for value in [2, 8, 1, 42, 1, 1, 10] {
+            push_u16(&mut subst, value);
+        }
+        let mut position = Vec::new();
+        for value in [1, 10, 0x000a, 500, -500, 1, 1, 42] {
+            push_i16(&mut position, value);
+        }
+        let gpos = make_layout_table(*b"vhal", 1, &position);
+        let gsub = make_layout_table(*b"vert", 1, &subst);
+        let parsed = HaltTable::from_tables(RawHaltTables {
+            head: &head,
+            gsub: Some(&gsub),
+            gpos: Some(&gpos),
+            ..RawHaltTables::default()
+        })
+        .unwrap();
+        assert_eq!(parsed.vertical_glyph(10), Some(42));
+        assert_eq!(parsed.vertical_glyph(11), None);
+        assert!(parsed.query(10, 20., true).is_none());
+        assert!(parsed.query(42, 20., false).is_none());
+        let adjusted = parsed.query(42, 20., true).unwrap();
+        assert_eq!(adjusted.glyph_id, 42);
+        assert_eq!(adjusted.advance_delta, -10.);
+        assert_eq!(adjusted.offset_delta, -10.);
+
+        let vrt2 = make_layout_table(*b"vrt2", 1, &subst);
+        let without_vert = HaltTable::from_tables(RawHaltTables {
+            head: &head,
+            gsub: Some(&vrt2),
+            gpos: Some(&gpos),
+            ..RawHaltTables::default()
+        })
+        .unwrap();
+        assert_eq!(without_vert.vertical_glyph(10), None);
+    }
+
+    #[test]
+    fn localized_platform_glyph_uses_the_requested_language_only_once() {
+        let variant = |alternate, advance_delta| LocalizedGlyph {
+            alternate,
+            advance_delta,
+        };
+        let localized = HashMap::from([
+            (*b"JAN ", HashMap::from([(1, variant(2, -25))])),
+            (*b"ZHS ", HashMap::from([(1, variant(3, 500))])),
+            (*b"ZHT ", HashMap::from([(1, variant(4, 500))])),
+            (*b"KOR ", HashMap::from([(5, variant(4, 250))])),
+        ]);
+        let table = HaltTable {
+            units_per_em: 1000,
+            halt: HashMap::new(),
+            vhal: HashMap::new(),
+            vertical: HashMap::new(),
+            origins: localization_origins(&localized),
+            localized,
+        };
+        assert_eq!(table.localized_glyph(3, *b"JAN ", 20.), Some((2, -10.5)));
+        assert_eq!(table.localized_glyph(2, *b"JAN ", 20.), None);
+        assert_eq!(table.localized_glyph(4, *b"JAN ", 20.), None);
+        assert_eq!(table.localized_glyph(3, *b"KOR ", 20.), None);
+    }
+
+    #[test]
+    fn locale_substitution_is_scoped_to_the_language_system_and_updates_advance() {
+        let mut substitution = Vec::new();
+        for value in [2, 8, 1, 2, 1, 1, 1] {
+            push_u16(&mut substitution, value);
+        }
+        let mut gsub = make_layout_table(*b"locl", 1, &substitution);
+        let script_list_offset = gsub.len() as u16;
+        gsub[4..6].copy_from_slice(&script_list_offset.to_be_bytes());
+        push_u16(&mut gsub, 1);
+        gsub.extend_from_slice(b"hani");
+        for value in [8, 0, 2] {
+            push_u16(&mut gsub, value);
+        }
+        gsub.extend_from_slice(b"JAN ");
+        push_u16(&mut gsub, 16);
+        gsub.extend_from_slice(b"ZHS ");
+        for value in [22, 0, u16::MAX, 0, 0, u16::MAX, 1, 0] {
+            push_u16(&mut gsub, value);
+        }
+
+        let head = make_head(1000);
+        let (hhea, hmtx) = make_hhea_hmtx(&[500, 500, 1000]);
+        let parsed = HaltTable::from_tables(RawHaltTables {
+            head: &head,
+            hhea: Some(&hhea),
+            hmtx: Some(&hmtx),
+            gsub: Some(&gsub),
+            ..RawHaltTables::default()
+        })
+        .unwrap();
+        assert_eq!(parsed.localized_glyph(1, *b"ZHS ", 20.), Some((2, 10.)));
+        assert_eq!(parsed.localized_glyph(2, *b"ZHS ", 20.), None);
+        assert_eq!(parsed.localized_glyph(1, *b"JAN ", 20.), None);
+        assert_eq!(parsed.localized_glyph(1, [0; 4], 20.), None);
     }
 
     #[test]

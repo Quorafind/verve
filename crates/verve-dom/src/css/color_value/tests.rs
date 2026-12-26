@@ -48,6 +48,31 @@ fn legacy_colours_are_written_back_as_rgb() {
 }
 
 #[test]
+fn color_percentages_can_be_compared_before_layout() {
+    for (source, specified, computed) in [
+        ("clamp(50%, 80%, 70%)", "calc(70%)", "0.7"),
+        ("max(0%, min(60%, 40%))", "calc(40%)", "0.4"),
+        ("min(-40%, 50%)", "calc(-40%)", "0"),
+    ] {
+        assert_eq!(alpha_specified(source).as_deref(), Some(specified));
+        assert_eq!(alpha_computed(source).as_deref(), Some(computed));
+    }
+    assert!(alpha_specified("min(1px, 50%)").is_none());
+    assert_eq!(computed("rgb(max(50%, 100%) 0 0)"), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn byte_alpha_is_serialized_with_a_round_tripping_decimal() {
+    assert_eq!(specified("#00800080"), "rgba(0, 128, 0, 0.5)");
+    assert_eq!(computed("#00800080"), "rgba(0, 128, 0, 0.5)");
+    assert_eq!(specified("#ff000001"), "rgba(255, 0, 0, 0.004)");
+    assert_eq!(
+        specified("rgba(0, 128, 0, 0.501234)"),
+        "rgba(0, 128, 0, 0.501234)"
+    );
+}
+
+#[test]
 fn a_missing_channel_keeps_a_modern_notation() {
     assert_eq!(
         specified("rgb(none 20 30)"),

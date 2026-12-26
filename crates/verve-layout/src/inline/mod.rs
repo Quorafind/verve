@@ -109,6 +109,7 @@ pub struct TextFragment {
     /// The baseline's distance from the top of the block's content.
     pub baseline: f32,
     pub paint: Arc<TextPaint>,
+    pub(crate) sideways: bool,
     pub generated: bool,
     /// The text cannot be selected.
     pub select_none: bool,

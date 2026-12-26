@@ -14,7 +14,7 @@ use super::{
     PADDING_SIDES, Position, ReadContext, Reader, VerticalPadding, WRITING_CIS_AUTO_H,
     WRITING_CIS_AUTO_W, WRITING_CIS_SKIP_H, WRITING_CIS_SKIP_W, WRITING_CONTENT_HIDDEN,
     WRITING_SUBGRID_OWN_COL_GAP, WRITING_SUBGRID_OWN_ROW_GAP, floats_right, logical_side,
-    overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
+    overflow::overflow_pair, parse_fit_content_dim, parse_intrinsic_size,
 };
 use crate::grid::{self, Raw};
 use crate::layout_tree::Natural;
@@ -93,6 +93,7 @@ pub(super) fn read_layout_style(
         css_aspect,
         css_w_any,
         css_h_any,
+        context.blockify && !position.is_out_of_flow(),
         &mut style,
     );
     // Of a picture with a ratio, the keywords for the width of its content say what `auto` does.
@@ -115,7 +116,15 @@ pub(super) fn read_layout_style(
         &mut style,
         &mut follow,
     );
-    if context.snapshot.dom.is_iframe_document_root(node) && style.size.height == Dimension::AUTO {
+    // 横排 XML 和怪异模式下的根盒按内容确定高度，标准 HTML 子文档沿用视口高度。
+    let dom = &context.snapshot.dom;
+    if style.size.height == Dimension::AUTO
+        && dom.is_iframe_document_root(node)
+        && (wm.is_vertical()
+            || dom
+                .parent(node)
+                .is_some_and(|doc| dom.is_html_document(doc) && !dom.is_in_quirks_mode(doc)))
+    {
         style.size.height = percent(1.);
     }
     if context.grid.is_grid() {
@@ -204,13 +213,17 @@ fn box_model(
         taffy::Position::Relative
     };
     if float {
-        style.float = if floats_right(reader.text_or("float", "none"), reader.container_is_rtl()) {
+        style.float = if floats_right(reader.text_or("float", "none"), || {
+            reader.container_is_rtl()
+        }) {
             Float::Right
         } else {
             Float::Left
         };
     }
-    style.clear = match logical_side(reader.text_or("clear", "none"), reader.container_is_rtl()) {
+    style.clear = match logical_side(reader.text_or("clear", "none"), || {
+        reader.container_is_rtl()
+    }) {
         "left" => Clear::Left,
         "right" => Clear::Right,
         "both" => Clear::Both,
@@ -270,7 +283,7 @@ fn normalize_out_of_flow_margins(style: &mut taffy::Style) {
     }
 }
 
-fn taffy_overflow(clip: Clip) -> Overflow {
+pub(crate) fn taffy_overflow(clip: Clip) -> Overflow {
     match clip {
         Clip::Visible => Overflow::Visible,
         Clip::Cut => Overflow::Clip,
@@ -594,9 +607,16 @@ fn item_alignment(
     } else {
         context.grid.is_vertical()
     };
-    let logical_align_self = reader
-        .text("align-self")
-        .and_then(|t| item_align(t, own_items));
+    let logical_align_self = reader.text("align-self").and_then(|text| {
+        // Flex 的 auto 取父容器的对齐，显式 normal 则使用 stretch 的静态位置。
+        if context.blockify && !context.grid.is_grid() && text.trim() == "normal" {
+            return Some(AlignItems::STRETCH);
+        }
+        if matches!(text.split_whitespace().last(), Some("left" | "right")) {
+            return None;
+        }
+        item_align(text, own_items)
+    });
     let logical_justify_self = reader.text("justify-self").and_then(|t| {
         let names_side = t.contains("left") || t.contains("right");
         item_align(t, item_sides(names_side && reader.container_is_rtl()))
@@ -949,6 +969,7 @@ fn intrinsic(
     css_aspect: Option<f32>,
     css_wide: bool,
     css_high: bool,
+    flex_or_grid_item: bool,
     style: &mut taffy::Style,
 ) -> Follow {
     // A `<video>` with a poster is as big as its poster; without one, 300x150.
@@ -1008,6 +1029,24 @@ fn intrinsic(
         };
         let override_ratio = !aspect_has_auto && css_aspect.is_some();
         let border_box_ratio = override_ratio && style.box_sizing == BoxSizing::BorderBox;
+        // 固有尺寸是测量输入，并非指定宽高；弹性分配或网格拉伸后才知道另一轴。
+        if flex_or_grid_item
+            && !(css_wide && css_high)
+            && let Some(ratio) = eff_ratio
+        {
+            style.aspect_ratio = None;
+            return Follow::Measured(Natural {
+                size: Some(if !override_ratio {
+                    [nw, nh]
+                } else if vertical {
+                    [nh * ratio, nh]
+                } else {
+                    [nw, nw / ratio]
+                }),
+                ratio: Some(ratio),
+                is_border_box: border_box_ratio,
+            });
+        }
         return match (css_wide, css_high, eff_ratio) {
             (true, true, ratio) => {
                 if is_share(style.size.width) || is_high_share {

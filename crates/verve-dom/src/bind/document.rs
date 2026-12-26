@@ -95,16 +95,9 @@ fn read_written(parser: &mut crate::html::StreamParser, dom: &mut Dom) {
     while let crate::html::Step::Script(_) = parser.step(dom) {}
 }
 
-fn root_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
-    dom.children(doc)
-        .iter()
-        .copied()
-        .find(|c| dom.get(*c).is_some_and(|n| n.is_element()))
-}
-
 /// The document's `html` element: its document element, when that is an HTML `<html>`.
 fn html_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
-    root_element(dom, doc).filter(|html| {
+    dom.document_element(doc).filter(|html| {
         dom.get(*html)
             .is_some_and(|n| n.namespace == Namespace::Html && n.tag() == Some("html"))
     })
@@ -160,7 +153,7 @@ fn set_body_color(
 }
 
 fn child_tagged(dom: &Dom, doc: NodeId, tag: &str) -> Option<NodeId> {
-    let html = root_element(dom, doc)?;
+    let html = dom.document_element(doc)?;
     dom.children(html)
         .iter()
         .copied()
@@ -493,7 +486,7 @@ const DOCUMENT_METHODS: &[Method] = &[
         let (root, hit, hook) = {
             let state = shared.borrow();
             (
-                root_element(&state.dom, doc),
+                state.dom.document_element(doc),
                 crate::hit_test(&state, x, y),
                 state.box_query_hook.clone(),
             )
@@ -647,7 +640,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         "documentElement",
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
-            let id = read_dom(cx, |dom| root_element(dom, doc));
+            let id = read_dom(cx, |dom| dom.document_element(doc));
             Ok(wrap_opt(cx, id))
         }),
         None,
@@ -683,7 +676,9 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
                 ));
             };
             // In place of the body element there is, or else last in the document element.
-            let (old, root) = read_dom(cx, |dom| (body_element(dom, doc), root_element(dom, doc)));
+            let (old, root) = read_dom(cx, |dom| {
+                (body_element(dom, doc), dom.document_element(doc))
+            });
             if old == Some(body) {
                 return Ok(JsValue::undefined());
             }
@@ -949,7 +944,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
             let id = read_dom(cx, |dom| {
-                root_element(dom, doc).filter(|root| {
+                dom.document_element(doc).filter(|root| {
                     dom.get(*root)
                         .is_some_and(|n| n.namespace == Namespace::Svg && n.tag() == Some("svg"))
                 })
@@ -1086,7 +1081,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         "scrollingElement",
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
-            let id = read_dom(cx, |dom| root_element(dom, doc));
+            let id = read_dom(cx, |dom| dom.document_element(doc));
             Ok(wrap_opt(cx, id))
         }),
         None,
@@ -1152,11 +1147,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         }),
         None,
     ),
-    (
-        "styleSheets",
-        Some(|_, _, cx| super::cssom::style_sheets(cx)),
-        None,
-    ),
+    ("styleSheets", Some(super::cssom::style_sheets), None),
     (
         "adoptedStyleSheets",
         Some(|this, _, cx| super::cssom::adopted_sheets(node_of(this)?, cx)),

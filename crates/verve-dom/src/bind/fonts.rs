@@ -60,7 +60,7 @@ impl FaceStatus {
 /// Where a face's font comes from.
 #[derive(Clone, Debug)]
 enum Source {
-    /// The addresses of the `url()`s of a `src` not tried yet, the next one last.
+    /// 末项是当前候选，只有失败才弹出，以保留实际成功的绝对地址。
     Urls(Vec<String>),
     /// Bytes the script gave.
     Bytes,
@@ -313,11 +313,11 @@ pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
         let state = state.borrow();
         let document = state.base_url();
         let sheet_trees: Vec<(NodeId, &Sheet)> =
-            state.sheets.iter().map(|r| (r.tree, &r.sheet)).collect();
+            state.active_sheets().map(|r| (r.tree, &r.sheet)).collect();
         let order = LayerOrder::new(&sheet_trees);
         let mut ordinal = 0usize;
         let mut ranked: Vec<((Origin, u32, usize), Arc<FontFaceRule>, Url)> = Vec::new();
-        for (sheet_idx, record) in state.sheets.iter().enumerate() {
+        for (sheet_idx, record) in state.active_sheets().enumerate() {
             let origin = match record.owner {
                 SheetOwner::UserAgent | SheetOwner::Quirks => Origin::UserAgent,
                 SheetOwner::User(_) => Origin::User,
@@ -387,6 +387,7 @@ pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
     }
     // The document's text is read again only when it changed, or a face is new.
     let reread = added || shared(context).borrow().fonts.scanned != Some(revision);
+    let mut available = None;
     let mut text: Option<String> = None;
     for (face, ranges) in unloaded {
         let wanted = ranges.is_empty()
@@ -400,13 +401,45 @@ pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
                     &ranges,
                 );
         if wanted {
-            load_face(context, &face)?;
+            let available = available.get_or_insert_with(|| loaded_css_sources(context));
+            let cached = with_face(&face.clone().into(), |entry| {
+                if entry.status != FaceStatus::Unloaded {
+                    return None;
+                }
+                let Source::Urls(urls) = &entry.source else {
+                    return None;
+                };
+                available.get(urls.last()?).cloned()
+            })?;
+            if let Some(bytes) = cached {
+                register_unpacked(context, &face, bytes)?;
+            } else {
+                load_face(context, &face)?;
+            }
         }
     }
     if reread {
         shared(context).borrow_mut().fonts.scanned = Some(revision);
     }
     Ok(())
+}
+
+fn loaded_css_sources(context: &Context) -> HashMap<String, Arc<[u8]>> {
+    // 只共享当前文档仍在使用、已通过加载检查的字节，不共享描述符、Promise 或加载状态。
+    let state = shared(context);
+    let state = state.borrow();
+    let mut available = HashMap::new();
+    for entry in &state.fonts.css {
+        let _ = with_face(&entry.face.clone().into(), |face| {
+            if let (FaceStatus::Loaded, Source::Urls(urls), Some(bytes)) =
+                (face.status, &face.source, &face.bytes)
+                && let Some(url) = urls.last()
+            {
+                available.insert(url.clone(), Arc::clone(bytes));
+            }
+        });
+    }
+    available
 }
 
 /// [`sync_css_faces`] with the `<style>` elements read again first, so that a rule a script has
@@ -428,8 +461,13 @@ fn settle(context: &mut Context, face: &JsObject, outcome: FontOutcome) -> JsRes
     if outcome == FontOutcome::Loaded {
         return finish(context, face, Ok(()));
     }
+    with_face(&face.clone().into(), |entry| {
+        if let Source::Urls(urls) = &mut entry.source {
+            urls.pop();
+        }
+    })?;
     if request_next(context, face)? {
-        return Ok(());
+        return refresh(context, false);
     }
     let why = dom_error(context, "A network error occurred.", "NetworkError");
     finish(context, face, Err(why))
@@ -515,6 +553,10 @@ fn accept(context: &mut Context, face: &JsObject, bytes: Arc<[u8]>) -> JsResult<
     let Ok(unpacked) = crate::woff::unpack(bytes) else {
         return reject_bytes(context, face);
     };
+    register_unpacked(context, face, unpacked)
+}
+
+fn register_unpacked(context: &mut Context, face: &JsObject, unpacked: Arc<[u8]>) -> JsResult<()> {
     let (data, css_face) = with_face(&face.clone().into(), |f| {
         (font_data(&f.descriptors, Arc::clone(&unpacked)), f.css)
     })?;
@@ -609,7 +651,6 @@ fn load_face(context: &mut Context, face: &JsObject) -> JsResult<JsValue> {
     let value = face.clone().into();
     let (loaded, status) = with_face(&value, |f| (f.loaded.to_js_value(), f.status))?;
     if status == FaceStatus::Unloaded {
-        with_face(&value, |f| f.status = FaceStatus::Loading)?;
         let asked = request_next(context, face)?;
         refresh(context, false)?;
         if !asked {
@@ -621,9 +662,12 @@ fn load_face(context: &mut Context, face: &JsObject) -> JsResult<JsValue> {
 
 /// Asks the host for the next of a face's sources; answers whether there was one.
 fn request_next(context: &Context, face: &JsObject) -> JsResult<bool> {
-    let (id, url) = with_face(&face.clone().into(), |f| match &mut f.source {
-        Source::Urls(urls) => (f.id, urls.pop()),
-        Source::Bytes => (f.id, None),
+    let (id, url) = with_face(&face.clone().into(), |entry| {
+        entry.status = FaceStatus::Loading;
+        match &entry.source {
+            Source::Urls(urls) => (entry.id, urls.last().cloned()),
+            Source::Bytes => (entry.id, None),
+        }
     })?;
     let Some(url) = url else {
         return Ok(false);

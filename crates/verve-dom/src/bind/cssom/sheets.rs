@@ -1,19 +1,22 @@
 //! The sheets: `StyleSheet` and `CSSStyleSheet`, the `sheet` of a `<style>`, a `<link>` and an
 //! `@import`, `document.styleSheets` and `adoptedStyleSheets`.
 
-use boa_engine::{Context, JsResult, JsValue, js_string};
-use verve::native::{self, arg, arg_text, hidden, js_text, list_of, type_error};
+use std::cell::RefCell;
+
+use boa_engine::heap::HeapObj;
+use boa_engine::object::LegacyPlatformObject;
+use boa_engine::property::PropertyDescriptor;
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
+use boa_heap::Trace;
+use verve::native::{self, arg, arg_text, closure, js_text, list_of, type_error};
 
 use super::lists::set_media_text;
 use super::{
-    OBJECT, SHEETS, cached, changed, delete_from, insert_into, media_list, modifiable, remember,
-    rule_list, rule_object, sheet_object, sheet_of, sync_indexed, sync_rules, text_or_null,
-    unsigned, with_cssom,
+    OBJECT, cached, changed, delete_from, insert_into, media_list, modifiable, remember, rule_list,
+    rule_object, sheet_object, sheet_of, sync_rules, text_or_null, unsigned, with_cssom,
 };
 use crate::bind::node::{read_dom, wrap};
-use crate::bind::{
-    Accessor, Kind, Method, dom_error, handle_instance, handle_of, native_instance, node_of,
-};
+use crate::bind::{Accessor, Kind, Method, dom_error, handle_instance, handle_of, node_of};
 use crate::cssom::{Id, Owner, parse_media_list};
 use crate::dom::NodeId;
 use crate::state::shared;
@@ -25,7 +28,10 @@ fn owner_element(sheet: Id, context: &Context) -> Option<NodeId> {
         Owner::Element(id) => Some(id),
         _ => None,
     })?;
-    read_dom(context, |dom| dom.is_connected(owner)).then_some(owner)
+    read_dom(context, |dom| {
+        dom.is_connected(owner) || dom.document_of(owner).is_some()
+    })
+    .then_some(owner)
 }
 
 pub(super) const SHEET_ACCESSORS: &[Accessor] = &[
@@ -110,7 +116,7 @@ pub(super) const STYLE_SHEET_ACCESSORS: &[Accessor] = &[
             let sheet = sheet_of(this)?;
             let disabled = arg(args, 0).to_boolean();
             with_cssom(cx, |c| c.set_disabled(sheet, disabled));
-            changed(cx);
+            shared(cx).borrow_mut().sheets_changed();
             Ok(JsValue::undefined())
         }),
     ),
@@ -216,7 +222,8 @@ pub(super) fn construct_sheet(
         }
         disabled = options.get(js_string!("disabled"), context)?.to_boolean();
     }
-    let id = with_cssom(context, |c| c.constructed_sheet(media, disabled));
+    let document = crate::bind::frames::window_document(context);
+    let id = with_cssom(context, |c| c.constructed_sheet(media, disabled, document));
     let object = handle_instance(new_target, Kind::Sheet, id, context)?;
     remember(context, OBJECT, id, &object);
     Ok(object.into())
@@ -239,13 +246,15 @@ fn link_sheet(context: &mut Context, id: NodeId) -> JsValue {
         let mut state = state.borrow_mut();
         let state = &mut *state;
         match state.link_sources.get(&id) {
-            Some((text, url)) if state.dom.is_connected(id) => {
+            Some((text, url)) if crate::load::link_has_sheet(state, id) => {
                 let sheet = state.cssom.element_sheet(id, text);
                 if let Some(data) = state.cssom.sheet_mut(sheet)
                     && data.href.is_none()
                 {
                     data.href = Some(url.to_string());
                 }
+                let clean = state.link_origin_clean.get(&id).copied().unwrap_or(false);
+                state.cssom.set_origin_clean(sheet, clean);
                 Some((sheet, state.dom.get_attr(id, "media")))
             }
             _ => None,
@@ -309,7 +318,9 @@ pub const STYLE_ELEMENT_ACCESSORS: &[Accessor] = &[(
     Some(|this, _, cx| {
         let id = node_of(this)?;
         // Only a `<style>` in a document has a sheet.
-        if !read_dom(cx, |dom| dom.document_of(id).is_some()) {
+        if !read_dom(cx, |dom| {
+            dom.is_connected(id) || dom.document_of(id).is_some()
+        }) {
             return Ok(JsValue::null());
         }
         Ok(element_sheet(cx, id))
@@ -317,57 +328,101 @@ pub const STYLE_ELEMENT_ACCESSORS: &[Accessor] = &[(
     None,
 )];
 
-/// `document.styleSheets`: the sheet of every `<style>` in the document, in order.
-pub fn style_sheets(context: &mut Context) -> JsResult<JsValue> {
-    let ids: Vec<(NodeId, bool)> = {
+#[derive(Default)]
+struct SheetNodes {
+    revision: Option<(u64, usize)>,
+    nodes: Vec<NodeId>,
+}
+
+#[derive(Trace, JsData)]
+struct SheetList {
+    root: HeapObj,
+    #[boa_heap(ignore)]
+    found: RefCell<SheetNodes>,
+}
+
+impl SheetList {
+    fn read<ResultType>(
+        object: &JsObject,
+        context: &Context,
+        read: impl FnOnce(&[NodeId]) -> ResultType,
+    ) -> JsResult<ResultType> {
+        let list = object
+            .downcast_ref::<Self>()
+            .ok_or_else(|| type_error("Illegal invocation"))?;
         let state = shared(context);
         let state = state.borrow();
-        let mut ids: Vec<(NodeId, bool)> = state
-            .dom
-            .style_sheets()
-            .into_iter()
-            .map(|(id, _)| (id, false))
-            .collect();
-        ids.extend(
-            state
-                .link_sources
-                .keys()
-                .filter(|id| state.dom.root_of(**id) == state.dom.root_of(state.dom.document))
-                .filter(|id| state.dom.is_connected(**id))
-                .map(|id| (*id, true)),
-        );
-        ids.sort_by(|a, b| state.dom.order(a.0, b.0));
-        ids
-    };
-    let sheets: Vec<JsValue> = ids
-        .into_iter()
-        .map(|(id, link)| {
-            if link {
+        let mut found = list.found.borrow_mut();
+        // 连接、移除和换址都会改变树版本；异步完成的链接还会新增表源。
+        let revision = (state.dom.revision, state.link_sources.len());
+        if found.revision != Some(revision) {
+            let root = node_of(&list.root.to_js_object().into())?;
+            found.nodes = state.dom.descendants(root);
+            found
+                .nodes
+                .retain(|id| match state.dom.get(*id).and_then(|node| node.tag()) {
+                    Some("style") => true,
+                    Some("link") => {
+                        state.link_sources.contains_key(id)
+                            && crate::load::link_has_sheet(&state, *id)
+                    }
+                    _ => false,
+                });
+            found.revision = Some(revision);
+        }
+        Ok(read(&found.nodes))
+    }
+}
+
+impl LegacyPlatformObject for SheetList {
+    const INDEXED: bool = true;
+
+    fn length(object: &JsObject, context: &mut Context) -> JsResult<u32> {
+        Self::read(object, context, |nodes| nodes.len() as u32)
+    }
+
+    fn get_index(object: &JsObject, index: u32, context: &mut Context) -> JsResult<JsValue> {
+        let Some(id) = Self::read(object, context, |nodes| nodes.get(index as usize).copied())?
+        else {
+            return Ok(JsValue::undefined());
+        };
+        Ok(
+            if read_dom(context, |dom| {
+                dom.get(id).and_then(|node| node.tag()) == Some("link")
+            }) {
                 link_sheet(context, id)
             } else {
                 element_sheet(context, id)
-            }
-        })
-        .collect();
-    // One list, the same each time it is asked for, brought up to date.
-    let list = match cached(context, SHEETS, 0) {
-        Some(list) => list,
-        None => {
-            let list = native_instance(context, "StyleSheetList", Kind::Plain, 0);
-            remember(context, SHEETS, 0, &list);
-            list
-        }
-    };
-    let length = sheets.len();
-    sync_indexed(&list, sheets, context)?;
-    hidden(&list, js_string!("__length"), length as u32, context)?;
-    Ok(list.into())
+            },
+        )
+    }
+}
+
+pub fn style_sheets(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let root = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    crate::bind::live::same_object(this, "styleSheets", context, |context| {
+        let prototype = crate::state::class_prototype(context, "StyleSheetList");
+        let data = SheetList {
+            root: HeapObj::from(root),
+            found: RefCell::default(),
+        };
+        Ok(
+            JsObject::from_proto_and_data_legacy_platform_in::<SheetList, _, _>(
+                prototype,
+                data,
+                context.heap_mut(),
+            )
+            .into(),
+        )
+    })
 }
 
 pub(super) const STYLE_SHEET_LIST_ACCESSORS: &[Accessor] = &[(
     "length",
     Some(|this, _, cx| match this.as_object() {
-        Some(list) => list.get(js_string!("__length"), cx),
+        Some(list) => Ok(SheetList::length(&list, cx)?.into()),
         None => Ok(0.into()),
     }),
     None,
@@ -388,13 +443,28 @@ pub(super) const STYLE_SHEET_LIST_METHODS: &[Method] = &[("item", 1, |this, args
 
 /// `adoptedStyleSheets` of the tree rooted at `tree` (a document or a shadow root).
 pub fn adopted_sheets(tree: NodeId, context: &mut Context) -> JsResult<JsValue> {
-    let sheets: Vec<JsValue> = shared(context)
-        .borrow()
-        .adopted
-        .get(&tree)
-        .map(|list| list.iter().map(|(_, s)| s.clone().into()).collect())
-        .unwrap_or_default();
-    Ok(native::array(context, sheets))
+    let key = (verve::current_world(context), tree);
+    let object = if let Some(object) = shared(context).borrow().adopted_lists.get(&key) {
+        object.clone()
+    } else {
+        let sheets: Vec<JsValue> = shared(context)
+            .borrow()
+            .adopted
+            .get(&tree)
+            .map(|list| list.iter().map(|(_, s)| s.clone().into()).collect())
+            .unwrap_or_default();
+        let object = native::array(context, sheets)
+            .as_object()
+            .expect("native::array returns an object");
+        install_adopted_mutators(tree, &object, context)?;
+        shared(context)
+            .borrow_mut()
+            .adopted_lists
+            .insert(key, object.clone());
+        object
+    };
+    sync_adopted_array(tree, &object, context)?;
+    Ok(object.into())
 }
 
 /// Sets the `adoptedStyleSheets` of the tree rooted at `tree`; `owner` names its class in the
@@ -405,34 +475,216 @@ pub fn set_adopted_sheets(
     given: &JsValue,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let mut adopted = Vec::new();
-    for sheet in list_of(given, context)? {
-        match (handle_of(&sheet, Kind::Sheet), sheet.as_object()) {
-            (Some(id), Some(object)) => {
-                let constructed = with_cssom(context, |c| {
-                    c.sheet(id).is_some_and(|s| s.owner == Owner::Constructed)
-                });
-                if !constructed {
-                    return Err(dom_error(
-                        context,
-                        &format!(
-                            "Failed to set the 'adoptedStyleSheets' property on '{owner}': Can't adopt non-constructed stylesheets."
-                        ),
-                        "NotAllowedError",
-                    ));
-                }
-                adopted.push((id, object));
-            }
-            _ => {
-                return Err(type_error(format!(
-                    "Failed to set the 'adoptedStyleSheets' property on '{owner}': Failed to convert value to 'CSSStyleSheet'."
-                )));
-            }
+    let adopted = collect_adopted(tree, owner, given, context)?;
+    let key = (verve::current_world(context), tree);
+    let object = match shared(context).borrow().adopted_lists.get(&key) {
+        Some(object) => object.clone(),
+        None => {
+            let values = adopted
+                .iter()
+                .map(|(_, object)| object.clone().into())
+                .collect();
+            let object = native::array(context, values)
+                .as_object()
+                .expect("native::array returns an object");
+            install_adopted_mutators(tree, &object, context)?;
+            shared(context)
+                .borrow_mut()
+                .adopted_lists
+                .insert(key, object.clone());
+            object
         }
-    }
+    };
+    write_adopted_array(&object, &adopted, context)?;
     let state = shared(context);
     let mut state = state.borrow_mut();
+    let changed = state.adopted.get(&tree).map(|old| {
+        old.iter().map(|(id, _)| id).collect::<Vec<_>>()
+            != adopted.iter().map(|(id, _)| id).collect::<Vec<_>>()
+    }) != Some(false);
     state.adopted.insert(tree, adopted);
-    state.sheets_changed();
+    if changed {
+        state.sheets_changed();
+    }
     Ok(JsValue::undefined())
+}
+
+fn collect_adopted(
+    tree: NodeId,
+    owner: &str,
+    given: &JsValue,
+    context: &mut Context,
+) -> JsResult<Vec<(u32, JsObject)>> {
+    let mut adopted = Vec::new();
+    for sheet in list_of(given, context)? {
+        let (Some(id), Some(object)) = (handle_of(&sheet, Kind::Sheet), sheet.as_object()) else {
+            return Err(type_error(format!(
+                "Failed to set the 'adoptedStyleSheets' property on '{owner}': \
+                 Failed to convert value to 'CSSStyleSheet'."
+            )));
+        };
+        let constructed = with_cssom(context, |c| {
+            c.sheet(id).is_some_and(|s| s.owner == Owner::Constructed)
+        });
+        if !constructed {
+            return Err(dom_error(
+                context,
+                &format!(
+                    "Failed to set the 'adoptedStyleSheets' property on '{owner}': \
+                     Can't adopt non-constructed stylesheets."
+                ),
+                "NotAllowedError",
+            ));
+        }
+        let target_document = {
+            let shared = shared(context);
+            let state = shared.borrow();
+            if state.dom.is_shadow_root(tree) {
+                state
+                    .dom
+                    .shadow_host(tree)
+                    .map(|host| state.dom.node_document(host))
+            } else {
+                Some(state.dom.node_document(tree))
+            }
+        };
+        let same_document = with_cssom(context, |c| {
+            c.sheet(id)
+                .and_then(|sheet| sheet.constructed_document)
+                .zip(target_document)
+                .is_some_and(|(source, target)| source == target)
+        });
+        if !same_document {
+            return Err(dom_error(
+                context,
+                &format!(
+                    "Failed to set the 'adoptedStyleSheets' property on '{owner}': \
+                     The stylesheet was constructed in another document."
+                ),
+                "NotAllowedError",
+            ));
+        }
+        adopted.push((id, object));
+    }
+    Ok(adopted)
+}
+
+fn sync_adopted_array(tree: NodeId, object: &JsObject, context: &mut Context) -> JsResult<()> {
+    let given: JsValue = object.clone().into();
+    let adopted = collect_adopted(tree, "Document", &given, context)?;
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let changed = state.adopted.get(&tree).map(|old| {
+        old.iter().map(|(id, _)| id).collect::<Vec<_>>()
+            != adopted.iter().map(|(id, _)| id).collect::<Vec<_>>()
+    }) != Some(false);
+    if changed {
+        state.adopted.insert(tree, adopted);
+        state.sheets_changed();
+    }
+    Ok(())
+}
+
+fn write_adopted_array(
+    object: &JsObject,
+    adopted: &[(u32, JsObject)],
+    context: &mut Context,
+) -> JsResult<()> {
+    let old_length = object
+        .get(js_string!("length"), context)?
+        .to_length(context)?;
+    for (index, (_, sheet)) in adopted.iter().enumerate() {
+        object.create_data_property_or_throw(
+            js_string!(index.to_string()),
+            sheet.clone(),
+            context,
+        )?;
+    }
+    object.set(js_string!("length"), adopted.len(), true, context)?;
+    for index in adopted.len()..old_length as usize {
+        object.delete_property_or_throw(js_string!(index.to_string()), context)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Trace)]
+struct AdoptedMutation {
+    tree: NodeId,
+    original: HeapObj,
+}
+
+fn call_adopted_original(
+    this: &JsValue,
+    args: &[JsValue],
+    captures: &AdoptedMutation,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let value = captures.original.to_js_object().call(this, args, context)?;
+    if let Some(object) = this.as_object() {
+        sync_adopted_array(captures.tree, &object, context)?;
+    }
+    Ok(value)
+}
+
+fn call_adopted_insert(
+    this: &JsValue,
+    args: &[JsValue],
+    captures: &AdoptedMutation,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let given = native::array(context, args.to_vec());
+    collect_adopted(captures.tree, "Document", &given, context)?;
+    call_adopted_original(this, args, captures, context)
+}
+
+fn call_adopted_splice(
+    this: &JsValue,
+    args: &[JsValue],
+    captures: &AdoptedMutation,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let given = native::array(context, args.iter().skip(2).cloned().collect());
+    collect_adopted(captures.tree, "Document", &given, context)?;
+    call_adopted_original(this, args, captures, context)
+}
+
+fn install_adopted_mutators(
+    tree: NodeId,
+    object: &JsObject,
+    context: &mut Context,
+) -> JsResult<()> {
+    let prototype = context.intrinsics().constructors().array().prototype();
+    for (name, function, length) in [
+        ("push", call_adopted_insert as _, 1),
+        ("unshift", call_adopted_insert as _, 1),
+        ("splice", call_adopted_splice as _, 2),
+        ("pop", call_adopted_original as _, 0),
+        ("shift", call_adopted_original as _, 0),
+        ("reverse", call_adopted_original as _, 0),
+    ] {
+        let original = prototype.get(js_string!(name), context)?;
+        let Some(original) = original.as_object() else {
+            continue;
+        };
+        let wrapped = closure(
+            context,
+            name,
+            length,
+            function,
+            AdoptedMutation {
+                tree,
+                original: HeapObj::from_js_object(original),
+            },
+        );
+        object.define_property_or_throw(
+            js_string!(name),
+            PropertyDescriptor::builder()
+                .value(wrapped)
+                .writable(true)
+                .enumerable(false)
+                .configurable(true),
+            context,
+        )?;
+    }
+    Ok(())
 }

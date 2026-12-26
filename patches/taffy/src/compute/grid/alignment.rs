@@ -7,7 +7,7 @@ use crate::compute::common::alignment::{
 use crate::compute::common::baseline::BaselineGroup;
 use crate::geometry::{AbstractAxis, InBothAbsAxis, Line, Point, Rect, Size};
 use crate::style::{
-    AlignContent, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, CoreStyle, GridItemStyle, Overflow,
+    AlignContent, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, CoreStyle, GridItemStyle,
     Position,
 };
 use crate::tree::{Layout, LayoutPartialTreeExt, NodeId, SizingMode};
@@ -74,6 +74,20 @@ pub(super) fn align_tracks(
             seen_non_collapsed_track = true;
         }
     });
+
+    // 折叠轨两侧的槽重合。偶数下标存前一轨的结束边，奇数下标存后一轨的起始边。
+    if num_tracks < tracks.len() / 2 {
+        for index in (1..tracks.len()).step_by(2) {
+            if tracks[index].is_collapsed {
+                tracks[index + 1].offset = tracks[index - 1].offset;
+            }
+        }
+        for index in (1..tracks.len()).step_by(2).rev() {
+            if tracks[index].is_collapsed {
+                tracks[index].offset = tracks[(index + 2).min(tracks.len() - 1)].offset;
+            }
+        }
+    }
 }
 
 /// Final geometry and baseline metrics returned by [`align_and_position_item`].
@@ -104,12 +118,15 @@ pub(super) fn align_and_position_item(
     container_is_vertical: bool,
     (extent, edges): (&mut ContentExtent, &ContentEdges),
 ) -> PositionedItem {
-    let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
+    let grid_area_size = Size {
+        width: f32_max(0.0, grid_area.right - grid_area.left),
+        height: f32_max(0.0, grid_area.bottom - grid_area.top),
+    };
 
     let style = tree.get_grid_child_style(node);
 
     let overflow = style.overflow();
-    let scrollbar_width = style.scrollbar_width();
+    let scrollbar_size = super::super::common::scrollbar_gutter(&style, false).sum_axes();
     let aspect_ratio = style.aspect_ratio();
     // Resolve writing-mode-relative self-start/self-end keywords against the item's own
     // writing mode and direction along both physical axes.
@@ -148,7 +165,6 @@ pub(super) fn align_and_position_item(
     let inherent_size = style
         .size()
         .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
     let min_size = style
         .min_size()
@@ -164,19 +180,18 @@ pub(super) fn align_and_position_item(
         .maybe_add(box_sizing_adjustment);
 
     // Resolve default alignment styles if they are set on neither the parent or the node itself
-    // Note: if the child has a preferred aspect ratio but neither width or height are set, then the width is stretched
-    // and the then height is calculated from the width according the aspect ratio
-    // See: https://www.w3.org/TR/css-grid-1/#grid-item-sizing
+    // 默认对齐仍需考虑比例传递，但不能把传递结果当成显式尺寸。
+    let ratio_size = inherent_size.maybe_apply_aspect_ratio(aspect_ratio);
     let alignment_styles = InBothAbsAxis {
         horizontal: justify_self.or(container_alignment_styles.horizontal).unwrap_or_else(|| {
-            if inherent_size.width.is_some() {
+            if style.has_intrinsic_ratio() || ratio_size.width.is_some() {
                 AlignSelf::START
             } else {
                 AlignSelf::STRETCH
             }
         }),
         vertical: align_self.or(container_alignment_styles.vertical).unwrap_or_else(|| {
-            if inherent_size.height.is_some() || aspect_ratio.is_some() {
+            if style.has_intrinsic_ratio() || ratio_size.height.is_some() || aspect_ratio.is_some() {
                 AlignSelf::START
             } else {
                 AlignSelf::STRETCH
@@ -219,10 +234,7 @@ pub(super) fn align_and_position_item(
         None
     });
 
-    // Reapply aspect ratio after stretch and absolute position width adjustments
-    let Size { width, height } = Size { width, height: inherent_size.height }.maybe_apply_aspect_ratio(aspect_ratio);
-
-    let height = height.or_else(|| {
+    let height = inherent_size.height.or_else(|| {
         if position == Position::Absolute && matches!(align_self, None | Some(AlignSelf::STRETCH)) {
             if let (Some(top), Some(bottom)) = (inset_vertical.start, inset_vertical.end) {
                 return Some(f32_max(grid_area_minus_item_margins_size.height - top - bottom, 0.0));
@@ -243,7 +255,7 @@ pub(super) fn align_and_position_item(
 
         None
     });
-    // Reapply aspect ratio after stretch and absolute position height adjustments
+    // Stretch both auto axes before transferring a size through the preferred ratio.
     let Size { width, height } = Size { width, height }.maybe_apply_aspect_ratio(aspect_ratio);
 
     // Clamp size by min and max width/height
@@ -306,11 +318,6 @@ pub(super) fn align_and_position_item(
             scrolls: edges.scrolls,
         },
     );
-
-    let scrollbar_size = Size {
-        width: if overflow.y == Overflow::Scroll { scrollbar_width } else { 0.0 },
-        height: if overflow.x == Overflow::Scroll { scrollbar_width } else { 0.0 },
-    };
 
     let resolved_margin = Rect { left: x_margin.start, right: x_margin.end, top: y_margin.start, bottom: y_margin.end };
 

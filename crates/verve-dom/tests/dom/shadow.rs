@@ -261,6 +261,89 @@ fn an_outer_tree_styles_a_part_and_wins_normal_cascades() {
 }
 
 #[test]
+fn language_ranges_cross_the_host_but_not_singleton_subtags() {
+    on_page(|| {
+        let mut page = shadow_page();
+        let result = page.eval(
+            r#"
+            const {host, root} = hosted('', '<span></span>');
+            const inner = root.firstChild;
+            host.lang = 'zh-Hant-TW';
+            const results = [inner.matches(':lang(fr, zh-TW)'), inner.matches(':lang("*-TW")')];
+            inner.lang = 'fr-x-private';
+            results.push(inner.matches(':lang(fr-private)'), inner.matches(':lang(fr-X)'));
+            inner.lang = 'fr-ninechars';
+            results.push(inner.matches(':lang(fr)'));
+            inner.lang = '';
+            results.push(inner.matches(':lang("")'), inner.matches(':lang("*")'));
+            results.join('|')
+            "#,
+        );
+        assert_eq!(result, "true|true|false|true|false|true|false");
+    });
+}
+
+#[test]
+fn shadow_arguments_keep_their_selector_restrictions() {
+    on_page(|| {
+        let mut page = shadow_page();
+        let result = page.eval(
+            r#"
+            const section = document.createElement('section');
+            const host = document.createElement('my-host');
+            section.append(host);
+            document.body.append(section);
+            const root = host.attachShadow({mode: 'open'});
+            root.innerHTML = `<style>
+                :host(:is(section my-host)) { padding-left: 5px }
+                :host(:where(section my-host, my-host)) { padding-right: 7px }
+            </style>`;
+            const style = getComputedStyle(host);
+            const supports = selector => CSS.supports(`selector(${selector})`);
+            [style.paddingLeft, style.paddingRight, ...[
+                ':host(:is(section my-host))', ':host(:not(section my-host))',
+                ':host(:is(my-host))', '::slotted(div > span)', '::slotted(div, span)',
+                '::slotted(span):hover', '::slotted(span:hover)', '::slotted(*)::before',
+                ':not(::before)', ':nth-child(1 of ::after)'
+            ].map(supports)].join('|')
+            "#,
+        );
+        assert_eq!(
+            result,
+            "0px|7px|false|false|true|false|false|false|true|true|false|false"
+        );
+    });
+}
+
+#[test]
+fn part_names_and_states_apply_to_the_exposed_element() {
+    on_page(|| {
+        let mut page = shadow_page();
+        let result = page.eval(
+            r#"
+            const sheet = document.createElement('style');
+            sheet.textContent = 'div::part(action primary):disabled { padding-left: 22px }';
+            document.head.append(sheet);
+            const {root} = hosted('', '<button part="primary action" disabled></button>');
+            const button = root.firstChild;
+            const matches = () => getComputedStyle(button).paddingLeft === '22px';
+            const results = [sheet.sheet.cssRules[0].selectorText, matches()];
+            button.disabled = false;
+            results.push(matches());
+            button.disabled = true;
+            button.setAttribute('part', 'action');
+            results.push(matches());
+            results.join('|')
+            "#,
+        );
+        assert_eq!(
+            result,
+            "div::part(action primary):disabled|true|false|false"
+        );
+    });
+}
+
+#[test]
 fn what_is_slotted_inherits_from_its_slot() {
     on_page(|| {
         let mut page = shadow_page();

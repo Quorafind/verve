@@ -8,6 +8,64 @@ use crate::common::{Page, on_page, styled};
 use verve_dom::Options;
 
 #[test]
+fn svg_stroke_defaults_and_baselines_survive_the_cascade() {
+    on_page(|| {
+        let mut page = styled(
+            "svg { --join: round }",
+            r#"<svg><path id="plain"/><g dominant-baseline="central" stroke-linecap="round">
+               <text id="label" stroke-linecap="invalid" stroke-linejoin="var(--join)"
+                     baseline-shift="-3" clip="rect(0px 2px 4px 6px)">A</text>
+               </g></svg>"#,
+        );
+        for (name, value) in [
+            ("stroke-linecap", "butt"),
+            ("stroke-linejoin", "miter"),
+            ("stroke-miterlimit", "4"),
+            ("stroke-dasharray", "none"),
+            ("text-anchor", "start"),
+            ("dominant-baseline", "auto"),
+        ] {
+            assert_eq!(common::style(&mut page, "plain", name), value, "{name}");
+        }
+        for (name, value) in [
+            ("stroke-linecap", "round"),
+            ("stroke-linejoin", "round"),
+            ("dominant-baseline", "central"),
+            ("baseline-shift", "-3px"),
+            ("clip", "rect(0px, 2px, 4px, 6px)"),
+        ] {
+            assert_eq!(common::style(&mut page, "label", name), value, "{name}");
+        }
+    });
+}
+
+#[test]
+fn svg_presentation_attributes_cascade_and_resolve_custom_properties() {
+    on_page(|| {
+        let mut page = styled(
+            "svg { --width: 5px } .override { stroke-width: 9px; marker-end: none }",
+            r#"<svg><g stroke-width="var(--width)" fill="green" marker-end="url(#a)">
+               <rect id="inherited"/><rect id="own" stroke-width="3" marker-end="url(#b)"/>
+               <rect id="rule" class="override" stroke-width="var(--width)" marker-end="url(#b)"/>
+               </g></svg><div id="html" stroke-width="8px"></div>"#,
+        );
+        assert_eq!(common::style(&mut page, "inherited", "stroke-width"), "5px");
+        assert_eq!(
+            common::style(&mut page, "inherited", "fill"),
+            "rgb(0, 128, 0)"
+        );
+        assert_eq!(common::style(&mut page, "own", "stroke-width"), "3px");
+        assert_eq!(common::style(&mut page, "rule", "stroke-width"), "9px");
+        assert!(common::style(&mut page, "inherited", "marker-end").contains("#a"));
+        assert!(common::style(&mut page, "own", "marker-end").contains("#b"));
+        assert_eq!(common::style(&mut page, "rule", "marker-end"), "none");
+        assert_eq!(common::style(&mut page, "html", "stroke-width"), "1px");
+        page.eval("document.querySelector('svg').style.setProperty('--width', '7px')");
+        assert_eq!(common::style(&mut page, "inherited", "stroke-width"), "7px");
+    });
+}
+
+#[test]
 fn custom_properties_inherit_reset_and_are_read_back() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -325,5 +383,35 @@ fn custom_properties_shared_between_styles_stay_apart_when_one_changes() {
         page.eval("document.getElementById('r').style.removeProperty('--a')");
         assert_eq!(css(&mut page, "s", "--a"), "1px");
         assert_eq!(css(&mut page, "g", "--d"), "2px");
+    });
+}
+
+#[test]
+fn logical_properties_compete_after_variable_driven_axes_are_computed() {
+    on_page(|| {
+        let mut page = common::styled(
+            "#outer { writing-mode: vertical-lr } \
+             #target { --mode: vertical-rl; --axis: var(--mode); --dir: rtl; \
+                     writing-mode: var(--axis); direction: var(--dir); \
+                     margin-block-start: 3px; margin-right: 7px; margin-inline-start: 5px }",
+            "<div id=outer><div id=target></div></div>",
+        );
+        for (property, expected) in [
+            ("margin-block-start", "7px"),
+            ("margin-right", "7px"),
+            ("margin-left", "0px"),
+            ("margin-bottom", "5px"),
+        ] {
+            assert_eq!(common::style(&mut page, "target", property), expected);
+        }
+        page.eval("document.getElementById('target').style.setProperty('--mode', 'sideways-lr')");
+        for (property, expected) in [
+            ("margin-block-start", "3px"),
+            ("margin-left", "3px"),
+            ("margin-right", "7px"),
+            ("margin-top", "5px"),
+        ] {
+            assert_eq!(common::style(&mut page, "target", property), expected);
+        }
     });
 }

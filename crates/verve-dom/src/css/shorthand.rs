@@ -7,8 +7,102 @@ use super::cascade::Style;
 use super::easing::Easing;
 use super::layers::Layered;
 use super::syntax::{split_outside, words};
-use super::values::{ROOT_FONT_SIZE, font_longhands};
+use super::values::ROOT_FONT_SIZE;
 use crate::cssom::shorthand::{FONT_ALL_LONGHANDS, FONT_RESET_ONLY};
+
+/// 按字体长属性的语法区分简写前缀与字号，避免把数字型 calc 当成长度。
+pub(crate) fn font_longhands(value: &str) -> Option<Vec<(&'static str, String)>> {
+    let parts = super::serialize::parts(value);
+    if let [system] = parts.as_slice()
+        && matches!(
+            system.to_ascii_lowercase().as_str(),
+            "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+        )
+    {
+        return Some(vec![
+            ("font-style", "normal".into()),
+            ("font-variant", "normal".into()),
+            ("font-variant-caps", "normal".into()),
+            ("font-weight", "400".into()),
+            ("font-stretch", "100%".into()),
+            ("font-size", "16px".into()),
+            ("line-height", "normal".into()),
+            ("font-family", "sans-serif".into()),
+        ]);
+    }
+    let mut style = "normal".to_owned();
+    let mut variant = "normal".to_owned();
+    let mut weight = "normal".to_owned();
+    let mut stretch = "normal".to_owned();
+    let mut prefix_count = 0;
+    let mut index = 0;
+    while let Some(part) = parts.get(index) {
+        let lower = part.to_ascii_lowercase();
+        // 数字型 calc 可作权重，长度型 calc 和带单位的零应保留为字号。
+        if super::grammar::checked("font-size", part) == Some(true) {
+            break;
+        }
+        prefix_count += 1;
+        if prefix_count > 4 {
+            return None;
+        }
+        match lower.as_str() {
+            "normal" => {}
+            "italic" if style == "normal" => style = lower,
+            "oblique" if style == "normal" => {
+                style = lower;
+                if let Some(angle) = parts.get(index + 1)
+                    && super::grammar::checked("font-style", &format!("oblique {angle}"))
+                        == Some(true)
+                {
+                    style = format!("oblique {angle}");
+                    index += 1;
+                }
+            }
+            "small-caps" if variant == "normal" => variant = lower,
+            "condensed" | "expanded" | "semi-condensed" | "semi-expanded" | "extra-condensed"
+            | "extra-expanded" | "ultra-condensed" | "ultra-expanded"
+                if stretch == "normal" =>
+            {
+                stretch = lower;
+            }
+            _ if weight == "normal"
+                && super::grammar::checked("font-weight", part) == Some(true) =>
+            {
+                weight = lower;
+            }
+            _ => return None,
+        }
+        index += 1;
+    }
+    let size = parts.get(index)?.clone();
+    index += 1;
+    let line_height = if parts.get(index).is_some_and(|part| part == "/") {
+        let line = parts.get(index + 1)?.clone();
+        index += 2;
+        line
+    } else {
+        "normal".to_owned()
+    };
+    let family = super::serialize::by_commas(parts.get(index..)?)
+        .into_iter()
+        .map(|words| words.join(" "))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if family.is_empty() || super::grammar::checked("line-height", &line_height) != Some(true) {
+        return None;
+    }
+    Some(vec![
+        ("font-style", style),
+        ("font-variant", variant.clone()),
+        ("font-variant-caps", variant),
+        ("font-weight", weight),
+        ("font-stretch", stretch),
+        ("font-size", size),
+        ("line-height", line_height),
+        ("font-family", family),
+    ])
+}
 
 /// Opens one shorthand: writes its longhands and itself into the style.
 type Expand = fn(&mut Style, &str, &str);

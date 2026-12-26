@@ -305,6 +305,7 @@ impl Features {
                 parent,
                 next_only,
             } if !in_has => {
+                self.sibling = true;
                 let target = SiblingTarget {
                     shape: shape.map_or_else(Compound::default, Compound::anchor),
                     parent: parent.map(Compound::anchor),

@@ -10,6 +10,7 @@
 //! [`specified`] answers only for the properties it knows, and only for values it can read
 //! whole; anything else is written back as it was set.
 
+mod grid;
 mod math;
 mod names;
 mod painting;
@@ -23,6 +24,10 @@ pub(super) use painting::held_amount;
 pub(crate) use strings::{is_local_or_whole, resolved_address, with_urls};
 use strings::{string_text, string_value};
 use units::{angles_in_degrees, is_angle};
+
+pub(super) fn grid_template_areas(value: &str) -> Option<String> {
+    grid::grid_template_areas(value)
+}
 pub(crate) use units::{is_time_property, times_in_seconds};
 
 use super::color_value::number_text;
@@ -54,6 +59,7 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "font-size-adjust" => font_size_adjust(&parts),
         "font-palette" => super::palette::serialize_font_palette(value, false),
         "font-feature-settings" => feature_settings(&parts),
+        "font-language-override" => language_tag(value),
         "font-variation-settings" => variation_settings(&parts),
         "font-synthesis" => in_order(
             &parts,
@@ -96,15 +102,18 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         "object-position" | "perspective-origin" | "offset-anchor" | "offset-position" => {
             position(&parts)
         }
-        "grid-row" | "grid-column" => grid_lines(&parts, 2),
-        "grid-area" => grid_lines(&parts, 4),
+        "grid-row" | "grid-column" => grid::grid_lines(&parts, 2),
+        "grid-area" => grid::grid_lines(&parts, 4),
         "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
-            grid_line(&parts)
+            grid::grid_line(&parts)
         }
-        "grid-template" | "grid" | "grid-template-rows" | "grid-template-columns" => {
-            grid_template(&parts)
-        }
-        "grid-template-areas" => grid_template_areas(&parts),
+        "grid-template"
+        | "grid"
+        | "grid-template-rows"
+        | "grid-template-columns"
+        | "grid-auto-rows"
+        | "grid-auto-columns" => grid::grid_template(&parts),
+        "grid-template-areas" => grid_template_areas(value),
         "animation-range" => animation_range(&parts),
         "animation-range-start" => range_list(&parts, "0%"),
         "animation-range-end" => range_list(&parts, "100%"),
@@ -593,6 +602,14 @@ fn font_size_adjust(parts: &[String]) -> Option<String> {
     }
 }
 
+pub(super) fn language_tag(value: &str) -> Option<String> {
+    let tag = string_value(value)?;
+    if !(1..=4).contains(&tag.len()) || !tag.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return None;
+    }
+    Some(string_text(tag.trim_end_matches(' ')))
+}
+
 /// `font-feature-settings`: each tag in double quotes, `1` and `on` left out, `off` as `0`.
 fn feature_settings(parts: &[String]) -> Option<String> {
     if let [one] = parts
@@ -1007,141 +1024,6 @@ fn transform(parts: &[String]) -> Option<String> {
 
 // ─── Grids ──────────────────────────────────────────────────────────────────────────────────
 
-/// One `<grid-line>`: `span`, the number and the name, in that order; a `span 1` with a name
-/// has no number.
-fn grid_line(parts: &[String]) -> Option<String> {
-    if let [one] = parts
-        && one.eq_ignore_ascii_case("auto")
-    {
-        return Some("auto".to_owned());
-    }
-    let (mut span, mut number, mut name) = (false, None, None);
-    for part in parts {
-        if part.eq_ignore_ascii_case("span") {
-            span = true;
-        } else if let Some(n) = plain_number(part) {
-            number = Some(number_text(n));
-        } else if let Some(math) = math(part) {
-            number = Some(math);
-        } else if part.contains('(') {
-            return None;
-        } else {
-            name = Some(part.clone());
-        }
-    }
-    if span && number.as_deref() == Some("1") && name.is_some() {
-        number = None;
-    }
-    let mut out = Vec::new();
-    if span {
-        out.push("span".to_owned());
-    }
-    out.extend(number);
-    out.extend(name);
-    Some(out.join(" "))
-}
-
-/// Whether a grid line is a name alone, which a line left out after it repeats.
-fn is_line_name(line: &str) -> bool {
-    !line.contains(' ') && line != "auto" && plain_number(line).is_none()
-}
-
-/// `grid-row`, `grid-column` (`count` 2) and `grid-area` (4): the lines, those left out at the
-/// end that would be filled in as they are.
-fn grid_lines(parts: &[String], count: usize) -> Option<String> {
-    let lines: Vec<String> = by_slashes(parts)
-        .into_iter()
-        .map(grid_line)
-        .collect::<Option<_>>()?;
-    if lines.is_empty() || lines.len() > count {
-        return None;
-    }
-    let fill = |of: &str| {
-        if is_line_name(of) {
-            of.to_owned()
-        } else {
-            "auto".to_owned()
-        }
-    };
-    let mut lines = lines;
-    if count == 2 {
-        if lines.len() == 2 && lines[1] == fill(&lines[0]) {
-            lines.pop();
-        }
-    } else {
-        // Row start, column start, row end, column end: a column end left out is the column
-        // start's, the others the row start's.
-        loop {
-            let n = lines.len();
-            let filled = match n {
-                4 => fill(&lines[1]),
-                3 | 2 => fill(&lines[0]),
-                _ => break,
-            };
-            if lines[n - 1] != filled {
-                break;
-            }
-            lines.pop();
-        }
-    }
-    Some(lines.join(" / "))
-}
-
-/// The grid templates: `none / none` as `none`, empty `[]` left out and neighbouring line
-/// names put together, a lone `0` as `0px`, and an area row's `auto` size left out.
-fn grid_template(parts: &[String]) -> Option<String> {
-    let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
-    if matches!(lower.as_slice(), [a, slash, b] if a == "none" && slash == "/" && b == "none") {
-        return Some("none".to_owned());
-    }
-    if lower.first().is_some_and(|p| p == "subgrid") {
-        // Each `[…]` of a subgrid is a line of its own, an empty one too.
-        let out: Vec<String> = parts
-            .iter()
-            .map(
-                |p| match p.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
-                    Some(inner) => format!(
-                        "[{}]",
-                        inner.split_whitespace().collect::<Vec<_>>().join(" ")
-                    ),
-                    None => p.to_ascii_lowercase(),
-                },
-            )
-            .collect();
-        return Some(out.join(" "));
-    }
-    let mut out: Vec<String> = Vec::new();
-    for part in parts {
-        if let Some(inner) = part.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
-            let names: Vec<&str> = inner.split_whitespace().collect();
-            if names.is_empty() {
-                continue;
-            }
-            if let Some(last) = out.last_mut()
-                && last.starts_with('[')
-            {
-                last.pop();
-                for name in names {
-                    last.push(' ');
-                    last.push_str(name);
-                }
-                last.push(']');
-            } else {
-                out.push(format!("[{}]", names.join(" ")));
-            }
-        } else if part.eq_ignore_ascii_case("auto")
-            && out.last().is_some_and(|p| p.starts_with(['"', '\'']))
-        {
-            continue;
-        } else if part.starts_with(['"', '\'']) {
-            out.push(string_text(&string_value(part)?));
-        } else {
-            out.push(length_text(part));
-        }
-    }
-    Some(out.join(" "))
-}
-
 // ─── Animations and transitions ─────────────────────────────────────────────────────────────
 
 const RANGE_NAMES: &[&str] = &[
@@ -1378,31 +1260,6 @@ fn transition(parts: &[String]) -> Option<String> {
         out.push(words.join(" "));
     }
     Some(out.join(", "))
-}
-
-/// `grid-template-areas`: `none` or quoted row strings with runs of internal whitespace collapsed
-/// to a single space and double quotes normalized (CSS Grid 1 §7.3).
-fn grid_template_areas(parts: &[String]) -> Option<String> {
-    if parts.len() == 1 && parts[0].eq_ignore_ascii_case("none") {
-        return Some("none".to_owned());
-    }
-    let mut rows = Vec::with_capacity(parts.len());
-    for part in parts {
-        let bytes = part.as_bytes();
-        if bytes.len() < 2
-            || !matches!(bytes[0], b'"' | b'\'')
-            || bytes[0] != bytes[bytes.len() - 1]
-        {
-            return None;
-        }
-        let inner = &part[1..part.len() - 1];
-        let cols: Vec<&str> = inner.split_whitespace().collect();
-        if cols.is_empty() {
-            return None;
-        }
-        rows.push(format!("\"{}\"", cols.join(" ")));
-    }
-    (!rows.is_empty()).then(|| rows.join(" "))
 }
 
 #[cfg(test)]

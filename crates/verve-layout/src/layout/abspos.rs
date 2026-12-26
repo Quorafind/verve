@@ -302,14 +302,17 @@ pub(super) fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
             && (vertical_axis_reversed(flat_wm, flat_dir) || vertical_axis_reversed(cb_wm, cb_dir));
         if node.follows_ghost[0] {
             if x_reversed {
-                style.inset.right = length(cb_origin[0] + cb_size[0] - at[0] - margin.right);
+                style.inset.right =
+                    length(cb_origin[0] + cb_size[0] - at[0] - stand_in.size.width - margin.right);
             } else {
                 style.inset.left = length(at[0] - cb_origin[0] - margin.left);
             }
         }
         if node.follows_ghost[1] {
             if y_reversed {
-                style.inset.bottom = length(cb_origin[1] + cb_size[1] - at[1] - margin.bottom);
+                style.inset.bottom = length(
+                    cb_origin[1] + cb_size[1] - at[1] - stand_in.size.height - margin.bottom,
+                );
             } else {
                 style.inset.top = length(at[1] - cb_origin[1] - margin.top);
             }

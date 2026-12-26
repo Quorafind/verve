@@ -28,7 +28,8 @@ pub(super) fn apply(
     matched: &[(Rank, &Declaration)],
     inherited: &Style,
     revert: bool,
-) {
+    resolved_axes: Option<(bool, WritingMode)>,
+) -> Option<(bool, WritingMode)> {
     let last_revert_idx = if revert {
         matched.iter().rposition(|(_, d)| says_revert(d))
     } else {
@@ -37,10 +38,12 @@ pub(super) fn apply(
     let mut history = History::default();
     // Logical properties are swapped for the physical ones the element's own `direction` and
     // `writing-mode` make of them, so both are settled first over every declaration.
-    let logical_axes = matched
-        .iter()
-        .any(|(_, d)| maybe_logical(&d.name))
-        .then(|| (is_rtl(style, matched), writing_mode_of(style, matched)));
+    let logical_axes = resolved_axes.or_else(|| {
+        matched
+            .iter()
+            .any(|(_, d)| maybe_logical(&d.name))
+            .then(|| (is_rtl(style, matched), writing_mode_of(style, matched)))
+    });
     // `direction: revert` is what the user agent's sheet said (`dir=rtl` is one of its rules),
     // and the inherited direction when it said nothing.
     let mut ua_direction: Option<&str> = None;
@@ -111,6 +114,17 @@ pub(super) fn apply(
     {
         direction.make_ascii_lowercase();
     }
+    logical_axes
+}
+
+pub(super) fn computed_axes(style: &Style) -> (bool, WritingMode) {
+    let rtl = style
+        .get("direction")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("rtl"));
+    let mode = style
+        .get("writing-mode")
+        .map_or(WritingMode::HorizontalTb, |value| WritingMode::parse(value));
+    (rtl, mode)
 }
 
 /// Keeps `style["white-space"]` synchronized when `white-space-collapse` / `text-wrap-mode` /
@@ -200,7 +214,7 @@ fn writing_mode_of(style: &Style, matched: &[(Rank, &Declaration)]) -> WritingMo
             } else if trimmed.eq_ignore_ascii_case("vertical-lr")
                 || trimmed.eq_ignore_ascii_case("sideways-lr")
             {
-                Some(WritingMode::VerticalLr)
+                Some(WritingMode::parse(trimmed))
             } else if trimmed.eq_ignore_ascii_case("inherit")
                 || trimmed.eq_ignore_ascii_case("unset")
             {

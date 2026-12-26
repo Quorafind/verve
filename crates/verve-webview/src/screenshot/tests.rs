@@ -815,7 +815,7 @@ fn scrollbar_color_width_and_webkit_pseudo_render_themed_pixels() {
     <div id="std"><div class="tall"></div></div>
     <div id="wk"><div class="tall"></div></div>"#;
     let (_, pic) = layout_and_render_html(html, (60, 120), None, Some([1.; 4]));
-    // Standard thin scrollbar (4px at right edge x=56..60): red thumb at top (y=0..24), green track below (y=40).
+    // The standard thin scrollbar occupies the rightmost 8px; its track shows below the thumb.
     assert_eq!(pixel(&pic, 58, 10), [255, 0, 0, 255]);
     assert_eq!(pixel(&pic, 58, 45), [0, 255, 0, 255]);
     // WebKit 12px scrollbar (x=48..60, y=60..120): yellow thumb at top (y=70), blue track below (y=105).

@@ -11,7 +11,7 @@ enum Tok {
     Ident(String),
     Function(String),
     Hash(String),
-    Str(String),
+    Str(String, char),
     /// A number, a percentage or a dimension, as written (only An+B reads them).
     Numeric(String),
     Space,
@@ -182,7 +182,7 @@ impl Lexer {
                 '#' if lexer.peek(0).is_some_and(is_name) || lexer.escape_at(0) => {
                     Tok::Hash(lexer.name())
                 }
-                '"' | '\'' => Tok::Str(lexer.string(c)),
+                '"' | '\'' => Tok::Str(lexer.string(c), c),
                 ':' => Tok::Colon,
                 ',' => Tok::Comma,
                 '[' => Tok::OpenSquare,
@@ -220,19 +220,23 @@ pub fn serialize_identifier(name: &str) -> String {
 
 /// A string as CSSOM serializes one: in double quotes.
 pub fn serialize_string(text: &str) -> String {
-    let mut out = String::from("\"");
+    quoted_string(text, '"')
+}
+
+fn quoted_string(text: &str, quote: char) -> String {
+    let mut out = String::from(quote);
     for c in text.chars() {
         match c {
             '\0' => out.push('\u{fffd}'),
             '\u{1}'..='\u{1f}' | '\u{7f}' => out.push_str(&format!("\\{:x} ", c as u32)),
-            '"' | '\\' => {
+            c if c == quote || c == '\\' => {
                 out.push('\\');
                 out.push(c);
             }
             c => out.push(c),
         }
     }
-    out.push('"');
+    out.push(quote);
     out
 }
 
@@ -335,14 +339,16 @@ fn arguments(tokens: &[Tok], start: usize) -> (&[Tok], usize) {
     (&tokens[start + 1..], tokens.len())
 }
 
+type Branches = std::vec::IntoIter<bool>;
+
 /// A selector list written out; `relative` for `:has()`'s, whose selectors may start with a
 /// combinator.
-fn selector_list(tokens: &[Tok], relative: bool) -> String {
+fn selector_list(tokens: &[Tok], relative: bool, branches: &mut Branches) -> String {
     split_commas(tokens)
         .into_iter()
         .map(trim)
         .filter(|part| !part.is_empty())
-        .map(|part| complex(part, relative))
+        .map(|part| complex(part, relative, branches))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -356,7 +362,7 @@ fn combinator(token: &Tok) -> Option<&'static str> {
     }
 }
 
-fn complex(tokens: &[Tok], relative: bool) -> String {
+fn complex(tokens: &[Tok], relative: bool, branches: &mut Branches) -> String {
     let mut out = String::new();
     let mut at = 0;
     if relative && let Some(first) = tokens.first().and_then(combinator) {
@@ -368,7 +374,7 @@ fn complex(tokens: &[Tok], relative: bool) -> String {
         }
     }
     loop {
-        let (text, next) = compound(tokens, at);
+        let (text, next) = compound(tokens, at, branches);
         // What is no selector, which `:is()` forgives, is kept the way it was written.
         if next == at && tokens.get(at).is_some_and(|t| combinator(t).is_none()) {
             return as_written(tokens);
@@ -440,7 +446,7 @@ fn type_selector(tokens: &[Tok], at: usize) -> Option<(String, bool, usize)> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn compound(tokens: &[Tok], mut at: usize) -> (String, usize) {
+fn compound(tokens: &[Tok], mut at: usize, branches: &mut Branches) -> (String, usize) {
     let mut kind = String::new();
     let mut universal = false;
     if let Some((text, plain, next)) = type_selector(tokens, at) {
@@ -492,6 +498,9 @@ fn compound(tokens: &[Tok], mut at: usize) -> (String, usize) {
                         if double || legacy {
                             element.push_str("::");
                             element.push_str(&serialize_identifier(&name));
+                        } else if !element.is_empty() {
+                            element.push(':');
+                            element.push_str(&serialize_identifier(&name));
                         } else {
                             simple.push(':');
                             simple.push_str(&serialize_identifier(&name));
@@ -504,10 +513,13 @@ fn compound(tokens: &[Tok], mut at: usize) -> (String, usize) {
                         let text = format!(
                             "{}({})",
                             serialize_identifier(&name),
-                            pseudo_arguments(&name, args)
+                            pseudo_arguments(&name, args, branches)
                         );
                         if double {
                             element.push_str("::");
+                            element.push_str(&text);
+                        } else if !element.is_empty() {
+                            element.push(':');
                             element.push_str(&text);
                         } else {
                             simple.push(':');
@@ -581,7 +593,7 @@ fn attribute(tokens: &[Tok]) -> String {
             at += 1;
         }
         let value = match tokens.get(at) {
-            Some(Tok::Ident(value) | Tok::Str(value)) => value.clone(),
+            Some(Tok::Ident(value) | Tok::Str(value, _)) => value.clone(),
             _ => String::new(),
         };
         at += 1;
@@ -601,12 +613,17 @@ fn attribute(tokens: &[Tok]) -> String {
 
 /// The tokens one after the other, the text they were read from.
 fn as_written(tokens: &[Tok]) -> String {
+    token_text(tokens, false)
+}
+
+fn token_text(tokens: &[Tok], preserve_quotes: bool) -> String {
     tokens
         .iter()
         .map(|token| match token {
             Tok::Ident(word) => serialize_identifier(word),
             Tok::Function(name) => format!("{}(", serialize_identifier(name)),
-            Tok::Str(text) => serialize_string(text),
+            Tok::Str(text, quote) if preserve_quotes => quoted_string(text, *quote),
+            Tok::Str(text, _) => serialize_string(text),
             Tok::Numeric(number) => number.clone(),
             Tok::Hash(name) => format!("#{}", serialize_identifier(name)),
             Tok::AnyNamespace => "*|".to_owned(),
@@ -623,12 +640,23 @@ fn as_written(tokens: &[Tok]) -> String {
 }
 
 /// A functional pseudo-class's or pseudo-element's arguments written out.
-fn pseudo_arguments(name: &str, args: &[Tok]) -> String {
+fn pseudo_arguments(name: &str, args: &[Tok], branches: &mut Branches) -> String {
     let args = trim(args);
     match name {
-        "not" | "is" | "where" | "matches" | "any" | "-webkit-any" | "host" | "host-context"
-        | "slotted" | "cue" => selector_list(args, false),
-        "has" => selector_list(args, true),
+        "is" | "where" | "matches" | "any" | "-webkit-any" => split_commas(args)
+            .into_iter()
+            .map(|item| {
+                let item = trim(item);
+                if branches.next().unwrap_or(false) {
+                    complex(item, false, branches)
+                } else {
+                    token_text(item, true)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        "not" | "host" | "host-context" | "slotted" | "cue" => selector_list(args, false, branches),
+        "has" => selector_list(args, true, branches),
         "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let of = args
                 .iter()
@@ -641,7 +669,7 @@ fn pseudo_arguments(name: &str, args: &[Tok]) -> String {
                 .map_or_else(|| raw(formula), |(a, b)| serialize_an_plus_b(a, b));
             if let Some(selectors) = selectors {
                 out.push_str(" of ");
-                out.push_str(&selector_list(trim(selectors), false));
+                out.push_str(&selector_list(trim(selectors), false, branches));
             }
             out
         }
@@ -659,6 +687,7 @@ pub(crate) fn serialize_selectors(
     text: &str,
     relative: bool,
     namespaces: &super::parse::Namespaces,
+    branches: Vec<bool>,
 ) -> String {
     let mut tokens = Lexer::tokens(text);
     let default = namespaces.default.as_deref();
@@ -693,7 +722,7 @@ pub(crate) fn serialize_selectors(
         }
         at += 1;
     }
-    selector_list(trim(&tokens), relative)
+    selector_list(trim(&tokens), relative, &mut branches.into_iter())
 }
 
 /// The name an identifier's text gives once its escapes are read (`x\*` is `x*`).
@@ -734,10 +763,27 @@ mod tests {
             (":is(a || b, #d)", ":is(a || b, #d)"),
             (":is(3, .a)", ":is(3, .a)"),
             (":where(a>b, x(y [z]) | 2)", ":where(a > b, x(y [z]) | 2)"),
+            (":host(:is(.a,.b+.c,.d))", ":host(:is(.a, .b+.c, .d))"),
+            (":has(:is(:has(.a+.b)))", ":has(:is(:has(.a+.b)))"),
+            ("::part(foo):where([a='x'])", "::part(foo):where([a='x'])"),
+            (
+                ":is(::before:HOVER  , [a='x'])",
+                ":is(::before:HOVER, [a=\"x\"])",
+            ),
+            (
+                ":is(:is(.a):bad, .b>.c, :is(.d+.e))",
+                ":is(:is(.a):bad, .b > .c, :is(.d + .e))",
+            ),
         ];
         for (text, want) in cases {
             let none = crate::cssom::parse::Namespaces::default();
-            assert_eq!(serialize_selectors(text, false, &none), want, "{text}");
+            let mut branches = Vec::new();
+            crate::css::SelectorList::parse_recording(text, Some(&mut branches)).unwrap();
+            assert_eq!(
+                serialize_selectors(text, false, &none, branches),
+                want,
+                "{text}"
+            );
         }
     }
 }

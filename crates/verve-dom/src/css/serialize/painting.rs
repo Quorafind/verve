@@ -14,6 +14,15 @@ use super::{
 pub(super) fn specified(property: &str, parts: &[String]) -> Option<String> {
     let specified_color = |text: &str| color_value::parse(text).map(|c| colour(&c));
     match property {
+        "scrollbar-color" => match parts {
+            [auto] if auto.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
+            [thumb, track] => Some(format!(
+                "{} {}",
+                specified_color(thumb)?,
+                specified_color(track)?
+            )),
+            _ => None,
+        },
         "background-image"
         | "mask-image"
         | "border-image-source"
@@ -437,12 +446,40 @@ fn filters(parts: &[String]) -> Option<String> {
             ("drop-shadow", _) => shadows(&arguments)?,
             ("blur", [radius]) => length_text(radius),
             ("hue-rotate", [angle]) if is_zero(angle) && !is_angle(angle) => "0deg".to_owned(),
+            ("hue-rotate", [angle]) => {
+                let lower = angle.to_ascii_lowercase();
+                match lower.strip_suffix("deg").and_then(plain_number) {
+                    Some(degrees) => format!("{}deg", number_text(degrees)),
+                    None => math(angle).unwrap_or(lower),
+                }
+            }
             (_, [amount]) => amount_text(&name, amount),
             _ => join(&arguments),
         };
         out.push(format!("{name}({text})"));
     }
     Some(out.join(" "))
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn hue_rotate_serializes_decimal_degrees() {
+        assert_eq!(
+            filters(&["hue-rotate(10.0deg)".to_owned()]).as_deref(),
+            Some("hue-rotate(10deg)")
+        );
+        assert_eq!(
+            filters(&["hue-rotate(-10.0deg)".to_owned()]).as_deref(),
+            Some("hue-rotate(-10deg)")
+        );
+        assert_eq!(
+            filters(&["hue-rotate(0)".to_owned()]).as_deref(),
+            Some("hue-rotate(0deg)")
+        );
+    }
 }
 
 /// `clip`: `rect()` with its four sides set apart by commas, which it may also be written without.
@@ -477,8 +514,14 @@ fn whole_filter(part: &str) -> Option<String> {
         ("blur", [radius]) => radius.clone(),
         ("hue-rotate", []) => "0deg".to_owned(),
         ("hue-rotate", [angle]) => {
-            let degrees = f64::from(super::super::transform::parse_angle_rad(angle)?).to_degrees();
-            format!("{}deg", number_text(degrees))
+            let degrees = angles_in_degrees(angle);
+            if degrees != *angle {
+                degrees
+            } else {
+                let degrees =
+                    f64::from(super::super::transform::parse_angle_rad(angle)?).to_degrees();
+                format!("{}deg", number_text(degrees))
+            }
         }
         (
             "brightness" | "contrast" | "saturate" | "grayscale" | "sepia" | "invert" | "opacity",

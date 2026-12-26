@@ -42,6 +42,17 @@ pub(in crate::css) struct Parser<'a> {
     pub(in crate::css) at: usize,
     text: &'a str,
     depth: usize,
+    pub(super) strict: bool,
+    pub(super) branches: Option<&'a mut Vec<bool>>,
+    in_has: bool,
+    argument: Argument,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Argument {
+    Complex,
+    Compound,
+    State,
 }
 
 impl<'a> Parser<'a> {
@@ -51,11 +62,41 @@ impl<'a> Parser<'a> {
             at: 0,
             text,
             depth: 0,
+            strict: false,
+            branches: None,
+            in_has: false,
+            argument: Argument::Complex,
         }
     }
 
     pub(in crate::css) fn error(&self) -> SelectorError {
         SelectorError(format!("'{}' is not a valid selector", self.text))
+    }
+
+    pub(in crate::css) fn compound_argument(&mut self) -> Result<Selector, SelectorError> {
+        if self.depth >= 64 {
+            return Err(self.error());
+        }
+        self.depth += 1;
+        let outer = std::mem::replace(&mut self.argument, Argument::Compound);
+        let selector = self.complex(false)?;
+        self.argument = outer;
+        self.depth -= 1;
+        Ok(selector)
+    }
+
+    pub(in crate::css) fn part_name(&mut self) -> Result<String, SelectorError> {
+        let first = if self.peek() == Some('-') {
+            self.peek_at(1)
+        } else {
+            self.peek()
+        };
+        if !first.is_some_and(|ch| {
+            ch.is_ascii_alphabetic() || matches!(ch, '-' | '_' | '\\') || !ch.is_ascii()
+        }) {
+            return Err(self.error());
+        }
+        self.ident().ok_or_else(|| self.error())
     }
 
     pub(super) fn done(&self) -> bool {
@@ -172,16 +213,30 @@ impl<'a> Parser<'a> {
         let mut out = Vec::new();
         for piece in pieces {
             let trimmed = piece.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
             let mut sub = Parser::new(trimmed);
             sub.depth = self.depth + 1;
+            sub.argument = self.argument;
+            sub.in_has = self.in_has;
+            sub.strict = self.strict;
+            // CSSOM 按先序读回分支，失效的外层分支整段保留，不再展开其内部。
+            let branch = self.branches.as_deref_mut().map(|branches| {
+                branches.push(true);
+                branches.len() - 1
+            });
+            sub.branches = self.branches.as_deref_mut();
             if let Ok(sel) = sub.complex(false) {
                 sub.skip_space();
-                if sub.done() {
+                if sub.done() && !sel.subject().is_pseudo_element() {
                     out.push(sel);
+                    continue;
                 }
+            }
+            if self.strict {
+                return Err(self.error());
+            }
+            if let (Some(branches), Some(index)) = (&mut self.branches, branch) {
+                branches.truncate(index + 1);
+                branches[index] = false;
             }
         }
         Ok(SelectorList(out))
@@ -216,11 +271,17 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_space();
             let compound = self.compound()?;
+            if (relative || self.argument != Argument::Complex) && compound.is_pseudo_element() {
+                return Err(self.error());
+            }
             left_to_right.push((compound, pending));
             let spaced = self.skip_space();
             match self.peek() {
                 None | Some(',') | Some(')') => break,
                 _ => {}
+            }
+            if self.argument != Argument::Complex {
+                return Err(self.error());
             }
             pending = match self.combinator() {
                 Some(c) => c,
@@ -231,7 +292,7 @@ impl<'a> Parser<'a> {
         // A pseudo-element ends a selector: `p::before span` is no selector.
         if left_to_right[..left_to_right.len() - 1]
             .iter()
-            .any(|(compound, _)| compound.element.is_some() || compound.foreign)
+            .any(|(compound, _)| compound.is_pseudo_element())
         {
             return Err(self.error());
         }
@@ -346,6 +407,10 @@ impl<'a> Parser<'a> {
     fn compound(&mut self) -> Result<Compound, SelectorError> {
         let mut out = Compound::default();
         let start = self.at;
+        if self.argument == Argument::State && self.peek() != Some(':') {
+            return Err(self.error());
+        }
+        let mut exposed = Reach::Own;
         if self.peek() == Some('*') {
             self.at += 1;
             if self.peek() == Some('|') {
@@ -385,7 +450,10 @@ impl<'a> Parser<'a> {
             // Nothing but pseudo-classes may follow a pseudo-element: `p::before.foo` and
             // `p::before::after` are no selectors.
             let ended = out.element.is_some() || out.foreign;
-            if ended && (matches!(self.peek(), Some('#' | '.' | '[')) || self.rest_starts("::")) {
+            if (ended || exposed != Reach::Own || self.argument == Argument::State)
+                && matches!(self.peek(), Some('#' | '.' | '['))
+                || ended && self.rest_starts("::")
+            {
                 return Err(self.error());
             }
             match self.peek() {
@@ -405,11 +473,26 @@ impl<'a> Parser<'a> {
                     self.at += 1;
                     if self.peek() == Some(':') {
                         self.at += 1;
+                        let before = out.pseudo.len();
                         self.pseudo_element(&mut out)?;
+                        if out.pseudo.len() != before {
+                            if exposed != Reach::Own {
+                                return Err(self.error());
+                            }
+                            exposed = Reach::of(&out.pseudo[before..]);
+                        }
                     } else if let Some(part) = self.legacy_pseudo_element() {
                         out.element = Some(part);
                     } else {
+                        let outer = self.argument;
+                        if exposed == Reach::Slotted {
+                            return Err(self.error());
+                        }
+                        if exposed == Reach::Part {
+                            self.argument = Argument::State;
+                        }
                         let pseudo = self.pseudo()?;
+                        self.argument = outer;
                         out.pseudo.push(pseudo);
                     }
                 }
@@ -534,23 +617,45 @@ impl<'a> Parser<'a> {
         self.plain_pseudo(&name)
     }
 
+    fn real_list(&mut self) -> Result<SelectorList, SelectorError> {
+        let list = self.list(false)?;
+        if list.0.iter().any(|item| item.subject().is_pseudo_element()) {
+            return Err(self.error());
+        }
+        Ok(list)
+    }
+
     /// A pseudo-class with arguments, after its `(`: `:not(…)`, `:nth-child(2n+1)`, `:lang(en)`.
     fn functional_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
         let pseudo = match name {
-            "not" => Pseudo::Not(self.list(false)?),
+            "not" => Pseudo::Not(self.real_list()?),
             "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.forgiving_list()?),
             "where" => Pseudo::Where(self.forgiving_list()?),
             "has" => {
-                let list = self.list(true)?;
-                if list.says(&|p| matches!(p, Pseudo::Has(_))) {
+                if self.in_has || self.argument == Argument::State {
                     return Err(self.error());
                 }
+                self.in_has = true;
+                let outer = std::mem::replace(&mut self.argument, Argument::Complex);
+                let list = self.list(true)?;
+                self.argument = outer;
+                self.in_has = false;
                 Pseudo::Has(list)
             }
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                 self.nth_pseudo(name)?
             }
-            "lang" => Pseudo::Lang(self.string_or_ident()?),
+            "lang" => {
+                let mut ranges = vec![self.string_or_ident()?];
+                self.skip_space();
+                while self.peek() == Some(',') {
+                    self.at += 1;
+                    self.skip_space();
+                    ranges.push(self.string_or_ident()?);
+                    self.skip_space();
+                }
+                Pseudo::Lang(ranges)
+            }
             "dir" => Pseudo::Dir(
                 self.ident()
                     .ok_or_else(|| self.error())?
@@ -601,7 +706,7 @@ impl<'a> Parser<'a> {
             if !word.eq_ignore_ascii_case("of") {
                 return Err(self.error());
             }
-            Some(self.list(false)?)
+            Some(self.real_list()?)
         } else {
             None
         };

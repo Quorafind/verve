@@ -15,6 +15,63 @@ fn page(html: &str, script: &str) -> Laid {
     lay_out(&format!("{RESET}{html}"), &script)
 }
 
+#[test]
+fn flex_static_position_distinguishes_normal_auto_and_own_writing_mode() {
+    on_page(|| {
+        let laid = page(
+            r#"<style>
+                 div { display:flex; position:relative; align-items:center; width:80px; height:40px }
+                 span { position:absolute; width:20px; height:10px }
+                 #normal, #reverse { align-self:normal }
+                 #vertical { writing-mode:vertical-rl }
+                 #vertical span { align-self:self-start }
+                 #orthogonal { writing-mode:horizontal-tb }
+               </style>
+               <div><span id="auto"></span><span id="normal"></span></div>
+               <div style="flex-wrap:wrap-reverse"><span id="reverse"></span></div>
+               <div id="vertical"><span id="parallel"></span><span id="orthogonal"></span></div>"#,
+            "",
+        );
+        laid.expect_rects(&[
+            ("auto", [0., 15., 20., 10.]),
+            ("normal", [0., 0., 20., 10.]),
+            ("reverse", [0., 70., 20., 10.]),
+            ("parallel", [60., 80., 20., 10.]),
+            ("orthogonal", [0., 80., 20., 10.]),
+        ]);
+    });
+}
+
+#[test]
+fn reparented_flex_abspos_static_alignment_in_reversed_axes() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                section { position: relative; }
+                div { display: flex; width: 100px; height: 100px; direction: rtl;
+                      justify-content: flex-start; align-items: flex-start; }
+                i { position: absolute; width: 30px; height: 20px; }
+                #vertical { writing-mode: vertical-rl; }
+                #vertical i { width: 20px; height: 35px; }
+                #end { align-items: flex-end; }
+               </style>
+               <section><div id="rtl"><i id="wide"></i></div></section>
+               <section><div id="vertical"><i id="tall"></i></div></section>
+               <section><div id="end"><i id="bottom"></i></div></section>"#,
+            "",
+        );
+        for (container, child, expected) in [
+            ("rtl", "wide", [70., 0.]),
+            ("vertical", "tall", [80., 65.]),
+            ("end", "bottom", [70., 80.]),
+        ] {
+            let parent = page.engine.rect(page.node(container)).expect("container");
+            let rect = page.engine.rect(page.node(child)).expect("child");
+            assert_eq!([rect.x - parent.x, rect.y - parent.y], expected, "{child}");
+        }
+    });
+}
+
 impl Laid {
     /// `[x, y, width, height]` of the element's `client*` box.
     fn client(&self, id: &str) -> Option<[f32; 4]> {
@@ -43,6 +100,163 @@ impl Laid {
 
 fn parent(name: &str) -> Option<String> {
     Some(name.to_owned())
+}
+
+#[test]
+fn classic_scrollbar_gutters_change_client_size_without_changing_border_box() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                html { scrollbar-gutter: stable; scrollbar-width: thin }
+                .scroller { width: 100px; height: 100px; overflow: auto }
+                .stable { scrollbar-gutter: stable; scrollbar-width: auto }
+                .thin { scrollbar-width: thin }
+                #rtl { direction: rtl }
+                #vertical { writing-mode: vertical-rl }
+                #hidden { scrollbar-width: none }
+                .wide { width: 150px; height: 20px }
+                #tall { height: 200px }
+               </style>
+               <div id="rtl" class="scroller stable"><div id="tall"></div></div>
+               <div id="vertical" class="scroller stable"><div class="wide"></div></div>
+               <div id="both" class="scroller thin"><div style="width:100px;height:150px"></div></div>
+               <div id="fits" class="scroller thin"></div>
+               <div id="hidden" class="scroller stable"><div class="wide"></div></div>"#,
+            "",
+        );
+        assert_eq!(page.client("rtl"), Some([15., 0., 85., 100.]));
+        assert_eq!(page.offset("rtl").1[2..], [100., 100.]);
+        assert_eq!(page.offset("tall").1[0], 15.);
+        assert_eq!(page.client("vertical"), Some([0., 0., 100., 85.]));
+        assert_eq!(page.client("both"), Some([0., 0., 92., 92.]));
+        assert_eq!(page.client("fits"), Some([0., 0., 100., 100.]));
+        assert_eq!(page.client("hidden"), Some([0., 0., 100., 100.]));
+        assert_eq!(
+            page.engine.scroll_extent(page.node("hidden")),
+            Some([150., 100.])
+        );
+        assert_eq!(
+            page.engine.clamped_scroll(page.node("both"), [200., 200.]),
+            Some(([0., 0.], [8., 58.]))
+        );
+        assert_eq!(
+            page.engine
+                .clamped_scroll(page.node("hidden"), [200., 200.]),
+            Some(([0., 0.], [50., 0.]))
+        );
+        let root = page.client("html").expect("viewport client box");
+        assert_eq!(root[2], page.offset("body").1[2]);
+    });
+}
+
+#[test]
+fn root_classic_scrollbars_share_the_viewport_origin_with_fixed_boxes() {
+    on_page(|| {
+        for (mode, expected_port, expected_gutters, expected_tracks) in [
+            (
+                "direction: rtl",
+                Rect::new(8., 0., 784., 592.),
+                [0., 8., 8., 8.],
+                [false, true],
+            ),
+            (
+                "writing-mode: vertical-rl; direction: rtl",
+                Rect::new(8., 8., 792., 584.),
+                [8., 0., 8., 8.],
+                [true, true],
+            ),
+            (
+                "writing-mode: vertical-lr",
+                Rect::new(0., 8., 792., 584.),
+                [8., 8., 8., 0.],
+                [false, false],
+            ),
+            (
+                "writing-mode: sideways-lr",
+                Rect::new(0., 8., 792., 584.),
+                [8., 8., 8., 0.],
+                [true, false],
+            ),
+        ] {
+            let mut page = page(
+                &format!(
+                    r#"<style>
+                    html {{ {mode}; overflow: scroll; scrollbar-width: thin;
+                            scrollbar-gutter: stable both-edges }}
+                    body {{ width: 1000px; height: 1000px }}
+                    #fixed {{ position: fixed; top: 0; left: 0; width: 20px; height: 10px }}
+                    </style><div id="fixed"></div>"#
+                ),
+                "",
+            );
+            let scroller = page
+                .items_of("html")
+                .into_iter()
+                .find_map(|item| match item {
+                    verve_layout::PaintItem::Scroller {
+                        viewport,
+                        scrollbar_style: Some(style),
+                        ..
+                    } => Some((viewport, style.gutters, style.tracks_on_start)),
+                    _ => None,
+                });
+            assert_eq!(
+                scroller,
+                Some((expected_port, expected_gutters, expected_tracks)),
+                "{mode}",
+            );
+            assert_eq!(
+                page.engine.rect(page.node("fixed")),
+                Some(Rect::new(expected_port.x, expected_port.y, 20., 10.)),
+                "{mode}",
+            );
+            page.expect_extent("html", [1000., 1000.]);
+            let [top, left] = expected_tracks;
+            let delta = [if left { -20. } else { 20. }, if top { -20. } else { 20. }];
+            let before = page.rect("body");
+            page.scroll_to("html", delta[0], delta[1]);
+            assert_eq!(
+                page.rect("body"),
+                [before[0] - delta[0], before[1] - delta[1], 1000., 1000.],
+                "{mode}"
+            );
+            assert_eq!(
+                page.rect("fixed"),
+                [expected_port.x, expected_port.y, 20., 10.],
+                "{mode}"
+            );
+        }
+    });
+}
+
+#[test]
+fn overflow_clip_margin_counts_only_visible_descendant_overflow() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                .scroller { width: 100px; height: 100px; overflow: auto; scrollbar-width: thin }
+                .clip { width: 100px; height: 100px; overflow: clip }
+                .child { width: 200px; height: 200px; position: relative; top: -50px; left: -50px }
+               </style>
+               <div id="small" class="scroller"><div><div class="clip" style="overflow-clip-margin:10px"><div class="child"></div></div></div></div>
+               <div id="large" class="scroller"><div class="clip" style="overflow-clip-margin:100px"><div class="child"></div></div></div>
+               <div id="empty" class="scroller"><div class="clip" style="overflow-clip-margin:100px"></div></div>
+               <div id="hidden" class="scroller"><div class="clip" style="overflow:hidden;overflow-clip-margin:100px"><div class="child"></div></div></div>"#,
+            "",
+        );
+        for (name, extent, client) in [
+            ("small", 110., 92.),
+            ("large", 150., 92.),
+            ("empty", 100., 100.),
+            ("hidden", 100., 100.),
+        ] {
+            assert_eq!(
+                page.engine.scroll_extent(page.node(name)),
+                Some([extent; 2])
+            );
+            assert_eq!(page.client(name), Some([0., 0., client, client]));
+        }
+    });
 }
 
 #[test]

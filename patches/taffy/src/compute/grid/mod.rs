@@ -4,7 +4,7 @@ use super::common::baseline::BaselineContext;
 use super::common::content_size::{ContentEdges, ContentExtent};
 use crate::geometry::{AbsoluteAxis, AbstractAxis, InBothAbsAxis};
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AlignItems, AvailableSpace, Overflow, Position};
+use crate::style::{AvailableSpace, Position};
 use crate::tree::traits::ResolvedGridTracks;
 use crate::tree::{Layout, LayoutInput, LayoutOutput, LayoutPartialTreeExt, NodeId, RunMode, SizingMode};
 use crate::util::debug::debug_log;
@@ -90,17 +90,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // However, the axis are switched (transposed) because a node that scrolls vertically needs
     // *horizontal* space to be reserved for a scrollbar
     let overflow = style.overflow();
-    let scrollbar_gutter = overflow.transpose().map(|overflow| match overflow {
-        Overflow::Scroll => style.scrollbar_width(),
-        _ => 0.0,
-    });
-    let mut content_box_inset = padding_border;
-    content_box_inset.bottom += scrollbar_gutter.y;
-
-    match x_dir {
-        Direction::Ltr => content_box_inset.right += scrollbar_gutter.x,
-        Direction::Rtl => content_box_inset.left += scrollbar_gutter.x,
-    };
+    let scrollbar_gutter = super::common::scrollbar_gutter(&style, x_dir.is_rtl());
+    let content_box_inset = padding_border + scrollbar_gutter;
 
     let align_content = style.align_content().unwrap_or(AlignContent::STRETCH);
     let justify_content = style.justify_content().unwrap_or(JustifyContent::STRETCH);
@@ -259,8 +250,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         in_flow_children_iter,
         axis_dirs,
         style.grid_auto_flow(),
-        align_items.unwrap_or(AlignItems::STRETCH),
-        justify_items.unwrap_or(AlignItems::STRETCH),
+        align_items,
+        justify_items,
         &name_resolver,
     );
 
@@ -352,7 +343,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // In vertical writing modes, physical Y (`rows`, `AbstractAxis::Block`) is the CSS inline axis
     // and physical X (`columns`, `AbstractAxis::Inline`) is the CSS block axis.
     let (initial_column_sum, initial_row_sum) = if !is_vertical {
-        track_sizing_algorithm(
+        let initial_column_sum = track_sizing_algorithm(
             tree,
             AbstractAxis::Inline,
             inner_min_size.get(AbstractAxis::Inline),
@@ -370,12 +361,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             column_baselines,
             is_vertical,
         );
-        let initial_column_sum = columns.iter().map(|track| track.base_size).sum::<f32>();
-        inner_node_size.width = inner_node_size.width.or_else(|| initial_column_sum.into());
+        inner_node_size.width = inner_node_size
+            .width
+            .or_else(|| Some(initial_column_sum.maybe_clamp(inner_min_size.width, inner_max_size.width)));
 
         items.iter_mut().for_each(|item| item.grid_area_size_cache = None);
 
-        track_sizing_algorithm(
+        let initial_row_sum = track_sizing_algorithm(
             tree,
             AbstractAxis::Block,
             inner_min_size.get(AbstractAxis::Block),
@@ -391,11 +383,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             row_baselines,
             is_vertical,
         );
-        let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
-        inner_node_size.height = inner_node_size.height.or_else(|| initial_row_sum.into());
         (initial_column_sum, initial_row_sum)
     } else {
-        track_sizing_algorithm(
+        let initial_row_sum = track_sizing_algorithm(
             tree,
             AbstractAxis::Block,
             inner_min_size.get(AbstractAxis::Block),
@@ -413,12 +403,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             row_baselines,
             is_vertical,
         );
-        let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
-        inner_node_size.height = inner_node_size.height.or_else(|| initial_row_sum.into());
+        inner_node_size.height = inner_node_size
+            .height
+            .or_else(|| Some(initial_row_sum.maybe_clamp(inner_min_size.height, inner_max_size.height)));
 
         items.iter_mut().for_each(|item| item.grid_area_size_cache = None);
 
-        track_sizing_algorithm(
+        let initial_column_sum = track_sizing_algorithm(
             tree,
             AbstractAxis::Inline,
             inner_min_size.get(AbstractAxis::Inline),
@@ -434,8 +425,6 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             column_baselines,
             is_vertical,
         );
-        let initial_column_sum = columns.iter().map(|track| track.base_size).sum::<f32>();
-        inner_node_size.width = inner_node_size.width.or_else(|| initial_column_sum.into());
         (initial_column_sum, initial_row_sum)
     };
 
@@ -468,34 +457,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         return LayoutOutput::from_outer_size(container_border_box);
     }
 
-    // 7. Resolve percentage track base sizes
-    // In the case of an indefinitely sized container these resolve to zero during the "Initialise Tracks" step
-    // and therefore need to be re-resolved here based on the content-sized content box of the container
-    if !available_grid_space.width.is_definite() {
-        for column in &mut columns {
-            let min: Option<f32> = column
-                .min_track_sizing_function
-                .resolved_percentage_size(container_content_box.width, |val, basis| tree.calc(val, basis));
-            let max: Option<f32> = column
-                .max_track_sizing_function
-                .resolved_percentage_size(container_content_box.width, |val, basis| tree.calc(val, basis));
-            column.base_size = column.base_size.maybe_clamp(min, max);
-        }
-    }
-    if !available_grid_space.height.is_definite() {
-        for row in &mut rows {
-            let min: Option<f32> = row
-                .min_track_sizing_function
-                .resolved_percentage_size(container_content_box.height, |val, basis| tree.calc(val, basis));
-            let max: Option<f32> = row
-                .max_track_sizing_function
-                .resolved_percentage_size(container_content_box.height, |val, basis| tree.calc(val, basis));
-            row.base_size = row.base_size.maybe_clamp(min, max);
-        }
-    }
+    inner_node_size = container_content_box.map(Some);
 
-    // Re-run track sizing (once) along the CSS inline axis (and cascade to the CSS block axis if needed)
-    // when percentage tracks resolved against an initially indefinite size or intrinsic contributions changed.
+    // 另一轴尺寸确定后不能在首个变化处短路，否则同批后续项目会复用上轮的固有尺寸。
     let mut intrinsic_column_contribution_changed = false;
     let mut intrinsic_row_contribution_changed = false;
 
@@ -508,7 +472,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
         if !rerun_column_sizing {
             intrinsic_column_contribution_changed =
-                items.iter_mut().filter(|item| item.crosses_intrinsic_column).any(|item| {
+                items.iter_mut().filter(|item| item.crosses_intrinsic_column).fold(false, |changed, item| {
                     let grid_area_size = item.grid_area_size(
                         AbstractAxis::Inline,
                         &columns,
@@ -533,17 +497,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     item.max_content_contribution_cache.width = None;
                     item.minimum_contribution_cache.width = None;
 
-                    has_changed
+                    changed || has_changed
                 });
             rerun_column_sizing = intrinsic_column_contribution_changed;
         } else {
-            // Clear intrinsic width caches
-            items.iter_mut().for_each(|item| {
-                item.grid_area_size_cache = None;
-                item.min_content_contribution_cache.width = None;
-                item.max_content_contribution_cache.width = None;
-                item.minimum_contribution_cache.width = None;
-            });
+            items.iter_mut().for_each(|item| item.clear_sizing_cache(AbstractAxis::Inline));
         }
 
         if rerun_column_sizing {
@@ -572,7 +530,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 intrinsic_row_contribution_changed = items
                     .iter_mut()
                     .filter(|item| item.crosses_intrinsic_row || item.crosses_intrinsic_column)
-                    .any(|item| {
+                    .fold(false, |changed, item| {
                         let grid_area_size = item.grid_area_size(
                             AbstractAxis::Block,
                             &rows,
@@ -598,16 +556,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                         item.max_content_contribution_cache.height = None;
                         item.minimum_contribution_cache.height = None;
 
-                        has_changed
+                        changed || has_changed
                     });
                 rerun_row_sizing = intrinsic_row_contribution_changed;
             } else {
-                items.iter_mut().for_each(|item| {
-                    item.grid_area_size_cache = None;
-                    item.min_content_contribution_cache.height = None;
-                    item.max_content_contribution_cache.height = None;
-                    item.minimum_contribution_cache.height = None;
-                });
+                items.iter_mut().for_each(|item| item.clear_sizing_cache(AbstractAxis::Block));
             }
 
             if rerun_row_sizing {
@@ -636,7 +589,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
         if !rerun_row_sizing {
             intrinsic_row_contribution_changed =
-                items.iter_mut().filter(|item| item.crosses_intrinsic_row).any(|item| {
+                items.iter_mut().filter(|item| item.crosses_intrinsic_row).fold(false, |changed, item| {
                     let grid_area_size = item.grid_area_size(
                         AbstractAxis::Block,
                         &rows,
@@ -661,16 +614,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     item.max_content_contribution_cache.height = None;
                     item.minimum_contribution_cache.height = None;
 
-                    has_changed
+                    changed || has_changed
                 });
             rerun_row_sizing = intrinsic_row_contribution_changed;
         } else {
-            items.iter_mut().for_each(|item| {
-                item.grid_area_size_cache = None;
-                item.min_content_contribution_cache.height = None;
-                item.max_content_contribution_cache.height = None;
-                item.minimum_contribution_cache.height = None;
-            });
+            items.iter_mut().for_each(|item| item.clear_sizing_cache(AbstractAxis::Block));
         }
 
         if rerun_row_sizing {
@@ -698,7 +646,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 intrinsic_column_contribution_changed = items
                     .iter_mut()
                     .filter(|item| item.crosses_intrinsic_column || item.crosses_intrinsic_row)
-                    .any(|item| {
+                    .fold(false, |changed, item| {
                         let grid_area_size = item.grid_area_size(
                             AbstractAxis::Inline,
                             &columns,
@@ -724,16 +672,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                         item.max_content_contribution_cache.width = None;
                         item.minimum_contribution_cache.width = None;
 
-                        has_changed
+                        changed || has_changed
                     });
                 rerun_column_sizing = intrinsic_column_contribution_changed;
             } else {
-                items.iter_mut().for_each(|item| {
-                    item.grid_area_size_cache = None;
-                    item.min_content_contribution_cache.width = None;
-                    item.max_content_contribution_cache.width = None;
-                    item.minimum_contribution_cache.width = None;
-                });
+                items.iter_mut().for_each(|item| item.clear_sizing_cache(AbstractAxis::Inline));
             }
 
             if rerun_column_sizing {
@@ -793,12 +736,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     // Align columns
     let inline_size_without_scrollbar = f32_max(container_border_box.width - padding_border_size.width, 0.0);
-    let inline_scrollbar_gutter_for_alignment = f32_min(scrollbar_gutter.x, inline_size_without_scrollbar);
+    let inline_scrollbar_gutter_for_alignment =
+        f32_min(scrollbar_gutter.horizontal_axis_sum(), inline_size_without_scrollbar);
+    let inline_start_gutter = f32_min(scrollbar_gutter.left, inline_scrollbar_gutter_for_alignment);
     align_tracks(
         container_content_box.get(AbstractAxis::Inline),
         Line {
-            start: padding.left + if x_dir.is_rtl() { inline_scrollbar_gutter_for_alignment } else { 0.0 },
-            end: padding.right + if x_dir.is_rtl() { 0.0 } else { inline_scrollbar_gutter_for_alignment },
+            start: padding.left + inline_start_gutter,
+            end: padding.right + inline_scrollbar_gutter_for_alignment - inline_start_gutter,
         },
         Line { start: border.left, end: border.right },
         &mut columns,
@@ -808,7 +753,10 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // Align rows
     align_tracks(
         container_content_box.get(AbstractAxis::Block),
-        Line { start: padding.top, end: padding.bottom },
+        Line {
+            start: padding.top + scrollbar_gutter.top,
+            end: padding.bottom + scrollbar_gutter.bottom,
+        },
         Line { start: border.top, end: border.bottom },
         &mut rows,
         align_content,
@@ -820,12 +768,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let edges = ContentEdges {
         container: container_border_box,
         border,
-        scrollbars: Rect {
-            left: if x_dir.is_rtl() { scrollbar_gutter.x } else { 0.0 },
-            right: if x_dir.is_rtl() { 0.0 } else { scrollbar_gutter.x },
-            top: 0.0,
-            bottom: scrollbar_gutter.y,
-        },
+        scrollbars: scrollbar_gutter,
         reversed: Point { x: x_dir.is_rtl(), y: y_dir.is_rtl() },
         scrolls: overflow.x.is_scroll_container() || overflow.y.is_scroll_container(),
     };
@@ -989,25 +932,20 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             }
 
             let grid_area = Rect {
-                top: maybe_row_indexes.start.map(|index| line_as_start_edge(&rows, index)).unwrap_or(border.top),
+                top: maybe_row_indexes
+                    .start
+                    .map(|index| line_as_start_edge(&rows, index))
+                    .unwrap_or(border.top + scrollbar_gutter.top),
                 bottom: maybe_row_indexes
                     .end
                     .map(|index| line_as_end_edge(&rows, index))
-                    .unwrap_or(container_border_box.height - border.bottom - scrollbar_gutter.y),
-                left: maybe_col_indexes.start.map(|index| line_as_start_edge(&columns, index)).unwrap_or_else(|| {
-                    if x_dir.is_rtl() {
-                        border.left + scrollbar_gutter.x
-                    } else {
-                        border.left
-                    }
-                }),
-                right: maybe_col_indexes.end.map(|index| line_as_end_edge(&columns, index)).unwrap_or_else(|| {
-                    if x_dir.is_rtl() {
-                        container_border_box.width - border.right
-                    } else {
-                        container_border_box.width - border.right - scrollbar_gutter.x
-                    }
-                }),
+                    .unwrap_or(container_border_box.height - border.bottom - scrollbar_gutter.bottom),
+                left: maybe_col_indexes
+                    .start
+                    .map(|index| line_as_start_edge(&columns, index))
+                    .unwrap_or(border.left + scrollbar_gutter.left),
+                right: maybe_col_indexes.end.map(|index| line_as_end_edge(&columns, index))
+                    .unwrap_or(container_border_box.width - border.right - scrollbar_gutter.right),
             };
             drop(child_style);
             tree.set_abspos_grid_area_origin(child, Point { x: grid_area.left, y: grid_area.top });

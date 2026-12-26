@@ -151,8 +151,8 @@ pub(super) enum Pseudo {
     /// `::slotted(sel)`: what a slot shows, when it matches `sel`.
     Slotted(SelectorList),
     /// `::part(name)`: an element of a shadow tree its `part` attribute names.
-    Part(String),
-    Lang(String),
+    Part(Vec<String>),
+    Lang(Vec<String>),
     Dir(String),
     /// `:heading` (any level, when empty) and `:heading(1, 2)`: an `h1`–`h6` of those levels.
     Heading(Vec<i32>),
@@ -188,13 +188,29 @@ pub(super) struct MatchCache {
 impl SelectorList {
     /// `a, b > c` as its two selectors.
     pub fn parse(text: &str) -> Result<Self, SelectorError> {
+        Self::parse_recording(text, None)
+    }
+
+    pub(crate) fn parse_recording(
+        text: &str,
+        branches: Option<&mut Vec<bool>>,
+    ) -> Result<Self, SelectorError> {
         let mut parser = Parser::new(text);
+        parser.branches = branches;
         let list = parser.list(false)?;
         parser.skip_space();
         if !parser.done() {
             return Err(parser.error());
         }
         Ok(list)
+    }
+
+    pub(super) fn supported(text: &str) -> bool {
+        let mut parser = Parser::new(text);
+        parser.strict = true;
+        let result = parser.complex(false);
+        parser.skip_space();
+        result.is_ok() && parser.done()
     }
 
     pub fn matches(&self, dom: &Dom, id: NodeId) -> bool {
@@ -445,6 +461,10 @@ fn is_field(tag: &str) -> bool {
 }
 
 impl Compound {
+    pub(super) fn is_pseudo_element(&self) -> bool {
+        self.element.is_some() || self.foreign || matches!(self.reach, Reach::Part | Reach::Slotted)
+    }
+
     fn resolve_namespaces(&mut self, namespaces: &HashMap<String, String>) -> bool {
         for attr in &mut self.attrs {
             if let AttrNs::Prefix(prefix) = &attr.ns {
@@ -546,10 +566,31 @@ impl Compound {
                 return false;
             }
         }
-        let subject = Subject { id, node, tag };
-        self.pseudo
-            .iter()
-            .all(|pseudo| pseudo.matches_element(dom, &subject, aside, matching, cache))
+        let mut subject = Subject {
+            id,
+            node,
+            tag,
+            reach: self.reach,
+        };
+        for pseudo in &self.pseudo {
+            if let (Pseudo::Part(_), Aside::Part(part)) = (pseudo, aside) {
+                let Some(node) = dom.get(part) else {
+                    return false;
+                };
+                let Some(tag) = node.tag() else {
+                    return false;
+                };
+                subject = Subject {
+                    id: part,
+                    node,
+                    tag,
+                    reach: Reach::Own,
+                };
+            } else if !pseudo.matches_element(dom, &subject, aside, matching, cache) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn specificity(&self) -> (u32, u32, u32) {
@@ -735,6 +776,7 @@ struct Subject<'a> {
     id: NodeId,
     node: &'a Node,
     tag: &'a str,
+    reach: Reach,
 }
 
 impl Pseudo {
@@ -749,7 +791,12 @@ impl Pseudo {
         matching: &MatchContext,
         cache: &mut MatchMemo,
     ) -> bool {
-        let Subject { id, node, tag } = *subject;
+        let Subject {
+            id,
+            node,
+            tag,
+            reach,
+        } = *subject;
         match self {
             Pseudo::Slotted(_) | Pseudo::Part(_) | Pseudo::Host(_) | Pseudo::HostContext(_) => {
                 self.matches_scoped(dom, id, aside, matching, cache)
@@ -822,10 +869,20 @@ impl Pseudo {
             }
             Pseudo::Not(list) => !list.matches_cached(dom, id, matching, cache),
             Pseudo::Is(list) | Pseudo::Where(list) => list.matches_cached(dom, id, matching, cache),
-            Pseudo::Has(list) => list
-                .0
-                .iter()
-                .any(|s| s.matches_relative(dom, id, matching, cache)),
+            Pseudo::Has(list) => {
+                // :host:has() 查询影子树；:host(:has()) 的参数仍在宿主所在树中匹配。
+                let anchor = if reach == Reach::Host {
+                    let Some(root) = dom.shadow_root(id) else {
+                        return false;
+                    };
+                    root
+                } else {
+                    id
+                };
+                list.0
+                    .iter()
+                    .any(|selector| selector.matches_relative(dom, anchor, matching, cache))
+            }
             Pseudo::Lang(want) => lang_matches(dom, id, want),
             Pseudo::Dir(want) => dir_matches(dom, id, want),
             Pseudo::Heading(levels) => {
@@ -934,19 +991,48 @@ fn is_empty(dom: &Dom, id: NodeId) -> bool {
     })
 }
 
-/// Whether `:lang(want)` holds: the nearest `lang` attribute up the tree is `want` or a
-/// refinement of it.
-fn lang_matches(dom: &Dom, id: NodeId, want: &str) -> bool {
+fn lang_matches(dom: &Dom, id: NodeId, ranges: &[String]) -> bool {
     let mut at = Some(id);
+    let mut language = "";
     while let Some(node) = at {
         if let Some(lang) = dom.get(node).and_then(|n| n.attr("lang")) {
-            let lang = lang.to_ascii_lowercase();
-            let want = want.to_ascii_lowercase();
-            return lang == want || lang.starts_with(&format!("{want}-"));
+            language = lang;
+            break;
         }
-        at = dom.parent(node);
+        at = dom.parent(node).or_else(|| dom.shadow_host(node));
     }
-    false
+    if language.is_empty() {
+        return ranges.iter().any(String::is_empty);
+    }
+    if !language.split('-').all(|part| {
+        (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) {
+        return false;
+    }
+    ranges.iter().any(|range| {
+        let mut parts = language.split('-');
+        let mut wanted = range.split('-');
+        let first = wanted.next().unwrap_or_default();
+        let primary = parts.next().unwrap_or_default();
+        if first != "*" && !primary.eq_ignore_ascii_case(first) {
+            return false;
+        }
+        // RFC 4647 §3.3.2：可以跳过脚本等子标签，但不能跳过单字符扩展边界。
+        for target in wanted.filter(|part| *part != "*") {
+            loop {
+                let Some(part) = parts.next() else {
+                    return false;
+                };
+                if part.eq_ignore_ascii_case(target) {
+                    break;
+                }
+                if part.len() == 1 {
+                    return false;
+                }
+            }
+        }
+        true
+    })
 }
 
 /// Whether `:dir(want)` holds: the element's directionality is `want`.

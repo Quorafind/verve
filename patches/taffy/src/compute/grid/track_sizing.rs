@@ -4,10 +4,10 @@ use super::alignment::{baseline_groups, shim_baselines};
 use super::types::{GridItem, GridTrack, TrackCounts};
 use crate::compute::common::baseline::BaselineContext;
 use crate::geometry::{AbstractAxis, Line, Point, Rect, Size};
-use crate::style::{AlignContent, AlignContentKeyword, AlignSelf, AvailableSpace};
+use crate::style::{AlignContent, AlignContentKeyword, AvailableSpace};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
 use crate::util::sys::{f32_max, f32_min, Vec};
-use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
+use crate::util::{MaybeMath, ResolveOrZero};
 use crate::CompactLength;
 use core::cmp::Ordering;
 
@@ -65,18 +65,14 @@ impl ItemBatcher {
 
 /// This struct captures a bunch of variables which are used to compute the intrinsic sizes of children so that those variables
 /// don't have to be passed around all over the place below. It then has methods that implement the intrinsic sizing computations
-struct IntrinsicSizeMeasurer<'tree, 'oat, Tree, EstimateFunction>
-where
-    Tree: LayoutPartialTree,
-    EstimateFunction: Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
-{
+struct IntrinsicSizeMeasurer<'tree, 'oat, Tree: LayoutPartialTree> {
     /// The layout tree
     tree: &'tree mut Tree,
     /// The tracks in the opposite axis to the one we are currently sizing
     other_axis_tracks: &'oat [GridTrack],
     /// A function that computes an estimate of an other-axis track's size which is passed to
     /// the child size measurement functions
-    get_track_size_estimate: EstimateFunction,
+    get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
     /// The axis we are currently sizing
     axis: AbstractAxis,
     /// The available grid space
@@ -85,11 +81,7 @@ where
     container_is_vertical: bool,
 }
 
-impl<Tree, EstimateFunction> IntrinsicSizeMeasurer<'_, '_, Tree, EstimateFunction>
-where
-    Tree: LayoutPartialTree,
-    EstimateFunction: Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
-{
+impl<Tree: LayoutPartialTree> IntrinsicSizeMeasurer<'_, '_, Tree> {
     /// Compute the available_space to be passed to the child sizing functions
     /// These are estimates based on either the max track sizing function or the provisional base size in the opposite
     /// axis to the one currently being sized.
@@ -306,10 +298,63 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
     baselines: Option<&BaselineContext>,
     container_is_vertical: bool,
+) -> f32 {
+    let mut size_tracks = |space, size, tracks: &mut [GridTrack], items: &mut [GridItem]| {
+        size_tracks_in_space(
+            tree,
+            axis,
+            axis_min_size,
+            axis_max_size,
+            axis_alignment,
+            other_axis_alignment,
+            space,
+            size,
+            tracks,
+            other_axis_tracks,
+            items,
+            get_track_size_estimate,
+            baselines,
+            container_is_vertical,
+        );
+    };
+    size_tracks(available_grid_space, inner_node_size, axis_tracks, items);
+    let intrinsic_sum = axis_tracks.iter().map(|track| track.base_size).sum::<f32>();
+    if inner_node_size.get(axis).is_none() && axis_tracks.iter().any(GridTrack::uses_percentage) {
+        // 先保留容器固有尺寸，再以受约束的内容盒重算整轴，供另一轴测量换行。
+        let basis = intrinsic_sum.maybe_clamp(axis_min_size, axis_max_size).max(0.0);
+        for item in items.iter_mut() {
+            item.clear_sizing_cache(axis);
+        }
+        size_tracks(
+            available_grid_space.with(axis, AvailableSpace::Definite(basis)),
+            inner_node_size.with(axis, Some(basis)),
+            axis_tracks,
+            items,
+        );
+    }
+    intrinsic_sum
+}
+
+#[allow(clippy::too_many_arguments)]
+fn size_tracks_in_space<Tree: LayoutPartialTree>(
+    tree: &mut Tree,
+    axis: AbstractAxis,
+    axis_min_size: Option<f32>,
+    axis_max_size: Option<f32>,
+    axis_alignment: AlignContent,
+    other_axis_alignment: AlignContent,
+    available_grid_space: Size<AvailableSpace>,
+    inner_node_size: Size<Option<f32>>,
+    axis_tracks: &mut [GridTrack],
+    other_axis_tracks: &mut [GridTrack],
+    items: &mut [GridItem],
+    get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
+    baselines: Option<&BaselineContext>,
+    container_is_vertical: bool,
 ) {
     // 11.4 Initialise Track sizes
     // Initialize each track’s base size and growth limit.
-    let percentage_basis = inner_node_size.get(axis).or(axis_min_size);
+    let percentage_basis = inner_node_size.get(axis);
     initialize_track_sizes(tree, axis_tracks, percentage_basis);
 
     // 11.5.1 Shim item baselines
@@ -362,17 +407,15 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     }
 
     // 11.5 Resolve Intrinsic Track Sizes
-    resolve_intrinsic_track_sizes(
+    let mut item_sizer = IntrinsicSizeMeasurer {
         tree,
-        axis,
-        axis_tracks,
         other_axis_tracks,
-        items,
-        available_grid_space.get(axis),
+        axis,
         inner_node_size,
         get_track_size_estimate,
         container_is_vertical,
-    );
+    };
+    resolve_intrinsic_track_sizes(&mut item_sizer, axis_tracks, items, available_grid_space.get(axis));
 
     // 11.6. Maximise Tracks
     // Distributes free space (if any) to tracks with FINITE growth limits, up to their limits.
@@ -394,14 +437,12 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     // 11.7. Expand Flexible Tracks
     // This step sizes flexible tracks using the largest value it can assign to an fr without exceeding the available space.
     expand_flexible_tracks(
-        tree,
-        axis,
+        &mut item_sizer,
         axis_tracks,
         items,
         axis_min_size,
         axis_max_size,
         axis_available_space_for_expansion,
-        container_is_vertical,
     );
 
     // 11.8. Stretch auto Tracks
@@ -437,17 +478,19 @@ fn flush_planned_base_size_increases(tracks: &mut [GridTrack]) {
 #[inline(always)]
 fn flush_planned_growth_limit_increases(tracks: &mut [GridTrack], set_infinitely_growable: bool) {
     for track in tracks {
-        if track.growth_limit_planned_increase > 0.0 {
-            track.growth_limit = if track.growth_limit == f32::INFINITY {
+        if track.has_planned_growth {
+            let was_infinite = track.growth_limit == f32::INFINITY;
+            track.growth_limit = if was_infinite {
                 track.base_size + track.growth_limit_planned_increase
             } else {
                 track.growth_limit + track.growth_limit_planned_increase
             };
-            track.infinitely_growable = set_infinitely_growable;
+            track.infinitely_growable = set_infinitely_growable && was_infinite;
         } else {
             track.infinitely_growable = false;
         }
-        track.growth_limit_planned_increase = 0.0
+        track.has_planned_growth = false;
+        track.growth_limit_planned_increase = 0.0;
     }
 }
 
@@ -482,6 +525,12 @@ fn initialize_track_sizes(
             .max_track_sizing_function
             .definite_value(axis_inner_node_size, |val, basis| tree.calc(val, basis))
             .unwrap_or(f32::INFINITY);
+        if track.max_track_sizing_function.0.tag() == CompactLength::FIT_CONTENT_CALC_TAG {
+            track.fit_content_calc_limit = track
+                .max_track_sizing_function
+                .definite_limit(axis_inner_node_size, |val, basis| tree.calc(val, basis))
+                .unwrap_or(f32::INFINITY);
+        }
 
         // In all cases, if the growth limit is less than the base size, increase the growth limit to match the base size.
         if track.growth_limit < track.base_size {
@@ -502,15 +551,18 @@ fn resolve_item_baselines<Tree: LayoutPartialTree>(
     get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
     context: &BaselineContext,
 ) {
-    // Reset shims for this axis before recomputing.
-    for item in items.iter_mut() {
+    for item in items.iter_mut().filter(|item| item.baseline_group(axis).is_some()) {
         match axis {
             AbstractAxis::Block => item.baseline_shims.y = 0.0,
             AbstractAxis::Inline => item.baseline_shims.x = 0.0,
         }
+        item.min_content_contribution_cache.set(axis, None);
+        item.max_content_contribution_cache.set(axis, None);
+        item.minimum_contribution_cache.set(axis, None);
     }
 
-    for index in baseline_groups(items, axis).into_iter().flatten() {
+    let groups = baseline_groups(items, axis);
+    for &index in groups.iter().flatten() {
         let item = &items[index];
         let grid_area_size = item.grid_area_size(
             axis,
@@ -527,7 +579,7 @@ fn resolve_item_baselines<Tree: LayoutPartialTree>(
         };
         let margin = item.margin.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis));
 
-        let is_vertical = context.writing_mode.is_vertical();
+        let is_vertical = item.writing_mode.is_vertical();
         let available_space = Size {
             width: match grid_area_size.width {
                 Some(w) => AvailableSpace::Definite(f32_max(0.0, w - margin.horizontal_axis_sum())),
@@ -540,60 +592,42 @@ fn resolve_item_baselines<Tree: LayoutPartialTree>(
                 None => AvailableSpace::MaxContent,
             },
         };
-        let resolved_size = item.size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis));
-        let known_dims = Size {
-            width: resolved_size.width.or_else(|| {
-                if axis == AbstractAxis::Block
-                    && item.size.width.is_auto()
-                    && !item.margin.left.is_auto()
-                    && !item.margin.right.is_auto()
-                    && item.justify_self == AlignSelf::STRETCH
-                {
-                    grid_area_size.width.map(|w| f32_max(0.0, w - margin.horizontal_axis_sum()))
-                } else {
-                    None
-                }
-            }),
-            height: resolved_size.height.or_else(|| {
-                if axis == AbstractAxis::Inline
-                    && item.size.height.is_auto()
-                    && !item.margin.top.is_auto()
-                    && !item.margin.bottom.is_auto()
-                    && item.align_self == AlignSelf::STRETCH
-                {
-                    grid_area_size.height.map(|h| f32_max(0.0, h - margin.vertical_axis_sum()))
-                } else {
-                    None
-                }
-            }),
-        };
+        let known_dims = item.known_dimensions(tree, grid_area_size, context.writing_mode.is_vertical());
         let measured = tree.perform_child_layout(
             item.node,
             known_dims,
-            grid_area_size.or(inner_node_size),
+            grid_area_size,
             available_space,
             SizingMode::InherentSize,
             Line::FALSE,
         );
         let item = &mut items[index];
-        let own = match axis {
-            AbstractAxis::Block => measured.first_baselines.y,
-            AbstractAxis::Inline => measured.first_baselines.x,
-        };
+        let group = item.baseline_group(axis).unwrap();
+        let baselines = [measured.first_baselines, measured.last_baselines];
+        let own = baselines[usize::from(group.last)].get(axis);
         if own.is_none() && item.sizes_against_its_tracks(axis) {
             *item.baseline_group_mut(axis) = None;
             continue;
         }
-        let baselines = [measured.first_baselines, measured.last_baselines];
         measure_baseline(item, axis, context, measured.size, baselines, margin);
+        if own.is_none()
+            && available_space.get(axis) == AvailableSpace::MinContent
+            && context.synthesized_at_end(item.writing_mode) == Some(!group.at_end)
+        {
+            // 合成基线在远端时，行内尺寸增加多少，基线补偿就减少多少。
+            item.max_content_contribution_cache.set(axis, Some(measured.size.get(axis)));
+        }
+    }
+
+    for group in groups {
+        let mut members = group.into_iter().filter(|&index| items[index].baseline_group(axis).is_some());
+        if let (Some(only), None) = (members.next(), members.next()) {
+            // 循环依赖项退出后，独立项恢复正常的最大内容贡献。
+            items[only].max_content_contribution_cache.set(axis, None);
+        }
     }
 
     shim_baselines(items, axis);
-    for item in items.iter_mut().filter(|item| item.baseline_group(axis).is_some()) {
-        item.min_content_contribution_cache.set(axis, None);
-        item.max_content_contribution_cache.set(axis, None);
-        item.minimum_contribution_cache.set(axis, None);
-    }
 }
 
 /// Notes how far the baseline that `item`, of `size`, brings to its group along `axis` is from its
@@ -625,23 +659,14 @@ pub(super) fn measure_baseline(
 }
 
 /// 11.5 Resolve Intrinsic Track Sizes
-#[allow(clippy::too_many_arguments)]
 fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
-    tree: &mut Tree,
-    axis: AbstractAxis,
+    item_sizer: &mut IntrinsicSizeMeasurer<'_, '_, Tree>,
     axis_tracks: &mut [GridTrack],
-    other_axis_tracks: &[GridTrack],
     items: &mut [GridItem],
     axis_available_grid_space: AvailableSpace,
-    inner_node_size: Size<Option<f32>>,
-    get_track_size_estimate: impl Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
-    container_is_vertical: bool,
 ) {
-    // Step 1. Shim baseline-aligned items so their intrinsic size contributions reflect their baseline alignment.
-
-    // Already done at this point. See resolve_item_baselines function.
-
-    // Step 2.
+    let axis = item_sizer.axis;
+    let inner_node_size = item_sizer.inner_node_size;
 
     // The track sizing algorithm requires us to iterate through the items in ascending order of the number of
     // tracks they span (first items that span 1 track, then items that span 2 tracks, etc).
@@ -660,14 +685,6 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     // Also, minimum contribution <= min-content contribution <= max-content contribution.
 
     let axis_inner_node_size = inner_node_size.get(axis);
-    let mut item_sizer = IntrinsicSizeMeasurer {
-        tree,
-        other_axis_tracks,
-        axis,
-        inner_node_size,
-        get_track_size_estimate,
-        container_is_vertical,
-    };
 
     let mut batched_item_iterator = ItemBatcher::new(axis);
     while let Some((batch, is_flex)) = batched_item_iterator.next(items) {
@@ -684,19 +701,12 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                     CompactLength::MIN_CONTENT_TAG => {
                         f32_max(track.base_size, item_sizer.min_content_contribution(item, axis_tracks))
                     }
-                    // If the container size is indefinite and has not yet been resolved then percentage sized
-                    // tracks should be treated as min-content (this matches Chrome's behaviour and seems sensible)
-                    CompactLength::PERCENT_TAG => {
-                        if axis_inner_node_size.is_none() {
-                            f32_max(track.base_size, item_sizer.min_content_contribution(item, axis_tracks))
-                        } else {
-                            track.base_size
-                        }
-                    }
                     CompactLength::MAX_CONTENT_TAG => {
                         f32_max(track.base_size, item_sizer.max_content_contribution(item, axis_tracks))
                     }
-                    CompactLength::AUTO_TAG => {
+                    _ if track.min_track_sizing_function.is_auto()
+                        || (axis_inner_node_size.is_none() && track.min_track_sizing_function.uses_percentage()) =>
+                    {
                         let space = match axis_available_grid_space {
                             // QUIRK: The spec says that:
                             //
@@ -720,25 +730,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                         };
                         f32_max(track.base_size, space)
                     }
-                    CompactLength::LENGTH_TAG => {
-                        // Do nothing as it's not an intrinsic track sizing function
-                        track.base_size
-                    }
-                    // Handle calc() like percentage
-                    #[cfg(feature = "calc")]
-                    _ if track.min_track_sizing_function.0.is_calc() => {
-                        if axis_inner_node_size.is_none() {
-                            f32_max(track.base_size, item_sizer.min_content_contribution(item, axis_tracks))
-                        } else {
-                            track.base_size
-                        }
-                    }
-                    _ => unreachable!(),
-                };
-                let growth_limit_min_content_contribution = if !item.overflow.get(axis).is_scroll_container() {
-                    Some(item_sizer.min_content_contribution(item, axis_tracks))
-                } else {
-                    None
+                    _ => track.base_size,
                 };
                 let growth_limit_max_content_contribution = item_sizer.max_content_contribution(item, axis_tracks);
                 let growth_limit_intrinsic_min_content_contribution =
@@ -748,13 +740,6 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
 
                 // Handle growth limits
                 if track.max_track_sizing_function.is_fit_content() {
-                    // If item is not a scroll container, then increase the growth limit to at least the
-                    // size of the min-content contribution
-                    if let Some(min_content_contribution) = growth_limit_min_content_contribution {
-                        track.growth_limit_planned_increase =
-                            f32_max(track.growth_limit_planned_increase, min_content_contribution);
-                    }
-
                     // Always increase the growth limit to at least the size of the *fit-content limited*
                     // max-content contribution
                     let fit_content_limit = track.fit_content_limit(axis_inner_node_size);
@@ -1209,7 +1194,7 @@ fn distribute_item_space_to_growth_limit(
     // Skip this distribution if there is either
     //   - no space to distribute
     //   - no affected tracks to distribute space to
-    if space == 0.0 || tracks.iter().filter(|track| track_is_affected(track)).count() == 0 {
+    if !tracks.iter().any(&track_is_affected) {
         return;
     }
 
@@ -1245,7 +1230,7 @@ fn distribute_item_space_to_growth_limit(
         distribute_space_up_to_limits(
             extra_space,
             tracks,
-            track_is_affected,
+            &track_is_affected,
             |_| 1.0,
             |track| if track.growth_limit == f32::INFINITY { track.base_size } else { track.growth_limit },
             move |track| track.fit_content_limit(axis_inner_node_size),
@@ -1254,7 +1239,8 @@ fn distribute_item_space_to_growth_limit(
 
     // 4. For each affected track, if the track’s item-incurred increase is larger than the track’s planned increase
     // set the track’s planned increase to that value.
-    for track in tracks.iter_mut() {
+    for track in tracks.iter_mut().filter(|track| track_is_affected(track)) {
+        track.has_planned_growth = true;
         if track.item_incurred_increase > track.growth_limit_planned_increase {
             track.growth_limit_planned_increase = track.item_incurred_increase;
         }
@@ -1294,18 +1280,16 @@ fn maximise_tracks(
 
 /// 11.7. Expand Flexible Tracks
 /// This step sizes flexible tracks using the largest value it can assign to an fr without exceeding the available space.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn expand_flexible_tracks(
-    tree: &mut impl LayoutPartialTree,
-    axis: AbstractAxis,
+fn expand_flexible_tracks<Tree: LayoutPartialTree>(
+    item_sizer: &mut IntrinsicSizeMeasurer<'_, '_, Tree>,
     axis_tracks: &mut [GridTrack],
     items: &mut [GridItem],
     axis_min_size: Option<f32>,
     axis_max_size: Option<f32>,
     axis_available_space_for_expansion: AvailableSpace,
-    container_is_vertical: bool,
 ) {
+    let axis = item_sizer.axis;
     // First, find the grid’s used flex fraction:
     let flex_fraction = match axis_available_space_for_expansion {
         // If the free space is zero:
@@ -1350,14 +1334,7 @@ fn expand_flexible_tracks(
                     .filter(|item| item.crosses_flexible_track(axis))
                     .map(|item| {
                         let tracks = &axis_tracks[item.track_range_excluding_lines(axis)];
-                        // TODO: plumb estimate of other axis size (known_dimensions) in here rather than just passing Size::NONE?
-                        let max_content_contribution = item.max_content_contribution_cached(
-                            axis,
-                            tree,
-                            Size::NONE,
-                            Size::NONE,
-                            container_is_vertical,
-                        );
+                        let max_content_contribution = item_sizer.max_content_contribution(item, axis_tracks);
                         find_size_of_fr(tracks, max_content_contribution)
                     })
                     .max_by(|a, b| a.total_cmp(b))
@@ -1380,7 +1357,7 @@ fn expand_flexible_tracks(
                 })
                 .sum();
             let axis_min_size = axis_min_size.unwrap_or(0.0);
-            let axis_max_size = axis_max_size.unwrap_or(f32::INFINITY);
+            let axis_max_size = axis_max_size.unwrap_or(f32::INFINITY).max(axis_min_size);
             if hypothetical_grid_size < axis_min_size {
                 find_size_of_fr(axis_tracks, axis_min_size)
             } else if hypothetical_grid_size > axis_max_size {

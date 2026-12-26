@@ -1260,6 +1260,42 @@ fn keyframe_effect_sync_get_animations_extrapolation_and_cssom_serialization() {
 }
 
 #[test]
+fn grid_template_areas_validates_and_serializes_rows() {
+    on_page(|| {
+        let mut page = box_page("", "<div id=box></div>");
+        assert_eq!(
+            page.eval(
+                r#"(() => {
+                    const style = document.createElement('div').style;
+                    const values = [
+                        '"a b""c d"',
+                        '"..a..." "b a c"',
+                        '"... ...." "a a"',
+                        '"A A" "a a"',
+                        '"A a" ". a"',
+                        "'10 -minus _low ©copy_right'",
+                        '"a b a"',
+                        '"a b" "b b"',
+                        '"a ." ". a"',
+                        '"a" "b c"',
+                        '"10%"',
+                        '"USD$"',
+                        '"a b" - "c d"',
+                        '""'
+                    ];
+                    return values.map(value => {
+                        style.gridTemplateAreas = 'none';
+                        style.gridTemplateAreas = value;
+                        return style.gridTemplateAreas;
+                    }).join('|');
+                })()"#
+            ),
+            "\"a b\" \"c d\"|\". a .\" \"b a c\"|\". .\" \"a a\"|\"A A\" \"a a\"|\"A a\" \". a\"|\"10 -minus _low ©copy_right\"|none|none|none|none|none|none|none|none"
+        );
+    });
+}
+
+#[test]
 fn web_animations_composite_overlay_and_cssom_shorthand_regressions() {
     on_page(|| {
         let mut page = box_page(

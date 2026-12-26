@@ -95,16 +95,24 @@ pub(in super::super) struct GridItem {
 }
 
 impl GridItem {
+    pub fn clear_sizing_cache(&mut self, axis: AbstractAxis) {
+        self.grid_area_size_cache = None;
+        self.minimum_contribution_cache.set(axis, None);
+        self.min_content_contribution_cache.set(axis, None);
+        self.max_content_contribution_cache.set(axis, None);
+    }
+
     /// Create a new item given a concrete placement in both axes
     pub fn new_with_placement_style_and_order<S: GridItemStyle>(
         node: NodeId,
         col_span: Line<OriginZeroLine>,
         row_span: Line<OriginZeroLine>,
         style: S,
-        parent_align_items: AlignItems,
-        parent_justify_items: AlignItems,
+        parent_align_items: Option<AlignItems>,
+        parent_justify_items: Option<AlignItems>,
         source_order: u16,
     ) -> Self {
+        let normal = if style.has_intrinsic_ratio() { AlignItems::START } else { AlignItems::STRETCH };
         GridItem {
             node,
             source_order,
@@ -120,8 +128,8 @@ impl GridItem {
             padding: style.padding(),
             border: style.border(),
             margin: style.margin(),
-            align_self: style.align_self().unwrap_or(parent_align_items),
-            justify_self: style.justify_self().unwrap_or(parent_justify_items),
+            align_self: style.align_self().or(parent_align_items).unwrap_or(normal),
+            justify_self: style.justify_self().or(parent_justify_items).unwrap_or(normal),
             writing_mode: style.writing_mode(),
             baseline_groups: Point { x: None, y: None }, // Properly initialised later
             baseline_ascents: Point::ZERO,
@@ -296,7 +304,7 @@ impl GridItem {
     /// Compute the known_dimensions to be passed to the child sizing functions
     /// The key thing that is being done here is applying stretch alignment, which is necessary to
     /// allow percentage sizes further down the tree to resolve properly in some cases
-    fn known_dimensions(
+    pub(in super::super) fn known_dimensions(
         &self,
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,
@@ -320,7 +328,6 @@ impl GridItem {
         let inherent_size = self
             .size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment);
         let min_size = self
             .min_size
@@ -348,11 +355,7 @@ impl GridItem {
 
             None
         });
-        // Reapply aspect ratio after stretch and absolute position width adjustments
-        let Size { width, height } =
-            Size { width, height: inherent_size.height }.maybe_apply_aspect_ratio(aspect_ratio);
-
-        let height = height.or_else(|| {
+        let height = inherent_size.height.or_else(|| {
             // Apply height based on stretch alignment if:
             //  - Alignment style is "stretch"
             //  - The node is not absolutely positioned
@@ -363,7 +366,7 @@ impl GridItem {
 
             None
         });
-        // Reapply aspect ratio after stretch and absolute position height adjustments
+        // 两轴拉伸完成后再通过首选比例补齐仍为自动的尺寸。
         let Size { width, height } = Size { width, height }.maybe_apply_aspect_ratio(aspect_ratio);
 
         // Clamp size by min and max width/height
@@ -593,7 +596,9 @@ impl GridItem {
             if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
         let resolved_min = self
             .min_size
-            .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
+            .maybe_resolve(grid_area_size.with(axis, Some(grid_area_size.get(axis).unwrap_or(0.0))), |val, basis| {
+                tree.calc(val, basis)
+            })
             .maybe_apply_aspect_ratio(self.aspect_ratio)
             .maybe_add(box_sizing_adjustment)
             .get(axis);
@@ -618,21 +623,12 @@ impl GridItem {
                 // in a given axis is the content-based minimum size if all of the following are true:
                 let item_axis_tracks = &axis_tracks[self.track_range_excluding_lines(axis)];
 
-                // it is not a scroll container
-                // TODO: support overflow property
-
-                // it spans at least one track in that axis whose min track sizing function is auto
-                let spans_auto_min_track = axis_tracks
-                    .iter()
-                    // TODO: should this be 'behaves as auto' rather than just literal auto?
-                    .any(|track| track.min_track_sizing_function.is_auto());
-
-                // if it spans more than one track in that axis, none of those tracks are flexible
-                let only_span_one_track = item_axis_tracks.len() == 1;
-                let spans_a_flexible_track = axis_tracks.iter().any(|track| track.max_track_sizing_function.is_fr());
-
+                let spans_auto_min_track = item_axis_tracks.iter().any(|track| {
+                    track.min_track_sizing_function.is_auto()
+                        || (inner_node_size.get(axis).is_none() && track.min_track_sizing_function.uses_percentage())
+                });
                 let use_content_based_minimum =
-                    spans_auto_min_track && (only_span_one_track || !spans_a_flexible_track);
+                    spans_auto_min_track && (self.span(axis) == 1 || !self.crosses_flexible_track(axis));
 
                 // Otherwise, the automatic minimum size is zero, as usual.
                 if use_content_based_minimum {
@@ -662,11 +658,13 @@ impl GridItem {
                         self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
                             tree.resolve_calc_value(val, basis)
                         });
-                    minimum_contribution.maybe_min(limit)
+                    let margins = self.margins_axis_sums_with_baseline_shims(inline_basis, container_is_vertical, tree);
+                    minimum_contribution.maybe_min(limit.map(|size| size - margins.get(axis)))
                 } else {
                     0.0
                 }
             })
+            .max(padding_border_size.get(axis))
     }
 
     /// Retrieve the item's minimum contribution from the cache or compute it using the provided parameters

@@ -14,6 +14,47 @@ use crate::measure::{GlyphHalt, TextMeasurer};
 /// fullwidth (excludes proportional Latin curly quotes and already half-width fallback glyphs).
 const FULLWIDTH_RATIO: f32 = 0.85;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Punctuation {
+    #[default]
+    Default,
+    Simplified,
+    Traditional,
+    VerticalSimplified,
+    VerticalTraditional,
+    VerticalJapanese,
+}
+
+impl Punctuation {
+    pub(super) fn new(language: [u8; 4], vertical: bool) -> Self {
+        match (&language, vertical) {
+            (b"ZHS ", false) => Self::Simplified,
+            (b"ZHS ", true) => Self::VerticalSimplified,
+            (b"ZHT " | b"ZHH ", false) => Self::Traditional,
+            (b"ZHT " | b"ZHH ", true) => Self::VerticalTraditional,
+            (b"JAN ", true) => Self::VerticalJapanese,
+            _ => Self::Default,
+        }
+    }
+
+    pub(super) fn chinese_quotes(self) -> bool {
+        !matches!(self, Self::Default | Self::VerticalJapanese)
+    }
+
+    fn class(self, ch: char) -> Option<PunctClass> {
+        match (self, ch) {
+            (Self::Traditional | Self::VerticalTraditional, '。' | '、' | '，' | '．') => {
+                Some(PunctClass::MiddleDot)
+            }
+            (Self::Simplified, '：' | '；') => Some(PunctClass::Close),
+            // 直立的两点跨越上下两个半字框，不对相邻字形合成半宽挤压。
+            (Self::VerticalSimplified | Self::VerticalTraditional, '：' | '；')
+            | (Self::VerticalJapanese, '；') => None,
+            _ => classify(ch),
+        }
+    }
+}
+
 /// Punctuation class per CSS Text 4 §8.2 & Appendix A.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum PunctClass {
@@ -32,6 +73,14 @@ pub(super) enum PunctClass {
 }
 
 impl PunctClass {
+    fn trims_everywhere(self, character: char) -> bool {
+        character != '\u{3000}'
+            && matches!(
+                self,
+                Self::Open | Self::Close | Self::Colon | Self::MiddleDot
+            )
+    }
+
     /// Whether a fullwidth opening bracket is set half-width after this one (CSS Text 4 §8.2.1).
     fn trims_open_after(self) -> bool {
         self != Self::CloseNarrow
@@ -144,7 +193,11 @@ fn is_fullwidth_char(text: &TextItem, byte: usize, ch: char) -> bool {
 
 /// What the character at `byte` is to the fullwidth punctuation beside it, as the font has it.
 fn class_in_font(text: &TextItem, byte: usize, ch: char) -> Option<PunctClass> {
-    let class = classify(ch);
+    let class = if text.style.text_spacing_trim == TextSpacingTrim::TrimAll {
+        classify(ch)
+    } else {
+        text.style.punctuation.class(ch)
+    };
     if class.is_some()
         && (text.style.text_spacing_trim == TextSpacingTrim::Halt
             || is_fullwidth_char(text, byte, ch))
@@ -216,6 +269,11 @@ fn resolve_trim(
             glyph_id: gid,
             advance_delta: delta,
             offset_delta: 0.,
+        }),
+        PunctClass::Colon | PunctClass::MiddleDot if ch != '\u{3000}' => Some(GlyphHalt {
+            glyph_id: gid,
+            advance_delta: delta,
+            offset_delta: delta / 2.,
         }),
         _ => None,
     }
@@ -400,7 +458,7 @@ pub(super) fn chunk_trim_adjustment(
             tok.ch,
             class,
             measurer,
-            ifc.mode.is_vertical(),
+            ifc.mode.has_central_baseline(),
         ) {
             trimmed[idx] = true;
             *acc += halt.advance_delta;
@@ -414,7 +472,7 @@ pub(super) fn chunk_trim_adjustment(
                 tok.byte as usize,
                 tok.ch,
                 measurer,
-                ifc.mode.is_vertical(),
+                ifc.mode.has_central_baseline(),
             )
         {
             always_delta += halt.advance_delta;
@@ -430,9 +488,7 @@ pub(super) fn chunk_trim_adjustment(
         let Some(cls) = tok.class else {
             continue;
         };
-        if tok.mode == TextSpacingTrim::TrimAll
-            && matches!(cls, PunctClass::Open | PunctClass::Close)
-        {
+        if tok.mode == TextSpacingTrim::TrimAll && cls.trims_everywhere(tok.ch) {
             apply_trim(i, &mut trimmed, &mut always_delta);
             continue;
         }
@@ -493,7 +549,7 @@ pub(super) fn chunk_trim_adjustment(
             last.ch,
             PunctClass::Close,
             measurer,
-            ifc.mode.is_vertical(),
+            ifc.mode.has_central_baseline(),
         )
     {
         if chunk.forced && last.mode == TextSpacingTrim::TrimBoth {
@@ -529,7 +585,7 @@ fn trailing_close_delta(ifc: &Ifc, measurer: &dyn TextMeasurer, placed: &[Placed
                 let slice = &text.processed.text[a as usize..b as usize];
                 let (rel, ch) = slice.char_indices().next_back()?;
                 let byte = a as usize + rel;
-                if classify(ch) != Some(PunctClass::Close) {
+                if class_in_font(text, byte, ch) != Some(PunctClass::Close) {
                     return None;
                 }
                 let halt = resolve_trim(
@@ -538,7 +594,7 @@ fn trailing_close_delta(ifc: &Ifc, measurer: &dyn TextMeasurer, placed: &[Placed
                     ch,
                     PunctClass::Close,
                     measurer,
-                    ifc.mode.is_vertical(),
+                    ifc.mode.has_central_baseline(),
                 )?;
                 return Some(halt.advance_delta);
             }
@@ -629,7 +685,7 @@ pub(super) fn compute_line_trims(
                     tok.byte as usize,
                     tok.ch,
                     measurer,
-                    ifc.mode.is_vertical(),
+                    ifc.mode.has_central_baseline(),
                 )
             {
                 trim(tok, halt, acc, &mut trims);
@@ -642,9 +698,7 @@ pub(super) fn compute_line_trims(
         let Some(cls) = tok.class else {
             continue;
         };
-        let should_trim = if tok.mode == TextSpacingTrim::TrimAll
-            && matches!(cls, PunctClass::Open | PunctClass::Close)
-        {
+        let should_trim = if tok.mode == TextSpacingTrim::TrimAll && cls.trims_everywhere(tok.ch) {
             true
         } else if i == 0 && !tok.barrier_before && cls == PunctClass::Open {
             trims_line_start(tok.mode, acc.first, acc.after_forced)
@@ -671,7 +725,7 @@ pub(super) fn compute_line_trims(
                 tok.ch,
                 cls,
                 measurer,
-                ifc.mode.is_vertical(),
+                ifc.mode.has_central_baseline(),
             )
         {
             trim(tok, halt, acc, &mut trims);

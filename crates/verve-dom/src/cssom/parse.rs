@@ -12,7 +12,7 @@ mod font_face;
 mod preludes;
 use declarations::{
     COUNTER_STYLE, PROPERTY, declarations_with, descriptor, feature_values_rule, page_declaration,
-    parse_declarations, put, split_important, valid_declaration,
+    parse_declarations, put, valid_declaration,
 };
 pub(crate) use declarations::{checker, declarations_checked, family_names, split_declarations};
 use font_face::palette_descriptor;
@@ -322,7 +322,9 @@ impl Reader {
         if read.had_block && !custom {
             return None;
         }
-        let (value, important) = split_important(&read.text);
+        let Some((value, important)) = crate::css::split_important(&read.text) else {
+            return Some(None);
+        };
         let name = if custom {
             name
         } else {

@@ -63,21 +63,21 @@ fn calc_mix_is_the_sum_of_the_shares() {
 #[test]
 fn min_and_max_order_negative_zero_below_zero() {
     assert_eq!(
-        apply("max", &[Amount::Number(-0.), Amount::Number(0.)])
+        apply("max", &[Amount::Number(-0.), Amount::Number(0.)], false)
             .map(|a| a.plain().unwrap().is_sign_positive()),
         Some(true)
     );
     assert_eq!(
-        apply("min", &[Amount::Number(0.), Amount::Number(-0.)])
+        apply("min", &[Amount::Number(0.), Amount::Number(-0.)], false)
             .map(|a| a.plain().unwrap().is_sign_negative()),
         Some(true)
     );
     assert_eq!(
-        apply("sign", &[Amount::Number(-0.)]).map(|a| a.plain().unwrap().is_sign_negative()),
+        apply("sign", &[Amount::Number(-0.)], false).map(|a| a.plain().unwrap().is_sign_negative()),
         Some(true)
     );
     assert_eq!(
-        apply("sign", &[Amount::Number(0.)]).and_then(Amount::plain),
+        apply("sign", &[Amount::Number(0.)], false).and_then(Amount::plain),
         Some(0.)
     );
 }

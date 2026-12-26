@@ -14,10 +14,16 @@ use verve_dom::css::{Style, color_with, initial_value};
 use verve_dom::{NodeId, Snapshot};
 
 mod display;
+mod overflow;
+mod scrollbar;
 mod taffy_style;
 
 pub(crate) use display::Display;
+pub(crate) use overflow::OverflowClipEdge;
+use overflow::overflow_for;
+pub(crate) use scrollbar::{ClassicScrollbar, Gutter};
 use taffy_style::read_layout_style;
+pub(crate) use taffy_style::taffy_overflow;
 pub(crate) use taffy_style::writing_mode_of;
 
 use crate::calc_expr::{CalcExpr, encode_calc_handle};
@@ -135,6 +141,8 @@ pub(crate) struct BoxExtras {
     pub intrinsic_limits: Option<Box<IntrinsicLimits>>,
     /// CSS Values 5 `calc-size()` sizing expressions requiring layout-time resolution.
     pub calc_size: Option<Box<CalcSizeBox>>,
+    pub classic_scrollbar: Option<ClassicScrollbar>,
+    pub overflow_clip_edge: Option<OverflowClipEdge>,
 }
 
 /// Deferred CSS Values 5 `calc-size()` specs for one box, stored sparsely inside [`BoxExtras`].
@@ -184,6 +192,8 @@ impl BoxExtras {
             shape_outside,
             intrinsic_limits,
             calc_size,
+            classic_scrollbar,
+            overflow_clip_edge,
         } = self;
         transform.is_none()
             && *sticky == [None; 4]
@@ -196,6 +206,8 @@ impl BoxExtras {
             && shape_outside.is_none()
             && intrinsic_limits.is_none()
             && calc_size.is_none()
+            && classic_scrollbar.is_none()
+            && overflow_clip_edge.is_none()
     }
 
     fn same_but_looks(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -233,6 +245,8 @@ impl BoxExtras {
             shape_outside: _,
             intrinsic_limits: _,
             calc_size: _,
+            classic_scrollbar: _,
+            overflow_clip_edge: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -245,6 +259,8 @@ impl BoxExtras {
             && shape_a == shape_b
             && limits_a == limits_b
             && cs_a == cs_b
+            && a.and_then(|e| e.classic_scrollbar) == b.and_then(|e| e.classic_scrollbar)
+            && a.and_then(|e| e.overflow_clip_edge) == b.and_then(|e| e.overflow_clip_edge)
     }
 
     fn same_structure(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -279,6 +295,8 @@ impl BoxExtras {
             shape_outside: _,
             intrinsic_limits: _,
             calc_size: _,
+            classic_scrollbar: _,
+            overflow_clip_edge: _,
         }) = a
         {}
         sticky_a == sticky_b
@@ -290,6 +308,8 @@ impl BoxExtras {
             && shape_a == shape_b
             && limits_a == limits_b
             && cs_a == cs_b
+            && a.and_then(|e| e.classic_scrollbar) == b.and_then(|e| e.classic_scrollbar)
+            && a.and_then(|e| e.overflow_clip_edge) == b.and_then(|e| e.overflow_clip_edge)
     }
 }
 
@@ -724,6 +744,10 @@ impl BoxProps {
         self.overflow[0].clips() || self.overflow[1].clips()
     }
 
+    pub(crate) fn overflow_clip_edge(&self) -> Option<OverflowClipEdge> {
+        self.extras.as_ref()?.overflow_clip_edge
+    }
+
     /// Whether the box establishes a scroll container on either axis (excluding `overflow: clip`).
     pub(crate) fn is_scroll_container(&self) -> bool {
         self.overflow[0].is_scroll_container() || self.overflow[1].is_scroll_container()
@@ -982,7 +1006,7 @@ pub(crate) fn effective_display(snapshot: &Snapshot, node: NodeId, blockify: boo
 /// item (`blockify`), and an atomic inline for a replaced element or a control whose `display`
 /// is `inline`, as in a browser (an inline box around it would hold nothing and show nothing).
 fn as_laid_out(snapshot: &Snapshot, node: NodeId, display: Display, blockify: bool) -> Display {
-    let display = if blockify {
+    let display = if blockify || snapshot.dom.is_window_document_root(node) {
         display.blockified()
     } else {
         display
@@ -1058,11 +1082,19 @@ impl<'a> Reader<'a> {
     /// `inline-end` of `float` and `clear` are measured by (CSS Logical 1, 2.3; Chromium takes
     /// the containing block's style), where for a margin it is the element's own.
     fn container_is_rtl(&self) -> bool {
-        self.snapshot
-            .dom
-            .flat_parent(self.node)
-            .and_then(|parent| self.snapshot.style(parent, "direction"))
-            .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"))
+        let dom = &self.snapshot.dom;
+        let mut parent = dom.flat_parent(self.node);
+        while let Some(node) = parent {
+            let display = effective_display(self.snapshot, node, false);
+            if display.has_box() {
+                return self
+                    .snapshot
+                    .style(node, "direction")
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("rtl"));
+            }
+            parent = dom.flat_parent(node);
+        }
+        false
     }
 
     fn alloc_calc(&mut self, expr: CalcExpr) -> (u32, *const ()) {
@@ -1230,6 +1262,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     } else {
         None
     };
+    let overflow = overflow_for(&reader, tag);
     let extras = BoxExtras {
         transform,
         sticky,
@@ -1242,6 +1275,8 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         shape_outside,
         intrinsic_limits: reader.intrinsic_limits.map(Box::new),
         calc_size: reader.calc_size.take().map(Box::new),
+        classic_scrollbar: scrollbar::classic(&reader, overflow, paint.scrollbar()),
+        overflow_clip_edge: OverflowClipEdge::read(&reader, overflow),
     };
     let extras = (!extras.is_empty()).then(|| Box::new(extras));
     let input = input_of(&reader, paint.scrollbar());
@@ -1258,7 +1293,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .text("opacity")
             .and_then(number)
             .map_or(1., |o| o.clamp(0., 1.)),
-        overflow: overflow_for(&reader, tag),
+        overflow,
         paint,
         input,
         isolated,
@@ -1342,44 +1377,6 @@ fn sticky_insets(reader: &Reader, position: Position) -> [Option<Dim>; 4] {
     })
 }
 
-fn overflow_for(reader: &Reader, tag: Option<&str>) -> [Clip; 2] {
-    let pair = overflow_pair(reader);
-    if tag == Some("iframe") && reader.snapshot.dom.iframe_document(reader.node).is_some() {
-        pair.map(|clip| if clip.clips() { clip } else { Clip::Hidden })
-    } else if crate::controls::is_text_field(reader.snapshot, reader.node) {
-        // The sheet gives a text field `overflow: clip`, yet its text scrolls to the caret, as
-        // in Chromium, whose inner editor is the scroller: here the field itself scrolls.
-        pair.map(|clip| {
-            if clip == Clip::Cut {
-                Clip::Hidden
-            } else {
-                clip
-            }
-        })
-    } else {
-        pair
-    }
-}
-
-/// `overflow` on each axis. Per CSS Overflow 3, when one axis creates a scroll container
-/// (`hidden`/`scroll`/`auto`), the other axis cannot remain `visible` (computes to `auto`) or
-/// `clip` (computes to `hidden`). By contrast, `clip` paired with `visible` stays `[Clip, Visible]`
-/// without creating a scroll container.
-fn overflow_pair(reader: &Reader) -> [Clip; 2] {
-    let x = Clip::parse(reader.text_or("overflow-x", "visible"));
-    let y = Clip::parse(reader.text_or("overflow-y", "visible"));
-    let coerce = |other: Clip| match other {
-        Clip::Visible => Clip::Auto,
-        Clip::Cut => Clip::Hidden,
-        other => other,
-    };
-    match (x.is_scroll_container(), y.is_scroll_container()) {
-        (true, false) => [x, coerce(y)],
-        (false, true) => [coerce(x), y],
-        _ => [x, y],
-    }
-}
-
 /// Whether the box is isolated into a stacking context by something besides position, opacity
 /// and transform, whether it holds absolute and fixed descendants, and whether `contain`
 /// establishes an independent BFC.
@@ -1460,18 +1457,18 @@ pub(crate) fn is_float_keyword(value: &str) -> bool {
 
 /// `inline-start` and `inline-end` as the side an element reading `rtl` means by them; any
 /// other value as it is.
-fn logical_side(value: &str, rtl: bool) -> &str {
+fn logical_side(value: &str, rtl: impl FnOnce() -> bool) -> &str {
     let value = value.trim();
     if value.eq_ignore_ascii_case("inline-start") {
-        if rtl { "right" } else { "left" }
+        if rtl() { "right" } else { "left" }
     } else if value.eq_ignore_ascii_case("inline-end") {
-        if rtl { "left" } else { "right" }
+        if rtl() { "left" } else { "right" }
     } else {
         value
     }
 }
 
 /// Whether `float: value` puts the box on the right.
-fn floats_right(value: &str, rtl: bool) -> bool {
+fn floats_right(value: &str, rtl: impl FnOnce() -> bool) -> bool {
     logical_side(value, rtl).eq_ignore_ascii_case("right")
 }

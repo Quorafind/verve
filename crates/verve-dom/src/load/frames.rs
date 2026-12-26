@@ -126,7 +126,7 @@ impl Kind {
         let essence = mime_essence(mime);
         match essence.as_str() {
             "" | "text/html" => Self::Html,
-            "application/xhtml+xml" | "text/xml" | "application/xml" => Self::Xml,
+            "application/xhtml+xml" | "text/xml" | "application/xml" | "image/svg+xml" => Self::Xml,
             "application/json"
             | "application/javascript"
             | "application/x-javascript"

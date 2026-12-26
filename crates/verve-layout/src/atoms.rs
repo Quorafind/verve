@@ -182,6 +182,28 @@ const ROUNDS: usize = 6;
 const SAME: f32 = 0.01;
 
 impl BoxTree {
+    pub(crate) fn intrinsic_grid_style(
+        &self,
+        index: usize,
+        room: Size<Option<f32>>,
+        basis: f32,
+    ) -> Option<taffy::Style> {
+        let current = self.style_of(index)?;
+        if current.display != taffy::Display::Grid
+            || !has_percentages(current)
+            || !current
+                .grid_template_columns
+                .iter()
+                .chain(&current.grid_template_rows)
+                .any(taffy::GridTemplateComponent::is_auto_repetition)
+        {
+            return None;
+        }
+        let mut style = current.clone();
+        resolve_percentages(&self.taffy, &mut style, room, basis);
+        (style != *current).then_some(style)
+    }
+
     /// Lays out only the isolated container subtree `container..end` in place, reusing its
     /// fixed border-box dimensions and parent location so sibling branches outside `container`
     /// are never traversed. Returns `false` if the container cannot be laid out locally and
@@ -758,9 +780,13 @@ impl BoxTree {
         let fit = max.min((room - margins).max(min));
         if laid_alone || !fixed || (before - fit).abs() >= SAME || atom.size[1] <= 0. {
             let room = AvailableSpace::Definite(fit + margins);
+            let original = self.fit_grid_inline_axis(box_index, fit);
             self.layout_alone_size(box_index, space(room), measurer);
             atom.size = along_and_across(lines, self.border_size(node));
             atom.baseline = self.atom_baseline(box_index, lines, measurer);
+            if let Some(style) = original {
+                let _ = self.taffy.set_style_rc(node, style);
+            }
         }
         (atom.min_width, atom.max_width) = if side == 0 {
             (min, max)
@@ -768,6 +794,51 @@ impl BoxTree {
             (atom.size[0], atom.size[0])
         };
         atom
+    }
+
+    /// 行内网格测完收缩宽度后，自动重复按确定的行内尺寸重算，块轴仍按原约束定轨。
+    fn fit_grid_inline_axis(
+        &mut self,
+        index: usize,
+        fit: f32,
+    ) -> Option<std::rc::Rc<taffy::Style>> {
+        let item = &self.boxes[index];
+        if item.props.display != Display::InlineGrid || !fit.is_finite() {
+            return None;
+        }
+        let node = item.taffy;
+        let original = self.taffy.style_rc(node).ok()?.clone();
+        let vertical = item.props.writing_mode.is_vertical();
+        let (size, tracks) = if vertical {
+            (original.size.height, &original.grid_template_rows)
+        } else {
+            (original.size.width, &original.grid_template_columns)
+        };
+        if !size.is_auto()
+            || !tracks
+                .iter()
+                .any(taffy::GridTemplateComponent::is_auto_repetition)
+        {
+            return None;
+        }
+        let layout = self.taffy.layout(node).ok()?;
+        let edges = layout.padding + layout.border;
+        let adjustment = if original.box_sizing == taffy::BoxSizing::BorderBox {
+            0.
+        } else if vertical {
+            edges.top + edges.bottom
+        } else {
+            edges.left + edges.right
+        };
+        let mut style = (*original).clone();
+        let inline = if vertical {
+            &mut style.size.height
+        } else {
+            &mut style.size.width
+        };
+        *inline = Dimension::length((fit - adjustment).max(0.));
+        self.taffy.set_style(node, style).ok()?;
+        Some(original)
     }
 
     /// Whether an atomic inline is somewhere in the box (an atom in an atom).
@@ -783,7 +854,13 @@ impl BoxTree {
             return 0.;
         };
         let (border, padding) = (layout.border, layout.padding);
-        (layout.size.width - border.left - border.right - padding.left - padding.right).max(0.)
+        (layout.size.width
+            - border.left
+            - border.right
+            - padding.left
+            - padding.right
+            - layout.scrollbar_size.width)
+            .max(0.)
     }
 
     pub(crate) fn content_height(&self, index: usize) -> f32 {
@@ -791,7 +868,13 @@ impl BoxTree {
             return 0.;
         };
         let (border, padding) = (layout.border, layout.padding);
-        (layout.size.height - border.top - border.bottom - padding.top - padding.bottom).max(0.)
+        (layout.size.height
+            - border.top
+            - border.bottom
+            - padding.top
+            - padding.bottom
+            - layout.scrollbar_size.height)
+            .max(0.)
     }
 
     /// Whether `index` has a height, or for a vertical box (`turned`) a width, that is definite

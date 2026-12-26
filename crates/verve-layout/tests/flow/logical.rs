@@ -223,8 +223,13 @@ fn float_and_clear_take_the_direction_of_the_containing_block() {
                <div style='float: right; width: 50px; height: 20px'></div>
                <div id=cl dir=ltr style='clear: inline-start; height: 5px'></div></div>
              <div class=c id=c3 dir=ltr style='left: 600px; display: flow-root'>
-               <div id=g dir=rtl style='float: inline-start; width: 30px; height: 10px'></div></div>",
-            "",
+               <div id=g dir=rtl style='float: inline-start; width: 30px; height: 10px'></div></div>
+             <div class=c id=c4 dir=rtl style='left: 0; display: flow-root'>
+               <span id=wrapper dir=ltr></span>
+               <div id=wrapped-float style='float: inline-start; width: 30px; height: 10px'></div>
+               <div id=wrapped-clear style='clear: inline-start; height: 5px'></div></div>",
+            "document.getElementById('wrapper').append(
+                document.getElementById('wrapped-float'), document.getElementById('wrapped-clear'));",
         );
         page.expect_rects(&[
             ("c1", [200., 200., 150., 10.]),
@@ -233,6 +238,9 @@ fn float_and_clear_take_the_direction_of_the_containing_block() {
             ("cl", [400., 220., 150., 5.]),
             // The other way round: the float's own `rtl` does not count.
             ("g", [600., 200., 30., 10.]),
+            ("c4", [0., 200., 150., 15.]),
+            ("wrapped-float", [120., 200., 30., 10.]),
+            ("wrapped-clear", [0., 210., 150., 5.]),
         ]);
     });
 }

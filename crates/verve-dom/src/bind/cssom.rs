@@ -50,8 +50,6 @@ const OBJECT: u8 = 0;
 const RULES: u8 = 1;
 const STYLE: u8 = 2;
 const MEDIA: u8 = 3;
-/// `document.styleSheets`, under the number 0.
-const SHEETS: u8 = 4;
 
 fn with_cssom<R>(context: &Context, f: impl FnOnce(&mut Cssom) -> R) -> R {
     let state = shared(context);
@@ -182,6 +180,17 @@ fn sheet_object(context: &mut Context, id: Id) -> JsValue {
 
 /// `cssRules` of a sheet or a rule: one list each, kept in step with its rules.
 fn rule_list(context: &mut Context, container: Id) -> JsResult<JsValue> {
+    let clean = with_cssom(context, |c| {
+        c.sheet_of(container)
+            .is_none_or(|sheet| c.sheet_origin_clean(sheet))
+    });
+    if !clean {
+        return Err(dom_error(
+            context,
+            "The stylesheet is not origin-clean.",
+            "SecurityError",
+        ));
+    }
     if let Some(object) = cached(context, RULES, container) {
         return Ok(object.into());
     }
@@ -293,6 +302,13 @@ fn delete_from(
 
 /// Refuses a change to a sheet whose `replace()` is pending.
 fn modifiable(sheet: Id, context: &mut Context) -> JsResult<()> {
+    if !with_cssom(context, |c| c.sheet_origin_clean(sheet)) {
+        return Err(dom_error(
+            context,
+            "The stylesheet is not origin-clean.",
+            "SecurityError",
+        ));
+    }
     if with_cssom(context, |c| c.sheet(sheet).is_some_and(|s| s.replacing)) {
         return Err(dom_error(
             context,

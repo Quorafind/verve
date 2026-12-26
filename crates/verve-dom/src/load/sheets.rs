@@ -19,6 +19,20 @@ enum LinkIntent {
     ModulePreload(Url),
 }
 
+impl super::Load {
+    pub(crate) fn unlink_sheet(&mut self, node: NodeId) {
+        self.linked.remove(&node);
+        self.link_events.remove(&node);
+        self.notices.retain(|(owner, _)| *owner != node);
+        self.forget_sheet_imports(node);
+    }
+
+    fn forget_sheet_imports(&mut self, node: NodeId) {
+        let prefix = format!("import:{node}:");
+        self.requested.retain(|key| !key.starts_with(&prefix));
+    }
+}
+
 fn rel_tokens(state: &State, node: NodeId) -> Vec<String> {
     state
         .dom
@@ -39,21 +53,72 @@ fn link_url(state: &State, node: NodeId) -> Option<Url> {
     state.parse_url_for(node, trimmed).ok()
 }
 
-/// Whether `node` is currently a connected, enabled `<link rel="stylesheet">` whose `media`
-/// query matches the document's environment and should participate in the cascade.
-fn link_is_active(state: &State, node: NodeId) -> bool {
-    if !state.dom.is_connected(node) || state.dom.get(node).and_then(|n| n.tag()) != Some("link") {
-        return false;
-    }
-    let tokens = rel_tokens(state, node);
-    if !tokens.iter().any(|t| t == "stylesheet") || tokens.iter().any(|t| t == "alternate") {
-        return false;
-    }
-    if state.dom.get_attr(node, "disabled").is_some() {
-        return false;
-    }
+fn alternate(state: &State, node: NodeId) -> bool {
+    !state.load.explicitly_enabled.contains(&node)
+        && rel_tokens(state, node)
+            .iter()
+            .any(|token| token == "alternate")
+}
+
+fn matches_media(state: &State, node: NodeId) -> bool {
     let media = state.dom.get_attr(node, "media").unwrap_or_default();
     MediaQuery::new(&media).matches(&state.env)
+}
+
+/// 首选集合取决于表的加入顺序；树序只决定级联顺序，移除表不重选集合。
+fn select_sheet(state: &mut State, node: NodeId) {
+    let linked = state.dom.get(node).and_then(|item| item.tag()) == Some("link");
+    if linked && (!state.link_sources.contains_key(&node) || !link_has_sheet(state, node)) {
+        return;
+    }
+    let Some(document) = state.dom.document_of(node) else {
+        return;
+    };
+    let is_alternate = linked
+        && rel_tokens(state, node)
+            .iter()
+            .any(|token| token == "alternate");
+    let title = state.dom.get_attr(node, "title").unwrap_or_default();
+    if !is_alternate && !title.is_empty() && !state.load.preferred_styles.contains_key(&document) {
+        state.load.preferred_styles.insert(document, title.clone());
+        for (&other, (source, _)) in &state.link_sources {
+            if state.dom.document_of(other) == Some(document)
+                && alternate(state, other)
+                && state.dom.get_attr(other, "title").as_ref() == Some(&title)
+                && state.cssom.element_disabled(other)
+            {
+                let sheet = state.cssom.element_sheet(other, source);
+                state.cssom.set_disabled(sheet, false);
+            }
+        }
+    }
+    let disabled = if linked && state.load.explicitly_enabled.contains(&node) {
+        false
+    } else if title.is_empty() {
+        is_alternate
+    } else {
+        state.load.preferred_styles.get(&document) != Some(&title)
+    };
+    if disabled || state.cssom.element_disabled(node) {
+        let inline;
+        let text = if let Some((source, _)) = state.link_sources.get(&node) {
+            source
+        } else {
+            inline = state.dom.child_text(node);
+            &inline
+        };
+        let sheet = state.cssom.element_sheet(node, text);
+        state.cssom.set_disabled(sheet, disabled);
+        state.sheets_changed();
+    }
+}
+
+/// 是否关联样式表；媒体不匹配或未选中的备用表仍有 CSSOM 对象。
+pub(crate) fn link_has_sheet(state: &State, node: NodeId) -> bool {
+    state.dom.is_connected(node)
+        && state.dom.get(node).and_then(|n| n.tag()) == Some("link")
+        && rel_tokens(state, node).iter().any(|t| t == "stylesheet")
+        && state.dom.get_attr(node, "disabled").is_none()
 }
 
 fn classify_link(state: &State, node: NodeId) -> LinkIntent {
@@ -64,11 +129,8 @@ fn classify_link(state: &State, node: NodeId) -> LinkIntent {
     if tokens.iter().any(|t| t == "modulepreload") {
         return LinkIntent::ModulePreload(url);
     }
-    if tokens.iter().any(|t| t == "stylesheet") && !tokens.iter().any(|t| t == "alternate") {
-        let media = state.dom.get_attr(node, "media").unwrap_or_default();
-        let blocking = blocks(state, node)
-            && state.dom.get_attr(node, "disabled").is_none()
-            && MediaQuery::new(&media).matches(&state.env);
+    if tokens.iter().any(|t| t == "stylesheet") && state.dom.get_attr(node, "disabled").is_none() {
+        let blocking = blocks(state, node) && !alternate(state, node) && matches_media(state, node);
         return LinkIntent::Stylesheet { url, blocking };
     }
     if tokens.iter().any(|t| t == "preload") {
@@ -78,6 +140,20 @@ fn classify_link(state: &State, node: NodeId) -> LinkIntent {
         }
     }
     LinkIntent::None
+}
+
+/// 同文档已解码的 data: 内容不可变。只复用原文，不共享可写的 CSSOM 规则。
+fn cached_data_sheet(state: &State, node: NodeId, url: &Url) -> Option<String> {
+    if url.scheme() != "data" {
+        return None;
+    }
+    let document = state.dom.node_document(node);
+    state
+        .link_sources
+        .iter()
+        .find_map(|(other, (text, source))| {
+            (source == url && state.dom.node_document(*other) == document).then(|| text.clone())
+        })
 }
 
 /// A `<link>` joined the document: a stylesheet, style preload, or modulepreload is asked for,
@@ -110,6 +186,14 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
                 let key = url.to_string();
                 if state.load.linked.get(&node).map(String::as_str) == Some(key.as_str()) {
                     sync_link_sheet(&mut state, node, false);
+                    None
+                } else if let Some(text) = cached_data_sheet(&state, node, &url) {
+                    state.load.linked.insert(node, key);
+                    state.link_sources.insert(node, (text, url));
+                    state.link_origin_clean.insert(node, true);
+                    select_sheet(&mut state, node);
+                    sync_link_sheet(&mut state, node, blocking);
+                    queue_sheet_event(&mut state, node, "load");
                     None
                 } else {
                     state.load.linked.insert(node, key.clone());
@@ -156,6 +240,22 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
     let should_discover = {
         let state = shared(context);
         let mut state = state.borrow_mut();
+        if name == "title"
+            && state.dom.is_connected(node)
+            && state.dom.get(node).and_then(|node| node.tag()) == Some("style")
+        {
+            select_sheet(&mut state, node);
+            return;
+        }
+        if name == "disabled" && state.dom.get(node).and_then(|n| n.tag()) == Some("link") {
+            if state.dom.get_attr(node, "disabled").is_some() {
+                state.load.explicitly_enabled.remove(&node);
+                state.cssom.release_element(node);
+                remove_link_sheets(&mut state, node);
+            } else {
+                state.load.explicitly_enabled.insert(node);
+            }
+        }
         if !state.load.active
             || !state.dom.is_connected(node)
             || state.dom.get(node).and_then(|n| n.tag()) != Some("link")
@@ -163,9 +263,23 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
             return;
         }
         match name {
-            "media" | "disabled" => {
+            "title" | "media" => {
+                if name == "title" {
+                    select_sheet(&mut state, node);
+                }
                 sync_link_sheet(&mut state, node, false);
                 false
+            }
+            "disabled" => {
+                if state.dom.get_attr(node, "disabled").is_some() {
+                    false
+                } else if state.load.linked.contains_key(&node) {
+                    select_sheet(&mut state, node);
+                    sync_link_sheet(&mut state, node, false);
+                    false
+                } else {
+                    true
+                }
             }
             "href" | "rel" | "as" => {
                 let current_key = match classify_link(&state, node) {
@@ -178,20 +292,20 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
                 let prev = state.load.linked.get(&node).cloned();
                 if name == "href" && prev != current_key {
                     clear_link_cached(&mut state, node);
-                    state.load.linked.remove(&node);
                 }
                 if prev.is_some() && prev == current_key {
                     // Same URL already fetched or in flight (e.g. `preload` -> `stylesheet`):
                     // activate or deactivate cached sheet without issuing a second request.
+                    if name == "rel" {
+                        select_sheet(&mut state, node);
+                    }
+                    sync_link_sheet(&mut state, node, false);
+                    false
+                } else if current_key.is_none() {
                     sync_link_sheet(&mut state, node, false);
                     false
                 } else {
-                    if current_key.is_none() {
-                        sync_link_sheet(&mut state, node, false);
-                        false
-                    } else {
-                        true
-                    }
+                    true
                 }
             }
             _ => false,
@@ -205,7 +319,9 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
 /// Removes a `<link>` element's cached source text and active cascade sheets (used when `href`
 /// switches to a different resource).
 fn clear_link_cached(state: &mut State, node: NodeId) {
+    state.load.unlink_sheet(node);
     state.link_sources.remove(&node);
+    state.link_origin_clean.remove(&node);
     state.cssom.release_element(node);
     remove_link_sheets(state, node);
 }
@@ -224,9 +340,8 @@ fn remove_link_sheets(state: &mut State, node: NodeId) {
         }
         !drop_it
     });
-    let prefix = format!("import:{node}:");
-    state.load.requested.retain(|k| !k.starts_with(&prefix));
     if removed {
+        state.load.forget_sheet_imports(node);
         state.sheets_changed();
     }
 }
@@ -234,7 +349,12 @@ fn remove_link_sheets(state: &mut State, node: NodeId) {
 /// Synchronizes a `<link>` element's participation in `state.sheets` from its cached
 /// `link_sources` according to its current `rel`, `disabled`, and `media` attributes.
 fn sync_link_sheet(state: &mut State, node: NodeId, blocking_imports: bool) {
-    if !link_is_active(state, node) {
+    if !link_has_sheet(state, node) {
+        state.cssom.release_element(node);
+        remove_link_sheets(state, node);
+        return;
+    }
+    if !matches_media(state, node) {
         remove_link_sheets(state, node);
         return;
     }
@@ -246,8 +366,8 @@ fn sync_link_sheet(state: &mut State, node: NodeId, blocking_imports: bool) {
         return;
     }
     let tree = state.dom.root_of(node);
-    let sheet = Sheet::parse(&text).with_base(url.clone());
-    state.cssom.release_element(node);
+    let effective = state.cssom.changed_text(node);
+    let sheet = Sheet::parse(effective.as_deref().unwrap_or(&text)).with_base(url.clone());
     state.sheets.push(SheetRecord { owner, sheet, tree });
     // Where its element is in the page, not when it came.
     state.order_sheets();
@@ -262,11 +382,13 @@ pub(super) fn style_updated(context: &mut Context, node: NodeId) {
     let state = shared(context);
     let mut state = state.borrow_mut();
     let text = state.dom.child_text(node);
+    select_sheet(&mut state, node);
     let base = state.base_url();
     let coming = |state: &State| state.load.imports_coming.get(&node).copied().unwrap_or(0);
     let before = coming(&state);
     let top = ImportScope::default();
-    request_imports(&mut state, (node, &[]), &text, &base, &top, false);
+    let blocking = state.dom.is_parser_made(node);
+    request_imports(&mut state, (node, &[]), &text, &base, &top, blocking);
     if coming(&state) > before {
         state.load.link_events.insert(node, "load");
     } else if !state.load.link_events.contains_key(&node) {
@@ -299,14 +421,27 @@ pub(super) fn fetched(
         let mut state = doc.state.borrow_mut();
         release(&mut state, blocking);
         let stale = state.load.linked.get(&node).map(String::as_str) != Some(requested_url);
-        if !stale
-            && let Ok(bytes) = &result.body
-            && ok
-            && state.dom.is_connected(node)
-        {
-            let environment = state.dom.encoding_of(node);
-            let text = read_style_sheet(bytes, result.mime.as_deref(), environment);
+        if !stale && !state.dom.is_connected(node) {
+            state.load.linked.remove(&node);
+            return;
+        }
+        if !stale && result.status > 0 && link_has_sheet(&state, node) {
+            // 与 Chromium 一致：HTTP 错误响应仍关联空表，但不能解析错误页或派发 load。
+            let text = match &result.body {
+                Ok(bytes) if ok => {
+                    read_style_sheet(bytes, result.mime.as_deref(), state.dom.encoding_of(node))
+                }
+                _ => String::new(),
+            };
+            let sheet = state.cssom.element_sheet(node, &text);
             state.link_sources.insert(node, (text, result.url.clone()));
+            let clean = ok
+                && (result.url.scheme() == "data"
+                    || state.document_origin(state.dom.node_document(node))
+                        == state.schemes.origin_of(&result.url));
+            state.link_origin_clean.insert(node, clean);
+            state.cssom.set_origin_clean(sheet, clean);
+            select_sheet(&mut state, node);
             sync_link_sheet(&mut state, node, blocking);
         }
         stale
@@ -315,8 +450,10 @@ pub(super) fn fetched(
         return;
     }
     let kind = if ok { "load" } else { "error" };
-    // The event is heard once what the sheet imports is in.
-    let mut state = doc.state.borrow_mut();
+    queue_sheet_event(&mut doc.state.borrow_mut(), node, kind);
+}
+
+fn queue_sheet_event(state: &mut State, node: NodeId, kind: &'static str) {
     if state.load.imports_coming.get(&node).is_some_and(|n| *n > 0) {
         state.load.link_events.insert(node, kind);
     } else {
@@ -371,7 +508,8 @@ fn take_import(
     let environment = state.dom.encoding_of(node);
     let text = read_style_sheet(bytes, result.mime.as_deref(), environment);
     let tree = state.dom.root_of(node);
-    let sheet = Sheet::imported(&text, &scope).with_base(result.url.clone());
+    let mut sheet = Sheet::imported(&text, &scope).with_base(result.url.clone());
+    sheet.set_scope_root(state.dom.parent(node));
     let owner = SheetOwner::Import(node, rank.clone());
     state.sheets.push(SheetRecord { owner, sheet, tree });
     state.order_sheets();

@@ -60,6 +60,59 @@ pub(super) fn css_words(text: &str) -> Vec<&str> {
     pieces(text, |c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
 }
 
+fn priority_marker(text: &str) -> Option<usize> {
+    let first = text.find('!')?;
+    if !text[..first].contains(['\\', '"', '\'', '(', '[', '{', '/', '<']) {
+        return Some(first);
+    }
+    let mut chars = text.char_indices().peekable();
+    let mut quote = None;
+    let mut depth = 0usize;
+    while let Some((offset, ch)) = chars.next() {
+        match (quote, ch) {
+            (_, '\\') => {
+                chars.next();
+            }
+            (Some(end), ch) if ch == end => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            // CSS 的 CDO 是一个完整词法单元，其中的感叹号不是分隔符。
+            (None, '<') if text[offset..].starts_with("<!--") => {
+                chars.nth(2);
+            }
+            (None, '/') if chars.next_if(|&(_, next)| next == '*').is_some() => {
+                while let Some((_, next)) = chars.next() {
+                    if next == '*' && chars.next_if(|&(_, end)| end == '/').is_some() {
+                        break;
+                    }
+                }
+            }
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth = depth.saturating_sub(1),
+            (None, '!') if depth == 0 => return Some(offset),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 顶层的 `!` 只能引出声明末尾的优先级；出现在值中间则整条声明无效。
+pub(crate) fn split_important(text: &str) -> Option<(&str, bool)> {
+    let text = text.trim_ascii();
+    let Some(marker) = priority_marker(text) else {
+        return Some((text, false));
+    };
+    let suffix = &text[marker + 1..];
+    let priority = if suffix.contains("/*") {
+        strip_comments(suffix)
+            .trim_ascii()
+            .eq_ignore_ascii_case("important")
+    } else {
+        suffix.trim_ascii().eq_ignore_ascii_case("important")
+    };
+    priority.then(|| (text[..marker].trim_ascii_end(), true))
+}
+
 /// The arguments of `name(…)` when `text` is one call of it.
 pub fn call_arguments<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let (called, arguments) = function_parts(text.trim())?;

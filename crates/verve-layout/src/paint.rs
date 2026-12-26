@@ -30,7 +30,7 @@ use crate::display_list::{
 use crate::effects::{BlendMode, FilterOp};
 use crate::layout::Laid;
 use crate::mask::MaskItem;
-use crate::place::{Around, Placed, around, around_into, clips_in_frame, padding_box};
+use crate::place::{Around, Placed, around, around_into, clips_in_frame, scrollport_box};
 use crate::props::Position;
 use crate::replaced::fit_rect;
 use crate::svg::{Drawing, content_box};
@@ -278,7 +278,7 @@ impl Painter<'_> {
             paint.background_color[3] > 0. || !paint.layers().is_empty()
         });
         let Some(source) = source else { return };
-        let (width, height) = tree.viewport;
+        let (width, height) = tree.outer_viewport;
         let paint = &tree.boxes[source].props.paint;
         let item = if paint.layers().is_empty() {
             BoxItem::solid(
@@ -291,7 +291,7 @@ impl Painter<'_> {
             let (background, background_blend) = paint.fills_and_blends(
                 [width, height],
                 self.laid.padding[source],
-                tree.viewport,
+                tree.outer_viewport,
                 &mut self.rasters,
             );
             BoxItem::from_parts(
@@ -312,7 +312,7 @@ impl Painter<'_> {
     /// Paints the full-viewport `::backdrop` behind a Top Layer element (e.g. `<dialog showModal>`).
     fn paint_backdrop(&mut self, index: usize) {
         let node = self.tree.boxes[index].node;
-        let (width, height) = self.tree.viewport;
+        let (width, height) = self.tree.outer_viewport;
         let snapshot = self.text.snapshot;
         let fallback_color = if snapshot.dom.is_fullscreen(node) {
             [0., 0., 0., 1.]
@@ -1277,20 +1277,30 @@ impl Painter<'_> {
         }
         let around = around(tree, self.laid, self.placed, index);
         self.open_around(&around);
-        let viewport = if Some(index) == tree.html {
-            Rect::new(0., 0., tree.viewport.0, tree.viewport.1)
+        let page = Some(index) == tree.html;
+        let (viewport, gutters) = if page {
+            (tree.viewport_rect(), tree.viewport_gutters)
         } else {
-            padding_box(tree, self.laid, self.placed.paint_rect[index], index).0
+            (
+                scrollport_box(tree, self.laid, self.placed.paint_rect[index], index).0,
+                self.laid.gutters(index),
+            )
         };
-        let scrollbar_style = node.props.paint.scrollbar().or_else(|| {
-            (Some(index) == tree.html)
-                .then_some(tree.body)
-                .flatten()
-                .and_then(|body| tree.boxes[body].props.paint.scrollbar())
-        });
+        let scrollbar_style = node.props.paint.scrollbar();
         let scrollbar = scrollbar_style.map_or(node.props.input.scrollbar, |s| {
             s.width != crate::display_list::ScrollbarWidth::None
         });
+        let scrollbar_style = if gutters == [0.; 4] {
+            scrollbar_style
+        } else {
+            let mut style = scrollbar_style.unwrap_or_default();
+            style.gutters = gutters;
+            style.tracks_on_start = crate::layout::scrollbar_tracks_on_start(tree, index);
+            style.hidden_tracks = tree
+                .scroll_overflow(index)
+                .map(|clip| !matches!(clip, crate::props::Clip::Auto | crate::props::Clip::Scroll));
+            Some(style)
+        };
         self.items.push(PaintItem::Scroller {
             node: node.node,
             viewport,

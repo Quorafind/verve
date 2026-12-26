@@ -99,6 +99,7 @@ pub struct Dom {
     /// the form's though the form is not around it. It lasts until the two are no longer in
     /// one tree, or the control's `form` attribute changes.
     form_links: HashMap<NodeId, NodeId>,
+    /// 窗口文档的根元素，也可以是顶层 XML 元素。
     pub html: NodeId,
     pub head: NodeId,
     pub body: NodeId,
@@ -856,6 +857,13 @@ impl Dom {
 
     pub fn children(&self, id: NodeId) -> &[NodeId] {
         self.get(id).map_or(&[], Node::children)
+    }
+
+    pub(crate) fn document_element(&self, document: NodeId) -> Option<NodeId> {
+        self.children(document)
+            .iter()
+            .copied()
+            .find(|&child| self.get(child).is_some_and(Node::is_element))
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {

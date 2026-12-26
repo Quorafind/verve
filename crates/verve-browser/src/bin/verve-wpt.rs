@@ -53,6 +53,18 @@ const READY: &str = "(document.readyState === 'complete' \
     && !(document.documentElement && document.documentElement.classList.contains('reftest-wait')) \
     && !(document.fonts && document.fonts.status === 'loading')) ? '1' : ''";
 
+// 对齐 wptrunner 的 test-wait.js：只在首次就绪时排一次双帧回调。
+const FIRST_RENDER: &str = "(() => { \
+    if (document.readyState !== 'complete' || document.fonts?.status === 'loading') return ''; \
+    const root = document.documentElement; \
+    if (!root?.classList.contains('reftest-wait')) return '1'; \
+    requestAnimationFrame(() => requestAnimationFrame(() => { \
+        if (root.classList.contains('reftest-wait')) \
+            root.dispatchEvent(new Event('TestRendered', { bubbles: true })); \
+    })); \
+    return 'wait'; \
+})()";
+
 /// How long one probe may wait for the page's thread, which a busy script holds.
 const PROBE_WAIT: Duration = Duration::from_millis(1500);
 
@@ -76,6 +88,7 @@ const REF_CACHE: usize = 48;
 struct Args {
     list: PathBuf,
     reftest: bool,
+    classic_scrollbars: bool,
     headless_text: bool,
     web_fonts: bool,
     fonts: Vec<PathBuf>,
@@ -86,6 +99,7 @@ fn parse_args() -> Option<Args> {
     let mut args = std::env::args().skip(1);
     let mut list = None;
     let mut reftest = false;
+    let mut classic_scrollbars = false;
     let mut headless_text = false;
     let mut web_fonts = false;
     let mut fonts = Vec::new();
@@ -93,6 +107,7 @@ fn parse_args() -> Option<Args> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--reftest" => reftest = true,
+            "--classic-scrollbars" => classic_scrollbars = true,
             "--headless-text" => headless_text = true,
             "--web-fonts" => web_fonts = true,
             "--font" => fonts.push(PathBuf::from(args.next()?)),
@@ -104,6 +119,7 @@ fn parse_args() -> Option<Args> {
     Some(Args {
         list: list?,
         reftest,
+        classic_scrollbars,
         headless_text,
         web_fonts,
         fonts,
@@ -228,9 +244,15 @@ fn main() -> ExitCode {
         verve::map_host(domain, std::net::Ipv4Addr::LOCALHOST.into());
     }
     let Some(args) = parse_args() else {
-        eprintln!("usage: verve-wpt [--reftest] [--headless-text] [--save-failures <dir>] <list>");
+        eprintln!(
+            "usage: verve-wpt [--reftest] [--classic-scrollbars] [--headless-text] [--save-failures <dir>] <list>"
+        );
         return ExitCode::FAILURE;
     };
+    if !verve_layout::ScrollbarStyle::set_classic_by_default(args.classic_scrollbars) {
+        eprintln!("verve-wpt: scrollbar mode already selected");
+        return ExitCode::FAILURE;
+    }
     let file = match std::fs::File::open(&args.list) {
         Ok(file) => file,
         Err(err) => {
@@ -493,7 +515,12 @@ enum RefOutcome {
 /// Loads `url`, waits until it is done and draws it as wptrunner would take its screenshot.
 fn draw_page(url: &str, timeout: Duration, text: &Text) -> Option<Pixmap> {
     let mut page = Page::open(url, text);
-    let done = page.wait_for(READY, Instant::now() + timeout).is_some();
+    let deadline = Instant::now() + timeout;
+    let done = match page.wait_for(FIRST_RENDER, deadline).as_deref() {
+        Some("1") => true,
+        Some("wait") => page.wait_for(READY, deadline).is_some(),
+        _ => false,
+    };
     let settle = Instant::now() + SETTLE;
     while done && Instant::now() < settle {
         page.tick();

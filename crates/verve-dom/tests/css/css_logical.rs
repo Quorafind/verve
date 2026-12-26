@@ -19,6 +19,38 @@ fn pair(left: &str, right: &str) -> (String, String) {
 }
 
 #[test]
+fn computed_style_lists_logical_longhands_but_not_shorthands() {
+    on_page(|| {
+        let mut page = styled(
+            "",
+            "<div id=target dir=rtl style='margin-inline-start: 7px'></div>",
+        );
+        let result = page.eval(
+            "(() => {
+                const computed = getComputedStyle(document.getElementById('target'));
+                const names = new Set(Array.from({ length: computed.length }, (_, index) => computed.item(index)));
+                const keys = new Set(Reflect.ownKeys(Reflect.getPrototypeOf(computed)));
+                const edges = ['block-start', 'block-end', 'inline-start', 'inline-end'];
+                const longhands = ['inline-size', 'block-size', 'min-inline-size', 'min-block-size',
+                    'max-inline-size', 'max-block-size'];
+                for (const edge of edges) {
+                    for (const family of ['margin', 'padding', 'inset']) longhands.push(`${family}-${edge}`);
+                    for (const part of ['width', 'style', 'color']) longhands.push(`border-${edge}-${part}`);
+                }
+                const shorthands = ['margin-inline', 'padding-block', 'inset-inline', 'border-inline-start',
+                    'border-block-width'];
+                return [longhands.every(name => names.has(name)),
+                    longhands.every(name => keys.has(name)),
+                    shorthands.every(name => !names.has(name)),
+                    computed.getPropertyValue('margin-inline-start'),
+                    computed.getPropertyValue('margin-right')].join('|');
+            })()",
+        );
+        assert_eq!(result, "true|true|true|7px|7px");
+    });
+}
+
+#[test]
 fn the_later_of_a_physical_and_a_logical_declaration_wins() {
     on_page(|| {
         // Chromium: s1 2px, s2 1px, s3 left 1px (important), s4 inline-start 2px (important),

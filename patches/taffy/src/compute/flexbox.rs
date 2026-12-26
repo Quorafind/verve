@@ -47,7 +47,7 @@ struct FlexItem {
     /// The overflow style of the item
     overflow: Point<Overflow>,
     /// The width of the scrollbars (if it has any)
-    scrollbar_width: f32,
+    scrollbar_size: Size<f32>,
     /// The flex shrink style of the item
     flex_shrink: f32,
     /// The flex grow style of the item
@@ -170,16 +170,10 @@ impl AlgoConstants {
 
     /// What the content of the container is measured from.
     fn content_edges(&self) -> ContentEdges {
-        let is_rtl = self.layout_direction.is_rtl();
         ContentEdges {
             container: self.container_size,
             border: self.border,
-            scrollbars: Rect {
-                left: if is_rtl { self.scrollbar_gutter.x } else { 0.0 },
-                right: if is_rtl { 0.0 } else { self.scrollbar_gutter.x },
-                top: 0.0,
-                bottom: self.scrollbar_gutter.y,
-            },
+            scrollbars: self.scrollbar_gutter,
             reversed: flex_overflow_reversed_in(self.dir, self.is_wrap_reverse, self.writing_mode, self.direction),
             scrolls: self.overflow.x.is_scroll_container() || self.overflow.y.is_scroll_container(),
         }
@@ -221,7 +215,7 @@ struct AlgoConstants {
     /// This consists of padding + border + scrollbar_gutter.
     content_box_inset: Rect<f32>,
     /// The size reserved for scrollbar gutters in each axis
-    scrollbar_gutter: Point<f32>,
+    scrollbar_gutter: Rect<f32>,
     /// The gap of this section
     gap: Size<f32>,
     /// The align_items property of this node
@@ -582,17 +576,8 @@ fn compute_constants(
     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
     // However, the axis are switched (transposed) because a node that scrolls vertically needs
     // *horizontal* space to be reserved for a scrollbar
-    let scrollbar_gutter = style.overflow().transpose().map(|overflow| match overflow {
-        Overflow::Scroll => style.scrollbar_width(),
-        _ => 0.0,
-    });
-    let mut content_box_inset = padding + border;
-    content_box_inset.bottom += scrollbar_gutter.y;
-
-    match layout_direction {
-        Direction::Ltr => content_box_inset.right += scrollbar_gutter.x,
-        Direction::Rtl => content_box_inset.left += scrollbar_gutter.x,
-    };
+    let scrollbar_gutter = super::common::scrollbar_gutter(&style, layout_direction.is_rtl());
+    let content_box_inset = padding + border + scrollbar_gutter;
 
     let node_outer_size = known_dimensions;
     let node_inner_size = node_outer_size.maybe_sub(content_box_inset.sum_axes());
@@ -702,7 +687,7 @@ fn generate_anonymous_flex_items(
                     align.resolve_self_relative(own, containers, true)
                 },
                 overflow: child_style.overflow(),
-                scrollbar_width: child_style.scrollbar_width(),
+                scrollbar_size: super::common::scrollbar_gutter(&child_style, false).sum_axes(),
                 compressed_size: if child_style.is_compressible_replaced() {
                     child_style
                         .size()
@@ -821,7 +806,7 @@ fn determine_flex_base_size(
         // Available space for child sizing
         // Min/max sizes transferred through the aspect ratio are taken into account here
         // https://github.com/w3c/csswg-drafts/issues/10997
-        let cross_axis_margin_sum = constants.margin.cross_axis_sum(dir);
+        let cross_axis_margin_sum = child.margin.cross_axis_sum(dir);
         let transferred_min_size = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio);
         let transferred_max_size = child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio);
         let child_min_cross = transferred_min_size.cross(dir).maybe_add(cross_axis_margin_sum);
@@ -1338,7 +1323,7 @@ fn determine_container_main_size(
 
     let outer_main_size = outer_main_size
         .maybe_clamp(constants.min_size.main(constants.dir), constants.max_size.main(constants.dir))
-        .max(main_content_box_inset - constants.scrollbar_gutter.main(constants.dir));
+        .max(main_content_box_inset - constants.scrollbar_gutter.main_axis_sum(constants.dir));
 
     // let outer_main_size = inner_main_size + constants.padding_border.main_axis_sum(constants.dir);
     let inner_main_size = f32_max(outer_main_size - main_content_box_inset, 0.0);
@@ -2074,7 +2059,7 @@ fn determine_container_cross_size(
     let total_line_cross_size: f32 = flex_lines.iter().map(|line| line.cross_size).sum::<f32>();
 
     let padding_border_sum = constants.content_box_inset.cross_axis_sum(constants.dir);
-    let cross_scrollbar_gutter = constants.scrollbar_gutter.cross(constants.dir);
+    let cross_scrollbar_gutter = constants.scrollbar_gutter.cross_axis_sum(constants.dir);
     let min_cross_size = constants.min_size.cross(constants.dir);
     let max_cross_size = constants.max_size.cross(constants.dir);
     let outer_container_size = node_size
@@ -2200,10 +2185,7 @@ fn calculate_flex_item(
     } else {
         Point { x: offset_cross, y: offset_main }
     };
-    let scrollbar_size = Size {
-        width: if item.overflow.y == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
-        height: if item.overflow.x == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
-    };
+    let scrollbar_size = item.scrollbar_size;
 
     let layout = Layout {
         order: item.order,
@@ -2354,7 +2336,7 @@ fn perform_absolute_layout_on_absolute_children(
     let container_width = constants.container_size.width;
     let container_height = constants.container_size.height;
     let inset_relative_size =
-        constants.container_size - constants.border.sum_axes() - constants.scrollbar_gutter.into();
+        constants.container_size - constants.border.sum_axes() - constants.scrollbar_gutter.sum_axes();
 
     let mut extent = ContentExtent::ZERO;
     let edges = constants.content_edges();
@@ -2370,7 +2352,7 @@ fn perform_absolute_layout_on_absolute_children(
         }
 
         let overflow = child_style.overflow();
-        let scrollbar_width = child_style.scrollbar_width();
+        let scrollbar_size = super::common::scrollbar_gutter(&child_style, false).sum_axes();
         let aspect_ratio = child_style.aspect_ratio();
         let is_table = child_style.is_table();
         let raw_align_self = child_style.align_self();
@@ -2390,10 +2372,11 @@ fn perform_absolute_layout_on_absolute_children(
         let align_y = resolve_between(align_y, AbsoluteAxis::Vertical);
         let fit_content_width = is_table || matches!(align_x, Some(a) if a != AlignSelf::STRETCH);
         let fit_content_height = is_table || matches!(align_y, Some(a) if a != AlignSelf::STRETCH);
+        let cross_axis = constants.dir.cross_axis();
         let align_self = raw_align_self.unwrap_or(constants.align_items).resolve_self_relative(
-            child_style.direction(),
-            constants.layout_direction,
-            constants.is_column,
+            child_style.writing_mode().direction_along(cross_axis, child_style.direction()),
+            mode.direction_along(cross_axis, constants.direction),
+            true,
         );
         let margin = child_style
             .margin()
@@ -2575,20 +2558,14 @@ fn perform_absolute_layout_on_absolute_children(
         // Determine flex-relative insets
         let (start_main, end_main) = if constants.is_row { (left, right) } else { (top, bottom) };
         let (start_cross, end_cross) = if constants.is_row { (top, bottom) } else { (left, right) };
-        let main_axis_is_horizontal = constants.is_row;
-        let cross_axis_is_horizontal = !constants.is_row;
-        let main_is_rtl = main_axis_is_horizontal && constants.layout_direction.is_rtl();
+        let main_is_rtl = constants.is_row && constants.layout_direction.is_rtl();
         let cross_is_rtl = constants.is_rtl_cross();
-        let cross_scrollbar_is_rtl = cross_axis_is_horizontal && constants.layout_direction.is_rtl();
         let main_axis_flex_start_reversed = constants.dir.is_reverse() ^ main_is_rtl;
         let cross_axis_flex_start_reversed = constants.is_wrap_reverse ^ cross_is_rtl;
-        let main_start_scrollbar_offset =
-            if main_is_rtl { constants.scrollbar_gutter.main(constants.dir) } else { 0.0 };
-        let cross_start_scrollbar_offset =
-            if cross_scrollbar_is_rtl { constants.scrollbar_gutter.cross(constants.dir) } else { 0.0 };
-        let main_end_scrollbar_offset = if main_is_rtl { 0.0 } else { constants.scrollbar_gutter.main(constants.dir) };
-        let cross_end_scrollbar_offset =
-            if cross_scrollbar_is_rtl { 0.0 } else { constants.scrollbar_gutter.cross(constants.dir) };
+        let main_start_scrollbar_offset = constants.scrollbar_gutter.main_start(constants.dir);
+        let cross_start_scrollbar_offset = constants.scrollbar_gutter.cross_start(constants.dir);
+        let main_end_scrollbar_offset = constants.scrollbar_gutter.main_end(constants.dir);
+        let cross_end_scrollbar_offset = constants.scrollbar_gutter.cross_end(constants.dir);
 
         // Apply main-axis alignment
         // let free_main_space = free_space.main(constants.dir) - resolved_margin.main_axis_sum(constants.dir);
@@ -2763,7 +2740,7 @@ fn perform_absolute_layout_on_absolute_children(
         };
         if let (Some(start), Some(end), Some(_)) = (left, right, align_x) {
             let reversed = mode.physical_x_direction(constants.layout_direction).is_rtl();
-            let scrollbar = if main_is_rtl || cross_is_rtl { constants.scrollbar_gutter.x } else { 0.0 };
+            let scrollbar = constants.scrollbar_gutter.left;
             location.x = constants.border.left
                 + scrollbar
                 + place_out_of_flow(
@@ -2778,6 +2755,7 @@ fn perform_absolute_layout_on_absolute_children(
         }
         if let (Some(start), Some(end), Some(_)) = (top, bottom, align_y) {
             location.y = constants.border.top
+                + constants.scrollbar_gutter.top
                 + place_out_of_flow(
                     inset_relative_size.height,
                     Line { start, end },
@@ -2788,10 +2766,6 @@ fn perform_absolute_layout_on_absolute_children(
                 )
                 .0;
         }
-        let scrollbar_size = Size {
-            width: if overflow.y == Overflow::Scroll { scrollbar_width } else { 0.0 },
-            height: if overflow.x == Overflow::Scroll { scrollbar_width } else { 0.0 },
-        };
         let layout = Layout {
             order: order as u32,
             size: final_size,

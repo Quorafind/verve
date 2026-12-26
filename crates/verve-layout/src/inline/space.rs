@@ -294,8 +294,8 @@ fn try_unchanged_collapsible(
     }
     let bytes = source.as_bytes();
     let mut prev_space = flow.at_line_start || flow.after_space;
-    for &b in bytes {
-        match b {
+    for (offset, &byte) in bytes.iter().enumerate() {
+        match byte {
             b' ' => {
                 if prev_space {
                     return None;
@@ -303,6 +303,7 @@ fn try_unchanged_collapsible(
                 prev_space = true;
             }
             b'\n' | b'\r' | b'\t' | 0x0C => return None,
+            0xD8 | 0xE2 if source[offset..].starts_with(is_bidi_formatting) => return None,
             _ => prev_space = false,
         }
     }
@@ -337,6 +338,10 @@ pub(crate) fn process(
     let mut line = ProcessedBuilder::default();
     let mut iter = source.char_indices().peekable();
     while let Some((byte, ch)) = iter.next() {
+        if mode.collapses() && is_bidi_formatting(ch) {
+            line.push(ch, byte);
+            continue;
+        }
         let newline = ch == '\n' || ch == '\r';
         if ch == '\r' && iter.peek().is_some_and(|&(_, next)| next == '\n') {
             iter.next();
@@ -413,6 +418,10 @@ pub(crate) fn process(
         out.push(Segment::Text(line.take_processed()));
     }
     out
+}
+
+fn is_bidi_formatting(ch: char) -> bool {
+    matches!(ch, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// A segment break between two wide characters (not Hangul) is no space at all.
@@ -498,6 +507,18 @@ mod tests {
         let second = process(" b", WhiteSpace::Normal, Transform::None, 8, &mut flow);
         assert_eq!(texts(&first), vec!["a "]);
         assert_eq!(texts(&second), vec!["b"]);
+    }
+
+    #[test]
+    fn bidi_controls_do_not_interrupt_space_collapse() {
+        assert_eq!(
+            texts(&run("a \u{202E}  \n b\u{202C}", WhiteSpace::Normal)),
+            vec!["a \u{202E}b\u{202C}"]
+        );
+        assert_eq!(
+            texts(&run("\u{2067}  a\u{2069}", WhiteSpace::Normal)),
+            vec!["\u{2067}a\u{2069}"]
+        );
     }
 
     #[test]

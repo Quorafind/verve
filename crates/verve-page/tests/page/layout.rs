@@ -274,6 +274,91 @@ fn the_units_of_a_frame_are_of_its_own_viewport() {
     });
 }
 
+fn finish_frames(document: &Document, runtime: &mut Runtime) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while document.is_loading() {
+        assert!(Instant::now() < deadline, "frame did not load");
+        document.pump_loads(runtime);
+        runtime.run_due();
+        runtime.run_microtasks();
+    }
+}
+
+#[test]
+fn iframe_root_client_height_distinguishes_quirks_from_standards_mode() {
+    on_page(|| {
+        let (mut runtime, document, _layout) = setup(
+            r#"<!doctype html>
+            <iframe height="120"></iframe><iframe height="120"></iframe>
+            <script>
+              const framesToMeasure = Array.from(document.querySelectorAll('iframe'));
+              framesToMeasure.forEach((frame, index) => {
+                const markup = (index ? '<!doctype html>' : '') +
+                  '<body style="margin: 0"><div style="height: 350px"></div>';
+                frame.src = URL.createObjectURL(new Blob([markup], {type: 'text/html'}));
+              });
+            </script>"#,
+        );
+        finish_frames(&document, &mut runtime);
+        assert_eq!(
+            eval_text(
+                &mut runtime,
+                "framesToMeasure.map(frame => frame.contentDocument.documentElement.clientHeight).join(',')"
+            ),
+            "350,120"
+        );
+    });
+}
+
+#[test]
+fn xml_document_root_uses_its_frame_and_content_for_auto_sizes() {
+    on_page(|| {
+        let (mut runtime, document, _layout) = setup(
+            r#"<!doctype html>
+            <style>iframe { width: 246px; height: 123px; border: 0 }</style>
+            <iframe id="xml"></iframe><iframe id="html"></iframe>
+            <script>
+              const frame = document.getElementById('xml');
+              frame.src = URL.createObjectURL(new Blob(['<foo/>'], {type: 'application/xml'}));
+            </script>"#,
+        );
+        finish_frames(&document, &mut runtime);
+        let got = eval_text(
+            &mut runtime,
+            r#"(() => {
+                const doc = frame.contentDocument;
+                const root = doc.documentElement;
+                const element = tag => doc.createElementNS('http://www.w3.org/1999/xhtml', tag);
+                const sheet = root.appendChild(element('style'));
+                const child = root.appendChild(element('div'));
+                const change = css => {
+                    sheet.textContent = ':root { all: initial; ' + css + ' } style { display: none }';
+                };
+                change('');
+                const style = frame.contentWindow.getComputedStyle(root);
+                const read = () => [style.display, style.width, style.height,
+                                    style.inlineSize, style.blockSize].join(' ');
+                const values = [root.localName, read()];
+                child.style.height = '24px';
+                frame.style.width = '182px';
+                values.push(read());
+                change('writing-mode: vertical-rl; block-size: 43px');
+                values.push(read());
+                change('display: none');
+                values.push(read());
+                const html = document.getElementById('html');
+                values.push(html.contentWindow.getComputedStyle(html.contentDocument.documentElement).width);
+                return values.join('; ');
+            })()"#,
+        );
+        assert_eq!(
+            got,
+            "foo; block 246px 0px 246px 0px; block 182px 24px 182px 24px; \
+             block 43px 123px 123px 43px; none auto auto auto auto; 246px"
+        );
+    });
+}
+
 /// Every character three tenths of an em wide, and a capital as high as the ascent.
 struct NarrowMeasurer;
 

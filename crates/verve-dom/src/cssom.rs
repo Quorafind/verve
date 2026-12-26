@@ -53,6 +53,7 @@ pub(crate) enum Body {
         /// `layer` (`Some("")`) or `layer(name)`.
         layer: Option<String>,
         supports: Option<String>,
+        scope: Option<String>,
         media: Vec<String>,
     },
     Namespace {
@@ -281,6 +282,8 @@ pub(crate) enum Owner {
 #[derive(Clone, Debug)]
 pub(crate) struct SheetData {
     pub owner: Owner,
+    /// The document that created a constructable sheet, if it was made by script.
+    pub constructed_document: Option<NodeId>,
     pub rules: Vec<Id>,
     /// The text the sheet was read from: an element's sheet stands while its text is this.
     pub source: String,
@@ -293,6 +296,8 @@ pub(crate) struct SheetData {
     pub replacing: bool,
     /// The address a `<link>`'s sheet came from.
     pub href: Option<String>,
+    /// Whether CSSOM rule access is allowed by the same-origin policy.
+    pub origin_clean: bool,
     text: Option<String>,
 }
 
@@ -399,6 +404,7 @@ impl Cssom {
             id,
             SheetData {
                 owner,
+                constructed_document: None,
                 rules,
                 source: text.to_owned(),
                 changed: false,
@@ -406,6 +412,7 @@ impl Cssom {
                 media: Vec::new(),
                 replacing: false,
                 href: None,
+                origin_clean: true,
                 text: None,
             },
         );
@@ -488,6 +495,13 @@ impl Cssom {
         }
     }
 
+    pub(crate) fn element_disabled(&self, element: NodeId) -> bool {
+        self.element_sheets
+            .get(&element)
+            .and_then(|id| self.sheets.get(id))
+            .is_some_and(|sheet| sheet.disabled)
+    }
+
     /// `element` has a new sheet (its `<link>` fetched another): the old one is no longer its.
     pub(crate) fn release_element(&mut self, element: NodeId) {
         if let Some(old) = self.element_sheets.remove(&element) {
@@ -527,13 +541,29 @@ impl Cssom {
     }
 
     /// A `new CSSStyleSheet()`.
-    pub(crate) fn constructed_sheet(&mut self, media: Vec<String>, disabled: bool) -> Id {
+    pub(crate) fn constructed_sheet(
+        &mut self,
+        media: Vec<String>,
+        disabled: bool,
+        document: NodeId,
+    ) -> Id {
         let id = self.new_sheet(Owner::Constructed, "");
         if let Some(sheet) = self.sheets.get_mut(&id) {
             sheet.media = media;
             sheet.disabled = disabled;
+            sheet.constructed_document = Some(document);
         }
         id
+    }
+
+    pub(crate) fn sheet_origin_clean(&self, sheet: Id) -> bool {
+        self.sheets.get(&sheet).is_none_or(|data| data.origin_clean)
+    }
+
+    pub(crate) fn set_origin_clean(&mut self, sheet: Id, clean: bool) {
+        if let Some(data) = self.sheets.get_mut(&sheet) {
+            data.origin_clean = clean;
+        }
     }
 
     /// `replaceSync()` and `replace()`: the sheet's rules are those of `text` now; the old

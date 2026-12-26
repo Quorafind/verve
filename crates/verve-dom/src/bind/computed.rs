@@ -399,6 +399,9 @@ fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> St
         let style_v = match style_raw.to_ascii_lowercase().as_str() {
             "" | "normal" => None,
             "italic" | "oblique" => Some(style_raw.to_ascii_lowercase()),
+            _ if style_raw.to_ascii_lowercase().starts_with("oblique ") => {
+                Some(style_raw.to_ascii_lowercase())
+            }
             _ => return String::new(),
         };
         let weight_raw = resolve_one("font-weight");
@@ -1067,7 +1070,8 @@ fn blockify_display(
     ) {
         return None;
     }
-    let is_root = target == Target::Element && shared(context).borrow().dom.html == id;
+    let is_root =
+        target == Target::Element && shared(context).borrow().dom.is_window_document_root(id);
     let is_float = source
         .raw("float")
         .is_some_and(|v| !v.trim().eq_ignore_ascii_case("none"));

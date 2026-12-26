@@ -11,8 +11,8 @@ use super::media::{ContainerQuery, Environment};
 use super::profile;
 use super::pseudo::PseudoElement;
 use super::selector::{
-    Compound, MatchCache, MatchContext, MatchMemo, Parser, Pseudo, Selector, SelectorError,
-    SelectorList,
+    Combinator, Compound, MatchCache, MatchContext, MatchMemo, Parser, Pseudo, Selector,
+    SelectorError, SelectorList,
 };
 use super::sheet::{Declaration, RegisteredProperty, ScopeBound};
 use super::styler::{BucketEntry, Styler};
@@ -55,7 +55,7 @@ impl Reach {
 pub(super) enum Aside {
     None,
     Slotted,
-    Part,
+    Part(NodeId),
 }
 
 /// Whether `name` is among the names an element's `part` attribute gives.
@@ -93,7 +93,7 @@ impl Pseudo {
     ) -> bool {
         match self {
             Self::Slotted(_) => aside == Aside::Slotted,
-            Self::Part(_) => aside == Aside::Part,
+            Self::Part(_) => false,
             Self::Host(arg) => arg
                 .as_ref()
                 .is_none_or(|arg| arg.matches_cached(dom, id, matching, cache)),
@@ -110,7 +110,22 @@ impl Selector {
         match self.parts[part].0.reach {
             Reach::Slotted => dom.parent_element(dom.assigned_slot(at)?),
             Reach::Part => dom.shadow_host(dom.root_of(at)),
-            Reach::Own | Reach::Host => dom.parent_element(at),
+            Reach::Host => None,
+            Reach::Own => {
+                if self
+                    .parts
+                    .get(part + 1)
+                    .is_some_and(|(next, _)| next.reach == Reach::Host)
+                {
+                    let root = if self.parts[part].1 == Combinator::Child {
+                        dom.parent(at)?
+                    } else {
+                        dom.root_of(at)
+                    };
+                    return dom.shadow_host(root);
+                }
+                dom.parent_element(at)
+            }
         }
     }
 }
@@ -143,15 +158,15 @@ impl Compound {
                 )
             }
             Reach::Part => {
-                let Some(Pseudo::Part(name)) = pseudo(|p| matches!(p, Pseudo::Part(_))) else {
+                let Some(Pseudo::Part(names)) = pseudo(|p| matches!(p, Pseudo::Part(_))) else {
                     return None;
                 };
                 let Some(host) = dom.shadow_host(dom.root_of(id)) else {
                     return Some(false);
                 };
                 Some(
-                    is_part(dom, id, name)
-                        && self.matches_own(dom, host, matching, cache, Aside::Part),
+                    names.iter().all(|name| is_part(dom, id, name))
+                        && self.matches_own(dom, host, matching, cache, Aside::Part(id)),
                 )
             }
             Reach::Own | Reach::Host => None,
@@ -216,7 +231,7 @@ impl Parser<'_> {
     /// The argument of `:host(…)` or `:host-context(…)`, a compound selector kept as one
     /// selector.
     pub(super) fn host_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
-        let list = SelectorList(vec![self.complex(false)?]);
+        let list = SelectorList(vec![self.compound_argument()?]);
         Ok(match name {
             "host" => Pseudo::Host(Some(list)),
             _ => Pseudo::HostContext(list),
@@ -245,15 +260,20 @@ impl Parser<'_> {
             "part" => {
                 self.at += 1;
                 self.skip_space();
-                let part = self.ident().ok_or_else(|| self.error())?;
-                self.skip_space();
+                let mut names = Vec::new();
+                loop {
+                    names.push(self.part_name()?);
+                    if !self.skip_space() || self.peek() == Some(')') {
+                        break;
+                    }
+                }
                 self.close()?;
-                out.pseudo.push(Pseudo::Part(part));
+                out.pseudo.push(Pseudo::Part(names));
             }
             "slotted" => {
                 self.at += 1;
                 self.skip_space();
-                let list = self.list(false)?;
+                let list = SelectorList(vec![self.compound_argument()?]);
                 self.close()?;
                 out.pseudo.push(Pseudo::Slotted(list));
             }

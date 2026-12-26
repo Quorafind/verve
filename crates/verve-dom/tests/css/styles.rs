@@ -3,7 +3,226 @@
 //! the viewport — as the drawer reads them in a snapshot, and as `getComputedStyle` answers.
 
 use crate::common::{Page, on_page};
-use verve_dom::{Options, Pointer, Rect};
+use verve_dom::{LoadError, LoadRequest, LoadResult, Loader, Options, Pointer, Rect};
+
+struct ScopeImportLoader;
+
+impl Loader for ScopeImportLoader {
+    fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+        let (mime, body) = match request.url.path() {
+            "/index.html" => (
+                "text/html",
+                b"<!doctype html><head><style id=head-sheet>@import url('/head.css') scope((html)) supports(display: grid) layer(theme);</style><script>window.headSaw = getComputedStyle(document.documentElement).getPropertyValue('--loaded').trim()</script></head><body><div id=implicit><style>@import url('/implicit.css') scope();</style><i class=x></i></div><i class=x id=outside></i></body>".to_vec(),
+            ),
+            "/head.css" => ("text/css", b"html { --loaded: yes; }".to_vec()),
+            "/implicit.css" => ("text/css", b".x { --scoped: yes; }".to_vec()),
+            _ => {
+                done(LoadResult {
+                    status: 404,
+                    url: request.url,
+                    mime: None,
+                    headers: Vec::new(),
+                    body: Err(LoadError {
+                        code: -6,
+                        description: "ERR_FILE_NOT_FOUND".into(),
+                    }),
+                });
+                return;
+            }
+        };
+        done(LoadResult {
+            status: 200,
+            url: request.url,
+            mime: Some(mime.to_owned()),
+            headers: Vec::new(),
+            body: Ok(body),
+        });
+    }
+
+    fn handles(&self, scheme: &str) -> bool {
+        scheme == "app"
+    }
+}
+
+#[test]
+fn important_is_a_pair_of_tokens_in_sheets_and_inline_styles() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const sheet = document.createElement('style');
+                    sheet.textContent = `
+                        p { color: lime ! ImPoRtAnT; --size: 17px !/**/important; }
+                        #target { color: red; --size: 5px; width: var(--size) }
+                    `;
+                    document.head.append(sheet);
+                    const target = document.createElement('p');
+                    target.id = 'target';
+                    document.body.append(target);
+                    target.style.cssText = 'height: 9px !\t/**/IMPORTANT; height: 4px';
+                    const computed = getComputedStyle(target);
+                    const rule = sheet.sheet.cssRules[0].style;
+                    return [computed.color, computed.width, computed.height,
+                        rule.getPropertyPriority('color'), rule.getPropertyPriority('--size'),
+                        target.style.getPropertyPriority('height')].join('|');
+                })()
+                "#
+            ),
+            "rgb(0, 255, 0)|17px|9px|important|important|important"
+        );
+    });
+}
+
+#[test]
+fn priority_is_not_part_of_a_cssom_property_value() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const style = document.createElement('div').style;
+                    style.color = 'red';
+                    style.color = 'lime ! important';
+                    style.setProperty('--size', '10px');
+                    style.setProperty('--size', '5px ! important');
+                    style.setProperty('--size', '7px ! important extra');
+                    style.setProperty('--size', '8px !');
+                    style.setProperty('--cdo', '<!--');
+                    style.content = '"!important"';
+                    style.cssText += ' --escaped: a\\!important; --nested: fn(! important);';
+                    return [style.color, style.getPropertyValue('--size'), style.content,
+                        style.getPropertyPriority('--escaped'), style.getPropertyPriority('--nested'),
+                        style.getPropertyValue('--escaped'), style.getPropertyValue('--nested'),
+                        style.getPropertyValue('--cdo')].join('|');
+                })()
+                "#
+            ),
+            r#"red|10px|"!important"|||a\!important|fn(! important)|<!--"#
+        );
+    });
+}
+
+#[test]
+fn adopted_stylesheet_list_keeps_its_identity_and_observes_mutations() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const target = document.createElement('div');
+                    target.id = 'adopted-target';
+                    document.body.append(target);
+                    const red = new CSSStyleSheet();
+                    red.replaceSync('#adopted-target { color: red }');
+                    const blue = new CSSStyleSheet();
+                    blue.replaceSync('#adopted-target { color: blue }');
+                    const sheets = document.adoptedStyleSheets;
+                    document.adoptedStyleSheets = [red];
+                    const same = sheets === document.adoptedStyleSheets;
+                    const initial = getComputedStyle(target).color;
+                    sheets.push(blue);
+                    const pushed = getComputedStyle(target).color;
+                    sheets.pop();
+                    const popped = getComputedStyle(target).color;
+                    return [same, initial, sheets.length, pushed, popped].join('|');
+                })()
+                "#
+            ),
+            "true|rgb(255, 0, 0)|1|rgb(0, 0, 255)|rgb(255, 0, 0)"
+        );
+    });
+}
+
+#[test]
+fn adopted_stylesheet_assignment_does_not_expose_backing_array_to_prototype_setters() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    let backing = null;
+                    Object.defineProperty(Array.prototype, '1', {
+                        configurable: true,
+                        set(value) { backing = this; },
+                    });
+                    try {
+                        document.adoptedStyleSheets = [
+                            new CSSStyleSheet(),
+                            new CSSStyleSheet(),
+                        ];
+                        return backing === null;
+                    } finally {
+                        delete Array.prototype['1'];
+                        document.adoptedStyleSheets = [];
+                    }
+                })()
+                "#
+            ),
+            "true"
+        );
+    });
+}
+
+#[test]
+fn constructed_sheets_cannot_cross_document_adoption() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const frame = document.createElement('iframe');
+                    document.body.append(frame);
+                    const sheet = new frame.contentWindow.CSSStyleSheet();
+                    try {
+                        document.adoptedStyleSheets = [sheet];
+                        return 'no error';
+                    } catch (error) {
+                        return error.name;
+                    }
+                })()
+                "#
+            ),
+            "NotAllowedError"
+        );
+    });
+}
+
+#[test]
+fn imported_stylesheets_keep_implicit_and_explicit_scope_boundaries() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            loader: Some(Box::new(ScopeImportLoader)),
+            ..Options::default()
+        });
+        page.document
+            .navigate_initial(&mut page.runtime, "app://scope.test/index.html");
+        for _ in 0..100 {
+            page.document.pump_loads(&mut page.runtime);
+            if !page.document.is_loading() {
+                break;
+            }
+        }
+        assert_eq!(
+            page.eval(
+                r#"
+                [
+                    window.headSaw,
+                    getComputedStyle(document.querySelector('#implicit .x')).getPropertyValue('--scoped').trim(),
+                    getComputedStyle(document.querySelector('#outside')).getPropertyValue('--scoped').trim(),
+                    document.querySelector('#head-sheet').sheet.cssRules[0].cssText
+                ].join('|')
+                "#
+            ),
+            "yes|yes||@import url(\"/head.css\") layer(theme) supports(display: grid) scope((html));"
+        );
+    });
+}
 
 #[test]
 fn review_relative_has_and_selector_backtracking() {
@@ -19,13 +238,16 @@ fn review_relative_has_and_selector_backtracking() {
                 const a = root.querySelector('#a'), b = root.querySelector('#b');
                 const out = [a.matches('div:has(> p span)'), b.matches('div:has(> p span)'),
                     root.querySelector('a').matches('a:has(+ b i)'), b.matches(':has(p span)')];
-                try { root.querySelector(':has(:is(:has(i)))'); out.push(false); }
+                try { root.querySelector(':has(:has(i))'); out.push(false); }
                 catch (e) { out.push(e.name === 'SyntaxError'); }
+                out.push(root.querySelector(':has(:is(:has(i)))') === null);
+                out.push(root.querySelector(':has(:where(:has(i), span))') === a);
+                out.push(CSS.supports('selector(:has(:is(:has(i), span)))'));
                 root.innerHTML = '<b>'.repeat(80);
                 out.push(root.querySelectorAll('b')[79].matches('x ' + Array(40).fill('b').join(' ')));
                 return out.join('|');
             })()
-        "#), "true|false|true|false|true|false");
+        "#), "true|false|true|false|true|true|true|false|false");
     });
 }
 

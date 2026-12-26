@@ -18,5 +18,7 @@ mod logical;
 mod markers;
 #[path = "flow/pseudo_boxes.rs"]
 mod pseudo_boxes;
+#[path = "flow/scrollbar_gutters.rs"]
+mod scrollbar_gutters;
 #[path = "flow/text_paint.rs"]
 mod text_paint;

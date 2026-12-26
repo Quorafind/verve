@@ -272,6 +272,12 @@ pub struct ScrollbarStyle {
     pub thumb_radius: Option<f32>,
     /// Whether the scroll container uses a dark `color-scheme`.
     pub dark: bool,
+    /// Reserved classic scrollbar space on the top, right, bottom, and left of the scrollport.
+    pub gutters: [f32; 4],
+    /// Whether the horizontal and vertical tracks are at the top and left respectively.
+    pub tracks_on_start: [bool; 2],
+    /// Which scrolling axes have no visible track.
+    pub hidden_tracks: [bool; 2],
 }
 
 impl ScrollbarStyle {
@@ -284,5 +290,8 @@ impl ScrollbarStyle {
             || self.track.is_some()
             || self.thumb_radius.is_some()
             || self.dark
+            || self.gutters != [0.; 4]
+            || self.tracks_on_start != [false; 2]
+            || self.hidden_tracks != [false; 2]
     }
 }

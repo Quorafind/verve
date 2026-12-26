@@ -9,6 +9,7 @@ use super::calc::{
 use super::color::{color_text_with_current, color_text_with_scheme};
 use super::font_units::{FontTable, SharedFontTable, has_font_unit};
 use super::media::Environment;
+use super::scrollbar::{Gutter, classic_thickness};
 use super::style::{CustomsPool, Style};
 use super::styler::Styler;
 use super::values::format_px;
@@ -21,7 +22,7 @@ const MAX_MEMO_MATH: usize = 4096;
 /// The font size, the root's, the line height, the root's, the container's width and height,
 /// the viewport's, the root scrollbar gutter, and whether the root writing mode is vertical.
 type MathKey = [u32; 11];
-type MathMemo = FxHashMap<MathKey, FxHashMap<String, Option<String>>>;
+type MathMemo = FxHashMap<(MathKey, bool), FxHashMap<String, Option<String>>>;
 
 /// The computed text of colors and math functions already worked out, reused across refreshes.
 #[derive(Default)]
@@ -86,41 +87,26 @@ pub(super) fn root_viewport_state(style: &Style) -> (bool, [f32; 2]) {
             "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
         )
     });
-    let gutter_prop = style
-        .get("scrollbar-gutter")
-        .map(|s| s.trim().to_ascii_lowercase());
-    let gutter = if let Some(ref sg) = gutter_prop
-        && sg.split_whitespace().any(|w| w == "stable")
-    {
-        let overflow_prop = if vertical { "overflow-x" } else { "overflow-y" };
-        let clipped = style
-            .get(overflow_prop)
-            .or_else(|| style.get("overflow"))
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "clip" | "hidden"));
-        if clipped {
-            0.
-        } else {
-            let width = match style
-                .get("scrollbar-width")
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("none") => 0.,
-                Some("thin") => 8.,
-                _ => 15.,
-            };
-            let edges = if sg.split_whitespace().any(|w| w == "both-edges") {
-                2.
-            } else {
-                1.
-            };
-            width * edges
-        }
-    } else {
-        0.
+    let value = |property: &str| style.get(property).map(String::as_str);
+    let Some(width) = classic_thickness(value("scrollbar-width"), value("scrollbar-color")) else {
+        return (vertical, [0., 0.]);
     };
-    let viewport_gutter = if vertical { [0., gutter] } else { [gutter, 0.] };
-    (vertical, viewport_gutter)
+    let gutter = Gutter::parse(value("scrollbar-gutter").unwrap_or_default());
+    let reserve = |property: &str, inline: bool| match (inline, gutter) {
+        (true, Gutter::BothEdges) => width * 2.,
+        (true, Gutter::Stable) => width,
+        _ if value(property).is_some_and(|value| value.trim().eq_ignore_ascii_case("scroll")) => {
+            width
+        }
+        _ => 0.,
+    };
+    (
+        vertical,
+        [
+            reserve("overflow-y", !vertical),
+            reserve("overflow-x", vertical),
+        ],
+    )
 }
 
 /// What the lengths of an element are worked out in, beside its own font.
@@ -510,6 +496,16 @@ pub(super) fn normalize_colors(
     used_color_scheme: &mut bool,
 ) {
     let dark = is_dark_scheme(style, env_dark);
+    if style.get("color-scheme").is_some_and(|scheme| {
+        scheme
+            .split_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("light"))
+            && scheme
+                .split_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("dark"))
+    }) {
+        *used_color_scheme = true;
+    }
     let inherited_shared =
         style.shares_inherited_with(inherited) && dark == is_dark_scheme(inherited, env_dark);
     let color_memo = if dark {
@@ -743,7 +739,7 @@ fn computed_font_size(
             *used_viewport = true;
         }
         let amount = length_calc_with_metrics(value, metrics, env)?;
-        return Some(amount.px + amount.percent / 100. * metrics.font_size);
+        return Some((amount.px + amount.percent / 100. * metrics.font_size).max(0.));
     }
     font_size_px(value, metrics.font_size)
 }
@@ -891,11 +887,16 @@ pub(super) fn compute_line_height(
         .unwrap_or(ROOT_FONT_SIZE);
     let parent_lh = resolved_line_height(inherited, parent_font);
     let metrics = setting.measured_for(trimmed, setting.metrics(font_size, parent_lh), style);
+    if let Some(factor) = super::calc::math_number(trimmed, metrics, setting.env) {
+        let factor = factor.max(0.);
+        style.insert("line-height".into(), super::syntax::decimal(factor));
+        return factor * font_size;
+    }
     let Some(amount) = length_calc_with_metrics(trimmed, metrics, setting.env) else {
         return font_size * 1.2;
     };
-    let px = amount.px + amount.percent / 100. * font_size;
-    if has_foldable_bare_unit(trimmed) {
+    let px = (amount.px + amount.percent / 100. * font_size).max(0.);
+    if trimmed.contains('(') || has_foldable_bare_unit(trimmed) {
         style.insert("line-height".into(), format_px(px));
     }
     px
@@ -1045,26 +1046,23 @@ impl Folder<'_> {
     fn fold(&mut self, property: &str, value: &mut String, memo: Option<(&mut Memo, MathKey)>) {
         if value.contains('(') {
             self.note_viewport(value);
-            if has_sibling_fn(value) {
-                if let Some(text) = self.folded(property, value) {
-                    *value = text;
-                }
-                return;
-            }
-            let Some((memo, key)) = memo else {
-                if let Some(text) = self.folded(property, value) {
+            // 相同的 calc 在尺寸和外边距中可得到不同结果，缓存必须区分取值范围。
+            let non_negative =
+                !property.starts_with("--") && super::grammar::is_non_negative(property);
+            let Some((memo, key)) = memo.filter(|_| !has_sibling_fn(value)) else {
+                if let Some(text) = self.folded(property, value, non_negative) {
                     *value = text;
                 }
                 return;
             };
-            let by_metrics = memo.math.entry(key).or_default();
+            let by_metrics = memo.math.entry((key, non_negative)).or_default();
             if let Some(cached) = by_metrics.get(value.as_str()) {
                 if let Some(text) = cached {
                     value.clone_from(text);
                 }
                 return;
             }
-            let computed = self.folded(property, value);
+            let computed = self.folded(property, value, non_negative);
             if memo.math_entries < MAX_MEMO_MATH {
                 by_metrics.insert(value.clone(), computed.clone());
                 memo.math_entries += 1;
@@ -1106,34 +1104,24 @@ impl Folder<'_> {
     }
 
     /// The text of a `value` with a function in it, if there is math in it to fold.
-    fn folded(&self, property: &str, value: &str) -> Option<String> {
+    fn folded(&self, property: &str, value: &str, non_negative: bool) -> Option<String> {
         let (metrics, env) = (self.metrics, self.env);
         if super::calc_size::has_calc_size(value) {
             return super::calc_size::compute(property, value, metrics, env);
         }
         if let Some(folded) = math_text_with_metrics(value, metrics, env) {
-            return Some(match folded.as_str() {
+            let text = match folded.as_str() {
                 "NaN" => "0".to_owned(),
                 "infinity" => "33554400".to_owned(),
                 "-infinity" => "-33554400".to_owned(),
                 _ => folded,
-            })
-            .map(|text| match text.strip_prefix('-') {
-                Some(positive)
-                    if !property.starts_with("--") && super::grammar::is_non_negative(property) =>
-                {
-                    let unit = positive.trim_start_matches(|c: char| {
-                        c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-')
-                    });
-                    format!("0{unit}")
-                }
-                _ => text,
-            });
+            };
+            return Some(clamp_math(text, non_negative));
         }
         if property.starts_with("--") {
             return None;
         }
-        let folded = fold_embedded_math(value, metrics, env);
+        let folded = fold_embedded_math(value, metrics, env, non_negative);
         let rest = folded.as_deref().unwrap_or(value);
         self.with_pixels(rest).or(folded)
     }
@@ -1206,10 +1194,26 @@ impl Folder<'_> {
     }
 }
 
+/// 百分比与长度的混合值需要布局基准，不能只截断其中的负项。
+fn clamp_math(text: String, non_negative: bool) -> String {
+    if non_negative && let Some(positive) = text.strip_prefix('-') {
+        let unit = positive.trim_start_matches(|character: char| {
+            character.is_ascii_digit() || matches!(character, '.' | 'e' | '+' | '-')
+        });
+        return format!("0{unit}");
+    }
+    text
+}
+
 /// Folds math functions embedded inside multi-token lists or outer non-math functions (such as
 /// `grid-template-columns: calc(6px + 8%) calc(12px + 12%) 34px` or `transform: rotate(min(90deg))`).
 /// Returns `Some(rewritten)` only when at least one inner math function was folded.
-fn fold_embedded_math(text: &str, metrics: Metrics, env: &Environment) -> Option<String> {
+fn fold_embedded_math(
+    text: &str,
+    metrics: Metrics,
+    env: &Environment,
+    non_negative: bool,
+) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -1282,7 +1286,7 @@ fn fold_embedded_math(text: &str, metrics: Metrics, env: &Environment) -> Option
                     if let Some(folded) = math_text_with_metrics(slice, metrics, env)
                         && !matches!(folded.as_str(), "infinity" | "-infinity" | "NaN")
                     {
-                        out.push_str(&folded);
+                        out.push_str(&clamp_math(folded, non_negative));
                         changed = true;
                         i = j;
                         continue;
@@ -1290,8 +1294,11 @@ fn fold_embedded_math(text: &str, metrics: Metrics, env: &Environment) -> Option
                     // Not a math function itself (e.g. `rotate(...)`, `minmax(...)`, `repeat(...)`):
                     // recurse inside its argument list.
                     let inner = &text[open + 1..j - 1];
+                    let clamp_arguments = non_negative
+                        && matches!(fn_name, "minmax" | "fit-content" | "repeat" | "stretch");
                     if inner.contains('(')
-                        && let Some(inner_folded) = fold_embedded_math(inner, metrics, env)
+                        && let Some(inner_folded) =
+                            fold_embedded_math(inner, metrics, env, clamp_arguments)
                     {
                         out.push_str(&text[name_start..open + 1]);
                         out.push_str(&inner_folded);

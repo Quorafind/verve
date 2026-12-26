@@ -159,7 +159,12 @@ fn is_operator(word: &str) -> bool {
 /// (`cm`/`in`/`mm`/`pc`/`pt`/`q`) into `px`.
 fn simplify_calc_sum_order(lower: &str) -> Option<String> {
     let inner = lower.strip_prefix("calc(")?.strip_suffix(')')?.trim();
-    if inner.is_empty() || inner.contains(['(', ')']) {
+    if inner.is_empty() {
+        return None;
+    }
+    let simplified = divided_parenthesized_sum(inner);
+    let inner = simplified.as_deref().unwrap_or(inner);
+    if inner.contains(['(', ')']) {
         return None;
     }
     let mut terms: Vec<(String, f64)> = Vec::new();
@@ -264,6 +269,61 @@ fn simplify_calc_sum_order(lower: &str) -> Option<String> {
     }
     out.push(')');
     Some(out)
+}
+
+fn divided_parenthesized_sum(inner: &str) -> Option<String> {
+    let inner = inner.strip_prefix('(')?;
+    let mut depth = 1usize;
+    let mut close = None;
+    for (at, character) in inner.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let sum = inner[..close].trim();
+    let divisor = inner[close + 1..]
+        .trim()
+        .strip_prefix('/')?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value != 0.)?;
+    let words: Vec<&str> = sum.split_whitespace().collect();
+    if words.is_empty()
+        || words.len() % 2 == 0
+        || words.iter().enumerate().any(|(index, word)| {
+            if index % 2 == 1 {
+                !matches!(*word, "+" | "-")
+            } else {
+                split_dim_token(word).is_none()
+            }
+        })
+    {
+        return None;
+    }
+    Some(
+        words
+            .iter()
+            .enumerate()
+            .map(|(index, word)| {
+                if index % 2 == 0 {
+                    format!("{word} / {divisor}")
+                } else {
+                    (*word).to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn canonicalize_dim_unit(val: f64, unit: &str) -> (&str, f64) {

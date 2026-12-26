@@ -5,6 +5,62 @@ use crate::common::{Page, on_page, style, styled};
 use verve_dom::Options;
 use verve_dom::css::{color, color_with};
 
+#[test]
+fn filter_colors_reset_to_their_own_initial_values() {
+    on_page(|| {
+        let mut page = styled(
+            "#parent { flood-color:red; stop-color:red; lighting-color:red }
+             #reset { flood-color:initial; stop-color:unset; lighting-color:initial }
+             #copy { flood-color:inherit; stop-color:inherit; lighting-color:inherit }",
+            "<div id=parent><div id=reset></div><div id=copy></div></div>",
+        );
+        page.document.update();
+        for (property, initial) in [
+            ("flood-color", "rgb(0, 0, 0)"),
+            ("stop-color", "rgb(0, 0, 0)"),
+            ("lighting-color", "rgb(255, 255, 255)"),
+        ] {
+            assert_eq!(style(&mut page, "reset", property), initial, "{property}");
+            assert_eq!(style(&mut page, "copy", property), "rgb(255, 0, 0)");
+        }
+    });
+}
+
+#[test]
+fn scrollbar_properties_inherit_and_serialize_independently() {
+    on_page(|| {
+        let mut page = styled(
+            "#parent { scrollbar-color: #ff0000 #00ff00; scrollbar-width: thin }
+             #reset { scrollbar-color: initial }
+             #current { color: rgb(1, 2, 3); scrollbar-color: currentcolor transparent }",
+            "<div id=parent><div id=child></div><div id=reset></div><div id=current></div></div>",
+        );
+        page.document.update();
+        assert_eq!(
+            style(&mut page, "child", "scrollbar-color"),
+            "rgb(255, 0, 0) rgb(0, 255, 0)"
+        );
+        assert_eq!(style(&mut page, "child", "scrollbar-width"), "auto");
+        assert_eq!(style(&mut page, "reset", "scrollbar-color"), "auto");
+        assert_eq!(
+            style(&mut page, "current", "scrollbar-color"),
+            "rgb(1, 2, 3) rgba(0, 0, 0, 0)"
+        );
+        assert_eq!(
+            page.eval("let s = document.getElementById('child').style; s.scrollbarColor = '#FF0000 #00FF00'; s.scrollbarColor"),
+            "rgb(255, 0, 0) rgb(0, 255, 0)"
+        );
+        assert_eq!(
+            page.eval("s.scrollbarColor = 'currentcolor currentcolor'; s.scrollbarColor"),
+            "currentcolor currentcolor"
+        );
+        assert_eq!(
+            page.eval("s.scrollbarColor = 'red'; s.scrollbarColor"),
+            "currentcolor currentcolor"
+        );
+    });
+}
+
 /// Asserts two colours are the same, channel by channel.
 fn near(actual: [f32; 4], expected: [f32; 4]) {
     for (a, e) in actual.iter().zip(expected) {
@@ -102,6 +158,52 @@ fn hwb_is_a_legacy_form_and_computes_to_rgb() {
             style(&mut page, "target", "background-color"),
             "rgba(255, 0, 0, 0.5)"
         );
+    });
+}
+
+#[test]
+fn ua_controls_use_the_same_colors_as_system_keywords() {
+    on_page(|| {
+        for scheme in ["light", "dark"] {
+            let css = format!(
+                "html {{ color-scheme: {scheme} }}
+                 #button-ref {{ color: ButtonText; background-color: ButtonFace;
+                    border: 1px solid ButtonBorder }}
+                 #field-ref {{ color: FieldText; background-color: Field }}
+                 #canvas-ref {{ color: CanvasText }}"
+            );
+            let mut page = styled(
+                &css,
+                r#"<button id="button"></button><input id="submit" type="submit">
+                   <input id="reset" type="reset"><input id="picker" type="color">
+                   <input id="field"><textarea id="area"></textarea>
+                   <div id="button-ref"></div><div id="field-ref"></div>
+                   <div id="canvas-ref"></div>"#,
+            );
+            assert_eq!(
+                page.eval("getComputedStyle(document.documentElement).color"),
+                style(&mut page, "canvas-ref", "color"),
+                "{scheme}: canvas"
+            );
+            for id in ["button", "submit", "reset", "picker"] {
+                for property in ["color", "background-color", "border-top-color"] {
+                    assert_eq!(
+                        style(&mut page, id, property),
+                        style(&mut page, "button-ref", property),
+                        "{scheme}: {id} {property}"
+                    );
+                }
+            }
+            for id in ["field", "area"] {
+                for property in ["color", "background-color"] {
+                    assert_eq!(
+                        style(&mut page, id, property),
+                        style(&mut page, "field-ref", property),
+                        "{scheme}: {id} {property}"
+                    );
+                }
+            }
+        }
     });
 }
 
@@ -323,6 +425,50 @@ fn em_and_rem_are_measured_from_the_font_sizes_they_belong_to() {
         // Changing the root's size changes what its descendants' `rem` come to.
         page.eval("document.documentElement.style.fontSize = '10px'");
         assert_eq!(style(&mut page, "target", "margin-top"), "12px");
+    });
+}
+
+#[test]
+fn non_negative_sizes_clamp_only_resolved_math() {
+    on_page(|| {
+        let mut page = styled(
+            "#target {
+                font-size: 40px;
+                min-width: calc(10px - 0.5em);
+                max-width: calc(10px - 0.5em);
+                min-height: calc(10px - 0.5em);
+                max-height: calc(10px - 0.5em);
+                flex-basis: calc(10px - 0.5em);
+                grid-auto-rows: 5px calc(10px - 0.5em);
+                grid-auto-columns: minmax(calc(10px - 0.5em), 1fr);
+                margin-top: calc(10px - 0.5em);
+                padding-left: calc(50% - 30px);
+             }",
+            "<div id=target></div>",
+        );
+        for property in [
+            "min-width",
+            "max-width",
+            "min-height",
+            "max-height",
+            "flex-basis",
+        ] {
+            assert_eq!(style(&mut page, "target", property), "0px", "{property}");
+        }
+        assert_eq!(style(&mut page, "target", "grid-auto-rows"), "5px 0px");
+        assert_eq!(
+            style(&mut page, "target", "grid-auto-columns"),
+            "minmax(0px, 1fr)"
+        );
+        assert_eq!(style(&mut page, "target", "margin-top"), "-10px");
+        assert_eq!(
+            style(&mut page, "target", "padding-left"),
+            "calc(50% - 30px)"
+        );
+        assert_eq!(
+            page.eval("document.getElementById('target').style.minWidth = 'calc(10px - 20px)'; document.getElementById('target').style.minWidth"),
+            "calc(-10px)"
+        );
     });
 }
 
@@ -855,6 +1001,52 @@ fn inline_if_cycles_keywords_and_registered_property_comparisons() {
 }
 
 #[test]
+fn forced_scrollbars_reduce_only_their_document_viewport() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (1000., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            document.documentElement.style.cssText = 'overflow-y:scroll;padding-left:10vw';
+            document.body.innerHTML = '<div id="outer" style="width:100vw;height:100vh"></div><iframe style="width:200px;height:100px"></iframe>';
+            const frame = document.querySelector('iframe');
+            const doc = frame.contentDocument;
+            doc.documentElement.style.overflow = 'scroll';
+            doc.body.innerHTML = '<div style="width:100vw;height:100vh"></div>';
+            const size = () => {
+                const css = frame.contentWindow.getComputedStyle(doc.querySelector('div'));
+                return css.width + ',' + css.height;
+            };
+            "#,
+        );
+        page.document.update();
+        assert_eq!(page.eval("size()"), "200px,100px");
+        assert_eq!(style(&mut page, "outer", "width"), "1000px");
+        assert_eq!(
+            page.eval("getComputedStyle(document.documentElement).paddingLeft"),
+            "100px"
+        );
+
+        page.eval(
+            "document.documentElement.style.scrollbarWidth = 'auto'; \
+             doc.documentElement.style.scrollbarWidth = 'auto';",
+        );
+        page.document.update();
+        assert_eq!(page.eval("size()"), "185px,85px");
+        assert_eq!(style(&mut page, "outer", "width"), "985px");
+        assert_eq!(style(&mut page, "outer", "height"), "600px");
+        assert_eq!(
+            page.eval("getComputedStyle(document.documentElement).paddingLeft"),
+            "98.5px"
+        );
+        page.eval("doc.documentElement.style.scrollbarWidth = 'none'");
+        assert_eq!(page.eval("size()"), "200px,100px");
+    });
+}
+
+#[test]
 fn viewport_units_vertical_vi_vb_and_scrollbar_gutter() {
     on_page(|| {
         let mut page = Page::new(Options {
@@ -876,15 +1068,20 @@ fn viewport_units_vertical_vi_vb_and_scrollbar_gutter() {
         assert_eq!(style(&mut page, "box", "width"), "60px");
         assert_eq!(style(&mut page, "box", "height"), "100px");
 
-        // `scrollbar-gutter: stable` reduces inline viewport axis; `both-edges` doubles it;
-        // `scrollbar-width: thin` uses 8px; `none` uses 0px.
         page.eval(
             "document.documentElement.style.writingMode = 'horizontal-tb'; \
              document.documentElement.style.scrollbarGutter = 'stable';",
         );
         page.document.update();
+        assert_eq!(style(&mut page, "box", "left"), "1000px");
+        assert_eq!(style(&mut page, "box", "width"), "100px");
+
+        page.eval(
+            "document.documentElement.style.scrollbarWidth = 'auto'; \
+             document.documentElement.style.overflow = 'clip';",
+        );
+        page.document.update();
         assert_eq!(style(&mut page, "box", "left"), "985px");
-        assert_eq!(style(&mut page, "box", "width"), "98.5px");
 
         page.eval("document.documentElement.style.scrollbarGutter = 'stable both-edges';");
         page.document.update();
@@ -897,6 +1094,22 @@ fn viewport_units_vertical_vi_vb_and_scrollbar_gutter() {
         page.eval("document.documentElement.style.scrollbarWidth = 'none';");
         page.document.update();
         assert_eq!(style(&mut page, "box", "left"), "1000px");
+    });
+}
+
+#[test]
+fn scope_boundaries_reject_invalid_branches_and_pseudo_elements() {
+    on_page(|| {
+        let mut page = styled(
+            "@scope (.root) to (> .stop) { .item { color: red } }
+             @scope (.root,) { .item { color: green } }
+             @scope (.root, div::before) { .item { color: blue } }
+             @scope (.root) to (::part(label)) { .item { color: purple } }
+             @scope () {} @scope (.root) to () {} @scope (.root, <>) {}",
+            "<div class=root><span id=target class=item></span></div>",
+        );
+        assert_eq!(style(&mut page, "target", "color"), "rgb(255, 0, 0)");
+        assert_eq!(page.eval("document.styleSheets[0].cssRules.length"), "1");
     });
 }
 
@@ -1021,10 +1234,11 @@ fn has_complex_incremental_invalidation_for_is_not_siblings_and_host() {
             <div id="host"><span id="light"></span></div>
             "#,
         );
-        // Attach shadow root with `:host:has(.hot)` rule.
         page.eval(
             "const sr = document.getElementById('host').attachShadow({ mode: 'open' }); \
-             sr.innerHTML = '<style>:host:has(.hot) { color: rgb(1, 2, 3); }</style><slot></slot>';",
+             sr.innerHTML = '<style>:host(:has(.hot)) { color: rgb(1, 2, 3); } \
+             :host:has(> .hot) { padding-top: 7px; } \
+             :host:has(.hot) > span { margin-left: 8px; }</style><slot></slot><span></span>';",
         );
         page.document.update();
         assert_eq!(style(&mut page, "card", "border-top-width"), "0px");
@@ -1034,7 +1248,7 @@ fn has_complex_incremental_invalidation_for_is_not_siblings_and_host() {
         assert_eq!(style(&mut page, "host", "color"), "rgb(0, 0, 0)");
 
         // Mutate `:is()` / `:not()` inside `:has()`, remove `+ .flag` / `~ .tail`, and toggle
-        // `.hot` on a light child of `:host:has(.hot)`.
+        // `.hot` on a light child of `:host(:has(.hot))`.
         page.eval(
             "document.getElementById('s1').classList.add('b'); \
              document.getElementById('s2').classList.remove('off'); \
@@ -1048,10 +1262,22 @@ fn has_complex_incremental_invalidation_for_is_not_siblings_and_host() {
         assert_eq!(style(&mut page, "item", "color"), "rgb(0, 0, 0)");
         assert_eq!(style(&mut page, "item", "padding-left"), "0px");
         assert_eq!(style(&mut page, "host", "color"), "rgb(1, 2, 3)");
+        assert_eq!(style(&mut page, "host", "padding-top"), "0px");
 
-        // Remove `.hot` light child completely: `:host:has(.hot)` must revert.
-        page.eval("document.getElementById('light').remove();");
+        page.eval("document.getElementById('light').remove(); sr.append(document.createElement('i')); sr.lastChild.className = 'hot';");
         page.document.update();
         assert_eq!(style(&mut page, "host", "color"), "rgb(0, 0, 0)");
+        assert_eq!(style(&mut page, "host", "padding-top"), "7px");
+        assert_eq!(
+            page.eval("getComputedStyle(sr.querySelector('span')).marginLeft"),
+            "8px"
+        );
+        page.eval("sr.lastChild.remove()");
+        page.document.update();
+        assert_eq!(style(&mut page, "host", "padding-top"), "0px");
+        assert_eq!(
+            page.eval("getComputedStyle(sr.querySelector('span')).marginLeft"),
+            "0px"
+        );
     });
 }

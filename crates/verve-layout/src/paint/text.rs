@@ -68,7 +68,6 @@ impl Painter<'_> {
         let [top, _, _, left] = self.laid.around_lines(index);
         let origin = [paint.x + left, paint.y + top];
         let axes = crate::layout::line_axes(tree, self.laid, index);
-        let orientation = glyph_orientation(axes.mode);
         let mut wanted = std::mem::take(&mut self.wanted_buf);
         self.fill_wanted_from_current(use_cached, &mut wanted);
         let own = controls::draws_itself(self.text.snapshot, tree.boxes[owner].node).then(|| {
@@ -163,7 +162,7 @@ impl Painter<'_> {
                         text,
                         origin,
                         &axes,
-                        orientation,
+                        glyph_orientation(axes.mode, text.sideways),
                         line,
                         &line_parts,
                         owner_node,
@@ -426,11 +425,17 @@ impl Painter<'_> {
             return;
         }
         let at = if axes.mode.is_vertical() {
-            let line_x = if axes.mode.is_block_rtl() {
+            let mut line_x = if axes.mode.is_block_rtl() {
                 origin[0] + axes.room[0] - text.baseline
             } else {
                 origin[0] + text.baseline
             };
+            if axes.mode.has_central_baseline() && orientation == GlyphOrientation::VerticalSideways
+            {
+                let metrics = self.text.measurer.metrics(text.font, text.size);
+                let (central, _) = crate::inline::vertical::letters(&metrics, axes.mode);
+                line_x -= metrics.ascent - central;
+            }
             let run_y = if axes.mode == taffy::WritingMode::SidewaysLr {
                 origin[1] + axes.room[1] - text.x
             } else {
@@ -534,11 +539,15 @@ impl Painter<'_> {
     }
 }
 
-fn glyph_orientation(mode: taffy::WritingMode) -> GlyphOrientation {
+fn glyph_orientation(mode: taffy::WritingMode, sideways: bool) -> GlyphOrientation {
     match mode {
         taffy::WritingMode::HorizontalTb => GlyphOrientation::Horizontal,
         taffy::WritingMode::VerticalRl | taffy::WritingMode::VerticalLr => {
-            GlyphOrientation::VerticalUpright
+            if sideways {
+                GlyphOrientation::VerticalSideways
+            } else {
+                GlyphOrientation::VerticalUpright
+            }
         }
         taffy::WritingMode::SidewaysRl | taffy::WritingMode::TurnedLr => {
             GlyphOrientation::VerticalSideways

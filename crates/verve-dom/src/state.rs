@@ -212,8 +212,12 @@ pub struct State {
     /// Each `<link>`'s fetched sheet text and where it came from: what its CSSOM sheet is read
     /// from, and what the cascade reads again when a script's change is undone.
     pub link_sources: HashMap<NodeId, (String, url::Url)>,
+    /// Whether each fetched link sheet is origin-clean for CSSOM rule access.
+    pub link_origin_clean: HashMap<NodeId, bool>,
     /// What each tree (a document, or a shadow root) adopted, by the tree's root.
     pub adopted: BTreeMap<NodeId, Vec<(u32, JsObject)>>,
+    /// The observable array exposed as each tree's `adoptedStyleSheets`.
+    pub adopted_lists: BTreeMap<(verve::WorldId, NodeId), JsObject>,
     /// Where the drawer last painted each node it measured.
     pub rects: HashMap<NodeId, Rect>,
     /// Works `rects` out again when a script reads them after the document changed, if a layout
@@ -432,7 +436,9 @@ impl State {
             cssom_objects: HashMap::new(),
             cssom_seen: 0,
             link_sources: HashMap::new(),
+            link_origin_clean: HashMap::new(),
             adopted: BTreeMap::new(),
+            adopted_lists: BTreeMap::new(),
             rects: HashMap::new(),
             layout_hook: None,
             range_hook: None,
@@ -820,8 +826,6 @@ impl State {
         Some(matched)
     }
 
-    /// Forgets the sheets of `<link>`s that left the document. Answers whether any removed sheet
-    /// had an effect on the cascade.
     /// Puts in the cascade the rules of each `<link>` sheet a script changed, or its fetched
     /// text again once the change is gone. Whether any changed.
     fn read_changed_links(&mut self) -> bool {
@@ -843,10 +847,19 @@ impl State {
         any
     }
 
-    fn prune_links(&mut self) -> bool {
+    /// 断开关联时同时丢弃请求键和 CSSOM 所有权，重新插入后才能获得独立的新表。
+    pub(crate) fn prune_links(&mut self) -> bool {
         let mut removed_effective = false;
         let dom = &self.dom;
-        self.link_sources.retain(|node, _| dom.is_connected(*node));
+        self.link_sources.retain(|node, _| {
+            if dom.is_connected(*node) {
+                return true;
+            }
+            self.load.unlink_sheet(*node);
+            self.cssom.release_element(*node);
+            self.link_origin_clean.remove(node);
+            false
+        });
         self.sheets.retain(|r| {
             let keep = match r.owner {
                 SheetOwner::Link(node) | SheetOwner::Import(node, _) => dom.is_connected(node),
@@ -992,6 +1005,13 @@ impl State {
         self.sheets_changed();
     }
 
+    pub(crate) fn active_sheets(&self) -> impl Iterator<Item = &SheetRecord> {
+        self.sheets.iter().filter(|record| match record.owner {
+            SheetOwner::Import(node, _) => !self.cssom.element_disabled(node),
+            _ => true,
+        })
+    }
+
     /// The cascade of every sheet now, for the environment now.
     pub fn styler(&mut self) -> Rc<Styler> {
         self.settle_quirks();
@@ -1002,8 +1022,7 @@ impl State {
             return styler.clone();
         }
         let sheets: Vec<(Origin, &Sheet, NodeId)> = self
-            .sheets
-            .iter()
+            .active_sheets()
             .map(|r| {
                 let origin = match r.owner {
                     SheetOwner::UserAgent | SheetOwner::Quirks => Origin::UserAgent,
@@ -1154,6 +1173,7 @@ impl State {
             self.custom.forget(*id);
             self.cssom.release_element(*id);
             self.link_sources.remove(id);
+            self.link_origin_clean.remove(id);
             self.field_history.remove(id);
             self.file_lists.remove(id);
             self.last_modified.remove(id);

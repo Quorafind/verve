@@ -25,6 +25,19 @@ pub(crate) struct XmlName {
 }
 
 impl Dom {
+    pub(crate) fn reset_document_as_xml(&mut self, doc: NodeId, content_type: &str) {
+        for child in self.children(doc).to_vec() {
+            self.detach(child);
+        }
+        self.xml_documents.insert(
+            doc,
+            XmlDocument {
+                content_type: Arc::from(content_type),
+                plain: false,
+            },
+        );
+    }
+
     /// A document of its own that is an XML document of `content_type`; `plain` for one whose
     /// class is `Document`, not `XMLDocument`.
     pub fn create_xml_document(&mut self, content_type: &str, plain: bool) -> NodeId {

@@ -229,6 +229,8 @@ impl CompactLength {
     pub const FIT_CONTENT_PX_TAG: usize = 0b00010111;
     /// The tag indicating a fit-content value with percent limit
     pub const FIT_CONTENT_PERCENT_TAG: usize = 0b00011111;
+    /// 与普通 calc 共用对齐的指针槽，但只作为固有轨道的增长上限。
+    pub const FIT_CONTENT_CALC_TAG: usize = 0b101;
 }
 
 impl CompactLength {
@@ -319,6 +321,10 @@ impl CompactLength {
     /// Get the primary tag
     #[inline(always)]
     pub fn tag(self) -> usize {
+        #[cfg(feature = "calc")]
+        if self.0.calc_tag() == Self::FIT_CONTENT_CALC_TAG {
+            return Self::FIT_CONTENT_CALC_TAG;
+        }
         self.0.tag()
     }
 
@@ -333,6 +339,10 @@ impl CompactLength {
     #[inline(always)]
     #[cfg(feature = "calc")]
     pub fn calc_value(self) -> *const () {
+        #[cfg(target_pointer_width = "64")]
+        if self.0.calc_tag() == Self::FIT_CONTENT_CALC_TAG {
+            return self.0.ptr().cast::<u8>().wrapping_sub(Self::FIT_CONTENT_CALC_TAG).cast();
+        }
         self.0.ptr()
     }
 
@@ -376,13 +386,13 @@ impl CompactLength {
     /// Returns true if the value is a fit-content(...) value
     #[inline(always)]
     pub fn is_fit_content(self) -> bool {
-        matches!(self.tag(), Self::FIT_CONTENT_PX_TAG | Self::FIT_CONTENT_PERCENT_TAG)
+        matches!(self.tag(), Self::FIT_CONTENT_PX_TAG | Self::FIT_CONTENT_PERCENT_TAG | Self::FIT_CONTENT_CALC_TAG)
     }
 
     /// Returns true if the value is max-content or a fit-content(...) value
     #[inline(always)]
     pub fn is_max_or_fit_content(self) -> bool {
-        matches!(self.tag(), Self::MAX_CONTENT_TAG | Self::FIT_CONTENT_PX_TAG | Self::FIT_CONTENT_PERCENT_TAG)
+        self.is_max_content() || self.is_fit_content()
     }
 
     /// Returns true if the max track sizing function is `MaxContent`, `FitContent` or `Auto` else false.
@@ -390,13 +400,7 @@ impl CompactLength {
     /// See: <https://www.w3.org/TR/css-grid-1/#algo-terms>
     #[inline(always)]
     pub fn is_max_content_alike(&self) -> bool {
-        matches!(
-            self.tag(),
-            CompactLength::AUTO_TAG
-                | CompactLength::MAX_CONTENT_TAG
-                | CompactLength::FIT_CONTENT_PX_TAG
-                | CompactLength::FIT_CONTENT_PERCENT_TAG
-        )
+        self.is_auto() || self.is_max_or_fit_content()
     }
 
     /// Returns true if the min track sizing function is `MinContent` or `MaxContent`, else false.
@@ -408,14 +412,7 @@ impl CompactLength {
     /// Returns true if the value is auto, min-content, max-content, or fit-content(...)
     #[inline(always)]
     pub fn is_intrinsic(self) -> bool {
-        matches!(
-            self.tag(),
-            Self::AUTO_TAG
-                | Self::MIN_CONTENT_TAG
-                | Self::MAX_CONTENT_TAG
-                | Self::FIT_CONTENT_PX_TAG
-                | Self::FIT_CONTENT_PERCENT_TAG
-        )
+        self.is_min_content() || self.is_max_content_alike()
     }
 
     /// Returns true if the value is and fr value
@@ -429,7 +426,8 @@ impl CompactLength {
     pub fn uses_percentage(self) -> bool {
         #[cfg(feature = "calc")]
         {
-            matches!(self.tag(), CompactLength::PERCENT_TAG | CompactLength::FIT_CONTENT_PERCENT_TAG) || self.is_calc()
+            matches!(self.tag(), Self::PERCENT_TAG | Self::FIT_CONTENT_PERCENT_TAG | Self::FIT_CONTENT_CALC_TAG)
+                || self.is_calc()
         }
         #[cfg(not(feature = "calc"))]
         {
@@ -487,6 +485,8 @@ impl TaffyFitContent for CompactLength {
         match lp.0.tag() {
             Self::LENGTH_TAG => Self::fit_content_px(value),
             Self::PERCENT_TAG => Self::fit_content_percent(value),
+            #[cfg(feature = "calc")]
+            _ if lp.0.is_calc() => Self(CompactLengthInner::from_ptr(lp.0.calc_value(), Self::FIT_CONTENT_CALC_TAG)),
             _ => unreachable!(),
         }
     }
@@ -500,7 +500,7 @@ impl serde::Serialize for CompactLength {
     {
         #[cfg(feature = "calc")]
         {
-            if self.tag() == Self::CALC_TAG {
+            if self.is_calc() || self.tag() == Self::FIT_CONTENT_CALC_TAG {
                 Err(serde::ser::Error::custom("Cannot serialize Calc value"))
             } else {
                 serializer.serialize_u64(self.0.serialized())

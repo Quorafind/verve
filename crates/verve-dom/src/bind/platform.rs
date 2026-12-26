@@ -455,6 +455,7 @@ const SHADOW_ROOT_ACCESSORS: &[Accessor] = &[
         }),
         None,
     ),
+    ("styleSheets", Some(super::cssom::style_sheets), None),
     (
         "adoptedStyleSheets",
         Some(|this, _, cx| super::cssom::adopted_sheets(node_of(this)?, cx)),

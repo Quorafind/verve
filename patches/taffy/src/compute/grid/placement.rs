@@ -90,8 +90,8 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
     children_iter: impl Fn() -> ChildIter,
     axis_dirs: InBothAbsAxis<Direction>,
     grid_auto_flow: GridAutoFlow,
-    align_items: AlignItems,
-    justify_items: AlignItems,
+    align_items: Option<AlignItems>,
+    justify_items: Option<AlignItems>,
     named_line_resolver: &NamedLineResolver<<S as CoreStyle>::CustomIdent>,
 ) where
     S: GridItemStyle + 'a,
@@ -537,8 +537,8 @@ fn record_grid_placement<S: GridItemStyle>(
     node: NodeId,
     index: usize,
     style: S,
-    parent_align_items: AlignItems,
-    parent_justify_items: AlignItems,
+    parent_align_items: Option<AlignItems>,
+    parent_justify_items: Option<AlignItems>,
     primary_axis: AbsoluteAxis,
     axis_dirs: InBothAbsAxis<Direction>,
     explicit_counts: InBothAbsAxis<u16>,
@@ -630,8 +630,8 @@ mod tests {
                 children_iter,
                 dirs,
                 flow,
-                AlignSelf::START,
-                AlignSelf::START,
+                Some(AlignSelf::START),
+                Some(AlignSelf::START),
                 // TODO: actually test named line resolution
                 &name_resolver,
             );
@@ -871,8 +871,8 @@ mod tests {
                 || children.iter().map(|(index, style)| (*index, NodeId::from(*index), style)),
                 dirs,
                 GridAutoFlow::Row,
-                AlignSelf::START,
-                AlignSelf::START,
+                Some(AlignSelf::START),
+                Some(AlignSelf::START),
                 &name_resolver,
             );
             assert_eq!(items[0].column, Line { start: OriginZeroLine(18_999), end: OriginZeroLine(19_000) });

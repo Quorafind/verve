@@ -451,7 +451,7 @@ fn install_handouts(context: &mut Context) -> JsResult<()> {
             )?;
         }
     }
-    webidl_class(
+    let (_, style_prototype) = webidl_class(
         context,
         WebIdlClass {
             name: "CSSStyleDeclaration",
@@ -464,6 +464,7 @@ fn install_handouts(context: &mut Context) -> JsResult<()> {
             global: true,
         },
     )?;
+    super::style::install_logical_longhands(context, &style_prototype)?;
     webidl_class(
         context,
         WebIdlClass {

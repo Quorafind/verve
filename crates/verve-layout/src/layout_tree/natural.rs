@@ -2,7 +2,7 @@
 //! no definite height (CSS Sizing 3 §5.2.1), which only layout can tell, so their size is found
 //! while they are laid out and not written in their style.
 
-use taffy::{BoxSizing, Dimension, LayoutInput, NodeId, Size, SizingMode, Style};
+use taffy::{BoxSizing, Dimension, LayoutInput, NodeId, RequestedAxis, Size, SizingMode, Style};
 
 use super::LayoutTree;
 use crate::props::default_svg_box;
@@ -32,14 +32,17 @@ impl Natural {
         let (basis, known) = (inputs.parent_size, inputs.known_dimensions);
         let is_inherent = inputs.sizing_mode == SizingMode::InherentSize;
         let inner = |given: Dimension, share: Option<f32>, around: f32| {
-            let given = resolve(given, share).filter(|_| is_inherent)?;
+            let given = resolve(given, share)?;
             let is_border_box = style.box_sizing == BoxSizing::BorderBox;
             Some((given - if is_border_box { around } else { 0. }).max(0.))
         };
         let width = known.width.map(|width| (width - around.width).max(0.));
-        let width = width.or_else(|| inner(style.size.width, basis.width, around.width));
+        let width = width
+            .or_else(|| inner(style.size.width, basis.width, around.width).filter(|_| is_inherent));
         let height = known.height.map(|height| (height - around.height).max(0.));
-        let height = height.or_else(|| inner(style.size.height, basis.height, around.height));
+        let height = height.or_else(|| {
+            inner(style.size.height, basis.height, around.height).filter(|_| is_inherent)
+        });
         let extra = if self.is_border_box {
             around
         } else {
@@ -72,17 +75,19 @@ impl Natural {
             (Some(width), None) => [width, high(width).unwrap_or(own_height)],
             (None, Some(height)) => [wide(height).unwrap_or(own_width), height],
             (None, None) if self.ratio.is_some() && own_width > 0. && own_height > 0. => {
-                let (min, max) = (style.min_size, style.max_size);
+                // 内容测量时仅传递另一轴的约束；主轴限制由父布局在分配空间时应用。
+                let limits = |size: Size<Dimension>| {
+                    [
+                        inner(size.width, basis.width, around.width)
+                            .filter(|_| is_inherent || inputs.axis == RequestedAxis::Vertical),
+                        inner(size.height, basis.height, around.height)
+                            .filter(|_| is_inherent || inputs.axis == RequestedAxis::Horizontal),
+                    ]
+                };
                 crate::layout::constrain(
                     [own_width, own_height],
-                    [
-                        inner(min.width, basis.width, around.width),
-                        inner(min.height, basis.height, around.height),
-                    ],
-                    [
-                        inner(max.width, basis.width, around.width),
-                        inner(max.height, basis.height, around.height),
-                    ],
+                    limits(style.min_size),
+                    limits(style.max_size),
                 )
             }
             (None, None) => [own_width, own_height],

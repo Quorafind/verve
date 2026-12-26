@@ -533,13 +533,94 @@ fn table_of(dom: &Dom, part: NodeId) -> Option<&Node> {
     None
 }
 
-/// The presentational hints of `node`: the declarations its HTML attributes stand for.
+fn svg_hints(node: &Node) -> Vec<Declaration> {
+    let mut hints = Hints {
+        node,
+        out: Vec::new(),
+    };
+    for (attribute, value) in node.attrs() {
+        let name = attribute.as_ref();
+        if !matches!(
+            name,
+            "color"
+                | "display"
+                | "visibility"
+                | "opacity"
+                | "overflow"
+                | "cursor"
+                | "fill"
+                | "fill-opacity"
+                | "fill-rule"
+                | "stroke"
+                | "stroke-width"
+                | "stroke-opacity"
+                | "stroke-linecap"
+                | "stroke-linejoin"
+                | "stroke-miterlimit"
+                | "stroke-dasharray"
+                | "stroke-dashoffset"
+                | "clip"
+                | "clip-path"
+                | "clip-rule"
+                | "marker-start"
+                | "marker-mid"
+                | "marker-end"
+                | "alignment-baseline"
+                | "dominant-baseline"
+                | "baseline-shift"
+                | "vector-effect"
+                | "stop-color"
+                | "stop-opacity"
+                | "flood-color"
+                | "flood-opacity"
+                | "font-family"
+                | "font-size"
+                | "font-style"
+                | "font-weight"
+                | "font-stretch"
+                | "text-anchor"
+                | "text-rendering"
+                | "letter-spacing"
+                | "word-spacing"
+                | "direction"
+                | "writing-mode"
+                | "pointer-events"
+                | "paint-order"
+                | "shape-rendering"
+        ) {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() || value.contains([';', '!']) {
+            continue;
+        }
+        if matches!(
+            name,
+            "stroke-width" | "stroke-dashoffset" | "font-size" | "baseline-shift"
+        ) && let Ok(number) = value.parse::<f32>()
+        {
+            if number.is_finite()
+                && (number >= 0. || matches!(name, "stroke-dashoffset" | "baseline-shift"))
+            {
+                hints.declare(name, format!("{number}px"));
+            }
+        } else if super::sheet::takes(name, value) {
+            hints.declare(name, value);
+        }
+    }
+    hints.out
+}
+
+/// The presentational hints of `node`: the declarations its attributes stand for.
 pub(super) fn presentational(
     dom: &Dom,
     env: &Environment,
     id: NodeId,
     node: &Node,
 ) -> Vec<Declaration> {
+    if node.namespace == Namespace::Svg {
+        return svg_hints(node);
+    }
     if node.namespace != Namespace::Html {
         return Vec::new();
     }

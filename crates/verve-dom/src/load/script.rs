@@ -5,7 +5,7 @@ use boa_engine::{Context, JsError, JsValue};
 use url::Url;
 use verve::native::js_text;
 
-use super::{Destination, Document, Flow, LoadResult, Script, Status, Wait, modules, net};
+use super::{Destination, Document, Flow, Load, LoadResult, Script, Status, Wait, modules, net};
 use crate::bind::node::with_dom;
 use crate::bind::{Accessor, events, extend_prototype, node_of};
 use crate::dom::NodeId;
@@ -17,6 +17,35 @@ enum Kind {
     Classic,
     Module,
     ImportMap,
+}
+
+pub(super) fn ready_index(load: &Load, main: NodeId) -> Option<usize> {
+    let (mut deferred_waits, mut ordered_waits) = (Vec::new(), Vec::new());
+    for (at, script) in load.scripts.iter().enumerate() {
+        let here = script.status != Status::Fetching;
+        let (parsed, sheets) = if script.home == main {
+            (load.phase >= super::Phase::Read, load.blocking_sheets)
+        } else {
+            let parse = load.frame_parses.get(&script.home);
+            (parse.is_none_or(super::frame_parse::FrameParse::is_read), 0)
+        };
+        let may = match script.flow {
+            Flow::Async => here,
+            Flow::Blocking => here && sheets == 0,
+            Flow::Defer => parsed && sheets == 0 && here && !deferred_waits.contains(&script.home),
+            Flow::Ordered => here && !ordered_waits.contains(&script.home),
+        };
+        if may {
+            return Some(at);
+        }
+        if !here && script.flow == Flow::Defer {
+            deferred_waits.push(script.home);
+        }
+        if !here && script.flow == Flow::Ordered {
+            ordered_waits.push(script.home);
+        }
+    }
+    None
 }
 
 /// What a `<script>` says of itself.

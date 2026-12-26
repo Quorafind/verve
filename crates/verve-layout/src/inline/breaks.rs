@@ -29,6 +29,7 @@ impl WordBreak {
 pub(crate) enum LineBreak {
     #[default]
     Auto,
+    AutoCj,
     Loose,
     /// `loose`, in Chinese or Japanese.
     LooseCj,
@@ -36,6 +37,7 @@ pub(crate) enum LineBreak {
     /// `normal`, in Chinese or Japanese.
     NormalCj,
     Strict,
+    StrictCj,
     Anywhere,
 }
 
@@ -53,8 +55,10 @@ impl LineBreak {
             "loose" => Self::Loose,
             "normal" if cj() => Self::NormalCj,
             "normal" => Self::Normal,
+            "strict" if cj() => Self::StrictCj,
             "strict" => Self::Strict,
             "anywhere" => Self::Anywhere,
+            _ if cj() => Self::AutoCj,
             _ => Self::Auto,
         }
     }
@@ -66,7 +70,9 @@ impl LineBreak {
             Self::LooseCj => (true, true),
             Self::Normal => (false, false),
             Self::NormalCj => (false, true),
-            Self::Auto | Self::Strict | Self::Anywhere => return false,
+            Self::Auto | Self::AutoCj | Self::Strict | Self::StrictCj | Self::Anywhere => {
+                return false;
+            }
         };
         is_cj_starter(after)
             || (cj && is_cj_hyphen(after))
@@ -76,6 +82,12 @@ impl LineBreak {
                 && (is_centered_punctuation(after)
                     || is_wide_postfix(after)
                     || is_wide_prefix(before)))
+    }
+
+    pub(crate) fn forbids_break_before_prefix(self, before: char, after: char) -> bool {
+        matches!(self, Self::AutoCj | Self::NormalCj | Self::StrictCj)
+            && !before.is_whitespace()
+            && is_wide_prefix(after)
     }
 }
 
@@ -490,6 +502,27 @@ mod tests {
             assert!(loosens("loose", Some("ja"), before, after));
             assert!(!loosens("loose", None, before, after));
             assert!(!loosens("normal", Some("ja"), before, after));
+        }
+    }
+
+    #[test]
+    fn wide_prefixes_cannot_start_normal_or_strict_chinese_and_japanese_lines() {
+        for level in ["auto", "strict", "normal"] {
+            let mode = LineBreak::parse(level, Some("ja"));
+            assert!(mode.forbids_break_before_prefix('文', '￥'));
+            assert!(mode.forbids_break_before_prefix('文', '±'));
+            assert!(!mode.forbids_break_before_prefix(' ', '￥'));
+            assert!(
+                LineBreak::parse(level, Some("zh-Hant")).forbids_break_before_prefix('文', '￥')
+            );
+        }
+        for level in ["auto", "loose", "normal", "strict"] {
+            for lang in [None, Some("de"), Some("ko")] {
+                assert!(!LineBreak::parse(level, lang).forbids_break_before_prefix('文', '￥'));
+            }
+        }
+        for level in ["loose", "anywhere"] {
+            assert!(!LineBreak::parse(level, Some("ja")).forbids_break_before_prefix('文', '￥'));
         }
     }
 

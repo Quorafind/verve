@@ -70,22 +70,28 @@ impl BaselineContext {
         Some(BaselineGroup { at_end: self.mode_of(child).is_block_rtl() ^ last ^ self.reversed, last })
     }
 
+    /// 合成基线所在的物理边；居中基线不依附任何一边。
+    pub(crate) fn synthesized_at_end(&self, child: WritingMode) -> Option<bool> {
+        let vertical_axis = self.axis == AbsoluteAxis::Horizontal;
+        if self.writing_mode.has_central_baseline()
+            || (child.is_vertical() == vertical_axis && child.has_central_baseline())
+        {
+            return None;
+        }
+        Some(matches!(self.mode_of(child), WritingMode::HorizontalTb | WritingMode::SidewaysLr))
+    }
+
     /// Where the baseline of a box of `size` in `child` is: its `own`, held to its border box if
     /// it `scrolls` ([csswg-drafts#7660](https://github.com/w3c/csswg-drafts/issues/7660)), or
     /// one made up from its edges when it has none.
     pub(crate) fn baseline(&self, child: WritingMode, own: Option<f32>, size: f32, scrolls: bool) -> f32 {
-        let vertical_axis = self.axis == AbsoluteAxis::Horizontal;
         match own {
             Some(own) if scrolls => f32_max(0.0, own.min(size)),
             Some(own) => own,
-            None if self.writing_mode.has_central_baseline()
-                || (child.is_vertical() == vertical_axis && child.has_central_baseline()) =>
-            {
-                size / 2.0
-            }
-            None => match self.mode_of(child) {
-                WritingMode::HorizontalTb | WritingMode::SidewaysLr => size,
-                _ => 0.0,
+            None => match self.synthesized_at_end(child) {
+                Some(true) => size,
+                Some(false) => 0.0,
+                None => size / 2.0,
             },
         }
     }

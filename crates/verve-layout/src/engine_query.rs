@@ -11,7 +11,7 @@ use crate::engine_helpers::{aligned_in, layout_lines, nearest_scroll};
 use crate::geometry::Geometry;
 use crate::inline::Fragment;
 use crate::inline::query::{self, Placement, View};
-use crate::place::{self, padding_box};
+use crate::place::{self, scrollport_box};
 
 impl LayoutEngine {
     /// Whether the boxes have been placed since the last update or scroll: what asks where they
@@ -35,8 +35,8 @@ impl LayoutEngine {
         })
     }
 
-    /// The `client*` box of an element: its padding box (the scrollbars overlay, so they take
-    /// nothing off) relative to its border box. `None` for one with no box and an inline one.
+    /// The `client*` box of an element: its padding box less reserved scrollbar gutters,
+    /// relative to its border box. `None` for one with no box and an inline one.
     pub fn client_box(&self, node: NodeId) -> Option<Rect> {
         self.geometry(|geometry| geometry.client(node))
     }
@@ -683,9 +683,9 @@ impl LayoutEngine {
                 continue;
             };
             let port = if Some(index) == state.tree.html {
-                Rect::new(0., 0., state.tree.viewport.0, state.tree.viewport.1)
+                state.tree.viewport_rect()
             } else {
-                padding_box(
+                scrollport_box(
                     &state.tree,
                     &state.laid,
                     state.located().placed.rect[index],
@@ -771,9 +771,9 @@ impl LayoutEngine {
         let mut out = Vec::new();
         for index in chain {
             let port = if Some(index) == tree.html {
-                Rect::new(0., 0., tree.viewport.0, tree.viewport.1)
+                tree.viewport_rect()
             } else {
-                padding_box(tree, &state.laid, placed.rect[index], index).0
+                scrollport_box(tree, &state.laid, placed.rect[index], index).0
             };
             let current = state.offset_of(index);
             let back = place::scrolls_back_at(tree, index);

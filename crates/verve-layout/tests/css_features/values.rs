@@ -7,6 +7,26 @@ use verve_layout::{
 use super::{on_page, page};
 
 #[test]
+fn auto_repeat_keeps_trailing_line_names_without_outer_names() {
+    on_page(|| {
+        let laid = page(
+            r#"<style>
+                body { margin: 0 }
+                .grid { display: grid; width: 200px; height: 200px; }
+                #columns { grid-template-columns: repeat(auto-fill, 30px [autobar]); }
+                #rows { grid-template-rows: repeat(auto-fit, 30px [autobar]); }
+                #column { grid-column: 1 / span 6 autobar; }
+                #row { grid-row: 1 / span 6 autobar; }
+               </style>
+               <div class="grid" id="columns"><div id="column"></div></div>
+               <div class="grid" id="rows"><div id="row"></div></div>"#,
+        );
+        assert_eq!(laid.rect("column")[2], 180.);
+        assert_eq!(laid.rect("row")[3], 180.);
+    });
+}
+
+#[test]
 fn calc_size_in_flex_basis_resolves_auto_content_percent_and_column() {
     on_page(|| {
         let page = page(
@@ -69,6 +89,50 @@ fn calc_size_in_flex_basis_resolves_auto_content_percent_and_column() {
 
 struct LangRecordingMeasurer {
     seen: Arc<Mutex<Vec<[u8; 4]>>>,
+}
+
+#[test]
+fn replacing_a_font_source_remeasures_text_with_unchanged_descriptors() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct VariableAdvance(AtomicU32);
+
+    impl TextMeasurer for VariableAdvance {
+        fn for_page(self: Arc<Self>) -> Arc<dyn TextMeasurer> {
+            self
+        }
+
+        fn resolve(&self, families: &[String], request: FontRequest) -> FontKey {
+            HeadlessMeasurer.resolve(families, request)
+        }
+
+        fn metrics(&self, font: FontKey, size: f32) -> FontMetrics {
+            HeadlessMeasurer.metrics(font, size)
+        }
+
+        fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun> {
+            let scale = self.0.load(Ordering::Relaxed) as f32;
+            HeadlessMeasurer.shape(text, font, size * scale)
+        }
+    }
+
+    on_page(|| {
+        let measurer = Arc::new(VariableAdvance(AtomicU32::new(1)));
+        let mut laid = super::common::lay_out_with(
+            r#"<div id="text" style="font:20px/1 custom;width:max-content">ABCD</div>"#,
+            "",
+            measurer.clone(),
+        );
+        let face = verve_layout::FaceDescriptors::default();
+        assert!(laid.engine.register_font("custom", &face));
+        let update = laid.document.update();
+        laid.engine.update(&update.snapshot, &update.changes);
+        assert_eq!(laid.rect("text")[2], 40.);
+        measurer.0.store(2, Ordering::Relaxed);
+        assert!(!laid.engine.register_font("custom", &face));
+        laid.engine.update(&update.snapshot, &update.changes);
+        assert_eq!(laid.rect("text")[2], 80.);
+    });
 }
 
 impl TextMeasurer for LangRecordingMeasurer {

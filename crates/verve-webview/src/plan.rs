@@ -1178,6 +1178,9 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
         .map(|c| fade(c, scroller.opacity));
     for vertical in [true, false] {
         let axis = usize::from(vertical);
+        if style.hidden_tracks[axis] {
+            continue;
+        }
         let (port, cross, content) = if vertical {
             (view.height, view.width, scroller.content[1])
         } else {
@@ -1192,64 +1195,70 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
         } else {
             style.custom_height.or(style.custom_width)
         };
-        let raw_thick = custom_thick.unwrap_or(match style.width {
-            ScrollbarWidth::Thin => THIN_THUMB,
-            ScrollbarWidth::Auto | ScrollbarWidth::None => THUMB,
-        });
+        let [top, right, bottom, left] = style.gutters;
+        let (near_gutter, far_gutter, cross_start) = if vertical {
+            (left, right, view.x)
+        } else {
+            (top, bottom, view.y)
+        };
+        let classic = near_gutter > 0. || far_gutter > 0.;
+        let raw_thick = if classic {
+            near_gutter.max(far_gutter)
+        } else {
+            custom_thick.unwrap_or(match style.width {
+                ScrollbarWidth::Thin => THIN_THUMB,
+                ScrollbarWidth::Auto | ScrollbarWidth::None => THUMB,
+            })
+        };
         if raw_thick <= 0. {
             continue;
         }
-        let bar_thick = raw_thick.min((cross * 0.5).max(1.));
-        let gap = if track_color.is_some() || custom_thick.is_some() {
+        let bar_thick = if classic {
+            raw_thick
+        } else {
+            raw_thick.min((cross * 0.5).max(1.))
+        };
+        let gap = if classic || style.track.is_some() || custom_thick.is_some() {
             0.
         } else if style.width == ScrollbarWidth::Thin {
             THIN_GAP
         } else {
             GAP
         };
+        let cross_position =
+            if near_gutter > 0. && (far_gutter <= 0. || style.tracks_on_start[axis]) {
+                cross_start - bar_thick
+            } else if far_gutter > 0. {
+                cross_start + cross
+            } else {
+                cross_start + cross - bar_thick - gap
+            };
         if let Some(track) = track_color {
             let track_bounds = if vertical {
-                Rect::new(
-                    view.x + view.width - bar_thick - gap,
-                    view.y,
-                    bar_thick,
-                    port,
-                )
+                Rect::new(cross_position, view.y, bar_thick, port)
             } else {
-                Rect::new(
-                    view.x,
-                    view.y + view.height - bar_thick - gap,
-                    port,
-                    bar_thick,
-                )
+                Rect::new(view.x, cross_position, port, bar_thick)
             };
             out.push(Command {
                 clip: scroller.clip,
                 shape: filled(track_bounds, [0.; 4], Paint::Solid(track)),
             });
         }
+        if thumb_color[3] <= 0. {
+            continue;
+        }
         let length = (port * port / content).clamp(SHORTEST.min(port), port);
         let at = (scroller.offset[axis] - least) / (most - least) * (port - length);
-        let inset = if track_color.is_some() && bar_thick >= 8. {
+        let inset = if style.track.is_some() && bar_thick >= 8. {
             1.
         } else {
             0.
         };
         let thumb_thick = (bar_thick - 2. * inset).max(1.);
         let bounds = if vertical {
-            Rect::new(
-                view.x + view.width - bar_thick - gap + inset,
-                view.y + at,
-                thumb_thick,
-                length,
-            )
+            Rect::new(cross_position + inset, view.y + at, thumb_thick, length)
         } else {
-            Rect::new(
-                view.x + at,
-                view.y + view.height - bar_thick - gap + inset,
-                length,
-                thumb_thick,
-            )
+            Rect::new(view.x + at, cross_position + inset, length, thumb_thick)
         };
         let radius = style
             .thumb_radius

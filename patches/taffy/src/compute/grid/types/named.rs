@@ -1,8 +1,8 @@
 //! Code for resolving name grid lines and areas
 
 use crate::{
-    CheapCloneStr, GenericGridTemplateComponent, GenericRepetition as _, GridAreaAxis, GridAreaEnd, GridContainerStyle,
-    GridPlacement, GridTemplateArea, Line, NonNamedGridPlacement, RepetitionCount,
+    CheapCloneStr, GenericGridTemplateComponent, GenericRepetition, GridAreaAxis, GridAreaEnd, GridContainerStyle,
+    GridPlacement, GridTemplateArea, Line, NonNamedGridPlacement, RepetitionCount, TemplateLineNames,
 };
 use core::{borrow::Borrow, cmp::Ordering, fmt::Debug};
 
@@ -70,6 +70,50 @@ fn upsert_line_name_map<S: CheapCloneStr>(map: &mut Map<StrHasher<S>, Vec<u32>>,
     map.entry(StrHasher(key)).and_modify(|lines| lines.push(value)).or_insert_with(|| single_value_vec(value));
 }
 
+fn collect_line_names<'a, S: CheapCloneStr + 'a, Repeat: GenericRepetition<CustomIdent = S>>(
+    lines: &mut Map<StrHasher<S>, Vec<u32>>,
+    tracks: Option<impl Iterator<Item = GenericGridTemplateComponent<S, Repeat>>>,
+    mut outer: Option<impl TemplateLineNames<'a, S>>,
+    auto_repetitions: u16,
+) {
+    let mut current = 1u32;
+    if let Some(mut tracks) = tracks {
+        loop {
+            if let Some(names) = outer.as_mut().and_then(Iterator::next) {
+                for name in names {
+                    upsert_line_name_map(lines, name.clone(), current);
+                }
+            }
+            match tracks.next() {
+                Some(GenericGridTemplateComponent::Single(_)) => current = current.saturating_add(1),
+                Some(GenericGridTemplateComponent::Repeat(repeat)) => {
+                    let count = match repeat.count() {
+                        RepetitionCount::Count(count) => count,
+                        RepetitionCount::AutoFill | RepetitionCount::AutoFit => auto_repetitions,
+                    };
+                    // 首尾线与相邻片段共用编号；没有命名线时也要跨过全部轨道。
+                    let width = u32::from(repeat.track_count());
+                    let names = repeat.lines_names();
+                    for (offset, set) in names.enumerate() {
+                        let first = current.saturating_add(offset as u32);
+                        for name in set {
+                            for index in 0..u32::from(count) {
+                                upsert_line_name_map(lines, name.clone(), first.saturating_add(index * width));
+                            }
+                        }
+                    }
+                    current = current.saturating_add(width * u32::from(count));
+                }
+                None => break,
+            }
+        }
+    }
+    for positions in lines.values_mut() {
+        positions.sort_unstable();
+        positions.dedup();
+    }
+}
+
 impl<S: CheapCloneStr> NamedLineResolver<S> {
     /// Create and initialise a new `NamedLineResolver`
     pub(crate) fn new(
@@ -102,91 +146,18 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
             }
         }
 
-        // ---
-
-        let mut current_line = 0;
-        if let Some(mut column_tracks) = style.grid_template_columns() {
-            if let Some(column_line_names_iter) = style.grid_template_column_names() {
-                for line_names in column_line_names_iter {
-                    current_line += 1;
-                    for line_name in line_names.into_iter() {
-                        column_lines
-                            .entry(StrHasher(line_name.clone()))
-                            .and_modify(|lines: &mut Vec<u32>| lines.push(current_line))
-                            .or_insert_with(|| single_value_vec(current_line));
-                    }
-
-                    if let Some(GenericGridTemplateComponent::Repeat(repeat)) = column_tracks.next() {
-                        let repeat_count = match repeat.count() {
-                            RepetitionCount::Count(count) => count,
-                            RepetitionCount::AutoFill | RepetitionCount::AutoFit => column_auto_repetitions,
-                        };
-
-                        for _ in 0..repeat_count {
-                            for line_name_set in repeat.lines_names() {
-                                for line_name in line_name_set {
-                                    upsert_line_name_map(&mut column_lines, line_name.clone(), current_line);
-                                }
-                                current_line += 1;
-                            }
-                            // Last line name set collapses with following line name set
-                            current_line -= 1;
-                        }
-                        // Last line name set collapses with following line name set
-                        if repeat_count > 0 {
-                            current_line -= 1;
-                        }
-                    }
-                }
-            }
-        }
-        // Sort and dedup lines for each column name
-        for lines in column_lines.values_mut() {
-            lines.sort_unstable();
-            lines.dedup();
-        }
-
-        let mut current_line = 0;
-        if let Some(mut row_tracks) = style.grid_template_rows() {
-            if let Some(row_line_names_iter) = style.grid_template_row_names() {
-                for line_names in row_line_names_iter {
-                    current_line += 1;
-                    for line_name in line_names.into_iter() {
-                        row_lines
-                            .entry(StrHasher(line_name.clone()))
-                            .and_modify(|lines: &mut Vec<u32>| lines.push(current_line))
-                            .or_insert_with(|| single_value_vec(current_line));
-                    }
-
-                    if let Some(GenericGridTemplateComponent::Repeat(repeat)) = row_tracks.next() {
-                        let repeat_count = match repeat.count() {
-                            RepetitionCount::Count(count) => count,
-                            RepetitionCount::AutoFill | RepetitionCount::AutoFit => row_auto_repetitions,
-                        };
-
-                        for _ in 0..repeat_count {
-                            for line_name_set in repeat.lines_names() {
-                                for line_name in line_name_set {
-                                    upsert_line_name_map(&mut row_lines, line_name.clone(), current_line);
-                                }
-                                current_line += 1;
-                            }
-                            // Last line name set collapses with following line name set
-                            current_line -= 1;
-                        }
-                        // Last line name set collapses with following line name set
-                        if repeat_count > 0 {
-                            current_line -= 1;
-                        }
-                    }
-                }
-            }
-        }
-        // Sort and dedup lines for each row name
-        for lines in row_lines.values_mut() {
-            lines.sort_unstable();
-            lines.dedup();
-        }
+        collect_line_names(
+            &mut column_lines,
+            style.grid_template_columns(),
+            style.grid_template_column_names(),
+            column_auto_repetitions,
+        );
+        collect_line_names(
+            &mut row_lines,
+            style.grid_template_rows(),
+            style.grid_template_row_names(),
+            row_auto_repetitions,
+        );
 
         Self {
             area_column_count,
@@ -310,44 +281,28 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
         };
 
         let target_oz: i64 = if forward {
-            // 1. Negative implicit lines strictly after `anchor_oz` (`anchor_oz + 1 ..= -1`).
-            let neg_implicit = (-1 - anchor_oz).max(0);
-            if remaining <= neg_implicit {
-                anchor_oz + remaining
+            // Forward named spans only fall back to implicit lines after the explicit grid.
+            let threshold = (anchor_oz + 1).max(0) as u32;
+            let after = &explicit_lines[explicit_lines.partition_point(|&line| line <= threshold)..];
+            if (remaining as usize) <= after.len() {
+                after[remaining as usize - 1] as i64 - 1
             } else {
-                remaining -= neg_implicit;
-                // 2. Explicit named lines with `oz > anchor_oz` (1-based `line > anchor_oz + 1`).
-                let threshold = (anchor_oz + 1).max(0) as u32;
-                let after = &explicit_lines[explicit_lines.partition_point(|&l| l <= threshold)..];
-                if (remaining as usize) <= after.len() {
-                    after[remaining as usize - 1] as i64 - 1
-                } else {
-                    remaining -= after.len() as i64;
-                    // 3. Positive implicit lines strictly past both `explicit` and `anchor_oz`.
-                    explicit.max(anchor_oz) + remaining
-                }
+                remaining -= after.len() as i64;
+                explicit.max(anchor_oz) + remaining
             }
         } else {
-            // 1. Positive implicit lines strictly before `anchor_oz` (`explicit + 1 ..= anchor_oz - 1`).
-            let pos_implicit = (anchor_oz - 1 - explicit).max(0);
-            if remaining <= pos_implicit {
-                anchor_oz - remaining
+            // Backward named spans only fall back to implicit lines before the explicit grid.
+            let before: &[u32] = if anchor_oz <= 0 {
+                &[]
             } else {
-                remaining -= pos_implicit;
-                // 2. Explicit named lines with `oz < anchor_oz` (1-based `line < anchor_oz + 1`).
-                let before: &[u32] = if anchor_oz <= 0 {
-                    &[]
-                } else {
-                    let threshold = (anchor_oz + 1).min(u32::MAX as i64) as u32;
-                    &explicit_lines[..explicit_lines.partition_point(|&l| l < threshold)]
-                };
-                if (remaining as usize) <= before.len() {
-                    before[before.len() - remaining as usize] as i64 - 1
-                } else {
-                    remaining -= before.len() as i64;
-                    // 3. Negative implicit lines strictly before both `0` and `anchor_oz`.
-                    anchor_oz.min(0) - remaining
-                }
+                let threshold = (anchor_oz + 1).min(u32::MAX as i64) as u32;
+                &explicit_lines[..explicit_lines.partition_point(|&line| line < threshold)]
+            };
+            if (remaining as usize) <= before.len() {
+                before[before.len() - remaining as usize] as i64 - 1
+            } else {
+                remaining -= before.len() as i64;
+                anchor_oz.min(0) - remaining
             }
         };
 
@@ -527,6 +482,17 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_repeat_advances_to_the_outer_line() {
+        let style = Style {
+            grid_template_columns: vec![crate::style_helpers::repeat(3u16, vec![crate::style_helpers::length(10.0)])],
+            grid_template_column_names: vec![vec![], vec![DefaultCheapStr::from("after")]],
+            ..Style::DEFAULT
+        };
+        let resolver = NamedLineResolver::new(&style, 0, 0);
+        assert_eq!(resolved_start_line(&resolver, GridPlacement::NamedLine(DefaultCheapStr::from("after"), 1)), 4);
+    }
+
+    #[test]
     fn extreme_missing_named_line_indices_do_not_overflow() {
         let resolver = resolver(10_000);
         assert_eq!(
@@ -549,6 +515,27 @@ mod tests {
         match resolved.end {
             GenericGridPlacement::Line(line) => assert_eq!(line.as_i16(), i16::MAX),
             _ => panic!("expected a resolved line"),
+        }
+    }
+
+    #[test]
+    fn named_span_fallback_uses_the_search_side_of_the_explicit_grid() {
+        let resolver = resolver(2);
+        let forward = resolver.resolve_column_names(&Line {
+            start: GridPlacement::NamedLine(DefaultCheapStr::from("missing"), -2),
+            end: GridPlacement::NamedSpan(DefaultCheapStr::from("missing"), 1),
+        });
+        let backward = resolver.resolve_column_names(&Line {
+            start: GridPlacement::NamedSpan(DefaultCheapStr::from("missing"), 1),
+            end: GridPlacement::NamedLine(DefaultCheapStr::from("missing"), 2),
+        });
+        match forward.end {
+            GenericGridPlacement::Line(line) => assert_eq!(line.as_i16(), 4),
+            _ => panic!("expected a resolved forward span"),
+        }
+        match backward.start {
+            GenericGridPlacement::Line(line) => assert_eq!(line.as_i16(), -4),
+            _ => panic!("expected a resolved backward span"),
         }
     }
 

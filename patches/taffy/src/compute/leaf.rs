@@ -1,7 +1,7 @@
 //! Computes size using styles and measure functions
 
 use crate::geometry::{Point, Size};
-use crate::style::{AvailableSpace, Overflow, Position};
+use crate::style::{AvailableSpace, Position};
 use crate::tree::{CollapsibleMarginSet, RunMode};
 use crate::tree::{LayoutInput, LayoutOutput, SizingMode};
 use crate::util::debug::debug_log;
@@ -55,13 +55,25 @@ pub fn compute_leaf_layout_with_baselines<MeasureFunction>(
 where
     MeasureFunction: FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> LeafOutput,
 {
+    compute_leaf_layout_with_inline_basis(inputs, inputs.parent_size.width, style, resolve_calc_value, measure_function)
+}
+
+/// 以包含块的行内轴尺寸解析盒边百分比，不转置元素自身的宽高约束。
+pub fn compute_leaf_layout_with_inline_basis<MeasureFunction>(
+    inputs: LayoutInput,
+    inline_basis: Option<f32>,
+    style: &impl CoreStyle,
+    resolve_calc_value: impl Fn(*const (), f32) -> f32,
+    measure_function: MeasureFunction,
+) -> LayoutOutput
+where
+    MeasureFunction: FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> LeafOutput,
+{
     let LayoutInput { known_dimensions, parent_size, available_space, sizing_mode, run_mode, .. } = inputs;
 
-    // Note: both horizontal and vertical percentage padding/borders are resolved against the container's inline size (i.e. width).
-    // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)
-    let margin = style.margin().resolve_or_zero(parent_size.width, &resolve_calc_value);
-    let padding = style.padding().resolve_or_zero(parent_size.width, &resolve_calc_value);
-    let border = style.border().resolve_or_zero(parent_size.width, &resolve_calc_value);
+    let margin = style.margin().resolve_or_zero(inline_basis, &resolve_calc_value);
+    let padding = style.padding().resolve_or_zero(inline_basis, &resolve_calc_value);
+    let border = style.border().resolve_or_zero(inline_basis, &resolve_calc_value);
     let padding_border = padding + border;
     let pb_sum = padding_border.sum_axes();
     let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
@@ -98,14 +110,8 @@ where
     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
     // However, the axis are switched (transposed) because a node that scrolls vertically needs
     // *horizontal* space to be reserved for a scrollbar
-    let scrollbar_gutter = style.overflow().transpose().map(|overflow| match overflow {
-        Overflow::Scroll => style.scrollbar_width(),
-        _ => 0.0,
-    });
-    // TODO: make side configurable based on the `direction` property
-    let mut content_box_inset = padding_border;
-    content_box_inset.right += scrollbar_gutter.x;
-    content_box_inset.bottom += scrollbar_gutter.y;
+    let scrollbar_gutter = super::common::scrollbar_gutter(style, false);
+    let content_box_inset = padding_border + scrollbar_gutter;
 
     let has_styles_preventing_being_collapsed_through = !style.is_block()
         || style.overflow().x.is_scroll_container()
@@ -191,7 +197,7 @@ where
     } else {
         0.0
     };
-    let baseline_origin = Point { x: padding_border.left + from_right, y: padding_border.top };
+    let baseline_origin = Point { x: content_box_inset.left + from_right, y: content_box_inset.top };
     let first_baselines = Point {
         x: measured.first_baselines.x.map(|b| baseline_origin.x + b),
         y: measured.first_baselines.y.map(|b| baseline_origin.y + b),

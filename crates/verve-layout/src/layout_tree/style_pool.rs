@@ -6,12 +6,38 @@ use std::rc::{Rc, Weak};
 
 use verve_dom::fxhash::FxHashMap;
 
+use crate::calc_expr::decode_calc_handle;
+
 use taffy::{
     AlignContent, AlignItems, BoxSizing, Clear, CompactLength, Dimension, Direction, Display,
     FlexDirection, FlexWrap, Float, GridAutoFlow, GridPlacement, GridTemplateComponent,
     LengthPercentage, LengthPercentageAuto, Line, Overflow, Point, Position, Rect, RepetitionCount,
     Size, Style, TextAlign, TrackSizingFunction,
 };
+
+pub(super) fn remap_track(track: &mut TrackSizingFunction, mapped: &[*const ()]) {
+    let remap = |raw: CompactLength| {
+        let index = decode_calc_handle(raw.calc_value())?;
+        Some(LengthPercentage::calc(*mapped.get(index)?))
+    };
+    let min = track.min.into_raw();
+    if min.is_calc()
+        && let Some(value) = remap(min)
+    {
+        track.min = value.into();
+    }
+    let max = track.max.into_raw();
+    let fit_content = max.tag() == CompactLength::FIT_CONTENT_CALC_TAG;
+    if (max.is_calc() || fit_content)
+        && let Some(value) = remap(max)
+    {
+        track.max = if fit_content {
+            taffy::style_helpers::fit_content(value)
+        } else {
+            value.into()
+        };
+    }
+}
 
 /// Content-deduplicating pool for `Rc<Style>`, used transiently while building a [`LayoutTree`].
 #[derive(Default)]
@@ -119,8 +145,8 @@ impl FnvHasher {
 
     #[inline]
     fn mix_compact(&mut self, raw: CompactLength) {
-        if raw.is_calc() {
-            self.mix_u64(0xff00);
+        if raw.is_calc() || raw.tag() == CompactLength::FIT_CONTENT_CALC_TAG {
+            self.mix_u64(if raw.is_calc() { 0xff00 } else { 0xff01 });
             self.mix_u64(raw.calc_value() as usize as u64);
         } else {
             self.mix_u64(raw.tag() as u64);
@@ -182,6 +208,7 @@ fn hash_style(style: &Style) -> u64 {
         writing_mode,
         overflow,
         scrollbar_width,
+        scrollbar_gutter,
         float,
         clear,
         position,
@@ -236,6 +263,13 @@ fn hash_style(style: &Style) -> u64 {
         *grid_auto_flow,
     ));
     h.mix_f32(*scrollbar_width);
+    h.mix_u64(u64::from(scrollbar_gutter.is_some()));
+    if let Some(gutter) = scrollbar_gutter {
+        h.mix_f32(gutter.top);
+        h.mix_f32(gutter.right);
+        h.mix_f32(gutter.bottom);
+        h.mix_f32(gutter.left);
+    }
     h.mix_opt_f32(*aspect_ratio);
     h.mix_f32(*flex_grow);
     h.mix_f32(*flex_shrink);

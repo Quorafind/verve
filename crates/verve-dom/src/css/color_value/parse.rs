@@ -4,8 +4,7 @@
 use super::resolve::SYSTEM_COLORS;
 use super::write::number_text;
 use super::{Color, HueMethod, Mix, Notation, Relative, Space, Term, Value, Weight};
-use crate::css::calc::{Metrics, math_text_with_vars};
-use crate::css::media::Environment;
+use crate::css::calc::color_math;
 use crate::css::syntax::matching_parenthesis;
 
 /// One piece of a colour function's arguments.
@@ -69,9 +68,17 @@ pub(super) fn tokens(text: &str) -> Option<Vec<Token>> {
                         && chars.get(at + 2).is_some_and(char::is_ascii_digit))));
         if starts_number {
             let start = at;
-            at += 1;
-            while at < chars.len() && (chars[at].is_ascii_digit() || chars[at] == '.') {
+            if matches!(c, '+' | '-') {
                 at += 1;
+            }
+            while chars.get(at).is_some_and(char::is_ascii_digit) {
+                at += 1;
+            }
+            if chars.get(at) == Some(&'.') && chars.get(at + 1).is_some_and(char::is_ascii_digit) {
+                at += 1;
+                while chars.get(at).is_some_and(char::is_ascii_digit) {
+                    at += 1;
+                }
             }
             if at < chars.len()
                 && (chars[at] == 'e' || chars[at] == 'E')
@@ -147,12 +154,7 @@ pub(super) fn evaluate(name: &str, inner: &str, vars: &[(&str, f32)]) -> Option<
     let text = format!("{name}({inner})");
     let lower = text.to_ascii_lowercase();
     // `infinity` and `NaN` are numbers here, as the math functions have them.
-    let out = math_text_with_vars(
-        &lower,
-        Metrics::from_fonts(16., 16.),
-        &Environment::default(),
-        vars,
-    )?;
+    let out = color_math(&lower, vars)?;
     let out = out.trim();
     if let Some(number) = out.strip_suffix('%') {
         return Some(Amount::Percent(parse_number(number)?));

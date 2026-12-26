@@ -1,7 +1,7 @@
 //! `@supports` and `CSS.supports()` condition evaluation (CSS Conditional Rules Level 3/4).
 
 use super::color;
-use super::logical::maybe_logical;
+use super::logical::{WritingMode, maybe_logical, physical};
 use super::selector::SelectorList;
 use super::shorthand::expansion;
 use super::values::{initial_value, is_inherited};
@@ -28,12 +28,9 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
     if prop.is_empty() {
         return false;
     }
-    let mut val = value.trim();
-    if let Some(at) = val.to_ascii_lowercase().rfind("!important")
-        && val[at + "!important".len()..].trim().is_empty()
-    {
-        val = val[..at].trim();
-    }
+    let Some((val, _)) = super::split_important(value) else {
+        return false;
+    };
     if !balanced_delimiters(val) {
         return false;
     }
@@ -58,6 +55,9 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
     ) || lower_val.contains("var(")
     {
         return true;
+    }
+    if canonical == "grid-template-areas" {
+        return super::serialize::grid_template_areas(val).is_some();
     }
     // The prefixed property takes the operators it always had, by their old names.
     let grammar = super::aliases::grammar_name(&lower_prop);
@@ -105,14 +105,24 @@ pub(crate) fn longhands() -> &'static [&'static str] {
                     && is_known_property(name)
                     && *name == super::aliases::unaliased(name)
                     && expansion(name).is_none()
-                    && !maybe_logical(name)
                     && !crate::cssom::shorthand::is_cssom_shorthand(name)
+                    && physical(name, "", false, WritingMode::HorizontalTb).is_none_or(|mapped| {
+                        matches!(mapped.as_slice(), [(name, _)] if expansion(name).is_none()
+                            && !crate::cssom::shorthand::is_cssom_shorthand(name))
+                    })
             })
             .collect();
         names.sort_unstable();
         names.dedup();
         names
     })
+}
+
+pub(crate) fn logical_longhands() -> impl Iterator<Item = &'static str> {
+    longhands()
+        .iter()
+        .copied()
+        .filter(|name| physical(name, "", false, WritingMode::HorizontalTb).is_some())
 }
 
 const KNOWN_PROPERTIES: &[&str] = &[
@@ -292,6 +302,10 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "border-right-color",
     "border-bottom-color",
     "border-left-color",
+    "border-block-start-color",
+    "border-block-end-color",
+    "border-inline-start-color",
+    "border-inline-end-color",
     "border-top-left-radius",
     "border-top-right-radius",
     "border-bottom-right-radius",
@@ -553,7 +567,7 @@ impl<'a> Parser<'a> {
         let inner = inner.trim();
         let word = inner.to_ascii_lowercase();
         Some(match fn_name.to_ascii_lowercase().as_str() {
-            "selector" => !inner.is_empty() && SelectorList::parse(inner).is_ok(),
+            "selector" => SelectorList::supported(inner),
             "font-format" => FONT_FORMATS.contains(&word.as_str()),
             "font-tech" => FONT_TECHS.contains(&word.as_str()),
             "at-rule" => word

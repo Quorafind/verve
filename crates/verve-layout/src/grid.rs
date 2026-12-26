@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use taffy::style_helpers::{line, span};
+use taffy::style_helpers::{fit_content, line, span};
 use taffy::{
     GridPlacement, GridTemplateComponent, GridTemplateRepetition, LengthPercentage,
     MaxTrackSizingFunction, MinMax, MinTrackSizingFunction, RepetitionCount, TrackSizingFunction,
@@ -15,11 +15,12 @@ use taffy::{
 
 use crate::calc_expr::CalcExpr;
 use crate::value::{
-    Dim, DimVal, Units, call_arguments, length_percent, length_percent_calc, number, split_outside,
-    words,
+    DimVal, Units, call_arguments, length_percent_calc, number, split_outside, words,
 };
 
 type Placement = GridPlacement<String>;
+
+const MAX_GRID_TRACKS: usize = 10_000;
 
 /// A track list as taffy takes it, with the names of the lines between the tracks.
 #[derive(Default)]
@@ -234,13 +235,18 @@ fn repeat(
         );
         return true;
     }
-    let Some(times) = trimmed_count
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| (1..=1000).contains(&n))
-    else {
+    let Some(times) = trimmed_count.parse::<usize>().ok().filter(|&n| n > 0) else {
         return false;
     };
+    let Some(repeated_track_count) = times.checked_mul(tracks.len()) else {
+        return false;
+    };
+    let Some(total_track_count) = result.tracks.len().checked_add(repeated_track_count) else {
+        return false;
+    };
+    if total_track_count > MAX_GRID_TRACKS {
+        return false;
+    }
     for _ in 0..times {
         pending.extend(line_names[0].iter().cloned());
         for (idx, tr) in tracks.iter().enumerate() {
@@ -283,12 +289,19 @@ fn track(
         ));
     }
     if let Some(argument) = call_arguments(word, "fit-content") {
-        let limit = match length_percent(argument, units)? {
-            Dim::Px(px) if px >= 0. => MaxTrackSizingFunction::fit_content_px(px),
-            Dim::Percent(f) if f >= 0. => MaxTrackSizingFunction::fit_content_percent(f),
+        let limit = match length_percent_calc(argument, units)? {
+            DimVal::Px(px) if px >= 0. => LengthPercentage::length(px),
+            DimVal::Percent(fraction) if fraction >= 0. => LengthPercentage::percent(fraction),
+            DimVal::Calc(expr) => {
+                let ptr = alloc_calc(expr.non_negative());
+                if ptr.is_null() {
+                    return None;
+                }
+                LengthPercentage::calc(ptr)
+            }
             _ => return None,
         };
-        return Some(minmax(MinTrackSizingFunction::auto(), limit));
+        return Some(fit_content(limit));
     }
     if let Some(fr) = word.strip_suffix("fr") {
         let v = number(fr)?;
@@ -701,6 +714,25 @@ mod tests {
         );
         assert!(template("none", &units()).tracks.is_empty());
         assert!(template("subgrid", &units()).tracks.is_empty());
+    }
+
+    #[test]
+    fn large_fixed_repeats_are_not_rejected_by_the_parser() {
+        assert_eq!(template("repeat(9999, 1px)", &units()).tracks.len(), 9_999);
+    }
+
+    #[test]
+    fn fixed_repeats_cannot_expand_past_the_grid_track_limit() {
+        assert!(
+            template("repeat(5001, 1px 1px)", &units())
+                .tracks
+                .is_empty()
+        );
+        assert!(
+            template("repeat(6000, 1px) repeat(6000, 1px)", &units())
+                .tracks
+                .is_empty()
+        );
     }
 
     #[test]

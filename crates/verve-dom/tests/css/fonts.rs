@@ -4,6 +4,112 @@ use crate::common::{Page, on_page};
 use verve_dom::{FontOutcome, Options, Request, Slant};
 
 #[test]
+fn font_language_tags_validate_before_trimming_padding() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let result = page.eval(
+            r#"
+            const element = document.body;
+            const key = 'font-language-override';
+            element.style.setProperty(key, '" En "');
+            const valid = element.style.getPropertyValue(key);
+            const invalid = ['""', '"ENG  "', '"é"'];
+            for (const value of invalid) element.style.setProperty(key, value);
+            [valid, getComputedStyle(element).getPropertyValue(key),
+                ...invalid.map(value => CSS.supports(key, value))].join('|')
+            "#,
+        );
+        assert_eq!(result, r#"" En"|" En"|false|false|false"#);
+    });
+}
+
+#[test]
+fn line_height_math_inherits_a_factor_or_an_absolute_length() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let result = page.eval(
+            r#"
+            const parent = document.createElement('div');
+            const child = document.createElement('span');
+            parent.append(child);
+            document.body.append(parent);
+            child.style.fontSize = '10px';
+            ['calc(1 + 0.5)', 'calc(100% + 0.5em)', 'calc(1px - 50%)'].map(height => {
+                parent.style.font = `20px/${height} serif`;
+                return [parent, child].map(node => getComputedStyle(node).lineHeight).join(',');
+            }).join('|')
+            "#,
+        );
+        assert_eq!(result, "30px,15px|30px,30px|0px,0px");
+    });
+}
+
+#[test]
+fn font_shorthand_distinguishes_numeric_weights_from_sizes() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                const element = document.createElement('div');
+                document.body.append(element);
+                const results = [];
+                for (const value of [
+                    'calc(200 + 300) oblique 45deg 24px Arial',
+                    'oblique calc(900 + 300) 24px Arial',
+                    'italic calc(900.7 - 200.1 * 2) calc(12px + 12px) Arial',
+                    'bold calc(30% - 40px) / 120% serif',
+                    '0.9 24px Arial',
+                    'oblique 100deg 24px Arial'
+                ]) {
+                    element.style.font = '';
+                    element.style.font = value;
+                    const style = getComputedStyle(element);
+                    results.push([style.fontStyle, style.fontWeight, style.fontSize].join(' '));
+                }
+                results.join('|')
+                "#
+            ),
+            "oblique 45deg 500 24px|oblique 1000 24px|italic 500.5 24px|normal 700 0px|normal 400 16px|normal 400 16px"
+        );
+    });
+}
+
+#[test]
+fn font_shorthand_keeps_typed_math_and_angle_boundaries() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                const element = document.createElement('div');
+                document.body.append(element);
+                const results = [];
+                for (const value of [
+                    'calc(400.5 - 200.1 * 2) 24px Arial',
+                    'oblique calc(900 + 300) 24px Arial',
+                    'oblique 50 24px Arial',
+                    'oblique 100deg 24px Arial',
+                    'oblique -100deg 24px Arial',
+                    'oblique 100grad 24px Arial',
+                    '700 0px Arial',
+                    '700 calc(12px + 12px) Arial'
+                ]) {
+                    element.style.font = '';
+                    element.style.font = value;
+                    const style = getComputedStyle(element);
+                    results.push([CSS.supports('font', value), style.fontWeight,
+                                  style.fontSize].join(' '));
+                }
+                results.join('|')
+                "#
+            ),
+            "true 1 24px|true 1000 24px|true 50 24px|false 400 16px|false 400 16px|true 400 24px|true 700 0px|true 700 24px"
+        );
+    });
+}
+
+#[test]
 fn faces_given_bytes_are_loaded_and_the_set_answers_for_them() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -269,6 +375,72 @@ fn ready_waits_for_the_faces_a_sheet_started_before_any_script_asked() {
             page.eval("[done, document.fonts.ready === ready, document.fonts.status].join()"),
             "true,true,loaded"
         );
+    });
+}
+
+#[test]
+fn dynamic_faces_reuse_only_successful_sources_with_their_own_descriptors() {
+    on_page(|| {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut page = Page::new(Options::default());
+        let registered = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&registered);
+        page.document.set_font_provider(Some(Box::new(move |font| {
+            if font.family == "Dynamic" {
+                sink.borrow_mut().push((font.face.weight, font.bytes[0]));
+            }
+            true
+        })));
+        page.eval(
+            r#"const base = document.createElement('base');
+               base.href = 'https://site.example/assets/';
+               document.head.append(base);
+               const sheet = document.createElement('style');
+               sheet.textContent = `
+                 @font-face {font-family:One;src:url(bad.ttf),url(one.ttf)}
+                 @font-face {font-family:Two;src:url(two.ttf)}`;
+               document.head.append(sheet);
+               document.fonts.size"#,
+        );
+        let requests = page.document.take_requests();
+        let [
+            Request::LoadFont { face: first, .. },
+            Request::LoadFont { face: second, .. },
+        ] = &requests[..]
+        else {
+            panic!("{requests:?}");
+        };
+        page.document
+            .settle_font_bytes(&mut page.runtime, *second, vec![2; 16]);
+        page.document
+            .settle_font(&mut page.runtime, *first, FontOutcome::Failed);
+        let fallback = page.document.take_requests();
+        assert!(
+            matches!(&fallback[..], [Request::LoadFont { url, .. }] if url.ends_with("/one.ttf"))
+        );
+        page.document
+            .settle_font_bytes(&mut page.runtime, *first, vec![1; 16]);
+        assert_eq!(
+            page.eval(
+                r#"const dynamic = document.createElement('style');
+                   dynamic.textContent = `
+                     @font-face {font-family:Dynamic;src:url(./one.ttf);font-weight:400}
+                     @font-face {font-family:Dynamic;src:url(two.ttf);font-weight:350 399}
+                     @font-face {font-family:Missing;src:url(bad.ttf)}
+                     @font-face {font-family:Other;src:url(/other/one.ttf)}`;
+                   document.head.append(dynamic);
+                   [...document.fonts].map(face => face.status).join()"#,
+            ),
+            "loaded,loaded,loaded,loaded,loading,loading"
+        );
+        assert_eq!(*registered.borrow(), [([400., 400.], 1), ([350., 399.], 2)]);
+        let pending = page.document.take_requests();
+        assert!(matches!(
+            &pending[..],
+            [Request::LoadFont { url: bad, .. }, Request::LoadFont { url: other, .. }]
+                if bad.ends_with("/bad.ttf") && other.ends_with("/other/one.ttf")
+        ));
     });
 }
 

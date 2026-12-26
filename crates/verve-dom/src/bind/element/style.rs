@@ -4,8 +4,11 @@
 use std::borrow::Cow;
 
 use boa_engine::string::JsStrVariant;
-use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject};
-use verve::native::{arg, arg_text, js_text, text_of, type_error};
+use boa_engine::{
+    Context, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject,
+    property::PropertyDescriptor,
+};
+use verve::native::{arg, arg_text, closure, js_text, text_of, type_error};
 
 use crate::bind::computed::{Target as ComputedTarget, computed_len, computed_value, property_at};
 use crate::bind::node::{read_dom, with_dom};
@@ -654,7 +657,9 @@ pub(super) const STYLE_METHODS: &[Method] = &[
         let value = opt_string(args, 1, cx)?.unwrap_or_default();
         let priority = opt_string(args, 2, cx)?.unwrap_or_default();
         // A priority other than `important` (or none) leaves the declaration as it is.
-        if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
+        if (!priority.is_empty() && !priority.eq_ignore_ascii_case("important"))
+            || !matches!(crate::css::split_important(&value), Some((_, false)))
+        {
             return Ok(JsValue::undefined());
         }
         // White space is a value of a custom property's; only nothing at all takes one out.
@@ -781,11 +786,51 @@ fn css_property_cow(name: &str) -> Cow<'_, str> {
     }
 }
 
-fn contains_important(value: &str) -> bool {
-    value.as_bytes().contains(&b'!') && value.to_ascii_lowercase().contains("!important")
-}
-
 struct StyleProperties;
+
+pub(super) fn install_logical_longhands(
+    context: &mut Context,
+    prototype: &JsObject,
+) -> JsResult<()> {
+    for property in crate::css::supports::logical_longhands() {
+        let key = JsString::from(property);
+        let get = closure(
+            context,
+            &format!("get {property}"),
+            0,
+            |this, _, key: &JsString, context| {
+                let object = this
+                    .as_object()
+                    .ok_or_else(|| type_error("Illegal invocation"))?;
+                Ok(StyleProperties::get_named(&object, key, context)?.unwrap_or_default())
+            },
+            key.clone(),
+        );
+        let set = closure(
+            context,
+            &format!("set {property}"),
+            1,
+            |this, args, key: &JsString, context| {
+                let object = this
+                    .as_object()
+                    .ok_or_else(|| type_error("Illegal invocation"))?;
+                StyleProperties::set_named(&object, key, arg(args, 0), context)?;
+                Ok(JsValue::undefined())
+            },
+            key.clone(),
+        );
+        prototype.define_property_or_throw(
+            key,
+            PropertyDescriptor::builder()
+                .get(get)
+                .set(set)
+                .enumerable(true)
+                .configurable(true),
+            context,
+        )?;
+    }
+    Ok(())
+}
 
 impl LegacyPlatformObject for StyleProperties {
     const UNENUMERABLE_NAMED: bool = true;
@@ -874,7 +919,7 @@ impl LegacyPlatformObject for StyleProperties {
             if value.trim().is_empty() {
                 put(context, block, &property, "", false);
             // A value with its own `!important` is not one `style.x` takes.
-            } else if !contains_important(value) {
+            } else if matches!(crate::css::split_important(value), Some((_, false))) {
                 match block {
                     Block::Inline(_) => {
                         if let Some(checked) = checked_value_str(&property, value) {

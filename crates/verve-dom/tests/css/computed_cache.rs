@@ -296,6 +296,23 @@ fn a_field_set_that_is_disabled_reaches_its_inputs() {
 }
 
 #[test]
+fn a_sibling_outside_has_can_change_a_nested_selector() {
+    for (condition, expected) in [
+        ("is", format!("{BLACK}|{RED}")),
+        ("where", format!("{BLACK}|{RED}")),
+        ("not", format!("{RED}|{BLACK}")),
+    ] {
+        let out = colours(
+            &format!(".card:has(.item:{condition}(.flag + section .item)) ~ p {{ color: red }}"),
+            "<i></i><section><div class=card><b class=item></b></div><p></p></section>",
+            "host.querySelector('i').className = 'flag';",
+            "host.querySelector('p')",
+        );
+        assert_eq!(out, expected, "{condition}");
+    }
+}
+
+#[test]
 fn an_editing_host_reaches_what_it_holds() {
     let out = colours(
         "p:read-write { color: red }",

@@ -78,7 +78,7 @@ impl TreeBuilder {
             if tag.name == "script" && !(self.streaming && in_template) {
                 dom.mark_started(id);
             }
-            if tag.name == "link" && self.streaming {
+            if self.streaming && !in_template && matches!(tag.name.as_str(), "link" | "style") {
                 dom.mark_parser_made(id);
             }
         }

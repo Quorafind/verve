@@ -110,6 +110,7 @@ pub(super) fn rule_text(store: &Cssom, id: Id) -> String {
             modifiers,
             layer,
             supports,
+            scope,
             media,
         } => {
             let mut out = format!("@import url({}", serialize_string(href));
@@ -125,6 +126,9 @@ pub(super) fn rule_text(store: &Cssom, id: Id) -> String {
             }
             if let Some(condition) = supports {
                 out.push_str(&format!(" supports({condition})"));
+            }
+            if let Some(scope) = scope {
+                out.push_str(&format!(" scope({scope})"));
             }
             if !media.is_empty() {
                 out.push(' ');

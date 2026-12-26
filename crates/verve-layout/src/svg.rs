@@ -30,7 +30,8 @@ const PROPERTIES: &[&str] = &[
     "opacity",
     "mix-blend-mode",
     "isolation",
-    "dominant-baseline",
+    "alignment-baseline",
+    "baseline-shift",
     "clip-path",
     "mask",
     "mask-type",
@@ -64,6 +65,7 @@ const INHERITED: &[&str] = &[
     "paint-order",
     "shape-rendering",
     "text-anchor",
+    "dominant-baseline",
     "marker-start",
     "marker-mid",
     "marker-end",
@@ -391,11 +393,13 @@ fn computed(snapshot: &Snapshot, id: NodeId, root: bool) -> String {
             declare(&mut style, property, value);
         }
     }
+    let node = snapshot.dom.get(id);
     for property in INHERITED {
         let value = snapshot.style(id, property);
         let before = parent.and_then(|parent| snapshot.style(parent, property));
+        let has_attribute = node.is_some_and(|node| node.attr(property).is_some());
         if let Some(value) = value
-            && (parent.is_none() || before != Some(value))
+            && (parent.is_none() || before != Some(value) || has_attribute)
         {
             declare(&mut style, property, value);
         }

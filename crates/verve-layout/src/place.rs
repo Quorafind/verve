@@ -346,11 +346,7 @@ pub(crate) fn screen_of(
                     screen[1] + origin[1] - p[1] - moved[1],
                 ]
             }
-            None if node.props.position == Position::Fixed => origin,
-            None => {
-                let page = tree.html.map_or([0.; 2], offset_of);
-                [origin[0] - page[0], origin[1] - page[1]]
-            }
+            None => viewport_origin(tree, at, origin, offset_of),
         };
         let size = laid.size[at];
         screen = match node.props.transform() {
@@ -395,6 +391,20 @@ pub(crate) fn scrolling(
         .collect()
 }
 
+fn viewport_origin(
+    tree: &BoxTree,
+    index: usize,
+    origin: [f32; 2],
+    offset_of: impl FnOnce(usize) -> [f32; 2],
+) -> [f32; 2] {
+    let page = tree
+        .html
+        .filter(|_| tree.boxes[index].props.position != Position::Fixed)
+        .map_or([0.; 2], offset_of);
+    let [top, _, _, left] = tree.viewport_gutters;
+    [origin[0] + left - page[0], origin[1] + top - page[1]]
+}
+
 fn natural_origin(
     tree: &BoxTree,
     laid: &Laid,
@@ -418,10 +428,8 @@ fn natural_origin(
             let rel = [origin[0] - p[0] - moved[0], origin[1] - p[1] - moved[1]];
             ([ps[0] + rel[0], ps[1] + rel[1]], rel)
         }
-        None if node.props.position == Position::Fixed => (origin, origin),
         None => {
-            let page = tree.html.map_or([0.; 2], |html| placed.offset_of(html));
-            let pos = [origin[0] - page[0], origin[1] - page[1]];
+            let pos = viewport_origin(tree, index, origin, |html| placed.offset_of(html));
             (pos, pos)
         }
     }
@@ -712,16 +720,10 @@ fn scroll_of(
 /// Whether a box is a frame: a container with `overflow: auto` or `scroll` that has something to
 /// scroll to (or always shows its scrollbar), or the page unless the root element clips it.
 fn is_frame(tree: &BoxTree, index: usize, most: [f32; 2]) -> bool {
-    let props = &tree.boxes[index].props;
-    let scrollable = |clip: Clip| matches!(clip, Clip::Scroll | Clip::Auto);
-    let movable = most[0] > 0. || most[1] > 0.;
-    if Some(index) == tree.html {
-        let can_scroll_any = (most[0] > 0. && props.overflow[0] != Clip::Cut)
-            || (most[1] > 0. && props.overflow[1] != Clip::Cut);
-        return can_scroll_any && !props.overflow.contains(&Clip::Hidden);
-    }
-    props.overflow.into_iter().any(scrollable)
-        && (movable || props.overflow.contains(&Clip::Scroll))
+    let overflow = tree.scroll_overflow(index);
+    (0..2).any(|axis| {
+        overflow[axis] == Clip::Scroll || (overflow[axis] == Clip::Auto && most[axis] > 0.)
+    })
 }
 
 /// How much the frames a box is inside have scrolled: what the screen position of the box has
@@ -916,17 +918,18 @@ fn scrollport(tree: &BoxTree, laid: &Laid, screen: &[[f32; 2]], from: Option<usi
     while let Some(index) = at {
         if tree.boxes[index].props.is_scroll_container() && Some(index) != tree.html {
             let [top, _, _, left] = laid.border[index];
+            let [gutter_top, _, _, gutter_left] = laid.gutters(index);
             let client = laid.client(index);
             return Rect::new(
-                screen[index][0] + left,
-                screen[index][1] + top,
+                screen[index][0] + left + gutter_left,
+                screen[index][1] + top + gutter_top,
                 client[0],
                 client[1],
             );
         }
         at = tree.boxes[index].parent();
     }
-    Rect::new(0., 0., tree.viewport.0, tree.viewport.1)
+    tree.viewport_rect()
 }
 
 /// What a box is painted inside, outermost first: the clip of each clipping container above it,
@@ -978,7 +981,8 @@ pub(crate) fn around_into(
             if placed.is_frame(ancestor) {
                 list.push(Around::Scroll(node.node));
             }
-            let (inner, radii) = padding_box(tree, laid, placed.paint_rect[ancestor], ancestor);
+            let (inner, radii) =
+                overflow_clip_box(tree, laid, placed.paint_rect[ancestor], ancestor);
             list.push(Around::Clip(inner, radii));
         }
         if let Some(clip) = node.props.paint.clip_path() {
@@ -998,6 +1002,9 @@ pub(crate) fn around_into(
         && let Some(html) = tree.html.filter(|html| placed.is_frame(*html))
     {
         list.push(Around::Scroll(tree.boxes[html].node));
+    }
+    if Some(index) != tree.html && tree.viewport_gutters != [0.; 4] {
+        list.push(Around::Clip(tree.viewport_rect(), [0.; 4]));
     }
     list.reverse();
 }
@@ -1037,4 +1044,49 @@ pub(crate) fn padding_box(
         (bl - left.max(bottom)).max(0.),
     ];
     (inner, radii)
+}
+
+pub(crate) fn scrollport_box(
+    tree: &BoxTree,
+    laid: &Laid,
+    rect: Rect,
+    index: usize,
+) -> (Rect, [f32; 4]) {
+    let (inner, radii) = padding_box(tree, laid, rect, index);
+    let [top, right, bottom, left] = laid.gutters(index);
+    (
+        Rect::new(
+            inner.x + left,
+            inner.y + top,
+            (inner.width - left - right).max(0.),
+            (inner.height - top - bottom).max(0.),
+        ),
+        radii,
+    )
+}
+
+fn overflow_clip_box(tree: &BoxTree, laid: &Laid, rect: Rect, index: usize) -> (Rect, [f32; 4]) {
+    let props = &tree.boxes[index].props;
+    let Some(edge) = props.overflow_clip_edge() else {
+        return scrollport_box(tree, laid, rect, index);
+    };
+    let (bounds, [top, right, bottom, left]) =
+        edge.bounds(rect, laid.border[index], laid.padding[index]);
+    let insets = [
+        top.max(left),
+        top.max(right),
+        bottom.max(right),
+        bottom.max(left),
+    ];
+    let radii = props.paint.radii(rect.width, rect.height);
+    let radii = std::array::from_fn(|corner| {
+        let radius = radii[corner];
+        let spread = -insets[corner];
+        if spread > radius {
+            radius + spread * (1. + (radius / spread - 1.).powi(3))
+        } else {
+            (radius + spread).max(0.)
+        }
+    });
+    (bounds, radii)
 }

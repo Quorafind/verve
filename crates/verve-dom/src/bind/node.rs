@@ -114,6 +114,12 @@ fn settle(context: &mut Context) {
         } else {
             Vec::new()
         };
+        if !state.link_sources.is_empty()
+            && moved.iter().any(|(_, joined)| !joined)
+            && state.prune_links()
+        {
+            state.sheets_changed();
+        }
         let connected_roots: Vec<NodeId> =
             moved.iter().filter(|(_, c)| *c).map(|(n, _)| *n).collect();
         let attrs = if has_attrs {

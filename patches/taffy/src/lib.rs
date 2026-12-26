@@ -114,7 +114,7 @@ pub use crate::compute::detailed_info::*;
 #[doc(inline)]
 pub use crate::compute::{
     compute_cached_layout, compute_hidden_layout, compute_leaf_layout, compute_leaf_layout_with_baselines,
-    compute_root_layout, round_layout, LeafOutput,
+    compute_leaf_layout_with_inline_basis, compute_root_layout, round_layout, LeafOutput,
 };
 #[doc(inline)]
 pub use crate::style::Style;

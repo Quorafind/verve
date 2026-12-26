@@ -21,8 +21,8 @@ use gpui::{
     FontWeight, Hsla, TextRun, TextSystem, WindowTextSystem, px,
 };
 use verve_layout::{
-    FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphHalt, PlacedGlyph, ShapedRun,
-    TextMeasurer, fonts,
+    FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphBuf, GlyphHalt, PlacedGlyph,
+    ShapedRun, TextMeasurer, fonts,
 };
 
 use crate::font_name;
@@ -245,6 +245,7 @@ impl<'a> std::borrow::Borrow<dyn ResolveKeyRef + 'a> for ResolveKey {
 struct ResolvedFont {
     primary_id: FontId,
     base: Font,
+    lang: [u8; 4],
     fallbacks: Vec<String>,
     with_fallbacks: Option<Font>,
     /// When a font of the stack draws only some characters: the whole stack, which each
@@ -414,6 +415,30 @@ impl GpuiMeasurer {
     /// sharing the same primary face).
     pub fn font_id(key: FontKey) -> FontId {
         FontId((key.0 & 0xFFFF_FFFF) as usize)
+    }
+
+    fn glyph_table<'a>(
+        &self,
+        inner: &'a mut Inner,
+        font_id: FontId,
+    ) -> Option<&'a crate::ot_halt::HaltTable> {
+        inner
+            .halt_by_id
+            .entry(font_id)
+            .or_insert_with(|| {
+                let system = &self.core.system;
+                let custom = system.get_font_for_id(font_id).and_then(|gpui_font| {
+                    inner
+                        .added
+                        .values()
+                        .find(|entry| entry.font.family.eq_ignore_ascii_case(&gpui_font.family))
+                });
+                match custom {
+                    Some(entry) => entry.halt.clone(),
+                    None => crate::glyph_raster::load_platform_halt_table(Some(system), font_id),
+                }
+            })
+            .as_deref()
     }
 
     /// The fonts GPUI should try for the families a page listed, in order: for a family the page
@@ -1010,6 +1035,7 @@ impl TextMeasurer for GpuiMeasurer {
                     ResolvedFont {
                         primary_id,
                         base,
+                        lang: request.lang,
                         fallbacks,
                         with_fallbacks: None,
                         ranged: ranged.then(|| (Arc::from(named), request)),
@@ -1088,7 +1114,7 @@ impl TextMeasurer for GpuiMeasurer {
                 )
             })
             .unwrap_or((None, None));
-        let glyphs: Vec<PlacedGlyph> = layout
+        let mut glyphs: Vec<PlacedGlyph> = layout
             .runs
             .iter()
             .flat_map(|shaped| {
@@ -1131,13 +1157,39 @@ impl TextMeasurer for GpuiMeasurer {
                 })
             })
             .collect();
+        let mut width = f32::from(layout.width);
+        let lang = inner
+            .fonts
+            .get(&font)
+            .map_or([0; 4], |resolved| resolved.lang);
+        if lang != [0; 4] {
+            let mut delta = 0.;
+            for run in glyphs.chunk_by_mut(|before, after| before.font == after.font) {
+                let table = self.glyph_table(&mut inner, Self::font_id(run[0].font));
+                let table = table.filter(|table| table.has_localization(lang));
+                if table.is_none() && delta == 0. {
+                    continue;
+                }
+                for glyph in run {
+                    glyph.x += delta;
+                    if !glyph.is_emoji
+                        && let Some((alternate, advance_delta)) =
+                            table.and_then(|table| table.localized_glyph(glyph.id, lang, size))
+                    {
+                        glyph.id = alternate;
+                        delta += advance_delta;
+                    }
+                }
+            }
+            width += delta;
+        }
         let glyphs = verve_layout::GlyphBuf::from_placed(&glyphs);
         let cost = weight_of(text, glyphs.byte_size());
         let shaped = Arc::new(ShapedRun {
             font,
             size,
             glyphs,
-            width: f32::from(layout.width),
+            width,
         });
         inner.shaped_bytes += cost;
         if inner.run_bytes + cost >= RUNS_BUDGET {
@@ -1178,6 +1230,21 @@ impl TextMeasurer for GpuiMeasurer {
         shaped
     }
 
+    fn vertical_forms(&self, glyphs: &GlyphBuf) -> Option<Arc<GlyphBuf>> {
+        let mut inner = self.lock();
+        let mut replaced = None;
+        for (index, glyph) in glyphs.iter().enumerate() {
+            if !glyph.is_emoji
+                && let Some(table) = self.glyph_table(&mut inner, Self::font_id(glyph.font))
+                && let Some(alternate) = table.vertical_glyph(glyph.id)
+            {
+                let placed = replaced.get_or_insert_with(|| glyphs.iter().collect::<Vec<_>>());
+                placed[index].id = alternate;
+            }
+        }
+        replaced.map(|placed| GlyphBuf::from_placed(&placed))
+    }
+
     fn glyph_halt(
         &self,
         _font: FontKey,
@@ -1187,28 +1254,8 @@ impl TextMeasurer for GpuiMeasurer {
         vertical: bool,
     ) -> Option<GlyphHalt> {
         let gid = u16::try_from(glyph_id).ok()?;
-        let font_id = Self::font_id(glyph_font);
-        let mut inner = self.lock();
-        if let Some(cached) = inner.halt_by_id.get(&font_id) {
-            return cached.as_ref()?.query(gid, size, vertical);
-        }
-        let custom = self
-            .core
-            .system
-            .get_font_for_id(font_id)
-            .and_then(|gpui_font| {
-                inner
-                    .added
-                    .values()
-                    .find(|entry| entry.font.family.eq_ignore_ascii_case(&gpui_font.family))
-                    .map(|entry| entry.halt.clone())
-            });
-        let table = match custom {
-            Some(found) => found,
-            None => crate::glyph_raster::load_platform_halt_table(Some(&self.core.system), font_id),
-        };
-        inner.halt_by_id.insert(font_id, table.clone());
-        table?.query(gid, size, vertical)
+        self.glyph_table(&mut self.lock(), Self::font_id(glyph_font))?
+            .query(gid, size, vertical)
     }
 
     fn finish_layout(&self) {

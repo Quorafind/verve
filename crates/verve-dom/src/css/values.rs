@@ -3,8 +3,9 @@
 use super::calc::{length, length_calc};
 use super::cascade::Style;
 use super::media::Environment;
+pub(crate) use super::shorthand::font_longhands;
 use super::shorthand::{expansion, pending};
-use super::syntax::{decimal, matching_parenthesis, split_outside};
+use super::syntax::{decimal, matching_parenthesis};
 
 /// The properties a child takes from its parent unless something says otherwise.
 #[cfg(test)]
@@ -44,6 +45,7 @@ const INHERITED: &[&str] = &[
     "text-align-last",
     "text-indent",
     "text-justify",
+    "text-orientation",
     "text-transform",
     "text-shadow",
     "text-rendering",
@@ -72,6 +74,7 @@ const INHERITED: &[&str] = &[
     "cursor",
     "caret-color",
     "accent-color",
+    "scrollbar-color",
     "list-style",
     "list-style-type",
     "list-style-position",
@@ -104,6 +107,7 @@ const INHERITED: &[&str] = &[
     "paint-order",
     "shape-rendering",
     "text-anchor",
+    "dominant-baseline",
     "marker-start",
     "marker-mid",
     "marker-end",
@@ -125,7 +129,7 @@ pub(crate) fn is_plain_inherited(property: &str) -> bool {
             property,
             "color" | "cursor" | "caret-color" | "caption-side" | "color-scheme" | "clip-rule"
         ),
-        b'd' => property == "direction",
+        b'd' => matches!(property, "direction" | "dominant-baseline"),
         b'e' => property == "empty-cells",
         b'f' => {
             if property.starts_with("font") {
@@ -200,7 +204,7 @@ pub(crate) fn is_plain_inherited(property: &str) -> bool {
                         | "stroke-dashoffset"
                 )
             } else {
-                property == "shape-rendering"
+                matches!(property, "shape-rendering" | "scrollbar-color")
             }
         }
         b't' => {
@@ -211,6 +215,7 @@ pub(crate) fn is_plain_inherited(property: &str) -> bool {
                         | "text-align-last"
                         | "text-indent"
                         | "text-justify"
+                        | "text-orientation"
                         | "text-transform"
                         | "text-shadow"
                         | "text-rendering"
@@ -249,100 +254,6 @@ pub(crate) fn is_plain_inherited(property: &str) -> bool {
 #[inline]
 pub fn is_inherited(property: &str) -> bool {
     property.starts_with("--") || is_plain_inherited(property)
-}
-
-/// What the `font` shorthand sets.
-/// The `font` shorthand opened into its longhands: `[style] [variant] [weight] [stretch]
-/// size[/line-height] family`, every longhand it leaves out reset to `normal`. A system font
-/// (`caption`, `menu`…) or a value with no size answers `None`, and the shorthand is left as
-/// written.
-pub(crate) fn font_longhands(value: &str) -> Option<Vec<(&'static str, String)>> {
-    let trimmed = value.trim();
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
-    ) {
-        return Some(vec![
-            ("font-style", "normal".to_owned()),
-            ("font-variant", "normal".to_owned()),
-            ("font-variant-caps", "normal".to_owned()),
-            ("font-weight", "400".to_owned()),
-            ("font-stretch", "100%".to_owned()),
-            ("font-size", "16px".to_owned()),
-            ("line-height", "normal".to_owned()),
-            ("font-family", "sans-serif".to_owned()),
-        ]);
-    }
-    let mut style = "normal".to_owned();
-    let mut variant = "normal".to_owned();
-    let mut weight = "normal".to_owned();
-    let mut stretch = "normal".to_owned();
-    let words = split_outside(trimmed, ' ');
-    let mut words = words
-        .iter()
-        .map(|w| w.trim())
-        .filter(|w| !w.is_empty())
-        .peekable();
-    while let Some(word) = words.next() {
-        match word {
-            "normal" => {}
-            "italic" => style = word.to_owned(),
-            "oblique" => {
-                if let Some(&next) = words.peek()
-                    && super::transform::parse_angle_rad(next).is_some()
-                {
-                    let angle = words.next().unwrap_or_default();
-                    style = format!("oblique {angle}");
-                } else {
-                    style = word.to_owned();
-                }
-            }
-            "small-caps" => variant = word.to_owned(),
-            "bold" | "bolder" | "lighter" => weight = word.to_owned(),
-            "condensed" | "expanded" | "semi-condensed" | "semi-expanded" | "extra-condensed"
-            | "extra-expanded" | "ultra-condensed" | "ultra-expanded" => stretch = word.to_owned(),
-            w if w.parse::<f32>().is_ok_and(|n| (1. ..=1000.).contains(&n)) => {
-                weight = w.to_owned()
-            }
-            size => {
-                let (size, line_height) = match size.split_once('/') {
-                    Some((size, line)) if !line.is_empty() => (size.to_owned(), line.to_owned()),
-                    Some((size, _)) => {
-                        let line = words.next()?.to_owned();
-                        (size.to_owned(), line)
-                    }
-                    None if words.peek() == Some(&"/") => {
-                        words.next();
-                        let line = words.next()?.to_owned();
-                        (size.to_owned(), line)
-                    }
-                    None if words.peek().is_some_and(|w| w.starts_with('/')) => {
-                        let rest = words.next()?.trim_start_matches('/').to_owned();
-                        (size.to_owned(), rest)
-                    }
-                    None => (size.to_owned(), "normal".to_owned()),
-                };
-                if size.is_empty() {
-                    return None;
-                }
-                let family: Vec<&str> = words.collect();
-                if family.is_empty() {
-                    return None;
-                }
-                return Some(vec![
-                    ("font-style", style),
-                    ("font-variant", variant.clone()),
-                    ("font-variant-caps", variant),
-                    ("font-weight", weight),
-                    ("font-stretch", stretch),
-                    ("font-size", size),
-                    ("line-height", line_height),
-                    ("font-family", family.join(" ")),
-                ]);
-            }
-        }
-    }
-    None
 }
 
 /// What `1rem` is on a page that does not say otherwise: the initial `font-size`.
@@ -931,8 +842,20 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "auto",
         "background-position-x" | "background-position-y" => "0%",
         "object-position" | "transform-origin" => "50% 50%",
-        "fill" => "rgb(0, 0, 0)",
+        "fill" | "flood-color" | "stop-color" => "rgb(0, 0, 0)",
+        "lighting-color" => "rgb(255, 255, 255)",
         "stroke-width" => "1px",
+        "stroke-linecap" => "butt",
+        "stroke-linejoin" => "miter",
+        "stroke-miterlimit" => "4",
+        "marker-start" | "marker-mid" | "marker-end" | "stroke-dasharray" | "vector-effect" => {
+            "none"
+        }
+        "text-anchor" => "start",
+        "alignment-baseline" => "baseline",
+        "baseline-shift" => "0px",
+        "dominant-baseline" | "shape-rendering" | "text-rendering" => "auto",
+        "paint-order" => "normal",
         "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => "1",
         "outline-offset" | "stroke-dashoffset" => "0px",
         _ if property.starts_with("border-") && property.ends_with("-style") => "none",
@@ -1302,22 +1225,22 @@ center { text-align: -webkit-center }
 input, button, select, textarea, meter, progress { appearance: auto }
 input[type=image i], input[type=file i] { appearance: none }
 input[type=hidden i] { appearance: none; display: none }
-input, select, textarea, button { font-size: 13.3333px; font-family: Arial; font-weight: 400; font-style: normal; line-height: normal; color: #000; letter-spacing: normal; word-spacing: normal; text-align: start; text-indent: 0; text-transform: none; margin: 0 }
-input { padding-block: 1px; padding-inline: 2px; border: 2px inset #767676; background-color: #fff; white-space: pre }
+input, select, textarea, button { font-size: 13.3333px; font-family: Arial; font-weight: 400; font-style: normal; line-height: normal; color: FieldText; letter-spacing: normal; word-spacing: normal; text-align: start; text-indent: 0; text-transform: none; margin: 0 }
+input { padding-block: 1px; padding-inline: 2px; border: 2px inset ButtonBorder; background-color: Field; white-space: pre }
 input:not([type=image]):not([type=range]):not([type=checkbox]):not([type=radio]) { overflow: clip !important }
 input[type=search] { box-sizing: border-box }
 input[type=image] { padding: 0; border: 0 none }
 input[type=checkbox], input[type=radio] { box-sizing: border-box; margin: 3px 3px 3px 4px; padding: 0; border: 0 none; background-color: transparent }
 input[type=radio] { margin: 3px 3px 0 5px }
 input[type=range] { margin: 2px; padding: 0; border: 0 none; background-color: transparent }
-input[type=color] { box-sizing: border-box; padding: 1px 2px; border: 1px solid #767676; background-color: #f0f0f0 }
+input[type=color] { box-sizing: border-box; padding: 1px 2px; border: 1px solid ButtonBorder; background-color: ButtonFace; color: ButtonText }
 input[type=date], input[type=time], input[type=datetime-local] { font-family: monospace; padding: 0 0 0 1px }
 input[type=file] { padding: 0; border: 0 none; background-color: transparent }
 input[type=button], input[type=submit], input[type=reset] { white-space: pre }
-input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding-block: 1px; padding-inline: 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center }
-textarea { padding: 2px; border: 1px solid #767676; background-color: #fff; font-family: monospace; overflow: auto }
+input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding-block: 1px; padding-inline: 6px; border: 2px outset ButtonBorder; background-color: ButtonFace; color: ButtonText; text-align: center }
+textarea { padding: 2px; border: 1px solid ButtonBorder; background-color: Field; font-family: monospace; overflow: auto }
 textarea[wrap=off i] { white-space: pre }
-select { box-sizing: border-box; padding: 0; border: 1px solid #767676; background-color: #fff; white-space: pre }
+select { box-sizing: border-box; padding: 0; border: 1px solid ButtonBorder; background-color: Field; white-space: pre }
 select[multiple], select[size] { overflow-x: hidden; overflow-y: auto }
 progress { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -0.2em }
 meter { box-sizing: border-box; width: 5em; height: 1em; vertical-align: -0.2em }

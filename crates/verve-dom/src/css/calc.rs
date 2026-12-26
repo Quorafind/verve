@@ -265,7 +265,22 @@ pub(super) fn math_text_with_vars(
     if !is_function(text.trim()) {
         return None;
     }
-    Some(match value(text, metrics, env, vars)? {
+    math_result(value(text, metrics, env, vars)?)
+}
+
+pub(super) fn color_math(text: &str, vars: &[(&str, f32)]) -> Option<String> {
+    let amount = read_value(
+        text,
+        Metrics::from_fonts(16., 16.),
+        &Environment::default(),
+        vars,
+        true,
+    )?;
+    math_result(amount)
+}
+
+fn math_result(amount: Amount) -> Option<String> {
+    Some(match amount {
         Amount::Length(LengthCalc {
             px,
             percent,
@@ -674,12 +689,23 @@ fn unit(name: &str) -> Option<Unit> {
 /// A value of one dimension or one function, which is what a length or a mathematical value
 /// is, never bare arithmetic.
 fn value(text: &str, metrics: Metrics, env: &Environment, vars: &[(&str, f32)]) -> Option<Amount> {
+    read_value(text, metrics, env, vars, false)
+}
+
+fn read_value(
+    text: &str,
+    metrics: Metrics,
+    env: &Environment,
+    vars: &[(&str, f32)],
+    positive_percent_basis: bool,
+) -> Option<Amount> {
     let mut reader = Reader {
         text: text.trim(),
         at: 0,
         metrics,
         env,
         vars,
+        positive_percent_basis,
     };
     let amount = reader.unary()?;
     reader.skip_space();
@@ -692,6 +718,7 @@ struct Reader<'a> {
     metrics: Metrics,
     env: &'a Environment,
     vars: &'a [(&'a str, f32)],
+    positive_percent_basis: bool,
 }
 
 impl Reader<'_> {
@@ -974,7 +1001,7 @@ impl Reader<'_> {
         if name == "progress" {
             return progress(&args, clamped);
         }
-        apply(&name, &args)
+        apply(&name, &args, self.positive_percent_basis)
     }
 
     /// Reads `calc-mix([<value> <percentage>?]#)`: the sum of each value's share.
@@ -1214,7 +1241,7 @@ fn apply_exponential(name: &str, args: &[Amount]) -> Option<Amount> {
 
 /// The function `name` of `args`. Most compare numbers, which a percentage is not until a
 /// layout says what it is a percentage of: `min(50%, 10px)` keeps its text.
-fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
+fn apply(name: &str, args: &[Amount], positive_percent_basis: bool) -> Option<Amount> {
     if name == "calc" {
         return match args {
             [one] => Some(*one),
@@ -1244,9 +1271,10 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
         if args
             .iter()
             .all(|a| matches!(a, Amount::Length(l) if l.has_percent && l.px == 0.))
-            && args
+            // 颜色通道的百分比基准为正；布局中的百分比需等待实际参考长度。
+            && (positive_percent_basis || args
                 .iter()
-                .any(|a| matches!(a, Amount::Length(l) if l.percent.is_infinite()))
+                .any(|a| matches!(a, Amount::Length(l) if l.percent.is_infinite())))
         {
             let pcts: Vec<f32> = args
                 .iter()

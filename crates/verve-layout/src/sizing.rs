@@ -878,8 +878,22 @@ fn measure_intrinsic_kind(
     let [_, br, _, bl] = laid.border[index];
     let [_, pr, _, pl] = laid.padding[index];
     let around_h = bl + br + pl + pr;
+    // 独立测量没有父盒；自动重复仍需用包含块的确定尺寸解析百分比上下限。
+    let room = taffy::Size {
+        width: Some(cb_w),
+        height: tree.boxes[index]
+            .parent()
+            .and_then(|parent| definite_content_height(tree, laid, parent)),
+    };
+    let resolved = tree.intrinsic_grid_style(index, room, cb_w);
     let measure_at = |tree: &mut BoxTree, space: taffy::AvailableSpace| -> f32 {
-        tree.layout_alone(index, space, measurer);
+        if let Some(style) = &resolved {
+            with_styles(tree, vec![(taffy_node, style.clone())], |tree| {
+                tree.layout_alone(index, space, measurer);
+            });
+        } else {
+            tree.layout_alone(index, space, measurer);
+        }
         tree.taffy.layout(taffy_node).map_or(around_h, |l| {
             let measured_around = l.border.left + l.border.right + l.padding.left + l.padding.right;
             (l.size.width - measured_around).max(0.) + around_h

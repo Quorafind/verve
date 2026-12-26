@@ -393,7 +393,13 @@ fn basic(name: &str, token: &Token, range: Option<(f64, f64)>) -> Option<bool> {
         },
         "zero" => matches!(token, Token::Number(v, _) if *v == 0.),
         "angle" => match token {
-            Token::Dimension(v, unit) => ANGLE_UNITS.contains(&unit.as_str()) && within(*v),
+            Token::Dimension(v, unit) => match unit.as_str() {
+                "deg" => within(*v),
+                "grad" => within(*v * 0.9),
+                "turn" => within(*v * 360.),
+                "rad" => within(v.to_degrees()),
+                _ => false,
+            },
             _ => math_is(&[MathType::Angle]),
         },
         "angle-percentage" => match token {
@@ -774,10 +780,39 @@ pub(crate) fn checked(property: &str, value: &str) -> Option<bool> {
     if property == "font-palette" {
         return Some(super::palette::is_valid_font_palette(value));
     }
+    if property == "grid-template-areas" {
+        return Some(super::serialize::grid_template_areas(value).is_some());
+    }
     let Some(tokens) = tokens(value.trim()) else {
         return Some(false);
     };
+    if matches!(
+        property,
+        "grid-row-start"
+            | "grid-row-end"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row"
+            | "grid-column"
+            | "grid-area"
+    ) && contains_zero_grid_line(&tokens)
+    {
+        return Some(false);
+    }
+    if property == "font-language-override" && matches!(&tokens[..], [Token::String(_)]) {
+        return Some(super::serialize::language_tag(value.trim()).is_some());
+    }
     Some(ends(grammar, &tokens, 0).contains(&tokens.len()))
+}
+
+fn contains_zero_grid_line(tokens: &[Token]) -> bool {
+    tokens.iter().any(|token| match token {
+        Token::Number(value, true) => *value == 0.,
+        Token::Function(_, arguments, _) | Token::Block(_, arguments) => {
+            contains_zero_grid_line(arguments)
+        }
+        _ => false,
+    })
 }
 
 /// The identifiers a grid line may be named: not `span` nor `auto`.

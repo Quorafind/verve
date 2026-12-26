@@ -189,6 +189,10 @@ impl TextMeasurer for CachedMeasurer {
         run
     }
 
+    fn vertical_forms(&self, glyphs: &crate::GlyphBuf) -> Option<Arc<crate::GlyphBuf>> {
+        self.inner.vertical_forms(glyphs)
+    }
+
     fn glyph_halt(
         &self,
         font: FontKey,

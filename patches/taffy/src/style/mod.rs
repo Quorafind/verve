@@ -134,6 +134,11 @@ pub trait CoreStyle {
     fn scrollbar_width(&self) -> f32 {
         0.0
     }
+    /// Explicit physical scrollbar gutters, or `None` for the legacy scrollbar width.
+    #[inline(always)]
+    fn scrollbar_gutter(&self) -> Option<Rect<f32>> {
+        None
+    }
 
     // Position properties
     /// What should the `position` value of this struct use as a base offset?
@@ -573,6 +578,8 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     pub overflow: Point<Overflow>,
     /// How much space (in points) should be reserved for the scrollbars of `Overflow::Scroll` and `Overflow::Auto` nodes.
     pub scrollbar_width: f32,
+    /// Explicit physical space reserved on each side of the box.
+    pub scrollbar_gutter: Option<Rect<f32>>,
 
     #[cfg(feature = "float_layout")]
     /// Should the box be floated
@@ -717,6 +724,7 @@ impl<S: CheapCloneStr> Style<S> {
         writing_mode: WritingMode::HorizontalTb,
         overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
         scrollbar_width: 0.0,
+        scrollbar_gutter: None,
         #[cfg(feature = "float_layout")]
         float: Float::None,
         #[cfg(feature = "float_layout")]
@@ -829,6 +837,10 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
         self.scrollbar_width
     }
     #[inline(always)]
+    fn scrollbar_gutter(&self) -> Option<Rect<f32>> {
+        self.scrollbar_gutter
+    }
+    #[inline(always)]
     fn position(&self) -> Position {
         self.position
     }
@@ -900,6 +912,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn scrollbar_width(&self) -> f32 {
         (*self).scrollbar_width()
+    }
+    #[inline(always)]
+    fn scrollbar_gutter(&self) -> Option<Rect<f32>> {
+        (*self).scrollbar_gutter()
     }
     #[inline(always)]
     fn position(&self) -> Position {
@@ -1415,6 +1431,7 @@ mod tests {
             writing_mode: Default::default(),
             overflow: Default::default(),
             scrollbar_width: 0.0,
+            scrollbar_gutter: None,
             position: Default::default(),
             #[cfg(feature = "flexbox")]
             flex_direction: Default::default(),

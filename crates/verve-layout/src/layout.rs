@@ -24,7 +24,7 @@ use crate::measure::TextMeasurer;
 use crate::props::{Display, Follow, Position, VerticalPadding, default_svg_box};
 use crate::tree::{BoxTree, TreeFeatures};
 
-pub(crate) use scroll::scrolls_back;
+pub(crate) use scroll::{scrollbar_tracks_on_start, scrolls_back};
 
 /// Where taffy put each box, by box index.
 pub(crate) struct Laid {
@@ -35,6 +35,8 @@ pub(crate) struct Laid {
     pub padding: Vec<[f32; 4]>,
     /// The size of what a box holds, scrolled to the end: taffy's content size.
     pub extent: Vec<[f32; 2]>,
+    gutters: FxHashMap<u32, [f32; 4]>,
+    clip_overflow: FxHashMap<u32, Rect>,
     /// How far from the sides of its content box a box starts its lines, for those that do not
     /// start them at the first (see [`room_before_lines`]).
     lowered: FxHashMap<u32, [f32; 4]>,
@@ -45,7 +47,8 @@ impl Laid {
     pub(crate) fn around_lines(&self, index: usize) -> [f32; 4] {
         let (border, padding) = (self.border[index], self.padding[index]);
         let lowered = self.lowered_lines(index);
-        std::array::from_fn(|side| border[side] + padding[side] + lowered[side])
+        let gutters = self.gutters(index);
+        std::array::from_fn(|side| border[side] + padding[side] + gutters[side] + lowered[side])
     }
 
     /// How far inside its content box a box has its lines.
@@ -57,11 +60,19 @@ impl Laid {
     /// The padding box's size: what a scroll container shows of its content.
     pub(crate) fn client(&self, index: usize) -> [f32; 2] {
         let [top, right, bottom, left] = self.border[index];
+        let [gutter_top, gutter_right, gutter_bottom, gutter_left] = self.gutters(index);
         let [width, height] = self.size[index];
         [
-            (width - left - right).max(0.),
-            (height - top - bottom).max(0.),
+            (width - left - right - gutter_left - gutter_right).max(0.),
+            (height - top - bottom - gutter_top - gutter_bottom).max(0.),
         ]
+    }
+
+    pub(crate) fn gutters(&self, index: usize) -> [f32; 4] {
+        self.gutters
+            .get(&(index as u32))
+            .copied()
+            .unwrap_or([0.; 4])
     }
 
     /// `scrollWidth` and `scrollHeight` of a box: its content, and never less than what it shows.
@@ -82,6 +93,8 @@ pub(crate) fn settle(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
         border: Vec::with_capacity(count),
         padding: Vec::with_capacity(count),
         extent: Vec::with_capacity(count),
+        gutters: FxHashMap::default(),
+        clip_overflow: FxHashMap::default(),
         lowered: FxHashMap::default(),
     };
     settle_into(tree, measurer, &mut laid);
@@ -102,8 +115,15 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
     if features.has(TreeFeatures::INTRINSIC_WIDTH) && crate::sizing::apply_margin_trim(tree) {
         tree.invalidate_room_fits();
     }
-    tree.compute(measurer);
-    read_into(tree, laid);
+    if features.has(TreeFeatures::CLASSIC_SCROLLBAR) {
+        scroll::settle_scrollbars(tree, measurer, laid);
+    } else {
+        if tree.viewport_gutters != [0.; 4] {
+            scroll::resize_viewport(tree, taffy::Rect::ZERO);
+        }
+        tree.compute(measurer);
+        read_into(tree, laid);
+    }
     if features.has(TreeFeatures::SUBGRID) && crate::subgrid::refine_subgrids(tree, laid) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
@@ -195,7 +215,9 @@ pub(crate) fn try_settle_subtree(
         | TreeFeatures::FOLLOW
         | TreeFeatures::GHOSTS
         | TreeFeatures::INTRINSIC_HEIGHT
-        | TreeFeatures::CIS_AUTO;
+        | TreeFeatures::CIS_AUTO
+        | TreeFeatures::CLASSIC_SCROLLBAR
+        | TreeFeatures::OVERFLOW_CLIP_EDGE;
     if tree.features.has(GLOBAL_PASSES) || tree.floats {
         return false;
     }
@@ -427,8 +449,18 @@ fn read_into(tree: &BoxTree, laid: &mut Laid) {
     laid.border.clear();
     laid.padding.clear();
     laid.extent.clear();
+    laid.gutters.clear();
+    laid.clip_overflow.clear();
     laid.lowered.clear();
     for index in 0..tree.boxes.len() {
+        if tree.features.has(TreeFeatures::CLASSIC_SCROLLBAR)
+            && let Ok(layout) = tree.taffy.layout(tree.boxes[index].taffy)
+        {
+            let sides = scroll::gutter_sides(tree, index, layout);
+            if sides != [0.; 4] {
+                laid.gutters.insert(index as u32, sides);
+            }
+        }
         set_lowered(tree, laid, index);
         let (origin, size, border, padding, extent) = read_box_parts(tree, laid, index);
         laid.origin.push(origin);
@@ -436,6 +468,9 @@ fn read_into(tree: &BoxTree, laid: &mut Laid) {
         laid.border.push(border);
         laid.padding.push(padding);
         laid.extent.push(extent);
+    }
+    if tree.features.has(TreeFeatures::OVERFLOW_CLIP_EDGE) {
+        scroll::count_clip_overflow(tree, laid);
     }
 }
 
@@ -1117,15 +1152,22 @@ pub(crate) fn extent_of(tree: &BoxTree, laid: &Laid, counted: &[usize]) -> [f32;
         .map_or([false; 2], |html| crate::layout::scrolls_back(tree, html));
     let mut extent = [tree.viewport.0, tree.viewport.1];
     for &index in counted {
+        let [x, y] = laid.origin[index];
+        let [width, height] = laid.size[index];
+        let bounds = laid
+            .clip_overflow
+            .get(&(index as u32))
+            .copied()
+            .unwrap_or_else(|| Rect::new(x, y, width, height));
         let reach_x = if back[0] {
-            tree.viewport.0 - laid.origin[index][0]
+            tree.viewport.0 - bounds.x
         } else {
-            laid.origin[index][0] + laid.size[index][0]
+            bounds.x + bounds.width
         };
         let reach_y = if back[1] {
-            tree.viewport.1 - laid.origin[index][1]
+            tree.viewport.1 - bounds.y
         } else {
-            laid.origin[index][1] + laid.size[index][1]
+            bounds.y + bounds.height
         };
         extent[0] = extent[0].max(reach_x);
         extent[1] = extent[1].max(reach_y);
