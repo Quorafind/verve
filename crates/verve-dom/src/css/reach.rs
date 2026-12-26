@@ -205,11 +205,14 @@ impl Reached {
         if self.seen_own.contains(&id) || self.seen_whole.contains(&id) {
             return;
         }
-        if features.is_anchor(dom, id) {
+        let anchor = features.is_anchor(dom, id);
+        if anchor {
             self.whole(id);
-            self.note_attr_sibling(dom, features, id);
         } else {
             self.own(id);
+        }
+        if anchor || features.sibling_nth_of {
+            self.note_attr_sibling(dom, features, id);
         }
     }
 

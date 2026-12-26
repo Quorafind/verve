@@ -9,6 +9,8 @@ use roxmltree::NodeType;
 
 use crate::dom::{Dom, Namespace, NodeId};
 
+mod xml_entities;
+
 /// Where the parser of a browser that has no other puts its complaint.
 const PARSER_ERROR: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
 
@@ -41,15 +43,16 @@ pub(crate) fn read_into(
         allow_dtd: true,
         ..roxmltree::ParsingOptions::default()
     };
+    let expanded = xml_entities::with_local_subset(text);
     let parsed =
-        roxmltree::Document::parse_with_options(text, options).map_err(|e| e.to_string())?;
+        roxmltree::Document::parse_with_options(&expanded, options).map_err(|e| e.to_string())?;
     let mut templates = Vec::new();
     // Each element with the node it is: a loop, so a tree of any depth is read.
     let mut stack = vec![(parsed.root(), doc)];
     while let Some((from, into)) = stack.pop() {
         for child in from.children() {
             let made = match child.node_type() {
-                NodeType::Element => element(dom, child),
+                NodeType::Element => element(dom, doc, child),
                 NodeType::Text => dom.create_text(child.text().unwrap_or_default()),
                 NodeType::Comment => dom.create_comment(child.text().unwrap_or_default()),
                 NodeType::PI => {
@@ -101,11 +104,12 @@ fn collect_scripts(dom: &mut Dom, doc: NodeId, scripting: bool) -> Vec<NodeId> {
 }
 
 /// The element `node` is, with its namespace declarations among its attributes.
-fn element(dom: &mut Dom, node: roxmltree::Node) -> NodeId {
+fn element(dom: &mut Dom, doc: NodeId, node: roxmltree::Node) -> NodeId {
     let name = node.tag_name();
     let uri = name.namespace();
     let prefix = uri.and_then(|uri| node.lookup_prefix(uri));
     let id = dom.create_element_named(name.name(), uri, prefix);
+    dom.set_owner(id, doc);
     let inherited: Vec<(Option<&str>, &str)> = node
         .parent_element()
         .map(|p| p.namespaces().map(|ns| (ns.name(), ns.uri())).collect())

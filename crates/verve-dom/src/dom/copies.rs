@@ -67,6 +67,8 @@ impl Dom {
     /// A copy of the node alone, in no tree.
     fn clone_one(&mut self, id: NodeId) -> Option<NodeId> {
         let mut node = self.get(id)?.clone();
+        node.set_custom_defined(false);
+        node.set_custom_failed(false);
         *node.children_mut() = node::Children::Empty;
         node.set_parent(None);
         // A field's copy has its value, and the caret a new field has: at the start.

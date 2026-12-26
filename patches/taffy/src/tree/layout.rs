@@ -23,6 +23,8 @@ pub enum RunMode {
 pub enum SizingMode {
     /// Only content contributions should be taken into account
     ContentSize,
+    /// Content sizing whose resulting height is indefinite for child percentages.
+    ContentSizeIndefiniteHeight,
     /// Inherent size styles should be taken into account in addition to content contributions
     InherentSize,
 }

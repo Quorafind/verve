@@ -329,6 +329,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // Define some general constants we will need for the remainder of the algorithm.
     let mut constants = compute_constants(tree, tree.get_flexbox_container_style(node), known_dimensions, parent_size);
+    let initial_main_size = constants.node_inner_size.main(constants.dir);
 
     // 9. Flex Layout Algorithm
 
@@ -467,7 +468,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // Do a final layout pass and gather the resulting layouts
     debug_log!("final_layout_pass");
-    let inflow_content_size = final_layout_pass(tree, &mut flex_lines, &constants);
+    let inflow_content_size = final_layout_pass(tree, &mut flex_lines, &constants, initial_main_size);
 
     // Before returning we perform absolute layout on all absolutely positioned children
     debug_log!("perform_absolute_layout_on_absolute_children");
@@ -808,7 +809,11 @@ fn determine_flex_base_size(
         // https://github.com/w3c/csswg-drafts/issues/10997
         let cross_axis_margin_sum = child.margin.cross_axis_sum(dir);
         let transferred_min_size = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio);
-        let transferred_max_size = child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio);
+        let max_size = child.max_size.with_cross(
+            dir,
+            child.max_size.cross(dir).maybe_max(child.min_size.cross(dir)),
+        );
+        let transferred_max_size = max_size.maybe_apply_aspect_ratio(child.aspect_ratio);
         let child_min_cross = transferred_min_size.cross(dir).maybe_add(cross_axis_margin_sum);
         let child_max_cross = transferred_max_size.cross(dir).maybe_add(cross_axis_margin_sum);
 
@@ -859,10 +864,17 @@ fn determine_flex_base_size(
             Size::ZERO
         }
         .main(dir);
-        let flex_basis = child_style
-            .flex_basis()
-            .maybe_resolve(container_width, |val, basis| tree.calc(val, basis))
-            .maybe_add(box_sizing_adjustment);
+        let basis = child_style.flex_basis();
+        let resolved_basis = if basis.is_content() {
+            None
+        } else {
+            basis.maybe_resolve(container_width, |val, basis| tree.calc(val, basis))
+        };
+        let content_basis = basis.is_content() || (!basis.is_auto() && resolved_basis.is_none());
+        let content_height = content_basis && constants.is_column && child_style.is_block()
+            && !child_style.is_compressible_replaced()
+            && !child_style.writing_mode().is_vertical();
+        let flex_basis = resolved_basis.maybe_add(box_sizing_adjustment);
 
         drop(child_style);
 
@@ -876,7 +888,13 @@ fn determine_flex_base_size(
 
             // Note: `child.size` has already been resolved against aspect_ratio in generate_anonymous_flex_items
             // So B will just work here by using main_size without special handling for aspect_ratio
-            let main_size = child.size.main(dir);
+            let main_size = if content_basis {
+                Size::from_cross(dir, child_known_dimensions.cross(dir))
+                    .maybe_apply_aspect_ratio(child.aspect_ratio)
+                    .main(dir)
+            } else {
+                child.size.main(dir)
+            };
             if let Some(flex_basis) = flex_basis.or(main_size) {
                 break 'flex_basis flex_basis;
             };
@@ -923,7 +941,11 @@ fn determine_flex_base_size(
                 child_known_dimensions,
                 child_parent_size,
                 child_available_space,
-                SizingMode::ContentSize,
+                if content_height {
+                    SizingMode::ContentSizeIndefiniteHeight
+                } else {
+                    SizingMode::ContentSize
+                },
                 dir.main_axis(),
                 Line::FALSE,
             );
@@ -966,7 +988,11 @@ fn determine_flex_base_size(
                     child_known_dimensions,
                     child_parent_size,
                     child_available_space,
-                    SizingMode::ContentSize,
+                    if content_height {
+                        SizingMode::ContentSizeIndefiniteHeight
+                    } else {
+                        SizingMode::ContentSize
+                    },
                     dir.main_axis(),
                     Line::FALSE,
                 )
@@ -2113,15 +2139,28 @@ fn calculate_flex_item(
     edges: &ContentEdges,
     container_size: Size<f32>,
     node_inner_size: Size<Option<f32>>,
+    initial_main_size: Option<f32>,
     constants: &AlgoConstants,
 ) {
     let (direction, layout_direction) = (constants.dir, constants.layout_direction);
+    let child_style = tree.get_flexbox_child_style(item.node);
+    let basis = child_style.flex_basis();
+    let content_basis = basis.is_content()
+        || (!basis.is_auto()
+            && basis.maybe_resolve(initial_main_size, |val, basis| tree.calc(val, basis)).is_none());
+    let indefinite_height = constants.is_column
+        && initial_main_size.is_none()
+        && content_basis
+        && child_style.is_block()
+        && !child_style.is_compressible_replaced()
+        && !child_style.writing_mode().is_vertical();
+    drop(child_style);
     let layout_output = tree.perform_child_layout(
         item.node,
         item.target_size.map(|s| s.into()),
         node_inner_size,
         container_size.map(|s| s.into()),
-        SizingMode::ContentSize,
+        if indefinite_height { SizingMode::ContentSizeIndefiniteHeight } else { SizingMode::ContentSize },
         Line::FALSE,
     );
     let LayoutOutput {
@@ -2224,6 +2263,7 @@ fn calculate_layout_line(
     edges: &ContentEdges,
     container_size: Size<f32>,
     node_inner_size: Size<Option<f32>>,
+    initial_main_size: Option<f32>,
     padding_border: Rect<f32>,
     constants: &AlgoConstants,
 ) {
@@ -2252,6 +2292,7 @@ fn calculate_layout_line(
                 edges,
                 container_size,
                 node_inner_size,
+                initial_main_size,
                 constants,
             );
         }
@@ -2267,6 +2308,7 @@ fn calculate_layout_line(
                 edges,
                 container_size,
                 node_inner_size,
+                initial_main_size,
                 constants,
             );
         }
@@ -2283,6 +2325,7 @@ fn final_layout_pass(
     tree: &mut impl LayoutFlexboxContainer,
     flex_lines: &mut [FlexLine],
     constants: &AlgoConstants,
+    initial_main_size: Option<f32>,
 ) -> Size<f32> {
     let mut total_offset_cross = if constants.is_rtl_cross() {
         constants.container_size.cross(constants.dir) - constants.content_box_inset.cross_end(constants.dir)
@@ -2303,6 +2346,7 @@ fn final_layout_pass(
                 &edges,
                 constants.container_size,
                 constants.node_inner_size,
+                initial_main_size,
                 constants.content_box_inset,
                 constants,
             );
@@ -2317,6 +2361,7 @@ fn final_layout_pass(
                 &edges,
                 constants.container_size,
                 constants.node_inner_size,
+                initial_main_size,
                 constants.content_box_inset,
                 constants,
             );

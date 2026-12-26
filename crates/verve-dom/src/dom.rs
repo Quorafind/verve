@@ -129,6 +129,8 @@ pub struct Dom {
     moved: Vec<(NodeId, bool)>,
     /// Nodes whose parent changed since the bindings last looked: their objects' links follow.
     relinked: Vec<NodeId>,
+    /// 仅在有模板内容或收养样式表时记录跨文档迁移，供绑定层执行收养步骤。
+    pub(crate) adoptions: Option<Vec<(NodeId, NodeId)>>,
     /// What changed, as observers hear it — kept only while [`Dom::record_mutations`] says.
     mutations: Vec<(Mutation, Vec<NodeId>)>,
     /// Whether to keep [`Mutation`]s: while a `MutationObserver` watches.
@@ -252,6 +254,7 @@ impl Dom {
             named_values: named_values::NamedValues::default(),
             id_index: id_index::IdIndex::default(),
             relinked: Vec::new(),
+            adoptions: None,
             mutations: Vec::new(),
             record_mutations: false,
             roots: HashSet::new(),
@@ -945,7 +948,43 @@ impl Dom {
     /// Whether the element with the keyboard is `id` or inside it: `:focus-within`.
     pub fn focus_within(&self, id: NodeId) -> bool {
         self.focused
-            .is_some_and(|f| self.shadow_including_contains(id, f))
+            .is_some_and(|focused| self.focus_within_chain(focused).any(|node| node == id))
+    }
+
+    /// `:focus-within` 沿扁平树传播，到最内层顶层元素或文档根为止。
+    pub(crate) fn focus_within_chain(&self, focused: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(Some(focused), |node| {
+            let document_root = self
+                .parent(*node)
+                .and_then(|parent| self.get(parent))
+                .is_some_and(|parent| matches!(parent.kind, NodeKind::Document));
+            if document_root || self.is_in_top_layer(*node) {
+                return None;
+            }
+            self.focus_flat_parent(*node)
+        })
+    }
+
+    pub(crate) fn mark_focus_subjects(&mut self, focused: NodeId) {
+        if self.exists(focused) {
+            let hosts: Vec<_> = self.host_chain(focused).collect();
+            self.mark(focused);
+            for host in hosts {
+                self.mark(host);
+            }
+        }
+    }
+
+    fn clear_focus_for_removal(&mut self, subtree: NodeId) {
+        let Some(focused) = self.focused else {
+            return;
+        };
+        if !self.shadow_including_contains(subtree, focused) {
+            return;
+        }
+        self.mark_focus_subjects(focused);
+        self.focused = None;
+        self.focus_visible = false;
     }
 
     /// The root of the tree `id` is in.
@@ -1121,6 +1160,7 @@ impl Dom {
     /// What taking `id` out of its parent does to `id`, once its parent no longer lists it.
     fn unlink(&mut self, id: NodeId) {
         let was_connected = self.is_connected(id);
+        self.clear_focus_for_removal(id);
         // Taken out, it keeps the document it was in.
         let owner = self.node_document(id);
         if let Some(node) = self.node_mut(id) {
@@ -1138,12 +1178,6 @@ impl Dom {
             for control in apart {
                 self.form_links.remove(&control);
             }
-        }
-        if self
-            .focused
-            .is_some_and(|focused| self.contains(id, focused))
-        {
-            self.focused = None;
         }
         if self.active.is_some_and(|active| self.contains(id, active)) {
             self.active = None;
@@ -1233,6 +1267,9 @@ impl Dom {
             || before.is_some_and(|id| self.parent(id) != Some(parent))
         {
             return false;
+        }
+        if self.adoptions.is_some() {
+            self.note_adoption(child, parent);
         }
         let nodes = if matches!(self.get(child).map(|n| &n.kind), Some(NodeKind::Fragment)) {
             // A fragment gives up all its children at once, heard as one change of each list.

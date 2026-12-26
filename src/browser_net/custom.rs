@@ -188,6 +188,7 @@ fn respond(id: u64, head: ResponseHead, cx: &mut Context) -> JsResult<()> {
             headers: head.headers,
             url,
             redirected: false,
+            cross_origin_redirect: None,
             body,
         },
         cx,

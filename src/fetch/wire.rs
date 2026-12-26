@@ -3,13 +3,34 @@
 //! answers with the other.
 
 use boa_engine::heap::HeapObj;
-use boa_engine::{Context, JsObject, JsResult, JsValue};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue};
+use boa_heap::Trace;
 
 use super::{
-    Body, Request, Response, classes, header_spellings, headers_list, is_disturbed_or_locked,
-    new_headers, read_all, with_body,
+    Body, Request, classes, header_spellings, headers_list, is_disturbed_or_locked, new_headers,
+    read_all, with_body,
 };
 use crate::native::type_error;
+
+#[derive(Trace, JsData)]
+pub(super) struct Response {
+    pub(super) body: Body,
+    #[boa_heap(ignore)]
+    pub(super) used: bool,
+    pub(super) headers: HeapObj,
+    #[boa_heap(ignore)]
+    pub(super) status: u16,
+    #[boa_heap(ignore)]
+    pub(super) status_text: String,
+    #[boa_heap(ignore)]
+    pub(super) kind: &'static str,
+    #[boa_heap(ignore)]
+    pub(super) url: String,
+    #[boa_heap(ignore)]
+    pub(super) redirected: bool,
+    #[boa_heap(ignore)]
+    pub(super) cross_origin_redirect: Option<bool>,
+}
 
 /// A `Request`'s `cache` mode, the `RequestCache` enum: how the request may use an HTTP cache.
 /// `fetch` carries it to the [`TransportRequest`](crate::transport::TransportRequest) of each
@@ -132,7 +153,18 @@ pub(crate) struct Fetched {
     pub headers: Vec<(String, String)>,
     pub url: String,
     pub redirected: bool,
+    pub cross_origin_redirect: Option<bool>,
     pub body: Option<FetchedBody>,
+}
+
+/// Reports whether a followed HTTP(S) redirect crossed the initial URL's origin.
+///
+/// `None` means the object is not a network response with known provenance.
+/// This does not determine whether the response is same-origin with its caller.
+pub fn fetch_cross_origin_redirect(response: &JsObject) -> Option<bool> {
+    response
+        .downcast_ref::<Response>()
+        .and_then(|response| response.cross_origin_redirect)
 }
 
 pub(crate) enum FetchedBody {
@@ -156,6 +188,7 @@ pub(crate) fn fetched_response(fetched: Fetched, cx: &mut Context) -> JsResult<J
         kind: fetched.kind,
         url: fetched.url,
         redirected: fetched.redirected,
+        cross_origin_redirect: fetched.cross_origin_redirect,
     };
     Ok(JsObject::from_proto_and_data_in(
         Some(proto),

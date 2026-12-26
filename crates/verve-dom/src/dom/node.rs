@@ -494,6 +494,8 @@ pub struct ControlState {
 pub struct Node {
     pub kind: NodeKind,
     pub namespace: Namespace,
+    custom_defined: bool,
+    custom_failed: bool,
     parent_raw: NodeId,
     children: Children,
     element: Option<Arc<ElementData>>,
@@ -514,6 +516,8 @@ impl Node {
         Self {
             kind,
             namespace: Namespace::Html,
+            custom_defined: false,
+            custom_failed: false,
             parent_raw: NO_PARENT,
             children: Children::Empty,
             element: None,
@@ -530,11 +534,31 @@ impl Node {
         Self {
             kind,
             namespace,
+            custom_defined: false,
+            custom_failed: false,
             parent_raw: NO_PARENT,
             children: Children::Empty,
             element,
             control,
         }
+    }
+
+    pub(crate) fn is_defined(&self) -> bool {
+        self.namespace != Namespace::Html
+            || !self.tag().is_some_and(super::is_custom_element_name)
+            || self.custom_defined
+    }
+
+    pub(crate) fn set_custom_defined(&mut self, defined: bool) {
+        self.custom_defined = defined;
+    }
+
+    pub(crate) fn custom_failed(&self) -> bool {
+        self.custom_failed
+    }
+
+    pub(crate) fn set_custom_failed(&mut self, failed: bool) {
+        self.custom_failed = failed;
     }
 
     #[inline]

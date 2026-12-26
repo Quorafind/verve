@@ -138,6 +138,82 @@ fn adopted_stylesheet_list_keeps_its_identity_and_observes_mutations() {
 }
 
 #[test]
+fn adopted_stylesheet_indices_are_live_and_cannot_have_holes() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const host = document.body.appendChild(document.createElement('div'));
+                    const shadow = host.attachShadow({ mode: 'open' });
+                    const target = shadow.appendChild(document.createElement('p'));
+                    const color = () => getComputedStyle(target).color;
+                    function make(value) {
+                        const sheet = new CSSStyleSheet();
+                        sheet.replaceSync(`p { color: ${value} }`);
+                        return sheet;
+                    }
+                    const red = make('red'), blue = make('blue');
+                    shadow.adoptedStyleSheets = new Set([red, blue]);
+                    const sheets = shadow.adoptedStyleSheets;
+                    const result = [Array.isArray(sheets), sheets.push === Array.prototype.push,
+                                    Object.keys(sheets), color()];
+                    Array.prototype.reverse.call(sheets);
+                    result.push(color(), sheets.splice(0, 1)[0] === blue);
+                    sheets[0] = blue;
+                    result.push(color(), Reflect.set(sheets, '2', red),
+                                Reflect.set(sheets, 'length', 3),
+                                Reflect.defineProperty(sheets, '1', { value: red }),
+                                Reflect.deleteProperty(sheets, '0'),
+                                Reflect.defineProperty(sheets, 'length', { writable: false }),
+                                Reflect.preventExtensions(sheets), color());
+                    sheets.length = 1;
+                    result.push(color(), Reflect.deleteProperty(sheets, '0'), sheets.length,
+                                sheets === shadow.adoptedStyleSheets);
+                    return result.join('|');
+                })()
+                "#
+            ),
+            "true|true|0,1|rgb(0, 0, 255)|rgb(255, 0, 0)|true|rgb(0, 0, 255)|false|false|\
+             true|false|false|false|rgb(255, 0, 0)|rgb(0, 0, 255)|true|0|true"
+        );
+    });
+}
+
+#[test]
+fn adopted_stylesheet_conversion_precedes_document_validation() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const error = fn => { try { fn() } catch (err) { return err.name } };
+                    const first = new CSSStyleSheet(), second = new CSSStyleSheet();
+                    const style = document.head.appendChild(document.createElement('style'));
+                    const sheets = document.adoptedStyleSheets;
+                    sheets.push(first);
+                    let closed = false;
+                    function* input() { try { yield second; yield 42 } finally { closed = true } }
+                    const result = [error(() => document.adoptedStyleSheets = input()), closed,
+                                    sheets[0] === first, error(() => sheets.length = -1),
+                                    error(() => sheets[0] = style.sheet), sheets[0] === first,
+                                    error(() => document.adoptedStyleSheets = [second, style.sheet]),
+                                    sheets[0] === second, sheets.length];
+                    document.adoptedStyleSheets = sheets;
+                    sheets.extra = 'kept';
+                    result.push(sheets[0] === second, sheets.extra, error(() => sheets.push({})));
+                    return result.join('|');
+                })()
+                "#
+            ),
+            "TypeError|true|true|RangeError|NotAllowedError|true|NotAllowedError|true|1|true|kept|TypeError"
+        );
+    });
+}
+
+#[test]
 fn adopted_stylesheet_assignment_does_not_expose_backing_array_to_prototype_setters() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -169,6 +245,76 @@ fn adopted_stylesheet_assignment_does_not_expose_backing_array_to_prototype_sett
 }
 
 #[test]
+fn shadow_adoption_distinguishes_templates_from_other_documents() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const template = document.createElement('template');
+                    const nested = template.content.appendChild(document.createElement('template'));
+                    const ancestor = document.createElement('article');
+                    const host = ancestor.appendChild(document.createElement('span'));
+                    const shadow = host.attachShadow({ mode: 'closed' });
+                    const child = shadow.appendChild(document.createElement('i'));
+                    const sheet = new CSSStyleSheet();
+                    shadow.adoptedStyleSheets = [sheet];
+                    const list = shadow.adoptedStyleSheets;
+                    nested.content.appendChild(ancestor);
+                    const result = [template.content.ownerDocument !== document,
+                        template.content.ownerDocument === nested.content.ownerDocument,
+                        child.ownerDocument === template.content.ownerDocument, list[0] === sheet];
+                    document.body.appendChild(ancestor);
+                    document.adoptNode(ancestor);
+                    result.push(list.length);
+                    const frame = document.body.appendChild(document.createElement('iframe'));
+                    frame.contentDocument.adoptNode(ancestor);
+                    result.push(list === shadow.adoptedStyleSheets, list.length);
+                    list.push(new frame.contentWindow.CSSStyleSheet());
+                    const fragment = frame.contentDocument.createDocumentFragment();
+                    fragment.appendChild(ancestor);
+                    result.push(list.length);
+                    document.body.appendChild(fragment);
+                    result.push(list.length, child.ownerDocument === document);
+                    return result.join('|');
+                })()
+                "#
+            ),
+            "true|true|true|true|1|true|0|1|0|true"
+        );
+    });
+}
+
+#[test]
+fn constructed_sheet_freezes_its_base_at_construction() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const base = document.head.appendChild(document.createElement('base'));
+                    base.href = 'https://example.test/assets/';
+                    const sheet = new CSSStyleSheet({baseURL: '../css/'});
+                    base.href = 'https://example.test/other/';
+                    document.adoptedStyleSheets = [sheet];
+                    sheet.insertRule('body { background-image:url(icon.png) }');
+                    const result = [getComputedStyle(document.body).backgroundImage, sheet.href === null];
+                    sheet.replaceSync('body { background-image:url(next.png) }');
+                    result.push(getComputedStyle(document.body).backgroundImage);
+                    try { new CSSStyleSheet({baseURL: 'https://example.test:bad/'}) }
+                    catch (err) { result.push(err.name) }
+                    return result.join('|');
+                })()
+                "#
+            ),
+            r#"url("https://example.test/css/icon.png")|true|url("https://example.test/css/next.png")|NotAllowedError"#
+        );
+    });
+}
+
+#[test]
 fn constructed_sheets_cannot_cross_document_adoption() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -189,6 +335,59 @@ fn constructed_sheets_cannot_cross_document_adoption() {
                 "#
             ),
             "NotAllowedError"
+        );
+    });
+}
+
+#[test]
+fn constructed_imports_do_not_start_resource_loads() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            loader: Some(Box::new(ScopeImportLoader)),
+            ..Options::default()
+        });
+        page.document
+            .navigate_initial(&mut page.runtime, "app://scope.test/index.html");
+        for _ in 0..100 {
+            page.document.pump_loads(&mut page.runtime);
+            if !page.document.is_loading() {
+                break;
+            }
+        }
+        page.clock.set(15.);
+        page.eval(
+            r#"
+            performance.clearResourceTimings();
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('@import "/head.css";');
+            sheet.replace('@import "/head.css";');
+            document.adoptedStyleSheets = [sheet];
+            const link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = '/head.css';
+            link.onload = () => window.atLoad = performance.getEntriesByType('resource');
+            document.head.appendChild(link);
+            "#,
+        );
+        page.clock.set(21.);
+        page.document.pump_loads(&mut page.runtime);
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const entries = performance.getEntriesByName(link.href);
+                    const entry = entries[0];
+                    const result = [entries.length, entry === atLoad[0], entry.initiatorType,
+                        entry.startTime, entry.duration, performance.getEntriesByType('mark').length];
+                    const frame = document.body.appendChild(document.createElement('iframe'));
+                    result.push(frame.contentWindow.performance.getEntries().length);
+                    performance.clearResourceTimings();
+                    result.push(performance.getEntries().length);
+                    return result.join('|');
+                })()
+                "#
+            ),
+            "1|true|link|15|6|0|0|0"
         );
     });
 }

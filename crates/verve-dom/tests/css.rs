@@ -22,10 +22,14 @@ mod css_pseudo;
 mod css_values;
 #[path = "css/css_variables.rs"]
 mod css_variables;
+#[path = "css/defined.rs"]
+mod defined;
 #[path = "css/fonts.rs"]
 mod fonts;
 #[path = "css/matrix.rs"]
 mod matrix;
+#[path = "css/option_disabled.rs"]
+mod option_disabled;
 #[path = "css/perf_cd_bench.rs"]
 mod perf_cd_bench;
 #[path = "css/restyle_oracle.rs"]

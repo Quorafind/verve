@@ -118,6 +118,7 @@ pub(super) fn align_and_position_item(
     container_is_vertical: bool,
     (extent, edges): (&mut ContentExtent, &ContentEdges),
 ) -> PositionedItem {
+    tree.set_grid_area(node, grid_area);
     let grid_area_size = Size {
         width: f32_max(0.0, grid_area.right - grid_area.left),
         height: f32_max(0.0, grid_area.bottom - grid_area.top),

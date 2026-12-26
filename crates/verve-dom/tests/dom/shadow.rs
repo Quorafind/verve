@@ -229,6 +229,83 @@ fn a_shadow_trees_styles_are_its_own() {
 }
 
 #[test]
+fn host_in_has_keeps_ancestor_search_inside_the_shadow_tree() {
+    on_page(|| {
+        let mut page = shadow_page();
+        let result = page.eval(
+            r#"
+            (() => {
+                const results = [];
+                for (const context of [false, true]) {
+                    const parent = document.createElement('div');
+                    const host = document.createElement('div');
+                    parent.className = 'outer';
+                    parent.append(host);
+                    document.body.append(parent);
+                    const root = host.attachShadow({mode: 'open'});
+                    const pseudo = context ? ':host-context(.active)' : ':host(.active)';
+                    root.innerHTML = `<style>
+                        .subject { color: red }
+                        .subject:has(:is(${pseudo} > .foo .bar)) { color: green }
+                        .subject:has(:is(${pseudo} .bar)) { color: blue }
+                        .subject:has(:is(${pseudo} > .foo .mid .bar)) { padding-left: 7px }
+                        .subject:has(:is(.outer .bar)) { padding-right: 9px }
+                    </style>
+                    <div class="foo"><div class="mid"><div class="subject"><i class="bar"></i></div></div></div>
+                    <div><div class="foo"><div class="mid"><div class="subject"><i class="bar"></i></div></div></div></div>`;
+                    const subjects = root.querySelectorAll('.subject');
+                    const target = context ? parent : host;
+                    const read = () => [...subjects].map(subject => {
+                        const style = getComputedStyle(subject);
+                        return [style.color, style.paddingLeft, style.paddingRight].join(',');
+                    }).join('|');
+                    target.classList.add('active');
+                    results.push(read());
+                    target.classList.remove('active');
+                    results.push(read());
+                    target.classList.add('active');
+                    results.push(read());
+                }
+                return results.join(';');
+            })()
+            "#,
+        );
+        let active = "rgb(0, 128, 0),7px,0px|rgb(0, 0, 255),0px,0px";
+        let inactive = "rgb(255, 0, 0),0px,0px|rgb(255, 0, 0),0px,0px";
+        assert_eq!(
+            result,
+            format!("{active};{inactive};{active};{active};{inactive};{active}")
+        );
+    });
+}
+
+#[test]
+fn host_ancestor_search_preserves_shadow_sibling_boundaries() {
+    on_page(|| {
+        let mut page = shadow_page();
+        let result = page.eval(
+            r#"
+            (() => {
+                const {root} = hosted('', `<style>
+                    :host > .foo + .sibling .bar { padding-left: 3px }
+                    :host > .foo ~ .sibling .bar { padding-right: 5px }
+                    .outer .bar { margin-left: 9px }
+                </style>
+                <div class="foo"></div><div class="sibling"><i class="bar"></i></div>
+                <div></div><div class="sibling"><i class="bar"></i></div>`);
+                document.body.classList.add('outer');
+                return [...root.querySelectorAll('.bar')].map(bar => {
+                    const style = getComputedStyle(bar);
+                    return [style.paddingLeft, style.paddingRight, style.marginLeft].join(',');
+                }).join('|');
+            })()
+            "#,
+        );
+        assert_eq!(result, "3px,5px,0px|0px,5px,0px");
+    });
+}
+
+#[test]
 fn an_outer_tree_styles_a_part_and_wins_normal_cascades() {
     on_page(|| {
         let mut page = shadow_page();

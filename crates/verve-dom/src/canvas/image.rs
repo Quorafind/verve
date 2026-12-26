@@ -149,17 +149,22 @@ pub fn unpremultiply(pixels: &mut [u8]) {
 /// is 300 by 100, `width="4em" height="2em"` is 64 by 32, and `stroke-width="2"` before `width`
 /// does not set the width. (Laid out by `width` alone, an `<img>` follows that ratio.)
 fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    svg_header(bytes).map(|(size, _)| size)
+    svg_header(bytes).map(|(size, _, _)| size)
 }
 
 /// Whether `bytes` are an SVG that gives no size of its own (no `width` and `height`): a
 /// background or a mask of it is fitted to the area, not 150 by 150.
 pub fn is_ratio_only_svg(bytes: &[u8]) -> bool {
-    svg_header(bytes).is_some_and(|(_, sized)| !sized)
+    svg_header(bytes).is_some_and(|(_, sized, _)| !sized)
 }
 
-/// [`svg_size`], and whether the size is the drawing's own.
-fn svg_header(bytes: &[u8]) -> Option<((u32, u32), bool)> {
+#[cfg(test)]
+fn svg_has_intrinsic_ratio(bytes: &[u8]) -> Option<bool> {
+    svg_header(bytes).map(|(_, _, ratio)| ratio.is_some())
+}
+
+/// [`svg_size`], whether it is the drawing's own, and the ratio before pixel rounding.
+fn svg_header(bytes: &[u8]) -> Option<((u32, u32), bool, Option<f32>)> {
     let head = &bytes[..bytes.len().min(4096)];
     // A character cut by the end of the head ends the text there.
     let text = match std::str::from_utf8(head) {
@@ -194,7 +199,11 @@ fn svg_header(bytes: &[u8]) -> Option<((u32, u32), bool)> {
             .map(|n| n * scale)
     };
     if let (Some(width), Some(height)) = (length(attribute("width")), length(attribute("height"))) {
-        return Some(((width.round() as u32, height.round() as u32), true));
+        return Some((
+            (width.round() as u32, height.round() as u32),
+            true,
+            Some(width / height),
+        ));
     }
     // Only a `viewBox`: the 300 by 150 default is fitted to its ratio (150 by 150 for a square,
     // 300 by 100 for 3:1), as Chromium sizes it.
@@ -220,10 +229,11 @@ fn svg_header(bytes: &[u8]) -> Option<((u32, u32), bool)> {
                     fitted.1.round().max(1.) as u32,
                 ),
                 false,
+                Some(width / height),
             ));
         }
     }
-    Some((DEFAULT_OBJECT_SIZE, false))
+    Some((DEFAULT_OBJECT_SIZE, false, None))
 }
 
 /// An image as the drawer receives it: the bytes as fetched, for it to decode.
@@ -234,6 +244,14 @@ pub struct ImageBytes {
     pub bytes: Arc<[u8]>,
     /// The size the header gives.
     pub natural: (u32, u32),
+}
+
+impl ImageBytes {
+    /// SVG 的固有比例与固有宽高独立于解码使用的默认像素尺寸。
+    pub fn svg_size_and_ratio(&self) -> Option<(bool, Option<f32>)> {
+        let (_, has_size, ratio) = svg_header(&self.bytes)?;
+        Some((has_size, ratio))
+    }
 }
 
 /// What an `<img>` knows: the address it is fetching, what came back, and the `decode()`
@@ -516,7 +534,31 @@ impl ImageStore {
 
 #[cfg(test)]
 mod svg_sizes {
-    use super::svg_size;
+    use super::{is_ratio_only_svg, svg_has_intrinsic_ratio, svg_size};
+
+    #[test]
+    fn intrinsic_ratio_is_distinct_from_the_default_object_size() {
+        assert_eq!(svg_has_intrinsic_ratio(b"<svg />"), Some(false));
+        assert_eq!(
+            svg_has_intrinsic_ratio(br#"<svg width="100%" height="100%" />"#),
+            Some(false)
+        );
+        assert_eq!(
+            svg_has_intrinsic_ratio(br#"<svg viewBox="0 0 40 20" />"#),
+            Some(true)
+        );
+        assert_eq!(
+            svg_has_intrinsic_ratio(br#"<svg width="100%" viewBox="0 0 40 20" />"#),
+            Some(true)
+        );
+        assert_eq!(
+            svg_has_intrinsic_ratio(br#"<svg width="40" height="20" />"#),
+            Some(true)
+        );
+        assert_eq!(svg_has_intrinsic_ratio(b"not an image"), None);
+        assert!(is_ratio_only_svg(b"<svg />"));
+        assert!(is_ratio_only_svg(br#"<svg viewBox="0 0 40 20" />"#));
+    }
 
     // Electron 39.8.10: the natural sizes of an `<img>` of each of these.
     #[test]

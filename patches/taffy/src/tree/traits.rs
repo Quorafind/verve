@@ -300,9 +300,8 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     /// Stores the resolved tracks of both axes computed by CSS Grid layout.
     fn set_grid_track_sizes(&mut self, _node_id: NodeId, _columns: ResolvedGridTracks, _rows: ResolvedGridTracks) {}
 
-    /// Stores the containing grid-area origin `(left, top)` relative to the grid container's
-    /// border box for an absolutely positioned child of this grid container.
-    fn set_abspos_grid_area_origin(&mut self, _child_node_id: NodeId, _origin: crate::Point<f32>) {}
+    /// Stores the physical containing grid area, relative to the container's border box.
+    fn set_grid_area(&mut self, _child_node_id: NodeId, _area: crate::Rect<f32>) {}
 }
 
 #[cfg(feature = "block_layout")]

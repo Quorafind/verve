@@ -36,7 +36,8 @@ pub use guard::forbidden_request_header;
 mod wire;
 use guard::Guard;
 
-pub use wire::CacheMode;
+use wire::Response;
+pub use wire::{CacheMode, fetch_cross_origin_redirect};
 pub(crate) use wire::{
     Fetched, FetchedBody, Outgoing, OutgoingBody, fetched_response, outgoing, read_stream,
 };
@@ -1371,24 +1372,6 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 // ─── Response ───────────────────────────────────────────────────────────────────────────────
-#[derive(Trace, JsData)]
-struct Response {
-    body: Body,
-    #[boa_heap(ignore)]
-    used: bool,
-    headers: HeapObj,
-    #[boa_heap(ignore)]
-    status: u16,
-    #[boa_heap(ignore)]
-    status_text: String,
-    #[boa_heap(ignore)]
-    kind: &'static str,
-    #[boa_heap(ignore)]
-    url: String,
-    #[boa_heap(ignore)]
-    redirected: bool,
-}
-
 fn response_of(value: &JsValue) -> JsResult<JsObject> {
     value
         .as_object()
@@ -1452,6 +1435,7 @@ fn make_response(
         kind: "default",
         url: String::new(),
         redirected: false,
+        cross_origin_redirect: None,
     };
     Ok(JsObject::from_proto_and_data_in(
         Some(proto),
@@ -1520,7 +1504,7 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("clone", 0, |this, _, cx| {
         let response = response_of(this)?;
         let body = clone_body(cx, &response)?;
-        let (headers, status, status_text, kind, url, redirected, guard) = {
+        let (headers, status, status_text, kind, url, redirected, cross_origin_redirect, guard) = {
             let r = response.downcast_ref::<Response>().expect("a Response");
             let guard = with_headers(&r.headers.to_js_object(), |h| h.guard);
             (
@@ -1530,6 +1514,7 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
                 r.kind,
                 r.url.clone(),
                 r.redirected,
+                r.cross_origin_redirect,
                 guard,
             )
         };
@@ -1546,6 +1531,7 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             kind,
             url,
             redirected,
+            cross_origin_redirect,
         };
         Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())
     }),
@@ -1570,6 +1556,7 @@ const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             kind: "error",
             url: String::new(),
             redirected: false,
+            cross_origin_redirect: None,
         };
         Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())
     }),
@@ -1598,6 +1585,7 @@ const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             kind: "default",
             url: String::new(),
             redirected: false,
+            cross_origin_redirect: None,
         };
         Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())
     }),

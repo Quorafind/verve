@@ -7,9 +7,10 @@
 //! restyled. What a script asks of an animation (play it, move it, change its rate) takes effect
 //! at the next frame, as it does in a browser, so it does not depend on when the last one was.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod control;
 mod declared;
 mod events;
 mod keyframes;
@@ -314,6 +315,8 @@ impl Running {
 pub(crate) struct AnimationStore {
     running: Vec<Running>,
     events: Vec<Event>,
+    disconnected_events: Vec<Event>,
+    disconnected_targets: HashSet<NodeId>,
     next_id: u32,
     /// The time of the last frame.
     now: f64,
@@ -331,7 +334,57 @@ impl AnimationStore {
 
     /// Whether any event waits to be taken.
     pub(crate) fn has_events(&self) -> bool {
-        !self.events.is_empty()
+        !self.events.is_empty() || !self.disconnected_events.is_empty()
+    }
+
+    pub(crate) fn take_disconnected_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.disconnected_events)
+    }
+
+    pub(crate) fn disconnect(
+        &mut self,
+        mut includes: impl FnMut(NodeId) -> bool,
+    ) -> Vec<(u32, f64)> {
+        let now = self.now;
+        let mut cancelled = Vec::new();
+        let events = &mut self.disconnected_events;
+        let targets = &mut self.disconnected_targets;
+        self.running.retain(|running| {
+            if running.is_script() || !includes(running.node) {
+                return true;
+            }
+            if !running.is_transition() {
+                targets.insert(running.node);
+            }
+            if running.state != PlayState::Idle && running.state != PlayState::Finished {
+                let time = running.time(now);
+                cancelled.push((running.id, time));
+                let mut object_event = running.event(EventKind::Cancel, 0., now);
+                object_event.script = true;
+                events.push(object_event);
+                let announce_cancel = if running.is_transition() {
+                    running.begun
+                } else {
+                    running.announced
+                };
+                if announce_cancel {
+                    events.push(running.event(running.cancelled(), running.active_at(time), now));
+                }
+            }
+            false
+        });
+        cancelled
+    }
+
+    pub(crate) fn has_css_animations(&self) -> bool {
+        self.running.iter().any(|running| !running.is_script())
+    }
+
+    pub(crate) fn take_reconnected(&mut self, dom: &Dom) -> Vec<NodeId> {
+        std::mem::take(&mut self.disconnected_targets)
+            .into_iter()
+            .filter(|node| dom.is_connected(*node))
+            .collect()
     }
 
     /// Whether the store holds nothing at all.
@@ -408,10 +461,18 @@ impl AnimationStore {
     /// document, or is under `display: none`, does not keep frames coming.
     pub(crate) fn is_animating(&self, visible: impl Fn(NodeId) -> bool) -> bool {
         self.running.iter().any(|r| {
-            r.state == PlayState::Running
-                && r.rate != 0.
-                && !r.is_scroll_driven()
-                && (visible(r.node) || (r.is_script() && r.timing.iterations.is_finite()))
+            !r.is_scroll_driven()
+                && ((r.state == PlayState::Running
+                    && r.rate != 0.
+                    && (visible(r.node)
+                        || (r.is_script() && r.timing.iterations.is_finite())
+                        || r.is_over(self.now)))
+                    || (r.state == PlayState::Paused
+                        && !r.is_script()
+                        && !r.is_transition()
+                        && !r.announced
+                        && r.time(self.now) >= r.timing.delay
+                        && visible(r.node)))
         })
     }
 
@@ -543,6 +604,9 @@ impl AnimationStore {
     /// `finished`, who hears that it was cancelled.
     pub(crate) fn forget(&mut self, ids: &[NodeId]) {
         let now = self.now;
+        self.disconnected_targets.retain(|node| !ids.contains(node));
+        self.disconnected_events
+            .retain(|event| event.script || !ids.contains(&event.node));
         let (gone, kept): (Vec<Running>, Vec<Running>) = std::mem::take(&mut self.running)
             .into_iter()
             .partition(|r| ids.contains(&r.node));
@@ -567,91 +631,6 @@ impl AnimationStore {
         });
     }
 
-    /// Pauses `id` where it stands.
-    pub(crate) fn pause(&mut self, id: u32) {
-        let now = self.now;
-        if let Some(r) = self.find_mut(id).filter(|r| r.state == PlayState::Running) {
-            (r.hold, r.start, r.state) = (Some(r.time(now)), None, PlayState::Paused);
-        }
-    }
-
-    /// Plays `id` on from where it stands, from the start of what it plays towards when it had
-    /// finished or was cancelled. It takes its place on the timeline at the next frame.
-    pub(crate) fn play(&mut self, id: u32) {
-        let now = self.now;
-        let Some(r) = self.find_mut(id) else { return };
-        let end = if r.timing.end().is_finite() {
-            r.timing.end()
-        } else {
-            0.
-        };
-        let at = match r.state {
-            PlayState::Finished | PlayState::Idle => {
-                r.announced = false;
-                if r.rate < 0. { end } else { 0. }
-            }
-            _ => r.time(now),
-        };
-        (r.hold, r.start, r.offset, r.state) = (None, None, at, PlayState::Running);
-    }
-
-    /// Changes how fast `id` goes from where it stands, at the next frame: `updatePlaybackRate()`
-    /// and `reverse()`.
-    pub(crate) fn update_rate(&mut self, id: u32, rate: f64) {
-        let now = self.now;
-        if let Some(r) = self.find_mut(id) {
-            if r.hold.is_none() && r.state == PlayState::Running {
-                (r.offset, r.start) = (r.time(now), None);
-            }
-            r.rate = rate;
-        }
-    }
-
-    /// Changes how fast `id` goes, from where it stands now: the `playbackRate` setter.
-    pub(crate) fn set_rate(&mut self, id: u32, rate: f64) {
-        let now = self.now;
-        if let Some(r) = self.find_mut(id) {
-            if r.hold.is_none() && r.state == PlayState::Running {
-                // Anchored where the timeline is now, so that the time since the last frame
-                // goes on at the new rate.
-                (r.offset, r.start) = (r.time(now), Some(now));
-            }
-            r.rate = rate;
-        }
-    }
-
-    /// Moves `id` to `time` milliseconds into its effect: a running one goes on from there at
-    /// the next frame, any other waits there, paused.
-    pub(crate) fn seek(&mut self, id: u32, time: f64) {
-        let now = self.now;
-        let Some(r) = self.find_mut(id) else { return };
-        if r.state == PlayState::Running {
-            (r.offset, r.start, r.hold) = (time, Some(now), None);
-        } else {
-            (r.hold, r.state) = (Some(time), PlayState::Paused);
-        }
-        r.iteration = if r.timing.duration > 0. {
-            ((time - r.timing.delay) / r.timing.duration)
-                .floor()
-                .max(0.)
-        } else {
-            0.
-        };
-    }
-
-    /// Takes `id` to the end it plays towards, now: `finish()`, for it alone. `None` for one
-    /// that has no end, which cannot be finished (or is not there): `false`.
-    pub(crate) fn finish(&mut self, id: u32) -> bool {
-        let Some(r) = self.find(id) else { return false };
-        if r.rate >= 0. && !r.timing.end().is_finite() {
-            return false;
-        }
-        if r.state != PlayState::Finished {
-            self.end_inner(id, true);
-        }
-        true
-    }
-
     /// Advances everything to `now`: gives what has no place on the timeline its place, queues
     /// the events this frame crosses, and lets go of what finished. What a style made on a node
     /// `connected` does not know is dropped without a word.
@@ -669,10 +648,15 @@ impl AnimationStore {
         }));
         let mut ended = Vec::new();
         for r in &mut self.running {
-            if r.state != PlayState::Running || r.is_scroll_driven() {
+            let paused_start = r.state == PlayState::Paused
+                && !r.is_script()
+                && !r.is_transition()
+                && !r.announced
+                && r.time(now) >= r.timing.delay;
+            if (r.state != PlayState::Running && !paused_start) || r.is_scroll_driven() {
                 continue;
             }
-            if r.start.is_none() {
+            if !paused_start && r.start.is_none() {
                 r.start = Some(now);
                 if !std::mem::replace(&mut r.begun, true) && r.is_transition() {
                     self.events
@@ -692,6 +676,9 @@ impl AnimationStore {
                 if !r.is_script() {
                     self.events.push(r.event(kind, r.head_start(), now));
                 }
+            }
+            if paused_start {
+                continue;
             }
             if r.is_over(now) {
                 ended.push(r.id);
@@ -843,20 +830,41 @@ impl AnimationStore {
                 self.registered.insert(name.clone(), prop.syntax.clone());
             }
         }
-        let has_any_pseudo = !before_pseudo.is_empty()
-            || !after.cascaded_pseudo_map().is_empty()
-            || self.running.iter().any(|r| r.pseudo.is_some());
+        let pseudo_nodes: std::collections::HashSet<NodeId> = before_pseudo
+            .keys()
+            .chain(after.cascaded_pseudo_map().keys())
+            .map(|(node, _)| *node)
+            .chain(
+                self.running
+                    .iter()
+                    .filter(|r| r.pseudo.is_some())
+                    .map(|r| r.node),
+            )
+            .collect();
+        let running_nodes: std::collections::HashSet<NodeId> =
+            self.running.iter().map(|running| running.node).collect();
         let needs_transition_order = nodes.len() > 1
             && (has_any_running
-                || nodes.iter().any(|&n| {
-                    after
-                        .cascaded_ref(n)
-                        .is_some_and(|s| s.get("transition-duration").is_some())
+                || nodes.iter().any(|&node| {
+                    after.cascaded_ref(node).is_some_and(|style| {
+                        style.get("transition-duration").is_some()
+                            || style
+                                .get("animation-name")
+                                .is_some_and(|name| name.trim() != "none")
+                    })
                 }));
         let sorted_nodes;
         let ordered: &[NodeId] = if needs_transition_order {
             let mut list: Vec<NodeId> = nodes.to_vec();
-            list.sort_by_key(|&n| dom_depth(dom, n));
+            list.sort_by_cached_key(|&node| {
+                let mut depth = 0;
+                let mut ancestor = dom.flat_parent(node);
+                while let Some(id) = ancestor {
+                    depth += 1;
+                    ancestor = dom.flat_parent(id);
+                }
+                (depth, dom_depth(dom, node))
+            });
             sorted_nodes = list;
             &sorted_nodes
         } else {
@@ -865,12 +873,157 @@ impl AnimationStore {
         let root = after.cascaded_ref(dom.html);
         let root_font = font_size_of(root.map(Arc::as_ref));
         let root = root.cloned().unwrap_or_default();
+        let drives_display = |running: &Running| {
+            running.pseudo.is_none()
+                && match &running.drives {
+                    Drives::Transition { property, .. } => property == "display",
+                    Drives::Animation { keyframes, .. } | Drives::Script { keyframes, .. } => {
+                        keyframes.declarations().any(|decl| decl.name == "display")
+                    }
+                }
+        };
+        let mut display_running: Vec<&Running> = self
+            .running
+            .iter()
+            .filter(|running| drives_display(running))
+            .collect();
+        display_running.sort_by_key(|running| (running.layer(), running.list_index(), running.id));
+        let display_targets: std::collections::HashSet<NodeId> =
+            display_running.iter().map(|running| running.node).collect();
+        let mut old_display = HashMap::new();
+        for running in display_running {
+            if let Some(value) = running
+                .values(self.now, &self.registered)
+                .and_then(|style| style.get("display").cloned())
+            {
+                old_display.insert(running.node, value);
+            }
+        }
+        let mut uncertain_display = display_targets;
+        let hidden_ancestor =
+            |node: NodeId, old: bool, uncertain: &std::collections::HashSet<NodeId>| {
+                let mut ancestor = dom.flat_parent(node);
+                while let Some(id) = ancestor {
+                    if !old && uncertain.contains(&id) {
+                        return None;
+                    }
+                    let base = if old {
+                        before
+                            .get(&id)
+                            .map(Option::as_deref)
+                            .unwrap_or_else(|| after.cascaded_ref(id).map(Arc::as_ref))
+                    } else {
+                        after.cascaded_ref(id).map(Arc::as_ref)
+                    };
+                    let display = if old { old_display.get(&id) } else { None }
+                        .or_else(|| base.and_then(|style| style.get("display")));
+                    if display.is_some_and(|value| value.trim().eq_ignore_ascii_case("none")) {
+                        return Some(true);
+                    }
+                    ancestor = dom.flat_parent(id);
+                }
+                Some(false)
+            };
+        let previously_hidden: HashMap<NodeId, bool> = ordered
+            .iter()
+            .filter(|&&node| {
+                running_nodes.contains(&node)
+                    || pseudo_nodes.contains(&node)
+                    || after.cascaded_ref(node).is_some_and(|style| {
+                        style.get("transition-duration").is_some()
+                            || style
+                                .get("animation-name")
+                                .is_some_and(|name| name.trim() != "none")
+                    })
+            })
+            .map(|&node| {
+                (
+                    node,
+                    hidden_ancestor(node, true, &uncertain_display).unwrap_or(false),
+                )
+            })
+            .collect();
         for &node in ordered {
             self.examined += 1;
             let Some(base) = after.cascaded_ref(node) else {
                 continue;
             };
-            if has_any_running || base.get("transition-duration").is_some() {
+            if !previously_hidden.contains_key(&node) {
+                continue;
+            }
+            if running_nodes.contains(&node) {
+                let parent_style = parent(node);
+                let viewport = after.frame_viewport(dom, node);
+                let surroundings = Surroundings::new(styler, Arc::clone(&root), viewport);
+                for r in &mut self.running {
+                    if r.node == node
+                        && r.pseudo.is_none()
+                        && let Drives::Script { raw, keyframes } = &mut r.drives
+                    {
+                        r.base = base.clone();
+                        *keyframes = raw.in_context(base, parent_style.as_deref(), &surroundings);
+                    }
+                }
+            }
+            let own_hidden = base
+                .get("display")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"));
+            let visibly_animated = old_display
+                .get(&node)
+                .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"));
+            let display_change = before
+                .get(&node)
+                .and_then(Option::as_deref)
+                .is_some_and(|old| old.get("display") != base.get("display"))
+                && transitions(base)
+                    .iter()
+                    .rfind(|(property, _, _)| property == "display" || property == "all")
+                    .is_some_and(|(_, timing, discrete)| {
+                        *discrete && timing.duration.max(0.) + timing.delay > 0.
+                    });
+            let display_exit = own_hidden
+                && display_change
+                && before
+                    .get(&node)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|old| {
+                        old.get("display")
+                            .is_none_or(|value| !value.trim().eq_ignore_ascii_case("none"))
+                    });
+            let may_animate_display = base
+                .get("animation-name")
+                .is_some_and(|name| name.trim() != "none")
+                && animations(base).iter().any(|animation| {
+                    styler.keyframes(&animation.name).is_some_and(|keyframes| {
+                        keyframes.declarations().any(|decl| decl.name == "display")
+                    })
+                });
+            if display_change || may_animate_display {
+                uncertain_display.insert(node);
+            }
+            let ancestor_state = hidden_ancestor(node, false, &uncertain_display);
+            let ancestor_hidden = ancestor_state == Some(true);
+            if ancestor_hidden
+                || (ancestor_state.is_some()
+                    && own_hidden
+                    && !visibly_animated
+                    && !display_exit
+                    && !may_animate_display)
+            {
+                let gone: Vec<u32> = self
+                    .running
+                    .iter()
+                    .filter(|r| {
+                        r.node == node && !r.is_script() && (ancestor_hidden || r.is_transition())
+                    })
+                    .map(|r| r.id)
+                    .collect();
+                for id in gone {
+                    self.cancel(id);
+                }
+                continue;
+            }
+            if running_nodes.contains(&node) || base.get("transition-duration").is_some() {
                 self.restart_transitions(
                     dom,
                     styler,
@@ -880,9 +1033,10 @@ impl AnimationStore {
                     before,
                     after,
                     root_font,
+                    ancestor_state.is_some() && previously_hidden[&node],
                 );
             }
-            if has_any_running
+            if running_nodes.contains(&node)
                 || base
                     .get("animation-name")
                     .is_some_and(|n| n.trim() != "none")
@@ -897,20 +1051,8 @@ impl AnimationStore {
                     parent_style.as_deref(),
                     &surroundings,
                 );
-                if has_any_running {
-                    for r in &mut self.running {
-                        if r.node == node
-                            && r.pseudo.is_none()
-                            && let Drives::Script { raw, keyframes } = &mut r.drives
-                        {
-                            r.base = base.clone();
-                            *keyframes =
-                                raw.in_context(base, parent_style.as_deref(), &surroundings);
-                        }
-                    }
-                }
             }
-            if has_any_pseudo {
+            if pseudo_nodes.contains(&node) {
                 for part in [PseudoElement::Before, PseudoElement::After] {
                     self.restart_pseudo(
                         dom,
@@ -955,7 +1097,9 @@ impl AnimationStore {
             return;
         };
         let prev = before_pseudo.get(&(node, part)).map(|b| &*b.style);
-        self.restart_transitions(dom, styler, target, &pbase, prev, before, after, root_font);
+        self.restart_transitions(
+            dom, styler, target, &pbase, prev, before, after, root_font, false,
+        );
         let root = after.cascaded_ref(dom.html).cloned().unwrap_or_default();
         let surroundings = Surroundings::new(styler, root, after.frame_viewport(dom, node));
         self.restart_animations(styler, target, &pbase, Some(host_base), &surroundings);
@@ -972,6 +1116,7 @@ impl AnimationStore {
         before_map: &HashMap<NodeId, Option<Arc<Style>>>,
         after: &Computed,
         root_font: f32,
+        previously_hidden: bool,
     ) {
         let has_running = self
             .running
@@ -996,21 +1141,25 @@ impl AnimationStore {
             for id in stale {
                 self.cancel(id);
             }
-        } else if !wanted.iter().any(|(_, timing, _)| timing.duration > 0.) {
+        } else if !wanted
+            .iter()
+            .any(|(_, timing, _)| timing.duration.max(0.) + timing.delay > 0.)
+        {
             return;
         }
         // A newly appearing element (first style or `display: none` -> visible) uses
         // `@starting-style` as its before-change style when any `@starting-style` rules exist.
         let starting_prev;
-        let previous = if target.1.is_none()
-            && styler.has_starting_style
-            && needs_starting_style(previous, base)
-        {
-            starting_prev = Some(starting_style_of(dom, styler, target.0));
-            starting_prev.as_ref()
-        } else {
-            previous
-        };
+        let previous =
+            if target.1.is_none() && (previously_hidden || needs_starting_style(previous, base)) {
+                if !styler.has_starting_style {
+                    return;
+                }
+                starting_prev = Some(starting_style_of(dom, styler, target.0));
+                starting_prev.as_ref()
+            } else {
+                previous
+            };
         // A node new to the document does not transition into it without `@starting-style`.
         let Some(previous) = previous else { return };
         // `all` moves whatever changed; a list moves the properties it names.
@@ -1159,16 +1308,16 @@ impl AnimationStore {
             return;
         }
         let going = self.transition_of(target, property);
-        // A non-positive duration or non-positive combined duration (delay + duration <= 0)
-        // produces no transition (CSS Transitions 1 §3) and cancels any running one.
-        if timing.duration <= 0. || timing.duration + timing.delay <= 0. {
+        if going.as_ref().is_some_and(|(_, heading, _)| heading == to) {
+            return;
+        }
+        if timing.duration.max(0.) + timing.delay <= 0. {
             if let Some((id, ..)) = going {
                 self.cancel(id);
             }
             return;
         }
         let from = match going {
-            Some((_, heading, _)) if heading == to => return,
             // Interrupted: the new one starts from the value the old one shows.
             Some((id, _, shown)) => {
                 self.cancel(id);

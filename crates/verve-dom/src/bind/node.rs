@@ -101,8 +101,16 @@ fn settle_flags(state: &mut crate::state::State) -> u16 {
 #[inline(never)]
 fn settle(context: &mut Context) {
     let state = shared(context);
-    let (flags, reactions, joined, written, connected_roots) = {
+    let (flags, reactions, joined, written, connected_roots, cancelled) = {
         let mut state = state.borrow_mut();
+        if state
+            .dom
+            .adoptions
+            .as_ref()
+            .is_some_and(|list| !list.is_empty())
+        {
+            state.apply_adoptions();
+        }
         let flags = settle_flags(&mut state);
         let has_moved = state.dom.has_moved();
         let has_attrs = state.dom.has_attr_changes();
@@ -114,6 +122,45 @@ fn settle(context: &mut Context) {
         } else {
             Vec::new()
         };
+        let cancelled =
+            if !moved.iter().any(|(_, joined)| !joined) || !state.animations.has_css_animations() {
+                Vec::new()
+            } else {
+                let roots: std::collections::HashSet<NodeId> = moved
+                    .iter()
+                    .filter(|(_, joined)| !joined)
+                    .map(|(node, _)| *node)
+                    .collect();
+                let state = &mut *state;
+                let dom = &state.dom;
+                if roots.len() == 1 {
+                    let root = *roots.iter().next().expect("one disconnected root");
+                    state
+                        .animations
+                        .disconnect(|node| dom.shadow_including_contains(root, node))
+                } else {
+                    let mut known = std::collections::HashMap::new();
+                    state.animations.disconnect(|node| {
+                        let mut path = Vec::new();
+                        let mut current = Some(node);
+                        let found = loop {
+                            let Some(id) = current else { break false };
+                            if roots.contains(&id) {
+                                break true;
+                            }
+                            if let Some(found) = known.get(&id) {
+                                break *found;
+                            }
+                            path.push(id);
+                            current = dom.parent(id).or_else(|| dom.shadow_host(id));
+                        };
+                        for id in path {
+                            known.insert(id, found);
+                        }
+                        found
+                    })
+                }
+            };
         if !state.link_sources.is_empty()
             && moved.iter().any(|(_, joined)| !joined)
             && state.prune_links()
@@ -134,9 +181,17 @@ fn settle(context: &mut Context) {
         };
         let reactions = (!state.custom.is_empty() && (!attrs.is_empty() || !moved.is_empty()))
             .then_some((attrs, moved));
-        (flags, reactions, joined, written, connected_roots)
+        (
+            flags,
+            reactions,
+            joined,
+            written,
+            connected_roots,
+            cancelled,
+        )
     };
 
+    crate::animation::disconnected(context, cancelled);
     let had_connected = !connected_roots.is_empty();
     if had_connected {
         super::iframe::on_connected(context, &connected_roots);
@@ -837,7 +892,7 @@ const NODE_METHODS: &[Method] = &[
         let id = node_of(this)?;
         let deep = arg(args, 0).to_boolean();
         let copy = with_dom(cx, |dom| dom.clone_node(id, deep));
-        Ok(wrap_opt(cx, copy))
+        Ok(super::custom::wrap_copy(cx, copy))
     }),
     ("compareDocumentPosition", 1, |this, args, cx| {
         let node = node_of(this)?;

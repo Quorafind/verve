@@ -5,11 +5,11 @@
 use boa_engine::Context;
 use url::Url;
 
-use super::{Destination, Document, LoadResult, Wait, net};
+use super::{CorsMode, Destination, Document, Wait, net};
 use crate::charset::read_style_sheet;
 use crate::css::{ImportScope, MediaQuery, Sheet, imports};
 use crate::dom::NodeId;
-use crate::state::{SheetOwner, SheetRecord, State, shared};
+use crate::state::{ImportSource, LinkSource, SheetOwner, SheetRecord, State, shared};
 
 /// Resolved loading intent of a `<link>` element.
 enum LinkIntent {
@@ -81,13 +81,13 @@ fn select_sheet(state: &mut State, node: NodeId) {
     let title = state.dom.get_attr(node, "title").unwrap_or_default();
     if !is_alternate && !title.is_empty() && !state.load.preferred_styles.contains_key(&document) {
         state.load.preferred_styles.insert(document, title.clone());
-        for (&other, (source, _)) in &state.link_sources {
+        for (&other, source) in &state.link_sources {
             if state.dom.document_of(other) == Some(document)
                 && alternate(state, other)
                 && state.dom.get_attr(other, "title").as_ref() == Some(&title)
                 && state.cssom.element_disabled(other)
             {
-                let sheet = state.cssom.element_sheet(other, source);
+                let sheet = state.cssom.element_sheet(other, &source.text);
                 state.cssom.set_disabled(sheet, false);
             }
         }
@@ -101,8 +101,8 @@ fn select_sheet(state: &mut State, node: NodeId) {
     };
     if disabled || state.cssom.element_disabled(node) {
         let inline;
-        let text = if let Some((source, _)) = state.link_sources.get(&node) {
-            source
+        let text = if let Some(source) = state.link_sources.get(&node) {
+            &source.text
         } else {
             inline = state.dom.child_text(node);
             &inline
@@ -143,17 +143,15 @@ fn classify_link(state: &State, node: NodeId) -> LinkIntent {
 }
 
 /// 同文档已解码的 data: 内容不可变。只复用原文，不共享可写的 CSSOM 规则。
-fn cached_data_sheet(state: &State, node: NodeId, url: &Url) -> Option<String> {
+fn cached_data_sheet(state: &State, node: NodeId, url: &Url) -> Option<LinkSource> {
     if url.scheme() != "data" {
         return None;
     }
     let document = state.dom.node_document(node);
-    state
-        .link_sources
-        .iter()
-        .find_map(|(other, (text, source))| {
-            (source == url && state.dom.node_document(*other) == document).then(|| text.clone())
-        })
+    state.link_sources.iter().find_map(|(other, source)| {
+        (source.origin_clean && source.url == *url && state.dom.node_document(*other) == document)
+            .then(|| source.clone())
+    })
 }
 
 /// A `<link>` joined the document: a stylesheet, style preload, or modulepreload is asked for,
@@ -187,10 +185,9 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
                 if state.load.linked.get(&node).map(String::as_str) == Some(key.as_str()) {
                     sync_link_sheet(&mut state, node, false);
                     None
-                } else if let Some(text) = cached_data_sheet(&state, node, &url) {
+                } else if let Some(source) = cached_data_sheet(&state, node, &url) {
                     state.load.linked.insert(node, key);
-                    state.link_sources.insert(node, (text, url));
-                    state.link_origin_clean.insert(node, true);
+                    state.link_sources.insert(node, source);
                     select_sheet(&mut state, node);
                     sync_link_sheet(&mut state, node, blocking);
                     queue_sheet_event(&mut state, node, "load");
@@ -218,15 +215,19 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
         super::preload::hint_preconnect(context, &url, with_tls);
     }
     if let Some((url, blocking, blocks_load, key)) = wanted {
-        net::start(
+        let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
+        let cors = CorsMode::of_attribute(attribute.as_deref());
+        net::start_as(
             context,
-            url,
-            Destination::Style,
+            (url, Destination::Style),
+            Vec::new(),
+            (cors, Some(node)),
             Wait::Sheet {
                 node,
                 blocking,
                 blocks_load,
                 url: key,
+                cors,
             },
         );
     }
@@ -321,7 +322,6 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
 fn clear_link_cached(state: &mut State, node: NodeId) {
     state.load.unlink_sheet(node);
     state.link_sources.remove(&node);
-    state.link_origin_clean.remove(&node);
     state.cssom.release_element(node);
     remove_link_sheets(state, node);
 }
@@ -358,7 +358,7 @@ fn sync_link_sheet(state: &mut State, node: NodeId, blocking_imports: bool) {
         remove_link_sheets(state, node);
         return;
     }
-    let Some((text, url)) = state.link_sources.get(&node).cloned() else {
+    let Some(LinkSource { text, url, .. }) = state.link_sources.get(&node).cloned() else {
         return;
     };
     let owner = SheetOwner::Link(node);
@@ -408,49 +408,113 @@ fn release(state: &mut State, blocking: bool) {
     }
 }
 
+fn origin_clean(state: &State, node: NodeId, requested: &str, received: &net::Received) -> bool {
+    let result = &received.result;
+    if result.status == 0 || result.body.is_err() {
+        return false;
+    }
+    if let net::Origin::Fetch { crossed, cors } = received.origin {
+        match crossed {
+            Some(_) if cors => return true,
+            Some(true) => return false,
+            None if matches!(result.url.scheme(), "http" | "https") => return false,
+            _ => {}
+        }
+    }
+    let document = state.dom.node_document(node);
+    let origin = state.document_origin(document);
+    let same = |url: &Url| {
+        if url.scheme() == "data" {
+            return true;
+        }
+        if origin != "null" {
+            return state.schemes.origin_of(url) == origin;
+        }
+        // 自定义 Loader 可能没有注册标准源。不能将任意两个不透明源视为同源。
+        let base = state.document_url(state.origin_document(document));
+        matches!(received.origin, net::Origin::Loader)
+            && !state.sandboxed(document, "allow-same-origin")
+            && !net::is_network(url.scheme())
+            && state
+                .load
+                .loader
+                .as_ref()
+                .is_some_and(|loader| loader.handles(url.scheme()))
+            && url.scheme() == base.scheme()
+            && url
+                .host_str()
+                .zip(base.host_str())
+                .is_some_and(|(host, source)| host.eq_ignore_ascii_case(source))
+            && url.port() == base.port()
+    };
+    same(&result.url)
+        && (result.url.as_str() == requested || Url::parse(requested).is_ok_and(|url| same(&url)))
+}
+
+fn supports_css(state: &State, node: NodeId, result: &super::LoadResult, clean: bool) -> bool {
+    let css = result
+        .mime
+        .as_deref()
+        .is_some_and(|mime| super::frames::mime_essence(mime) == "text/css");
+    let no_sniff = result.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-content-type-options")
+            && value.trim().eq_ignore_ascii_case("nosniff")
+    });
+    css || !no_sniff
+        && (result.mime.is_none()
+            || clean && state.dom.is_in_quirks_mode(state.dom.node_document(node)))
+}
+
 /// A stylesheet (or `<link rel="preload" as="style">`) has come, or has not.
 pub(super) fn fetched(
     doc: &Document,
     node: NodeId,
     blocking: bool,
     requested_url: &str,
-    result: LoadResult,
+    cors: CorsMode,
+    received: net::Received,
 ) {
-    let ok = result.body.is_ok() && result.status < 400;
-    let stale = {
-        let mut state = doc.state.borrow_mut();
-        release(&mut state, blocking);
-        let stale = state.load.linked.get(&node).map(String::as_str) != Some(requested_url);
-        if !stale && !state.dom.is_connected(node) {
-            state.load.linked.remove(&node);
-            return;
-        }
-        if !stale && result.status > 0 && link_has_sheet(&state, node) {
-            // 与 Chromium 一致：HTTP 错误响应仍关联空表，但不能解析错误页或派发 load。
-            let text = match &result.body {
-                Ok(bytes) if ok => {
-                    read_style_sheet(bytes, result.mime.as_deref(), state.dom.encoding_of(node))
-                }
-                _ => String::new(),
-            };
-            let sheet = state.cssom.element_sheet(node, &text);
-            state.link_sources.insert(node, (text, result.url.clone()));
-            let clean = ok
-                && (result.url.scheme() == "data"
-                    || state.document_origin(state.dom.node_document(node))
-                        == state.schemes.origin_of(&result.url));
-            state.link_origin_clean.insert(node, clean);
-            state.cssom.set_origin_clean(sheet, clean);
+    let mut state = doc.state.borrow_mut();
+    release(&mut state, blocking);
+    if state.load.linked.get(&node).map(String::as_str) != Some(requested_url) {
+        return;
+    }
+    if !state.dom.is_connected(node) {
+        state.load.linked.remove(&node);
+        return;
+    }
+    let clean = origin_clean(&state, node, requested_url, &received);
+    let result = received.result;
+    let mime_ok = supports_css(&state, node, &result, clean);
+    let cors_ok = cors == CorsMode::NoCors || clean;
+    let http_ok = (200..300).contains(&result.status);
+    let ok = result.body.is_ok() && http_ok && mime_ok && cors_ok;
+    let preload = matches!(classify_link(&state, node), LinkIntent::PreloadStyle(_));
+    let associate = (result.status == 0 || result.body.is_ok()) && link_has_sheet(&state, node);
+    if preload && ok || associate {
+        // 网络拒绝与 HTTP 错误都不解析正文。后者仍保留真实响应的来源标志。
+        let text = match &result.body {
+            Ok(bytes) if ok => {
+                read_style_sheet(bytes, result.mime.as_deref(), state.dom.encoding_of(node))
+            }
+            _ => String::new(),
+        };
+        let origin_clean = clean && (!http_ok || mime_ok);
+        state.link_sources.insert(
+            node,
+            LinkSource {
+                text,
+                url: result.url,
+                origin_clean,
+            },
+        );
+        if associate {
             select_sheet(&mut state, node);
             sync_link_sheet(&mut state, node, blocking);
         }
-        stale
-    };
-    if stale {
-        return;
     }
     let kind = if ok { "load" } else { "error" };
-    queue_sheet_event(&mut doc.state.borrow_mut(), node, kind);
+    queue_sheet_event(&mut state, node, kind);
 }
 
 fn queue_sheet_event(state: &mut State, node: NodeId, kind: &'static str) {
@@ -465,12 +529,12 @@ fn queue_sheet_event(state: &mut State, node: NodeId, kind: &'static str) {
 /// imported it, after the imports before it.
 pub(super) fn imported(
     doc: &Document,
-    (node, rank, blocking): (NodeId, Vec<usize>, bool),
-    result: LoadResult,
+    (node, source, blocking): (NodeId, Box<ImportSource>, bool),
+    received: net::Received,
 ) {
     let mut state = doc.state.borrow_mut();
     release(&mut state, blocking);
-    take_import(&mut state, (node, rank), &result, blocking);
+    take_import(&mut state, (node, source), &received, blocking);
     // This one is in, or never will be: the link's event waits for the rest.
     let coming = state.load.imports_coming.entry(node).or_default();
     *coming = coming.saturating_sub(1);
@@ -486,12 +550,13 @@ pub(super) fn imported(
 /// Puts the sheet an import came with among the page's, and asks for what it imports.
 fn take_import(
     state: &mut State,
-    (node, rank): (NodeId, Vec<usize>),
-    result: &LoadResult,
+    (node, mut source): (NodeId, Box<ImportSource>),
+    received: &net::Received,
     blocking: bool,
 ) {
+    let result = &received.result;
     let scope = (state.load.import_scopes)
-        .remove(&(node, rank.clone()))
+        .remove(&(node, source.path.clone()))
         .unwrap_or_default();
     let Ok(bytes) = &result.body else { return };
     // A `<style>`'s sheet is read when the styles are next worked out: its element stands
@@ -502,7 +567,11 @@ fn take_import(
         .any(|r| r.owner == SheetOwner::Link(node))
         || (state.dom.is_connected(node)
             && state.dom.get(node).and_then(|n| n.tag()) == Some("style"));
-    if result.status >= 400 || !linked {
+    if !(200..300).contains(&result.status) || !linked {
+        return;
+    }
+    source.origin_clean = origin_clean(state, node, &source.href, received);
+    if !supports_css(state, node, result, source.origin_clean) {
         return;
     }
     let environment = state.dom.encoding_of(node);
@@ -510,11 +579,18 @@ fn take_import(
     let tree = state.dom.root_of(node);
     let mut sheet = Sheet::imported(&text, &scope).with_base(result.url.clone());
     sheet.set_scope_root(state.dom.parent(node));
-    let owner = SheetOwner::Import(node, rank.clone());
+    request_imports(
+        state,
+        (node, &source.path),
+        &text,
+        &result.url,
+        &scope,
+        blocking,
+    );
+    let owner = SheetOwner::Import(node, source);
     state.sheets.push(SheetRecord { owner, sheet, tree });
     state.order_sheets();
     state.sheets_changed();
-    request_imports(state, (node, &rank), &text, &result.url, &scope, blocking);
 }
 
 /// Asks for the sheets `text` `@import`s, relative to `from`, for the `<link>` `node`; `parent`
@@ -551,9 +627,14 @@ fn request_imports(
         let blocking = blocking && import.scope.applies(&state.env);
         state.load.blocking_sheets += usize::from(blocking);
         (state.load.import_scopes).insert((node, path.clone()), import.scope);
+        let source = Box::new(ImportSource {
+            path,
+            href: url.to_string(),
+            origin_clean: false,
+        });
         state
             .load
             .wanted
-            .push((url, Wait::Import(node, path, blocking)));
+            .push((url, Wait::Import(node, source, blocking)));
     }
 }

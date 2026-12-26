@@ -31,6 +31,7 @@ mod preload;
 mod script;
 mod sheets;
 mod svg;
+pub(crate) mod timing;
 
 pub(crate) use frame_parse::{begin as begin_frame, begin_xml as begin_xml_frame, ready_of};
 pub use frame_tree::FrameEvent;
@@ -218,7 +219,7 @@ impl Ready {
     }
 }
 
-type Inbox = Rc<RefCell<Vec<(u64, LoadResult)>>>;
+type Inbox = Rc<RefCell<Vec<(u64, net::Received)>>>;
 
 /// Short coalescing window to hold paint back while the initial HTML stream is still arriving
 /// or a `<head>` blocking script precedes `<body>` ([`Document::holds_paint`]).
@@ -284,9 +285,10 @@ pub(crate) enum Wait {
         blocking: bool,
         blocks_load: bool,
         url: String,
+        cors: CorsMode,
     },
     /// A sheet a `<link>`'s sheet `@import`s.
-    Import(crate::dom::NodeId, Vec<usize>, bool),
+    Import(crate::dom::NodeId, Box<crate::state::ImportSource>, bool),
     Image(String),
     Font(FontFaceId),
     /// A page's own `fetch`, answered by the loader: how to resolve and reject it.
@@ -431,6 +433,7 @@ pub(crate) struct Script {
 impl Load {
     /// Lets go of what is kept for nodes that were freed.
     pub(crate) fn forget(&mut self, gone: &HashSet<crate::dom::NodeId>) {
+        self.timings.forget(gone);
         self.handled.retain(|(node, _)| !gone.contains(node));
         self.forced.retain(|node| !gone.contains(node));
         self.ordered.retain(|node| !gone.contains(node));
@@ -496,6 +499,7 @@ pub(crate) struct Load {
     streaming: Option<Streaming>,
     next: u64,
     waiting: HashMap<u64, Wait>,
+    timings: timing::Timings,
     pub scripts: Vec<Script>,
     /// How many `@import`s each sheet of a `<link>` (by its path) has asked for: the order their
     /// sheets go in.
@@ -509,7 +513,7 @@ pub(crate) struct Load {
     /// The `<link>`s already asked for, mapped to the request key (resolved URL / kind) so
     /// switching `rel="preload"` -> `rel="stylesheet"` or toggling `media`/`disabled` reuses the
     /// same fetch without duplicate requests while changing `href` starts a fresh load.
-    linked: HashMap<crate::dom::NodeId, String>,
+    pub(crate) linked: HashMap<crate::dom::NodeId, String>,
     /// 显式移除 disabled 的 link；节点断开时仍保留，克隆不继承。
     explicitly_enabled: HashSet<crate::dom::NodeId>,
     preferred_styles: HashMap<crate::dom::NodeId, String>,
@@ -573,8 +577,8 @@ pub(crate) struct Load {
     pub(super) resume: bool,
     /// When the window's document committed.
     committed_at: Option<Instant>,
-    /// Top-level SVG whose XML tree has been committed and parsed.
-    pub(super) top_level_svg_read_pending: bool,
+    /// Top-level XML whose tree has been committed and parsed.
+    pub(super) top_level_xml_read_pending: bool,
 }
 
 impl Load {
@@ -757,7 +761,8 @@ impl Document {
             state.addresses = vec![url.to_string()];
             state.load.active = true;
             state.load.preferred_styles.clear();
-            state.load.top_level_svg_read_pending = false;
+            state.load.timings = timing::Timings::default();
+            state.load.top_level_xml_read_pending = false;
             // Attribute changes are how a handler or a script's `src` set later is heard.
             state.dom.watch_attrs = true;
             state.load.ready = Ready::Loading;
@@ -1010,7 +1015,14 @@ impl Document {
         };
         let did = !items.is_empty() || !pieces.is_empty();
         for (token, result) in items {
-            let wait = self.state.borrow_mut().load.waiting.remove(&token);
+            let wait = {
+                let mut state = self.state.borrow_mut();
+                state
+                    .load
+                    .timings
+                    .finish(token, verve::now(runtime.context()));
+                state.load.waiting.remove(&token)
+            };
             if let Some(wait) = wait {
                 self.arrived(runtime, wait, result);
             }
@@ -1041,7 +1053,8 @@ impl Document {
         true
     }
 
-    fn arrived(&self, runtime: &mut verve::Runtime, wait: Wait, result: LoadResult) {
+    fn arrived(&self, runtime: &mut verve::Runtime, wait: Wait, received: net::Received) {
+        let net::Received { result, origin } = received;
         match wait {
             Wait::Document => self.document_arrived(runtime, result),
             Wait::Frame(iframe, navigation) => {
@@ -1053,11 +1066,21 @@ impl Document {
                 node,
                 blocking,
                 url,
+                cors,
                 ..
-            } => sheets::fetched(self, node, blocking, &url, result),
-            Wait::Import(node, rank, blocking) => {
-                sheets::imported(self, (node, rank, blocking), result)
-            }
+            } => sheets::fetched(
+                self,
+                node,
+                blocking,
+                &url,
+                cors,
+                net::Received { result, origin },
+            ),
+            Wait::Import(node, source, blocking) => sheets::imported(
+                self,
+                (node, source, blocking),
+                net::Received { result, origin },
+            ),
             Wait::Image(url) => match result.body {
                 Ok(bytes) if result.status < 400 => {
                     crate::img_trace::net_img_done(
@@ -1080,7 +1103,9 @@ impl Document {
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
             Wait::Worker(kind, script) => script(worker_script(&self.state, kind, result)),
             Wait::Callback(done) => done(result),
-            Wait::Preload(key) => preload::arrived(self, runtime, key, result),
+            Wait::Preload(key) => {
+                preload::arrived(self, runtime, key, net::Received { result, origin })
+            }
         }
     }
 
@@ -1090,10 +1115,7 @@ impl Document {
         let mut streaming = self.state.borrow_mut().load.streaming.take();
         match piece {
             Piece::Head(head) => {
-                let markup = !head
-                    .mime
-                    .as_deref()
-                    .is_some_and(|mime| frames::mime_essence(mime) == "image/svg+xml")
+                let markup = !svg::handles_mime(head.mime.as_deref())
                     && matches!(
                         frames::Kind::of(head.mime.as_deref()),
                         frames::Kind::Html | frames::Kind::Xml | frames::Kind::Other
@@ -1205,7 +1227,7 @@ impl Document {
             .map(|secs| secs as f64 * 1000.0);
         let mut state = self.state.borrow_mut();
         state.load.committed_at = Some(Instant::now());
-        state.load.top_level_svg_read_pending = false;
+        state.load.top_level_xml_read_pending = false;
         let document = state.dom.document;
         state.dom.set_document_encoding(document, encoding);
         if let Some(ms) = last_modified {
@@ -1223,7 +1245,7 @@ impl Document {
     }
 
     fn document_arrived(&self, runtime: &mut verve::Runtime, result: LoadResult) {
-        if is_attachment(&result.headers) && result.body.is_ok() {
+        if net::is_attachment(&result.headers) && result.body.is_ok() {
             // The browser saves what it is told to save and shows nothing: the load fails, and
             // the embedder is asked to download the address.
             let url = result.url.to_string();
@@ -1241,7 +1263,7 @@ impl Document {
             Ok(bytes) => {
                 let url = result.url;
                 let mime = result.mime.as_deref();
-                if mime.is_some_and(|mime| frames::mime_essence(mime) == "image/svg+xml") {
+                if svg::handles_mime(mime) {
                     svg::document_arrived(self, runtime, url, &result.headers, mime, bytes);
                     return;
                 }
@@ -1459,33 +1481,8 @@ fn decode(decoder: &mut encoding_rs::Decoder, bytes: &[u8], last: bool) -> Strin
     text
 }
 
-/// Whether a response says it is to be saved, not shown (`Content-Disposition: attachment`).
-pub(crate) fn is_attachment(headers: &[(String, String)]) -> bool {
-    headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-disposition")
-            && value
-                .trim_start()
-                .get(..10)
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("attachment"))
-    })
-}
-
 /// Whether `request` is one the loader answers (a picture or a font), which the next pump asks
 /// for.
 pub(crate) fn is_load_request(request: &Request) -> bool {
     matches!(request, Request::Image(_) | Request::LoadFont { .. })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_attachment;
-
-    #[test]
-    fn only_an_attachment_disposition_is_saved() {
-        let header = |value: &str| vec![("Content-Disposition".to_owned(), value.to_owned())];
-        assert!(is_attachment(&header("attachment; filename=\"a.txt\"")));
-        assert!(is_attachment(&header("Attachment")));
-        assert!(!is_attachment(&header("inline")));
-        assert!(!is_attachment(&[]));
-    }
 }

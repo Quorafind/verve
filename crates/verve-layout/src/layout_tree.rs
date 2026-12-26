@@ -18,6 +18,7 @@ use taffy::{
 };
 
 mod fieldset;
+mod grid_area;
 mod natural;
 mod style_pool;
 
@@ -49,6 +50,7 @@ const CACHE_HAS_BASELINE_X: u8 = 1 << 2;
 const CACHE_HAS_BASELINE_Y: u8 = 1 << 3;
 const CACHE_HAS_LAST_BASELINE_X: u8 = 1 << 4;
 const CACHE_HAS_LAST_BASELINE_Y: u8 = 1 << 5;
+const CACHE_INDEFINITE_HEIGHT: u8 = 1 << 6;
 
 /// Explicit grid placement override for table cells and captions.
 ///
@@ -212,8 +214,11 @@ impl FinalCache {
     }
 
     #[inline]
-    fn get(&self, key: CacheKey) -> Option<LayoutOutput> {
-        if self.is_empty() || self.key != key {
+    fn get(&self, key: CacheKey, indefinite: bool) -> Option<LayoutOutput> {
+        if self.is_empty()
+            || self.key != key
+            || (self.flags & CACHE_INDEFINITE_HEIGHT != 0) != indefinite
+        {
             return None;
         }
         Some(LayoutOutput {
@@ -234,8 +239,11 @@ impl FinalCache {
     }
 
     #[inline]
-    fn store(&mut self, key: CacheKey, out: LayoutOutput) {
+    fn store(&mut self, key: CacheKey, out: LayoutOutput, indefinite: bool) {
         let mut flags = CACHE_VALID;
+        if indefinite {
+            flags |= CACHE_INDEFINITE_HEIGHT;
+        }
         if out.margins_can_collapse_through {
             flags |= CACHE_COLLAPSE_THROUGH;
         }
@@ -501,9 +509,8 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     float_shapes: FxHashMap<u32, crate::shapes::ShapeOutside>,
     /// Resolved CSS Grid tracks `(columns, rows)` keyed by grid container node index.
     grid_tracks: FxHashMap<u32, (ResolvedGridTracks, ResolvedGridTracks)>,
-    /// Containing grid-area origin `(left, top)` relative to the grid container's border box,
-    /// keyed by absolutely positioned grid child node index.
-    abspos_grid_area_origins: FxHashMap<u32, [f32; 2]>,
+    /// 仅保存绝对定位或需要独立测量的网格项，不扩展逐节点结构。
+    grid_areas: FxHashMap<u32, Option<Rect<f32>>>,
     /// The legends of the fieldsets that have one, keyed by the fieldset's node index.
     legends: FxHashMap<u32, Legend>,
     /// What the replaced boxes whose size layout finds are by themselves, keyed by node index.
@@ -524,7 +531,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
             leaf_floats: FxHashMap::default(),
             float_shapes: FxHashMap::default(),
             grid_tracks: FxHashMap::default(),
-            abspos_grid_area_origins: FxHashMap::default(),
+            grid_areas: FxHashMap::default(),
             legends: FxHashMap::default(),
             naturals: FxHashMap::default(),
             dead_child_slots: 0,
@@ -537,13 +544,6 @@ impl<NodeContext> LayoutTree<NodeContext> {
         node: NodeId,
     ) -> Option<&(ResolvedGridTracks, ResolvedGridTracks)> {
         self.grid_tracks.get(&(usize::from(node) as u32))
-    }
-
-    #[inline]
-    pub(crate) fn abspos_grid_area_origin(&self, node: NodeId) -> Option<[f32; 2]> {
-        self.abspos_grid_area_origins
-            .get(&(usize::from(node) as u32))
-            .copied()
     }
 
     #[inline]
@@ -652,6 +652,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.leaf_floats.remove(&(idx as u32));
         self.float_shapes.remove(&(idx as u32));
         self.grid_tracks.remove(&(idx as u32));
+        self.grid_areas.remove(&(idx as u32));
         self.legends.remove(&(idx as u32));
         self.naturals.remove(&(idx as u32));
         self.free_list.push(idx as u32);
@@ -1299,8 +1300,12 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> CacheTree
     #[inline(always)]
     fn cache_get(&self, node_id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let key = CacheKey::from_input(input);
+        let indefinite = input.sizing_mode == taffy::SizingMode::ContentSizeIndefiniteHeight;
         match input.run_mode {
-            RunMode::PerformLayout => self.tree.nodes[usize::from(node_id)].cache.get(key),
+            RunMode::PerformLayout => self.tree.nodes[usize::from(node_id)]
+                .cache
+                .get(key, indefinite),
+            RunMode::ComputeSize if indefinite => None,
             RunMode::ComputeSize => {
                 let idx = usize::from(node_id) as u32;
                 let size = self.measures.get(&idx)?.get(&key)?;
@@ -1313,12 +1318,14 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> CacheTree
     #[inline(always)]
     fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, layout_output: LayoutOutput) {
         let key = CacheKey::from_input(input);
+        let indefinite = input.sizing_mode == taffy::SizingMode::ContentSizeIndefiniteHeight;
         match input.run_mode {
             RunMode::PerformLayout => {
                 self.tree.nodes[usize::from(node_id)]
                     .cache
-                    .store(key, layout_output);
+                    .store(key, layout_output, indefinite);
             }
+            RunMode::ComputeSize if indefinite => {}
             RunMode::ComputeSize => {
                 let idx = usize::from(node_id) as u32;
                 let slot = compute_measure_slot(input.known_dimensions, input.available_space);
@@ -1480,10 +1487,8 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutGridContainer
             .insert(usize::from(node_id) as u32, (columns, rows));
     }
 
-    fn set_abspos_grid_area_origin(&mut self, child_node_id: NodeId, origin: Point<f32>) {
-        self.tree
-            .abspos_grid_area_origins
-            .insert(usize::from(child_node_id) as u32, [origin.x, origin.y]);
+    fn set_grid_area(&mut self, child: NodeId, area: Rect<f32>) {
+        self.tree.record_grid_area(child, area);
     }
 }
 

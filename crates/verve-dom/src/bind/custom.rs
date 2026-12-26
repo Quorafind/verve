@@ -12,9 +12,10 @@ use std::collections::HashSet;
 
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::builtins::JsPromise};
 use verve::native::{self, arg, arg_text, js_text, list_of, text_of, type_error};
+use verve::{MAIN_WORLD, WorldId};
 
-use super::node::{existing_wrapper, read_dom, with_dom, wrap};
-use super::{Method, dom_error};
+use super::node::{existing_wrapper, read_dom, with_dom, wrap, wrap_opt};
+use super::{Kind, Method, dom_error, handle_of};
 use crate::dom::{AttrChange, Namespace, NodeId, is_custom_element_name};
 use crate::state::shared;
 
@@ -22,6 +23,7 @@ use crate::state::shared;
 pub struct Definition {
     name: String,
     class: JsObject,
+    registry_world: WorldId,
     /// The attributes of the class's `observedAttributes`.
     observed: Vec<String>,
 }
@@ -108,6 +110,7 @@ pub fn construct_html_element(
     let object = verve::dom_events::host_target_in(prototype, host, context.heap_mut());
     super::node::adopt(context, id, &object);
     shared(context).borrow_mut().custom.nodes.insert(id);
+    with_dom(context, |dom| dom.mark_custom_defined(id));
     Ok(object.into())
 }
 
@@ -158,21 +161,29 @@ struct Plan {
 }
 
 /// What upgrading `id` takes, or `None` when it is no element to upgrade.
-fn upgrade_plan(context: &Context, id: NodeId) -> Option<Plan> {
+fn upgrade_plan(context: &Context, id: NodeId, copy_root: Option<NodeId>) -> Option<Plan> {
     let state = shared(context);
     let state = state.borrow();
     let node = state.dom.get(id)?;
-    if node.namespace != Namespace::Html || state.custom.nodes.contains(&id) {
+    if node.namespace != Namespace::Html || node.custom_failed() || state.custom.nodes.contains(&id)
+    {
         return None;
     }
-    let tag = node.tag()?.to_owned();
-    let definition = state.custom.named(&tag)?;
+    let tag = node.tag()?;
+    let definition = state.custom.named(tag)?;
+    if let Some(root) = copy_root
+        && (definition.registry_world != MAIN_WORLD
+            || state.dom.node_document(id) != state.dom.document
+            || !state.dom.shadow_including_contains(root, id))
+    {
+        return None;
+    }
     let attrs = (state.dom.attributes(id).into_iter())
         .filter(|(name, _)| definition.observed.contains(name))
         .collect();
     let class = definition.class.clone();
     Some(Plan {
-        tag,
+        tag: tag.to_owned(),
         class,
         attrs,
         connected: state.dom.is_connected(id),
@@ -181,16 +192,17 @@ fn upgrade_plan(context: &Context, id: NodeId) -> Option<Plan> {
 
 /// Runs the class defined for `id`'s tag on it, if there is one and it is not an instance yet,
 /// and tells it what it has. Answers whether it did, `connectedCallback` included.
-fn upgrade(context: &mut Context, id: NodeId) -> bool {
+fn upgrade(context: &mut Context, id: NodeId, copy_root: Option<NodeId>) -> bool {
     let Some(Plan {
         tag,
         class,
         attrs,
         connected,
-    }) = upgrade_plan(context, id)
+    }) = upgrade_plan(context, id, copy_root)
     else {
         return false;
     };
+    shared(context).borrow_mut().dom.mark_custom_failed(id);
     shared(context)
         .borrow_mut()
         .custom
@@ -213,6 +225,12 @@ fn upgrade(context: &mut Context, id: NodeId) -> bool {
         return false;
     }
     shared(context).borrow_mut().custom.nodes.insert(id);
+    with_dom(context, |dom| {
+        if let Some(node) = dom.get_mut(id) {
+            node.set_custom_failed(false);
+        }
+        dom.mark_custom_defined(id);
+    });
     for (name, value) in attrs {
         let args = [js_text(&name), JsValue::null(), js_text(&value)];
         call_back(context, id, "attributeChangedCallback", &args);
@@ -221,6 +239,26 @@ fn upgrade(context: &mut Context, id: NodeId) -> bool {
         call_back(context, id, "connectedCallback", &[]);
     }
     true
+}
+
+/// 主文档的副本在完整子树建好后升级；不借用其他窗口或隔离世界的定义。
+pub(crate) fn wrap_copy(context: &mut Context, copy: Option<NodeId>) -> JsValue {
+    let wrapped = wrap_opt(context, copy);
+    let Some(root) = copy.filter(|_| verve::current_world(context) == MAIN_WORLD) else {
+        return wrapped;
+    };
+    let candidates = {
+        let state = shared(context);
+        let state = state.borrow();
+        if state.custom.is_empty() || state.dom.node_document(root) != state.dom.document {
+            return wrapped;
+        }
+        state.dom.shadow_including_tree(root)
+    };
+    for id in candidates {
+        upgrade(context, id, Some(root));
+    }
+    wrapped
 }
 
 /// Whether `id` is a custom element listening for `name`.
@@ -262,7 +300,7 @@ pub fn react(context: &mut Context, attrs: Vec<AttrChange>, moved: Vec<(NodeId, 
 /// An element joined the document (`connected`) or left it: upgraded if it is not yet an
 /// instance, then told.
 fn moved_element(context: &mut Context, id: NodeId, connected: bool) {
-    if connected && upgrade(context, id) {
+    if connected && upgrade(context, id, None) {
         return;
     }
     if shared(context).borrow().custom.nodes.contains(&id) {
@@ -287,7 +325,9 @@ fn observed_attributes(class: &JsObject, context: &mut Context) -> JsResult<Vec<
         .collect()
 }
 
-fn define(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+fn define(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let registry_world =
+        handle_of(this, Kind::CustomRegistry).ok_or_else(|| type_error("Illegal invocation"))?;
     let name = arg_text(args, 0, context)?;
     let Some(class) = arg(args, 1).as_object().filter(|c| c.is_constructor()) else {
         return Err(type_error(
@@ -319,6 +359,7 @@ fn define(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
         state.custom.definitions.push(Definition {
             name,
             class: class.clone(),
+            registry_world,
             observed,
         });
     }
@@ -330,7 +371,7 @@ fn define(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
             .collect()
     });
     for id in candidates {
-        upgrade(context, id);
+        upgrade(context, id, None);
     }
     // Whoever waited for it hears now.
     let waiting: Vec<JsValue> = {
@@ -378,7 +419,7 @@ pub const METHODS: &[Method] = &[
     ("upgrade", 1, |_, args, cx| {
         let root = super::node_arg(args, 0, "upgrade", "CustomElementRegistry")?;
         for id in read_dom(cx, |dom| dom.shadow_including_tree(root)) {
-            upgrade(cx, id);
+            upgrade(cx, id, None);
         }
         Ok(JsValue::undefined())
     }),

@@ -142,6 +142,7 @@ type CachedSnapshot = ((u64, (f32, f32)), Snapshot);
 #[derive(Default)]
 pub(crate) struct View {
     computed: Computed,
+    focus_within_path: Vec<NodeId>,
     changed: FxHashSet<NodeId>,
     restyled: FxHashSet<NodeId>,
     partitions: FxHashSet<NodeId>,

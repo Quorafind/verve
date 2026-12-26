@@ -115,6 +115,11 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
     if features.has(TreeFeatures::INTRINSIC_WIDTH) && crate::sizing::apply_margin_trim(tree) {
         tree.invalidate_room_fits();
     }
+    let targets = if features.has(TreeFeatures::INTRINSIC_WIDTH) {
+        crate::sizing::intrinsic_targets(tree)
+    } else {
+        Vec::new()
+    };
     if features.has(TreeFeatures::CLASSIC_SCROLLBAR) {
         scroll::settle_scrollbars(tree, measurer, laid);
     } else {
@@ -135,12 +140,11 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
         read_into(tree, laid);
     }
     if features.has(TreeFeatures::PERCENT_PADDING) && resolve_percent_padding(tree, laid) {
+        tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, laid);
     }
-    if features.has(TreeFeatures::INTRINSIC_WIDTH)
-        && crate::sizing::size_intrinsic_widths(tree, laid, measurer)
-    {
+    if crate::sizing::size_intrinsic_widths(tree, laid, &targets, measurer) {
         tree.invalidate_room_fits();
         tree.compute(measurer);
         read_into(tree, laid);
@@ -559,16 +563,13 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
         .map(|node| (node, node.props.padding_percent))
         .filter(|(_, shares)| *shares != [None; 2])
     {
-        // In-flow grid items resolve percentage padding against their grid area's inline size,
-        // which Taffy computes directly in grid track sizing and alignment.
-        if !node.props.position.is_out_of_flow()
-            && node.parent().is_some_and(|parent| {
-                matches!(
-                    tree.boxes[parent].props.display,
-                    Display::Grid | Display::InlineGrid
-                )
-            })
-        {
+        // 网格对齐已按实际区域的行内尺寸求值，绝对定位后代也不能改回整张网格的宽度。
+        if node.parent().is_some_and(|parent| {
+            matches!(
+                tree.boxes[parent].props.display,
+                Display::Grid | Display::InlineGrid
+            )
+        }) {
             continue;
         }
         let basis = node.parent().map_or(tree.viewport.0, |parent| {
@@ -1080,7 +1081,8 @@ pub(crate) fn constrain(
 ) -> [f32; 2] {
     let [w, h] = natural;
     let min = min.map(|limit| limit.unwrap_or(0.));
-    let max = max.map(|limit| limit.unwrap_or(f32::INFINITY));
+    let max =
+        std::array::from_fn::<_, 2, _>(|axis| max[axis].unwrap_or(f32::INFINITY).max(min[axis]));
     let (min_w, min_h, max_w, max_h) = (min[0], min[1], max[0], max[1]);
     let (wide, narrow) = (w > max_w, w < min_w);
     let (tall, short) = (h > max_h, h < min_h);
@@ -1178,6 +1180,23 @@ pub(crate) fn extent_of(tree: &BoxTree, laid: &Laid, counted: &[usize]) -> [f32;
 #[cfg(test)]
 mod ratio_tests {
     use super::constrain;
+
+    #[test]
+    fn conflicting_limits_transfer_the_minimum_across_the_ratio() {
+        let natural = [80., 40.];
+        assert_eq!(
+            constrain(natural, [None, Some(10.)], [None, Some(5.)]),
+            [20., 10.]
+        );
+        assert_eq!(
+            constrain(natural, [Some(18.), None], [Some(5.), None]),
+            [18., 9.]
+        );
+        assert_eq!(
+            constrain(natural, [None, Some(10.)], [Some(12.), Some(5.)]),
+            [12., 10.]
+        );
+    }
 
     // The sizes are what Electron 39.8.10 (Chromium 142) laid out at DPR 1 for a 40x20 picture.
     #[test]

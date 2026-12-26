@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::common::{Page, on_page, style};
-use verve_dom::{LoadError, LoadRequest, LoadResult, Loader, Options};
+use verve_dom::{CorsMode, LoadError, LoadRequest, LoadResult, Loader, Options};
 
 type FetchCounts = Rc<RefCell<HashMap<String, usize>>>;
 type PendingFetch = (LoadRequest, Box<dyn FnOnce(LoadResult)>);
@@ -175,6 +175,351 @@ fn http_error_keeps_an_empty_sheet_but_never_parses_the_error_body() {
 }
 
 #[test]
+fn stylesheet_request_mode_is_fixed_before_attribute_changes() {
+    on_page(|| {
+        let (mut page, loader, _, queue) = setup(&[
+            ("index.html", "<!doctype html><head></head>"),
+            ("a.css", "p { color: red }"),
+        ]);
+        page.document
+            .navigate_initial(&mut page.runtime, "app://site/index.html");
+        drain(&mut page, &loader, &queue);
+        page.eval(
+            "const link = document.createElement('link');
+             link.rel = 'stylesheet'; link.href = 'app://other/a.css';
+             document.head.appendChild(link); link.crossOrigin = 'anonymous';",
+        );
+        let (request, done) = queue.borrow_mut().pop().unwrap();
+        assert_eq!(request.cors, CorsMode::NoCors);
+        done(loader.answer(request));
+        drain(&mut page, &loader, &queue);
+        assert_eq!(
+            page.eval("(() => { try { link.sheet.cssRules; return 'none' } catch (e) { return e.name } })()"),
+            "SecurityError"
+        );
+        page.eval(
+            "const same = document.createElement('link');
+             same.rel = 'stylesheet'; same.crossOrigin = 'anonymous';
+             same.href = '/a.css'; document.head.appendChild(same);
+             same.removeAttribute('crossorigin');",
+        );
+        let (request, done) = queue.borrow_mut().pop().unwrap();
+        assert_eq!(request.cors, CorsMode::Cors { credentials: false });
+        done(loader.answer(request));
+        drain(&mut page, &loader, &queue);
+        assert_eq!(page.eval("String(same.sheet.cssRules.length)"), "1");
+    });
+}
+
+#[test]
+fn network_error_sheet_is_empty_and_not_origin_clean() {
+    on_page(|| {
+        let (mut page, loader, _, queue) = setup(&[("index.html", "<!doctype html><head></head>")]);
+        page.document
+            .navigate_initial(&mut page.runtime, "app://site/index.html");
+        drain(&mut page, &loader, &queue);
+        page.eval(
+            "const link = document.createElement('link');
+             link.rel = 'stylesheet'; link.href = '/broken.css';
+             let event = ''; link.onerror = () => event = 'error';
+             document.head.appendChild(link);",
+        );
+        let (request, done) = queue.borrow_mut().pop().unwrap();
+        done(LoadResult::failed(request.url, -2, "ERR_FAILED"));
+        drain(&mut page, &loader, &queue);
+        assert_eq!(page.eval("event"), "error");
+        assert_eq!(
+            page.eval("String(document.styleSheets[0] === link.sheet)"),
+            "true"
+        );
+        assert_eq!(
+            page.eval("(() => { try { link.sheet.cssRules; return 'none' } catch (e) { return e.name } })()"),
+            "SecurityError"
+        );
+    });
+}
+
+#[test]
+fn wrong_mime_stylesheet_reports_error_without_exposing_response() {
+    on_page(|| {
+        let (mut page, loader, _, queue) = setup(&[
+            ("index.html", "<!doctype html><head></head>"),
+            ("a.css", "p { color: red }"),
+        ]);
+        page.document
+            .navigate_initial(&mut page.runtime, "app://site/index.html");
+        drain(&mut page, &loader, &queue);
+        page.eval(
+            "let event = ''; const link = document.createElement('link');
+             link.rel = 'stylesheet'; link.href = '/a.css';
+             link.onerror = () => event = 'error';
+             document.head.appendChild(link);",
+        );
+        let (request, done) = queue.borrow_mut().pop().unwrap();
+        let mut response = loader.answer(request);
+        response.mime = Some("text/plain".into());
+        done(response);
+        drain(&mut page, &loader, &queue);
+        assert_eq!(page.eval("event"), "error");
+        assert_eq!(
+            page.eval("(() => { try { link.sheet.cssRules; return 'none' } catch (e) { return e.name } })()"),
+            "SecurityError"
+        );
+    });
+}
+
+#[test]
+fn same_custom_origin_without_mime_loads_and_remains_readable() {
+    on_page(|| {
+        let (mut page, loader, _, queue) = setup(&[
+            ("index.html", "<!doctype html><head></head>"),
+            ("a.css", "p { color: red }"),
+        ]);
+        page.document
+            .navigate_initial(&mut page.runtime, "app://site/index.html");
+        drain(&mut page, &loader, &queue);
+        page.eval(
+            "let event = ''; const link = document.createElement('link');
+             link.rel = 'stylesheet'; link.href = '/a.css';
+             link.onload = () => event = 'load';
+             document.head.appendChild(link);",
+        );
+        let (request, done) = queue.borrow_mut().pop().unwrap();
+        let mut response = loader.answer(request);
+        response.mime = None;
+        done(response);
+        drain(&mut page, &loader, &queue);
+        assert_eq!(page.eval("event"), "load");
+        assert_eq!(page.eval("String(link.sheet.cssRules.length)"), "1");
+    });
+}
+
+#[test]
+fn cross_origin_stylesheet_cors_accepts_only_allowed_response() {
+    on_page(|| {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten().take(2) {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let allow = if first.contains("/allowed.css") {
+                    "Access-Control-Allow-Origin: *\r\n"
+                } else {
+                    ""
+                };
+                let body = "p { color: red }";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n{allow}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let (mut page, _, _, _) = setup(&[("index.html", "<!doctype html><head></head>")]);
+        page.runtime.set_permissions(verve::Permissions::all());
+        page.document.load_html(
+            &mut page.runtime,
+            &format!("http://localhost:{port}/page"),
+            "<!doctype html><head></head>",
+        );
+        page.eval(&format!(
+            "let events = [];
+             function add(path) {{
+               const link = document.createElement('link');
+               link.rel = 'stylesheet'; link.crossOrigin = 'anonymous';
+               link.href = 'http://127.0.0.1:{port}/' + path;
+               link.onload = () => events.push(path + ':load');
+               link.onerror = () => events.push(path + ':error');
+               document.head.appendChild(link); return link;
+             }}
+             const allowed = add('allowed.css'), denied = add('denied.css');"
+        ));
+        for _ in 0..500 {
+            page.settle();
+            page.runtime.run_network_until(None);
+            page.document.pump_loads(&mut page.runtime);
+            if page.eval("String(events.length)") == "2" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            page.eval("events.sort().join(',')"),
+            "allowed.css:load,denied.css:error"
+        );
+        assert_eq!(page.eval("String(allowed.sheet.cssRules.length)"), "1");
+        assert_eq!(
+            page.eval("(() => { try { denied.sheet.cssRules; return 'none' } catch (e) { return e.name } })()"),
+            "SecurityError"
+        );
+    });
+}
+
+#[test]
+fn loopback_stylesheet_redirect_chain_preserves_origin_clean() {
+    on_page(|| {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        let second_port = second.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in first.incoming().flatten().take(4) {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let location = if request.contains(" /same.css ") {
+                    Some(format!("http://127.0.0.1:{first_port}/same-final.css"))
+                } else if request.contains(" /cross.css ") {
+                    Some(format!("http://127.0.0.1:{second_port}/middle.css"))
+                } else {
+                    None
+                };
+                if let Some(location) = location {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                } else if request.contains(" /same-final.css ")
+                    || request.contains(" /cross-final.css ")
+                {
+                    let body = if request.contains(" /same-final.css ") {
+                        "#p { margin-left: 21px }"
+                    } else {
+                        "#p { margin-right: 37px }"
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = second.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if request.contains(" /middle.css ") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{first_port}/cross-final.css\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            }
+        });
+        let (mut page, _, _, _) = setup(&[]);
+        page.runtime.set_permissions(verve::Permissions::all());
+        page.document.load_html(
+            &mut page.runtime,
+            &format!("http://127.0.0.1:{first_port}/page"),
+            "<!doctype html><head></head><body><p id='p'>hello</p></body>",
+        );
+        page.eval(
+            "let events = [];
+             function add(href) {
+               const link = document.createElement('link');
+               link.rel = 'stylesheet'; link.href = href;
+               link.onload = () => events.push(href + ':load');
+               link.onerror = () => events.push(href + ':error');
+               document.head.appendChild(link); return link;
+             }
+             const same = add('/same.css'), cross = add('/cross.css');",
+        );
+        for _ in 0..500 {
+            page.settle();
+            page.runtime.run_network_until(None);
+            page.document.pump_loads(&mut page.runtime);
+            if page.eval("String(events.length)") == "2" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            page.eval("events.sort().join(',')"),
+            "/cross.css:load,/same.css:load"
+        );
+        assert_eq!(style(&mut page, "p", "margin-left"), "21px");
+        assert_eq!(style(&mut page, "p", "margin-right"), "37px");
+        assert_eq!(page.eval("String(same.sheet.cssRules.length)"), "1");
+        assert_eq!(
+            page.eval("['cssRules', 'insertRule', 'deleteRule'].map(name => { try { if (name === 'cssRules') cross.sheet.cssRules; else if (name === 'insertRule') cross.sheet.insertRule('p {}', 0); else cross.sheet.deleteRule(0); return 'none' } catch (error) { return error.name } }).join(',')"),
+            "SecurityError,SecurityError,SecurityError"
+        );
+        assert_eq!(
+            page.eval("cross.sheet.href"),
+            format!("http://127.0.0.1:{first_port}/cross.css")
+        );
+    });
+}
+
+#[test]
+fn custom_loader_imports_keep_cross_origin_rules_protected() {
+    on_page(|| {
+        let html = r#"<!doctype html><head>
+            <style>@import "app://site/same.css"; @import "app://other/cross.css";</style>
+            </head><body><p id="p">hello</p></body>"#;
+        let (mut page, loader, counts, queue) = setup(&[
+            ("index.html", html),
+            ("same.css", "#p { margin-left: 23px }"),
+            ("cross.css", "#p { margin-right: 41px }"),
+        ]);
+        page.document
+            .navigate_initial(&mut page.runtime, "app://site/index.html");
+        drain(&mut page, &loader, &queue);
+        assert_eq!(counts.borrow().get("same.css"), Some(&1));
+        assert_eq!(counts.borrow().get("cross.css"), Some(&1));
+        assert_eq!(style(&mut page, "p", "margin-left"), "23px");
+        assert_eq!(style(&mut page, "p", "margin-right"), "41px");
+        assert_eq!(
+            page.eval("const rules = document.querySelector('style').sheet.cssRules; const same = rules[0].styleSheet, cross = rules[1].styleSheet; String(same.cssRules.length)"),
+            "1"
+        );
+        assert_eq!(
+            page.eval("['cssRules', 'insertRule', 'deleteRule'].map(name => { try { if (name === 'cssRules') cross.cssRules; else if (name === 'insertRule') cross.insertRule('p {}', 0); else cross.deleteRule(0); return 'none' } catch (error) { return error.name } }).join(',')"),
+            "SecurityError,SecurityError,SecurityError"
+        );
+        assert_eq!(style(&mut page, "p", "margin-right"), "41px");
+    });
+}
+
+#[test]
 fn preferred_set_follows_insertion_not_tree_order_or_removal() {
     on_page(|| {
         let html = r#"<!doctype html><style title="">#p { margin-top: 7px }</style>
@@ -314,6 +659,10 @@ fn preload_as_style_onload_promotes_without_refetching() {
         assert_eq!(page.eval("String(window.fired)"), "true");
         assert_eq!(style(&mut page, "p", "padding-left"), "33px");
         assert_eq!(counts.borrow().get("pre.css").copied(), Some(1));
+        assert_eq!(
+            page.eval("String(document.getElementById('pre').sheet.cssRules.length)"),
+            "1"
+        );
     });
 }
 

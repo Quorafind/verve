@@ -192,14 +192,14 @@ impl Compound {
         })
     }
 
-    /// Whether the compound, or a list in it, has a `:has()`, `:empty`, `:active`, `:hover` or
-    /// `:fullscreen`.
+    /// Whether the compound, or a list in it, has a pseudo-class that reads state outside it.
     fn reads_state(&self) -> bool {
         self.pseudo.iter().any(|pseudo| match pseudo {
             Pseudo::Has(_)
             | Pseudo::Empty
             | Pseudo::Active
             | Pseudo::Hover
+            | Pseudo::FocusWithin
             | Pseudo::PopoverOpen
             | Pseudo::Fullscreen => true,
             Pseudo::Not(list)

@@ -453,7 +453,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     };
 
     // If only the container's size has been requested
-    if run_mode == RunMode::ComputeSize {
+    if run_mode == RunMode::ComputeSize
+        && !items.iter().any(|item| item.writing_mode.is_vertical() != is_vertical)
+    {
         return LayoutOutput::from_outer_size(container_border_box);
     }
 
@@ -506,6 +508,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
         if rerun_column_sizing {
             // Re-run track sizing algorithm for Inline axis
+            let sizing_node_size = if outer_node_size.width.is_none() && !has_percentage_column {
+                inner_node_size.with(AbstractAxis::Inline, None)
+            } else {
+                inner_node_size
+            };
             track_sizing_algorithm(
                 tree,
                 AbstractAxis::Inline,
@@ -514,7 +521,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 justify_content,
                 align_content,
                 available_grid_space,
-                inner_node_size,
+                sizing_node_size,
                 &mut columns,
                 &mut rows,
                 &mut items,
@@ -522,7 +529,6 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 column_baselines,
                 is_vertical,
             );
-
             let parent_height_indefinite = !available_space.height.is_definite();
             let mut rerun_row_sizing = parent_height_indefinite && has_percentage_row;
 
@@ -622,6 +628,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         }
 
         if rerun_row_sizing {
+            let sizing_node_size = if outer_node_size.height.is_none() && !has_percentage_row {
+                inner_node_size.with(AbstractAxis::Block, None)
+            } else {
+                inner_node_size
+            };
             track_sizing_algorithm(
                 tree,
                 AbstractAxis::Block,
@@ -630,7 +641,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 align_content,
                 justify_content,
                 available_grid_space,
-                inner_node_size,
+                sizing_node_size,
                 &mut rows,
                 &mut columns,
                 &mut items,
@@ -948,8 +959,6 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     .unwrap_or(container_border_box.width - border.right - scrollbar_gutter.right),
             };
             drop(child_style);
-            tree.set_abspos_grid_area_origin(child, Point { x: grid_area.left, y: grid_area.top });
-
             let _positioned = align_and_position_item(
                 tree,
                 child,

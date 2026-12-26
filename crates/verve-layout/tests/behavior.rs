@@ -5,6 +5,8 @@
 #[path = "behavior/chromium.rs"]
 mod chromium;
 mod common;
+#[path = "behavior/replaced_intrinsic.rs"]
+mod replaced_intrinsic;
 #[path = "behavior/sizing.rs"]
 mod sizing;
 

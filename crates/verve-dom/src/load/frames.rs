@@ -13,7 +13,7 @@ use boa_engine::Context;
 use encoding_rs::{Encoding, UTF_8};
 use url::Url;
 
-use super::{Destination, LoadResult, Wait, is_attachment, net};
+use super::{Destination, LoadResult, Wait, net};
 use crate::charset::{read_document, read_text, read_xml};
 use crate::dom::NodeId;
 use crate::state::{State, shared};
@@ -607,7 +607,7 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             .map(|secs| secs as f64 * 1000.0);
         let (markup, xml_type, encoding) = match &result.body {
             // What is to be saved, or did not come, shows an empty document.
-            Ok(bytes) if !is_attachment(&result.headers) => {
+            Ok(bytes) if !net::is_attachment(&result.headers) => {
                 let mime = result.mime.as_deref();
                 let kind = Kind::of(mime);
                 // A document that says no encoding is in its parent's, when they share an origin.

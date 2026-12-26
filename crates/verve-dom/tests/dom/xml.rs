@@ -50,6 +50,100 @@ fn the_xml_parser_keeps_names_namespaces_and_what_else_a_document_holds() {
 }
 
 #[test]
+fn xhtml_attributes_keep_case_for_selectors_and_dom_mutations() {
+    on_page(|| {
+        let mut page = page();
+        assert_eq!(
+            page.eval(
+                r#"const xhtml = new DOMParser().parseFromString(
+                     '<div xmlns="http://www.w3.org/1999/xhtml" itemName="mixed"><span/></div>',
+                     'application/xhtml+xml');
+                   const parent = xhtml.documentElement;
+                   const child = parent.firstElementChild;
+                   const parsed = [parent.getAttribute('itemName'), parent.hasAttribute('itemname'),
+                                   child.matches('[itemName] > span'), child.matches('[itemname] > span')];
+                   parent.setAttribute('itemname', 'lower');
+                   parent.removeAttribute('itemName');
+                   const html = document.createElement('div');
+                   html.setAttribute('itemName', 'folded');
+                   [...parsed, parent.hasAttribute('itemName'), parent.getAttribute('itemname'),
+                    child.matches('[itemName] > span'), child.matches('[itemname] > span'),
+                    html.getAttributeNames(), html.getAttribute('ITEMNAME')].join('|')"#
+            ),
+            "mixed|false|true|false|false|lower|false|true|itemname|folded"
+        );
+    });
+}
+
+#[test]
+fn xhtml_public_identifiers_resolve_named_entities_without_loading_external_dtds() {
+    on_page(|| {
+        let mut page = page();
+        assert_eq!(
+            page.eval(
+                r#"const ids = [
+                    '-//W3C//DTD XHTML 1.0 Transitional//EN',
+                    '-//W3C//DTD XHTML 1.1//EN',
+                    '-//W3C//DTD XHTML 1.0 Strict//EN',
+                    '-//W3C//DTD XHTML 1.0 Frameset//EN',
+                    '-//W3C//DTD XHTML Basic 1.0//EN',
+                    '-//W3C//DTD XHTML 1.1 plus MathML 2.0//EN',
+                    '-//W3C//DTD XHTML 1.1 plus MathML 2.0 plus SVG 1.1//EN',
+                    '-//W3C//DTD MathML 2.0//EN',
+                    '-//WAPFORUM//DTD XHTML Mobile 1.0//EN',
+                    '-//WAPFORUM//DTD XHTML Mobile 1.1//EN',
+                    '-//WAPFORUM//DTD XHTML Mobile 1.2//EN'
+                 ];
+                 const parse = source => new DOMParser().parseFromString(source, 'application/xml');
+                 const docs = ids.map(id => parse(
+                   `<!DOCTYPE root PUBLIC "${id}" "https://invalid.example/never.dtd">
+                    <root value="&nbsp;&NotEqualTilde;">&copy;</root>`));
+                 const known = docs.every(doc =>
+                   doc.documentElement.localName === 'root' &&
+                   doc.documentElement.getAttribute('value') === '\u00a0\u2242\u0338' &&
+                   doc.documentElement.textContent === '\u00a9');
+                 const other = parse('<!DOCTYPE root PUBLIC "-//OTHER//DTD Test//EN" "https://invalid.example/never.dtd"><root>&nbsp;</root>');
+                 const none = parse('<root>&nbsp;</root>');
+                 const system = parse('<!DOCTYPE root SYSTEM "https://invalid.example/never.dtd"><root>&nbsp;</root>');
+                 const unknown = parse(`<!DOCTYPE root PUBLIC "${ids[2]}" "unreachable"><root>&notAnEntity;</root>`);
+                 [known, other.documentElement.localName, none.documentElement.localName,
+                  system.documentElement.localName, unknown.documentElement.localName].join('|')"#
+            ),
+            "true|parsererror|parsererror|parsererror|parsererror"
+        );
+    });
+}
+
+#[test]
+fn xhtml_local_entities_preserve_xml_contexts_and_internal_precedence() {
+    on_page(|| {
+        let mut page = page();
+        assert_eq!(
+            page.eval(
+                r#"const source = `<?xml version="1.0"?>
+                  <!-- <!DOCTYPE fake PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "fake"> -->
+                  <!DOCTYPE root PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "unreachable" [
+                    <!ENTITY nbsp "internal">
+                    <!ENTITY custom "&copy;">
+                  ]>
+                  <root value="&nbsp;|&copy;"><!-- &nbsp; -->
+                    <?probe &copy;?><script><![CDATA[const text = "&nbsp;";]]></script>
+                    <text>&nbsp;|&custom;|&NotEqualTilde;</text>
+                  </root>`;
+                 const doc = new DOMParser().parseFromString(source, 'application/xml');
+                 const root = doc.documentElement;
+                 [root.localName, root.getAttribute('value'),
+                  Array.from(root.childNodes).find(node => node.nodeType === 8).data,
+                  Array.from(root.childNodes).find(node => node.nodeType === 7).data,
+                  root.getElementsByTagName('script')[0].textContent,
+                  root.getElementsByTagName('text')[0].textContent].join('|')"#
+            ),
+            "root|internal|\u{a9}| &nbsp; |&copy;|const text = \"&nbsp;\";|internal|\u{a9}|\u{2242}\u{338}"
+        );
+    });
+}
+
+#[test]
 fn an_xml_document_made_by_script_keeps_its_names_and_is_written_as_xml() {
     on_page(|| {
         let mut page = page();
@@ -244,7 +338,7 @@ fn a_frame_loads_xml_with_the_xml_parser_and_runs_its_scripts() {
 }
 
 #[test]
-fn a_top_level_svg_document_loads_its_xhtml_script() {
+fn top_level_svg_and_xhtml_documents_load_their_scripts() {
     use std::collections::HashMap;
     use verve_dom::{LoadRequest, LoadResult, Loader};
 
@@ -351,5 +445,67 @@ fn a_top_level_svg_document_loads_its_xhtml_script() {
             }
         }
         assert_eq!(page.eval("String(globalThis.svgImageScriptRan)"), "false");
+    });
+
+    on_page(|| {
+        let mut files = HashMap::new();
+        files.insert(
+            "test.xhtml".to_owned(),
+            (
+                br#"<?xml version="1.0"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                  <head>
+                    <style media="screen, print" id="test-style"></style>
+                    <script src="/report.js"/>
+                    <script>globalThis.xhtmlOrder.push('inline');</script>
+                  </head>
+                  <body><div id="log"/></body>
+                </html>"#
+                    .to_vec(),
+                "application/xhtml+xml",
+            ),
+        );
+        files.insert(
+            "report.js".to_owned(),
+            (
+                b"globalThis.xhtmlOrder.push('external');".to_vec(),
+                "text/javascript",
+            ),
+        );
+        let mut page = Page::new(Options {
+            loader: Some(Box::new(Served(files))),
+            ..Options::default()
+        });
+        page.eval(
+            "globalThis.xhtmlOrder = [];
+             document.addEventListener('DOMContentLoaded', () => xhtmlOrder.push('dcl'));",
+        );
+        page.document
+            .navigate_initial(&mut page.runtime, "http://page/test.xhtml");
+        for _ in 0..50 {
+            page.document.pump_loads(&mut page.runtime);
+            page.settle();
+            if !page.document.is_loading() {
+                break;
+            }
+        }
+        {
+            let dom = page.document.dom();
+            assert!(dom.is_connected(dom.head));
+            assert!(dom.is_connected(dom.body));
+            assert_eq!(dom.parent(dom.head), Some(dom.html));
+            assert_eq!(dom.parent(dom.body), Some(dom.html));
+        }
+        assert_eq!(
+            page.eval(
+                "document.contentType + '|' + document.documentElement.localName
+                 + '|' + document.getElementById('test-style').media
+                 + '|' + globalThis.xhtmlOrder.join(',')"
+            ),
+            "application/xhtml+xml|html|screen, print|external,inline,dcl",
+            "console: {}, events: {:?}",
+            page.console(),
+            page.document.take_load_events()
+        );
     });
 }

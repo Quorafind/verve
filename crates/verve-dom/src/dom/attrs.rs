@@ -1,14 +1,25 @@
 //! A node's attributes, classes and inline style: written, read and logged for the observers.
 
+use std::borrow::Cow;
+
 use super::{AttrChange, Dom, Mutation, Namespace, NodeId, parse_style};
 
 impl Dom {
-    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
-        let name = if self.get(id).is_some_and(|n| n.namespace == Namespace::Html) {
-            name.to_ascii_lowercase()
+    fn attr_name<'name>(&self, id: NodeId, name: &'name str) -> Cow<'name, str> {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase())
+            && self
+                .get(id)
+                .is_some_and(|node| node.namespace == Namespace::Html)
+            && self.in_html_document(id)
+        {
+            Cow::Owned(name.to_ascii_lowercase())
         } else {
-            name.to_owned()
-        };
+            Cow::Borrowed(name)
+        }
+    }
+
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        let name = self.attr_name(id, name).into_owned();
         if name == "form" {
             self.unlink_form(id);
         }
@@ -137,11 +148,7 @@ impl Dom {
     }
 
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
-        let name = if self.get(id).is_some_and(|n| n.namespace == Namespace::Html) {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_owned()
-        };
+        let name = self.attr_name(id, name).into_owned();
         if name == "form" {
             self.unlink_form(id);
         }
@@ -206,17 +213,11 @@ impl Dom {
     /// The attribute as `getAttribute` answers it.
     pub fn get_attr(&self, id: NodeId, name: &str) -> Option<String> {
         let node = self.get(id)?;
-        let lower;
-        let name = if node.namespace == Namespace::Html {
-            lower = name.to_ascii_lowercase();
-            lower.as_str()
-        } else {
-            name
-        };
+        let name = self.attr_name(id, name);
         if name == "style" && node.style_attr_dirty() {
             return Some(written_style(node.style(), node.important()));
         }
-        node.attr(name).map(str::to_owned)
+        node.attr(&name).map(str::to_owned)
     }
 
     /// The element's cryptographic nonce: what its `nonce` attribute last held, or a script

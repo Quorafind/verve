@@ -197,6 +197,7 @@ pub enum Kind {
     WebGlQuery,
     #[cfg(feature = "gpu")]
     WebGlTransformFeedback,
+    CustomRegistry,
     /// An instance whose state is all in its own properties.
     Plain,
     /// An `Attr`: `id` is its element (`NONE` once it was taken off), `serial` its attribute.

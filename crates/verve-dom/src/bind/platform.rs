@@ -458,10 +458,8 @@ const SHADOW_ROOT_ACCESSORS: &[Accessor] = &[
     ("styleSheets", Some(super::cssom::style_sheets), None),
     (
         "adoptedStyleSheets",
-        Some(|this, _, cx| super::cssom::adopted_sheets(node_of(this)?, cx)),
-        Some(|this, args, cx| {
-            super::cssom::set_adopted_sheets(node_of(this)?, "ShadowRoot", &arg(args, 0), cx)
-        }),
+        Some(super::cssom::adopted_sheets),
+        Some(super::cssom::set_adopted_sheets),
     ),
 ];
 
@@ -748,7 +746,12 @@ fn install_nodes_and_registry(context: &mut Context) -> JsResult<()> {
         true,
     )?;
     super::fonts::install(context)?;
-    let registry = native_instance(context, "CustomElementRegistry", Kind::Plain, 0);
+    let registry = native_instance(
+        context,
+        "CustomElementRegistry",
+        Kind::CustomRegistry,
+        verve::current_world(context),
+    );
     context.register_global_property(js_string!("customElements"), registry, Attribute::all())?;
     Ok(())
 }

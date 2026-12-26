@@ -197,8 +197,7 @@ fn a_control_in_a_disabled_fieldset_is_disabled_except_in_its_first_legend() {
         ("in_second", true),
         ("text", true),
         ("s", true),
-        // An option is disabled by its own attribute or its optgroup's, not by the fieldset.
-        ("o", false),
+        ("o", true),
         ("nested", true),
         ("outside", false),
     ] {

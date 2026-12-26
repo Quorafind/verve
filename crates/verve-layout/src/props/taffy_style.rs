@@ -823,11 +823,14 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style, display: Display, wm: taf
     style.flex_basis =
         if let Some(d) = read_calc_size_dim(reader, "flex-basis", |c| &mut c.flex_basis) {
             d
+        } else if reader
+            .text("flex-basis")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("content"))
+        {
+            Dimension::content()
         } else if reader.text("flex-basis").is_some_and(|t| {
             let t = t.trim();
-            t.eq_ignore_ascii_case("content")
-                || parse_intrinsic_size(t).is_some()
-                || parse_fit_content_dim(t, &reader.units).is_some()
+            parse_intrinsic_size(t).is_some() || parse_fit_content_dim(t, &reader.units).is_some()
         }) {
             auto()
         } else {
@@ -1021,7 +1024,13 @@ fn intrinsic(
     if let Some([nw, nh]) = natural
         && sized_by_natural
     {
-        let nat_ratio = (nw > 0. && nh > 0.).then(|| nw / nh);
+        let svg = (tag == Some("img"))
+            .then(|| reader.snapshot.image_sources.get(&reader.node))
+            .flatten()
+            .and_then(|(url, _)| reader.snapshot.images.get(url))
+            .and_then(|image| image.svg_size_and_ratio());
+        let nat_ratio =
+            svg.map_or_else(|| (nw > 0. && nh > 0.).then(|| nw / nh), |(_, ratio)| ratio);
         let eff_ratio = if !aspect_has_auto {
             css_aspect.or(nat_ratio)
         } else {
@@ -1029,21 +1038,24 @@ fn intrinsic(
         };
         let override_ratio = !aspect_has_auto && css_aspect.is_some();
         let border_box_ratio = override_ratio && style.box_sizing == BoxSizing::BorderBox;
-        // 固有尺寸是测量输入，并非指定宽高；弹性分配或网格拉伸后才知道另一轴。
-        if flex_or_grid_item
-            && !(css_wide && css_high)
-            && let Some(ratio) = eff_ratio
-        {
+        if !css_wide && !css_high && matches!(svg, Some((false, Some(_)))) {
             style.aspect_ratio = None;
             return Follow::Measured(Natural {
-                size: Some(if !override_ratio {
-                    [nw, nh]
-                } else if vertical {
-                    [nh * ratio, nh]
-                } else {
-                    [nw, nw / ratio]
+                size: None,
+                ratio: eff_ratio,
+                is_border_box: border_box_ratio,
+            });
+        }
+        // 固有尺寸是测量输入，并非指定宽高；弹性分配或网格拉伸后才知道另一轴。
+        if flex_or_grid_item && !(css_wide && css_high) {
+            style.aspect_ratio = None;
+            return Follow::Measured(Natural {
+                size: Some(match (override_ratio, eff_ratio) {
+                    (true, Some(ratio)) if vertical => [nh * ratio, nh],
+                    (true, Some(ratio)) => [nw, nw / ratio],
+                    _ => [nw, nh],
                 }),
-                ratio: Some(ratio),
+                ratio: eff_ratio,
                 is_border_box: border_box_ratio,
             });
         }

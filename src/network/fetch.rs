@@ -141,6 +141,8 @@ enum Redirect {
 /// What the request is now: the redirects followed may have changed every part of it.
 struct Hop {
     url: url::Url,
+    initial_origin: url::Origin,
+    cross_origin_redirect: bool,
     method: String,
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
@@ -327,6 +329,8 @@ fn begin(
             message: HeapVal::undefined(),
             stream: None,
             hop: Hop {
+                initial_origin: url.origin(),
+                cross_origin_redirect: false,
                 url,
                 method: outgoing.method,
                 headers: outgoing.headers,
@@ -572,6 +576,7 @@ fn redirect_to(fetch: &JsObject, to: &str, cx: &mut Context) {
         }
         hop.redirects += 1;
         hop.sends += 1;
+        hop.cross_origin_redirect |= next.origin() != hop.initial_origin;
         hop.url = next;
         hop.retried = false;
         // The credentials were the address's: the next one has its own, if any.
@@ -985,6 +990,7 @@ fn follow(fetch: &JsObject, status: u16, location: &str) -> Result<(), String> {
         }
         hop.redirects += 1;
         hop.sends += 1;
+        hop.cross_origin_redirect |= next.origin() != hop.initial_origin;
         if ((status == 301 || status == 302) && hop.method == "POST")
             || (status == 303 && hop.method != "GET" && hop.method != "HEAD")
         {
@@ -1031,11 +1037,12 @@ fn respond(
         headers,
     } = head.clone();
     watch(fetch, cx, |gate| gate.started(head));
-    let (method, mut url, redirects, cors, manual) = with(fetch, |f| {
+    let (method, mut url, redirects, cross_origin_redirect, cors, manual) = with(fetch, |f| {
         (
             f.hop.method.clone(),
             f.hop.url.clone(),
             f.hop.redirects,
+            f.hop.cross_origin_redirect,
             f.hop.cors.clone(),
             f.hop.redirect == Redirect::Manual,
         )
@@ -1110,6 +1117,7 @@ fn respond(
                 url.to_string()
             },
             redirected: redirects > 0 && kind != "opaque",
+            cross_origin_redirect: Some(cross_origin_redirect),
             body,
         },
         cx,

@@ -271,8 +271,8 @@ pub(crate) struct Rule {
 pub(crate) enum Owner {
     /// A `<style>` element's, while its text is what the sheet was read from.
     Element(NodeId),
-    /// A `new CSSStyleSheet()`.
-    Constructed,
+    /// 构造式样式表始终属于构造器所在的文档，与读取它的窗口无关。
+    Constructed(NodeId),
     /// The sheet an `@import` rule brought, by the rule's number.
     Import(Id),
     /// Nothing any more: its element's text changed, or the element went.
@@ -282,8 +282,8 @@ pub(crate) enum Owner {
 #[derive(Clone, Debug)]
 pub(crate) struct SheetData {
     pub owner: Owner,
-    /// The document that created a constructable sheet, if it was made by script.
-    pub constructed_document: Option<NodeId>,
+    /// 构造时冻结的地址不作为 `href` 暴露，也不受之后 `<base>` 修改影响。
+    pub constructed_base: Option<Box<url::Url>>,
     pub rules: Vec<Id>,
     /// The text the sheet was read from: an element's sheet stands while its text is this.
     pub source: String,
@@ -393,7 +393,7 @@ impl Cssom {
 
     fn new_sheet(&mut self, owner: Owner, text: &str) -> Id {
         let id = self.allocate();
-        let constructed = owner == Owner::Constructed;
+        let constructed = matches!(owner, Owner::Constructed(_));
         let rules = parse::parse_sheet(self, text, constructed);
         for rule in &rules {
             if let Some(rule) = self.rules.get_mut(rule) {
@@ -404,7 +404,7 @@ impl Cssom {
             id,
             SheetData {
                 owner,
-                constructed_document: None,
+                constructed_base: None,
                 rules,
                 source: text.to_owned(),
                 changed: false,
@@ -475,7 +475,7 @@ impl Cssom {
                 path.push(rank);
                 Some((element, path))
             }
-            Owner::Constructed | Owner::None => None,
+            Owner::Constructed(_) | Owner::None => None,
         }
     }
 
@@ -546,14 +546,20 @@ impl Cssom {
         media: Vec<String>,
         disabled: bool,
         document: NodeId,
+        base: url::Url,
     ) -> Id {
-        let id = self.new_sheet(Owner::Constructed, "");
+        let id = self.new_sheet(Owner::Constructed(document), "");
         if let Some(sheet) = self.sheets.get_mut(&id) {
             sheet.media = media;
             sheet.disabled = disabled;
-            sheet.constructed_document = Some(document);
+            sheet.constructed_base = Some(Box::new(base));
         }
         id
+    }
+
+    pub(crate) fn can_adopt(&self, id: Id, document: NodeId) -> bool {
+        self.sheet(id)
+            .is_some_and(|sheet| sheet.owner == Owner::Constructed(document))
     }
 
     pub(crate) fn sheet_origin_clean(&self, sheet: Id) -> bool {
@@ -572,7 +578,7 @@ impl Cssom {
         let constructed = self
             .sheets
             .get(&sheet)
-            .is_some_and(|data| data.owner == Owner::Constructed);
+            .is_some_and(|data| matches!(data.owner, Owner::Constructed(_)));
         let rules = parse::parse_sheet(self, text, constructed);
         for rule in &rules {
             if let Some(rule) = self.rules.get_mut(rule) {
@@ -676,7 +682,8 @@ impl Cssom {
             return Err(Refusal::IndexSize);
         }
         let in_sheet = self.sheets.get(&container);
-        let constructed = in_sheet.is_some_and(|sheet| sheet.owner == Owner::Constructed);
+        let constructed =
+            in_sheet.is_some_and(|sheet| matches!(sheet.owner, Owner::Constructed(_)));
         let keyframes = matches!(
             self.rules.get(&container).map(|r| &r.body),
             Some(Body::Keyframes { .. })
@@ -838,7 +845,7 @@ impl Cssom {
                 .filter(|(id, sheet)| {
                     let unowned = match sheet.owner {
                         Owner::None => true,
-                        Owner::Constructed => !adopted.contains(id),
+                        Owner::Constructed(_) => !adopted.contains(id),
                         Owner::Element(_) | Owner::Import(_) => false,
                     };
                     unowned && !self.sheet_subtree_alive(**id, alive)

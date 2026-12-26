@@ -219,6 +219,8 @@ impl CompactLength {
     pub const PERCENT_TAG: usize = 0b0000_0010;
     /// The tag indicating an auto value
     pub const AUTO_TAG: usize = 0b0000_0011;
+    /// The tag for a content-based flex basis.
+    pub const CONTENT_TAG: usize = 0b0010_0011;
     /// The tag indicating an fr value
     pub const FR_TAG: usize = 0b0000_0100;
     /// The tag indicating a min-content value
@@ -266,6 +268,11 @@ impl CompactLength {
     #[inline(always)]
     pub const fn auto() -> Self {
         Self(CompactLengthInner::from_tag(Self::AUTO_TAG))
+    }
+
+    /// A content-based flex basis.
+    pub const fn content() -> Self {
+        Self(CompactLengthInner::from_tag(Self::CONTENT_TAG))
     }
 
     /// The dimension as a fraction of the total available grid space (`fr` units in CSS)
@@ -526,6 +533,7 @@ impl<'de> serde::Deserialize<'de> for CompactLength {
             CompactLength::LENGTH_TAG
                 | CompactLength::PERCENT_TAG
                 | CompactLength::AUTO_TAG
+                | CompactLength::CONTENT_TAG
                 | CompactLength::MIN_CONTENT_TAG
                 | CompactLength::MAX_CONTENT_TAG
                 | CompactLength::FIT_CONTENT_PX_TAG

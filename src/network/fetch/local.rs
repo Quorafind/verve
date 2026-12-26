@@ -155,6 +155,7 @@ fn answer(
                     headers,
                     url: url.as_str().to_owned(),
                     redirected: false,
+                    cross_origin_redirect: None,
                     body: Some(FetchedBody::Bytes(bytes)),
                 },
                 cx,

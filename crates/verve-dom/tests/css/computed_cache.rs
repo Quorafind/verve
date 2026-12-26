@@ -4,7 +4,7 @@
 //! the ancestors of the focused element when a rule says `:focus-within`.
 
 use crate::common::{Page, on_page, style, styled};
-use verve_dom::Options;
+use verve_dom::{FrameClock, Options};
 
 #[test]
 fn a_cached_read_follows_a_class_change() {
@@ -113,6 +113,217 @@ fn a_focus_within_rule_restyles_the_ancestors_of_the_focused_element() {
             ",
         );
         assert_eq!(out, "rgb(0, 0, 0)|rgb(255, 0, 0)|rgb(0, 0, 0)");
+    });
+}
+
+#[test]
+fn removing_a_focused_subtree_invalidates_the_former_focus_chain() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r"
+            (() => {
+              const style = document.createElement('style');
+              style.textContent = '.card:focus-within { background-color: red }';
+              document.head.append(style);
+              const card = document.createElement('div');
+              card.className = 'card';
+              const wrapper = document.createElement('div');
+              card.append(wrapper);
+              document.body.append(card);
+              const shadow = wrapper.attachShadow({mode: 'open'});
+              const input = document.createElement('input');
+              shadow.append(input);
+              let blurred = false;
+              input.addEventListener('blur', () => blurred = true);
+              input.focus();
+              const before = getComputedStyle(card).backgroundColor;
+              wrapper.remove();
+              return [before, getComputedStyle(card).backgroundColor, input.matches(':focus'),
+                      card.matches(':focus-within'), document.activeElement === document.body,
+                      blurred].join('|');
+            })()
+            ",
+        );
+        assert_eq!(
+            out,
+            "rgb(255, 0, 0)|rgba(0, 0, 0, 0)|false|false|true|false"
+        );
+    });
+}
+
+#[test]
+fn the_innermost_top_layer_element_bounds_the_focus_within_rule() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r"
+            (() => {
+              const style = document.createElement('style');
+              style.textContent = ':focus-within { background-color: red }';
+              document.head.append(style);
+              const outer = document.createElement('div');
+              outer.innerHTML = '<dialog open><div popover style=display:block><input></div></dialog>';
+              document.body.append(outer);
+              const dialog = outer.firstElementChild;
+              const popover = dialog.firstElementChild;
+              const input = popover.firstElementChild;
+              const results = [];
+              const record = () => {
+                for (const element of [outer, dialog, popover, input]) {
+                  results.push(element.matches(':focus-within'),
+                               getComputedStyle(element).backgroundColor === 'rgb(255, 0, 0)');
+                }
+              };
+              input.focus();
+              record();
+              dialog.removeAttribute('open');
+              dialog.showModal();
+              record();
+              popover.showPopover();
+              record();
+              popover.hidePopover();
+              record();
+              return results.map(Number).join('');
+            })()
+            ",
+        );
+        assert_eq!(out, "11111111001111110000111100111111");
+    });
+}
+
+#[test]
+fn reassigning_a_focused_slottable_restyles_both_slot_ancestors() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r"
+            (() => {
+              const host = document.createElement('div');
+              const input = document.createElement('input');
+              const shadow = host.attachShadow({mode: 'open'});
+              shadow.innerHTML =
+                '<style>.branch:focus-within { background-color: red }</style>' +
+                '<div class=branch><slot name=left></slot></div>' +
+                '<div class=branch><slot name=right></slot></div>';
+              input.setAttribute('slot', 'left');
+              host.append(input);
+              document.body.append(host);
+              const branches = [...shadow.querySelectorAll('.branch')];
+              const active = () => branches.flatMap(branch => [
+                branch.matches(':focus-within'),
+                getComputedStyle(branch).backgroundColor === 'rgb(255, 0, 0)',
+              ]);
+              input.focus();
+              const before = active();
+              input.setAttribute('slot', 'right');
+              return [...before, ...active()].map(Number).join('');
+            })()
+            ",
+        );
+        assert_eq!(out, "11000011");
+        assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
+
+#[test]
+fn focus_is_cleared_when_slot_changes_hide_a_connected_element() {
+    on_page(|| {
+        for change in ["rename", "remove", "fallback"] {
+            let mut page = Page::new(Options {
+                frames: FrameClock::Host,
+                ..Options::default()
+            });
+            page.eval(
+                r"
+                const host = document.body.appendChild(document.createElement('div'));
+                const shadow = host.attachShadow({mode: 'open'});
+                shadow.innerHTML = '<slot><input></slot>';
+                const slot = shadow.querySelector('slot');
+                const seen = [];
+                function probe(change) {
+                  const field = change === 'fallback'
+                    ? slot.firstChild : host.appendChild(document.createElement('input'));
+                  field.addEventListener('blur', event => seen.push('blur:' + event.isTrusted));
+                  field.focus();
+                  seen.push(field.matches(':focus'), host.matches(':focus-within'));
+                  if (change === 'fallback') host.appendChild(document.createElement('input'));
+                  else if (change === 'rename') slot.name = 'other';
+                  else slot.remove();
+                  seen.push(field.isConnected, field.matches(':focus'));
+                  requestAnimationFrame(() => {
+                    seen.push(field.matches(':focus'), host.matches(':focus-within'),
+                              document.activeElement === document.body);
+                  });
+                }
+                ",
+            );
+            page.eval(&format!("probe('{change}')"));
+            page.document.frame(&mut page.runtime, 16.);
+            assert_eq!(
+                page.eval("seen.join('|')"),
+                "true|true|true|true|blur:true|false|false|true",
+                "{change}"
+            );
+            assert!(page.document.restyle_disagreements().is_empty());
+        }
+    });
+}
+
+#[test]
+fn a_focus_within_anchor_invalidates_descendants_and_dependent_siblings() {
+    on_page(|| {
+        let mut page = styled(
+            ".branch:focus-within #flag, .branch:focus-within + #peer,
+             #standby:nth-child(1 of :focus-within, #standby) { background-color: red }",
+            "<div><section class=branch><input id=target><span id=flag></span></section>
+             <aside id=peer></aside><aside id=standby></aside></div>",
+        );
+        let active = |page: &mut Page| {
+            ["flag", "peer", "standby"]
+                .map(|id| style(page, id, "background-color") == "rgb(255, 0, 0)")
+        };
+        assert_eq!(active(&mut page), [false, false, true]);
+        page.eval("target.focus()");
+        assert_eq!(active(&mut page), [true, true, false]);
+        page.eval("target.blur()");
+        assert_eq!(active(&mut page), [false, false, true]);
+        assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
+
+#[test]
+fn a_focus_area_hidden_by_its_ancestor_blurs_before_frame_callbacks() {
+    on_page(|| {
+        for frames in [FrameClock::Timer, FrameClock::Host] {
+            let mut page = Page::new(Options {
+                frames,
+                ..Options::default()
+            });
+            page.eval(
+                r"
+                document.body.innerHTML = '<div id=wrapper><input id=field></div>';
+                const seen = [];
+                field.addEventListener('blur', event => seen.push('blur:' + event.isTrusted));
+                field.focus();
+                seen.push(field.matches(':focus'));
+                wrapper.style.display = 'none';
+                requestAnimationFrame(() => {
+                  seen.push(field.matches(':focus'), wrapper.matches(':focus-within'),
+                            document.activeElement === document.body);
+                });
+                ",
+            );
+            if frames == FrameClock::Host {
+                page.document.frame(&mut page.runtime, 16.);
+            } else {
+                page.settle_for(32.);
+            }
+            assert_eq!(
+                page.eval("seen.join('|')"),
+                "true|blur:true|false|false|true"
+            );
+        }
     });
 }
 

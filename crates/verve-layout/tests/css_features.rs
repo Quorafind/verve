@@ -1472,5 +1472,7 @@ fn content_visibility_hidden_paints_own_box_and_skips_subtree_paint_and_hits() {
 mod grid;
 #[path = "css_features/grid_tracks.rs"]
 mod grid_tracks;
+#[path = "css_features/intrinsic.rs"]
+mod intrinsic;
 #[path = "css_features/values.rs"]
 mod values;

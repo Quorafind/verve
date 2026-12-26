@@ -611,6 +611,7 @@ pub fn run_frame(context: &mut Context, now: f64) -> usize {
     let count = callbacks.len();
     let _timed = verve::timing::span(verve::timing::Account::Frames);
     verve::timing::count(verve::timing::Counter::FramesFired, count);
+    super::events::fixup_focus(context);
     for (_, callback) in callbacks {
         if let Err(error) = verve::call(context, &callback, &JsValue::undefined(), &[now.into()]) {
             verve::report(context, &error);
@@ -1192,6 +1193,7 @@ fn install_navigator(context: &mut Context, options: &crate::Options) -> JsResul
 
 pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> {
     install_window_global(context)?;
+    crate::load::timing::install(context)?;
     install_location_and_history(context)?;
     super::navigation::install(context)?;
     install_storage(context)?;

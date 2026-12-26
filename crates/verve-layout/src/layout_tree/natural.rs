@@ -5,7 +5,6 @@
 use taffy::{BoxSizing, Dimension, LayoutInput, NodeId, RequestedAxis, Size, SizingMode, Style};
 
 use super::LayoutTree;
-use crate::props::default_svg_box;
 
 /// What a replaced box is by itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,39 +55,34 @@ impl Natural {
             let ratio = self.ratio.filter(|ratio| *ratio > 0.)?;
             Some(((width + extra.width) / ratio - extra.height).max(0.))
         };
+        let limits = |size: Size<Dimension>| {
+            [
+                inner(size.width, basis.width, around.width)
+                    .filter(|_| is_inherent || inputs.axis == RequestedAxis::Vertical),
+                inner(size.height, basis.height, around.height)
+                    .filter(|_| is_inherent || inputs.axis == RequestedAxis::Horizontal),
+            ]
+        };
+        let min = limits(style.min_size);
+        let max = limits(style.max_size);
         let [own_width, own_height] = self.size.unwrap_or_else(|| {
             let margin = |side: taffy::LengthPercentageAuto| {
                 resolve(Dimension::from(side), basis.width).unwrap_or(0.)
             };
-            let room = inputs.available_space.width.into_option();
-            let room = room.or(basis.width).map(|room| {
+            let room = inputs.available_space.width.into_option().map(|room| {
                 let margins = margin(style.margin.left) + margin(style.margin.right);
                 (room - margins - around.width).max(0.)
             });
-            match room.and_then(|width| Some([width, high(width)?])) {
-                Some(filled) => filled,
-                None => default_svg_box(self.ratio.unwrap_or(2.)),
-            }
+            let width = room.unwrap_or(0.).max(min[0].unwrap_or(0.));
+            let width = width.max(min[1].and_then(wide).unwrap_or(0.));
+            [width, high(width).unwrap_or(0.)]
         });
         let [width, height] = match (width, height) {
             (Some(width), Some(height)) => [width, height],
             (Some(width), None) => [width, high(width).unwrap_or(own_height)],
             (None, Some(height)) => [wide(height).unwrap_or(own_width), height],
             (None, None) if self.ratio.is_some() && own_width > 0. && own_height > 0. => {
-                // 内容测量时仅传递另一轴的约束；主轴限制由父布局在分配空间时应用。
-                let limits = |size: Size<Dimension>| {
-                    [
-                        inner(size.width, basis.width, around.width)
-                            .filter(|_| is_inherent || inputs.axis == RequestedAxis::Vertical),
-                        inner(size.height, basis.height, around.height)
-                            .filter(|_| is_inherent || inputs.axis == RequestedAxis::Horizontal),
-                    ]
-                };
-                crate::layout::constrain(
-                    [own_width, own_height],
-                    limits(style.min_size),
-                    limits(style.max_size),
-                )
+                crate::layout::constrain([own_width, own_height], min, max)
             }
             (None, None) => [own_width, own_height],
         };

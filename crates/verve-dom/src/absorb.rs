@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::{Document, NodeId, animation, css};
+use crate::dom::Dom;
+use crate::{Document, NodeId, View, animation, css};
 
 impl Document {
     /// The nodes whose cached style is not the one a cascade from nothing gives, once the
@@ -32,12 +33,13 @@ impl Document {
         let state = &mut *state;
         let styler = state.styler();
         let key = state.sheets_key;
-        let changes = state.dom.take_changes();
         let mut view = self.view.borrow_mut();
         let full = !view.computed.is_fresh(key);
-        if changes.nodes.is_empty() && !full {
+        if !full && !state.dom.has_changes() {
             return;
         }
+        refresh_focus_within(&mut view, &mut state.dom, styler.focus_within(), full);
+        let changes = state.dom.take_changes();
         let _timed = verve::timing::style();
         // A new sheet restyles everything and the old styles are kept whole to compare with; a
         // change to some nodes keeps only the styles of the nodes it worked out again.
@@ -115,6 +117,52 @@ impl Document {
             restyled.dedup();
         }
         if !initial_full {
+            let roots: Vec<NodeId> = before
+                .iter()
+                .filter_map(|(&id, old)| {
+                    let old = old.as_deref()?.get("display");
+                    let new = view.computed.cascaded_ref(id)?.get("display");
+                    let hidden = |value: Option<&String>| {
+                        value.is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
+                    };
+                    (hidden(old) != hidden(new)).then_some(id)
+                })
+                .collect();
+            if !roots.is_empty() {
+                let active: std::collections::HashSet<NodeId> = state.animations.nodes().collect();
+                let mut pending = roots;
+                let mut visited = std::collections::HashSet::new();
+                while let Some(id) = pending.pop() {
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    for child in dom.style_children(id) {
+                        pending.push(child);
+                        if let Some(style) = view.computed.cascaded_ref(child)
+                            && (active.contains(&child)
+                                || style.get("transition-duration").is_some()
+                                || style
+                                    .get("animation-name")
+                                    .is_some_and(|name| name.trim() != "none"))
+                        {
+                            restyled.push(child);
+                        }
+                    }
+                }
+                restyled.sort_unstable();
+                restyled.dedup();
+            }
+        }
+        let reconnected = state.animations.take_reconnected(dom);
+        if !reconnected.is_empty() {
+            for node in reconnected {
+                before.insert(node, None);
+                restyled.push(node);
+            }
+            restyled.sort_unstable();
+            restyled.dedup();
+        }
+        if !initial_full {
             for id in &restyled {
                 before
                     .entry(*id)
@@ -145,6 +193,38 @@ impl Document {
             }
         }
     }
+}
+
+/// 对比上次参与级联的焦点链，覆盖移除、顶层变更及插槽重新分配。
+fn refresh_focus_within(view: &mut View, dom: &mut Dom, enabled: bool, full: bool) {
+    if !enabled {
+        view.focus_within_path.clear();
+        return;
+    }
+    let path: Vec<_> = dom
+        .focused
+        .into_iter()
+        .flat_map(|node| dom.focus_within_chain(node))
+        .collect();
+    if !full {
+        let before = &view.focus_within_path;
+        let common = before
+            .iter()
+            .rev()
+            .zip(path.iter().rev())
+            .take_while(|(previous, current)| previous == current)
+            .count();
+        for node in before[..before.len() - common]
+            .iter()
+            .chain(&path[..path.len() - common])
+            .copied()
+        {
+            if dom.exists(node) {
+                dom.mark_subject(node);
+            }
+        }
+    }
+    view.focus_within_path = path;
 }
 
 fn collect_full_restyle_diff(

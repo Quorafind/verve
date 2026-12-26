@@ -250,6 +250,16 @@ pub(crate) fn advance(context: &mut Context, now: f64) -> bool {
     let Some(document) = Document::at(context) else {
         return false;
     };
+    let disconnected = document
+        .state
+        .borrow_mut()
+        .animations
+        .take_disconnected_events();
+    if !disconnected.is_empty() {
+        let _ = context.run_jobs();
+        deliver_disconnected(context, disconnected);
+        let _ = context.run_jobs();
+    }
     document.absorb();
     let (events, animating) = {
         let mut state = document.state.borrow_mut();
@@ -269,6 +279,33 @@ pub(crate) fn advance(context: &mut Context, now: f64) -> bool {
     };
     deliver(context, events);
     animating
+}
+
+fn deliver_disconnected(context: &mut Context, events: Vec<AnimationEvent>) {
+    for event in events {
+        let id = event.id;
+        let is_object = event.script;
+        deliver_event(context, event, false);
+        if is_object {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            if let Some(record) = state.animation_records.get_mut(&id)
+                && record.outcome == Some(AnimationOutcome::Cancelled)
+            {
+                record.held = None;
+            }
+        }
+    }
+}
+
+pub(crate) fn disconnected(context: &mut Context, cancelled: Vec<(u32, f64)>) {
+    if cancelled.is_empty() {
+        return;
+    }
+    for (id, time) in cancelled {
+        settle_inner(context, id, AnimationOutcome::Cancelled, time, true);
+    }
+    bind::window::schedule_frame(context);
 }
 
 /// Delivers what the store queued outside a frame: a script's `cancel()` or `finish()`.
@@ -326,49 +363,67 @@ pub(crate) fn swept(context: &mut Context, freed: &[NodeId]) {
 /// Tells the listeners of each event, and settles `finished` for the ones that end or cancel.
 fn deliver(context: &mut Context, events: Vec<AnimationEvent>) {
     for event in events {
-        let kind = event.kind;
-        let fired = if event.silent {
-            None
-        } else if event.script {
-            object_of(context, event.id).map(|object| {
-                let target = JsValue::from(object);
-                bind::events::fire(context, &target, kind.class(), kind.name(), &[])
-            })
+        deliver_event(context, event, true);
+    }
+}
+
+fn deliver_event(context: &mut Context, event: AnimationEvent, settles: bool) {
+    let kind = event.kind;
+    let outcome = if settles { kind.settles() } else { None };
+    let css_finished =
+        outcome == Some(AnimationOutcome::Finished) && !event.script && !event.silent;
+    let finished_object = if css_finished {
+        let object = object_of(context, event.id);
+        settle(context, event.id, AnimationOutcome::Finished, event.time);
+        object
+    } else {
+        None
+    };
+    let fired = if event.silent {
+        None
+    } else if event.script {
+        object_of(context, event.id).map(|object| {
+            let target = JsValue::from(object);
+            bind::events::fire(context, &target, kind.class(), kind.name(), &[])
+        })
+    } else {
+        let name_key = if kind.is_transition() {
+            "propertyName"
         } else {
-            let name_key = if kind.is_transition() {
-                "propertyName"
-            } else {
-                "animationName"
-            };
-            let pseudo_text = match event.pseudo {
-                Some(PseudoElement::Before) => "::before",
-                Some(PseudoElement::After) => "::after",
-                _ => "",
-            };
-            let init = [
-                ("bubbles", true.into()),
-                (name_key, verve::native::js_text(&event.name)),
-                ("elapsedTime", (event.elapsed / 1000.).into()),
-                ("pseudoElement", verve::native::js_text(pseudo_text)),
-            ];
-            let standard = kind.name();
-            let result =
-                bind::events::fire_at(context, event.node, kind.class(), standard, &init, true);
-            if result.is_ok()
-                && let Some(legacy) = webkit_event_name(standard)
-                && should_fire_webkit(context, event.node, standard, legacy)
-            {
-                let _ =
-                    bind::events::fire_at(context, event.node, kind.class(), legacy, &init, true);
-            }
-            Some(result)
+            "animationName"
         };
-        if let Some(Err(error)) = fired {
-            verve::report(context, &error);
+        let pseudo_text = match event.pseudo {
+            Some(PseudoElement::Before) => "::before",
+            Some(PseudoElement::After) => "::after",
+            _ => "",
+        };
+        let init = [
+            ("bubbles", true.into()),
+            (name_key, verve::native::js_text(&event.name)),
+            ("elapsedTime", (event.elapsed / 1000.).into()),
+            ("pseudoElement", verve::native::js_text(pseudo_text)),
+        ];
+        let standard = kind.name();
+        let result =
+            bind::events::fire_at(context, event.node, kind.class(), standard, &init, true);
+        if result.is_ok()
+            && let Some(legacy) = webkit_event_name(standard)
+            && should_fire_webkit(context, event.node, standard, legacy)
+        {
+            let _ = bind::events::fire_at(context, event.node, kind.class(), legacy, &init, true);
         }
-        if let Some(outcome) = kind.settles() {
-            settle(context, event.id, outcome, event.time);
-        }
+        Some(result)
+    };
+    if let Some(Err(error)) = fired {
+        verve::report(context, &error);
+    }
+    if !css_finished && let Some(outcome) = outcome {
+        settle(context, event.id, outcome, event.time);
+    }
+    if let Some(object) = finished_object
+        && let Err(error) = bind::events::fire(context, &object.into(), "Event", "finish", &[])
+    {
+        verve::report(context, &error);
     }
 }
 
@@ -416,6 +471,16 @@ fn should_fire_webkit(context: &mut Context, node: NodeId, standard: &str, legac
 /// rejected with an `AbortError` when it was cancelled. What the record held to keep the object
 /// until now is let go of.
 fn settle(context: &mut Context, id: u32, outcome: AnimationOutcome, time: f64) {
+    settle_inner(context, id, outcome, time, false);
+}
+
+fn settle_inner(
+    context: &mut Context,
+    id: u32,
+    outcome: AnimationOutcome,
+    time: f64,
+    keep_object: bool,
+) {
     let pending = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -423,7 +488,11 @@ fn settle(context: &mut Context, id: u32, outcome: AnimationOutcome, time: f64) 
             record.ended_at = time;
             record.outcome = Some(outcome);
             let pending = record.finished.take();
-            let object = record.held.take();
+            let object = if keep_object {
+                record.held.clone()
+            } else {
+                record.held.take()
+            };
             pending.map(|pending| (pending, object))
         })
     };

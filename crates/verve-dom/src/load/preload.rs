@@ -8,7 +8,7 @@
 
 use url::Url;
 
-use super::{CorsMode, Destination, Document, LoadResult, Ready, Wait, net, script};
+use super::{CorsMode, Destination, Document, Ready, Wait, net, script};
 use crate::css::{Environment, MediaQuery};
 use crate::fxhash::FxHashMap;
 use crate::html::decode_attr;
@@ -34,7 +34,7 @@ pub(crate) enum PreloadEntry {
     /// Request is still in flight; real consumers attach here so only one network fetch runs.
     Fetching(Vec<Wait>),
     /// Request completed before the real parser reached the tag; consumed immediately on demand.
-    Done(LoadResult),
+    Done(net::Received),
 }
 
 impl PreloadEntry {
@@ -348,7 +348,7 @@ pub(super) fn arrived(
     doc: &Document,
     runtime: &mut verve::Runtime,
     key: PreloadKey,
-    result: LoadResult,
+    result: net::Received,
 ) {
     let waiters = {
         let mut state = doc.state.borrow_mut();

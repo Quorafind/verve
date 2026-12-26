@@ -62,6 +62,9 @@ pub(crate) fn interpolate_property_ex(
     if property == "aspect-ratio" {
         return aspect_ratio(from, to, t).unwrap_or_else(switched);
     }
+    if property == "display" {
+        return interpolate_display(from, to, t);
+    }
     let (from, to) = (
         endpoints::computed(property, from),
         endpoints::computed(property, to),
@@ -87,6 +90,19 @@ pub(crate) fn interpolate_property_ex(
         None => interpolate(from_t, to_t, t),
     };
     clamp_property_value(property, value, t)
+}
+
+fn interpolate_display(from: &str, to: &str, progress: f32) -> String {
+    let (from, to) = (from.trim(), to.trim());
+    let use_end = match (
+        from.eq_ignore_ascii_case("none"),
+        to.eq_ignore_ascii_case("none"),
+    ) {
+        (true, false) => progress > 0.,
+        (false, true) => progress >= 1.,
+        _ => progress >= 0.5,
+    };
+    if use_end { to } else { from }.to_owned()
 }
 
 fn clamp_property_value(property: &str, value: String, t: f32) -> String {
@@ -302,7 +318,7 @@ pub(crate) fn can_interpolate_property_ex(
     to: &str,
     allow_keywords: bool,
 ) -> bool {
-    if is_not_animatable(property) {
+    if property == "display" || is_not_animatable(property) {
         return false;
     }
     if property == "aspect-ratio" {

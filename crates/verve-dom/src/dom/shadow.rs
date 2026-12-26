@@ -327,6 +327,14 @@ impl Dom {
         }
     }
 
+    pub(crate) fn focus_flat_parent(&self, id: NodeId) -> Option<NodeId> {
+        self.flat_parent(id).filter(|&parent| {
+            self.parent(id) != Some(parent)
+                || !self.is_slot(parent)
+                || self.slottables(parent).is_empty()
+        })
+    }
+
     /// Whether `id` is a `<slot>`.
     fn is_slot(&self, id: NodeId) -> bool {
         self.get(id).and_then(|n| n.tag()) == Some("slot")

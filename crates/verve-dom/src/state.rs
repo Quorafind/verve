@@ -25,6 +25,21 @@ use verve::WorldId;
 pub type Shared = Rc<RefCell<State>>;
 pub type ObserverLayoutMark = ((u64, (f32, f32)), u64);
 
+/// 来源状态随文本一起缓存和释放，预加载转为样式表时也不能丢失。
+#[derive(Clone)]
+pub struct LinkSource {
+    pub text: String,
+    pub url: url::Url,
+    pub origin_clean: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSource {
+    pub path: Vec<usize>,
+    pub href: String,
+    pub origin_clean: bool,
+}
+
 /// A stylesheet in the cascade, and where it came from.
 pub struct SheetRecord {
     pub owner: SheetOwner,
@@ -52,7 +67,7 @@ pub enum SheetOwner {
     Link(NodeId),
     /// A sheet the `<link>`'s `@import`s, by its path of positions (an import of an import
     /// extends its importer's): an import comes before the sheet that imports it.
-    Import(NodeId, Vec<usize>),
+    Import(NodeId, Box<ImportSource>),
 }
 
 /// An observer, and what it watches.
@@ -211,13 +226,9 @@ pub struct State {
     pub cssom_seen: u64,
     /// Each `<link>`'s fetched sheet text and where it came from: what its CSSOM sheet is read
     /// from, and what the cascade reads again when a script's change is undone.
-    pub link_sources: HashMap<NodeId, (String, url::Url)>,
-    /// Whether each fetched link sheet is origin-clean for CSSOM rule access.
-    pub link_origin_clean: HashMap<NodeId, bool>,
+    pub link_sources: HashMap<NodeId, LinkSource>,
     /// What each tree (a document, or a shadow root) adopted, by the tree's root.
     pub adopted: BTreeMap<NodeId, Vec<(u32, JsObject)>>,
-    /// The observable array exposed as each tree's `adoptedStyleSheets`.
-    pub adopted_lists: BTreeMap<(verve::WorldId, NodeId), JsObject>,
     /// Where the drawer last painted each node it measured.
     pub rects: HashMap<NodeId, Rect>,
     /// Works `rects` out again when a script reads them after the document changed, if a layout
@@ -318,8 +329,6 @@ pub struct State {
     pub next_effect_id: u32,
     /// The time of the last frame, in milliseconds.
     pub now: f64,
-    /// Whether any sheet has a `:focus-within` rule, as the last cascade saw the sheets.
-    pub focus_within: bool,
     /// The revision of the arena a frame was last asked for at.
     pub woken: u64,
     /// Every `matchMedia` list a script still holds, and whether it matched when last asked.
@@ -327,6 +336,7 @@ pub struct State {
     pub slots: Slots,
     pub custom: Registry,
     pub template_contents: HashMap<NodeId, NodeId>,
+    pub(crate) template_documents: HashMap<NodeId, NodeId>,
     /// The `WindowProxy` of each browsing context code was handed (`bind::window_proxy`).
     pub(crate) window_proxies: HashMap<crate::bind::window_proxy::Browsing, JsObject>,
     /// The `Location` of each browsing context, as code of another origin holds it.
@@ -436,9 +446,7 @@ impl State {
             cssom_objects: HashMap::new(),
             cssom_seen: 0,
             link_sources: HashMap::new(),
-            link_origin_clean: HashMap::new(),
             adopted: BTreeMap::new(),
-            adopted_lists: BTreeMap::new(),
             rects: HashMap::new(),
             layout_hook: None,
             range_hook: None,
@@ -489,12 +497,12 @@ impl State {
             keyframe_effects: HashMap::new(),
             next_effect_id: 1,
             now: 0.,
-            focus_within: false,
             woken: 0,
             media_lists: Vec::new(),
             slots: Default::default(),
             custom: Default::default(),
             template_contents: HashMap::new(),
+            template_documents: HashMap::new(),
             window_proxies: HashMap::new(),
             location_proxies: HashMap::new(),
             cross_origin_functions: HashMap::new(),
@@ -715,7 +723,17 @@ impl State {
         for (id, text, tree) in adopted {
             let sheet = match old_adopted.remove(&(id, tree)) {
                 Some(prev) if prev.sheet.source() == text.as_str() => prev.sheet,
-                _ => Sheet::parse(&text),
+                _ => {
+                    let sheet = Sheet::parse(&text);
+                    match self
+                        .cssom
+                        .sheet(id)
+                        .and_then(|data| data.constructed_base.as_deref())
+                    {
+                        Some(base) => sheet.with_base(base.clone()),
+                        None => sheet,
+                    }
+                }
             };
             self.sheets.push(SheetRecord {
                 owner: SheetOwner::Adopted(id),
@@ -834,13 +852,13 @@ impl State {
             let SheetOwner::Link(node) = record.owner else {
                 continue;
             };
-            let Some((source, url)) = self.link_sources.get(&node) else {
+            let Some(source) = self.link_sources.get(&node) else {
                 continue;
             };
             let wanted = self.cssom.changed_text(node);
-            let wanted = wanted.as_deref().unwrap_or(source);
+            let wanted = wanted.as_deref().unwrap_or(&source.text);
             if record.sheet.source() != wanted {
-                record.sheet = crate::css::Sheet::parse(wanted).with_base(url.clone());
+                record.sheet = crate::css::Sheet::parse(wanted).with_base(source.url.clone());
                 any = true;
             }
         }
@@ -857,7 +875,6 @@ impl State {
             }
             self.load.unlink_sheet(*node);
             self.cssom.release_element(*node);
-            self.link_origin_clean.remove(node);
             false
         });
         self.sheets.retain(|r| {
@@ -888,7 +905,7 @@ impl State {
         fn place(owner: &SheetOwner) -> Option<(NodeId, &[usize])> {
             match owner {
                 SheetOwner::Element(x) | SheetOwner::Link(x) => Some((*x, &[])),
-                SheetOwner::Import(x, path) => Some((*x, path.as_slice())),
+                SheetOwner::Import(x, source) => Some((*x, source.path.as_slice())),
                 _ => None,
             }
         }
@@ -1035,7 +1052,6 @@ impl State {
         let mut styler = Styler::new(&sheets, &self.env);
         styler.set_fonts(Rc::clone(&self.font_table));
         let styler = Rc::new(styler);
-        self.focus_within = styler.focus_within();
         self.styler = Some((self.sheets_key, styler.clone()));
         styler
     }
@@ -1130,7 +1146,14 @@ impl State {
         // A template keeps its content alive, and the other way round only through the objects
         // of the nodes. Only real ownership edges keep a tree.
         let mut edges = HashMap::<NodeId, Vec<NodeId>>::new();
+        for (&source, &inert) in &self.template_documents {
+            edges.entry(source).or_default().push(inert);
+        }
         for (template, content) in &self.template_contents {
+            edges
+                .entry(*content)
+                .or_default()
+                .push(self.dom.node_document(*content));
             edges
                 .entry(self.dom.root_of(*template))
                 .or_default()
@@ -1172,8 +1195,8 @@ impl State {
             self.scroll_offsets.remove(id);
             self.custom.forget(*id);
             self.cssom.release_element(*id);
+            self.adopted.remove(id);
             self.link_sources.remove(id);
-            self.link_origin_clean.remove(id);
             self.field_history.remove(id);
             self.file_lists.remove(id);
             self.last_modified.remove(id);
@@ -1184,6 +1207,8 @@ impl State {
         self.load.forget(gone);
         self.template_contents
             .retain(|t, f| !gone.contains(t) && !gone.contains(f));
+        self.template_documents
+            .retain(|source, inert| !gone.contains(source) && !gone.contains(inert));
         let kept = |browsing: &crate::bind::window_proxy::Browsing| {
             !browsing
                 .iframe()

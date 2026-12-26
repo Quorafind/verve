@@ -15,6 +15,53 @@ use super::{
 use crate::dom::NodeId;
 use crate::state::shared;
 
+/// Fetch 的重定向链不属于公开的 Loader 协议；只随引擎内部响应和预加载传递。
+#[derive(Clone)]
+pub(crate) struct Received {
+    pub(super) result: LoadResult,
+    pub(super) origin: Origin,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Origin {
+    Loader,
+    Fetch { crossed: Option<bool>, cors: bool },
+}
+
+impl From<LoadResult> for Received {
+    fn from(result: LoadResult) -> Self {
+        Self {
+            result,
+            origin: Origin::Loader,
+        }
+    }
+}
+
+/// Whether a response says it is to be saved, not shown (`Content-Disposition: attachment`).
+pub(super) fn is_attachment(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-disposition")
+            && value
+                .trim_start()
+                .get(..10)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("attachment"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_attachment;
+
+    #[test]
+    fn only_an_attachment_disposition_is_saved() {
+        let header = |value: &str| vec![("Content-Disposition".to_owned(), value.to_owned())];
+        assert!(is_attachment(&header("attachment; filename=\"a.txt\"")));
+        assert!(is_attachment(&header("Attachment")));
+        assert!(!is_attachment(&header("inline")));
+        assert!(!is_attachment(&[]));
+    }
+}
+
 /// The schemes Verve's own `fetch` answers.
 /// Whether the realm's own `fetch` answers `scheme`.
 pub(crate) fn is_network(scheme: &str) -> bool {
@@ -144,6 +191,7 @@ pub(crate) fn start_as(
         load.waiting.insert(token, wait);
         (token, load.inbox.clone(), load.loader.clone())
     };
+    super::timing::begin(context, token, &url, destination, client);
     let initiator = match destination {
         Destination::Document => None,
         _ => Some(shared(context).borrow().url.clone()),
@@ -226,7 +274,7 @@ fn send(
                     );
                     verve::console_line(context, verve::Level::Error, said);
                     let failed = LoadResult::failed(request.url, -2, "ERR_FAILED");
-                    inbox.borrow_mut().push((token, failed));
+                    inbox.borrow_mut().push((token, failed.into()));
                     return;
                 }
                 // Electron sends a `cors` load of another origin with the page's.
@@ -234,7 +282,7 @@ fn send(
             }
             loader.fetch(
                 request,
-                Box::new(move |result| inbox.borrow_mut().push((token, result))),
+                Box::new(move |result| inbox.borrow_mut().push((token, result.into()))),
             );
         }
         None if is_network(&scheme) => {
@@ -253,9 +301,10 @@ fn send(
                 document,
             );
         }
-        None => inbox
-            .borrow_mut()
-            .push((token, LoadResult::failed(request.url, -2, "ERR_FAILED"))),
+        None => inbox.borrow_mut().push((
+            token,
+            LoadResult::failed(request.url, -2, "ERR_FAILED").into(),
+        )),
     }
 }
 
@@ -268,6 +317,7 @@ struct Reply {
     #[boa_heap(ignore)]
     url: Url,
     response: Option<HeapObj>,
+    cors: bool,
     /// Whether this is the load of a document, which may turn out to be an attachment.
     document: bool,
     /// Where the pieces of a body read as it arrives go: the window's document's.
@@ -291,7 +341,17 @@ impl Reply {
             headers,
             body,
         };
-        self.inbox.borrow_mut().push((self.token, result));
+        let crossed = self
+            .response
+            .as_ref()
+            .and_then(|response| verve::fetch_cross_origin_redirect(&response.to_js_object()));
+        let origin = Origin::Fetch {
+            crossed,
+            cors: self.cors,
+        };
+        self.inbox
+            .borrow_mut()
+            .push((self.token, Received { result, origin }));
     }
 
     /// The answer is an attachment: no body, and the header that says so.
@@ -303,7 +363,7 @@ impl Reply {
             headers: vec![("content-disposition".to_owned(), disposition)],
             body: Ok(Vec::new()),
         };
-        self.inbox.borrow_mut().push((self.token, result));
+        self.inbox.borrow_mut().push((self.token, result.into()));
     }
 
     fn fail(&self) {
@@ -341,6 +401,7 @@ fn through_fetch(
         token,
         url,
         response: None,
+        cors: cors.is_some(),
         document,
         pieces,
     };
@@ -424,6 +485,7 @@ fn copy_of(reply: &Reply) -> Reply {
         token: reply.token,
         url: reply.url.clone(),
         response: reply.response.clone(),
+        cors: reply.cors,
         document: reply.document,
         pieces: reply.pieces.clone(),
     }
@@ -537,7 +599,7 @@ fn save_instead(response: &JsObject, reply: &Reply, context: &mut Context) -> Js
     else {
         return Ok(false);
     };
-    if !super::is_attachment(&[("content-disposition".to_owned(), disposition.clone())]) {
+    if !is_attachment(&[("content-disposition".to_owned(), disposition.clone())]) {
         return Ok(false);
     }
     let body = get(&response, "body", context)?;
@@ -597,6 +659,7 @@ fn head_of(response: &JsValue, context: &mut Context) -> JsResult<Head> {
     let mut kept_headers = Vec::new();
     for name in [
         "content-type",
+        "x-content-type-options",
         "content-length",
         "content-range",
         "accept-ranges",
@@ -748,7 +811,10 @@ pub(crate) fn fetch_now(context: &mut Context, url: Url, method: &str) -> JsResu
         cors: CorsMode::NoCors,
     };
     send(context, (request, None), inbox.clone(), 0, loader);
-    let result = inbox.borrow_mut().pop().map(|(_, result)| result);
+    let result = inbox
+        .borrow_mut()
+        .pop()
+        .map(|(_, received)| received.result);
     let result = result.unwrap_or_else(|| LoadResult::failed(url, -2, "ERR_FAILED"));
     let (ok, value) = response_of(result, context)?;
     native::settled(

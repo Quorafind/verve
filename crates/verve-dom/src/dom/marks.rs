@@ -96,6 +96,23 @@ pub enum Touch {
 }
 
 impl Dom {
+    pub(crate) fn mark_custom_failed(&mut self, id: NodeId) {
+        if let Some(node) = self.node_mut(id) {
+            node.set_custom_failed(true);
+        }
+    }
+
+    pub(crate) fn mark_custom_defined(&mut self, id: NodeId) {
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        if node.is_defined() {
+            return;
+        }
+        node.set_custom_defined(true);
+        self.mark(id);
+    }
+
     /// Marks `id` changed in its list of children only: a child came or went.
     pub fn mark_children(&mut self, id: NodeId) {
         self.mark_children_from(id, 0);

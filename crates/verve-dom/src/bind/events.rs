@@ -684,25 +684,27 @@ fn takes_text(dom: &Dom, id: NodeId) -> bool {
     }
 }
 
-/// The elements whose `:focus-within` differs between the focus being on `before` and on
-/// `after`: the two and the ancestors only one of them has. The ancestors both are below keep
-/// their state, and the document node matches no selector.
-fn focus_within_changed(dom: &Dom, before: Option<NodeId>, after: Option<NodeId>) -> Vec<NodeId> {
-    let chain = |node: Option<NodeId>| {
-        let mut chain = Vec::new();
-        let mut at = node.filter(|node| dom.exists(*node));
-        while let Some(node) = at {
-            chain.push(node);
-            at = dom.flat_parent(node);
-        }
-        chain
+/// 每帧重新核对焦点区域是否仍在渲染；DOM 移除另行同步清焦点，不派发 blur。
+pub(super) fn fixup_focus(context: &mut Context) {
+    let Some(document) = crate::Document::at(context) else {
+        return;
     };
-    let (old, new) = (chain(before), chain(after));
-    let changed = |node: &&NodeId| old.contains(node) != new.contains(node);
-    let held = old.iter().chain(&new).filter(changed);
-    held.filter(|node| **node != dom.document)
-        .copied()
-        .collect()
+    let Some(focused) = document.state.borrow().dom.focused else {
+        return;
+    };
+    document.absorb();
+    let lost = {
+        let state = document.state.borrow();
+        let view = document.view.borrow();
+        let dom = &state.dom;
+        !dom.is_connected(focused)
+            || std::iter::successors(Some(focused), |node| dom.focus_flat_parent(*node)).find(
+                |node| *node == dom.document || view.computed.get(*node, "display") == Some("none"),
+            ) != Some(dom.document)
+    };
+    if lost && let Err(error) = set_focus_from(context, None, true) {
+        verve::report(context, &error);
+    }
 }
 
 /// Focus moves to `id` (or away, with `None`), with the events that says.
@@ -718,22 +720,11 @@ pub fn set_focus_from(context: &mut Context, id: Option<NodeId>, trusted: bool) 
     if let Some(before) = before.filter(|b| read_dom(context, |dom| dom.exists(*b))) {
         crate::ime::end_for_blur(context, before)?;
     }
-    // `:focus-within` styles an element by where the focus is below it: when a sheet has such a
-    // rule, the ancestors that only one of the two elements has (not the ones both are below,
-    // which keep the state they had) are restyled too.
-    let widen = shared(context).borrow().focus_within;
     with_dom(context, |dom| {
         dom.focused = id;
         dom.focus_visible = id.is_some_and(|id| shows_focus_ring(dom, id));
         for node in [before, id].into_iter().flatten() {
-            if dom.exists(node) {
-                dom.mark(node);
-            }
-        }
-        if widen {
-            for node in focus_within_changed(dom, before, id) {
-                dom.mark(node);
-            }
+            dom.mark_focus_subjects(node);
         }
     });
     let related =

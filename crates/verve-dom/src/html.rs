@@ -13,7 +13,7 @@ mod tokenizer;
 mod tree;
 mod write;
 
-use entities::named;
+pub(crate) use entities::named;
 pub use write::{inner, inner_xml, outer, outer_xml};
 
 use crate::dom::{Dom, Namespace, NodeId};

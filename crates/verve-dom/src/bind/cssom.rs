@@ -18,10 +18,12 @@ use super::{
 use crate::cssom::{Body, Cssom, Id, Refusal};
 use crate::state::shared;
 
+mod adopted;
 mod feature_values;
 mod lists;
 mod rules;
 mod sheets;
+pub use adopted::{adopted_sheets, set_adopted_sheets};
 use feature_values::{FEATURE_MAP_ACCESSORS, FEATURE_MAP_METHODS, FEATURE_VALUES_ACCESSORS};
 use lists::{
     MEDIA_LIST_ACCESSORS, MEDIA_LIST_METHODS, RULE_LIST_ACCESSORS, RULE_LIST_METHODS,
@@ -35,10 +37,7 @@ use rules::{
     PROPERTY_RULE_ACCESSORS, RULE_ACCESSORS, SCOPE_RULE_ACCESSORS, STYLE_RULE_ACCESSORS,
     rule_constants,
 };
-pub use sheets::{
-    LINK_ELEMENT_ACCESSORS, STYLE_ELEMENT_ACCESSORS, adopted_sheets, set_adopted_sheets,
-    style_sheets,
-};
+pub use sheets::{LINK_ELEMENT_ACCESSORS, STYLE_ELEMENT_ACCESSORS, style_sheets};
 use sheets::{
     SHEET_ACCESSORS, SHEET_METHODS, STYLE_SHEET_ACCESSORS, STYLE_SHEET_LIST_ACCESSORS,
     STYLE_SHEET_LIST_METHODS, construct_sheet,

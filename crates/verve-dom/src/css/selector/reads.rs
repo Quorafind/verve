@@ -249,6 +249,25 @@ impl Selector {
         true
     }
 
+    /// 候选匹配自己的复合选择器之后，才可按左侧的 `:host` 跨越边界。
+    pub(super) fn next_ancestor_candidate(
+        &self,
+        dom: &Dom,
+        at: NodeId,
+        part: usize,
+    ) -> Option<NodeId> {
+        if self.parts[part].0.reach == Reach::Own
+            && self
+                .parts
+                .get(part + 1)
+                .is_some_and(|(next, _)| next.reach == Reach::Host)
+        {
+            dom.parent_element(at)
+        } else {
+            self.step_out(dom, at, part)
+        }
+    }
+
     /// Matches parts `part + 1..` starting from `at` (which already matched `parts[part]`),
     /// without allocating a stack or touching `memo.states`.
     pub(super) fn match_simple_from(
@@ -292,7 +311,7 @@ impl Selector {
                         {
                             return true;
                         }
-                        cur = self.step_out(dom, node, next_part);
+                        cur = self.next_ancestor_candidate(dom, node, next_part);
                     }
                     return false;
                 }

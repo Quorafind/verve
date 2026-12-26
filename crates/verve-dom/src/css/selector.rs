@@ -347,7 +347,7 @@ impl Selector {
             }
             let steps = if axis != 0 {
                 let next = if axis == 1 {
-                    self.step_out(dom, at, part)
+                    self.next_ancestor_candidate(dom, at, part)
                 } else {
                     dom.sibling(at, -1, true)
                 };
@@ -812,8 +812,11 @@ impl Pseudo {
             Pseudo::FocusVisible => dom.focus_visible && dom.has_focus(id),
             Pseudo::FocusWithin => dom.focus_within(id),
             Pseudo::Checked => checked(dom, id, node, tag),
-            Pseudo::Disabled => is_field(tag) && disabled(dom, id),
-            Pseudo::Enabled => is_field(tag) && !disabled(dom, id),
+            Pseudo::Disabled | Pseudo::Enabled => {
+                node.namespace == Namespace::Html
+                    && is_field(tag)
+                    && disabled(dom, id) == matches!(self, Pseudo::Disabled)
+            }
             Pseudo::Required => node.attr("required").is_some(),
             Pseudo::Optional => is_field(tag) && node.attr("required").is_none(),
             Pseudo::Valid => {
@@ -846,7 +849,7 @@ impl Pseudo {
             Pseudo::PopoverOpen => dom.is_popover_open(id),
             Pseudo::Fullscreen => dom.is_fullscreen(id),
             Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
-            Pseudo::Defined => true,
+            Pseudo::Defined => node.is_defined(),
             Pseudo::Never => false,
             Pseudo::Default => is_default(dom, id, node, tag),
             Pseudo::Indeterminate => indeterminate(dom, id, node, tag),
@@ -1061,12 +1064,10 @@ fn nth(a: i32, b: i32, index: i32) -> bool {
     n % a == 0 && n / a >= 0
 }
 
-/// Whether `:disabled` holds for the form control or option `id`. An option is disabled by its own
-/// attribute or its `<optgroup>`'s, not by a disabled fieldset around its select.
+/// `:disabled` 也反映选项所属的 select 是否实际禁用。
 pub(super) fn disabled(dom: &Dom, id: NodeId) -> bool {
     match dom.get(id).and_then(|n| n.tag()) {
-        Some("option") => dom.option_disabled(id),
-        Some("optgroup") => dom.get(id).is_some_and(|n| n.attr("disabled").is_some()),
+        Some("option" | "optgroup") => dom.css_option_or_optgroup_disabled(id),
         _ => dom.is_disabled(id),
     }
 }

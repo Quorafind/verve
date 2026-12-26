@@ -409,6 +409,9 @@ impl SiblingCache {
 
 fn is_eligible_element(dom: &Dom, styler: &Styler, id: NodeId, node: &Node, tag: &str) -> bool {
     if node.control().is_some()
+        || (styler.features().defined
+            && node.namespace == Namespace::Html
+            && crate::dom::is_custom_element_name(tag))
         || is_form_or_special_tag(tag)
         || node.attr("contenteditable").is_some()
         || node.attr("dir").is_some()

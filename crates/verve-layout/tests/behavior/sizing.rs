@@ -6,6 +6,95 @@ use super::page;
 use crate::common::on_page;
 
 #[test]
+fn flex_basis_content_distinguishes_main_axis_percentages_from_auto() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="display:flex;flex-direction:column">
+                 <div style="flex:1 1 content;height:100px;min-height:0">
+                   <div id="content-full" style="height:100%;width:50px"></div>
+                 </div>
+               </div>
+               <div style="display:flex;flex-direction:column">
+                 <div style="flex:1 1 auto;height:100px;min-height:0">
+                   <div id="auto-full" style="height:100%;width:50px"></div>
+                 </div>
+               </div>
+               <div style="display:flex">
+                 <div style="flex:1 1 content;height:100px;min-height:0">
+                   <div id="row-cross" style="height:100%;width:50px"></div>
+                 </div>
+               </div>
+               <div style="display:flex;flex-direction:column">
+                 <div style="flex:1 1 content;height:200px;min-height:0">
+                   <div style="height:50px;width:50px"></div>
+                   <div id="content-half" style="height:50%;width:50px"></div>
+                 </div>
+               </div>"#,
+        );
+        assert_eq!(page.rect("content-full")[3], 0.);
+        assert_eq!(page.rect("auto-full")[3], 100.);
+        assert_eq!(page.rect("row-cross")[3], 100.);
+        assert_eq!(page.rect("content-half")[3], 0.);
+    });
+}
+
+#[test]
+fn flex_basis_content_percentages_use_a_definite_flex_container() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="display:flex;flex-direction:column;height:200px">
+                 <div id="item" style="flex:1 1 content;height:100px;min-height:0">
+                   <div id="child" style="height:50%;width:50px"></div>
+                 </div>
+               </div>"#,
+        );
+        assert_eq!(page.rect("item")[3], 200.);
+        assert_eq!(page.rect("child")[3], 100.);
+    });
+}
+
+#[test]
+fn percentage_flex_basis_uses_content_only_when_its_container_is_indefinite() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="display:flex;flex-direction:column">
+                 <div id="indefinite-item" style="flex:0 1 50%;height:100px;min-height:0">
+                   <div id="indefinite-child" style="height:50%"></div>
+                   <div style="height:40px"></div>
+                 </div>
+               </div>
+               <div style="display:flex;flex-direction:column;height:200px">
+                 <div id="definite-item" style="flex:0 1 50%;height:80px;min-height:0">
+                   <div id="definite-child" style="height:50%"></div>
+                 </div>
+               </div>"#,
+        );
+        assert_eq!(page.rect("indefinite-item")[3], 40.);
+        assert_eq!(page.rect("indefinite-child")[3], 0.);
+        assert_eq!(page.rect("definite-item")[3], 100.);
+        assert_eq!(page.rect("definite-child")[3], 50.);
+    });
+}
+
+#[test]
+fn column_flex_replaced_item_cross_axis_minimum_overrides_maximum() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="display:flex;flex-direction:column;height:10px">
+                 <img id="conflict" style="min-width:10px;max-width:5px"
+                   src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' height='100'/%3E">
+               </div>
+               <div style="display:flex;flex-direction:column;height:10px">
+                 <img id="maximum" style="max-width:5px"
+                   src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' height='100'/%3E">
+               </div>"#,
+        );
+        assert_eq!(page.rect("conflict")[2..], [10., 10.]);
+        assert_eq!(page.rect("maximum")[2..], [5., 5.]);
+    });
+}
+
+#[test]
 fn replaced_elements_have_their_intrinsic_sizes() {
     on_page(|| {
         let page = page(

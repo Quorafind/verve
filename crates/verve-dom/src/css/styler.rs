@@ -192,9 +192,6 @@ pub struct Styler {
     /// which are worked out beside each element. A page that says nothing about them pays
     /// nothing for them.
     pub(super) parts: Vec<PseudoElement>,
-    /// Whether any rule has a `:focus-within` selector: moving the focus then changes the
-    /// style of the ancestors of the elements it leaves and reaches.
-    focus_within: bool,
     /// What the selectors of the rules reach beyond the element they are about.
     features: Features,
     /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
@@ -270,6 +267,10 @@ pub struct Features {
     pub(super) empty: bool,
     /// A selector has `:active`: the elements a button is held down inside are all reached.
     pub(crate) active: bool,
+    /// A selector or scope boundary tests `:focus-within`.
+    focus_within: bool,
+    /// A selector or scope boundary observes custom element upgrades.
+    pub(super) defined: bool,
     /// What `:has()`, `:empty` and `:active` stand next to somewhere other than the subject
     /// (`.callout:has(.x) > .title`): when an element like one of these is reached because its
     /// answer may have moved, what the selector goes on to may have changed too, so it is worked
@@ -299,6 +300,8 @@ impl Features {
             }
             Visit::Pseudo(Pseudo::Empty) => self.empty = true,
             Visit::Pseudo(Pseudo::Active) => self.active = true,
+            Visit::Pseudo(Pseudo::FocusWithin) => self.focus_within = true,
+            Visit::Pseudo(Pseudo::Defined) => self.defined = true,
             Visit::StyleAttr => self.reads_style_attr = true,
             Visit::SiblingTarget {
                 shape,
@@ -478,7 +481,6 @@ impl Styler {
                 out.has_container_queries |= !rule.containers.is_empty();
                 out.has_starting_style |= rule.starting;
                 out.features.note_declarations(&rule.declarations);
-                out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
                 for scope in &rule.scopes {
                     for list in scope.root.iter().chain(scope.limit.iter()) {
                         for selector in &list.0 {
@@ -620,7 +622,7 @@ impl Styler {
 
     /// Whether any rule has a `:focus-within` selector.
     pub(crate) fn focus_within(&self) -> bool {
-        self.focus_within
+        self.features.focus_within
     }
 
     /// The `@keyframes` a name stands for.

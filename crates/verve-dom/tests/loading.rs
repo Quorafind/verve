@@ -24,6 +24,8 @@ mod react;
 mod react_dev;
 #[path = "loading/realm_grants.rs"]
 mod realm_grants;
+#[path = "loading/resource_timing.rs"]
+mod resource_timing;
 #[path = "loading/stream.rs"]
 mod stream;
 #[path = "loading/turndown.rs"]

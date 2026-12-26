@@ -611,7 +611,10 @@ fn compute_inner(
         let derived = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
         Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
     };
-    let container_content_box_size = known_dimensions.maybe_sub(content_box_inset.sum_axes());
+    let mut container_content_box_size = known_dimensions.maybe_sub(content_box_inset.sum_axes());
+    if inputs.sizing_mode == SizingMode::ContentSizeIndefiniteHeight {
+        container_content_box_size.height = None;
+    }
 
     let overflow = style.overflow();
     let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
@@ -667,8 +670,11 @@ fn compute_inner(
         return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: 0.0 });
     }
 
-    let container_percentage_resolution_height =
-        known_dimensions.height.or(size.height.maybe_max(min_size.height)).or(min_size.height);
+    let container_percentage_resolution_height = if inputs.sizing_mode == SizingMode::ContentSizeIndefiniteHeight {
+        None
+    } else {
+        known_dimensions.height.or(size.height.maybe_max(min_size.height)).or(min_size.height)
+    };
 
     // 3. Perform final item layout and return content height
     // Percentages are of the containing block, or of the box itself where that is not known yet.

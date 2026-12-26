@@ -449,7 +449,7 @@ const DOCUMENT_METHODS: &[Method] = &[
             dom.set_owner(copy, doc);
             Some(copy)
         });
-        Ok(wrap_opt(cx, copy))
+        Ok(super::custom::wrap_copy(cx, copy))
     }),
     ("adoptNode", 1, |this, args, cx| {
         let node = arg(args, 0);
@@ -465,6 +465,7 @@ const DOCUMENT_METHODS: &[Method] = &[
         }
         let doc = document_of(this, cx);
         with_dom(cx, |dom| {
+            dom.note_adoption(id, doc);
             dom.detach(id);
             dom.set_owner(id, doc);
         });
@@ -1150,10 +1151,8 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ("styleSheets", Some(super::cssom::style_sheets), None),
     (
         "adoptedStyleSheets",
-        Some(|this, _, cx| super::cssom::adopted_sheets(node_of(this)?, cx)),
-        Some(|this, args, cx| {
-            super::cssom::set_adopted_sheets(node_of(this)?, "Document", &arg(args, 0), cx)
-        }),
+        Some(super::cssom::adopted_sheets),
+        Some(super::cssom::set_adopted_sheets),
     ),
     (
         "fonts",

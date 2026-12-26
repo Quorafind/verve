@@ -179,14 +179,7 @@ fn trim_block_edge_recursive(tree: &mut BoxTree, box_idx: usize, is_start: bool)
     changed
 }
 
-/// Resolves CSS Sizing Level 3/4 intrinsic keywords (`min-content`, `max-content`,
-/// `fit-content`, `fit-content(<len-pct>)`, `stretch`, plus `min-width`/`max-width` keywords
-/// and `height: stretch`) bottom-up so nested intrinsic boxes measure accurately.
-pub(crate) fn size_intrinsic_widths(
-    tree: &mut BoxTree,
-    laid: &Laid,
-    measurer: &dyn TextMeasurer,
-) -> bool {
+pub(crate) fn intrinsic_targets(tree: &mut BoxTree) -> Vec<usize> {
     let targets: Vec<usize> = (0..tree.boxes.len())
         .rev()
         .filter(|&i| {
@@ -197,11 +190,29 @@ pub(crate) fn size_intrinsic_widths(
                 || tree.boxes[i].props.calc_size().is_some()
         })
         .collect();
-    if targets.is_empty() {
-        return false;
+    for &index in &targets {
+        let item = &tree.boxes[index];
+        if item.parent().is_some_and(|parent| {
+            matches!(
+                tree.boxes[parent].props.display,
+                Display::Grid | Display::InlineGrid
+            )
+        }) {
+            tree.taffy.watch_grid_area(item.taffy);
+        }
     }
+    targets
+}
+
+/// 先处理子项，避免父项测量时仍使用子项的临时内在尺寸。
+pub(crate) fn size_intrinsic_widths(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    targets: &[usize],
+    measurer: &dyn TextMeasurer,
+) -> bool {
     let mut changed = false;
-    for index in targets {
+    for &index in targets {
         let taffy_node = tree.boxes[index].taffy;
         let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
             continue;
@@ -414,25 +425,12 @@ fn percentages_of_own_height(
 /// percentage of a containing block whose own height is.
 fn definite_content_height(tree: &BoxTree, laid: &Laid, index: usize) -> Option<f32> {
     let style = tree.style_of(index)?;
-    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
-    let containing = match tree.boxes[index].parent() {
-        None => Some(tree.viewport.1),
-        Some(parent) => {
-            let definite = out_of_flow
-                || Some(parent) == tree.html
-                || tree.boxes[parent].props.position.is_out_of_flow()
-                || !tree.style_of(parent)?.size.height.is_auto();
-            let [bt, _, bb, _] = laid.border[parent];
-            let [pt, _, pb, _] = laid.padding[parent];
-            let padding = if out_of_flow { 0. } else { pt + pb };
-            definite.then(|| (laid.size[parent][1] - bt - bb - padding).max(0.))
-        }
-    };
     let raw = style.size.height.into_raw();
     let height = if raw.tag() == taffy::CompactLength::LENGTH_TAG {
         raw.value()
     } else {
-        resolve_opt_dim(&tree.taffy, style.size.height, containing?)?
+        let basis = containing_block(tree, laid, index).definite_height()?;
+        resolve_opt_dim(&tree.taffy, style.size.height, basis)?
     };
     if style.box_sizing != taffy::BoxSizing::BorderBox {
         return Some(height);
@@ -505,11 +503,8 @@ fn stretch_border_height(
 ) -> Option<f32> {
     let props = &tree.boxes[index].props;
     let out_of_flow = props.position.is_out_of_flow();
-    let cb_w = tree.boxes[index].parent().map_or(tree.viewport.0, |p| {
-        let [_, br, _, bl] = laid.border[p];
-        let [_, pr, _, pl] = laid.padding[p];
-        (laid.size[p][0] - bl - br - pl - pr).max(0.)
-    });
+    let room = containing_block(tree, laid, index);
+    let cb_w = room.inline_size();
     let mut margin_top = resolve_lpa(&tree.taffy, current.margin.top, cb_w);
     let mut margin_bottom = resolve_lpa(&tree.taffy, current.margin.bottom, cb_w);
 
@@ -525,20 +520,15 @@ fn stretch_border_height(
             let padding_box_h = (laid.size[parent][1] - bt - bb).max(0.);
             let content_box_h = (padding_box_h - pt - pb).max(0.);
 
-            if out_of_flow {
-                let pad_top =
-                    if !is_grid && current.inset.top.is_auto() && current.inset.bottom.is_auto() {
-                        pt
-                    } else {
-                        0.
-                    };
+            if is_grid {
+                (room.height, 0.)
+            } else if out_of_flow {
+                let pad_top = if current.inset.top.is_auto() && current.inset.bottom.is_auto() {
+                    pt
+                } else {
+                    0.
+                };
                 (padding_box_h, pad_top)
-            } else if is_grid {
-                let track_h = grid_item_track_extent(tree, laid, parent, index, false)
-                    .unwrap_or_else(|| {
-                        content_box_h.max(laid.size[index][1] + margin_top + margin_bottom)
-                    });
-                (track_h, 0.)
             } else if is_flex
                 && matches!(
                     p_style.flex_direction,
@@ -678,70 +668,105 @@ fn in_flow_edge_positions(tree: &BoxTree, parent: usize, child: usize) -> (bool,
     (first == Some(child), last == Some(child))
 }
 
-/// Returns the spanned track size (px) of a grid item along the horizontal (`horizontal = true`)
-/// or vertical (`horizontal = false`) axis.
-fn grid_item_track_extent(
+struct ContainingBlock {
+    width: f32,
+    height: f32,
+    vertical: bool,
+    height_is_definite: bool,
+}
+
+impl ContainingBlock {
+    fn inline_size(&self) -> f32 {
+        if self.vertical {
+            self.height
+        } else {
+            self.width
+        }
+    }
+
+    fn definite_height(&self) -> Option<f32> {
+        self.height_is_definite.then_some(self.height)
+    }
+}
+
+fn fit_available_width(
     tree: &BoxTree,
     laid: &Laid,
-    parent: usize,
-    child: usize,
-    horizontal: bool,
-) -> Option<f32> {
-    let (cols, rows) = tree.taffy.grid_tracks(tree.boxes[parent].taffy)?;
-    let parent_props = &tree.boxes[parent].props;
-    let parent_vertical = parent_props.is_vertical_writing_mode();
-    // `grid_tracks` stores `(css_cols, css_rows)` in CSS logical order; in vertical writing modes
-    // physical X (`horizontal = true`) corresponds to CSS rows and physical Y to CSS columns.
-    let tracks = if horizontal ^ parent_vertical {
-        &cols.sizes
-    } else {
-        &rows.sizes
+    index: usize,
+    available: f32,
+    margins: f32,
+) -> f32 {
+    let Some(parent) = tree.boxes[index].parent() else {
+        return available;
     };
-    if tracks.is_empty() {
-        return None;
+    let Some(style) = tree.style_of(parent) else {
+        return available;
+    };
+    if !tree.boxes[parent].props.float || !style.size.width.is_auto() {
+        return available;
     }
-    if tracks.len() == 1 {
-        return Some(tracks[0]);
+    let room = containing_block(tree, laid, parent);
+    let parent_margins = resolve_lpa(&tree.taffy, style.margin.left, room.inline_size())
+        + resolve_lpa(&tree.taffy, style.margin.right, room.inline_size());
+    let [[_, br, _, bl], [_, pr, _, pl]] = [laid.border[parent], laid.padding[parent]];
+    let edges = br + bl + pr + pl;
+    let adjust = if style.box_sizing == taffy::BoxSizing::BorderBox {
+        0.
+    } else {
+        edges
+    };
+    let mut limit = room.width - parent_margins;
+    if let Some(max) = resolve_opt_dim(&tree.taffy, style.max_size.width, room.width) {
+        limit = limit.min(max + adjust);
     }
-    let p_style = tree.style_of(parent)?;
+    if let Some(min) = resolve_opt_dim(&tree.taffy, style.min_size.width, room.width) {
+        limit = limit.max(min + adjust);
+    }
+    (limit - edges - margins).max(0.)
+}
+
+/// 已排版高度不一定能作为百分比基准。网格项使用本次定轨求出的完整物理区域，
+/// 不能通过子项坐标反推某一条轨道：跨轨、对齐和间隙都会破坏该假设。
+fn containing_block(tree: &BoxTree, laid: &Laid, index: usize) -> ContainingBlock {
+    let item = &tree.boxes[index];
+    let Some(parent) = item.parent() else {
+        return ContainingBlock {
+            width: tree.viewport.0,
+            height: tree.viewport.1,
+            vertical: false,
+            height_is_definite: true,
+        };
+    };
+    let props = &tree.boxes[parent].props;
+    let vertical = props.is_vertical_writing_mode();
+    if matches!(props.display, Display::Grid | Display::InlineGrid)
+        && let Some([width, height]) = tree.taffy.grid_area_size(item.taffy)
+    {
+        return ContainingBlock {
+            width,
+            height,
+            vertical,
+            height_is_definite: true,
+        };
+    }
+    let out_of_flow = item.props.position.is_out_of_flow();
     let [bt, br, bb, bl] = laid.border[parent];
-    let [pt, pr, pb, pl] = laid.padding[parent];
-    let inner = if horizontal {
-        (laid.size[parent][0] - bl - br - pl - pr).max(0.)
+    let [pt, pr, pb, pl] = if out_of_flow {
+        [0.; 4]
     } else {
-        (laid.size[parent][1] - bt - bb - pt - pb).max(0.)
+        laid.padding[parent]
     };
-    let gap = if horizontal {
-        resolve_lp(&tree.taffy, p_style.gap.width, inner)
-    } else {
-        resolve_lp(&tree.taffy, p_style.gap.height, inner)
-    };
-    let reversed = if horizontal {
-        p_style.writing_mode.physical_x_direction(p_style.direction) == taffy::Direction::Rtl
-    } else {
-        p_style.writing_mode.physical_y_direction(p_style.direction) == taffy::Direction::Rtl
-    };
-    let origin = if horizontal {
-        if reversed {
-            (laid.origin[parent][0] + laid.size[parent][0] - br - pr)
-                - (laid.origin[child][0] + laid.size[child][0])
-        } else {
-            laid.origin[child][0] - (laid.origin[parent][0] + bl + pl)
-        }
-    } else if reversed {
-        (laid.origin[parent][1] + laid.size[parent][1] - bb - pb)
-            - (laid.origin[child][1] + laid.size[child][1])
-    } else {
-        laid.origin[child][1] - (laid.origin[parent][1] + bt + pt)
-    };
-    let mut pos = 0.;
-    for &sz in tracks {
-        if origin <= pos + sz + 0.5 {
-            return Some(sz);
-        }
-        pos += sz + gap;
+    ContainingBlock {
+        width: (laid.size[parent][0] - bl - br - pl - pr).max(0.),
+        height: (laid.size[parent][1] - bt - bb - pt - pb).max(0.),
+        vertical,
+        height_is_definite: out_of_flow
+            || Some(parent) == tree.html
+            || props.position.is_out_of_flow()
+            || tree
+                .style_of(parent)
+                .is_some_and(|style| !style.size.height.is_auto()),
     }
-    tracks.last().copied()
 }
 
 /// Estimates the cross-axis (vertical) height of the flex line containing `child` in a row flex container.
@@ -788,20 +813,6 @@ fn flex_row_line_height(
     line_h
 }
 
-fn resolve_lp<T>(
-    taffy: &crate::layout_tree::LayoutTree<T>,
-    value: taffy::LengthPercentage,
-    basis: f32,
-) -> f32 {
-    let raw = value.into_raw();
-    match raw.tag() {
-        taffy::CompactLength::LENGTH_TAG => raw.value(),
-        taffy::CompactLength::PERCENT_TAG => raw.value() * basis,
-        taffy::CompactLength::CALC_TAG => taffy.resolve_calc(raw.calc_value(), basis),
-        _ => 0.,
-    }
-}
-
 fn measure_intrinsic_kind(
     tree: &mut BoxTree,
     laid: &Laid,
@@ -818,53 +829,39 @@ fn measure_intrinsic_kind(
     let mut static_pad_left = 0.;
     let mut collapse_left = false;
     let mut collapse_right = false;
-    let cb_w = tree.boxes[index]
-        .parent()
-        .map_or(tree.viewport.0, |parent| {
-            let p_props = &tree.boxes[parent].props;
-            let [_, br, _, bl] = laid.border[parent];
-            let [_, pr, _, pl] = laid.padding[parent];
-            let inner = (laid.size[parent][0] - bl - br).max(0.);
-            let is_grid = matches!(p_props.display, Display::Grid | Display::InlineGrid);
-            if out_of_flow {
-                if !is_grid && current.inset.left.is_auto() && current.inset.right.is_auto() {
-                    static_pad_left = pl;
-                }
-                inner
-            } else if is_grid
-                && let Some(col_w) = grid_item_track_extent(tree, laid, parent, index, true)
+    let containing = containing_block(tree, laid, index);
+    let cb_w = containing.width;
+    if let Some(parent) = tree.boxes[index].parent() {
+        let p_props = &tree.boxes[parent].props;
+        let [_, br, _, bl] = laid.border[parent];
+        let [_, pr, _, pl] = laid.padding[parent];
+        if out_of_flow {
+            if !matches!(p_props.display, Display::Grid | Display::InlineGrid)
+                && current.inset.left.is_auto()
+                && current.inset.right.is_auto()
             {
-                col_w
-            } else {
-                // In a vertical writing-mode block container, the horizontal axis is the block
-                // axis: adjoining child margins without parent border/padding collapse and are
-                // excluded from stretch-fit subtraction (CSS Sizing 4 §4.1).
-                if kind == IntrinsicSize::Stretch
-                    && !is_float
-                    && p_props.display == Display::Block
-                    && !p_props.contains_bfc
-                    && !p_props.clips()
-                    && p_props.is_vertical_writing_mode()
-                {
-                    if bl == 0. && pl == 0. {
-                        collapse_left = true;
-                    }
-                    if br == 0. && pr == 0. {
-                        collapse_right = true;
-                    }
-                }
-                (inner - pl - pr).max(0.)
+                static_pad_left = pl;
             }
-        });
+        } else if kind == IntrinsicSize::Stretch
+            && !is_float
+            && p_props.display == Display::Block
+            && !p_props.contains_bfc
+            && !p_props.clips()
+            && containing.vertical
+        {
+            collapse_left = bl == 0. && pl == 0.;
+            collapse_right = br == 0. && pr == 0.;
+        }
+    }
     let margin_left = if collapse_left {
         0.
     } else {
-        resolve_lpa(&tree.taffy, current.margin.left, cb_w)
+        resolve_lpa(&tree.taffy, current.margin.left, containing.inline_size())
     };
     let margin_right = if collapse_right {
         0.
     } else {
-        resolve_lpa(&tree.taffy, current.margin.right, cb_w)
+        resolve_lpa(&tree.taffy, current.margin.right, containing.inline_size())
     };
     let margin_h = margin_left + margin_right;
     let insets_h = if out_of_flow {
@@ -881,11 +878,9 @@ fn measure_intrinsic_kind(
     // 独立测量没有父盒；自动重复仍需用包含块的确定尺寸解析百分比上下限。
     let room = taffy::Size {
         width: Some(cb_w),
-        height: tree.boxes[index]
-            .parent()
-            .and_then(|parent| definite_content_height(tree, laid, parent)),
+        height: containing.definite_height(),
     };
-    let resolved = tree.intrinsic_grid_style(index, room, cb_w);
+    let resolved = tree.intrinsic_grid_style(index, room, containing.inline_size());
     let measure_at = |tree: &mut BoxTree, space: taffy::AvailableSpace| -> f32 {
         if let Some(style) = &resolved {
             with_styles(tree, vec![(taffy_node, style.clone())], |tree| {
@@ -908,7 +903,13 @@ fn measure_intrinsic_kind(
             let limit = match fit_arg {
                 Some(crate::value::Dim::Px(px)) => px,
                 Some(crate::value::Dim::Percent(share)) => (share * cb_w).max(0.),
-                None | Some(crate::value::Dim::Auto) => avail,
+                None | Some(crate::value::Dim::Auto) => {
+                    if out_of_flow {
+                        avail
+                    } else {
+                        fit_available_width(tree, laid, index, avail, margin_h)
+                    }
+                }
             };
             max_w.min(limit).max(min_w)
         }
@@ -932,29 +933,27 @@ fn measure_intrinsic_width(
 ) -> Option<f32> {
     let raw = measure_intrinsic_kind(tree, laid, index, kind, fit_arg, measurer)?;
     let current = tree.style_of(index)?.clone();
-    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
-    let cb_w = tree.boxes[index]
-        .parent()
-        .map_or(tree.viewport.0, |parent| {
-            let [_, br, _, bl] = laid.border[parent];
-            let inner = laid.size[parent][0] - bl - br;
-            if out_of_flow {
-                inner.max(0.)
-            } else {
-                let [_, pr, _, pl] = laid.padding[parent];
-                (inner - pl - pr).max(0.)
-            }
-        });
+    let cb_w = containing_block(tree, laid, index).width;
     let [_, br, _, bl] = laid.border[index];
     let [_, pr, _, pl] = laid.padding[index];
     let around_h = bl + br + pl + pr;
     let border_box = current.box_sizing == taffy::BoxSizing::BorderBox;
     let mut fit = if border_box { raw } else { raw + around_h };
     let extra = if border_box { 0. } else { around_h };
-    if let Some(max_lim) = resolve_opt_dim(&tree.taffy, current.max_size.width, cb_w) {
+    let cyclic = tree.boxes[index]
+        .parent()
+        .is_some_and(|parent| tree.boxes[parent].props.intrinsic_width.is_some());
+    // 父项正在测量内在尺寸时，上一遍的宽度不能预先固化子项的百分比限制。
+    let resolve_limit = |value: taffy::Dimension| {
+        let is_length = value.into_raw().tag() == taffy::CompactLength::LENGTH_TAG;
+        (!cyclic || is_length)
+            .then(|| resolve_opt_dim(&tree.taffy, value, cb_w))
+            .flatten()
+    };
+    if let Some(max_lim) = resolve_limit(current.max_size.width) {
         fit = fit.min(max_lim + extra);
     }
-    if let Some(min_lim) = resolve_opt_dim(&tree.taffy, current.min_size.width, cb_w) {
+    if let Some(min_lim) = resolve_limit(current.min_size.width) {
         fit = fit.max(min_lim + extra);
     }
     Some(if border_box {
@@ -978,19 +977,7 @@ fn measure_intrinsic_height_vertical(
     }
     let current = tree.style_of(index)?.clone();
     let taffy_node = tree.boxes[index].taffy;
-    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
-    let cb_h = tree.boxes[index]
-        .parent()
-        .map_or(tree.viewport.1, |parent| {
-            let [bt, _, bb, _] = laid.border[parent];
-            let inner = laid.size[parent][1] - bt - bb;
-            if out_of_flow {
-                inner.max(0.)
-            } else {
-                let [pt, _, pb, _] = laid.padding[parent];
-                (inner - pt - pb).max(0.)
-            }
-        });
+    let cb_h = containing_block(tree, laid, index).height;
     let [bt, _, bb, _] = laid.border[index];
     let [pt, _, pb, _] = laid.padding[index];
     let around_v = bt + bb + pt + pb;
@@ -1141,36 +1128,13 @@ fn eval_calc_size_flex_basis(
     } else {
         current.size.width
     };
-    let cb_main: Option<f64> = match tree.boxes[index].parent() {
-        None => Some(f64::from(if is_col {
-            tree.viewport.1
-        } else {
-            tree.viewport.0
-        })),
-        Some(parent) => {
-            let p_props = &tree.boxes[parent].props;
-            let p_style = tree.style_of(parent)?;
-            let definite = !is_col
-                || !p_style.size.height.is_auto()
-                || Some(parent) == tree.html
-                || p_props.position.is_out_of_flow();
-            if !definite {
-                None
-            } else if is_col {
-                let [bt, _, bb, _] = laid.border[parent];
-                let [pt, _, pb, _] = laid.padding[parent];
-                Some(f64::from(
-                    (laid.size[parent][1] - bt - bb - pt - pb).max(0.),
-                ))
-            } else {
-                let [_, br, _, bl] = laid.border[parent];
-                let [_, pr, _, pl] = laid.padding[parent];
-                Some(f64::from(
-                    (laid.size[parent][0] - bl - br - pl - pr).max(0.),
-                ))
-            }
-        }
-    };
+    let room = containing_block(tree, laid, index);
+    let cb_main = if is_col {
+        room.definite_height()
+    } else {
+        Some(room.width)
+    }
+    .map(f64::from);
     let definite_main_px: Option<f64> = {
         let raw = main_dim.into_raw();
         if raw.is_auto() {
@@ -1324,23 +1288,7 @@ fn eval_calc_size_width(
                 Display::Flex | Display::InlineFlex
             )
         });
-    let cb_w = tree.boxes[index]
-        .parent()
-        .map_or(tree.viewport.0, |parent| {
-            let p_props = &tree.boxes[parent].props;
-            let [_, br, _, bl] = laid.border[parent];
-            let [_, pr, _, pl] = laid.padding[parent];
-            let inner = (laid.size[parent][0] - bl - br).max(0.);
-            if out_of_flow {
-                inner
-            } else if matches!(p_props.display, Display::Grid | Display::InlineGrid)
-                && let Some(col_w) = grid_item_track_extent(tree, laid, parent, index, true)
-            {
-                col_w
-            } else {
-                (inner - pl - pr).max(0.)
-            }
-        });
+    let cb_w = containing_block(tree, laid, index).width;
     let [_, br, _, bl] = laid.border[index];
     let [_, pr, _, pl] = laid.padding[index];
     let around_h = bl + br + pl + pr;
@@ -1405,30 +1353,10 @@ fn eval_calc_size_height(
     use verve_dom::css::BasisKeyword;
 
     let props = &tree.boxes[index].props;
-    let out_of_flow = props.position.is_out_of_flow();
     let natural_h = props.picture().map(|p| p.natural[1]).filter(|&h| h > 0.);
-    let cb_h_opt: Option<f64> = match tree.boxes[index].parent() {
-        None => Some(f64::from(tree.viewport.1)),
-        Some(parent) => {
-            let p_props = &tree.boxes[parent].props;
-            let p_style = tree.style_of(parent)?;
-            let parent_definite = !p_style.size.height.is_auto()
-                || Some(parent) == tree.html
-                || p_props.position.is_out_of_flow();
-            if !parent_definite {
-                None
-            } else {
-                let [bt, _, bb, _] = laid.border[parent];
-                let inner = (laid.size[parent][1] - bt - bb).max(0.);
-                if out_of_flow {
-                    Some(f64::from(inner))
-                } else {
-                    let [pt, _, pb, _] = laid.padding[parent];
-                    Some(f64::from((inner - pt - pb).max(0.)))
-                }
-            }
-        }
-    };
+    let cb_h_opt = containing_block(tree, laid, index)
+        .definite_height()
+        .map(f64::from);
     let [bt, _, bb, _] = laid.border[index];
     let [pt, _, pb, _] = laid.padding[index];
     let around_v = bt + bb + pt + pb;

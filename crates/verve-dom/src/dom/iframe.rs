@@ -98,6 +98,34 @@ impl Dom {
         }
     }
 
+    pub(crate) fn note_adoption(&mut self, root: NodeId, destination: NodeId) {
+        if self.adoptions.is_none()
+            || (self.children(root).is_empty()
+                && self.shadow_root(root).is_none()
+                && self.get(root).and_then(|node| node.tag()) != Some("template"))
+        {
+            return;
+        }
+        let document = self.node_document(destination);
+        if self.node_document(root) == document {
+            return;
+        }
+        // 在 fragment 被搬空之前记录受影响的树；普通插入不遍历子树。
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            pending.extend_from_slice(self.children(node));
+            if let Some(shadow) = self.shadow_root(node) {
+                pending.push(shadow);
+            }
+            if (self.is_shadow_root(node)
+                || self.get(node).and_then(|node| node.tag()) == Some("template"))
+                && let Some(adoptions) = &mut self.adoptions
+            {
+                adoptions.push((node, document));
+            }
+        }
+    }
+
     /// Whether the document `id` is in is shown by a window: the window's own, or a frame's.
     /// Only such a document's scripts and handlers run.
     pub fn has_window(&self, id: NodeId) -> bool {

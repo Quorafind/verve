@@ -856,6 +856,107 @@ fn redirecting(request: &TransportRequest) -> Answer {
 }
 
 #[test]
+fn redirect_provenance_survives_return_to_origin_and_clone() {
+    let fake = Fake::new(|request| match request.url.path() {
+        "/same" => Answer::redirect(302, "/end"),
+        "/cross" => Answer::redirect(302, "http://other.test/back"),
+        "/back" => Answer::redirect(302, "http://api.test/end"),
+        "/port" => Answer::redirect(302, "http://api.test:8080/end"),
+        _ => Answer::ok("done"),
+    });
+    let mut rt = realm(&fake);
+    assert_eq!(
+        run(
+            &mut rt,
+            &fake,
+            "globalThis.direct = await fetch('http://api.test/end');
+             globalThis.same = await fetch('http://api.test/same');
+             globalThis.cross = await fetch('http://api.test/cross', { cache: 'force-cache' });
+             globalThis.copy = cross.clone();
+             globalThis.port = await fetch('http://api.test/port');
+             globalThis.manual = await fetch('http://api.test/cross', { redirect: 'manual' });
+             globalThis.constructed = new Response();
+             globalThis.failed = Response.error();
+             globalThis.redirect = Response.redirect('http://other.test/');
+             Object.defineProperty(cross, 'redirected', { value: false });
+             result = cross.url;",
+        ),
+        r#""http://api.test/end""#
+    );
+    for (name, expected) in [
+        ("direct", Some(false)),
+        ("same", Some(false)),
+        ("cross", Some(true)),
+        ("copy", Some(true)),
+        ("port", Some(true)),
+        ("manual", Some(false)),
+        ("constructed", None),
+        ("failed", None),
+        ("redirect", None),
+    ] {
+        let value = rt.eval(&format!("globalThis.{name}")).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(
+            verve::fetch_cross_origin_redirect(&object),
+            expected,
+            "{name}"
+        );
+    }
+    let requests = fake.requests();
+    let cached: Vec<_> = requests
+        .iter()
+        .filter(|request| request.cache == CacheMode::ForceCache)
+        .collect();
+    assert_eq!(cached.len(), 3);
+}
+
+struct RedirectingHost;
+
+impl BrowserNet for RedirectingHost {
+    fn custom(&self, _: &url::Url) -> bool {
+        false
+    }
+
+    fn handle(&self, _: RequestHead, _: Option<Vec<u8>>, _: Responder, _: &mut Context) {}
+
+    fn before_send(
+        &self,
+        head: RequestHead,
+        _: Option<&[u8]>,
+        decide: Decider<Decision>,
+        _: &mut Context,
+    ) {
+        let decision = match head.url.as_str() {
+            "http://api.test/start" => Decision::Redirect("http://other.test/middle".to_owned()),
+            "http://other.test/middle" => Decision::Redirect("http://api.test/end".to_owned()),
+            _ => Decision::Continue(head),
+        };
+        decide.decide(decision);
+    }
+}
+
+#[test]
+fn host_redirect_provenance_survives_return_to_origin() {
+    let fake = Fake::new(|_| Answer::ok("done"));
+    let mut rt = realm(&fake);
+    rt.set_browser_net(Some(Rc::new(RedirectingHost)));
+    assert_eq!(
+        run(
+            &mut rt,
+            &fake,
+            "globalThis.saved = await fetch('http://api.test/start'); result = saved.url;",
+        ),
+        r#""http://api.test/end""#
+    );
+    let value = rt.eval("saved").unwrap();
+    assert_eq!(
+        verve::fetch_cross_origin_redirect(&value.as_object().unwrap()),
+        Some(true)
+    );
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[test]
 fn a_redirect_chain_is_followed_hop_by_hop_across_origins() {
     let fake = Fake::new(redirecting);
     let mut rt = realm(&fake);

@@ -4,6 +4,9 @@
 use crate::common::{Page, on_page};
 use verve_dom::Options;
 
+#[path = "css_animation_overlay.rs"]
+mod overlay;
+
 /// A page whose clock the test moves, with `#box` ready and its inline style set to `inline`.
 fn page_with(sheet: &str, inline: &str) -> Page {
     let mut page = Page::new(Options::default());
@@ -81,11 +84,11 @@ fn transition_all_moves_whatever_changed() {
         );
         page.eval(
             "const b = document.getElementById('box');
-             b.style.cssText = 'opacity: 0; margin-left: 100px; color: rgb(200, 200, 200); display: none';",
+             b.style.cssText = 'opacity: 0; margin-left: 100px; color: rgb(200, 200, 200); display: block';",
         );
         page.document.update();
         frames(&mut page, &[0., 50.]);
-        // Every property that changed and can move is half way; `display` cannot, and is not.
+        // Every property that changed and can move is half way.
         near(number(&mut page, "getComputedStyle(box).opacity"), 0.5);
         near(
             number(&mut page, "parseFloat(getComputedStyle(box).marginLeft)") / 100.,
@@ -95,9 +98,14 @@ fn transition_all_moves_whatever_changed() {
             page.eval("getComputedStyle(box).color"),
             "rgb(100, 100, 100)"
         );
-        assert_eq!(page.eval("getComputedStyle(box).display"), "none");
+        assert_eq!(page.eval("getComputedStyle(box).display"), "block");
         frames(&mut page, &[100.]);
         assert_eq!(page.eval("getComputedStyle(box).marginLeft"), "100px");
+        page.eval("box.style.display = 'none'; box.style.opacity = '1'");
+        page.document.update();
+        frames(&mut page, &[150.]);
+        assert_eq!(page.eval("box.getAnimations().length"), "0");
+        assert_eq!(page.eval("getComputedStyle(box).opacity"), "1");
     });
 }
 
@@ -218,13 +226,10 @@ fn an_infinite_animation_on_a_node_that_left_stops_asking_for_frames() {
         assert!(page.document.wants_frame());
         page.eval("window.gone = box; box.remove()");
         page.document.update();
-        assert!(
-            !page.document.wants_frame(),
-            "nothing is drawn, so nothing is asked for"
-        );
+        assert!(page.document.wants_frame());
         frames(&mut page, &[100.]);
-        // No one is in the document to hear it.
-        assert_eq!(page.eval("seen.join()"), "");
+        assert_eq!(page.eval("seen.join()"), "cancel");
+        assert!(!page.document.wants_frame());
         // And once the node is freed the store lets go of it.
         page.eval("window.gone = null");
         page.document.sweep(&mut page.runtime);
@@ -552,6 +557,189 @@ fn a_transition_waits_out_its_delay_showing_where_it_began() {
         frames(&mut page, &[250.]);
         // `elapsedTime` leaves the delay out.
         assert_eq!(page.eval("seen.join()"), "run:0,start:0,end:0.1");
+    });
+}
+
+#[test]
+fn a_zero_duration_transition_waits_for_its_positive_delay() {
+    on_page(|| {
+        let mut page = page_with("#box { transition: width 0s linear 100ms }", "width: 100px");
+        page.eval(
+            "for (const kind of ['transitionrun', 'transitionstart', 'transitionend']) {
+                 box.addEventListener(kind, e => seen.push(kind + ':' + e.elapsedTime));
+             }
+             box.style.width = '0px';",
+        );
+        page.document.update();
+        assert_eq!(page.eval("getComputedStyle(box).width"), "100px");
+        assert_eq!(page.eval("box.getAnimations().length"), "1");
+        frames(&mut page, &[0., 50.]);
+        assert_eq!(page.eval("getComputedStyle(box).width"), "100px");
+        assert_eq!(page.eval("seen.join()"), "transitionrun:0");
+        frames(&mut page, &[100., 150.]);
+        assert_eq!(page.eval("getComputedStyle(box).width"), "0px");
+        assert_eq!(
+            page.eval("seen.join()"),
+            "transitionrun:0,transitionstart:0,transitionend:0"
+        );
+    });
+}
+
+#[test]
+fn a_transition_requires_a_positive_combined_duration() {
+    on_page(|| {
+        let mut page = page_with(
+            "#box { transition: opacity 100ms linear -100ms }",
+            "opacity: 1",
+        );
+        page.eval(
+            "for (const kind of ['transitionrun', 'transitionstart', 'transitionend']) {
+                 box.addEventListener(kind, e => seen.push(kind));
+             }
+             box.style.opacity = '0';",
+        );
+        page.document.update();
+        frames(&mut page, &[0., 100.]);
+        assert_eq!(page.eval("box.getAnimations().length"), "0");
+        assert_eq!(page.eval("getComputedStyle(box).opacity"), "0");
+        assert_eq!(page.eval("seen.join()"), "");
+    });
+}
+
+#[test]
+fn changing_transition_timing_preserves_an_unchanged_target() {
+    on_page(|| {
+        let mut page = page_with("#box { transition: opacity 100ms linear }", "opacity: 1");
+        page.eval("box.style.opacity = '0'");
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        page.eval("box.style.transitionDuration = '0s'");
+        page.document.update();
+        near(number(&mut page, "getComputedStyle(box).opacity"), 0.5);
+        frames(&mut page, &[100.]);
+        assert_eq!(page.eval("getComputedStyle(box).opacity"), "0");
+    });
+}
+
+#[test]
+fn transitions_under_a_hidden_ancestor_only_start_from_starting_style() {
+    on_page(|| {
+        let mut page = box_page(
+            "#parent { display: none } #parent.show { display: block }
+             #box { opacity: 1; transition: opacity 100ms linear }
+             #box.changed { opacity: 0.8 }
+             @starting-style { #box.changed { opacity: 0 } }",
+            "<div id=parent><div id=box></div></div>",
+        );
+        page.eval("box.classList.add('changed')");
+        page.document.update();
+        assert_eq!(page.eval("box.getAnimations().length"), "0");
+        page.eval("document.getElementById('parent').className = 'show'");
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        near(number(&mut page, "getComputedStyle(box).opacity"), 0.4);
+        frames(&mut page, &[100.]);
+        near(number(&mut page, "getComputedStyle(box).opacity"), 0.8);
+    });
+}
+
+#[test]
+fn showing_an_ancestor_without_starting_style_does_not_transition() {
+    on_page(|| {
+        let mut page = box_page(
+            "#parent { display: none } #parent.show { display: contents }
+             #box { opacity: 1; transition: opacity 100ms linear }",
+            "<div id=parent><div id=box></div></div>",
+        );
+        page.eval("box.style.opacity = '0.5'");
+        page.document.update();
+        assert_eq!(page.eval("box.getAnimations().length"), "0");
+        page.eval("document.getElementById('parent').className = 'show'");
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        assert_eq!(page.eval("box.getAnimations().length"), "0");
+        assert_eq!(page.eval("getComputedStyle(box).opacity"), "0.5");
+        page.eval("box.style.opacity = '1'");
+        page.document.update();
+        frames(&mut page, &[100., 150.]);
+        near(number(&mut page, "getComputedStyle(box).opacity"), 0.75);
+    });
+}
+
+#[test]
+fn a_hidden_ancestor_keeps_script_animations() {
+    on_page(|| {
+        let mut page = box_page(
+            "#parent.hide { display: none }",
+            "<div id=parent><div id=box></div></div>",
+        );
+        page.eval(
+            "window.effect = box.animate([{ opacity: 0 }, { opacity: 1 }], 1000);
+             document.getElementById('parent').className = 'hide';",
+        );
+        page.document.update();
+        assert_eq!(page.eval("effect.playState"), "running");
+        assert_eq!(page.eval("box.getAnimations().includes(effect)"), "true");
+    });
+}
+
+#[test]
+fn css_animations_start_when_a_hidden_ancestor_appears() {
+    on_page(|| {
+        let mut page = box_page(
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+             #parent { display: none } #parent.show { display: contents }
+             #box { animation: fade 100ms linear }",
+            "<div id=parent><div id=box></div></div>",
+        );
+        assert_eq!(page.eval("box.getAnimations().length"), "0");
+        page.eval("document.getElementById('parent').className = 'show'");
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        assert_eq!(page.eval("box.getAnimations().length"), "1");
+        near(number(&mut page, "getComputedStyle(box).opacity"), 0.5);
+    });
+}
+
+#[test]
+fn a_hidden_element_only_starts_keyframes_that_drive_display() {
+    on_page(|| {
+        let mut page = box_page(
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+             @keyframes show { from { display: block } to { display: block } }
+             #box { display: none; animation: fade 100ms linear }
+             #box.show { animation-name: show }",
+            "<div id=box></div>",
+        );
+        assert_eq!(page.eval("box.getAnimations().length"), "0");
+        page.eval("box.className = 'show'");
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        assert_eq!(page.eval("box.getAnimations().length"), "1");
+        assert_eq!(page.eval("getComputedStyle(box).display"), "block");
+    });
+}
+
+#[test]
+fn a_discrete_display_exit_keeps_descendants_rendered() {
+    on_page(|| {
+        let mut page = box_page(
+            "#parent { display: block; transition: display 100ms allow-discrete }
+             #parent.hide { display: none }
+             #box { opacity: 1; transition: opacity 100ms linear }",
+            "<div id=parent><div id=box></div></div>",
+        );
+        page.eval(
+            "document.getElementById('parent').className = 'hide';
+             box.style.opacity = '0';",
+        );
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('parent')).display"),
+            "block"
+        );
+        near(number(&mut page, "getComputedStyle(box).opacity"), 0.5);
     });
 }
 
@@ -1291,75 +1479,6 @@ fn grid_template_areas_validates_and_serializes_rows() {
                 })()"#
             ),
             "\"a b\" \"c d\"|\". a .\" \"b a c\"|\". .\" \"a a\"|\"A A\" \"a a\"|\"A a\" \". a\"|\"10 -minus _low ©copy_right\"|none|none|none|none|none|none|none|none"
-        );
-    });
-}
-
-#[test]
-fn web_animations_composite_overlay_and_cssom_shorthand_regressions() {
-    on_page(|| {
-        let mut page = box_page(
-            "#box { opacity: 0.25; transform: translateX(10px); margin-left: 20px; }",
-            "<div id=box></div>",
-        );
-        // 1. `composite: 'add'` combines with underlying value and syncs immediately on `currentTime`.
-        page.eval(
-            "const a = box.animate([{ opacity: 0.25 }, { opacity: 0.75 }], { duration: 1000, fill: 'both', composite: 'add' });
-             a.currentTime = 500;
-             window.addedOpacity = getComputedStyle(box).opacity;
-             a.cancel();",
-        );
-        assert_eq!(page.eval("window.addedOpacity"), "0.75");
-
-        // 2. Transform same-family interpolation preserves single-axis function names and `sync_overlay` updates immediately.
-        page.eval(
-            "const b = box.animate([{ transform: 'translateX(0px)' }, { transform: 'translateX(100px)' }], { duration: 1000, fill: 'both' });
-             b.currentTime = 500;
-             window.tx = getComputedStyle(box).transform;
-             b.cancel();",
-        );
-        assert_eq!(page.eval("window.tx"), "translateX(50px)");
-
-        // 3. CSSOM shorthand expansion folds back to canonical shorthand and `font` resets block invalid serialization.
-        assert_eq!(
-            page.eval(
-                "(() => {
-                    const d = document.createElement('div');
-                    d.style.setProperty('margin', '4px 8px');
-                    const m = d.getAttribute('style') + '|' + d.style.marginTop + '|' + d.style.marginRight;
-                    d.style.font = '12px sans-serif';
-                    const f1 = d.style.font;
-                    d.style.fontOpticalSizing = 'none';
-                    const f2 = d.style.font;
-                    return m + '|' + f1 + '|' + f2;
-                })()"
-            ),
-            "margin: 4px 8px;|4px|8px|12px sans-serif|"
-        );
-    });
-}
-
-#[test]
-fn keyframes_in_units_of_the_viewport_follow_the_window() {
-    on_page(|| {
-        let mut page = box_page(
-            "@keyframes grow { from { width: 10vw } to { width: calc(20vw + 10px) } }
-             #box { animation: grow 100ms linear both }",
-            "<div id=box></div>",
-        );
-        page.document.set_viewport(&mut page.runtime, 1000., 700.);
-        page.document.update();
-        frames(&mut page, &[0., 50.]);
-        near(
-            number(&mut page, "parseFloat(getComputedStyle(box).width)"),
-            155.,
-        );
-        page.document.set_viewport(&mut page.runtime, 500., 700.);
-        page.document.update();
-        frames(&mut page, &[50.]);
-        near(
-            number(&mut page, "parseFloat(getComputedStyle(box).width)"),
-            80.,
         );
     });
 }

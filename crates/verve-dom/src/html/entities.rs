@@ -3,7 +3,7 @@
 //! references (`entities.json`).
 
 /// What the reference `&name` stands for, `name` written with its `;` when it has one.
-pub(super) fn named(name: &str) -> Option<&'static str> {
+pub(crate) fn named(name: &str) -> Option<&'static str> {
     NAMED
         .binary_search_by_key(&name, |(known, _)| *known)
         .ok()

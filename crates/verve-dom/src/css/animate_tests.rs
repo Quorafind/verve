@@ -16,6 +16,48 @@ fn keyframes_take_the_base_value_at_both_ends() {
 }
 
 #[test]
+fn display_keyframes_and_discrete_transitions_share_visibility_boundaries() {
+    let positions = [-0.1, 0., 0.1, 0.5, 0.9, 1., 1.1];
+    for (from, to, expected) in [
+        (
+            "block",
+            "none",
+            ["block", "block", "block", "block", "block", "none", "none"],
+        ),
+        (
+            "none",
+            "block",
+            ["none", "none", "block", "block", "block", "block", "block"],
+        ),
+        (
+            "contents",
+            "grid",
+            [
+                "contents", "contents", "contents", "grid", "grid", "grid", "grid",
+            ],
+        ),
+    ] {
+        assert!(!can_interpolate_property_ex("display", from, to, false));
+        let keyframes = Keyframes::parse(&format!(
+            "from {{ display: {from} }} to {{ display: {to} }}"
+        ));
+        let base = Style::new();
+        for (position, display) in positions.into_iter().zip(expected) {
+            assert_eq!(
+                keyframes.style_at(&base, position, &Easing::Linear)["display"],
+                display,
+                "keyframes {from} → {to} at {position}"
+            );
+            assert_eq!(
+                discrete_transition_value("display", from, to, position),
+                display,
+                "transition {from} → {to} at {position}"
+            );
+        }
+    }
+}
+
+#[test]
 fn keyframes_open_shorthands_and_move_on_by_their_own_easing() {
     let keyframes = Keyframes::parse(
         "from { background: red; animation-timing-function: steps(2, end) } to { background: blue }",

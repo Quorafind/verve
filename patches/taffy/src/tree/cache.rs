@@ -4,7 +4,7 @@
 
 use crate::geometry::Size;
 use crate::style::AvailableSpace;
-use crate::tree::{LayoutInput, LayoutOutput, RunMode};
+use crate::tree::{LayoutInput, LayoutOutput, RunMode, SizingMode};
 use crate::RequestedAxis;
 
 /// The number of cache entries for each node in the tree
@@ -109,10 +109,11 @@ impl CacheKey {
 impl From<&LayoutInput> for CacheKey {
     fn from(input: &LayoutInput) -> Self {
         // Pack axis enum into spare bits in the known_dimensions and available_space values
-        let extra_bits = match input.axis {
-            RequestedAxis::Horizontal => SIGN_BIT_1,
-            RequestedAxis::Vertical => SIGN_BIT_2,
-            RequestedAxis::Both => SIGN_BIT_1 | SIGN_BIT_2,
+        let extra_bits = match (input.run_mode, input.sizing_mode, input.axis) {
+            (RunMode::PerformLayout, SizingMode::ContentSizeIndefiniteHeight, _) => 0,
+            (_, _, RequestedAxis::Horizontal) => SIGN_BIT_1,
+            (_, _, RequestedAxis::Vertical) => SIGN_BIT_2,
+            (_, _, RequestedAxis::Both) => SIGN_BIT_1 | SIGN_BIT_2,
         };
 
         Self {
@@ -140,7 +141,7 @@ pub struct Cache {
     final_layout_entry: Option<CacheEntry<LayoutOutput>>,
     /// The cache entries for the node's preliminary size measurements
     measure_entries: [Option<CacheEntry<Size<f32>>>; CACHE_SIZE],
-    /// Tracks if all cache entries are empty
+    /// Tracks whether this node has contributed to a cached ancestor.
     is_empty: bool,
 }
 
@@ -223,6 +224,9 @@ impl Cache {
     /// Try to retrieve a cached result from the cache
     #[inline]
     pub fn get(&self, input: &LayoutInput) -> Option<LayoutOutput> {
+        if input.run_mode == RunMode::ComputeSize && input.sizing_mode == SizingMode::ContentSizeIndefiniteHeight {
+            return None;
+        }
         let key = CacheKey::from(input);
         match input.run_mode {
             RunMode::PerformLayout => self.final_layout_entry.filter(|entry| entry.key == key).map(|e| e.content),
@@ -243,6 +247,10 @@ impl Cache {
 
     /// Store a computed size in the cache
     pub fn store(&mut self, input: &LayoutInput, layout_output: LayoutOutput) {
+        if input.run_mode == RunMode::ComputeSize && input.sizing_mode == SizingMode::ContentSizeIndefiniteHeight {
+            self.is_empty = false;
+            return;
+        }
         let key = CacheKey::from(input);
         match input.run_mode {
             RunMode::PerformLayout => {
@@ -269,9 +277,9 @@ impl Cache {
         ClearState::Cleared
     }
 
-    /// Returns true if all cache entries are None, else false
+    /// Returns true if the node has no cached or uncached contribution to invalidate.
     pub fn is_empty(&self) -> bool {
-        self.final_layout_entry.is_none() && !self.measure_entries.iter().any(|entry| entry.is_some())
+        self.is_empty
     }
 }
 
@@ -281,4 +289,44 @@ pub enum ClearState {
     Cleared,
     /// Everything was already cleared
     AlreadyEmpty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indefinite_content_layout_has_a_distinct_cache_key() {
+        let mut cache = Cache::new();
+        let normal = LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Both,
+            ..LayoutInput::HIDDEN
+        };
+        let indefinite = LayoutInput { sizing_mode: SizingMode::ContentSizeIndefiniteHeight, ..normal };
+        let output = LayoutOutput::from_outer_size(Size { width: 10.0, height: 20.0 });
+        cache.store(&normal, output);
+        assert!(cache.get(&normal).is_some());
+        assert!(cache.get(&indefinite).is_none());
+        cache.store(&indefinite, output);
+        assert!(cache.get(&indefinite).is_some());
+        assert!(cache.get(&normal).is_none());
+        assert!(matches!(cache.clear(), ClearState::Cleared));
+    }
+
+    #[test]
+    fn uncached_indefinite_measurement_keeps_dirty_propagation() {
+        let mut cache = Cache::new();
+        let input = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSizeIndefiniteHeight,
+            ..LayoutInput::HIDDEN
+        };
+        cache.store(&input, LayoutOutput::from_outer_size(Size { width: 10.0, height: 20.0 }));
+        assert!(cache.get(&input).is_none());
+        assert!(!cache.is_empty());
+        assert!(matches!(cache.clear(), ClearState::Cleared));
+        assert!(matches!(cache.clear(), ClearState::AlreadyEmpty));
+    }
 }

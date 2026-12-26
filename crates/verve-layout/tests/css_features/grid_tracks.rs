@@ -147,6 +147,26 @@ fn second_pass_remeasures_every_orthogonal_item_in_a_track() {
 }
 
 #[test]
+fn inline_grid_intrinsic_width_remeasures_orthogonal_content_after_row_sizing() {
+    on_page(|| {
+        let laid = page(
+            r#"<style>
+                 .grid { display:inline-grid; height:60px; font:20px/1 sans-serif }
+                 .grid > div { writing-mode:vertical-lr }
+               </style>
+               <div id="auto" class="grid"><div>XXX XX X XXX XX X</div></div>
+               <div id="flex" class="grid" style="grid-template-rows:minmax(40px,1fr)"><div>XXX XX X XXX XX X</div></div>
+               <div id="fixed" class="grid" style="grid-template-rows:minmax(40px,80px)"><div>XXX XX X XXX XX X</div></div>
+               <div id="limited" class="grid" style="grid-template-rows:minmax(auto,40px)"><div>XXX XX X XXX XX X</div></div>"#,
+        );
+        assert_eq!(laid.rect("auto")[2], 60.);
+        assert_eq!(laid.rect("flex")[2], 60.);
+        assert_eq!(laid.rect("fixed")[2], 60.);
+        assert_eq!(laid.rect("limited")[2], 80.);
+    });
+}
+
+#[test]
 fn automatic_minimum_clamps_the_outer_size_but_keeps_box_edges() {
     on_page(|| {
         let laid = page(

@@ -9,7 +9,7 @@ use super::{Direction, Fill, Timing};
 use crate::css::calc::{length, milliseconds};
 use crate::css::cascade::Style;
 use crate::css::easing::Easing;
-use crate::css::interpolate::computed_shadows;
+use crate::css::interpolate::{computed_shadows, interpolate_property};
 use crate::css::shorthand::longhands;
 use crate::css::syntax::split_outside;
 use crate::css::values::{MEDIUM, ROOT_FONT_SIZE, computed_length_value};
@@ -236,15 +236,11 @@ pub(super) fn discrete_transition_value(
     to: &str,
     progress: f32,
 ) -> String {
-    let (from, to) = (from.trim(), to.trim());
     if property == "display" {
-        if from != "none" && to == "none" {
-            return if progress < 1. { from } else { to }.to_owned();
-        }
-        if from == "none" && to != "none" {
-            return if progress > 0. { to } else { from }.to_owned();
-        }
-    } else if property == "content-visibility" {
+        return interpolate_property(property, from, to, progress);
+    }
+    let (from, to) = (from.trim(), to.trim());
+    if property == "content-visibility" {
         if from != "hidden" && to == "hidden" {
             return if progress < 1. { from } else { to }.to_owned();
         }

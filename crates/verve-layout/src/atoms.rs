@@ -777,10 +777,15 @@ impl BoxTree {
             let page = along_and_across(own, [self.viewport.0, self.viewport.1])[0];
             atom.avail_h.unwrap_or(page)
         };
-        let fit = max.min((room - margins).max(min));
+        let ratio_only = matches!(self.boxes[box_index].props.follow, Follow::Measured(natural) if natural.size.is_none());
+        let fit = if ratio_only && room.is_finite() {
+            (room - margins).max(min)
+        } else {
+            max.min((room - margins).max(min))
+        };
         if laid_alone || !fixed || (before - fit).abs() >= SAME || atom.size[1] <= 0. {
             let room = AvailableSpace::Definite(fit + margins);
-            let original = self.fit_grid_inline_axis(box_index, fit);
+            let original = self.fit_inline_axis(box_index, fit);
             self.layout_alone_size(box_index, space(room), measurer);
             atom.size = along_and_across(lines, self.border_size(node));
             atom.baseline = self.atom_baseline(box_index, lines, measurer);
@@ -796,14 +801,15 @@ impl BoxTree {
         atom
     }
 
-    /// 行内网格测完收缩宽度后，自动重复按确定的行内尺寸重算，块轴仍按原约束定轨。
-    fn fit_grid_inline_axis(
-        &mut self,
-        index: usize,
-        fit: f32,
-    ) -> Option<std::rc::Rc<taffy::Style>> {
+    /// 行内 Flex 和自动重复网格用内在贡献确定收缩宽度，再分配项目空间。
+    /// 若只传可用空间，Flex 会用 basis 之和取代已测出的自动最小尺寸。
+    fn fit_inline_axis(&mut self, index: usize, fit: f32) -> Option<std::rc::Rc<taffy::Style>> {
         let item = &self.boxes[index];
-        if item.props.display != Display::InlineGrid || !fit.is_finite() {
+        if !matches!(
+            item.props.display,
+            Display::InlineGrid | Display::InlineFlex
+        ) || !fit.is_finite()
+        {
             return None;
         }
         let node = item.taffy;
@@ -814,11 +820,19 @@ impl BoxTree {
         } else {
             (original.size.width, &original.grid_template_columns)
         };
-        if !size.is_auto()
-            || !tracks
+        let needs_size = match item.props.display {
+            Display::InlineGrid => tracks
                 .iter()
-                .any(taffy::GridTemplateComponent::is_auto_repetition)
-        {
+                .any(taffy::GridTemplateComponent::is_auto_repetition),
+            Display::InlineFlex => {
+                matches!(
+                    original.flex_direction,
+                    taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse
+                ) != vertical
+            }
+            _ => false,
+        };
+        if !size.is_auto() || !needs_size {
             return None;
         }
         let layout = self.taffy.layout(node).ok()?;
