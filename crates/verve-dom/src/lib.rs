@@ -537,9 +537,8 @@ impl Document {
         freed_all.len()
     }
 
-    /// Lightweight pass that releases idle WebGL GPU devices without running GC. Disconnected
-    /// offscreen canvases (e.g. fingerprinting probes) use `unconnected_idle` while visible DOM
-    /// canvases use `connected_idle`.
+    /// Releases idle WebGL staging buffers or devices without running GC or losing framebuffer
+    /// contents. Disconnected and offscreen canvases use `unconnected_idle`, others `connected_idle`.
     pub fn release_idle_webgl(
         &self,
         unconnected_idle: std::time::Duration,
@@ -572,6 +571,23 @@ impl Document {
         }
     }
 
+    /// Sum of cached Canvas system font payload lengths, not unique or resident bytes.
+    pub fn canvas_cached_system_font_bytes(&self) -> usize {
+        #[cfg(feature = "canvas")]
+        {
+            self.state
+                .borrow()
+                .canvas
+                .fonts
+                .as_ref()
+                .map_or(0, |fonts| fonts.cached_system_font_bytes())
+        }
+        #[cfg(not(feature = "canvas"))]
+        {
+            0
+        }
+    }
+
     /// Releases transient caches held by a hibernated background document (decoded canvas pixmaps,
     /// completed ES module source buffers, CSS selector index, cached geometry tables, JIT code,
     /// feedback vectors, and unreachable JS/DOM garbage) without losing DOM or live script state.
@@ -580,6 +596,10 @@ impl Document {
             let mut state = self.state.borrow_mut();
             state.images.clear_decoded();
             state.load.clear_idle_module_sources();
+            #[cfg(feature = "canvas")]
+            if let Some(fonts) = state.canvas.fonts.as_mut() {
+                fonts.release_caches();
+            }
             #[cfg(feature = "gpu")]
             {
                 let crate::state::State { dom, canvas, .. } = &mut *state;

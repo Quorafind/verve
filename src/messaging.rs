@@ -764,6 +764,16 @@ pub(crate) fn active(context: &Context) -> bool {
             .any(|dom| !dom.messaging.remotes.borrow().is_empty())
 }
 
+pub(crate) fn has_external_channels(context: &Context) -> bool {
+    has_pending(context)
+        || crate::world::every_world::<HeapBox<crate::dom_events::Dom>>(context)
+            .iter()
+            .any(|dom| {
+                !dom.messaging.remotes.borrow().is_empty()
+                    || !dom.messaging.channels.borrow().is_empty()
+            })
+}
+
 /// Whether a cross-isolate broadcast message is queued for this isolate right now.
 pub(crate) fn has_pending(context: &Context) -> bool {
     let state = crate::shared(context);

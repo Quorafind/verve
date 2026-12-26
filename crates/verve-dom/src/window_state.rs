@@ -288,6 +288,55 @@ impl Document {
         runtime.run_microtasks();
     }
 
+    /// Dispatches a page lifecycle event without changing visibility. Frames removed by an
+    /// earlier listener are skipped; newly created frames participate in later transitions.
+    pub fn dispatch_freeze_event(&self, runtime: &mut verve::Runtime, frozen: bool) {
+        let context = runtime.context();
+        let documents = {
+            let state = self.state.borrow();
+            let mut documents = vec![(verve::MAIN_WORLD, state.dom.document)];
+            documents.extend(verve::live_worlds(context).into_iter().filter_map(|world| {
+                let document = state.load.frames.document_of_world(world)?;
+                let iframe = state.dom.iframe_host(document)?;
+                state
+                    .dom
+                    .is_connected_iframe(iframe)
+                    .then_some((world, document))
+            }));
+            documents
+        };
+        let kind = if frozen { "freeze" } else { "resume" };
+        let init = [
+            ("bubbles", JsValue::from(false)),
+            ("cancelable", JsValue::from(false)),
+            ("composed", JsValue::from(false)),
+        ];
+        for (world, document) in documents {
+            if world != verve::MAIN_WORLD {
+                let state = self.state.borrow();
+                if state.load.frames.document_of_world(world) != Some(document)
+                    || !state
+                        .dom
+                        .iframe_host(document)
+                        .is_some_and(|iframe| state.dom.is_connected_iframe(iframe))
+                {
+                    continue;
+                }
+            }
+            let Some(realm) = verve::world_realm(context, world) else {
+                continue;
+            };
+            verve::in_realm(context, &realm, |context| {
+                if let Err(error) =
+                    bind::events::fire_at(context, document, "Event", kind, &init, true)
+                {
+                    verve::report(context, &error);
+                }
+            });
+        }
+        runtime.run_microtasks();
+    }
+
     /// The window is about to close: `beforeunload` is dispatched at it. Answers whether the page
     /// let it go ahead — a handler that called `preventDefault()` or set `returnValue` to text
     /// kept it.

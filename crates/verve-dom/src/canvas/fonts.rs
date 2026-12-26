@@ -195,6 +195,24 @@ impl FontStack {
         }
     }
 
+    /// Drops the per-page lookups that can be reconstructed from the font databases.
+    pub(crate) fn release_caches(&mut self) {
+        *self.query_cache.get_mut() = HashMap::new();
+        *self.fallback_cache.get_mut() = HashMap::new();
+        *self.face_bytes.get_mut() = HashMap::new();
+        *self.coverage_cache.get_mut() = HashMap::new();
+    }
+
+    /// Sum of cached system font payload lengths, not unique or resident bytes.
+    pub(crate) fn cached_system_font_bytes(&self) -> usize {
+        self.face_bytes
+            .borrow()
+            .values()
+            .filter_map(|entry| entry.as_ref())
+            .map(|(bytes, _)| bytes.len())
+            .sum()
+    }
+
     /// Whether the system font database has been scanned for this stack.
     #[cfg(test)]
     pub(crate) fn is_warm(&self) -> bool {
@@ -508,5 +526,147 @@ mod tests {
                 "system face bytes should be cached per-document after first load"
             );
         }
+    }
+
+    #[test]
+    fn release_font_caches_preserves_font_state_and_rebuilds_lookups() {
+        let mut stack = FontStack::system();
+        let id = ID::dummy();
+        let face = FaceId { web: false, id };
+        let bytes: Arc<[u8]> = Arc::from(&b"cached font"[..]);
+        let weak = Arc::downgrade(&bytes);
+        stack.face_bytes.borrow_mut().insert(id, Some((bytes, 0)));
+        stack
+            .query_cache
+            .borrow_mut()
+            .insert(("unused".into(), 400, false), None);
+        stack.fallback_cache.borrow_mut().insert((400, false), None);
+        stack.coverage_cache.borrow_mut().insert((face, 'A'), false);
+        stack.pending_web.push(PendingWebFont {
+            family: "pending".into(),
+            descriptors: FontFaceRule::default(),
+            bytes: Arc::from(&b"pending"[..]),
+        });
+        stack.web_db = Some(Database::new());
+        stack.web.insert(
+            "web".into(),
+            vec![WebFace {
+                id,
+                weight: 400,
+                italic: false,
+            }],
+        );
+        let before = stack.candidate_faces(&["web", "missing"], 400, false);
+        let covered = stack.covers(face, 'A');
+        assert_eq!(stack.cached_system_font_bytes(), b"cached font".len());
+
+        stack.release_caches();
+
+        assert!(weak.upgrade().is_none());
+        assert_eq!(stack.cached_system_font_bytes(), 0);
+        assert_eq!(stack.query_cache.borrow().capacity(), 0);
+        assert_eq!(stack.fallback_cache.borrow().capacity(), 0);
+        assert_eq!(stack.face_bytes.borrow().capacity(), 0);
+        assert_eq!(stack.coverage_cache.borrow().capacity(), 0);
+        assert_eq!(stack.pending_web.len(), 1);
+        assert!(stack.web_db.is_some());
+        assert!(!stack.system_loaded);
+        assert_eq!(
+            stack.candidate_faces(&["web", "missing"], 400, false),
+            before
+        );
+        assert_eq!(stack.covers(face, 'A'), covered);
+        assert!(!stack.query_cache.borrow().is_empty());
+        assert!(!stack.fallback_cache.borrow().is_empty());
+        assert!(!stack.coverage_cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn release_font_caches_preserves_canvas_and_web_font_rendering() {
+        const STACK: usize = 64 << 20;
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(|| {
+                verve::set_thread_stack(STACK);
+                check_canvas_font_cache_rebuild();
+            })
+            .expect("spawn the canvas test page")
+            .join()
+            .expect("canvas test page ran");
+    }
+
+    fn check_canvas_font_cache_rebuild() {
+        let font: Arc<[u8]> =
+            Arc::from(&include_bytes!("../../../verve-wasm/fonts/ibm-plex-sans-400.woff2")[..]);
+        let font = crate::woff::unpack(font).expect("fixture font unpacks");
+        let mut database = Database::new();
+        database.load_font_data(font.to_vec());
+        let mut stack = FontStack::system();
+        stack.db = Arc::new(database);
+        stack.system_loaded = true;
+        stack.add_web_font(
+            "FixtureWeb",
+            &FontFaceRule {
+                weight: 400,
+                italic: false,
+            },
+            font,
+        );
+        let web_face = stack
+            .resolve(&["FixtureWeb"], 400, false, 'H')
+            .expect("fixture web face resolves");
+        assert!(web_face.web && stack.covers(web_face, 'H'));
+
+        let mut runtime = verve::Runtime::new();
+        let document =
+            crate::install(&mut runtime, crate::Options::default()).expect("install DOM");
+        document.state.borrow_mut().canvas.fonts = Some(stack);
+        runtime
+            .eval(
+                "globalThis.canvas = document.createElement('canvas'); canvas.width = 100; canvas.height = 30;\
+                 globalThis.drawing = canvas.getContext('2d'); drawing.fillStyle = 'red'; drawing.fillRect(0, 0, 2, 2);\
+                 drawing.font = '16px FixtureWeb'; drawing.fillText('Hello', 4, 20);",
+            )
+            .expect("paint the fixture");
+        runtime
+            .eval(
+                "globalThis.measureFixture = () => { \
+                   drawing.font = '16px FixtureWeb'; const webWidth = drawing.measureText('Hello').width; \
+                   drawing.font = '16px IBM Plex Sans'; const systemWidth = drawing.measureText('Hello').width; \
+                   return [webWidth, systemWidth]; \
+                 }; \
+                 globalThis.widths = measureFixture(); \
+                 globalThis.pixels = drawing.getImageData(0, 0, 100, 30).data;",
+            )
+            .expect("read the painted text and pixels");
+        assert!(document.canvas_cached_system_font_bytes() > 0);
+        document.release_transient_caches(&mut runtime);
+        assert_eq!(document.canvas_cached_system_font_bytes(), 0);
+        let same = runtime
+            .eval(
+                "(() => { \
+                   const now = measureFixture(); \
+                   const sample = drawing.getImageData(0, 0, 100, 30).data; \
+                   if (widths[0] <= 0 || widths[1] <= 0 || widths[0] !== now[0] || widths[1] !== now[1]) return false; \
+                   if (sample.length !== pixels.length || sample[0] !== 255 || sample[3] !== 255) return false; \
+                   let paintedText = false; \
+                   for (let offset = 0; offset < sample.length; offset++) { \
+                     if (sample[offset] !== pixels[offset]) return false; \
+                     if (offset % 4 === 3 && offset > 800 && sample[offset] > 0) paintedText = true; \
+                   } \
+                   if (!paintedText) return false; \
+                   drawing.clearRect(0, 0, 100, 30); \
+                   drawing.fillRect(0, 0, 2, 2); \
+                   drawing.font = '16px FixtureWeb'; drawing.fillText('Hello', 4, 20); \
+                   const redrawn = drawing.getImageData(0, 0, 100, 30).data; \
+                   for (let offset = 0; offset < redrawn.length; offset++) { \
+                     if (redrawn[offset] !== pixels[offset]) return false; \
+                   } \
+                   return true; \
+                 })()",
+            )
+            .expect("compare font widths and redrawn pixel reads");
+        assert_eq!(same.as_boolean(), Some(true));
+        assert!(document.canvas_cached_system_font_bytes() > 0);
     }
 }

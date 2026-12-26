@@ -13,6 +13,30 @@ use crate::url_bar::error_page_html;
 impl WebPageGuest {
     /// Applies one shell input message to this page.
     pub fn apply_input(&mut self, input: PageInput) {
+        if self.lifecycle.frozen {
+            match input {
+                PageInput::Visibility(visible) => {
+                    self.set_tab_visibility(visible, self.lifecycle.visibility_epoch);
+                }
+                PageInput::Viewport {
+                    width,
+                    height,
+                    scale,
+                } => {
+                    self.publish.pending_viewport = Some((width, height));
+                    self.lifecycle.deferred_scale = Some(scale);
+                }
+                PageInput::ColorScheme { dark } => {
+                    self.lifecycle.deferred_color_scheme = Some(dark);
+                }
+                input @ (PageInput::ClipboardContents { .. }
+                | PageInput::Files { .. }
+                | PageInput::Pick { .. }
+                | PageInput::Choose { .. }) => self.lifecycle.deferred_inputs.push(input),
+                _ => {}
+            }
+            return;
+        }
         if !matches!(input, PageInput::Visibility(false)) {
             self.note_activity();
         }
@@ -57,18 +81,7 @@ impl WebPageGuest {
             } => self.handle_wheel(&pointer, (dx, dy), target, smooth),
             PageInput::Focus(on) => self.document.set_window_focus(&mut self.runtime, on),
             PageInput::Visibility(drawn) => {
-                let hidden = !drawn;
-                let now = Instant::now();
-                self.document.set_visibility(&mut self.runtime, hidden);
-                self.images.set_hidden(hidden, now);
-                self.media.backend.set_hidden(hidden);
-                if hidden {
-                    self.lifecycle.hidden_since.get_or_insert(now);
-                } else {
-                    self.lifecycle.hidden_since = None;
-                    self.lifecycle.hibernated = false;
-                    self.publish.needs_publish = true;
-                }
+                self.set_tab_visibility(drawn, self.lifecycle.visibility_epoch);
             }
             PageInput::Frame { .. } => self.handle_frame(),
             PageInput::Drag(drag) => self.handle_drag(drag),
@@ -127,7 +140,7 @@ impl WebPageGuest {
     }
 
     fn handle_frame(&mut self) {
-        if !self.document.is_hidden() {
+        if !self.document.is_hidden() && !self.lifecycle.resume_first_frame {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::Frame);
             self.layout
                 .glide(&mut self.runtime, &self.document, Instant::now());

@@ -17,6 +17,122 @@ fn open_test_browser(
     })
 }
 
+#[cfg(feature = "devtools")]
+fn wait_for_background_state(
+    window: &Entity<BrowserWindow>,
+    cx: &mut VisualTestContext,
+    predicate: impl Fn(&TabSession) -> bool,
+) {
+    let session = window.read_with(cx, |browser, _| Rc::clone(&browser.tabs[1].session));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        session
+            .borrow()
+            .with_guest_blocking(|_| (), Duration::from_secs(1))
+            .expect("page barrier completes");
+        window.update_in(cx, |browser, window, cx| browser.pump(window, cx));
+        if predicate(&session.borrow()) {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("background tab did not reach the expected state");
+}
+
+#[cfg(feature = "devtools")]
+#[gpui::test]
+fn control_freeze_and_resume_validate_and_confirm_requests(cx: &mut TestAppContext) {
+    use crate::ctl::ControlCommand;
+
+    let (window, cx) = open_test_browser(vec![START_URL.to_owned(), "about:blank".to_owned()], cx);
+    cx.run_until_parked();
+    wait_for_background_state(&window, cx, |session| {
+        session.can_toggle_background_freeze()
+    });
+
+    window.update_in(cx, |browser, window, cx| {
+        for command in [ControlCommand::Freeze(0), ControlCommand::Resume(0)] {
+            let (reply, changed) = browser.exec_control_command(command, window, cx);
+            assert!(!changed);
+            assert!(reply.contains("foreground"), "{reply}");
+        }
+        for command in [ControlCommand::Freeze(2), ControlCommand::Resume(2)] {
+            let (reply, changed) = browser.exec_control_command(command, window, cx);
+            assert!(!changed);
+            assert!(reply.contains("out of range"), "{reply}");
+        }
+        let (reply, changed) = browser.exec_control_command(ControlCommand::Resume(1), window, cx);
+        assert!(!changed);
+        assert!(reply.starts_with("ERR"), "{reply}");
+
+        let (reply, changed) = browser.exec_control_command(ControlCommand::Freeze(1), window, cx);
+        assert!(changed);
+        assert!(reply.contains("queued"), "{reply}");
+        assert!(!browser.tabs[1].session.borrow().can_schedule_auto_discard());
+        for command in [ControlCommand::Freeze(1), ControlCommand::Resume(1)] {
+            let (reply, changed) = browser.exec_control_command(command, window, cx);
+            assert!(!changed);
+            assert!(reply.contains("pending"), "{reply}");
+        }
+    });
+    wait_for_background_state(&window, cx, |session| {
+        session.is_frozen() && session.can_toggle_background_freeze()
+    });
+    window.update_in(cx, |browser, window, cx| {
+        assert!(!browser.tabs[1].session.borrow().can_schedule_auto_discard());
+        let (reply, changed) = browser.exec_control_command(ControlCommand::Resume(1), window, cx);
+        assert!(changed);
+        assert!(reply.contains("queued"), "{reply}");
+    });
+    wait_for_background_state(&window, cx, |session| {
+        !session.is_frozen() && session.can_toggle_background_freeze()
+    });
+    window.read_with(cx, |browser, _| {
+        assert!(
+            !browser.tabs[1].session.borrow().can_schedule_auto_discard(),
+            "a manually resumed background tab remains held"
+        );
+    });
+}
+
+#[cfg(feature = "devtools")]
+#[gpui::test]
+fn control_freeze_protects_automatically_frozen_tabs_and_rejects_discarded(
+    cx: &mut TestAppContext,
+) {
+    use crate::ctl::ControlCommand;
+
+    let (window, cx) = open_test_browser(vec![START_URL.to_owned(), "about:blank".to_owned()], cx);
+    cx.run_until_parked();
+    wait_for_background_state(&window, cx, |session| {
+        session.can_toggle_background_freeze()
+    });
+    window.update_in(cx, |browser, _, _| {
+        assert!(browser.tabs[1].session.borrow_mut().request_early_freeze());
+    });
+    wait_for_background_state(&window, cx, |session| {
+        session.is_frozen() && session.can_discard_automatically()
+    });
+    window.update_in(cx, |browser, window, cx| {
+        let (reply, changed) = browser.exec_control_command(ControlCommand::Freeze(1), window, cx);
+        assert!(changed);
+        assert!(reply.contains("queued"), "{reply}");
+    });
+    wait_for_background_state(&window, cx, |session| {
+        session.is_frozen()
+            && session.can_toggle_background_freeze()
+            && !session.can_schedule_auto_discard()
+    });
+    window.update_in(cx, |browser, window, cx| {
+        assert!(browser.tabs[1].session.borrow_mut().discard());
+        for command in [ControlCommand::Freeze(1), ControlCommand::Resume(1)] {
+            let (reply, changed) = browser.exec_control_command(command, window, cx);
+            assert!(!changed);
+            assert!(reply.contains("discarded"), "{reply}");
+        }
+    });
+}
+
 #[gpui::test]
 fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
     let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
@@ -69,24 +185,39 @@ fn a_discarded_background_tab_loads_again_when_selected(cx: &mut TestAppContext)
     let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
     cx.run_until_parked();
 
-    // A second tab sends the first to the background, where a policy without grace lets
-    // its page go at the next pump.
     cx.simulate_keystrokes("ctrl-t");
-    let generation = window.update_in(cx, |view, window, cx| {
+    let (session, generation) = window.update_in(cx, |view, window, cx| {
         view.discard = Policy {
             live: 0,
             grace: Duration::ZERO,
             idle: Duration::ZERO,
         };
         view.pump(window, cx);
-        let session = view.tabs[0].session.borrow();
-        assert!(session.is_discarded(), "the background tab was discarded");
+        let session = Rc::clone(&view.tabs[0].session);
+        let generation = session.borrow().generation();
+        assert!(
+            !session.borrow().is_discarded(),
+            "freeze must be confirmed first"
+        );
         assert!(
             !view.tabs[1].session.borrow().is_discarded(),
             "not the shown one"
         );
-        session.generation()
+        (session, generation)
     });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.borrow().is_discarded() && Instant::now() < deadline {
+        session
+            .borrow()
+            .with_guest_blocking(|_| (), Duration::from_secs(1))
+            .expect("page barrier completes");
+        window.update_in(cx, |view, window, cx| view.pump(window, cx));
+        std::thread::yield_now();
+    }
+    assert!(
+        session.borrow().is_discarded(),
+        "confirmed background tab is discarded"
+    );
 
     // Selecting it again loads its page in a new generation.
     cx.simulate_keystrokes("ctrl-tab");

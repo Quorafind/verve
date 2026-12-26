@@ -33,6 +33,10 @@ pub enum ControlCommand {
     Forward,
     /// Discard a specific background tab (or sweep eligible background tabs when `None`).
     Discard(Option<usize>),
+    /// Queue freezing the tab at the 0-based index; use `tabs` to inspect its actual state.
+    Freeze(usize),
+    /// Queue resuming the tab at the 0-based index; use `tabs` to inspect its actual state.
+    Resume(usize),
     /// Evaluate JavaScript in the active tab and return its stringified result.
     Eval(String),
     /// Report process private memory and live tab memory breakdown.
@@ -263,6 +267,14 @@ pub fn parse_command(input: &str) -> Result<ControlCommand, String> {
             arg,
             "usage: discard [tab-index]",
         )?)),
+        "freeze" => arg
+            .parse::<usize>()
+            .map(ControlCommand::Freeze)
+            .map_err(|_| "usage: freeze <tab-index>".to_owned()),
+        "resume" => arg
+            .parse::<usize>()
+            .map(ControlCommand::Resume)
+            .map_err(|_| "usage: resume <tab-index>".to_owned()),
         "eval" => Ok(ControlCommand::Eval(
             require_arg(arg, "usage: eval <javascript>")?.to_owned(),
         )),
@@ -275,7 +287,7 @@ pub fn parse_command(input: &str) -> Result<ControlCommand, String> {
         },
         "quit" | "exit" => Ok(ControlCommand::Quit),
         other => Err(format!(
-            "unknown command `{other}` (try: tabs, open, open-bg, select, nav, close, reload, back, forward, discard, eval, mem, quit)"
+            "unknown command `{other}` (try: tabs, open, open-bg, select, nav, close, reload, back, forward, discard, freeze, resume, eval, mem, quit)"
         )),
     }
 }
@@ -354,5 +366,28 @@ mod tests {
         assert_eq!(parse_command("quit"), Ok(ControlCommand::Quit));
         assert!(parse_command("select nope").is_err());
         assert!(parse_command("unknown").is_err());
+    }
+
+    #[test]
+    fn freeze_and_resume_require_a_single_tab_index() {
+        assert_eq!(parse_command("freeze 0"), Ok(ControlCommand::Freeze(0)));
+        assert_eq!(parse_command("RESUME 12"), Ok(ControlCommand::Resume(12)));
+        for (verb, usage) in [
+            ("freeze", "usage: freeze <tab-index>"),
+            ("resume", "usage: resume <tab-index>"),
+        ] {
+            for suffix in [
+                "",
+                " nope",
+                " -1",
+                " 1 2",
+                " 999999999999999999999999999999999999999",
+            ] {
+                assert_eq!(
+                    parse_command(&format!("{verb}{suffix}")),
+                    Err(usage.to_owned())
+                );
+            }
+        }
     }
 }

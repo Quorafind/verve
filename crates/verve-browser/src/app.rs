@@ -6,6 +6,7 @@ mod devtools;
 mod render;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ use verve_webview::{DomView, GpuiMeasurer, Shown, white};
 
 use crate::address_bar::{AddressKeyOutcome, UrlEditor, handle_key};
 use crate::cookies::BrowserCookies;
-use crate::discard::{Background, MAX_BACKGROUND_AUDIBLE_TABS, MAX_LIVE_HIDDEN_TABS, Policy};
+use crate::discard::{Background, MAX_LIVE_HIDDEN_TABS, Policy};
 use crate::page_guest::{TabAction, TabInit, TabSession};
 use crate::ui::chrome::{
     DEFAULT_SIDEBAR_WIDTH, FRAME_PAD, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, TOP_FRAME_HEIGHT,
@@ -219,9 +220,10 @@ impl BrowserWindow {
             if is_active {
                 self.schedule_frame_if_needed(idx, window, cx);
             } else if !self.tabs[idx].surface_released
-                && self.tabs[idx]
-                    .hidden_since
-                    .is_some_and(|since| since.elapsed() >= SURFACE_RELEASE_DELAY)
+                && (self.tabs[idx].session.borrow().is_frozen()
+                    || self.tabs[idx]
+                        .hidden_since
+                        .is_some_and(|since| since.elapsed() >= SURFACE_RELEASE_DELAY))
             {
                 self.tabs[idx].surface_released = true;
                 self.tabs[idx]
@@ -339,91 +341,38 @@ impl BrowserWindow {
         self.sync_fullscreen(false, window, cx);
     }
 
-    fn is_duplicate_background_url(
-        &self,
-        index: usize,
-        hidden_for: Duration,
-        url: &str,
-        active_url: Option<&str>,
-        now: Instant,
-    ) -> bool {
-        if active_url == Some(url) {
-            return true;
-        }
-        self.tabs.iter().enumerate().any(|(other_idx, other)| {
-            other_idx != index
-                && other_idx != self.active
-                && !other.session.borrow().is_discarded()
-                && other.session.borrow().url() == url
-                && other.hidden_since.is_some_and(|s| {
-                    let other_hidden = now.saturating_duration_since(s);
-                    other_hidden < hidden_for || (other_hidden == hidden_for && other_idx > index)
-                })
-        })
-    }
-
     fn collect_discard_candidates(&self, now: Instant) -> Vec<(Background, bool)> {
-        let active_url = self
-            .tabs
-            .get(self.active)
-            .map(|t| t.session.borrow().url().to_owned());
-        // Cap distinct background audible tabs to `MAX_BACKGROUND_AUDIBLE_TABS` so auto-playing
-        // media tabs left in the background cannot pin gigabytes of RAM/GPU contexts indefinitely.
-        let mut audible_bg: Vec<(usize, Duration)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, tab)| {
-                if index == self.active {
-                    return None;
-                }
-                let since = tab.hidden_since?;
-                let session = tab.session.borrow();
-                if !session.is_discarded() && session.is_keep_alive() {
-                    let hidden_for = now.saturating_duration_since(since);
-                    if !self.is_duplicate_background_url(
-                        index,
-                        hidden_for,
-                        session.url(),
-                        active_url.as_deref(),
-                        now,
-                    ) {
-                        return Some((index, hidden_for));
-                    }
-                }
-                None
-            })
-            .collect();
-        audible_bg.sort_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
-        let excess_audible: Vec<usize> = audible_bg
-            .into_iter()
-            .skip(MAX_BACKGROUND_AUDIBLE_TABS)
-            .map(|(index, _)| index)
-            .collect();
+        let sessions: Vec<_> = self.tabs.iter().map(|tab| tab.session.borrow()).collect();
+        let active_url = sessions.get(self.active).map(|session| session.url());
+        let mut newest = HashMap::new();
+        for (index, (tab, session)) in self.tabs.iter().zip(&sessions).enumerate() {
+            let Some(since) = tab.hidden_since.filter(|_| index != self.active) else {
+                continue;
+            };
+            if !session.is_discarded() {
+                let entry = newest.entry(session.url()).or_insert((since, index));
+                *entry = (*entry).max((since, index));
+            }
+        }
 
         self.tabs
             .iter()
+            .zip(&sessions)
             .enumerate()
-            .filter_map(|(index, tab)| {
+            .filter_map(|(index, (tab, session))| {
                 if index == self.active {
                     return None;
                 }
                 let since = tab.hidden_since?;
                 let hidden_for = now.saturating_duration_since(since);
-                let session = tab.session.borrow();
-                let dup_or_excess_media = self.is_duplicate_background_url(
-                    index,
-                    hidden_for,
-                    session.url(),
-                    active_url.as_deref(),
-                    now,
-                ) || excess_audible.contains(&index);
-                let eligible = if dup_or_excess_media {
-                    session.can_discard_duplicate()
-                } else {
-                    session.can_discard()
-                };
-                eligible.then_some((Background { index, hidden_for }, dup_or_excess_media))
+                if !session.can_schedule_auto_discard() {
+                    return None;
+                }
+                let duplicate = active_url == Some(session.url())
+                    || newest
+                        .get(session.url())
+                        .is_some_and(|(_, newest_index)| *newest_index != index);
+                Some((Background { index, hidden_for }, duplicate))
             })
             .collect()
     }
@@ -433,27 +382,20 @@ impl BrowserWindow {
     fn discard_background_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let background = self.collect_discard_candidates(now);
-        let policy_tabs: Vec<Background> = background.iter().map(|(bg, _)| *bg).collect();
-        let mut to_discard = self.discard.pick_capped(&policy_tabs, MAX_LIVE_HIDDEN_TABS);
-        // Duplicate URL and excess background audible tabs do not consume the `LIVE_HIDDEN_TABS`
-        // allowance; discard them once the grace period elapses.
-        let dup_grace = self.discard.grace.min(self.discard.idle);
-        for &(bg, force_media) in &background {
-            if force_media && bg.hidden_for >= dup_grace && !to_discard.contains(&bg.index) {
-                to_discard.push(bg.index);
-            }
-        }
+        let to_discard = self
+            .discard
+            .pick_duplicates_capped(&background, MAX_LIVE_HIDDEN_TABS);
         let mut discarded = false;
         for index in to_discard {
-            let force_media = background
-                .iter()
-                .find_map(|(bg, force)| (bg.index == index).then_some(*force))
-                .unwrap_or(false);
             let tab = &mut self.tabs[index];
-            let did = if force_media {
-                tab.session.borrow_mut().discard_duplicate()
-            } else {
-                tab.session.borrow_mut().discard()
+            let did = {
+                let mut session = tab.session.borrow_mut();
+                if session.can_discard_automatically() {
+                    session.discard()
+                } else {
+                    session.request_early_freeze();
+                    false
+                }
             };
             if did {
                 let (tab_id, tab_url) = {
@@ -464,11 +406,7 @@ impl BrowserWindow {
                     tab_id,
                     &tab_url,
                     "tab_discarded",
-                    if force_media {
-                        "discarded duplicate/excess background media tab"
-                    } else {
-                        "discarded background tab to bound memory"
-                    },
+                    "discarded confirmed frozen background tab to bound memory",
                 );
                 tab.surface_released = true;
                 tab.view.update(cx, |v, _| v.release_surface(window));
@@ -479,19 +417,14 @@ impl BrowserWindow {
             verve_page::allocator::purge();
             self.schedule_deferred_purge(cx);
         }
-        let rest: Vec<Background> = policy_tabs
+        let rest: Vec<_> = background
             .into_iter()
-            .filter(|tab| !self.tabs[tab.index].session.borrow().is_discarded())
+            .filter(|(tab, _)| !self.tabs[tab.index].session.borrow().is_discarded())
             .collect();
-        let dup_due = background
-            .iter()
-            .filter(|(bg, dup)| *dup && !self.tabs[bg.index].session.borrow().is_discarded())
-            .map(|(bg, _)| dup_grace.saturating_sub(bg.hidden_for))
-            .min();
-        if let Some(due) = match (self.discard.next_due(&rest), dup_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        } {
+        if let Some(due) = self
+            .discard
+            .next_duplicates_due(&rest, MAX_LIVE_HIDDEN_TABS)
+        {
             self.wake_discard_after(due, cx);
         }
         discarded
@@ -1003,8 +936,7 @@ impl BrowserWindow {
         self.focus_active_page(window, cx);
         self.sync_window_meta(window);
         self.schedule_frame_if_needed(self.active, window, cx);
-        // Enforce `MAX_LIVE_HIDDEN_TABS` immediately on tab switch so rapidly flipping across
-        // 10+ tabs never lets excess hidden isolates pile up for `DISCARD_GRACE`.
+        // Ask excess background pages to freeze promptly, without waiting for the grace period.
         self.discard_background_tabs(window, cx);
         cx.notify();
     }

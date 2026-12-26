@@ -527,6 +527,171 @@ fn eval(guest: &mut WebPageGuest, script: &str) -> String {
 }
 
 #[test]
+fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
+    let mut guest = headless_guest(true);
+    guest.document.load_html(
+        &mut guest.runtime,
+        "https://page.test/",
+        "<!doctype html><input id=field value=initial>",
+    );
+    guest.tick();
+    eval(
+        &mut guest,
+        r#"
+        window.freezeLog = [];
+        const record = (where, event) => freezeLog.push(
+            [where, event.type, event.isTrusted, event.bubbles,
+             event.cancelable, event.composed].join(':'));
+        const frame = document.createElement('iframe');
+        document.body.appendChild(frame);
+        const child = frame.contentWindow.document;
+        child.addEventListener('freeze', event => record('child', event));
+        child.addEventListener('resume', event => record('child', event));
+        const removed = document.createElement('iframe');
+        document.body.appendChild(removed);
+        removed.contentWindow.document.addEventListener('freeze', () => freezeLog.push('removed'));
+        window.channel = new MessageChannel();
+        channel.port1.onmessage = () => freezeLog.push('message');
+        document.addEventListener('freeze', event => {
+            record('top', event);
+            removed.remove();
+            document.title = 'frozen title';
+            requestAnimationFrame(() => freezeLog.push('frame'));
+            Promise.resolve().then(() => freezeLog.push('microtask'));
+            setTimeout(() => freezeLog.push('timer'), 0);
+            channel.port2.postMessage('queued');
+        });
+        document.addEventListener('resume', event => record('top', event));
+        document.getElementById('field').value = 'retained';
+        'ok'
+        "#,
+    );
+    guest.set_tab_visibility(false, 7);
+    guest.set_manual_freeze(true);
+    guest.tick();
+    assert!(guest.lifecycle.frozen);
+    assert!(!guest.needs_idle_poll());
+    assert_eq!(guest.next_due(), None);
+    assert!(guest.eval_string("freezeLog.join(',')").is_err());
+    guest.tick();
+    assert!(guest.publish(1, true).is_none());
+
+    guest.set_tab_visibility(true, 8);
+    guest.apply_input(PageInput::Frame { now: 0. });
+    guest.tick();
+    assert!(guest.publish(2, true).is_some());
+    assert_eq!(
+        eval(&mut guest, "freezeLog.join(',')"),
+        "top:freeze:true:false:false:false,child:freeze:true:false:false:false,\
+         microtask,top:resume:true:false:false:false,child:resume:true:false:false:false"
+            .replace(" ", "")
+    );
+    assert_eq!(
+        eval(&mut guest, "document.getElementById('field').value"),
+        "retained"
+    );
+    assert_eq!(eval(&mut guest, "document.title"), "frozen title");
+    guest.tick();
+    guest.apply_input(PageInput::Frame { now: 0. });
+    let log = eval(&mut guest, "freezeLog.join(',')");
+    assert_eq!(log.matches("top:freeze:").count(), 1);
+    assert_eq!(log.matches("child:freeze:").count(), 1);
+    assert!(log.contains("timer"));
+    assert!(log.contains("message"));
+    assert!(log.contains("frame"));
+}
+
+#[test]
+fn automatic_freeze_rechecks_external_work_started_by_the_freeze_event() {
+    let mut guest = headless_guest(true);
+    eval(
+        &mut guest,
+        "window.lifecycleEvents = [];
+         document.onfreeze = () => {
+           lifecycleEvents.push('freeze');
+           window.bus = new BroadcastChannel('freeze-protection');
+         };
+         document.onresume = () => lifecycleEvents.push('resume');",
+    );
+    let hidden_at = Instant::now();
+    guest.set_tab_visibility(false, 9);
+    assert!(guest.lifecycle.freeze_due.expect("freeze deadline") >= hidden_at + AUTO_FREEZE_DELAY);
+
+    guest.lifecycle.freeze_due = Some(Instant::now());
+    guest.tick();
+    assert!(!guest.lifecycle.frozen);
+    assert!(
+        !guest
+            .pending_events
+            .iter()
+            .any(|event| matches!(event, TabEvent::FreezeChanged { frozen: true, .. }))
+    );
+    assert_eq!(
+        eval(&mut guest, "lifecycleEvents.join(',')"),
+        "freeze,resume"
+    );
+    guest.tick();
+    assert_eq!(
+        eval(&mut guest, "lifecycleEvents.join(',')"),
+        "freeze,resume"
+    );
+
+    eval(&mut guest, "bus.close(); document.onfreeze = null;");
+    guest.request_early_freeze();
+    assert_eq!(
+        guest.lifecycle.freeze_due,
+        guest.lifecycle.freeze_retry_after
+    );
+    guest.lifecycle.freeze_due = Some(Instant::now());
+    guest.tick();
+    assert!(guest.lifecycle.frozen);
+}
+
+#[test]
+fn active_muted_media_blocks_manual_freeze() {
+    let mock = verve_page::MockMediaBackend::new().with_source(
+        "https://media.test/clip.mp4",
+        verve_page::MockSource::Ready {
+            duration: 5.0,
+            width: 40,
+            height: 20,
+            seekable: true,
+            bgra: [255, 0, 0, 255],
+        },
+    );
+    let mut guest = WebPageGuest::new_with_media(test_config((200., 100.)), Box::new(mock));
+    guest.document.load_html(
+        &mut guest.runtime,
+        "https://media.test/",
+        r#"<!doctype html><video id="v" src="https://media.test/clip.mp4"></video>"#,
+    );
+    for _ in 0..3 {
+        guest.tick();
+    }
+    eval(
+        &mut guest,
+        "window.video = document.getElementById('v'); video.muted = true; video.play(); 'ok'",
+    );
+    for _ in 0..3 {
+        guest.tick();
+    }
+    assert!(!guest.document.media_audible());
+    assert!(guest.document.media_blocks_freeze());
+    guest.set_tab_visibility(false, 4);
+    guest.set_manual_freeze(true);
+    guest.tick();
+    assert!(!guest.lifecycle.frozen);
+    assert!(guest.pending_events.iter().any(|event| matches!(
+        event,
+        TabEvent::ManualFreezeResult {
+            epoch: 4,
+            accepted: false
+        }
+    )));
+    assert!(guest.lifecycle.freeze_retry_after.is_some());
+}
+
+#[test]
 fn hidden_pages_hold_resize_observations_until_shown() {
     let mut guest = headless_guest(true);
     guest.document.load_html(
@@ -835,7 +1000,7 @@ fn blocking_head_stylesheet_holds_fouc_and_applies_link_and_font_styles() {
     assert_eq!(tab.title(), "HN Ready");
     let styles = tab
         .eval_blocking(
-            "const a=getComputedStyle(document.getElementById('lnk')); const f=getComputedStyle(document.getElementById('f')); [a.color, a.textDecoration, f.color, f.fontSize].join('|')".into(),
+            "const linkStyle=getComputedStyle(document.getElementById('lnk')); const fontStyle=getComputedStyle(document.getElementById('f')); [linkStyle.color, linkStyle.textDecorationLine, fontStyle.color, fontStyle.fontSize].join('|')".into(),
             Duration::from_secs(2),
         )
         .expect("eval styles");

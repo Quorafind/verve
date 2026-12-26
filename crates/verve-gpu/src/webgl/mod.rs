@@ -170,30 +170,35 @@ impl WebGlContext {
         }
     }
 
-    /// Whether releasing all `wgpu::Device`-owned handles from this context is completely lossless
-    /// (every live buffer/shader/program can be recreated on demand from CPU mirrors, and no GPU
-    /// textures, renderbuffers, framebuffers, or unreadback draws hold unrecoverable VRAM state).
+    /// Whether all GPU state can be rebuilt from CPU mirrors. Reading back a frame does not
+    /// make the live default color, depth, or stencil buffers disposable.
     pub fn can_release_gpu_losslessly(&self) -> bool {
         self.backend.is_some()
             && self.pending.as_ref().is_none_or(PendingPass::is_empty)
             && !self.surface.is_dirty()
+            && self.surface.texture().is_none()
+            && self.default_depth.is_none()
             && self.textures.values().all(|t| t.texture.is_none())
             && self.rbos.values().all(|r| r.texture.is_none())
             && self.fbos.is_empty()
+    }
+
+    fn gpu_is_idle(&self, max_idle: Duration) -> bool {
+        self.last_gpu_use
+            .is_some_and(|since| since.elapsed() >= max_idle)
+    }
+
+    /// Releases idle GPU allocations without losing anything a subsequent draw or read can see.
+    pub fn trim_gpu_if_idle(&mut self, max_idle: Duration) -> bool {
+        self.gpu_is_idle(max_idle)
+            && (self.release_gpu_if_idle(max_idle) || self.surface.release_staging())
     }
 
     /// Releases all `wgpu::Device` handles held by this context when it has been idle for at least
     /// `max_idle` and [`Self::can_release_gpu_losslessly`] holds, allowing one-shot fingerprint
     /// canvases to drop their reference to the shared DX12/Metal/Vulkan device.
     pub fn release_gpu_if_idle(&mut self, max_idle: Duration) -> bool {
-        if !self.can_release_gpu_losslessly() {
-            return false;
-        }
-        if !max_idle.is_zero()
-            && self
-                .last_gpu_use
-                .is_some_and(|since| since.elapsed() < max_idle)
-        {
+        if !self.gpu_is_idle(max_idle) || !self.can_release_gpu_losslessly() {
             return false;
         }
         self.backend = None;
@@ -1300,14 +1305,11 @@ mod tests {
         let (_, _, px) = ctx.readback(false).expect("readback").expect("dirty");
         assert_eq!(&px[0..4], &[0, 0, 255, 255]);
 
-        // Idle GPU reclamation drops the backend & device handles cleanly and redraws identically.
-        assert!(ctx.release_gpu_if_idle(Duration::ZERO));
-        assert!(!ctx.is_gpu_initialized());
-        assert!(ctx.programs[&prog].vs_module.is_none());
-        ctx.draw_arrays_instanced(gl::TRIANGLES, 0, 6, 1);
-        assert!(ctx.is_gpu_initialized());
-        let (_, _, px_rebuilt) = ctx.readback(false).expect("readback").expect("dirty");
-        assert_eq!(&px_rebuilt[0..4], &[0, 0, 255, 255]);
+        assert!(!ctx.release_gpu_if_idle(Duration::ZERO));
+        assert!(ctx.trim_gpu_if_idle(Duration::ZERO));
+        assert!(!ctx.trim_gpu_if_idle(Duration::ZERO));
+        let (_, _, saved) = ctx.readback(true).expect("readback").expect("pixels");
+        assert_eq!(&saved[0..4], &[0, 0, 255, 255]);
 
         // Relinking the program invalidates cached modules and re-materializes on next draw.
         ctx.shader_source(
@@ -1326,5 +1328,14 @@ mod tests {
         assert!(ctx.programs[&prog].vs_module.is_some());
         let (_, _, px2) = ctx.readback(false).expect("readback").expect("dirty");
         assert_eq!(&px2[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn idle_device_without_a_framebuffer_is_reclaimable() {
+        let mut ctx = WebGlContext::new(false, 8, 8, WebGlAttributes::default()).expect("gl");
+        assert!(ctx.ensure_backend());
+        assert!(!ctx.trim_gpu_if_idle(Duration::from_secs(3600)));
+        assert!(ctx.trim_gpu_if_idle(Duration::ZERO));
+        assert!(!ctx.is_gpu_initialized());
     }
 }

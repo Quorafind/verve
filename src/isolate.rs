@@ -46,6 +46,12 @@ pub trait Guest: 'static {
     /// How long until [`Guest::tick`] has something to do; `None` when nothing is waiting.
     fn next_due(&self) -> Option<Duration>;
 
+    /// Whether to run periodic idle turns even if the guest has no deadline. A quiescent
+    /// guest can wait on the job channel instead, which still receives control jobs and pokes.
+    fn needs_idle_poll(&self) -> bool {
+        true
+    }
+
     /// Moves what the guest has for the embedder into `out`. Called after every job and every
     /// beat.
     fn drain(&mut self, out: &mut Outbox<Self::Event>);
@@ -352,9 +358,17 @@ fn run<G: Guest>(
         if shared.retired.load(Ordering::SeqCst) {
             break;
         }
-        let wait = guest.next_due().map_or(idle, |due| due.min(idle));
+        let due = guest.next_due();
+        let wait = if guest.needs_idle_poll() {
+            Some(due.map_or(idle, |due| due.min(idle)))
+        } else {
+            due
+        };
         let idling = crate::timing::span(crate::timing::Account::Idle);
-        let received = jobs.recv_timeout(wait);
+        let received = match wait {
+            Some(wait) => jobs.recv_timeout(wait),
+            None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
         drop(idling);
         let first = match received {
             Ok(job) => Some(job),

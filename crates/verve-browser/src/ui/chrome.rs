@@ -78,11 +78,15 @@ pub struct TabStripItem {
     pub title: String,
     pub loading: bool,
     pub active: bool,
+    pub frozen: bool,
+    pub discarded: bool,
+    pub can_toggle_freeze: bool,
 }
 
 pub struct TabStripActions<V: 'static> {
     pub on_select: TabIndexCallback<V>,
     pub on_close: TabIndexCallback<V>,
+    pub on_toggle_freeze: TabIndexCallback<V>,
     pub on_new_tab: TabActionCallback<V>,
     pub on_drop_tab: TabMoveCallback<V>,
     pub on_drop_tail: TabMoveCallback<V>,
@@ -131,6 +135,7 @@ pub fn render_sidebar<V: 'static>(
         TabListCallbacks {
             on_select: Rc::new(props.actions.on_select),
             on_close: Rc::new(props.actions.on_close),
+            on_toggle_freeze: Rc::new(props.actions.on_toggle_freeze),
             on_drop_tab: Rc::new(props.actions.on_drop_tab),
             on_drop_tail: Rc::new(props.actions.on_drop_tail),
             on_hover_slot: Rc::new(props.actions.on_hover_slot),
@@ -284,6 +289,7 @@ fn render_new_tab_row<V: 'static>(
 struct TabListCallbacks<V: 'static> {
     on_select: Rc<TabIndexCallback<V>>,
     on_close: Rc<TabIndexCallback<V>>,
+    on_toggle_freeze: Rc<TabIndexCallback<V>>,
     on_drop_tab: Rc<TabMoveCallback<V>>,
     on_drop_tail: Rc<TabMoveCallback<V>>,
     on_hover_slot: Rc<TabHoverSlotCallback<V>>,
@@ -417,7 +423,7 @@ fn render_tab_card<V: 'static>(
     };
     let close_group = SharedString::from(format!("close-tab-{index}"));
 
-    style_tab_card_base(index, item.active, theme)
+    let mut card = style_tab_card_base(index, item.active, theme)
         .on_drag(payload, move |dragged, _offset, _window, cx| {
             let preview = DraggedTabPreview {
                 title: dragged.title.clone(),
@@ -466,15 +472,51 @@ fn render_tab_card<V: 'static>(
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(truncate_title(&item.title, 30)),
-        )
-        .child(render_tab_close_button(
-            index,
-            close_group,
-            on_close,
-            theme,
-            cx,
-        ))
-        .into_any_element()
+        );
+    if item.discarded || item.frozen {
+        card = card.child(
+            div()
+                .id(("browser-tab-state", index))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .child(if item.discarded {
+                    "Discarded"
+                } else {
+                    "Frozen"
+                }),
+        );
+    }
+    if item.can_toggle_freeze {
+        let on_toggle_freeze = Rc::clone(&cbs.on_toggle_freeze);
+        card = card.child(
+            div()
+                .id(("toggle-tab-freeze", index))
+                .flex_shrink_0()
+                .px(px(4.))
+                .rounded(px(6.))
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.border)))
+                .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle_freeze(this, index, window, cx);
+                }))
+                .child(if item.frozen { "Resume" } else { "Freeze" }),
+        );
+    }
+    card.child(render_tab_close_button(
+        index,
+        close_group,
+        on_close,
+        theme,
+        cx,
+    ))
+    .into_any_element()
 }
 
 fn render_tab_close_button<V: 'static>(

@@ -207,45 +207,25 @@ impl GpuStore {
         repaints
     }
 
-    /// Releases `wgpu::Device` handles held by idle WebGL contexts (preserving committed frames
-    /// for connected canvases) and drops any expired process-wide prewarmed device handle.
-    /// Disconnected/offscreen canvases (such as one-shot fingerprinting canvases) use the shorter
-    /// `unconnected_idle` threshold so transient GPU drivers are torn down promptly.
+    /// Reclaims idle staging buffers or unused devices without discarding live WebGL framebuffers.
     pub fn release_idle_webgl(
         &mut self,
         connected: impl Fn(NodeId) -> bool,
         unconnected_idle: Duration,
         connected_idle: Duration,
     ) -> usize {
-        let mut released = 0usize;
-        let gl_ids: Vec<CanvasId> = self.webgl.keys().copied().collect();
-        for id in gl_ids {
-            let is_connected_elem = self
-                .entries
-                .get(&id)
-                .is_some_and(|e| matches!(e.owner, CanvasOwner::Element(n) if connected(n)));
-            let max_idle = if is_connected_elem {
+        let mut released = 0;
+        for (id, gl) in &mut self.webgl {
+            let is_connected = self.entries.get(id).is_some_and(
+                |entry| matches!(entry.owner, CanvasOwner::Element(node) if connected(node)),
+            );
+            let timeout = if is_connected {
                 connected_idle
             } else {
                 unconnected_idle
             };
-            if let Some(gl) = self.webgl.get_mut(&id) {
-                if is_connected_elem {
-                    if let Ok(Some((w, h, pixels))) = gl.readback(false)
-                        && let Some(entry) = self.entries.get_mut(&id)
-                    {
-                        entry.publish_pixels(w, h, pixels);
-                    }
-                } else {
-                    gl.flush_pending();
-                    gl.surface.clear_dirty();
-                    if let Some(entry) = self.entries.get_mut(&id) {
-                        entry.frame = None;
-                    }
-                }
-                if gl.release_gpu_if_idle(max_idle) {
-                    released += 1;
-                }
+            if gl.trim_gpu_if_idle(timeout) {
+                released += 1;
             }
         }
         verve_gpu::webgl::reclaim_idle_shared_webgl_device(unconnected_idle.min(connected_idle));

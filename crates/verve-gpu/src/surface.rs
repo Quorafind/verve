@@ -120,9 +120,13 @@ impl OffscreenSurface {
     /// Drops the GPU texture and staging buffer immediately.
     pub fn unconfigure(&mut self) {
         self.texture = None;
-        self.staging = None;
-        self.staging_bytes = 0;
+        self.release_staging();
         self.dirty = false;
+    }
+
+    pub(crate) fn release_staging(&mut self) -> bool {
+        self.staging_bytes = 0;
+        self.staging.take().is_some()
     }
 
     /// Whether the current dimensions are non-zero and within browser safety bounds.

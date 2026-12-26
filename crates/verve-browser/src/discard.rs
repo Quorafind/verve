@@ -4,26 +4,19 @@
 //!
 //! The few most recently hidden tabs stay live, so going back and forth between them is instant;
 //! the others are discarded once they have been hidden for a while, and any tab is discarded
-//! after a long time in the background. Tabs the person typed into, or with media playing, are
-//! never candidates (see [`TabSession::can_discard`]).
+//! after a long time in the background. The browser asks the renderer to freeze a selected
+//! candidate before discarding it, so running or explicitly held pages are not retired.
 //!
 //! [`TabSession::discard`]: crate::page_guest::TabSession::discard
-//! [`TabSession::can_discard`]: crate::page_guest::TabSession::can_discard
 
 use std::time::Duration;
 
 /// How many background tabs keep their page live, the most recently hidden first.
 pub const LIVE_HIDDEN_TABS: usize = 1;
 
-/// Hard upper bound on simultaneously live background tabs regardless of [`DISCARD_GRACE`]:
-/// when a person flips rapidly across 10+ tabs, excess older background tabs are discarded at
-/// once instead of piling up in RAM for 20 seconds.
+/// Above this many eligible background tabs, request early freezing and discard confirmed
+/// pages without waiting for [`DISCARD_GRACE`]. Protected pages are not subject to the cap.
 pub const MAX_LIVE_HIDDEN_TABS: usize = 2;
-
-/// Maximum distinct background tabs kept alive solely for active audio playback; older excess
-/// background video/audio tabs yield once [`DISCARD_GRACE`] elapses so multiple unpaused video
-/// tabs cannot pin gigabytes of RAM and GPU contexts forever.
-pub const MAX_BACKGROUND_AUDIBLE_TABS: usize = 1;
 
 /// How long a background tab beyond the [`LIVE_HIDDEN_TABS`] stays live once hidden.
 pub const DISCARD_GRACE: Duration = Duration::from_secs(20);
@@ -99,6 +92,60 @@ impl Policy {
             .filter(|(rank, tab)| *rank >= hard_cap || tab.hidden_for >= self.allowance(*rank))
             .map(|(_, tab)| tab.index)
             .collect()
+    }
+
+    fn duplicate_deadlines(
+        &self,
+        tabs: &[(Background, bool)],
+        hard_cap: usize,
+    ) -> Vec<(Background, Duration, bool)> {
+        let mut ranked = tabs.to_vec();
+        ranked.sort_by(|(left, left_duplicate), (right, right_duplicate)| {
+            left_duplicate
+                .cmp(right_duplicate)
+                .then(left.hidden_for.cmp(&right.hidden_for))
+                .then(right.index.cmp(&left.index))
+        });
+        ranked
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (tab, duplicate))| {
+                let allowance = if duplicate {
+                    self.grace.min(self.idle)
+                } else {
+                    self.allowance(rank)
+                };
+                (tab, allowance, rank >= hard_cap)
+            })
+            .collect()
+    }
+
+    /// Picks mature candidates, evicting duplicates before ordinary tabs at the hard cap.
+    /// Only ordinary tabs compete for the most-recently-hidden live slots.
+    pub(crate) fn pick_duplicates_capped(
+        &self,
+        tabs: &[(Background, bool)],
+        hard_cap: usize,
+    ) -> Vec<usize> {
+        self.duplicate_deadlines(tabs, hard_cap)
+            .into_iter()
+            .rev()
+            .filter(|(tab, allowance, over_cap)| *over_cap || tab.hidden_for >= *allowance)
+            .map(|(tab, _, _)| tab.index)
+            .collect()
+    }
+
+    /// Returns the next strictly positive deadline, ignoring candidates already due.
+    pub(crate) fn next_duplicates_due(
+        &self,
+        tabs: &[(Background, bool)],
+        hard_cap: usize,
+    ) -> Option<Duration> {
+        self.duplicate_deadlines(tabs, hard_cap)
+            .into_iter()
+            .filter(|(tab, allowance, over_cap)| !over_cap && tab.hidden_for < *allowance)
+            .map(|(tab, allowance, _)| allowance - tab.hidden_for)
+            .min()
     }
 
     /// How long until the next tab among `tabs` is due to be discarded, if any is: when the
@@ -185,5 +232,57 @@ mod tests {
         picked.sort_unstable();
         // Only the 2 most recently hidden tabs (4 and 5) survive; older excess tabs go at once.
         assert_eq!(picked, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn duplicates_do_not_consume_normal_live_slots() {
+        let policy = Policy::default();
+        let tabs = [(tab(1, 25), false), (tab(2, 21), true), (tab(3, 30), false)];
+        assert_eq!(policy.pick_duplicates_capped(&tabs, 3), vec![2, 3]);
+        assert_eq!(
+            policy.next_duplicates_due(&tabs, 3),
+            Some(Duration::from_secs(155))
+        );
+    }
+
+    #[test]
+    fn cap_evicts_duplicates_before_older_normal_tabs() {
+        let policy = Policy::default();
+        let tabs = [(tab(1, 10), false), (tab(2, 9), false), (tab(3, 1), true)];
+        assert_eq!(policy.pick_duplicates_capped(&tabs, 2), vec![3]);
+        assert_eq!(policy.pick_duplicates_capped(&tabs, 1), vec![3, 1]);
+        assert_eq!(policy.pick_duplicates_capped(&tabs, 0), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn next_duplicate_deadline_ignores_mature_and_capped_candidates() {
+        let policy = Policy::default();
+        let tabs = [(tab(1, 180), false), (tab(2, 19), true), (tab(3, 20), true)];
+        assert_eq!(policy.pick_duplicates_capped(&tabs, 3), vec![3, 1]);
+        assert_eq!(
+            policy.next_duplicates_due(&tabs, 3),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(policy.next_duplicates_due(&tabs, 1), None);
+        assert_eq!(policy.next_duplicates_due(&[], 0), None);
+    }
+
+    #[test]
+    fn duplicate_ties_keep_later_tabs_and_idle_bounds_grace() {
+        let policy = Policy {
+            live: 1,
+            grace: Duration::from_secs(30),
+            idle: Duration::from_secs(10),
+        };
+        let tabs = [(tab(1, 9), true), (tab(2, 9), true)];
+        assert_eq!(policy.pick_duplicates_capped(&tabs, 1), vec![1]);
+        assert_eq!(
+            policy.next_duplicates_due(&tabs, 1),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            policy.pick_duplicates_capped(&[(tab(1, 10), true)], 1),
+            vec![1]
+        );
     }
 }

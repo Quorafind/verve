@@ -794,6 +794,23 @@ impl Document {
         })
     }
 
+    /// Whether playback or an unsettled operation still needs the page's media pump. Muted
+    /// playback also counts, as does a play request not yet acknowledged by the backend.
+    pub fn media_blocks_freeze(&self) -> bool {
+        let state = self.state.borrow();
+        !state.media.commands.is_empty()
+            || state.media.records.values().any(|record| {
+                let data = &record.data;
+                data.generation != 0
+                    && !record.terminal
+                    && ((!data.paused && !data.ended)
+                        || data.network_state == 2
+                        || record.transport.is_some()
+                        || record.seek.is_some()
+                        || !record.settings_requests.is_empty())
+            })
+    }
+
     /// 设置宿主同步媒体能力查询回调（用于 `canPlayType()` 与 `<source>` 选源）。
     pub fn set_media_can_play(&self, checker: Option<MediaTypeCheck>) {
         self.state.borrow_mut().media.can_play = checker;

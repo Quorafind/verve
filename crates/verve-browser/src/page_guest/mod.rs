@@ -27,6 +27,7 @@ use verve_page::{
     VideoFrameTable, default_media_backend,
 };
 
+use self::lifecycle::AUTO_FREEZE_DELAY;
 #[cfg(test)]
 use self::lifecycle::HIBERNATE_DELAY;
 pub(crate) use self::lifecycle::mem_dump_enabled;
@@ -119,6 +120,14 @@ pub enum TabEvent {
     KeepAlive(bool),
     /// The page entered (`true`) or exited (`false`) DOM fullscreen mode.
     FullscreenChanged(bool),
+    FreezeChanged {
+        epoch: u64,
+        frozen: bool,
+    },
+    ManualFreezeResult {
+        epoch: u64,
+        accepted: bool,
+    },
 }
 
 /// High-level actions emitted by [`TabSession::poll`] for the browser UI.
@@ -169,6 +178,16 @@ struct LifecycleState {
     idle_swept: bool,
     hidden_since: Option<Instant>,
     hibernated: bool,
+    frozen: bool,
+    visibility_epoch: u64,
+    freeze_due: Option<Instant>,
+    freeze_retry_after: Option<Instant>,
+    automatic_freeze_disabled: bool,
+    manual_freeze: Option<(bool, u64)>,
+    resume_first_frame: bool,
+    deferred_inputs: Vec<PageInput>,
+    deferred_color_scheme: Option<bool>,
+    deferred_scale: Option<f32>,
     /// The layout's use count when this guest last looked, and when it last saw it move.
     layout_uses: u64,
     layout_used_at: Instant,
@@ -190,6 +209,16 @@ impl LifecycleState {
             idle_swept: false,
             hidden_since: (!visible).then_some(now),
             hibernated: false,
+            frozen: false,
+            visibility_epoch: 0,
+            freeze_due: (!visible).then_some(now + AUTO_FREEZE_DELAY),
+            freeze_retry_after: None,
+            automatic_freeze_disabled: false,
+            manual_freeze: None,
+            resume_first_frame: false,
+            deferred_inputs: Vec::new(),
+            deferred_color_scheme: None,
+            deferred_scale: None,
             layout_uses: 0,
             layout_used_at: now,
             last_mem_dump: now,
@@ -412,6 +441,9 @@ impl WebPageGuest {
 
     /// Evaluates a snippet inside the page (primarily for headless tests and diagnostics).
     pub fn eval_string(&mut self, script: &str) -> Result<String, String> {
+        if self.lifecycle.frozen {
+            return Err("page is frozen".into());
+        }
         self.note_activity();
         self.flush_viewport();
         let value = self.runtime.eval(script).map_err(|err| err.to_string())?;
@@ -436,6 +468,11 @@ impl WebPageGuest {
             ("gc_immix_blocks", gc.immix_blocks as u64),
             ("is_loading", u64::from(self.document.is_loading())),
             ("hibernated", u64::from(self.lifecycle.hibernated)),
+            ("frozen", u64::from(self.lifecycle.frozen)),
+            (
+                "canvas_font_cache_bytes",
+                self.document.canvas_cached_system_font_bytes() as u64,
+            ),
         ];
         out.extend(self.layout.memory());
         out.extend(self.images.memory());

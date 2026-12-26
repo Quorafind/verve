@@ -16,6 +16,33 @@ use crate::url_bar::{START_URL, is_allowed_navigation};
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+#[derive(Default)]
+struct BackgroundFreeze {
+    epoch: u64,
+    frozen: bool,
+    early_requested: bool,
+    manual: ManualFreeze,
+}
+
+impl BackgroundFreeze {
+    fn reset(&mut self) {
+        *self = Self {
+            epoch: self.epoch.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum ManualFreeze {
+    #[default]
+    Automatic,
+    Pending {
+        was_held: bool,
+    },
+    Held,
+}
+
 /// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
 pub struct TabSession {
     id: u64,
@@ -36,6 +63,7 @@ pub struct TabSession {
     /// The page was let go in the background ([`TabSession::discard`]); showing the tab loads
     /// its current history entry again.
     discarded: bool,
+    freeze: BackgroundFreeze,
     /// The person typed into this document: what they typed would be lost with it.
     typed: Cell<bool>,
     /// The page says it has work a person would miss (media playing).
@@ -82,6 +110,7 @@ impl TabSession {
             live_videos: Arc::new(Mutex::new(None)),
             last_live_video_rev: 0,
             discarded: false,
+            freeze: BackgroundFreeze::default(),
             typed: Cell::new(false),
             keep_alive: false,
         };
@@ -111,6 +140,7 @@ impl TabSession {
             live_videos: Arc::new(Mutex::new(None)),
             last_live_video_rev: 0,
             discarded: true,
+            freeze: BackgroundFreeze::default(),
             typed: Cell::new(false),
             keep_alive: false,
         }
@@ -231,19 +261,80 @@ impl TabSession {
         });
     }
 
-    /// Updates tab visibility (background tabs throttle timers to 1 Hz and reclaim idle memory).
-    /// Showing a discarded tab loads its current history entry again, in a new generation.
+    /// Shows or hides the tab. A frozen page is resumed in place; a discarded one loads again.
     pub fn set_visible(&mut self, visible: bool) {
         if self.visible == visible {
             return;
         }
         self.visible = visible;
+        self.freeze.reset();
         if visible && self.discarded {
             let url = self.url().to_owned();
             self.spawn_and_load(url, true);
             return;
         }
-        let _ = self.send_input(PageInput::Visibility(visible));
+        if let Some(isolate) = &self.isolate {
+            let epoch = self.freeze.epoch;
+            isolate.send(move |guest, _| guest.set_tab_visibility(visible, epoch));
+        }
+    }
+
+    /// Whether the renderer confirmed a freeze for the current hidden visit.
+    pub fn is_frozen(&self) -> bool {
+        self.freeze.frozen
+    }
+
+    pub fn can_toggle_background_freeze(&self) -> bool {
+        !self.visible
+            && self.isolate.is_some()
+            && !matches!(self.freeze.manual, ManualFreeze::Pending { .. })
+            && (self.freeze.frozen || (!self.loading && !self.keep_alive))
+    }
+
+    /// Requests a manual freeze or resume. The renderer can decline; until it answers, the
+    /// automatic memory policy leaves this tab alone.
+    pub fn toggle_background_freeze(&mut self) -> bool {
+        self.request_manual_background_freeze(!self.freeze.frozen)
+    }
+
+    pub(crate) fn request_manual_background_freeze(&mut self, frozen: bool) -> bool {
+        if !frozen && !self.freeze.frozen {
+            return false;
+        }
+        let Some(isolate) = self
+            .isolate
+            .as_ref()
+            .filter(|_| self.can_toggle_background_freeze())
+        else {
+            return false;
+        };
+        self.freeze.manual = ManualFreeze::Pending {
+            was_held: matches!(self.freeze.manual, ManualFreeze::Held),
+        };
+        isolate.send(move |guest, _| guest.set_manual_freeze(frozen));
+        true
+    }
+
+    /// Whether the automatic discard policy may rank this background page.
+    pub fn can_schedule_auto_discard(&self) -> bool {
+        self.can_discard() && !self.loading && matches!(self.freeze.manual, ManualFreeze::Automatic)
+    }
+
+    /// A running page can start background work between UI turns. Only an acknowledged,
+    /// still-hidden frozen page is stable enough to retire automatically.
+    pub fn can_discard_automatically(&self) -> bool {
+        self.freeze.frozen && self.can_schedule_auto_discard()
+    }
+
+    pub fn request_early_freeze(&mut self) -> bool {
+        let Some(isolate) = self.isolate.as_ref().filter(|_| {
+            self.can_schedule_auto_discard() && !self.freeze.frozen && !self.freeze.early_requested
+        }) else {
+            return false;
+        };
+        self.freeze.early_requested = true;
+        isolate.send(|guest, _| guest.request_early_freeze());
+        true
     }
 
     /// Whether [`TabSession::discard`] would let this tab's page go: it is hidden and live, the
@@ -288,6 +379,7 @@ impl TabSession {
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
         self.discarded = true;
+        self.freeze.reset();
         self.loading = false;
         true
     }
@@ -299,6 +391,7 @@ impl TabSession {
         }
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
+        self.freeze.reset();
         self.loading = false;
     }
 
@@ -525,9 +618,25 @@ impl TabSession {
                 false
             }
             TabEvent::ZoomDelta { .. } => false,
-            TabEvent::KeepAlive(on) => {
-                self.keep_alive = on;
-                false
+            TabEvent::KeepAlive(on) => std::mem::replace(&mut self.keep_alive, on) != on,
+            TabEvent::FreezeChanged { epoch, frozen } => {
+                !self.visible
+                    && epoch == self.freeze.epoch
+                    && std::mem::replace(&mut self.freeze.frozen, frozen) != frozen
+            }
+            TabEvent::ManualFreezeResult { epoch, accepted } => {
+                if self.visible || epoch != self.freeze.epoch {
+                    return false;
+                }
+                let ManualFreeze::Pending { was_held } = self.freeze.manual else {
+                    return false;
+                };
+                self.freeze.manual = if accepted || was_held {
+                    ManualFreeze::Held
+                } else {
+                    ManualFreeze::Automatic
+                };
+                true
             }
             TabEvent::FullscreenChanged(on) => {
                 actions.push(TabAction::FullscreenChanged(on));
@@ -542,6 +651,7 @@ impl TabSession {
             old.retire();
         }
         self.discarded = false;
+        self.freeze = BackgroundFreeze::default();
         self.typed.set(false);
         self.keep_alive = false;
         self.generation += 1;

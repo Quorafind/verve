@@ -217,6 +217,7 @@ fn what_a_guest_says_reaches_the_embedder_before_a_long_beat() {
 struct Counting {
     beats: Arc<AtomicUsize>,
     ended: Arc<AtomicUsize>,
+    poll_when_idle: bool,
 }
 
 impl Guest for Counting {
@@ -229,6 +230,10 @@ impl Guest for Counting {
 
     fn next_due(&self) -> Option<Duration> {
         None
+    }
+
+    fn needs_idle_poll(&self) -> bool {
+        self.poll_when_idle
     }
 
     fn drain(&mut self, _: &mut Outbox<()>) {}
@@ -248,6 +253,7 @@ fn a_poke_runs_the_beat_at_once_and_does_not_keep_the_isolate_alive() {
     let guest = Counting {
         beats: Arc::clone(&beats),
         ended: Arc::clone(&ended),
+        poll_when_idle: true,
     };
     let isolate = Isolate::spawn(
         Options {
@@ -276,6 +282,42 @@ fn a_poke_runs_the_beat_at_once_and_does_not_keep_the_isolate_alive() {
     }
     assert_eq!(ended.load(Ordering::SeqCst), 1);
     poke();
+}
+
+#[test]
+fn an_idle_guest_without_polling_still_accepts_control_jobs() {
+    let beats = Arc::new(AtomicUsize::new(0));
+    let guest = Counting {
+        beats: Arc::clone(&beats),
+        ended: Arc::new(AtomicUsize::new(0)),
+        poll_when_idle: false,
+    };
+    let (started, ready) = std::sync::mpsc::sync_channel(1);
+    let isolate = Isolate::spawn(
+        Options {
+            idle: Duration::from_millis(1),
+            ..Options::default()
+        },
+        move || {
+            let _ = started.send(());
+            guest
+        },
+        || {},
+    )
+    .expect("spawn a quiescent guest");
+    ready
+        .recv_timeout(Duration::from_secs(2))
+        .expect("isolate has started");
+    std::thread::sleep(Duration::from_millis(30));
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    isolate.send(move |guest, _| {
+        let _ = sender.send(guest.beats.load(Ordering::SeqCst));
+    });
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(2)),
+        Ok(0),
+        "no periodic beat should run before the control job"
+    );
 }
 
 /// A guest that keeps a record of what ran in it, and a flag its thread sets as it ends.

@@ -1264,6 +1264,8 @@ pub fn install_handlers(context: &mut Context) -> JsResult<()> {
         let prototype = crate::state::class_prototype(context, owner);
         verve::dom_events::handler_accessors(context, &prototype, HANDLER_EVENTS)?;
     }
+    let document = crate::state::class_prototype(context, "Document");
+    verve::dom_events::handler_accessors(context, &document, &["freeze", "resume"])?;
     let window = crate::state::class_prototype(context, "Window");
     verve::dom_events::handler_accessors(context, &window, HANDLER_EVENTS)?;
     verve::dom_events::handler_accessors(context, &window, WINDOW_EVENTS)?;

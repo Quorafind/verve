@@ -10,6 +10,8 @@ use super::{TabEvent, WebPageGuest};
 
 /// Hidden tabs throttle script timers (`setTimeout`/`setInterval`) to 1 Hz.
 const HIDDEN_BEAT: Duration = Duration::from_secs(1);
+pub(super) const AUTO_FREEZE_DELAY: Duration = Duration::from_secs(30);
+const FREEZE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Soft time budget for foreground `run_due` timers per isolate turn so heavy JS timer bursts
 /// yield promptly to image loading, parallel decoding, and frame publishing.
@@ -64,6 +66,182 @@ pub(crate) fn mem_dump_enabled() -> bool {
 }
 
 impl WebPageGuest {
+    pub(super) fn set_tab_visibility(&mut self, visible: bool, epoch: u64) {
+        if epoch < self.lifecycle.visibility_epoch {
+            return;
+        }
+        if (visible || epoch != self.lifecycle.visibility_epoch)
+            && let Some((_, request_epoch)) = self.lifecycle.manual_freeze.take()
+        {
+            self.pending_events.push(TabEvent::ManualFreezeResult {
+                epoch: request_epoch,
+                accepted: false,
+            });
+        }
+        self.lifecycle.visibility_epoch = epoch;
+        if visible && self.lifecycle.frozen {
+            self.resume_frozen();
+            self.lifecycle.resume_first_frame = true;
+        }
+        let hidden = !visible;
+        if self.document.is_hidden() == hidden {
+            return;
+        }
+        let now = Instant::now();
+        self.document.set_visibility(&mut self.runtime, hidden);
+        self.images.set_hidden(hidden, now);
+        self.media.backend.set_hidden(hidden);
+        self.lifecycle.freeze_retry_after = None;
+        if hidden {
+            self.publish.pending_pointer_move = None;
+            self.lifecycle.hidden_since = Some(now);
+            self.lifecycle.freeze_due = Some(now + AUTO_FREEZE_DELAY);
+            self.lifecycle.automatic_freeze_disabled = false;
+        } else {
+            self.lifecycle.hidden_since = None;
+            self.lifecycle.freeze_due = None;
+            self.lifecycle.hibernated = false;
+            self.publish.needs_publish = true;
+        }
+    }
+
+    pub(super) fn request_early_freeze(&mut self) {
+        if self.document.is_hidden()
+            && !self.lifecycle.frozen
+            && !self.lifecycle.automatic_freeze_disabled
+        {
+            let now = Instant::now();
+            self.lifecycle.freeze_due = Some(
+                self.lifecycle
+                    .freeze_retry_after
+                    .map_or(now, |retry| retry.max(now)),
+            );
+        }
+    }
+
+    pub(super) fn set_manual_freeze(&mut self, frozen: bool) {
+        self.lifecycle.manual_freeze = Some((frozen, self.lifecycle.visibility_epoch));
+    }
+
+    fn freeze_blocked(&self) -> bool {
+        !self.document.is_hidden()
+            || self.document.is_loading()
+            || self.document.pending_loads() > 0
+            || self.document.is_fullscreen()
+            || self.document.media_blocks_freeze()
+            || self.runtime.has_background_freeze_blockers()
+            || self.pending_events.iter().any(|event| {
+                matches!(
+                    event,
+                    TabEvent::NavigateRequest { .. } | TabEvent::ReloadRequest { .. }
+                )
+            })
+    }
+
+    fn resume_frozen(&mut self) {
+        if !self.lifecycle.frozen {
+            return;
+        }
+        self.lifecycle.frozen = false;
+        self.document
+            .dispatch_freeze_event(&mut self.runtime, false);
+        self.pending_events.push(TabEvent::FreezeChanged {
+            epoch: self.lifecycle.visibility_epoch,
+            frozen: false,
+        });
+        if let Some(scale) = self.lifecycle.deferred_scale.take() {
+            self.images.set_scale(scale);
+        }
+        self.flush_viewport();
+        if let Some(dark) = self.lifecycle.deferred_color_scheme.take() {
+            self.document.set_color_scheme(&mut self.runtime, dark);
+        }
+        for input in std::mem::take(&mut self.lifecycle.deferred_inputs) {
+            self.apply_input(input);
+        }
+        self.publish.needs_publish = true;
+        self.note_activity();
+    }
+
+    fn try_freeze(&mut self) -> bool {
+        if self.lifecycle.frozen {
+            return true;
+        }
+        self.collect_requests();
+        if self.freeze_blocked() {
+            return false;
+        }
+        self.document.dispatch_freeze_event(&mut self.runtime, true);
+        self.collect_load_events();
+        self.collect_requests();
+        if self.freeze_blocked() {
+            self.document
+                .dispatch_freeze_event(&mut self.runtime, false);
+            return false;
+        }
+        self.trim_background_caches();
+        self.collect_load_events();
+        self.collect_requests();
+        if self.freeze_blocked() {
+            self.document
+                .dispatch_freeze_event(&mut self.runtime, false);
+            return false;
+        }
+        self.lifecycle.frozen = true;
+        self.lifecycle.freeze_due = None;
+        self.publish.pending_pointer_move = None;
+        self.pending_events.push(TabEvent::FreezeChanged {
+            epoch: self.lifecycle.visibility_epoch,
+            frozen: true,
+        });
+        self.maybe_dump_memory(true);
+        true
+    }
+
+    fn defer_freeze(&mut self) {
+        let retry = Instant::now() + FREEZE_RETRY_DELAY;
+        self.lifecycle.freeze_retry_after = Some(retry);
+        self.lifecycle.freeze_due = Some(
+            self.lifecycle
+                .freeze_due
+                .map_or(retry, |due| due.max(retry)),
+        );
+    }
+
+    fn process_freeze_request(&mut self) {
+        if let Some((frozen, epoch)) = self.lifecycle.manual_freeze.take() {
+            let accepted = if frozen {
+                self.try_freeze()
+            } else if self.document.is_hidden() {
+                self.resume_frozen();
+                self.lifecycle.automatic_freeze_disabled = true;
+                self.lifecycle.freeze_due = None;
+                true
+            } else {
+                false
+            };
+            self.pending_events
+                .push(TabEvent::ManualFreezeResult { epoch, accepted });
+            if frozen
+                && !accepted
+                && self.document.is_hidden()
+                && !self.lifecycle.automatic_freeze_disabled
+            {
+                self.defer_freeze();
+            }
+            return;
+        }
+        if self
+            .lifecycle
+            .freeze_due
+            .is_some_and(|due| Instant::now() >= due)
+            && !self.lifecycle.automatic_freeze_disabled
+            && !self.try_freeze()
+        {
+            self.defer_freeze();
+        }
+    }
+
     pub(super) fn maybe_dump_memory(&mut self, force: bool) {
         if !mem_dump_enabled() {
             return;
@@ -102,8 +280,9 @@ impl WebPageGuest {
         #[cfg(not(feature = "jit"))]
         let jit_str = String::new();
         eprintln!(
-            "[mem] url={} gc_live={:.1}MB gc_old={:.1}MB immix_blk={}({:.1}MB) ext={:.1}MB cb={}/{}:{:.1}MB style={:.1}MB box={:.1}MB items={} shaped={:.1}MB img_src={:.1}MB img_dec={:.1}MB cc_pend={:.1}MB{} top=[{}]",
+            "[mem] url={} frozen={} gc_live={:.1}MB gc_old={:.1}MB immix_blk={}({:.1}MB) ext={:.1}MB cb={}/{}:{:.1}MB style={:.1}MB box={:.1}MB items={} shaped={:.1}MB img_src={:.1}MB img_dec={:.1}MB canvas_font_cache_bytes={} cc_pend={:.1}MB{} top=[{}]",
             self.url,
+            self.lifecycle.frozen,
             mb(get("gc_bytes")),
             mb(get("gc_old_bytes")),
             get("gc_immix_blocks"),
@@ -118,6 +297,7 @@ impl WebPageGuest {
             mb(get("shaped_run_bytes")),
             mb(get("image_source_bytes")),
             mb(get("img_decoded_bytes")),
+            get("canvas_font_cache_bytes"),
             mb(get("cc_pending_bytes")),
             jit_str,
             top_cells.join(", "),
@@ -196,20 +376,30 @@ impl WebPageGuest {
         Some(active_due)
     }
 
+    fn trim_background_caches(&mut self) {
+        self.layout.hibernate(&self.document);
+        self.images.purge_hidden();
+        self.publish.synced_images_gen = u64::MAX;
+        self.runtime.flush_code_cache();
+        self.document.release_transient_caches(&mut self.runtime);
+        verve_page::allocator::purge();
+        self.lifecycle.hibernated = true;
+        self.lifecycle.last_sweep = Instant::now();
+        self.lifecycle.last_webgl_check = self.lifecycle.last_sweep;
+    }
+
     fn maybe_idle_sweep(&mut self) {
         if !self.document.is_loading() && self.lifecycle.load_finished_at.is_none() {
             self.lifecycle.load_finished_at = Some(Instant::now());
         }
         if self.hibernate_due().is_some_and(|due| due.is_zero()) {
-            self.layout.hibernate(&self.document);
-            if !self.lifecycle.hibernated {
-                self.images.purge_hidden();
-                self.publish.synced_images_gen = u64::MAX;
-                self.document.release_transient_caches(&mut self.runtime);
-                self.lifecycle.hibernated = true;
+            if self.lifecycle.hibernated {
+                self.layout.hibernate(&self.document);
+                verve_page::allocator::purge();
+                self.lifecycle.last_sweep = Instant::now();
+            } else {
+                self.trim_background_caches();
             }
-            verve_page::allocator::purge();
-            self.lifecycle.last_sweep = Instant::now();
             self.lifecycle.idle_swept = true;
             return;
         }
@@ -220,14 +410,7 @@ impl WebPageGuest {
             // Background timers or delayed subresource callbacks may re-allocate JIT code,
             // decoded bytecode, or source buffers after the initial hibernation pass; re-compact
             // periodically so hidden tabs never bloat back up.
-            self.layout.hibernate(&self.document);
-            self.images.purge_hidden();
-            self.publish.synced_images_gen = u64::MAX;
-            self.runtime.flush_code_cache();
-            self.document.release_transient_caches(&mut self.runtime);
-            verve_page::allocator::purge();
-            self.lifecycle.last_sweep = Instant::now();
-            self.lifecycle.last_webgl_check = self.lifecycle.last_sweep;
+            self.trim_background_caches();
             return;
         }
         if self.can_idle_sweep() {
@@ -354,9 +537,15 @@ impl Guest for WebPageGuest {
     type Event = TabEvent;
 
     fn tick(&mut self) {
+        if self.lifecycle.frozen {
+            self.process_freeze_request();
+            return;
+        }
         self.flush_viewport();
         self.flush_pointer_move();
-        {
+        let resume_first_frame =
+            std::mem::take(&mut self.lifecycle.resume_first_frame) && !self.document.is_hidden();
+        if !resume_first_frame {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsTimer);
             if self.document.is_hidden() && self.lifecycle.timers_ran.elapsed() < HIDDEN_BEAT {
                 self.runtime.run_due_free();
@@ -384,6 +573,10 @@ impl Guest for WebPageGuest {
             self.document.deliver_layout(&mut self.runtime);
         }
         self.note_layout_use();
+        self.process_freeze_request();
+        if self.lifecycle.frozen || resume_first_frame {
+            return;
+        }
         {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserSweep);
             self.maybe_idle_sweep();
@@ -392,6 +585,12 @@ impl Guest for WebPageGuest {
     }
 
     fn next_due(&self) -> Option<Duration> {
+        if self.lifecycle.manual_freeze.is_some() {
+            return Some(Duration::ZERO);
+        }
+        if self.lifecycle.frozen {
+            return None;
+        }
         let held = self
             .document
             .is_hidden()
@@ -435,18 +634,29 @@ impl Guest for WebPageGuest {
             .chain(hibernate)
             .chain(blocking_release)
             .chain(arriving_release)
+            .chain(
+                self.lifecycle
+                    .freeze_due
+                    .map(|due| due.saturating_duration_since(Instant::now())),
+            )
             .min()
     }
 
     fn drain(&mut self, out: &mut Outbox<TabEvent>) {
-        self.collect_load_events();
-        self.collect_requests();
+        if !self.lifecycle.frozen {
+            self.collect_load_events();
+            self.collect_requests();
+        }
         for event in self.pending_events.drain(..) {
             out.push(event);
         }
     }
 
     fn publish(&mut self, applied: u64, _ran: bool) -> Option<PageView> {
+        if self.lifecycle.frozen {
+            return None;
+        }
+        self.lifecycle.resume_first_frame = false;
         self.flush_viewport();
         self.flush_pointer_move();
         if self.document.is_hidden() {
@@ -531,6 +741,10 @@ impl Guest for WebPageGuest {
 
     fn interrupt_handle(&mut self) -> Option<InterruptHandle> {
         Some(self.runtime.interrupt_handle())
+    }
+
+    fn needs_idle_poll(&self) -> bool {
+        !self.lifecycle.frozen
     }
 
     fn shutdown(&mut self) {

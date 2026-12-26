@@ -136,6 +136,9 @@ impl BrowserWindow {
                     title: session.title().to_owned(),
                     loading: session.is_loading(),
                     active: index == self.active,
+                    frozen: session.is_frozen(),
+                    discarded: session.is_discarded(),
+                    can_toggle_freeze: session.can_toggle_background_freeze(),
                 }
             })
             .collect();
@@ -153,6 +156,13 @@ impl BrowserWindow {
                     }),
                     on_close: Box::new(|this: &mut Self, index, window, cx| {
                         this.close_tab(index, window, cx);
+                    }),
+                    on_toggle_freeze: Box::new(|this: &mut Self, index, _, cx| {
+                        if let Some(tab) = this.tabs.get(index)
+                            && tab.session.borrow_mut().toggle_background_freeze()
+                        {
+                            cx.notify();
+                        }
                     }),
                     on_new_tab: Box::new(|this: &mut Self, window, cx| {
                         this.open_tab(START_URL.to_owned(), true, window, cx);

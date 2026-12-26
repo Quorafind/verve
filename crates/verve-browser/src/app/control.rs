@@ -71,6 +71,8 @@ impl BrowserWindow {
                 (format!("OK forward active={}", self.active), true)
             }
             ControlCommand::Discard(target) => self.exec_discard_command(target, window, cx),
+            ControlCommand::Freeze(idx) => self.exec_freeze_command(idx, true),
+            ControlCommand::Resume(idx) => self.exec_freeze_command(idx, false),
             ControlCommand::Eval(script) => self.exec_eval_command(script),
             ControlCommand::Mem => (self.format_mem_report(cx), false),
             ControlCommand::DevTools(target) => {
@@ -83,6 +85,36 @@ impl BrowserWindow {
                 ("OK quitting".into(), true)
             }
         }
+    }
+
+    fn exec_freeze_command(&mut self, idx: usize, frozen: bool) -> (String, bool) {
+        if idx >= self.tabs.len() {
+            return (
+                format!("ERR tab index {idx} out of range (0..{})", self.tabs.len()),
+                false,
+            );
+        }
+        if idx == self.active {
+            return (
+                "ERR cannot change freeze state of the active foreground tab".into(),
+                false,
+            );
+        }
+        let action = if frozen { "freeze" } else { "resume" };
+        let mut session = self.tabs[idx].session.borrow_mut();
+        if session.is_discarded() {
+            return (format!("ERR cannot {action} a discarded tab"), false);
+        }
+        if !session.request_manual_background_freeze(frozen) {
+            return (
+                format!("ERR cannot {action} tab[{idx}]: not eligible or request pending"),
+                false,
+            );
+        }
+        (
+            format!("OK {action} tab[{idx}] queued; use tabs for actual state"),
+            true,
+        )
     }
 
     fn exec_select_command(
@@ -204,6 +236,8 @@ impl BrowserWindow {
             let marker = if i == self.active { "*" } else { " " };
             let state = if s.is_discarded() {
                 "discarded"
+            } else if s.is_frozen() {
+                "frozen"
             } else if s.is_keep_alive() {
                 "audible"
             } else if s.is_loading() {

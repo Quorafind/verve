@@ -54,6 +54,28 @@ fn a_host_that_holds_script_timers_still_runs_the_others() {
 }
 
 #[test]
+fn only_cross_thread_messaging_prevents_freezing_a_runtime() {
+    let (_, mut runtime) = fake_clock();
+    runtime
+        .eval(
+            "globalThis.local = new MessageChannel();
+             local.port1.onmessage = () => {};
+             local.port2.postMessage('hold until resumed');",
+        )
+        .expect("local channel");
+    assert!(!runtime.has_background_freeze_blockers());
+
+    runtime
+        .eval("globalThis.broadcast = new BroadcastChannel('freeze-test');")
+        .expect("open broadcast channel");
+    assert!(runtime.has_background_freeze_blockers());
+    runtime
+        .eval("broadcast.close();")
+        .expect("close broadcast channel");
+    assert!(!runtime.has_background_freeze_blockers());
+}
+
+#[test]
 fn timers_fire_on_the_hosts_clock_and_clear() {
     let (time, mut rt) = fake_clock();
     rt.eval(

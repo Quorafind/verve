@@ -5,8 +5,8 @@
 //! 1. Live `[BROWSER]` vs `[PAGE]` call-stack attribution (watchdog stalls, memory spikes, page
 //!    console errors, uncaught JS stacks, and tab lifecycle reclamation);
 //! 2. Direct loopback CLI & interactive shell control (`tabs`, `open`, `open-bg`, `select`, `nav`,
-//!    `close`, `reload`, `back`, `forward`, `discard`, `eval`, `mem`, `quit`) without touching OS
-//!    foreground focus, mouse cursor, or synthetic keyboard events.
+//!    `close`, `reload`, `back`, `forward`, `discard`, `freeze`, `resume`, `eval`, `mem`, `quit`)
+//!    without touching OS foreground focus, mouse cursor, or synthetic keyboard events.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -39,6 +39,9 @@ CLI CONTROL COMMANDS:
   close [idx]                Close tab at index (or active tab)
   reload | back | forward    Navigation controls for active tab
   discard [idx]              Discard background tab (or run sweep)
+  freeze <idx>               Queue freezing tab at 0-based index
+  resume <idx>               Queue resuming tab at 0-based index
+                             Success means queued; use tabs for actual state
   eval <js>                  Evaluate JavaScript in active tab
   mem                        Show live memory breakdown across tabs
   devtools [on|off|toggle]   Toggle the embedded Ctrl+Shift+I console panel

@@ -493,6 +493,18 @@ impl Runtime {
         network::diagnostics(&self.context)
     }
 
+    /// Whether sources that can make progress outside this realm still need it to run.
+    /// Local tasks and timers alone can be held without growing a cross-thread queue.
+    pub fn has_background_freeze_blockers(&self) -> bool {
+        let context = &self.context;
+        network::active(context)
+            || worker::alive(context)
+            || worker_threads::alive(context)
+            || worker_threads::has_pending(context)
+            || messaging::has_external_channels(context)
+            || addon::has_active(context)
+    }
+
     /// Deliver already queued I/O, without waiting for the reactor or resolver pool.
     pub fn run_network_until(&mut self, deadline: Option<web_time::Instant>) -> usize {
         network::poll(&mut self.context, deadline)

@@ -73,6 +73,118 @@ fn webgl_context_creation_constants_and_mode_locking() {
 }
 
 #[test]
+fn idle_release_preserves_live_webgl_pixels_and_exports() {
+    on_page(|| {
+        let mut fixture = page(
+            "<!doctype html><body><canvas id='attached' width='4' height='4'></canvas></body>",
+        );
+        let available = fixture.eval(
+            "globalThis.canvases = [
+               document.getElementById('attached'),
+               document.createElement('canvas'),
+               new OffscreenCanvas(4, 4),
+               new OffscreenCanvas(4, 4)
+             ];
+             canvases[1].width = 4; canvases[1].height = 4;
+             globalThis.contexts = canvases.map(canvas => canvas.getContext('webgl', {preserveDrawingBuffer: true}));
+             if (contexts.some(gl => !gl)) { 'unavailable' } else {
+               contexts.forEach(gl => { gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); });
+               contexts.some(gl => gl.isContextLost()) ? 'unavailable' : 'available'
+             }",
+        );
+        if available == "unavailable" {
+            eprintln!(
+                "SKIP idle_release_preserves_live_webgl_pixels_and_exports: GPU backend unavailable"
+            );
+            return;
+        }
+        assert_eq!(available, "available");
+        assert_eq!(
+            fixture.eval(
+                "globalThis.pixel = gl => { const rgba = new Uint8Array(4);
+                   gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+                   return Array.from(rgba).join(','); };
+                 globalThis.exportPixel = canvas => { const dst = document.createElement('canvas');
+                   dst.width = 4; dst.height = 4; const drawing = dst.getContext('2d');
+                   drawing.drawImage(canvas, 0, 0);
+                   return Array.from(drawing.getImageData(0, 0, 1, 1).data).join(','); };
+                 pixel(contexts[1]) + '|' + exportPixel(canvases[2]);"
+            ),
+            "255,0,0,255|255,0,0,255"
+        );
+        fixture
+            .document
+            .release_transient_caches(&mut fixture.runtime);
+        assert_eq!(
+            fixture.eval("contexts.map(pixel).join('|')"),
+            "255,0,0,255|255,0,0,255|255,0,0,255|255,0,0,255"
+        );
+        assert_eq!(
+            fixture.eval("canvases.map(exportPixel).join('|')"),
+            "255,0,0,255|255,0,0,255|255,0,0,255|255,0,0,255"
+        );
+    });
+}
+
+#[test]
+fn idle_release_preserves_live_webgl_depth_and_stencil() {
+    on_page(|| {
+        let mut fixture = page("<!doctype html><body></body>");
+        let available = fixture.eval(
+            "globalThis.depthCanvas = new OffscreenCanvas(4, 4);
+             globalThis.stencilCanvas = new OffscreenCanvas(4, 4);
+             globalThis.depthGl = depthCanvas.getContext('webgl', {depth: true, stencil: true});
+             globalThis.stencilGl = stencilCanvas.getContext('webgl', {depth: true, stencil: true});
+             if (!depthGl || !stencilGl) { 'unavailable' } else {
+               [depthGl, stencilGl].forEach(gl => {
+                 gl.clearColor(0, 0, 1, 1); gl.clearDepth(0); gl.clearStencil(1);
+                 gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+               });
+               depthGl.isContextLost() || stencilGl.isContextLost() ? 'unavailable' : 'available'
+             }",
+        );
+        if available == "unavailable" {
+            eprintln!(
+                "SKIP idle_release_preserves_live_webgl_depth_and_stencil: GPU backend unavailable"
+            );
+            return;
+        }
+        assert_eq!(available, "available");
+        fixture
+            .document
+            .release_idle_webgl(std::time::Duration::ZERO, std::time::Duration::ZERO);
+        assert_eq!(
+            fixture.eval(
+                "globalThis.drawRed = gl => {
+                   const shader = (kind, source) => {
+                     const stage = gl.createShader(kind); gl.shaderSource(stage, source);
+                     gl.compileShader(stage);
+                     if (!gl.getShaderParameter(stage, gl.COMPILE_STATUS)) throw Error('shader');
+                     return stage;
+                   };
+                   const program = gl.createProgram();
+                   gl.attachShader(program, shader(gl.VERTEX_SHADER,
+                     'attribute vec2 position; void main(){gl_Position=vec4(position,0.0,1.0);}'));
+                   gl.attachShader(program, shader(gl.FRAGMENT_SHADER,
+                     'precision mediump float; void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}'));
+                   gl.linkProgram(program); if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error('link');
+                   gl.useProgram(program); const buffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+                   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+                   const location = gl.getAttribLocation(program, 'position'); gl.enableVertexAttribArray(location);
+                   gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+                   const pixel = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+                   return Array.from(pixel).join(',');
+                 };
+                 depthGl.enable(depthGl.DEPTH_TEST); depthGl.depthFunc(depthGl.LESS);
+                 stencilGl.enable(stencilGl.STENCIL_TEST); stencilGl.stencilFunc(stencilGl.EQUAL, 1, 255);
+                 drawRed(depthGl) + '|' + drawRed(stencilGl);"
+            ),
+            "0,0,255,255|255,0,0,255"
+        );
+    });
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn webgl1_shader_triangle_uniforms_readpixels_and_export() {
     on_page(|| {
