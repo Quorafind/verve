@@ -139,6 +139,7 @@ pub(crate) enum Lookup {
 pub(crate) struct Cache {
     memory: Mutex<Memory>,
     disk: Option<Arc<Disk>>,
+    memory_only_vary: &'static [&'static str],
     limit: usize,
     purge: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -157,7 +158,11 @@ struct Kept {
 }
 
 impl Cache {
-    pub(crate) fn new(config: &CacheConfig, purge: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+    pub(crate) fn new(
+        config: &CacheConfig,
+        purge: Option<Arc<dyn Fn() + Send + Sync>>,
+        memory_only_vary: &'static [&'static str],
+    ) -> Self {
         Self {
             memory: Mutex::default(),
             disk: config
@@ -166,6 +171,7 @@ impl Cache {
                 .filter(|_| config.memory > 0)
                 .map(|folder| Arc::new(Disk::new(folder, config.disk, purge.clone()))),
             limit: config.memory,
+            memory_only_vary,
             purge,
         }
     }
@@ -298,6 +304,9 @@ impl Cache {
             None => {
                 let disk = self.disk.as_ref()?;
                 let entry = Arc::new(disk.read(key.clone()).await?);
+                if self.memory_only(&entry) {
+                    return None;
+                }
                 self.remember(key.clone(), Arc::clone(&entry));
                 entry
             }
@@ -307,9 +316,32 @@ impl Cache {
 
     /// Stores a response that came whole from the network.
     pub(crate) fn store(&self, key: Key, entry: Entry) {
-        let entry = Arc::new(entry);
+        self.keep(key, Arc::new(entry));
+    }
+
+    fn memory_only(&self, entry: &Entry) -> bool {
+        if self.memory_only_vary.is_empty() {
+            return false;
+        }
+        let sensitive = |name: &str| {
+            self.memory_only_vary
+                .iter()
+                .any(|field| field.eq_ignore_ascii_case(name))
+        };
+        // 304 可替换 Vary，匹配记录仍含旧请求值。因此同时判断原始键与最新响应头。
+        entry.vary.iter().any(|(name, _)| sensitive(name))
+            || rules::vary_names(&entry.headers)
+                .is_none_or(|names| names.iter().any(|name| sensitive(name)))
+    }
+
+    fn keep(&self, key: Key, entry: Arc<Entry>) {
         if let Some(disk) = &self.disk {
-            disk.write(key.clone(), Arc::clone(&entry));
+            if self.memory_only(&entry) {
+                // 内存条目淘汰后，不能再命中此前同一 URL 下保留的旧变体。
+                disk.remove(key.clone());
+            } else {
+                disk.write(key.clone(), Arc::clone(&entry));
+            }
         }
         self.remember(key, entry);
     }
@@ -332,10 +364,7 @@ impl Cache {
             times,
         };
         let entry = Arc::new(entry);
-        if let Some(disk) = &self.disk {
-            disk.write(key.clone(), Arc::clone(&entry));
-        }
-        self.remember(key, Arc::clone(&entry));
+        self.keep(key, Arc::clone(&entry));
         entry
     }
 
@@ -389,4 +418,28 @@ impl Cache {
 
 fn add(request: &mut Request, name: &str, value: &str) {
     request.headers.push((name.to_owned(), value.to_owned()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_vary_policy_covers_old_and_freshened_headers_only_when_enabled() {
+        let config = CacheConfig::default();
+        let normal = Cache::new(&config, None, &[]);
+        let browser = Cache::new(&config, None, &["cookie", "authorization"]);
+        let mut entry = Entry::unavailable();
+        entry.vary = vec![("accept".into(), Some("text/html".into()))];
+        assert!(!browser.memory_only(&entry));
+        entry.headers = vec![("Vary".into(), "Accept, CoOkIe".into())];
+        assert!(browser.memory_only(&entry));
+        assert!(!normal.memory_only(&entry));
+        entry.headers.clear();
+        entry
+            .vary
+            .push(("Authorization".into(), Some("test".into())));
+        assert!(browser.memory_only(&entry));
+        assert!(!normal.memory_only(&entry));
+    }
 }

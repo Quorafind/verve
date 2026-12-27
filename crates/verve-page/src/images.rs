@@ -17,8 +17,8 @@ use web_time::Instant;
 use verve_dom::canvas::{CanvasFrame, ImageBytes, decode_straight_rgba, is_svg};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, PaintItems, canvas_key,
-    key_for_url,
+    DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, PaintItems, VectorImage,
+    canvas_key, key_for_url,
 };
 
 use crate::MemoryFields;
@@ -164,7 +164,7 @@ pub struct PageImages {
     inflight: HashSet<ImageKey>,
     decoded: HashMap<ImageKey, Arc<ImageFrames>>,
     /// The SVG pictures the document holds, as text for the shell to draw at its own scale.
-    vectors: HashMap<ImageKey, Arc<[u8]>>,
+    vectors: HashMap<ImageKey, VectorImage>,
     /// The surfaces of the canvases the list names, at the generation it names.
     surfaces: HashMap<ImageKey, Arc<ImageFrames>>,
     /// When each animated picture the list names first appeared.
@@ -326,7 +326,8 @@ impl PageImages {
             let not_sent = self.sent.get(&key) != Some(&version);
             if self.named.contains(&key) && not_sent && is_svg(&image.bytes) {
                 // A drawing is rasterised by the shell, at the size it draws it.
-                self.vectors.insert(key, Arc::clone(&image.bytes));
+                self.vectors
+                    .insert(key, VectorImage::new(Arc::clone(&image.bytes)));
                 self.sent.insert(key, version);
                 self.changed = true;
             } else if self.named.contains(&key) && (not_sent || needs_upgrade) {
@@ -719,7 +720,10 @@ impl PageImages {
             ("img_vectors", self.vectors.len() as u64),
             (
                 "img_vector_bytes",
-                self.vectors.values().map(|text| text.len() as u64).sum(),
+                self.vectors
+                    .values()
+                    .map(|vector| vector.source().len() as u64)
+                    .sum(),
             ),
             ("img_surfaces", self.surfaces.len() as u64),
             ("img_surface_bytes", pixels(&self.surfaces)),

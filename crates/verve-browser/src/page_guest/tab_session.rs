@@ -1,5 +1,10 @@
 //! Per-tab navigation session (`TabSession`) and isolate lifecycle controller.
 
+#[path = "../boosts/guest.rs"]
+mod boost_guest;
+#[cfg(all(feature = "devtools", feature = "gpui"))]
+mod control_click;
+
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,10 +16,20 @@ use verve_page::{LiveVideoFrames, PageInput, PageView, VideoFrameTable};
 use super::{PageConfig, TabAction, TabEvent, WebPageGuest};
 use crate::cookies::BrowserCookies;
 use crate::history::{History, fallback_title};
-use crate::url_bar::{START_URL, is_allowed_navigation};
+use crate::timeline::VisitKind;
+use crate::url_bar::{InternalPage, START_URL, is_allowed_navigation};
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// 同一地址的默认端口、主机名大小写、空路径等规范化不代表发生了重定向。
+fn same_address(requested: &str, committed: &str) -> bool {
+    requested == committed
+        || matches!(
+            (url::Url::parse(requested), url::Url::parse(committed)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
 
 #[derive(Default)]
 struct BackgroundFreeze {
@@ -25,6 +40,21 @@ struct BackgroundFreeze {
 }
 
 impl BackgroundFreeze {
+    /// 切换可见性后可能收到旧请求的回执，只有当前待确认的冻结可以更新状态。
+    fn complete_manual(&mut self, epoch: u64, accepted: bool) -> bool {
+        if self.epoch != epoch {
+            return false;
+        }
+        let ManualFreeze::Pending { was_held } = self.manual else {
+            return false;
+        };
+        self.manual = if accepted || was_held {
+            ManualFreeze::Held
+        } else {
+            ManualFreeze::Automatic
+        };
+        true
+    }
     fn reset(&mut self) {
         *self = Self {
             epoch: self.epoch.wrapping_add(1),
@@ -43,14 +73,73 @@ enum ManualFreeze {
     Held,
 }
 
+type Viewport = (f32, f32, f32);
+
+/// 由宿主菜单触发的页面编辑操作，粘贴文本由宿主读取。
+pub enum MenuEdit {
+    Undo,
+    Redo,
+    Delete,
+    Copy,
+    Cut,
+    Paste(String),
+    SelectAll,
+}
+
+#[derive(Default)]
+struct ViewportTail {
+    job: u64,
+    slot: Arc<Mutex<Option<Viewport>>>,
+}
+
+impl ViewportTail {
+    fn enqueue(&mut self, isolate: &Isolate<WebPageGuest>, next: Viewport) {
+        // 只覆盖队尾。输入、求值和生命周期作业都必须看到其前面的尺寸。
+        let reuse = if let Ok(mut pending) = self.slot.try_lock() {
+            if pending.is_none() {
+                *pending = Some(next);
+                true
+            } else if self.job == isolate.last_sent() {
+                *pending = Some(next);
+                return;
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // 旧作业尚未取走尺寸或正在消费时，让它独占旧槽，发送线程不等锁。
+        if !reuse {
+            self.slot = Arc::new(Mutex::new(Some(next)));
+        }
+        let slot = Arc::clone(&self.slot);
+        self.job = isolate.send(move |guest, _| {
+            let next = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((width, height, scale)) = next {
+                guest.apply_input(PageInput::Viewport {
+                    width,
+                    height,
+                    scale,
+                });
+            }
+        });
+    }
+}
+
 /// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
 pub struct TabSession {
     id: u64,
+    #[cfg(feature = "devtools")]
+    console: std::sync::Weak<crate::diag::LocalConsole>,
     generation: u64,
     history: History,
+    pub(crate) committed: bool,
+    visit: VisitKind,
     loading: bool,
-    viewport: (f32, f32, f32),
+    viewport: Viewport,
+    viewport_tail: Option<ViewportTail>,
     dark: bool,
+    reduce_motion: bool,
     visible: bool,
     measurer: Arc<dyn TextMeasurer>,
     cookies: BrowserCookies,
@@ -68,6 +157,9 @@ pub struct TabSession {
     typed: Cell<bool>,
     /// The page says it has work a person would miss (media playing).
     keep_alive: bool,
+    pinned: bool,
+    pinned_links: bool,
+    shift_click: bool,
 }
 
 /// Initial parameters for creating a [`TabSession`].
@@ -84,6 +176,71 @@ pub struct TabInit {
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+impl TabInit {
+    /// 从工作区启动新标签或恢复休眠标签。会话首次加载前就应用偏好和链接策略。
+    pub fn open(
+        self,
+        workspace: &crate::workspace::Workspace,
+        tier: crate::workspace::Tier,
+        title: String,
+        lazy: bool,
+        user_activated: bool,
+    ) -> TabSession {
+        self.open_inner(
+            workspace,
+            tier,
+            title,
+            lazy,
+            user_activated,
+            #[cfg(feature = "devtools")]
+            None,
+        )
+    }
+
+    /// 首次脚本运行前就绑定宿主选定的面板，避免遗漏页面初始化时的日志。
+    #[cfg(feature = "devtools")]
+    pub fn open_with_console(
+        self,
+        workspace: &crate::workspace::Workspace,
+        tier: crate::workspace::Tier,
+        title: String,
+        lazy: bool,
+        user_activated: bool,
+        console: Option<&Arc<crate::diag::LocalConsole>>,
+    ) -> TabSession {
+        self.open_inner(workspace, tier, title, lazy, user_activated, console)
+    }
+
+    fn open_inner(
+        self,
+        workspace: &crate::workspace::Workspace,
+        tier: crate::workspace::Tier,
+        title: String,
+        lazy: bool,
+        user_activated: bool,
+        #[cfg(feature = "devtools")] console: Option<&Arc<crate::diag::LocalConsole>>,
+    ) -> TabSession {
+        let visible = self.visible;
+        let mut session = TabSession::new_discarded(self);
+        session.set_motion_on_next_load(workspace.reduce_motion);
+        #[cfg(feature = "devtools")]
+        if let Some(log) = console {
+            session.console = Arc::downgrade(log);
+        }
+        if !lazy {
+            session.visible = visible;
+            session.spawn_and_load(session.url().to_owned(), visible && user_activated);
+        }
+        if !title.is_empty() {
+            session.restored(title);
+        }
+        session.set_pinned(tier.fixed());
+        let previews = workspace.previews;
+        session.set_link_previews(previews.pinned_links, previews.shift_click);
+        session
+    }
+}
+
 impl TabSession {
     /// Creates a new tab session and immediately begins loading `init.url`.
     pub fn new(init: TabInit) -> Self {
@@ -93,47 +250,39 @@ impl TabSession {
     /// Creates a new tab session, optionally granting sticky media autoplay activation when
     /// opened directly by a user gesture (address bar, startup URL, or clicked link).
     pub fn new_with_activation(init: TabInit, user_activated: bool) -> Self {
-        let initial_url = init.url;
-        let mut session = Self {
-            id: init.id,
-            generation: 0,
-            history: History::new(initial_url.clone()),
-            loading: false,
-            viewport: init.viewport,
-            dark: init.dark,
-            visible: init.visible,
-            measurer: init.measurer,
-            cookies: init.cookies,
-            remote_fonts: init.remote_fonts,
-            wake: init.wake,
-            isolate: None,
-            live_videos: Arc::new(Mutex::new(None)),
-            last_live_video_rev: 0,
-            discarded: false,
-            freeze: BackgroundFreeze::default(),
-            typed: Cell::new(false),
-            keep_alive: false,
-        };
-        session.spawn_and_load(initial_url, user_activated);
+        Self::new_with_preferences(init, user_activated, false)
+    }
+
+    /// 在启动页面线程之前应用用户偏好，首段脚本和首份样式表能读到一致的值。
+    pub fn new_with_preferences(init: TabInit, user_activated: bool, reduce_motion: bool) -> Self {
+        let visible = init.visible;
+        let mut session = Self::new_discarded(init);
+        session.visible = visible;
+        session.set_motion_on_next_load(reduce_motion);
+        session.spawn_and_load(session.url().to_owned(), user_activated);
         session
     }
 
     /// Creates a lazy background tab session that stays discarded (zero isolate/JS memory) until
     /// first shown via [`Self::set_visible(true)`], preserving its URL and fallback title.
     pub fn new_discarded(init: TabInit) -> Self {
-        let initial_url = init.url;
-        let mut history = History::new(initial_url.clone());
-        history.update_title(fallback_title(&initial_url));
+        let history = History::new(InternalPage::canonical_url(init.url));
         Self {
             id: init.id,
+            #[cfg(feature = "devtools")]
+            console: std::sync::Weak::new(),
             generation: 0,
             history,
+            committed: false,
+            visit: VisitKind::Open,
             loading: false,
             viewport: init.viewport,
+            viewport_tail: None,
             dark: init.dark,
+            reduce_motion: false,
             visible: false,
             measurer: init.measurer,
-            cookies: init.cookies,
+            cookies: init.cookies.for_tab(),
             remote_fonts: init.remote_fonts,
             wake: init.wake,
             isolate: None,
@@ -143,11 +292,70 @@ impl TabSession {
             freeze: BackgroundFreeze::default(),
             typed: Cell::new(false),
             keep_alive: false,
+            pinned: false,
+            pinned_links: true,
+            shift_click: true,
         }
+    }
+
+    /// 只随下一份新文档生效，避免打断正在编辑的网页，也不唤醒已冻结的后台页。
+    pub fn set_motion_on_next_load(&mut self, reduced: bool) {
+        self.reduce_motion = reduced;
     }
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn has_edited_input(&self) -> bool {
+        self.typed.get()
+    }
+
+    /// 延迟恢复时保留原有标题，等页面实际显示后再记录访问。
+    pub(crate) fn restored(&mut self, title: String) {
+        if self.internal_page().is_none() {
+            self.history.update_title(title);
+        }
+        self.visit = VisitKind::Restore;
+    }
+
+    /// 尚未加载过的休眠占位页，在用户首次进入对应 Profile 时才关联站点状态。
+    /// 已经加载过文档的标签不能换绑，即使后来进入了休眠状态。
+    pub fn bind_unused_profile(&mut self, profile: &BrowserCookies) -> bool {
+        if self.generation != 0 || !self.discarded {
+            return false;
+        }
+        self.cookies = profile.clone().for_tab();
+        true
+    }
+
+    /// 固定标签的跨源链接以浮层预览，导航与休眠恢复后继续沿用该策略。
+    pub fn set_pinned(&mut self, pinned: bool) {
+        if self.pinned == pinned {
+            return;
+        }
+        self.pinned = pinned;
+        self.refresh_link_previews();
+    }
+
+    /// 预览偏好独立于标签层级。后台页无需唤醒，下一次创建文档时仍沿用。
+    pub fn set_link_previews(&mut self, pinned_links: bool, shift_click: bool) {
+        if (self.pinned_links, self.shift_click) == (pinned_links, shift_click) {
+            return;
+        }
+        self.pinned_links = pinned_links;
+        self.shift_click = shift_click;
+        self.refresh_link_previews();
+    }
+
+    fn refresh_link_previews(&self) {
+        if let Some(isolate) = &self.isolate {
+            let pinned_links = self.pinned && self.pinned_links;
+            let shift_click = self.shift_click;
+            let _ = isolate.send(move |guest, _| {
+                super::input::configure_link_previews(&guest.document, pinned_links, shift_click);
+            });
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -158,6 +366,11 @@ impl TabSession {
         self.history
             .current()
             .map_or(START_URL, |entry| entry.url.as_str())
+    }
+
+    /// 内部路由仅由宿主写入历史，网页上报的元数据在 apply_event 处过滤。
+    pub fn internal_page(&self) -> Option<InternalPage> {
+        InternalPage::parse(self.url())
     }
 
     pub fn title(&self) -> &str {
@@ -186,11 +399,13 @@ impl TabSession {
     /// Navigates to `url`, optionally inheriting sticky media autoplay activation for
     /// user-initiated navigations (address bar submission or clicked links).
     pub fn navigate_with_activation(&mut self, url: String, replace: bool, user_activated: bool) {
+        let url = InternalPage::canonical_url(url);
         if replace {
             self.history.replace(url.clone());
         } else {
             self.history.push(url.clone());
         }
+        self.visit = VisitKind::Navigate;
         self.spawn_and_load(url, user_activated);
     }
 
@@ -199,6 +414,7 @@ impl TabSession {
         let Some(url) = self.history.back() else {
             return false;
         };
+        self.visit = VisitKind::Back;
         self.spawn_and_load(url, true);
         true
     }
@@ -208,6 +424,7 @@ impl TabSession {
         let Some(url) = self.history.forward() else {
             return false;
         };
+        self.visit = VisitKind::Forward;
         self.spawn_and_load(url, true);
         true
     }
@@ -218,6 +435,7 @@ impl TabSession {
     }
 
     fn reload_with_activation(&mut self, user_activated: bool) {
+        self.visit = VisitKind::Reload;
         let url = self.url().to_owned();
         self.spawn_and_load(url, user_activated);
     }
@@ -247,6 +465,21 @@ impl TabSession {
         }
     }
 
+    #[cfg(feature = "devtools")]
+    pub fn attach_console(&mut self, console: &Arc<crate::diag::LocalConsole>) {
+        self.console = Arc::downgrade(console);
+        let target = self.console.clone();
+        let id = self.id;
+        if let Some(isolate) = &self.isolate {
+            let _ = isolate.send(move |guest, _| {
+                guest.attach_diag(id);
+                if let Some(watch) = &guest.diag {
+                    watch.route_to(target);
+                }
+            });
+        }
+    }
+
     /// Updates the viewport size and scale factor, forwarding to the live isolate if changed.
     pub fn set_viewport(&mut self, width: f32, height: f32, scale: f32) {
         let next = (width, height, scale);
@@ -254,11 +487,11 @@ impl TabSession {
             return;
         }
         self.viewport = next;
-        let _ = self.send_input(PageInput::Viewport {
-            width,
-            height,
-            scale,
-        });
+        if let Some(isolate) = &self.isolate {
+            self.viewport_tail
+                .get_or_insert_default()
+                .enqueue(isolate, next);
+        }
     }
 
     /// Shows or hides the tab. A frozen page is resumed in place; a discarded one loads again.
@@ -373,6 +606,9 @@ impl TabSession {
     }
 
     fn discard_unchecked(&mut self) -> bool {
+        self.viewport_tail = None;
+        self.visit = VisitKind::Restore;
+        self.committed = false;
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
@@ -386,6 +622,7 @@ impl TabSession {
 
     /// Closes the tab's page now: its isolate is retired, whoever still holds this session.
     pub fn close(&mut self) {
+        self.viewport_tail = None;
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
@@ -468,6 +705,71 @@ impl TabSession {
             self.typed.set(true);
         }
         isolate.send(move |guest, _| guest.apply_input(input))
+    }
+
+    /// 菜单打开期间脚本仍会运行。只允许原控件或原编辑区接收剪贴板内容。
+    pub fn edit_from_menu(&self, params: Box<verve_page::ContextMenuParams>, edit: MenuEdit) {
+        let (Some(isolate), Some(target)) = (&self.isolate, params.target) else {
+            return;
+        };
+        if !matches!(edit, MenuEdit::Copy | MenuEdit::SelectAll) {
+            self.typed.set(true);
+        }
+        isolate.send(move |guest, _| {
+            let doc = &guest.document;
+            if guest.lifecycle.frozen || doc.is_hidden() || !doc.dom().is_connected(target) {
+                return;
+            }
+            let focus = doc.focused();
+            if params.is_editable {
+                let host = doc.dom().editing_host(target);
+                if !(doc.is_text_field(target) && focus == Some(target)
+                    || host.is_some() && host == focus)
+                {
+                    return;
+                }
+            } else if !matches!(edit, MenuEdit::Copy | MenuEdit::SelectAll)
+                || focus.is_some_and(|id| doc.is_text_field(id) && id != target)
+            {
+                return;
+            }
+            if matches!(edit, MenuEdit::Copy | MenuEdit::Cut | MenuEdit::Delete)
+                && (params.selection_text.is_empty()
+                    || doc.context_selection(target) != params.selection_text)
+            {
+                return;
+            }
+            match edit {
+                MenuEdit::Undo => {
+                    doc.exec_command(&mut guest.runtime, "undo", "");
+                }
+                MenuEdit::Redo => {
+                    doc.exec_command(&mut guest.runtime, "redo", "");
+                }
+                MenuEdit::Delete => {
+                    doc.exec_command(&mut guest.runtime, "delete", "");
+                }
+                MenuEdit::Copy => {
+                    doc.copy(&mut guest.runtime);
+                }
+                MenuEdit::Cut => {
+                    doc.cut(&mut guest.runtime);
+                }
+                MenuEdit::Paste(text) => doc.paste(
+                    &mut guest.runtime,
+                    &verve_dom::ClipboardData {
+                        text: Some(text),
+                        ..Default::default()
+                    },
+                ),
+                MenuEdit::SelectAll => {
+                    doc.exec_command(&mut guest.runtime, "selectAll", "");
+                }
+            }
+            guest.publish.ack_pending = true;
+            guest.layout.follow_caret(&mut guest.runtime, doc);
+            guest.note_activity();
+        });
     }
 
     /// Exits DOM fullscreen mode in the active isolate if one is open (e.g. on `Escape`).
@@ -558,6 +860,48 @@ impl TabSession {
         (view, actions)
     }
 
+    fn commit_document(&mut self, url: String, actions: &mut Vec<TabAction>) {
+        self.committed = true;
+        let kind = if same_address(self.url(), &url) {
+            self.history.update_url(url.clone());
+            self.visit
+        } else {
+            self.history.replace(url.clone());
+            VisitKind::Redirect
+        };
+        actions.push(self.visit_action(kind, url));
+    }
+
+    fn update_in_page_url(&mut self, url: String, actions: &mut Vec<TabAction>) {
+        self.history.update_url(url.clone());
+        if self.committed {
+            actions.push(self.visit_action(VisitKind::SameDocument, url));
+        }
+    }
+
+    fn visit_action(&self, kind: VisitKind, url: String) -> TabAction {
+        TabAction::Visit {
+            kind,
+            url,
+            title: self.title().to_owned(),
+        }
+    }
+
+    fn update_visit_title(&mut self, title: String, actions: &mut [TabAction]) {
+        self.history.update_title(title);
+        // 剪贴板等动作可能插在提交与标题事件之间。只给本批最后一次访问回填，
+        // 即使 SPA 多次返回相同地址，也不改写先前步骤的标题。
+        if self.committed
+            && let Some(TabAction::Visit { url, title, .. }) = actions
+                .iter_mut()
+                .rev()
+                .find(|action| matches!(action, TabAction::Visit { .. }))
+            && url == self.url()
+        {
+            *title = self.title().to_owned();
+        }
+    }
+
     fn apply_event(
         &mut self,
         event: TabEvent,
@@ -566,27 +910,31 @@ impl TabSession {
         pending_reload: &mut Option<bool>,
     ) -> bool {
         match event {
-            TabEvent::LoadStarted => {
-                self.loading = true;
-                true
+            // 防止网页通过重定向、同文档变更或错误地址写入原生路由，
+            // 否则后退、刷新或恢复工作区时会把它当成宿主发起的导航。
+            TabEvent::Committed { ref url }
+            | TabEvent::InPageUrl { ref url }
+            | TabEvent::LoadFailed { ref url, .. }
+                if InternalPage::parse(url).is_some() =>
+            {
+                return false;
             }
-            TabEvent::Committed { url } | TabEvent::InPageUrl { url } => {
-                self.history.update_url(url);
-                true
+            TabEvent::ContextMenu(params) => {
+                if self.visible {
+                    actions.push(TabAction::ContextMenu(params));
+                }
+                return false;
             }
-            TabEvent::LoadFinished => {
-                self.loading = false;
-                true
-            }
+            TabEvent::LoadStarted => self.loading = true,
+            TabEvent::Committed { url } => self.commit_document(url, actions),
+            TabEvent::InPageUrl { url } => self.update_in_page_url(url, actions),
+            TabEvent::LoadFinished => self.loading = false,
             TabEvent::LoadFailed { url, .. } => {
+                self.committed = false;
                 self.history.update_url(url);
                 self.loading = false;
-                true
             }
-            TabEvent::TitleChanged(title) => {
-                self.history.update_title(title);
-                true
-            }
+            TabEvent::TitleChanged(title) => self.update_visit_title(title, actions),
             TabEvent::NavigateRequest {
                 url,
                 replace,
@@ -595,58 +943,57 @@ impl TabSession {
                 if is_allowed_navigation(&url) {
                     *pending_nav = Some((url, replace, user_activated));
                 }
-                false
+                return false;
             }
             TabEvent::ReloadRequest { user_activated } => {
                 *pending_reload = Some(user_activated);
-                false
+                return false;
             }
             TabEvent::OpenTab {
                 url,
                 user_activated,
             } => {
-                if is_allowed_navigation(&url) {
+                if self.url() == START_URL && url.trim_end_matches('/') == "verve://command" {
+                    actions.push(TabAction::CommandBar);
+                } else if is_allowed_navigation(&url) {
                     actions.push(TabAction::OpenTab {
                         url,
                         user_activated,
                     });
                 }
-                false
+                return false;
+            }
+            TabEvent::Peek { url } => {
+                if is_allowed_navigation(&url) {
+                    actions.push(TabAction::Peek { url });
+                }
+                return false;
             }
             TabEvent::WriteClipboard { text } => {
                 actions.push(TabAction::WriteClipboard(text));
-                false
+                return false;
             }
-            TabEvent::ZoomDelta { .. } => false,
-            TabEvent::KeepAlive(on) => std::mem::replace(&mut self.keep_alive, on) != on,
+            TabEvent::ZoomDelta { .. } => return false,
+            TabEvent::KeepAlive(on) => return std::mem::replace(&mut self.keep_alive, on) != on,
             TabEvent::FreezeChanged { epoch, frozen } => {
-                !self.visible
+                return !self.visible
                     && epoch == self.freeze.epoch
-                    && std::mem::replace(&mut self.freeze.frozen, frozen) != frozen
+                    && std::mem::replace(&mut self.freeze.frozen, frozen) != frozen;
             }
             TabEvent::ManualFreezeResult { epoch, accepted } => {
-                if self.visible || epoch != self.freeze.epoch {
-                    return false;
-                }
-                let ManualFreeze::Pending { was_held } = self.freeze.manual else {
-                    return false;
-                };
-                self.freeze.manual = if accepted || was_held {
-                    ManualFreeze::Held
-                } else {
-                    ManualFreeze::Automatic
-                };
-                true
+                return !self.visible && self.freeze.complete_manual(epoch, accepted);
             }
             TabEvent::FullscreenChanged(on) => {
                 actions.push(TabAction::FullscreenChanged(on));
-                false
+                return false;
             }
         }
+        true
     }
 
     fn spawn_and_load(&mut self, url: String, user_activated: bool) {
-        crate::net::preconnect_url(&url);
+        self.viewport_tail = None;
+        self.committed = false;
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
@@ -655,6 +1002,15 @@ impl TabSession {
         self.typed.set(false);
         self.keep_alive = false;
         self.generation += 1;
+        let live_videos = Arc::new(Mutex::new(None));
+        self.live_videos = Arc::clone(&live_videos);
+        self.last_live_video_rev = 0;
+        // 跨入原生页也必须废弃旧文档和视频帧，但不建立网络连接或页面线程。
+        if self.internal_page().is_some() {
+            self.loading = false;
+            return;
+        }
+        crate::net::preconnect_url(&url);
         let is_builtin =
             url.eq_ignore_ascii_case(START_URL) || url.eq_ignore_ascii_case("about:blank");
         self.loading = !is_builtin;
@@ -663,9 +1019,6 @@ impl TabSession {
         {
             self.history.update_title(fallback_title(&url));
         }
-        let live_videos = Arc::new(Mutex::new(None));
-        self.live_videos = Arc::clone(&live_videos);
-        self.last_live_video_rev = 0;
         let config = PageConfig {
             viewport: (self.viewport.0, self.viewport.1),
             scale: self.viewport.2,
@@ -685,13 +1038,32 @@ impl TabSession {
         };
         let grant_media = user_activated && !is_builtin;
         let tab_id = self.id;
+        let pinned_links = self.pinned && self.pinned_links;
+        let shift_click = self.shift_click;
+        let reduce_motion = self.reduce_motion;
         if let Ok(isolate) =
             Isolate::spawn(options, move || WebPageGuest::new(config), move || wake())
         {
             let poker = isolate.poker();
+            #[cfg(feature = "devtools")]
+            let console = self.console.clone();
             let _ = isolate.send(move |guest, _| {
                 guest.attach_waker(poker);
                 guest.attach_diag(tab_id);
+                #[cfg(feature = "devtools")]
+                if let Some(watch) = &guest.diag {
+                    watch.route_to(console);
+                }
+                if reduce_motion {
+                    guest.document.set_reduced_motion(&mut guest.runtime, true);
+                }
+                if pinned_links || !shift_click {
+                    super::input::configure_link_previews(
+                        &guest.document,
+                        pinned_links,
+                        shift_click,
+                    );
+                }
                 if grant_media {
                     guest.grant_media_activation();
                 }
@@ -707,5 +1079,100 @@ impl Drop for TabSession {
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests;
+
+#[cfg(test)]
+mod internal_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_preference_applies_to_first_document_and_after_reload_only() {
+        let init = TabInit {
+            id: 17,
+            url: "about:blank".into(),
+            viewport: (640., 480., 1.),
+            dark: false,
+            visible: true,
+            measurer: Arc::new(verve_layout::HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+            remote_fonts: false,
+            wake: Arc::new(|| {}),
+        };
+        let mut tab = TabSession::new_with_preferences(init, false, true);
+        let query = |tab: &TabSession| {
+            tab.eval_blocking(
+                "String(matchMedia('(prefers-reduced-motion: reduce)').matches)".into(),
+                Duration::from_secs(3),
+            )
+            .expect("motion preference")
+        };
+        assert_eq!(query(&tab), "true");
+        tab.set_motion_on_next_load(false);
+        assert_eq!(query(&tab), "true");
+        tab.reload();
+        assert_eq!(query(&tab), "false");
+        tab.close();
+    }
+
+    #[test]
+    fn normalized_commit_is_not_a_redirect_and_title_belongs_to_the_latest_step() {
+        assert!(!same_address("invalid", "also invalid"));
+        assert!(!same_address(
+            "https://site.test/a?q=1",
+            "https://site.test/a?q=2"
+        ));
+        assert!(!same_address(
+            "https://site.test/#a",
+            "https://site.test/#b"
+        ));
+        let mut session = TabSession::new_discarded(TabInit {
+            id: 1,
+            url: "HTTPS://Site.TEST:443".into(),
+            viewport: (640., 480., 1.),
+            dark: false,
+            visible: false,
+            measurer: Arc::new(verve_layout::HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+            remote_fonts: false,
+            wake: Arc::new(|| {}),
+        });
+        let mut actions = Vec::new();
+        let url = "https://site.test/";
+        for event in [
+            TabEvent::Committed { url: url.into() },
+            TabEvent::TitleChanged("Home".into()),
+            TabEvent::InPageUrl { url: url.into() },
+            TabEvent::WriteClipboard {
+                text: "test".into(),
+            },
+            TabEvent::TitleChanged("Chapter".into()),
+            TabEvent::Committed {
+                url: "https://another.test/".into(),
+            },
+        ] {
+            session.apply_event(event, &mut actions, &mut None, &mut None);
+        }
+        let visits = actions
+            .into_iter()
+            .filter_map(|action| match action {
+                TabAction::Visit { kind, title, .. } => Some((kind, title)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visits,
+            [
+                (VisitKind::Open, "Home".to_owned()),
+                (VisitKind::SameDocument, "Chapter".to_owned()),
+                (VisitKind::Redirect, "another.test".to_owned()),
+            ]
+        );
     }
 }

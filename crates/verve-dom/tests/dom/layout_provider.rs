@@ -25,6 +25,136 @@ fn count_children(page: &Page, asked: &Rc<Cell<u32>>) {
 }
 
 #[test]
+fn viewport_resize_measured_container_reaches_through_unchanged_children() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            "document.head.innerHTML = '<style>main {container-type:inline-size;width:50vw} .leaf {height:10px} @container (min-width:650px) { .leaf {height:20px} }</style>';
+             document.body.innerHTML = '<main><section><div><span class=leaf></span></div></section></main><aside>outside</aside>'",
+        );
+        let container = page.find("main");
+        page.document
+            .set_layout_provider(Some(Box::new(move |update| Layout {
+                container_sizes: vec![(container, [update.snapshot.viewport.0 - 100., 40.])],
+                ..Layout::default()
+            })));
+        for (width, expected) in [(800., "20px"), (700., "10px"), (820., "20px")] {
+            page.document.set_viewport(&mut page.runtime, width, 600.);
+            page.document.ensure_layout();
+            assert_eq!(
+                page.eval("getComputedStyle(document.querySelector('.leaf')).height"),
+                expected,
+                "width {width}"
+            );
+            assert!(page.document.restyle_disagreements().is_empty());
+        }
+    });
+}
+
+#[test]
+fn viewport_resize_measured_fractional_threshold_is_not_lost_in_a_batch() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            "document.head.innerHTML = '<style>main,aside {container-type:inline-size} .tile {width:10px} @container (min-width:400px) { .tile {width:42px} }</style>';
+             document.body.innerHTML = '<aside></aside><main><div><span class=tile></span></div></main>'",
+        );
+        let other = page.find("aside");
+        let container = page.find("main");
+        page.document
+            .set_layout_provider(Some(Box::new(move |update| {
+                let delta = update.snapshot.viewport.0 - 800.;
+                Layout {
+                    container_sizes: vec![
+                        (other, [200. + 2. * delta, 50.]),
+                        (container, [399.75 + 0.375 * delta, 40.]),
+                    ],
+                    ..Layout::default()
+                }
+            })));
+        for (width, expected) in [
+            (800., "10px"),
+            (801., "42px"),
+            (802., "42px"),
+            (800., "10px"),
+        ] {
+            page.document.set_viewport(&mut page.runtime, width, 600.);
+            page.document.ensure_layout();
+            assert_eq!(
+                page.eval("getComputedStyle(document.querySelector('.tile')).width"),
+                expected,
+                "width {width}"
+            );
+            assert!(page.document.restyle_disagreements().is_empty());
+        }
+    });
+}
+
+#[test]
+fn viewport_resize_measured_skips_unchanged_queries_and_keeps_first_geometry() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            "document.head.innerHTML = '<style>main {container-type:inline-size;width:600px} span {color:red} @container (min-width:650px) { span {color:blue} }</style>';
+             document.body.innerHTML = '<main><div><span>text</span></div></main>'",
+        );
+        let container = page.find("main");
+        let count = Rc::new(Cell::new(0));
+        let calls = Rc::clone(&count);
+        let previous = Cell::new(0.);
+        page.document
+            .set_layout_provider(Some(Box::new(move |update| {
+                calls.set(calls.get() + 1);
+                let width = update.snapshot.viewport.0 - 200.;
+                if previous.replace(width) == width {
+                    // 这次只有文字颜色变化，布局引擎仍沿用第一遍的几何。
+                    assert!(!update.changes.restyled.is_empty());
+                    return Layout {
+                        kept: true,
+                        ..Layout::default()
+                    };
+                }
+                Layout {
+                    rects: vec![(container, Rect::new(0., 0., width, 24.))],
+                    container_sizes: vec![(container, [width, 24.])],
+                    ..Layout::default()
+                }
+            })));
+        for (width, expected_calls, color) in [
+            (800., 1, "rgb(255, 0, 0)"),
+            (815., 2, "rgb(255, 0, 0)"),
+            (870., 4, "rgb(0, 0, 255)"),
+            (890., 5, "rgb(0, 0, 255)"),
+            (840., 7, "rgb(255, 0, 0)"),
+        ] {
+            page.document.set_viewport(&mut page.runtime, width, 600.);
+            page.document.ensure_layout();
+            assert_eq!(
+                page.eval("document.querySelector('main').getBoundingClientRect().width"),
+                (width - 200.).to_string()
+            );
+            assert_eq!(
+                page.eval("getComputedStyle(document.querySelector('span')).color"),
+                color
+            );
+            assert_eq!(count.get(), expected_calls);
+            let update = page.document.update();
+            assert_eq!(update.snapshot.viewport, (width, 600.));
+            assert!(page.document.restyle_disagreements().is_empty());
+        }
+    });
+}
+
+#[test]
 fn a_read_after_a_change_is_laid_out_once() {
     on_page(|| {
         let mut page = Page::new(Options::default());

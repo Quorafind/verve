@@ -1655,15 +1655,22 @@ impl Heap {
             self.mark_cell(root, work);
         }
         let mut handle_roots = Vec::new();
-        let mut collect_slot = |slot: &Cell<RawValue>| {
+        let mut collect_slot = |slot: &Cell<RawValue>, immobile: bool| {
             if let Some(ptr) = CellPtr::from_gc_raw_value(slot.get()) {
-                handle_roots.push(ptr);
+                handle_roots.push((ptr, immobile));
             }
         };
-        self.scope_arena.0.visit_active_slots(&mut collect_slot);
-        self.global_table.visit_live_slots(&mut collect_slot);
-        self.global_slab.visit_live_slots(&mut collect_slot);
-        for root in handle_roots {
+        self.scope_arena
+            .0
+            .visit_active_slots(&mut |slot: &Cell<RawValue>| collect_slot(slot, false));
+        self.global_table
+            .visit_live_slots(&mut |slot: &Cell<RawValue>| collect_slot(slot, false));
+        self.global_slab
+            .visit_live_slots_with_flags(&mut collect_slot);
+        for (root, immobile) in handle_roots {
+            if immobile {
+                work.unmovable.insert(root);
+            }
             self.mark_cell(root, work);
         }
     }

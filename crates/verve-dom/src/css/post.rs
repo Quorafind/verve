@@ -9,6 +9,7 @@ use super::calc::{
 use super::color::{color_text_with_current, color_text_with_scheme};
 use super::font_units::{FontTable, SharedFontTable, has_font_unit};
 use super::media::Environment;
+use super::reach::Axes;
 use super::scrollbar::{Gutter, classic_thickness};
 use super::style::{CustomsPool, Style};
 use super::styler::Styler;
@@ -24,9 +25,19 @@ const MAX_MEMO_MATH: usize = 4096;
 type MathKey = [u32; 11];
 type MathMemo = FxHashMap<(MathKey, bool), FxHashMap<String, Option<String>>>;
 
+/// 只保存一份根变量基表，和当前文档的其他级联备忘一起释放。
+pub(super) struct RootTheme {
+    pub(super) seed: Style,
+    pub(super) resolved: Style,
+    pub(super) raw: FxHashMap<String, String>,
+    pub(super) readers: FxHashMap<String, Vec<String>>,
+}
+
 /// The computed text of colors and math functions already worked out, reused across refreshes.
 #[derive(Default)]
 pub(super) struct Memo {
+    pub(super) inputs: super::cascade::Inputs,
+    pub(super) root_theme: Option<Box<RootTheme>>,
     pub(super) colors_light: FxHashMap<String, Option<String>>,
     pub(super) colors_dark: FxHashMap<String, Option<String>>,
     /// By `(font_size, root_font_size, line_height, root_line_height)` bits -> `(value -> computed)`.
@@ -43,6 +54,21 @@ pub(super) struct Memo {
 }
 
 impl Memo {
+    /// 与上次实际级联的尺寸比较。快照没有临时缓存时保留所有依赖。
+    pub(super) fn resize_axes(&self, next: &Environment) -> Axes {
+        let Some((w, h, dpr)) = self.math_env else {
+            return Axes::BOTH;
+        };
+        if dpr != next.device_pixel_ratio.to_bits() {
+            return Axes::BOTH;
+        }
+        match (w != next.width.to_bits(), h != next.height.to_bits()) {
+            (true, false) => Axes::WIDTH,
+            (false, true) => Axes::HEIGHT,
+            _ => Axes::BOTH,
+        }
+    }
+
     /// Whether `property` takes `value`, judged as a declaration written with it is.
     pub(super) fn takes(&mut self, property: &str, value: &str) -> bool {
         if let Some(taken) = self
@@ -217,7 +243,7 @@ impl Surroundings {
         let folder = Folder {
             metrics: setting.measured_for(text, metrics, style),
             env: &self.env,
-            used_viewport: &mut false,
+            used_viewport: &mut Axes::default(),
         };
         folder.with_pixels(text)
     }
@@ -658,6 +684,29 @@ fn resolve_plain_currentcolor(
     }
 }
 
+/// 同时覆盖 dvw、svh 等前缀及表达式内的多个单位。实际容器尺寸变化
+/// 由布局反馈单独触发，缺少容器时 cqw/cqh 分别回退到视口宽高。
+fn unit_axes(text: &str) -> Axes {
+    let mut axes = Axes::default();
+    let bytes = text.as_bytes();
+    for (at, pair) in bytes.windows(2).enumerate() {
+        let container = match pair[0].to_ascii_lowercase() {
+            b'v' => false,
+            b'q' if at > 0 && bytes[at - 1].eq_ignore_ascii_case(&b'c') => true,
+            _ => continue,
+        };
+        match pair[1].to_ascii_lowercase() {
+            b'w' if container => axes |= Axes::CQ_WIDTH,
+            b'h' if container => axes |= Axes::CQ_HEIGHT,
+            b'w' => axes |= Axes::WIDTH,
+            b'h' => axes |= Axes::HEIGHT,
+            b'i' | b'b' | b'm' => return Axes::BOTH,
+            _ => {}
+        }
+    }
+    axes
+}
+
 /// Whether `text` mentions a viewport-relative length unit (`vw`, `vh`, `vi`, `vb`, `vmin`, `vmax`).
 pub(super) fn has_viewport_unit(text: &str) -> bool {
     let bytes = text.as_bytes();
@@ -724,7 +773,7 @@ fn computed_font_size(
     value: &str,
     metrics: Metrics,
     env: &Environment,
-    used_viewport: &mut bool,
+    used_viewport: &mut Axes,
 ) -> Option<f32> {
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
@@ -735,9 +784,7 @@ fn computed_font_size(
         || has_foldable_unit_suffix(&lower)
         || has_font_unit(value)
     {
-        if has_viewport_unit(value) || has_container_unit(value) {
-            *used_viewport = true;
-        }
+        *used_viewport |= unit_axes(value);
         let amount = length_calc_with_metrics(value, metrics, env)?;
         return Some((amount.px + amount.percent / 100. * metrics.font_size).max(0.));
     }
@@ -750,7 +797,7 @@ pub(super) fn compute_font_size(
     style: &mut Style,
     inherited: &Style,
     setting: &Setting<'_>,
-    used_viewport: &mut bool,
+    used_viewport: &mut Axes,
 ) -> f32 {
     let parent_size = inherited
         .get("font-size")
@@ -855,7 +902,7 @@ pub(super) fn compute_line_height(
     inherited: &Style,
     font_size: f32,
     setting: &Setting<'_>,
-    used_viewport: &mut bool,
+    used_viewport: &mut Axes,
 ) -> f32 {
     if style.shares_inherited_with(inherited) {
         return resolved_line_height(inherited, font_size);
@@ -878,9 +925,7 @@ pub(super) fn compute_line_height(
     {
         return pct / 100. * font_size;
     }
-    if has_viewport_unit(trimmed) || has_container_unit(trimmed) {
-        *used_viewport = true;
-    }
+    *used_viewport |= unit_axes(trimmed);
     let parent_font = inherited
         .get("font-size")
         .and_then(|v| length(v, ROOT_FONT_SIZE))
@@ -956,6 +1001,15 @@ fn has_foldable_bare_unit(text: &str) -> bool {
     false
 }
 
+/// 模板记录变量替换和颜色处理后的普通属性。函数都保留，裸单位沿用
+/// Folder::fold 的判断（mentions_cascade_unit 也覆盖测量字体的第二轮）。
+pub(super) fn needs_own_math(style: &Style) -> bool {
+    style
+        .own()
+        .values()
+        .any(|value| value.contains('(') || mentions_cascade_unit(value))
+}
+
 /// A value that is a mathematical function is computed: what is all absolute folds into
 /// pixels, what has a percentage in it keeps a `calc()` for the drawer to resolve against its
 /// basis. Bare `lh` / `rlh`, container-query (`cq*`) and viewport lengths, and those in a unit of
@@ -963,11 +1017,16 @@ fn has_foldable_bare_unit(text: &str) -> bool {
 pub(super) fn compute_math(
     style: &mut Style,
     inherited: &Style,
+    scan_own: bool,
     metrics: Metrics,
     setting: &Setting<'_>,
     memo: &mut Memo,
-    used_viewport: &mut bool,
+    used_viewport: &mut Axes,
 ) {
+    let own_inherited = !style.shares_inherited_with(inherited) && style.has_inherited();
+    if !scan_own && !own_inherited {
+        return;
+    }
     let env = setting.env;
     let key = [
         metrics.font_size.to_bits(),
@@ -982,26 +1041,28 @@ pub(super) fn compute_math(
         metrics.viewport_gutter[1].to_bits(),
         u32::from(metrics.root_vertical),
     ];
-    let own_inherited = !style.shares_inherited_with(inherited) && style.has_inherited();
     let mut font_units = false;
     let mut folder = Folder {
         metrics,
         env,
         used_viewport,
     };
-    let mut fold = |property: &String, value: &mut String| {
+    let mut fold = |property: &str, value: &str| {
         if has_font_unit(value) {
             font_units = true;
+            None
         } else {
-            folder.fold(property, value, Some((memo, key)));
+            folder.fold(property, value, Some((memo, key)))
         }
     };
-    for (property, value) in style.own_iter_mut() {
-        fold(property, value);
+    if scan_own {
+        style.update_own_values(&mut fold);
     }
     if own_inherited {
         for (property, value) in style.inherited_iter_mut() {
-            fold(property, value);
+            if let Some(text) = fold(property, value) {
+                *value = text;
+            }
         }
     }
     if !font_units {
@@ -1009,26 +1070,24 @@ pub(super) fn compute_math(
     }
     // Few values are written in the font's units, and only they need it measured.
     folder.metrics = setting.measured(metrics, style);
-    for (property, value) in style.own_iter_mut() {
-        if !has_font_unit(value) {
-            continue;
-        }
-        match folder
-            .of_font_size(value)
-            .filter(|_| !property.starts_with("--"))
-        {
-            Some(text) => *value = text,
-            None => folder.fold(property, value, None),
-        }
+    if scan_own {
+        style.update_own_values(|property, value| {
+            if !has_font_unit(value) {
+                return None;
+            }
+            folder
+                .of_font_size(value)
+                .filter(|_| !property.starts_with("--"))
+                .or_else(|| folder.fold(property, value, None))
+        });
     }
-    let mut fold = |property: &String, value: &mut String| {
-        if has_font_unit(value) {
-            folder.fold(property, value, None);
-        }
-    };
     if own_inherited {
         for (property, value) in style.inherited_iter_mut() {
-            fold(property, value);
+            if has_font_unit(value)
+                && let Some(text) = folder.fold(property, value, None)
+            {
+                *value = text;
+            }
         }
     }
 }
@@ -1037,48 +1096,48 @@ pub(super) fn compute_math(
 struct Folder<'a> {
     metrics: Metrics,
     env: &'a Environment,
-    used_viewport: &'a mut bool,
+    used_viewport: &'a mut Axes,
 }
 
 impl Folder<'_> {
     /// Folds what is math in `value`, remembering in the memo, if there is one for it, what its
     /// text comes to with the metrics that are the key.
-    fn fold(&mut self, property: &str, value: &mut String, memo: Option<(&mut Memo, MathKey)>) {
+    fn fold(
+        &mut self,
+        property: &str,
+        value: &str,
+        memo: Option<(&mut Memo, MathKey)>,
+    ) -> Option<String> {
         if value.contains('(') {
             self.note_viewport(value);
             // 相同的 calc 在尺寸和外边距中可得到不同结果，缓存必须区分取值范围。
             let non_negative =
                 !property.starts_with("--") && super::grammar::is_non_negative(property);
             let Some((memo, key)) = memo.filter(|_| !has_sibling_fn(value)) else {
-                if let Some(text) = self.folded(property, value, non_negative) {
-                    *value = text;
-                }
-                return;
+                return self.folded(property, value, non_negative);
             };
             let by_metrics = memo.math.entry((key, non_negative)).or_default();
-            if let Some(cached) = by_metrics.get(value.as_str()) {
-                if let Some(text) = cached {
-                    value.clone_from(text);
-                }
-                return;
+            if let Some(cached) = by_metrics.get(value) {
+                return cached
+                    .as_ref()
+                    .filter(|text| text.as_str() != value)
+                    .cloned();
             }
             let computed = self.folded(property, value, non_negative);
             if memo.math_entries < MAX_MEMO_MATH {
-                by_metrics.insert(value.clone(), computed.clone());
+                by_metrics.insert(value.to_owned(), computed.clone());
                 memo.math_entries += 1;
             }
-            if let Some(text) = computed {
-                *value = text;
-            }
+            computed
         } else if !property.starts_with("--")
             && mentions_cascade_unit(value)
             // What is in a string is not a length.
             && !value.contains(['"', '\''])
         {
             self.note_viewport(value);
-            if let Some(text) = self.folded_words(value) {
-                *value = text;
-            }
+            self.folded_words(value)
+        } else {
+            None
         }
     }
 
@@ -1098,9 +1157,7 @@ impl Folder<'_> {
     }
 
     fn note_viewport(&mut self, value: &str) {
-        if has_viewport_unit(value) || has_container_unit(value) {
-            *self.used_viewport = true;
-        }
+        *self.used_viewport |= unit_axes(value);
     }
 
     /// The text of a `value` with a function in it, if there is math in it to fold.
@@ -1326,6 +1383,64 @@ fn fold_embedded_math(
 mod tests {
     use super::*;
     use crate::css::sheet::takes;
+
+    #[test]
+    fn math_detaches_shared_properties_only_for_changed_values() {
+        let setting = Setting {
+            env: &Environment {
+                width: 800.,
+                ..Environment::default()
+            },
+            fonts: &SharedFontTable::default(),
+            root: None,
+            root_sizes: (16., 20.),
+            container: (None, None),
+            root_vertical: false,
+            viewport_gutter: [0.; 2],
+            sibling_pos: (1, 1),
+        };
+        let mut memo = Memo::default();
+        let mut resolve = |style: &mut Style| {
+            let mut axes = Axes::default();
+            compute_math(
+                style,
+                &Style::new(),
+                true,
+                setting.metrics(16., 20.),
+                &setting,
+                &mut memo,
+                &mut axes,
+            );
+            axes
+        };
+        let mut base = Style::new();
+        base.insert("display".into(), "block".into());
+        base.insert("left".into(), "8px".into());
+        base.share_own();
+        let mut unchanged = base.clone();
+        resolve(&mut unchanged);
+        assert!(std::ptr::eq(base.own(), unchanged.own()));
+
+        base.insert("top".into(), "2ch".into());
+        base.share_own();
+        let mut font_only = base.clone();
+        resolve(&mut font_only);
+        assert!(font_only.own()["top"].ends_with("em"));
+        assert_eq!(base.own()["top"], "2ch");
+
+        base.insert("left".into(), "calc(10vw + 1px)".into());
+        base.share_own();
+        let before = base.content_hash();
+        for _ in 0..2 {
+            let mut changed = base.clone();
+            assert_eq!(resolve(&mut changed), Axes::WIDTH);
+            assert_eq!(changed.own()["left"], "81px");
+            assert!(changed.own()["top"].ends_with("em"));
+            assert_ne!(changed.content_hash(), before);
+            assert_eq!(base.own()["left"], "calc(10vw + 1px)");
+            assert_eq!(base.own()["top"], "2ch");
+        }
+    }
 
     #[test]
     fn scrollbar_color_grammar_accepts_auto_and_pair() {

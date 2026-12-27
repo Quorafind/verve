@@ -6,7 +6,7 @@ use verve_dom::Rect;
 use super::{Laid, counted_boxes, extent_of, read_into};
 use crate::measure::TextMeasurer;
 use crate::props::{ClassicScrollbar, Clip, Gutter, Position};
-use crate::tree::BoxTree;
+use crate::tree::{BoxTree, TreeFeatures};
 
 pub(super) fn settle_scrollbars(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid: &mut Laid) {
     let mut candidates: Vec<_> = tree
@@ -311,23 +311,46 @@ pub(crate) fn scrolls_back(tree: &BoxTree, index: usize) -> [bool; 2] {
     }
 }
 
+/// 将最后一轮暂存在 extent 的内容尺寸原位转换为滚动范围，再合并后代的裁剪溢出。
+pub(super) fn finish_extents(tree: &BoxTree, laid: &mut Laid) {
+    let _span = crate::trace::span("layout", "scroll_extents");
+    debug_assert!(!tree.features.has(TreeFeatures::CLASSIC_SCROLLBAR));
+    for (index, held) in laid.extent.iter_mut().enumerate() {
+        *held = scroll_extent(
+            tree,
+            index,
+            laid.size[index],
+            laid.border[index],
+            laid.padding[index],
+            *held,
+            [0.; 2],
+        );
+    }
+    if tree.features.has(TreeFeatures::OVERFLOW_CLIP_EDGE) {
+        count_clip_overflow(tree, laid);
+    }
+}
+
 /// How far a box's content goes from the edges it scrolls away from, in its padding box. Taffy
 /// says it of what is in the boxes below; the lines of an inline formatting context are the
 /// box's own, and in a scroll container the end padding comes after them (CSS Overflow 3 §2.2).
-pub(super) fn scroll_extent(tree: &BoxTree, index: usize, layout: &taffy::Layout) -> [f32; 2] {
+pub(super) fn scroll_extent(
+    tree: &BoxTree,
+    index: usize,
+    [width, height]: [f32; 2],
+    [bt, br, bb, bl]: [f32; 4],
+    [pt, pr, pb, pl]: [f32; 4],
+    held: [f32; 2],
+    bars: [f32; 2],
+) -> [f32; 2] {
     let node = &tree.boxes[index];
-    let (b, p) = (layout.border, layout.padding);
     let back = scrolls_back(tree, index);
     let ends =
         |axis: usize, [near, far]: [f32; 2]| if back[axis] { [far, near] } else { [near, far] };
-    let pads = [ends(0, [p.left, p.right]), ends(1, [p.top, p.bottom])];
-    let reach = [
-        layout.size.width - b.left - b.right - layout.scrollbar_size.width,
-        layout.size.height - b.top - b.bottom - layout.scrollbar_size.height,
-    ];
+    let pads = [ends(0, [pl, pr]), ends(1, [pt, pb])];
+    let reach = [width - bl - br - bars[0], height - bt - bb - bars[1]];
     // The one line of a field is scrolled by the field itself, which does not reveal its padding.
     let padded = node.props.is_scroll_container() && node.props.centre.is_none();
-    let held = [layout.content_size.width, layout.content_size.height];
     let lines = tree.inline[index].as_ref().map(|lines| {
         crate::inline::axes::along_and_across(node.props.writing_mode, [lines.width, lines.height])
     });

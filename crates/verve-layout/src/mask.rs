@@ -101,6 +101,12 @@ pub(crate) struct MaskStyle {
 }
 
 impl MaskStyle {
+    pub(crate) fn has_svg_mask(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|(source, _, _)| matches!(source, MaskSource::SvgMask { .. }))
+    }
+
     /// The mask of `style`, if its `mask-image` names a picture, gradient, or same-document SVG
     /// `<mask>` (`url(#id)`). A picture that has not arrived is a layer that shows nothing.
     pub(crate) fn read(

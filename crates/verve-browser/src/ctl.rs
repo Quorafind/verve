@@ -3,19 +3,21 @@
 //! Activated only when `--control` / `--control-file <path>` / `--console` or
 //! `VERVE_CONTROL_FILE=<path>` is specified. Binds strictly to `127.0.0.1:0` with a per-session
 //! random 128-bit hex token written to the control file, allowing `verve-console` (interactive
-//! shell or scripted CLI) to open, switch, navigate, close, discard, inspect memory, and evaluate
-//! JS in tabs without ever touching OS foreground focus, mouse cursor, or synthetic keystrokes.
+//! shell or scripted CLI) to control tabs, inspect rendered geometry and use page-local inputs
+//! without moving the OS mouse cursor or generating system keystrokes.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Parsed control command sent from `verve-console` to the live [`BrowserWindow`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ControlCommand {
-    /// List all tabs (index, id, active, state, title, url) and process memory.
+    /// List tabs in this space (index, id, active, state, title, url) and process memory.
     Tabs,
     /// Open a new tab (`activate = true` for foreground, `false` for background).
     Open { url: String, activate: bool },
@@ -39,6 +41,17 @@ pub enum ControlCommand {
     Resume(usize),
     /// Evaluate JavaScript in the active tab and return its stringified result.
     Eval(String),
+    /// Read the active document's painted elements as JSON.
+    Elements,
+    /// Press an element in a specific live document. Coordinates are window logical pixels.
+    Click {
+        tab_id: u64,
+        generation: u64,
+        node: verve_dom::NodeId,
+        window_point: Option<[f32; 2]>,
+    },
+    /// Save the visible page and its element geometry to local history.
+    Snapshot,
     /// Report process private memory and live tab memory breakdown.
     Mem,
     /// Toggle or explicitly open/close the embedded `Ctrl+Shift+I` DevTools console panel.
@@ -50,13 +63,30 @@ pub enum ControlCommand {
 /// One queued CLI request awaiting execution on the GPUI window thread.
 pub struct ControlRequest {
     pub command: ControlCommand,
+    pub(crate) deadline: Instant,
     reply: std::sync::mpsc::SyncSender<String>,
 }
 
 impl ControlRequest {
+    /// GUI 宿主在分发请求前检查截止时间，避免执行已经超时的操作。
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub(crate) fn new(command: ControlCommand) -> (Self, std::sync::mpsc::Receiver<String>) {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        (
+            Self {
+                command,
+                deadline: Instant::now() + REPLY_TIMEOUT,
+                reply,
+            },
+            rx,
+        )
+    }
+
     /// Sends the text response back to the waiting CLI client.
     pub fn respond(self, text: String) {
-        let _ = self.reply.send(text);
+        let _ = self.reply.try_send(text);
     }
 }
 
@@ -76,8 +106,31 @@ pub fn default_control_path() -> PathBuf {
     std::env::temp_dir().join(format!("verve-ctl-{}-{ts}.txt", std::process::id()))
 }
 
+fn write_endpoint(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    if let Err(err) = file.write_all(content.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Starts the loopback CLI control server when `explicit_path` or `VERVE_CONTROL_FILE` is set.
-/// Returns the control endpoint file path written as `<ip:port> <token>`.
+/// Returns the newly created control file containing `<ip:port> <token>`.
+/// Existing paths are never overwritten or followed through a symbolic link.
 pub fn init(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(state) = SERVER.get() {
         return Some(state.file.clone());
@@ -89,13 +142,8 @@ pub fn init(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
     })?;
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let addr = listener.local_addr().ok()?;
-    let token = generate_token();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&path, format!("{addr} {token}\n")).ok()?;
+    let token = generate_token()?;
+    write_endpoint(&path, &format!("{addr} {token}\n")).ok()?;
 
     let (tx, rx) = async_channel::unbounded::<ControlRequest>();
     let state = ControlServerState {
@@ -108,9 +156,14 @@ pub fn init(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
         return SERVER.get().map(|s| s.file.clone());
     }
 
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("verve-ctl-server".into())
-        .spawn(move || serve_loop(listener, token, tx));
+        .spawn(move || serve_loop(listener, token, tx))
+        .is_err()
+    {
+        cleanup();
+        return None;
+    }
     Some(path)
 }
 
@@ -119,10 +172,15 @@ pub fn attach_window(
     wake_tx: async_channel::Sender<()>,
 ) -> Option<async_channel::Receiver<ControlRequest>> {
     let state = SERVER.get()?;
+    let rx = state.rx.lock().ok()?.take()?;
     if let Ok(mut w) = state.wake.lock() {
+        // 控制文件可能早于首个窗口就绪，唤醒已排队的首条请求。
+        if !rx.is_empty() {
+            let _ = wake_tx.try_send(());
+        }
         *w = Some(wake_tx);
     }
-    state.rx.lock().ok().and_then(|mut guard| guard.take())
+    Some(rx)
 }
 
 /// Removes the session's control file on browser exit so stale endpoints do not linger.
@@ -177,14 +235,8 @@ fn handle_client(
             return;
         }
     };
-    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<String>(1);
-    if tx
-        .send_blocking(ControlRequest {
-            command,
-            reply: reply_tx,
-        })
-        .is_err()
-    {
+    let (request, reply_rx) = ControlRequest::new(command);
+    if tx.send_blocking(request).is_err() {
         let _ = writeln!(stream, "ERR browser window closed");
         return;
     }
@@ -194,7 +246,7 @@ fn handle_client(
     {
         let _ = wake.try_send(());
     }
-    match reply_rx.recv_timeout(Duration::from_secs(10)) {
+    match reply_rx.recv_timeout(REPLY_TIMEOUT) {
         Ok(response) => {
             let _ = stream.write_all(response.as_bytes());
             if !response.ends_with('\n') {
@@ -202,7 +254,10 @@ fn handle_client(
             }
             let _ = stream.flush();
         }
-        Err(_) => {
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = writeln!(stream, "ERR page or browser window closed before reply");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let _ = writeln!(stream, "ERR timed out waiting for browser window");
         }
     }
@@ -222,6 +277,30 @@ fn require_arg<'a>(arg: &'a str, usage: &str) -> Result<&'a str, String> {
     } else {
         Ok(arg)
     }
+}
+
+// 绝对坐标也必须带上节点和文档身份，页面滚动或切换后不允许盲点。
+fn parse_click(args: &str, at_point: bool) -> Option<ControlCommand> {
+    let mut args = args.split_whitespace();
+    let tab_id = args.next()?.parse().ok()?;
+    let generation = args.next()?.parse().ok()?;
+    let node = args.next()?.parse().ok()?;
+    let window_point = if at_point {
+        let x = args.next()?.parse::<f32>().ok()?;
+        let y = args.next()?.parse::<f32>().ok()?;
+        if !x.is_finite() || !y.is_finite() || x < 0. || y < 0. {
+            return None;
+        }
+        Some([x, y])
+    } else {
+        None
+    };
+    args.next().is_none().then_some(ControlCommand::Click {
+        tab_id,
+        generation,
+        node,
+        window_point,
+    })
 }
 
 /// Parses one human-friendly CLI control command line (without the auth token).
@@ -278,6 +357,15 @@ pub fn parse_command(input: &str) -> Result<ControlCommand, String> {
         "eval" => Ok(ControlCommand::Eval(
             require_arg(arg, "usage: eval <javascript>")?.to_owned(),
         )),
+        "elements" if arg.is_empty() => Ok(ControlCommand::Elements),
+        "elements" => Err("usage: elements".into()),
+        "click" => parse_click(arg, false)
+            .ok_or_else(|| "usage: click <tab-id> <generation> <node>".into()),
+        "click-at" => parse_click(arg, true).ok_or_else(|| {
+            "usage: click-at <tab-id> <generation> <node> <window-x> <window-y>".into()
+        }),
+        "snapshot" if arg.is_empty() => Ok(ControlCommand::Snapshot),
+        "snapshot" => Err("usage: snapshot".into()),
         "mem" | "memory" => Ok(ControlCommand::Mem),
         "devtools" | "console" => match arg.to_ascii_lowercase().as_str() {
             "" | "toggle" => Ok(ControlCommand::DevTools(None)),
@@ -287,28 +375,15 @@ pub fn parse_command(input: &str) -> Result<ControlCommand, String> {
         },
         "quit" | "exit" => Ok(ControlCommand::Quit),
         other => Err(format!(
-            "unknown command `{other}` (try: tabs, open, open-bg, select, nav, close, reload, back, forward, discard, freeze, resume, eval, mem, quit)"
+            "unknown command `{other}` (try: tabs, open, open-bg, select, nav, close, reload, back, forward, discard, freeze, resume, eval, elements, click, click-at, snapshot, mem, devtools, quit)"
         )),
     }
 }
 
-fn generate_token() -> String {
-    let mut state = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0x9E37_79B9_7F4A_7C15u64, |d| d.as_nanos() as u64);
-    state ^= (std::process::id() as u64).rotate_left(17);
-    let stack_addr = (&state as *const u64) as usize as u64;
-    state ^= stack_addr.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let mut out = String::with_capacity(32);
-    for _ in 0..2 {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        out.push_str(&format!("{z:016x}"));
-    }
-    out
+fn generate_token() -> Option<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -325,6 +400,33 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_tokens_are_fixed_width_hex() {
+        let token = generate_token().expect("system randomness");
+        assert_eq!(token.len(), 32);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn endpoint_is_private_and_never_replaces_an_existing_file() {
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let path = temp.path().join("session").join("ctl");
+        write_endpoint(&path, "original").expect("new control file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = path.metadata().expect("control file").permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        assert_eq!(
+            write_endpoint(&path, "replacement")
+                .expect_err("already owned")
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(path).expect("original"), "original");
+    }
 
     #[test]
     fn parses_all_control_commands_cleanly() {
@@ -366,6 +468,41 @@ mod tests {
         assert_eq!(parse_command("quit"), Ok(ControlCommand::Quit));
         assert!(parse_command("select nope").is_err());
         assert!(parse_command("unknown").is_err());
+    }
+
+    #[test]
+    fn page_commands_require_the_document_identity_and_finite_coordinates() {
+        assert_eq!(parse_command("  ELEMENTS "), Ok(ControlCommand::Elements));
+        assert_eq!(parse_command("Snapshot"), Ok(ControlCommand::Snapshot));
+        let click = |window_point| ControlCommand::Click {
+            tab_id: 19,
+            generation: 4,
+            node: 128,
+            window_point,
+        };
+        assert_eq!(parse_command("click 19 4 128"), Ok(click(None)));
+        assert_eq!(
+            parse_command("click-at 19   4 128 303.125 81"),
+            Ok(click(Some([303.125, 81.])))
+        );
+        for cmd in [
+            "elements 1",
+            "snapshot /path",
+            "click",
+            "click 1 2",
+            "click -1 2 3",
+            "click 1 -2 3",
+            "click 1 2 4294967296",
+            "click 1 2 3 4 5",
+            "click-at 1 2 3 4",
+            "click-at 1 2 3 4 5 6",
+            "click-at 1 2 3 -1 5",
+            "click-at 1 2 3 4 NaN",
+            "click-at 1 2 3 inf 5",
+            "click-at 1 2 3 4 1e99",
+        ] {
+            assert!(parse_command(cmd).is_err(), "{cmd}");
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! names. A sheet the parser meets in `<head>` (and whose `media` is the screen's) holds back
 //! scripts and the first paint; one the page adds, or one in `<body>`, only holds back `load`.
 
+use std::sync::Arc;
+
 use boa_engine::Context;
 use url::Url;
 
@@ -101,7 +103,7 @@ fn select_sheet(state: &mut State, node: NodeId) {
     };
     if disabled || state.cssom.element_disabled(node) {
         let inline;
-        let text = if let Some(source) = state.link_sources.get(&node) {
+        let text: &str = if let Some(source) = state.link_sources.get(&node) {
             &source.text
         } else {
             inline = state.dom.child_text(node);
@@ -168,9 +170,21 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
         }
         let is_preconnect = tokens.iter().any(|t| t == "preconnect");
         let is_dns_prefetch = tokens.iter().any(|t| t == "dns-prefetch");
-        let preconnect = (is_preconnect || is_dns_prefetch)
-            .then(|| link_url(&state, node).map(|url| (url, is_preconnect)))
-            .flatten();
+        let preconnect = if is_preconnect || is_dns_prefetch {
+            link_url(&state, node).map(|url| {
+                let origin = (!state.universal_access)
+                    .then(|| state.document_origin(state.dom.node_document(node)));
+                let attr = state.dom.get_attr(node, "crossorigin");
+                super::preload::PreconnectHint::new(
+                    url,
+                    is_preconnect,
+                    attr.as_deref(),
+                    origin.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
         let wanted = match classify_link(&state, node) {
             LinkIntent::ModulePreload(url) => {
                 let key = format!("modulepreload:{url}");
@@ -211,8 +225,8 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
         };
         (wanted, preconnect)
     };
-    if let Some((url, with_tls)) = preconnect {
-        super::preload::hint_preconnect(context, &url, with_tls);
+    if let Some(hint) = preconnect {
+        super::preload::hint_preconnect(context, hint);
     }
     if let Some((url, blocking, blocks_load, key)) = wanted {
         let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
@@ -358,22 +372,41 @@ fn sync_link_sheet(state: &mut State, node: NodeId, blocking_imports: bool) {
         remove_link_sheets(state, node);
         return;
     }
-    let Some(LinkSource { text, url, .. }) = state.link_sources.get(&node).cloned() else {
-        return;
-    };
     let owner = SheetOwner::Link(node);
     if state.sheets.iter().any(|r| r.owner == owner) {
         return;
     }
+    let Some(LinkSource { text, url, .. }) = state.link_sources.get(&node).cloned() else {
+        return;
+    };
     let tree = state.dom.root_of(node);
     let effective = state.cssom.changed_text(node);
-    let sheet = Sheet::parse(effective.as_deref().unwrap_or(&text)).with_base(url.clone());
+    let original = effective.is_none();
+    let content = effective.map_or_else(|| Arc::clone(&text), Arc::from);
+    let sheet = parse_link_sheet(&state.sheets, &url, content);
+    // 重复外链只保留一份不可变文本。CSSOM 修改后的规则不能替换网络原文。
+    if original && let Some(source) = state.link_sources.get_mut(&node) {
+        source.text = sheet.shared_source();
+    }
     state.sheets.push(SheetRecord { owner, sheet, tree });
     // Where its element is in the page, not when it came.
     state.order_sheets();
     state.sheets_changed();
     let top = ImportScope::default();
     request_imports(state, (node, &[]), &text, &url, &top, blocking_imports);
+}
+
+// 仅复用已解析的外链规则。相对地址已按最终响应 URL 解析，@import 另有自己的作用域。
+// 每个节点仍独立持有 CSSOM、来源权限和级联位置，移除最后一份时自动释放。
+fn parse_link_sheet(sheets: &[SheetRecord], url: &Url, text: Arc<str>) -> Sheet {
+    if let Some(record) = sheets.iter().find(|record| {
+        matches!(record.owner, SheetOwner::Link(_))
+            && record.sheet.base() == Some(url)
+            && record.sheet.source() == text.as_ref()
+    }) {
+        return record.sheet.clone();
+    }
+    Sheet::from_link(text, url.clone())
 }
 
 /// A `<style>` joined the document, or its text changed: the sheets it `@import`s are asked
@@ -503,7 +536,7 @@ pub(super) fn fetched(
         state.link_sources.insert(
             node,
             LinkSource {
-                text,
+                text: text.into(),
                 url: result.url,
                 origin_clean,
             },
@@ -636,5 +669,112 @@ fn request_imports(
             .load
             .wanted
             .push((url, Wait::Import(node, source, blocking)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_reuse_requires_the_same_response_url_and_source() {
+        let url = Url::parse("https://example.org/css/main.css").expect("url");
+        let text = "body { background: url(tile.png) }";
+        let sheet = parse_link_sheet(&[], &url, text.into());
+        let id = sheet.id();
+        let mut records = [SheetRecord {
+            owner: SheetOwner::Link(1),
+            sheet,
+            tree: 0,
+        }];
+        let duplicate = parse_link_sheet(&records, &url, text.into());
+        assert_eq!(duplicate.id(), id);
+        assert!(Arc::ptr_eq(
+            &records[0].sheet.shared_source(),
+            &duplicate.shared_source()
+        ));
+        let redirected = url.join("/other/main.css").expect("redirect");
+        let other = parse_link_sheet(&records, &redirected, text.into());
+        assert_ne!(other.id(), id);
+        assert_eq!(other.base(), Some(&redirected));
+        assert_ne!(parse_link_sheet(&records, &url, "body{}".into()).id(), id);
+        records[0].owner = SheetOwner::Import(
+            1,
+            Box::new(ImportSource {
+                path: vec![1],
+                href: url.to_string(),
+                origin_clean: true,
+            }),
+        );
+        assert_ne!(parse_link_sheet(&records, &url, text.into()).id(), id);
+    }
+
+    #[test]
+    fn duplicate_links_keep_dom_order_media_and_independent_cssom() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut runtime = verve::Runtime::new();
+                let doc = crate::install(&mut runtime, crate::Options::default()).expect("dom");
+                runtime
+                    .eval(
+                        "for (const id of ['a', 'b', 'c']) {
+                        const link = document.createElement('link');
+                        link.id = id;
+                        link.setAttribute('rel', 'stylesheet');
+                        if (id === 'c') link.setAttribute('media', 'print');
+                        document.head.appendChild(link);
+                    }",
+                    )
+                    .expect("links");
+                let source = LinkSource {
+                    text: "body { color: red }".into(),
+                    url: Url::parse("https://example.org/main.css").expect("url"),
+                    origin_clean: true,
+                };
+                let mut state = doc.state.borrow_mut();
+                let [a, b, c] = ["a", "b", "c"].map(|id| {
+                    state
+                        .dom
+                        .element_by_id(state.dom.document, id)
+                        .expect("link")
+                });
+                for node in [c, b, a] {
+                    state.link_sources.insert(node, source.clone());
+                    sync_link_sheet(&mut state, node, false);
+                }
+                let links = |s: &State| {
+                    s.sheets
+                        .iter()
+                        .filter_map(|r| match r.owner {
+                            SheetOwner::Link(node) => Some((node, r.sheet.id())),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let before = links(&state);
+                assert!(Arc::ptr_eq(
+                    &state.link_sources[&a].text,
+                    &state.link_sources[&b].text
+                ));
+                let id = before[0].1;
+                assert_eq!(before, [(a, id), (b, id)]);
+                drop(state);
+                runtime
+                    .eval(
+                        "document.getElementById('a').sheet.deleteRule(0);
+                     if (document.getElementById('b').sheet.cssRules.length !== 1)
+                         throw Error('shared CSSOM');",
+                    )
+                    .expect("edit only the first link");
+                let mut state = doc.state.borrow_mut();
+                state.read_style_elements();
+                let after = links(&state);
+                assert_ne!(after[0].1, id);
+                assert_eq!(after[1], (b, id));
+            })
+            .expect("spawn")
+            .join()
+            .expect("link reuse");
     }
 }

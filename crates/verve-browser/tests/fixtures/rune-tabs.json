@@ -1,0 +1,20 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-title:Verve Garden", "wait_s": 5 },
+  { "t": 0.10, "type": "click", "key": "new-tab", "hold": 0.02 },
+  { "t": 0.14, "type": "move", "key": "command-palette", "wait_s": 5 },
+  { "t": 0.16, "type": "key", "name": "Enter" },
+  { "t": 0.20, "type": "move", "key": "page-title:New Tab", "wait_s": 5 },
+  { "t": 0.22, "type": "click", "key": "address", "hold": 0.04 },
+  { "t": 0.31, "type": "type", "text": "verve://settings", "every": 0.01 },
+  { "t": 0.50, "type": "key", "name": "Enter" },
+  { "t": 0.55, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
+  { "t": 0.60, "type": "click", "key": "back" },
+  { "t": 0.70, "type": "move", "key": "page-title:New Tab", "wait_s": 5 },
+  { "t": 0.75, "type": "click", "key": "forward" },
+  { "t": 0.85, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
+  { "t": 0.90, "type": "key", "name": "Tab", "cmd": true },
+  { "t": 1.00, "type": "move", "key": "page-title:Verve Garden", "wait_s": 5 },
+  { "t": 1.10, "type": "key", "name": "w", "cmd": true },
+  { "t": 1.20, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
+  { "t": 1.30, "type": "move", "key": "page-ready" }
+]

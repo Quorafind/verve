@@ -7,8 +7,13 @@
 
 mod input;
 mod lifecycle;
+mod protection;
 mod tab_session;
 
+#[cfg(test)]
+mod in_page_tests;
+#[cfg(test)]
+mod peek_tests;
 #[cfg(test)]
 mod tests;
 
@@ -30,11 +35,12 @@ use verve_page::{
 use self::lifecycle::AUTO_FREEZE_DELAY;
 #[cfg(test)]
 use self::lifecycle::HIBERNATE_DELAY;
+#[cfg(feature = "gpui")]
 pub(crate) use self::lifecycle::mem_dump_enabled;
 use crate::cookies::BrowserCookies;
 use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
 
-pub use self::tab_session::{TabInit, TabSession};
+pub use self::tab_session::{MenuEdit, TabInit, TabSession};
 
 /// Standard desktop browser User-Agent sent to web servers.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
@@ -83,6 +89,7 @@ pub struct PageConfig {
 /// Low-level events emitted by [`WebPageGuest`] to its owning [`TabSession`].
 #[derive(Clone, Debug)]
 pub enum TabEvent {
+    ContextMenu(Box<verve_page::ContextMenuParams>),
     LoadStarted,
     Committed {
         url: String,
@@ -109,6 +116,9 @@ pub enum TabEvent {
         url: String,
         user_activated: bool,
     },
+    Peek {
+        url: String,
+    },
     WriteClipboard {
         text: String,
     },
@@ -131,14 +141,30 @@ pub enum TabEvent {
 }
 
 /// High-level actions emitted by [`TabSession::poll`] for the browser UI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TabAction {
+    ContextMenu(Box<verve_page::ContextMenuParams>),
+    /// 用户点击内置起始页的搜索入口。
+    CommandBar,
+    /// 独立于后退栈的访问事件。多次同文档跳转不能合并成一次 MetaChanged。
+    Visit {
+        kind: crate::timeline::VisitKind,
+        url: String,
+        title: String,
+    },
     /// Tab title, URL, loading state, or history buttons changed.
     MetaChanged,
     /// Document switched to a new generation (dismiss open `<select>` popups / typing echo).
     DocumentChanged(u64),
     /// Page called `window.open(url)` — open a new tab (carrying user activation if triggered by input).
-    OpenTab { url: String, user_activated: bool },
+    OpenTab {
+        url: String,
+        user_activated: bool,
+    },
+    /// 用户激活了预览链接，原标签的历史和文档保持不变。
+    Peek {
+        url: String,
+    },
     /// Page wrote text to the clipboard.
     WriteClipboard(String),
     /// Active page entered (`true`) or exited (`false`) DOM fullscreen mode.
@@ -174,6 +200,7 @@ impl MediaState {
 struct LifecycleState {
     timers_ran: Instant,
     last_activity: Instant,
+    last_wheel: Option<Instant>,
     last_sweep: Instant,
     idle_swept: bool,
     hidden_since: Option<Instant>,
@@ -205,6 +232,7 @@ impl LifecycleState {
         Self {
             timers_ran: now,
             last_activity: now,
+            last_wheel: None,
             last_sweep: now,
             idle_swept: false,
             hidden_since: (!visible).then_some(now),
@@ -298,9 +326,11 @@ impl WebPageGuest {
     pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
         if verve::timing::enabled() {
             verve::timing::reset();
+            verve::timing::tick_at(Instant::now() + Duration::from_millis(500));
         }
-        let partition = crate::net::Partition::default();
+        let partition = config.cookies.partition();
         let mut runtime = build_sandbox_runtime(&partition);
+        protection::install(&mut runtime, config.cookies.protection().clone());
         // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
         // every page gets its own role so two pages of the process never share a file.
         if verve::js_profile::Settings::from_env().is_some() {
@@ -320,6 +350,7 @@ impl WebPageGuest {
                 dark: config.dark,
                 frames: FrameClock::Host,
                 loader: None,
+                storage: Some(config.cookies.document_storage()),
                 cookies: Some(Box::new(config.cookies)),
                 permissions: None,
                 workers_node: false,
@@ -329,6 +360,8 @@ impl WebPageGuest {
             },
         )
         .expect("web document installs");
+        input::configure_link_previews(&document, false, true);
+        document.track_in_page_urls();
         if !config.visible {
             document.set_visibility(&mut runtime, true);
             media.set_hidden(true);
@@ -382,6 +415,16 @@ impl WebPageGuest {
             self.runtime
                 .set_console_sink(Some(Box::new(move |level, message, pos| {
                     let url = watch_for_sink.url_snapshot_public();
+                    #[cfg(feature = "devtools")]
+                    crate::diag::emit_console_to(
+                        watch_for_sink.local().as_deref(),
+                        tab_id,
+                        &url,
+                        level,
+                        message,
+                        pos,
+                    );
+                    #[cfg(not(feature = "devtools"))]
                     crate::diag::emit_console(tab_id, &url, level, message, pos);
                 })));
             self.diag = Some(watch);
@@ -530,6 +573,8 @@ impl WebPageGuest {
             );
             eprintln!("[trace] accounts: {}", parts.join(" "));
             eprintln!("[trace] counters: {}", counts.join(" "));
+            print_style_passes("full", &acc.full_style);
+            print_style_passes("incremental", &acc.incremental_style);
             // The runtime has JIT statistics only when it is built with the JIT.
             #[cfg(feature = "jit")]
             {
@@ -567,6 +612,21 @@ impl WebPageGuest {
         let html = error_page_html(url, code, description);
         self.document.load_html(&mut self.runtime, url, &html);
         self.collect_load_events();
+    }
+}
+
+fn print_style_passes(kind: &str, samples: &verve::timing::StylePasses) {
+    if samples.passes > 0 {
+        eprintln!(
+            "[trace] style_{kind}: passes={} dirty={} visited={} changed={} refresh_ms={:.1} diff_ms={:.1} animation_ms={:.1}",
+            samples.passes,
+            samples.dirty,
+            samples.visited,
+            samples.changed,
+            samples.refresh_us as f64 / 1000.,
+            samples.diff_us as f64 / 1000.,
+            samples.animations_us as f64 / 1000.,
+        );
     }
 }
 
@@ -629,7 +689,7 @@ fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
 /// disables it; an absolute path overrides it; unit tests stay off disk unless overridden).
 fn browser_code_cache_dir() -> Option<PathBuf> {
     browser_code_cache_dir_from(
-        std::env::var_os("VERVE_CODE_CACHE").map(PathBuf::from),
+        crate::locations::cache_override("VERVE_CODE_CACHE", "browser-code-cache"),
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
         std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
         std::env::var_os("HOME").map(PathBuf::from),

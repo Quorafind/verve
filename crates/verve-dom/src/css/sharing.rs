@@ -33,6 +33,8 @@ pub(super) struct SharedSibling {
     pub(super) style: Arc<Style>,
     pub(super) pointer: bool,
     pub(super) parts: Vec<(PseudoElement, Arc<Style>)>,
+    /// 主体和匹配的伪元素的合并依赖，兄弟与跨父级复用都需要恢复。
+    pub(super) used_viewport: super::reach::Axes,
 }
 
 struct StoredSibling {

@@ -1,6 +1,19 @@
 use crate::dom::NodeId;
 use crate::{FileRequest, FontFaceId, ScrollRequest};
 
+pub(crate) type LinkPreviewFilter = Box<dyn Fn(&url::Url, &url::Url, crate::Modifiers) -> bool>;
+
+impl crate::Document {
+    /// 判定用户激活的链接是否交给宿主预览。参数依次为顶层页面、解析后的目标和修饰键。
+    /// 不安装策略时保留标准链接行为。过滤器在默认操作中调用，不能重入文档。
+    pub fn set_link_preview_filter(
+        &self,
+        filter: impl Fn(&url::Url, &url::Url, crate::Modifiers) -> bool + 'static,
+    ) {
+        self.state.borrow_mut().link_preview_filter = Some(Box::new(filter));
+    }
+}
+
 /// What a script asked of the window that only the embedder can do.
 ///
 /// 地址和剪贴板内容来自不可信脚本；即使地址限于 HTTP(S)，宿主仍须检查网络权限和用户授权。
@@ -12,6 +25,10 @@ pub enum Request {
     Navigate {
         url: String,
         replace: bool,
+    },
+    /// A trusted link accepted by [`crate::Document::set_link_preview_filter`].
+    Preview {
+        url: String,
     },
     /// `location.reload()`.
     Reload,

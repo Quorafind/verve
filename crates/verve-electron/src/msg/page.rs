@@ -3,6 +3,8 @@
 
 use std::sync::mpsc::{SyncSender, TrySendError};
 
+pub use verve_page::ContextMenuParams;
+
 use super::{
     Cloned, ContentsId, CookieChange, NetError, ProtoRequest, SessionId, WebRequestDetails,
     WebRequestReply, WebRequestStage,
@@ -160,25 +162,6 @@ pub enum EditCommand {
     ScrollToTop,
     ScrollToBottom,
     InsertText(String),
-}
-
-/// What a page knows of where a context menu was asked for, as `'context-menu'` reports it: the
-/// rest of its `params` the main process fills from the page's address.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ContextMenuParams {
-    pub x: f32,
-    pub y: f32,
-    /// The `href` of the link the pointer is over, resolved.
-    pub link_url: String,
-    pub link_text: String,
-    /// The `src` of an image or media element under the pointer, resolved.
-    pub src_url: String,
-    /// `none`, `image`, `audio`, `video` or `canvas`.
-    pub media_type: String,
-    pub is_editable: bool,
-    pub selection_text: String,
-    pub title_text: String,
-    pub alt_text: String,
 }
 
 /// The answer to a `sendSync`, sent once.

@@ -159,7 +159,7 @@ fn embedded_bounds_clip_toolbar_clicks_and_preserve_page_drag_release(cx: &mut T
             assert!(told.borrow().is_empty());
 
             // Release of that toolbar press is also ignored by the page.
-            crate::input::mouse_up(&state, &left_up(120., 30.), page_bounds.origin, cx);
+            crate::input::mouse_up(&state, &left_up(120., 30.), page_bounds, window, cx);
             assert!(told.borrow().is_empty());
 
             // Click inside the embedded webview focuses the page with local coordinates (100, 28).
@@ -167,7 +167,7 @@ fn embedded_bounds_clip_toolbar_clicks_and_preserve_page_drag_release(cx: &mut T
             assert!(page_focus.is_focused(window));
 
             // Releasing outside the bounds after a page-originated press still reaches the page.
-            crate::input::mouse_up(&state, &left_up(100., 20.), page_bounds.origin, cx);
+            crate::input::mouse_up(&state, &left_up(100., 20.), page_bounds, window, cx);
 
             // Moving out into the toolbar without a pressed button sends one Leave.
             let leave_move = MouseMoveEvent {

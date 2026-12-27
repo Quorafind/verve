@@ -255,24 +255,8 @@ fn apply_one(
     if matches!(keyword, Some(CssKeyword::Revert | CssKeyword::RevertLayer)) {
         let by_origin = keyword == Some(CssKeyword::Revert);
         for longhand in longhands(name) {
-            let prev = if by_origin {
-                history
-                    .revert_origin(&longhand, rank.precedence.origin())
-                    .map(str::to_owned)
-            } else {
-                history.revert(&longhand, rank.place()).map(str::to_owned)
-            };
-            match prev {
-                Some(before) => {
-                    style.insert(longhand, before);
-                }
-                None if longhand == name && expansion(name).is_some() => {
-                    style.remove(&longhand);
-                }
-                None => {
-                    set_declared(style, &longhand, "unset", inherited);
-                }
-            }
+            let saved = history.revert(&longhand, rank.place(), by_origin);
+            restore(style, longhand, saved, inherited, Some(name));
         }
         return;
     }
@@ -281,15 +265,46 @@ fn apply_one(
     record_diff(&before, style, history, rank.place());
 }
 
+fn restore(
+    style: &mut Style,
+    key: String,
+    (value, inherits): (Option<&str>, bool),
+    inherited: &Style,
+    shorthand: Option<&str>,
+) {
+    if inherits {
+        style.mark_explicit_inherit(&key);
+    } else {
+        style.clear_explicit_inherit(&key);
+    }
+    if let Some(value) = value {
+        style.insert(key, value.to_owned());
+    } else if inherits || (shorthand == Some(key.as_str()) && expansion(&key).is_some()) {
+        style.remove(&key);
+    } else {
+        set_declared(style, &key, "unset", inherited);
+    }
+}
+
 fn record_diff(before: &Style, after: &Style, history: &mut History, place: Place) {
     for (key, now) in after.iter() {
         if before.get(key) != Some(now) {
-            history.record(key, place, Some(now));
+            history.record(key, place, Some(now), after.is_explicit_inherit(key));
         }
     }
     for (key, _) in before.iter() {
         if !after.contains_key(key) {
-            history.record(key, place, None);
+            history.record(key, place, None, after.is_explicit_inherit(key));
+        }
+    }
+    // 同值覆盖也会改变依赖，父元素尚无该属性时两边甚至都没有值。
+    for key in before
+        .explicit_inherit_names()
+        .chain(after.explicit_inherit_names())
+    {
+        let inherits = after.is_explicit_inherit(key);
+        if before.is_explicit_inherit(key) != inherits && before.get(key) == after.get(key) {
+            history.record(key, place, after.get(key).map(String::as_str), inherits);
         }
     }
 }
@@ -341,7 +356,7 @@ fn apply_all(
                 .cloned()
                 .collect();
             for k in history.properties() {
-                if !keep(&k) && !k.starts_with('\u{0}') && !k.starts_with("--") {
+                if k != "*" && !keep(&k) && !k.starts_with('\u{0}') && !k.starts_with("--") {
                     keys.insert(k);
                 }
             }
@@ -355,20 +370,13 @@ fn apply_all(
                 .collect();
             keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let by_origin = keyword == CssKeyword::Revert;
+            style.clear_all_explicit_inherits();
+            if history.revert("*", rank.place(), by_origin).1 {
+                style.mark_explicit_inherit("*");
+            }
             for (_, key) in keys {
-                let prev = if by_origin {
-                    history
-                        .revert_origin(&key, rank.precedence.origin())
-                        .map(str::to_owned)
-                } else {
-                    history.revert(&key, rank.place()).map(str::to_owned)
-                };
-                match prev {
-                    Some(v) => {
-                        style.insert(key, v);
-                    }
-                    None => set_declared(style, &key, "unset", inherited),
-                }
+                let saved = history.revert(&key, rank.place(), by_origin);
+                restore(style, key, saved, inherited, None);
             }
             // The shorthand layout reads says what its longhands went back to.
             sync_white_space_shorthand(style);
@@ -383,17 +391,19 @@ fn apply_all(
 /// The custom properties of `style` with a `var()` in them, taken out of it: the ones the node
 /// declares, since what it inherits is resolved already.
 fn take_own_customs(style: &mut Style) -> HashMap<String, String> {
-    let mut names: Vec<String> = style.touched().to_vec();
-    names.sort_unstable();
-    names.dedup();
-    let varied: Vec<String> = names
-        .into_iter()
+    // 注册属性常有相同的字面初值。筛完再复制，保留原始 touched 供后续阶段读取。
+    let mut varied: Vec<String> = style
+        .touched()
+        .iter()
         .filter(|name| {
             style
                 .get(name)
                 .is_some_and(|value| value.contains("var(") || value.contains("if("))
         })
+        .cloned()
         .collect();
+    varied.sort_unstable();
+    varied.dedup();
     varied
         .into_iter()
         .filter_map(|name| style.remove(&name).map(|value| (name, value)))
@@ -461,7 +471,7 @@ pub(super) fn resolve_variables(
     }
     let mut keywords: Vec<(String, CssKeyword)> = own
         .keys()
-        .filter_map(|name| Some((name.clone(), css_keyword(style.get(name)?)?)))
+        .filter_map(|name| css_keyword(style.get(name)?).map(|keyword| (name.clone(), keyword)))
         .collect();
     // Only the node's own custom properties can be too long to be substituted: they are dropped,
     // as they are when resolved.

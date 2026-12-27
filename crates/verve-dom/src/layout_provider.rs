@@ -377,81 +377,88 @@ impl Document {
         self.state.borrow()
     }
 
+    fn has_unseen_layout(&self) -> bool {
+        let view = self.view.borrow();
+        !view.changed.is_empty() || !view.restyled.is_empty() || view.restyled_all
+    }
+
     fn lay_out(&self, provider: &mut dyn FnMut(&Update) -> Layout) {
         {
             let state = self.state.borrow();
-            let view = self.view.borrow();
-            let unseen = !view.changed.is_empty() || !view.restyled.is_empty() || view.restyled_all;
-            if !unseen && state.laid == Some(state.layout_key()) {
+            if !self.has_unseen_layout() && state.laid == Some(state.layout_key()) {
                 return;
             }
         }
-        for pass in 0..2 {
-            let update = self.take_update();
-            let key = (update.snapshot.revision, update.snapshot.viewport);
-            let timed = verve::timing::layout();
-            let layout = provider(&update);
-            drop(timed);
-            let container_changed = if pass == 0 && !layout.container_sizes.is_empty() {
-                let dirty = self
-                    .view
-                    .borrow_mut()
-                    .computed
-                    .update_measured_containers(&layout.container_sizes);
-                if !dirty.is_empty() {
-                    let mut state = self.state.borrow_mut();
-                    for cid in &dirty {
-                        let children = state.dom.flat_children(*cid);
-                        for child in children {
-                            state.dom.mark_style(child);
-                        }
-                    }
+        let mut measure = |update: &Update| {
+            let _timed = verve::timing::layout();
+            provider(update)
+        };
+        let mut update = self.take_update();
+        let mut layout = measure(&update);
+        let mut cacheable = true;
+        if !layout.container_sizes.is_empty()
+            && self
+                .view
+                .borrow_mut()
+                .computed
+                .update_measured_containers(&layout.container_sizes)
+        {
+            // 容器尺寸变化不一定改变查询结果。先刷新真正依赖它的样式，
+            // 只有结果变化时才向引擎提交第二遍，避免重复排版和回传几何。
+            self.absorb();
+            if self.has_unseen_layout() {
+                self.state.borrow_mut().touch();
+                let refined = self.take_update();
+                let next = measure(&refined);
+                if next.kept {
+                    // 第二遍只有重绘或局部补丁，保留本轮第一遍刚算出的几何。
+                    self.apply_geometry(layout);
                 }
-                !dirty.is_empty()
+                layout = next;
+                update.changes.merge(refined.changes);
+                update.snapshot = refined.snapshot;
             } else {
-                false
-            };
-            if container_changed {
-                let mut view = self.view.borrow_mut();
-                view.carried.merge(update.changes);
-                view.cached_snapshot = None;
-                continue;
+                // 第一遍的快照不含回传的测量值。需要导出快照时再取。
+                cacheable = false;
             }
-            let scroll_unchanged = {
-                let mut state = self.state.borrow_mut();
-                if layout.kept {
-                    for node in &layout.gone {
-                        state.rects.remove(node);
-                        state.scroll_extents.remove(node);
-                        state.fragments.remove(node);
-                    }
-                    state.rects.extend(layout.rects);
-                    state.scroll_extents.extend(layout.scroll_extents);
-                    state.fragments.extend(layout.fragments);
-                } else if layout.deferred_tables {
-                    state.rects.clear();
-                    state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
-                    state.scroll_extents.clear();
-                    state.fragments.clear();
-                    state.svg_boxes.clear();
-                    state.rects_stale = false;
-                } else {
-                    state.rects = layout.rects.into_iter().collect();
-                    state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
-                    state.scroll_extents = layout.scroll_extents.into_iter().collect();
-                    state.fragments = layout.fragments.into_iter().collect();
-                    state.svg_boxes = layout.svg_boxes.into_iter().collect();
-                    state.rects_stale = false;
-                }
-                state.laid = Some(key);
-                state.layout_key() == key && state.scroll_offsets == update.snapshot.scroll_offsets
-            };
-            // The drawer has yet to hear what changed; keep the freshly built snapshot so the
-            // immediately following `Document::update` can reuse it without deep-cloning again.
-            let mut view = self.view.borrow_mut();
-            view.carried.merge(update.changes);
-            view.cached_snapshot = scroll_unchanged.then_some((key, update.snapshot));
-            break;
+        }
+        self.apply_geometry(layout);
+        let key = (update.snapshot.revision, update.snapshot.viewport);
+        let mut state = self.state.borrow_mut();
+        state.laid = Some(key);
+        let mut view = self.view.borrow_mut();
+        view.carried.merge(update.changes);
+        view.cached_snapshot = (cacheable
+            && state.layout_key() == key
+            && state.scroll_offsets == update.snapshot.scroll_offsets)
+            .then_some((key, update.snapshot));
+    }
+
+    fn apply_geometry(&self, layout: Layout) {
+        let mut state = self.state.borrow_mut();
+        if layout.kept {
+            for node in &layout.gone {
+                state.rects.remove(node);
+                state.scroll_extents.remove(node);
+                state.fragments.remove(node);
+            }
+            state.rects.extend(layout.rects);
+            state.scroll_extents.extend(layout.scroll_extents);
+            state.fragments.extend(layout.fragments);
+        } else if layout.deferred_tables {
+            state.rects.clear();
+            state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
+            state.scroll_extents.clear();
+            state.fragments.clear();
+            state.svg_boxes.clear();
+            state.rects_stale = false;
+        } else {
+            state.rects = layout.rects.into_iter().collect();
+            state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
+            state.scroll_extents = layout.scroll_extents.into_iter().collect();
+            state.fragments = layout.fragments.into_iter().collect();
+            state.svg_boxes = layout.svg_boxes.into_iter().collect();
+            state.rects_stale = false;
         }
     }
 }

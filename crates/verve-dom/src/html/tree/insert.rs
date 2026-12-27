@@ -97,19 +97,18 @@ impl TreeBuilder {
 
     /// An element for `tag` with its attributes put in at once: an attribute set like one the
     /// parse made before shares its `ElementData`, and the names and classes are interned.
-    /// What setting each would do besides (the inline style's `inherit`, a slot's inputs, a
-    /// nonce, an event handler heard) is done here too.
+    /// This also records slot inputs, nonces and event handlers.
     fn create_parsed(&mut self, dom: &mut Dom, tag: &Tag, ns: Namespace) -> NodeId {
-        let (data, inline_inherit, slot_input, nonce) = if tag.attrs.is_empty() {
-            (None, false, false, None)
+        let (data, slot_input, nonce) = if tag.attrs.is_empty() {
+            (None, false, None)
         } else if ns == Namespace::Html
-            && let Some((cached, inherit, slot)) = self.interner.lookup_raw_html_attrs(&tag.attrs)
+            && let Some((cached, slot)) = self.interner.lookup_raw_html_attrs(&tag.attrs)
         {
-            (Some(cached), inherit, slot, None)
+            (Some(cached), slot, None)
         } else {
             let (mut attrs, mut classes, mut style, mut important) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            let (mut inline_inherit, mut slot_input) = (false, false);
+            let mut slot_input = false;
             let mut nonce = None;
             for (key, value) in &tag.attrs {
                 let key = attribute_name(key, ns);
@@ -135,9 +134,6 @@ impl TreeBuilder {
                     }
                     "style" => {
                         let (declared, marked) = parse_style(value);
-                        inline_inherit |= declared
-                            .iter()
-                            .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
                         style = declared
                             .into_iter()
                             .map(|(k, v)| (intern_attr(&k), v.into_boxed_str()))
@@ -162,16 +158,16 @@ impl TreeBuilder {
                 && let Some(ref arc) = data
             {
                 self.interner
-                    .insert_raw_html_attrs(&tag.attrs, arc, inline_inherit, slot_input);
+                    .insert_raw_html_attrs(&tag.attrs, arc, slot_input);
             }
-            (data, inline_inherit, slot_input, nonce)
+            (data, slot_input, nonce)
         };
         let name = match tag.name.bytes().any(|b| b.is_ascii_uppercase()) {
             true => Cow::Owned(tag.name.to_ascii_lowercase()),
             false => Cow::Borrowed(tag.name.as_str()),
         };
         let handlers = data.clone().filter(|_| dom.watch_attrs);
-        let id = dom.create_element_parsed(&name, ns, data, None, inline_inherit, slot_input);
+        let id = dom.create_element_parsed(&name, ns, data, None, slot_input);
         if let Some(data) = handlers {
             dom.log_parsed_handlers(id, &data);
         }

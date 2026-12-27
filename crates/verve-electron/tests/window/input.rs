@@ -148,6 +148,97 @@ fn the_other_buttons_say_auxclick_and_the_secondary_one_asks_for_its_menu() {
         page.heard(6),
         "pointerdown#b:0:2 mousedown#b:1:2 pointerup#b:0:0 mouseup#b:1:0 auxclick#b:1:0 contextmenu#b:0:0"
     );
+    assert!(page.app.shell.popups().is_empty());
+}
+
+#[test]
+fn context_menu_only_opens_for_an_unprevented_secondary_click_and_preserves_field_selection() {
+    let page = launch(
+        r#"
+        const { Menu } = require('electron');
+        globalThis.popupMenu = Menu.buildFromTemplate([{ role: 'copy' }]);
+        globalThis.requests = [];
+        win.webContents.on('context-menu', (event, p) => {
+          requests.push([p.menuSourceType, p.formControlType, p.selectionText, p.isEditable,
+                         p.editFlags.canCopy, p.editFlags.canCut, p.editFlags.canEditRichly]);
+          popupMenu.popup({ window: win, x: p.x, y: p.y, callback: () => requests.push('closed') });
+        });"#,
+    );
+    page.eval(
+        r#"
+        document.getElementById('b').addEventListener('contextmenu', e => e.preventDefault());
+        const field = document.getElementById('i');
+        field.value = 'hello';
+        window.getSelection = () => { throw new Error('must use native selection'); };
+        0"#,
+    );
+    page.pointer(PointerKind::Down, (10., 10.), 1, 2);
+    page.pointer(PointerKind::Up, (10., 10.), 1, 2);
+    assert!(page.heard(6).ends_with("contextmenu#b:0:0"));
+    page.eval("field.focus(); field.setSelectionRange(1, 4); 0");
+    page.pointer(PointerKind::Down, (16., 30.), 1, 2);
+    page.pointer(PointerKind::Up, (16., 30.), 1, 2);
+    assert!(page.app.run_until(
+        |app| app.eval_main("requests.includes('closed')") == "true",
+        TIMEOUT,
+    ));
+    assert_eq!(
+        page.main("requests"),
+        r#"[["mouse","input-text","ell",true,true,true,false],"closed"]"#,
+    );
+    let popups = page.app.shell.popups();
+    assert_eq!(popups.len(), 1);
+    let popup = popups[0];
+    assert_eq!(popup.at, Some((16., 30.)));
+    assert_eq!(page.app.hub.window_of(page.contents), Some(popup.window));
+    // 无头宿主自动关闭菜单。模拟原生菜单选择，确认编辑命令回到同一窗口。
+    #[cfg(not(target_os = "macos"))]
+    {
+        let menu = page.app.shell.menu(popup.menu).expect("popup menu");
+        page.app.hub.from_shell(FromShell::MenuClicked {
+            menu_item: menu.items[0].id,
+            window: Some(popup.window),
+            triggered_by_accelerator: false,
+            modifiers: Modifiers::default(),
+        });
+        assert!(page.app.run_until(
+            |app| app.shell.clipboard().text.as_deref() == Some("ell"),
+            TIMEOUT,
+        ));
+    }
+}
+
+#[test]
+fn context_menu_key_uses_focused_control_without_exposing_password_text() {
+    let page = launch(
+        r#"
+        globalThis.requests = [];
+        win.webContents.on('context-menu', (event, p) => {
+          requests.push([p.menuSourceType, p.formControlType, p.selectionText, p.isEditable,
+                         p.editFlags.canCopy, p.editFlags.canCut, p.editFlags.canPaste]);
+        });"#,
+    );
+    page.eval(
+        r#"
+        const field = document.getElementById('i');
+        field.type = 'password';
+        field.value = 'private';
+        field.focus();
+        field.setSelectionRange(0, 7);
+        0"#,
+    );
+    page.key(true, "ContextMenu", "ContextMenu", Modifiers::default());
+    page.key(false, "ContextMenu", "ContextMenu", Modifiers::default());
+    assert!(page.heard(3).contains("contextmenu#i"));
+    assert!(
+        page.app
+            .run_until(|app| app.eval_main("requests.length") == "1", TIMEOUT)
+    );
+    assert_eq!(
+        page.main("requests"),
+        r#"[["keyboard","input-password","",true,false,false,true]]"#,
+    );
+    assert!(page.app.shell.popups().is_empty());
 }
 
 #[test]

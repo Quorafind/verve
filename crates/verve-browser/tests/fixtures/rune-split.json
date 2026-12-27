@@ -1,0 +1,13 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "key", "name": "=", "cmd": true, "shift": true },
+  { "t": 0.20, "type": "move", "key": "divider-0", "wait_s": 5 },
+  { "t": 0.25, "type": "key", "name": "l", "cmd": true },
+  { "t": 0.30, "type": "type", "text": "verve://settings", "every": 0.01 },
+  { "t": 0.55, "type": "key", "name": "Enter" },
+  { "t": 0.63, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
+  { "t": 0.70, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.80, "type": "click", "x": 389, "y": 428 },
+  { "t": 1.05, "type": "move", "key": "page-title:Saved", "wait_s": 10 },
+  { "t": 1.15, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

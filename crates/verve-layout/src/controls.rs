@@ -24,7 +24,7 @@ use crate::inline::query::x_at;
 use crate::inline::{Fragment, InlineLayout, LineBox, TextFragment};
 use crate::measure::{FontKey, FontRequest, Glyphs, TextMeasurer};
 use crate::props::{BaselineRule, BoxProps, Display, IntrinsicSize};
-use crate::value::{Units, pixels};
+use crate::value::{Units, number, pixels};
 
 /// The font size the measurements below were taken at: `font: 13.3333px Arial`.
 const BASE_FONT: f32 = 13.3333;
@@ -365,8 +365,7 @@ fn placeholder_style(snapshot: &Snapshot, node: NodeId, mut style: Style) -> Arc
                 }
             } else if matches!(
                 k.as_str(),
-                "opacity"
-                    | "font-style"
+                "font-style"
                     | "font-weight"
                     | "font-size"
                     | "font-family"
@@ -376,8 +375,42 @@ fn placeholder_style(snapshot: &Snapshot, node: NodeId, mut style: Style) -> Arc
                 style.insert(k.to_owned(), v.to_owned());
             }
         }
+        apply_placeholder_alpha(&mut style, &pseudo.style);
     }
     Arc::new(style)
+}
+
+/// 占位文字没有独立的绘制盒。只将伪元素自身的透明度合入字色，保留字形和
+/// 插入符布局。控件及其祖先的透明度由外层合成组处理。
+fn apply_placeholder_alpha(style: &mut Style, pseudo: &Style) {
+    let opacity = match pseudo.get("visibility").map(|v| v.trim()) {
+        Some("hidden" | "collapse") => 0.,
+        _ => pseudo
+            .get("opacity")
+            .and_then(|v| number(v))
+            .map_or(1., |n| n.clamp(0., 1.)),
+    };
+    if opacity >= 1. {
+        return;
+    }
+    if opacity <= 0. {
+        style.insert("color".into(), "transparent".into());
+        return;
+    }
+    let [r, g, b, a] = style
+        .get("color")
+        .and_then(|v| color_with(v, [0., 0., 0., 1.]))
+        .unwrap_or(PLACEHOLDER);
+    style.insert(
+        "color".into(),
+        format!(
+            "rgba({}, {}, {}, {})",
+            r * 255.,
+            g * 255.,
+            b * 255.,
+            a * opacity
+        ),
+    );
 }
 
 /// A file input's content height: 5px and 1.2 times its font size (21px at 13.3333px).

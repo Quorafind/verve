@@ -46,6 +46,27 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     node: NodeId,
     inputs: LayoutInput,
 ) -> LayoutOutput {
+    grid_layout(tree, node, inputs, false)
+}
+
+/// Resolve both axes, including the second intrinsic pass, without positioning the items.
+/// Regular size probes may stop before that pass, which can give an incomplete content width.
+/// The caller's run mode is ignored so size probes also resolve the complete tracks.
+pub fn measure_grid_tracks<Tree: LayoutGridContainer>(
+    tree: &mut Tree,
+    node: NodeId,
+    mut inputs: LayoutInput,
+) -> Size<f32> {
+    inputs.run_mode = RunMode::PerformLayout;
+    grid_layout(tree, node, inputs, true).size
+}
+
+fn grid_layout<Tree: LayoutGridContainer>(
+    tree: &mut Tree,
+    node: NodeId,
+    inputs: LayoutInput,
+    tracks_only: bool,
+) -> LayoutOutput {
     let LayoutInput { known_dimensions, parent_size, available_space, run_mode, .. } = inputs;
 
     let style = tree.get_grid_container_style(node);
@@ -739,7 +760,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     }
 
     // If only the container's size has been requested
-    if run_mode == RunMode::ComputeSize {
+    if tracks_only || run_mode == RunMode::ComputeSize {
         return LayoutOutput::from_outer_size(container_border_box);
     }
 

@@ -1,4 +1,4 @@
-//! Module scripts: the graph a `<script type="module">` imports is fetched whole before the
+//! Module scripts: the static graph a `<script type="module">` imports is fetched before the
 //! script runs, into a cache the kernel's module source hook answers from (a page's modules
 //! need the network, and the kernel loads synchronously). `file:` modules need no fetching: the
 //! kernel reads them itself, through the same virtual filesystem.
@@ -11,7 +11,7 @@ use boa_engine::object::builtins::JsPromise;
 use url::Url;
 use verve::ImportMap;
 
-use super::{Destination, Document, LoadResult, Script, Status, Wait, net, script};
+use super::{CorsMode, Destination, Document, LoadResult, Script, Status, Wait, net, script};
 use crate::dom::NodeId;
 use crate::state::shared;
 
@@ -41,6 +41,17 @@ impl Waiter {
 
     fn blocks_load(self) -> bool {
         matches!(self, Self::Script(_))
+    }
+
+    fn cors(self, context: &Context) -> CorsMode {
+        let attribute = self
+            .node()
+            .and_then(|node| shared(context).borrow().dom.get_attr(node, "crossorigin"));
+        // 模块始终走 CORS，未指定 crossorigin 时使用匿名模式。
+        match CorsMode::of_attribute(attribute.as_deref()) {
+            CorsMode::NoCors => CorsMode::Cors { credentials: false },
+            cors => cors,
+        }
     }
 }
 
@@ -181,6 +192,11 @@ fn need(
     fatal: bool,
     seen: &mut HashSet<(String, bool)>,
 ) {
+    // import() 由运行时实际调用时请求。动态回调没有发起元素，无法还原显式
+    // use-credentials，只有这类脚本或预加载沿用原有带凭据的预取路径。
+    if edge.dynamic && !matches!(waiter.cors(context), CorsMode::Cors { credentials: true }) {
+        return;
+    }
     let url = &edge.url;
     let fatal = fatal && !edge.dynamic;
     if is_local(url) || !seen.insert((url.to_string(), fatal)) {
@@ -245,14 +261,7 @@ fn need(
                 url: key,
                 blocks_load: waiter.blocks_load(),
             };
-            // A module script is always fetched `cors`: the server must allow another origin.
-            let attribute = waiter
-                .node()
-                .and_then(|node| shared(context).borrow().dom.get_attr(node, "crossorigin"));
-            let cors = match super::CorsMode::of_attribute(attribute.as_deref()) {
-                super::CorsMode::NoCors => super::CorsMode::Cors { credentials: false },
-                cors => cors,
-            };
+            let cors = waiter.cors(context);
             let to = (url.clone(), Destination::Module);
             net::start_as(context, to, Vec::new(), (cors, waiter.node()), wait);
         }

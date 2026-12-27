@@ -1102,6 +1102,41 @@ impl<T: IntoIterator<Item = (JsString, NativeFunction)> + Clone> IntoJsModule fo
     }
 }
 #[test]
+fn module_kind_reference_survives_move_all_gc() {
+    use crate::vm::{GcZeal, HeapOptions};
+
+    let mut context = Context::builder()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: true,
+            verify: true,
+        })
+        .build()
+        .expect("context build");
+    let module = Module::parse(
+        Source::from_bytes("export let value = 1;"),
+        None,
+        &mut context,
+    )
+    .expect("parse module");
+
+    let before = core::ptr::from_ref(module.kind());
+    context.collect_gc();
+    let after = core::ptr::from_ref(module.kind());
+    assert_eq!(
+        before, after,
+        "ModuleRepr must stay immobile while its RootedBox slot is alive"
+    );
+
+    let promise = module.load_link_evaluate(&mut context);
+    context.run_jobs().expect("module jobs");
+    assert!(
+        promise.state().as_fulfilled().is_some(),
+        "module must evaluate successfully after a move_all collection"
+    );
+}
+
+#[test]
 #[allow(clippy::missing_panics_doc)]
 fn into_js_module() {
     use boa_engine::heap::HeapVal;
@@ -1287,4 +1322,308 @@ fn test_module_request_attribute_sorting() {
     assert_eq!(request1, request2);
     assert_eq!(request1.attributes()[0].key(), &js_string!("key1"));
     assert_eq!(request1.attributes()[1].key(), &js_string!("key2"));
+}
+
+#[test]
+fn module_evaluate_survives_moving_gc_during_inner_evaluate() {
+    use crate::vm::{GcZeal, HeapOptions};
+    use std::rc::Rc;
+
+    // Run both generational (minor moving GC) and non-generational (full moving GC) passes
+    // so both moving-GC evacuation paths are exercised during `SourceTextModule::inner_evaluate`.
+    for generational in [true, false] {
+        let loader = Rc::new(MapModuleLoader::default());
+        let mut context = Context::builder()
+            .module_loader(loader.clone())
+            .build()
+            .expect("context build");
+        context.heap_mut().set_generational(generational);
+
+        let dep = Module::parse(
+            Source::from_bytes(
+                r"
+                export function makeSum(limit) {
+                    let acc = 0;
+                    const items = [];
+                    for (let i = 0; i < limit; i++) {
+                        const obj = { index: i, label: 'k' + i };
+                        items[i] = obj;
+                        acc += obj.index;
+                    }
+                    return acc + items.length;
+                }
+                export const seed = makeSum(64);
+                ",
+            ),
+            None,
+            &mut context,
+        )
+        .expect("parse dep module");
+        loader.insert("dep", dep.clone());
+
+        let root = Module::parse(
+            Source::from_bytes(
+                r"
+                import { makeSum, seed } from 'dep';
+                const extra = makeSum(96);
+                export const total = seed + extra;
+                ",
+            ),
+            None,
+            &mut context,
+        )
+        .expect("parse root module");
+
+        let load_promise = root.load(&mut context);
+        context.run_jobs().expect("module load jobs");
+        assert!(
+            load_promise.state().as_fulfilled().is_some(),
+            "module load must succeed"
+        );
+        root.link(&mut context).expect("module link");
+
+        // Enable aggressive moving GC + heap verification right before `evaluate()` so
+        // collections are forced to happen inside `SourceTextModule::inner_evaluate`.
+        context.set_heap_options(HeapOptions {
+            zeal: GcZeal::FullEvery(16),
+            move_all: true,
+            verify: true,
+        });
+
+        let root_kind_before = core::ptr::from_ref(root.kind());
+        let dep_kind_before = core::ptr::from_ref(dep.kind());
+        let stats_before = context.heap().stats();
+
+        let eval_promise = root.evaluate(&mut context).expect("module evaluate");
+        let stats_after_eval = context.heap().stats();
+        context.run_jobs().expect("module eval jobs");
+
+        assert!(
+            stats_after_eval.collections > stats_before.collections,
+            "moving GC must trigger during inner_evaluate (generational={generational}, before={}, after={})",
+            stats_before.collections,
+            stats_after_eval.collections
+        );
+        if generational {
+            assert!(
+                stats_after_eval.minor_collections > stats_before.minor_collections,
+                "minor GC must trigger during inner_evaluate (before={}, after={})",
+                stats_before.minor_collections,
+                stats_after_eval.minor_collections
+            );
+        } else {
+            assert!(
+                stats_after_eval.full_collections > stats_before.full_collections,
+                "full GC must trigger during inner_evaluate (before={}, after={})",
+                stats_before.full_collections,
+                stats_after_eval.full_collections
+            );
+        }
+        assert!(
+            stats_after_eval.moved_objects > stats_before.moved_objects,
+            "objects must actually relocate during inner_evaluate (generational={generational}, before={}, after={})",
+            stats_before.moved_objects,
+            stats_after_eval.moved_objects
+        );
+        assert_eq!(
+            core::ptr::from_ref(root.kind()),
+            root_kind_before,
+            "root ModuleRepr address must stay stable across moving GC during evaluation"
+        );
+        assert_eq!(
+            core::ptr::from_ref(dep.kind()),
+            dep_kind_before,
+            "dep ModuleRepr address must stay stable across moving GC during evaluation"
+        );
+        assert!(
+            eval_promise.state().as_fulfilled().is_some(),
+            "evaluate promise must fulfill (generational={generational}), got {:?} ({})",
+            eval_promise.state(),
+            eval_promise
+                .state()
+                .as_rejected()
+                .and_then(|v| v.to_string(&mut context).ok())
+                .map_or_else(String::new, |s| s.to_std_string_escaped())
+        );
+
+        context.set_heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: true,
+            verify: true,
+        });
+        let expected = (63 * 64 / 2 + 64) + (95 * 96 / 2 + 96);
+        let total = root
+            .namespace(&mut context)
+            .get(js_string!("total"), &mut context)
+            .expect("get total export");
+        assert_eq!(total, JsValue::from(expected));
+        context
+            .verify_heap()
+            .expect("heap must verify cleanly after moving GC during module evaluation");
+    }
+}
+
+#[test]
+fn module_load_link_evaluate_survives_alloc_zeal_move_all_gc() {
+    use crate::vm::{GcZeal, HeapOptions};
+
+    let mut context = Context::builder()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Alloc,
+            move_all: true,
+            verify: true,
+        })
+        .build()
+        .expect("context build");
+
+    let module = Module::parse(
+        Source::from_bytes(
+            r"
+            const boxes = [];
+            for (let i = 0; i < 8; i++) {
+                boxes[i] = { v: i * 2 };
+            }
+            export const answer = boxes[7].v + boxes.length;
+            ",
+        ),
+        None,
+        &mut context,
+    )
+    .expect("parse module");
+
+    let kind_before = core::ptr::from_ref(module.kind());
+    let stats_before = context.heap().stats();
+
+    let promise = module.load_link_evaluate(&mut context);
+    context.run_jobs().expect("module jobs");
+    let stats_after = context.heap().stats();
+
+    assert!(
+        stats_after.collections > stats_before.collections
+            && stats_after.moved_objects > stats_before.moved_objects,
+        "GcZeal::Alloc must trigger moving collections during load_link_evaluate: before={stats_before:?}, after={stats_after:?}"
+    );
+    assert_eq!(
+        core::ptr::from_ref(module.kind()),
+        kind_before,
+        "ModuleRepr address must stay stable under GcZeal::Alloc + move_all"
+    );
+    assert!(
+        promise.state().as_fulfilled().is_some(),
+        "module promise must fulfill under GcZeal::Alloc + move_all, got {:?} ({})",
+        promise.state(),
+        promise
+            .state()
+            .as_rejected()
+            .and_then(|v| v.to_string(&mut context).ok())
+            .map_or_else(String::new, |s| s.to_std_string_escaped())
+    );
+
+    context.set_heap_options(HeapOptions {
+        zeal: GcZeal::Off,
+        move_all: true,
+        verify: true,
+    });
+    let answer = module
+        .namespace(&mut context)
+        .get(js_string!("answer"), &mut context)
+        .expect("get answer export");
+    assert_eq!(answer, JsValue::from(22));
+    context
+        .verify_heap()
+        .expect("heap must verify cleanly after GcZeal::Alloc module evaluation");
+}
+
+#[test]
+fn async_module_evaluate_survives_moving_gc_during_inner_evaluate() {
+    use crate::vm::{GcZeal, HeapOptions};
+    use std::rc::Rc;
+
+    let loader = Rc::new(MapModuleLoader::default());
+    let mut context = Context::builder()
+        .module_loader(loader.clone())
+        .build()
+        .expect("context build");
+    context.heap_mut().set_generational(false);
+
+    let dep = Module::parse(
+        Source::from_bytes(
+            r"
+            const base = await Promise.resolve(40);
+            const parts = [];
+            for (let i = 0; i < 16; i++) {
+                parts[i] = { n: i };
+            }
+            export const asyncVal = base + parts.length;
+            ",
+        ),
+        None,
+        &mut context,
+    )
+    .expect("parse async dep");
+    loader.insert("async_dep", dep.clone());
+
+    let root = Module::parse(
+        Source::from_bytes(
+            r"
+            import { asyncVal } from 'async_dep';
+            const extra = await Promise.resolve(2);
+            export const finalVal = asyncVal + extra;
+            ",
+        ),
+        None,
+        &mut context,
+    )
+    .expect("parse async root");
+
+    let load_promise = root.load(&mut context);
+    context.run_jobs().expect("async module load");
+    assert!(load_promise.state().as_fulfilled().is_some());
+    root.link(&mut context).expect("async module link");
+
+    context.set_heap_options(HeapOptions {
+        zeal: GcZeal::FullEvery(16),
+        move_all: true,
+        verify: true,
+    });
+
+    let root_kind_before = core::ptr::from_ref(root.kind());
+    let dep_kind_before = core::ptr::from_ref(dep.kind());
+    let stats_before = context.heap().stats();
+
+    let eval_promise = root.evaluate(&mut context).expect("async module evaluate");
+    context.run_jobs().expect("async module jobs");
+    let stats_after = context.heap().stats();
+
+    assert!(
+        stats_after.full_collections > stats_before.full_collections
+            && stats_after.moved_objects > stats_before.moved_objects,
+        "full moving GC must trigger during async module evaluation: before={stats_before:?}, after={stats_after:?}"
+    );
+    assert_eq!(core::ptr::from_ref(root.kind()), root_kind_before);
+    assert_eq!(core::ptr::from_ref(dep.kind()), dep_kind_before);
+    assert!(
+        eval_promise.state().as_fulfilled().is_some(),
+        "async module promise must fulfill, got {:?} ({})",
+        eval_promise.state(),
+        eval_promise
+            .state()
+            .as_rejected()
+            .and_then(|v| v.to_string(&mut context).ok())
+            .map_or_else(String::new, |s| s.to_std_string_escaped())
+    );
+
+    context.set_heap_options(HeapOptions {
+        zeal: GcZeal::Off,
+        move_all: true,
+        verify: true,
+    });
+    let final_val = root
+        .namespace(&mut context)
+        .get(js_string!("finalVal"), &mut context)
+        .expect("get finalVal export");
+    assert_eq!(final_val, JsValue::from(58));
+    context
+        .verify_heap()
+        .expect("heap must verify cleanly after async module evaluation");
 }

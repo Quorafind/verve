@@ -47,6 +47,28 @@ pub type Tell = Rc<dyn Fn(ToRendererInput)>;
 pub struct DomReadHandle(Rc<RefCell<DomState>>);
 
 impl DomReadHandle {
+    /// 当前文档已发布的只读快照。导航期间旧页面会短暂留在屏幕上，
+    /// 不允许检查器把它的节点编号当作新文档的目标。
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        let state = self.0.borrow();
+        if state.waiting_for_snapshot || state.waiting_for_list {
+            return None;
+        }
+        state.snapshot.clone()
+    }
+
+    /// 网页左上角在 GPUI 窗口中的逻辑像素位置，与鼠标事件转换使用同一原点。
+    pub fn window_origin(&self) -> [f32; 2] {
+        let origin = self.0.borrow().input.origin;
+        [f32::from(origin.x), f32::from(origin.y)]
+    }
+
+    /// 宿主浮层正在截获指针时，不允许自动化把点击发送给浮层下面的网页。
+    pub fn pointer_blocked(&self) -> bool {
+        let state = self.0.borrow();
+        state.picking || state.popup.is_some() || state.pick.is_some()
+    }
+
     /// Current display list shown by the view, if any.
     pub fn list(&self) -> Option<Arc<DisplayList>> {
         self.0.borrow().list.clone()
@@ -55,6 +77,9 @@ impl DomReadHandle {
     /// Hit-tests `(x, y)` in page CSS pixels against the current display list and predicted scrolls.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         let state = self.0.borrow();
+        if state.clipped_by_viewport(x, y) {
+            return None;
+        }
         let predicted = &state.predicted;
         state
             .list
@@ -102,6 +127,7 @@ pub(crate) struct DomState {
     pub images: Arc<ImageTable>,
     /// How big the page was drawn, in CSS pixels.
     pub viewport: (f32, f32),
+    viewport_corners: [f32; 4],
     pub tell: Option<Tell>,
     pub stats: Option<FrameStats>,
     /// When the last frame began to be built, for the `frame` events of `--trace`.
@@ -139,6 +165,11 @@ pub(crate) struct DomState {
     /// The document the page shows, by the number the hub gives it: the node numbers of a pop-up's
     /// select mean nothing in another one.
     pub document: u64,
+    /// 切换文档时先保留旧画面，等待新文档的 DOM 和绘制清单都到达后才允许导出。
+    waiting_for_snapshot: bool,
+    waiting_for_list: bool,
+    /// 视频的节点 ID 和序号只在所属文档内有效。
+    video_document: u64,
     /// What was typed since the page last answered, shown over its field ([`crate::echo`]).
     pub echo: RefCell<Echo>,
     /// How far the page had run when it published `snapshot`.
@@ -155,6 +186,21 @@ pub(crate) struct DomState {
 }
 
 impl DomState {
+    /// 无圆角的独立宿主仍可在首帧前用清单直接命中，画布范围由宿主处理。
+    pub(crate) fn clipped_by_viewport(&self, x: f32, y: f32) -> bool {
+        self.viewport_corners != [0.; 4]
+            && !plan::viewport_contains(self.viewport.into(), self.viewport_corners, [x, y])
+    }
+
+    /// 不同宿主可能先发清单，也可能先发视频。以首个到达者为切换点，
+    /// 保留旧页面的最后一帧等待导航，并避免清掉已经收到的新视频。
+    fn sync_video_document(&mut self) {
+        if self.video_document != self.document {
+            self.pictures.clear_videos();
+            self.video_document = self.document;
+        }
+    }
+
     /// The wheel moved `node` to `to`.
     pub(crate) fn predict(&mut self, node: NodeId, to: [f32; 2]) {
         self.predicted.insert(node, to);
@@ -383,6 +429,31 @@ impl DomView {
         DomReadHandle(Rc::clone(&self.state))
     }
 
+    /// 分屏调宽时复用同一份页面内容，保留焦点，输入交由宿主处理。
+    /// 仅当前绘制元素处于预览模式，取消或切换页面无需恢复全局状态。
+    pub fn resize_preview(&self) -> AnyElement {
+        let mut page = div().size_full();
+        if let Some(focus) = self.focus_handle() {
+            page = page.track_focus(&focus);
+        }
+        if let Some(background) = self.background {
+            page = page.bg(background);
+        }
+        page.child(DomElement::preview(Rc::clone(&self.state)))
+            .into_any_element()
+    }
+
+    /// 宿主绘制的视口圆角，单位为页面逻辑像素，顺序为左上、右上、右下、左下。
+    /// 不改变网页布局或绘制清单。默认全零，退出圆角模式时也传全零。
+    pub fn set_viewport_corners(&self, radii: [f32; 4]) {
+        self.state.borrow_mut().viewport_corners = radii;
+    }
+
+    /// 导出帧时与视口尺寸一起读取，避免后台命中依赖当前窗口状态。
+    pub fn viewport_corners(&self) -> [f32; 4] {
+        self.state.borrow().viewport_corners
+    }
+
     /// Draws an optional host overlay (such as an inspector box highlight) over the page.
     pub fn set_highlight_overlay(&mut self, highlight: Option<OverlayFn>) {
         self.highlight = highlight;
@@ -444,6 +515,7 @@ impl DomView {
             state.ime_pause = true;
         }
         state.snapshot = Some(snapshot.without_media_payloads());
+        state.waiting_for_snapshot = false;
         let moved = state.ime_rect != caret;
         state.ime_rect = caret;
         // The select of an open pop-up may have lost the focus, or be gone.
@@ -495,6 +567,9 @@ impl DomView {
         if !changed {
             return false;
         }
+        state.waiting_for_snapshot = true;
+        state.waiting_for_list = true;
+        state.input.reset_buttons();
         // What was typed for the old document is shown over nothing of the new one's.
         let echoed = state.echo.replace(Echo::default()).active();
         if echoed {
@@ -534,6 +609,7 @@ impl DomView {
     pub fn release_surface(&mut self, window: &mut Window) {
         let mut state = self.state.borrow_mut();
         state.pictures.clear_all(window);
+        state.input.reset_buttons();
         state.list = None;
         state.plan = None;
         state.snapshot = None;
@@ -604,6 +680,8 @@ impl DomView {
 
     fn show_list(&mut self, list: Arc<DisplayList>) -> Shown {
         let mut state = self.state.borrow_mut();
+        state.sync_video_document();
+        state.waiting_for_list = false;
         let mut sticky_cleared = false;
         if !list.sticky_scrolls.is_empty() {
             for &node in list.sticky_scrolls.iter() {
@@ -651,15 +729,16 @@ impl DomView {
     /// Updates the live video frame table without touching the display list or rebuilding the
     /// paint plan. Returns `true` when any frame changed and the window should repaint.
     pub fn show_videos(&mut self, table: Arc<VideoFrameTable>) -> bool {
-        self.state.borrow_mut().pictures.set_videos(table)
+        let mut state = self.state.borrow_mut();
+        state.sync_video_document();
+        state.pictures.set_videos(table)
     }
 
     /// Applies an incremental direct-channel video update with zero-copy frame transfer.
     pub fn show_live_videos(&mut self, table: VideoFrameTable, removed: &[NodeId]) -> bool {
-        self.state
-            .borrow_mut()
-            .pictures
-            .apply_live_videos(table, removed)
+        let mut state = self.state.borrow_mut();
+        state.sync_video_document();
+        state.pictures.apply_live_videos(table, removed)
     }
 
     /// Attaches the current document's [`LiveVideoFrames`] channel so painted `<video>` elements
@@ -681,6 +760,30 @@ impl DomView {
         Arc::clone(&self.state.borrow().images)
     }
 
+    /// 导出时才复制直通视频的当前像素，普通视频帧仍与页面共享。
+    pub fn videos(&self) -> Arc<VideoFrameTable> {
+        self.state.borrow().pictures.capture_videos()
+    }
+
+    /// 仍在显示上个文档，直通视频应留在解码通道，直到新文档的首帧到达。
+    pub fn waiting_for_document(&self) -> bool {
+        self.state.borrow().waiting_for_list
+    }
+
+    /// 用于离线截图和几何导出的当前帧，包含尚未被渲染线程确认的滚动。
+    /// 仅供读取，保留原始 revision，不得传回 `show`。
+    pub fn capture_list(&self) -> Option<Arc<DisplayList>> {
+        let state = self.state.borrow();
+        if state.waiting_for_list || state.waiting_for_snapshot {
+            return None;
+        }
+        let mut list = state.list.clone()?;
+        if !state.predicted.is_empty() {
+            Arc::make_mut(&mut list).scrolls.extend(&state.predicted);
+        }
+        Some(list)
+    }
+
     /// The list the window draws.
     pub fn list(&self) -> Option<Arc<DisplayList>> {
         self.state.borrow().list.clone()
@@ -689,6 +792,15 @@ impl DomView {
     /// How big the page was drawn last, in CSS pixels; zero before the first frame.
     pub fn viewport(&self) -> (f32, f32) {
         self.state.borrow().viewport
+    }
+
+    /// 当前文档最后一次发布的布局尺寸。窗口快速缩放时只读取尺寸，不克隆 DOM 快照。
+    pub fn published_viewport(&self) -> Option<(f32, f32)> {
+        let state = self.state.borrow();
+        if state.waiting_for_snapshot || state.waiting_for_list {
+            return None;
+        }
+        state.snapshot.as_ref().map(|s| s.viewport)
     }
 
     /// The color under the page.
@@ -773,6 +885,187 @@ mod tests {
             revision,
             ..DisplayList::default()
         })
+    }
+
+    #[test]
+    fn viewport_corners_use_fractional_logical_pixels_and_independent_radii() {
+        use verve_layout::PaintItem;
+        let mut view = DomView::new(None);
+        let port = [100.5, 60.25];
+        view.state.borrow_mut().viewport = port.into();
+        view.show(Arc::new(DisplayList {
+            revision: 1,
+            items: vec![PaintItem::Hitbox {
+                node: 9,
+                bounds: Rect::new(0., 0., port[0], port[1]),
+                cursor: Cursor::Pointer,
+                app_region: None,
+            }]
+            .into(),
+            ..Default::default()
+        }));
+        let read = view.read_handle();
+        assert_eq!(read.hit_test(0., 0.), Some(9));
+        view.set_viewport_corners([12.5, 0., 5., 10.]);
+        for (x, y, expected) in [
+            (0., 0., None),
+            (2.5, 5., Some(9)), // 10² + 7.5² = 12.5²
+            (2.49, 5., None),
+            (100.25, 0., Some(9)),
+            (100.5, 0., None),
+            (99.5, 58.25, Some(9)),
+            (99.5, 58.26, None),
+            (1., 58.25, None),
+            (50., 60.25, None),
+        ] {
+            assert_eq!(read.hit_test(x, y), expected, "read handle ({x}, {y})");
+            assert_eq!(
+                input::hit(&mut view.state.borrow_mut(), x, y).map(|hit| hit.0),
+                expected,
+                "pointer ({x}, {y})"
+            );
+        }
+        view.set_viewport_corners([0.; 4]);
+        assert_eq!(read.hit_test(0., 0.), Some(9));
+    }
+
+    #[gpui::test]
+    fn viewport_corners_exclude_presses_and_hover_but_complete_page_drags(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Bounds, Empty, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px,
+            size,
+        };
+        let mut view = DomView::new(None);
+        view.set_viewport_corners([12.5; 4]);
+        view.state.borrow_mut().viewport = (100., 50.);
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let sink = received.clone();
+        view.on_input(Rc::new(move |input| {
+            if let ToRendererInput::Pointer { kind, pointer, .. } = input {
+                sink.borrow_mut().push((kind, pointer.buttons));
+            }
+        }));
+        let bounds = Bounds::new(point(px(25.5), px(30.)), size(px(100.), px(50.)));
+        let corner = point(px(26.), px(30.5));
+        let center = point(px(75.), px(55.));
+        let press = |position| MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let release = MouseUpEvent {
+            button: MouseButton::Left,
+            position: corner,
+            modifiers: Default::default(),
+            click_count: 1,
+        };
+        let hover = |position| MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Default::default(),
+        };
+        cx.add_window(|_, _| Empty)
+            .update(cx, |_, window, cx| {
+                let state = &view.state;
+                input::mouse_down(state, &press(corner), bounds, window, cx);
+                input::mouse_up(state, &release, bounds, window, cx);
+                assert!(received.borrow().is_empty());
+                input::mouse_move(state, &hover(center), bounds, (window, cx));
+                input::mouse_move(state, &hover(corner), bounds, (window, cx));
+                input::mouse_move(state, &hover(corner), bounds, (window, cx));
+                input::mouse_down(state, &press(center), bounds, window, cx);
+                input::mouse_up(state, &release, bounds, window, cx);
+            })
+            .expect("window input");
+        assert_eq!(
+            received.borrow().as_slice(),
+            &[
+                (PointerKind::Move, 0),
+                (PointerKind::Leave, 0),
+                (PointerKind::Down, 1),
+                (PointerKind::Up, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn capture_follows_predicted_offsets_and_excludes_stale_navigation() {
+        let mut view = DomView::new(None);
+        let original = list(5);
+        view.show(original.clone());
+        assert!(Arc::ptr_eq(&original, &view.capture_list().expect("frame")));
+        view.state.borrow_mut().predict(7, [2., 60.]);
+        let captured = view.capture_list().expect("predicted frame");
+        assert_eq!(captured.scrolls.get(&7), Some(&[2., 60.]));
+        assert!(original.scrolls.is_empty());
+        view.note_document(2);
+        assert!(view.capture_list().is_none());
+        assert!(view.list().is_some());
+        view.show(list(6));
+        assert!(view.capture_list().is_none());
+        view.state.borrow_mut().picking = true;
+        assert!(view.read_handle().pointer_blocked());
+    }
+
+    #[test]
+    fn capture_reads_live_video_without_consuming_the_image() {
+        use verve_page::VideoFrame;
+        let mut view = DomView::new(None);
+        let video = Arc::new(VideoFrame {
+            seq: 8,
+            width: 1,
+            height: 1,
+            pixels: Arc::new(vec![10, 20, 30, 255]),
+        });
+        let table = VideoFrameTable::new(HashMap::from([(1, video)]));
+        assert!(view.show_live_videos(table, &[]));
+        for _ in 0..2 {
+            let table = view.videos();
+            let frame = table.get(1).expect("current frame");
+            assert_eq!(frame.seq, 8);
+            assert_eq!(frame.pixels.as_slice(), &[10, 20, 30, 255]);
+        }
+        assert!(view.show_live_videos(VideoFrameTable::default(), &[1]));
+        assert!(view.videos().is_empty());
+    }
+
+    #[test]
+    fn capture_video_switches_generations_regardless_of_delivery_order() {
+        let mut view = DomView::new(None);
+        let table = |value| {
+            let frame = Arc::new(verve_page::VideoFrame {
+                seq: 1,
+                width: 1,
+                height: 1,
+                pixels: Arc::new(vec![value, 0, 0, 255]),
+            });
+            VideoFrameTable::new(HashMap::from([(9, frame)]))
+        };
+        view.show(list(1));
+        assert!(view.show_live_videos(table(1), &[]));
+        view.note_document(2);
+        assert!(view.waiting_for_document());
+        assert_eq!(view.videos().get(9).expect("old frame").pixels[0], 1);
+        view.show(list(2));
+        assert!(!view.waiting_for_document());
+        assert!(view.videos().is_empty());
+        assert!(view.show_live_videos(table(2), &[]));
+        view.note_document(3);
+        assert!(view.show_live_videos(table(3), &[]));
+        view.show(list(3));
+        assert_eq!(view.videos().get(9).expect("new live frame").pixels[0], 3);
+        view.note_document(4);
+        assert!(view.show_videos(Arc::new(table(4))));
+        view.show(list(4));
+        assert_eq!(view.videos().get(9).expect("new page frame").pixels[0], 4);
+        view.note_document(5);
+        assert!(view.show_videos(Arc::new(table(5))));
+        view.show(list(5));
+        assert_eq!(view.videos().get(9).expect("same sequence").pixels[0], 5);
     }
 
     #[test]

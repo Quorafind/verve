@@ -151,6 +151,43 @@ pub fn count(counter: Counter, n: usize) {
     }
 }
 
+/// 样式刷新内部各阶段的耗时，属于 style 计时的一部分，不与外层累计相加。
+#[derive(Clone, Default)]
+pub struct StylePasses {
+    pub passes: usize,
+    pub dirty: usize,
+    pub visited: usize,
+    pub changed: usize,
+    pub refresh_us: u64,
+    pub diff_us: u64,
+    pub animations_us: u64,
+}
+
+/// 仅追踪时调用。区分整页刷新和增量刷新，包含检查过但最终样式未改变的节点。
+pub fn record_style_pass(
+    full: bool,
+    dirty: usize,
+    visited: usize,
+    changed: usize,
+    elapsed: [std::time::Duration; 3],
+) {
+    LOCAL.with(|local| {
+        let mut local = local.borrow_mut();
+        let bucket = if full {
+            &mut local.acc.full_style
+        } else {
+            &mut local.acc.incremental_style
+        };
+        bucket.passes += 1;
+        bucket.dirty += dirty;
+        bucket.visited += visited;
+        bucket.changed += changed;
+        bucket.refresh_us += elapsed[0].as_micros() as u64;
+        bucket.diff_us += elapsed[1].as_micros() as u64;
+        bucket.animations_us += elapsed[2].as_micros() as u64;
+    });
+}
+
 /// A thread's accounts since [`reset`].
 #[derive(Clone, Default)]
 pub struct Accounts {
@@ -159,6 +196,8 @@ pub struct Accounts {
     pub n: [u64; COUNT],
     pub file_bytes: u64,
     pub counts: [u64; 8],
+    pub full_style: StylePasses,
+    pub incremental_style: StylePasses,
     /// Forced style and layout by what forced it: spans and own microseconds.
     pub forced: Vec<(String, [u64; 2])>,
     /// Calls of `with_dom`, the way the page's bindings reach the document.

@@ -138,6 +138,24 @@ fn is_field(dom: &Dom, id: NodeId) -> bool {
     )
 }
 
+/// 密码控件的选区不能写入系统剪贴板，也不能作为菜单参数发送给宿主。
+fn field_text(dom: &Dom, id: NodeId) -> String {
+    let Some(node) = dom.get(id) else {
+        return String::new();
+    };
+    if !dom.selectable_field(id)
+        || (node.tag() == Some("input")
+            && node
+                .attr("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("password")))
+    {
+        return String::new();
+    }
+    node.draft()
+        .map(|d| d.selected_text().to_owned())
+        .unwrap_or_default()
+}
+
 /// What the selection holds.
 struct Held {
     text: String,
@@ -148,11 +166,7 @@ fn held_by(cx: &mut Context, target: NodeId) -> Held {
     with_dom(cx, |dom| {
         if is_field(dom, target) {
             crate::bind::element::ensure_draft(dom, target);
-            let text = dom
-                .get(target)
-                .and_then(|n| n.draft())
-                .map(|d| d.selected_text().to_owned())
-                .unwrap_or_default();
+            let text = field_text(dom, target);
             return Held { text, html: None };
         }
         let Some((range, _)) = dom.selection() else {
@@ -234,12 +248,22 @@ fn cut_from_field(cx: &mut Context, field: NodeId, user: bool) -> JsResult<bool>
     {
         return Ok(false);
     }
+    let document = Document::at(cx);
+    let before = document
+        .as_ref()
+        .and_then(|document| document.draft_before(field));
     let changed = with_dom(cx, |dom| {
+        if !dom.is_connected(field) || !dom.editable_field(field) {
+            return false;
+        }
         crate::bind::element::ensure_draft(dom, field);
         let draft = dom.get_mut(field).and_then(|n| n.draft_mut());
         draft.is_some_and(|d| d.take_selection())
     });
     if changed {
+        if let Some(document) = document {
+            document.edited(field, before, crate::controls::field_undo::Edit::Other);
+        }
         fire_with(cx, &node, "InputEvent", "input", &init, true, |_, _| Ok(()))?;
     }
     Ok(changed)
@@ -251,10 +275,15 @@ fn cut_from_field(cx: &mut Context, field: NodeId, user: bool) -> JsResult<bool>
 pub(crate) fn copy_or_cut(cx: &mut Context, cut: bool, user: bool) -> JsResult<bool> {
     let target = event_target(cx);
     // Only a field or an editable region can be cut from.
-    let editable = read_dom(cx, |dom| {
-        is_field(dom, target) || dom.editing_host(target).is_some()
-    });
-    if cut && !editable {
+    if cut
+        && !read_dom(cx, |dom| {
+            if is_field(dom, target) {
+                dom.editable_field(target)
+            } else {
+                dom.editing_host(target).is_some()
+            }
+        })
+    {
         return Ok(false);
     }
     let held = held_by(cx, target);
@@ -327,6 +356,28 @@ fn fire_paste(cx: &mut Context, data: &ClipboardData) -> JsResult<Pasted> {
 }
 
 impl Document {
+    /// 读取本次右键对应的选区，不调用可能被页面改写的 `window.getSelection`。
+    pub fn context_selection(&self, target: NodeId) -> String {
+        let dom = self.dom();
+        if !dom.is_connected(target) {
+            return String::new();
+        }
+        if let Some(field) = dom.focused.filter(|id| is_field(&dom, *id)) {
+            return if dom.contains(field, target) {
+                field_text(&dom, field)
+            } else {
+                String::new()
+            };
+        }
+        if is_field(&dom, target) {
+            return String::new();
+        }
+        dom.selection()
+            .filter(|(range, _)| range.start != range.end && dom.range_intersects(*range, target))
+            .map(|(range, _)| dom.range_text(range))
+            .unwrap_or_default()
+    }
+
     /// Runs `script` as Electron runs `executeJavaScript(code, true)`: the page is given a
     /// transient activation, which stays for its five seconds, so a click the script asks for
     /// later (a timer, a promise) has it too (Electron 39.8.10, `p32h/act`: a click from

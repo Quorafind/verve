@@ -6,12 +6,14 @@
 //! decoder + input pipeline directly.
 
 pub mod allocator;
+mod context_menu;
 pub mod frames;
 pub mod images;
 pub mod input;
 pub mod layout;
 pub mod media;
 
+pub use context_menu::{ContextMenuParams, context_menu_params};
 pub use images::PageImages;
 pub use input::{
     CompositionEvent, DragInput, HoverNotice, PageInput, PageView, PersonOutcome, PointerKind,

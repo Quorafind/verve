@@ -60,6 +60,16 @@ use shadow::Shadows;
 pub(crate) use shadow::is_custom_element_name;
 pub use shadow::{Shadow, ShadowMode, SlotAssignment};
 
+/// 快照共享节点，但分叉后可以有相同版本和不同内容。仅在缓存需要时分配身份。
+#[derive(Debug, Default)]
+struct StyleIdentity(std::sync::OnceLock<Arc<()>>);
+
+impl Clone for StyleIdentity {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// The document: one tree under `<html>`, every node made but not (yet) put in it, and the
 /// documents `DOMParser` makes, kept in one arena for the life of the realm.
 ///
@@ -115,6 +125,7 @@ pub struct Dom {
     pub active: Option<NodeId>,
     /// Moves on every change, so whoever draws the tree knows when to draw it again.
     pub revision: u64,
+    style_identity: StyleIdentity,
     /// Nodes changed since the last [`Dom::take_changes`], in the order they changed.
     changed: Vec<NodeId>,
     changed_set: HashSet<NodeId>,
@@ -184,8 +195,6 @@ pub struct Dom {
     pub(crate) files: HashMap<NodeId, Vec<std::path::PathBuf>>,
     /// The message `setCustomValidity()` gave each control that has one.
     pub(crate) custom_validity: HashMap<NodeId, String>,
-    /// Whether any node has ever had an inline style declaration using the `inherit` keyword.
-    inline_inherit: bool,
     /// Whether any node has ever received raw inline declarations via HTML `style="..."` attribute
     /// (which may contain unexpanded shorthands that need lazy expansion on CSSOM longhand access).
     raw_inline_style: bool,
@@ -241,6 +250,7 @@ impl Dom {
             hovered: Vec::new(),
             active: None,
             revision: 0,
+            style_identity: StyleIdentity::default(),
             changed: Vec::new(),
             changed_set: HashSet::new(),
             touched: HashMap::new(),
@@ -274,7 +284,6 @@ impl Dom {
             max_nodes: DEFAULT_MAX_NODES,
             files: HashMap::new(),
             custom_validity: HashMap::new(),
-            inline_inherit: false,
             raw_inline_style: false,
             target_fragment: None,
             top_layer: Vec::new(),
@@ -454,6 +463,11 @@ impl Dom {
         prev
     }
 
+    /// 只通过 Arc::ptr_eq 判断样式缓存是否仍属于同一份 DOM。
+    pub(crate) fn style_identity(&self) -> &Arc<()> {
+        self.style_identity.0.get_or_init(Default::default)
+    }
+
     /// Marks `id` changed.
     pub fn mark(&mut self, id: NodeId) {
         self.mark_media(id);
@@ -551,11 +565,6 @@ impl Dom {
         self.touched.get(&id).copied()
     }
 
-    /// Whether any node in this DOM has set an inline declaration to `inherit`.
-    pub(crate) fn has_inline_inherit(&self) -> bool {
-        self.inline_inherit
-    }
-
     /// Whether any node in this DOM received raw HTML `style="..."` declarations that might hold
     /// unexpanded CSS shorthands.
     #[inline]
@@ -639,7 +648,6 @@ impl Dom {
         namespace: Namespace,
         element: Option<Arc<ElementData>>,
         control: Option<Box<ControlState>>,
-        has_inline_inherit: bool,
         slot_attr: bool,
     ) -> NodeId {
         let style = tag == "style";
@@ -649,9 +657,6 @@ impl Dom {
         let id = self.insert(node);
         if style {
             self.styles.insert(id);
-        }
-        if has_inline_inherit {
-            self.inline_inherit = true;
         }
         if has_style {
             self.raw_inline_style = true;

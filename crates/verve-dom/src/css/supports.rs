@@ -91,6 +91,14 @@ const AT_RULES: &[&str] = &[
     "supports",
 ];
 
+/// 返回引擎属性表中的静态名称。性能跟踪只记录表内名称，避免写入网页自定义标识。
+pub fn property_label(name: &str) -> Option<&'static str> {
+    let name = super::aliases::unaliased(name);
+    super::grammar::property_names()
+        .chain(KNOWN_PROPERTIES.iter().copied())
+        .find(|&item| item == name)
+}
+
 /// Every longhand there is a computed value of, in the order `getComputedStyle` lists them
 /// (CSSOM §7.2): the same ones whatever sets them.
 pub(crate) fn longhands() -> &'static [&'static str] {

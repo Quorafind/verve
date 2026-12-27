@@ -80,6 +80,48 @@ fn callbacks_run_before_the_method_returns_and_for_observed_attributes_only() {
 }
 
 #[test]
+fn same_value_attributes_still_notify_observers_and_custom_elements() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.changes = [];
+            globalThis.mutations = [];
+            class AttributeProbe extends HTMLElement {
+                static observedAttributes = ['aria-current', 'data-state'];
+                attributeChangedCallback(name, old, now) {
+                    changes.push(`${name}:${old}>${now}`);
+                }
+            }
+            customElements.define('x-attribute-probe', AttributeProbe);
+            const element = document.createElement('x-attribute-probe');
+            element.setAttribute('aria-current', 'page');
+            element.setAttribute('data-state', 'ready');
+            changes.length = 0;
+            const observer = new MutationObserver(records => {
+                mutations.push(...records.map(record =>
+                    `${record.attributeName}:${record.oldValue}`));
+            });
+            observer.observe(element, { attributes: true, attributeOldValue: true });
+            element.setAttribute('aria-current', 'page');
+            element.setAttribute('data-state', 'ready');
+            element.setAttribute('aria-current', 'step');
+            element.setAttribute('data-state', 'done');
+            "#,
+        );
+        assert_eq!(
+            page.eval("changes.join(' | ')"),
+            "aria-current:page>page | data-state:ready>ready | aria-current:page>step | data-state:ready>done"
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("mutations.join(' | ')"),
+            "aria-current:page | data-state:ready | aria-current:page | data-state:ready"
+        );
+    });
+}
+
+#[test]
 fn upgrade_takes_a_detached_tree_and_a_constructor_may_not_add_children() {
     on_page(|| {
         let mut page = Page::new(Options::default());

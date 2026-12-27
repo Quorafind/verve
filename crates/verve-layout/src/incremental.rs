@@ -79,6 +79,78 @@ pub(crate) enum Step {
     Full,
 }
 
+impl Step {
+    /// 仅在显式诊断时检查增量更新的原因，不记录页面内容或节点标识。
+    pub(crate) fn trace_update(&self, old: &Snapshot, new: &Snapshot, changes: &Changes) {
+        let (name, looks, holders, restyles) = match self {
+            Self::Skip => return,
+            Self::Full => ("full", 0, 0, 0),
+            Self::Subtree(_) => ("subtree", 0, 0, 0),
+            Self::Paint(_) => return,
+            Self::Holders(nodes) => ("inline", 0, nodes.len(), 0),
+            Self::Patch {
+                looks,
+                holders,
+                restyles,
+            } => ("patch", looks.len(), holders.len(), restyles.len()),
+        };
+        let mut text = 0;
+        let mut attrs = 0;
+        for &id in &changes.nodes {
+            if is_text(old, id) || is_text(new, id) {
+                text += 1;
+            } else if !same_but_style(old, new, id) {
+                attrs += 1;
+            }
+        }
+        let mut geometry = 0;
+        let mut paint = 0;
+        let mut composite = 0;
+        for &id in &changes.restyled {
+            match Impact::between(old.styles.style(id), new.styles.style(id)) {
+                Impact::Layout => {
+                    geometry += 1;
+                    if geometry == 1 && !matches!(self, Self::Full) {
+                        trace_first_layout_change(old, new, id);
+                    }
+                }
+                Impact::Paint => paint += 1,
+                Impact::Composite => composite += 1,
+                Impact::None => {}
+            }
+        }
+        crate::trace::instant(
+            "update",
+            name,
+            &[
+                ("looks", looks as u64),
+                ("holders", holders as u64),
+                ("restyles", restyles as u64),
+                ("text_nodes", text),
+                ("content", attrs),
+                ("layout_changes", geometry),
+                ("paint_changes", paint),
+                ("opacity_changes", composite),
+            ],
+        );
+    }
+}
+
+/// 每批仅抽样首项几何变更。只记录固定的 CSS 属性名，不记录网页内容、节点或值。
+fn trace_first_layout_change(old: &Snapshot, new: &Snapshot, id: NodeId) {
+    let (Some(before), Some(after)) = (old.styles.style(id), new.styles.style(id)) else {
+        return;
+    };
+    before.for_each_plain_diff(after, |name| {
+        if Impact::of(name) != Impact::Layout {
+            return true;
+        }
+        let label = verve_dom::css::property_label(name).unwrap_or("other");
+        crate::trace::instant("layout.first_property", label, &[]);
+        false
+    });
+}
+
 /// Memoized `is_rendered` lookup over `old` and `new` snapshots so `classify` does not re-walk
 /// ancestor chains for every changed or restyled node.
 pub(crate) struct Shown<'a> {
@@ -602,6 +674,30 @@ pub(crate) struct PreparedPatch {
     pub rereads: Vec<Reread>,
 }
 
+impl PreparedPatch {
+    /// 属性级分类对颜色等属性保守地要求布局。读取实际盒属性后，若所有布局输入
+    /// 均与之前一致，直接沿用绘制更新路径。行内内容、图片尺寸和约束变化仍需重排。
+    pub(crate) fn can_repaint(&self, tree: &BoxTree) -> bool {
+        self.rereads.is_empty()
+            && !self.restyles.is_empty()
+            && self.restyles.iter().all(|(index, updated)| {
+                let old = &tree.boxes[*index];
+                !old.props.has_cis_auto()
+                    && old
+                        .props
+                        .same_but_looks(updated, tree.style_of(*index), false)
+            })
+    }
+
+    pub(crate) fn into_looks(mut self) -> Vec<(usize, Rc<BoxProps>)> {
+        debug_assert!(self.rereads.is_empty());
+        // classify 已排除 looks 与 restyles 的交集，合并后恢复原树序。
+        self.looks.append(&mut self.restyles);
+        self.looks.sort_unstable_by_key(|(index, _)| *index);
+        self.looks
+    }
+}
+
 /// Validates and reads all box/inline updates for a [`Step::Patch`]; returns `None` to fall back
 /// to a full layout when any structural invariant does not hold.
 pub(crate) fn prepare_patch(
@@ -682,14 +778,7 @@ pub(crate) fn install_patch(
         let taffy = tree.boxes[index].taffy;
         if let Some(new_style) = props.style.as_ref() {
             let materialized = tree.taffy.materialize_style_rc(new_style, props.calcs());
-            if tree
-                .taffy
-                .style(taffy)
-                .is_ok_and(|current| *current != *materialized)
-            {
-                let _ = tree.taffy.set_style_rc(taffy, materialized);
-                style_changed = true;
-            }
+            style_changed |= tree.taffy.update_style(taffy, materialized);
         }
         tree.taffy
             .set_float_shape(taffy, props.shape_outside().cloned());
@@ -709,14 +798,7 @@ pub(crate) fn install_patch(
         let taffy = tree.boxes[index].taffy;
         if let Some(new_style) = props.style.as_ref() {
             let materialized = tree.taffy.materialize_style_rc(new_style, props.calcs());
-            if tree
-                .taffy
-                .style(taffy)
-                .is_ok_and(|current| *current != *materialized)
-            {
-                let _ = tree.taffy.set_style_rc(taffy, materialized);
-                style_changed = true;
-            }
+            style_changed |= tree.taffy.update_style(taffy, materialized);
         }
         tree.taffy
             .set_float_shape(taffy, props.shape_outside().cloned());
@@ -962,7 +1044,8 @@ fn reread_props_compatible(
         return node.props.same_but_looks(
             props,
             tree.style_of(index),
-            !tree.subtree_has_fixed(index),
+            node.props.contains_fixed == props.contains_fixed
+                || !tree.transform_rebinds_descendants(index),
         );
     }
     if !node.props.same_structure(props)
@@ -1409,8 +1492,8 @@ fn patches(
             return None;
         }
         let props = read_box_in_tree(snapshot, tree, measurer, root, index, remembered);
-        let allow_fixed_flip =
-            node.props.contains_fixed == props.contains_fixed || !tree.subtree_has_fixed(index);
+        let allow_fixed_flip = node.props.contains_fixed == props.contains_fixed
+            || !tree.transform_rebinds_descendants(index);
         if !node
             .props
             .same_but_looks(&props, tree.style_of(index), allow_fixed_flip)

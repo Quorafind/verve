@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::common::{Page, on_page};
 use url::Url;
-use verve_dom::{LoadError, LoadRequest, LoadResult, Loader, Options};
+use verve_dom::{CorsMode, LoadError, LoadRequest, LoadResult, Loader, Options};
 
 type FetchCounts = Rc<RefCell<HashMap<String, usize>>>;
 type PendingFetch = (LoadRequest, Box<dyn FnOnce(LoadResult)>);
@@ -139,6 +139,97 @@ fn drain_all(page: &mut Page, loader: &AsyncLoader, queue: &RefCell<Vec<PendingF
 }
 
 #[test]
+fn literal_dynamic_import_fetches_only_when_called_and_shares_the_request() {
+    on_page(|| {
+        let html = r#"<!doctype html>
+            <script>
+              window.log = [];
+              window.addEventListener("load", () => window.log.push("load"));
+            </script>
+            <script type="module">
+              import { lazy } from './dep.js';
+              window.lazy = lazy;
+              window.log.push('main');
+            </script>"#;
+        let files = [
+            ("dep.js", "export const lazy = () => import('./lazy.js');"),
+            ("lazy.js", "export const value = 42;"),
+        ];
+        let (mut page, loader, counts, queue) = make_page(&files, &[]);
+        page.document
+            .load_html(&mut page.runtime, "app://site/index.html", html);
+        page.document.pump_loads(&mut page.runtime);
+        page.settle();
+        assert_eq!(page.eval("window.log.join(',')"), "");
+        assert_eq!(queue.borrow().len(), 1);
+        let (req, done) = queue.borrow_mut().pop().unwrap();
+        assert_eq!(req.url.path(), "/dep.js");
+        done(loader.answer(req));
+
+        // 只交付静态依赖，未调用的 import() 不应发起请求或阻塞页面。
+        for _ in 0..3 {
+            page.document.pump_loads(&mut page.runtime);
+            page.settle();
+        }
+        assert!(
+            queue.borrow().is_empty(),
+            "unused lazy module was requested"
+        );
+        assert_eq!(page.eval("window.log.join(',')"), "main,load");
+
+        page.eval("Promise.all([window.lazy(), window.lazy()]).then(([a,b]) => window.log.push(a === b && a.value));");
+        page.document.pump_loads(&mut page.runtime);
+        assert_eq!(page.eval("window.log.join(',')"), "main,load");
+        assert_eq!(queue.borrow().len(), 1);
+        drain_all(&mut page, &loader, &queue);
+        assert_eq!(page.eval("window.log.join(',')"), "main,load,42");
+        assert_eq!(counts.borrow().get("lazy.js").copied(), Some(1));
+    });
+}
+
+#[test]
+fn literal_dynamic_import_preserves_explicit_module_credentials() {
+    on_page(|| {
+        let html = r#"<!doctype html><script type="module" crossorigin="use-credentials">
+            window.result = (await import('./private.js')).value;
+        </script>"#;
+        let files = [("private.js", "export const value = 'ok';")];
+        let (mut page, loader, counts, queue) = make_page(&files, &[]);
+        page.document
+            .load_html(&mut page.runtime, "app://site/index.html", html);
+        page.document.pump_loads(&mut page.runtime);
+        assert_eq!(queue.borrow().len(), 1);
+        assert_eq!(
+            queue.borrow()[0].0.cors,
+            CorsMode::Cors { credentials: true }
+        );
+        drain_all(&mut page, &loader, &queue);
+        assert_eq!(page.eval("window.result"), "ok");
+        assert_eq!(counts.borrow().get("private.js").copied(), Some(1));
+    });
+}
+
+#[test]
+fn top_level_await_literal_import_starts_after_module_execution_begins() {
+    on_page(|| {
+        let html = r#"<!doctype html><script type="module">
+            window.result = 'waiting';
+            window.result = (await import('./chunk.js')).value;
+        </script>"#;
+        let files = [("chunk.js", "export const value = 'done';")];
+        let (mut page, loader, counts, queue) = make_page(&files, &[]);
+        page.document
+            .load_html(&mut page.runtime, "app://site/index.html", html);
+        page.document.pump_loads(&mut page.runtime);
+        page.settle();
+        assert_eq!(page.eval("window.result"), "waiting");
+        drain_all(&mut page, &loader, &queue);
+        assert_eq!(page.eval("window.result"), "done");
+        assert_eq!(counts.borrow().get("chunk.js").copied(), Some(1));
+    });
+}
+
+#[test]
 fn dynamic_import_expression_fetches_graph_redirects_importmap_cycles_and_errors() {
     on_page(|| {
         let html = r#"<!doctype html>
@@ -223,7 +314,10 @@ fn modulepreload_warms_graph_without_blocking_load_or_duplicating_requests() {
                 "assets/lazy.js",
                 "import { n } from './sub.js'; export const out = 'warm-' + n;",
             ),
-            ("assets/sub.js", "export const n = 7;"),
+            (
+                "assets/sub.js",
+                "export const n = 7; export const later = () => import('./unused.js');",
+            ),
             ("assets/fresh.js", "export const ok = 'fresh-ok';"),
         ];
         let (mut page, loader, counts, queue) = make_page(&files, &[]);
@@ -250,6 +344,7 @@ fn modulepreload_warms_graph_without_blocking_load_or_duplicating_requests() {
         drain_all(&mut page, &loader, &queue);
         assert_eq!(counts.borrow().get("assets/lazy.js").copied(), Some(1));
         assert_eq!(counts.borrow().get("assets/sub.js").copied(), Some(1));
+        assert!(!counts.borrow().contains_key("assets/unused.js"));
 
         // Now trigger dynamic import() for the preloaded chunk: must reuse cached graph with 0 extra fetches.
         page.eval("import('/assets/' + 'lazy.js').then(m => { window.res = m.out; });");

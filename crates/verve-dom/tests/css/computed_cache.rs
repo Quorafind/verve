@@ -7,6 +7,65 @@ use crate::common::{Page, on_page, style, styled};
 use verve_dom::{FrameClock, Options};
 
 #[test]
+fn same_metadata_writes_do_not_restyle_descendants_of_has_anchors() {
+    on_page(|| {
+        use verve_dom::css::profile;
+
+        let mut page = styled(
+            ".row { color: black } main:has(a[aria-current=page][data-active=yes]) .row { color: red }",
+            &format!(
+                "<main><a aria-current=page data-active=yes>Current</a>{}</main>",
+                "<div class=row>Content</div>".repeat(64)
+            ),
+        );
+        assert_eq!(
+            page.eval("getComputedStyle(document.querySelector('.row')).color"),
+            "rgb(255, 0, 0)"
+        );
+        let initial = page.document.update();
+        let link = page.find("a");
+
+        profile::take();
+        profile::enable(true);
+        page.eval(
+            r"
+            (() => {
+              const link = document.querySelector('a');
+              for (let repeat = 0; repeat < 20; repeat++) {
+                link.setAttribute('ARIA-CURRENT', 'page');
+                link.setAttribute('data-active', 'yes');
+              }
+            })()
+            ",
+        );
+        let unchanged = page.document.update();
+        profile::enable(false);
+        assert_eq!(profile::take().1, 0);
+        assert!(unchanged.changes.is_empty());
+        assert_eq!(unchanged.snapshot.revision, initial.snapshot.revision);
+
+        page.eval("document.querySelector('a').setAttribute('aria-current', 'step')");
+        let changed = page.document.update();
+        assert!(changed.changes.nodes.contains(&link));
+        assert_eq!(
+            page.eval("getComputedStyle(document.querySelector('.row')).color"),
+            "rgb(0, 0, 0)"
+        );
+        page.eval("document.querySelector('a').setAttribute('aria-current', 'page')");
+        assert_eq!(
+            page.eval("getComputedStyle(document.querySelector('.row')).color"),
+            "rgb(255, 0, 0)"
+        );
+        page.eval("document.querySelector('a').setAttribute('data-active', 'no')");
+        assert_eq!(
+            page.eval("getComputedStyle(document.querySelector('.row')).color"),
+            "rgb(0, 0, 0)"
+        );
+        assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
+
+#[test]
 fn a_cached_read_follows_a_class_change() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -611,6 +670,30 @@ fn a_sibling_rule_reaches_the_next_sibling_though_it_is_in_another_slot() {
     assert_eq!(out, format!("{RED}|{BLACK}"));
 }
 
+#[test]
+fn identical_declarations_still_use_each_nodes_attributes_and_sibling_position() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r#"
+            (() => {
+                document.head.innerHTML = '<style>i { width: attr(data-w px, 1px) }</style>';
+                document.body.innerHTML = '<i data-w="7"></i><i data-w="23"></i>' +
+                    '<b style="order:sibling-index()"></b><b style="order:sibling-index()"></b>';
+                const [a, b, c, d] = document.body.children;
+                const read = () => [getComputedStyle(a).width, getComputedStyle(b).width,
+                    getComputedStyle(c).order, getComputedStyle(d).order].join(',');
+                const before = read();
+                a.setAttribute('data-w', '19');
+                document.body.insertBefore(d, c);
+                return before + '|' + read();
+            })()
+            "#,
+        );
+        assert_eq!(out, "7px,23px,3,4|19px,23px,4,3");
+    });
+}
+
 /// Gap 16: a closed `<details>` hides its non-`<summary>` children from layout's `flat_children`,
 /// yet style cascade keeps their computed styles cached and up to date on class changes.
 #[test]
@@ -649,5 +732,217 @@ fn closed_details_hidden_children_stay_cached_without_entering_flat_tree() {
             Some("rgb(255, 0, 0)"),
             "hidden child style must be present in the cascade cache"
         );
+    });
+}
+
+// 在 resize 监听器里立即读样式，避免 update() 先刷新缓存而掩盖事件中的旧值。
+fn viewport_restyle_page(css: &str, body: &str, read: &str, initial: &str) -> Page {
+    let mut page = styled(css, body);
+    page.document.set_viewport(&mut page.runtime, 800., 600.);
+    page.eval(&format!(
+        "window.readViewport = () => {{
+            const css = (id, pseudo = '') => getComputedStyle(document.getElementById(id), pseudo);
+            return [{read}].join(',');
+         }};
+         window.addEventListener('resize', () => window.atResize = window.readViewport());"
+    ));
+    assert_eq!(page.eval("window.readViewport()"), initial);
+    page.document.update();
+    assert!(page.document.restyle_disagreements().is_empty());
+    page
+}
+
+fn viewport_restyle_resize(page: &mut Page, width: f32, height: f32, expected: &str) {
+    page.eval("window.atResize = null");
+    page.document.set_viewport(&mut page.runtime, width, height);
+    assert_eq!(page.eval("window.atResize"), expected);
+    let disagreements = page.document.restyle_disagreements();
+    assert!(disagreements.is_empty(), "stale nodes: {disagreements:?}");
+}
+
+#[test]
+fn viewport_restyle_nested_container_reaches_descendants_without_restyling_the_page() {
+    on_page(|| {
+        let mut page = viewport_restyle_page(
+            ".outer {container-type:inline-size;width:80vw} .leaf {height:10px} @container (min-width:700px) { .leaf {height:20px} }",
+            "<main class=outer><section><div><b id=a class=leaf></b></div></section></main><aside>fixed</aside>",
+            "css('a').height",
+            "10px",
+        );
+        viewport_restyle_resize(&mut page, 1000., 660., "20px");
+        assert!(!page.document.update().changes.restyled_all);
+        viewport_restyle_resize(&mut page, 750., 680., "10px");
+        assert!(!page.document.update().changes.restyled_all);
+    });
+}
+
+#[test]
+fn viewport_restyle_sparse_units_within_breakpoint_avoid_full_cascade() {
+    on_page(|| {
+        let mut page = viewport_restyle_page(
+            "@media (min-width: 500px) { #box { width: 50vw; height: 25vh } }",
+            &format!("<div id=box></div>{}", "<p>fixed</p>".repeat(64)),
+            "css('box').width, css('box').height",
+            "400px,150px",
+        );
+        viewport_restyle_resize(&mut page, 1000., 800., "500px,200px");
+        assert!(!page.document.update().changes.restyled_all);
+    });
+}
+
+#[test]
+fn viewport_restyle_shared_siblings_and_distinct_parents() {
+    on_page(|| {
+        let mut page = viewport_restyle_page(
+            ".box { width: 25vw }",
+            "<div><i class=box id=a></i><i class=box id=b></i></div>\
+             <div><i class=box id=c></i></div>",
+            "css('a').width, css('b').width, css('c').width",
+            "200px,200px,200px",
+        );
+        viewport_restyle_resize(&mut page, 1200., 600., "300px,300px,300px");
+        page.document.update();
+        viewport_restyle_resize(&mut page, 400., 600., "100px,100px,100px");
+    });
+}
+
+#[test]
+fn viewport_restyle_pseudo_elements_and_inherited_custom_properties() {
+    on_page(|| {
+        let mut page = viewport_restyle_page(
+            "#host::before { content: 'x'; display: block; width: 50vw }
+             section { --size: 5vh; font-size: var(--size) }
+             #child { width: var(--size) }",
+            "<div id=host></div><section><span id=child></span></section>",
+            "css('host', '::before').width, css('child').fontSize, css('child').width",
+            "400px,30px,30px",
+        );
+        viewport_restyle_resize(&mut page, 1000., 800., "500px,40px,40px");
+        viewport_restyle_resize(&mut page, 1000., 400., "500px,20px,20px");
+    });
+}
+
+#[test]
+fn viewport_restyle_equal_values_switch_units_across_pending_dom_changes() {
+    on_page(|| {
+        let mut page = viewport_restyle_page(
+            ".fluid { width: 50vw } .fixed { width: 400px }",
+            "<div id=a class=fluid></div><div id=b class=fixed></div>",
+            "css('a').width, css('b').width",
+            "400px,400px",
+        );
+        // 像素值不变，视口依赖却从 a 移到了 b。
+        page.eval(
+            "document.getElementById('a').className = 'fixed';
+             document.getElementById('b').className = 'fluid';",
+        );
+        assert_eq!(page.eval("window.readViewport()"), "400px,400px");
+        page.document.update();
+        viewport_restyle_resize(&mut page, 1000., 600., "400px,500px");
+        // DOM 写入与下一次 resize 之间不读取样式。
+        page.eval(
+            "document.getElementById('a').style.width = '50vw';
+             document.getElementById('b').style.width = '500px';",
+        );
+        viewport_restyle_resize(&mut page, 1200., 600., "600px,500px");
+    });
+}
+
+#[test]
+fn viewport_restyle_root_font_resolves_rem_and_inherited_sizes() {
+    on_page(|| {
+        let mut page = viewport_restyle_page(
+            "html { font-size: 2vw } #scaled { font-size: 1.5rem }",
+            "<div id=plain></div><div id=scaled><span id=child></span></div>",
+            "css('plain').fontSize, css('scaled').fontSize, css('child').fontSize",
+            "16px,24px,24px",
+        );
+        viewport_restyle_resize(&mut page, 1000., 600., "20px,30px,30px");
+        page.eval("document.documentElement.style.fontSize = '18px'");
+        viewport_restyle_resize(&mut page, 1200., 600., "18px,27px,27px");
+    });
+}
+
+#[test]
+fn viewport_restyle_named_container_toggles_deep_pseudo_elements_in_both_directions() {
+    on_page(|| {
+        // 只有伪元素的规则随断点变化，两个中间节点和宿主本身的样式保持不变。
+        let mut page = viewport_restyle_page(
+            ".outer { container-name: card; container-type: inline-size; width: 50vw }
+             .leaf::before { content: 'x'; display: block; height: 10px }
+             @container card (min-width: 450px) { .leaf::before { height: 20px } }",
+            "<main class=outer><section><div><span id=a class=leaf></span>\
+             <span id=b class=leaf></span></div></section></main>",
+            "css('a', '::before').height, css('b', '::before').height",
+            "10px,10px",
+        );
+        viewport_restyle_resize(&mut page, 1000., 600., "20px,20px");
+        page.document.update();
+        viewport_restyle_resize(&mut page, 800., 600., "10px,10px");
+    });
+}
+
+#[test]
+fn viewport_restyle_deep_container_units_distinguish_initially_equal_containers() {
+    on_page(|| {
+        // 两棵子树初始尺寸相同，仅第一棵的容器宽度依赖视口。
+        let mut page = viewport_restyle_page(
+            "main, aside { container-type: inline-size; width: 400px }
+             main { width: 50vw }
+             .leaf { width: 25cqw }",
+            "<main><section><div><span id=a class=leaf></span>\
+             <span id=b class=leaf></span></div></section></main>\
+             <aside><section><div><span id=c class=leaf></span></div></section></aside>",
+            "css('a').width, css('b').width, css('c').width",
+            "100px,100px,100px",
+        );
+        viewport_restyle_resize(&mut page, 1200., 600., "150px,150px,100px");
+        viewport_restyle_resize(&mut page, 640., 600., "80px,80px,100px");
+    });
+}
+
+#[test]
+fn registered_property_resets_and_explicit_inheritance_survive_parent_edits() {
+    on_page(|| {
+        // 跨过自定义属性链的深度上限，保留足够多的普通变量来覆盖共享层。
+        let mut page = styled(
+            "@property --gap { syntax: '<length>'; inherits: false; initial-value: 8px }
+             main { --gap: 24px; --a: 1; --b: 2; --c: 3; --d: 4; --e: 5; --f: 6; --g: 7; --h: 8 }
+             main, div { padding-left: var(--gap) }
+             #inherit { --gap: inherit }
+             #unset { --gap: unset }
+             #initial { --gap: initial }",
+            &format!(
+                "<main id=parent><div id=normal></div><div id=unset></div><div id=initial></div>
+                 <div id=inherit>{}<div id=deep></div>{}</div></main>",
+                "<section>".repeat(12),
+                "</section>".repeat(12)
+            ),
+        );
+        // 让父值先与注册初值重合，再分离，显式继承者仍须随父值更新。
+        for value in ["24px", "8px", "36px", "8px"] {
+            if value != "24px" {
+                page.eval(&format!(
+                    "document.getElementById('parent').style.setProperty('--gap', '{value}')"
+                ));
+            }
+            for id in ["parent", "inherit", "normal", "unset", "initial", "deep"] {
+                let expected = if matches!(id, "parent" | "inherit") {
+                    value
+                } else {
+                    "8px"
+                };
+                for property in ["--gap", "padding-left"] {
+                    assert_eq!(
+                        style(&mut page, id, property),
+                        expected,
+                        "{id} {property} at {value}"
+                    );
+                }
+            }
+            assert_eq!(style(&mut page, "deep", "--h"), "8");
+            let missed = page.document.restyle_disagreements();
+            assert!(missed.is_empty(), "parent {value}: {missed:?}");
+        }
     });
 }

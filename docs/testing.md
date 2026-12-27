@@ -90,7 +90,7 @@ scripts/test.ps1 boa jit-t2:deopt -- --nocapture
 | `gpu` | `parse` / `surface` / `webgpu` / `webgl` / `glsl` | `scripts/test.ps1 gpu [feature]` | `verve-gpu --lib --test gpu`（单顶层 harness 按功能子模块过滤） | `crates/verve-gpu/` |
 | `page` | `layout` / `images` / `media` / `input` | `scripts/test.ps1 page [feature]` | `verve-page --lib --test page`（单顶层 harness 按功能子模块过滤） | `crates/verve-page/` |
 | `webview` | `dom` / `input` / `screenshot` / `plan` | `scripts/test.ps1 webview [feature]` | `verve-webview --lib`（按 `dom_view`/`keymap`/`screenshot`/`plan` 等子模块过滤） | `crates/verve-webview/` |
-| `browser` | `tabs` / `policy` / `guest` / `gpu-smoke` | `scripts/test.ps1 browser [feature]` | `verve-browser --lib --test browser --test gpu_smoke`（亦兼容旧别名 `browser gpu\|page\|webview`） | `crates/verve-browser/` |
+| `browser` | `window` / `tabs` / `policy` / `guest` / `gpu-smoke` | `scripts/test.ps1 browser [feature]` | `window` 使用 [Rune 整窗截图和交互](browser-gui.zh-CN.md#离线复现与截图)。全量先测 Rune，再执行默认的 `--lib --test browser --test gpu_smoke` | `crates/verve-browser/` |
 | `boa` | `heap` | `scripts/test.ps1 boa heap` | `cargo test --manifest-path boa/Cargo.toml -p boa_heap` | `boa/core/heap/` |
 | `boa` | `mir` | `scripts/test.ps1 boa mir` | `cargo test --manifest-path boa/Cargo.toml -p boa_mir` | `boa/core/mir/` |
 | `boa` | `masm` | `scripts/test.ps1 boa masm` | `cargo test --manifest-path boa/Cargo.toml -p boa_masm` | `boa/core/masm/` |

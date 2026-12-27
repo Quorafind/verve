@@ -39,6 +39,8 @@
 
 ### 3. `verve-browser` —— 独立纯 Rust 多标签浏览器
 
+浏览器 v0.2.0 在 SVG 延迟重绘时保留当前滚动位置，跟踪跨 SVG 的渐变引用，并在子内容跨越视口边缘时复用符合条件的圆角卡片。
+
 零 Electron、零 Chromium 的独立多标签桌面浏览器，直接构建于 `verve`（默认开启 JIT v2 并收紧每标签页代码预算，支持 `--jitless`）、`verve-dom`、`verve-layout`、`verve-page`、`verve-webview`、`verve-gpu`（WebGL 1/2 与 WebGPU）与 GPUI 之上，提供每标签页零信任 Isolate 沙盒、HTML5 媒体/MSE、后台休眠/丢弃与无头 `--check` / `--screenshot` 验证模式。
 
 ---
@@ -186,11 +188,18 @@ cargo build --locked --release -p verve-gpui --bin electron --features jit
 # 构建独立纯 Rust 多标签浏览器（含 JIT v2）
 cargo build --locked --release -p verve-browser --bin verve-browser --features jit
 
+# Rune 整窗离线截图与独立优化构建（CI 使用 Rust 1.99.1）
+cargo browser-window --demo --cpu --snap target/window.png
+cargo browser-rune
+
 # 运行测试套件
 cargo test --locked
 cargo test --locked -p verve-electron
 cargo test --locked -p verve-browser
 ```
+
+默认桌面前端仍为 GPUI。共享交互层、Rune 实验范围及无窗口交互测试见
+[浏览器 GUI 接入指南](docs/browser-gui.zh-CN.md)。
 
 ### 仓库结构
 
@@ -215,7 +224,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 ---
 
-## 已知限制（v0.2.1 / v39.2.0-verve.4 / browser v0.1.5）
+## 已知限制（v0.2.1 / v39.2.0-verve.4 / browser v0.2.0）
 
 - **JIT v2 的 AArch64 后端**：T1/T2 原生代码生成目前覆盖 `x86_64`；`aarch64` 构建会自动安全运行在 T0 解释器模式。
 - **Chromium 专有特性**：WebRTC、`printToPDF`、`desktopCapturer`、Chrome 扩展、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议不在支持范围内（`WebGL 1/2` 与 `WebGPU` 已在 `verve-browser` 默认启用，亦可通过 `verve-dom` 的 `gpu` feature 按需开启；性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。

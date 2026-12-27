@@ -7,6 +7,7 @@
 //! parallel instead of serializing them behind every preceding script.
 
 use url::Url;
+use verve::transport::ConnectionHint;
 
 use super::{CorsMode, Destination, Document, Ready, Wait, net, script};
 use crate::css::{Environment, MediaQuery};
@@ -33,6 +34,12 @@ pub(crate) struct PreloadKey {
 pub(crate) enum PreloadEntry {
     /// Request is still in flight; real consumers attach here so only one network fetch runs.
     Fetching(Vec<Wait>),
+    /// 正常解析时发出的样式请求。只合并同一主文档内尚未交付的请求。
+    Sheets {
+        initiator: Url,
+        committed_at: Option<web_time::Instant>,
+        waiters: Vec<Wait>,
+    },
     /// Request completed before the real parser reached the tag; consumed immediately on demand.
     Done(net::Received),
 }
@@ -40,8 +47,86 @@ pub(crate) enum PreloadEntry {
 impl PreloadEntry {
     /// Whether any real consumer waiting on this preload must delay `window.onload`.
     pub(super) fn holds_load(&self) -> bool {
-        matches!(self, Self::Fetching(waiters) if waiters.iter().any(Wait::holds_load))
+        match self {
+            Self::Fetching(waiters) => waiters.iter().any(Wait::holds_load),
+            Self::Sheets { .. } => true,
+            Self::Done(_) => false,
+        }
     }
+}
+
+/// 仅复用浏览器解析主文档时发出的普通样式请求。显式预加载、脚本插入、
+/// 子帧和宿主自定义加载器各自保留原有的请求及生命周期。
+fn parser_sheet(state: &crate::state::State, url: &Url, wait: &Wait) -> bool {
+    let Wait::Sheet {
+        node,
+        blocks_load: true,
+        ..
+    } = wait
+    else {
+        return false;
+    };
+    state.load.loader.is_none()
+        && state.load.ready == super::Ready::Loading
+        && state.load.phase == super::Phase::Reading
+        && matches!(url.scheme(), "http" | "https")
+        && state.dom.is_parser_made(*node)
+        && state.dom.root_of(*node) == state.dom.document
+        && ["integrity", "referrerpolicy", "nonce", "fetchpriority"]
+            .iter()
+            .all(|name| state.dom.get_attr(*node, name).is_none())
+}
+
+/// 返回需要实际发出的请求。已挂到现有请求或进入收件箱时不再发起网络请求。
+pub(super) fn attach(
+    state: &mut crate::state::State,
+    url: &Url,
+    destination: Destination,
+    cors: CorsMode,
+    wait: Wait,
+) -> Option<Wait> {
+    let key = PreloadKey {
+        url: url.to_string(),
+        destination,
+        cors,
+    };
+    let sheet = destination == Destination::Style && parser_sheet(state, url, &wait);
+    let load = &mut state.load;
+    match load.preloads.get_mut(&key) {
+        Some(PreloadEntry::Fetching(waiters)) => waiters.push(wait),
+        Some(PreloadEntry::Done(_)) => {
+            if let Some(PreloadEntry::Done(result)) = load.preloads.remove(&key) {
+                let token = load.next;
+                load.next += 1;
+                load.waiting.insert(token, wait);
+                load.inbox.borrow_mut().push((token, result));
+                load.resume = true;
+            }
+        }
+        Some(PreloadEntry::Sheets {
+            initiator,
+            committed_at,
+            waiters,
+        }) => {
+            if !sheet || *initiator != state.url || *committed_at != load.committed_at {
+                return Some(wait);
+            }
+            waiters.push(wait);
+        }
+        None if sheet => {
+            load.preloads.insert(
+                key.clone(),
+                PreloadEntry::Sheets {
+                    initiator: state.url.clone(),
+                    committed_at: load.committed_at,
+                    waiters: vec![wait],
+                },
+            );
+            return Some(Wait::Preload(key));
+        }
+        None => return Some(wait),
+    }
+    None
 }
 
 /// A single subresource discovered ahead of the blocked HTML parser.
@@ -56,7 +141,34 @@ pub(super) struct Candidate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PreconnectHint {
     pub url: Url,
-    pub with_tls: bool,
+    pub kind: ConnectionHint,
+}
+
+impl PreconnectHint {
+    pub(super) fn new(
+        url: Url,
+        connect: bool,
+        crossorigin: Option<&str>,
+        origin: Option<&str>,
+    ) -> Self {
+        let kind = if connect {
+            // 与实际加载一致：匿名 CORS 只在跨源时省略凭据。base 只影响地址解析。
+            let anonymous =
+                CorsMode::of_attribute(crossorigin) == CorsMode::Cors { credentials: false };
+            let credentials =
+                !anonymous || origin.is_none_or(|o| o == url.origin().ascii_serialization());
+            ConnectionHint::Connect { credentials }
+        } else {
+            ConnectionHint::Dns
+        };
+        Self { url, kind }
+    }
+}
+
+#[derive(Default)]
+struct WarmedPools {
+    anonymous: bool,
+    credentialed: bool,
 }
 
 /// Items discovered by one [`Scanner::scan`] step.
@@ -76,29 +188,29 @@ pub(super) struct Scanner {
     base_url: Option<Url>,
     emitted: usize,
     image_emitted: usize,
-    /// Origins already hinted for connection warmup (`origin_key -> with_tls`).
-    preconnected: FxHashMap<String, bool>,
+    /// 实际文档源，不受跨域 <base> 影响。关闭 Web 安全检查时不区分来源。
+    document_origin: Option<String>,
+    preconnected: FxHashMap<String, WarmedPools>,
 }
 
 impl Scanner {
     /// Records an origin-level preconnect/dns-prefetch hint and returns `true` when it should be
     /// dispatched (deduplicated per origin, allowing upgrade from `dns-prefetch` to `preconnect`).
-    pub(super) fn record_preconnect(&mut self, url: &Url, with_tls: bool) -> bool {
-        let Some(key) = preconnect_origin_key(url) else {
+    fn record_preconnect(&mut self, hint: &PreconnectHint) -> bool {
+        let Some(key) = preconnect_origin_key(&hint.url) else {
             return false;
         };
-        if let Some(prev_tls) = self.preconnected.get_mut(&key) {
-            if *prev_tls || !with_tls {
-                return false;
-            }
-            *prev_tls = true;
-            return true;
-        }
-        if self.preconnected.len() >= MAX_PRECONNECTS {
+        let seen = self.preconnected.contains_key(&key);
+        if !seen && self.preconnected.len() >= MAX_PRECONNECTS {
             return false;
         }
-        self.preconnected.insert(key, with_tls);
-        true
+        let pools = self.preconnected.entry(key).or_default();
+        let flag = match hint.kind {
+            ConnectionHint::Dns => return !seen,
+            ConnectionHint::Connect { credentials: true } => &mut pools.credentialed,
+            ConnectionHint::Connect { credentials: false } => &mut pools.anonymous,
+        };
+        !std::mem::replace(flag, true)
     }
 
     /// Scans `input` (from the unread network tail) and returns `(consumed_bytes, batch)`.
@@ -225,9 +337,13 @@ impl Scanner {
             return;
         }
         if name.eq_ignore_ascii_case("link") {
-            let hint = link_preconnect_hint(attr_slice, self.base_url.as_ref().unwrap_or(doc_base));
+            let hint = link_preconnect_hint(
+                attr_slice,
+                self.base_url.as_ref().unwrap_or(doc_base),
+                self.document_origin.as_deref(),
+            );
             if let Some(hint) = hint
-                && self.record_preconnect(&hint.url, hint.with_tls)
+                && self.record_preconnect(&hint)
             {
                 out.preconnects.push(hint);
             }
@@ -254,14 +370,14 @@ impl Scanner {
 
 /// Dispatches an origin-deduplicated `<link rel="preconnect">` / `dns-prefetch` hint to the
 /// realm's transport (if any).
-pub(super) fn hint_preconnect(context: &boa_engine::Context, url: &Url, with_tls: bool) {
+pub(super) fn hint_preconnect(context: &boa_engine::Context, hint: PreconnectHint) {
     let should_send = shared(context)
         .borrow_mut()
         .load
         .preload_scanner
-        .record_preconnect(url, with_tls);
+        .record_preconnect(&hint);
     if should_send {
-        verve::transport::preconnect(context, url, with_tls);
+        verve::transport::connection_hint(context, &hint.url, hint.kind);
     }
 }
 
@@ -272,6 +388,10 @@ pub(super) fn scan_ahead(doc: &Document, runtime: &mut verve::Runtime) {
         let mut state = doc.state.borrow_mut();
         let doc_base = state.base_url();
         let env = state.env.clone();
+        if !state.universal_access && state.load.preload_scanner.document_origin.is_none() {
+            state.load.preload_scanner.document_origin =
+                Some(state.document_origin(state.dom.document));
+        }
         let load = &mut state.load;
         let Some(parser) = load.parser.as_mut() else {
             return;
@@ -285,7 +405,7 @@ pub(super) fn scan_ahead(doc: &Document, runtime: &mut verve::Runtime) {
         found
     };
     for hint in batch.preconnects {
-        verve::transport::preconnect(runtime.context(), &hint.url, hint.with_tls);
+        verve::transport::connection_hint(runtime.context(), &hint.url, hint.kind);
     }
     if batch.candidates.is_empty() {
         return;
@@ -353,6 +473,7 @@ pub(super) fn arrived(
     let waiters = {
         let mut state = doc.state.borrow_mut();
         match state.load.preloads.remove(&key) {
+            Some(PreloadEntry::Sheets { waiters, .. }) => waiters,
             Some(PreloadEntry::Fetching(waiters)) if !waiters.is_empty() => waiters,
             Some(PreloadEntry::Fetching(_)) => {
                 if state.load.ready != Ready::Complete {
@@ -610,7 +731,7 @@ fn script_candidate(attrs: &str, base: &Url) -> Option<Candidate> {
     })
 }
 
-fn link_preconnect_hint(attrs: &str, base: &Url) -> Option<PreconnectHint> {
+fn link_preconnect_hint(attrs: &str, base: &Url, origin: Option<&str>) -> Option<PreconnectHint> {
     let rel = find_attr(attrs, "rel")?;
     let mut is_preconnect = false;
     let mut is_dns_prefetch = false;
@@ -629,10 +750,12 @@ fn link_preconnect_hint(attrs: &str, base: &Url) -> Option<PreconnectHint> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    Some(PreconnectHint {
+    Some(PreconnectHint::new(
         url,
-        with_tls: is_preconnect,
-    })
+        is_preconnect,
+        find_attr(attrs, "crossorigin").as_deref(),
+        origin,
+    ))
 }
 
 fn image_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidate> {
@@ -695,7 +818,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
             return Some(Candidate {
                 url,
                 destination: Destination::Style,
-                cors: CorsMode::NoCors,
+                cors: CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref()),
             });
         }
         return None;
@@ -709,7 +832,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
             return Some(Candidate {
                 url,
                 destination: Destination::Style,
-                cors: CorsMode::NoCors,
+                cors: CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref()),
             });
         }
         if trimmed.eq_ignore_ascii_case("script") {
@@ -761,10 +884,137 @@ mod tests {
     fn scan_all(html: &str) -> ScanBatch {
         let base = Url::parse("https://example.com/app/index.html").unwrap();
         let env = Environment::default();
-        let mut scanner = Scanner::default();
+        let mut scanner = Scanner {
+            document_origin: Some(base.origin().ascii_serialization()),
+            ..Scanner::default()
+        };
         let (used, found) = scanner.scan(html, true, &base, &env);
         assert_eq!(used, html.len());
         found
+    }
+
+    #[test]
+    fn preconnect_hint_pool_selection_matches_document_origin() {
+        let hints = scan_all(
+            r#"
+            <base href="https://cdn.test/">
+            <link rel=dns-prefetch href=/assets>
+            <link rel=preconnect crossorigin href=/styles>
+            <link rel=preconnect crossorigin="" href=/other>
+            <link rel=preconnect crossorigin=anonymous href=/more>
+            <link rel=preconnect crossorigin=use-credentials href=/account>
+            <link rel=preconnect href=/again>
+            <link rel=dns-prefetch href=/already>
+            <link rel=preconnect crossorigin href="https://example.com:443/">
+            <link rel=preconnect crossorigin href="https://example.com:444/">
+            <link rel=preconnect href="https://third.test/">
+        "#,
+        )
+        .preconnects;
+        let credentials = ConnectionHint::Connect { credentials: true };
+        let anonymous = ConnectionHint::Connect { credentials: false };
+        assert_eq!(
+            hints.iter().map(|h| h.kind).collect::<Vec<_>>(),
+            [
+                ConnectionHint::Dns,
+                anonymous,
+                credentials,
+                credentials,
+                anonymous,
+                credentials
+            ]
+        );
+        assert_eq!(hints[1].url.host_str(), Some("cdn.test"));
+    }
+
+    #[test]
+    fn preconnect_origin_limit_allows_upgrade_but_not_another_site() {
+        let mut scanner = Scanner::default();
+        let mut hint = PreconnectHint {
+            url: Url::parse("https://cdn.test/").expect("URL"),
+            kind: ConnectionHint::Dns,
+        };
+        for i in 0..MAX_PRECONNECTS {
+            hint.url
+                .set_host(Some(&format!("cdn{i}.test")))
+                .expect("host");
+            assert!(scanner.record_preconnect(&hint));
+            assert!(!scanner.record_preconnect(&hint));
+        }
+        hint.kind = ConnectionHint::Connect { credentials: false };
+        assert!(scanner.record_preconnect(&hint));
+        assert!(!scanner.record_preconnect(&hint));
+        hint.url.set_host(Some("extra.test")).expect("host");
+        assert!(!scanner.record_preconnect(&hint));
+    }
+
+    #[test]
+    fn preconnect_dom_uses_fetch_route_and_never_resolves_proxy_targets_locally() {
+        use std::sync::{Arc, Mutex};
+        use verve::transport::{Transport, TransportReply, TransportRequest, TransportRoute};
+
+        #[derive(Default)]
+        struct Hints(Mutex<Vec<(ConnectionHint, TransportRoute)>>);
+
+        impl Transport for Hints {
+            fn start(&self, _: TransportRequest, _: TransportReply) {
+                panic!("hints must not start HTTP requests")
+            }
+            fn pull(&self, _: u64) {}
+            fn cancel(&self, _: u64) {}
+            fn connection_hint(&self, _: &Url, kind: ConnectionHint, route: TransportRoute) {
+                self.0.lock().expect("hints").push((kind, route));
+            }
+        }
+
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut runtime = verve::Runtime::new();
+                let doc = crate::install(&mut runtime, crate::Options::default()).expect("DOM");
+                let log = Arc::new(Hints::default());
+                runtime.set_permissions(verve::Permissions::all());
+                runtime.set_transport(Some(log.clone()));
+                runtime.set_proxy_env(Some(verve::ProxyEnv {
+                    https_proxy: Some("http://proxy.test:3128".into()),
+                    no_proxy: Some("example.com".into()),
+                    ..Default::default()
+                }));
+                doc.load_html(
+                    &mut runtime,
+                    "https://example.com/",
+                    r#"<!doctype html>
+                <base href="https://cdn.test/">
+                <link rel=dns-prefetch href=/assets>
+                <link rel=preconnect crossorigin href=/styles>
+                <link rel=preconnect crossorigin=anonymous href=/scripts>
+                <link rel=preconnect href=/other>
+                <link rel=dns-prefetch href=https://example.com/>
+                <link rel=preconnect crossorigin href=https://example.com/>
+            "#,
+                );
+                let proxy = TransportRoute::Proxy {
+                    host: "proxy.test".into(),
+                    port: 3128,
+                    authorization: None,
+                };
+                let normal = ConnectionHint::Connect { credentials: true };
+                assert_eq!(
+                    log.0.lock().expect("log").as_slice(),
+                    [
+                        (
+                            ConnectionHint::Connect { credentials: false },
+                            proxy.clone()
+                        ),
+                        (normal, proxy),
+                        (ConnectionHint::Dns, TransportRoute::Direct),
+                        (normal, TransportRoute::Direct),
+                    ]
+                );
+            })
+            .expect("thread")
+            .join()
+            .expect("DOM test");
     }
 
     #[test]
@@ -819,8 +1069,11 @@ mod tests {
         let batch = scan_all(html);
         // Same origin upgrades once from dns-prefetch to preconnect, then deduplicates.
         assert_eq!(batch.preconnects.len(), 2);
-        assert!(!batch.preconnects[0].with_tls);
-        assert!(batch.preconnects[1].with_tls);
+        assert_eq!(batch.preconnects[0].kind, ConnectionHint::Dns);
+        assert_eq!(
+            batch.preconnects[1].kind,
+            ConnectionHint::Connect { credentials: true }
+        );
         assert_eq!(
             batch.preconnects[0].url.as_str(),
             "https://cdn.example.com/"

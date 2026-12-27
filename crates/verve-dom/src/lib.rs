@@ -123,7 +123,7 @@ pub use rect::Rect;
 pub use request::Request;
 pub use snapshot::{Snapshot, SnapshotData};
 pub use state::FrameClock;
-pub use storage::{FileStorage, StorageBackend};
+pub use storage::{FileStorage, StorageBackend, WebStorageArea};
 pub use world::{create_world, insert_stylesheet, remove_stylesheet};
 
 use state::{Shared, SheetOwner, shared};
@@ -301,7 +301,6 @@ impl Document {
     /// The viewport's size: `innerWidth`, `innerHeight`, what `@media` asks of. The window
     /// hears `resize`, and `matchMedia` lists whose answer moved hear `change`.
     pub fn set_viewport(&self, runtime: &mut verve::Runtime, width: f32, height: f32) {
-        let uses_viewport = self.view.borrow().computed.uses_viewport();
         {
             let mut state = self.state.borrow_mut();
             if state.env.width == width && state.env.height == height {
@@ -310,7 +309,9 @@ impl Document {
             let mut next = state.env.clone();
             next.width = width;
             next.height = height;
-            state.sync_environment(next, uses_viewport);
+            let computed = &mut self.view.borrow_mut().computed;
+            let full = computed.viewport_changed(state.dom.html, &next);
+            state.sync_environment(next, full, computed);
         }
         let context = runtime.context();
         let global: JsValue = context.global_object().into();
@@ -321,10 +322,7 @@ impl Document {
             "resize",
             &[("bubbles", false.into()), ("cancelable", false.into())],
         );
-        if let Err(error) = bind::window::media_changed(context) {
-            verve::report(context, &error);
-        }
-        runtime.run_microtasks();
+        self.notify_media_changes(runtime);
     }
 
     /// The colour scheme the window prefers: `prefers-color-scheme`.
@@ -337,8 +335,30 @@ impl Document {
             }
             let mut next = state.env.clone();
             next.dark = dark;
-            state.sync_environment(next, uses_color_scheme);
+            state.sync_environment(
+                next,
+                uses_color_scheme,
+                &mut self.view.borrow_mut().computed,
+            );
         }
+        self.notify_media_changes(runtime);
+    }
+
+    /// 设置网页的 `prefers-reduced-motion` 偏好。是否减少动画由网站决定。
+    pub fn set_reduced_motion(&self, runtime: &mut verve::Runtime, reduced: bool) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.env.reduced_motion == reduced {
+                return;
+            }
+            let mut next = state.env.clone();
+            next.reduced_motion = reduced;
+            state.sync_environment(next, false, &mut self.view.borrow_mut().computed);
+        }
+        self.notify_media_changes(runtime);
+    }
+
+    fn notify_media_changes(&self, runtime: &mut verve::Runtime) {
         let context = runtime.context();
         if let Err(error) = bind::window::media_changed(context) {
             verve::report(context, &error);
@@ -650,6 +670,201 @@ mod tests {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<super::Snapshot>();
         send_sync::<super::Changes>();
+    }
+
+    #[test]
+    fn viewport_units_keep_the_index_until_rules_change() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"document.head.innerHTML = '<style>body {width:50vw;height:10vh} @media (max-width:700px) { @media (max-height:600px) { body {width:25vw} } }</style>';"#,
+                )
+                .expect("stylesheet");
+            let index = || {
+                doc.update();
+                std::rc::Rc::as_ptr(&doc.state.borrow_mut().styler())
+            };
+            let sizes = |runtime: &mut verve::Runtime| {
+                verve::print(&runtime.eval("getComputedStyle(document.body).width + '/' + getComputedStyle(document.body).height").expect("sizes"))
+            };
+            let first = index();
+            doc.set_viewport(&mut runtime, 980., 750.);
+            assert_eq!(sizes(&mut runtime), "490px/75px");
+            assert_eq!(first, index(), "same media, same selector index");
+            // 内层高度条件此时仍被外层宽度挡住。之后第一次同时匹配时必须重建。
+            doc.set_viewport(&mut runtime, 900., 500.);
+            assert_eq!(sizes(&mut runtime), "450px/50px");
+            doc.set_viewport(&mut runtime, 600., 500.);
+            assert_eq!(sizes(&mut runtime), "150px/50px");
+            assert!(doc.restyle_disagreements().is_empty());
+            runtime
+                .eval(
+                    "document.head.firstChild.sheet.insertRule('body {height:35vh !important}',0)",
+                )
+                .expect("change stylesheet");
+            doc.set_viewport(&mut runtime, 580., 400.);
+            assert_eq!(sizes(&mut runtime), "145px/140px");
+            // 持有旧索引时不能在原位改变其环境。
+            let held = doc.state.borrow_mut().styler();
+            doc.set_viewport(&mut runtime, 560., 420.);
+            assert_eq!(sizes(&mut runtime), "140px/147px");
+            assert_ne!(std::rc::Rc::as_ptr(&held), index());
+            assert!(doc.restyle_disagreements().is_empty());
+        });
+    }
+
+    #[test]
+    fn viewport_restyle_media_targets_ids_classes_and_new_elements() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    document.head.innerHTML = '<style>#panel {font-size:14px} .tile {width:80px} @media (max-width:700px) { #panel {font-size:22px} .tile {width:42px} }</style>';
+                    document.body.innerHTML = '<div id="panel"><span></span></div><div class="tile"></div><aside></aside>';
+                    "#,
+                )
+                .expect("fixture");
+            let sizes = |runtime: &mut verve::Runtime| {
+                verve::print(&runtime.eval(
+                    "getComputedStyle(document.querySelector('span')).fontSize + '/' + getComputedStyle(document.querySelector('.tile')).width"
+                ).expect("inherited font size and width"))
+            };
+            doc.set_viewport(&mut runtime, 900., 600.);
+            doc.update();
+            assert_eq!(sizes(&mut runtime), "14px/80px");
+            doc.set_viewport(&mut runtime, 600., 600.);
+            assert!(!doc.update().changes.restyled_all);
+            assert_eq!(sizes(&mut runtime), "22px/42px");
+            assert!(doc.restyle_disagreements().is_empty());
+
+            runtime
+                .eval("document.body.appendChild(document.createElement('div')).className = 'tile'")
+                .expect("insert tile");
+            doc.update();
+            let last = |runtime: &mut verve::Runtime| {
+                verve::print(
+                    &runtime
+                        .eval("getComputedStyle(document.body.lastElementChild).width")
+                        .expect("new tile"),
+                )
+            };
+            assert_eq!(last(&mut runtime), "42px");
+            assert!(doc.restyle_disagreements().is_empty());
+            doc.set_viewport(&mut runtime, 900., 600.);
+            assert!(!doc.update().changes.restyled_all);
+            assert_eq!(sizes(&mut runtime), "14px/80px");
+            assert_eq!(last(&mut runtime), "80px");
+            assert!(doc.restyle_disagreements().is_empty());
+        });
+    }
+
+    #[test]
+    fn viewport_restyle_media_removes_pseudo_and_handles_pending_ancestor_change() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    document.head.innerHTML = '<style>.tile {width:80px} @media (max-width:700px) { .parent .tile {width:42px} } @media (max-width:500px) { .parent::before {content:"label"} }</style>';
+                    document.body.className = 'parent';
+                    document.body.innerHTML = '<div class="tile"></div>';
+                    "#,
+                )
+                .expect("fixture");
+            let body = doc.state.borrow().dom.body;
+            let has_before = || {
+                doc.view
+                    .borrow()
+                    .computed
+                    .cascaded_pseudo(body, crate::css::PseudoElement::Before)
+                    .is_some()
+            };
+            doc.set_viewport(&mut runtime, 400., 600.);
+            doc.update();
+            assert!(has_before());
+            doc.set_viewport(&mut runtime, 600., 600.);
+            doc.update();
+            assert!(!has_before());
+            assert!(doc.restyle_disagreements().is_empty());
+            let width = |runtime: &mut verve::Runtime| {
+                verve::print(
+                    &runtime
+                        .eval("getComputedStyle(document.querySelector('.tile')).width")
+                        .expect("tile width"),
+                )
+            };
+            assert_eq!(width(&mut runtime), "42px");
+            runtime
+                .eval("document.body.classList.remove('parent')")
+                .expect("remove ancestor class");
+            doc.set_viewport(&mut runtime, 900., 600.);
+            doc.update();
+            assert_eq!(width(&mut runtime), "80px");
+            assert!(doc.restyle_disagreements().is_empty());
+        });
+    }
+
+    #[test]
+    fn viewport_restyle_media_lazy_activation_keeps_index_and_source_order() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    document.head.innerHTML = `<style>
+                        .tile { width:80px; color:rgb(0, 0, 255) }
+                        @media (max-width:700px) {
+                            @media (max-height:500px) {
+                                .tile { width:42px; color:rgb(255, 0, 0); height:12px }
+                            }
+                        }
+                        .tile { height:30px }
+                    </style>`;
+                    document.body.innerHTML = '<div class="tile"></div>';
+                    "#,
+                )
+                .expect("fixture");
+            doc.set_viewport(&mut runtime, 900., 700.);
+            doc.update();
+            let index = || std::rc::Rc::as_ptr(&doc.state.borrow_mut().styler());
+            let initial = index();
+            let check = |runtime: &mut verve::Runtime, width, height, expected: &str| {
+                doc.set_viewport(runtime, width, height);
+                assert!(!doc.update().changes.restyled_all);
+                assert_eq!(index(), initial);
+                let styles = runtime
+                    .eval(
+                        r#"Array.from(document.querySelectorAll('.tile'), tile => {
+                            const s = getComputedStyle(tile);
+                            return [s.width, s.height, s.color].join('/');
+                        }).join('|')"#,
+                    )
+                    .expect("computed tiles");
+                assert_eq!(verve::print(&styles), expected);
+                assert!(doc.restyle_disagreements().is_empty());
+            };
+            let off = "80px/30px/rgb(0, 0, 255)";
+            let on = "42px/30px/rgb(255, 0, 0)";
+            check(&mut runtime, 900., 400., off);
+            check(&mut runtime, 600., 400., on);
+            check(&mut runtime, 600., 700., off);
+            runtime
+                .eval("document.body.appendChild(document.createElement('div')).className = 'tile'")
+                .expect("insert while inactive");
+            let both_off = format!("{off}|{off}");
+            let both_on = format!("{on}|{on}");
+            check(&mut runtime, 600., 700., &both_off);
+            for _ in 0..2 {
+                check(&mut runtime, 600., 400., &both_on);
+                check(&mut runtime, 900., 400., &both_off);
+            }
+        });
     }
 
     #[test]

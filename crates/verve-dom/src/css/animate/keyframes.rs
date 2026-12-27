@@ -2,7 +2,6 @@
 //! they run on, and the values they give at a point between them.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::css::calc::{Metrics, length, length_calc_with_metrics, math_text_with_metrics};
@@ -244,11 +243,6 @@ impl Keyframes {
         {
             return self.clone();
         }
-        let custom: HashMap<String, String> = base
-            .iter()
-            .filter(|(name, _)| name.starts_with("--"))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
         let root_font = surroundings.root_font();
         let font_size = font_size_of(Some(base));
         let parent_font = font_size_of(parent);
@@ -267,8 +261,8 @@ impl Keyframes {
             let mut mapped_decls: Vec<Declaration> = Vec::with_capacity(frame.declarations.len());
             for mut declaration in frame.declarations.drain(..) {
                 if declaration.value.contains("var(") {
-                    declaration.value =
-                        substitute(&declaration.value, &custom, 0).unwrap_or_default();
+                    // 按需查询层叠后的变量，不为每个关键帧目标复制整份继承变量表。
+                    declaration.value = substitute(&declaration.value, base, 0).unwrap_or_default();
                 }
                 if declaration.value.is_empty() {
                     continue;

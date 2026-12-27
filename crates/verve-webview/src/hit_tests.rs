@@ -74,6 +74,105 @@ const PAGE: &str = "<body style='margin:0;font:20px Arial'>\
         pointer-events:none'>Overlay</div>\
     <button id=n style='margin:0'>Plain</button></body>";
 
+#[gpui::test]
+fn secondary_click_belongs_to_the_visible_page_that_received_the_press(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::prelude::*;
+    use gpui::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, div, point, px,
+    };
+    use verve_page::{PageInput, PointerKind};
+
+    let page = showing(
+        "<body style='margin:0'><a id='link' href='#' style='display:block;width:300px;height:100px'></a></body>",
+    );
+    let snapshot = page.snapshot.expect("page snapshot");
+    let document = snapshot.dom.document;
+    let link = element(&snapshot, "link");
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let sink = received.clone();
+    let (_view, cx) = cx.add_window_view(|_, _| {
+        let mut view = crate::dom_view::DomView::new(None);
+        view.set_page(snapshot, (None, 1, &[]));
+        view.show(page.list.expect("display list"));
+        view.on_input(Rc::new(move |input| {
+            if let PageInput::Pointer {
+                kind,
+                pointer,
+                target,
+            } = input
+            {
+                sink.borrow_mut()
+                    .push((kind, pointer.button, pointer.buttons, target));
+            }
+        }));
+        view.set_highlight_overlay(Some(Rc::new(|_| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(60.))
+                .occlude()
+                .into_any_element()
+        })));
+        view
+    });
+    cx.run_until_parked();
+    received.borrow_mut().clear();
+    cx.update(|window, cx| {
+        let covered = point(px(20.), px(20.));
+        let visible = point(px(100.), px(20.));
+        let button = MouseButton::Right;
+        let down = |position| {
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            })
+        };
+        let up = |position| {
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            })
+        };
+        // 浮层只做遮挡，不主动拦截，窗口监听器仍会收到整组鼠标事件。
+        for event in [
+            up(visible),
+            down(covered),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: visible,
+                pressed_button: Some(button),
+                ..Default::default()
+            }),
+            up(visible),
+            down(visible),
+            up(covered),
+            down(visible),
+            up(visible),
+            up(visible),
+        ] {
+            window.dispatch_event(event, cx);
+        }
+    });
+    assert_eq!(
+        received.borrow().as_slice(),
+        &[
+            (PointerKind::Down, 2, 2, Some(link)),
+            (PointerKind::Up, 2, 0, Some(document)),
+            (PointerKind::Down, 2, 2, Some(link)),
+            (PointerKind::Up, 2, 0, Some(link)),
+        ]
+    );
+}
+
 #[test]
 fn no_event_is_targeted_at_a_node_of_text() {
     let mut state = showing(PAGE);

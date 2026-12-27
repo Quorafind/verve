@@ -9,7 +9,6 @@
 //! differs from the one its atoms were sized for, they are sized again, deepest first, until the
 //! numbers stop moving.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use taffy::{
@@ -17,12 +16,26 @@ use taffy::{
     WritingMode,
 };
 
+use verve_dom::fxhash::FxHashMap;
+
 use crate::inline::{Atom, Fragment, Ifc, RoomFit, along_and_across};
 use crate::layout::room_before_lines;
-use crate::layout_tree::LayoutTree;
+use crate::layout_tree::{IndependentSize, LayoutTree, MeasureScope};
 use crate::measure::TextMeasurer;
 use crate::props::{BaselineRule, Display, Follow, default_svg_box};
 use crate::tree::BoxTree;
+
+/// 恢复临时 inline-flex 宽度后，求解器的基线缓存可能已失效。
+/// 和实际约束一起保存最终基线。None 本身也是一个合法的结果。
+#[derive(Clone, Copy)]
+pub(crate) struct AtomFit {
+    requested: [f32; 2],
+    lines: WritingMode,
+    own: WritingMode,
+    rule: BaselineRule,
+    clips: bool,
+    baseline: Option<f32>,
+}
 
 /// Classifies one box's width determinacy (`is_definite`) and how its inline leaf resolves
 /// `AvailableSpace::Definite` from its style and its layout parent's state.
@@ -34,7 +47,7 @@ fn classify_box_fit(
     parent_definite: bool,
     parent_display: Option<Display>,
     parent_style: Option<&taffy::Style>,
-) -> (bool, RoomFit) {
+) -> RoomFit {
     let parent_flex_or_grid =
         parent_display.is_some_and(|d| d.is_flex_or_grid() || d == Display::Table);
     let is_col_flex_item = parent_style.is_some_and(|ps| {
@@ -80,7 +93,7 @@ fn classify_box_fit(
     } else {
         parent_definite && !is_justified
     };
-    let fit = if is_definite {
+    if is_definite {
         RoomFit::Fill
     } else if matches!(
         style.display,
@@ -94,8 +107,7 @@ fn classify_box_fit(
         RoomFit::ShrinkWidthWrapRoom
     } else {
         RoomFit::ShrinkBoth
-    };
-    (is_definite, fit)
+    }
 }
 
 /// Whether any of the sizes that `resolve_percentages` reads is a percentage or deferred `calc()`.
@@ -241,7 +253,7 @@ impl BoxTree {
             height: AvailableSpace::Definite(prev_layout.size.height),
         };
         let range = container..end;
-        let fits = self.subtree_room_fits_definite(container);
+        let fits = self.subtree_room_fits(container, true);
         let mut known: Vec<Option<(f32, f32)>> = vec![None; self.atoms.len()];
         for round in 0..ROUNDS {
             let atoms_changed = self.size_atoms_in(&range, &mut known, measurer);
@@ -251,6 +263,7 @@ impl BoxTree {
             let _ = self.taffy.compute_layout_with_measure(
                 container_taffy,
                 space,
+                MeasureScope::Local,
                 |known, available, _, context, _, bands, run_mode| {
                     context.map_or(taffy::LeafOutput::from_size(Size::ZERO), |ifc| {
                         let fit = fits
@@ -289,11 +302,17 @@ impl BoxTree {
 
     /// Lays the tree out in the viewport.
     pub(crate) fn compute(&mut self, measurer: &dyn TextMeasurer) {
+        let mut span = crate::trace::span("layout", "compute");
+        span.arg("atoms", self.atoms.len() as u64);
+        span.arg("boxes", self.boxes.len() as u64);
         // The min- and max-content widths of an atom that has no percentages and no atoms in
         // it do not depend on the room it is offered: they are worked out in the first round.
         let mut known: Vec<Option<(f32, f32)>> = vec![None; self.atoms.len()];
         for round in 0..ROUNDS {
-            let atoms_changed = self.size_atoms(&mut known, measurer);
+            let atoms_changed = {
+                let _span = crate::trace::span("layout", "size_atoms");
+                self.size_atoms(&mut known, measurer)
+            };
             if round > 0 && !atoms_changed {
                 break;
             }
@@ -302,11 +321,13 @@ impl BoxTree {
                 break;
             }
         }
+        let _span = crate::trace::span("layout", "settle_inline");
         self.settle_inline(measurer);
     }
 
     /// Lays out the tree from its root.
     fn compute_page(&mut self, measurer: &dyn TextMeasurer) {
+        let _span = crate::trace::span("layout", "compute_page");
         // What a layout from scratch would place, float by float, is not what a cache hit gives
         // (see `BoxTree::floats`): dirty only the boxes participating in BFCs that hold floats.
         if self.laid_once && !self.skip_float_dirty && !self.float_bfc_nodes.is_empty() {
@@ -324,17 +345,26 @@ impl BoxTree {
             .room_fits_cache
             .take()
             .unwrap_or_else(|| self.room_fits());
+        for &holder in &self.holders {
+            self.taffy
+                .track_page_fit(self.boxes[holder].taffy, fits[holder]);
+        }
         // A layout that fails leaves every box where it was; the previous result stays.
         let _ = self.taffy.compute_layout_with_measure(
             self.root,
             space,
+            if self.floats {
+                MeasureScope::Local
+            } else {
+                MeasureScope::Page
+            },
             |known, available, _, context, _, bands, run_mode| {
                 context.map_or(taffy::LeafOutput::from_size(Size::ZERO), |ifc| {
                     let fit = fits
                         .get(ifc.box_index as usize)
                         .copied()
                         .unwrap_or(RoomFit::ShrinkBoth);
-                    ifc.measure_leaf_with_floats(
+                    ifc.measure_page_leaf_with_floats(
                         known,
                         available,
                         fit,
@@ -377,7 +407,7 @@ impl BoxTree {
         if self.floats && self.subtree_has_float(index) {
             self.dirty_below(index);
         }
-        let _ = self.taffy.mark_dirty(node);
+        self.taffy.prepare_independent_measure(node);
         if !self.boxes[index].has_children() {
             let solo_fit = self
                 .taffy
@@ -393,11 +423,11 @@ impl BoxTree {
                         None,
                         None,
                     )
-                    .1
                 });
             let _ = self.taffy.compute_layout_with_measure(
                 node,
                 space,
+                MeasureScope::Local,
                 |known, available, _, context, _, bands, run_mode| {
                     context.map_or(taffy::LeafOutput::from_size(Size::ZERO), |ifc| {
                         ifc.measure_leaf_with_floats(
@@ -413,43 +443,69 @@ impl BoxTree {
             );
             return;
         }
-        let fits = self.subtree_room_fits(index);
-        let _ = self.taffy.compute_layout_with_measure(
-            node,
-            space,
-            |known, available, _, context, _, bands, run_mode| {
-                context.map_or(taffy::LeafOutput::from_size(Size::ZERO), |ifc| {
-                    let fit = fits
-                        .get(&(ifc.box_index as usize))
-                        .copied()
-                        .unwrap_or(RoomFit::ShrinkBoth);
-                    ifc.measure_leaf_with_floats(
-                        known,
-                        available,
-                        fit,
-                        bands,
-                        run_mode == taffy::RunMode::PerformLayout,
-                        measurer,
-                    )
-                })
-            },
-        );
+        self.solve_branch(index, space, measurer, false);
+    }
+
+    pub(crate) fn solve_branch(
+        &mut self,
+        index: usize,
+        space: Size<AvailableSpace>,
+        measurer: &dyn TextMeasurer,
+        tracks: bool,
+    ) -> Option<Size<f32>> {
+        let node = self.boxes[index].taffy;
+        let fits = self.subtree_room_fits(index, false);
+        let share = !self.floats
+            && self.taffy.matches_page_fits(node, |ifc| {
+                fits.get(&(ifc.box_index as usize))
+                    .copied()
+                    .unwrap_or(RoomFit::ShrinkBoth)
+            });
+        let scope = if tracks {
+            MeasureScope::GridTracks { share }
+        } else if share {
+            MeasureScope::SameLines
+        } else {
+            MeasureScope::Local
+        };
+        self.taffy
+            .compute_layout_with_measure(
+                node,
+                space,
+                scope,
+                |known, available, _, context, _, bands, run_mode| {
+                    context.map_or(taffy::LeafOutput::from_size(Size::ZERO), |ifc| {
+                        let fit = fits
+                            .get(&(ifc.box_index as usize))
+                            .copied()
+                            .unwrap_or(RoomFit::ShrinkBoth);
+                        ifc.measure_leaf_with_floats(
+                            known,
+                            available,
+                            fit,
+                            bands,
+                            run_mode == taffy::RunMode::PerformLayout,
+                            measurer,
+                        )
+                    })
+                },
+            )
+            .ok()
     }
 
     /// Classifies [`RoomFit`] for every box in topological order (parents always precede children).
     fn room_fits(&self) -> Vec<RoomFit> {
         let count = self.boxes.len();
-        let mut definite = vec![false; count];
         let mut fits = vec![RoomFit::ShrinkBoth; count];
         for (index, node) in self.boxes.iter().enumerate() {
             let Ok(style) = self.taffy.style(node.taffy) else {
                 continue;
             };
             let parent = node.parent();
-            let parent_definite = parent.is_none_or(|p| definite[p]);
+            let parent_definite = parent.is_none_or(|p| fits[p] == RoomFit::Fill);
             let parent_display = parent.map(|p| self.boxes[p].props.display);
             let parent_style = parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok());
-            let (is_def, fit) = classify_box_fit(
+            fits[index] = classify_box_fit(
                 style,
                 node.props.display,
                 node.atomic,
@@ -458,18 +514,13 @@ impl BoxTree {
                 parent_display,
                 parent_style,
             );
-            definite[index] = is_def;
-            fits[index] = fit;
         }
         fits
     }
 
-    /// Classifies [`RoomFit`] for an isolated fixed-size container `root` (`is_definite = true`)
-    /// and its non-atomic descendants in O(subtree) time.
-    fn subtree_room_fits_definite(
-        &self,
-        root: usize,
-    ) -> verve_dom::fxhash::FxHashMap<usize, RoomFit> {
+    /// 仅 Fill 有确定宽度。按父先于子的顺序直接查询已算出的策略，
+    /// 不再分配第二张宽度状态表。独立试算不继承根节点外部的宽度。
+    fn subtree_room_fits(&self, root: usize, definite_root: bool) -> FxHashMap<usize, RoomFit> {
         let mut order = vec![root];
         let mut cursor = 0;
         while cursor < order.len() {
@@ -483,80 +534,30 @@ impl BoxTree {
             }
         }
         order.sort_unstable();
-        let mut definite =
-            verve_dom::fxhash::FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
-        let mut fits =
-            verve_dom::fxhash::FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
-        definite.insert(root, true);
-        fits.insert(root, RoomFit::Fill);
-        for index in order.into_iter().skip(1) {
-            let node = &self.boxes[index];
-            let Ok(style) = self.taffy.style(node.taffy) else {
-                continue;
-            };
-            let parent = node.parent();
-            let parent_definite =
-                parent.is_some_and(|p| definite.get(&p).copied().unwrap_or(false));
-            let parent_display = parent.map(|p| self.boxes[p].props.display);
-            let parent_style = parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok());
-            let (is_def, fit) = classify_box_fit(
-                style,
-                node.props.display,
-                node.atomic,
-                false,
-                parent_definite,
-                parent_display,
-                parent_style,
-            );
-            definite.insert(index, is_def);
-            fits.insert(index, fit);
-        }
-        fits
-    }
-
-    /// Classifies [`RoomFit`] for `root` and its non-atomic descendants in O(subtree) time.
-    fn subtree_room_fits(&self, root: usize) -> HashMap<usize, RoomFit> {
-        let mut order = vec![root];
-        let mut cursor = 0;
-        while cursor < order.len() {
-            let at = order[cursor];
-            cursor += 1;
-            for &child in self.children(at) {
-                let child = child as usize;
-                if !self.boxes[child].atomic {
-                    order.push(child);
-                }
-            }
-        }
-        order.sort_unstable();
-        let mut definite = HashMap::with_capacity(order.len());
-        let mut fits = HashMap::with_capacity(order.len());
+        let mut fits = FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
         for index in order {
+            if index == root && definite_root {
+                fits.insert(index, RoomFit::Fill);
+                continue;
+            }
             let node = &self.boxes[index];
             let Ok(style) = self.taffy.style(node.taffy) else {
                 continue;
             };
-            let is_solo_root = index == root;
-            let parent = (!is_solo_root).then_some(node.parent()).flatten();
-            let parent_definite =
-                parent.is_some_and(|p| definite.get(&p).copied().unwrap_or(false));
-            let parent_display = parent.map(|p| self.boxes[p].props.display);
-            let parent_style = parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok());
-            let (is_def, fit) = classify_box_fit(
+            let parent = (index != root).then_some(node.parent()).flatten();
+            let fit = classify_box_fit(
                 style,
                 node.props.display,
                 node.atomic,
-                is_solo_root,
-                parent_definite,
-                parent_display,
-                parent_style,
+                index == root,
+                parent.is_some_and(|p| fits.get(&p) == Some(&RoomFit::Fill)),
+                parent.map(|p| self.boxes[p].props.display),
+                parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok()),
             );
-            definite.insert(index, is_def);
             fits.insert(index, fit);
         }
         fits
     }
-
     fn subtree_has_float(&self, index: usize) -> bool {
         let mut stack: Vec<u32> = self.children(index).to_vec();
         while let Some(at) = stack.pop() {
@@ -707,7 +708,7 @@ impl BoxTree {
             (resolved != **style).then_some(resolved)
         } else {
             match (&original, atom.avail) {
-                (Some(style), Some(avail)) => {
+                (Some(style), Some(avail)) if !fixed => {
                     let mut resolved = (**style).clone();
                     resolve_percentages(&self.taffy, &mut resolved, room, avail);
                     (resolved != **style).then_some(resolved)
@@ -726,44 +727,29 @@ impl BoxTree {
         sized
     }
 
-    /// The size of an atom on a line of `lines`, found along the lines of the box itself, which
-    /// may run across the ones it is on (CSS Writing Modes 4 §7.3).
-    fn fit_atom(
-        &mut self,
-        (box_index, lines): (usize, WritingMode),
-        mut atom: Atom,
-        known: &mut Option<(f32, f32)>,
-        fixed: bool,
-        measurer: &dyn TextMeasurer,
-    ) -> Atom {
+    /// 仅在固有宽度缺失时执行独立试算，两个方向均使用原子自己的书写模式。
+    fn measure_atom_widths(&mut self, box_index: usize, measurer: &dyn TextMeasurer) -> (f32, f32) {
         let node = self.boxes[box_index].taffy;
         let own = self.boxes[box_index].props.writing_mode;
-        // Which of the atom's two lengths, along its line and across it, its own lines are.
-        let side = usize::from(own.is_vertical() != lines.is_vertical());
-        let space = |along: AvailableSpace| {
-            let [width, height] = along_and_across(own, [along, AvailableSpace::MaxContent]);
-            Size { width, height }
+        let mut length = |room: AvailableSpace| {
+            let [width, height] = along_and_across(own, [room, AvailableSpace::MaxContent]);
+            self.layout_alone_size(box_index, Size { width, height }, measurer);
+            along_and_across(own, self.border_size(node))[0]
         };
-        let before = atom.size[side];
-        // The box's layout in taffy is the one of its last `layout_alone`: only when none ran in
-        // this call is it the one at the width it was sized to the round before.
-        let mut laid_alone = false;
-        let (min, max) = match *known {
-            Some(found) if fixed => found,
-            _ => {
-                laid_alone = true;
-                let mut length = |room: AvailableSpace| {
-                    self.layout_alone_size(box_index, space(room), measurer);
-                    along_and_across(own, self.border_size(node))[0]
-                };
-                let found = (
-                    length(AvailableSpace::MinContent),
-                    length(AvailableSpace::MaxContent),
-                );
-                *known = fixed.then_some(found);
-                found
-            }
-        };
+        (
+            length(AvailableSpace::MinContent),
+            length(AvailableSpace::MaxContent),
+        )
+    }
+
+    fn atom_target(
+        &self,
+        box_index: usize,
+        atom: &Atom,
+        side: usize,
+        (min, max): (f32, f32),
+    ) -> (f32, f32) {
+        let own = self.boxes[box_index].props.writing_mode;
         let basis = atom.avail.unwrap_or(0.);
         let margins = if side == 0 {
             atom.margin[1].resolve(basis) + atom.margin[3].resolve(basis)
@@ -783,15 +769,100 @@ impl BoxTree {
         } else {
             max.min((room - margins).max(min))
         };
+        (fit, margins)
+    }
+
+    /// The size of an atom on a line of `lines`, found along the lines of the box itself, which
+    /// may run across the ones it is on (CSS Writing Modes 4 §7.3).
+    fn fit_atom(
+        &mut self,
+        (box_index, lines): (usize, WritingMode),
+        mut atom: Atom,
+        known: &mut Option<(f32, f32)>,
+        fixed: bool,
+        measurer: &dyn TextMeasurer,
+    ) -> Atom {
+        let node = self.boxes[box_index].taffy;
+        let own = self.boxes[box_index].props.writing_mode;
+        // Which of the atom's two lengths, along its line and across it, its own lines are.
+        let side = usize::from(own.is_vertical() != lines.is_vertical());
+
+        let before = atom.size[side];
+        // The box's layout in taffy is the one of its last `layout_alone`: only when none ran in
+        // this call is it the one at the width it was sized to the round before.
+        let mut laid_alone = false;
+        // 百分比已按本轮包含块解析，缓存再验证最终样式。嵌套原子改变
+        // 行宽、基线等时 set_atom 会沿祖先链清除对应记录。
+        let reusable = !self.floats && self.boxes[box_index].props.follow == Follow::Nothing;
+        let cached = if reusable
+            && let Some(IndependentSize::Atom {
+                vertical,
+                widths,
+                fitted,
+            }) = self.taffy.independent_size(node)
+            && vertical == own.is_vertical()
+        {
+            Some((widths, fitted))
+        } else {
+            None
+        };
+        let (min, max) = if let Some(found) = *known
+            && fixed
+        {
+            found
+        } else {
+            // 试算结果和最终行宽分开校验。
+            laid_alone = true;
+            let found = cached.map_or_else(
+                || self.measure_atom_widths(box_index, measurer),
+                |(widths, _)| widths,
+            );
+            *known = fixed.then_some(found);
+            found
+        };
+        let (fit, margins) = self.atom_target(box_index, &atom, side, (min, max));
         if laid_alone || !fixed || (before - fit).abs() >= SAME || atom.size[1] <= 0. {
-            let room = AvailableSpace::Definite(fit + margins);
-            let original = self.fit_inline_axis(box_index, fit);
-            self.layout_alone_size(box_index, space(room), measurer);
-            atom.size = along_and_across(lines, self.border_size(node));
-            atom.baseline = self.atom_baseline(box_index, lines, measurer);
-            if let Some(style) = original {
-                let _ = self.taffy.set_style_rc(node, style);
+            // 原子盒不在页面求解树内。无嵌套、无百分比且实际约束相同，
+            // 直接使用最后写回的子树，避免每轮都把 inline-flex 展开一次。
+            let requested = [fit, margins];
+            let props = &self.boxes[box_index].props;
+            let (rule, clips) = (props.baseline, props.clips());
+            if let Some((_, Some(cached))) = cached
+                && cached.requested == requested
+                && cached.lines == lines
+                && cached.own == own
+                && cached.rule == rule
+                && cached.clips == clips
+            {
+                atom.baseline = cached.baseline;
+            } else {
+                let room = AvailableSpace::Definite(fit + margins);
+                let original = self.fit_inline_axis(box_index, fit);
+                let [width, height] = along_and_across(own, [room, AvailableSpace::MaxContent]);
+                self.layout_alone_size(box_index, Size { width, height }, measurer);
+                atom.baseline = self.atom_baseline(box_index, lines, measurer);
+                if let Some(style) = original {
+                    let _ = self.taffy.set_style_rc(node, style);
+                }
+                if reusable {
+                    self.taffy.remember_size(
+                        node,
+                        IndependentSize::Atom {
+                            vertical: own.is_vertical(),
+                            widths: (min, max),
+                            fitted: Some(AtomFit {
+                                requested,
+                                lines,
+                                own,
+                                rule,
+                                clips,
+                                baseline: atom.baseline,
+                            }),
+                        },
+                    );
+                }
             }
+            atom.size = along_and_across(lines, self.border_size(node));
         }
         (atom.min_width, atom.max_width) = if side == 0 {
             (min, max)
@@ -1145,7 +1216,11 @@ impl BoxTree {
         for hi in holder_slice {
             let index = self.holders[hi];
             let node = self.boxes[index].taffy;
-            let [width, _] = self.content_size(index);
+            let width = if self.boxes[index].props.writing_mode.is_vertical() {
+                self.content_height(index)
+            } else {
+                self.content_width(index)
+            };
             let bands_owned: Box<[taffy::FloatBand]> = {
                 let bands = self.taffy.leaf_float_bands(node);
                 if bands.is_empty() {
@@ -1154,21 +1229,18 @@ impl BoxTree {
                     bands.into()
                 }
             };
-            if bands_owned.is_empty()
-                && let Some(current) = &self.inline[index]
-                && self
-                    .taffy
-                    .get_node_context(node)
-                    .is_some_and(|ifc| ifc.matches_cached_layout(width, current))
-            {
-                continue;
-            }
             let Some(ifc) = self.taffy.get_node_context_mut(node) else {
                 continue;
             };
+            if bands_owned.is_empty()
+                && let Some(current) = &self.inline[index]
+                && ifc.matches_cached_layout(width, current)
+            {
+                continue;
+            }
             let layout = ifc.layout_with_floats(width, &bands_owned, measurer);
             ifc.compact_after_layout();
-            if !self.atoms.is_empty() {
+            if !ifc.atoms.is_empty() {
                 for line in &layout.lines {
                     for fragment in &line.fragments {
                         if let Fragment::Atomic { node, rect } = fragment

@@ -1,0 +1,13 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-title:Verve Garden", "wait_s": 10 },
+  { "t": 0.10, "type": "key", "name": "n", "cmd": true, "shift": true },
+  { "t": 0.18, "type": "move", "key": "little-title:New Tab", "wait_s": 10 },
+  { "t": 0.22, "window": "little-1" },
+  { "t": 0.25, "type": "key", "name": "l", "cmd": true },
+  { "t": 0.32, "type": "type", "text": "verve://settings", "every": 0.01 },
+  { "t": 0.55, "type": "key", "name": "Enter" },
+  { "t": 0.65, "type": "move", "key": "little-title:Settings", "wait_s": 10 },
+  { "t": 0.70, "type": "click", "key": "little-keep" },
+  { "t": 0.90, "window": "main" },
+  { "t": 1.00, "type": "move", "key": "page-title:Settings", "wait_s": 10 }
+]

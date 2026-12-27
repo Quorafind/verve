@@ -338,6 +338,37 @@ fn a_background_change_repaints_without_laying_out() {
     });
 }
 
+#[test]
+fn a_container_restyles_without_reflow_only_when_layout_inputs_are_identical() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r#"<style>
+               #box { width: 200px; color: red; border: 2px solid currentColor }
+               #child { display: block; color: black; margin: 2px }
+               #other { width: max-content }
+               </style><div id="box"><div id="child">text</div></div>
+               <div id="other">unchanged</div>"#,
+        );
+        // 颜色通常需要重新读取行内文字。此处子节点有自己的颜色，仅边框随容器更新。
+        let stats = page.edit(
+            "document.querySelector('#box').style.color = 'blue';
+             document.querySelector('#other').style.opacity = '0.8'",
+        );
+        assert!(stats.changed);
+        assert_eq!(stats.relayout_nodes, 0, "{stats:?}");
+        let stats = page.edit(
+            "document.querySelector('#box').style.color = 'red';
+             document.querySelector('#box').style.width = '75px'",
+        );
+        assert!(stats.relayout_nodes > 0, "{stats:?}");
+        let stats = page.edit(
+            "document.querySelector('#box').style.color = 'green';
+             document.querySelector('#child').textContent = 'A longer line that wraps'",
+        );
+        assert!(stats.relayout_nodes > 0, "{stats:?}");
+    });
+}
+
 /// The pointer moving from row to row repaints the chunks of the two rows, places nothing and
 /// moves no box; a `:hover` rule that changes more (an outline, a colour) is still what a layout
 /// from nothing gives.
@@ -1383,5 +1414,114 @@ fn hoisted_float_and_restyled_all_still_allow_incremental_updates() {
             "restyled_all with small diff should stay incremental: {s3:?}"
         );
         assert_eq!(s3.relayout_nodes, 0, "{s3:?}");
+    });
+}
+
+#[test]
+fn viewport_resize_keeps_scrolled_sticky_and_fixed_boxes_in_sync() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r#"<style>
+              html, body { margin: 0 }
+              #scroller { width: 70vw; height: 40vh; overflow: auto; scrollbar-width: thin }
+              #head { position: sticky; top: 2vh; height: 32px; background: teal }
+              #content { width: 480px; height: 720px }
+              #fixed { position: fixed; right: 5vw; bottom: 3vh; width: 64px; height: 24px }
+              @media (max-width: 640px) {
+                #scroller { scrollbar-gutter: stable both-edges }
+                #fixed { width: 96px }
+              }
+            </style>
+            <div id="scroller"><div id="head">sticky</div><div id="content">body</div></div>
+            <div id="fixed">fixed</div>"#,
+        );
+        page.edit("document.getElementById('scroller').scrollTop = 96;");
+        let fixed = {
+            let dom = page.document.dom();
+            dom.query(dom.document, "#fixed").unwrap()
+        };
+        // 分别只改宽、只改高、同时改两轴，再沿原路径跨回媒体断点。
+        for (width, height) in [
+            (641., 600.),
+            (640., 600.),
+            (640., 390.),
+            (510., 520.),
+            (641., 520.),
+            (800., 600.),
+        ] {
+            page.document.set_viewport(&mut page.runtime, width, height);
+            page.compare(&format!("viewport {width}x{height}"));
+            assert_eq!(page.engine.scroll_offset(page.scroller()), [0., 96.]);
+            let expected = if width <= 640. { 96. } else { 64. };
+            assert_eq!(page.engine.rect(fixed).unwrap().width, expected);
+        }
+    });
+}
+
+#[test]
+fn viewport_resize_with_deferred_paint_matches_a_fresh_list() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r#"<style>
+              html { scrollbar-gutter: stable; scrollbar-width: thin }
+              body { margin: 0 }
+              main { width: 80vw; min-height: 110vh; columns: 2; column-gap: 12px }
+              @media (max-height: 500px) {
+                main { columns: 1 }
+                aside { display: none }
+              }
+            </style>
+            <main>Some text to rewrap across columns as the window changes size.
+            <aside>Only in the tall layout</aside><p>Another paragraph.</p></main>"#,
+        );
+        // 页面线程可在两次提交绘制列表之间多次更新几何。覆盖宽度往返和仅高度变化。
+        for (width, height, paint) in [
+            (800., 499., true),
+            (420., 499., false),
+            (540., 600., true),
+            (800., 600., false),
+            (800., 500., true),
+            (800., 600., true),
+        ] {
+            page.document.set_viewport(&mut page.runtime, width, height);
+            let update = page.document.update();
+            page.engine
+                .update_geometry(&update.snapshot, &update.changes);
+            if paint {
+                page.engine.ensure_display_list();
+                let mut fresh = engine();
+                fresh.update(&update.snapshot, &Changes::default());
+                same(&page.engine, &fresh)
+                    .and_then(|()| wheel_agrees(&page.engine))
+                    .unwrap_or_else(|why| panic!("viewport {width}x{height}: {why}"));
+            }
+        }
+    });
+}
+
+#[test]
+fn viewport_resize_rechecks_ancestor_alignment_and_nested_lengths() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r#"<style>
+              body { margin: 0; position: relative }
+              section { writing-mode: vertical-rl; width: 240px; height: 150px }
+              @media (max-width: 600px) { section { position: relative } }
+              aside { position: absolute; writing-mode: horizontal-tb;
+                      align-self: end; justify-self: start; width: 60px; height: 30px;
+                      background: teal }
+              p { width: calc(60% - 1rem); font-size: 16px;
+                  transform: translateX(calc(5vw + 2px)); text-shadow: 1vh 1vw 2px red;
+                  background: linear-gradient(blue 5vmin, white) }
+              button, span { display: inline-block; width: 70px; height: 40px }
+            </style>
+            <section><aside>box</aside></section>
+            <p>Check wrapping, shadow offsets and paint coordinates on every resize.</p>
+            <button>action</button><span>label</span>"#,
+        );
+        for (width, height) in [(600., 600.), (600., 420.), (601., 420.), (800., 600.)] {
+            page.document.set_viewport(&mut page.runtime, width, height);
+            page.compare(&format!("alignment and paint at {width}x{height}"));
+        }
     });
 }

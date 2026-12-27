@@ -1,14 +1,69 @@
 //! 地址栏的编辑状态与键盘行为，不依赖具体 UI renderer。
 
-use gpui::{ClipboardItem, Context, KeyDownEvent};
-
+use crate::shell::keys::{KeyInput, TextClipboard};
+use crate::shell::{icons::ChromeIcon, theme::BrowserTheme};
 use crate::url_bar::START_URL;
+
+pub struct AddressStyle {
+    pub icon: ChromeIcon,
+    pub icon_color: u32,
+    pub background: u32,
+    pub border: u32,
+}
+
+impl AddressStyle {
+    pub const HEIGHT: f32 = 30.;
+    pub const PADDING: f32 = 10.;
+    pub const GAP: f32 = 8.;
+    pub const RADIUS: f32 = 10.;
+    pub const ICON_SIZE: f32 = 14.;
+    pub const TEXT_SIZE: f32 = 12.;
+    pub const CARET_WIDTH: f32 = 1.5;
+    pub const CARET_HEIGHT: f32 = 14.;
+    pub const PLACEHOLDER: &'static str = "Search or enter URL…";
+
+    /// 协议状态只取当前页面地址，输入中的草稿不改变安全指示。
+    pub fn new(active_url: &str, focused: bool, theme: BrowserTheme) -> Self {
+        let (icon, icon_color) = if active_url.starts_with("https://") {
+            (ChromeIcon::Lock, theme.positive)
+        } else if active_url.starts_with("http://") {
+            (ChromeIcon::Globe, 0x00d9_9b43)
+        } else {
+            (ChromeIcon::Sparkles, theme.accent)
+        };
+        Self {
+            icon,
+            icon_color,
+            background: if focused {
+                theme.address_focus
+            } else {
+                theme.address
+            },
+            border: if focused { theme.accent } else { theme.border },
+        }
+    }
+}
+
+const PREVIEW_BYTES: usize = 512;
+const DATA_SUMMARY: &str = "data:  ·  Embedded document";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddressContent<'a> {
+    Placeholder,
+    Text(&'a str),
+    Selected(&'a str),
+    Editing {
+        before: &'a str,
+        preedit: &'a str,
+        after: &'a str,
+    },
+}
 
 /// Pure editing state for the browser's single-line URL bar (tested without a window).
 #[derive(Clone, Debug, Default)]
 pub struct UrlEditor {
     text: String,
-    /// Cursor position as a UTF-8 char index (`0..=self.text.chars().count()`).
+    /// 始终指向 UTF-8 字符边界，渲染长地址时可以直接切片。
     caret: usize,
     /// True when the entire URL is selected (e.g. after `Ctrl+L`, `Ctrl+A`, or initial click).
     selected_all: bool,
@@ -17,6 +72,39 @@ pub struct UrlEditor {
 }
 
 impl UrlEditor {
+    /// 只为布局截取光标附近的文本。剪贴板和导航继续读取完整地址。
+    pub fn content<'a>(&'a self, focused: bool, preedit: &'a str) -> AddressContent<'a> {
+        fn head(s: &str) -> &str {
+            &s[..s.floor_char_boundary(PREVIEW_BYTES)]
+        }
+        fn tail(s: &str) -> &str {
+            &s[s.ceil_char_boundary(s.len().saturating_sub(PREVIEW_BYTES))..]
+        }
+        if self.text.is_empty() && (!focused || preedit.is_empty()) {
+            return AddressContent::Placeholder;
+        }
+        if !focused {
+            return AddressContent::Text(if self.text.starts_with("data:") {
+                DATA_SUMMARY
+            } else {
+                head(&self.text)
+            });
+        }
+        if self.selected_all && preedit.is_empty() {
+            return AddressContent::Selected(head(&self.text));
+        }
+        let (before, after) = if self.selected_all {
+            ("", "")
+        } else {
+            self.split_at_caret()
+        };
+        AddressContent::Editing {
+            before: tail(before),
+            preedit: tail(preedit),
+            after: head(after),
+        }
+    }
+
     pub fn new(initial: &str) -> Self {
         let mut editor = Self::default();
         editor.sync_from_navigation(initial);
@@ -28,7 +116,7 @@ impl UrlEditor {
     }
 
     pub fn caret(&self) -> usize {
-        self.caret
+        self.text[..self.caret].chars().count()
     }
 
     pub fn is_selected_all(&self) -> bool {
@@ -54,7 +142,7 @@ impl UrlEditor {
         } else {
             url.to_owned()
         };
-        self.caret = self.text.chars().count();
+        self.caret = self.text.len();
         self.selected_all = false;
         self.editing = false;
     }
@@ -62,7 +150,7 @@ impl UrlEditor {
     /// Replaces the text verbatim without URL normalization (used by the console prompt).
     pub fn set_raw(&mut self, value: &str) {
         self.text = value.to_owned();
-        self.caret = self.text.chars().count();
+        self.caret = self.text.len();
         self.selected_all = false;
         self.editing = true;
     }
@@ -82,13 +170,13 @@ impl UrlEditor {
         }
         self.editing = true;
         self.selected_all = !self.text.is_empty();
-        self.caret = self.text.chars().count();
+        self.caret = self.text.len();
     }
 
     pub fn select_all(&mut self) {
         self.editing = true;
         self.selected_all = !self.text.is_empty();
-        self.caret = self.text.chars().count();
+        self.caret = self.text.len();
     }
 
     pub fn insert(&mut self, snippet: &str) {
@@ -105,9 +193,8 @@ impl UrlEditor {
             self.caret = 0;
             self.selected_all = false;
         }
-        let byte_idx = self.byte_index(self.caret);
-        self.text.insert_str(byte_idx, &clean);
-        self.caret += clean.chars().count();
+        self.text.insert_str(self.caret, &clean);
+        self.caret += clean.len();
     }
 
     pub fn backspace(&mut self) {
@@ -121,10 +208,9 @@ impl UrlEditor {
         if self.caret == 0 {
             return;
         }
-        let end = self.byte_index(self.caret);
-        let start = self.byte_index(self.caret - 1);
-        self.text.replace_range(start..end, "");
-        self.caret -= 1;
+        let start = self.text.floor_char_boundary(self.caret - 1);
+        self.text.replace_range(start..self.caret, "");
+        self.caret = start;
     }
 
     pub fn delete(&mut self) {
@@ -135,13 +221,12 @@ impl UrlEditor {
             self.selected_all = false;
             return;
         }
-        let len = self.text.chars().count();
+        let len = self.text.len();
         if self.caret >= len {
             return;
         }
-        let start = self.byte_index(self.caret);
-        let end = self.byte_index(self.caret + 1);
-        self.text.replace_range(start..end, "");
+        let end = self.text.ceil_char_boundary(self.caret + 1);
+        self.text.replace_range(self.caret..end, "");
     }
 
     pub fn move_left(&mut self) {
@@ -150,18 +235,18 @@ impl UrlEditor {
             self.selected_all = false;
             self.caret = 0;
         } else {
-            self.caret = self.caret.saturating_sub(1);
+            self.caret = self.text.floor_char_boundary(self.caret.saturating_sub(1));
         }
     }
 
     pub fn move_right(&mut self) {
         self.editing = true;
-        let len = self.text.chars().count();
+        let len = self.text.len();
         if self.selected_all {
             self.selected_all = false;
             self.caret = len;
         } else {
-            self.caret = (self.caret + 1).min(len);
+            self.caret = self.text.ceil_char_boundary(self.caret + 1);
         }
     }
 
@@ -174,7 +259,7 @@ impl UrlEditor {
     pub fn end(&mut self) {
         self.editing = true;
         self.selected_all = false;
-        self.caret = self.text.chars().count();
+        self.caret = self.text.len();
     }
 
     pub fn cut_all(&mut self) -> Option<String> {
@@ -190,15 +275,7 @@ impl UrlEditor {
 
     /// Splits text into `(before_caret, after_caret)` byte slices for rendering.
     pub fn split_at_caret(&self) -> (&str, &str) {
-        let idx = self.byte_index(self.caret);
-        (&self.text[..idx], &self.text[idx..])
-    }
-
-    fn byte_index(&self, char_idx: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(char_idx)
-            .map_or(self.text.len(), |(idx, _)| idx)
+        self.text.split_at(self.caret)
     }
 }
 
@@ -211,96 +288,217 @@ pub enum AddressKeyOutcome {
     Propagate,
 }
 
-/// Handles a GPUI keydown event targeting the address bar.
-pub fn handle_key<T>(
-    editor: &mut UrlEditor,
-    event: &KeyDownEvent,
-    cx: &mut Context<T>,
-) -> AddressKeyOutcome {
-    let ks = &event.keystroke;
-    let accel = ks.modifiers.control || ks.modifiers.platform;
-    if accel && !ks.modifiers.alt {
-        return handle_shortcut(editor, ks.key.as_str(), cx);
-    }
-    if ks.modifiers.alt {
-        return AddressKeyOutcome::Propagate;
-    }
-    match ks.key.as_str() {
-        "enter" => {
-            let submitted = editor.text().to_owned();
-            editor.editing = false;
-            editor.selected_all = false;
-            AddressKeyOutcome::Submit(submitted)
+impl UrlEditor {
+    /// 地址栏和控制台共用单行编辑行为。取消后由宿主决定恢复当前网址或清空输入。
+    pub fn handle_key(
+        &mut self,
+        input: KeyInput<'_>,
+        clipboard: &mut impl TextClipboard,
+    ) -> AddressKeyOutcome {
+        use AddressKeyOutcome::*;
+        if input.alt {
+            return Propagate;
         }
-        "escape" => AddressKeyOutcome::Cancel,
-        "backspace" => {
-            editor.backspace();
-            AddressKeyOutcome::Handled
-        }
-        "delete" => {
-            editor.delete();
-            AddressKeyOutcome::Handled
-        }
-        "left" => {
-            editor.move_left();
-            AddressKeyOutcome::Handled
-        }
-        "right" => {
-            editor.move_right();
-            AddressKeyOutcome::Handled
-        }
-        "home" => {
-            editor.home();
-            AddressKeyOutcome::Handled
-        }
-        "end" => {
-            editor.end();
-            AddressKeyOutcome::Handled
-        }
-        _ => {
-            if let Some(ch) = ks.key_char.as_deref()
-                && !ch.chars().all(char::is_control)
-            {
-                editor.insert(ch);
-                AddressKeyOutcome::Handled
-            } else {
-                AddressKeyOutcome::Propagate
+        match (input.accel(), input.key) {
+            (true, "a") => self.select_all(),
+            (true, "c") => {
+                if !self.text.is_empty() {
+                    clipboard.write_text(self.text.clone());
+                }
+            }
+            (true, "x") => {
+                if let Some(cut) = self.cut_all() {
+                    clipboard.write_text(cut);
+                }
+            }
+            (true, "v") => {
+                if let Some(text) = clipboard.read_text() {
+                    self.insert(&text);
+                }
+            }
+            (true, _) => return Propagate,
+            (false, "enter") => {
+                self.editing = false;
+                self.selected_all = false;
+                return Submit(self.text.clone());
+            }
+            (false, "escape") => return Cancel,
+            (false, "backspace") => self.backspace(),
+            (false, "delete") => self.delete(),
+            (false, "left") => self.move_left(),
+            (false, "right") => self.move_right(),
+            (false, "home") => self.home(),
+            (false, "end") => self.end(),
+            (false, _) => {
+                let Some(text) = input.text.filter(|s| !s.chars().all(char::is_control)) else {
+                    return Propagate;
+                };
+                self.insert(text);
             }
         }
-    }
-}
-
-fn handle_shortcut<T>(editor: &mut UrlEditor, key: &str, cx: &mut Context<T>) -> AddressKeyOutcome {
-    match key {
-        "a" => {
-            editor.select_all();
-            AddressKeyOutcome::Handled
-        }
-        "c" => {
-            if !editor.text().is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(editor.text().to_owned()));
-            }
-            AddressKeyOutcome::Handled
-        }
-        "x" => {
-            if let Some(cut) = editor.cut_all() {
-                cx.write_to_clipboard(ClipboardItem::new_string(cut));
-            }
-            AddressKeyOutcome::Handled
-        }
-        "v" => {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                editor.insert(&text);
-            }
-            AddressKeyOutcome::Handled
-        }
-        _ => AddressKeyOutcome::Propagate,
+        Handled
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use AddressKeyOutcome::*;
+
+    #[test]
+    fn preview_limits_layout_without_shortening_the_selection() {
+        let url = format!("data:,{}", "字🌱".repeat(1024));
+        let mut ed = UrlEditor::new(&url);
+        assert_eq!(ed.content(false, ""), AddressContent::Text(DATA_SUMMARY));
+        ed.select_all();
+        assert!(
+            matches!(ed.content(true,""),AddressContent::Selected(s) if s.len()<=PREVIEW_BYTES && url.starts_with(s))
+        );
+        assert_eq!(
+            ed.content(true, "输入"),
+            AddressContent::Editing {
+                before: "",
+                preedit: "输入",
+                after: ""
+            }
+        );
+        assert_eq!(ed.cut_all(), Some(url));
+    }
+
+    #[test]
+    fn preview_tracks_unicode_caret_across_long_text() {
+        let mut ed = UrlEditor::new(&"界".repeat(600));
+        ed.home();
+        ed.insert(&"🌱字".repeat(600));
+        ed.move_left();
+        assert_eq!(ed.caret(), 1199);
+        let AddressContent::Editing { before, after, .. } = ed.content(true, "") else {
+            panic!()
+        };
+        assert!(before.len() <= PREVIEW_BYTES && before.ends_with('🌱'));
+        assert!(after.len() <= PREVIEW_BYTES && after.starts_with("字界"));
+        ed.backspace();
+        ed.delete();
+        ed.move_right();
+        assert_eq!(ed.caret(), 1199);
+        assert!(ed.split_at_caret().0.ends_with("字界"));
+    }
+
+    #[derive(Default)]
+    struct Clipboard {
+        text: Option<String>,
+        reads: usize,
+    }
+
+    impl TextClipboard for Clipboard {
+        fn read_text(&mut self) -> Option<String> {
+            self.reads += 1;
+            self.text.clone()
+        }
+
+        fn write_text(&mut self, text: String) {
+            self.text = Some(text);
+        }
+    }
+
+    fn key(key: &str) -> KeyInput<'_> {
+        KeyInput {
+            key,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clipboard_shortcuts_preserve_single_line_text_and_only_read_on_paste() {
+        let mut editor = UrlEditor::new("页面🌱");
+        let mut clipboard = Clipboard::default();
+        let ctrl = |key| KeyInput {
+            key,
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(editor.handle_key(ctrl("c"), &mut clipboard), Handled);
+        assert_eq!(clipboard.text.as_deref(), Some("页面🌱"));
+        assert_eq!(editor.text(), "页面🌱");
+        assert_eq!(editor.handle_key(ctrl("x"), &mut clipboard), Handled);
+        assert_eq!(editor.text(), "");
+        editor.handle_key(ctrl("c"), &mut clipboard);
+        assert_eq!(clipboard.text.as_deref(), Some("页面🌱"));
+        assert_eq!(clipboard.reads, 0);
+
+        editor.set_raw("old");
+        editor.handle_key(ctrl("a"), &mut clipboard);
+        clipboard.text = Some("地\r\n址\t🌱".into());
+        let paste = KeyInput {
+            platform: true,
+            ..key("v")
+        };
+        assert_eq!(editor.handle_key(paste, &mut clipboard), Handled);
+        assert_eq!(editor.text(), "地址🌱");
+        assert_eq!(editor.caret(), 3);
+        assert_eq!(clipboard.reads, 1);
+    }
+
+    #[test]
+    fn editing_survives_navigation_until_submit_or_host_reset() {
+        let mut editor = UrlEditor::new(START_URL);
+        let mut clipboard = Clipboard::default();
+        assert_eq!(editor.text(), "");
+        let input = KeyInput {
+            text: Some("文字🌱"),
+            ..key("a")
+        };
+        assert_eq!(editor.handle_key(input, &mut clipboard), Handled);
+        editor.sync_from_navigation("https://example.org/");
+        editor.handle_key(key("left"), &mut clipboard);
+        assert_eq!(editor.split_at_caret(), ("文字", "🌱"));
+        editor.handle_key(key("delete"), &mut clipboard);
+        assert_eq!(editor.handle_key(key("escape"), &mut clipboard), Cancel);
+        assert_eq!(editor.text(), "文字");
+        editor.reset_to("https://example.org/");
+        editor.select_all();
+        assert_eq!(
+            editor.handle_key(key("enter"), &mut clipboard),
+            Submit("https://example.org/".into())
+        );
+        assert!(!editor.is_editing());
+        assert!(!editor.is_selected_all());
+        editor.sync_from_navigation(START_URL);
+        assert_eq!(editor.text(), "");
+    }
+
+    #[test]
+    fn unrelated_keys_propagate_without_changing_selection_or_reading_clipboard() {
+        let mut editor = UrlEditor::new("draft");
+        editor.select_all();
+        let mut clipboard = Clipboard::default();
+        for input in [
+            KeyInput {
+                control: true,
+                text: Some("r"),
+                ..key("r")
+            },
+            KeyInput {
+                control: true,
+                alt: true,
+                ..key("v")
+            },
+            KeyInput {
+                alt: true,
+                ..key("left")
+            },
+            KeyInput {
+                text: Some("\t"),
+                ..key("tab")
+            },
+            key("f5"),
+        ] {
+            assert_eq!(editor.handle_key(input, &mut clipboard), Propagate);
+        }
+        assert!(editor.is_selected_all());
+        assert_eq!(editor.text(), "draft");
+        assert_eq!(clipboard.reads, 0);
+    }
 
     #[test]
     fn editor_select_all_insert_and_caret_movement() {

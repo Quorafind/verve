@@ -12,9 +12,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.1.5)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.2.0)"
         required: true
-        default: "0.1.5"
+        default: "0.2.0"
+      rune:
+        description: "Also build and verify the standalone Rune Windows x64 artifact"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,8 +50,8 @@ jobs:
             version="${version#v}"
             is_tag="false"
           fi
-          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::version must be valid SemVer (e.g. 0.1.0), got '$version'"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version must be valid SemVer (e.g. 0.2.0)"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -73,6 +77,20 @@ jobs:
       ARCHIVE: verve-browser-v${{ needs.meta.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.ext }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify browser manifest version
+        shell: bash
+        run: |
+          manifest_version=$(awk '
+            /^\[package\]/ { in_package = 1; next }
+            /^\[/ { in_package = 0 }
+            in_package && /^version = "/ { gsub(/"/, "", $3); print $3 }
+          ' crates/verve-browser/Cargo.toml)
+          if [ "$manifest_version" != "$VERSION" ]; then
+            echo "::error::browser manifest version '$manifest_version' does not match release version '$VERSION'"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@1.98
         with:
           targets: ${{ matrix.target }}
@@ -102,7 +120,11 @@ jobs:
         shell: bash
         run: |
           exe="target/${{ matrix.target }}/release/${{ matrix.exe }}"
-          "$exe" --version
+          actual=$("$exe" --version)
+          if [ "$actual" != "verve-browser $VERSION" ]; then
+            echo "::error::unexpected browser version: $actual"
+            exit 1
+          fi
           "$exe" --check verve://start --timeout 15
           "$exe" --check "data:text/html,<title>ok</title><h1>hello</h1>" --timeout 15
           "$exe" --jitless --check verve://start --timeout 15
@@ -125,20 +147,97 @@ jobs:
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
+  rune:
+    name: Rune (win32-x64)
+    needs: meta
+    if: github.event_name == 'workflow_dispatch' && inputs.rune
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      ARCHIVE: verve-browser-rune-v${{ needs.meta.outputs.version }}-win32-x64.zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - run: cargo browser-rune
+      - name: Verify Rune version and offline demo frame
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $exe = './target/release/verve-browser-rune.exe'
+          # Windows 图形子系统通过管道同步等待进程，并保留重定向输出。
+          $actual = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne "Verve Browser $env:VERSION (Rune)") {
+            throw "Unexpected Rune version: $actual"
+          }
+          & $exe --demo --cpu --scale 1 --snap rune.png | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Rune snapshot failed' }
+          Add-Type -AssemblyName System.Drawing
+          $frame = [System.Drawing.Bitmap]::new((Resolve-Path -LiteralPath rune.png).Path)
+          try {
+            if ($frame.RawFormat.Guid -ne [System.Drawing.Imaging.ImageFormat]::Png.Guid -or
+                $frame.Width -ne 1200 -or $frame.Height -ne 800) {
+              throw 'Expected a 1200x800 PNG'
+            }
+            # 与 tests/rune.rs 一致，检查网页中的色块，排除仅绘制窗口外框的首帧。
+            $journal = $frame.GetPixel(526, 557)
+            if ($journal.G -le $journal.R -or $journal.B -le $journal.R) {
+              throw 'Rune demo page was not rendered'
+            }
+          } finally {
+            $frame.Dispose()
+          }
+      - name: Pack Rune zip and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path stage/docs, stage/examples | Out-Null
+          Copy-Item -LiteralPath 'target/release/verve-browser-rune.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'README.md', 'README.zh-CN.md' -Destination stage
+          Copy-Item -LiteralPath 'docs/browser-gui.zh-CN.md' -Destination stage/docs
+          Copy-Item -LiteralPath 'crates/verve-browser/tests/fixtures/rune-input.json', 'crates/verve-browser/tests/fixtures/rune-split.json' -Destination stage/examples
+          Compress-Archive -Path stage/* -DestinationPath $env:ARCHIVE
+          $hash = (Get-FileHash -LiteralPath $env:ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash *$env:ARCHIVE" | Set-Content -LiteralPath SHASUMS256.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          # 独立产物不匹配下方六平台清单的 browser-*。
+          name: rune-win32-x64
+          path: |
+            ${{ env.ARCHIVE }}
+            SHASUMS256.txt
+            rune.png
+          if-no-files-found: error
+          compression-level: 0
+
   package:
     name: Build checksums
     needs: [meta, build]
     runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: browser-*
           path: assets
           merge-multiple: true
-      - name: Generate SHASUMS256.txt
+      - name: Verify platform archives and generate checksums
         run: |
           cd assets
-          sha256sum --binary verve-browser-v* > SHASUMS256.txt
+          prefix="verve-browser-v${VERSION}"
+          archives=(
+            "$prefix-win32-x64.zip" "$prefix-win32-arm64.zip"
+            "$prefix-darwin-x64.tar.gz" "$prefix-darwin-arm64.tar.gz"
+            "$prefix-linux-x64.tar.gz" "$prefix-linux-arm64.tar.gz"
+          )
+          for archive in "${archives[@]}"; do
+            if [ ! -s "$archive" ]; then
+              echo "::error::missing or empty platform archive: $archive"
+              exit 1
+            fi
+          done
+          sha256sum --binary "${archives[@]}" > SHASUMS256.txt
           cat SHASUMS256.txt
       - uses: actions/upload-artifact@v4
         with:
@@ -146,6 +245,7 @@ jobs:
           path: |
             assets/verve-browser-v*
             assets/SHASUMS256.txt
+          if-no-files-found: error
 
   publish-release:
     name: Create GitHub Release
@@ -154,17 +254,27 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    concurrency:
+      group: browser-release-${{ needs.meta.outputs.tag }}
+      cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.meta.outputs.tag }}
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: browser-release-assets
           path: release-assets
-      - name: Create or update GitHub Release
+      - name: Verify release checksums
+        working-directory: release-assets
+        run: sha256sum --strict --check SHASUMS256.txt
+      - name: Create GitHub Release
+        shell: bash
         run: |
           notes=$(cat <<EOF
           ## Verve Browser v${VERSION}
@@ -172,25 +282,23 @@ jobs:
           Standalone pure-Rust multi-tab web browser built directly on \`verve\` (JIT v2), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, \`verve-gpu\` (WebGL 1/2 & WebGPU), and GPUI — zero Chromium, zero Electron dependencies.
 
           ### Highlights
-          - **CSS Grid, Values 5 & CJK Typography**: Added CSS Values 5 \`if()\` computed-value conditionals, \`safe\` alignment fallback, CSS Grid first/last baseline sharing groups without CSSOM margin pollution, full vertical writing modes (\`vertical-rl\` / \`vertical-lr\` / \`sideways-lr\`) with logical-to-physical axis transposition in Grid, and CSS Text 4 \`text-spacing-trim\` backed by OpenType \`halt\`/\`vhal\` table parsing in \`verve-webview\`.
-          - **JS Engine & JIT v2 Throughput**: Faster \`JSON.parse\` (speculative raw-key matching + SWAR), stateful T2 \`RegExp.prototype.replace\` batching, compact 24-byte \`OrderedMap\` single-probe insertion, inline old-to-old generational write-barrier filtering, cyclic inner-loop SRA, closed megamorphic cache safepoint elision, and 4-thread background JIT compilation.
-          - **Arc-style browser chrome**: dedicated themed UI modules for the tab strip, titlebar, navigation toolbar, address bar, start page, hover status, and light/dark system appearance.
-          - **CSS compatibility expansion**: typed \`attr()\`, \`calc-size()\`, palette-color functions, extended \`text-transform\`, selector attribute namespaces, animation lifecycle events, keyword-aware interpolation, and grid interpolation across \`verve-dom\`, \`verve-layout\`, and patched Taffy.
-          - **W3C CSS WPT coverage milestone — 80.3% across 17 core CSS specs (72,145/89,849 subtests, +12,107 vs v0.1.2; 1,930 all-pass files +216; zero regressions)**:
-            - **CSS Transitions & Web Animations**: transition trigger/cancel/reverse/event rules, \`CSSTransition.finish()\` + \`play()\` rewind, \`composite: add | accumulate\`, W3C CSS Transforms 1 §16 same-family interpolation, 4×4 3D matrix decomposition + quaternion SLERP, and synchronous Web Animations overlay sync (\`sync_overlay\`) for layout-resolved properties
-            - **CSS Values 4/5 & CSSOM Shorthands**: scientific notation & math-function validation, specified-value simplification, embedded \`calc()\` folding, CSS Values 5 \`<position>\` six writing-mode mappings, full CSSOM shorthand expansion & reverse serialization (including \`font\` 12-reset-subproperty serialization prevention), single-\`MutationRecord\` batched inline \`style\` updates, and \`var()\` shorthand re-expansion
-            - **Vertical Orthogonal Writing Modes & Replaced Sizing**: vertical writing-mode \`Ifc\` axis swap (\`orthogonal-positioned-grid-descendants\` 1,600/1,600), vertical × RTL Flexbox physical-axis mapping (\`position-absolute-013\` 432/432), \`<canvas>\` natural sizing & \`aspect-ratio\` (including \`border-box\`) constraint transfer (\`replaced-element-043\` 180/180), strict \`<svg>\` absolute-length natural sizing (\`svg-intrinsic-size-012\` 120/120), and \`contain: size | inline-size\`, \`content-visibility: hidden\`, & \`contain-intrinsic-size\` (including \`auto\` Last Remembered Size)
-          - **Zero performance regression**: O(1) first-byte \`is_plain_inherited\` & CSSOM shorthand dispatch and zero-growth \`BoxProps\`/\`Ifc\` bit-packing improved cascade benchmarks by **15.6–15.8%** (\`bench_c1_revert_2000_rows\` 13.53 → 11.42 ms, \`bench_c1_sibling_cards\` 24.76 → 20.85 ms) with \`el.style\` / \`classList\` / \`getElementById\` / \`querySelector\` held flat
-          - **Pure-Rust browser stack**: JIT v2 + Immix GC, shared HTTP/2 network service (\`verve-net\`) with speculative HTML Preload Scanner, O(subtree) incremental layout, parallel image decoding, GPU fast paths, zero-trust per-tab isolate sandbox, HTML5 media/MSE, WebGL 1/2 & WebGPU, and headless verification / screenshot mode (\`verve-browser --check <url> --screenshot out.png\`)
+          - **SVG gradients**: Incremental repaint and dependency tracking for gradient transform changes, with conservative fallbacks.
+          - **White-flash correction**: Corrected a page rendering issue that could cause white flashes during scrolling.
+          - **Hidden-tab memory**: Freeze hidden tabs and trim transient caches to reduce retained resources.
+          - **Rounded-group scrolling**: Reuse eligible clipped rounded-group content while scrolling within supported bounds.
+          - **Attribute updates**: Writing the same ARIA or data attribute value still notifies observers without invalidating style.
 
           ### Included Assets
           - Six-platform \`verve-browser\` archives (\`verve-browser-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
           - \`SHASUMS256.txt\`
           EOF
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber release-assets/*
-            gh release edit "$TAG" --draft=false --notes "$notes"
-          else
-            gh release create "$TAG" --title "Verve Browser v${VERSION}" --notes "$notes" release-assets/*
+          tag_ref="refs/tags/$TAG"
+          refs=$(git ls-remote --exit-code origin "$tag_ref" "$tag_ref^{}")
+          direct=$(awk -v ref="$tag_ref" '$2 == ref { print $1 }' <<< "$refs")
+          peeled=$(awk -v ref="$tag_ref^{}" '$2 == ref { print $1 }' <<< "$refs")
+          if [ "${peeled:-$direct}" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::tag $TAG no longer points at the built commit"
+            exit 1
           fi
+          gh release create "$TAG" --verify-tag --title "Verve Browser v${VERSION}" --notes "$notes" release-assets/*

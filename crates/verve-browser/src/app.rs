@@ -1,12 +1,26 @@
 //! Root GPUI multi-tab browser window (`BrowserWindow`).
 
+mod boosts;
+mod commands;
+mod context_menu;
 #[cfg(feature = "devtools")]
 mod control;
+mod desk;
 mod devtools;
+mod journal;
+pub mod little;
+mod panes;
+mod pins;
 mod render;
+mod resize;
+mod settings;
+mod sidebar;
+mod switcher;
 
+use crate::shell::frame::FrameScheduler;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,20 +30,24 @@ use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, Window};
 use verve_layout::TextMeasurer;
 use verve_page::{HoverNotice, PageInput};
-use verve_webview::{DomView, GpuiMeasurer, Shown, white};
+use verve_webview::{DomView, GpuiMeasurer, white};
 
-use crate::address_bar::{AddressKeyOutcome, UrlEditor, handle_key};
+use crate::address_bar::{AddressKeyOutcome, UrlEditor};
 use crate::cookies::BrowserCookies;
-use crate::discard::{Background, MAX_LIVE_HIDDEN_TABS, Policy};
+use crate::discard::{self, Background, MAX_LIVE_HIDDEN_TABS, Policy, SURFACE_RELEASE_DELAY};
+use crate::locations::Locations;
 use crate::page_guest::{TabAction, TabInit, TabSession};
-use crate::ui::chrome::{
-    DEFAULT_SIDEBAR_WIDTH, FRAME_PAD, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, TOP_FRAME_HEIGHT,
-};
-use crate::url_bar::{START_URL, normalize_input};
-
-/// Background tabs release their GPUI sprite-atlas textures and cached paint/snapshot trees after
-/// this duration; returning to foreground rebuilds them on the next frame.
-const SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(3);
+use crate::shell::keys::KeyInput;
+use crate::shell::layout::{self, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, WindowLayout};
+#[cfg(test)]
+use crate::shell::layout::{DEFAULT_SIDEBAR_WIDTH, FRAME_PAD};
+use crate::shell::navigation::{Navigation, NavigationOutcome, window_title};
+use crate::shell::tabs::{self, TabInfo, TabMeta, Tabs};
+use crate::timeline::TimelineWorker;
+use crate::ui::keys::handle_key;
+use crate::ui::palette::{Palette, PaletteEvent};
+use crate::url_bar::START_URL;
+use crate::workspace::{Pin, SavedTab, Tier, Workspace, WorkspaceFile, now_ms};
 
 /// Deferred allocator purge delay after retiring a tab isolate so abandoned mimalloc segments from
 /// the exiting thread are reclaimed back to the OS once teardown completes.
@@ -48,11 +66,17 @@ const UI_ACTIVE_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 const FULLSCREEN_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 
 struct BrowserTab {
+    id: u64,
+    settings: Option<Box<settings::Page>>,
+    space: u64,
+    profile: u64,
+    tier: Tier,
+    pin: Option<Arc<Pin>>,
+    last_seen: u64,
+    boost: boosts::AppliedBoost,
     session: Rc<RefCell<TabSession>>,
     view: Entity<DomView>,
-    wants_frame: bool,
-    frame_scheduled: bool,
-    in_flight_frame: Option<(u64, Instant)>,
+    frames: FrameScheduler,
     hidden_since: Option<Instant>,
     surface_released: bool,
     /// Latest hovered link URL written synchronously by `DomView::on_hover` without borrowing GPUI.
@@ -62,8 +86,43 @@ struct BrowserTab {
     fullscreen: bool,
 }
 
+impl TabInfo for BrowserTab {
+    fn meta(&self) -> TabMeta {
+        TabMeta {
+            id: self.id,
+            space: self.space,
+            profile: self.profile,
+            tier: self.tier,
+            last_seen: self.last_seen,
+        }
+    }
+}
+
 /// Top-level GPUI view hosting tabs, navigation chrome, address bar, and the active [`DomView`].
 pub struct BrowserWindow {
+    workspace: Workspace,
+    data_dir: Option<PathBuf>,
+    locations: Option<Locations>,
+    settings: settings::Settings,
+    switcher: switcher::Switcher,
+    protections: HashMap<u64, crate::protection::Settings>,
+    workspace_file: Option<WorkspaceFile>,
+    metadata_due: Option<Instant>,
+    profiles: HashMap<u64, BrowserCookies>,
+    timeline: Option<TimelineWorker>,
+    journal: journal::Journal,
+    little: Option<little::Little>,
+    boost_panel: boosts::BoostPanel,
+    palette: Entity<Palette>,
+    commands: commands::CommandBar,
+    page_menu: Option<context_menu::PageMenu>,
+    /// 菜单接收的按键即使已关闭菜单，也要拦住对应的 keyup。
+    menu_key: Option<String>,
+    resizing_pane: Option<resize::PaneDrag>,
+    pane_drop: Option<(u64, bool)>,
+    swipe: panes::Swipe,
+    archive_check: Option<Instant>,
+    notice: Option<(String, Instant)>,
     tabs: Vec<BrowserTab>,
     active: usize,
     next_tab_id: u64,
@@ -79,6 +138,9 @@ pub struct BrowserWindow {
     dom_fullscreen: bool,
     /// Whether the left Arc vertical sidebar is currently expanded.
     sidebar_open: bool,
+    sidebar_hover: sidebar::Hover,
+    sidebar_scroll: gpui::UniformListScrollHandle,
+    reveal_tab: bool,
     /// Current logical width of the left vertical sidebar in pixels.
     sidebar_width: f32,
     /// True while dragging the vertical splitter to resize the sidebar.
@@ -107,7 +169,16 @@ pub struct BrowserWindow {
 }
 
 impl BrowserWindow {
-    /// Creates a browser window initialized with one or more starting URLs.
+    fn tab_scope(&self) -> Tabs<'_, BrowserTab> {
+        Tabs {
+            workspace: &self.workspace,
+            tabs: &self.tabs,
+            active: self.active,
+            fullscreen: self.dom_fullscreen,
+        }
+    }
+
+    /// 测试和嵌入场景默认不读写桌面用户的工作区。
     pub fn new(
         initial_urls: Vec<String>,
         measurer: Arc<GpuiMeasurer>,
@@ -116,6 +187,151 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_data_dir(initial_urls, measurer, cookies, wake_tx, window, cx, None)
+    }
+
+    pub fn with_data_dir(
+        initial_urls: Vec<String>,
+        measurer: Arc<GpuiMeasurer>,
+        cookies: BrowserCookies,
+        wake_tx: async_channel::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::new_inner(
+            initial_urls,
+            measurer,
+            cookies,
+            wake_tx,
+            window,
+            cx,
+            None,
+            data_dir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        initial_urls: Vec<String>,
+        measurer: Arc<GpuiMeasurer>,
+        cookies: BrowserCookies,
+        wake_tx: async_channel::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        little: Option<little::Little>,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
+        let source = little.as_ref().and_then(|l| l.source.clone());
+        Self::build(
+            initial_urls,
+            measurer,
+            cookies,
+            wake_tx,
+            window,
+            cx,
+            desk::Launch {
+                little,
+                data_dir,
+                source,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_for_transfer(
+        initial_urls: Vec<String>,
+        measurer: Arc<GpuiMeasurer>,
+        cookies: BrowserCookies,
+        wake_tx: async_channel::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        data_dir: Option<PathBuf>,
+        source: little::Source,
+    ) -> Self {
+        Self::build(
+            initial_urls,
+            measurer,
+            cookies,
+            wake_tx,
+            window,
+            cx,
+            desk::Launch {
+                little: None,
+                data_dir,
+                source: Some(source),
+            },
+        )
+    }
+
+    fn build(
+        initial_urls: Vec<String>,
+        measurer: Arc<GpuiMeasurer>,
+        cookies: BrowserCookies,
+        wake_tx: async_channel::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        launch: desk::Launch,
+    ) -> Self {
+        let (opened, saved, warning) = launch.open(&wake_tx);
+        let palette = cx.new(Palette::new);
+        cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| {
+                this.on_palette(event, window, cx);
+            },
+        )
+        .detach();
+        let mut browser =
+            Self::window_shell(opened, measurer, cookies, wake_tx, window, cx, palette);
+        browser.use_profile(browser.active_profile(), window, cx);
+        browser.restore_session(saved, initial_urls, window, cx);
+        if let Some(warning) = warning {
+            browser.toast(warning, cx);
+        }
+        browser.sync_window_meta(window);
+        // 原生窗口已更新尺寸和 DPI。此时立即投递，网页可与本帧宿主绘制并行。
+        // render 继续处理侧栏、分屏和全屏切换，TabSession 自动过滤同尺寸通知。
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.sync_active_viewport(window, cx);
+        })
+        .detach();
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.menu_key = None;
+                if this.page_menu.take().is_some() {
+                    cx.notify();
+                }
+                this.finish_resize(None, false, window, cx);
+            }
+        })
+        .detach();
+        browser
+    }
+
+    fn window_shell(
+        opened: desk::Opened,
+        measurer: Arc<GpuiMeasurer>,
+        cookies: BrowserCookies,
+        wake_tx: async_channel::Sender<()>,
+        window: &Window,
+        cx: &mut Context<Self>,
+        palette: Entity<Palette>,
+    ) -> Self {
+        let desk::Launch {
+            little,
+            data_dir,
+            source,
+        } = opened.launch;
+        let profile = opened.workspace.current().profile;
+        let sidebar_open = little.is_none() && opened.workspace.sidebar_open;
+        let sidebar_width = opened
+            .workspace
+            .sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         let dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -123,10 +339,39 @@ impl BrowserWindow {
         let scale = window.scale_factor();
         let address_focus = cx.focus_handle();
         #[cfg(feature = "devtools")]
-        let ctl_rx = crate::ctl::attach_window(wake_tx.clone());
+        let ctl_rx = little
+            .is_none()
+            .then(|| crate::ctl::attach_window(wake_tx.clone()))
+            .flatten();
         #[cfg(feature = "devtools")]
         let devtools = crate::devtools::DevToolsPanel::new(cx.focus_handle());
-        let mut browser = Self {
+        Self {
+            profiles: if source.is_some() {
+                HashMap::from([(profile, cookies.clone())])
+            } else {
+                HashMap::new()
+            },
+            locations: opened.locations,
+            settings: settings::Settings::default(),
+            switcher: switcher::Switcher::default(),
+            protections: HashMap::new(),
+            workspace: opened.workspace,
+            data_dir,
+            workspace_file: opened.file,
+            metadata_due: None,
+            timeline: opened.timeline,
+            little,
+            palette,
+            commands: Default::default(),
+            page_menu: None,
+            menu_key: None,
+            journal: Default::default(),
+            boost_panel: boosts::BoostPanel::new(cx.focus_handle()),
+            resizing_pane: None,
+            pane_drop: None,
+            swipe: Default::default(),
+            archive_check: None,
+            notice: None,
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
@@ -140,8 +385,11 @@ impl BrowserWindow {
             scale,
             rendered_win_title: String::new(),
             dom_fullscreen: false,
-            sidebar_open: true,
-            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_open,
+            sidebar_hover: Default::default(),
+            sidebar_scroll: Default::default(),
+            reveal_tab: true,
+            sidebar_width,
             resizing_sidebar: false,
             tab_drop_slot: None,
             fullscreen_transition: None,
@@ -156,85 +404,61 @@ impl BrowserWindow {
             ctl_rx,
             #[cfg(feature = "devtools")]
             devtools,
-        };
-        let urls = if initial_urls.is_empty() {
-            vec![START_URL.to_owned()]
-        } else {
-            initial_urls
-        };
-        for (i, url) in urls.into_iter().enumerate() {
-            let activate = i == 0;
-            browser.open_tab_with_activation(url, activate, activate, window, cx);
         }
-        browser.sync_window_meta(window);
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
-            .detach();
-        browser
     }
-
     /// Pumps views, hover URL updates, and events from every live tab isolate onto GPUI.
     pub fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut changed = self.drain_control_requests(window, cx);
-        changed |= self.pump_devtools();
+        let mut changed = self.pump_devtools();
         if self.tabs.is_empty() {
             return;
         }
-        let mut to_open: Vec<(String, bool)> = Vec::new();
+        let mut pending = Vec::new();
+        let mut save = false;
         for idx in 0..self.tabs.len() {
+            let visible = self.tab_visible(idx);
             let is_active = idx == self.active;
-            let current_hover = self.tabs[idx].hover_url.borrow().clone();
-            if self.tabs[idx].rendered_hover_url != current_hover {
-                self.tabs[idx].rendered_hover_url = current_hover;
-                changed = true;
+            if visible {
+                let tab = &mut self.tabs[idx];
+                let current = tab.hover_url.borrow();
+                if tab.rendered_hover_url != *current {
+                    tab.rendered_hover_url.clone_from(&current);
+                    changed = true;
+                }
             }
             let (view_opt, actions) = self.tabs[idx].session.borrow_mut().poll();
             if let Some(page_view) = view_opt
-                && is_active
+                && visible
             {
                 self.tabs[idx].surface_released = false;
                 self.note_ui_activity(cx);
                 self.apply_page_view(idx, page_view, window, cx);
             }
-            let live_sink = is_active
-                .then(|| self.tabs[idx].session.borrow().live_videos_handle())
-                .flatten();
-            if live_sink.is_some() {
-                self.tabs[idx].view.update(cx, |dom, _| {
-                    dom.set_live_video_sink(live_sink);
-                });
-            }
-            let live_videos = is_active
-                .then(|| self.tabs[idx].session.borrow_mut().poll_live_videos_delta())
-                .flatten();
-            if let Some((videos, removed)) = live_videos {
-                self.note_ui_activity(cx);
-                self.tabs[idx].view.update(cx, |dom, cx| {
-                    if dom.show_live_videos(videos, &removed) {
-                        cx.notify();
-                    }
-                });
-            }
             for action in actions {
-                changed |= self.apply_tab_action(idx, is_active, action, &mut to_open, window, cx);
+                match action {
+                    TabAction::OpenTab { .. } | TabAction::Peek { .. } | TabAction::CommandBar => {
+                        if visible {
+                            pending.push((self.tabs[idx].id, action));
+                        }
+                    }
+                    other => {
+                        save |= matches!(other, TabAction::Visit { .. } | TabAction::MetaChanged);
+                        changed |= self.apply_tab_action(idx, is_active, other, window, cx);
+                    }
+                }
             }
-            if is_active {
-                self.schedule_frame_if_needed(idx, window, cx);
-            } else if !self.tabs[idx].surface_released
-                && (self.tabs[idx].session.borrow().is_frozen()
-                    || self.tabs[idx]
-                        .hidden_since
-                        .is_some_and(|since| since.elapsed() >= SURFACE_RELEASE_DELAY))
-            {
-                self.tabs[idx].surface_released = true;
-                self.tabs[idx]
-                    .view
-                    .update(cx, |v, _| v.release_surface(window));
-                verve_page::allocator::purge();
-            }
+            self.pump_surface(idx, visible, window, cx);
         }
-        for (url, user_activated) in to_open {
-            self.open_tab_with_activation(url, true, user_activated, window, cx);
+        self.persist_metadata(save, Instant::now(), cx);
+        for (source, action) in pending {
+            self.open_from_page(source, action, window, cx);
             changed = true;
+        }
+        changed |= self.pump_boosts(window, cx);
+        changed |= self.pump_journal(cx);
+        changed |= self.check_archive(window, cx);
+        changed |= self.drain_control_requests(window, cx);
+        if self.tabs.is_empty() {
+            return;
         }
         if self.pending_allocator_purge.swap(false, Ordering::AcqRel) {
             verve_page::allocator::purge();
@@ -253,19 +477,63 @@ impl BrowserWindow {
         }
     }
 
+    fn pump_surface(
+        &mut self,
+        idx: usize,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live_sink = visible
+            .then(|| self.tabs[idx].session.borrow().live_videos_handle())
+            .flatten();
+        if live_sink.is_some() {
+            self.tabs[idx].view.update(cx, |dom, _| {
+                dom.set_live_video_sink(live_sink);
+            });
+        }
+        let live_videos = (visible && !self.tabs[idx].view.read(cx).waiting_for_document())
+            .then(|| self.tabs[idx].session.borrow_mut().poll_live_videos_delta())
+            .flatten();
+        if let Some((videos, removed)) = live_videos {
+            self.note_ui_activity(cx);
+            self.tabs[idx].view.update(cx, |dom, cx| {
+                if dom.show_live_videos(videos, &removed) {
+                    cx.notify();
+                }
+            });
+        }
+        if visible {
+            self.schedule_frame_if_needed(idx, window, cx);
+        } else if !self.tabs[idx].surface_released
+            && (self.tabs[idx].session.borrow().is_frozen()
+                || self.tabs[idx]
+                    .hidden_since
+                    .is_some_and(|since| since.elapsed() >= SURFACE_RELEASE_DELAY))
+        {
+            self.tabs[idx].surface_released = true;
+            self.tabs[idx]
+                .view
+                .update(cx, |v, _| v.release_surface(window));
+            verve_page::allocator::purge();
+        }
+    }
     fn apply_tab_action(
         &mut self,
         idx: usize,
         is_active: bool,
         action: TabAction,
-        to_open: &mut Vec<(String, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         match action {
+            TabAction::ContextMenu(params) => is_active && self.open_page_menu(params, window, cx),
             TabAction::MetaChanged => true,
             TabAction::DocumentChanged(generation) => {
-                self.tabs[idx].in_flight_frame = None;
+                if is_active {
+                    self.page_menu = None;
+                }
+                self.tabs[idx].frames.document_changed();
                 self.tabs[idx].fullscreen = false;
                 self.tabs[idx].hover_url.borrow_mut().clear();
                 self.tabs[idx].rendered_hover_url.clear();
@@ -282,12 +550,12 @@ impl BrowserWindow {
                 self.schedule_deferred_purge(cx);
                 true
             }
-            TabAction::OpenTab {
-                url,
-                user_activated,
-            } => {
-                to_open.push((url, user_activated));
+            TabAction::Visit { kind, url, title } => {
+                self.record_visit(idx, kind, &url, &title, cx);
                 false
+            }
+            TabAction::OpenTab { .. } | TabAction::Peek { .. } | TabAction::CommandBar => {
+                unreachable!("page openings are handled after polling all tabs")
             }
             TabAction::WriteClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -309,7 +577,9 @@ impl BrowserWindow {
         if self.dom_fullscreen == on {
             return;
         }
+        self.finish_resize(None, true, window, cx);
         self.dom_fullscreen = on;
+        self.sync_visibility(window, cx);
         if on {
             self.focus_active_page(window, cx);
         }
@@ -343,38 +613,12 @@ impl BrowserWindow {
 
     fn collect_discard_candidates(&self, now: Instant) -> Vec<(Background, bool)> {
         let sessions: Vec<_> = self.tabs.iter().map(|tab| tab.session.borrow()).collect();
-        let active_url = sessions.get(self.active).map(|session| session.url());
-        let mut newest = HashMap::new();
-        for (index, (tab, session)) in self.tabs.iter().zip(&sessions).enumerate() {
-            let Some(since) = tab.hidden_since.filter(|_| index != self.active) else {
-                continue;
-            };
-            if !session.is_discarded() {
-                let entry = newest.entry(session.url()).or_insert((since, index));
-                *entry = (*entry).max((since, index));
-            }
-        }
-
-        self.tabs
+        let tabs = self
+            .tabs
             .iter()
             .zip(&sessions)
-            .enumerate()
-            .filter_map(|(index, (tab, session))| {
-                if index == self.active {
-                    return None;
-                }
-                let since = tab.hidden_since?;
-                let hidden_for = now.saturating_duration_since(since);
-                if !session.can_schedule_auto_discard() {
-                    return None;
-                }
-                let duplicate = active_url == Some(session.url())
-                    || newest
-                        .get(session.url())
-                        .is_some_and(|(_, newest_index)| *newest_index != index);
-                Some((Background { index, hidden_for }, duplicate))
-            })
-            .collect()
+            .map(|(tab, session)| discard::Candidate::new(session, tab.hidden_since));
+        discard::candidates(now, self.active, tabs)
     }
 
     /// Discards the background tabs the [`Policy`] picks, and sets a wake-up for when the next
@@ -388,26 +632,7 @@ impl BrowserWindow {
         let mut discarded = false;
         for index in to_discard {
             let tab = &mut self.tabs[index];
-            let did = {
-                let mut session = tab.session.borrow_mut();
-                if session.can_discard_automatically() {
-                    session.discard()
-                } else {
-                    session.request_early_freeze();
-                    false
-                }
-            };
-            if did {
-                let (tab_id, tab_url) = {
-                    let s = tab.session.borrow();
-                    (s.id(), s.url().to_owned())
-                };
-                crate::diag::emit_lifecycle(
-                    tab_id,
-                    &tab_url,
-                    "tab_discarded",
-                    "discarded confirmed frozen background tab to bound memory",
-                );
+            if discard::freeze_or_discard(&mut tab.session.borrow_mut()) {
                 tab.surface_released = true;
                 tab.view.update(cx, |v, _| v.release_surface(window));
                 discarded = true;
@@ -503,30 +728,24 @@ impl BrowserWindow {
 
     /// Shows the tab at `index`: its viewport, visibility and address. A discarded tab loads its
     /// page again, in a new document generation its view hears of.
-    fn show_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> String {
-        let vp = self.current_viewport(window);
-        let scale = window.scale_factor();
+    fn show_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[index];
         let was_released = tab.surface_released;
         tab.hidden_since = None;
         tab.surface_released = false;
-        let (url, reloaded) = {
+        let reloaded = {
             let mut session = tab.session.borrow_mut();
             let before = session.generation();
-            session.set_viewport(vp.0, vp.1, scale);
             session.set_visible(true);
             if was_released {
                 session.reset_live_video_cursor();
                 let _ = self.wake_tx.try_send(());
             }
             let generation = session.generation();
-            (
-                session.url().to_owned(),
-                (generation != before).then_some(generation),
-            )
+            (generation != before).then_some(generation)
         };
         if let Some(generation) = reloaded {
-            tab.in_flight_frame = None;
+            tab.frames.document_changed();
             tab.hover_url.borrow_mut().clear();
             tab.rendered_hover_url.clear();
             tab.view.update(cx, |v, cx| {
@@ -536,7 +755,6 @@ impl BrowserWindow {
                 }
             });
         }
-        url
     }
 
     fn apply_page_view(
@@ -548,73 +766,22 @@ impl BrowserWindow {
     ) {
         let tab = &mut self.tabs[idx];
         let direct_videos = tab.session.borrow().has_live_videos();
-        tab.wants_frame = page_view.wants_frame;
-        if tab
-            .in_flight_frame
-            .is_some_and(|(job, _)| page_view.applied >= job)
-        {
-            tab.in_flight_frame = None;
-        }
-        tab.view.update(cx, |dom, cx| {
-            let trace_on = verve_dom::img_trace::enabled();
-            let t0 = trace_on.then(Instant::now);
-            let mut redraw = false;
-            let has_upd = page_view.update.is_some();
-            if let Some(update) = page_view.update {
-                if dom.set_page(
-                    update.snapshot,
-                    (page_view.ime_rect, page_view.applied, &page_view.gliding),
-                ) {
-                    window.invalidate_character_coordinates();
-                    redraw = true;
-                }
-            } else if dom.ack_frame(page_view.applied, &page_view.gliding) {
-                redraw = true;
+        tab.frames.observe(&page_view);
+        let viewport_changed = tab.view.update(cx, |dom, cx| {
+            let result = crate::shell::surface::present(dom, page_view, direct_videos);
+            if result.ime_changed {
+                window.invalidate_character_coordinates();
             }
-            let t1 = trace_on.then(Instant::now);
-            let mut list_shown = false;
-            if let Some(list) = page_view.display_list
-                && dom.show(list) != Shown::Unchanged
-            {
-                list_shown = true;
-                redraw = true;
-            }
-            let t2 = trace_on.then(Instant::now);
-            let imgs_n = page_view.images.len();
-            let imgs_chg = dom.show_images(page_view.images);
-            if imgs_chg {
-                redraw = true;
-            }
-            if !direct_videos && dom.show_videos(page_view.videos) {
-                redraw = true;
-            }
-            if let Some(select) = page_view.open_select
-                && dom.open_popup(select)
-            {
-                redraw = true;
-            }
-            if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2)
-                && (has_upd || list_shown || imgs_chg)
-            {
-                verve_dom::img_trace::log(
-                    "VIEW",
-                    format_args!(
-                        "page_ms={:.2} list_ms={:.2} imgs_ms={:.2} upd={} list={} imgs_chg={} imgs_n={} redraw={}",
-                        (t1 - t0).as_secs_f64() * 1000.0,
-                        (t2 - t1).as_secs_f64() * 1000.0,
-                        t2.elapsed().as_secs_f64() * 1000.0,
-                        u8::from(has_upd),
-                        u8::from(list_shown),
-                        u8::from(imgs_chg),
-                        imgs_n,
-                        u8::from(redraw),
-                    ),
-                );
-            }
-            if redraw {
+            if result.redraw {
                 cx.notify();
             }
+            result.viewport_changed
         });
+        // 视口来自布局快照。静态页面未必有新绘制列表或下一帧动画，
+        // 外层仍须及时移除按旧尺寸裁剪的预览，恢复网页输入。
+        if viewport_changed {
+            cx.notify();
+        }
     }
 
     fn schedule_frame_if_needed(
@@ -623,39 +790,21 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        const FRAME_STALL_TIMEOUT: Duration = Duration::from_millis(250);
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
-        if tab
-            .in_flight_frame
-            .is_some_and(|(_, sent)| sent.elapsed() >= FRAME_STALL_TIMEOUT)
-        {
-            tab.in_flight_frame = None;
-        }
-        if !tab.wants_frame || tab.frame_scheduled || tab.in_flight_frame.is_some() {
+        if !tab.frames.request(Instant::now()) {
             return;
         }
-        tab.frame_scheduled = true;
-        let tab_id = tab.session.borrow().id();
+        let tab_id = tab.id;
+        let generation = tab.session.borrow().generation();
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
             let _ = entity.update(cx, |this, _cx| {
-                if let Some(tab) = this
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.session.borrow().id() == tab_id)
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && tab.session.borrow().generation() == generation
                 {
-                    tab.frame_scheduled = false;
-                    if tab.wants_frame {
-                        let job = tab
-                            .session
-                            .borrow()
-                            .send_input(PageInput::Frame { now: 0. });
-                        if job != 0 {
-                            tab.in_flight_frame = Some((job, Instant::now()));
-                        }
-                    }
+                    tab.frames.dispatch(&tab.session.borrow());
                 }
             });
         });
@@ -680,75 +829,98 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        if self.little.is_some() && !self.tabs.is_empty() {
+            self.navigate_active(&url, window, cx);
+            return;
+        }
+        if activate {
+            if self.little.is_none()
+                && let Some(page) = crate::url_bar::InternalPage::parse(&url)
+            {
+                self.open_internal(page, window, cx);
+                return;
+            }
+            self.dismiss_peek(window, cx);
+            self.exit_active_fullscreen(window, cx);
+        }
+        let profile = self.active_profile();
+        let existing = self.tabs.iter().map(|tab| {
+            let session = tab.session.borrow();
+            discard::ExistingTab::compare(
+                (profile, &url),
+                (tab.profile, session.url()),
+                tab.hidden_since.is_some() && tab.settings.is_none() && !session.is_discarded(),
+            )
+        });
+        let lazy = self.discard.initial_load(activate, existing) == discard::InitialLoad::Deferred;
+        let tab = self.fresh_tab(url, Tier::Today);
+        let index = self.push_tab(tab, activate, user_activated, lazy, window, cx);
+        if activate {
+            self.activate(index, window, cx);
+        } else {
+            self.persist_workspace();
+            cx.notify();
+        }
+    }
+
+    fn push_tab(
+        &mut self,
+        tab: SavedTab,
+        active: bool,
+        user_activated: bool,
+        lazy: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.next_tab_id = self.next_tab_id.max(tab.id + 1);
         let vp = self.current_viewport(window);
         let wake_tx = self.wake_tx.clone();
-        // When opening background tabs beyond `discard.live` or duplicating an already-open URL
-        // (e.g. opening multiple copies of the same heavy video page), create a lightweight
-        // discarded placeholder that loads on demand when the user selects it.
-        let defer_background = !activate && {
-            let live_hidden = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(i, t)| *i != self.active && !t.session.borrow().is_discarded())
-                .count();
-            let duplicate_url = self.tabs.iter().any(|t| t.session.borrow().url() == url);
-            live_hidden >= self.discard.live || duplicate_url
-        };
         let init = TabInit {
-            id,
-            url,
+            id: tab.id,
+            url: tab.url,
             viewport: (vp.0, vp.1, self.scale),
             dark: self.dark,
-            visible: activate,
+            visible: active,
             measurer: Arc::clone(&self.measurer),
-            cookies: self.cookies.clone(),
+            cookies: self.profiles.get(&tab.profile).cloned().unwrap_or_default(),
             remote_fonts: true,
             wake: Arc::new(move || {
                 let _ = wake_tx.try_send(());
             }),
         };
-        let session = Rc::new(RefCell::new(if defer_background {
-            TabSession::new_discarded(init)
-        } else {
-            TabSession::new_with_activation(init, activate && user_activated)
-        }));
+        let session = init.open(&self.workspace, tab.tier, tab.title, lazy, user_activated);
+        let settings = session
+            .internal_page()
+            .map(|section| Box::new(settings::Page::new(section, cx.focus_handle())));
+        let session = Rc::new(RefCell::new(session));
         let hover_url = Rc::new(RefCell::new(String::new()));
-        let jobs = Rc::new(Cell::new(0u64));
-        let view = self.make_dom_view(Rc::clone(&session), Rc::clone(&hover_url), jobs, cx);
-        if activate && self.active < self.tabs.len() {
-            self.exit_active_fullscreen(window, cx);
-            self.mark_tab_hidden(self.active, cx);
-        }
+        let view = self.make_dom_view(
+            Rc::clone(&session),
+            Rc::clone(&hover_url),
+            Rc::new(Cell::new(0)),
+            cx,
+        );
         self.tabs.push(BrowserTab {
+            id: tab.id,
+            settings,
+            profile: tab.profile,
+            space: tab.space,
+            tier: tab.tier,
+            pin: tab.pin,
+            last_seen: tab.last_seen,
+            boost: Default::default(),
             session,
             view,
-            wants_frame: false,
-            frame_scheduled: false,
-            in_flight_frame: None,
-            hidden_since: (!activate).then(Instant::now),
-            surface_released: !activate,
+            frames: FrameScheduler::default(),
+            hidden_since: (!active).then(Instant::now),
+            surface_released: !active,
             hover_url,
             rendered_hover_url: String::new(),
             last_viewport: vp,
             fullscreen: false,
         });
-        if activate {
-            self.active = self.tabs.len() - 1;
-            let cur_url = self.tabs[self.active].session.borrow().url().to_owned();
-            self.url_editor.reset_to(&cur_url);
-            if cur_url.eq_ignore_ascii_case(START_URL) {
-                self.focus_address_bar(window, cx);
-            } else {
-                self.focus_active_page(window, cx);
-            }
-            self.sync_window_meta(window);
-        }
-        cx.notify();
+        self.tabs.len() - 1
     }
-
     /// Wires a tab's [`DomView`] callbacks directly to its `TabSession` / hover slot without
     /// touching GPUI's `App` cell synchronously (preventing `RefCell` re-entrancy panics during
     /// mouse and keyboard event dispatch).
@@ -792,16 +964,12 @@ impl BrowserWindow {
         })
     }
 
-    fn chrome_insets(&self) -> (f32, f32) {
-        if self.dom_fullscreen {
-            return (0., 0.);
+    fn window_layout(&self) -> WindowLayout {
+        WindowLayout {
+            sidebar: self.sidebar_open.then_some(self.sidebar_width),
+            fullscreen: self.dom_fullscreen,
+            tools_height: self.devtools_reserved_height(),
         }
-        let left_w = if self.sidebar_open {
-            self.sidebar_width + FRAME_PAD
-        } else {
-            FRAME_PAD
-        };
-        (left_w + FRAME_PAD + 2., TOP_FRAME_HEIGHT + FRAME_PAD + 2.)
     }
 
     fn current_viewport(&self, window: &Window) -> (f32, f32) {
@@ -812,15 +980,16 @@ impl BrowserWindow {
             }
         }
         let bounds = window.viewport_size();
-        let (chrome_w, chrome_h) = self.chrome_insets();
-        let w = (f32::from(bounds.width) - chrome_w).max(320.);
-        let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(240.);
-        (w, h)
+        self.window_layout()
+            .initial_size((bounds.width.into(), bounds.height.into()))
     }
 
     /// Toggles the collapsible Arc vertical sidebar (`Ctrl+S` / sidebar icon).
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        self.sidebar_hover = Default::default();
+        self.reveal_tab = self.sidebar_open;
+        self.persist_workspace();
         self.resizing_sidebar = false;
         self.tab_drop_slot = None;
         self.sync_active_viewport(window, cx);
@@ -829,18 +998,16 @@ impl BrowserWindow {
 
     /// Clamps and updates the left sidebar width while resyncing the active tab viewport.
     pub fn set_sidebar_width(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let clamped = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-        if (self.sidebar_width - clamped).abs() < 0.5 {
+        if !layout::resize_sidebar(&mut self.sidebar_width, width) {
             return;
         }
-        self.sidebar_width = clamped;
         self.sync_active_viewport(window, cx);
         cx.notify();
     }
 
     /// Updates the hovered insertion slot while a tab drag gesture is active.
     pub(crate) fn set_tab_drop_slot(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
-        if self.tab_drop_slot != slot {
+        if self.pane_drop.take().is_some() || self.tab_drop_slot != slot {
             self.tab_drop_slot = slot;
             cx.notify();
         }
@@ -856,30 +1023,11 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         self.tab_drop_slot = None;
-        let len = self.tabs.len();
-        if from >= len || len <= 1 {
+        if !tabs::move_tab_to_slot(&mut self.tabs, &mut self.active, from, slot) {
             cx.notify();
             return false;
         }
-        let target_slot = slot.min(len);
-        let to = target_slot
-            .saturating_sub(usize::from(target_slot > from))
-            .min(len - 1);
-        if from == to {
-            cx.notify();
-            return false;
-        }
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        self.active = if self.active == from {
-            to
-        } else if from < self.active && self.active <= to {
-            self.active - 1
-        } else if to <= self.active && self.active < from {
-            self.active + 1
-        } else {
-            self.active
-        };
+        self.persist_workspace();
         self.sync_window_meta(window);
         cx.notify();
         true
@@ -907,6 +1055,7 @@ impl BrowserWindow {
             return;
         };
         tab.session.borrow_mut().set_visible(false);
+        tab.last_seen = now_ms();
         tab.hidden_since = Some(Instant::now());
         tab.surface_released = false;
         let wake = self.wake_tx.clone();
@@ -922,25 +1071,16 @@ impl BrowserWindow {
     }
 
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() || index == self.active {
+        if !self.tab_in_scope(index) || index == self.active {
             return;
         }
-        self.exit_active_fullscreen(window, cx);
-        self.mark_tab_hidden(self.active, cx);
-        self.active = index;
-        let url = self.show_tab(self.active, window, cx);
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.view.update(cx, |v, _| v.trim_idle_caches(window));
+        let id = self.tabs[index].id;
+        self.dismiss_peek(window, cx);
+        if let Some(index) = self.tab_index(id) {
+            self.exit_active_fullscreen(window, cx);
+            self.activate(index, window, cx);
         }
-        self.url_editor.reset_to(&url);
-        self.focus_active_page(window, cx);
-        self.sync_window_meta(window);
-        self.schedule_frame_if_needed(self.active, window, cx);
-        // Ask excess background pages to freeze promptly, without waiting for the grace period.
-        self.discard_background_tabs(window, cx);
-        cx.notify();
     }
-
     /// Schedules delayed allocator purges after retiring a tab isolate so abandoned mimalloc
     /// segments from the exiting isolate and its media/GPU worker threads return promptly to the OS.
     fn schedule_deferred_purge(&self, cx: &mut Context<Self>) {
@@ -960,155 +1100,140 @@ impl BrowserWindow {
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
+        if !self.tab_in_scope(index) {
             return;
         }
+        if matches!(self.tabs[index].tier, Tier::Peek { .. }) {
+            self.dismiss_peek(window, cx);
+            return;
+        }
+        if self.tabs[index].tier.fixed() {
+            self.leave_fixed(index, window, cx);
+            return;
+        }
+        if self.peek_parent() == Some(self.tabs[index].id) {
+            self.dismiss_peek(window, cx);
+        }
+        let return_to = self.tabs[index]
+            .settings
+            .as_ref()
+            .filter(|_| self.active == index)
+            .and_then(|page| page.return_to);
+        self.remove_tab(index, window, cx);
+        if let Some(i) = return_to
+            .and_then(|id| self.tab_index(id))
+            .filter(|&i| self.tab_in_scope(i))
+        {
+            self.activate(i, window, cx);
+            return;
+        }
+        if self.tabs.is_empty() && self.workspace.spaces.len() == 1 {
+            self.persist_workspace();
+            window.remove_window();
+            return;
+        }
+        self.activate_nearby(index, window, cx);
+    }
+
+    fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index == self.active && self.dom_fullscreen {
             self.sync_fullscreen(false, window, cx);
         }
         let closing = self.tabs.remove(index);
-        let (closed_id, closed_url) = {
-            let s = closing.session.borrow();
-            (s.id(), s.url().to_owned())
+        self.switcher.closed(closing.id);
+        self.workspace.forget_tab(closing.id);
+        self.active = if self.active == index {
+            self.tabs.len()
+        } else {
+            self.active.saturating_sub(usize::from(index < self.active))
         };
         closing.session.borrow_mut().close();
         closing.view.update(cx, |v, _| v.release_surface(window));
-        drop(closing);
-        verve_page::allocator::purge();
         crate::diag::emit_lifecycle(
-            closed_id,
-            &closed_url,
+            closing.id,
+            closing.session.borrow().url(),
             "tab_closed",
             "tab closed and isolate retired",
         );
-        if self.tabs.is_empty() {
-            window.remove_window();
-            cx.quit();
-            return;
-        }
         self.schedule_deferred_purge(cx);
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        } else if index < self.active {
-            self.active -= 1;
-        }
-        let url = self.show_tab(self.active, window, cx);
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.view.update(cx, |v, _| v.trim_idle_caches(window));
-        }
-        self.url_editor.reset_to(&url);
-        self.focus_active_page(window, cx);
-        self.sync_window_meta(window);
-        cx.notify();
     }
-
     fn navigate_active(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let target = normalize_input(raw);
-        if self.dom_fullscreen {
-            self.sync_fullscreen(false, window, cx);
-        }
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        tab.fullscreen = false;
-        tab.hover_url.borrow_mut().clear();
-        tab.rendered_hover_url.clear();
-        let generation = {
-            let mut session = tab.session.borrow_mut();
-            session.navigate_with_activation(target.clone(), false, true);
-            session.generation()
-        };
-        tab.view.update(cx, |v, cx| {
-            if v.note_document(generation) {
-                cx.notify();
-            }
-        });
-        self.url_editor.reset_to(&target);
-        self.focus_active_page(window, cx);
-        self.sync_window_meta(window);
-        self.schedule_deferred_purge(cx);
-        cx.notify();
+        self.navigate(Navigation::Address(raw), window, cx);
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let moved = {
-            let mut session = tab.session.borrow_mut();
-            session
-                .back()
-                .then(|| (session.generation(), session.url().to_owned()))
-        };
-        if let Some((generation, url)) = moved {
-            tab.fullscreen = false;
-            tab.hover_url.borrow_mut().clear();
-            tab.rendered_hover_url.clear();
-            tab.view.update(cx, |v, _| {
-                v.note_document(generation);
-            });
-            if self.dom_fullscreen {
-                self.sync_fullscreen(false, window, cx);
-            }
-            self.url_editor.reset_to(&url);
-            self.sync_window_meta(window);
-            self.schedule_deferred_purge(cx);
-            cx.notify();
-        }
+        self.navigate(Navigation::Back, window, cx);
     }
 
     fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let moved = {
-            let mut session = tab.session.borrow_mut();
-            session
-                .forward()
-                .then(|| (session.generation(), session.url().to_owned()))
-        };
-        if let Some((generation, url)) = moved {
-            tab.fullscreen = false;
-            tab.hover_url.borrow_mut().clear();
-            tab.rendered_hover_url.clear();
-            tab.view.update(cx, |v, _| {
-                v.note_document(generation);
-            });
-            if self.dom_fullscreen {
-                self.sync_fullscreen(false, window, cx);
-            }
-            self.url_editor.reset_to(&url);
-            self.sync_window_meta(window);
-            self.schedule_deferred_purge(cx);
-            cx.notify();
-        }
+        self.navigate(Navigation::Forward, window, cx);
     }
 
     fn reload_or_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let reloaded_gen = {
-            let mut session = tab.session.borrow_mut();
-            if session.is_loading() {
-                session.stop();
-                None
-            } else {
-                session.reload();
-                Some(session.generation())
-            }
-        };
-        if let Some(generation) = reloaded_gen {
-            tab.fullscreen = false;
-            tab.hover_url.borrow_mut().clear();
-            tab.rendered_hover_url.clear();
-            tab.view.update(cx, |v, _| {
-                v.note_document(generation);
-            });
+        self.navigate(Navigation::ReloadOrStop, window, cx);
+    }
+
+    fn navigate(
+        &mut self,
+        navigation: Navigation<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Navigation::Address(raw) = navigation {
             if self.dom_fullscreen {
                 self.sync_fullscreen(false, window, cx);
             }
-            self.schedule_deferred_purge(cx);
+            // Peek 只绘制网页。地址栏与控制接口进入原生页面前都先保留标签。
+            if self.peek_parent().is_some()
+                && crate::url_bar::InternalPage::parse(raw.trim()).is_some()
+            {
+                self.keep_peek(window, cx);
+            }
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let outcome = navigation.apply(
+            &mut tab.session.borrow_mut(),
+            &mut self.url_editor,
+            self.workspace.search_engine,
+        );
+        match outcome {
+            NavigationOutcome::Unchanged => return,
+            NavigationOutcome::Stopped => {}
+            NavigationOutcome::Document {
+                generation,
+                focus_page,
+            } => {
+                tab.frames.document_changed();
+                let was_internal = tab.settings.is_some();
+                tab.sync_internal_page(cx);
+                let internal = tab.settings.is_some();
+                if internal {
+                    // 内部页没有新网页帧来覆盖旧画布。
+                    tab.view.update(cx, |v, _| v.release_surface(window));
+                }
+                tab.fullscreen = false;
+                tab.hover_url.borrow_mut().clear();
+                tab.rendered_hover_url.clear();
+                tab.view.update(cx, |view, cx| {
+                    if view.note_document(generation) && focus_page {
+                        cx.notify();
+                    }
+                });
+                if self.dom_fullscreen {
+                    self.sync_fullscreen(false, window, cx);
+                }
+                if focus_page || was_internal != internal {
+                    self.focus_active_page(window, cx);
+                }
+                if !was_internal {
+                    self.schedule_deferred_purge(cx);
+                }
+                if was_internal || internal {
+                    self.persist_workspace();
+                }
+            }
         }
         self.sync_window_meta(window);
         cx.notify();
@@ -1127,7 +1252,11 @@ impl BrowserWindow {
 
     fn focus_active_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active)
-            && let Some(handle) = tab.view.read(cx).focus_handle()
+            && let Some(handle) = tab
+                .settings
+                .as_ref()
+                .map(|p| p.focus.clone())
+                .or_else(|| tab.view.read(cx).focus_handle())
         {
             window.focus(&handle, cx);
         }
@@ -1135,15 +1264,10 @@ impl BrowserWindow {
 
     fn sync_window_meta(&mut self, window: &mut Window) {
         if let Some(tab) = self.tabs.get(self.active) {
-            let (url, title) = {
+            let win_title = {
                 let session = tab.session.borrow();
-                (session.url().to_owned(), session.title().to_owned())
-            };
-            self.url_editor.sync_from_navigation(&url);
-            let win_title = if title.is_empty() || title == "Verve Browser" {
-                "Verve Browser".to_owned()
-            } else {
-                format!("{title} — Verve Browser")
+                self.url_editor.sync_from_navigation(session.url());
+                window_title(session.title())
             };
             if self.rendered_win_title != win_title {
                 self.rendered_win_title = win_title;
@@ -1161,35 +1285,8 @@ impl BrowserWindow {
         if self.capture_devtools_key(event, window, cx) {
             return;
         }
-        let ks = &event.keystroke;
-        let accel = ks.modifiers.control || ks.modifiers.platform;
-        if accel
-            && !ks.modifiers.alt
-            && !ks.modifiers.shift
-            && !self.dom_fullscreen
-            && ks.key.eq_ignore_ascii_case("s")
-        {
-            self.toggle_sidebar(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if ks.key == "escape" && self.dom_fullscreen {
-            self.exit_active_fullscreen(window, cx);
-            cx.stop_propagation();
-            cx.notify();
-        } else if ks.key == "f11"
-            && !ks.modifiers.control
-            && !ks.modifiers.platform
-            && !ks.modifiers.alt
-        {
-            if self.dom_fullscreen {
-                self.exit_active_fullscreen(window, cx);
-            } else {
-                window.toggle_fullscreen();
-            }
-            cx.stop_propagation();
-            cx.notify();
-        }
+        let shortcut = KeyInput::from(event).window_shortcut(self.dom_fullscreen);
+        self.apply_shortcut(shortcut, window, cx);
     }
 
     fn handle_global_shortcut(
@@ -1198,82 +1295,7 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ks = &event.keystroke;
-        let accel = ks.modifiers.control || ks.modifiers.platform;
-        if accel && !ks.modifiers.alt {
-            match ks.key.as_str() {
-                "t" => {
-                    self.open_tab(START_URL.to_owned(), true, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "w" => {
-                    self.close_tab(self.active, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "l" => {
-                    self.focus_address_bar(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "r" => {
-                    self.reload_or_stop(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "tab" if self.tabs.len() > 1 => {
-                    let next = if ks.modifiers.shift {
-                        (self.active + self.tabs.len() - 1) % self.tabs.len()
-                    } else {
-                        (self.active + 1) % self.tabs.len()
-                    };
-                    self.select_tab(next, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                    let index = if ks.key == "9" {
-                        self.tabs.len().saturating_sub(1)
-                    } else {
-                        usize::from(ks.key.as_bytes()[0] - b'1')
-                    };
-                    if index < self.tabs.len() {
-                        self.select_tab(index, window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if ks.modifiers.alt && !accel {
-            match ks.key.as_str() {
-                "left" => {
-                    self.go_back(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "right" => {
-                    self.go_forward(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if ks.key == "f5" {
-            self.reload_or_stop(window, cx);
-            cx.stop_propagation();
-        } else if ks.key == "escape"
-            && let Some(tab) = self.tabs.get(self.active)
-        {
-            let mut session = tab.session.borrow_mut();
-            if session.is_loading() {
-                session.stop();
-                cx.notify();
-            }
-        }
+        self.apply_shortcut(KeyInput::from(event).global_shortcut(), window, cx);
     }
 
     fn on_address_key(
@@ -1308,14 +1330,16 @@ impl BrowserWindow {
 
     fn expected_viewport(&self, window: &Window) -> (f32, f32) {
         let bounds = window.viewport_size();
-        let (chrome_w, chrome_h) = self.chrome_insets();
-        let w = (f32::from(bounds.width) - chrome_w).max(0.);
-        let h = (f32::from(bounds.height) - chrome_h - self.devtools_reserved_height()).max(0.);
-        (w, h)
+        self.window_layout()
+            .content_size((bounds.width.into(), bounds.height.into()))
     }
 
     fn sync_active_viewport(&mut self, window: &Window, cx: &Context<Self>) {
         self.scale = window.scale_factor();
+        // 分屏拖动时只更新宿主裁剪。页面布局、脚本和纹理沿用上次提交的尺寸。
+        if self.resizing_pane.is_some() {
+            return;
+        }
         if let Some((want_fs, since)) = self.fullscreen_transition {
             if window.is_fullscreen() == want_fs || since.elapsed() >= FULLSCREEN_SETTLE_TIMEOUT {
                 self.fullscreen_transition = None;
@@ -1323,27 +1347,31 @@ impl BrowserWindow {
                 return;
             }
         }
-        let expected = self.expected_viewport(window);
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let (w, h) = if expected.0 > 0. && expected.1 > 0. {
-            expected
-        } else {
-            tab.view.read(cx).viewport()
-        };
-        if w > 0. && h > 0. && (w, h) != tab.last_viewport {
-            tab.last_viewport = (w, h);
-            tab.session.borrow_mut().set_viewport(w, h, self.scale);
+        for (idx, (w, h)) in self.pane_viewports(window) {
+            let corners = self.page_corners(idx);
+            let tab = &mut self.tabs[idx];
+            tab.view.read(cx).set_viewport_corners(corners);
+            if w > 0. && h > 0. {
+                tab.last_viewport = (w, h);
+                tab.session.borrow_mut().set_viewport(w, h, self.scale);
+            }
         }
     }
 }
 
 impl Drop for BrowserWindow {
     fn drop(&mut self) {
-        crate::ctl::cleanup();
+        if self.little.is_none() {
+            self.persist_workspace();
+            crate::ctl::cleanup();
+        }
         for tab in self.tabs.drain(..) {
             tab.session.borrow_mut().close();
+        }
+        for profile in self.profiles.values() {
+            if let Err(error) = profile.flush() {
+                eprintln!("verve-browser: profile flush failed: {error}");
+            }
         }
         verve_page::allocator::purge();
     }

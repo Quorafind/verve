@@ -10,12 +10,10 @@ use tiny_skia::{
 use verve_dom::Rect;
 use verve_layout::{BlendMode, BorderLine, FilterOp, Rgba};
 
-use crate::masked::{
-    BakeSurface, Baked, blend_group_len, device_rect, group_len, moved_all, opacity_group_len,
-    rounded_clip_group_len, scale_filters, text_clip_group_len, transform_group_len,
-};
+use crate::masked::{BakeSurface, Baked, device_rect, moved_all, scale_filters};
 use crate::plan::{Command, Paint, Shape, TextClipPlan};
-use crate::screenshot::{self, GlyphCtx, Painter, apply_filters, filter_group_len, filter_margin};
+pub(crate) use crate::plan::{backdrop_slice, commands_bounds, transform_rect};
+use crate::screenshot::{self, GlyphCtx, Painter, apply_filters, filter_margin};
 
 /// Geometry and per-side styling for a software-baked complex CSS border.
 #[derive(Clone, Copy)]
@@ -75,125 +73,6 @@ pub(crate) fn pure_translation([a, b, c, d, e, f]: [f32; 6]) -> Option<[f32; 2]>
     const EPS: f32 = 1e-4;
     ((a - 1.).abs() < EPS && b.abs() < EPS && c.abs() < EPS && (d - 1.).abs() < EPS)
         .then_some([e, f])
-}
-
-/// Union of two optional bounding rectangles.
-pub(crate) fn union_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
-    match (a, b) {
-        (Some(a), Some(b)) => {
-            let x0 = a.x.min(b.x);
-            let y0 = a.y.min(b.y);
-            let x1 = (a.x + a.width).max(b.x + b.width);
-            let y1 = (a.y + a.height).max(b.y + b.height);
-            Some(Rect::new(x0, y0, (x1 - x0).max(0.), (y1 - y0).max(0.)))
-        }
-        (a, b) => a.or(b),
-    }
-}
-
-/// Axis-aligned bounding box of `rect` transformed by 2D affine matrix `[a, b, c, d, e, f]`.
-pub(crate) fn transform_rect(rect: Rect, [a, b, c, d, e, f]: [f32; 6]) -> Rect {
-    let corners = [
-        (rect.x, rect.y),
-        (rect.x + rect.width, rect.y),
-        (rect.x, rect.y + rect.height),
-        (rect.x + rect.width, rect.y + rect.height),
-    ];
-    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (px, py) in corners {
-        let tx = a * px + c * py + e;
-        let ty = b * px + d * py + f;
-        min_x = min_x.min(tx);
-        min_y = min_y.min(ty);
-        max_x = max_x.max(tx);
-        max_y = max_y.max(ty);
-    }
-    Rect::new(
-        min_x - 1.,
-        min_y - 1.,
-        (max_x - min_x + 2.).max(0.),
-        (max_y - min_y + 2.).max(0.),
-    )
-}
-
-/// Computes the combined window-space bounding box of `commands`.
-pub(crate) fn commands_bounds(commands: &[Command]) -> Option<Rect> {
-    let mut bounds: Option<Rect> = None;
-    let mut at = 0;
-    while at < commands.len() {
-        let (step, unit_bounds) = top_unit_bounds(&commands[at..]);
-        bounds = union_rect(bounds, unit_bounds);
-        at += step.max(1);
-    }
-    bounds
-}
-
-/// Returns `(command_count, bounds)` for the single top-level command or effect group at `slice[0]`.
-fn top_unit_bounds(slice: &[Command]) -> (usize, Option<Rect>) {
-    match &slice[0].shape {
-        Shape::MaskBegin(mask) => {
-            let len = group_len(slice);
-            (len + 1, Some(mask.bounds))
-        }
-        Shape::FilterBegin { bounds, filters } => {
-            let len = filter_group_len(slice);
-            let m = filter_margin(filters);
-            let expanded = Rect::new(
-                bounds.x - m,
-                bounds.y - m,
-                bounds.width + 2. * m,
-                bounds.height + 2. * m,
-            );
-            (len + 1, Some(expanded))
-        }
-        Shape::TransformBegin(matrix) => {
-            let len = transform_group_len(slice);
-            let inner = commands_bounds(&slice[1..len.min(slice.len())]);
-            (len + 1, inner.map(|b| transform_rect(b, *matrix)))
-        }
-        Shape::BlendBegin(_) => {
-            let len = blend_group_len(slice);
-            let inner = commands_bounds(&slice[1..len.min(slice.len())]);
-            (len + 1, inner)
-        }
-        Shape::TextClipBegin(plan) => {
-            let len = text_clip_group_len(slice);
-            (len + 1, Some(plan.bounds))
-        }
-        Shape::RoundedClipBegin { bounds, .. } => {
-            let len = rounded_clip_group_len(slice);
-            (len + 1, Some(*bounds))
-        }
-        Shape::OpacityBegin(_) => {
-            let len = opacity_group_len(slice);
-            let inner = commands_bounds(&slice[1..len.min(slice.len())]);
-            (len + 1, inner)
-        }
-        other => {
-            let mut b = other.effect_bounds();
-            if let (Some(r), Some(clip)) = (b, slice[0].clip) {
-                b = r.intersection(&clip);
-            }
-            (1, b)
-        }
-    }
-}
-
-/// Extracts prior top-level commands/groups whose bounds intersect `target`, preserving all
-/// paired effect scopes intact for local backdrop replay.
-pub(crate) fn backdrop_slice(prior: &[Command], target: Rect) -> Vec<Command> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < prior.len() {
-        let (step, unit_bounds) = top_unit_bounds(&prior[at..]);
-        let end = (at + step.max(1)).min(prior.len());
-        if unit_bounds.is_some_and(|b| b.intersection(&target).is_some()) {
-            out.extend_from_slice(&prior[at..end]);
-        }
-        at = end;
-    }
-    out
 }
 
 /// Bakes a CSS `filter` group into a device-pixel pixmap.

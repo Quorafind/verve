@@ -115,6 +115,15 @@ impl NetService {
     /// Starts the service: a runtime of two workers, `verve-net-0` and `verve-net-1`, and the
     /// task that keeps its pools.
     pub fn new(config: NetConfig) -> io::Result<Self> {
+        Self::new_with_memory_only_vary(config, &[])
+    }
+
+    /// Keeps responses varying on the named request headers in memory only. A disk entry
+    /// would otherwise contain the original header values used to match later requests.
+    pub fn new_with_memory_only_vary(
+        config: NetConfig,
+        fields: &'static [&'static str],
+    ) -> io::Result<Self> {
         static THREADS: AtomicUsize = AtomicUsize::new(0);
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
@@ -129,7 +138,7 @@ impl NetService {
             runtime: Some(runtime),
             handle,
             pools,
-            cache: Arc::new(Cache::new(&config.cache, config.purge)),
+            cache: Arc::new(Cache::new(&config.cache, config.purge, fields)),
             jobs: Arc::default(),
         })
     }

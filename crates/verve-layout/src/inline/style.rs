@@ -221,7 +221,7 @@ impl TextOrientation {
 }
 
 /// Everything layout reads of an element to lay its text out.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextStyle {
     pub size: f32,
     /// The font the families, weight and slant come to, and what it measures at `size`.

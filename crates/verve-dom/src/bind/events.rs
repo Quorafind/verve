@@ -934,8 +934,10 @@ pub fn click(
     context: &mut Context,
     id: NodeId,
     props: &[(&str, JsValue)],
-    trusted: bool,
+    input: Option<crate::Modifiers>,
 ) -> JsResult<bool> {
+    // 只有宿主的真实输入带修饰键，脚本 .click() 即使在用户激活期间也不能冒充它。
+    let trusted = input.is_some();
     let disabled = read_dom(context, |dom| {
         dom.get(id).is_some_and(|n| {
             matches!(n.tag(), Some("input" | "button" | "select" | "textarea"))
@@ -993,9 +995,9 @@ pub fn click(
                 super::call_method(&form, "reset", &[], context)?;
             }
         }
-        Activation::Label => press_label_control(context, activator, id, props, trusted)?,
+        Activation::Label => press_label_control(context, activator, id, props, input)?,
         Activation::Summary => toggle_details(context, activator, trusted)?,
-        Activation::Link => follow_link(context, activator)?,
+        Activation::Link => follow_link(context, activator, input)?,
         Activation::Popover => {
             crate::bind::element::activate_popover_target(context, activator)?;
         }
@@ -1011,7 +1013,7 @@ fn press_label_control(
     label: NodeId,
     id: NodeId,
     props: &[(&str, JsValue)],
-    trusted: bool,
+    input: Option<crate::Modifiers>,
 ) -> JsResult<()> {
     let control = read_dom(context, |dom| {
         crate::bind::element::label_control(dom, label)
@@ -1019,9 +1021,9 @@ fn press_label_control(
     // A click already on the control (or inside it) is the control's own.
     if let Some(control) = control.filter(|c| !read_dom(context, |dom| dom.contains(*c, id))) {
         if read_dom(context, |dom| is_focusable(dom, control)) {
-            set_focus_from(context, Some(control), trusted)?;
+            set_focus_from(context, Some(control), input.is_some())?;
         }
-        click(context, control, props, trusted)?;
+        click(context, control, props, input)?;
     }
     Ok(())
 }
@@ -1045,9 +1047,15 @@ fn toggle_details(context: &mut Context, summary: NodeId, trusted: bool) -> JsRe
     Ok(())
 }
 
-/// A click on a link: a download, a new window or a navigation, by its `download` and `target`.
-fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
-    let href = read_dom(context, |dom| dom.get_attr(link, "href")).unwrap_or_default();
+/// A link activation may download, preview, open a new window or navigate in place.
+fn follow_link(
+    context: &mut Context,
+    link: NodeId,
+    input: Option<crate::Modifiers>,
+) -> JsResult<()> {
+    let Some(href) = read_dom(context, |dom| dom.get_attr(link, "href")) else {
+        return Ok(());
+    };
     let parsed = shared(context).borrow().parse_url_for(link, &href);
     let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();
     // A link in a frame's document takes that frame (or its parent's, for `_parent`) along.
@@ -1059,14 +1067,33 @@ fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
             _ => None,
         }
     });
-    if let (Some(iframe), Ok(url)) = (frame, &parsed)
-        && read_dom(context, |dom| dom.get_attr(link, "download")).is_none()
+    let download = read_dom(context, |dom| dom.get_attr(link, "download"));
+    if download.is_none()
+        && let Ok(url) = &parsed
     {
-        crate::load::frame_go(context, iframe, url.clone());
-        return Ok(());
+        // 使用 click 处理器运行后的地址。普通帧内跳转留在原帧，显式 Shift 可预览。
+        if let Some(modifiers) = input
+            && (frame.is_none() || modifiers.shift)
+        {
+            let shared = shared(context);
+            let mut state = shared.borrow_mut();
+            if state
+                .link_preview_filter
+                .as_ref()
+                .is_some_and(|filter| filter(&state.url, url, modifiers))
+            {
+                state.requests.push(crate::Request::Preview {
+                    url: url.to_string(),
+                });
+                return Ok(());
+            }
+        }
+        if let Some(iframe) = frame {
+            crate::load::frame_go(context, iframe, url.clone());
+            return Ok(());
+        }
     }
     let resolved = parsed.map(|u| u.to_string()).unwrap_or(href);
-    let download = read_dom(context, |dom| dom.get_attr(link, "download"));
     if let Some(name) = download {
         let filename = (!name.is_empty()).then_some(name);
         let request = crate::Request::Download {

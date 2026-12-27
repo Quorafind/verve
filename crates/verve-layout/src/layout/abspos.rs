@@ -62,16 +62,16 @@ pub(super) fn resolve_abs_negative_imcb(tree: &mut BoxTree, laid: &Laid) -> bool
                 )
             },
         );
-        let mut style = current.clone();
+        let mut inset = current.inset;
         if both_x {
             let left_in = resolve_lpa(&tree.taffy, current.inset.left, cb_w);
             let right_in = resolve_lpa(&tree.taffy, current.inset.right, cb_w);
             if left_in + right_in > cb_w + 1e-4 {
                 let x_reversed = cb_wm.physical_x_direction(cb_dir) == taffy::Direction::Rtl;
                 if x_reversed {
-                    style.inset.left = length(cb_w - right_in);
+                    inset.left = length(cb_w - right_in);
                 } else {
-                    style.inset.right = length(cb_w - left_in);
+                    inset.right = length(cb_w - left_in);
                 }
             }
         }
@@ -80,15 +80,15 @@ pub(super) fn resolve_abs_negative_imcb(tree: &mut BoxTree, laid: &Laid) -> bool
             let bottom_in = resolve_lpa(&tree.taffy, current.inset.bottom, cb_h);
             if top_in + bottom_in > cb_h + 1e-4 {
                 if vertical_axis_reversed(cb_wm, cb_dir) {
-                    style.inset.top = length(cb_h - bottom_in);
+                    inset.top = length(cb_h - bottom_in);
                 } else {
-                    style.inset.bottom = length(cb_h - top_in);
+                    inset.bottom = length(cb_h - top_in);
                 }
             }
         }
-        if style != *current {
+        if inset != current.inset {
             let target = node.taffy;
-            changed |= tree.taffy.set_style(target, style).is_ok();
+            changed |= tree.taffy.set_absolute_inset(target, inset).is_ok();
         }
     }
     changed
@@ -237,7 +237,7 @@ pub(super) fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
         let Ok(current) = tree.taffy.style(node.taffy) else {
             continue;
         };
-        let mut style = current.clone();
+        let mut inset = current.inset;
         let inline_at = if node.props.inline_static_pos {
             inline_static_origin(tree, laid, flat, index)
         } else {
@@ -302,24 +302,24 @@ pub(super) fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
             && (vertical_axis_reversed(flat_wm, flat_dir) || vertical_axis_reversed(cb_wm, cb_dir));
         if node.follows_ghost[0] {
             if x_reversed {
-                style.inset.right =
+                inset.right =
                     length(cb_origin[0] + cb_size[0] - at[0] - stand_in.size.width - margin.right);
             } else {
-                style.inset.left = length(at[0] - cb_origin[0] - margin.left);
+                inset.left = length(at[0] - cb_origin[0] - margin.left);
             }
         }
         if node.follows_ghost[1] {
             if y_reversed {
-                style.inset.bottom = length(
+                inset.bottom = length(
                     cb_origin[1] + cb_size[1] - at[1] - stand_in.size.height - margin.bottom,
                 );
             } else {
-                style.inset.top = length(at[1] - cb_origin[1] - margin.top);
+                inset.top = length(at[1] - cb_origin[1] - margin.top);
             }
         }
-        if style != *current {
+        if inset != current.inset {
             let target = node.taffy;
-            moved |= tree.taffy.set_style(target, style).is_ok();
+            moved |= tree.taffy.set_absolute_inset(target, inset).is_ok();
         }
     }
     moved

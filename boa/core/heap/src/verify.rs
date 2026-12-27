@@ -214,20 +214,38 @@ impl VerifyCtx<'_> {
                 }
             }
         }
-        let mut check_slot = |slot: &Cell<RawValue>| {
+        let mut check_slot = |slot: &Cell<RawValue>, immobile: bool| {
             let raw = slot.get();
             if raw.is_gc_cell() {
                 match raw.as_pointer_addr() {
-                    Some(addr) if self.heap.space_of_addr(addr).is_some() => {}
+                    Some(addr) if self.heap.space_of_addr(addr).is_some() => {
+                        if immobile {
+                            let valid_immobile = CellPtr::from_addr(addr).is_some_and(|cell| {
+                                self.heap.is_live(cell) && read_forwarding(cell).is_none()
+                            });
+                            if !valid_immobile {
+                                self.errors.push(VerifyError::InvalidRoot(addr));
+                            }
+                        }
+                    }
                     Some(addr) => self.errors.push(VerifyError::InvalidRoot(addr)),
                     None => self.errors.push(VerifyError::InvalidRoot(0)),
                 }
             }
         };
-        self.heap.scope_arena.0.visit_active_slots(&mut check_slot);
-        self.heap.global_table.visit_live_slots(&mut check_slot);
-        self.heap.global_slab.visit_live_slots(&mut check_slot);
-        self.heap.global_slab.visit_live_weak_slots(&mut check_slot);
+        self.heap
+            .scope_arena
+            .0
+            .visit_active_slots(&mut |slot: &Cell<RawValue>| check_slot(slot, false));
+        self.heap
+            .global_table
+            .visit_live_slots(&mut |slot: &Cell<RawValue>| check_slot(slot, false));
+        self.heap
+            .global_slab
+            .visit_live_slots_with_flags(&mut check_slot);
+        self.heap
+            .global_slab
+            .visit_live_weak_slots(&mut |slot: &Cell<RawValue>| check_slot(slot, false));
     }
 
     fn verify_registries(&mut self) {

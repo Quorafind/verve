@@ -136,6 +136,7 @@ pub(crate) use serialize::{
 pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
 pub(crate) use sheet::{SheetTargets, scope_selector, valid_float_value, valid_import_scope};
 pub use styler::Styler;
+pub use supports::property_label;
 pub use syntax::{
     call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
     unquote, words,

@@ -13,7 +13,7 @@ use crate::inline::query::{self, Placement};
 use crate::layout::{Laid, line_axes};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, EditableCaret, Text};
-use crate::place::{Placed, Scrollers};
+use crate::place::{Placed, ScrollMap};
 use crate::props::BoxProps;
 use crate::svg::{self, Drawing};
 use crate::trace;
@@ -95,20 +95,20 @@ pub(crate) fn calm(old: &BoxProps, new: &BoxProps) -> bool {
 pub(crate) fn list_for(
     tree: &BoxTree,
     laid: &Laid,
-    scrollers: &Scrollers,
+    offsets: &ScrollMap,
     placed: &Placed,
     text: &Text,
     drawings: &HashMap<usize, Drawing>,
     before: Option<&DisplayList>,
 ) -> (DisplayList, usize, usize) {
-    list_for_with_skip(tree, laid, scrollers, placed, text, drawings, before, None)
+    list_for_with_skip(tree, laid, offsets, placed, text, drawings, before, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn list_for_with_skip(
     tree: &BoxTree,
     laid: &Laid,
-    scrollers: &Scrollers,
+    offsets: &ScrollMap,
     placed: &Placed,
     text: &Text,
     drawings: &HashMap<usize, Drawing>,
@@ -128,12 +128,12 @@ pub(crate) fn list_for_with_skip(
         .html
         .filter(|html| placed.is_frame(*html))
         .map(|html| tree.boxes[html].node);
+    // 纯滚动会复用旧的绘制坐标；延迟重建列表时，回放偏移必须来自当前帧。
     let scrolls = scroll_table(
         tree,
-        scrollers
-            .boxes
+        offsets
             .iter()
-            .map(|&index| (index, placed.offset_of(index), placed.is_frame(index))),
+            .map(|(&index, &(offset, frame))| (index as usize, offset, frame)),
     );
     let sticky_scrolls = if placed.has_static_sticky {
         sticky_scrollers(tree, placed)

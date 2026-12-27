@@ -24,8 +24,10 @@ use crate::{cursor, keymap, link, popup};
 /// What the shell remembers of a person's hands between events.
 #[derive(Default)]
 pub(crate) struct Input {
-    /// The buttons held, as `MouseEvent.buttons` has them.
+    /// 仅记录本页面收到的按下。宿主或另一分屏开始的拖动不能在这里合成释放。
     buttons: u16,
+    /// 整个页面的命中框。窗口级监听器也会收到宿主浮层上方的事件。
+    pub surface: Option<gpui::HitboxId>,
     /// The modifiers held, to find which one a change is.
     modifiers: gpui::Modifiers,
     /// The cursor name last reported (`None`: the arrow, which is not reported).
@@ -35,14 +37,6 @@ pub(crate) struct Input {
     /// The node and cursor the pointer was last over, so that nothing is worked out for a move that
     /// stays on both.
     over: Option<(NodeId, verve_layout::Cursor)>,
-    /// A press began in a drag area of the window: the system moves the window and eats the
-    /// release, so the page hears neither.
-    area_press: bool,
-    /// A press went to the pop-up of a drop-down: the page hears neither it nor its release.
-    popup_press: bool,
-    /// A press began outside the webview's bounds (e.g. a browser toolbar or address bar): the
-    /// webview ignores both the press and its matching release, and never steals keyboard focus.
-    outside_press: bool,
     /// Where the page's top left corner is in the window.
     pub origin: Point<Pixels>,
     /// Files dragged in from the system are over the window, and the page has been told so.
@@ -66,6 +60,14 @@ pub(crate) struct Input {
 const TYPED_LIMIT: usize = 32;
 
 impl Input {
+    pub fn reset_buttons(&mut self) {
+        self.buttons = 0;
+    }
+
+    fn contains(&self, bounds: Bounds<Pixels>, position: Point<Pixels>, window: &Window) -> bool {
+        bounds.contains(&position) && self.surface.is_none_or(|id| id.is_hovered(window))
+    }
+
     /// A key typed `text`, which the system will send again as text.
     pub fn note_typed(&mut self, text: String) {
         if self.typed.len() == TYPED_LIMIT {
@@ -265,6 +267,9 @@ pub(crate) fn types(key: &Key) -> Option<String> {
 /// inline link, label or span gets its events, though it makes no box) and the cursor is the one
 /// their element's style gives (the I-beam where it is `auto`). It is never the text node.
 pub(crate) fn hit(state: &mut DomState, x: f32, y: f32) -> Option<(NodeId, verve_layout::Cursor)> {
+    if state.clipped_by_viewport(x, y) {
+        return None;
+    }
     let plan = state.plan()?;
     let at = plan
         .hitboxes
@@ -337,29 +342,26 @@ pub(crate) fn mouse_down(
     cx: &mut App,
 ) {
     let mut state = state.borrow_mut();
+    state.input.buttons &= !button_mask(event.button);
     if state.picking {
         return;
     }
-    if !bounds.contains(&event.position) {
+    let origin = bounds.origin;
+    let (x, y) = local(event.position, origin);
+    if !state.input.contains(bounds, event.position, window) || state.clipped_by_viewport(x, y) {
         // Clicking host chrome dismisses any open page pop-up without stealing focus back.
         if state.popup.take().is_some() | state.pick.take().is_some() {
             window.refresh();
         }
-        state.input.outside_press = true;
         return;
     }
-    state.input.outside_press = false;
-    let origin = bounds.origin;
-    let (x, y) = local(event.position, origin);
     // An open pop-up takes the press: it chooses, or it closes and the page hears nothing. It
     // comes before the window's drag regions, so that a pop-up over one can be clicked.
     if popup::on_press(&mut state, x, y) {
-        state.input.popup_press = true;
         window.refresh();
         return;
     }
     if in_drag_area(&state, x, y) {
-        state.input.area_press = true;
         return;
     }
     // A click on the page puts the keyboard back on it, wherever GPUI had left it.
@@ -380,28 +382,30 @@ pub(crate) fn mouse_down(
 pub(crate) fn mouse_up(
     state: &Rc<RefCell<DomState>>,
     event: &MouseUpEvent,
-    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    window: &Window,
     cx: &App,
 ) {
     let mut state = state.borrow_mut();
-    if state.picking || cx.has_active_drag() {
+    let mask = button_mask(event.button);
+    let pressed = state.input.buttons & mask != 0;
+    state.input.buttons &= !mask;
+    if !pressed || state.picking || cx.has_active_drag() {
         return;
     }
-    if std::mem::take(&mut state.input.outside_press) {
-        state.input.buttons &= !button_mask(event.button);
-        return;
-    }
+    let origin = bounds.origin;
     let (x, y) = local(event.position, origin);
-    // The release of a press the pop-up took (it chose, or closed) is the pop-up's too.
-    if std::mem::take(&mut state.input.popup_press) {
-        return;
-    }
-    if std::mem::take(&mut state.input.area_press) {
-        state.input.buttons &= !button_mask(event.button);
-        return;
-    }
-    let target = hit(&mut state, x, y).map(|(node, _)| node);
-    state.input.buttons &= !button_mask(event.button);
+    let target = if !state.input.contains(bounds, event.position, window)
+        || state.clipped_by_viewport(x, y)
+    {
+        // 已按下的页面仍需收到释放；指向文档，避免 None 触发页面线程按矩形重新命中。
+        state
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.dom.document)
+    } else {
+        hit(&mut state, x, y).map(|(node, _)| node)
+    };
     let buttons = state.input.buttons;
     state.tell(release(event, origin, target, buttons));
 }
@@ -419,10 +423,19 @@ pub(crate) fn mouse_move(
     if state.picking || cx.has_active_drag() {
         return;
     }
-    if state.input.outside_press {
-        return;
+    if let Some(button) = event.pressed_button {
+        if state.input.buttons & button_mask(button) == 0 {
+            return;
+        }
+    } else {
+        // 平台可能在窗口外或弹层消耗了释放事件。
+        state.input.reset_buttons();
     }
-    if event.pressed_button.is_none() && !bounds.contains(&event.position) {
+    let origin = bounds.origin;
+    let (x, y) = local(event.position, origin);
+    let clipped =
+        !state.input.contains(bounds, event.position, window) || state.clipped_by_viewport(x, y);
+    if event.pressed_button.is_none() && clipped {
         if !std::mem::replace(&mut state.input.outside_hover, true) {
             state.input.over = None;
             state.tell(leave());
@@ -431,9 +444,15 @@ pub(crate) fn mouse_move(
         return;
     }
     state.input.outside_hover = false;
-    let origin = bounds.origin;
-    state.input.buttons = event.pressed_button.map_or(0, button_mask);
-    let (x, y) = local(event.position, origin);
+    if clipped {
+        let target = state
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.dom.document);
+        state.tell(moved(event, origin, target));
+        follow(&mut state, None);
+        return;
+    }
     if popup::on_move(&mut state, x, y) {
         window.refresh();
         return;

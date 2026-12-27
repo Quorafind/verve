@@ -48,7 +48,27 @@ impl std::fmt::Debug for ImageFrames {
 pub struct ImageTable {
     pictures: HashMap<ImageKey, Arc<ImageFrames>>,
     /// The text of the SVG pictures, which the shell rasterises at the size it draws them.
-    vectors: HashMap<ImageKey, Arc<[u8]>>,
+    vectors: HashMap<ImageKey, VectorImage>,
+}
+
+/// 一次加载取得的外部 SVG。同一 URL 替换内容后，绘制缓存需要看到新的版本。
+#[derive(Clone, Debug)]
+pub struct VectorImage {
+    source: Arc<[u8]>,
+    revision: u64,
+}
+
+impl VectorImage {
+    pub fn new(source: Arc<[u8]>) -> Self {
+        Self {
+            source,
+            revision: crate::engine::next_revision(),
+        }
+    }
+
+    pub fn source(&self) -> &Arc<[u8]> {
+        &self.source
+    }
 }
 
 impl ImageTable {
@@ -60,14 +80,19 @@ impl ImageTable {
     }
 
     /// The table with the SVG pictures `vectors` as well.
-    pub fn with_vectors(mut self, vectors: HashMap<ImageKey, Arc<[u8]>>) -> Self {
+    pub fn with_vectors(mut self, vectors: HashMap<ImageKey, VectorImage>) -> Self {
         self.vectors = vectors;
         self
     }
 
     /// The text of the SVG picture under `key`.
     pub fn vector(&self, key: ImageKey) -> Option<&Arc<[u8]>> {
-        self.vectors.get(&key)
+        self.vectors.get(&key).map(VectorImage::source)
+    }
+
+    /// 外部矢量资源的版本；内联 SVG 的键已经随文本内容变化。
+    pub fn vector_revision(&self, key: ImageKey) -> Option<u64> {
+        self.vectors.get(&key).map(|vector| vector.revision)
     }
 
     pub fn get(&self, key: ImageKey) -> Option<&Arc<ImageFrames>> {

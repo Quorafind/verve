@@ -10,6 +10,25 @@ use verve_page::{
 use super::{TabEvent, WebPageGuest};
 use crate::url_bar::error_page_html;
 
+/// 只接管显式预览和固定页的跨源链接，其他组合键由原有导航策略处理。
+pub(super) fn configure_link_previews(
+    document: &verve_dom::Document,
+    pinned_links: bool,
+    shift_click: bool,
+) {
+    document.set_link_preview_filter(move |page, link, modifiers| {
+        matches!(link.scheme(), "http" | "https")
+            && !modifiers.ctrl
+            && !modifiers.meta
+            && !modifiers.alt
+            && if modifiers.shift {
+                shift_click
+            } else {
+                pinned_links && page.origin() != link.origin()
+            }
+    });
+}
+
 impl WebPageGuest {
     /// Applies one shell input message to this page.
     pub fn apply_input(&mut self, input: PageInput) {
@@ -112,6 +131,9 @@ impl WebPageGuest {
         target: Option<verve_dom::NodeId>,
         smooth: Option<Instant>,
     ) {
+        if dx != 0. || dy != 0. {
+            self.lifecycle.last_wheel = Some(Instant::now());
+        }
         let node = live_node(&self.document, target);
         let allowed = match node {
             Some(node) => self
@@ -177,7 +199,13 @@ impl WebPageGuest {
                 | PageInput::Pointer { .. }
         );
         let before = moves_caret.then(|| self.document.field_mark());
-        let _ = dispatch_person_input(&mut self.runtime, &self.document, input);
+        if let Some(verve_page::PersonOutcome::ContextMenu { pointer, target }) =
+            dispatch_person_input(&mut self.runtime, &self.document, input)
+        {
+            let params = verve_page::context_menu_params(&self.document, &pointer, target);
+            self.pending_events
+                .push(TabEvent::ContextMenu(Box::new(params)));
+        }
         if before.is_some_and(|before| before != self.document.field_mark()) {
             self.layout.follow_caret(&mut self.runtime, &self.document);
         }
@@ -195,6 +223,10 @@ impl WebPageGuest {
                         diag.set_url(&url);
                     }
                     self.pending_events.push(TabEvent::Committed { url });
+                }
+                LoadEvent::InPageUrl(url) => {
+                    self.url.clone_from(&url);
+                    self.pending_events.push(TabEvent::InPageUrl { url });
                 }
                 LoadEvent::Loaded => self.pending_events.push(TabEvent::LoadFinished),
                 LoadEvent::Failed {
@@ -216,6 +248,18 @@ impl WebPageGuest {
             }
         }
         if let Some((url, code, description)) = failed {
+            #[cfg(feature = "devtools")]
+            crate::diag::emit_load_failed_to(
+                self.diag
+                    .as_ref()
+                    .and_then(|watch| watch.local())
+                    .as_deref(),
+                self.diag_tab_id,
+                &url,
+                code,
+                &description,
+            );
+            #[cfg(not(feature = "devtools"))]
             crate::diag::emit_load_failed(self.diag_tab_id, &url, code, &description);
             self.pending_events.push(TabEvent::LoadFailed {
                 url: url.clone(),
@@ -226,11 +270,6 @@ impl WebPageGuest {
             self.document.load_html(&mut self.runtime, &url, &html);
             let _ = self.document.take_load_events();
             self.pending_events.push(TabEvent::LoadFinished);
-        }
-        let now = self.document.url();
-        if !self.url.is_empty() && now != self.url {
-            self.url.clone_from(&now);
-            self.pending_events.push(TabEvent::InPageUrl { url: now });
         }
     }
 
@@ -266,6 +305,7 @@ impl WebPageGuest {
         let user_activated = self.document.has_user_activation();
         for req in rest {
             match req {
+                Request::Preview { url } => self.pending_events.push(TabEvent::Peek { url }),
                 Request::Navigate { url, replace } => {
                     self.pending_events.push(TabEvent::NavigateRequest {
                         url,

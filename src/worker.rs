@@ -64,6 +64,7 @@ fn apply_grant_network(runtime: &mut Runtime, grant: &Grant) {
     runtime.set_permissions(grant.permissions.clone());
     runtime.set_cookie_jar(grant.cookie_jar.clone());
     runtime.set_transport(grant.transport.clone());
+    runtime.set_request_filter(grant.filter.clone());
     for pem in &grant.trusted {
         let _ = runtime.add_trusted_certificates(pem);
     }
@@ -360,6 +361,7 @@ struct Grant {
     /// The transport of the page that started the worker, which carries the worker's HTTP hops
     /// too: see [`crate::Runtime::set_transport`].
     transport: Option<Arc<dyn crate::transport::Transport>>,
+    filter: Option<Arc<dyn crate::browser_net::RequestFilter>>,
     /// The `blob:` URL store shared with the page that started the worker.
     blobs: crate::blob::BlobStore,
     /// The `BroadcastChannel` hub shared with the page that started the worker.
@@ -482,7 +484,9 @@ impl Fetcher {
             let slot = FetchSlot::default();
             let cx = rt.context();
             let u = js_text(url.as_str());
-            let p = fetch_internal(cx, &u, &JsValue::undefined(), InternalFetch::of_realm(cx));
+            let mut how = InternalFetch::of_realm(cx);
+            how.resource_type = crate::browser_net::ResourceType::Script;
+            let p = fetch_internal(cx, &u, &JsValue::undefined(), how);
             when(cx, p.into(), slot.clone(), on_fetch_res, set_fetch_err)
                 .map_err(|e| e.to_string())?;
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -1126,6 +1130,7 @@ fn grant_of(context: &Context) -> Grant {
         setup: state.worker_setup.get(),
         cookie_jar: state.browser.borrow().jar.clone(),
         transport: state.browser.borrow().transport.clone(),
+        filter: state.browser.borrow().filter.clone(),
         blobs: state.blobs.borrow().clone(),
         broadcast: state.broadcast.borrow().clone(),
         trusted: network.trusted.clone(),

@@ -657,6 +657,19 @@ pub(crate) fn exec_command(
         "copy" | "cut" if !user && !activated(cx) => return Ok(false),
         "copy" => return crate::clipboard::copy_or_cut(cx, false, user),
         "cut" => return crate::clipboard::copy_or_cut(cx, true, user),
+        "selectall" => {
+            // 表单控件独立保存选区。即使页面还有旧选区，也要以当前输入框为准。
+            if let Some(field) =
+                read_dom(cx, |dom| dom.focused.filter(|id| dom.selectable_field(*id)))
+            {
+                crate::key_input::select_field(cx, field);
+                return Ok(true);
+            }
+            let host = read_dom(cx, |dom| dom.focused.and_then(|f| dom.editing_host(f)))
+                .or_else(|| selected_host(cx))
+                .unwrap_or_else(|| read_dom(cx, |dom| dom.body));
+            return select_all(cx, host);
+        }
         _ => {}
     }
     // In a focused text field, undo and redo go to the field's own history.
@@ -669,10 +682,9 @@ pub(crate) fn exec_command(
             name == "redo",
         ));
     }
-    let Some(host) = selected_host(cx).or_else(|| {
-        // `selectAll` with no selection works on the focused host.
-        read_dom(cx, |dom| dom.focused.and_then(|f| dom.editing_host(f)))
-    }) else {
+    let Some(host) = selected_host(cx)
+        .or_else(|| read_dom(cx, |dom| dom.focused.and_then(|f| dom.editing_host(f))))
+    else {
         return Ok(false);
     };
     if let Some((input_type, tags)) = inline_tags(&name) {
@@ -684,7 +696,6 @@ pub(crate) fn exec_command(
         "insertlinebreak" => insert_line_break(cx, host, user),
         "delete" => delete(cx, host, false, Granularity::Character, user),
         "forwarddelete" => delete(cx, host, true, Granularity::Character, user),
-        "selectall" => select_all(cx, host),
         "undo" => travel(cx, host, false, user),
         "redo" => travel(cx, host, true, user),
         "createlink" => format(
@@ -1223,9 +1234,38 @@ impl Document {
         }
     }
 
+    /// 读取菜单目标的撤销与重做能力，不改变当前编辑历史或焦点。
+    pub fn edit_history(&self, target: NodeId) -> (bool, bool) {
+        let state = self.state.borrow();
+        if let Some(draft) = state.dom.get(target).and_then(|node| node.draft()) {
+            return state
+                .field_history
+                .get(&target)
+                .map_or((false, false), |history| history.available(draft));
+        }
+        state
+            .dom
+            .editing_host(target)
+            .and_then(|host| state.editing.histories.get(&host))
+            .map_or((false, false), |h| (!h.undo.is_empty(), !h.redo.is_empty()))
+    }
+
     /// `document.execCommand` as a person's menu or shortcut asks for it: `beforeinput` is
     /// fired first. Answers what `execCommand` returns.
     pub fn exec_command(&self, runtime: &mut verve::Runtime, name: &str, value: &str) -> bool {
+        // 菜单与按键走相同的 beforeinput、撤销历史和 input 流程。
+        if (name.eq_ignore_ascii_case("delete") || name.eq_ignore_ascii_case("forwardDelete"))
+            && let Some(field) = self.focused()
+            && self
+                .dom()
+                .get(field)
+                .is_some_and(|node| node.draft().is_some())
+        {
+            let done = self.is_text_field(field)
+                && self.delete_in(runtime, field, name.eq_ignore_ascii_case("delete"), false);
+            runtime.run_microtasks();
+            return done;
+        }
         let cx = runtime.context();
         let done = match exec_command(cx, name, value, true) {
             Ok(done) => done,

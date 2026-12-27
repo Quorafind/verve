@@ -32,10 +32,16 @@ pub enum Phase {
     Bookkeeping,
     /// The styles of the parts (`::before`) of the element.
     Parts,
+    /// 追踪变化变量的实际读者。
+    Dependencies,
+    /// 仅替换继承变量的覆盖层。
+    Rebase,
+    /// 缩放时为局部样式更新准备祖先容器。
+    Containers,
 }
 
 /// Every phase, in the order they are printed.
-pub const PHASES: [Phase; 11] = [
+pub const PHASES: [Phase; 14] = [
     Phase::Matching,
     Phase::Inheritance,
     Phase::Declarations,
@@ -47,6 +53,9 @@ pub const PHASES: [Phase; 11] = [
     Phase::Interning,
     Phase::Bookkeeping,
     Phase::Parts,
+    Phase::Dependencies,
+    Phase::Rebase,
+    Phase::Containers,
 ];
 
 /// Things counted, not timed.
@@ -65,7 +74,7 @@ pub const COUNTERS: [Counter; 2] = [Counter::Candidates, Counter::Matched];
 thread_local! {
     static COUNTS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
     static ON: Cell<bool> = const { Cell::new(false) };
-    static TOTALS: RefCell<[Duration; 11]> = const { RefCell::new([Duration::ZERO; 11]) };
+    static TOTALS: RefCell<[Duration; PHASES.len()]> = const { RefCell::new([Duration::ZERO; PHASES.len()]) };
     static ELEMENTS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -79,7 +88,7 @@ pub(super) fn is_enabled() -> bool {
 }
 
 /// The totals since the last call, and the number of elements styled, and starts again from 0.
-pub fn take() -> ([Duration; 11], usize) {
+pub fn take() -> ([Duration; PHASES.len()], usize) {
     let totals = TOTALS.with(|totals| std::mem::take(&mut *totals.borrow_mut()));
     (totals, ELEMENTS.with(|count| count.replace(0)))
 }

@@ -188,7 +188,6 @@ struct Solver<'a> {
 
 /// Where each box of the line goes, and how high the line is.
 pub(super) fn solve(ifc: &Ifc, acc: &Acc, basis: f32) -> Solved {
-    let found = boxes(acc);
     let (above, below) = extents(&ifc.root, ifc.mode);
     let mut solver = Solver {
         ifc,
@@ -199,6 +198,15 @@ pub(super) fn solve(ifc: &Ifc, acc: &Acc, basis: f32) -> Solved {
         atoms: FxHashMap::default(),
         edges: Vec::new(),
     };
+    // 只有根样式文本时，每个片段只会重复合并同一组上下界。
+    if ifc.spans.is_empty()
+        && ifc.atoms.is_empty()
+        && let [text] = ifc.texts.as_ref()
+        && std::sync::Arc::ptr_eq(&text.style, &ifc.root)
+    {
+        return solver.resolve();
+    }
+    let found = boxes(acc);
     for span in &found.spans {
         solver.span(*span);
     }

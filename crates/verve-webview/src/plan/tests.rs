@@ -7,6 +7,72 @@ use verve_layout::{Border, Composite, Cursor, DecorationKind, FontKey, PlacedGly
 const RED: Rgba = [1., 0., 0., 1.];
 const BLUE: Rgba = [0., 0., 1., 1.];
 
+#[test]
+fn backdrop_keeps_clipped_transformed_groups_whole_and_in_order() {
+    let fill = |bounds| Shape::Fill {
+        bounds,
+        radii: [0.; 4],
+        paint: Paint::Solid(RED),
+    };
+    let commands = [
+        plain_cmd(fill(Rect::new(0., 0., 5., 5.))),
+        plain_cmd(Shape::OpacityBegin(0.5)),
+        plain_cmd(Shape::TransformBegin([0., 1., -1., 0., 100., 0.])),
+        Command {
+            clip: Some(Rect::new(12., 21., 4., 8.)),
+            shape: fill(Rect::new(10., 20., 20., 10.)),
+        },
+        plain_cmd(Shape::TransformEnd),
+        plain_cmd(Shape::OpacityEnd),
+        plain_cmd(fill(Rect::new(73., 13., 1., 1.))),
+    ];
+    // 旋转后 x 为 71..79，y 为 12..16，各边再留一个像素。
+    assert_eq!(
+        commands_bounds(&commands[1..6]),
+        Some(Rect::new(70., 11., 10., 6.))
+    );
+    assert_eq!(
+        commands_bounds(&commands),
+        Some(Rect::new(0., 0., 80., 17.))
+    );
+    assert_eq!(
+        backdrop_slice(&commands, Rect::new(72., 12., 3., 3.)),
+        &commands[1..]
+    );
+    assert!(backdrop_slice(&commands, Rect::new(60., 10., 2., 2.)).is_empty());
+    assert_eq!(commands_bounds(&[]), None);
+}
+
+#[test]
+fn backdrop_reaches_blur_outside_the_original_filter_box() {
+    let commands = [
+        plain_cmd(Shape::FilterBegin {
+            bounds: Rect::new(10., 20., 30., 10.),
+            filters: vec![FilterOp::Blur(2.)],
+        }),
+        plain_cmd(Shape::FilterEnd),
+    ];
+    assert_eq!(
+        commands_bounds(&commands),
+        Some(Rect::new(4., 14., 42., 22.))
+    );
+    assert_eq!(
+        backdrop_slice(&commands, Rect::new(5., 22., 1., 1.)),
+        commands
+    );
+}
+
+#[test]
+fn viewport_hit_testing_includes_the_arc_but_excludes_right_and_bottom_edges() {
+    let inside = |point| viewport_contains([40., 20.], [5., 0., 0., 0.], point);
+    assert!(!inside([1., 1.]));
+    assert!(inside([1., 2.]));
+    assert!(inside([39., 1.]));
+    assert!(!inside([40., 1.]));
+    assert!(!inside([1., 20.]));
+    assert!(!inside([f32::NAN, 0.]));
+}
+
 fn boxed(background: Vec<Fill>, border: Border, shadows: Vec<Shadow>) -> PaintItem {
     PaintItem::Box(Box::new(verve_layout::BoxItem::from_parts(
         1,
@@ -236,6 +302,55 @@ fn a_mask_group_is_a_pair_of_marks_around_the_shapes_with_its_layers_in_the_wind
 
 fn plan_of(items: Vec<PaintItem>) -> Plan {
     plan(&list(items), &|_| None)
+}
+
+#[test]
+fn transparent_blended_cards_skip_paint_not_hit_testing() {
+    let bounds = Rect::new(20., 30., 450., 570.);
+    let card = |opacity| {
+        plan_of(vec![
+            PaintItem::PushOpacity { node: 1, opacity },
+            PaintItem::PushBlendMode(BlendMode::Screen),
+            PaintItem::Hitbox {
+                node: 1,
+                bounds,
+                cursor: Cursor::Pointer,
+                app_region: None,
+            },
+            PaintItem::Box(Box::new(verve_layout::BoxItem::from_parts(
+                1,
+                bounds,
+                [12.; 4],
+                None,
+                vec![Fill::Color(RED), Fill::Color(BLUE)],
+                vec![BlendMode::Normal, BlendMode::Screen],
+                Border::NONE,
+                Vec::new(),
+            ))),
+            PaintItem::PopBlendMode,
+            PaintItem::PopOpacity,
+        ])
+    };
+    let hidden = card(0.);
+    assert!(hidden.commands.is_empty());
+    assert_eq!(hidden.hitboxes.len(), 1);
+    assert_eq!(hidden.hitboxes[0].node, 1);
+    let visible = card(0.25);
+    assert_eq!(visible.hitboxes, hidden.hitboxes);
+    assert!(
+        visible
+            .commands
+            .iter()
+            .any(|command| matches!(command.shape, Shape::OpacityBegin(0.25)))
+    );
+    assert_eq!(
+        visible
+            .commands
+            .iter()
+            .filter(|command| matches!(command.shape, Shape::BlendBegin(BlendMode::Screen)))
+            .count(),
+        2
+    );
 }
 
 #[test]

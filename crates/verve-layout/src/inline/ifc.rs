@@ -10,7 +10,7 @@ use verve_dom::NodeId;
 
 use super::InlineLayout;
 use super::axes;
-use super::breaks::{Hyphens, WordBreak};
+use super::breaks::{Hyphens, OverflowWrap, WordBreak};
 use super::chunks::{self, ChunkPool};
 use super::space::{Processed, WhiteSpace};
 use super::style::{
@@ -42,7 +42,7 @@ pub(crate) enum Item {
 
 /// Cold per-[`TextItem`] data, allocated only when a text item is a list bullet, has non-zero
 /// `letter-spacing` / `word-spacing`, or has reordered (e.g. RTL) glyphs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextItemExtras {
     /// The bullet of an `inside` list marker, which is no glyphs: the painter draws it.
     pub bullet: Option<Bullet>,
@@ -76,6 +76,8 @@ pub(crate) struct TextItem {
     /// True when `processed.text` is ASCII, no spacing/reordering applies, and glyph `i` has
     /// `byte == i` for every byte — enabling O(1) caret lookup directly in `run.glyphs`.
     pub ascii_direct: bool,
+    /// 强拆长词时可从头查找首个超宽点。字节有序并不保证字形坐标有序。
+    pub monotone_ascii_wrap: bool,
     /// Cold metadata (`bullet`, `order`, `custom_x`, `shifts`); `None` for ordinary text.
     pub extra: Option<Box<TextItemExtras>>,
 }
@@ -111,6 +113,17 @@ impl TextItem {
             && processed.text.is_ascii()
             && run.glyphs.len() == processed.text.len()
             && (0..run.glyphs.len()).all(|i| run.glyphs.byte_at(i) as usize == i);
+        // 只检查允许强拆的普通文本。断点范围不含串尾，故无需比较 run.width。
+        let monotone_ascii_wrap =
+            ascii_direct && style.white_space.wraps() && style.overflow_wrap.breaks_words() && {
+                let mut prev = f32::NEG_INFINITY;
+                (0..run.glyphs.len()).all(|i| {
+                    let x = run.glyphs.x_at(i);
+                    let valid = x.is_finite() && x >= prev;
+                    prev = x;
+                    valid
+                })
+            };
         let extra = (bullet.is_some() || !order.is_empty() || !custom_x.is_empty()).then(|| {
             Box::new(TextItemExtras {
                 bullet,
@@ -129,6 +142,7 @@ impl TextItem {
             source_len,
             generated,
             ascii_direct,
+            monotone_ascii_wrap,
             extra,
         }
     }
@@ -425,6 +439,13 @@ pub(crate) enum RoomFit {
     ShrinkBoth,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafPass {
+    Probe,
+    Independent,
+    Page,
+}
+
 /// Compact probe-width size cache (16 bytes): avoids heap allocation when an IFC is measured at
 /// 0 or 1 width during layout, spilling to a boxed `HashMap` only on multi-width probes.
 enum SizeCache {
@@ -530,7 +551,93 @@ pub(crate) struct Parts {
     pub first_line: Option<Arc<TextStyle>>,
 }
 
+fn same_arc<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || **a == **b
+}
+
+fn same_optional<T: PartialEq>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_arc(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_text(
+    a: &TextItem,
+    b: &TextItem,
+    old_root: &Arc<TextStyle>,
+    new_root: &Arc<TextStyle>,
+) -> bool {
+    if a.node != b.node
+        || a.span != b.span
+        || a.source_len != b.source_len
+        || a.generated != b.generated
+        || a.ascii_direct != b.ascii_direct
+    {
+        return false;
+    }
+    // 首行样式和行尾空白处理依赖文字是否直接使用根样式，值相等不能替代这个关系。
+    let uses_root = Arc::ptr_eq(&a.style, old_root);
+    uses_root == Arc::ptr_eq(&b.style, new_root)
+        && (uses_root || same_arc(&a.style, &b.style))
+        && same_arc(&a.paint, &b.paint)
+        && a.processed == b.processed
+        && same_arc(&a.run, &b.run)
+        && a.extra == b.extra
+}
+
 impl Ifc {
+    /// 只比较当前行内格式化上下文。原子盒依赖其他子树的尺寸，留给调用方重建。
+    /// 文字及样式相同也保证 has_cjk_punct 的输入不变，无需再次扫描字符。
+    pub(crate) fn reuse_parts(&mut self, parts: &Parts, index: usize, props: &BoxProps) -> bool {
+        if self.node != parts.node
+            || self.mode != props.writing_mode
+            || self.clips != parts.clips
+            || self.webkit_box != parts.webkit_box
+            || !self.atoms.is_empty()
+            || !parts.atoms.is_empty()
+            || self.texts.len() != parts.texts.len()
+            || self.spans.len() != parts.spans.len()
+            || self.items.as_ref() != parts.items.as_slice()
+            || !same_arc(&self.root, &parts.root)
+            || !same_optional(self.first_line(), parts.first_line.as_ref())
+            || !self.same_intrinsic(props)
+        {
+            return false;
+        }
+        let same_spans = self.spans.iter().zip(&parts.spans).all(|(a, b)| {
+            a.node == b.node
+                && a.parent == b.parent
+                && a.edges == b.edges
+                && same_arc(&a.style, &b.style)
+                && same_optional(a.paint.as_ref(), b.paint.as_ref())
+        });
+        if !same_spans
+            || !self
+                .texts
+                .iter()
+                .zip(&parts.texts)
+                .all(|(a, b)| same_text(a, b, &self.root, &parts.root))
+        {
+            return false;
+        }
+        self.box_index = index as u32;
+        true
+    }
+
+    fn same_intrinsic(&self, props: &BoxProps) -> bool {
+        let Some(rare) = self.rare.as_deref() else {
+            return props.intrinsic == [None; 2];
+        };
+        let has_size = props.intrinsic != [None; 2];
+        rare.intrinsic
+            .map(|value| (!value.is_nan()).then_some(value))
+            == props.intrinsic
+            && rare.centres == (has_size && props.centre.is_some())
+            && rare.fits_text == (has_size && props.fits_text)
+    }
+
     /// The lines of the box `index`, which `props` describe.
     pub(crate) fn of_box(parts: Parts, index: usize, props: &BoxProps) -> Self {
         let mut ifc = Self::new(parts);
@@ -852,6 +959,12 @@ impl Ifc {
         if let Some(found) = self.sizes.get(key) {
             return found;
         }
+        // compact_after_layout 清理了试算宽度，最终行盒仍可回答同宽请求。
+        if let Some((at, found)) = &self.laid
+            && *at == key
+        {
+            return [found.width, found.height];
+        }
         if let Some(text) = self.simple_single_text()
             && text.run.width <= width + 0.01
         {
@@ -894,6 +1007,7 @@ impl Ifc {
             }
             if ws == WhiteSpace::Normal
                 && self.root.word_break == WordBreak::Normal
+                && self.root.overflow_wrap != OverflowWrap::Anywhere
                 && self.root.hyphens != Hyphens::Auto
                 && text
                     .processed
@@ -955,69 +1069,104 @@ impl Ifc {
         need_baselines: bool,
         measurer: &dyn TextMeasurer,
     ) -> taffy::LeafOutput {
-        if self.mode.is_vertical() {
-            // Vertical writing mode: inline axis is physical height, block axis is physical width.
-            let (inline_size, layout_inline) = match known.height.or_else(|| self.intrinsic_at(1)) {
-                Some(h) => (h, h),
-                None => match available.height {
-                    AvailableSpace::MinContent => {
-                        let h = self.min_content(measurer);
-                        (h, h)
-                    }
-                    AvailableSpace::MaxContent => {
-                        let h = self.max_content(measurer);
-                        (h, h)
-                    }
-                    AvailableSpace::Definite(room) => {
-                        let h = self
-                            .max_content(measurer)
-                            .min(room)
-                            .max(self.min_content(measurer));
-                        (h, h)
-                    }
-                },
-            };
-            if !need_baselines {
-                let block_size =
-                    known
-                        .width
-                        .or_else(|| self.intrinsic_at(0))
-                        .unwrap_or_else(|| {
-                            let lines = self.size_with_floats(layout_inline, bands, measurer)[1];
-                            lines.max(self.least(0).unwrap_or(0.))
-                        });
-                return taffy::LeafOutput::from_size(Size {
-                    width: block_size,
-                    height: inline_size,
-                });
-            }
-            let (content_block, first_x, last_x) =
-                self.vertical_metrics(layout_inline, bands, measurer);
+        let pass = if need_baselines {
+            LeafPass::Independent
+        } else {
+            LeafPass::Probe
+        };
+        self.measure_leaf(known, available, fit, bands, pass, measurer)
+    }
+
+    /// 只有整页求解的正式布局可以替换上个宽度的行盒，独立测量可能使用不同宽度。
+    pub(crate) fn measure_page_leaf_with_floats(
+        &mut self,
+        known: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+        fit: RoomFit,
+        bands: &[taffy::FloatBand],
+        need_baselines: bool,
+        measurer: &dyn TextMeasurer,
+    ) -> taffy::LeafOutput {
+        let pass = if need_baselines {
+            LeafPass::Page
+        } else {
+            LeafPass::Probe
+        };
+        self.measure_leaf(known, available, fit, bands, pass, measurer)
+    }
+
+    // 竖排时行内轴对应物理高度，块轴对应物理宽度。
+    fn measure_vertical_leaf(
+        &mut self,
+        known: Size<Option<f32>>,
+        available_height: AvailableSpace,
+        bands: &[taffy::FloatBand],
+        pass: LeafPass,
+        measurer: &dyn TextMeasurer,
+    ) -> taffy::LeafOutput {
+        let inline_size = known
+            .height
+            .or_else(|| self.intrinsic_at(1))
+            .unwrap_or_else(|| match available_height {
+                AvailableSpace::MinContent => self.min_content(measurer),
+                AvailableSpace::MaxContent => self.max_content(measurer),
+                AvailableSpace::Definite(room) => self
+                    .max_content(measurer)
+                    .min(room)
+                    .max(self.min_content(measurer)),
+            });
+        if pass == LeafPass::Probe {
             let block_size = known
                 .width
                 .or_else(|| self.intrinsic_at(0))
-                .unwrap_or_else(|| content_block.max(self.least(0).unwrap_or(0.)));
-            let map_x = |b: f32| {
-                if self.mode.is_block_rtl() {
-                    block_size - b
-                } else {
-                    b
-                }
-            };
-            return taffy::LeafOutput {
-                size: Size {
-                    width: block_size,
-                    height: inline_size,
-                },
-                first_baselines: taffy::Point {
-                    x: first_x.map(map_x),
-                    y: None,
-                },
-                last_baselines: taffy::Point {
-                    x: last_x.map(map_x),
-                    y: None,
-                },
-            };
+                .unwrap_or_else(|| {
+                    let lines = self.size_with_floats(inline_size, bands, measurer)[1];
+                    lines.max(self.least(0).unwrap_or(0.))
+                });
+            return taffy::LeafOutput::from_size(Size {
+                width: block_size,
+                height: inline_size,
+            });
+        }
+        let (content_block, first_x, last_x) = self.vertical_metrics(inline_size, bands, measurer);
+        let block_size = known
+            .width
+            .or_else(|| self.intrinsic_at(0))
+            .unwrap_or_else(|| content_block.max(self.least(0).unwrap_or(0.)));
+        let map_x = |b: f32| {
+            if self.mode.is_block_rtl() {
+                block_size - b
+            } else {
+                b
+            }
+        };
+        taffy::LeafOutput {
+            size: Size {
+                width: block_size,
+                height: inline_size,
+            },
+            first_baselines: taffy::Point {
+                x: first_x.map(map_x),
+                y: None,
+            },
+            last_baselines: taffy::Point {
+                x: last_x.map(map_x),
+                y: None,
+            },
+        }
+    }
+
+    fn measure_leaf(
+        &mut self,
+        known: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+        fit: RoomFit,
+        bands: &[taffy::FloatBand],
+        pass: LeafPass,
+        measurer: &dyn TextMeasurer,
+    ) -> taffy::LeafOutput {
+        if self.mode.is_vertical() {
+            return self.measure_vertical_leaf(known, available.height, bands, pass, measurer);
         }
         let (width, layout_width) = match known.width.or_else(|| self.intrinsic_at(0)) {
             Some(width) => (width, width),
@@ -1052,7 +1201,7 @@ impl Ifc {
                 },
             },
         };
-        if !need_baselines {
+        if pass == LeafPass::Probe {
             let height = known
                 .height
                 .or_else(|| self.intrinsic_at(1))
@@ -1062,7 +1211,8 @@ impl Ifc {
                 });
             return taffy::LeafOutput::from_size(Size { width, height });
         }
-        let (content_h, first_b, last_b) = self.horizontal_metrics(layout_width, bands, measurer);
+        let (content_h, first_b, last_b) =
+            self.horizontal_metrics(layout_width, bands, pass, measurer);
         let height = known
             .height
             .or_else(|| self.intrinsic_at(1))
@@ -1082,20 +1232,27 @@ impl Ifc {
         &mut self,
         width: f32,
         bands: &[taffy::FloatBand],
+        pass: LeafPass,
         measurer: &dyn TextMeasurer,
     ) -> (f32, Option<f32>, Option<f32>) {
+        let metrics = |this: &Self, layout: &InlineLayout| {
+            if layout.lines.is_empty() {
+                let empty = this.empty_baseline();
+                (layout.height, empty, empty)
+            } else {
+                (
+                    layout.height,
+                    Some(layout.first_baseline),
+                    Some(layout.last_baseline),
+                )
+            }
+        };
         if bands.is_empty() {
             let key = width.to_bits();
             if let Some((at, found)) = &self.laid
                 && *at == key
             {
-                let (fb, lb) = if found.lines.is_empty() {
-                    let empty = self.empty_baseline();
-                    (empty, empty)
-                } else {
-                    (Some(found.first_baseline), Some(found.last_baseline))
-                };
-                return (found.height, fb, lb);
+                return metrics(self, found);
             }
             if let Some(text) = self.simple_single_text()
                 && text.run.width <= width + 0.01
@@ -1110,26 +1267,20 @@ impl Ifc {
                 };
                 return (h, Some(baseline), Some(baseline));
             }
+            // 页面正式布局先求基线，随后 settle_inline 通常以同宽读取完整行盒。
+            // 只保留一份几何，避免缩放时先后两次折行。独立试算不置换已有宽度。
+            if (pass == LeafPass::Page || self.laid.is_none()) && width.is_finite() && width >= 0. {
+                let layout = self.layout(width, measurer);
+                return metrics(self, &layout);
+            }
             self.ensure_chunks();
             let made = super::lines::build(self, measurer, width, false);
             self.sizes.insert(key, [made.width, made.height]);
-            let (fb, lb) = if made.lines.is_empty() {
-                let empty = self.empty_baseline();
-                (empty, empty)
-            } else {
-                (Some(made.first_baseline), Some(made.last_baseline))
-            };
-            return (made.height, fb, lb);
+            return metrics(self, &made);
         }
         self.ensure_chunks();
         let made = super::lines::build_with_floats(self, measurer, width, bands, false);
-        let (fb, lb) = if made.lines.is_empty() {
-            let empty = self.empty_baseline();
-            (empty, empty)
-        } else {
-            (Some(made.first_baseline), Some(made.last_baseline))
-        };
-        (made.height, fb, lb)
+        metrics(self, &made)
     }
 
     /// Computes `(block_size, first_baseline, last_baseline)` for vertical lines, from the edge the
@@ -1260,7 +1411,7 @@ fn fill_gaps(raw: &[Option<f32>]) -> Vec<f32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::inline) mod tests {
     use super::*;
     use crate::measure::{FontKey, HeadlessMeasurer};
 
@@ -1362,13 +1513,203 @@ mod tests {
         );
     }
 
-    #[test]
-    fn simple_single_text_fast_path_matches_general_layout() {
-        use crate::inline::breaks::OverflowWrap;
-        use crate::inline::lines;
+    pub(in crate::inline) fn text_parts(content: &str, align: TextAlign, ws: WhiteSpace) -> Parts {
         use crate::inline::space::{ByteMap, Transform};
         use crate::inline::style::{LineHeight, VerticalAlign};
-        use crate::measure::{FontMetrics, HeadlessMeasurer};
+        use crate::measure::FontMetrics;
+
+        let root = Arc::new(TextStyle {
+            size: 14.,
+            font: FontKey(0),
+            metrics: FontMetrics {
+                ascent: 11.,
+                descent: 3.,
+                line_gap: 0.,
+                x_height: 7.,
+                cap_height: 10.,
+            },
+            line_height: LineHeight::Normal,
+            white_space: ws,
+            word_break: WordBreak::Normal,
+            line_break: crate::inline::breaks::LineBreak::Auto,
+            overflow_wrap: OverflowWrap::Normal,
+            hyphens: Hyphens::Manual,
+            align,
+            align_last: TextAlignLast::Auto,
+            text_wrap_style: TextWrapStyle::Auto,
+            text_spacing_trim: crate::inline::style::TextSpacingTrim::Normal,
+            punctuation: Default::default(),
+            orientation: crate::inline::style::TextOrientation::Mixed,
+            indent: Dim::Px(0.),
+            indent_hanging: false,
+            indent_each_line: false,
+            transform: Transform::None,
+            letter_spacing: 0.,
+            word_spacing: 0.,
+            vertical_align: VerticalAlign::Baseline,
+            color: [0., 0., 0., 1.],
+            rtl: false,
+            tab_size: 8,
+            ellipsis: false,
+            line_clamp: None,
+            default_paint: Arc::new(TextPaint {
+                color: [0., 0., 0., 1.],
+                decorations: Vec::new(),
+                shadows: Vec::new(),
+            }),
+            select_none: false,
+        });
+        let run = HeadlessMeasurer.shape(content, FontKey(0), 14.);
+        let text_item = TextItem::new(
+            10,
+            false,
+            None,
+            None,
+            Arc::clone(&root),
+            Arc::clone(&root.default_paint),
+            Processed {
+                text: content.into(),
+                map: ByteMap::Shift(0),
+            },
+            run,
+            content.len() as u32,
+        );
+        Parts {
+            node: 1,
+            root,
+            items: vec![Item::Text(0)],
+            texts: vec![text_item],
+            spans: Vec::new(),
+            atoms: Vec::new(),
+            clips: false,
+            webkit_box: false,
+            first_line: None,
+        }
+    }
+
+    #[test]
+    fn page_reuses_wrapped_lines_without_caching_intermediate_widths() {
+        let make = || {
+            Ifc::new(text_parts(
+                "one two three four five six seven eight nine ten",
+                TextAlign::Justify,
+                WhiteSpace::Normal,
+            ))
+        };
+        let mut ifc = make();
+        let mut width = 88.;
+        let mut current = ifc.layout(width, &HeadlessMeasurer);
+        for next in [119.25, 65., 88.] {
+            let space = Size {
+                width: AvailableSpace::Definite(next),
+                height: AvailableSpace::MaxContent,
+            };
+            let probe = ifc.measure_page_leaf_with_floats(
+                Size::NONE,
+                space,
+                RoomFit::Fill,
+                &[],
+                false,
+                &HeadlessMeasurer,
+            );
+            assert!(ifc.matches_cached_layout(width, &current));
+            let isolated = ifc.measure_leaf_with_floats(
+                Size::NONE,
+                space,
+                RoomFit::Fill,
+                &[],
+                true,
+                &HeadlessMeasurer,
+            );
+            assert!(ifc.matches_cached_layout(width, &current));
+            let page = ifc.measure_page_leaf_with_floats(
+                Size::NONE,
+                space,
+                RoomFit::Fill,
+                &[],
+                true,
+                &HeadlessMeasurer,
+            );
+            let expected = make().layout(next, &HeadlessMeasurer);
+            assert!(expected.lines.len() > 1);
+            assert_eq!(page.size, probe.size);
+            assert_eq!(page.size, isolated.size);
+            assert_eq!(page.first_baselines.y, Some(expected.first_baseline));
+            assert_eq!(page.last_baselines.y, Some(expected.last_baseline));
+            let (key, cached) = ifc.laid.clone().expect("页面应保留完整行盒");
+            assert_eq!(key, next.to_bits());
+            assert_eq!(*cached, *expected);
+            current = ifc.layout(next, &HeadlessMeasurer);
+            assert!(Arc::ptr_eq(&cached, &current));
+            ifc.compact_after_layout();
+            width = next;
+        }
+    }
+
+    #[test]
+    fn reuse_parts_keeps_lines_and_rejects_changed_text_inputs() {
+        let make = || text_parts("Hello!", TextAlign::Start, WhiteSpace::Normal);
+        let props = BoxProps::anonymous();
+        let mut ifc = Ifc::of_box(make(), 2, &props);
+        let lines = ifc.layout(80., &HeadlessMeasurer);
+        let mut parts = make();
+        assert!(!Arc::ptr_eq(&ifc.root, &parts.root));
+        assert!(ifc.reuse_parts(&parts, 5, &props));
+        assert_eq!(ifc.box_index, 5);
+        assert!(ifc.matches_cached_layout(80., &lines));
+        parts.texts[0].generated = true;
+        assert!(!ifc.reuse_parts(&parts, 6, &props));
+        parts.texts[0].generated = false;
+        parts.texts[0].processed.map = crate::inline::space::ByteMap::Shift(1);
+        assert!(!ifc.reuse_parts(&parts, 6, &props));
+        let mut parts = make();
+        parts.texts[0].style = Arc::new((*parts.root).clone());
+        assert!(!ifc.reuse_parts(&parts, 6, &props));
+        parts.texts[0].style = Arc::clone(&parts.root);
+        Arc::make_mut(&mut parts.texts[0].paint).color[3] = 0.25;
+        assert!(!ifc.reuse_parts(&parts, 6, &props));
+        assert_eq!(ifc.box_index, 5);
+        assert!(ifc.matches_cached_layout(80., &lines));
+    }
+
+    #[test]
+    fn reuse_parts_checks_spans_first_line_and_control_metrics() {
+        let make = || {
+            let mut parts = text_parts("Title", TextAlign::Start, WhiteSpace::Normal);
+            parts.first_line = Some(Arc::clone(&parts.root));
+            parts.spans.push(Span {
+                node: 3,
+                parent: None,
+                style: Arc::clone(&parts.root),
+                edges: None,
+                paint: None,
+            });
+            parts.items = vec![Item::Open(0), Item::Text(0), Item::Close(0)];
+            parts.texts[0].span = Some(0);
+            parts
+        };
+        let mut props = BoxProps::anonymous();
+        props.intrinsic = [Some(80.), None];
+        let mut ifc = Ifc::of_box(make(), 1, &props);
+        let mut parts = make();
+        assert!(ifc.reuse_parts(&parts, 2, &props));
+        parts.spans[0].node = 4;
+        assert!(!ifc.reuse_parts(&parts, 3, &props));
+        parts.spans[0].node = 3;
+        parts.first_line = None;
+        assert!(!ifc.reuse_parts(&parts, 3, &props));
+        let parts = make();
+        props.fits_text = !props.fits_text;
+        assert!(!ifc.reuse_parts(&parts, 3, &props));
+        props.fits_text = !props.fits_text;
+        props.writing_mode = WritingMode::VerticalRl;
+        assert!(!ifc.reuse_parts(&parts, 3, &props));
+        assert_eq!(ifc.box_index, 2);
+    }
+
+    #[test]
+    fn simple_single_text_fast_path_matches_general_layout() {
+        use crate::inline::lines;
 
         let measurer = HeadlessMeasurer;
         let modes = [
@@ -1389,87 +1730,15 @@ mod tests {
             .into_iter()
             .flat_map(|mode| cases.map(|case| (mode, case)))
         {
-            let root = Arc::new(TextStyle {
-                size: 14.,
-                font: FontKey(0),
-                metrics: FontMetrics {
-                    ascent: 11.,
-                    descent: 3.,
-                    line_gap: 0.,
-                    x_height: 7.,
-                    cap_height: 10.,
-                },
-                line_height: LineHeight::Normal,
-                white_space: ws,
-                word_break: WordBreak::Normal,
-                line_break: crate::inline::breaks::LineBreak::Auto,
-                overflow_wrap: OverflowWrap::Normal,
-                hyphens: Hyphens::Manual,
-                align,
-                align_last: TextAlignLast::Auto,
-                text_wrap_style: TextWrapStyle::Auto,
-                text_spacing_trim: crate::inline::style::TextSpacingTrim::Normal,
-                punctuation: Default::default(),
-                orientation: crate::inline::style::TextOrientation::Mixed,
-                indent: Dim::Px(0.),
-                indent_hanging: false,
-                indent_each_line: false,
-                transform: Transform::None,
-                letter_spacing: 0.,
-                word_spacing: 0.,
-                vertical_align: VerticalAlign::Baseline,
-                color: [0., 0., 0., 1.],
-                rtl: false,
-                tab_size: 8,
-                ellipsis: false,
-                line_clamp: None,
-                default_paint: Arc::new(TextPaint {
-                    color: [0., 0., 0., 1.],
-                    decorations: Vec::new(),
-                    shadows: Vec::new(),
-                }),
-                select_none: false,
-            });
-            let run = measurer.shape(content, FontKey(0), 14.);
-            let text_item = TextItem::new(
-                10,
-                false,
-                None,
-                None,
-                Arc::clone(&root),
-                Arc::clone(&root.default_paint),
-                Processed {
-                    text: content.into(),
-                    map: ByteMap::Shift(0),
-                },
-                run,
-                content.len() as u32,
-            );
-            let mut fast = Ifc::new(Parts {
-                node: 1,
-                root: Arc::clone(&root),
-                items: vec![Item::Text(0)],
-                texts: vec![text_item.clone()],
-                spans: Vec::new(),
-                atoms: Vec::new(),
-                clips: false,
-                webkit_box: false,
-                first_line: None,
-            });
-            let mut general = Ifc::new(Parts {
-                node: 1,
-                root,
-                items: vec![Item::Text(0)],
-                texts: vec![text_item],
-                spans: Vec::new(),
-                atoms: Vec::new(),
-                clips: false,
-                webkit_box: false,
-                first_line: None,
-            });
+            let mut fast = Ifc::new(text_parts(content, align, ws));
+            let mut general = Ifc::new(text_parts(content, align, ws));
             fast.mode = mode;
             general.mode = mode;
             general.ensure_chunks();
+            if mode == WritingMode::HorizontalTb && content == "Item 42" {
+                check_wrapped_metrics(&mut general, &measurer);
+                general.ensure_chunks();
+            }
             assert_eq!(
                 fast.max_content(&measurer),
                 lines::build(&general, &measurer, f32::INFINITY, false).width
@@ -1490,5 +1759,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn check_wrapped_metrics(ifc: &mut Ifc, measurer: &HeadlessMeasurer) {
+        let expected = crate::inline::lines::build(ifc, measurer, 30., true);
+        assert!(expected.lines.len() > 1);
+        let metrics = ifc.horizontal_metrics(30., &[], LeafPass::Independent, measurer);
+        assert_eq!(
+            metrics,
+            (
+                expected.height,
+                Some(expected.first_baseline),
+                Some(expected.last_baseline)
+            )
+        );
+        let (_, lines) = ifc.laid.clone().expect("saved line geometry");
+        assert_eq!(*lines, expected);
+        ifc.compact_after_layout();
+        assert_eq!(ifc.size(30., measurer), [expected.width, expected.height]);
+        assert!(ifc.chunks.is_none());
+        assert!(Arc::ptr_eq(&lines, &ifc.layout(30., measurer)));
+        assert!(!Arc::ptr_eq(&lines, &ifc.layout(35., measurer)));
     }
 }

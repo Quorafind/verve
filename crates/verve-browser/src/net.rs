@@ -6,47 +6,69 @@
 //! `VERVE_NET_SERVICE=0` leaves the tabs on their realm's own client, one pool per page, as
 //! before the service: to tell a fault of the service from one of the page.
 //!
-//! The service's HTTP cache (step 5) keeps 8 MB in memory, each tab's responses under the site of
-//! its top-level document. `VERVE_CACHE_DIR` names a folder for it to keep up to 512 MB on disk
-//! too; the browser has no profile folder to put one in. `VERVE_HTTP_CACHE=0` turns it off.
+//! The HTTP cache partitions responses by profile and top-level site. `VERVE_CACHE_DIR` overrides
+//! the platform's disk cache path and `VERVE_HTTP_CACHE=0` disables caching.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
 
 use verve::origin::OriginValue;
-use verve::transport::{CacheMode, Transport, TransportReply, TransportRequest, TransportRoute};
+use verve::transport::{
+    CacheMode, ConnectionHint, Transport, TransportReply, TransportRequest, TransportRoute,
+};
 use verve_net::{CacheConfig, NetConfig, NetService, Request, Resolve, Route, Sink};
 
-/// 浏览器纯内存 HTTP 缓存上限（8 MiB，单条上限同步收敛至 1 MiB），避免大体积 JS 包与媒体/大图
-/// 在无磁盘缓存目录下长期钉死在常驻内存中。
-/// In-memory HTTP cache budget shared across tabs in the browser process (4 MiB).
-/// Large JS bundles are already persisted via the bytecode `code_cache`, so keeping the raw HTTP
-/// memory cache compact avoids duplicating megabytes of script source text in RAM.
-const BROWSER_MEMORY_CACHE_BYTES: usize = 4 * 1024 * 1024;
-/// On-disk HTTP cache budget for static web assets (JS/CSS/fonts/icons, 128 MiB total, <=4 MiB/entry).
+/// 所有标签共用的按需上限。单条最多占八分之一，覆盖到 2 MiB 的样式表和模块，
+/// 避免常用大文件在新标签里反复下载或读取磁盘。各 Profile 的缓存键仍独立。
+const BROWSER_MEMORY_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// On-disk HTTP cache budget for static web assets (128 MiB total, <=2 MiB/entry).
 const BROWSER_DISK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// The site of a tab's top-level document (`https://example.com`): its requests carry it, those of
-/// its frames and workers too, and the cache keeps each site's responses apart, as Chromium's
-/// does. The tab sets it as it navigates.
+/// Profile 的登录态只保留到进程结束。缓存键也带上本次运行的标识，防止重启后串用旧响应。
+#[derive(Clone, Debug)]
+pub(crate) struct CacheProfile(Arc<str>);
+
+impl Default for CacheProfile {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self(format!("{:x}-{time:x}-{serial:x}", std::process::id()).into())
+    }
+}
+
+/// 仅在同一标签及其子帧、Worker 之间共享可变站点；Profile 的身份不随导航改变。
 #[derive(Clone, Debug, Default)]
-pub struct Partition(Arc<Mutex<String>>);
+pub struct Partition {
+    profile: CacheProfile,
+    site: Arc<Mutex<String>>,
+}
 
 impl Partition {
+    pub(crate) fn for_profile(profile: CacheProfile) -> Self {
+        Self {
+            profile,
+            site: Arc::default(),
+        }
+    }
+
     /// Takes the site of `url`, the document the tab loads; none for a URL without one.
     pub fn set(&self, url: &str) {
         let site = url::Url::parse(url)
             .ok()
             .and_then(|url| OriginValue::from_url(&url).site())
             .unwrap_or_default();
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = site;
+        *self.site.lock().unwrap_or_else(PoisonError::into_inner) = site;
     }
 
     fn get(&self) -> String {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let site = self.site.lock().unwrap_or_else(PoisonError::into_inner);
+        format!("{}:{site}", self.profile.0)
     }
 }
 
@@ -72,10 +94,9 @@ pub fn preconnect_url(raw: &str) {
     let Some(service) = shared_service() else {
         return;
     };
-    let route = crate::proxy::detect()
-        .as_ref()
-        .map_or(Route::Direct, |env| route_of(env.resolve_route(&url)));
-    service.preconnect(&url, route, true);
+    if let Some(route) = verve::transport::preconnect_route(&url, crate::proxy::detect().as_ref()) {
+        service.preconnect(&url, route_of(route), true);
+    }
 }
 
 /// Starts the shared [`NetService`] (with background TLS root-certificate loading and disk HTTP
@@ -95,7 +116,7 @@ fn shared_service() -> Option<Arc<NetService>> {
 
 fn browser_http_cache_dir() -> Option<PathBuf> {
     browser_http_cache_dir_from(
-        std::env::var_os("VERVE_CACHE_DIR").map(PathBuf::from),
+        crate::locations::cache_override("VERVE_CACHE_DIR", "http_cache"),
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
         std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
         std::env::var_os("HOME").map(PathBuf::from),
@@ -156,7 +177,10 @@ fn start() -> Option<Arc<NetService>> {
         purge: Some(Arc::new(verve_page::allocator::purge)),
         ..NetConfig::default()
     };
-    match NetService::new(config) {
+    match NetService::new_with_memory_only_vary(
+        config,
+        &["cookie", "authorization", "proxy-authorization"],
+    ) {
         Ok(service) => Some(Arc::new(service)),
         Err(error) => {
             eprintln!(
@@ -189,13 +213,19 @@ impl Transport for Service {
     }
 
     fn preconnect(&self, url: &url::Url, with_tls: bool) {
-        if !matches!(url.scheme(), "http" | "https") {
-            return;
+        if with_tls
+            && let Some(route) =
+                verve::transport::preconnect_route(url, crate::proxy::detect().as_ref())
+        {
+            self.service.preconnect(url, route_of(route), true);
         }
-        let route = crate::proxy::detect()
-            .as_ref()
-            .map_or(Route::Direct, |env| route_of(env.resolve_route(url)));
-        self.service.preconnect(url, route, with_tls);
+    }
+
+    fn connection_hint(&self, url: &url::Url, hint: ConnectionHint, route: TransportRoute) {
+        // 连接池只支持完整建连，不为纯 DNS 提示启动额外解析任务。
+        if let ConnectionHint::Connect { credentials } = hint {
+            self.service.preconnect(url, route_of(route), credentials);
+        }
     }
 }
 
@@ -267,6 +297,24 @@ fn cache_of(mode: CacheMode) -> verve_net::CacheMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_partitions_follow_profile_and_independent_tab_navigation() {
+        let work = crate::cookies::BrowserCookies::new();
+        let a = work.partition();
+        let b = work.clone().partition();
+        let other = crate::cookies::BrowserCookies::new().partition();
+        assert_ne!(a.get(), other.get());
+        for part in [&a, &b, &other] {
+            part.set("https://shop.example.net/account");
+        }
+        assert_eq!(a.get(), b.get());
+        assert_ne!(a.get(), other.get());
+        let worker = b.clone();
+        b.set("https://elsewhere.test");
+        assert_eq!(worker.get(), b.get());
+        assert_ne!(a.get(), b.get());
+    }
 
     #[test]
     fn default_http_cache_dir_uses_platform_cache_and_respects_overrides() {

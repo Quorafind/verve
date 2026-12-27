@@ -5,13 +5,14 @@
 //! 1. Live `[BROWSER]` vs `[PAGE]` call-stack attribution (watchdog stalls, memory spikes, page
 //!    console errors, uncaught JS stacks, and tab lifecycle reclamation);
 //! 2. Direct loopback CLI & interactive shell control (`tabs`, `open`, `open-bg`, `select`, `nav`,
-//!    `close`, `reload`, `back`, `forward`, `discard`, `freeze`, `resume`, `eval`, `mem`, `quit`)
+//!    `close`, `reload`, `back`, `forward`, `discard`, `freeze`, `resume`, `eval`, `elements`,
+//!    `click`, `click-at`, `snapshot`, `mem`, `quit`)
 //!    without touching OS foreground focus, mouse cursor, or synthetic keyboard events.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,7 +32,7 @@ USAGE:
       Summarize [BROWSER] vs [PAGE] blame counts and top call stacks offline
 
 CLI CONTROL COMMANDS:
-  tabs | status | ls         List all tabs and process private commit
+  tabs | status | ls         List tabs in the current space and process private commit
   open <url>                 Open URL in a new foreground tab
   open-bg <url>              Open URL in a new background tab
   select <idx>               Switch active tab by 0-based index
@@ -43,6 +44,15 @@ CLI CONTROL COMMANDS:
   resume <idx>               Queue resuming tab at 0-based index
                              Success means queued; use tabs for actual state
   eval <js>                  Evaluate JavaScript in active tab
+  elements                   Print the active page's painted elements as JSON
+  click <tab_id> <generation> <node>
+                             Click a node at its current visible location
+  click-at <tab_id> <generation> <node> <x> <y>
+                             Click a node at window_click (window logical pixels)
+                             Both commands verify the target. Use IDs from elements,
+                             not tab indices. Refresh elements if the page changed.
+  snapshot                   Queue a local image and element map for this page
+                             Start the browser with --data-dir <dir> to persist it
   mem                        Show live memory breakdown across tabs
   devtools [on|off|toggle]   Toggle the embedded Ctrl+Shift+I console panel
   quit                       Close browser cleanly";
@@ -248,17 +258,22 @@ fn run_shell(ctl_path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// 服务只会绑定这一回环地址。即使配置文件被替换，也不把命令发送到其他主机。
+fn local_endpoint(raw: &str) -> Option<(SocketAddrV4, &str)> {
+    let (addr, token) = raw.trim().split_once(' ')?;
+    let addr = addr.parse::<SocketAddrV4>().ok()?;
+    (*addr.ip() == Ipv4Addr::LOCALHOST
+        && addr.port() != 0
+        && token.len() == 32
+        && token.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some((addr, token))
+}
+
 fn send_ctl(ctl_path: &Path, command: &str) -> Result<String, String> {
     let raw = std::fs::read_to_string(ctl_path)
         .map_err(|e| format!("cannot read control file {}: {e}", ctl_path.display()))?;
-    let first = raw
-        .lines()
-        .next()
-        .ok_or_else(|| "empty control file".to_owned())?;
-    let (addr, token) = first
-        .trim()
-        .split_once(' ')
-        .ok_or_else(|| "malformed control file".to_owned())?;
+    let (addr, token) =
+        local_endpoint(&raw).ok_or_else(|| "invalid local control file".to_owned())?;
     let mut stream =
         TcpStream::connect(addr).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
@@ -270,6 +285,24 @@ fn send_ctl(ctl_path: &Path, command: &str) -> Result<String, String> {
         .read_to_string(&mut response)
         .map_err(|e| format!("read failed: {e}"))?;
     Ok(response)
+}
+
+#[test]
+fn control_endpoint_is_strictly_local_and_well_formed() {
+    let token = "a".repeat(32);
+    let valid = format!("127.0.0.1:32123 {token}\r\n");
+    let (addr, found) = local_endpoint(&valid).expect("local control address");
+    assert_eq!(addr.port(), 32123);
+    assert_eq!(found, token);
+    for invalid in [
+        format!("localhost:32123 {token}"),
+        format!("192.0.2.1:32123 {token}"),
+        format!("127.0.0.1:0 {token}"),
+        "127.0.0.1:32123 bad".into(),
+        format!("{valid}second line"),
+    ] {
+        assert!(local_endpoint(&invalid).is_none());
+    }
 }
 
 fn run_follow(log_path: &Path, mut child: Option<&mut Child>, parent_pid: Option<u32>) -> ExitCode {

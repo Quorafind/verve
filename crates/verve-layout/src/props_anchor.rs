@@ -233,7 +233,11 @@ pub(crate) fn init_ghosts_and_flipped_flex(
                     style = style_pool.intern_owned(cloned);
                 }
             }
-            boxes[i].set_ghost(taffy.new_leaf(style).ok());
+            if let Some(id) = boxes[i].ghost() {
+                taffy.update_style(id, style);
+            } else {
+                boxes[i].set_ghost(taffy.new_leaf(style).ok());
+            }
         } else if let Some(parent_ai) = flip_align
             && boxes[i].props.position.is_out_of_flow()
             && boxes[i].parent() == flat

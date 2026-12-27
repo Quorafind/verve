@@ -154,11 +154,8 @@ fn one(
             }
         }
     }
-    let end = acc.x;
     let align = align_of(ifc, &acc, slot_width, last);
-    let widths = widths_of(ifc, &acc.placed, &align);
-    // A justified line is as long as its slot; the boxes of its elements end there.
-    let end = widths.last().map_or(end, |(x, w)| x + w);
+    let (widths, end) = widths_of(ifc, &acc, &align, geometry);
     let basis = super::lines::basis(block_width);
     let mut solved = vertical::solve(ifc, &acc, basis);
     if let Some(fl) = fl_style {
@@ -478,32 +475,35 @@ fn gap_prefix_bytes(gap: Gap, slice: &str, base_byte: usize) -> Vec<(u32, u32)> 
     prefix
 }
 
-/// The width of each placed piece once the gaps have grown, and where it starts.
-fn widths_of(ifc: &Ifc, placed: &[Placed], align: &Align) -> Vec<(f32, f32)> {
-    let mut x = placed.first().map_or(0., |first| first.x);
-    placed
-        .iter()
-        .map(|placed| {
-            let natural = placed.width;
-            let grown = if align.extra == 0. {
-                0.
-            } else {
-                match placed.piece {
-                    Piece::Text { item, a, b } => item_text(ifc, item).map_or(0., |text| {
-                        align.extra
-                            * count_text_gaps(
-                                align.gap,
-                                &text.processed.text[a as usize..b as usize],
-                            ) as f32
-                    }),
-                    _ => 0.,
-                }
-            };
-            let at = x;
-            x += natural + grown;
-            (at, natural + grown)
-        })
-        .collect()
+/// 试算只读行尾，不为每个片段分配坐标表。两条路径按相同的顺序累加两端对齐的间距。
+fn widths_of(ifc: &Ifc, acc: &Acc, align: &Align, geometry: bool) -> (Vec<(f32, f32)>, f32) {
+    let mut x = acc.placed.first().map_or(acc.x, |first| first.x);
+    let mut widths = if geometry {
+        Vec::with_capacity(acc.placed.len())
+    } else {
+        Vec::new()
+    };
+    for placed in &acc.placed {
+        let natural = placed.width;
+        let grown = if align.extra == 0. {
+            0.
+        } else {
+            match placed.piece {
+                Piece::Text { item, a, b } => item_text(ifc, item).map_or(0., |text| {
+                    align.extra
+                        * count_text_gaps(align.gap, &text.processed.text[a as usize..b as usize])
+                            as f32
+                }),
+                _ => 0.,
+            }
+        };
+        let width = natural + grown;
+        if geometry {
+            widths.push((x, width));
+        }
+        x += width;
+    }
+    (widths, x)
 }
 
 /// Where a line's boxes are, in the block's content box.

@@ -638,6 +638,10 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
         set_position_axis(style, key, axis, value, inherited);
         return;
     }
+    if key == "background-position" {
+        // 整体声明（包括 inherit、initial）取代此前的两个单轴值和依赖。
+        forget_position_axes(style);
+    }
     // A longhand declared after a shorthand with a `var()` in it is not for that shorthand to
     // set again when the `var()` is read.
     if style.contains_key(super::shorthand::VARIED) {
@@ -709,9 +713,6 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
             {
                 style.remove(&pending(key));
             }
-            if key == "background-position" {
-                forget_position_axes(style);
-            }
             style.insert(key.to_owned(), value.to_owned());
         }
     }
@@ -720,6 +721,7 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
 /// `background-position` is set whole: an axis declared before it says nothing any more.
 pub(super) fn forget_position_axes(style: &mut Style) {
     for axis in ["background-position-x", "background-position-y"] {
+        style.clear_explicit_inherit(axis);
         if style.contains_key(axis) {
             style.remove(axis);
         }
@@ -732,8 +734,12 @@ fn set_position_axis(style: &mut Style, key: &str, axis: &str, value: &str, inhe
     const WHOLE: &str = "background-position";
     let axes = |style: &Style| super::layers::axes(value_or_initial(style, WHOLE, None));
     let of = |(x, y): (String, String)| if axis == "x" { x } else { y };
+    style.clear_explicit_inherit(key);
     let value = match css_keyword(value) {
-        Some(CssKeyword::Inherit) => of(axes(inherited)),
+        Some(CssKeyword::Inherit) => {
+            style.mark_explicit_inherit(key);
+            of(axes(inherited))
+        }
         Some(_) => "0%".to_owned(),
         None => value.to_owned(),
     };
@@ -743,6 +749,15 @@ fn set_position_axis(style: &mut Style, key: &str, axis: &str, value: &str, inhe
     } else {
         super::layers::position_of_axes(&x, &value)
     };
+    // 整体继承后仅覆盖一轴，另一轴依然读取父元素。all: inherit 已由通配标记覆盖。
+    if style.is_explicit_inherit(WHOLE) && !style.is_explicit_inherit("*") {
+        let other = if axis == "x" {
+            "background-position-y"
+        } else {
+            "background-position-x"
+        };
+        style.mark_explicit_inherit(other);
+    }
     style.clear_explicit_inherit(WHOLE);
     style.insert(WHOLE.to_owned(), whole);
     style.insert(key.to_owned(), value);

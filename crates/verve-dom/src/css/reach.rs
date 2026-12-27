@@ -8,6 +8,128 @@ use super::cascade::{Computed, Style};
 use super::styler::Features;
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, NodeId};
+use crate::fxhash::{FxHashMap, FxHashSet};
+
+#[cfg(test)]
+mod tests;
+
+/// 在单位折算成像素前记录物理轴。逻辑单位、媒体条件等无法单独判定的依赖保留双轴。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Axes(u8);
+
+impl Axes {
+    pub(super) const WIDTH: Self = Self(1);
+    pub(super) const HEIGHT: Self = Self(2);
+    pub(super) const BOTH: Self = Self(3);
+    pub(super) const CQ_WIDTH: Self = Self(4);
+    pub(super) const CQ_HEIGHT: Self = Self(8);
+    pub(super) const CONTAINER: Self = Self(12);
+    pub(super) const ALL: Self = Self(15);
+
+    /// 未实测时沿用视口回退。border-box 容器的内容高度还会扣除
+    /// 按宽度计算的百分比内边距，因此 cqh 需保留两个方向。
+    pub(super) fn viewport_axes(self) -> Self {
+        if self.intersects(Self::CQ_HEIGHT) {
+            Self::BOTH
+        } else if self.intersects(Self::CQ_WIDTH) {
+            Self(self.0 | Self::WIDTH.0)
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl std::ops::BitOrAssign for Axes {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// 依赖视口或容器的元素（包括伪元素宿主），以及布局需要回传尺寸的容器。
+#[derive(Clone, Default)]
+pub(super) struct Viewport {
+    pub(super) nodes: FxHashMap<NodeId, Axes>,
+    pub(super) containers: FxHashSet<NodeId>,
+}
+
+/// 布局测量的反馈只影响发生变化的容器内的查询，窗口调整按轴筛选。
+#[derive(Clone)]
+pub(super) enum ViewportChange {
+    /// 合并同一帧内先后翻转的媒体规则，即使最终又回到了旧宽度。
+    Resize(FxHashSet<NodeId>, Axes),
+    Measured(FxHashMap<NodeId, Axes>),
+}
+
+impl ViewportChange {
+    fn affects(&self, dom: &Dom, id: NodeId, used: Axes, stable: Option<&Computed>) -> bool {
+        let changed = match self {
+            Self::Resize(media, axes) => {
+                if used.intersects(*axes) {
+                    return true;
+                }
+                if !used.viewport_axes().intersects(*axes) {
+                    return false;
+                }
+                // 仅省去独立的重算根。祖先改字体、容器类型或查询条件时，
+                // 仍由原来的子树遍历传播，未实测的轴继续依赖视口。
+                let Some(computed) = stable.filter(|_| media.is_empty()) else {
+                    return true;
+                };
+                return [Axes::CQ_WIDTH, Axes::CQ_HEIGHT].into_iter().any(|axis| {
+                    used.intersects(axis)
+                        && axis.viewport_axes().intersects(*axes)
+                        && computed.measured_source(dom, id, axis).is_none()
+                });
+            }
+            Self::Measured(changed) => changed,
+        };
+        if let Some(computed) = stable
+            && matches!(used, Axes::CQ_WIDTH | Axes::CQ_HEIGHT)
+            && let Some(source) = computed.measured_source(dom, id, used)
+        {
+            return changed
+                .get(&source)
+                .is_some_and(|axes| used.intersects(*axes));
+        }
+        let mut parent = dom.flat_parent(id);
+        while let Some(p) = parent {
+            if changed.contains_key(&p) {
+                return true;
+            }
+            parent = dom.flat_parent(p);
+        }
+        false
+    }
+}
+
+impl Viewport {
+    pub(super) fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.containers.is_empty()
+    }
+
+    pub(super) fn record(target: &mut Arc<Self>, id: NodeId, used: Axes, container: bool) {
+        if container == target.containers.contains(&id)
+            && used == target.nodes.get(&id).copied().unwrap_or_default()
+        {
+            return;
+        }
+        let deps = Arc::make_mut(target);
+        if used == Axes::default() {
+            deps.nodes.remove(&id);
+        } else {
+            deps.nodes.insert(id, used);
+        }
+        if container {
+            deps.containers.insert(id);
+        } else {
+            deps.containers.remove(&id);
+        }
+    }
+}
 
 /// How a restyle root should traverse its descendants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +166,44 @@ struct Reached {
 }
 
 impl Reached {
+    fn viewport(
+        &mut self,
+        dom: &Dom,
+        computed: &Computed,
+        change: &ViewportChange,
+        clean_dom: bool,
+    ) {
+        let viewport = &computed.viewport;
+        let stable = (clean_dom && computed.has_measurements()).then_some(computed);
+        // 视口计算值改变没有写入 DOM。与真实变更一起按树深度排序。
+        let frame = |&id: &NodeId| {
+            // iframe 会引入独立的文档根和坐标系，保留整棵子文档的重算。
+            if dom.exists(id) && dom.iframe_document(id).is_some() && dom.is_connected(id) {
+                self.whole(id);
+            }
+        };
+        match change {
+            ViewportChange::Resize(media, _) => {
+                viewport.containers.iter().for_each(frame);
+                for &id in media {
+                    if dom.exists(id) && dom.is_connected(id) {
+                        if id == dom.html {
+                            self.whole(id);
+                        } else {
+                            self.style_only(id);
+                        }
+                    }
+                }
+            }
+            ViewportChange::Measured(changed) => changed.keys().for_each(frame),
+        }
+        for (&id, &used) in &viewport.nodes {
+            if dom.exists(id) && change.affects(dom, id, used, stable) && dom.is_connected(id) {
+                self.style_only(id);
+            }
+        }
+    }
+
     fn whole(&mut self, id: NodeId) {
         if self.seen_whole.insert(id) {
             self.whole.push(id);
@@ -110,9 +270,7 @@ impl Reached {
                     self.earlier(dom, features, &elements[..split]);
                     if features.has_before {
                         for &sib in &elements[..split] {
-                            if features.is_has_subject(dom, sib) {
-                                self.subject(dom, features, sib);
-                            }
+                            self.has_before_subject(dom, features, sib);
                         }
                     }
                 }
@@ -199,13 +357,27 @@ impl Reached {
         }
     }
 
-    /// `id` is an element whose answer to `:has()`, `:empty` or `:active` may have moved: its own
-    /// style is worked out again, and what a rule goes on to from there when one does.
+    fn has_subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if !self.seen_whole.contains(&id) && features.is_has_subject(dom, id) {
+            self.reach_subject(dom, features, id, features.is_has_anchor(dom, id));
+        }
+    }
+
+    fn has_before_subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if !self.seen_whole.contains(&id) && features.is_has_before_subject(dom, id) {
+            self.reach_subject(dom, features, id, features.is_has_anchor(dom, id));
+        }
+    }
+
     fn subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
-        if self.seen_own.contains(&id) || self.seen_whole.contains(&id) {
+        self.reach_subject(dom, features, id, features.is_anchor(dom, id));
+    }
+
+    fn reach_subject(&mut self, dom: &Dom, features: &Features, id: NodeId, anchor: bool) {
+        // 同一轮中先被 :has() 命中自身，随后仍可能因其他状态改变而升级为整棵子树。
+        if self.seen_whole.contains(&id) || (!anchor && self.seen_own.contains(&id)) {
             return;
         }
-        let anchor = features.is_anchor(dom, id);
         if anchor {
             self.whole(id);
         } else {
@@ -236,14 +408,12 @@ impl Reached {
             }
         }
         for (n, &node) in chain.iter().enumerate() {
-            if n > 0 && features.is_has_subject(dom, node) {
-                self.subject(dom, features, node);
+            if n > 0 {
+                self.has_subject(dom, features, node);
             }
             if features.has_before && self.before.insert(node) {
                 for before in siblings(dom, node).take_while(|sibling| *sibling != node) {
-                    if features.is_has_subject(dom, before) {
-                        self.subject(dom, features, before);
-                    }
+                    self.has_before_subject(dom, features, before);
                 }
             }
         }
@@ -284,8 +454,12 @@ pub(super) fn roots(
     changed: &[NodeId],
     touched: &HashMap<NodeId, Touch>,
     child_from: &HashMap<NodeId, usize>,
+    viewport: Option<(&Computed, &ViewportChange)>,
 ) -> Vec<(NodeId, RootMode)> {
     let mut out = Reached::default();
+    if let Some((viewport, change)) = viewport {
+        out.viewport(dom, viewport, change, changed.is_empty());
+    }
     for &id in changed {
         if !dom.exists(id) || !dom.is_connected(id) {
             continue;
@@ -319,10 +493,16 @@ pub(super) fn roots(
             out.whole(select);
         }
         match touch {
-            None | Some(Touch::Style) => {
+            None | Some(Touch::Style | Touch::ClassToken(_)) => {
                 out.whole(id);
                 if element {
                     out.note_attr_sibling(dom, features, id);
+                    // 保留自身、后代和普通兄弟传播；只排除无关的 :has() 反向传播。
+                    if let Some(Touch::ClassToken(key)) = touch
+                        && !features.has_reads_class(key)
+                    {
+                        continue;
+                    }
                 }
             }
             Some(Touch::Subject) => out.subject(dom, features, id),
@@ -336,10 +516,11 @@ pub(super) fn roots(
                         .and_modify(|prev| *prev = (*prev).min(from))
                         .or_insert(from);
                 }
-                if (features.has && features.is_has_subject(dom, id))
-                    || (features.empty && features.is_empty_subject(dom, id))
-                {
+                if features.empty && features.is_empty_subject(dom, id) {
                     out.subject(dom, features, id);
+                }
+                if features.has {
+                    out.has_subject(dom, features, id);
                 }
             }
         }
@@ -447,4 +628,131 @@ pub(super) fn clean_cached_ancestor(
         }
     }
     Some(style)
+}
+
+#[cfg(test)]
+mod nested_position_tests {
+    use super::*;
+    use crate::css::{Environment, Origin, Sheet, Styler};
+
+    fn fixture(css: &str) -> (Dom, NodeId, NodeId, Styler, Computed) {
+        let mut dom = Dom::new();
+        let anchor = dom.create_element("div");
+        let span = dom.create_element("span");
+        let next = dom.create_element("i");
+        dom.set_attr(anchor, "class", "a x");
+        dom.append(dom.body, anchor);
+        dom.append(anchor, span);
+        dom.append(dom.body, next);
+        let styler = Styler::new(
+            &[(Origin::Author, &Sheet::parse(css), dom.document)],
+            &Environment::default(),
+        );
+        let mut computed = Computed::default();
+        computed.refresh(&dom, &styler, 1, &[], &HashMap::new(), &HashMap::new());
+        (dom, anchor, next, styler, computed)
+    }
+
+    #[test]
+    fn forward_has_first_child_after_prepend() {
+        let (mut dom, anchor, _, styler, mut computed) =
+            fixture(".a:has(> :is(.a:first-child > span)) { width: 17px }");
+        assert_eq!(computed.get(anchor, "width"), Some("17px"));
+        let _ = dom.take_changes();
+        let prev = dom.create_element("i");
+        assert!(dom.insert_before(dom.body, prev, Some(anchor)));
+        check_forward_change(&mut dom, anchor, &styler, &mut computed);
+    }
+
+    #[test]
+    fn forward_has_nth_child_of_after_class_add() {
+        let (mut dom, anchor, prev, styler, _) =
+            fixture(".a:has(> :is(.a:nth-child(1 of .x) > span)) { width: 17px }");
+        assert!(dom.insert_before(dom.body, prev, Some(anchor)));
+        let _ = dom.take_changes();
+        let mut computed = Computed::default();
+        computed.refresh(&dom, &styler, 1, &[], &HashMap::new(), &HashMap::new());
+        assert_eq!(computed.get(anchor, "width"), Some("17px"));
+        dom.add_class_token(prev, "x");
+        check_forward_change(&mut dom, anchor, &styler, &mut computed);
+    }
+
+    fn check_forward_change(
+        dom: &mut Dom,
+        anchor: NodeId,
+        styler: &Styler,
+        computed: &mut Computed,
+    ) {
+        let changes = dom.take_changes();
+        computed.refresh(
+            dom,
+            styler,
+            1,
+            &changes.nodes,
+            &changes.touched,
+            &changes.child_from,
+        );
+        let full = Computed::cascade(dom, styler);
+        assert_eq!(full.get(anchor, "width"), None);
+        assert_eq!(computed.get(anchor, "width"), full.get(anchor, "width"));
+        assert!(computed.disagreements(&full).is_empty());
+    }
+
+    #[test]
+    fn has_reads_ancestor_last_child_after_removal() {
+        let (mut dom, anchor, next, styler, mut computed) = fixture(
+            ".a:has(> :is(.a:last-child > span)) { width: 17px }
+             .other:has(+ i) { height: 3px }",
+        );
+        assert_eq!(computed.get(anchor, "width"), None);
+        dom.detach(next);
+        computed.refresh(
+            &dom,
+            &styler,
+            1,
+            &[dom.body],
+            &HashMap::from([(dom.body, Touch::Children)]),
+            &HashMap::from([(dom.body, 1)]),
+        );
+        assert_eq!(computed.get(anchor, "width"), Some("17px"));
+        assert!(
+            computed
+                .disagreements(&Computed::cascade(&dom, &styler))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn has_reads_ancestor_nth_last_of_after_class_change() {
+        let (mut dom, anchor, next, styler, mut computed) =
+            fixture(".a:has(> :is(.a:nth-last-child(1 of .x) > span)) { width: 17px }");
+        assert_eq!(computed.get(anchor, "width"), Some("17px"));
+        dom.set_attr(next, "class", "x");
+        computed.refresh(&dom, &styler, 1, &[next], &HashMap::new(), &HashMap::new());
+        assert_eq!(computed.get(anchor, "width"), None);
+        assert!(
+            computed
+                .disagreements(&Computed::cascade(&dom, &styler))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn forward_has_local_positions_do_not_expand_sibling_reach() {
+        for selector in [
+            ".a:has(.x)",
+            ".a:has(> span:first-child)",
+            ".a:has(> :is(.a > span:nth-child(1 of .x)))",
+        ] {
+            let (_, _, _, styler, _) = fixture(&format!("{selector} {{ width: 17px }}"));
+            assert!(!styler.features().sibling, "{selector}");
+            assert!(!styler.features().sibling_nth_of, "{selector}");
+        }
+    }
+
+    #[test]
+    fn has_position_on_child_only_does_not_reach_previous_siblings() {
+        let (_, _, _, styler, _) = fixture(".a:has(> :is(.a > span:last-child)) { width: 17px }");
+        assert!(!styler.features().has_before);
+    }
 }

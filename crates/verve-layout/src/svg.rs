@@ -18,6 +18,7 @@ use verve_dom::{Changes, NodeId, NodeKind, Rect, Snapshot};
 
 use crate::display_list::ImageKey;
 use crate::images::KIND_BITS;
+use crate::incremental_svg::{gradient_transform_only, is_gradient};
 use crate::layout::Laid;
 use crate::place::Placed;
 use crate::tree::BoxTree;
@@ -93,8 +94,8 @@ pub(crate) struct Written {
     refs: Vec<String>,
     /// Elements are being copied in from outside the drawing: they get no ids of their own.
     in_defs: bool,
-    /// Whether any `<use>` / gradient / pattern copied targets from outside this `<svg>` subtree.
-    pub has_external_refs: bool,
+    /// None 表示没有外部引用；空列表仍可能有未解析的引用或其他类型的外部定义。
+    external_gradients: Option<Vec<NodeId>>,
     /// Reference coordinate size (`viewBox` width/height, or content box size) for CSS `%` transforms.
     view_size: [f32; 2],
     /// Root document font size (px) for `rem` units inside SVG child CSS transforms.
@@ -137,7 +138,7 @@ pub(crate) fn write(snapshot: &Snapshot, root: NodeId, size: [f32; 2]) -> Writte
         made: 0,
         refs: Vec::new(),
         in_defs: false,
-        has_external_refs: false,
+        external_gradients: None,
         view_size,
         root_font_size,
     };
@@ -157,7 +158,7 @@ pub(crate) fn write(snapshot: &Snapshot, root: NodeId, size: [f32; 2]) -> Writte
         if out.ids.contains_key(&target) || !done.insert(target.clone()) {
             continue;
         }
-        out.has_external_refs = true;
+        out.external_gradients.get_or_insert_default();
         if let Some(node) = find_id(snapshot, &target) {
             let before = std::mem::take(&mut out.text);
             element(snapshot, node, None, &mut out);
@@ -229,6 +230,13 @@ fn element(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut Wr
             if !writable_name(&name) || name.contains(':') {
                 return;
             }
+            // 记录实际复制的节点，而不是仅凭字符串 ID 推断消费者；包括嵌套 use/href 链。
+            if out.in_defs
+                && is_gradient(node)
+                && let Some(gradients) = &mut out.external_gradients
+            {
+                gradients.push(id);
+            }
             out.text.push('<');
             out.text.push_str(&name);
             if size.is_some() {
@@ -278,7 +286,14 @@ fn attributes(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut
         }
         if matches!(
             key_lower.as_str(),
-            "fill" | "stroke" | "clip-path" | "mask" | "filter"
+            "fill"
+                | "stroke"
+                | "clip-path"
+                | "mask"
+                | "filter"
+                | "marker-start"
+                | "marker-mid"
+                | "marker-end"
         ) {
             collect_url_refs(&value, &mut out.refs);
         }
@@ -558,7 +573,7 @@ fn write_defs_for(snapshot: &Snapshot, id: &str, expected_tag: &str) -> Option<(
         made: 0,
         refs: Vec::new(),
         in_defs: true,
-        has_external_refs: false,
+        external_gradients: None,
         view_size: [100., 100.],
         root_font_size,
     };
@@ -792,7 +807,7 @@ pub(crate) type DrawingCache = HashMap<NodeId, CachedDrawing>;
 /// styles, external references, and untransformed content size remain unchanged.
 pub(crate) struct CachedDrawing {
     size: [u32; 2],
-    has_external_refs: bool,
+    external_gradients: Option<Box<[NodeId]>>,
     drawing: Drawing,
 }
 
@@ -854,7 +869,23 @@ pub(crate) fn invalidate_drawings(
         }
     }
     if ext_id_changed {
-        prior.retain(|_, cached| !cached.has_external_refs);
+        let gradients_only = changes.removed.is_empty()
+            && changes.restyled.is_empty()
+            && !changes.nodes.is_empty()
+            && changes
+                .nodes
+                .iter()
+                .all(|&id| gradient_transform_only(old, new, id));
+        prior.retain(|_, cached| {
+            cached
+                .external_gradients
+                .as_deref()
+                .is_none_or(|dependencies| {
+                    gradients_only
+                        && !dependencies.is_empty()
+                        && !dependencies.iter().any(|id| changes.nodes.contains(id))
+                })
+        });
     }
     if !dirty_ancestors.is_empty() {
         prior.retain(|&svg_root, _| {
@@ -923,6 +954,15 @@ fn invalidate_svg_node(
             prior.remove(&id);
         }
     } else {
+        // 自定义属性继承层变化不会直接影响已解析的 SVG 图形。
+        if style_only
+            && old
+                .node_style(id)
+                .zip(new.node_style(id))
+                .is_some_and(|(a, b)| a.for_each_plain_diff(b, |_| false))
+        {
+            return true;
+        }
         if let Some(root) = svg_root_of(old, id) {
             prior.remove(&root);
         }
@@ -952,7 +992,7 @@ fn svg_root_of(snapshot: &Snapshot, id: NodeId) -> Option<NodeId> {
     root
 }
 
-fn has_identified_svg_ancestor(snapshot: &Snapshot, id: NodeId) -> bool {
+pub(crate) fn has_identified_svg_ancestor(snapshot: &Snapshot, id: NodeId) -> bool {
     let mut at = Some(id);
     while let Some(cur) = at {
         let Some(node) = snapshot.dom.get(cur) else {
@@ -1007,35 +1047,24 @@ fn same_svg_root_dom(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
 }
 
 fn svg_root_style_changed(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
-    let (a, b) = (old.styles.style(id), new.styles.style(id));
-    if let (Some(a), Some(b)) = (a, b)
-        && std::ptr::eq(a, b)
-    {
-        return false;
-    }
-    for &prop in PROPERTIES {
-        if !ROOT_SKIPS.contains(&prop) && old.style(id, prop) != new.style(id, prop) {
-            return true;
+    let Some((a, b)) = old.node_style(id).zip(new.node_style(id)) else {
+        return true;
+    };
+    !a.for_each_plain_diff(b, |key| {
+        if key == "display" {
+            let hidden = |s: &verve_dom::css::Style| s.get(key).is_some_and(|v| v == "none");
+            return hidden(a) == hidden(b);
         }
-    }
-    for &prop in INHERITED {
-        if old.style(id, prop) != new.style(id, prop) {
-            return true;
-        }
-    }
-    (old.style(id, "display") == Some("none")) != (new.style(id, "display") == Some("none"))
+        !INHERITED.contains(&key) && (!PROPERTIES.contains(&key) || ROOT_SKIPS.contains(&key))
+    })
 }
 
 fn inherited_style_changed(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
-    let (a, b) = (old.styles.style(id), new.styles.style(id));
-    if let (Some(a), Some(b)) = (a, b)
-        && std::ptr::eq(a, b)
-    {
-        return false;
-    }
-    INHERITED
-        .iter()
-        .any(|&prop| old.style(id, prop) != new.style(id, prop))
+    // HTML 祖先只会通过这组继承属性改变图形。只遍历真实差异，
+    // 避免对每个被容器查询影响的元素都查询两遍所有 SVG 属性。
+    old.node_style(id)
+        .zip(new.node_style(id))
+        .is_none_or(|(a, b)| !a.for_each_plain_diff(b, |key| !INHERITED.contains(&key)))
 }
 
 /// The inline SVGs of the page, by box, written at their untransformed layout content size
@@ -1103,7 +1132,7 @@ pub(crate) fn drawings(
             found.node,
             CachedDrawing {
                 size: size_key,
-                has_external_refs: written.has_external_refs,
+                external_gradients: written.external_gradients.map(Vec::into_boxed_slice),
                 drawing: drawing.clone(),
             },
         );

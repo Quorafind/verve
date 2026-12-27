@@ -10,12 +10,13 @@ use super::layer;
 use super::media::{ContainerQuery, Environment};
 use super::profile;
 use super::pseudo::PseudoElement;
+use super::reach::Axes;
 use super::selector::{
     Combinator, Compound, MatchCache, MatchContext, MatchMemo, Parser, Pseudo, Selector,
     SelectorError, SelectorList,
 };
 use super::sheet::{Declaration, RegisteredProperty, ScopeBound};
-use super::styler::{BucketEntry, Styler};
+use super::styler::{BucketEntry, Styler, viewport::Hit};
 use super::values::ROOT_FONT_SIZE;
 use crate::dom::{Dom, NodeId};
 use crate::fxhash::FxHashMap;
@@ -333,6 +334,7 @@ pub(super) struct Matched<'a> {
     /// The declarations of the rules written for a part of it, by part.
     pub(super) parts: Vec<(PseudoElement, Vec<(Rank, &'a Declaration)>)>,
     pub(super) pointer: bool,
+    pub(super) container_axes: Axes,
 }
 
 impl<'a> Matched<'a> {
@@ -343,6 +345,7 @@ impl<'a> Matched<'a> {
             part_pool.push(vec);
         }
         self.pointer = false;
+        self.container_axes = Axes::default();
     }
 
     /// The declarations for `part`, in the order they are met.
@@ -539,6 +542,41 @@ pub(super) fn record_container_box(
     );
 }
 
+/// 只收窄物理宽度与固定阈值的简单比较。与 media_length 一致，rem
+/// 使用初始根字号。逻辑轴、复合表达式、视口单位及未知语法保留双轴。
+fn fixed_width_query(query: &ContainerQuery) -> bool {
+    let Some(feature) = query
+        .condition
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let feature = feature.trim();
+    let value = if let Some((name, value)) = feature.split_once(':') {
+        if !matches!(name.trim(), "width" | "min-width" | "max-width") {
+            return false;
+        }
+        value.trim()
+    } else {
+        let Some(rest) = feature.strip_prefix("width") else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        let Some(value) = ["<=", ">=", "<", ">", "="]
+            .iter()
+            .find_map(|op| rest.strip_prefix(*op))
+        else {
+            return false;
+        };
+        value.trim_start()
+    };
+    value
+        .strip_suffix("px")
+        .or_else(|| value.strip_suffix("rem"))
+        .is_some_and(|n| n.parse::<f32>().is_ok_and(f32::is_finite))
+}
+
 fn matches_container_queries(
     dom: &Dom,
     id: NodeId,
@@ -640,24 +678,30 @@ pub(super) fn query_container_sizes(
 }
 
 /// Checks whether `id` falls within every enclosing `@scope` boundary and returns the innermost
-/// scope root together with its hop distance (for CSS Cascading 6 proximity ranking).
+/// scope root together with its CSS Cascading 6 proximity rank.
 ///
 /// `@scope` is strictly tree-scoped: ancestor traversal walks `dom.parent` (never crossing Shadow
 /// DOM boundaries via `flat_parent`), and nested `@scope` roots must lie within the enclosing
 /// scope's active subtree.
+#[inline]
 fn match_scopes(
     dom: &Dom,
     id: NodeId,
     scopes: &[ScopeBound],
     implicit_root: Option<NodeId>,
 ) -> Option<(Option<NodeId>, u32)> {
+    if scopes.is_empty() {
+        return Some((None, 0));
+    }
     let mut chain = vec![id];
     let mut cur = dom.parent(id);
     while let Some(parent) = cur {
         chain.push(parent);
         cur = dom.parent(parent);
     }
-    match_scope_chain(dom, &chain, scopes, implicit_root, chain.len() - 1, None)
+    let (root, hops) =
+        match_scope_chain(dom, &chain, scopes, implicit_root, chain.len() - 1, None)?;
+    Some((root, u32::MAX - hops.min(u32::MAX - 1)))
 }
 
 fn scope_limit_blocks(
@@ -754,8 +798,26 @@ pub(super) fn matched_rules_into<'a>(
     part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>,
 ) {
     matched.clear(part_pool);
-    let matching = MatchContext::default();
     let tree = dom.root_of(id);
+    let current = RuleContext {
+        dom,
+        styler,
+        id,
+        tree,
+        containers,
+        parent_style,
+    };
+    let mut lookup = if want_parts && !include_starting {
+        styler.viewport.lookup(dom, id)
+    } else {
+        None
+    };
+    if let Some(hits) = lookup.as_ref().and_then(|row| row.hits()) {
+        for &hit in hits {
+            current.apply(hit, matched, part_pool);
+        }
+        return;
+    }
     let same_tree = styler.is_single_tree(tree);
     let MatchCache { memo, ancestors } = cache;
     let bloom = styler.uses_ancestors().then(|| ancestors.of(dom, id));
@@ -772,34 +834,13 @@ pub(super) fn matched_rules_into<'a>(
             return;
         }
         let entry = &styler.rules[cand.rule as usize];
-        if entry.rule.starting && !include_starting {
+        // 记录时也要考虑已入桶但暂时停用的规则，反向跨越断点时可能重新激活。
+        if (lookup.is_none() && !entry.active()) || (entry.rule.starting && !include_starting) {
             return;
         }
         if !from_scope && !same_tree && cand.is_author() && entry.tree != tree {
             return;
         }
-        if !entry.rule.containers.is_empty()
-            && !matches_container_queries(
-                dom,
-                id,
-                &entry.rule.containers,
-                containers,
-                parent_style,
-                &styler.properties,
-                styler.environment(),
-            )
-        {
-            return;
-        }
-        let (scope_root, proximity) = if entry.rule.scopes.is_empty() {
-            (None, 0u32)
-        } else {
-            let Some((root, hops)) = match_scopes(dom, id, &entry.rule.scopes, entry.scope_root)
-            else {
-                return;
-            };
-            (root, u32::MAX - hops.min(u32::MAX - 1))
-        };
         let k = cand.selector as usize;
         if let Some(bloom) = bloom
             && cand.has_multi_req()
@@ -809,35 +850,119 @@ pub(super) fn matched_rules_into<'a>(
         {
             return;
         }
-        let selector = &entry.rule.selectors.0[k];
-        let matched_sel = if scope_root.is_some() {
-            let scoped = MatchContext {
-                scope: scope_root,
-                hover_probe: None,
-            };
-            selector.matches_with(dom, id, &scoped)
-        } else {
-            selector.matches_cached(dom, id, &matching, memo)
+        // 已命中的悬停规则可能因媒体或容器变化失效，缓存必须保留后续候选。
+        let may_probe = lookup.is_some() || !matched.pointer;
+        let Some(hit) = selector_hit(dom, id, cand, entry, may_probe, memo) else {
+            return;
         };
-        if matched_sel {
+        if let Some(row) = &mut lookup
+            && !row.record(hit)
+        {
+            // 超出上限的行必须整体丢弃，不能只回放前半段。
+            lookup = None;
+        }
+        current.apply(hit, matched, part_pool);
+    });
+    if let Some(row) = lookup {
+        row.finish();
+    }
+}
+
+struct RuleContext<'a, 's> {
+    dom: &'a Dom,
+    styler: &'s Styler,
+    id: NodeId,
+    tree: NodeId,
+    containers: &'a FxHashMap<NodeId, ContainerBox>,
+    parent_style: Option<&'a Style>,
+}
+
+impl<'s> RuleContext<'_, 's> {
+    #[inline]
+    fn apply(
+        &self,
+        hit: Hit,
+        matched: &mut Matched<'s>,
+        part_pool: &mut Vec<Vec<(Rank, &'s Declaration)>>,
+    ) {
+        let styler = self.styler;
+        let entry = &styler.rules[hit.rule as usize];
+        if !entry.active() || (hit.probe && matched.pointer) {
+            return;
+        }
+        if !entry.rule.containers.is_empty() {
+            // 短路前记录整条嵌套条件，包括尚未命中的规则。WIDTH 保留实测
+            // 反馈对全部祖先的检查，具名查询可能跨过最近的 CQ 单位来源。
+            if matched.container_axes != Axes::BOTH {
+                matched.container_axes |= if entry.rule.containers.iter().all(fixed_width_query) {
+                    Axes::WIDTH
+                } else {
+                    Axes::BOTH
+                };
+            }
+            if !matches_container_queries(
+                self.dom,
+                self.id,
+                &entry.rule.containers,
+                self.containers,
+                self.parent_style,
+                &styler.properties,
+                styler.environment(),
+            ) {
+                return;
+            }
+        }
+        if !hit.probe {
             push_matched_declarations(
                 matched,
                 part_pool,
                 entry,
-                selector,
-                tree,
+                &entry.rule.selectors.0[hit.selector as usize],
+                self.tree,
                 styler.layers,
-                proximity,
+                hit.proximity,
             );
-        } else if cand.is_pointer() && !matched.pointer {
-            // Would the pointer on it make this selector apply?
-            let probe = MatchContext {
-                scope: scope_root,
-                hover_probe: Some(id),
-            };
-            matched.pointer = selector.matches_with(dom, id, &probe);
+        } else {
+            matched.pointer = true;
         }
-    });
+    }
+}
+
+#[inline]
+fn selector_hit(
+    dom: &Dom,
+    id: NodeId,
+    cand: BucketEntry,
+    entry: &super::styler::RuleEntry,
+    may_probe: bool,
+    memo: &mut MatchMemo,
+) -> Option<Hit> {
+    let selector = &entry.rule.selectors.0[cand.selector as usize];
+    let (scope, proximity) = match_scopes(dom, id, &entry.rule.scopes, entry.scope_root)?;
+    let context = MatchContext {
+        scope,
+        hover_probe: None,
+    };
+    let actual = if scope.is_some() {
+        selector.matches_with(dom, id, &context)
+    } else {
+        selector.matches_cached(dom, id, &context, memo)
+    };
+    if !actual {
+        let probe = MatchContext {
+            scope,
+            hover_probe: Some(id),
+        };
+        if !may_probe || !cand.is_pointer() || !selector.matches_with(dom, id, &probe) {
+            return None;
+        }
+    }
+    Some(Hit {
+        rule: cand.rule,
+        selector: cand.selector,
+        proximity,
+        probe: !actual,
+    })
 }
 
 fn push_matched_declarations<'a>(

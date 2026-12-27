@@ -71,9 +71,14 @@ impl Computed {
                 continue;
             }
             out.maps += 1;
-            // The inherited and custom layers a style shares with others are held once.
-            let bytes = bytes_of(style.own());
-            out.entries += style.own().len() as u64;
+            // 样式重挂变量后仍可共享普通属性表，每张非空表只计一次。
+            let own = style.own();
+            let bytes = if !own.is_empty() && shared.insert(std::ptr::from_ref(own) as usize) {
+                out.entries += own.len() as u64;
+                bytes_of(own)
+            } else {
+                0
+            };
             style.visit_inherited_layer(|at, entries, inh_bytes| {
                 if shared.insert(at) {
                     out.entries += entries;

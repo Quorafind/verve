@@ -7,15 +7,41 @@
 
 use std::collections::HashMap;
 
-use verve_dom::{Namespace, NodeId, Snapshot};
+use verve_dom::{Namespace, Node, NodeId, Snapshot};
 
 use crate::incremental::Shown;
-use crate::tree::BoxTree;
+use crate::tree::{BoxTree, TreeFeatures};
 
-/// When `id` is an inner SVG graphic node (not an outer `<svg>` box itself) whose attributes or
-/// un-identified children changed without affecting any `#id` target that another `<svg>` could
-/// reference via `<use>`/`url(#...)`, returns the enclosing `<svg>` root box index so only that
-/// drawing repaints with zero layout work.
+pub(crate) fn is_gradient(node: &Node) -> bool {
+    node.namespace == Namespace::Svg
+        && matches!(node.tag(), Some("lineargradient" | "radialgradient"))
+}
+
+pub(crate) fn gradient_transform_only(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+    let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
+        return false;
+    };
+    is_gradient(before) && only_attrs_changed(before, after, &["gradientTransform"])
+}
+
+fn only_attrs_changed(before: &Node, after: &Node, names: &[&str]) -> bool {
+    let other = |(name, _): &&(std::sync::Arc<str>, Box<str>)| !names.contains(&name.as_ref());
+    before.namespace == after.namespace
+        && before.kind == after.kind
+        && before.parent() == after.parent()
+        && before.children() == after.children()
+        && names
+            .iter()
+            .any(|name| before.attr(name) != after.attr(name))
+        && before
+            .attrs()
+            .iter()
+            .filter(other)
+            .eq(after.attrs().iter().filter(other))
+}
+
+/// 内部图元变化不影响外围布局时，返回需要重绘的 SVG 根盒。
+/// 跨图引用由分类前的 `svg::invalidate_drawings` 同步失效。
 pub(crate) fn svg_graphic_repaint_root(
     (old, new): (&Snapshot, &Snapshot),
     tree: &BoxTree,
@@ -26,8 +52,20 @@ pub(crate) fn svg_graphic_repaint_root(
     }
     let root = drawing_root_of((old, new), tree, id)?;
     let (before, after) = (old.dom.get(id), new.dom.get(id));
-    if before.and_then(|n| n.attr("id")).is_some() || after.and_then(|n| n.attr("id")).is_some() {
+    // CSS 遮罩、裁剪和滤镜把定义直接嵌入盒属性。匿名子图元同样能改变被引用的定义。
+    if tree.features.has(TreeFeatures::SVG_EFFECTS)
+        && (crate::svg::has_identified_svg_ancestor(old, id)
+            || crate::svg::has_identified_svg_ancestor(new, id))
+    {
         return None;
+    }
+    if before.and_then(|n| n.attr("id")).is_some() || after.and_then(|n| n.attr("id")).is_some() {
+        let (before, after) = (before?, after?);
+        let moved = matches!(
+            before.tag(),
+            Some("rect" | "use" | "image" | "text" | "tspan")
+        ) && only_attrs_changed(before, after, &["x", "y"]);
+        return (moved || gradient_transform_only(old, new, id)).then_some(root);
     }
     let children_changed = match (before, after) {
         (Some(b), Some(a)) => b.children() != a.children(),

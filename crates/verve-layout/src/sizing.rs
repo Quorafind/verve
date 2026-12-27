@@ -5,9 +5,12 @@
 use taffy::style_helpers::{length, zero};
 
 use crate::layout::Laid;
+use crate::layout_tree::IndependentSize;
 use crate::measure::TextMeasurer;
 use crate::props::{Display, IntrinsicLimits, IntrinsicSize};
 use crate::tree::BoxTree;
+
+pub(super) mod intrinsic;
 
 const TRIM_BLOCK_START: u8 = 0b0001;
 const TRIM_BLOCK_END: u8 = 0b0010;
@@ -258,8 +261,9 @@ fn apply_intrinsic_limits(
     measurer: &dyn TextMeasurer,
 ) {
     let mut width = |kind: Option<IntrinsicSize>, fit_arg| {
+        let kind = kind?;
         without_own_size(tree, index, true, |tree| {
-            measure_intrinsic_kind(tree, laid, index, kind?, fit_arg, measurer)
+            measure_intrinsic_kind(tree, laid, index, kind, fit_arg, measurer)
         })
     };
     if let Some(px) = width(limits.min_width, limits.min_fit_arg) {
@@ -341,25 +345,40 @@ fn measure_intrinsic_height(
     kind: IntrinsicSize,
     measurer: &dyn TextMeasurer,
 ) -> Option<f32> {
-    let vertical = tree.boxes[index].props.is_vertical_writing_mode();
-    let children = if vertical {
-        Vec::new()
-    } else {
-        percentages_of_own_height(tree, laid, index)
-    };
-    without_own_size(tree, index, false, |tree| {
-        if vertical {
-            return measure_intrinsic_height_vertical(tree, laid, index, kind, measurer);
-        }
-        let node = tree.boxes[index].taffy;
-        // As it is now, without its height.
+    let item = &tree.boxes[index];
+    if item.props.is_vertical_writing_mode() {
+        return without_own_size(tree, index, false, |tree| {
+            measure_intrinsic_height_vertical(tree, laid, index, kind, measurer)
+        });
+    }
+    let node = item.taffy;
+    let reusable = !tree.floats
+        && !item.atomic
+        && item.props.calc_size().is_none()
+        && tree.taffy.legend(node).is_none();
+    let border_box = tree.taffy.style(node).ok()?.box_sizing == taffy::BoxSizing::BorderBox;
+    let [[_, br, _, bl], [_, pr, _, pl]] = [laid.border[index], laid.padding[index]];
+    let around = if border_box { 0. } else { bl + br + pl + pr };
+    let outer = laid.size[index][0];
+    let widths = [outer, (outer - around).max(0.)];
+    let percentage_basis = definite_content_height(tree, laid, index);
+    // 横向排版测内容高度只读取给定宽度及子项百分比的基准高度。
+    // 命中时不改写任何后代样式或几何，保留已解的正式子树。
+    if reusable
+        && let Some(IndependentSize::BlockHeight {
+            widths: old,
+            percentage_basis: basis,
+            height,
+        }) = tree.taffy.independent_size(node)
+        && widths == old
+        && basis == percentage_basis
+    {
+        return Some(height);
+    }
+    let children = percentages_of_own_height(tree, percentage_basis, index);
+    let height = without_own_size(tree, index, false, |tree| {
         let mut style = tree.taffy.style(node).ok()?.clone();
-        let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
-        // The width is the one it has, whatever margin or percentage that came of.
-        let [[_, br, _, bl], [_, pr, _, pl]] = [laid.border[index], laid.padding[index]];
-        let around = if border_box { 0. } else { bl + br + pl + pr };
-        let outer = laid.size[index][0];
-        style.size.width = length((outer - around).max(0.));
+        style.size.width = length(widths[1]);
         style.min_size.width = taffy::style_helpers::auto();
         style.max_size.width = taffy::style_helpers::auto();
         let mut styles = children;
@@ -376,7 +395,18 @@ fn measure_intrinsic_height(
         } else {
             (layout.size.height - around).max(0.)
         })
-    })
+    })?;
+    if reusable {
+        tree.taffy.remember_size(
+            node,
+            IndependentSize::BlockHeight {
+                widths,
+                percentage_basis,
+                height,
+            },
+        );
+    }
+    Some(height)
 }
 
 /// The styles of the children of a box whose heights are percentages of the box's own `height`,
@@ -384,10 +414,10 @@ fn measure_intrinsic_height(
 /// Empty when the box has no definite `height`.
 fn percentages_of_own_height(
     tree: &BoxTree,
-    laid: &Laid,
+    basis: Option<f32>,
     index: usize,
 ) -> Vec<(taffy::NodeId, taffy::Style)> {
-    let Some(height) = definite_content_height(tree, laid, index) else {
+    let Some(height) = basis else {
         return Vec::new();
     };
     let is_share = |side: taffy::Dimension| {
@@ -821,7 +851,6 @@ fn measure_intrinsic_kind(
     fit_arg: Option<crate::value::Dim>,
     measurer: &dyn TextMeasurer,
 ) -> Option<f32> {
-    let taffy_node = tree.boxes[index].taffy;
     let current = tree.style_of(index)?.clone();
     let props = &tree.boxes[index].props;
     let out_of_flow = props.position.is_out_of_flow();
@@ -881,18 +910,14 @@ fn measure_intrinsic_kind(
         height: containing.definite_height(),
     };
     let resolved = tree.intrinsic_grid_style(index, room, containing.inline_size());
+    let independent = resolved.is_none()
+        && !tree.floats
+        && tree.boxes[index].props.intrinsic_width == Some(kind)
+        && tree.boxes[index].props.intrinsic_limits().is_none()
+        && tree.boxes[index].props.calc_size().is_none();
     let measure_at = |tree: &mut BoxTree, space: taffy::AvailableSpace| -> f32 {
-        if let Some(style) = &resolved {
-            with_styles(tree, vec![(taffy_node, style.clone())], |tree| {
-                tree.layout_alone(index, space, measurer);
-            });
-        } else {
-            tree.layout_alone(index, space, measurer);
-        }
-        tree.taffy.layout(taffy_node).map_or(around_h, |l| {
-            let measured_around = l.border.left + l.border.right + l.padding.left + l.padding.right;
-            (l.size.width - measured_around).max(0.) + around_h
-        })
+        intrinsic::content_width(tree, index, space, resolved.as_ref(), independent, measurer)
+            + around_h
     };
     let fit = match kind {
         IntrinsicSize::Min => measure_at(tree, taffy::AvailableSpace::MinContent),

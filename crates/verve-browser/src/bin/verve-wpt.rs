@@ -32,17 +32,18 @@ use std::io::{BufRead as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{GlyphId, Platform, PlatformTextSystem, Point, RenderGlyphParams, TextSystem, px};
+use gpui::{Platform, TextSystem};
 use tiny_skia::Pixmap;
 use verve_browser::cookies::BrowserCookies;
 use verve_browser::page_guest::{TabInit, TabSession};
-use verve_layout::{DisplayList, FontKey, HeadlessMeasurer, ImageTable, TextMeasurer};
+use verve_browser::timeline::SystemGlyphs;
+use verve_layout::{DisplayList, HeadlessMeasurer, ImageTable, TextMeasurer};
 use verve_page::{PageInput, VideoFrameTable};
 use verve_webview::GpuiMeasurer;
-use verve_webview::screenshot::{self, GlyphMask, GlyphRaster};
+use verve_webview::screenshot;
 
 /// What the page is asked each time it is probed: the harness's report, or nothing yet.
 const PROBE: &str = "typeof window.__verveWptResult === 'string' ? window.__verveWptResult : ''";
@@ -156,10 +157,7 @@ impl Text {
         let measurer = Arc::new(GpuiMeasurer::new(shared));
         Self {
             _platform: Some(platform),
-            raster: Some(SystemGlyphs {
-                system,
-                cache: Mutex::default(),
-            }),
+            raster: Some(SystemGlyphs::new(system)),
             measurer: Arc::clone(&measurer) as Arc<dyn TextMeasurer>,
             system: Some(measurer),
             web_fonts,
@@ -178,64 +176,6 @@ impl Text {
             .install_font(&bytes)
             .then_some(())
             .ok_or_else(|| "the text system did not take it".to_owned())
-    }
-}
-
-/// Glyphs made into coverage by the platform text system the measurer shapes with, so the font
-/// a [`FontKey`] names is the one drawn.
-struct SystemGlyphs {
-    system: Arc<dyn PlatformTextSystem>,
-    cache: Mutex<GlyphCache>,
-}
-
-/// Each glyph drawn so far, by font, glyph and size (its bits): `None` for one with no outline.
-type GlyphCache = HashMap<(FontKey, u32, u32), Option<Arc<GlyphMask>>>;
-
-impl GlyphRaster for SystemGlyphs {
-    fn glyph(&self, font: FontKey, glyph: u32, size: f32) -> Option<Arc<GlyphMask>> {
-        let key = (font, glyph, size.to_bits());
-        if let Some(found) = self
-            .cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-        {
-            return found.clone();
-        }
-        let made = self.make(font, glyph, size).map(Arc::new);
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, made.clone());
-        made
-    }
-}
-
-impl SystemGlyphs {
-    fn make(&self, font: FontKey, glyph: u32, size: f32) -> Option<GlyphMask> {
-        let params = RenderGlyphParams {
-            font_id: GpuiMeasurer::font_id(font),
-            glyph_id: GlyphId(glyph),
-            font_size: px(size),
-            subpixel_variant: Point::default(),
-            scale_factor: 1.,
-            is_emoji: false,
-            subpixel_rendering: false,
-            dilation: 0,
-        };
-        let bounds = self.system.glyph_raster_bounds(&params).ok()?;
-        if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
-            return None;
-        }
-        let (size, coverage) = self.system.rasterize_glyph(&params, bounds).ok()?;
-        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
-        (coverage.len() == (width * height) as usize).then_some(GlyphMask {
-            left: bounds.origin.x.0,
-            top: bounds.origin.y.0,
-            width,
-            height,
-            coverage,
-        })
     }
 }
 

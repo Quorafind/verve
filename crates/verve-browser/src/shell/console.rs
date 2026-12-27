@@ -1,0 +1,232 @@
+//! 本机控制台的历史、日志过滤与显示信息。窗口、焦点和求值留给各自宿主。
+use crate::address_bar::UrlEditor;
+use crate::diag::{DiagEntry, Verdict};
+
+/// Default height of the bottom-docked DevTools console panel.
+pub const PANEL_HEIGHT: f32 = 280.;
+
+/// Maximum number of console commands retained for `Up`/`Down` history recall.
+const MAX_HISTORY: usize = 100;
+
+/// Filter tabs displayed in the DevTools header bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConsoleFilter {
+    #[default]
+    All,
+    Browser,
+    Page,
+    Console,
+}
+
+impl ConsoleFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Browser, Self::Page, Self::Console];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Browser => "Browser",
+            Self::Page => "Page",
+            Self::Console => "Logs",
+        }
+    }
+
+    pub fn matches(self, entry: &DiagEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Browser => entry.verdict == Verdict::Browser,
+            Self::Page => entry.verdict == Verdict::Page,
+            Self::Console => entry.kind.starts_with("console_") || entry.kind.starts_with("repl_"),
+        }
+    }
+}
+
+/// Pure, window-independent editing & filter state for the embedded console (unit-tested headless).
+#[derive(Clone, Debug, Default)]
+pub struct ConsoleState {
+    pub open: bool,
+    pub filter: ConsoleFilter,
+    pub input: UrlEditor,
+    history: Vec<String>,
+    history_cursor: Option<usize>,
+    history_draft: String,
+    pub last_seq: u64,
+}
+
+impl ConsoleState {
+    pub fn push_history(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            if self.history.len() >= MAX_HISTORY {
+                self.history.remove(0);
+            }
+            self.history.push(trimmed.to_owned());
+        }
+        self.reset_history_cursor();
+    }
+
+    pub fn history_prev(&mut self) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        let next = match self.history_cursor {
+            None => {
+                self.history_draft = self.input.text().to_owned();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(idx) => idx - 1,
+        };
+        self.history_cursor = Some(next);
+        self.input.set_raw(&self.history[next]);
+        true
+    }
+
+    pub fn history_next(&mut self) -> bool {
+        let Some(idx) = self.history_cursor else {
+            return false;
+        };
+        if idx + 1 < self.history.len() {
+            let next = idx + 1;
+            self.history_cursor = Some(next);
+            self.input.set_raw(&self.history[next]);
+        } else {
+            self.input.set_raw(&self.history_draft);
+            self.reset_history_cursor();
+        }
+        true
+    }
+
+    pub fn reset_history_cursor(&mut self) {
+        self.history_cursor = None;
+        self.history_draft.clear();
+    }
+}
+
+pub struct LogStyle {
+    pub badge_bg: u32,
+    pub badge_fg: u32,
+    pub msg_fg: u32,
+    pub meta: String,
+}
+
+impl LogStyle {
+    pub fn for_entry(entry: &DiagEntry) -> Self {
+        let (badge_bg, badge_fg, msg_fg) = match (entry.verdict, entry.kind.as_str()) {
+            (Verdict::Browser, _) => (0x003b_1d24, 0x00f9_7583, 0x00fe_d7d7),
+            (Verdict::Page, _) => (0x003b_2d18, 0x00ff_ab70, 0x00fe_f0c7),
+            (_, "repl_in") => (0x001b_2a3d, 0x0079_c0ff, 0x0079_c0ff),
+            (_, "repl_out") => (0x0018_3329, 0x007e_e787, 0x00d1_fae5),
+            _ => (0x0024_2b36, 0x0094_a3b8, 0x00cb_d5e1),
+        };
+
+        let mut meta = format!(
+            "[{:6.2}s] ({}) tab={}",
+            entry.ts_ms as f64 / 1000.0,
+            entry.kind,
+            entry.tab_id
+        );
+        if let Some(ms) = entry.elapsed_ms {
+            meta.push_str(&format!(" {ms}ms"));
+        }
+        if let Some(mb) = entry.mem_mb {
+            meta.push_str(&format!(" {mb:.1}MB"));
+        }
+
+        Self {
+            badge_bg,
+            badge_fg,
+            msg_fg,
+            meta,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(verdict: Verdict, kind: &str) -> DiagEntry {
+        DiagEntry {
+            seq: 1,
+            ts_ms: 100,
+            verdict,
+            kind: kind.into(),
+            tab_id: 1,
+            phase: "test".into(),
+            url: "https://example.com".into(),
+            message: "msg".into(),
+            stack: Vec::new(),
+            elapsed_ms: None,
+            mem_mb: None,
+        }
+    }
+
+    #[test]
+    fn filter_classifies_browser_page_and_console_entries() {
+        let browser = sample_entry(Verdict::Browser, "stall");
+        let page = sample_entry(Verdict::Page, "console_error");
+        let repl = sample_entry(Verdict::Info, "repl_out");
+        let life = sample_entry(Verdict::Info, "tab_discarded");
+
+        assert!(ConsoleFilter::All.matches(&browser));
+        assert!(ConsoleFilter::All.matches(&life));
+        assert!(ConsoleFilter::Browser.matches(&browser));
+        assert!(!ConsoleFilter::Browser.matches(&page));
+        assert!(ConsoleFilter::Page.matches(&page));
+        assert!(!ConsoleFilter::Page.matches(&browser));
+        assert!(ConsoleFilter::Console.matches(&page));
+        assert!(ConsoleFilter::Console.matches(&repl));
+        assert!(!ConsoleFilter::Console.matches(&life));
+    }
+
+    #[test]
+    fn bounded_history_ignores_blank_lines_and_cancels_recall_on_edit() {
+        let mut state = ConsoleState::default();
+        for n in 0..=MAX_HISTORY {
+            state.push_history(&format!(" {n} "));
+        }
+        state.push_history("  ");
+        assert_eq!(state.history.len(), MAX_HISTORY);
+        for _ in 0..=MAX_HISTORY {
+            assert!(state.history_prev());
+        }
+        assert_eq!(state.input.text(), "1");
+        state.input.insert("字");
+        state.reset_history_cursor();
+        assert!(!state.history_next());
+        assert_eq!(state.input.text(), "1字");
+    }
+
+    #[test]
+    fn log_metadata_keeps_attribution_and_optional_measurements() {
+        let mut entry = sample_entry(Verdict::Page, "console_error");
+        entry.elapsed_ms = Some(12);
+        entry.mem_mb = Some(31.2);
+        let meta = LogStyle::for_entry(&entry).meta;
+        assert!(meta.contains("console_error"));
+        assert!(meta.contains("tab=1 12ms 31.2MB"));
+    }
+
+    #[test]
+    fn history_navigation_preserves_draft_and_deduplicates() {
+        let mut st = ConsoleState::default();
+        st.push_history(":mem");
+        st.push_history(":mem");
+        st.push_history("document.title");
+        assert_eq!(st.history, vec![":mem", "document.title"]);
+
+        st.input.set_raw("draft()");
+        assert!(st.history_prev());
+        assert_eq!(st.input.text(), "document.title");
+        assert!(st.history_prev());
+        assert_eq!(st.input.text(), ":mem");
+        assert!(st.history_next());
+        assert_eq!(st.input.text(), "document.title");
+        assert!(st.history_next());
+        assert_eq!(st.input.text(), "draft()");
+        assert!(!st.history_next());
+    }
+}

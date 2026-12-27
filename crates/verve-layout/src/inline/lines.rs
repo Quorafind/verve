@@ -146,11 +146,14 @@ fn fill_lines(
         let Some(chunk) = chunks.get(idx) else {
             continue;
         };
-        let next_fit = chunks.get(idx + 1).map(|next| {
-            let (full, trailing) =
-                chunk_widths_for(ifc, measurer, next, wrap_width, filler.first_line_style());
-            full - trailing
-        });
+        let next_fit = chunks
+            .get(idx + 1)
+            .filter(|_| chunk.soft_hyphen)
+            .map(|next| {
+                let (full, trailing) =
+                    chunk_widths_for(ifc, measurer, next, wrap_width, filler.first_line_style());
+                full - trailing
+            });
         filler.place(chunk, next_fit);
     }
     filler.close()
@@ -256,28 +259,26 @@ impl<'a> Filler<'a> {
     /// Puts a chunk on the current line, or on the lines after it.
     fn place(&mut self, initial: ChunkRef<'_>, next_fit: Option<f32>) {
         let mut owned: Option<Chunk> = None;
+        // 同一块换行重试时，只有首行字体变化才需要重新量宽。
+        let mut retry = None;
         loop {
             let chunk = owned.as_ref().map_or(initial, Chunk::as_ref);
-            let (full, trailing) = chunk_widths_for(
-                self.ifc,
-                self.measurer,
-                chunk,
-                self.width,
-                self.first_line_style(),
-            );
+            let first_line = self.first_line_style();
+            let (full, trailing) = retry.take().unwrap_or_else(|| {
+                chunk_widths_for(self.ifc, self.measurer, chunk, self.width, first_line)
+            });
             let fit = full - trailing;
-            let (trim_delta, end_save) =
-                if self.ifc.has_cjk_punct && self.first_line_style().is_none() {
-                    super::spacing_trim::chunk_trim_adjustment(
-                        self.ifc,
-                        self.measurer,
-                        &self.current,
-                        chunk,
-                        self.width,
-                    )
-                } else {
-                    (0., 0.)
-                };
+            let (trim_delta, end_save) = if self.ifc.has_cjk_punct && first_line.is_none() {
+                super::spacing_trim::chunk_trim_adjustment(
+                    self.ifc,
+                    self.measurer,
+                    &self.current,
+                    chunk,
+                    self.width,
+                )
+            } else {
+                (0., 0.)
+            };
             let eff_fit = (fit + trim_delta).max(0.);
             if !self.current.content && self.cur_intruded {
                 self.drop_below_float_if_needed(eff_fit);
@@ -291,25 +292,28 @@ impl<'a> Filler<'a> {
                     0.
                 };
             if eff_fit + hyphen_reserve <= room + EPSILON {
-                self.put(chunk, trim_delta, false);
+                self.put(chunk, Some(full), trim_delta, false);
                 return;
             }
             if end_save > 0. && eff_fit - end_save + hyphen_reserve <= room + EPSILON {
-                self.put(chunk, trim_delta - end_save, true);
+                self.put(chunk, Some(full), trim_delta - end_save, true);
                 return;
             }
             if self.current.content {
+                if first_line.is_none() {
+                    retry = Some((full, trailing));
+                }
                 self.break_line(false);
                 continue;
             }
             match split(self.ifc, chunk, room.max(0.), self.width) {
                 Some((head, tail)) => {
-                    self.put(head.as_ref(), 0., false);
+                    self.put(head.as_ref(), None, 0., false);
                     self.break_line(false);
                     owned = Some(tail);
                 }
                 None => {
-                    self.put(chunk, trim_delta, false);
+                    self.put(chunk, Some(full), trim_delta, false);
                     return;
                 }
             }
@@ -317,10 +321,18 @@ impl<'a> Filler<'a> {
     }
 
     /// Adds the pieces of a chunk to the current line, and ends the line if the chunk forces it.
-    fn put(&mut self, chunk: ChunkRef<'_>, trim_delta: f32, trim_end_punct: bool) {
+    fn put(
+        &mut self,
+        chunk: ChunkRef<'_>,
+        full: Option<f32>,
+        trim_delta: f32,
+        trim_end_punct: bool,
+    ) {
         let fl = self.first_line_style();
+        let single = full.filter(|_| chunk.pieces.len() == 1);
         for piece in chunk.pieces {
-            let width = piece_width_for(self.ifc, self.measurer, piece, self.width, fl);
+            let width = single
+                .unwrap_or_else(|| piece_width_for(self.ifc, self.measurer, piece, self.width, fl));
             if !self.join(piece, width) {
                 self.current.placed.push(Placed {
                     piece: *piece,
@@ -590,7 +602,11 @@ fn split(ifc: &Ifc, chunk: ChunkRef<'_>, room: f32, width: f32) -> Option<(Chunk
         let (a, b) = (a as usize, b as usize);
         let text = item_text(ifc, item)?;
         let whole = text.width(a, b);
-        if !text.style.overflow_wrap.breaks_words() || used + whole <= room + EPSILON {
+        // overflow-wrap 不能为 nowrap 或 pre 建立新的换行机会。
+        if !text.style.white_space.wraps()
+            || !text.style.overflow_wrap.breaks_words()
+            || used + whole <= room + EPSILON
+        {
             used += whole;
             continue;
         }
@@ -609,11 +625,20 @@ fn split(ifc: &Ifc, chunk: ChunkRef<'_>, room: f32, width: f32) -> Option<(Chunk
 /// `room`, but at least after the first character when nothing is on the line yet, and never in
 /// front of a combining mark. `None` when there is no place inside the piece.
 fn cut_point(text: &TextItem, (a, b): (usize, usize), room: f32, before: bool) -> Option<usize> {
-    let mut cut = text.processed.text[a..b]
-        .char_indices()
-        .rev()
-        .find(|&(rel, _)| text.width(a, a + rel) <= room + EPSILON)
-        .map_or(a, |(rel, _)| a + rel);
+    let mut cut = if text.monotone_ascii_wrap {
+        // 每行只读能容纳的字符和第一个超宽字符，避免在极窄列反复逆扫剩余长词。
+        let start = text.x_at_byte(a);
+        (a + 1..b)
+            .take_while(|&at| text.x_at_byte(at) - start <= room + EPSILON)
+            .last()
+            .unwrap_or(a)
+    } else {
+        text.processed.text[a..b]
+            .char_indices()
+            .rev()
+            .find(|&(rel, _)| text.width(a, a + rel) <= room + EPSILON)
+            .map_or(a, |(rel, _)| a + rel)
+    };
     if cut == a && !before {
         cut = text.next_char(a);
     }
@@ -685,7 +710,9 @@ fn min_of_chunk(ifc: &Ifc, chunk: ChunkRef<'_>) -> f32 {
             }
             Piece::Text { item, a, b } => item_text(ifc, *item).map_or(0., |text| {
                 let (a, b) = (*a as usize, *b as usize);
-                if text.style.overflow_wrap == OverflowWrap::Anywhere {
+                if text.style.white_space.wraps()
+                    && text.style.overflow_wrap == OverflowWrap::Anywhere
+                {
                     text.processed.text[a..b]
                         .char_indices()
                         .map(|(rel, ch)| text.width(a + rel, a + rel + ch.len_utf8()))
@@ -698,4 +725,71 @@ fn min_of_chunk(ifc: &Ifc, chunk: ChunkRef<'_>) -> f32 {
         };
     }
     total - trailing_space(ifc, chunk, 0.)
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    use crate::inline::ifc::tests::text_parts;
+    use crate::inline::style::TextAlign;
+    use crate::measure::GlyphBuf;
+
+    fn word(s: &str, spacing: f32, positions: &[f32]) -> TextItem {
+        let mut item = text_parts(s, TextAlign::Start, WhiteSpace::Normal)
+            .texts
+            .remove(0);
+        let style = Arc::make_mut(&mut item.style);
+        style.overflow_wrap = OverflowWrap::Anywhere;
+        style.letter_spacing = spacing;
+        if !positions.is_empty() {
+            let mut glyphs: Vec<_> = item.run.glyphs.iter().collect();
+            assert_eq!(glyphs.len(), positions.len());
+            for (glyph, &x) in glyphs.iter_mut().zip(positions) {
+                glyph.x = x;
+            }
+            Arc::make_mut(&mut item.run).glyphs = GlyphBuf::from_placed(&glyphs);
+        }
+        TextItem::new(
+            item.node,
+            false,
+            None,
+            None,
+            item.style,
+            item.paint,
+            item.processed,
+            item.run,
+            item.source_len,
+        )
+    }
+
+    #[test]
+    fn monotone_word_cuts_match_reverse_scan() {
+        let text = word("abcdef", 0., &[0., 3.25, 3.25, 7., 8., 17.]);
+        assert!(text.monotone_ascii_wrap);
+        let mut reference = text.clone();
+        reference.monotone_ascii_wrap = false;
+        for a in 0..6 {
+            for b in a + 1..=6 {
+                for before in [false, true] {
+                    for room in [-1., 0., 3.23, 3.24, 3.25, 7., 20.] {
+                        assert_eq!(
+                            cut_point(&text, (a, b), room, before),
+                            cut_point(&reference, (a, b), room, before)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn word_cuts_keep_nonmonotone_and_combining_fallback() {
+        let text = word("abcd", 0., &[0., 10., 4., 15.]);
+        assert!(!text.monotone_ascii_wrap);
+        assert_eq!(cut_point(&text, (0, 4), 5., false), Some(2));
+        assert!(!word("abcd", -9., &[]).monotone_ascii_wrap);
+        let combining = word("a\u{301}b", 0., &[]);
+        assert!(!combining.monotone_ascii_wrap);
+        assert_eq!(cut_point(&combining, (0, 4), 0., false), Some(3));
+    }
 }

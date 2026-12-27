@@ -400,8 +400,10 @@ impl Selector {
             } else {
                 self.parts[part].1
             };
+            // 单个起点的子树和后继兄弟均无重复。多个起点的范围才可能重叠。
+            let overlapping = frontier.len() > 1;
             let mut pending = Vec::new();
-            for at in frontier {
+            for at in frontier.drain(..) {
                 match hop {
                     Combinator::Next | Combinator::Subsequent => {
                         pending.extend(dom.sibling(at, 1, true))
@@ -410,10 +412,17 @@ impl Selector {
                 }
             }
             let mut seen = FxHashSet::default();
-            frontier = Vec::new();
             while let Some(at) = pending.pop() {
-                if !seen.insert(at) {
+                if overlapping && !seen.insert(at) {
                     continue;
+                }
+                if self.parts[part].0.matches(dom, at, matching, cache) {
+                    // :has() 只询问是否存在。最后一步首次命中时无需收集其余候选。
+                    if part == 0 {
+                        cache.relative.insert(key, true);
+                        return true;
+                    }
+                    frontier.push(at);
                 }
                 match hop {
                     Combinator::Descendant | Combinator::None => {
@@ -422,17 +431,13 @@ impl Selector {
                     Combinator::Subsequent => pending.extend(dom.sibling(at, 1, true)),
                     _ => {}
                 }
-                if self.parts[part].0.matches(dom, at, matching, cache) {
-                    frontier.push(at);
-                }
             }
             if frontier.is_empty() {
                 break;
             }
         }
-        let found = !frontier.is_empty();
-        cache.relative.insert(key, found);
-        found
+        cache.relative.insert(key, false);
+        false
     }
 
     /// The compound whose element the selector picks: its first, kept leftmost.
@@ -504,6 +509,15 @@ impl Compound {
             attrs: self.attrs.clone(),
             ..Compound::default()
         }
+    }
+
+    /// 仅保留直接要求的 :root，由正常匹配逻辑识别各文档根，不把影子根当作文档。
+    pub(super) fn has_subject_shape(&self) -> Compound {
+        let mut shape = self.anchor();
+        if self.reach == Reach::Own && self.pseudo.iter().any(|p| matches!(p, Pseudo::Root)) {
+            shape.pseudo.push(Pseudo::Root);
+        }
+        shape
     }
 
     /// Whether the element has what the compound says of it, and no more is asked.
@@ -1079,5 +1093,54 @@ fn editable(dom: &Dom, id: NodeId) -> bool {
     match node.tag() {
         Some("input" | "textarea") => node.attr("readonly").is_none() && !disabled(dom, id),
         _ => dom.is_editable(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_selectors_short_circuit_only_at_the_last_step() {
+        let mut dom = Dom::new();
+        let anchor = dom.create_element("section");
+        let blank = dom.create_text(" ");
+        let after = dom.create_element("aside");
+        let last = dom.create_element("footer");
+        let branch = dom.create_element("div");
+        let nested = dom.create_element("div");
+        let leaf = dom.create_element("em");
+        let other = dom.create_element("div");
+        for child in [anchor, blank, after, last] {
+            dom.append(dom.body, child);
+        }
+        dom.append(anchor, branch);
+        dom.append(branch, nested);
+        dom.append(nested, leaf);
+        dom.append(anchor, other);
+        for (query, expected) in [
+            (":has(em)", true),
+            (":has(> em)", false),
+            (":has(> div em)", true),
+            (":has(div div > em)", true),
+            (":has(div :is(i, em))", true),
+            (":has(div strong)", false),
+            (":has(+ aside)", true),
+            (":has(+ footer)", false),
+            (":has(+ aside + footer)", true),
+            (":has(~ footer)", true),
+            (":has(footer)", false),
+            (":has(+ aside em)", false),
+        ] {
+            let list = SelectorList::parse(query).expect("valid relative selector");
+            let mut cache = MatchMemo::default();
+            for _ in 0..2 {
+                assert_eq!(
+                    list.matches_cached(&dom, anchor, &MatchContext::default(), &mut cache),
+                    expected,
+                    "{query}"
+                );
+            }
+        }
     }
 }

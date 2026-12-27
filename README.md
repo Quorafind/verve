@@ -39,6 +39,8 @@ A single lightweight executable (including JIT v2 and N-API v10) implementing El
 
 ### 3. `verve-browser` — Standalone Multi-Tab Web Browser
 
+Browser v0.2.0 keeps the current scroll position across deferred SVG repaints, tracks gradient dependencies across SVG roots, and reuses eligible rounded cards as their contents cross the viewport edge.
+
 A zero-Electron, zero-Chromium multi-tab web browser built directly on `verve` (JIT v2 with clamped per-tab code budgets & `--jitless`), `verve-dom`, `verve-layout`, `verve-page`, `verve-webview`, `verve-gpu` (WebGL 1/2 & WebGPU), and GPUI — featuring per-tab zero-trust sandboxing, HTML5 media/MSE, background tab hibernation/discard, and headless `--check` / `--screenshot` verification.
 
 ---
@@ -205,11 +207,18 @@ cargo build --locked --release -p verve-gpui --bin electron --features jit
 # Build the standalone multi-tab web browser (with JIT v2)
 cargo build --locked --release -p verve-browser --bin verve-browser --features jit
 
+# Capture a full Rune window offline or build its standalone release (Rust 1.99.1 in CI)
+cargo browser-window --demo --cpu --snap target/window.png
+cargo browser-rune
+
 # Run tests
 cargo test --locked
 cargo test --locked -p verve-electron
 cargo test --locked -p verve-browser
 ```
+
+The default desktop frontend is GPUI. See the [GUI adapter guide](docs/browser-gui.zh-CN.md)
+for the shared shell, Rune preview, and headless interaction tests.
 
 ### Repository Structure
 
@@ -234,7 +243,7 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 
 ---
 
-## Known Limitations (v0.2.1 / v39.2.0-verve.4 / browser v0.1.5)
+## Known Limitations (v0.2.1 / v39.2.0-verve.4 / browser v0.2.0)
 
 - **JIT v2 AArch64 codegen**: T1/T2 native code generation currently targets `x86_64`; `aarch64` builds run safely on the T0 interpreter until AArch64 codegen lands.
 - **Chromium-only features**: WebRTC, `printToPDF`, `desktopCapturer`, Chrome extensions, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol remain out of scope (`WebGL 1/2` and `WebGPU` are enabled in `verve-browser` and opt-in via `verve-dom`'s `gpu` feature; use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling, see [docs/electron/perf.md](docs/electron/perf.md)).

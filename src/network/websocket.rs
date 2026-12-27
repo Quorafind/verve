@@ -251,6 +251,9 @@ pub(crate) fn connect(
             ));
         }
     }
+    if crate::browser_net::filtered(cx, url, crate::browser_net::ResourceType::WebSocket) {
+        return Ok(false);
+    }
     let key = tungstenite::handshake::client::generate_key();
     let expected = tungstenite::handshake::derive_accept_key(key.as_bytes());
     let headers = object(cx);

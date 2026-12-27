@@ -1,0 +1,12 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "key", "name": "F12" },
+  { "t": 0.25, "type": "move", "key": "devtools-panel", "wait_s": 5 },
+  { "t": 0.35, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.40, "type": "type", "text": "document.title = \"Console ready\"", "every": 0.01 },
+  { "t": 0.82, "type": "key", "name": "Enter" },
+  { "t": 0.98, "type": "move", "key": "page-title:Console ready", "wait_s": 5 },
+  { "t": 1.10, "type": "move", "key": "devtools-logs", "wait_s": 5 },
+  { "t": 1.19, "type": "click", "key": "devtools-filter-Logs", "hold": 0.035 },
+  { "t": 1.30, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

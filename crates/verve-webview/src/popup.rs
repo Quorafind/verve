@@ -1,47 +1,42 @@
-//! The pop-up of a drop-down `<select>`: drawn in the window over the page, from the options the
-//! renderer published, and chosen from with the pointer and the keys. What a person chooses goes
-//! back as [`PageInput::Choose`](verve_page::PageInput).
+//! 供不同 GUI 共用的 `<select>` 弹层模型。宿主收到 [`verve_page::PageView::open_select`]
+//! 后用 [`Popup::from_page`] 打开，按 [`Popup::visible_rows`] 绘制。坐标为页面局部逻辑像素。
+//! 通过 [`Outcome::apply`] 更新弹层并把返回的 [`PageInput::Choose`] 交给页面。
 //!
-//! The model ([`Popup`]) is plain data and functions, so that a test can press keys at it with no
-//! window. The document decides when a pop-up opens (a press `mousedown` did not prevent, F4,
-//! Alt+Up, Alt+Down, Space and Enter: [`verve_dom::Document::take_open_select`]) and the page
-//! hears the opener's `keydown`, as in Electron 39.8.10 (`p32c-review/sel3-out.json`, hidden
-//! windows, a fresh one for each case); this module opens it when its view says so, and keeps it
-//! true to the page: it closes when its select is gone, disabled or not focused, when the page
-//! navigates, when the window loses the focus or is resized, and follows the select's options and
-//! place when they change. In a hidden window the pop-up is not shown, so what was observed is
-//! what the page heard, and the following is not confirmed in a visible one: moving with the
-//! keys fires nothing, Escape after moving, Enter and Alt+Down choose the highlighted option
-//! (`input` and `change`; Chromium adds a `click` after Enter, which is not sent here). How the
-//! pop-up looks (row height, colours) was not observed.
+//! 页面更新后用 [`Popup::refresh`] 跟随选项、位置与焦点。跨文档导航或窗口失去焦点
+//! 时由宿主关闭弹层，避免将旧选项提交给新文档。
 
 use std::sync::Arc;
-use std::time::Instant;
 
-use gpui::{FontWeight, IntoElement, ParentElement as _, Styled as _, deferred, div, px, rgb};
-use verve_dom::{NodeId, Rect, TypeAhead};
+use verve_dom::{NodeId, Rect, Snapshot, TypeAhead};
 use verve_layout::{ControlKind, DisplayList, PaintItem, SelectOption};
-use verve_page::PageInput as ToRendererInput;
+use verve_page::PageInput;
+use web_time::Instant;
 
-use crate::dom_view::DomState;
+#[cfg(feature = "gpui")]
+mod gpui;
+#[cfg(feature = "gpui")]
+pub(crate) use self::gpui::{
+    GREY, HIGHLIGHT, INK, WHITE, frame, layer, on_key, on_move, on_press, on_wheel, open_under,
+    sync,
+};
 
 /// A row of the pop-up, in CSS pixels.
-pub(crate) const ROW: f32 = 20.;
+pub const ROW: f32 = 20.;
 /// The most rows shown at once.
 const MOST_ROWS: usize = 20;
 /// The border of the pop-up on each side.
-pub(crate) const EDGE: f32 = 1.;
+pub const EDGE: f32 = 1.;
 
 /// A line of the pop-up: the heading of an `<optgroup>` or one option (its index in the options).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Row {
+pub enum Row {
     Group(String),
     Option(usize),
 }
 
 /// What a key or a press did to the pop-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
+pub enum Outcome {
     /// It stays open.
     Keep,
     /// It closes and nothing is chosen.
@@ -50,13 +45,36 @@ pub(crate) enum Outcome {
     Choose(usize),
 }
 
+impl Outcome {
+    /// 保留或关闭当前弹层。只有确认有效、可选的选项时才向页面发送输入。
+    pub fn apply(self, popup: &mut Option<Popup>) -> Option<PageInput> {
+        if self == Self::Keep {
+            return None;
+        }
+        let popup = popup.take()?;
+        if let Self::Choose(index) = self
+            && popup
+                .options
+                .get(index)
+                .is_some_and(|option| !option.disabled)
+        {
+            return Some(PageInput::Choose {
+                select: popup.select,
+                index,
+            });
+        }
+        None
+    }
+}
+
 /// The pop-up of one select.
 #[derive(Clone, Debug)]
-pub(crate) struct Popup {
+pub struct Popup {
     pub select: NodeId,
     pub options: Arc<[SelectOption]>,
     /// The select's box in the page's pixels, which the pop-up hangs from.
     anchor: Rect,
+    viewport: (f32, f32),
     /// The pop-up's box, border included, in the page's pixels.
     pub rect: Rect,
     pub rows: Vec<Row>,
@@ -72,7 +90,7 @@ pub(crate) struct Popup {
 
 /// The select `node` of the list, if it is a drop-down a person can open: its box in the window
 /// and its options.
-pub(crate) fn find(
+pub fn find(
     list: &DisplayList,
     node: NodeId,
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
@@ -95,10 +113,55 @@ pub(crate) fn find(
 }
 
 impl Popup {
+    /// 从当前文档与对应的绘制清单打开仍聚焦、可用且非空的下拉选择框。
+    pub fn from_page(select: NodeId, snapshot: &Snapshot, list: &DisplayList) -> Option<Self> {
+        Self::from_view(select, snapshot, list, snapshot.viewport, &|_| None, None)
+    }
+
+    /// 用同一文档的新帧更新弹层。返回 None 时关闭它。
+    pub fn refresh(self, snapshot: &Snapshot, list: &DisplayList) -> Option<Self> {
+        Self::from_view(
+            self.select,
+            snapshot,
+            list,
+            snapshot.viewport,
+            &|_| None,
+            Some(self),
+        )
+    }
+
+    fn from_view(
+        select: NodeId,
+        snapshot: &Snapshot,
+        list: &DisplayList,
+        viewport: (f32, f32),
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        previous: Option<Self>,
+    ) -> Option<Self> {
+        if snapshot.dom.focused != Some(select) {
+            return None;
+        }
+        let (anchor, options) = find(list, select, offset_of)?;
+        if options.is_empty() {
+            return None;
+        }
+        Some(match previous {
+            Some(popup) => popup.followed(options, anchor, viewport),
+            None => Self::open(select, options, anchor, viewport),
+        })
+    }
+
+    /// 当前可见的分组标题和选项。选项行的编号可直接索引 [`Popup::options`]。
+    pub fn visible_rows(&self) -> &[Row] {
+        let first = self.first.min(self.rows.len());
+        let end = first.saturating_add(self.shown).min(self.rows.len());
+        &self.rows[first..end]
+    }
+
     /// The pop-up of `options` hanging from `anchor`, kept inside a page of `viewport` size: under
     /// the select, or over it when there is more room there, shorter and scrolling when neither
     /// has enough.
-    pub(crate) fn open(
+    pub fn open(
         select: NodeId,
         options: Arc<[SelectOption]>,
         anchor: Rect,
@@ -122,7 +185,9 @@ impl Popup {
             (fits(anchor.y), true)
         };
         let height = shown as f32 * ROW + 2. * EDGE;
-        let width = (widest(&options) + 28.).max(anchor.width);
+        let width = (widest(&options) + 28.)
+            .max(anchor.width)
+            .min(viewport.0.max(0.));
         let x = anchor.x.min(viewport.0 - width).max(0.);
         let y = if above {
             anchor.y - height
@@ -134,6 +199,7 @@ impl Popup {
             select,
             options,
             anchor,
+            viewport,
             rect: Rect::new(x, y.max(0.), width, height),
             rows,
             first: 0,
@@ -147,17 +213,21 @@ impl Popup {
     }
 
     /// Whether the page point `(x, y)` is on the pop-up.
-    pub(crate) fn contains(&self, x: f32, y: f32) -> bool {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
         self.rect.contains(x, y)
     }
 
     /// The option row under the page point, if there is one.
     fn option_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.contains(x, y) {
+        if !self.contains(x, y)
+            || x < self.rect.x + EDGE
+            || x >= self.rect.x + self.rect.width - EDGE
+            || y < self.rect.y + EDGE
+        {
             return None;
         }
-        let row = self.first + ((y - self.rect.y - EDGE) / ROW).floor().max(0.) as usize;
-        match self.rows.get(row)? {
+        let row = ((y - self.rect.y - EDGE) / ROW).floor() as usize;
+        match self.visible_rows().get(row)? {
             Row::Option(index) => Some(*index),
             Row::Group(_) => None,
         }
@@ -165,7 +235,7 @@ impl Popup {
 
     /// The pointer moved to the page point: the option under it, if a person can choose it,
     /// becomes the active one.
-    pub(crate) fn hover(&mut self, x: f32, y: f32) {
+    pub fn hover(&mut self, x: f32, y: f32) {
         if let Some(index) = self.option_at(x, y)
             && !self.options[index].disabled
         {
@@ -176,7 +246,7 @@ impl Popup {
 
     /// A press at the page point: on an option that can be chosen it chooses it, on the pop-up's
     /// border or a heading it does nothing, and anywhere else it closes the pop-up.
-    pub(crate) fn press(&self, x: f32, y: f32) -> Outcome {
+    pub fn press(&self, x: f32, y: f32) -> Outcome {
         if !self.contains(x, y) {
             return Outcome::Close;
         }
@@ -187,9 +257,9 @@ impl Popup {
     }
 
     /// The wheel turned by `lines` rows (positive scrolls down).
-    pub(crate) fn scroll(&mut self, lines: i32) {
+    pub fn scroll(&mut self, lines: i32) {
         let last = self.rows.len().saturating_sub(self.shown);
-        self.first = (self.first as i32 + lines).clamp(0, last as i32) as usize;
+        self.first = self.first.saturating_add_signed(lines as isize).min(last);
     }
 
     /// Scrolls the least that shows the active option.
@@ -225,7 +295,7 @@ impl Popup {
     }
 
     /// A key went down in the pop-up, named as the page names it (`key`), with Alt held or not.
-    pub(crate) fn key(&mut self, key: &str, alt: bool, now: Instant) -> Outcome {
+    pub fn key(&mut self, key: &str, alt: bool, now: Instant) -> Outcome {
         let shown = self.shown as i32;
         let to = match key {
             "ArrowDown" if !alt => self.step(1),
@@ -265,7 +335,10 @@ impl Popup {
     /// are, else one made for the new options and place that keeps the active option if it is
     /// still there.
     fn followed(self, options: Arc<[SelectOption]>, anchor: Rect, viewport: (f32, f32)) -> Self {
-        if *self.options == *options && self.anchor == anchor {
+        if self.anchor == anchor
+            && self.viewport == viewport
+            && (Arc::ptr_eq(&self.options, &options) || *self.options == *options)
+        {
             return self;
         }
         let mut now = Self::open(self.select, options, anchor, viewport);
@@ -285,181 +358,6 @@ impl Popup {
 fn widest(options: &[SelectOption]) -> f32 {
     let longest = options.iter().map(|o| o.label.chars().count()).max();
     longest.unwrap_or(0) as f32 * 7.4
-}
-
-// ─── The shell's part: the pointer and the keys, and the layer that draws it ─────────────────
-
-/// Opens the pop-up of the select `node` if it is a drop-down a person can open and has the
-/// focus. Answers whether it opened.
-pub(crate) fn open_under(state: &mut DomState, node: NodeId) -> bool {
-    let focused = (state.snapshot.as_ref()).and_then(|snapshot| snapshot.dom.focused);
-    let Some(list) = state.list.clone() else {
-        return false;
-    };
-    let predicted = &state.predicted;
-    let found = find(&list, node, &|n| predicted.get(&n).copied());
-    match found {
-        Some((anchor, options)) if focused == Some(node) && !options.is_empty() => {
-            state.popup = Some(Popup::open(node, options, anchor, state.viewport));
-            true
-        }
-        _ => false,
-    }
-}
-
-/// The page changed under an open pop-up: it follows its select (the options and the place), and
-/// closes when the select is gone, disabled, no longer a drop-down or without the focus.
-pub(crate) fn sync(state: &mut DomState) {
-    crate::picker::sync(state);
-    let Some(popup) = state.popup.take() else {
-        return;
-    };
-    let focused = (state.snapshot.as_ref()).and_then(|snapshot| snapshot.dom.focused);
-    let Some(list) = state.list.clone() else {
-        return;
-    };
-    let predicted = &state.predicted;
-    let found = find(&list, popup.select, &|n| predicted.get(&n).copied());
-    if let Some((anchor, options)) = found
-        && focused == Some(popup.select)
-        && !options.is_empty()
-    {
-        state.popup = Some(popup.followed(options, anchor, state.viewport));
-    }
-}
-
-/// Applies what a person did to the pop-up: closes it, and tells the page what was chosen.
-fn settle(state: &mut DomState, outcome: Outcome) {
-    match outcome {
-        Outcome::Keep => {}
-        Outcome::Close => state.popup = None,
-        Outcome::Choose(index) => {
-            if let Some(popup) = state.popup.take()
-                && let Some(tell) = &state.tell
-            {
-                tell(ToRendererInput::Choose {
-                    select: popup.select,
-                    index,
-                });
-            }
-        }
-    }
-}
-
-/// A press at the page point `(x, y)` while a pop-up is open: the pop-up takes it. Answers
-/// whether one was open (then the window needs drawing again).
-pub(crate) fn on_press(state: &mut DomState, x: f32, y: f32) -> bool {
-    if crate::picker::on_press(state, x, y) {
-        return true;
-    }
-    let Some(popup) = &state.popup else {
-        return false;
-    };
-    let outcome = popup.press(x, y);
-    settle(state, outcome);
-    true
-}
-
-/// The pointer moved while a pop-up is open: the option under it is the active one. Answers
-/// whether one was open (then the window needs drawing again).
-pub(crate) fn on_move(state: &mut DomState, x: f32, y: f32) -> bool {
-    if crate::picker::on_move(state, x, y) {
-        return true;
-    }
-    let Some(popup) = &mut state.popup else {
-        return false;
-    };
-    popup.hover(x, y);
-    true
-}
-
-/// A key while a pop-up is open goes to it. Answers whether the pop-up took the key (the page
-/// then hears nothing of it), so that the window is drawn again.
-pub(crate) fn on_key(state: &mut DomState, key: &verve_dom::Key, down: bool, now: Instant) -> bool {
-    if crate::picker::on_key(state, key, down) {
-        return true;
-    }
-    let Some(popup) = &mut state.popup else {
-        return false;
-    };
-    if down {
-        let outcome = popup.key(&key.key, key.modifiers.alt, now);
-        settle(state, outcome);
-    }
-    true
-}
-
-/// The wheel turned over the page point `(x, y)`: an open pop-up scrolls its rows when the point
-/// is on it. Answers whether it did.
-pub(crate) fn on_wheel(state: &mut DomState, (x, y): (f32, f32), lines: i32) -> bool {
-    if crate::picker::on_wheel(state, (x, y), lines) {
-        return true;
-    }
-    let Some(popup) = &mut state.popup else {
-        return false;
-    };
-    if !popup.contains(x, y) {
-        return false;
-    }
-    popup.scroll(lines);
-    true
-}
-
-pub(crate) const WHITE: u32 = 0x00ff_ffff;
-pub(crate) const INK: u32 = 0x0000_0000;
-pub(crate) const GREY: u32 = 0x0080_8080;
-const BORDER: u32 = 0x0076_7676;
-pub(crate) const HIGHLIGHT: u32 = 0x0000_78d7;
-
-/// The box of a pop-up over the page, at `rect`: white, bordered, in the controls' text size.
-/// Both the select's pop-up and the value pickers draw in one.
-pub(crate) fn frame(rect: Rect) -> gpui::Div {
-    div()
-        .absolute()
-        .left(px(rect.x))
-        .top(px(rect.y))
-        .w(px(rect.width))
-        .h(px(rect.height))
-        .bg(rgb(WHITE))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .text_size(px(13.3333))
-        .overflow_hidden()
-}
-
-/// The layer that draws the pop-up over the page: a bordered box of rows, the active one in the
-/// accent colour with white text.
-pub(crate) fn layer(popup: &Popup) -> impl IntoElement + use<> {
-    let rows: Vec<_> = (popup.rows.iter())
-        .skip(popup.first)
-        .take(popup.shown)
-        .map(|row| match row {
-            Row::Group(label) => div()
-                .h(px(ROW))
-                .px(px(6.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(INK))
-                .child(label.clone()),
-            Row::Option(index) => {
-                let option = &popup.options[*index];
-                let on = popup.active == Some(*index) && !option.disabled;
-                let indent = if option.group.is_some() { 16. } else { 6. };
-                let (back, ink) = match (on, option.disabled) {
-                    (true, _) => (HIGHLIGHT, WHITE),
-                    (_, true) => (WHITE, GREY),
-                    _ => (WHITE, INK),
-                };
-                div()
-                    .h(px(ROW))
-                    .pl(px(indent))
-                    .bg(rgb(back))
-                    .text_color(rgb(ink))
-                    .child(option.label.clone())
-            }
-        })
-        .collect();
-    let boxed = frame(popup.rect).line_height(px(ROW)).children(rows);
-    deferred(boxed).with_priority(100)
 }
 
 #[cfg(test)]
@@ -489,6 +387,72 @@ mod tests {
 
     fn press(popup: &mut Popup, key: &str) -> Outcome {
         popup.key(key, false, Instant::now())
+    }
+
+    #[test]
+    fn a_published_select_accepts_one_choice_and_closes_when_focus_moves() {
+        const STACK: usize = 16 << 20;
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(|| {
+                verve::set_thread_stack(STACK);
+                let mut runtime = verve::Runtime::new();
+                let document = verve_dom::install(&mut runtime, verve_dom::Options::default())
+                    .expect("install DOM");
+                runtime.eval(r#"
+                    document.body.innerHTML = '<select id="s"><option value="a">A</option><option value="b">B</option></select><input id="other">';
+                    document.getElementById('s').focus();
+                "#).expect("focus select");
+                let update = document.update();
+                let mut layout = verve_layout::LayoutEngine::new(Arc::new(verve_layout::HeadlessMeasurer));
+                layout.update(&update.snapshot, &update.changes);
+                let list = layout.ensure_display_list();
+                let node = update.snapshot.dom.focused.expect("focused select");
+                let mut popup = Popup::from_page(node, &update.snapshot, &list);
+                let current = popup.as_mut().expect("open popup");
+                assert_eq!(current.visible_rows(), &[Row::Option(0), Row::Option(1)]);
+                let moved = press(current, "ArrowDown");
+                assert!(moved.apply(&mut popup).is_none());
+                let current = popup.as_mut().expect("still open");
+                let choose = press(current, "Enter");
+                let input = choose.apply(&mut popup).expect("choose");
+                assert!(popup.is_none() && choose.apply(&mut popup).is_none());
+                verve_page::dispatch_person_input(&mut runtime, &document, input);
+                let value = runtime.eval("document.getElementById('s').value").expect("value");
+                assert_eq!(verve::native::text_of(&value, runtime.context()).expect("text"), "b");
+
+                let popup = Popup::from_page(node, &update.snapshot, &list).expect("open again");
+                runtime.eval("document.getElementById('other').focus()").expect("move focus");
+                assert!(popup.refresh(&document.update().snapshot, &list).is_none());
+            })
+            .expect("page thread")
+            .join()
+            .expect("select interaction");
+    }
+
+    #[test]
+    fn scrolling_and_resizing_never_expose_a_choice_through_the_border() {
+        let original = fruit();
+        let mut popup =
+            original
+                .clone()
+                .followed(original.options.clone(), original.anchor, (60., 78.));
+        assert_eq!(popup.rect.width, 60.);
+        assert_eq!(popup.visible_rows(), &[Row::Option(0), Row::Option(1)]);
+        let x = popup.rect.x + 5.;
+        assert_eq!(popup.press(x, popup.rect.y), Outcome::Keep);
+        popup.scroll(1);
+        assert_eq!(
+            popup.press(x, popup.rect.y + popup.rect.height - 0.5),
+            Outcome::Keep
+        );
+        popup.scroll(i32::MAX);
+        assert_eq!(popup.visible_rows(), &[Row::Option(3), Row::Option(4)]);
+        popup.scroll(i32::MIN);
+        assert_eq!(popup.first, 0);
+        let mut popup = Some(popup);
+        assert!(Outcome::Choose(2).apply(&mut popup).is_none());
+        assert!(popup.is_none());
     }
 
     #[test]

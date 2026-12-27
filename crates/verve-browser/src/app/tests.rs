@@ -5,7 +5,11 @@ use gpui::{
 
 use super::*;
 
-fn open_test_browser(
+mod paint;
+mod split_motion;
+mod workspaces;
+
+pub(super) fn open_test_browser(
     urls: Vec<String>,
     cx: &mut TestAppContext,
 ) -> (Entity<BrowserWindow>, &mut VisualTestContext) {
@@ -168,6 +172,8 @@ fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
 
     // 4. Open a second tab, switch between tabs, and close the extra tab.
     cx.simulate_keystrokes("ctrl-t");
+    assert_eq!(window.read_with(cx, |view, _| view.tabs.len()), 1);
+    cx.simulate_keystrokes("enter");
     let count = window.read_with(cx, |view, _| view.tabs.len());
     assert_eq!(count, 2);
     cx.simulate_keystrokes("ctrl-1");
@@ -185,7 +191,7 @@ fn a_discarded_background_tab_loads_again_when_selected(cx: &mut TestAppContext)
     let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("ctrl-t enter");
     let (session, generation) = window.update_in(cx, |view, window, cx| {
         view.discard = Policy {
             live: 0,
@@ -234,7 +240,7 @@ fn a_discarded_background_tab_loads_again_when_selected(cx: &mut TestAppContext)
 fn closing_a_tab_lets_its_page_and_view_go(cx: &mut TestAppContext) {
     let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
     cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("ctrl-t enter");
     cx.run_until_parked();
     let (session, view) = window.read_with(cx, |browser, _| {
         let tab = &browser.tabs[1];
@@ -503,14 +509,28 @@ fn tab_drag_reorder_updates_tab_order_and_tracks_active_tab(cx: &mut TestAppCont
     });
     cx.run_until_parked();
 
-    // End-to-end GPUI pointer drag on the vertical sidebar tab list: drag tab 0 onto tab 2.
-    #[cfg(target_os = "macos")]
-    let top_off = 28.;
-    #[cfg(not(target_os = "macos"))]
-    let top_off = 0.;
-    let start = point(px(80.), px(136. + top_off));
-    let mid = point(px(80.), px(176. + top_off));
-    let end = point(px(80.), px(218. + top_off));
+    // 使用列表本次布局的真实坐标，不依赖标题栏、地址框和平台边距。
+    let (start, mid, end) = window.read_with(cx, |browser, _| {
+        let scroll = browser.sidebar_scroll.0.borrow();
+        let origin = scroll.base_handle.bounds().origin + scroll.base_handle.offset();
+        let height = scroll
+            .last_item_size
+            .expect("sidebar layout")
+            .contents
+            .height
+            / browser.sidebar_rows().len() as f32;
+        let position = |row: f32| origin + point(px(80.), height * row);
+        (position(3.5), position(4.5), position(5.75))
+    });
+    #[cfg(debug_assertions)]
+    {
+        assert!(
+            cx.debug_bounds("tab-0")
+                .expect("first tab")
+                .contains(&start)
+        );
+        assert!(cx.debug_bounds("tab-2").expect("last tab").contains(&end));
+    }
     let before_drag = window.read_with(cx, |browser, _| tab_ids(browser));
 
     cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());

@@ -62,7 +62,7 @@ fn hash_image_ref(
         .map_or((0usize, 0usize), |v| {
             (v.source.as_ptr() as usize, v.source.len())
         });
-    (key, table_ptr, vector_ref).hash(hasher);
+    (key, table_ptr, vector_ref, table.vector_revision(key)).hash(hasher);
 }
 
 pub(super) fn hash_mask_plan(

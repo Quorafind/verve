@@ -1,7 +1,6 @@
 //! The rules of every sheet, indexed so that an element is matched only against the rules that
 //! could apply to it.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::animate::Keyframes;
@@ -11,15 +10,16 @@ use super::calc::{has_sibling_count_fn, has_sibling_fn};
 use super::cascade::Origin;
 use super::font_units::{FontTable, SharedFontTable};
 use super::layer::LayerOrder;
-use super::logical::{WritingMode, maybe_logical, physical};
-use super::media::Environment;
+use super::media::{Environment, MediaQuery};
 use super::profile;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
 use super::selector::{Combinator, Compound, Pseudo, Visit};
 use super::sheet::{Declaration, RegisteredProperty, Rule, Sheet};
-use super::shorthand::longhands;
-use super::values::is_inherited;
+
+mod conditions;
+mod invalidation;
+pub(super) mod viewport;
 use crate::dom::{Dom, Node, NodeId, NodeKind};
 use crate::fxhash::{FxHashMap, FxHashSet};
 
@@ -144,10 +144,18 @@ impl Buckets {
     }
 }
 
-/// A rule of a sheet: where it comes from, its place in the order of all rules, and the tree
-/// its sheet is in (the user agent's apply in every tree).
+/// 规则进入条件时只建一次索引。停用后保留条目和源顺序，不再参与匹配。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleState {
+    Deferred,
+    Active,
+    Inactive,
+}
+
+/// A rule's origin, source order and tree. User agent rules apply in every tree.
 #[derive(Clone)]
 pub(super) struct RuleEntry {
+    state: RuleState,
     pub(super) origin: Origin,
     pub(super) order: usize,
     pub(super) tree: NodeId,
@@ -157,6 +165,12 @@ pub(super) struct RuleEntry {
     /// is in none.
     pub(super) layer: u32,
     pub(super) rule: Arc<Rule>,
+}
+
+impl RuleEntry {
+    pub(super) fn active(&self) -> bool {
+        self.state == RuleState::Active
+    }
 }
 
 /// The rules of every sheet, filed by what their subjects must be, so a node is matched only
@@ -176,7 +190,18 @@ pub struct Styler {
     cousin_buckets: Buckets,
     has_cousin_buckets: bool,
     scope: ScopeIndex,
+    /// 跨树选择器不进入普通主体桶，变量依赖需单独收集。每条规则最多记录一次。
+    cross_tree_rules: Vec<usize>,
     env: Environment,
+    /// 每种媒体条件只测试一次，条件翻转后沿反向索引定位相关规则。
+    media: conditions::Conditions,
+    /// 仅复用上次翻转规则对应的主体，不保存计算样式或窗口几何。
+    last_match: Option<invalidation::MediaMatch>,
+    pub(super) viewport: viewport::Viewport,
+    /// 克隆时先取文档覆盖状态，保证已记录覆盖的副本也取得对应的声明索引。
+    variable_coverage: std::sync::OnceLock<invalidation::DocumentVersion>,
+    /// 只记录规则本身的变量依赖。克隆共享声明，媒体开关和 DOM 候选仍分别判断。
+    variables: std::sync::OnceLock<Arc<std::sync::Mutex<invalidation::VariableRules>>>,
     /// What the fonts of the elements measure.
     fonts: SharedFontTable,
     /// If every author rule belongs to a single tree, that tree's root: allows skipping per-rule
@@ -200,9 +225,11 @@ pub struct Styler {
     viewport_keyframes: bool,
     /// Every valid `@property` definition across active sheets, keyed by custom property name.
     pub(super) properties: FxHashMap<String, RegisteredProperty>,
-    /// Whether any active rule is enclosed in a `@container` query.
+    /// Whether any indexed rule is enclosed in a `@container` query.
     pub(super) has_container_queries: bool,
-    /// Whether any active rule is enclosed in a `@starting-style` block.
+    /// style() 可以读取具名容器的自定义属性，或与其父元素的值比较。
+    pub(super) has_style_queries: bool,
+    /// Whether any indexed rule is enclosed in a `@starting-style` block.
     pub(super) has_starting_style: bool,
 }
 
@@ -237,8 +264,7 @@ pub struct Features {
     /// A declaration uses `sibling-count()`: adding or removing any child under a parent changes
     /// `sibling-count()` for all earlier siblings as well as later ones.
     pub(super) sibling_count: bool,
-    /// A selector uses `:nth-*(... of S)` outside `:has()`: attribute/class changes on a sibling
-    /// can change counts for both earlier and later siblings.
+    /// :nth-*(... of S) 直接或经 :has() 内的祖先回读依赖兄弟属性。
     pub(super) sibling_nth_of: bool,
     /// Targets reachable only as the immediate next sibling of a changed element (`+` without a
     /// preceding `+`/`~`).
@@ -254,15 +280,14 @@ pub struct Features {
     pub(super) sibling_edge: Vec<Compound>,
     /// A selector reads the `style` attribute (`[style]`) or `content: attr(style)`.
     pub(super) reads_style_attr: bool,
-    /// Non-inherited properties explicitly declared with `inherit` in any active rule.
-    pub(super) explicit_inherits: HashSet<String>,
-    /// An active rule declares `all: inherit`.
-    pub(super) inherit_all: bool,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
-    /// A `:has()` starts with `+` or `~`: the subject can also be a sibling before the change,
-    /// or before one of its ancestors.
+    has_classes: FxHashSet<u64>,
+    has_reads_class_attr: bool,
+    /// :has() 以 + 或 ~ 开头，或其嵌套选择器回读祖先在后续兄弟中的位置。
     pub(super) has_before: bool,
+    /// 仅查找前置兄弟时使用。普通祖先仍按所有 :has() 主体判断。
+    has_before_subjects: Vec<Compound>,
     /// A selector has `:empty`: a text changing from empty to not, or back, reaches its parent.
     pub(super) empty: bool,
     /// A selector has `:active`: the elements a button is held down inside are all reached.
@@ -280,6 +305,8 @@ pub struct Features {
     /// The shapes of elements that any `:has()` selector can evaluate on: only ancestors (or
     /// earlier siblings for `:has(+ ...)`) matching one of these need re-evaluation.
     has_subjects: Vec<Compound>,
+    /// 仅收集可能改变其他元素匹配结果的 :has()，避免与无关的 :hover 锚点交叉。
+    has_anchors: Vec<Compound>,
     /// The shapes of elements that any `:empty` selector can evaluate on.
     empty_subjects: Vec<Compound>,
 }
@@ -292,6 +319,10 @@ impl Features {
             }
             Visit::Relative(Combinator::Next | Combinator::Subsequent) => self.has_before = true,
             Visit::Pseudo(Pseudo::Has(_)) => self.has = true,
+            Visit::AncestorNth { filtered } => {
+                self.sibling = true;
+                self.sibling_nth_of |= filtered;
+            }
             Visit::Pseudo(Pseudo::Nth { of, .. }) if !in_has => {
                 self.sibling = true;
                 if of.is_some() {
@@ -303,6 +334,11 @@ impl Features {
             Visit::Pseudo(Pseudo::FocusWithin) => self.focus_within = true,
             Visit::Pseudo(Pseudo::Defined) => self.defined = true,
             Visit::StyleAttr => self.reads_style_attr = true,
+            Visit::HasClass(class) => {
+                self.has_classes
+                    .insert(crate::dom::marks::class_token_key(class));
+            }
+            Visit::HasClassAttr => self.has_reads_class_attr = true,
             Visit::SiblingTarget {
                 shape,
                 parent,
@@ -323,7 +359,22 @@ impl Features {
                 }
             }
             Visit::Anchor(compound) => push_unique(&mut self.anchors, compound.anchor()),
-            Visit::HasSubject(compound) => push_unique(&mut self.has_subjects, compound.anchor()),
+            Visit::HasSubject {
+                compound,
+                propagates,
+                reads_following_siblings,
+                reads_ancestor_position,
+            } => {
+                let shape = compound.has_subject_shape();
+                self.has_before |= reads_ancestor_position;
+                if reads_following_siblings || reads_ancestor_position {
+                    push_unique(&mut self.has_before_subjects, shape.clone());
+                }
+                if propagates {
+                    push_unique(&mut self.has_anchors, shape.clone());
+                }
+                push_unique(&mut self.has_subjects, shape);
+            }
             Visit::EmptySubject(compound) => {
                 push_unique(&mut self.empty_subjects, compound.anchor());
             }
@@ -345,36 +396,11 @@ impl Features {
             {
                 self.reads_style_attr = true;
             }
-            if decl.value.trim().eq_ignore_ascii_case("inherit") {
-                if decl.name == "all" {
-                    self.inherit_all = true;
-                } else {
-                    let mut note_inherit = |prop: &str| {
-                        for name in longhands(prop) {
-                            if !is_inherited(&name) {
-                                self.explicit_inherits.insert(name);
-                            }
-                        }
-                    };
-                    note_inherit(&decl.name);
-                    if maybe_logical(&decl.name) {
-                        for wm in [
-                            WritingMode::HorizontalTb,
-                            WritingMode::VerticalRl,
-                            WritingMode::VerticalLr,
-                        ] {
-                            for rtl in [false, true] {
-                                if let Some(mapped) = physical(&decl.name, "inherit", rtl, wm) {
-                                    for (phys, _) in mapped {
-                                        note_inherit(&phys);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
+    }
+
+    pub(super) fn has_reads_class(&self, key: u64) -> bool {
+        self.has_reads_class_attr || self.has_classes.contains(&key)
     }
 
     /// Whether attribute/class mutations on an element can reach any sibling without a child-list
@@ -414,6 +440,19 @@ impl Features {
         self.has_subjects.iter().any(|shape| shape.is_on(dom, id))
     }
 
+    pub(super) fn is_has_anchor(&self, dom: &Dom, id: NodeId) -> bool {
+        self.has_anchors.iter().any(|shape| shape.is_on(dom, id))
+    }
+
+    pub(super) fn is_has_before_subject(&self, dom: &Dom, id: NodeId) -> bool {
+        if self.sibling_nth_of || self.has_before_subjects.is_empty() {
+            return self.is_has_subject(dom, id);
+        }
+        self.has_before_subjects
+            .iter()
+            .any(|shape| shape.is_on(dom, id))
+    }
+
     /// Whether `id` could be evaluated against any `:empty` rule in the active stylesheets.
     pub(super) fn is_empty_subject(&self, dom: &Dom, id: NodeId) -> bool {
         self.empty_subjects.iter().any(|shape| shape.is_on(dom, id))
@@ -423,6 +462,117 @@ impl Features {
 fn push_unique(list: &mut Vec<Compound>, shape: Compound) {
     if !list.contains(&shape) {
         list.push(shape);
+    }
+}
+
+/// 只在选择器索引中跳过被后一个副本完全覆盖的外链规则。层的首次声明、
+/// CSSOM 的各个节点和非选择器规则仍按完整的样式表序列处理。
+fn redundant_links(sheets: &[(Origin, &Sheet, NodeId)], order: &LayerOrder) -> Vec<bool> {
+    let links = sheets
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, (origin, sheet, _))| {
+            *origin == Origin::Author && sheet.base().is_some() && !sheet.rules.is_empty()
+        });
+    if links.clone().nth(1).is_none() {
+        return Vec::new();
+    }
+    let mut later = FxHashMap::default();
+    let mut skip = Vec::new();
+    for (at, (_, sheet, tree)) in links {
+        let key = (sheet.id(), *tree, sheet.scope_root());
+        let Some(last) = later.insert(key, at) else {
+            continue;
+        };
+        let other = sheets[last].1;
+        // 同源文本不保证规则相同。仅接受解析后共享的规则，按实际层序比较，
+        // 包括嵌套的匿名层（它们在不同位置具有不同序号）。
+        if sheet.base() == other.base()
+            && sheet.layers == other.layers
+            && (0..sheet.layers.len() as u32).all(|i| order.place(at, i) == order.place(last, i))
+            && sheet.rules.len() == other.rules.len()
+            && sheet
+                .rules
+                .iter()
+                .zip(&other.rules)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            if skip.is_empty() {
+                skip.resize(sheets.len(), false);
+            }
+            skip[at] = true;
+        }
+    }
+    skip
+}
+
+/// 同一轮构建中，统计类名和建立索引需要相同的媒体查询结果。仅借用原始条件，
+/// 不跨窗口、视口尺寸或偏好变化保存匹配结果。
+struct ActiveMedia<'a> {
+    env: &'a Environment,
+    results: FxHashMap<&'a str, bool>,
+}
+
+impl<'a> ActiveMedia<'a> {
+    fn new(env: &'a Environment) -> Self {
+        Self {
+            env,
+            results: FxHashMap::default(),
+        }
+    }
+
+    fn matches(&mut self, rule: &'a Rule) -> bool {
+        rule.media.iter().all(|query| {
+            *self
+                .results
+                .entry(query.text())
+                .or_insert_with(|| query.matches(self.env))
+        })
+    }
+
+    fn into_queries(self) -> Vec<(MediaQuery, bool)> {
+        self.results
+            .into_iter()
+            .map(|(text, matched)| (MediaQuery::new(text), matched))
+            .collect()
+    }
+
+    fn class_frequencies(
+        &mut self,
+        sheets: impl Iterator<Item = &'a Sheet>,
+    ) -> FxHashMap<&'a str, usize> {
+        let mut freq = FxHashMap::default();
+        for sheet in sheets {
+            for rule in sheet.rules.iter().filter(|r| self.matches(r)) {
+                for selector in &rule.selectors.0 {
+                    for class in selector.subject().classes() {
+                        *freq.entry(class.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        freq
+    }
+}
+
+impl Features {
+    fn note_rule(&mut self, rule: &Rule) {
+        self.note_declarations(&rule.declarations);
+        for scope in &rule.scopes {
+            for list in scope.root.iter().chain(scope.limit.iter()) {
+                for selector in &list.0 {
+                    selector.visit(false, false, &mut |visit, in_has| {
+                        self.note(visit, in_has);
+                    });
+                }
+            }
+        }
+        for selector in &rule.selectors.0 {
+            selector.visit(true, false, &mut |visit, in_has| {
+                self.note(visit, in_has);
+            });
+        }
     }
 }
 
@@ -450,26 +600,16 @@ impl Styler {
                 out.properties.insert(prop.name.clone(), prop.clone());
             }
         }
-        let mut class_freq: FxHashMap<&str, usize> = FxHashMap::default();
-        for (_, sheet, _) in sheets {
-            for rule in &sheet.rules {
-                if !rule.media.iter().all(|m| m.matches(env)) {
-                    continue;
-                }
-                for selector in &rule.selectors.0 {
-                    for class in selector.subject().classes() {
-                        *class_freq.entry(class.as_str()).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
+        let skip = redundant_links(sheets, &order);
+        let indexed = sheets
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| skip.is_empty() || !skip[*i]);
+        let mut media = ActiveMedia::new(env);
+        let class_freq = media.class_frequencies(indexed.clone().map(|(_, (_, sheet, _))| *sheet));
         let mut author_tree: Option<Option<NodeId>> = None;
-        for (ordinal, (origin, sheet, tree)) in sheets.iter().enumerate() {
-            for rule in sheet
-                .rules
-                .iter()
-                .filter(|r| r.media.iter().all(|m| m.matches(env)))
-            {
+        for (ordinal, (origin, sheet, tree)) in indexed {
+            for rule in &sheet.rules {
                 if *origin == Origin::Author {
                     author_tree = Some(match author_tree {
                         None => Some(*tree),
@@ -477,48 +617,44 @@ impl Styler {
                         _ => None,
                     });
                 }
-                out.revert |= rule.declarations.iter().any(says_revert);
-                out.has_container_queries |= !rule.containers.is_empty();
-                out.has_starting_style |= rule.starting;
-                out.features.note_declarations(&rule.declarations);
-                for scope in &rule.scopes {
-                    for list in scope.root.iter().chain(scope.limit.iter()) {
-                        for selector in &list.0 {
-                            selector.visit(false, false, &mut |visit, in_has| {
-                                out.features.note(visit, in_has);
-                            });
-                        }
-                    }
+                // 顺序在解析样式表时已经确定，不能取决于哪个断点先被访问。
+                let index = out.rules.len();
+                if !rule.media.is_empty() {
+                    out.media.push(index);
                 }
-                for selector in &rule.selectors.0 {
-                    selector.visit(true, false, &mut |visit, in_has| {
-                        out.features.note(visit, in_has);
-                    });
+                out.rules.push(RuleEntry {
+                    state: RuleState::Deferred,
+                    origin: *origin,
+                    order: index + 1,
+                    tree: *tree,
+                    scope_root: sheet.scope_root(),
+                    layer: order.place(ordinal, rule.layer),
+                    rule: Arc::clone(rule),
+                });
+                if media.matches(rule) {
+                    out.enable_rule(index, &class_freq);
                 }
-                out.add_rule(
-                    *origin,
-                    *tree,
-                    sheet.scope_root(),
-                    rule,
-                    order.place(ordinal, rule.layer),
-                    &class_freq,
-                );
             }
         }
         out.single_tree = author_tree.flatten();
+        out.media.queries = media.into_queries();
         out
     }
 
-    fn add_rule(
-        &mut self,
-        origin: Origin,
-        tree: NodeId,
-        scope_root: Option<NodeId>,
-        rule: &Arc<Rule>,
-        layer: u32,
-        class_freq: &FxHashMap<&str, usize>,
-    ) {
-        let index = self.rules.len();
+    fn enable_rule(&mut self, index: usize, class_freq: &FxHashMap<&str, usize>) {
+        let entry = &mut self.rules[index];
+        if std::mem::replace(&mut entry.state, RuleState::Active) != RuleState::Deferred {
+            return;
+        }
+        let (origin, tree, rule) = (entry.origin, entry.tree, &entry.rule);
+        // 选择器依赖只增不减，用于保守地缩小失效范围。实际匹配单独判断规则开关。
+        self.revert |= rule.declarations.iter().any(says_revert);
+        self.has_container_queries |= !rule.containers.is_empty();
+        if !self.has_style_queries {
+            self.has_style_queries = rule.containers.iter().any(|q| q.has_style_query());
+        }
+        self.has_starting_style |= rule.starting;
+        self.features.note_rule(rule);
         let author = origin == Origin::Author;
         let has_scopes = !rule.scopes.is_empty();
         let uses_sibling_fn = rule.declarations.iter().any(|d| has_sibling_fn(&d.value));
@@ -566,18 +702,12 @@ impl Styler {
                 }
                 self.buckets.push(key, entry);
             } else {
+                if self.cross_tree_rules.last() != Some(&index) {
+                    self.cross_tree_rules.push(index);
+                }
                 self.scope.add(tree, entry, reach);
             }
         }
-        let order = index + 1;
-        self.rules.push(RuleEntry {
-            origin,
-            order,
-            tree,
-            scope_root,
-            layer,
-            rule: Arc::clone(rule),
-        });
     }
 
     /// How the rules are filed and what they read, as lines of text: for the benchmark.
@@ -600,7 +730,7 @@ impl Styler {
             "rules {}; buckets: any {} ({} need an ancestor, {} about a pseudo-element, {} one compound), root {}, id {}, class {}, tag {}, attr {}
   after-readers: count {:?}
   edge {:?}",
-            self.rules.len(),
+            self.rules.iter().filter(|rule| rule.active()).count(),
             any.len(),
             with_ancestors,
             parts,
@@ -652,9 +782,56 @@ impl Styler {
         self.fonts = fonts;
     }
 
-    /// Updates the stored environment in place when no `@media` query flipped.
-    pub(crate) fn set_environment(&mut self, env: Environment) {
-        self.env = env;
+    /// 原地切换媒体规则。无变化返回空目标，无法圈定影响范围时要求全量级联。
+    pub(crate) fn set_environment(
+        &mut self,
+        env: &Environment,
+        dom: &Dom,
+    ) -> Option<FxHashSet<NodeId>> {
+        if self.env.width != env.width || self.env.height != env.height {
+            self.viewport.resize(dom);
+        }
+        self.env.clone_from(env);
+        let changes = self.media.changes(env, &self.rules);
+        if changes.is_empty() {
+            return Some(FxHashSet::default());
+        }
+        // DOM 还有变更时仅匹配新树无法证明旧选择器的影响范围。
+        let targets = if dom.has_changes()
+            || changes
+                .iter()
+                .any(|&(i, _)| self.rules[i].origin != Origin::Author)
+        {
+            None
+        } else {
+            self.media_targets(dom, &changes)
+        };
+        // 只有首次建桶的规则会扩大候选范围。完整缓存行也记录已经入桶的停用规则，
+        // 其再次启用只需由回放路径检查当前开关。
+        let new_buckets = changes
+            .iter()
+            .any(|&(i, enabled)| enabled && self.rules[i].state == RuleState::Deferred);
+        if new_buckets {
+            self.viewport.buckets_changed(dom, targets.as_ref());
+        }
+        if new_buckets
+            || self
+                .variable_coverage
+                .get()
+                .is_some_and(|v| !v.matches(dom))
+        {
+            self.variable_coverage.take();
+        }
+        // 新激活规则只需任一必要的主体类名，省去重复统计整页类频。
+        let first_class = FxHashMap::default();
+        for (index, enabled) in changes {
+            if enabled {
+                self.enable_rule(index, &first_class);
+            } else {
+                self.rules[index].state = RuleState::Inactive;
+            }
+        }
+        targets
     }
 
     #[inline]
@@ -806,27 +983,7 @@ impl Styler {
                 visit(entry, from_scope);
             }
         };
-        emit(&self.buckets.any, false);
-        if !self.buckets.root.is_empty() && is_document_root(dom, node) {
-            emit(&self.buckets.root, false);
-        }
-        if let Some(list) = node.tag().and_then(|tag| self.buckets.tags.get(tag)) {
-            emit(list, false);
-        }
-        if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
-            emit(list, false);
-        }
-        let classes = node.classes();
-        if !classes.is_empty() {
-            self.for_each_class_candidate(classes, |list| emit(list, false));
-        }
-        if !self.buckets.attrs.is_empty() {
-            for (name, _) in node.attrs() {
-                if let Some(list) = self.buckets.attrs.get(name.as_ref()) {
-                    emit(list, false);
-                }
-            }
-        }
+        self.buckets.for_each(dom, node, |list| emit(list, false));
         if self.scope.has_any() {
             self.scope.for_each_extra(dom, id, |list| emit(list, true));
         }
@@ -834,17 +991,44 @@ impl Styler {
             profile::count(profile::Counter::Candidates, count);
         }
     }
+}
+
+impl Buckets {
+    #[inline]
+    fn for_each(&self, dom: &Dom, node: &Node, mut emit: impl FnMut(&[BucketEntry])) {
+        emit(&self.any);
+        if !self.root.is_empty() && is_document_root(dom, node) {
+            emit(&self.root);
+        }
+        if let Some(list) = node.tag().and_then(|tag| self.tags.get(tag)) {
+            emit(list);
+        }
+        if let Some(list) = node.attr("id").and_then(|id| self.ids.get(id)) {
+            emit(list);
+        }
+        let classes = node.classes();
+        if !classes.is_empty() {
+            self.for_each_class_candidate(classes, &mut emit);
+        }
+        if !self.attrs.is_empty() {
+            for (name, _) in node.attrs() {
+                if let Some(list) = self.attrs.get(name.as_ref()) {
+                    emit(list);
+                }
+            }
+        }
+    }
 
     fn for_each_class_candidate(&self, classes: &[Arc<str>], mut emit: impl FnMut(&[BucketEntry])) {
         if classes.len() == 1 {
-            if let Some(list) = self.buckets.classes.get(classes[0].as_ref()) {
+            if let Some(list) = self.classes.get(classes[0].as_ref()) {
                 emit(list);
             }
             return;
         }
         if classes.len() <= 8 {
             for (i, class) in classes.iter().enumerate() {
-                if let Some(list) = self.buckets.classes.get(class.as_ref())
+                if let Some(list) = self.classes.get(class.as_ref())
                     && !classes[..i].iter().any(|prev| prev == class)
                 {
                     emit(list);
@@ -856,7 +1040,7 @@ impl Styler {
         let mut seen_len = 0usize;
         let mut overflow: Option<FxHashSet<usize>> = None;
         for class in classes {
-            let Some(list) = self.buckets.classes.get(class.as_ref()) else {
+            let Some(list) = self.classes.get(class.as_ref()) else {
                 continue;
             };
             if list.is_empty() {
@@ -888,3 +1072,6 @@ fn is_document_root(dom: &Dom, node: &Node) -> bool {
     node.parent()
         .is_some_and(|p| matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document)))
 }
+
+#[cfg(test)]
+mod duplicate_links;

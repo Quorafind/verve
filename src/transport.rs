@@ -16,6 +16,13 @@ use crate::browser_net::{Inbound, Inbox, ResponseHead};
 
 pub use crate::fetch::CacheMode;
 
+/// DNS-only hints never open sockets. A connection uses the same pool key as a later fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionHint {
+    Dns,
+    Connect { credentials: bool },
+}
+
 /// Carries a realm's HTTP hops in place of its own sockets.
 ///
 /// A page's realm and each of its workers' realms call it from threads of their own, so it can be
@@ -49,6 +56,13 @@ pub trait Transport: Send + Sync {
     /// Speculatively warms DNS (and TCP + TLS/H2 when `with_tls` is true) for `url`'s origin.
     /// Transports without connection prewarming ignore this hint.
     fn preconnect(&self, _url: &url::Url, _with_tls: bool) {}
+
+    /// A routed hint. Older transports can continue to implement only [`Self::preconnect`].
+    fn connection_hint(&self, url: &url::Url, hint: ConnectionHint, route: TransportRoute) {
+        if route == TransportRoute::Direct {
+            self.preconnect(url, matches!(hint, ConnectionHint::Connect { .. }));
+        }
+    }
 }
 
 /// One hop of a fetch, as it would have gone on a socket.
@@ -171,11 +185,93 @@ impl crate::Runtime {
 /// Asks the realm's [`Transport`] (if one is set) to speculatively warm DNS (and TCP + TLS/H2
 /// when `with_tls` is true) for an `http:` or `https:` URL.
 pub fn preconnect(context: &boa_engine::Context, url: &url::Url, with_tls: bool) {
+    let hint = if with_tls {
+        ConnectionHint::Connect { credentials: true }
+    } else {
+        ConnectionHint::Dns
+    };
+    connection_hint(context, url, hint);
+}
+
+/// Choose a speculative route before a realm exists. Invalid proxies never fall back to direct.
+pub fn preconnect_route(url: &url::Url, env: Option<&crate::ProxyEnv>) -> Option<TransportRoute> {
+    let config = env.map(crate::network::proxy::Config::parse);
+    hint_route(url, config.as_ref())
+}
+
+fn hint_route(
+    url: &url::Url,
+    config: Option<&crate::network::proxy::Config>,
+) -> Option<TransportRoute> {
     if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let port = url.port_or_known_default()?;
+    match config.and_then(|c| c.route(url.scheme() == "https", true, host, port)) {
+        None => Some(TransportRoute::Direct),
+        Some(Ok(proxy)) => Some(TransportRoute::Proxy {
+            host: proxy.host,
+            port: proxy.port,
+            authorization: proxy.authorization,
+        }),
+        Some(Err(_)) => None,
+    }
+}
+
+/// Use the page's permissions, filter and configured route before warming either pool.
+pub fn connection_hint(context: &boa_engine::Context, url: &url::Url, hint: ConnectionHint) {
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return;
+    };
+    let shared = crate::shared(context);
+    if !shared
+        .network
+        .borrow()
+        .permissions
+        .allows_outbound(host.trim_matches(['[', ']']), port)
+    {
         return;
     }
-    let transport = crate::shared(context).browser.borrow().transport.clone();
-    if let Some(transport) = transport {
-        transport.preconnect(url, with_tls);
+    let transport = {
+        let state = shared.browser.borrow();
+        // 宿主拦截或另行选择代理时，不能猜测它会放行或使用哪个出口。
+        if state.net.is_some() || state.filter.as_ref().is_some_and(|f| f.blocks_hint(url)) {
+            return;
+        }
+        state.transport.clone()
+    };
+    if let Some(transport) = transport
+        && let Some(route) = hint_route(url, crate::network::proxy_config(context).as_deref())
+        && (hint != ConnectionHint::Dns || route == TransportRoute::Direct)
+    {
+        transport.connection_hint(url, hint, route);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preconnect_routes_respect_bypass_and_reject_invalid_proxies() {
+        let url = url::Url::parse("https://cdn.test/").expect("url");
+        let mut env = crate::ProxyEnv {
+            http_proxy: Some("http://proxy.test:3128".into()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(preconnect_route(&url, Some(&env)), Some(TransportRoute::Proxy { host, port: 3128, .. }) if host == "proxy.test")
+        );
+        env.no_proxy = Some("cdn.test".into());
+        assert_eq!(
+            preconnect_route(&url, Some(&env)),
+            Some(TransportRoute::Direct)
+        );
+        env.no_proxy = None;
+        env.https_proxy = Some("http://[".into());
+        assert_eq!(preconnect_route(&url, Some(&env)), None);
+        let file = url::Url::parse("file:///test").expect("url");
+        assert_eq!(preconnect_route(&file, None), None);
     }
 }

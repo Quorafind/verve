@@ -13,112 +13,11 @@ use gpui::{
 };
 
 use crate::address_bar::UrlEditor;
-use crate::diag::{DiagEntry, Verdict};
+use crate::diag::DiagEntry;
 use crate::ui::icons::{ChromeIcon, render_hover_icon};
 
-/// Default height of the bottom-docked DevTools console panel.
-pub const PANEL_HEIGHT: f32 = 280.;
-
-/// Maximum number of console commands retained for `Up`/`Down` history recall.
-const MAX_HISTORY: usize = 100;
-
-/// Filter tabs displayed in the DevTools header bar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ConsoleFilter {
-    #[default]
-    All,
-    Browser,
-    Page,
-    Console,
-}
-
-impl ConsoleFilter {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Browser => "Browser",
-            Self::Page => "Page",
-            Self::Console => "Logs",
-        }
-    }
-
-    pub fn matches(self, entry: &DiagEntry) -> bool {
-        match self {
-            Self::All => true,
-            Self::Browser => entry.verdict == Verdict::Browser,
-            Self::Page => entry.verdict == Verdict::Page,
-            Self::Console => entry.kind.starts_with("console_") || entry.kind.starts_with("repl_"),
-        }
-    }
-}
-
-/// Pure, window-independent editing & filter state for the embedded console (unit-tested headless).
-#[derive(Clone, Debug, Default)]
-pub struct ConsoleState {
-    pub open: bool,
-    pub filter: ConsoleFilter,
-    pub input: UrlEditor,
-    history: Vec<String>,
-    history_cursor: Option<usize>,
-    history_draft: String,
-    pub last_seq: u64,
-}
-
-impl ConsoleState {
-    pub fn push_history(&mut self, line: &str) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if self.history.last().map(String::as_str) != Some(trimmed) {
-            if self.history.len() >= MAX_HISTORY {
-                self.history.remove(0);
-            }
-            self.history.push(trimmed.to_owned());
-        }
-        self.history_cursor = None;
-        self.history_draft.clear();
-    }
-
-    pub fn history_prev(&mut self) -> bool {
-        if self.history.is_empty() {
-            return false;
-        }
-        let next = match self.history_cursor {
-            None => {
-                self.history_draft = self.input.text().to_owned();
-                self.history.len() - 1
-            }
-            Some(0) => 0,
-            Some(idx) => idx - 1,
-        };
-        self.history_cursor = Some(next);
-        let value = self.history[next].clone();
-        self.input.set_raw(&value);
-        true
-    }
-
-    pub fn history_next(&mut self) -> bool {
-        let Some(idx) = self.history_cursor else {
-            return false;
-        };
-        if idx + 1 < self.history.len() {
-            let next = idx + 1;
-            self.history_cursor = Some(next);
-            let value = self.history[next].clone();
-            self.input.set_raw(&value);
-        } else {
-            self.history_cursor = None;
-            let draft = std::mem::take(&mut self.history_draft);
-            self.input.set_raw(&draft);
-        }
-        true
-    }
-
-    pub fn reset_history_cursor(&mut self) {
-        self.history_cursor = None;
-    }
-}
+use crate::shell::console::LogStyle;
+pub use crate::shell::console::{ConsoleFilter, ConsoleState, PANEL_HEIGHT};
 
 /// Live GPUI state owned by `BrowserWindow` for the embedded DevTools console panel.
 pub struct DevToolsPanel {
@@ -308,15 +207,7 @@ fn append_filter_buttons<V: 'static>(
     cx: &mut Context<V>,
 ) -> gpui::Stateful<gpui::Div> {
     let on_filter = Rc::new(on_filter);
-    for (idx, filter) in [
-        ConsoleFilter::All,
-        ConsoleFilter::Browser,
-        ConsoleFilter::Page,
-        ConsoleFilter::Console,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (idx, filter) in ConsoleFilter::ALL.into_iter().enumerate() {
         let cb = Rc::clone(&on_filter);
         let selected = filter == active_filter;
         let bg = if selected { 0x0033_4155 } else { 0x001e_222a };
@@ -407,27 +298,12 @@ fn render_log_list(
 }
 
 fn render_log_row(entry: &DiagEntry) -> gpui::Div {
-    let (badge_bg, badge_fg, msg_fg) = match (entry.verdict, entry.kind.as_str()) {
-        (Verdict::Browser, _) => (0x003b_1d24, 0x00f9_7583, 0x00fe_d7d7),
-        (Verdict::Page, _) => (0x003b_2d18, 0x00ff_ab70, 0x00fe_f0c7),
-        (_, "repl_in") => (0x001b_2a3d, 0x0079_c0ff, 0x0079_c0ff),
-        (_, "repl_out") => (0x0018_3329, 0x007e_e787, 0x00d1_fae5),
-        _ => (0x0024_2b36, 0x0094_a3b8, 0x00cb_d5e1),
-    };
-
-    let mut meta = format!(
-        "[{:6.2}s] ({}) tab={}",
-        entry.ts_ms as f64 / 1000.0,
-        entry.kind,
-        entry.tab_id
-    );
-    if let Some(ms) = entry.elapsed_ms {
-        meta.push_str(&format!(" {ms}ms"));
-    }
-    if let Some(mb) = entry.mem_mb {
-        meta.push_str(&format!(" {mb:.1}MB"));
-    }
-
+    let LogStyle {
+        badge_bg,
+        badge_fg,
+        msg_fg,
+        meta,
+    } = LogStyle::for_entry(entry);
     let mut row = div()
         .w_full()
         .py(px(2.))
@@ -568,63 +444,4 @@ fn render_prompt_content(editor: &UrlEditor, focused: bool) -> gpui::Div {
     container
         .text_color(rgb(0x00cb_d5e1))
         .child(editor.text().to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_entry(verdict: Verdict, kind: &str) -> DiagEntry {
-        DiagEntry {
-            seq: 1,
-            ts_ms: 100,
-            verdict,
-            kind: kind.into(),
-            tab_id: 1,
-            phase: "test".into(),
-            url: "https://example.com".into(),
-            message: "msg".into(),
-            stack: Vec::new(),
-            elapsed_ms: None,
-            mem_mb: None,
-        }
-    }
-
-    #[test]
-    fn filter_classifies_browser_page_and_console_entries() {
-        let browser = sample_entry(Verdict::Browser, "stall");
-        let page = sample_entry(Verdict::Page, "console_error");
-        let repl = sample_entry(Verdict::Info, "repl_out");
-        let life = sample_entry(Verdict::Info, "tab_discarded");
-
-        assert!(ConsoleFilter::All.matches(&browser));
-        assert!(ConsoleFilter::All.matches(&life));
-        assert!(ConsoleFilter::Browser.matches(&browser));
-        assert!(!ConsoleFilter::Browser.matches(&page));
-        assert!(ConsoleFilter::Page.matches(&page));
-        assert!(!ConsoleFilter::Page.matches(&browser));
-        assert!(ConsoleFilter::Console.matches(&page));
-        assert!(ConsoleFilter::Console.matches(&repl));
-        assert!(!ConsoleFilter::Console.matches(&life));
-    }
-
-    #[test]
-    fn history_navigation_preserves_draft_and_deduplicates() {
-        let mut st = ConsoleState::default();
-        st.push_history(":mem");
-        st.push_history(":mem");
-        st.push_history("document.title");
-        assert_eq!(st.history, vec![":mem", "document.title"]);
-
-        st.input.set_raw("draft()");
-        assert!(st.history_prev());
-        assert_eq!(st.input.text(), "document.title");
-        assert!(st.history_prev());
-        assert_eq!(st.input.text(), ":mem");
-        assert!(st.history_next());
-        assert_eq!(st.input.text(), "document.title");
-        assert!(st.history_next());
-        assert_eq!(st.input.text(), "draft()");
-        assert!(!st.history_next());
-    }
 }

@@ -26,6 +26,25 @@ use crate::tree::{BoxTree, TreeFeatures};
 
 pub(crate) use scroll::{scrollbar_tracks_on_start, scrolls_back};
 
+impl BoxTree {
+    pub(crate) fn restart_viewport(&mut self, viewport: (f32, f32)) {
+        self.outer_viewport = viewport;
+        scroll::resize_viewport(self, taffy::Rect::ZERO);
+        self.invalidate_room_fits();
+        self.atom_sized.fill(None);
+        self.atom_at.clear();
+        for atom in &self.atoms {
+            let holder = self.boxes[atom.holder].taffy;
+            if let Some(ifc) = self.taffy.get_node_context_mut(holder) {
+                let item = &mut ifc.atoms[atom.slot];
+                item.avail = None;
+                item.avail_h = None;
+            }
+            self.inline[atom.holder] = None;
+        }
+    }
+}
+
 /// Where taffy put each box, by box index.
 pub(crate) struct Laid {
     pub origin: Vec<[f32; 2]>,
@@ -116,11 +135,76 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
         tree.invalidate_room_fits();
     }
     let targets = if features.has(TreeFeatures::INTRINSIC_WIDTH) {
-        crate::sizing::intrinsic_targets(tree)
+        let mut pending = crate::sizing::intrinsic_targets(tree);
+        crate::sizing::intrinsic::resolve_grids(tree, &mut pending, measurer);
+        pending
     } else {
         Vec::new()
     };
-    if features.has(TreeFeatures::CLASSIC_SCROLLBAR) {
+    initial_layout(tree, measurer, laid);
+    let recompute = |tree: &mut BoxTree, laid: &mut Laid, reason: &'static str| {
+        crate::trace::instant("layout.retry", reason, &[]);
+        tree.invalidate_room_fits();
+        tree.compute(measurer);
+        read_into(tree, laid);
+    };
+    if features.has(TreeFeatures::SUBGRID) && crate::subgrid::refine_subgrids(tree, laid) {
+        recompute(tree, laid, "subgrid");
+    }
+    if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, laid) {
+        recompute(tree, laid, "multicol");
+    }
+    if features.has(TreeFeatures::PERCENT_PADDING) && resolve_percent_padding(tree, laid) {
+        recompute(tree, laid, "percent_padding");
+    }
+    let intrinsic = {
+        let mut span = crate::trace::span("layout", "intrinsic_targets");
+        span.arg("count", targets.len() as u64);
+        crate::sizing::size_intrinsic_widths(tree, laid, &targets, measurer)
+    };
+    if intrinsic {
+        recompute(tree, laid, "intrinsic_widths");
+    }
+    if features.has(TreeFeatures::INTRINSIC_WIDTH)
+        && crate::sizing::fit_table_captions(tree, laid, measurer)
+    {
+        recompute(tree, laid, "table_captions");
+    }
+    if features.has(TreeFeatures::OUT_OF_FLOW)
+        && features.has(TreeFeatures::ROW_FLEX_AUTO_W)
+        && size_shrink_to_fit_flex(tree, laid, measurer)
+    {
+        recompute(tree, laid, "shrink_to_fit_flex");
+    }
+    if features.has(TreeFeatures::ANCHOR)
+        && features.has(TreeFeatures::OUT_OF_FLOW)
+        && anchor::resolve_anchor_positions(tree, laid)
+    {
+        recompute(tree, laid, "anchor");
+    }
+    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_negative_imcb(tree, laid) {
+        recompute(tree, laid, "negative_imcb");
+    }
+    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, laid) {
+        recompute(tree, laid, "auto_margins");
+    }
+    if features.has(TreeFeatures::FOLLOW) && scale_ratio_heights(tree, laid) {
+        recompute(tree, laid, "ratio_heights");
+    }
+    if features.has(TreeFeatures::GHOSTS) && follow_ghosts(tree, laid) {
+        recompute(tree, laid, "ghosts");
+    }
+    if tree.floats && !tree.skip_float_dirty && hoist_floats(tree, laid) {
+        tree.compute(measurer);
+        read_into(tree, laid);
+    }
+    if defer_scroll(features) {
+        scroll::finish_extents(tree, laid);
+    }
+}
+
+fn initial_layout(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid: &mut Laid) {
+    if tree.features.has(TreeFeatures::CLASSIC_SCROLLBAR) {
         scroll::settle_scrollbars(tree, measurer, laid);
     } else {
         if tree.viewport_gutters != [0.; 4] {
@@ -129,73 +213,12 @@ pub(crate) fn settle_into(tree: &mut BoxTree, measurer: &dyn TextMeasurer, laid:
         tree.compute(measurer);
         read_into(tree, laid);
     }
-    if features.has(TreeFeatures::SUBGRID) && crate::subgrid::refine_subgrids(tree, laid) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, laid) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::PERCENT_PADDING) && resolve_percent_padding(tree, laid) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if crate::sizing::size_intrinsic_widths(tree, laid, &targets, measurer) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::INTRINSIC_WIDTH)
-        && crate::sizing::fit_table_captions(tree, laid, measurer)
-    {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::OUT_OF_FLOW)
-        && features.has(TreeFeatures::ROW_FLEX_AUTO_W)
-        && size_shrink_to_fit_flex(tree, laid, measurer)
-    {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::ANCHOR)
-        && features.has(TreeFeatures::OUT_OF_FLOW)
-        && anchor::resolve_anchor_positions(tree, laid)
-    {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_negative_imcb(tree, laid) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, laid) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::FOLLOW) && scale_ratio_heights(tree, laid) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if features.has(TreeFeatures::GHOSTS) && follow_ghosts(tree, laid) {
-        tree.invalidate_room_fits();
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
-    if tree.floats && !tree.skip_float_dirty && hoist_floats(tree, laid) {
-        tree.compute(measurer);
-        read_into(tree, laid);
-    }
+}
+
+// 经典滚动条每轮都要读溢出量来决定是否预留空间。只对常见重试路径延后计算。
+fn defer_scroll(features: TreeFeatures) -> bool {
+    !features.has(TreeFeatures::CLASSIC_SCROLLBAR)
+        && features.has(TreeFeatures::INTRINSIC_WIDTH | TreeFeatures::FOLLOW | TreeFeatures::GHOSTS)
 }
 
 /// Attempts an O(subtree) settle for an isolated fixed-size container `container` whose old
@@ -390,16 +413,26 @@ fn margin_box_width(tree: &BoxTree, laid: &Laid, index: usize) -> f32 {
     laid.size[index][0] + sides
 }
 
-fn read_box_parts(
-    tree: &BoxTree,
-    laid: &Laid,
-    index: usize,
-) -> ([f32; 2], [f32; 2], [f32; 4], [f32; 4], [f32; 2]) {
+#[derive(Default)]
+struct BoxParts {
+    origin: [f32; 2],
+    size: [f32; 2],
+    border: [f32; 4],
+    padding: [f32; 4],
+    extent: [f32; 2],
+}
+
+fn read_box_parts(tree: &BoxTree, laid: &Laid, index: usize, defer: bool) -> BoxParts {
     let node = &tree.boxes[index];
     let Ok(layout) = tree.taffy.layout(node.taffy) else {
-        return ([0.; 2], [0.; 2], [0.; 4], [0.; 4], [0.; 2]);
+        return BoxParts::default();
     };
-    let at = match (tree.atom_at.get(&(index as u32)).copied(), node.parent()) {
+    let atom = if node.atomic {
+        tree.atom_at.get(&(index as u32)).copied()
+    } else {
+        None
+    };
+    let at = match (atom, node.parent()) {
         // An atomic inline is where its line put it, in the content box of its block, moved
         // by its `left`/`top` when it is relative (taffy laid it out alone, so it did not).
         (Some(inside), Some(parent)) => {
@@ -419,17 +452,34 @@ fn read_box_parts(
     };
     let b = layout.border;
     let p = layout.padding;
-    (
-        at,
-        [layout.size.width, layout.size.height],
-        [b.top, b.right, b.bottom, b.left],
-        [p.top, p.right, p.bottom, p.left],
-        scroll::scroll_extent(tree, index, layout),
-    )
+    let size = [layout.size.width, layout.size.height];
+    let border = [b.top, b.right, b.bottom, b.left];
+    let padding = [p.top, p.right, p.bottom, p.left];
+    let held = [layout.content_size.width, layout.content_size.height];
+    let extent = if defer {
+        // 独立测量可能改写 Taffy 的几何。保留最近一轮页面的原始内容尺寸。
+        held
+    } else {
+        let bars = [layout.scrollbar_size.width, layout.scrollbar_size.height];
+        scroll::scroll_extent(tree, index, size, border, padding, held, bars)
+    };
+    BoxParts {
+        origin: at,
+        size,
+        border,
+        padding,
+        extent,
+    }
 }
 
-fn write_box_laid(tree: &BoxTree, laid: &mut Laid, index: usize) {
-    let (origin, size, border, padding, extent) = read_box_parts(tree, laid, index);
+pub(crate) fn write_box_laid(tree: &BoxTree, laid: &mut Laid, index: usize) {
+    let BoxParts {
+        origin,
+        size,
+        border,
+        padding,
+        extent,
+    } = read_box_parts(tree, laid, index, false);
     laid.origin[index] = origin;
     laid.size[index] = size;
     laid.border[index] = border;
@@ -448,6 +498,8 @@ fn set_lowered(tree: &BoxTree, laid: &mut Laid, index: usize) {
 }
 
 fn read_into(tree: &BoxTree, laid: &mut Laid) {
+    let _span = crate::trace::span("layout", "read_boxes");
+    let defer = defer_scroll(tree.features);
     laid.origin.clear();
     laid.size.clear();
     laid.border.clear();
@@ -465,15 +517,31 @@ fn read_into(tree: &BoxTree, laid: &mut Laid) {
                 laid.gutters.insert(index as u32, sides);
             }
         }
-        set_lowered(tree, laid, index);
-        let (origin, size, border, padding, extent) = read_box_parts(tree, laid, index);
+        // 此处从空表开始，只有行文根需要记录行前偏移。
+        if tree
+            .taffy
+            .get_node_context(tree.boxes[index].taffy)
+            .is_some()
+        {
+            let before = room_before_lines(tree, index);
+            if before != [0.; 4] {
+                laid.lowered.insert(index as u32, before);
+            }
+        }
+        let BoxParts {
+            origin,
+            size,
+            border,
+            padding,
+            extent,
+        } = read_box_parts(tree, laid, index, defer);
         laid.origin.push(origin);
         laid.size.push(size);
         laid.border.push(border);
         laid.padding.push(padding);
         laid.extent.push(extent);
     }
-    if tree.features.has(TreeFeatures::OVERFLOW_CLIP_EDGE) {
+    if !defer && tree.features.has(TreeFeatures::OVERFLOW_CLIP_EDGE) {
         scroll::count_clip_overflow(tree, laid);
     }
 }

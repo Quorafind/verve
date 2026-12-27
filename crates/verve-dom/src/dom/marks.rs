@@ -93,6 +93,18 @@ pub enum Touch {
     Subject,
     /// Only its inline `style` declarations changed (no other attribute, class or tree change).
     Style,
+    /// 仅通过 classList 增删单个类名。其他写入仍按完整属性变化处理。
+    ClassToken(u64),
+}
+
+/// 只用来排除不可能命中的依赖。大小写折叠和哈希碰撞最多多刷新一些节点。
+pub(crate) fn class_token_key(token: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut key = crate::fxhash::FxHasher::default();
+    for byte in token.bytes() {
+        key.write_u8(byte.to_ascii_lowercase());
+    }
+    key.finish()
 }
 
 impl Dom {
@@ -134,6 +146,10 @@ impl Dom {
     /// Marks `id` changed in its inline `style` attribute only: see [`Touch::Style`].
     pub(crate) fn mark_style(&mut self, id: NodeId) {
         self.mark_touched(id, Touch::Style);
+    }
+
+    pub(super) fn mark_class_token(&mut self, id: NodeId, token: &str) {
+        self.mark_touched(id, Touch::ClassToken(class_token_key(token)));
     }
 
     /// Marks `id` changed as `how`; a node that is marked in two ways is changed all over.

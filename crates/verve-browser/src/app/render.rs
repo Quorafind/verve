@@ -1,56 +1,26 @@
-#[cfg(target_os = "linux")]
-use gpui::ResizeEdge;
 use gpui::prelude::*;
-use gpui::{
-    Context, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Window, div, px, rgb,
-};
+use gpui::{Context, KeyDownEvent, Window, div, px, rgb};
+#[cfg(target_os = "linux")]
+use gpui::{MouseButton, ResizeEdge};
 
 use super::BrowserWindow;
 use crate::ui::address_bar::render as render_address_bar;
 use crate::ui::chrome::{
-    NavButtons, SidebarProps, TabStripActions, TabStripItem, TopFrameProps, nav_button,
-    render_canvas_frame, render_hover_pill, render_sidebar, render_sidebar_resize_handle,
+    NavButtons, TopFrameProps, nav_button, render_canvas_frame, render_sidebar_resize_handle,
     render_top_frame,
 };
 use crate::ui::icons::ChromeIcon;
 use crate::ui::theme::BrowserTheme;
 use crate::url_bar::START_URL;
 
-struct ActiveTabSnapshot {
-    can_back: bool,
-    can_forward: bool,
-    loading: bool,
-    active_url: String,
-    active_title: String,
-    hover_url: String,
-    active_view: Option<gpui::Entity<verve_webview::DomView>>,
-}
+use crate::shell::navigation::ActiveTabSnapshot;
 
 impl BrowserWindow {
     fn active_tab_snapshot(&self) -> ActiveTabSnapshot {
         self.tabs
             .get(self.active)
-            .map(|tab| {
-                let session = tab.session.borrow();
-                ActiveTabSnapshot {
-                    can_back: session.can_back(),
-                    can_forward: session.can_forward(),
-                    loading: session.is_loading(),
-                    active_url: session.url().to_owned(),
-                    active_title: session.title().to_owned(),
-                    hover_url: tab.rendered_hover_url.clone(),
-                    active_view: Some(tab.view.clone()),
-                }
-            })
-            .unwrap_or_else(|| ActiveTabSnapshot {
-                can_back: false,
-                can_forward: false,
-                loading: false,
-                active_url: START_URL.to_owned(),
-                active_title: "Verve Browser".to_owned(),
-                hover_url: String::new(),
-                active_view: None,
-            })
+            .map(|tab| ActiveTabSnapshot::from(&*tab.session.borrow()))
+            .unwrap_or_default()
     }
 
     fn build_nav_buttons(
@@ -118,78 +88,8 @@ impl BrowserWindow {
         )
     }
 
-    fn render_sidebar_panel(
-        &self,
-        tab: &ActiveTabSnapshot,
-        window: &Window,
-        theme: BrowserTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let tabs: Vec<TabStripItem> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let session = item.session.borrow();
-                TabStripItem {
-                    index,
-                    title: session.title().to_owned(),
-                    loading: session.is_loading(),
-                    active: index == self.active,
-                    frozen: session.is_frozen(),
-                    discarded: session.is_discarded(),
-                    can_toggle_freeze: session.can_toggle_background_freeze(),
-                }
-            })
-            .collect();
-        let nav = self.build_nav_buttons(tab, theme, cx);
-        let address = self.build_address_bar(&tab.active_url, window, theme, cx);
-        render_sidebar(
-            SidebarProps {
-                width: self.sidebar_width,
-                loading: tab.loading,
-                drop_slot: self.tab_drop_slot,
-                tabs,
-                actions: TabStripActions {
-                    on_select: Box::new(|this: &mut Self, index, window, cx| {
-                        this.select_tab(index, window, cx);
-                    }),
-                    on_close: Box::new(|this: &mut Self, index, window, cx| {
-                        this.close_tab(index, window, cx);
-                    }),
-                    on_toggle_freeze: Box::new(|this: &mut Self, index, _, cx| {
-                        if let Some(tab) = this.tabs.get(index)
-                            && tab.session.borrow_mut().toggle_background_freeze()
-                        {
-                            cx.notify();
-                        }
-                    }),
-                    on_new_tab: Box::new(|this: &mut Self, window, cx| {
-                        this.open_tab(START_URL.to_owned(), true, window, cx);
-                    }),
-                    on_drop_tab: Box::new(|this: &mut Self, from, target, window, cx| {
-                        this.drop_tab_on_item(from, target, window, cx);
-                    }),
-                    on_drop_tail: Box::new(|this: &mut Self, from, slot, window, cx| {
-                        this.move_tab_to_slot(from, slot, window, cx);
-                    }),
-                    on_hover_slot: Box::new(|this: &mut Self, slot, cx| {
-                        this.set_tab_drop_slot(slot, cx);
-                    }),
-                    on_toggle_sidebar: Box::new(|this: &mut Self, window, cx| {
-                        this.toggle_sidebar(window, cx);
-                    }),
-                },
-                nav,
-                address,
-                theme,
-            },
-            cx,
-        )
-    }
-
     fn render_workspace(
-        &self,
+        &mut self,
         tab: &ActiveTabSnapshot,
         viewport: gpui::Stateful<gpui::Div>,
         window: &Window,
@@ -200,28 +100,42 @@ impl BrowserWindow {
             return render_canvas_frame(viewport, false, true, theme);
         }
 
-        let top_props = if self.sidebar_open {
-            TopFrameProps {
-                sidebar_open: true,
-                active_title: tab.active_title.clone(),
-                theme,
-                on_toggle_sidebar: None,
-                nav: None,
-                address: None,
-            }
+        let nav = self.build_nav_buttons(tab, theme, cx);
+        let address = self.build_address_bar(&tab.active_url, window, theme, cx);
+        if self.little.is_some() {
+            return self.render_little(viewport, nav, address, window, theme, cx);
+        }
+        let tools = Some(self.window_tools(window, theme, cx));
+        let floating = self.sidebar_hover.visible;
+        let (sidebar, top_props) = if self.sidebar_open || floating {
+            (
+                Some(self.render_sidebar_panel(nav, address, tab.loading, theme, cx)),
+                TopFrameProps {
+                    sidebar_open: true,
+                    active_title: tab.active_title.clone(),
+                    tools,
+                    theme,
+                    on_toggle_sidebar: None,
+                    nav: None,
+                    address: None,
+                },
+            )
         } else {
-            TopFrameProps {
-                sidebar_open: false,
-                active_title: tab.active_title.clone(),
-                theme,
-                on_toggle_sidebar: Some(Box::new(|this: &mut Self, window, cx| {
-                    this.toggle_sidebar(window, cx);
-                })),
-                nav: Some(self.build_nav_buttons(tab, theme, cx)),
-                address: Some(self.build_address_bar(&tab.active_url, window, theme, cx)),
-            }
+            (
+                None,
+                TopFrameProps {
+                    sidebar_open: false,
+                    active_title: tab.active_title.clone(),
+                    tools,
+                    theme,
+                    on_toggle_sidebar: Some(Box::new(|this: &mut Self, window, cx| {
+                        this.toggle_sidebar(window, cx);
+                    })),
+                    nav: Some(nav),
+                    address: Some(address),
+                },
+            )
         };
-
         let main_col = div()
             .flex_1()
             .min_w(px(0.))
@@ -237,7 +151,7 @@ impl BrowserWindow {
                 theme,
             ));
 
-        let mut row = div()
+        let row = div()
             .flex_1()
             .min_h(px(0.))
             .w_full()
@@ -245,8 +159,8 @@ impl BrowserWindow {
             .flex_row()
             .bg(rgb(theme.chrome));
         if self.sidebar_open {
-            row = row
-                .child(self.render_sidebar_panel(tab, window, theme, cx))
+            return row
+                .child(sidebar.expect("docked sidebar"))
                 .child(render_sidebar_resize_handle(
                     theme,
                     |this: &mut Self, cx| {
@@ -254,41 +168,105 @@ impl BrowserWindow {
                         cx.notify();
                     },
                     cx,
-                ));
+                ))
+                .child(main_col);
         }
-        row.child(main_col)
+        // 浮动侧栏只覆盖画布，当前页与各分屏沿用收起时的视口。
+        row.child(main_col).when(self.can_reveal_sidebar(), |d| {
+            d.relative()
+                .child(self.sidebar_hover_area(theme, cx).children(sidebar))
+        })
     }
 
-    fn build_viewport(
+    fn sidebar_hover_area(
         &self,
-        tab: &ActiveTabSnapshot,
         theme: BrowserTheme,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let page_bg = if self.dom_fullscreen {
-            rgb(0x0000_0000)
-        } else {
-            rgb(theme.page)
-        };
-        let mut viewport = div()
-            .id("browser-viewport")
-            .relative()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .overflow_hidden()
-            .bg(page_bg);
-        if let Some(view) = tab.active_view.clone() {
-            viewport = viewport.child(view);
+        let floating = self.sidebar_hover.visible;
+        div()
+            .id("sidebar-hover")
+            .debug_selector(|| "sidebar-hover".into())
+            .absolute()
+            .left_0()
+            .top(px(if floating {
+                0.
+            } else {
+                crate::shell::layout::TOP_FRAME_HEIGHT
+            }))
+            .bottom_0()
+            .w(px(if floating {
+                self.sidebar_width
+            } else {
+                crate::shell::layout::FRAME_PAD
+            }))
+            .on_hover(cx.listener(Self::hover_sidebar))
+            .when(floating, |overlay| {
+                overlay
+                    .occlude()
+                    .shadow_xl()
+                    .bg(rgb(theme.chrome))
+                    .on_drag_move(cx.listener(Self::drag_sidebar))
+            })
+    }
+}
+
+impl BrowserWindow {
+    fn capture_browser_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capture_switcher_key(event, window, cx) {
+            return;
         }
-        if !self.dom_fullscreen && !tab.hover_url.is_empty() {
-            viewport = viewport.child(render_hover_pill(&tab.hover_url, theme));
+        if self.page_menu.is_some() {
+            self.menu_key = Some(event.keystroke.key.clone());
+            self.capture_menu_key(event, window, cx);
+            return;
         }
-        viewport
+        if self.menu_key.as_ref() == Some(&event.keystroke.key) {
+            self.menu_key = None;
+        }
+        if self.dragging_resize() {
+            self.finish_resize(None, event.keystroke.key == "escape", window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.palette_open() {
+            return;
+        }
+        if self.boosts_open() {
+            self.capture_boost_key(event, window, cx);
+            return;
+        }
+        if self.snapshot_open() {
+            if event.keystroke.key == "escape" {
+                self.close_snapshot(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.capture_little_key(event, window, cx) {
+            return;
+        }
+        if self.capture_desk_key(event, window, cx) {
+            return;
+        }
+        if self.capture_settings_key(event, window, cx) {
+            return;
+        }
+        self.capture_fullscreen_key(event, window, cx);
     }
 }
 
 impl Render for BrowserWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.can_reveal_sidebar() {
+            self.sidebar_hover = Default::default();
+        }
+        self.update_pane_widths(window);
         self.sync_active_viewport(window, cx);
         if !self.address_focus.is_focused(window) && self.url_editor.is_editing() {
             let url = self
@@ -305,50 +283,54 @@ impl Render for BrowserWindow {
             appearance,
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
-        let theme = BrowserTheme::from_appearance(appearance);
+        let theme = BrowserTheme::from_appearance(appearance)
+            .tinted(self.workspace.current().color, self.dark);
         let shell_bg = if self.dom_fullscreen {
             rgb(0x0000_0000)
         } else {
             rgb(theme.chrome)
         };
-        let viewport = self.build_viewport(&tab, theme);
-
+        if !cx.has_active_drag() {
+            self.pane_drop = None;
+            self.tab_drop_slot = None;
+        }
+        let viewport = self.render_pages(window, theme, cx);
         let mut root = div()
             .id("browser-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(shell_bg)
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if this.resizing_sidebar {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.set_sidebar_width(f32::from(event.position.x), window, cx);
-                    } else {
-                        this.resizing_sidebar = false;
-                        cx.notify();
-                    }
+            .text_color(rgb(theme.text))
+            .child(self.resize_events(cx))
+            .capture_key_down(cx.listener(Self::capture_browser_key))
+            .on_modifiers_changed(cx.listener(Self::switcher_modifiers))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.menu_key.as_ref() == Some(&event.keystroke.key) {
+                    this.menu_key = None;
+                    cx.stop_propagation();
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                    if this.resizing_sidebar {
-                        this.resizing_sidebar = false;
-                        cx.notify();
-                    }
-                }),
-            )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.capture_fullscreen_key(event, window, cx);
-            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_global_shortcut(event, window, cx);
+                if !this.interaction_blocked() {
+                    this.handle_global_shortcut(event, window, cx);
+                }
             }))
-            .child(self.render_workspace(&tab, viewport, window, theme, cx));
-
+            .child(self.render_workspace(&tab, viewport, window, theme, cx))
+            .child(self.swipe_layer(cx));
         if let Some(panel) = self.render_devtools(window, cx) {
             root = root.child(panel);
         }
+        root = root
+            .children(self.render_peek(window, theme, cx))
+            .children(self.resize_layer(window, theme))
+            .children(self.render_snapshot(theme, cx))
+            .children(self.render_boosts(theme, cx))
+            .when(self.palette_open(), |d| d.child(self.palette.clone()))
+            .children(self.render_notice(theme))
+            .children(self.render_page_menu(window, theme, cx))
+            .children(self.render_switcher(window, theme, cx));
         #[cfg(target_os = "linux")]
         {
             root = root.child(render_resize_handles());

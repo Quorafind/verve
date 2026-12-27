@@ -6,20 +6,16 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+mod check;
 
-use gpui::{
-    App, AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
-use verve_browser::app::BrowserWindow;
-use verve_browser::cookies::BrowserCookies;
-use verve_browser::page_guest::{TabInit, TabSession};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use gpui::{App, Application, QuitMode};
+use verve_browser::app::little;
+use verve_browser::terminal::attach_parent_console;
 use verve_browser::url_bar::{START_URL, normalize_input};
-use verve_layout::HeadlessMeasurer;
-use verve_webview::GpuiMeasurer;
 
 #[cfg(all(
     not(feature = "alloc-trace"),
@@ -98,8 +94,12 @@ fn init_allocator() {}
 enum Mode {
     Version,
     Help,
+    Invalid(&'static str),
     Gui {
         urls: Vec<String>,
+        little: bool,
+        data_dir: Option<PathBuf>,
+        explicit_data_dir: bool,
         jitless: bool,
         console: bool,
         control_file: Option<PathBuf>,
@@ -108,67 +108,202 @@ enum Mode {
     Check {
         url: String,
         screenshot: Option<PathBuf>,
+        layout_trace: Option<PathBuf>,
         timeout: Duration,
         jitless: bool,
         console: bool,
+        options: check::Options,
     },
 }
 
 const USAGE: &str =
-    "usage: verve-browser [--console] [--control] [--control-file <path>] [--jitless] [url ...]
-       verve-browser --check <url> [--screenshot <path>] [--timeout <secs>] [--console] [--jitless]
+    "usage: verve-browser [--data-dir <dir> | --in-memory] [--console] [--control] [--control-file <path>] [--jitless] [url ...]
+       verve-browser [--data-dir <dir> | --in-memory] --little [url-or-search]
+       verve-browser [--data-dir <dir> | --in-memory] --external <http(s)-url>
+       verve-browser --check <url> [--screenshot <path>] [--layout-trace <new-path>] [--viewport <width>x<height>] [--timeout <secs>] [--timings] [--web-fonts] [--reduce-motion] [--settle-ms <ms>] [--repeat-once] [--console] [--jitless]
        verve-browser --version";
 
-fn parse_args() -> Mode {
-    let mut args = std::env::args().skip(1);
+fn path_arg(args: &mut impl Iterator<Item = String>) -> Option<PathBuf> {
+    args.next()
+        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+        .map(PathBuf::from)
+}
+
+fn external_arg(
+    args: &mut impl Iterator<Item = String>,
+    has_target: bool,
+) -> Result<String, &'static str> {
+    // 系统处理程序只传入一条 URL。拒绝其它参数，防止外部链接变成启动选项。
+    let url = args
+        .next()
+        .and_then(|s| little::external_url(&s))
+        .ok_or("--external requires an HTTP(S) URL")?;
+    if args.next().is_some() || has_target {
+        return Err("--external must be followed by a single URL");
+    }
+    Ok(url)
+}
+
+fn gui_data_dir(data_dir: Option<PathBuf>, in_memory: bool, diagnostics: bool) -> Option<PathBuf> {
+    // 控制台和自动化默认不读取或改写日常浏览工作区。
+    let controlled =
+        diagnostics || std::env::var_os("VERVE_CONTROL_FILE").is_some_and(|v| !v.is_empty());
+    if !in_memory && !controlled && data_dir.is_none() {
+        return verve_browser::workspace::default_data_dir();
+    }
+    data_dir
+}
+
+fn timeout_arg(args: &mut impl Iterator<Item = String>) -> Option<Duration> {
+    let secs = args.next()?.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.max(1)))
+}
+
+#[derive(Default)]
+struct CheckArgs {
+    url: Option<String>,
+    options: check::Options,
+    screenshot: Option<PathBuf>,
+    layout_trace: Option<PathBuf>,
+    timeout: Option<Duration>,
+}
+
+impl CheckArgs {
+    fn consume(
+        &mut self,
+        arg: &str,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<bool, &'static str> {
+        match arg {
+            "--check" => {
+                let url = args.next().ok_or("--check requires a URL")?;
+                let value = url.trim();
+                if value.is_empty()
+                    || value.starts_with("--")
+                    || matches!(value, "-h" | "-v" | "-V")
+                {
+                    return Err("--check requires a URL");
+                }
+                self.url = Some(url);
+            }
+            "--timings" => self.options.timings = true,
+            "--web-fonts" => self.options.web_fonts = true,
+            "--reduce-motion" => self.options.reduce_motion = true,
+            "--viewport" => {
+                self.options.viewport = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(check::viewport)
+                        .ok_or("--viewport requires width x height, e.g. 585x800")?,
+                );
+            }
+            "--repeat-once" => self.options.repeat = true,
+            "--settle-ms" => {
+                let ms = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--settle-ms requires a non-negative integer")?;
+                self.options.settle = Some(Duration::from_millis(ms));
+            }
+            "--screenshot" => self.screenshot = args.next().map(PathBuf::from),
+            "--layout-trace" => {
+                self.layout_trace = Some(path_arg(args).ok_or("--layout-trace requires a path")?);
+            }
+            "--timeout" => self.timeout = timeout_arg(args).or(self.timeout),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if let Some(trace) = &self.layout_trace {
+            if self.url.is_none() {
+                return Err("--layout-trace requires --check");
+            }
+            if self.screenshot.as_ref() == Some(trace) {
+                return Err(OUTPUT_CONFLICT);
+            }
+        }
+        if self.options != check::Options::default() && self.url.is_none() {
+            return Err("measurement options require --check");
+        }
+        Ok(())
+    }
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Mode {
     let mut urls = Vec::new();
-    let mut check_url: Option<String> = None;
-    let mut screenshot: Option<PathBuf> = None;
-    let mut timeout = Duration::from_secs(15);
+    let mut check = CheckArgs::default();
     let mut jitless = false;
     let mut console = false;
     let mut enable_control = false;
     let mut control_file: Option<PathBuf> = None;
+    let mut little = false;
+    let mut in_memory = false;
+    let mut data_dir = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" | "-v" => return Mode::Version,
             "--help" | "-h" => return Mode::Help,
             "--jitless" => jitless = true,
+            "--little" => little = true,
+            "--external" => {
+                match external_arg(&mut args, little || !urls.is_empty()) {
+                    Ok(url) => urls.push(url),
+                    Err(reason) => return Mode::Invalid(reason),
+                }
+                little = true;
+            }
+            "--in-memory" => in_memory = true,
+            "--data-dir" => {
+                let Some(path) = path_arg(&mut args) else {
+                    return Mode::Invalid("--data-dir requires a directory");
+                };
+                data_dir = Some(path);
+            }
             "--console" => console = true,
             "--control" => enable_control = true,
             "--control-file" => {
+                let Some(path) = path_arg(&mut args) else {
+                    return Mode::Invalid("--control-file requires a path");
+                };
                 enable_control = true;
-                control_file = args.next().map(PathBuf::from);
+                control_file = Some(path);
             }
-            "--check" => {
-                check_url = args.next();
-            }
-            "--screenshot" => {
-                screenshot = args.next().map(PathBuf::from);
-            }
-            "--timeout" => {
-                if let Some(val) = args.next()
-                    && let Ok(secs) = val.parse::<u64>()
-                {
-                    timeout = Duration::from_secs(secs.max(1));
-                }
-            }
-            other => urls.push(normalize_input(other)),
+            other => match check.consume(other, &mut args) {
+                Ok(true) => {}
+                Ok(false) => urls.push(normalize_input(other)),
+                Err(reason) => return Mode::Invalid(reason),
+            },
         }
     }
 
-    if let Some(url) = check_url {
+    if in_memory && data_dir.is_some() {
+        return Mode::Invalid("choose either --in-memory or --data-dir");
+    }
+    if let Err(reason) = check.validate() {
+        return Mode::Invalid(reason);
+    }
+    if little && (urls.len() > 1 || check.url.is_some() || enable_control || console) {
+        return Mode::Invalid("Little windows accept a single address and no control server");
+    }
+    if let Some(url) = check.url {
         Mode::Check {
             url: normalize_input(&url),
-            screenshot,
-            timeout,
+            screenshot: check.screenshot,
+            layout_trace: check.layout_trace,
+            timeout: check.timeout.unwrap_or(Duration::from_secs(15)),
             jitless,
             console,
+            options: check.options,
         }
     } else {
         Mode::Gui {
             urls,
+            little,
+            explicit_data_dir: data_dir.is_some(),
+            data_dir: gui_data_dir(data_dir, in_memory, enable_control || console),
             jitless,
             console,
             control_file,
@@ -184,96 +319,7 @@ fn disable_jit_for_process() {
     }
 }
 
-fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duration) -> ExitCode {
-    let start = Instant::now();
-    verve_browser::net::prewarm(std::slice::from_ref(&url));
-    let mut tab = TabSession::new(TabInit {
-        id: 1,
-        url: url.clone(),
-        viewport: (1280., 800., 1.),
-        dark: false,
-        visible: true,
-        measurer: Arc::new(HeadlessMeasurer),
-        cookies: BrowserCookies::new(),
-        remote_fonts: false,
-        wake: Arc::new(|| {}),
-    });
-
-    let mut latest_list = None;
-    let mut latest_images = Arc::new(verve_layout::ImageTable::default());
-    let mut latest_videos = Arc::new(verve_page::VideoFrameTable::default());
-    let mut settled_at: Option<Instant> = None;
-    while start.elapsed() < timeout {
-        let (view, _actions) = tab.poll();
-        if let Some(v) = view {
-            if let Some(list) = v.display_list {
-                latest_list = Some(list);
-            }
-            latest_images = v.images;
-            if !tab.has_live_videos() {
-                latest_videos = v.videos;
-            }
-        }
-        if let Some(videos) = tab.poll_live_videos() {
-            latest_videos = videos;
-        }
-        if !tab.is_loading() && latest_list.is_some() {
-            let since = *settled_at.get_or_insert_with(Instant::now);
-            if since.elapsed() >= Duration::from_millis(350) {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-
-    let elapsed_ms = start.elapsed().as_millis();
-    let items = latest_list.as_ref().map_or(0, |l| l.items.len());
-    let sandbox = tab
-        .eval_blocking(
-            "String(typeof process === 'undefined' && typeof require === 'undefined' && typeof Buffer === 'undefined')".into(),
-            Duration::from_secs(2),
-        )
-        .unwrap_or_else(|e| format!("err:{e}"));
-
-    println!(
-        "url={} final_url={} title={:?} elapsed_ms={} paint_items={} sandbox_clean={}",
-        url,
-        tab.url(),
-        tab.title(),
-        elapsed_ms,
-        items,
-        sandbox
-    );
-    tab.flush_and_trace_blocking(Duration::from_secs(2));
-    verve::js_profile::flush();
-
-    if let (Some(path), Some(list)) = (screenshot, latest_list)
-        && let Err(err) = verve_webview::screenshot::write_with_videos(
-            &path,
-            &list,
-            &latest_images,
-            &latest_videos,
-            (1280, 800),
-            Some([1., 1., 1., 1.]),
-        )
-    {
-        eprintln!("verve-browser: screenshot failed: {err}");
-        return ExitCode::FAILURE;
-    }
-
-    if items > 0 && !tab.is_loading() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-fn run_gui(initial_urls: Vec<String>) -> ExitCode {
-    let urls = if initial_urls.is_empty() {
-        vec![START_URL.to_owned()]
-    } else {
-        initial_urls
-    };
+fn run_gui(urls: Vec<String>, little: bool, data_dir: Option<PathBuf>) -> ExitCode {
     // Overlap network service/TLS root-cert/preconnect, GPUI GPU warm-up, and Bushtit realm
     // snapshot prewarm in parallel before the window opens. WebGL initializes lazily on first
     // WebGL context so non-WebGL pages (such as video playback) avoid DX12 adapter overhead.
@@ -284,48 +330,20 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
         .spawn(|| {
             let _ = verve::warm_realm_snapshot();
         });
-    let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    let platform = gpui_platform::current_platform(false);
+    let fonts = platform.text_system();
+    let application =
+        Application::with_platform(platform).with_quit_mode(QuitMode::LastWindowClosed);
+    let (links, incoming) = async_channel::bounded(32);
+    application.on_open_urls(move |urls| {
+        for url in urls.iter().filter_map(|url| little::external_url(url)) {
+            let _ = links.try_send(url);
+        }
+    });
     application.run(move |cx: &mut App| {
+        cx.set_global(verve_browser::timeline::SnapshotFonts(fonts));
         verve_webview::finish_gpu_prewarm();
-        let measurer = Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system())));
-        let cookies = BrowserCookies::new();
-        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-        let focus = !std::env::var_os("VERVE_NO_FOCUS").is_some_and(|v| !v.is_empty() && v != "0");
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Verve Browser".into()),
-                appears_transparent: true,
-                ..TitlebarOptions::default()
-            }),
-            window_decorations: cfg!(target_os = "linux")
-                .then_some(gpui::WindowDecorations::Client),
-            window_min_size: Some(size(px(900.), px(560.))),
-            focus,
-            show: true,
-            inactive_frame_interval: None,
-            ..WindowOptions::default()
-        };
-        let open_task = cx.open_window(options, |window, cx| {
-            cx.new(|cx| BrowserWindow::new(urls, measurer, cookies, wake_tx, window, cx))
-        });
-        cx.spawn(async move |cx| {
-            let Ok(handle) = open_task.await else {
-                cx.update(|cx| cx.quit());
-                return;
-            };
-            let mut cx = cx.clone();
-            while wake_rx.recv().await.is_ok() {
-                let ok = handle.update(&mut cx, |view, window, cx| {
-                    view.pump(window, cx);
-                });
-                if ok.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        little::launch(urls, little, data_dir, incoming, cx);
     });
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if std::env::var_os("VERVE_MEM_DUMP").is_some_and(|v| !v.is_empty() && v != "0") {
@@ -342,39 +360,45 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(windows)]
-fn attach_parent_console() {
-    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-    const FILE_TYPE_UNKNOWN: u32 = 0;
-    const INVALID_HANDLE_VALUE: isize = -1;
-    unsafe extern "system" {
-        fn AttachConsole(dw_process_id: u32) -> i32;
-        fn GetStdHandle(n_std_handle: u32) -> isize;
-        fn GetFileType(h_file: isize) -> u32;
-    }
-    // SAFETY: Standard Win32 handle queries; only attach to the parent console when neither stdout
-    // nor stderr is already redirected to a valid pipe/file handle.
-    unsafe {
-        let valid =
-            |h: isize| h != 0 && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
-        if valid(GetStdHandle(STD_OUTPUT_HANDLE)) || valid(GetStdHandle(STD_ERROR_HANDLE)) {
-            return;
-        }
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-    }
-}
+const OUTPUT_CONFLICT: &str = "--layout-trace and --screenshot require different paths";
 
-#[cfg(not(windows))]
-fn attach_parent_console() {}
+fn run_check(
+    url: String,
+    screenshot: Option<PathBuf>,
+    layout_trace: Option<&Path>,
+    timeout: Duration,
+    options: check::Options,
+) -> ExitCode {
+    let Some(path) = layout_trace else {
+        return check::run(url, screenshot, timeout, options);
+    };
+    if let Err(error) = verve_layout::trace::start_new(path) {
+        eprintln!(
+            "verve-browser: cannot create --layout-trace {}: {error}",
+            path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    // 文件创建后才能解析指向它的符号链接和相对路径别名。
+    let code = if let Some(image) = &screenshot
+        && let (Ok(image), Ok(trace)) = (image.canonicalize(), path.canonicalize())
+        && image == trace
+    {
+        eprintln!("verve-browser: {OUTPUT_CONFLICT}");
+        ExitCode::FAILURE
+    } else {
+        check::run(url, screenshot, timeout, options)
+    };
+    verve_layout::trace::finish();
+    code
+}
 
 fn main() -> ExitCode {
     init_allocator();
     if std::env::var_os("VERVE_TRACE_STARTUP").is_some_and(|v| !v.is_empty() && v != "0") {
         verve::timing::enable(|_| {});
     }
-    match parse_args() {
+    match parse_args(std::env::args().skip(1)) {
         Mode::Version => {
             attach_parent_console();
             println!("verve-browser {}", env!("CARGO_PKG_VERSION"));
@@ -385,43 +409,89 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Mode::Invalid(reason) => {
+            attach_parent_console();
+            eprintln!("verve-browser: {reason}\n{USAGE}");
+            ExitCode::FAILURE
+        }
         Mode::Check {
             url,
             screenshot,
+            layout_trace,
             timeout,
             jitless,
             console,
+            options,
         } => {
             if jitless {
                 disable_jit_for_process();
             }
             let _ = init_console_diag(console, None);
             attach_parent_console();
-            run_headless_check(url, screenshot, timeout)
+            run_check(url, screenshot, layout_trace.as_deref(), timeout, options)
         }
         Mode::Gui {
             urls,
+            little,
+            data_dir,
+            explicit_data_dir,
             jitless,
             console,
             control_file,
             enable_control,
         } => {
+            // 在转交外链、启动网络预热和创建窗口之前固定这一进程的数据目录。
+            let data_dir = match verve_browser::locations::initialize(data_dir) {
+                Ok(root) => root,
+                Err(error) if explicit_data_dir => {
+                    attach_parent_console();
+                    eprintln!("verve-browser: cannot use --data-dir: {error}");
+                    return ExitCode::FAILURE;
+                }
+                Err(_) => None,
+            };
+            if little
+                && let Some(dir) = data_dir.as_deref()
+                && little::forward(dir, urls.first().map_or(START_URL, String::as_str))
+            {
+                return ExitCode::SUCCESS;
+            }
             if jitless {
                 disable_jit_for_process();
             }
-            let ctl = if enable_control || console {
-                let path =
-                    control_file.or_else(|| Some(verve_browser::ctl::default_control_path()));
-                verve_browser::ctl::init(path)
-            } else {
-                verve_browser::ctl::init(None)
-            };
-            let _ = init_console_diag(console, ctl.as_deref());
-            let code = run_gui(urls);
-            verve_browser::ctl::cleanup();
-            code
+            if little {
+                return run_gui(urls, true, data_dir);
+            }
+            run_main_window(urls, data_dir, enable_control, console, control_file)
         }
     }
+}
+
+fn run_main_window(
+    urls: Vec<String>,
+    data_dir: Option<PathBuf>,
+    enable_control: bool,
+    console: bool,
+    control_file: Option<PathBuf>,
+) -> ExitCode {
+    let ctl = if enable_control || console {
+        let path = control_file.or_else(|| Some(verve_browser::ctl::default_control_path()));
+        verve_browser::ctl::init(path)
+    } else {
+        verve_browser::ctl::init(None)
+    };
+    #[cfg(feature = "devtools")]
+    if enable_control && ctl.is_none() {
+        attach_parent_console();
+        eprintln!(
+            "verve-browser: cannot start local control. Choose an unused, writable --control-file path."
+        );
+        return ExitCode::FAILURE;
+    }
+    let _ = init_console_diag(console, ctl.as_deref());
+    let code = run_gui(urls, false, data_dir);
+    verve_browser::ctl::cleanup();
+    code
 }
 
 fn init_console_diag(spawn_helper: bool, ctl_path: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -431,5 +501,203 @@ fn init_console_diag(spawn_helper: bool, ctl_path: Option<&std::path::Path>) -> 
         Some(log)
     } else {
         verve_browser::diag::init(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Mode {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn layout_trace_is_a_separate_check_output() {
+        let Mode::Check {
+            layout_trace,
+            screenshot,
+            options,
+            ..
+        } = parse(&[
+            "--layout-trace",
+            "trace.json",
+            "--check",
+            "example.org",
+            "--timings",
+            "--screenshot",
+            "page.png",
+        ])
+        else {
+            panic!("expected a traced check");
+        };
+        assert_eq!(layout_trace.as_deref(), Some(Path::new("trace.json")));
+        assert_eq!(screenshot.as_deref(), Some(Path::new("page.png")));
+        assert!(options.timings);
+    }
+
+    #[test]
+    fn layout_trace_requires_check_and_a_distinct_output_path() {
+        for args in [
+            &["--layout-trace", "trace.json"][..],
+            &["--check", "example.org", "--layout-trace"],
+            &["--check", "example.org", "--layout-trace", "--timings"],
+            &[
+                "--check",
+                "example.org",
+                "--screenshot",
+                "out",
+                "--layout-trace",
+                "out",
+            ],
+        ] {
+            assert!(matches!(parse(args), Mode::Invalid(_)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn measurements_require_check_and_preserve_zero_settle() {
+        let Mode::Check { options, .. } = parse(&[
+            "--timings",
+            "--web-fonts",
+            "--reduce-motion",
+            "--repeat-once",
+            "--viewport",
+            "585x800",
+            "--settle-ms",
+            "0",
+            "--check",
+            "example.org",
+        ]) else {
+            panic!("expected a measurement");
+        };
+        assert!(options.timings && options.web_fonts && options.repeat);
+        assert!(options.reduce_motion);
+        assert_eq!(options.viewport, Some((585, 800)));
+        assert_eq!(options.settle, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn missing_check_url_never_launches_a_window_or_consumes_a_flag() {
+        for args in [
+            &["--check"][..],
+            &["--check", "--timings"],
+            &["--check", " "],
+            &["--check", "example.org", "--check"],
+        ] {
+            assert!(
+                matches!(parse(args), Mode::Invalid("--check requires a URL")),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn measurement_flags_require_check_and_settle_requires_milliseconds() {
+        for args in [
+            &["--timings"][..],
+            &["--web-fonts"],
+            &["--reduce-motion"],
+            &["--viewport", "585x800"],
+            &["--check", "example.org", "--viewport", "0x800"],
+            &["--check", "example.org", "--viewport", "8000x8000"],
+            &["--check", "example.org", "--viewport", "800x"],
+            &["--check", "example.org", "--viewport"],
+            &["--repeat-once"],
+            &["--settle-ms", "0"],
+            &["--check", "example.org", "--settle-ms"],
+            &["--check", "example.org", "--settle-ms", "--timings"],
+            &["--settle-ms", "-1", "--check", "example.org"],
+        ] {
+            assert!(matches!(parse(args), Mode::Invalid(_)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn little_is_explicit_and_does_not_change_regular_url_launches() {
+        let Mode::Gui { urls, little, .. } = parse(&["example.org", "localhost:8000"]) else {
+            panic!("expected a regular browser window")
+        };
+        assert!(!little);
+        assert_eq!(urls, ["https://example.org", "http://localhost:8000"]);
+        let Mode::Gui {
+            urls,
+            little,
+            data_dir,
+            ..
+        } = parse(&["--little", "--in-memory", "two words"])
+        else {
+            panic!("expected a search in a Little window")
+        };
+        assert!(little);
+        assert_eq!(data_dir, None);
+        assert_eq!(urls, [normalize_input("two words")]);
+        assert!(matches!(parse(&["--little", "a", "b"]), Mode::Invalid(_)));
+        assert!(matches!(
+            parse(&["--little", "--control"]),
+            Mode::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn system_handler_does_not_interpret_an_external_link_as_options_or_a_search() {
+        let Mode::Gui {
+            urls,
+            little,
+            data_dir,
+            ..
+        } = parse(&[
+            "--data-dir",
+            "test-data",
+            "--external",
+            "https://example.org/path?q=42",
+        ])
+        else {
+            panic!("expected an external link")
+        };
+        assert!(little);
+        assert_eq!(data_dir, Some(PathBuf::from("test-data")));
+        assert_eq!(urls, ["https://example.org/path?q=42"]);
+        for args in [
+            &["--external"][..],
+            &["--external", "--control"],
+            &["--external", "https://example.org", "--in-memory"],
+            &["--external", "not a URL"],
+            &["--external", "file:///local"],
+            &["--external", "data:text/html,test"],
+            &[
+                "--check",
+                "about:blank",
+                "--external",
+                "https://example.org",
+            ],
+        ] {
+            assert!(matches!(parse(args), Mode::Invalid(_)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn automation_is_in_memory_unless_given_a_directory() {
+        for option in ["--control", "--console", "--in-memory"] {
+            assert!(matches!(parse(&[option]), Mode::Gui { data_dir: None, .. }));
+        }
+        assert!(matches!(
+            parse(&["--control-file", "control.txt", "--data-dir", "profiles"]),
+            Mode::Gui { data_dir: Some(dir), enable_control: true, .. } if dir == std::path::Path::new("profiles")
+        ));
+        assert!(matches!(parse(&["--data-dir"]), Mode::Invalid(_)));
+        assert!(matches!(parse(&["--control-file"]), Mode::Invalid(_)));
+        assert!(matches!(
+            parse(&["--control-file", "--little"]),
+            Mode::Invalid(_)
+        ));
+        assert!(matches!(
+            parse(&["--data-dir", "--little"]),
+            Mode::Invalid(_)
+        ));
+        assert!(matches!(
+            parse(&["--data-dir", "profiles", "--in-memory"]),
+            Mode::Invalid(_)
+        ));
     }
 }

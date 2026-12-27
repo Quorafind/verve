@@ -22,7 +22,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use verve::Level;
@@ -128,6 +128,7 @@ impl Verdict {
 /// Per-tab lock-free phase state monitored by the background watchdog.
 pub struct TabWatch {
     tab_id: u64,
+    local: Mutex<Weak<LocalConsole>>,
     phase: AtomicU8,
     entered_ms: AtomicU64,
     last_reported_enter_ms: AtomicU64,
@@ -139,6 +140,16 @@ pub struct TabWatch {
 }
 
 impl TabWatch {
+    pub(crate) fn route_to(&self, local: Weak<LocalConsole>) {
+        if let Ok(mut slot) = self.local.lock() {
+            *slot = local;
+        }
+    }
+
+    pub(crate) fn local(&self) -> Option<Arc<LocalConsole>> {
+        self.local.lock().ok()?.upgrade()
+    }
+
     /// Updates the current document URL reported alongside stall/console events.
     pub fn set_url(&self, url: &str) {
         if let Ok(mut guard) = self.url.lock()
@@ -224,6 +235,99 @@ struct DiagRing {
     page_count: usize,
 }
 
+impl DiagRing {
+    fn push(&mut self, mut entry: DiagEntry) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        entry.seq = self.next_seq;
+        match entry.verdict {
+            Verdict::Browser => self.browser_count += 1,
+            Verdict::Page => self.page_count += 1,
+            Verdict::Info => {}
+        }
+        if self.entries.len() >= MAX_RING_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn snapshot(&self) -> (u64, usize, usize, Vec<DiagEntry>) {
+        (
+            self.next_seq,
+            self.browser_count,
+            self.page_count,
+            self.entries.iter().cloned().collect(),
+        )
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.browser_count = 0;
+        self.page_count = 0;
+        self.next_seq = self.next_seq.wrapping_add(1);
+    }
+}
+
+/// 一个窗口在一次 Profile 激活期间独占的日志。来源仅由宿主在会话上绑定，
+/// 不能按可重复的标签编号或 URL 推断。页面只持弱引用，切换后不再投递给新面板。
+pub struct LocalConsole {
+    ring: Mutex<DiagRing>,
+    seq: AtomicU64,
+    wake: async_channel::Sender<()>,
+}
+
+impl LocalConsole {
+    pub fn open(wake: async_channel::Sender<()>) -> Arc<Self> {
+        ensure_hub(None, false);
+        Arc::new(Self::new(wake))
+    }
+
+    fn new(wake: async_channel::Sender<()>) -> Self {
+        Self {
+            ring: Mutex::default(),
+            seq: AtomicU64::new(0),
+            wake,
+        }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut DiagRing)) {
+        if let Ok(mut ring) = self.ring.lock() {
+            change(&mut ring);
+            self.seq.store(ring.next_seq, Ordering::Release);
+        }
+        let _ = self.wake.try_send(());
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> (u64, usize, usize, Vec<DiagEntry>) {
+        self.ring
+            .lock()
+            .map(|ring| ring.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn clear(&self) {
+        self.update(DiagRing::clear);
+    }
+
+    pub fn emit_repl(&self, verdict: Verdict, kind: &str, tab_id: u64, url: &str, message: &str) {
+        emit_event(
+            Some(self),
+            verdict,
+            kind,
+            tab_id,
+            url,
+            "devtools::repl",
+            message,
+            &[],
+            None,
+            None,
+        );
+    }
+}
+
 struct DiagHub {
     started: Instant,
     log_path: Option<PathBuf>,
@@ -235,6 +339,8 @@ struct DiagHub {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+// 只有原有的进程级诊断入口需要全局环。单独打开本机面板不会留存其他窗口的数据。
+static GLOBAL_CAPTURE: AtomicBool = AtomicBool::new(false);
 static HUB: OnceLock<Arc<DiagHub>> = OnceLock::new();
 
 /// Returns whether the `verve-console` diagnostics stream is active in this process.
@@ -243,7 +349,10 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-fn ensure_hub(file: Option<(PathBuf, File)>) -> Arc<DiagHub> {
+fn ensure_hub(file: Option<(PathBuf, File)>, global: bool) -> Arc<DiagHub> {
+    if global {
+        GLOBAL_CAPTURE.store(true, Ordering::Release);
+    }
     if let Some(hub) = HUB.get() {
         if let Some((_path, f)) = file
             && let Ok(mut guard) = hub.writer.lock()
@@ -270,6 +379,7 @@ fn ensure_hub(file: Option<(PathBuf, File)>) -> Arc<DiagHub> {
         ENABLED.store(true, Ordering::Release);
         spawn_watchdog(Arc::clone(&hub));
         emit_event(
+            None,
             Verdict::Info,
             "session_start",
             0,
@@ -310,14 +420,14 @@ pub fn init(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
         .append(true)
         .open(&path)
         .ok()?;
-    let _ = ensure_hub(Some((path.clone(), file)));
+    let _ = ensure_hub(Some((path.clone(), file)), true);
     Some(path)
 }
 
 /// Activates in-memory diagnostics on demand (for the `Ctrl+Shift+I` embedded DevTools panel)
 /// without writing any file to disk, and registers the GPUI wake channel for live updates.
 pub fn enable_in_memory(wake: async_channel::Sender<()>) {
-    let hub = ensure_hub(None);
+    let hub = ensure_hub(None, true);
     if let Ok(mut guard) = hub.ui_wake.lock() {
         *guard = Some(wake);
     }
@@ -347,12 +457,7 @@ pub fn snapshot() -> (u64, usize, usize, Vec<DiagEntry>) {
     let Ok(ring) = hub.ring.lock() else {
         return (0, 0, 0, Vec::new());
     };
-    (
-        ring.next_seq,
-        ring.browser_count,
-        ring.page_count,
-        ring.entries.iter().cloned().collect(),
-    )
+    ring.snapshot()
 }
 
 /// Clears the in-memory console/diagnostic ring buffer (does not erase any JSONL file on disk).
@@ -361,10 +466,7 @@ pub fn clear_ring() {
         return;
     };
     if let Ok(mut ring) = hub.ring.lock() {
-        ring.entries.clear();
-        ring.browser_count = 0;
-        ring.page_count = 0;
-        ring.next_seq = ring.next_seq.wrapping_add(1);
+        ring.clear();
         hub.ring_seq.store(ring.next_seq, Ordering::Release);
     }
     notify_ui(hub);
@@ -372,8 +474,9 @@ pub fn clear_ring() {
 
 /// Appends an interactive console input/output record into the live diagnostic stream.
 pub fn emit_repl(verdict: Verdict, kind: &str, tab_id: u64, url: &str, message: &str) {
-    let _ = ensure_hub(None);
+    let _ = ensure_hub(None, true);
     emit_event(
+        None,
         verdict,
         kind,
         tab_id,
@@ -418,6 +521,7 @@ pub fn register_tab(
     let profile = context.start_js_profile();
     let watch = Arc::new(TabWatch {
         tab_id,
+        local: Mutex::default(),
         phase: AtomicU8::new(Phase::Idle as u8),
         entered_ms: AtomicU64::new(elapsed_ms()),
         last_reported_enter_ms: AtomicU64::new(u64::MAX),
@@ -436,6 +540,17 @@ pub fn register_tab(
 
 /// Emits a page `console.*` or uncaught exception event into the diagnostics stream.
 pub fn emit_console(
+    tab_id: u64,
+    url: &str,
+    level: Level,
+    message: &str,
+    pos: Option<&verve::SourcePos>,
+) {
+    emit_console_to(None, tab_id, url, level, message, pos)
+}
+
+pub(crate) fn emit_console_to(
+    local: Option<&LocalConsole>,
     tab_id: u64,
     url: &str,
     level: Level,
@@ -469,6 +584,7 @@ pub fn emit_console(
         }
     }
     emit_event(
+        local,
         verdict,
         kind,
         tab_id,
@@ -484,6 +600,16 @@ pub fn emit_console(
 /// Emits a navigation/load failure with heuristic blame (`PAGE` for HTTP/network errors, `BROWSER`
 /// for internal engine failures).
 pub fn emit_load_failed(tab_id: u64, url: &str, code: i32, description: &str) {
+    emit_load_failed_to(None, tab_id, url, code, description)
+}
+
+pub(crate) fn emit_load_failed_to(
+    local: Option<&LocalConsole>,
+    tab_id: u64,
+    url: &str,
+    code: i32,
+    description: &str,
+) {
     if !enabled() {
         return;
     }
@@ -493,6 +619,7 @@ pub fn emit_load_failed(tab_id: u64, url: &str, code: i32, description: &str) {
         Verdict::Page
     };
     emit_event(
+        local,
         verdict,
         "load_failed",
         tab_id,
@@ -512,6 +639,7 @@ pub fn emit_lifecycle(tab_id: u64, url: &str, kind: &str, detail: &str) {
     }
     let mem_mb = process_private_bytes().map(|b| b as f64 / 1_048_576.0);
     emit_event(
+        None,
         Verdict::Info,
         kind,
         tab_id,
@@ -524,8 +652,21 @@ pub fn emit_lifecycle(tab_id: u64, url: &str, kind: &str, detail: &str) {
     );
 }
 
+/// 仅在有显式进程级订阅时，才把记录继续交给全局环和原来的文件写入路径。
+fn route_entry(local: Option<&LocalConsole>, global: bool, entry: DiagEntry) -> Option<DiagEntry> {
+    if let Some(local) = local {
+        if !global {
+            local.update(|ring| ring.push(entry));
+            return None;
+        }
+        local.update(|ring| ring.push(entry.clone()));
+    }
+    global.then_some(entry)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_event(
+    local: Option<&LocalConsole>,
     verdict: Verdict,
     kind: &str,
     tab_id: u64,
@@ -539,32 +680,30 @@ fn emit_event(
     let Some(hub) = HUB.get() else {
         return;
     };
+    let global = GLOBAL_CAPTURE.load(Ordering::Acquire);
+    if !global && local.is_none() {
+        return;
+    }
     let ts_ms = hub.started.elapsed().as_millis() as u64;
+    let entry = DiagEntry {
+        seq: 0,
+        ts_ms,
+        verdict,
+        kind: kind.to_owned(),
+        tab_id,
+        phase: phase.to_owned(),
+        url: url.to_owned(),
+        message: message.to_owned(),
+        stack: stack.to_vec(),
+        elapsed_ms: elapsed_stall_ms,
+        mem_mb,
+    };
+    let Some(entry) = route_entry(local, global, entry) else {
+        return;
+    };
     if let Ok(mut ring) = hub.ring.lock() {
-        ring.next_seq = ring.next_seq.wrapping_add(1);
-        let seq = ring.next_seq;
-        match verdict {
-            Verdict::Browser => ring.browser_count += 1,
-            Verdict::Page => ring.page_count += 1,
-            Verdict::Info => {}
-        }
-        if ring.entries.len() >= MAX_RING_ENTRIES {
-            ring.entries.pop_front();
-        }
-        ring.entries.push_back(DiagEntry {
-            seq,
-            ts_ms,
-            verdict,
-            kind: kind.to_owned(),
-            tab_id,
-            phase: phase.to_owned(),
-            url: url.to_owned(),
-            message: message.to_owned(),
-            stack: stack.to_vec(),
-            elapsed_ms: elapsed_stall_ms,
-            mem_mb,
-        });
-        hub.ring_seq.store(seq, Ordering::Release);
+        ring.push(entry);
+        hub.ring_seq.store(ring.next_seq, Ordering::Release);
     }
     notify_ui(hub);
 
@@ -690,6 +829,7 @@ fn watchdog_tick(hub: &DiagHub, prev_mem: &mut i64, prev_mem_at: &mut Instant) {
         && !attributed_spike
     {
         emit_event(
+            None,
             Verdict::Browser,
             "mem_spike",
             0,
@@ -737,6 +877,7 @@ fn inspect_tab_stall(tab: &TabWatch, now_ms: u64, cur_mem: i64, mem_spike_mb: Op
     }
     let url = tab.url_snapshot();
     emit_event(
+        tab.local().as_deref(),
         verdict,
         kind,
         tab.tab_id,
@@ -938,11 +1079,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_logs_never_route_by_tab_number_and_clear_independently() {
+        let (wake_a, rx_a) = async_channel::bounded(1);
+        let (wake_b, rx_b) = async_channel::bounded(1);
+        let a = Arc::new(LocalConsole::new(wake_a));
+        let b = Arc::new(LocalConsole::new(wake_b));
+        let old = Arc::downgrade(&a);
+        let send = |target: &Weak<LocalConsole>, text: &str, global: bool| {
+            route_entry(
+                target.upgrade().as_deref(),
+                global,
+                DiagEntry {
+                    seq: 0,
+                    ts_ms: 1,
+                    verdict: Verdict::Page,
+                    kind: "console_error".into(),
+                    tab_id: 1,
+                    phase: "page::console".into(),
+                    url: "about:blank".into(),
+                    message: text.into(),
+                    stack: vec![],
+                    elapsed_ms: None,
+                    mem_mb: None,
+                },
+            )
+        };
+        assert!(send(&old, "private", false).is_none());
+        assert!(send(&Weak::new(), "little", false).is_none());
+        assert!(rx_a.try_recv().is_ok());
+        assert!(rx_b.try_recv().is_err());
+        assert_eq!(b.latest_seq(), 0);
+        assert_eq!(
+            send(&Arc::downgrade(&b), "current", true).unwrap().message,
+            "current"
+        );
+        a.clear();
+        assert!(a.snapshot().3.is_empty());
+        drop(a);
+        assert!(send(&old, "delayed", false).is_none());
+        let (seq, _, pages, entries) = b.snapshot();
+        assert_eq!((seq, pages, entries.len()), (1, 1, 1));
+        assert_eq!(entries[0].message, "current");
+    }
+
+    #[test]
     fn phase_guard_restores_nested_phases() {
         let mut rt = verve::Runtime::new();
         let ctx = rt.context();
         let watch = Arc::new(TabWatch {
             tab_id: 7,
+            local: Mutex::default(),
             phase: AtomicU8::new(Phase::Idle as u8),
             entered_ms: AtomicU64::new(0),
             last_reported_enter_ms: AtomicU64::new(u64::MAX),

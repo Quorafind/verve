@@ -1,0 +1,94 @@
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5324,16 +5324,17 @@ impl Window {
+             return;
+         }
+ 
+-        let is_rectangle =
+-            quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
+-        if has_background && is_rectangle {
++        // A background quad can be drawn as one SDF primitive: the shader
++        // handles its rounded corners and border in one pass. Splitting it into
++        // an interior rectangle and four strips repeats the same quad and costs
++        // more draw work. Only border-only quads need the split path.
++        if has_background {
+             self.rendered_frame.insert_primitive(quad);
+             return;
+         }
+ 
+-        let plain_border = quad.corner_radii == Corners::default()
+-            && quad.border_style == BorderStyle::Solid
+-            && (!has_background || quad.border_color.is_opaque());
++        let plain_border =
++            quad.corner_radii == Corners::default() && quad.border_style == BorderStyle::Solid;
+ 
+         // Splitting off the interior leaves only the strips around it for the
+         // border and corner shading.
+@@ -5361,17 +5362,6 @@ impl Window {
+             return;
+         }
+ 
+-        if has_background {
+-            self.rendered_frame.insert_primitive(Quad {
+-                content_mask: ContentMask {
+-                    bounds: quad.content_mask.bounds.intersect(&inner_bounds),
+-                },
+-                border_widths: Edges::default(),
+-                corner_radii: Corners::default(),
+-                ..quad
+-            });
+-        }
+-
+         let strips = [
+             // Top
+             Bounds::from_corners(
+@@ -11792,6 +11782,48 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    fn test_background_rounded_quad_is_one_primitive(cx: &mut TestAppContext) {
++        test_paint_at_scales(cx, |window| {
++            window.clear_painted_scene();
++            let bounds = Bounds::new(point(px(8.), px(8.)), size(px(16.), px(16.)));
++            window.paint_quad(crate::fill(bounds, crate::red()).corner_radii(px(6.)));
++            assert_eq!(window.flatten_painted_scene().quads.len(), 1);
++        });
++    }
++
++    #[gpui::test]
++    fn test_large_or_bordered_background_quad_is_one_primitive(cx: &mut TestAppContext) {
++        test_paint_at_scales(cx, |window| {
++            window.clear_painted_scene();
++            let large = Bounds::new(point(px(8.), px(8.)), size(px(128.), px(128.)));
++            window.paint_quad(crate::fill(large, crate::red()).corner_radii(px(6.)));
++            assert_eq!(window.flatten_painted_scene().quads.len(), 1);
++
++            window.clear_painted_scene();
++            let small = Bounds::new(point(px(8.), px(8.)), size(px(16.), px(16.)));
++            window.paint_quad(
++                crate::fill(small, crate::red())
++                    .corner_radii(px(6.))
++                    .border_widths(px(1.))
++                    .border_color(crate::blue()),
++            );
++            assert_eq!(window.flatten_painted_scene().quads.len(), 1);
++        });
++    }
++
++    #[gpui::test]
++    fn test_border_only_rounded_quad_keeps_split_path(cx: &mut TestAppContext) {
++        test_paint_at_scales(cx, |window| {
++            window.clear_painted_scene();
++            let bounds = Bounds::new(point(px(8.), px(8.)), size(px(16.), px(16.)));
++            window.paint_quad(
++                crate::outline(bounds, crate::blue(), Default::default()).corner_radii(px(6.)),
++            );
++            assert!(window.flatten_painted_scene().quads.len() > 1);
++        });
++    }
++
+     pub(super) struct PaintTestView(pub(super) Rc<dyn Fn(&mut Window)>);
+ 
+     impl Render for PaintTestView {

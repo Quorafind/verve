@@ -20,6 +20,16 @@ const CHUNK_HEADER_BYTES: usize = 16;
 const GLOBAL_CHUNK_LEN: usize = (CHUNK_ALIGN - CHUNK_HEADER_BYTES) / size_of::<GlobalSlot>();
 const FLAG_FREE: u32 = 0;
 const FLAG_LIVE: u32 = 1;
+/// Marks a slot whose target must not be relocated while the slot is alive.
+///
+/// `RootedBox` hands out `&T` references that may cross arbitrary allocations, so its
+/// target has to stay at a stable address for as long as the slot is rooted.
+const FLAG_IMMOBILE: u32 = 2;
+
+#[inline]
+const fn is_valid_live_flags(flags: u32) -> bool {
+    flags == FLAG_LIVE || flags == (FLAG_LIVE | FLAG_IMMOBILE)
+}
 
 /// Immobile, 8-byte-aligned root slot stored inside [`GlobalSlab`].
 #[repr(C)]
@@ -373,7 +383,12 @@ fn release_slot(ptr: NonNull<GlobalSlot>, kind: &str) -> u32 {
 #[cold]
 fn release_slot_zero(ptr: NonNull<GlobalSlot>, slot: &GlobalSlot) {
     slot.value.set(RawValue::HOLE);
-    if slot.flags.get() == FLAG_LIVE {
+    let flags = slot.flags.get();
+    debug_assert!(
+        is_valid_live_flags(flags),
+        "releasing GlobalSlot with unexpected flags: {flags:#x}"
+    );
+    if is_valid_live_flags(flags) {
         slot.flags.set(FLAG_FREE);
         // SAFETY: `ptr` lies inside a 4096-byte-aligned `SlotChunk` allocation; masking down
         // to `CHUNK_ALIGN` aligns to `align_of::<SlotChunk>()` while preserving provenance, and
@@ -413,7 +428,7 @@ impl SlotTable {
     }
 
     #[inline]
-    fn alloc(&mut self, value: RawValue) -> NonNull<GlobalSlot> {
+    fn alloc(&mut self, value: RawValue, immobile: bool) -> NonNull<GlobalSlot> {
         let reused = self.freed_queue.slots.borrow_mut().pop();
         let slot = if let Some(reused) = reused {
             reused
@@ -435,7 +450,11 @@ impl SlotTable {
         unsafe {
             let s = slot.as_ref();
             s.count.set(1);
-            s.flags.set(FLAG_LIVE);
+            s.flags.set(if immobile {
+                FLAG_LIVE | FLAG_IMMOBILE
+            } else {
+                FLAG_LIVE
+            });
             s.value.set(value);
         }
         slot
@@ -449,7 +468,32 @@ impl SlotTable {
             let slots = unsafe { &chunk.as_ref().slots[..count] };
             for s in slots {
                 if s.count.get() > 0 {
+                    let flags = s.flags.get();
+                    debug_assert!(
+                        is_valid_live_flags(flags),
+                        "live GlobalSlot has unexpected flags: {flags:#x}"
+                    );
                     f(&s.value);
+                }
+            }
+            remaining -= count;
+        }
+    }
+
+    fn visit_live_slots_with_flags(&self, mut f: impl FnMut(&Cell<RawValue>, bool)) {
+        let mut remaining = self.allocated;
+        for &chunk in &self.chunks {
+            let count = remaining.min(GLOBAL_CHUNK_LEN);
+            // SAFETY: `chunk` is an active immobile `SlotChunk` owned by `self`.
+            let slots = unsafe { &chunk.as_ref().slots[..count] };
+            for s in slots {
+                if s.count.get() > 0 {
+                    let flags = s.flags.get();
+                    debug_assert!(
+                        is_valid_live_flags(flags),
+                        "live GlobalSlot has unexpected flags: {flags:#x}"
+                    );
+                    f(&s.value, flags == (FLAG_LIVE | FLAG_IMMOBILE));
                 }
             }
             remaining -= count;
@@ -498,12 +542,12 @@ struct GlobalSlabState {
 }
 
 impl GlobalSlabState {
-    fn alloc(&mut self, value: RawValue) -> RawGlobalSlot {
-        RawGlobalSlot::from_non_null(self.strong.alloc(value))
+    fn alloc(&mut self, value: RawValue, immobile: bool) -> RawGlobalSlot {
+        RawGlobalSlot::from_non_null(self.strong.alloc(value, immobile))
     }
 
     fn alloc_weak(&mut self, value: RawValue) -> RawWeakSlot {
-        RawWeakSlot::from_non_null(self.weak.alloc(value))
+        RawWeakSlot::from_non_null(self.weak.alloc(value, false))
     }
 
     fn clear_dead_weak_slots(&self, is_alive: impl Fn(usize) -> bool) {
@@ -596,7 +640,13 @@ impl GlobalSlab {
 
     #[inline]
     pub(crate) fn alloc(&self, value: RawValue) -> RawGlobalSlot {
-        self.state.borrow_mut().alloc(value)
+        self.state.borrow_mut().alloc(value, false)
+    }
+
+    /// Allocates a slot whose target is pinned against moving GC while the slot is alive.
+    #[inline]
+    pub(crate) fn alloc_immobile(&self, value: RawValue) -> RawGlobalSlot {
+        self.state.borrow_mut().alloc(value, true)
     }
 
     pub(crate) fn alloc_weak(&self, value: RawValue) -> RawWeakSlot {
@@ -623,6 +673,11 @@ impl GlobalSlab {
 
     pub(crate) fn visit_live_slots(&self, f: impl FnMut(&Cell<RawValue>)) {
         self.state.borrow().strong.visit_live_slots(f);
+    }
+
+    /// Visits live strong slots together with their "target is immobile" flag.
+    pub(crate) fn visit_live_slots_with_flags(&self, f: impl FnMut(&Cell<RawValue>, bool)) {
+        self.state.borrow().strong.visit_live_slots_with_flags(f);
     }
 
     pub(crate) fn visit_live_weak_slots(&self, f: impl FnMut(&Cell<RawValue>)) {

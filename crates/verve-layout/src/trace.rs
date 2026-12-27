@@ -37,6 +37,13 @@ pub fn start(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 创建新的诊断文件。路径已存在时返回错误，保留之前的测量数据。
+pub fn start_new(path: &Path) -> io::Result<()> {
+    let file = std::fs::File::create_new(path)?;
+    start_into(Box::new(BufWriter::new(file)));
+    Ok(())
+}
+
 fn start_into(out: Box<dyn Write + Send>) {
     let sink = Mutex::new(Sink {
         out,
@@ -62,7 +69,9 @@ pub fn finish() {
         && let Ok(mut sink) = sink.lock()
     {
         // A trace that cannot be closed is still read by the viewers; nobody is left to tell.
-        let _ = sink.out.write_all(b"\n]\n");
+        // 首个事件才会写入左方括号。打开文件后若提前退出，也保留合法的空数组。
+        let end = if sink.written == 0 { b"[]\n" } else { b"\n]\n" };
+        let _ = sink.out.write_all(end);
         let _ = sink.out.flush();
     }
 }
@@ -120,6 +129,10 @@ fn write_event(
     let Some(sink) = SINK.get() else { return };
     let thread = THREAD.with(|id| *id);
     let Ok(mut sink) = sink.lock() else { return };
+    // 页面线程仍可能刚好在结束一个较长的区间。关闭后不能在 JSON 末尾追加。
+    if !enabled() {
+        return;
+    }
     let now = Instant::now();
     let start = began.unwrap_or(now);
     let line = event_line(

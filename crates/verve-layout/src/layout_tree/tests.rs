@@ -1,3 +1,5 @@
+mod constraints;
+
 use super::*;
 
 #[test]
@@ -128,6 +130,217 @@ fn materialize_style_rc_pooled_with_local_calcs_never_aliases_distinct_styles() 
 }
 
 #[test]
+fn intrinsic_grid_probe_resolves_both_axes_without_replacing_page_geometry() {
+    fn leaf(
+        known: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+        _: NodeId,
+        _: Option<&mut ()>,
+        _: &Style,
+        _: &[taffy::FloatBand],
+        _: RunMode,
+    ) -> LeafOutput {
+        let width = known.width.unwrap_or(match available.width {
+            AvailableSpace::MinContent => 27.,
+            AvailableSpace::MaxContent => 84.,
+            AvailableSpace::Definite(w) => w.clamp(27., 84.),
+        });
+        let mut out = LeafOutput::from_size(Size {
+            width,
+            height: known.height.unwrap_or(if width < 84. { 35. } else { 17. }),
+        });
+        out.first_baselines.y = Some(12.);
+        out
+    }
+    let mut tree = LayoutTree::<()>::with_capacity(5);
+    let block = Rc::new(Style {
+        display: Display::Block,
+        ..Style::default()
+    });
+    let a = tree.new_leaf_with_context(Rc::clone(&block), ()).unwrap();
+    let b = tree.new_leaf_with_context(Rc::clone(&block), ()).unwrap();
+    let c = tree.new_leaf_with_context(block, ()).unwrap();
+    let item = Rc::new(Style {
+        display: Display::Flex,
+        align_items: Some(taffy::AlignItems::BASELINE),
+        ..Style::default()
+    });
+    let pair = tree.new_with_children(item, &[a, b]).unwrap();
+    let grid = tree
+        .new_with_children(
+            Rc::new(Style {
+                display: Display::Grid,
+                grid_auto_flow: taffy::GridAutoFlow::Column,
+                ..Style::default()
+            }),
+            &[pair, c],
+        )
+        .unwrap();
+    let page = Size {
+        width: AvailableSpace::Definite(132.),
+        height: AvailableSpace::MaxContent,
+    };
+    for width in [AvailableSpace::MinContent, AvailableSpace::MaxContent] {
+        tree.compute_layout_with_measure(grid, page, MeasureScope::Page, leaf)
+            .unwrap();
+        let all = [grid, pair, a, b, c];
+        let before = all.map(|node| *tree.layout(node).unwrap());
+        let space = Size {
+            width,
+            height: AvailableSpace::MaxContent,
+        };
+        let probe = tree
+            .compute_layout_with_measure(
+                grid,
+                space,
+                MeasureScope::GridTracks { share: true },
+                leaf,
+            )
+            .unwrap();
+        assert_eq!(before, all.map(|node| *tree.layout(node).unwrap()));
+        let full = tree
+            .compute_layout_with_measure(grid, space, MeasureScope::Local, leaf)
+            .unwrap();
+        assert_eq!(probe, full);
+        assert_ne!(probe.width, before[0].size.width);
+    }
+}
+
+#[test]
+fn grid_track_trials_keep_formal_bfc_flags_and_baselines() {
+    fn leaf(
+        _: Size<Option<f32>>,
+        _: Size<AvailableSpace>,
+        _: NodeId,
+        _: Option<&mut ()>,
+        _: &Style,
+        _: &[taffy::FloatBand],
+        _: RunMode,
+    ) -> LeafOutput {
+        let mut out = LeafOutput::from_size(Size {
+            width: 72.,
+            height: 30.,
+        });
+        out.first_baselines.y = Some(9.);
+        out.last_baselines.y = Some(23.);
+        out
+    }
+    let mut tree = LayoutTree::<()>::with_capacity(5);
+    let block = Rc::new(Style {
+        display: Display::Block,
+        ..Style::default()
+    });
+    let text = tree.new_leaf_with_context(block.clone(), ()).unwrap();
+    let inner = tree.new_with_children(block.clone(), &[text]).unwrap();
+    let wrapper = tree.new_with_children(block.clone(), &[inner]).unwrap();
+    let peer = tree.new_leaf_with_context(block, ()).unwrap();
+    let grid = tree
+        .new_with_children(
+            Rc::new(Style {
+                display: Display::Grid,
+                align_items: Some(taffy::AlignItems::BASELINE),
+                grid_auto_flow: taffy::GridAutoFlow::Column,
+                ..Style::default()
+            }),
+            &[wrapper, peer],
+        )
+        .unwrap();
+
+    // 单独求解时 inner 是 BFC 根。外层网格对齐基线时它又作为普通块参与试算。
+    let page = Size {
+        width: AvailableSpace::Definite(167.),
+        height: AvailableSpace::MaxContent,
+    };
+    tree.compute_layout_with_measure(inner, page, MeasureScope::Page, leaf)
+        .unwrap();
+    let idx = usize::from(inner);
+    let flags = tree.nodes[idx].cache.flags;
+    let expected = CACHE_VALID | CACHE_BFC_ROOT | CACHE_HAS_BASELINE_Y | CACHE_HAS_LAST_BASELINE_Y;
+    assert_eq!(flags & expected, expected);
+    let geometry = *tree.layout(inner).unwrap();
+    tree.solved = vec![0; tree.nodes.len()];
+    for share in [false, true] {
+        tree.solved.fill(0);
+        tree.compute_layout_with_measure(
+            grid,
+            Size {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::MaxContent,
+            },
+            MeasureScope::GridTracks { share },
+            leaf,
+        )
+        .unwrap();
+        assert!(tree.solved(inner), "试算未进入嵌套块");
+        assert_eq!(*tree.layout(inner).unwrap(), geometry);
+        assert_eq!(tree.nodes[idx].cache.flags, flags);
+        assert_eq!(tree.baseline(inner, false, false), Some(9.));
+        assert_eq!(tree.baseline(inner, true, false), Some(23.));
+        tree.solved.fill(0);
+        tree.compute_layout_with_measure(inner, page, MeasureScope::Page, leaf)
+            .unwrap();
+        assert!(!tree.solved(inner), "试算后同约束的正式布局应继续命中");
+    }
+}
+
+#[test]
+fn opposing_offsets_reuse_the_child_only_while_its_available_width_holds() {
+    let mut tree = LayoutTree::<()>::with_capacity(2);
+    let inset = |left, right| Rect {
+        left: LengthPercentageAuto::length(left),
+        right: LengthPercentageAuto::length(right),
+        top: LengthPercentageAuto::length(4.),
+        bottom: LengthPercentageAuto::auto(),
+    };
+    let child = tree
+        .new_leaf(Rc::new(Style {
+            display: Display::Block,
+            position: Position::Absolute,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(11.),
+            },
+            inset: inset(10., 20.),
+            ..Style::default()
+        }))
+        .unwrap();
+    let root = tree
+        .new_with_children(
+            Rc::new(Style {
+                display: Display::Block,
+                size: Size {
+                    width: Dimension::length(300.),
+                    height: Dimension::length(100.),
+                },
+                ..Style::default()
+            }),
+            &[child],
+        )
+        .unwrap();
+    tree.start_settle();
+    let solve = |tree: &mut LayoutTree<()>| {
+        tree.solved = vec![0; 2];
+        let space = Size {
+            width: AvailableSpace::Definite(300.),
+            height: AvailableSpace::Definite(100.),
+        };
+        tree.compute_layout_with_measure(root, space, MeasureScope::Page, |_, _, _, _, _, _, _| {
+            LeafOutput::from_size(Size::ZERO)
+        })
+        .unwrap();
+        let item = tree.layout(child).unwrap();
+        (item.location.x, item.size.width, tree.solved(child))
+    };
+    assert_eq!(solve(&mut tree), (10., 270., true));
+    tree.set_absolute_inset(child, inset(15., 15.)).unwrap();
+    assert_eq!(solve(&mut tree), (15., 270., false));
+    tree.set_absolute_inset(child, inset(25., 15.)).unwrap();
+    assert_eq!(solve(&mut tree), (25., 260., true));
+    tree.restore_styles();
+    assert_eq!(solve(&mut tree), (10., 270., true));
+}
+
+#[test]
 fn grid_track_distribution_terminates_on_f32_ulp_rounding() {
     // Reproduces the exact Hacker News comment table f32 pair where `a + (b - a) < b`
     // (47.76185 + (218.84532 - 47.76185) < 218.84532), which trapped upstream taffy 0.13.0
@@ -170,6 +383,7 @@ fn grid_track_distribution_terminates_on_f32_ulp_rounding() {
             width: AvailableSpace::Definite(468.11584),
             height: AvailableSpace::MaxContent,
         },
+        super::MeasureScope::Local,
         |known, available, _, ctx, _, _, _| {
             let (min_w, max_w) = ctx.copied().unwrap_or((0., 0.));
             let width = known.width.unwrap_or(match available.width {

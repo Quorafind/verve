@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MoveCheck-start</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  #stage { position: relative; width: 400px; height: 240px; background: #ddecff; }
+  #stage > div {
+    position: absolute;
+    width: 100px;
+    height: 40px;
+    background: #2b4be8;
+    color: white;
+  }
+  #one { left: 20px; top: 10px; }
+  #two { left: 150px; top: 80px; }
+  #stage > #three { left: 67.5%; top: 62.5%; width: 25%; background: #874fe0; }
+  #rest span { display: inline-block; width: 48px; height: 16px; font-size: 10px; }
+</style>
+<div id="stage"><div id="one">A</div><div id="two">B</div><div id="three">C</div></div>
+<section id="rest"></section>
+<script>
+  const stage = document.getElementById("stage");
+  const a = document.getElementById("one");
+  const b = document.getElementById("two");
+  const c = document.getElementById("three");
+  document.getElementById("rest").innerHTML = "<span>Item</span>".repeat(400);
+
+  function checkCard(node, x, y) {
+    const r = node.getBoundingClientRect();
+    if (r.x !== x || r.y !== y || r.width !== 100 || r.height !== 40) {
+      throw Error("rect-" + node.id + "-" + r.x + "-" + r.y + "-" + r.width);
+    }
+    if (document.elementFromPoint(x + 90, y + 30) !== node) throw Error("hit-" + node.id);
+  }
+
+  function checkScroll(w, h) {
+    if (stage.scrollWidth !== w || stage.scrollHeight !== h) {
+      throw Error("scroll-" + stage.scrollWidth + "-" + stage.scrollHeight);
+    }
+  }
+
+  function move(node, x, y) {
+    node.style.left = x;
+    node.style.top = y;
+  }
+
+  function checkOrigin() {
+    checkCard(a, 20, 10);
+    checkCard(b, 150, 80);
+    checkCard(c, 270, 150);
+    checkScroll(400, 240);
+  }
+
+  onload = () => requestAnimationFrame(() => {
+    try {
+      checkOrigin();
+      for (let i = 0; i < 12; i++) {
+        move(a, "470px", "60px");
+        move(b, "470px", "300px");
+        move(c, "45%", "125%");
+        checkCard(a, 470, 60);
+        checkCard(b, 470, 300);
+        checkCard(c, 180, 300);
+        checkScroll(570, 340);
+
+        move(c, "67.5%", "62.5%");
+        move(b, "150px", "80px");
+        move(a, "20px", "10px");
+        checkOrigin();
+      }
+      document.title = "MoveCheck-passed-24";
+    } catch (error) {
+      document.title = "MoveCheck-failed-" + String(error);
+    }
+  });
+</script>

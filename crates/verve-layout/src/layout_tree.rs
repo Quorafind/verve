@@ -11,15 +11,17 @@ use taffy::{
     CompactLength, CoreStyle, Dimension, Direction, Display, GridItemStyle, GridPlacement, Layout,
     LayoutBlockContainer, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput,
     LayoutPartialTree, LeafOutput, LengthPercentage, LengthPercentageAuto, Line, NodeId, Overflow,
-    Point, Position, Rect, RequestedAxis, ResolvedGridTracks, RunMode, Size, Style, TaffyError,
-    TaffyResult, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
+    Point, Position, Rect, ResolvedGridTracks, RunMode, Size, Style, TaffyError, TaffyResult,
+    TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
     compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
     compute_leaf_layout_with_inline_basis, compute_root_layout,
 };
 
+mod dependencies;
 mod fieldset;
 mod grid_area;
 mod natural;
+mod probes;
 mod style_pool;
 
 pub(crate) use fieldset::Legend;
@@ -31,17 +33,10 @@ use crate::calc_expr::{CalcExpr, decode_calc_handle, encode_calc_handle};
 /// Sentinel index for missing parent node in compact `u32` storage.
 const NO_NODE: u32 = u32::MAX;
 
-/// Number of per-node preliminary measurement cache slots used during a single layout pass.
-const MEASURE_CACHE_SIZE: usize = 9;
-
 /// `f32::INFINITY` bit pattern (encodes `None` / `MaxContent` in `CacheKey`).
 const INFINITY_BITS: u32 = 0x7f80_0000;
 /// `f32::NEG_INFINITY` bit pattern (encodes `MinContent` in `CacheKey`).
 const NEG_INFINITY_BITS: u32 = 0xff80_0000;
-/// Sign bit of a 32-bit float, reused to pack `RequestedAxis` into non-negative `parent_size`.
-const SIGN_BIT: u32 = 1u32 << 31;
-/// Mask removing the packed axis bit from a `parent_size` lane.
-const NON_SIGN_MASK: u32 = !SIGN_BIT;
 
 /// Bit flags stored on [`FinalCache`].
 const CACHE_VALID: u8 = 1 << 0;
@@ -50,7 +45,7 @@ const CACHE_HAS_BASELINE_X: u8 = 1 << 2;
 const CACHE_HAS_BASELINE_Y: u8 = 1 << 3;
 const CACHE_HAS_LAST_BASELINE_X: u8 = 1 << 4;
 const CACHE_HAS_LAST_BASELINE_Y: u8 = 1 << 5;
-const CACHE_INDEFINITE_HEIGHT: u8 = 1 << 6;
+const CACHE_BFC_ROOT: u8 = 1 << 6;
 
 /// Explicit grid placement override for table cells and captions.
 ///
@@ -91,25 +86,12 @@ struct CacheKey {
 impl CacheKey {
     #[inline]
     fn from_input(input: &LayoutInput) -> Self {
-        let (ax_w, ax_h) = match input.axis {
-            RequestedAxis::Horizontal => (SIGN_BIT, 0),
-            RequestedAxis::Vertical => (0, SIGN_BIT),
-            RequestedAxis::Both => (SIGN_BIT, SIGN_BIT),
-        };
         Self {
             kd_w: mixed_cache_key(input.known_dimensions.width, input.available_space.width),
             kd_h: mixed_cache_key(input.known_dimensions.height, input.available_space.height),
-            parent_w: (option_cache_key(input.parent_size.width) & NON_SIGN_MASK) | ax_w,
-            parent_h: (option_cache_key(input.parent_size.height) & NON_SIGN_MASK) | ax_h,
+            parent_w: option_cache_key(input.parent_size.width),
+            parent_h: option_cache_key(input.parent_size.height),
         }
-    }
-
-    #[inline]
-    fn matches_measure(&self, other: &Self) -> bool {
-        self.kd_w == other.kd_w
-            && self.kd_h == other.kd_h
-            && (self.parent_w & NON_SIGN_MASK) == (other.parent_w & NON_SIGN_MASK)
-            && (self.parent_h & NON_SIGN_MASK) == (other.parent_h & NON_SIGN_MASK)
     }
 }
 
@@ -132,36 +114,7 @@ fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
     kd.map_or_else(|| available_space_cache_key(avs), f32::to_bits)
 }
 
-#[inline]
-fn compute_measure_slot(
-    known_dimensions: Size<Option<f32>>,
-    available_space: Size<AvailableSpace>,
-) -> usize {
-    use AvailableSpace::{Definite, MaxContent, MinContent};
-
-    let has_w = known_dimensions.width.is_some();
-    let has_h = known_dimensions.height.is_some();
-    if has_w && has_h {
-        return 0;
-    }
-    if has_w {
-        return 1 + usize::from(available_space.height == MinContent);
-    }
-    if has_h {
-        return 3 + usize::from(available_space.width == MinContent);
-    }
-    match (available_space.width, available_space.height) {
-        (MaxContent | Definite(_), MaxContent | Definite(_)) => 5,
-        (MaxContent | Definite(_), MinContent) => 6,
-        (MinContent, MaxContent | Definite(_)) => 7,
-        (MinContent, MinContent) => 8,
-    }
-}
-
-/// Persistent single-slot final layout cache (60 bytes, vs. 368 bytes for `taffy::Cache`).
-///
-/// Preliminary `ComputeSize` measurements are held in a transient map on [`LayoutView`] for the
-/// duration of a single `compute_layout_with_measure` call and dropped immediately afterward.
+/// 每个节点只有一份最终布局。预测量值独立存放，绝不代替最终几何。
 #[derive(Clone, Copy)]
 struct FinalCache {
     key: CacheKey,
@@ -174,10 +127,19 @@ struct FinalCache {
     top_margin: CollapsibleMarginSet,
     bottom_margin: CollapsibleMarginSet,
     flags: u8,
+    modes: u16,
+    depends: dependencies::Dependencies,
 }
 
 impl FinalCache {
-    const fn empty() -> Self {
+    fn empty(style: &Style) -> Self {
+        Self {
+            depends: dependencies::Dependencies::read(style),
+            ..Self::blank()
+        }
+    }
+
+    fn blank() -> Self {
         Self {
             key: CacheKey {
                 kd_w: 0,
@@ -194,6 +156,8 @@ impl FinalCache {
             top_margin: CollapsibleMarginSet::ZERO,
             bottom_margin: CollapsibleMarginSet::ZERO,
             flags: 0,
+            modes: 0,
+            depends: dependencies::Dependencies::default(),
         }
     }
 
@@ -214,11 +178,8 @@ impl FinalCache {
     }
 
     #[inline]
-    fn get(&self, key: CacheKey, indefinite: bool) -> Option<LayoutOutput> {
-        if self.is_empty()
-            || self.key != key
-            || (self.flags & CACHE_INDEFINITE_HEIGHT != 0) != indefinite
-        {
+    fn get(&self, key: CacheKey, modes: u16) -> Option<LayoutOutput> {
+        if self.is_empty() || self.key != key || self.modes != modes {
             return None;
         }
         Some(LayoutOutput {
@@ -239,11 +200,9 @@ impl FinalCache {
     }
 
     #[inline]
-    fn store(&mut self, key: CacheKey, out: LayoutOutput, indefinite: bool) {
-        let mut flags = CACHE_VALID;
-        if indefinite {
-            flags |= CACHE_INDEFINITE_HEIGHT;
-        }
+    fn store(&mut self, key: CacheKey, out: LayoutOutput, modes: u16) {
+        let mut flags = CACHE_VALID | (self.flags & CACHE_BFC_ROOT);
+        self.modes = modes;
         if out.margins_can_collapse_through {
             flags |= CACHE_COLLAPSE_THROUGH;
         }
@@ -276,59 +235,8 @@ impl FinalCache {
         if self.is_empty() {
             ClearState::AlreadyEmpty
         } else {
-            self.flags = 0;
+            self.flags &= CACHE_BFC_ROOT;
             ClearState::Cleared
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct MeasureEntry {
-    key: CacheKey,
-    size: Size<f32>,
-}
-
-/// Compact per-node preliminary measure cache (32 bytes vs. 252 bytes for an inline 9-slot array).
-/// Most nodes are measured in only 1 slot during a layout pass; additional slots spill to a boxed
-/// 9-slot table on demand.
-enum MeasureSlots {
-    One(u8, MeasureEntry),
-    Many(Box<[Option<MeasureEntry>; MEASURE_CACHE_SIZE]>),
-}
-
-impl MeasureSlots {
-    #[inline]
-    fn get(&self, key: &CacheKey) -> Option<Size<f32>> {
-        match self {
-            Self::One(_, entry) => entry.key.matches_measure(key).then_some(entry.size),
-            Self::Many(slots) => {
-                for entry in slots.iter().flatten() {
-                    if entry.key.matches_measure(key) {
-                        return Some(entry.size);
-                    }
-                }
-                None
-            }
-        }
-    }
-
-    #[inline]
-    fn insert(&mut self, slot: usize, entry: MeasureEntry) {
-        let slot_u8 = slot as u8;
-        match self {
-            Self::One(existing_slot, existing_entry) => {
-                if *existing_slot == slot_u8 {
-                    *existing_entry = entry;
-                } else {
-                    let mut table = Box::new([None; MEASURE_CACHE_SIZE]);
-                    table[*existing_slot as usize] = Some(*existing_entry);
-                    table[slot] = Some(entry);
-                    *self = Self::Many(table);
-                }
-            }
-            Self::Many(slots) => {
-                slots[slot] = Some(entry);
-            }
         }
     }
 }
@@ -346,9 +254,9 @@ struct NodeData {
 impl NodeData {
     fn new(style: Rc<Style>) -> Self {
         Self {
+            cache: FinalCache::empty(&style),
             style,
             layout: Layout::new(),
-            cache: FinalCache::empty(),
             children_start: 0,
             children_len: 0,
             cell: CellPlacement::NONE,
@@ -492,6 +400,43 @@ impl Iterator for ChildIter<'_> {
     }
 }
 
+/// 同一节点上只保留一个口径。原子盒的边框宽度与普通内容宽不能互用。
+#[derive(Clone, Copy)]
+pub(crate) enum IndependentSize {
+    Content([Option<f32>; 2]),
+    Atom {
+        vertical: bool,
+        widths: (f32, f32),
+        fitted: Option<crate::atoms::AtomFit>,
+    },
+    BlockHeight {
+        widths: [f32; 2],
+        percentage_basis: Option<f32>,
+        height: f32,
+    },
+}
+
+/// 子树变化按父链失效，根盒样式单独校验以跨越求解器临时写入的使用值。
+struct IndependentRecord {
+    style: Rc<Style>,
+    size: IndependentSize,
+}
+
+struct OriginalStyle {
+    style: Rc<Style>,
+    inset_only: bool,
+}
+
+/// 独立试算只在行文策略与页面相同时共用 ComputeSize。
+/// 写回子项位置的 PerformLayout 始终区分页面与独立布局。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeasureScope {
+    Page,
+    SameLines,
+    Local,
+    GridTracks { share: bool },
+}
+
 /// Dense Taffy layout tree with shared `Arc<Style>`, flat child storage, compact layout cache,
 /// and a per-tree `calc()` expression pool.
 pub(crate) struct LayoutTree<NodeContext = ()> {
@@ -517,6 +462,16 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     naturals: FxHashMap<u32, Natural>,
     /// Count of dead entries left in `child_pool` after child-list replacements and node frees.
     dead_child_slots: usize,
+    /// 只保留求解器覆写过的原始样式，供下一次视口更新恢复初始约束。
+    before_settle: FxHashMap<u32, OriginalStyle>,
+    save_styles: bool,
+    reusing: bool,
+    /// 按节点去重，布局探测和最终排版都计入本次缩放的工作量。
+    solved: Vec<u8>,
+    page_probes: probes::PageProbes,
+    independent_sizes: FxHashMap<u32, IndependentRecord>,
+    /// 行内根的宽度策略还取决于祖先，单靠本节点的样式和可用尺寸无法判断。
+    page_fit: Vec<Option<crate::inline::RoomFit>>,
 }
 
 impl<NodeContext> LayoutTree<NodeContext> {
@@ -535,10 +490,204 @@ impl<NodeContext> LayoutTree<NodeContext> {
             legends: FxHashMap::default(),
             naturals: FxHashMap::default(),
             dead_child_slots: 0,
+            before_settle: FxHashMap::default(),
+            save_styles: false,
+            reusing: false,
+            solved: Vec::new(),
+            page_probes: probes::PageProbes::default(),
+            independent_sizes: FxHashMap::default(),
+            page_fit: Vec::new(),
         }
     }
 
-    #[inline]
+    /// 返回本次实际是否沿用旧树。下一次能否复用由 can_restore 单独判断。
+    pub(crate) fn start_settle(&mut self) -> bool {
+        self.before_settle.clear();
+        self.save_styles = true;
+        let retained = std::mem::take(&mut self.reusing);
+        if retained || crate::trace::enabled() {
+            self.solved.resize(self.nodes.len(), 0);
+            self.solved.fill(0);
+        }
+        retained
+    }
+
+    pub(crate) fn probe_bytes(&self) -> usize {
+        self.page_probes.bytes()
+    }
+
+    pub(crate) fn trace_probes(&self) {
+        crate::trace::instant(
+            "layout",
+            "solver",
+            &[
+                (
+                    "measure_nodes",
+                    self.solved.iter().filter(|&&v| v & 1 != 0).count() as u64,
+                ),
+                (
+                    "final_nodes",
+                    self.solved.iter().filter(|&&v| v & 2 != 0).count() as u64,
+                ),
+                ("overrides", self.before_settle.len() as u64),
+                ("intrinsic_entries", self.independent_sizes.len() as u64),
+                ("probe_bytes", self.page_probes.bytes() as u64),
+            ],
+        );
+    }
+
+    pub(crate) fn solved(&self, node: NodeId) -> bool {
+        self.solved.get(usize::from(node)).is_some_and(|&v| v != 0)
+    }
+
+    pub(crate) fn can_restore(&self) -> bool {
+        self.save_styles
+            && self.legends.is_empty()
+            && self.calcs.len() <= 256
+            && self.float_shapes.is_empty()
+            && self.leaf_floats.is_empty()
+            && !self.nodes.iter().any(|n| n.cell.is_set())
+    }
+
+    pub(crate) fn forget_settle(&mut self) {
+        self.save_styles = false;
+        self.independent_sizes.clear();
+        self.before_settle.clear();
+        self.solved.clear();
+    }
+
+    /// 应在设置新视口和合并变更的样式前调用。原子行内盒测量期间的临时
+    /// 样式一般已自行复原，此时不应再向上清除其所有祖先的缓存。
+    pub(crate) fn restore_styles(&mut self) {
+        self.save_styles = false;
+        self.reusing = true;
+        let mut styles = std::mem::take(&mut self.before_settle);
+        for (raw, original) in styles.drain() {
+            let data = &mut self.nodes[raw as usize];
+            if original.inset_only {
+                data.style = original.style;
+                self.invalidate_placement(raw);
+            } else if !Rc::ptr_eq(&data.style, &original.style) && *data.style != *original.style {
+                let previous = data.style.position;
+                data.style = original.style;
+                data.cache.depends = dependencies::Dependencies::read(&data.style);
+                self.invalidate_style(raw, Some(previous));
+            }
+        }
+        self.before_settle = styles;
+    }
+
+    /// 沿求解器的实际子边核对。定位元素可能已经被换到别的包含块，
+    /// 不能只比较绘制树，也不能漏掉上次未参与页面测量的行内根。
+    pub(crate) fn matches_page_fits(
+        &self,
+        root: NodeId,
+        fit: impl Fn(&NodeContext) -> crate::inline::RoomFit,
+    ) -> bool {
+        if self.page_fit.is_empty() {
+            return false;
+        }
+        let mut stack = vec![usize::from(root) as u32];
+        while let Some(id) = stack.pop() {
+            let i = id as usize;
+            if let Some(context) = self.contexts[i].as_deref()
+                && self.page_fit.get(i).copied().flatten() != Some(fit(context))
+            {
+                return false;
+            }
+            stack.extend_from_slice(self.child_slice(i));
+        }
+        true
+    }
+
+    pub(crate) fn track_page_fit(&mut self, node: NodeId, fit: crate::inline::RoomFit) {
+        if self.page_fit.len() < self.nodes.len() {
+            self.page_fit.resize(self.nodes.len(), None);
+        }
+        let prior = self.page_fit[usize::from(node)].replace(fit);
+        if prior.is_some_and(|old| old != fit) {
+            let _ = self.mark_dirty(node);
+        }
+    }
+
+    /// 同一父级的所有待移除项在一趟遍历中断边。避免逐项删除反复扫描长列表。
+    pub(crate) fn release_branches(&mut self, removed: &[NodeId]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut marked = vec![false; self.nodes.len()];
+        let mut parents = verve_dom::fxhash::FxHashSet::default();
+        for &id in removed {
+            let index = usize::from(id);
+            marked[index] = true;
+            let parent = self.parents[index];
+            if parent != NO_NODE {
+                parents.insert(parent as usize);
+            }
+        }
+        for idx in parents {
+            if !marked[idx] {
+                let children = self
+                    .child_slice(idx)
+                    .iter()
+                    .filter(|&&child| !marked[child as usize])
+                    .map(|&child| NodeId::from(child as usize))
+                    .collect::<Vec<_>>();
+                let _ = self.set_children(NodeId::from(idx), &children);
+            }
+        }
+        let empty = Rc::new(Style::default());
+        for &id in removed {
+            self.free_node(id);
+            let idx = usize::from(id);
+            self.nodes[idx].style = empty.clone();
+        }
+    }
+
+    /// 网格轨道和绝对定位区域属于求解时的父级。重新挂接时一并清除。
+    fn detach_area(&mut self, idx: usize) {
+        self.grid_areas.remove(&(idx as u32));
+        if self.nodes[idx].cache.depends.has_edges() {
+            self.nodes[idx].cache.clear();
+            self.page_probes.clear(idx);
+        }
+    }
+
+    /// 安装来自新快照的真实输入。即使新样式恰好等于上一轮的临时结果，
+    /// 下一次缩放也不能再恢复该节点的旧约束。
+    pub(crate) fn update_style(&mut self, node: NodeId, style: Rc<Style>) -> bool {
+        let idx = usize::from(node);
+        if self.save_styles {
+            self.before_settle.remove(&(idx as u32));
+        }
+        let old = &self.nodes[idx].style;
+        if !Rc::ptr_eq(old, &style) && **old != *style {
+            if (old.display == Display::Grid || style.display == Display::Grid)
+                && (old.display != style.display || old.writing_mode != style.writing_mode)
+            {
+                self.grid_tracks.remove(&(idx as u32));
+                let start = self.nodes[idx].children_start as usize;
+                for at in start..start + self.nodes[idx].children_len as usize {
+                    self.detach_area(self.child_pool[at] as usize);
+                }
+            }
+            self.replace_style(idx, style);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn update_children(&mut self, parent: NodeId, children: &[NodeId]) {
+        if !self
+            .child_slice(usize::from(parent))
+            .iter()
+            .copied()
+            .eq(children.iter().map(|&id| usize::from(id) as u32))
+        {
+            let _ = self.set_children(parent, children);
+        }
+    }
+
     pub(crate) fn grid_tracks(
         &self,
         node: NodeId,
@@ -640,6 +789,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
             let child = self.child_pool[i] as usize;
             if child < self.parents.len() && self.parents[child] == idx as u32 {
                 self.parents[child] = NO_NODE;
+                self.detach_area(child);
             }
         }
         self.dead_child_slots += len;
@@ -655,6 +805,11 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.grid_areas.remove(&(idx as u32));
         self.legends.remove(&(idx as u32));
         self.naturals.remove(&(idx as u32));
+        if let Some(slot) = self.page_fit.get_mut(idx) {
+            *slot = None;
+        }
+        self.page_probes.release(idx);
+        self.independent_sizes.remove(&(idx as u32));
         self.free_list.push(idx as u32);
     }
 
@@ -694,6 +849,12 @@ impl<NodeContext> LayoutTree<NodeContext> {
         }
     }
 
+    pub(crate) fn set_content_size(&mut self, node: NodeId, size: Size<f32>) {
+        if let Some(data) = self.nodes.get_mut(usize::from(node)) {
+            data.layout.content_size = size;
+        }
+    }
+
     pub(crate) fn set_children(&mut self, parent: NodeId, children: &[NodeId]) -> TaffyResult<()> {
         let parent_idx = self.valid_index(parent, TaffyError::InvalidParentNode)?;
         let parent_u32 = parent_idx as u32;
@@ -707,11 +868,13 @@ impl<NodeContext> LayoutTree<NodeContext> {
         for i in old_start..old_start + old_len {
             let old_child = self.child_pool[i] as usize;
             self.parents[old_child] = NO_NODE;
+            self.detach_area(old_child);
         }
         for &child in children {
             let child_idx = usize::from(child);
             let prev_parent = self.parents[child_idx];
             if prev_parent != NO_NODE && prev_parent != parent_u32 {
+                self.detach_area(child_idx);
                 self.remove_child_from(prev_parent as usize, child_idx as u32);
                 let _ = self.mark_dirty(NodeId::from(prev_parent as usize));
             }
@@ -746,16 +909,23 @@ impl<NodeContext> LayoutTree<NodeContext> {
                 write += 1;
             }
         }
+        self.dead_child_slots += len - write;
         self.nodes[parent_idx].children_len = write as u32;
     }
 
     pub(crate) fn children(&self, parent: NodeId) -> TaffyResult<Vec<NodeId>> {
+        Ok(self.iter_children(parent)?.collect())
+    }
+
+    pub(crate) fn iter_children(
+        &self,
+        parent: NodeId,
+    ) -> TaffyResult<impl Iterator<Item = NodeId> + '_> {
         let idx = self.valid_index(parent, TaffyError::InvalidParentNode)?;
         Ok(self
             .child_slice(idx)
             .iter()
-            .map(|&c| NodeId::from(c as usize))
-            .collect())
+            .map(|&c| NodeId::from(c as usize)))
     }
 
     #[inline]
@@ -786,8 +956,77 @@ impl<NodeContext> LayoutTree<NodeContext> {
     #[inline]
     pub(crate) fn set_style_rc(&mut self, node: NodeId, style: Rc<Style>) -> TaffyResult<()> {
         let idx = self.valid_index(node, TaffyError::InvalidInputNode)?;
+        self.remember_original(idx, false);
+        self.replace_style(idx, style);
+        Ok(())
+    }
+
+    fn replace_style(&mut self, idx: usize, style: Rc<Style>) {
+        let previous = self.nodes[idx].style.position;
+        self.nodes[idx].cache.depends = dependencies::Dependencies::read(&style);
         self.nodes[idx].style = style;
-        self.mark_dirty(node)
+        self.invalidate_style(idx as u32, Some(previous));
+    }
+
+    /// 已验证的坐标变更属于下一轮布局的输入。不能像求解期间临时修正的
+    /// inset 那样在恢复样式时撤回，否则下次调整视口会跳回移动前的位置。
+    pub(crate) fn install_position(&mut self, node: NodeId, style: Rc<Style>) {
+        let idx = usize::from(node);
+        let absolute = style.position == Position::Absolute && self.parents[idx] != NO_NODE;
+        self.before_settle.remove(&(idx as u32));
+        self.nodes[idx].style = style;
+        if absolute && self.legends.is_empty() {
+            self.invalidate_placement(idx as u32);
+        } else {
+            self.invalidate_style(idx as u32, None);
+        }
+    }
+
+    fn remember_original(&mut self, idx: usize, inset_only: bool) {
+        if self.save_styles {
+            self.before_settle
+                .entry(idx as u32)
+                .and_modify(|original| original.inset_only &= inset_only)
+                .or_insert_with(|| OriginalStyle {
+                    style: self.nodes[idx].style.clone(),
+                    inset_only,
+                });
+        }
+    }
+
+    /// 绝对定位的偏移由包含块读取。若对边同时确定造成宽高变化，
+    /// 下次对子项的真实请求会带着新的约束，仍须通过完整的缓存键验证。
+    pub(crate) fn set_absolute_inset(
+        &mut self,
+        node: NodeId,
+        inset: Rect<LengthPercentageAuto>,
+    ) -> TaffyResult<()> {
+        let idx = self.valid_index(node, TaffyError::InvalidInputNode)?;
+        let data = &self.nodes[idx];
+        if data.style.position != Position::Absolute
+            || self.parents[idx] == NO_NODE
+            || !self.legends.is_empty()
+        {
+            let mut style = (*data.style).clone();
+            style.inset = inset;
+            return self.set_style(node, style);
+        }
+        self.remember_original(idx, true);
+        Rc::make_mut(&mut self.nodes[idx].style).inset = inset;
+        self.invalidate_placement(idx as u32);
+        Ok(())
+    }
+
+    /// 脱离常规流的子项不会改变祖先的内容试算。最终坐标、滚动范围和
+    /// 独立布局的基线仍由原求解器沿父链更新。
+    fn invalidate_placement(&mut self, node: u32) {
+        let mut next = self.parents[node as usize];
+        while next != NO_NODE {
+            let idx = next as usize;
+            self.nodes[idx].cache.clear();
+            self.independent_sizes.remove(&next);
+            next = self.parents[idx];
+        }
     }
 
     #[inline]
@@ -825,16 +1064,71 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.mark_dirty(node)
     }
 
+    /// 新增子项、改文字或替换自然尺寸时，独立求宽的输入也变了。
     pub(crate) fn mark_dirty(&mut self, node: NodeId) -> TaffyResult<()> {
-        let mut cur = self.valid_index(node, TaffyError::InvalidInputNode)? as u32;
+        let idx = self.valid_index(node, TaffyError::InvalidInputNode)?;
+        self.independent_sizes.remove(&(idx as u32));
+        self.invalidate_style(idx as u32, None);
+        Ok(())
+    }
+
+    /// 单纯切换约束不影响独立求宽的内容。该节点仍需校验自己的样式，
+    /// 流内祖先必须丢弃旧测量，即使之前没有最终布局缓存。
+    fn invalidate_style(&mut self, node: u32, previous: Option<Position>) {
+        let mut cur = node;
         while cur != NO_NODE {
             let idx = cur as usize;
-            match self.nodes[idx].cache.clear() {
-                ClearState::AlreadyEmpty => break,
-                ClearState::Cleared => cur = self.parents[idx],
+            if cur != node && !self.independent_sizes.is_empty() {
+                self.independent_sizes.remove(&cur);
             }
+            self.page_probes.clear(idx);
+            self.nodes[idx].cache.clear();
+            // 绝对定位的子树不参与祖先的常规流尺寸试算。若这次从流内
+            // 转出，则仍要清除祖先此前包含它的尺寸。最终定位和溢出总是失效。
+            if self.nodes[idx].style.position == Position::Absolute
+                && (cur != node || previous.is_none_or(|p| p == Position::Absolute))
+                && self.legends.is_empty()
+            {
+                self.invalidate_placement(cur);
+                return;
+            }
+            cur = self.parents[idx];
         }
-        Ok(())
+    }
+
+    pub(crate) fn prepare_independent_measure(&mut self, node: NodeId) {
+        let raw = usize::from(node) as u32;
+        // 独立重排会写回几何，即使根样式没有变，也不能再假定是上次的行宽。
+        if let Some(record) = self.independent_sizes.get_mut(&raw)
+            && let IndependentSize::Atom { fitted, .. } = &mut record.size
+        {
+            *fitted = None;
+        }
+        self.invalidate_style(raw, None);
+    }
+
+    pub(crate) fn independent_size(&self, node: NodeId) -> Option<IndependentSize> {
+        let idx = usize::from(node);
+        let cached = self.independent_sizes.get(&(idx as u32))?;
+        let style = &self.nodes[idx].style;
+        (Rc::ptr_eq(style, &cached.style) || **style == *cached.style).then_some(cached.size)
+    }
+
+    pub(crate) fn remember_size(&mut self, node: NodeId, size: IndependentSize) {
+        let idx = usize::from(node);
+        if !self.save_styles
+            || self.independent_sizes.len() >= 256
+                && !self.independent_sizes.contains_key(&(idx as u32))
+        {
+            return;
+        }
+        self.independent_sizes.insert(
+            idx as u32,
+            IndependentRecord {
+                style: self.nodes[idx].style.clone(),
+                size,
+            },
+        );
     }
 
     #[inline]
@@ -847,8 +1141,9 @@ impl<NodeContext> LayoutTree<NodeContext> {
         &mut self,
         node_id: NodeId,
         available_space: Size<AvailableSpace>,
+        scope: MeasureScope,
         measure_function: MeasureFunction,
-    ) -> TaffyResult<()>
+    ) -> TaffyResult<Size<f32>>
     where
         MeasureFunction: FnMut(
             Size<Option<f32>>,
@@ -861,13 +1156,47 @@ impl<NodeContext> LayoutTree<NodeContext> {
         ) -> LeafOutput,
     {
         let _ = self.valid_index(node_id, TaffyError::InvalidInputNode)?;
+        if scope == MeasureScope::Page {
+            self.page_probes.begin(self.nodes.len());
+        }
+        let trial = matches!(scope, MeasureScope::GridTracks { .. });
         let mut view = LayoutView {
+            page: scope == MeasureScope::Page,
+            probes: !matches!(
+                scope,
+                MeasureScope::Local | MeasureScope::GridTracks { share: false }
+            ),
+            trial,
             tree: self,
             measure_function,
             measures: FxHashMap::default(),
         };
+        if trial {
+            // 完整求解两轴轨道，但不给子项分配最终位置。根是独立测量的 Grid，
+            // 不采用块级根的填充宽规则，两个可用空间都没有数值基准。
+            debug_assert!(
+                available_space.width.into_option().is_none()
+                    && available_space.height.into_option().is_none()
+            );
+            if let Some(flag) = view.tree.solved.get_mut(usize::from(node_id)) {
+                *flag |= 1;
+            }
+            return Ok(taffy::compute::measure_grid_tracks(
+                &mut view,
+                node_id,
+                LayoutInput {
+                    known_dimensions: Size::NONE,
+                    parent_size: Size::NONE,
+                    available_space,
+                    run_mode: RunMode::PerformLayout,
+                    sizing_mode: taffy::SizingMode::InherentSize,
+                    axis: taffy::RequestedAxis::Both,
+                    vertical_margins_are_collapsible: Line::FALSE,
+                },
+            ));
+        }
         compute_root_layout(&mut view, node_id, available_space);
-        Ok(())
+        Ok(self.nodes[usize::from(node_id)].layout.size)
     }
 
     /// Registers `expr` into this tree's calc pool (deduplicating small pools so repeated
@@ -1088,12 +1417,80 @@ impl<NodeContext, F> MeasureFn<NodeContext> for F where
 struct LayoutView<'t, NodeContext, MeasureFunction: MeasureFn<NodeContext>> {
     tree: &'t mut LayoutTree<NodeContext>,
     measure_function: MeasureFunction,
-    measures: FxHashMap<u32, MeasureSlots>,
+    probes: bool,
+    page: bool,
+    // 轨道试算中，嵌套 Flex 可以请求真实基线，但不能覆盖页面的布局和轨道。
+    trial: bool,
+    // bool 区分与页面不同的 BFC 身份，仅轨道试算会用到第二组约束。
+    measures: FxHashMap<(u32, bool), probes::History>,
 }
 
 impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
     LayoutView<'_, NodeContext, MeasureFunction>
 {
+    fn collect_leaf_bands(
+        &self,
+        idx: usize,
+        inputs: &LayoutInput,
+        ctx: &mut BlockContext<'_>,
+    ) -> Vec<taffy::FloatBand> {
+        let style = &*self.tree.nodes[idx].style;
+        let calcs = &self.tree.calcs;
+        let mut bands = Vec::new();
+        let p_w = inputs.parent_size.width;
+        let res = |lp: LengthPercentage| -> f32 {
+            let r = lp.into_raw();
+            if r.is_calc() {
+                resolve_calc_in(calcs, r.calc_value(), p_w.unwrap_or(0.))
+            } else if r.tag() == CompactLength::LENGTH_TAG {
+                r.value()
+            } else if r.tag() == CompactLength::PERCENT_TAG {
+                p_w.map_or(0., |b| r.value() * b)
+            } else {
+                0.
+            }
+        };
+        // The floats are where a tree whose lines are horizontal would have them.
+        let mode = style.writing_mode;
+        let (padding, border) = (style.padding, style.border);
+        let top = res(padding.top) + res(border.top);
+        let [pt, pl, pr] = if mode.is_vertical() {
+            let first = if mode.is_block_rtl() {
+                res(padding.right) + res(border.right)
+            } else {
+                res(padding.left) + res(border.left)
+            };
+            [first, top, res(padding.bottom) + res(border.bottom)]
+        } else {
+            [
+                top,
+                res(padding.left) + res(border.left),
+                res(padding.right) + res(border.right),
+            ]
+        };
+        let (known, room) = (inputs.known_dimensions, inputs.available_space);
+        let outer_w = if mode.is_vertical() {
+            known.height.or_else(|| room.height.into_option())
+        } else {
+            known.width.or_else(|| room.width.into_option())
+        }
+        .unwrap_or(0.);
+        let content_w = (outer_w - pl - pr).max(0.);
+        if self.tree.float_shapes.is_empty() {
+            ctx.collect_float_bands(pt, pl, content_w, &mut bands);
+        } else {
+            crate::shapes::collect_shaped_float_bands(
+                ctx,
+                &self.tree.float_shapes,
+                pt,
+                pl,
+                content_w,
+                &mut bands,
+            );
+        }
+        bands
+    }
+
     fn compute_leaf(
         &mut self,
         node_id: NodeId,
@@ -1115,62 +1512,10 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
         } else {
             inputs.parent_size.width
         };
-        let mut bands = Vec::new();
-        if let Some(ctx) = block_ctx
-            && ctx.has_floats()
-        {
-            let p_w = inputs.parent_size.width;
-            let res = |lp: LengthPercentage| -> f32 {
-                let r = lp.into_raw();
-                if r.is_calc() {
-                    resolve_calc_in(calcs, r.calc_value(), p_w.unwrap_or(0.))
-                } else if r.tag() == CompactLength::LENGTH_TAG {
-                    r.value()
-                } else if r.tag() == CompactLength::PERCENT_TAG {
-                    p_w.map_or(0., |b| r.value() * b)
-                } else {
-                    0.
-                }
-            };
-            // The floats are where a tree whose lines are horizontal would have them.
-            let mode = style.writing_mode;
-            let (padding, border) = (style.padding, style.border);
-            let top = res(padding.top) + res(border.top);
-            let [pt, pl, pr] = if mode.is_vertical() {
-                let first = if mode.is_block_rtl() {
-                    res(padding.right) + res(border.right)
-                } else {
-                    res(padding.left) + res(border.left)
-                };
-                [first, top, res(padding.bottom) + res(border.bottom)]
-            } else {
-                [
-                    top,
-                    res(padding.left) + res(border.left),
-                    res(padding.right) + res(border.right),
-                ]
-            };
-            let (known, room) = (inputs.known_dimensions, inputs.available_space);
-            let outer_w = if mode.is_vertical() {
-                known.height.or_else(|| room.height.into_option())
-            } else {
-                known.width.or_else(|| room.width.into_option())
-            }
-            .unwrap_or(0.);
-            let content_w = (outer_w - pl - pr).max(0.);
-            if self.tree.float_shapes.is_empty() {
-                ctx.collect_float_bands(pt, pl, content_w, &mut bands);
-            } else {
-                crate::shapes::collect_shaped_float_bands(
-                    ctx,
-                    &self.tree.float_shapes,
-                    pt,
-                    pl,
-                    content_w,
-                    &mut bands,
-                );
-            }
-        }
+        let bands = match block_ctx {
+            Some(ctx) if ctx.has_floats() => self.collect_leaf_bands(idx, &inputs, ctx),
+            _ => Vec::new(),
+        };
         let run_mode = inputs.run_mode;
         let natural = self.tree.natural_content(idx, &inputs);
         let context = self.tree.contexts[idx].as_deref_mut();
@@ -1191,7 +1536,7 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
             |val, basis| resolve_calc_in(calcs, val, basis),
             measure,
         );
-        if inputs.run_mode == RunMode::PerformLayout {
+        if !self.trial && inputs.run_mode == RunMode::PerformLayout {
             if bands.is_empty() {
                 self.tree.leaf_floats.remove(&(idx as u32));
             } else {
@@ -1210,6 +1555,9 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
+            if let Some(flag) = self.tree.solved.get_mut(usize::from(node_id)) {
+                *flag |= 2;
+            }
             return compute_hidden_layout(self, node_id);
         }
         let idx = usize::from(node_id);
@@ -1219,6 +1567,15 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
             inputs.known_dimensions = size.map(Some);
         }
         let has_floats = block_ctx.as_deref().is_some_and(BlockContext::has_floats);
+        if (has_floats || self.tree.leaf_floats.contains_key(&(idx as u32)))
+            && let Some(flag) = self.tree.solved.get_mut(idx)
+        {
+            *flag |= if inputs.run_mode == RunMode::ComputeSize {
+                1
+            } else {
+                2
+            };
+        }
         if has_floats && display_mode != Display::None {
             if !has_children && display_mode != Display::Grid {
                 return self.compute_leaf(node_id, inputs, block_ctx);
@@ -1233,13 +1590,75 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>>
         {
             return self.compute_leaf(node_id, inputs, block_ctx);
         }
-        compute_cached_layout(self, node_id, inputs, |view, node_id, inputs| {
+        if has_children && display_mode == Display::Block {
+            let root = block_ctx.as_deref().is_none_or(BlockContext::is_bfc_root);
+            let cache = &mut self.tree.nodes[idx].cache;
+            if (cache.flags & CACHE_BFC_ROOT != 0) != root {
+                if self.trial {
+                    return self.trial_block(node_id, inputs, block_ctx);
+                }
+                cache.flags = if root { CACHE_BFC_ROOT } else { 0 };
+                self.tree.page_probes.clear(idx);
+                self.measures.remove(&(idx as u32, false));
+            }
+        }
+        let normalize = self.page || (self.probes && inputs.run_mode == RunMode::ComputeSize);
+        let key = if normalize
+            && !self.tree.naturals.contains_key(&(idx as u32))
+            && self.tree.legend(node_id).is_none()
+        {
+            let node = &self.tree.nodes[idx];
+            node.cache.depends.key(
+                inputs,
+                &node.style,
+                has_children,
+                self.tree.contexts[idx].is_some(),
+            )
+        } else {
+            inputs
+        };
+        compute_cached_layout(self, node_id, key, |view, node_id, _| {
+            if let Some(flag) = view.tree.solved.get_mut(idx) {
+                *flag |= if view.trial || inputs.run_mode == RunMode::ComputeSize {
+                    1
+                } else {
+                    2
+                };
+            }
             if display_mode != Display::None && view.tree.legend(node_id).is_some() {
                 view.compute_fieldset(node_id, inputs)
             } else {
                 view.compute_own(node_id, inputs, block_ctx)
             }
         })
+    }
+
+    /// 在轨道试算里同一个块可能从独立根变为内部块。它的折叠规则不同，
+    /// 不能读写页面的基线、尺寸历史或最终几何。
+    fn trial_block(
+        &mut self,
+        node_id: NodeId,
+        inputs: LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> LayoutOutput {
+        let idx = usize::from(node_id);
+        let key = (idx as u32, true);
+        if let Some(hit) = self
+            .measures
+            .get(&key)
+            .and_then(|history| history.get(&inputs))
+        {
+            return hit;
+        }
+        if let Some(flag) = self.tree.solved.get_mut(idx) {
+            *flag |= 1;
+        }
+        let result = compute_block_layout(self, node_id, inputs, block_ctx);
+        self.measures
+            .entry(key)
+            .or_default()
+            .store(&inputs, result, usize::MAX);
+        result
     }
 
     /// Lays out a box the way its `display` says.
@@ -1300,16 +1719,22 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> CacheTree
     #[inline(always)]
     fn cache_get(&self, node_id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let key = CacheKey::from_input(input);
-        let indefinite = input.sizing_mode == taffy::SizingMode::ContentSizeIndefiniteHeight;
         match input.run_mode {
-            RunMode::PerformLayout => self.tree.nodes[usize::from(node_id)]
+            RunMode::PerformLayout if !self.trial => self.tree.nodes[usize::from(node_id)]
                 .cache
-                .get(key, indefinite),
-            RunMode::ComputeSize if indefinite => None,
-            RunMode::ComputeSize => {
-                let idx = usize::from(node_id) as u32;
-                let size = self.measures.get(&idx)?.get(&key)?;
-                Some(LayoutOutput::from_outer_size(size))
+                .get(key, dependencies::modes(input, self.page)),
+            RunMode::ComputeSize | RunMode::PerformLayout => {
+                let idx = usize::from(node_id);
+                if self.probes
+                    && input.run_mode == RunMode::ComputeSize
+                    && let Some(hit) = self.tree.page_probes.get(idx, input)
+                {
+                    return Some(hit);
+                }
+                if self.measures.is_empty() {
+                    return None;
+                }
+                self.measures.get(&(idx as u32, false))?.get(input)
             }
             RunMode::PerformHiddenLayout => None,
         }
@@ -1318,28 +1743,34 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> CacheTree
     #[inline(always)]
     fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, layout_output: LayoutOutput) {
         let key = CacheKey::from_input(input);
-        let indefinite = input.sizing_mode == taffy::SizingMode::ContentSizeIndefiniteHeight;
         match input.run_mode {
-            RunMode::PerformLayout => {
-                self.tree.nodes[usize::from(node_id)]
-                    .cache
-                    .store(key, layout_output, indefinite);
-            }
-            RunMode::ComputeSize if indefinite => {}
-            RunMode::ComputeSize => {
-                let idx = usize::from(node_id) as u32;
-                let slot = compute_measure_slot(input.known_dimensions, input.available_space);
-                let entry = MeasureEntry {
+            RunMode::PerformLayout if !self.trial => {
+                self.tree.nodes[usize::from(node_id)].cache.store(
                     key,
-                    size: layout_output.size,
-                };
-                match self.measures.get_mut(&idx) {
-                    Some(slots) => slots.insert(slot, entry),
-                    None => {
-                        self.measures
-                            .insert(idx, MeasureSlots::One(slot as u8, entry));
+                    layout_output,
+                    dependencies::modes(input, self.page),
+                );
+            }
+            RunMode::ComputeSize | RunMode::PerformLayout => {
+                let idx = usize::from(node_id);
+                if self.probes && input.run_mode == RunMode::ComputeSize {
+                    let container = self.tree.nodes[idx].children_len != 0;
+                    if self
+                        .tree
+                        .page_probes
+                        .store(idx, input, layout_output, container)
+                        || !container
+                    {
+                        return;
                     }
+                    // 跨帧预算耗尽时，复杂容器仍可在本次调用内复用，
+                    // 避免文档末尾的深层 flex/grid 因多次试算出现指数开销。
                 }
+                self.measures.entry((idx as u32, false)).or_default().store(
+                    input,
+                    layout_output,
+                    usize::MAX,
+                );
             }
             RunMode::PerformHiddenLayout => {}
         }
@@ -1347,9 +1778,13 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> CacheTree
 
     #[inline(always)]
     fn cache_clear(&mut self, node_id: NodeId) {
+        if self.trial {
+            return;
+        }
         let idx = usize::from(node_id);
         self.tree.nodes[idx].cache.clear();
-        self.measures.remove(&(idx as u32));
+        self.tree.page_probes.clear(idx);
+        self.measures.remove(&(idx as u32, false));
     }
 }
 
@@ -1370,6 +1805,9 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutPartialTree
 
     #[inline(always)]
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
+        if self.trial {
+            return;
+        }
         let mut layout = *layout;
         if let Some(legend) = self.tree.legend(node_id) {
             layout.border = layout.border + legend.raised;
@@ -1482,12 +1920,18 @@ impl<NodeContext, MeasureFunction: MeasureFn<NodeContext>> LayoutGridContainer
         columns: ResolvedGridTracks,
         rows: ResolvedGridTracks,
     ) {
+        if self.trial {
+            return;
+        }
         self.tree
             .grid_tracks
             .insert(usize::from(node_id) as u32, (columns, rows));
     }
 
     fn set_grid_area(&mut self, child: NodeId, area: Rect<f32>) {
+        if self.trial {
+            return;
+        }
         self.tree.record_grid_area(child, area);
     }
 }

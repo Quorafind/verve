@@ -1,0 +1,14 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.11, "type": "key", "name": "d", "cmd": true, "shift": true },
+  { "t": 0.26, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.30, "type": "key", "name": "l", "cmd": true },
+  { "t": 0.35, "type": "type", "text": "data:text/html,<title>Notes</title>", "every": 0.01 },
+  { "t": 0.76, "type": "key", "name": "Enter" },
+  { "t": 0.80, "type": "move", "key": "page-title:Notes", "wait_s": 5 },
+  { "t": 0.85, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.90, "type": "click", "key": "favorite-3", "hold": 0.035 },
+  { "t": 1.00, "type": "click", "key": "favorite-3", "hold": 0.035 },
+  { "t": 1.12, "type": "move", "key": "page-title:New Tab", "wait_s": 5 },
+  { "t": 1.19, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

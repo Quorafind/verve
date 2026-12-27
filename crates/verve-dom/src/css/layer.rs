@@ -141,7 +141,13 @@ pub(super) fn key(layer: u32, important: bool, count: u32) -> u32 {
 /// What each property was set to by the declarations applied so far, for `revert` / `revert-layer`.
 #[derive(Default)]
 pub(super) struct History {
-    by_property: HashMap<String, Vec<(Place, Option<String>)>>,
+    by_property: HashMap<String, Vec<Saved>>,
+}
+
+struct Saved {
+    place: Place,
+    value: Option<String>,
+    inherits: bool,
 }
 
 /// The origin, importance and layer a declaration comes from.
@@ -149,33 +155,47 @@ pub(super) type Place = (Precedence, u32);
 
 impl History {
     /// Notes that `property` was set to `value` (`None` when reset/removed) from `place`.
-    pub(super) fn record(&mut self, property: &str, place: Place, value: Option<&str>) {
-        self.by_property
-            .entry(property.to_owned())
-            .or_default()
-            .push((place, value.map(str::to_owned)));
+    pub(super) fn record(
+        &mut self,
+        property: &str,
+        place: Place,
+        value: Option<&str>,
+        inherits: bool,
+    ) {
+        let saved = Saved {
+            place,
+            value: value.map(str::to_owned),
+            inherits,
+        };
+        if let Some(entries) = self.by_property.get_mut(property) {
+            entries.push(saved);
+        } else {
+            self.by_property.insert(property.to_owned(), vec![saved]);
+        }
     }
 
-    /// What `property` was before the layer at `place`: what the declarations of that layer
-    /// and of any above it are taken back from, or `None` when nothing set it below.
-    pub(super) fn revert(&mut self, property: &str, place: Place) -> Option<&str> {
-        let history = self.by_property.entry(property.to_owned()).or_default();
-        while history.last().is_some_and(|(at, _)| *at >= place) {
+    /// 回退到较低的来源或层。即使父级没有显式值，仍要保留 inherit 依赖。
+    pub(super) fn revert(
+        &mut self,
+        property: &str,
+        place: Place,
+        by_origin: bool,
+    ) -> (Option<&str>, bool) {
+        let Some(history) = self.by_property.get_mut(property) else {
+            return (None, false);
+        };
+        while history.last().is_some_and(|saved| {
+            if by_origin {
+                !keep_under_origin(saved.place.0, place.0.origin())
+            } else {
+                saved.place >= place
+            }
+        }) {
             history.pop();
         }
-        history.last().and_then(|(_, value)| value.as_deref())
-    }
-
-    /// What `property` was in origins below `origin` (e.g. Author -> User/UA, User -> UA).
-    pub(super) fn revert_origin(&mut self, property: &str, origin: Origin) -> Option<&str> {
-        let history = self.by_property.entry(property.to_owned()).or_default();
-        while history
-            .last()
-            .is_some_and(|(at, _)| !keep_under_origin(at.0, origin))
-        {
-            history.pop();
-        }
-        history.last().and_then(|(_, value)| value.as_deref())
+        history.last().map_or((None, false), |saved| {
+            (saved.value.as_deref(), saved.inherits)
+        })
     }
 
     pub(super) fn properties(&self) -> Vec<String> {

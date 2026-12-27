@@ -6,6 +6,8 @@ mod common;
 mod async_links;
 #[path = "loading/charset.rs"]
 mod charset;
+#[path = "loading/coalesced_styles.rs"]
+mod coalesced_styles;
 #[path = "loading/download_link.rs"]
 mod download_link;
 #[path = "loading/dsh.rs"]

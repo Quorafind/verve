@@ -4,6 +4,18 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [browser v0.2.0] — Unreleased
+
+- **Scroll position**: Use the resolved scroll offsets for deferred display-list rebuilds. Animated SVG repaints no longer briefly show the top of the page.
+- **SVG rendering**: Repaint gradient consumers without relayout when dependencies are known. Preserve conservative invalidation for ambiguous references and keep two bounded raster sizes per SVG.
+- **Scrolling performance**: Keep visible, viewport-sized rounded groups intact across scroll boundaries and retain actively reused bakes through short scroll reversals without raising cache byte limits. Skip invisible box layers and offscreen shadow bakes.
+- **DOM attribute updates**: Avoid style invalidation for same-value ARIA and data attribute writes while preserving mutation records and custom element callbacks.
+- **Background tabs**: Freeze hidden tabs and release unused surface and picture caches while retaining the active tab's rendering state.
+
+滚动时不再因 SVG 延迟重绘短暂回到页首。渐变按依赖关系重绘，圆角卡片在可复用时不再因子行跨越视口边界而重复栅格化。跳过透明图层、屏外阴影和同值 ARIA/data 属性的无效样式重算，并回收后台标签页的闲置资源。
+
+---
+
 ## [v0.2.1 / electron v39.2.0-verve.4 / browser v0.1.5] — 2026-12-25
 
 Cross-product release bringing substantial JS engine, JIT v2, and CLI standard library throughput gains alongside CSS Grid baseline alignment, vertical grid writing modes, CSS Values 5 `if()`, and CJK `text-spacing-trim` typography.

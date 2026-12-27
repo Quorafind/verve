@@ -1,8 +1,9 @@
-//! The browser's cookies: one jar for every tab of a run, kept in memory. A script reaches it
+//! The browser's cookies: one jar per profile, kept in memory by default. A script reaches it
 //! through `document.cookie` ([`CookieBackend`]), a request through the runtime's `fetch`
 //! ([`CookieJar`]), which attaches it only when the request includes credentials
 //! (`docs/cookies.md`).
 
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -10,12 +11,19 @@ use std::time::{Duration, SystemTime};
 use cookie::Cookie;
 use url::Url;
 use verve::browser_net::CookieJar;
-use verve_dom::CookieBackend;
+use verve::origin::OriginValue;
+use verve_dom::{CookieBackend, StorageBackend, WebStorageArea};
+
+use crate::net::{CacheProfile, Partition};
+
+mod persistence;
 
 /// The most bytes of a cookie's name and value together (RFC 6265bis 5.6).
 const MAX_PAIR: usize = 4096;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(windows, serde(deny_unknown_fields))]
 struct StoredCookie {
     name: String,
     value: String,
@@ -36,11 +44,64 @@ struct Entries {
     next: u64,
 }
 
-/// Process-shared in-memory cookie store: [`CookieBackend`] for scripts, [`CookieJar`] for
-/// requests.
+type Area = Arc<Mutex<WebStorageArea>>;
+type Areas = Arc<Mutex<HashMap<OriginValue, Area>>>;
+
+/// 一个 Profile 一份 Cookie、localStorage 和 HTTP 缓存分区。克隆共用登录态。
 #[derive(Clone, Default)]
 pub struct BrowserCookies {
     entries: Arc<Mutex<Entries>>,
+    cache: CacheProfile,
+    local: Areas,
+    #[cfg(windows)]
+    persistence: Option<Arc<persistence::Writer>>,
+    session: Option<Areas>,
+    pub(crate) protection: crate::protection::Protection,
+}
+
+struct DocumentStorage {
+    local: Areas,
+    session: Areas,
+    #[cfg(windows)]
+    persistence: Option<Arc<persistence::Writer>>,
+    /// 沙箱、data: 等不透明源的状态随文档释放，不能落入共享的 "null" 分区。
+    opaque: Mutex<HashMap<(u64, bool), Area>>,
+}
+
+#[cfg(windows)]
+fn persistable_origin(origin: &OriginValue) -> bool {
+    matches!(origin, OriginValue::Tuple { scheme, .. } if matches!(scheme.as_str(), "http" | "https"))
+}
+
+impl StorageBackend for DocumentStorage {
+    // 实时读取当前源的区域，不从 about:blank 的初始状态复制整张表。
+    fn load(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    fn save(&self, _: &BTreeMap<String, String>) {}
+
+    fn shared_area(&self, origin: OriginValue, session: bool) -> Option<Area> {
+        if let OriginValue::Opaque(id) = origin {
+            let mut areas = self.opaque.lock().unwrap_or_else(|e| e.into_inner());
+            return Some(areas.entry((id, session)).or_default().clone());
+        }
+        let storage = if session { &self.session } else { &self.local };
+        let mut areas = storage.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        if !session
+            && let Some(writer) = &self.persistence
+            && persistable_origin(&origin)
+        {
+            return Some(
+                areas
+                    .entry(origin)
+                    .or_insert_with(|| writer.area(WebStorageArea::default()))
+                    .clone(),
+            );
+        }
+        Some(areas.entry(origin).or_default().clone())
+    }
 }
 
 /// Whether `host` is this machine, which Chromium treats as secure.
@@ -82,9 +143,52 @@ fn default_path(url: &Url) -> String {
     }
 }
 
+/// Max-Age 优先于 Expires，已过期的时间由写入逻辑处理为删除。
+fn cookie_expiry(parsed: &Cookie<'_>, line: &str, now: SystemTime) -> Option<SystemTime> {
+    match parsed.max_age() {
+        Some(age) => Some(match u64::try_from(age.whole_seconds()) {
+            Ok(secs) if secs > 0 => now
+                .checked_add(Duration::from_secs(secs))
+                .unwrap_or_else(|| now + Duration::from_secs(400 * 86400)),
+            _ => SystemTime::UNIX_EPOCH,
+        }),
+        None => verve_dom::cookie_expires(line).map(|at| {
+            u64::try_from(at).map_or(SystemTime::UNIX_EPOCH, |secs| {
+                SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+            })
+        }),
+    }
+}
+
 impl BrowserCookies {
+    /// 此 Profile 的标签、页面与 Worker 共享规则快照和统计。
+    pub fn protection(&self) -> &crate::protection::Protection {
+        &self.protection
+    }
+
+    /// Starts an isolated profile. Clone it for tabs that should share sign-in state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 只在新标签创建时分配 sessionStorage，重载和丢弃后恢复均沿用本标签的区域。
+    pub(crate) fn for_tab(mut self) -> Self {
+        self.session = Some(Areas::default());
+        self
+    }
+
+    pub(crate) fn partition(&self) -> Partition {
+        Partition::for_profile(self.cache.clone())
+    }
+
+    pub(crate) fn document_storage(&self) -> Box<dyn StorageBackend> {
+        Box::new(DocumentStorage {
+            local: Arc::clone(&self.local),
+            session: self.session.clone().unwrap_or_default(),
+            #[cfg(windows)]
+            persistence: self.persistence.clone(),
+            opaque: Mutex::default(),
+        })
     }
 
     /// The `name=value` pairs of the cookies that go with `url`, longest path first, then
@@ -167,18 +271,7 @@ impl BrowserCookies {
             return;
         }
         let now = SystemTime::now();
-        // `Max-Age` wins over `Expires`; a time already past removes the cookie.
-        let expires = match parsed.max_age() {
-            Some(age) => Some(match u64::try_from(age.whole_seconds()) {
-                Ok(secs) if secs > 0 => now + Duration::from_secs(secs),
-                _ => SystemTime::UNIX_EPOCH,
-            }),
-            None => verve_dom::cookie_expires(line).map(|at| {
-                u64::try_from(at).map_or(SystemTime::UNIX_EPOCH, |secs| {
-                    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-                })
-            }),
-        };
+        let expires = cookie_expiry(&parsed, line, now);
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
@@ -188,6 +281,9 @@ impl BrowserCookies {
         if script && old.is_some_and(|at| entries.cookies[at].http_only) {
             return;
         }
+        #[cfg(windows)]
+        let persist =
+            expires.is_some() || old.is_some_and(|at| entries.cookies[at].expires.is_some());
         let created = match old {
             Some(at) => entries.cookies.remove(at).created,
             None => {
@@ -207,6 +303,10 @@ impl BrowserCookies {
                 expires,
                 created,
             });
+        }
+        #[cfg(windows)]
+        if persist && let Some(writer) = &self.persistence {
+            writer.changed();
         }
     }
 }
@@ -239,6 +339,51 @@ mod tests {
 
     fn at(url: &str) -> Url {
         Url::parse(url).unwrap()
+    }
+
+    #[test]
+    fn profile_cookie_requests_share_only_their_own_jar() {
+        let work = BrowserCookies::new();
+        let personal = BrowserCookies::new();
+        let url = at("https://mail.example.test/inbox");
+        work.store(&url, "account=work; HttpOnly; Secure");
+        personal.store(&url, "account=personal; HttpOnly; Secure");
+        assert_eq!(work.clone().for_tab().header(&url), "account=work");
+        assert_eq!(personal.clone().for_tab().header(&url), "account=personal");
+        assert_eq!(work.get(url.as_str()), "");
+        personal.store(&url, "account=; Max-Age=0");
+        assert_eq!(personal.header(&url), "");
+        assert_eq!(work.header(&url), "account=work");
+    }
+
+    #[test]
+    fn storage_uses_tuple_origins_and_keeps_opaque_state_in_one_document() {
+        let tab = BrowserCookies::new().for_tab();
+        let a = tab.document_storage();
+        let b = tab.document_storage();
+        let area = |doc: &dyn StorageBackend, url: &str| {
+            doc.shared_area(OriginValue::from_url(&at(url)), false)
+                .expect("browser area")
+        };
+        let mail = area(&*a, "https://mail.example.test/inbox");
+        assert!(Arc::ptr_eq(
+            &mail,
+            &area(&*b, "https://mail.example.test:443/drafts")
+        ));
+        for other in [
+            "http://mail.example.test",
+            "https://mail.example.test:444",
+            "https://chat.example.test",
+        ] {
+            assert!(!Arc::ptr_eq(&mail, &area(&*a, other)));
+        }
+        let opaque = |doc: &dyn StorageBackend, id| {
+            doc.shared_area(OriginValue::Opaque(id), false)
+                .expect("opaque area")
+        };
+        assert!(Arc::ptr_eq(&opaque(&*a, 1), &opaque(&*a, 1)));
+        assert!(!Arc::ptr_eq(&opaque(&*a, 1), &opaque(&*a, 2)));
+        assert!(!Arc::ptr_eq(&opaque(&*a, 1), &opaque(&*b, 1)));
     }
 
     #[test]

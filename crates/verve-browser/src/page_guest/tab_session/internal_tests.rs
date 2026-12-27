@@ -1,0 +1,127 @@
+use super::*;
+
+fn init(url: &str) -> TabInit {
+    TabInit {
+        id: 81,
+        url: url.into(),
+        viewport: (640., 480., 1.),
+        dark: false,
+        visible: true,
+        measurer: Arc::new(verve_layout::HeadlessMeasurer),
+        cookies: BrowserCookies::new(),
+        remote_fonts: false,
+        wake: Arc::new(|| {}),
+    }
+}
+
+#[test]
+fn workspace_session_applies_policies_before_first_show_and_locks_the_profile() {
+    let mut workspace = crate::workspace::Workspace::default();
+    workspace.reduce_motion = true;
+    workspace.previews.shift_click = false;
+    let mut tab = init("verve://settings").open(
+        &workspace,
+        crate::workspace::Tier::Pinned(None),
+        "Old title".into(),
+        true,
+        true,
+    );
+    assert!(tab.is_discarded() && tab.pinned && tab.reduce_motion && !tab.shift_click);
+    assert!(tab.bind_unused_profile(&BrowserCookies::new()));
+    tab.set_visible(true);
+    assert_native(&mut tab, InternalPage::Settings);
+    assert!(!tab.bind_unused_profile(&BrowserCookies::new()));
+}
+
+fn assert_native(tab: &mut TabSession, page: InternalPage) {
+    assert_eq!(tab.internal_page(), Some(page));
+    assert_eq!(tab.url(), page.url());
+    assert_eq!(tab.title(), page.title());
+    assert!(!tab.is_loading());
+    assert!(!tab.is_discarded());
+    assert!(tab.isolate.is_none());
+    assert!(!tab.committed);
+    let (view, actions) = tab.poll();
+    assert!(view.is_none() && actions.is_empty());
+}
+
+#[test]
+fn native_history_restores_without_creating_a_web_guest() {
+    let mut tab = TabSession::new_discarded(init("VERVE://Settings/"));
+    tab.restored("Old page title".into());
+    assert_eq!(tab.url(), "verve://settings");
+    assert_eq!(tab.title(), "Settings");
+    assert_eq!(tab.internal_page(), Some(InternalPage::Settings));
+    assert!(tab.is_discarded());
+    assert_eq!(tab.generation(), 0);
+    tab.set_visible(true);
+    assert_native(&mut tab, InternalPage::Settings);
+    tab.navigate("verve://flags/".into(), false);
+    assert_native(&mut tab, InternalPage::Flags);
+    tab.navigate("verve://flag".into(), false);
+    assert!(tab.back());
+    assert_native(&mut tab, InternalPage::Settings);
+    assert!(!tab.can_back());
+    assert!(tab.forward());
+    let generation = tab.generation();
+    tab.reload();
+    assert_eq!(tab.generation(), generation + 1);
+    assert_native(&mut tab, InternalPage::Flags);
+    tab.navigate("verve://settings/storage".into(), true);
+    assert_native(&mut tab, InternalPage::Storage);
+    assert!(tab.back());
+    assert_native(&mut tab, InternalPage::Settings);
+}
+
+#[test]
+fn crossing_the_native_boundary_retires_and_recreates_the_web_guest() {
+    let mut tab = TabSession::new(init("about:blank"));
+    assert!(tab.isolate.is_some());
+    let generation = tab.generation();
+    let frames = tab.live_videos.clone();
+    tab.navigate_with_activation("verve://settings/protection".into(), false, true);
+    assert_eq!(tab.generation(), generation + 1);
+    assert!(!Arc::ptr_eq(&frames, &tab.live_videos));
+    assert_native(&mut tab, InternalPage::Protection);
+    assert!(tab.back());
+    assert!(tab.isolate.is_some());
+    assert_eq!(tab.internal_page(), None);
+    assert_eq!(tab.url(), "about:blank");
+    assert!(tab.forward());
+    assert_native(&mut tab, InternalPage::Protection);
+}
+
+#[test]
+fn guest_events_cannot_install_native_routes_in_the_session_or_history() {
+    let mut tab = TabSession::new_discarded(init("https://site.test/"));
+    let mut actions = Vec::new();
+    let mut nav = None;
+    let mut reload = None;
+    let raw = "VERVE://Flags/";
+    for event in [
+        TabEvent::TitleChanged("Settings".into()),
+        TabEvent::NavigateRequest {
+            url: raw.into(),
+            replace: true,
+            user_activated: true,
+        },
+        TabEvent::OpenTab {
+            url: raw.into(),
+            user_activated: true,
+        },
+        TabEvent::Peek { url: raw.into() },
+        TabEvent::Committed { url: raw.into() },
+        TabEvent::InPageUrl { url: raw.into() },
+        TabEvent::LoadFailed {
+            url: raw.into(),
+            code: 400,
+            description: String::new(),
+        },
+    ] {
+        tab.apply_event(event, &mut actions, &mut nav, &mut reload);
+        assert_eq!(tab.internal_page(), None);
+        assert_eq!(tab.url(), "https://site.test/");
+        assert!(!tab.can_back());
+        assert!(actions.is_empty() && nav.is_none() && reload.is_none());
+    }
+}

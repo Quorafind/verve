@@ -483,3 +483,48 @@ fn the_tracks_of_a_grid_include_those_its_items_made() {
         assert_eq!(got, "20px 30px 30px / 40px 15px");
     });
 }
+
+#[test]
+fn viewport_resize_flushes_nested_container_queries_after_flex_sizing() {
+    on_page(|| {
+        let (mut runtime, doc, _layout) = setup(
+            r#"<!doctype html>
+            <style>
+              html, body { margin: 0; overflow: hidden }
+              body { display: flex }
+              aside { flex: 0 0 96px }
+              main { flex: 1 1 0px; min-width: 0; container-type: inline-size }
+              .tile { height: 20px; color: rgb(255, 0, 0) }
+              @container (min-width: 320px) {
+                .tile { height: 48px; color: rgb(0, 0, 255) }
+              }
+            </style>
+            <aside></aside><main><section><div class="tile"></div></section></main>"#,
+        );
+
+        // 先读孙节点几何，不能靠读取容器或样式提前刷新。视口始终宽于查询断点。
+        let read = r#"(() => {
+            const tile = document.querySelector('.tile');
+            const rect = tile.getBoundingClientRect();
+            const main = document.querySelector('main').getBoundingClientRect();
+            return [main.width, rect.left, rect.width, rect.height, getComputedStyle(tile).color].join('|');
+        })()"#;
+        for width in [400_u16, 415, 416, 480, 416, 415, 400] {
+            doc.set_viewport(&mut runtime, f32::from(width), 300.);
+            let actual = eval_text(&mut runtime, read);
+            let available = width - 96;
+            let expected = if available >= 320 {
+                "48|rgb(0, 0, 255)"
+            } else {
+                "20|rgb(255, 0, 0)"
+            };
+            assert_eq!(
+                actual,
+                format!("{available}|96|{available}|{expected}"),
+                "viewport {width}"
+            );
+            let missed = doc.restyle_disagreements();
+            assert!(missed.is_empty(), "viewport {width}: {missed:?}");
+        }
+    });
+}

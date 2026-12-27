@@ -5,9 +5,42 @@ use boa_engine::JsValue;
 use verve::native::js_text;
 
 use crate::controls::field_undo;
-use crate::dom::NodeId;
+use crate::dom::{Dom, NodeId};
 use crate::person::Act;
 use crate::{Document, Key, bind};
+
+impl Dom {
+    /// 和 HTMLInputElement.type 使用同一个类型归一化规则。
+    pub fn input_type(&self, id: NodeId) -> String {
+        bind::element::input_type(self, id)
+    }
+
+    /// 只读文本仍允许全选、复制。复选框等控件也有 draft，不能据此认定它们接受选区。
+    pub(crate) fn selectable_field(&self, id: NodeId) -> bool {
+        let field = match self.get(id).and_then(|node| node.tag()) {
+            Some("textarea") => true,
+            Some("input") => !matches!(
+                self.input_type(id).as_str(),
+                "checkbox"
+                    | "radio"
+                    | "button"
+                    | "submit"
+                    | "reset"
+                    | "image"
+                    | "file"
+                    | "hidden"
+                    | "range"
+                    | "color"
+            ),
+            _ => false,
+        };
+        field && !self.is_disabled(id)
+    }
+
+    pub(crate) fn editable_field(&self, id: NodeId) -> bool {
+        self.selectable_field(id) && self.get(id).is_some_and(|n| n.attr("readonly").is_none())
+    }
+}
 
 impl Document {
     pub(crate) fn key_init(key: &Key, char_code: u32) -> Vec<(&'static str, JsValue)> {
@@ -81,38 +114,15 @@ impl Document {
         );
         if allowed && key.key == " " && self.is_button_like(target) {
             let context = runtime.context();
-            let _ = bind::events::click(context, target, &[], true);
+            let _ = bind::events::click(context, target, &[], Some(key.modifiers));
         }
         runtime.run_microtasks();
         allowed
     }
 
-    pub(crate) fn is_text_field(&self, id: NodeId) -> bool {
-        let state = self.state.borrow();
-        let dom = &state.dom;
-        let Some(node) = dom.get(id) else {
-            return false;
-        };
-        if node.attr("readonly").is_some() || dom.is_disabled(id) {
-            return false;
-        }
-        match node.tag() {
-            Some("textarea") => true,
-            Some("input") => !matches!(
-                bind::element::input_type(dom, id).as_str(),
-                "checkbox"
-                    | "radio"
-                    | "button"
-                    | "submit"
-                    | "reset"
-                    | "image"
-                    | "file"
-                    | "hidden"
-                    | "range"
-                    | "color"
-            ),
-            _ => false,
-        }
+    /// 该表单控件是否接受文本编辑，排除只读或被禁用的输入框。
+    pub fn is_text_field(&self, id: NodeId) -> bool {
+        self.dom().editable_field(id)
     }
 
     fn key_default(&self, runtime: &mut verve::Runtime, target: NodeId, key: &Key) {
@@ -188,7 +198,7 @@ impl Document {
                         .get(target)
                         .is_some_and(|n| n.tag() == Some("a") && n.attr("href").is_some()) =>
             {
-                self.press_enter(runtime, target);
+                self.press_enter(runtime, target, key.modifiers);
             }
             "Backspace" | "Delete" if field => {
                 let word = chord || key.modifiers.alt;
@@ -227,12 +237,7 @@ impl Document {
                 self.acted(did);
             }
             "a" | "A" if field && chord => {
-                bind::node::with_dom(runtime.context(), |dom| {
-                    bind::element::ensure_draft(dom, target);
-                    if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
-                        draft.select_all();
-                    }
-                });
+                select_field(runtime.context(), target);
                 self.acted(true);
             }
             "Escape" => {
@@ -250,13 +255,18 @@ impl Document {
     }
 
     /// Enter on a button or a link: a click.
-    fn press_enter(&self, runtime: &mut verve::Runtime, target: NodeId) {
+    fn press_enter(
+        &self,
+        runtime: &mut verve::Runtime,
+        target: NodeId,
+        modifiers: crate::Modifiers,
+    ) {
         // A checkbox's Enter is not a click, and a file input's is (Electron 39.8.10).
         let checkbox = self.state.borrow().dom.get(target).and_then(|n| n.tag()) == Some("input")
             && !crate::controls::file_input::is_file_input(runtime.context(), target);
         if !checkbox {
             let context = runtime.context();
-            let _ = bind::events::click(context, target, &[], true);
+            let _ = bind::events::click(context, target, &[], Some(modifiers));
         }
         // A link is clicked on the keydown; a button, on the `keypress` (Electron 39.8.10,
         // menu-order `keys3` probe): only the link's is a command of the keydown.
@@ -299,7 +309,10 @@ impl Document {
         };
         let context = runtime.context();
         let result = match (form, button) {
-            (_, Some(button)) => bind::events::click(context, button, &[], true).map(|_| ()),
+            (_, Some(button)) => {
+                bind::events::click(context, button, &[], Some(crate::Modifiers::default()))
+                    .map(|_| ())
+            }
             (Some(form), None) => bind::events::submit(context, form, None),
             _ => Ok(()),
         };
@@ -428,7 +441,13 @@ impl Document {
         }
     }
 
-    fn delete_in(&self, runtime: &mut verve::Runtime, field: NodeId, backward: bool, word: bool) {
+    pub(crate) fn delete_in(
+        &self,
+        runtime: &mut verve::Runtime,
+        field: NodeId,
+        backward: bool,
+        word: bool,
+    ) -> bool {
         let input_type = match (backward, word) {
             (true, false) => "deleteContentBackward",
             (true, true) => "deleteWordBackward",
@@ -440,7 +459,7 @@ impl Document {
             ("data", JsValue::null()),
         ];
         if !self.fire(runtime, field, "InputEvent", "beforeinput", &init) {
-            return;
+            return false;
         }
         let before = self.draft_before(field);
         let changed = bind::node::with_dom(runtime.context(), |dom| {
@@ -464,7 +483,17 @@ impl Document {
             self.edited(field, before, kind);
             self.fire(runtime, field, "InputEvent", "input", &init);
         }
+        changed
     }
+}
+
+pub(crate) fn select_field(cx: &mut boa_engine::Context, target: NodeId) {
+    bind::node::with_dom(cx, |dom| {
+        bind::element::ensure_draft(dom, target);
+        if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
+            draft.select_all();
+        }
+    });
 }
 
 /// The caret of the text field `target` moved by an arrow, Home or End, a word at a time when

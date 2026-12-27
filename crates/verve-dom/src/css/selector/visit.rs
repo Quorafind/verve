@@ -1,7 +1,7 @@
 //! Static selector traversal: collecting combinators, pseudo-classes, anchors, `[style]` reads,
 //! and sibling targets for incremental restyle reachability.
 
-use super::{Combinator, Compound, Pseudo, Selector};
+use super::{Combinator, Compound, Pseudo, Reach, Selector};
 
 /// What [`Selector::visit`] meets.
 pub(in crate::css) enum Visit<'a> {
@@ -10,17 +10,29 @@ pub(in crate::css) enum Visit<'a> {
     /// How a relative selector (inside `:has()`) is joined to the element `:has()` is on.
     Relative(Combinator),
     Pseudo(&'a Pseudo),
+    /// :has() 内层选择器向上回读的正向位置。of 过滤还依赖前面兄弟的属性。
+    AncestorNth {
+        filtered: bool,
+    },
     /// A compound that is not the subject and has a pseudo-class whose answer is not on the
     /// element (`:has()`, `:empty`, `:active`): when the answer moves, so can the style of the
     /// elements the selector goes on to.
     Anchor(&'a Compound),
     /// A compound whose own element is evaluated against `:has(...)` (directly or through a
     /// single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
-    HasSubject(&'a Compound),
+    HasSubject {
+        compound: &'a Compound,
+        propagates: bool,
+        reads_following_siblings: bool,
+        reads_ancestor_position: bool,
+    },
     /// A compound whose own element is evaluated against `:empty`.
     EmptySubject(&'a Compound),
     /// A selector reads the `style` attribute (`[style]`, `[style*=...]`, etc.).
     StyleAttr,
+    /// :has() 内任一层选择器依赖的类名，或直接读取 class 属性。
+    HasClass(&'a str),
+    HasClassAttr,
     /// A sibling element on the right side of a `+` or `~` combinator (`None` shape matches any
     /// element), with its optional direct parent shape (when bounded by `>`) and whether only the
     /// immediate next sibling is reached.
@@ -42,7 +54,7 @@ impl Selector {
         in_has: bool,
         f: &mut dyn FnMut(Visit<'_>, bool),
     ) {
-        self.visit_covered(subject, in_has, false, (false, false), f);
+        self.visit_covered(subject, in_has, false, (false, false), false, f);
     }
 
     fn emit_sibling_target(
@@ -92,6 +104,7 @@ impl Selector {
         in_has: bool,
         nested: bool,
         (covered_has, covered_empty): (bool, bool),
+        mut above: bool,
         f: &mut dyn FnMut(Visit<'_>, bool),
     ) {
         if let Some(relative) = self.relative {
@@ -100,13 +113,7 @@ impl Selector {
         for (at, (compound, combinator)) in self.parts.iter().enumerate() {
             let subject = subject && at == 0;
             f(Visit::Combinator(*combinator), in_has);
-            if compound
-                .attrs
-                .iter()
-                .any(|attr| attr.name.eq_ignore_ascii_case("style"))
-            {
-                f(Visit::StyleAttr, in_has);
-            }
+            compound.visit_attribute_reads(in_has, f);
             // :has() 内嵌的非相对选择器可从候选节点回溯到锚点以外的兄弟。
             if (!in_has || self.relative.is_none())
                 && matches!(combinator, Combinator::Next | Combinator::Subsequent)
@@ -116,19 +123,30 @@ impl Selector {
             if !subject && !in_has && compound.reads_state() {
                 f(Visit::Anchor(compound), in_has);
             }
-            if !in_has && !covered_has && compound.reads_self(|p| matches!(p, Pseudo::Has(_))) {
-                f(Visit::HasSubject(compound), in_has);
+            if !in_has && !covered_has {
+                compound.visit_has_subject(subject, nested, f);
             }
             if !in_has && !covered_empty && compound.reads_self(|p| matches!(p, Pseudo::Empty)) {
                 f(Visit::EmptySubject(compound), in_has);
             }
             for pseudo in &compound.pseudo {
                 f(Visit::Pseudo(pseudo), in_has);
+                if above
+                    && let Pseudo::Nth {
+                        last: false, of, ..
+                    } = pseudo
+                {
+                    f(
+                        Visit::AncestorNth {
+                            filtered: of.is_some(),
+                        },
+                        true,
+                    );
+                }
                 match pseudo {
-                    Pseudo::Has(list) => list
-                        .0
-                        .iter()
-                        .for_each(|inner| inner.visit_covered(true, true, true, (true, true), f)),
+                    Pseudo::Has(list) => list.0.iter().for_each(|inner| {
+                        inner.visit_covered(true, true, true, (true, true), false, f)
+                    }),
                     Pseudo::Not(list)
                     | Pseudo::Is(list)
                     | Pseudo::Where(list)
@@ -140,19 +158,24 @@ impl Selector {
                                 subject,
                                 in_has,
                                 true,
-                                (covered_has || same_element, covered_empty || same_element),
+                                (same_element, covered_empty || same_element),
+                                above,
                                 f,
                             );
                         }
                     }
                     Pseudo::Nth { of: Some(list), .. } | Pseudo::HostContext(list) => {
                         for inner in &list.0 {
-                            inner.visit_covered(subject, in_has, true, (false, false), f);
+                            inner.visit_covered(subject, in_has, true, (false, false), above, f);
                         }
                     }
                     _ => {}
                 }
             }
+            // 相对分支本身只向外查找。仅其中的复杂选择器能从候选节点向上回读。
+            above |= in_has
+                && self.relative.is_none()
+                && matches!(combinator, Combinator::Child | Combinator::Descendant);
         }
     }
 
@@ -172,7 +195,55 @@ impl Selector {
     }
 }
 
+// 任一分支可从兄弟开始即可，不能只看第一个分支，也不能把连续的 + 当成仅相邻一项。
+fn has_sibling_branch(pseudo: &Pseudo) -> bool {
+    matches!(pseudo, Pseudo::Has(list) if list.0.iter().any(|selector| {
+        matches!(selector.relative, Some(Combinator::Next | Combinator::Subsequent))
+    }))
+}
+
 impl Compound {
+    fn visit_has_subject(&self, subject: bool, nested: bool, f: &mut dyn FnMut(Visit<'_>, bool)) {
+        if !self.reads_self(|p| matches!(p, Pseudo::Has(_))) {
+            return;
+        }
+        // 每一段独立记录。嵌套的复杂选择器、nth-child(of …) 和作用域边界保守传播。
+        let conservative = nested || self.reach != Reach::Own;
+        f(
+            Visit::HasSubject {
+                compound: self,
+                propagates: !subject || conservative,
+                reads_following_siblings: conservative || self.reads_self(has_sibling_branch),
+                reads_ancestor_position: self.reads_self(|p| {
+                    matches!(p, Pseudo::Has(list) if list.0.iter().any(Selector::reads_ancestor_position))
+                }),
+            },
+            false,
+        );
+    }
+
+    fn visit_attribute_reads(&self, in_has: bool, f: &mut dyn FnMut(Visit<'_>, bool)) {
+        if in_has {
+            for class in &self.classes {
+                f(Visit::HasClass(class), true);
+            }
+            if self
+                .attrs
+                .iter()
+                .any(|attr| attr.name.eq_ignore_ascii_case("class"))
+            {
+                f(Visit::HasClassAttr, true);
+            }
+        }
+        if self
+            .attrs
+            .iter()
+            .any(|attr| attr.name.eq_ignore_ascii_case("style"))
+        {
+            f(Visit::StyleAttr, in_has);
+        }
+    }
+
     /// Whether this compound directly evaluates a pseudo matching `pred` on the same element
     /// (including through single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
     fn reads_self(&self, pred: fn(&Pseudo) -> bool) -> bool {

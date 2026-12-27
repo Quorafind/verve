@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hasher as _;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{RenderImage, TextSystem};
 use verve_dom::{NodeId, Rect};
@@ -80,6 +81,8 @@ struct BakedEntry {
     baked: Option<Baked>,
     drawn: bool,
     idle: u32,
+    last_drawn: Option<Instant>,
+    reused: bool,
 }
 
 struct Picture {
@@ -112,9 +115,11 @@ const VECTOR_IDLE_BYTES: usize = 3 << 20;
 const MASK_BUDGET: usize = 12 << 20;
 
 /// How many consecutive frames an undrawn offscreen effect bake stays cached before retiring,
-/// balancing hover/scroll cache reuse against transient animation/video bake buildup (also capped
-/// by [`IDLE_BYTES`]).
+/// limiting transient animation/video bake buildup (also capped by [`IDLE_BYTES`]).
 const MASK_IDLE_FRAMES: u32 = 15;
+
+/// 已跨帧复用的烘焙保留到一次滚动折返之后；像素占用仍受原字节预算限制。
+const REUSED_MASK_MAX_IDLE: Duration = Duration::from_secs(2);
 
 /// How many consecutive frames an undrawn rasterized SVG stays cached so scrolling icons slightly
 /// past the viewport does not re-run CPU `resvg` rasterization on the way back.
@@ -584,6 +589,7 @@ impl Pictures {
             bounds.width + 2. * (spread + reach),
             bounds.height + 2. * (spread + reach),
         );
+        shape.intersection(&viewport)?;
         let mut hasher = self.effect_hasher(list, scale, 12, &[], shift);
         hash_rect_shifted(&mut hasher, bounds, shift, scale);
         radii.map(f32::to_bits).hash(&mut hasher);
@@ -643,7 +649,7 @@ impl Pictures {
         let videos = &self.videos;
         let glyphs = &mut self.glyphs;
         let mut hit = true;
-        let t_miss = crate::img_diag::enabled().then(std::time::Instant::now);
+        let t_miss = crate::img_diag::enabled().then(Instant::now);
         let made = self.by_mask.entry(key).or_insert_with(|| {
             hit = false;
             let baked = make(table, videos, glyphs)
@@ -657,6 +663,8 @@ impl Pictures {
                 baked,
                 drawn: false,
                 idle: 0,
+                last_drawn: None,
+                reused: false,
             }
         });
         if let Some(t) = t_miss {
@@ -670,6 +678,7 @@ impl Pictures {
                 });
             }
         }
+        made.reused |= made.last_drawn.is_some();
         made.drawn = true;
         made.idle = 0;
         made.baked.as_ref().map(|b| Baked {
@@ -694,7 +703,48 @@ impl Pictures {
                 entry.picture.give_up(&mut self.retired);
             }
         }
+        let retired = &mut self.retired;
+        self.by_vector.retain(|&(key, _, _), picture| {
+            let same_source = match (self.table.vector(key), table.vector(key)) {
+                (None, None) => true,
+                (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+                _ => false,
+            };
+            if !same_source {
+                picture.give_up(retired);
+            }
+            same_source
+        });
         self.table = table;
+    }
+
+    /// 旧文档的同号节点不属于新清单。纹理仍由正常的帧末清理路径回收。
+    pub(crate) fn clear_videos(&mut self) {
+        for (_, (_, mut picture)) in self.by_video.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        if !self.videos.is_empty() {
+            self.videos = Arc::new(VideoFrameTable::default());
+        }
+    }
+
+    /// 直通视频已将 BGRA 缓冲区移交给 RenderImage。仅在显式截图时读取，
+    /// 避免在正常播放路径保留第二份视频帧或提前消费下一帧。
+    pub(crate) fn capture_videos(&self) -> Arc<VideoFrameTable> {
+        if self.by_video.is_empty() || !self.videos.is_empty() {
+            return Arc::clone(&self.videos);
+        }
+        let frames = self.by_video.iter().filter_map(|(&node, (seq, picture))| {
+            let size = picture.plain.size(0);
+            let frame = VideoFrame {
+                seq: *seq,
+                width: u32::try_from(size.width.0).ok()?,
+                height: u32::try_from(size.height.0).ok()?,
+                pixels: Arc::new(picture.plain.as_bytes(0)?.to_vec()),
+            };
+            Some((node, Arc::new(frame)))
+        });
+        Arc::new(VideoFrameTable::new(frames.collect()))
     }
 
     /// Updates the current video frame snapshot table without invalidating the display list or
@@ -811,11 +861,6 @@ impl Pictures {
         if let Some(picture) = self.image(key, frame, opacity) {
             return Some(picture);
         }
-        let source = vectors
-            .iter()
-            .find(|spec| spec.key == key)
-            .map(|spec| Arc::clone(&spec.source))
-            .or_else(|| self.table.vector(key).cloned())?;
         let (width, height) = crate::screenshot::clamp_svg_raster_size(pixels[0], pixels[1]);
         if width > MOST_SIDE
             || height > MOST_SIDE
@@ -823,32 +868,42 @@ impl Pictures {
         {
             return None;
         }
-        // One size of a drawing at a time: the others were for a size it no longer has.
-        let others: Vec<(ImageKey, u32, u32)> = self
+        if let Some(picture) = self.by_vector.get_mut(&(key, width, height)) {
+            return shown(picture, opacity, &mut self.retired);
+        }
+        let source = self.table.vector(key).or_else(|| {
+            vectors
+                .iter()
+                .find(|spec| spec.key == key)
+                .map(|spec| &spec.source)
+        })?;
+        let bytes = verve_layout::rasterize_svg(source, width, height)?;
+        let image = image::RgbaImage::from_raw(width, height, bytes)?;
+        // 同一张图只留两个尺寸。第三个尺寸到来时，优先保留本帧已画的尺寸。
+        let mut sizes = self
             .by_vector
-            .keys()
-            .filter(|seen| seen.0 == key && (seen.1, seen.2) != (width, height))
-            .copied()
-            .collect();
-        for other in others {
-            if let Some(mut old) = self.by_vector.remove(&other) {
+            .iter()
+            .filter(|(seen, _)| seen.0 == key)
+            .map(|(&seen, picture)| (seen, (!picture.drawn, picture.idle)));
+        if let (Some(first), Some(second)) = (sizes.next(), sizes.next()) {
+            let older = if first.1 > second.1 {
+                first.0
+            } else {
+                second.0
+            };
+            if let Some(mut old) = self.by_vector.remove(&older) {
                 old.give_up(&mut self.retired);
             }
         }
-        let picture = match self.by_vector.entry((key, width, height)) {
-            Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => {
-                // The sprite pipeline blends straight alpha, and the drawing is already BGRA.
-                let bytes = verve_layout::rasterize_svg(&source, width, height)?;
-                let image = image::RgbaImage::from_raw(width, height, bytes)?;
-                slot.insert(Picture {
-                    plain: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
-                    faded: None,
-                    drawn: false,
-                    idle: 0,
-                })
-            }
-        };
+        let picture = self
+            .by_vector
+            .entry((key, width, height))
+            .or_insert(Picture {
+                plain: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+                faded: None,
+                drawn: false,
+                idle: 0,
+            });
         shown(picture, opacity, &mut self.retired)
     }
 
@@ -915,7 +970,9 @@ impl Pictures {
 
     /// The frame was drawn: the pictures it did not draw are given up.
     pub(crate) fn end_frame(&mut self) {
-        self.trim_masks();
+        if !self.by_mask.is_empty() {
+            self.trim_masks(Instant::now());
+        }
         let retired = &mut self.retired;
         self.by_gradient
             .retain(|_, picture| picture.keep(retired, 0));
@@ -931,15 +988,23 @@ impl Pictures {
         self.say_memory();
     }
 
-    fn trim_masks(&mut self) {
+    fn trim_masks(&mut self, now: Instant) {
         let retired = &mut self.retired;
         self.by_mask.retain(|_, entry| {
             if std::mem::take(&mut entry.drawn) {
                 entry.idle = 0;
+                entry.last_drawn = Some(now);
                 return true;
             }
             entry.idle = entry.idle.saturating_add(1);
-            if entry.baked.is_none() || entry.idle > MASK_IDLE_FRAMES {
+            let expired = if entry.reused {
+                entry
+                    .last_drawn
+                    .is_some_and(|last| now.saturating_duration_since(last) >= REUSED_MASK_MAX_IDLE)
+            } else {
+                entry.idle > MASK_IDLE_FRAMES
+            };
+            if entry.baked.is_none() || expired {
                 if let Some(baked) = entry.baked.take() {
                     retired.push(baked.image);
                 }
@@ -1129,9 +1194,7 @@ impl Pictures {
         for (_, mut picture) in self.by_vector.drain() {
             picture.give_up(&mut self.retired);
         }
-        for (_, (_, mut picture)) in self.by_video.drain() {
-            picture.give_up(&mut self.retired);
-        }
+        self.clear_videos();
         for (_, entry) in self.by_mask.drain() {
             if let Some(baked) = entry.baked {
                 self.retired.push(baked.image);
@@ -1144,7 +1207,6 @@ impl Pictures {
         self.by_mask.shrink_to_fit();
         self.glyphs.clear();
         self.table = Arc::new(ImageTable::default());
-        self.videos = Arc::new(VideoFrameTable::default());
         for image in self.retired.drain(..) {
             let _ = window.drop_image(image);
         }

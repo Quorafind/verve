@@ -14,7 +14,7 @@ use crate::measure::{GlyphHalt, TextMeasurer};
 /// fullwidth (excludes proportional Latin curly quotes and already half-width fallback glyphs).
 const FULLWIDTH_RATIO: f32 = 0.85;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Punctuation {
     #[default]
     Default,

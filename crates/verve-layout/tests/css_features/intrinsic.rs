@@ -120,3 +120,27 @@ fn shrink_wrapped_fit_content_limits_respect_the_available_width() {
         assert_eq!(laid.rect("maximum")[2], 100.);
     });
 }
+
+#[test]
+fn flex_main_minimum_skips_unneeded_content_but_preserves_auto() {
+    on_page(|| {
+        let laid = page(
+            r#"<style>
+                 .row, .column { display: flex; width: 80px; height: 80px }
+                 .column { flex-direction: column }
+                 .item { flex: 0 1 120px }
+                 .content { width: 140px; height: 140px }
+               </style>
+               <div class="row"><div id="zero" class="item" style="min-width:0"><div class="content"></div></div></div>
+               <div class="row"><div id="hidden" class="item" style="overflow:hidden"><div class="content"></div></div></div>
+               <div class="row"><div id="auto-x" class="item"><div class="content"></div></div></div>
+               <div class="column"><div id="minimum" class="item" style="min-height:100px"><div class="content"></div></div></div>
+               <div class="column"><div id="auto-y" class="item"><div class="content"></div></div></div>"#,
+        );
+        assert_eq!(laid.rect("zero")[2], 80.);
+        assert_eq!(laid.rect("hidden")[2], 80.);
+        assert_eq!(laid.rect("auto-x")[2], 140.);
+        assert_eq!(laid.rect("minimum")[3], 100.);
+        assert_eq!(laid.rect("auto-y")[3], 140.);
+    });
+}

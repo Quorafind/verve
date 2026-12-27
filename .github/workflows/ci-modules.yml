@@ -93,6 +93,10 @@ jobs:
                 scripts/test.sh|.github/workflows/ci-modules.yml)
                   hit[net]=true
                   hit[asar]=true
+                  hit[browser]=true
+                  ;;
+                scripts/test.ps1|.cargo/config.toml|.github/workflows/browser-release.yml)
+                  hit[browser]=true
                   ;;
                 crates/verve-http1/*|crates/verve-net/*)
                   hit[net]=true
@@ -120,6 +124,7 @@ jobs:
                   ;;
                 crates/verve-webview/*)
                   hit[webview]=true
+                  hit[browser]=true
                   ;;
                 crates/verve-browser/*)
                   hit[browser]=true
@@ -320,11 +325,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: GPUI system libraries
+      - name: Browser system libraries (Rune and GPUI)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libvulkan1 mesa-vulkan-drivers pkg-config
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Check browser core and optional frontends
+        run: |
+          cargo check --locked -p verve-browser --no-default-features --lib
+          cargo check --locked -p verve-browser --no-default-features --features rune --bin verve-browser-rune
+          cargo check --locked -p verve-browser --features rune --bins
       - run: bash scripts/test.sh browser
 
   boa:

@@ -33,7 +33,12 @@ use crate::measure::TextMeasurer;
 use crate::props::{BoxProps, Clip, Display, Position, ReadContext, effective_display, read};
 use crate::value::{Units, pixels};
 
+mod resize;
+mod reuse;
+pub(crate) use resize::Previous;
 mod tables;
+
+use reuse::Slots;
 
 use tables::{Cell, place_cell};
 
@@ -51,6 +56,7 @@ fn unpack_index(raw: u32) -> Option<usize> {
 }
 
 /// One box of the page (48 bytes).
+#[derive(Clone)]
 pub(crate) struct BoxNode {
     pub node: NodeId,
     pub props: Rc<BoxProps>,
@@ -232,9 +238,10 @@ impl BoxTree {
 
     /// Monotonically records any layout features introduced by updating box `index` in place.
     pub(crate) fn record_node_features(&mut self, index: usize) {
-        let style = self.style_of(index).cloned();
         let node = &self.boxes[index];
-        self.features.record_box(node, style.as_ref());
+        let mut features = self.features;
+        features.record_box(node, self.style_of(index));
+        self.features = features;
         if node.props.float {
             self.floats = true;
         }
@@ -243,15 +250,18 @@ impl BoxTree {
         }
     }
 
-    /// Whether any descendant box of `root` uses `position: fixed`.
-    pub(crate) fn subtree_has_fixed(&self, root: usize) -> bool {
+    /// 改变变换可能让后代改用新的包含块。已有定位的盒子一直是
+    /// absolute 的包含块，静态盒子则要同时检查 absolute 和 fixed。
+    pub(crate) fn transform_rebinds_descendants(&self, root: usize) -> bool {
+        let check_absolute = !self.boxes[root].props.position.is_positioned();
         let mut stack: Vec<usize> = self
             .children(root)
             .iter()
             .map(|&child| child as usize)
             .collect();
         while let Some(index) = stack.pop() {
-            if self.boxes[index].props.position == Position::Fixed {
+            let position = self.boxes[index].props.position;
+            if position == Position::Fixed || (check_absolute && position == Position::Absolute) {
                 return true;
             }
             stack.extend(self.children(index).iter().map(|&child| child as usize));
@@ -306,6 +316,7 @@ impl TreeFeatures {
     pub(crate) const CIS_AUTO: u16 = 1 << 11;
     pub(crate) const CLASSIC_SCROLLBAR: u16 = 1 << 12;
     pub(crate) const OVERFLOW_CLIP_EDGE: u16 = 1 << 13;
+    pub(crate) const SVG_EFFECTS: u16 = 1 << 14;
 
     #[inline]
     pub(crate) fn has(self, flag: u16) -> bool {
@@ -359,6 +370,20 @@ impl TreeFeatures {
         }
         if props.overflow_clip_edge().is_some() {
             self.insert(Self::OVERFLOW_CLIP_EDGE);
+        }
+        let paint = &props.paint;
+        if paint.mask().is_some_and(|mask| mask.has_svg_mask())
+            || matches!(
+                paint.clip_shape(),
+                Some(crate::effects::ClipShapeSpec::SvgClip { .. })
+            )
+            || paint
+                .filters()
+                .iter()
+                .chain(paint.backdrop_filters())
+                .any(|filter| matches!(filter, crate::effects::FilterOp::SvgFilter { .. }))
+        {
+            self.insert(Self::SVG_EFFECTS);
         }
         if props.position.is_out_of_flow() {
             self.insert(Self::OUT_OF_FLOW);
@@ -446,9 +471,12 @@ pub(crate) struct BoxTree {
     pub top_layer: Vec<usize>,
     /// Bitflags summarizing layout features present anywhere in this tree.
     pub features: TreeFeatures,
+    /// 是否已经排除布局阶段仍需按视口解析的长度。
+    fixed_units: bool,
 }
 
 pub(crate) struct Builder<'a> {
+    previous: Option<Box<Previous>>,
     pub snapshot: &'a Snapshot,
     pub root_font_size: f32,
     pub boxes: Vec<BoxNode>,
@@ -481,14 +509,23 @@ pub(crate) fn build(
     measurer: &Arc<dyn TextMeasurer>,
     fonts: &FontRegistry,
     cache: &mut LayoutCache,
+    mut previous: Option<Box<Previous>>,
 ) -> BoxTree {
+    if let Some(prior) = &mut previous {
+        if prior.patch_metrics(snapshot, measurer, fonts, cache) {
+            return previous.expect("metrics patched").tree;
+        }
+        prior.prepare_branches(snapshot);
+    }
+    let boxes = Vec::with_capacity(previous.as_ref().map_or(0, |p| p.tree.boxes.len()));
     let root_font_size = root_font_size(snapshot);
     cache.prepare(snapshot.viewport, root_font_size, fonts.generation());
     let mut builder = Builder {
+        previous,
         snapshot,
         root_font_size,
-        boxes: Vec::new(),
-        box_children: Vec::new(),
+        box_children: Vec::with_capacity(boxes.capacity()),
+        boxes,
         containers: Vec::new(),
         cell: None,
         cell_placements: Vec::new(),
@@ -518,6 +555,7 @@ impl<'a> Builder<'a> {
         let root_font_size = root_font_size(snapshot);
         cache.prepare(snapshot.viewport, root_font_size, fonts.generation());
         Self {
+            previous: None,
             snapshot,
             root_font_size,
             boxes: Vec::new(),
@@ -572,6 +610,9 @@ impl<'a> Builder<'a> {
         blockify: bool,
         grid: crate::props::ParentFlow,
     ) -> Rc<BoxProps> {
+        if let Some(props) = self.previous.as_ref().and_then(|prior| prior.props(node)) {
+            return props;
+        }
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
         if let Some(arc) = self.snapshot.node_style_arc(node)
             && !self.snapshot.dom.is_window_document_root(node)
@@ -753,6 +794,9 @@ impl Builder<'_> {
         parent: Option<usize>,
         out: &mut Vec<usize>,
     ) {
+        if self.take_branch(node, parent, out) {
+            return;
+        }
         let placement = self.cell.take().map(|cell| {
             place_cell(&mut props, cell);
             cell.placement()
@@ -896,7 +940,63 @@ impl Builder<'_> {
         })
     }
 
+    fn prepare_solver(
+        &mut self,
+        ghosts: usize,
+        floats: bool,
+    ) -> Option<(LayoutTree<Ifc>, Slots, Vec<usize>)> {
+        let Some(old) = self.previous.take() else {
+            let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
+            return Some((
+                LayoutTree::with_capacity(self.boxes.len() + ghosts + 1),
+                Slots::default(),
+                Vec::new(),
+            ));
+        };
+        if floats
+            || !self.cell_placements.is_empty()
+            || self.boxes.iter().any(|b| b.props.rendered_legend)
+        {
+            return None;
+        }
+        crate::trace::instant(
+            "layout",
+            "splice_boxes",
+            &[
+                ("preserved", old.preserved.len() as u64),
+                ("total", self.boxes.len() as u64),
+            ],
+        );
+        let (taffy, slots) = Slots::prepare(old.tree, &mut self.boxes);
+        Some((taffy, slots, old.preserved))
+    }
+
+    fn index_boxes(&mut self) -> (Vec<usize>, FxHashMap<NodeId, u32>) {
+        let mut by_node = FxHashMap::with_capacity_and_hasher(self.boxes.len(), Default::default());
+        let mut settled = Vec::new();
+        for (i, node) in self.boxes.iter_mut().enumerate() {
+            if !node.anonymous {
+                by_node.insert(node.node, i as u32);
+            }
+            if node.settled() {
+                settled.push(i);
+            }
+            node.shed_style();
+        }
+        (settled, by_node)
+    }
+
     /// Creates the taffy nodes and joins them as the boxes are joined.
+    fn top_layer_indices(&self, by_node: &FxHashMap<NodeId, u32>) -> Vec<usize> {
+        self.snapshot
+            .dom
+            .top_layer()
+            .iter()
+            .filter_map(|node| by_node.get(node).map(|&i| i as usize))
+            .filter(|&idx| self.boxes[idx].props.top_layer)
+            .collect()
+    }
+
     fn finish(mut self, viewport: (f32, f32)) -> BoxTree {
         // Room for every node at once (a box, a ghost for the ones that follow one, the root):
         // the tree's tables grow by doubling otherwise, which leaves up to half of each unused and
@@ -912,9 +1012,12 @@ impl Builder<'_> {
         let body = self.first_body_box();
         let viewport_overflow = self.propagate_to_viewport(html, body);
         let (ghosts, floats, features) = scan_box_features(&self.boxes);
-        let mut taffy: LayoutTree<Ifc> = {
-            let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
-            LayoutTree::with_capacity(self.boxes.len() + ghosts + 1)
+        let fixed_units = self
+            .previous
+            .as_ref()
+            .is_some_and(|prior| prior.tree.fixed_units);
+        let Some((mut taffy, slots, preserved)) = self.prepare_solver(ghosts, floats) else {
+            return build(self.snapshot, &self.measurer, self.fonts, self.cache, None);
         };
         // The root element starts a block formatting context: nothing collapses through it.
         if let Some(root) = html.map(|i| &mut self.boxes[i])
@@ -923,25 +1026,16 @@ impl Builder<'_> {
             Rc::make_mut(&mut root.props).style_mut().display = taffy::Display::FlowRoot;
         }
         let mut style_pool = StylePool::default();
-        let (mut atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool);
+        let (mut atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool, &slots, preserved);
         atoms.sort_by_key(|a| std::cmp::Reverse(a.depth));
         join_children(&mut self.boxes, &child_pool, &mut taffy, &mut style_pool);
         drop(style_pool);
-        let mut settled_boxes = Vec::new();
-        for (i, node) in self.boxes.iter_mut().enumerate() {
-            if node.settled() {
-                settled_boxes.push(i);
-            }
-            node.shed_style();
-        }
-        let root = Self::create_taffy_root(&mut taffy, &self.boxes, html, viewport);
-        taffy.shrink_to_fit();
-        let mut by_node: FxHashMap<NodeId, u32> =
-            FxHashMap::with_capacity_and_hasher(self.boxes.len(), Default::default());
-        for (i, b) in self.boxes.iter().enumerate() {
-            if !b.anonymous {
-                by_node.insert(b.node, i as u32);
-            }
+        let (settled_boxes, by_node) = self.index_boxes();
+        let root = Self::create_taffy_root(&mut taffy, &self.boxes, html, viewport, slots.root);
+        if slots.root.is_some() {
+            taffy.compact_child_pool_if_needed();
+        } else {
+            taffy.shrink_to_fit();
         }
         self.boxes.shrink_to_fit();
         let count = self.boxes.len();
@@ -950,14 +1044,7 @@ impl Builder<'_> {
         } else {
             Vec::new()
         };
-        let top_layer: Vec<usize> = self
-            .snapshot
-            .dom
-            .top_layer()
-            .iter()
-            .filter_map(|node| by_node.get(node).map(|&i| i as usize))
-            .filter(|&idx| self.boxes[idx].props.top_layer)
-            .collect();
+        let top_layer = self.top_layer_indices(&by_node);
         let atoms_count = atoms.len();
         BoxTree {
             boxes: self.boxes,
@@ -989,6 +1076,7 @@ impl Builder<'_> {
             markers: self.markers.into_iter().collect(),
             top_layer,
             features,
+            fixed_units,
         }
     }
 
@@ -997,6 +1085,7 @@ impl Builder<'_> {
         boxes: &[BoxNode],
         html: Option<usize>,
         viewport: (f32, f32),
+        previous: Option<taffy::NodeId>,
     ) -> taffy::NodeId {
         let (width, height) = viewport;
         let document = html.and_then(|index| taffy.style(boxes[index].taffy).ok());
@@ -1017,9 +1106,15 @@ impl Builder<'_> {
             .map(|node| node.taffy)
             .collect();
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
-        taffy
-            .new_with_children(Rc::new(root_style), &top)
-            .expect("the root holds nodes of this tree")
+        if let Some(root) = previous {
+            taffy.update_style(root, Rc::new(root_style));
+            taffy.update_children(root, &top);
+            root
+        } else {
+            taffy
+                .new_with_children(Rc::new(root_style), &top)
+                .expect("the root holds nodes of this tree")
+        }
     }
 
     /// Creates the taffy node of every box: a leaf from its style, holding the inline content if
@@ -1028,6 +1123,8 @@ impl Builder<'_> {
         &mut self,
         taffy: &mut LayoutTree<Ifc>,
         style_pool: &mut StylePool,
+        slots: &Slots,
+        preserved: Vec<usize>,
     ) -> (Vec<AtomRef>, Vec<usize>) {
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
         let mut raw_ifcs = std::mem::take(&mut self.ifcs);
@@ -1035,17 +1132,19 @@ impl Builder<'_> {
         let mut ifcs_iter = raw_ifcs.into_iter().peekable();
         let mut atoms = Vec::new();
         let mut holders = Vec::new();
+        let mut kept = preserved.into_iter().peekable();
         for index in 0..self.boxes.len() {
-            // A taffy node is made from the style and holds no copy the boxes could drift from.
-            let style = taffy.materialize_style_rc_pooled(
-                self.boxes[index].props.style_rc(),
-                self.boxes[index].props.calcs(),
-                style_pool,
-            );
-            let parts = ifcs_iter.next_if(|(idx, _)| *idx == index).map(|(_, p)| p);
-            let node = match parts {
-                Some(parts) => {
-                    for (slot, atom) in parts.atoms.iter().enumerate() {
+            if kept.next_if_eq(&index).is_some() {
+                let id = self.boxes[index].taffy;
+                if let Some(ifc) = taffy.get_node_context_mut(id) {
+                    // 整段复用时宿主和原子盒的相对序号不变，保留字形和折行。
+                    let before = ifc.box_index as usize;
+                    ifc.box_index = index as u32;
+                    for (slot, atom) in ifc.atoms.iter_mut().enumerate() {
+                        atom.box_index = index + (atom.box_index - before);
+                        debug_assert_eq!(self.boxes[atom.box_index].node, atom.node);
+                        atom.avail = None;
+                        atom.avail_h = None;
                         atoms.push(AtomRef {
                             box_index: atom.box_index,
                             holder: index,
@@ -1054,15 +1153,28 @@ impl Builder<'_> {
                         });
                     }
                     holders.push(index);
-                    let ifc = {
-                        let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
-                        Ifc::of_box(parts, index, &self.boxes[index].props)
-                    };
-                    taffy.new_leaf_with_context(style, ifc)
                 }
-                None => taffy.new_leaf(style),
-            };
-            let taffy_node = node.expect("a taffy leaf is made from a style alone");
+                continue;
+            }
+            // A taffy node is made from the style and holds no copy the boxes could drift from.
+            let style = taffy.materialize_style_rc_pooled(
+                self.boxes[index].props.style_rc(),
+                self.boxes[index].props.calcs(),
+                style_pool,
+            );
+            let parts = ifcs_iter.next_if(|(idx, _)| *idx == index).map(|(_, p)| p);
+            if let Some(parts) = &parts {
+                for (slot, atom) in parts.atoms.iter().enumerate() {
+                    atoms.push(AtomRef {
+                        box_index: atom.box_index,
+                        holder: index,
+                        slot,
+                        depth: self.depth_of(atom.box_index),
+                    });
+                }
+                holders.push(index);
+            }
+            let taffy_node = slots.install(taffy, style, &self.boxes[index], index, parts);
             if let Some(shape) = self.boxes[index].props.shape_outside() {
                 taffy.set_float_shape(taffy_node, Some(shape.clone()));
             }
@@ -1128,9 +1240,7 @@ fn join_children(
         if let Some(extra) = reparented.remove(&index) {
             scratch.extend(extra);
         }
-        if !scratch.is_empty() {
-            let _ = taffy.set_children(boxes[index].taffy, &scratch);
-        }
+        taffy.update_children(boxes[index].taffy, &scratch);
     }
     for (fieldset, legend) in legends {
         taffy.set_legend(fieldset, legend);

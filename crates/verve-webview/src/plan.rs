@@ -1,47 +1,13 @@
-//! What a display list comes to when it is replayed: a flat list of shapes in window coordinates,
-//! each cut to one rectangle, with opacity multiplied into the colors, and the hitboxes of the
-//! page where they are now.
+//! 从绘制清单生成窗口坐标下的绘制命令、命中区域与文字框，供 GUI 和
+//! [`crate::screenshot`] 共用。可使用 [`plan()`] 处理整页或 [`plan_within`] 限定视口。
 //!
-//! Both painters read it: the GPUI element draws it in a window ([`crate::dom_element`]) and the
-//! software painter draws it into a picture ([`crate::screenshot`]). The frames, clips and
-//! opacity groups of the list are followed by [`DisplayList::placed`], once per plan, not here;
-//! this decides what each item is made of (shadows, backgrounds, a border, the scrollbars).
+//! [`DisplayList::placed`] 根据滚动偏移和裁剪等信息计算每项的位置，
+//! [`Plan`] 再将背景、边框和滚动条等展开成按绘制顺序排列的 [`Command`]。
+//! 新宿主应以同一份滚动偏移计算画面和命中区域。
 //!
-//! # Where verve-layout stops and the plan starts
-//!
-//! verve-layout resolves *where*: the items are in paint order, in the space of the frame they are
-//! in, and [`DisplayList::placed`] (and [`DisplayList::resolved_hitboxes`],
-//! [`DisplayList::resolved_scrollers`]) turns that into window coordinates by following the stack
-//! of clips, scroll frames and opacity groups, with the scroll table of the list or the offsets
-//! the shell has since. Anything that needs an item's place in the window (the cursor, drag
-//! regions, a pop-up's anchor, the inspector's box, the IME's caret) reads [`Placed`]; none follows
-//! that stack itself. An item is read directly only for what it says, not where it is (the echo of
-//! a typed character rewrites items; the box model reads a border's widths).
-//!
-//! The plan resolves *what is drawn*: it multiplies opacity into colours, cuts a box into its
-//! shadows, fills, tiles and border, adds the scrollbars the scroll table implies, and keeps the
-//! boxes of text for the cursor. Its [`Command`]s are what both painters replay; a painter adds
-//! only what its backend needs (GPUI's quads and glyphs, tiny-skia's paths and masks).
-//!
-//! Deviations, all of them v1:
-//! - a clip is a rectangle (the rounded corners of an `overflow: hidden` box do not round its
-//!   contents);
-//! - opacity is applied to each shape, so overlapping shapes of one group blend separately;
-//! - a mask group ([`Shape::MaskBegin`] to [`Shape::MaskEnd`]) is made into a picture by the
-//!   software painter and drawn once, so the text inside it is not masked (it is drawn over);
-//! - a border of several colors is drawn as four plain strips, also on a rounded box (the paint
-//!   rule says one quad in the top color);
-//! - a gradient of more than two stops is drawn as one quad per pair of stops, and the strips
-//!   lose the box's radii;
-//! - the outer shadow of a box is drawn whole, not cut out of the box, so it shows through a
-//!   translucent one;
-//! - `dotted` borders are dashed, and `double`, `groove`, `ridge`, `inset` and `outset` are solid;
-//! - an emoji is drawn in its own colours with no opacity: GPUI's `paint_emoji` takes no colour and
-//!   `with_element_opacity` is `pub(crate)` in the fork, so one that is partly faded is drawn in
-//!   full (one that is fully faded is left out). The fork patch that makes `with_element_opacity`
-//!   public lifts it;
-//! - a glyph's vertical offset from the shaper (`ShapedGlyph.position.y`, which marks such as
-//!   Arabic vowel signs use) is dropped: every glyph sits on the baseline.
+//! 变换、蒙版、滤镜、混合、圆角裁剪与组透明度等效果由成对的命令界定。
+//! 例如 [`Shape::OpacityBegin`] 到 [`Shape::OpacityEnd`] 内的重叠图形要先合成再应用
+//! 组透明度。可用 [`commands_bounds`] 计算离屏区域，用 [`backdrop_slice`] 提取背景。
 
 use std::sync::Arc;
 
@@ -52,9 +18,33 @@ use verve_layout::{
     ResolvedHitbox, ResolvedScroller, Rgba, ScrollbarWidth, trace,
 };
 
+mod bounds;
 mod scopes;
 
+#[cfg(feature = "gpui")]
+pub(crate) use bounds::transform_rect;
+pub use bounds::{backdrop_slice, commands_bounds};
 use scopes::EffectScopes;
+
+/// 视口与指针坐标都用逻辑像素。矩形的右、下边界不计入，圆弧边界计入。
+/// 圆角半径依次为左上、右上、右下、左下，宿主输入与离线几何共用这个判断。
+pub fn viewport_contains([w, h]: [f32; 2], radii: [f32; 4], [x, y]: [f32; 2]) -> bool {
+    if !(x >= 0. && y >= 0. && x < w && y < h) {
+        return false;
+    }
+    let right = x >= w * 0.5;
+    let bottom = y >= h * 0.5;
+    let corner = match (right, bottom) {
+        (false, false) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+        (false, true) => 3,
+    };
+    let radius = radii[corner].min(w.min(h) * 0.5);
+    let dx = radius - if right { w - x } else { x };
+    let dy = radius - if bottom { h - y } else { y };
+    dx <= 0. || dy <= 0. || dx * dx + dy * dy <= radius * radius
+}
 
 /// The width of the thin scrollbar a scroll container shows, and the gap to its edge.
 const THUMB: f32 = 6.;
@@ -332,14 +322,13 @@ pub fn plan(list: &DisplayList, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) 
     lower(items, &masks, offset_of)
 }
 
-/// [`plan`] for a window of the given size (its top left is the origin of the page): the chunks of
-/// the list that lie wholly outside it, and so every shape and hitbox in them, are left out.
+/// [`plan()`] 的视口剔除版本，保留部分可见的小圆角组供整组绘制。
 pub fn plan_within(
     list: &DisplayList,
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     window: Rect,
 ) -> Plan {
-    let (items, masks) = list.placed_masked(offset_of, Some(window));
+    let (items, masks) = list.placed_for_paint(offset_of, window);
     lower(items, &masks, offset_of)
 }
 
@@ -536,7 +525,7 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
         return;
     };
     let bounds = placed.in_window(item.bounds);
-    if bounds.width <= 0. || bounds.height <= 0. {
+    if placed.opacity == 0. || bounds.width <= 0. || bounds.height <= 0. {
         return;
     }
     let radii = item.radii;
@@ -851,6 +840,16 @@ fn lower_glyphs(placed: &Placed, out: &mut Vec<Command>) {
             orientation: *orientation,
         },
     });
+}
+
+/// 当前文字片段的指针命中框。检查器与网页输入共用此范围，排除文字阴影；
+/// 和 `Placed::hitbox` 一样，调用方还需应用 `Placed::transform`。
+pub fn text_target(items: &[Placed<'_>], at: usize) -> Option<Rect> {
+    let item = items.get(at)?;
+    if is_shadow(items, at) {
+        return None;
+    }
+    text_box(item, 0).map(|text| text.bounds)
 }
 
 /// The part of the window a run of text covers, for the I-beam: from its start to the end of its

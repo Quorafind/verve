@@ -1,12 +1,8 @@
-//! A page drawn into a picture without a window: `--screenshot <path>`, and the tests that compare
-//! what the layout makes of a page with what Chromium drew.
+//! 用 tiny-skia 将网页绘制到图像，无需创建窗口。使用与交互视图相同的
+//! [绘制计划](crate::plan)，抗锯齿与阴影模糊等效果可能因后端而异。
 //!
-//! It replays the same [plan](crate::plan) the GPUI element does, with tiny-skia. Its edges are its
-//! own (anti-aliasing, the blur of a shadow), so a comparison with another renderer allows a
-//! little difference. Inset shadows and dashed borders are not drawn as such: an inset shadow is
-//! left out and a dashed border is solid. Text is drawn only when the caller lends a
-//! [`GlyphRaster`] ([`render_with_text`]), or, in an effect baked offscreen, by the window's
-//! glyph rasterizer ([`GlyphCtx`]): the painter has no fonts of its own.
+//! 截图模块没有内置字体。若要绘制文字，请向 [`render_with_text`] 提供与布局
+//! 测量系统匹配的 [`GlyphRaster`]。GPUI 窗口绘制离屏效果时使用自己的字形栅格器。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -46,22 +42,24 @@ const VECTOR_CACHE_MAX_BYTES: usize = 32 << 20;
 const VECTOR_CACHE_MAX_SIDE: u32 = 4096;
 const VECTOR_CACHE_MAX_PIXELS: u64 = 16 << 20;
 
+type VectorPixmapKey = (ImageKey, u32, u32, Option<u64>);
+
 #[derive(Default)]
 struct VectorPixmapCache {
-    entries: HashMap<(ImageKey, u32, u32), (Arc<Pixmap>, u64)>,
+    entries: HashMap<VectorPixmapKey, (Arc<Pixmap>, u64)>,
     bytes: usize,
     clock: u64,
 }
 
 impl VectorPixmapCache {
-    fn get(&mut self, key: (ImageKey, u32, u32)) -> Option<Arc<Pixmap>> {
+    fn get(&mut self, key: VectorPixmapKey) -> Option<Arc<Pixmap>> {
         self.clock = self.clock.wrapping_add(1);
         let entry = self.entries.get_mut(&key)?;
         entry.1 = self.clock;
         Some(Arc::clone(&entry.0))
     }
 
-    fn insert(&mut self, key: (ImageKey, u32, u32), pixmap: Arc<Pixmap>) {
+    fn insert(&mut self, key: VectorPixmapKey, pixmap: Arc<Pixmap>) {
         let size = pixmap.data().len();
         if size > VECTOR_CACHE_MAX_BYTES {
             return;
@@ -93,8 +91,9 @@ thread_local! {
         RefCell::new(VectorPixmapCache::default());
 }
 
-/// Drops all cached rasterized SVG pixmaps on the current UI thread.
-pub(crate) fn clear_vector_cache() {
+/// 释放当前线程的 SVG 栅格图缓存。宿主应在执行绘制或截图的线程上调用，
+/// 其他线程的缓存不会受到影响。
+pub fn clear_vector_cache() {
     SHARED_VECTOR_PIXMAPS.with(|cache| cache.borrow_mut().clear());
 }
 
@@ -156,7 +155,15 @@ pub fn render_with_videos(
     background: Option<Rgba>,
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
 ) -> Option<Pixmap> {
-    render_inner(list, images, videos, size, background, offset_of, None)
+    render_inner(
+        list,
+        images,
+        videos,
+        size,
+        background,
+        || plan::plan(list, offset_of).commands,
+        None,
+    )
 }
 
 /// A glyph made into coverage for a screenshot: `width` x `height` bytes, one a pixel, row by
@@ -192,8 +199,41 @@ pub fn render_with_text(
         videos,
         size,
         background,
-        offset_of,
-        Some(glyphs),
+        || plan::plan(list, offset_of).commands,
+        Some((glyphs, 1.)),
+    )
+}
+
+/// 仅栅格化可见视口。目标是设备像素宽、高及每 CSS 像素对应的设备像素数。
+/// 滚动偏移和显示清单保留 CSS 坐标，字形栅格器接收设备像素字号。
+pub fn render_viewport_with_text(
+    list: &DisplayList,
+    images: &ImageTable,
+    videos: &VideoFrameTable,
+    (width, height, scale): (u32, u32, f32),
+    background: Option<Rgba>,
+    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    glyphs: &dyn GlyphRaster,
+) -> Option<Pixmap> {
+    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    render_inner(
+        list,
+        images,
+        videos,
+        (width, height),
+        background,
+        || {
+            let window = Rect::new(0., 0., width as f32 / scale, height as f32 / scale);
+            let commands = plan::plan_within(list, offset_of, window).commands;
+            if scale == 1. {
+                commands
+            } else {
+                masked::moved_all(&commands, (0, 0), scale)
+            }
+        },
+        Some((glyphs, scale)),
     )
 }
 
@@ -203,8 +243,8 @@ fn render_inner(
     videos: &VideoFrameTable,
     (width, height): (u32, u32),
     background: Option<Rgba>,
-    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
-    glyphs: Option<&dyn GlyphRaster>,
+    commands: impl FnOnce() -> Vec<Command>,
+    glyphs: Option<(&dyn GlyphRaster, f32)>,
 ) -> Option<Pixmap> {
     let mut picture = Pixmap::new(width.max(1), height.max(1))?;
     if let Some([r, g, b, a]) = background {
@@ -212,7 +252,7 @@ fn render_inner(
     }
     let mut painter = Painter::over(picture, list, images, videos);
     painter.glyphs = glyphs;
-    painter.run(&plan::plan(list, offset_of).commands);
+    painter.run(&commands());
     Some(painter.picture)
 }
 
@@ -334,8 +374,8 @@ pub(crate) struct Painter<'a> {
     transforms: Vec<Transform>,
     /// Active `mix-blend-mode` stack (`Shape::BlendBegin` / `BlendEnd`).
     blends: Vec<SkiaBlendMode>,
-    /// What draws text; without it text is left out. Masked groups are drawn without it.
-    glyphs: Option<&'a dyn GlyphRaster>,
+    /// 离屏子组也应沿用同一个字体系统与字形笔位比例。
+    glyphs: Option<(&'a dyn GlyphRaster, f32)>,
 }
 
 impl<'a> Painter<'a> {
@@ -511,7 +551,7 @@ impl<'a> Painter<'a> {
     }
 
     fn draw_opacity_group(&mut self, alpha: f32, group: &[Command]) {
-        let Some(bounds) = crate::effects_bake::commands_bounds(group) else {
+        let Some(bounds) = plan::commands_bounds(group) else {
             return;
         };
         let Some((left, top, width, height)) = masked::device_rect(bounds, 1.) else {
@@ -863,7 +903,7 @@ impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn draw_lent_glyphs(
         &mut self,
-        raster: &dyn GlyphRaster,
+        (raster, scale): (&dyn GlyphRaster, f32),
         origin: [f32; 2],
         size: f32,
         [r, g, b, a]: Rgba,
@@ -878,6 +918,8 @@ impl<'a> Painter<'a> {
         let transform = self.current_transform();
         let channel = |value: f32, coverage: f32| (value * coverage * 255.).round() as u8;
         for glyph in glyphs.iter() {
+            // moved_all 已变换基线原点和字号，只有共享 Glyphs 内的笔位仍是 CSS 像素。
+            let advance = glyph.x * scale;
             let Some(coverage) = raster.glyph(glyph.font, glyph.id, size) else {
                 continue;
             };
@@ -896,14 +938,14 @@ impl<'a> Painter<'a> {
             }
             match orientation {
                 verve_layout::GlyphOrientation::Horizontal => {
-                    let x = (origin[0] + glyph.x).round() as i32 + coverage.left;
+                    let x = (origin[0] + advance).round() as i32 + coverage.left;
                     let y = origin[1].round() as i32 + coverage.top;
                     self.picture
                         .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
                 }
                 verve_layout::GlyphOrientation::VerticalUpright => {
                     let x = (origin[0] - size * 0.5).round() as i32 + coverage.left;
-                    let y = (origin[1] + glyph.x + size * 0.85).round() as i32 + coverage.top;
+                    let y = (origin[1] + advance + size * 0.85).round() as i32 + coverage.top;
                     self.picture
                         .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
                 }
@@ -917,7 +959,7 @@ impl<'a> Painter<'a> {
                     let placed_xf = transform
                         .pre_translate(origin[0], origin[1])
                         .pre_rotate(angle)
-                        .pre_translate(glyph.x + coverage.left as f32, coverage.top as f32);
+                        .pre_translate(advance + coverage.left as f32, coverage.top as f32);
                     self.picture
                         .draw_pixmap(0, 0, tinted.as_ref(), &paint, placed_xf, mask);
                 }
@@ -1175,8 +1217,8 @@ impl<'a> Painter<'a> {
         {
             return Some(Arc::clone(pixmap));
         }
-        if let Some(cached) =
-            SHARED_VECTOR_PIXMAPS.with(|cache| cache.borrow_mut().get((key, width, height)))
+        let shared_key = (key, width, height, self.images.vector_revision(key));
+        if let Some(cached) = SHARED_VECTOR_PIXMAPS.with(|cache| cache.borrow_mut().get(shared_key))
         {
             self.vectors
                 .push(((key, width, height), Arc::clone(&cached)));
@@ -1197,9 +1239,7 @@ impl<'a> Painter<'a> {
         let size = tiny_skia::IntSize::from_wh(width, height)?;
         let pixmap = Arc::new(Pixmap::from_vec(rgba, size)?);
         SHARED_VECTOR_PIXMAPS.with(|cache| {
-            cache
-                .borrow_mut()
-                .insert((key, width, height), Arc::clone(&pixmap));
+            cache.borrow_mut().insert(shared_key, Arc::clone(&pixmap));
         });
         self.vectors
             .push(((key, width, height), Arc::clone(&pixmap)));

@@ -132,19 +132,18 @@ pub(super) fn with_local_subset(text: &str) -> Cow<'_, str> {
     };
     let mut names = BTreeSet::new();
     for (at, _) in text.match_indices('&') {
-        let rest = &text[at..];
-        let name: String = rest[1..]
-            .chars()
-            .take_while(|character| character.is_ascii_alphanumeric())
-            .collect();
-        if name.is_empty() || !rest[1 + name.len()..].starts_with(';') {
+        let rest = &text[at + 1..];
+        let len = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        if len == 0 || rest.as_bytes().get(len) != Some(&b';') {
             continue;
         }
-        if matches!(name.as_str(), "amp" | "lt" | "gt" | "quot" | "apos") {
+        let name = &rest[..len];
+        if matches!(name, "amp" | "lt" | "gt" | "quot" | "apos") {
             continue;
         }
-        if crate::html::named(&format!("{name};")).is_some() {
-            names.insert(name);
+        // 直接借用原文中的实体名和分号，保留查询结果，生成声明时无需二次查表。
+        if let Some(value) = crate::html::named(&rest[..=len]) {
+            names.insert((name, value));
         }
     }
     if names.is_empty() {
@@ -154,11 +153,10 @@ pub(super) fn with_local_subset(text: &str) -> Cow<'_, str> {
     if !has_subset {
         declarations.push('[');
     }
-    for name in names {
-        let value = crate::html::named(&format!("{name};")).unwrap();
-        write!(declarations, "<!ENTITY {name} \"").unwrap();
+    for (name, value) in names {
+        write!(declarations, "<!ENTITY {name} \"").expect("writing to String");
         for character in value.chars() {
-            write!(declarations, "&#x{:X};", character as u32).unwrap();
+            write!(declarations, "&#x{:X};", character as u32).expect("writing to String");
         }
         declarations.push_str("\">");
     }

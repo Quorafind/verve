@@ -974,6 +974,30 @@ fn empty_style_elements_do_not_force_full_restyle_and_later_rules_apply() {
 }
 
 #[test]
+fn reduced_motion_matches_css_and_script_without_resize_or_duplicate_events() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"document.head.innerHTML = '<style>body { color: rgb(1, 2, 3) } @media (prefers-reduced-motion: reduce) { body { color: rgb(4, 5, 6) } }</style>';
+               window.changes = [];
+               window.motion = matchMedia('(prefers-reduced-motion)');
+               motion.addEventListener('change', e => changes.push(e.matches));
+               window.addEventListener('resize', () => changes.push('resize'));"#,
+        );
+        let report = "[motion.matches, matchMedia('(prefers-reduced-motion: no-preference)').matches, matchMedia('(prefers-reduced-motion: bogus)').matches, getComputedStyle(document.body).color, changes.join('/')].join('|')";
+        assert_eq!(page.eval(report), "false|true|false|rgb(1, 2, 3)|");
+        page.document.set_reduced_motion(&mut page.runtime, true);
+        page.document.set_reduced_motion(&mut page.runtime, true);
+        assert_eq!(page.eval(report), "true|false|false|rgb(4, 5, 6)|true");
+        page.document.set_reduced_motion(&mut page.runtime, false);
+        assert_eq!(
+            page.eval(report),
+            "false|true|false|rgb(1, 2, 3)|true/false"
+        );
+    });
+}
+
+#[test]
 fn viewport_and_color_scheme_skip_full_restyle_when_unused_and_recompute_when_used() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -995,9 +1019,12 @@ fn viewport_and_color_scheme_skip_full_restyle_when_unused_and_recompute_when_us
         page.document.set_color_scheme(&mut page.runtime, true);
         assert!(!page.document.update().changes.restyled_all);
 
-        // Crossing the `@media (max-width: 400px)` threshold must trigger recomputation.
+        // 只有 .box 的规则翻转，进入和退出断点都应准确重算它。
+        let target = page.find("#b");
         page.document.set_viewport(&mut page.runtime, 350., 700.);
-        assert!(page.document.update().changes.restyled_all);
+        let changes = page.document.update().changes;
+        assert!(!changes.restyled_all);
+        assert_eq!(changes.restyled, [target]);
         assert_eq!(
             page.eval("getComputedStyle(document.getElementById('b')).color"),
             "rgb(4, 5, 6)"
@@ -1011,7 +1038,13 @@ fn viewport_and_color_scheme_skip_full_restyle_when_unused_and_recompute_when_us
             "185px"
         );
         page.document.set_viewport(&mut page.runtime, 600., 700.);
-        assert!(page.document.update().changes.restyled_all);
+        let changes = page.document.update().changes;
+        assert!(!changes.restyled_all);
+        assert_eq!(changes.restyled, [target]);
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('b')).color"),
+            "rgb(1, 2, 3)"
+        );
         assert_eq!(
             page.eval("getComputedStyle(document.getElementById('b')).width"),
             "310px"

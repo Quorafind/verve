@@ -88,6 +88,9 @@ pub(crate) fn turned(
         return;
     }
     let (x, y) = input::local(event.position, origin);
+    if state.clipped_by_viewport(x, y) {
+        return;
+    }
     let delta = scroll_by(event.modifiers.shift, page_delta(event));
     let lines = (delta[1] / 40.).round().clamp(-3., 3.) as i32;
     if crate::popup::on_wheel(&mut state, (x, y), lines) {

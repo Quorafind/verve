@@ -1253,7 +1253,7 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
 const HTML_ELEMENT_METHODS: &[Method] = &[
     ("click", 0, |this, _, cx| {
         let id = node_of(this)?;
-        super::events::click(cx, id, &[], false)?;
+        super::events::click(cx, id, &[], None)?;
         Ok(JsValue::undefined())
     }),
     ("attachInternals", 0, |_, _, cx| {

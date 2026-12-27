@@ -5,9 +5,6 @@
 //! Everything lowers to rectangles with rounded corners, so the window and the software painter
 //! (`screenshot`) draw a control the same way. A check or an arrow is a run of small squares.
 
-use std::time::Duration;
-use web_time::Instant;
-
 use verve_dom::{MEDIA_THUMB_RADIUS, MediaBarLayout, Rect, SliderRun};
 use verve_layout::{
     ControlKind, ControlLook, DateKind, MediaBarState, PaintItem, Placed, Rgba, SelectOption,
@@ -64,37 +61,49 @@ const DARK_ICON: Rgba = [
     1.,
 ];
 const MARK_THICKNESS: f32 = 1.;
-/// How long a caret is shown, and how long it is hidden (Chromium's 530 ms).
-pub(crate) const BLINK: Duration = Duration::from_millis(530);
 
-/// When the caret last moved, so that it shows solid for a period after a key.
-#[derive(Default)]
-pub(crate) struct Blink {
-    moved: Option<(Rect, Instant)>,
-    /// A repaint is already waiting to flip the caret.
-    pub waiting: bool,
-}
+// 截图直接绘制光标。只有交互窗口需要安排下一次闪烁重绘。
+#[cfg(feature = "gpui")]
+pub(crate) use caret::Blink;
 
-impl Blink {
-    /// Whether the caret at `bounds` is shown at `now`.
-    pub(crate) fn visible(&mut self, bounds: Rect, now: Instant) -> bool {
-        let since = match self.moved {
-            Some((rect, since)) if rect == bounds => since,
-            _ => {
-                self.moved = Some((bounds, now));
-                now
-            }
-        };
-        (now.duration_since(since).as_millis() / BLINK.as_millis()).is_multiple_of(2)
+#[cfg(feature = "gpui")]
+mod caret {
+    use std::time::Duration;
+    use verve_dom::Rect;
+    use web_time::Instant;
+
+    /// How long a caret is shown, and how long it is hidden (Chromium's 530 ms).
+    const BLINK: Duration = Duration::from_millis(530);
+
+    /// When the caret last moved, so that it shows solid for a period after a key.
+    #[derive(Default)]
+    pub(crate) struct Blink {
+        moved: Option<(Rect, Instant)>,
+        /// A repaint is already waiting to flip the caret.
+        pub waiting: bool,
     }
 
-    /// How long from `now` until the caret flips: the rest of the period it is in, so that the
-    /// blink keeps its rhythm however late a repaint was.
-    pub(crate) fn until_flip(&self, now: Instant) -> Duration {
-        let elapsed = self
-            .moved
-            .map_or(Duration::ZERO, |(_, since)| now.duration_since(since));
-        BLINK - Duration::from_nanos((elapsed.as_nanos() % BLINK.as_nanos()) as u64)
+    impl Blink {
+        /// Whether the caret at `bounds` is shown at `now`.
+        pub(crate) fn visible(&mut self, bounds: Rect, now: Instant) -> bool {
+            let since = match self.moved {
+                Some((rect, since)) if rect == bounds => since,
+                _ => {
+                    self.moved = Some((bounds, now));
+                    now
+                }
+            };
+            (now.duration_since(since).as_millis() / BLINK.as_millis()).is_multiple_of(2)
+        }
+
+        /// How long from `now` until the caret flips: the rest of the period it is in, so that the
+        /// blink keeps its rhythm however late a repaint was.
+        pub(crate) fn until_flip(&self, now: Instant) -> Duration {
+            let elapsed = self
+                .moved
+                .map_or(Duration::ZERO, |(_, since)| now.duration_since(since));
+            BLINK - Duration::from_nanos((elapsed.as_nanos() % BLINK.as_nanos()) as u64)
+        }
     }
 }
 

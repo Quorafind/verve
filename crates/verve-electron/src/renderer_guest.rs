@@ -808,6 +808,7 @@ impl RendererGuest {
                 }
                 LoadEvent::Icons(icons) => PageEvent::FaviconUpdated(icons),
                 LoadEvent::FirstPaintable => PageEvent::FirstPaintable,
+                LoadEvent::InPageUrl(_) => continue,
                 LoadEvent::Frame(event) => PageEvent::Frame(event),
             };
             // With the console lines and requests, in the order they happened.

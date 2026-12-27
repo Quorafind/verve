@@ -26,6 +26,16 @@ fn start_test_server() -> (String, Arc<AtomicBool>) {
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
                     let body = match path {
+                        "/profile" => {
+                            if req
+                                .lines()
+                                .any(|line| line.eq_ignore_ascii_case("Cookie: sid=work"))
+                            {
+                                "<!doctype html><title>Work</title>"
+                            } else {
+                                "<!doctype html><title>Guest</title>"
+                            }
+                        }
                         "/page2" => {
                             "<!DOCTYPE html><html><head><title>Page Two</title></head><body><h1>Second</h1></body></html>"
                         }
@@ -33,8 +43,13 @@ fn start_test_server() -> (String, Arc<AtomicBool>) {
                             "<!DOCTYPE html><html><head><title>Page One</title></head><body><a id='go' href='/page2'>Next</a><script>window.__ok = (typeof process === 'undefined' && typeof require === 'undefined' && typeof Buffer === 'undefined'); document.title = window.__ok ? 'Sandbox OK' : 'Sandbox FAIL';</script></body></html>"
                         }
                     };
+                    let cache = if path == "/profile" {
+                        "Cache-Control: private, max-age=600\r\n"
+                    } else {
+                        ""
+                    };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\n{cache}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -62,6 +77,55 @@ fn wait_until_loaded(tab: &mut TabSession, timeout: Duration) -> Vec<TabAction> 
         std::thread::sleep(Duration::from_millis(10));
     }
     all_actions
+}
+
+#[test]
+fn profiles_isolate_http_and_dom_state_across_live_tabs() {
+    let (base, stop) = start_test_server();
+    let open = |id, cookies, path| {
+        let mut tab = TabSession::new(TabInit {
+            id,
+            url: format!("{base}/{path}"),
+            viewport: (800., 600., 1.),
+            dark: false,
+            visible: true,
+            measurer: Arc::new(HeadlessMeasurer),
+            cookies,
+            remote_fonts: false,
+            wake: Arc::new(|| {}),
+        });
+        wait_until_loaded(&mut tab, Duration::from_secs(5));
+        tab
+    };
+    let eval = |tab: &TabSession, script: &str| {
+        tab.eval_blocking(script.to_owned(), Duration::from_secs(2))
+            .expect("storage script")
+    };
+
+    let work = BrowserCookies::new();
+    let mut first = open(1, work.clone(), "");
+    assert_eq!(first.title(), "Sandbox OK");
+    eval(
+        &first,
+        "document.cookie = 'sid=work; Path=/'; localStorage.account = 'team'; sessionStorage.setItem('tab', 'one')",
+    );
+    let second = open(2, work, "profile");
+    let personal = open(3, BrowserCookies::new(), "profile");
+    assert_eq!(second.title(), "Work");
+    assert_eq!(personal.title(), "Guest");
+    let state = "[document.cookie, localStorage.getItem('account'), sessionStorage.tab].join('|')";
+    assert_eq!(eval(&second, state), "sid=work|team|");
+    assert_eq!(eval(&personal, state), "||");
+    eval(&personal, "localStorage.account = 'me'");
+    eval(&second, "localStorage.setItem('account', 'updated')");
+    assert_eq!(eval(&first, state), "sid=work|updated|one");
+    first.reload();
+    wait_until_loaded(&mut first, Duration::from_secs(5));
+    assert_eq!(eval(&first, state), "sid=work|updated|one");
+    eval(&first, "localStorage.clear()");
+    assert_eq!(eval(&second, state), "sid=work||");
+    assert_eq!(eval(&personal, state), "|me|");
+    stop.store(true, Ordering::Relaxed);
 }
 
 #[test]
@@ -515,7 +579,7 @@ fn built_in_media_controls_play_seek_drag_mute_and_keyboard_work_end_to_end() {
     );
 }
 
-fn headless_guest(visible: bool) -> WebPageGuest {
+pub(super) fn headless_guest(visible: bool) -> WebPageGuest {
     WebPageGuest::new(PageConfig {
         visible,
         ..test_config((800., 600.))
@@ -599,6 +663,62 @@ fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
     assert!(log.contains("timer"));
     assert!(log.contains("message"));
     assert!(log.contains("frame"));
+}
+
+#[test]
+fn foreground_sweep_waits_for_wheel_quiet_without_starving() {
+    let mut guest = headless_guest(true);
+    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
+    let loaded = Instant::now();
+    let nominal = loaded + Duration::from_secs(2);
+    let maximum = nominal + Duration::from_secs(2);
+    guest.lifecycle.load_finished_at = Some(loaded);
+    guest.lifecycle.last_sweep = loaded;
+    guest.lifecycle.last_wheel = Some(nominal - Duration::from_millis(50));
+
+    let collections = guest.runtime.heap_stats().full_collections;
+    assert_eq!(
+        guest.periodic_sweep_due(nominal),
+        Some(Duration::from_millis(150))
+    );
+    guest.maybe_idle_sweep(nominal);
+    assert_eq!(guest.lifecycle.post_load_stage, 0);
+    assert_eq!(guest.runtime.heap_stats().full_collections, collections);
+    assert_eq!(
+        guest.periodic_sweep_due(nominal + Duration::from_millis(150)),
+        Some(Duration::ZERO)
+    );
+
+    let fresh_wheel = maximum - Duration::from_millis(20);
+    guest.lifecycle.last_wheel = Some(fresh_wheel);
+    assert_eq!(
+        guest.periodic_sweep_due(fresh_wheel),
+        Some(Duration::from_millis(20))
+    );
+    guest.maybe_idle_sweep(fresh_wheel);
+    assert_eq!(guest.lifecycle.post_load_stage, 0);
+    assert_eq!(guest.periodic_sweep_due(maximum), Some(Duration::ZERO));
+    guest.maybe_idle_sweep(maximum);
+    assert_eq!(guest.lifecycle.post_load_stage, 1);
+    assert!(guest.runtime.heap_stats().full_collections > collections);
+}
+
+#[test]
+fn hidden_sweeps_are_not_delayed_by_foreground_wheel_input() {
+    let mut guest = headless_guest(true);
+    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
+    let loaded = Instant::now();
+    let nominal = loaded + Duration::from_secs(2);
+    guest.lifecycle.load_finished_at = Some(loaded);
+    guest.lifecycle.last_sweep = loaded;
+    guest.lifecycle.last_wheel = Some(nominal);
+    assert_eq!(
+        guest.periodic_sweep_due(nominal),
+        Some(Duration::from_millis(200))
+    );
+
+    guest.set_tab_visibility(false, 1);
+    assert_eq!(guest.periodic_sweep_due(nominal), Some(Duration::ZERO));
 }
 
 #[test]

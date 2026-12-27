@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Verve Garden</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: #202e2c;
+    background: white;
+    font: 16px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  main { position: relative; width: 840px; height: 1100px; margin-left: 48px; }
+  header, section, footer, .poster, .issue { position: absolute; }
+  header {
+    top: 24px;
+    width: 100%;
+    height: 49px;
+    font: bold 24px Georgia, serif;
+    border-bottom: 1px solid #dde5e1;
+  }
+  .issue, .kicker { font: 600 12px/20px "Segoe UI", sans-serif; letter-spacing: 2px; }
+  .issue { right: 0; top: 6px; }
+  .kicker { color: #536860; }
+  section { width: 100%; }
+  .intro { top: 125px; width: 440px; }
+  h1, h2, p { margin: 0; }
+  h1 { margin-top: 12px; font-size: 46px; line-height: 64px; }
+  p { color: #526560; }
+  .intro p { margin-top: 14px; line-height: 28px; }
+  .poster {
+    top: 108px;
+    right: 0;
+    width: 356px;
+    height: 302px;
+    background: #eeeafa;
+    border-radius: 18px;
+  }
+  .poster div { position: absolute; }
+  .sun { left: 226px; top: 32px; width: 90px; height: 90px; background: #fffae7; border-radius: 50%; }
+  .stem { left: 175px; top: 90px; width: 5px; height: 170px; background: #215e51; }
+  .leaf { width: 116px; height: 83px; border-radius: 0 85px; background: #215e51; }
+  .left { left: 63px; top: 71px; }
+  .right { left: 178px; top: 122px; border-radius: 85px 0; background: #6fbaa1; }
+  .small { left: 85px; top: 175px; width: 92px; height: 62px; background: #92d8bd; }
+  .pot { left: 121px; top: 245px; width: 114px; height: 57px; border-radius: 60px 60px 0 0; background: #9080c0; }
+  button, input { position: absolute; font: inherit; }
+  button {
+    left: 0;
+    top: 210px;
+    width: 176px;
+    height: 48px;
+    line-height: 48px;
+    padding: 0;
+    background: #205c50;
+    color: white;
+    border: 0;
+    border-radius: 24px;
+    cursor: pointer;
+  }
+  button:hover { background: #134339; }
+  .notes {
+    top: 448px;
+    height: 100px;
+    padding: 21px 28px;
+    background: #e2f6ee;
+    border-radius: 14px;
+  }
+  label { display: block; font-weight: bold; font-size: 19px; }
+  input {
+    top: 25px;
+    left: 260px;
+    width: 550px;
+    height: 50px;
+    padding: 10px 16px;
+    background: white;
+    color: #20342f;
+    border: 1px solid #9dcabb;
+    border-radius: 8px;
+  }
+  .guide { top: 595px; }
+  h2 { font-size: 28px; margin: 4px 0 18px; }
+  article { border-top: 1px solid #dde5e1; padding: 20px 0; }
+  h3 { font-size: 18px; margin: 0 0 6px; }
+  footer { top: 1030px; }
+  @media (max-width: 930px) {
+    main { margin-left: 5%; width: 90%; }
+    .intro { width: 100%; }
+    .poster { display: none; }
+    input { width: calc(100% - 288px); }
+  }
+  @media (max-width: 620px) {
+    .notes { height: 140px; padding: 14px 5%; }
+    input { top: 72px; left: 5%; width: 90%; }
+    .guide { top: 635px; }
+    footer { top: 1070px; }
+  }
+  @media (max-width: 410px) {
+    .issue { display: none; }
+    .intro h1 { font-size: 30px; }
+    .intro p { font-size: 13px; line-height: 21px; }
+    h2 { font-size: 21px; }
+  }
+</style>
+<main>
+  <header>Verve Garden <span class="issue">FIELD NOTES &nbsp; / &nbsp; 01</span></header>
+  <section class="intro">
+    <div class="kicker">THE WINDOWSILL GARDEN</div>
+    <h1>窗台上的薄荷</h1>
+    <p>每天清晨，给薄荷一点阳光和水。<br>用手指轻揉一片叶子，闻闻今天的香气。</p>
+    <button id="save" type="button">收藏这篇笔记</button>
+  </section>
+  <div class="poster" aria-hidden="true">
+    <div class="sun"></div>
+    <div class="stem"></div>
+    <div class="leaf left"></div>
+    <div class="leaf right"></div>
+    <div class="leaf small"></div>
+    <div class="pot"></div>
+  </div>
+  <section class="notes">
+    <label for="note">我的观察</label>
+    <div class="kicker">GARDEN JOURNAL</div>
+    <input id="note" placeholder="记下今天的新发现" autocomplete="off">
+  </section>
+  <section class="guide">
+    <div class="kicker">CARE GUIDE</div>
+    <h2>薄荷的日常养护</h2>
+    <article>
+      <h3>01 &nbsp; 光照 · Light</h3>
+      <p>把花盆放在朝东的窗边，每周转一转，让枝叶均匀地接受晨光。</p>
+    </article>
+    <article>
+      <h3>02 &nbsp; 浇水 · Water</h3>
+      <p>摸一摸表层的土壤，微干时沿着盆边慢慢浇水，倒掉托盘里的积水。</p>
+    </article>
+    <article>
+      <h3>03 &nbsp; 修剪 · Pruning</h3>
+      <p>从一对叶片上方剪下枝梢，留下的叶腋会慢慢长出新的分枝。</p>
+    </article>
+  </section>
+  <footer class="kicker">VERVE GARDEN &nbsp; / &nbsp; 01</footer>
+</main>
+<script>
+  const save = document.getElementById('save');
+  const note = document.getElementById('note');
+  let saved = false;
+  function updateTitle() {
+    document.title = (saved ? 'Saved' : 'Verve Garden') + (note.value ? ' | ' + note.value : '');
+  }
+  save.addEventListener('click', () => {
+    saved = !saved;
+    save.textContent = saved ? '已收藏' : '收藏这篇笔记';
+    updateTitle();
+  });
+  note.addEventListener('input', updateTitle);
+  window.addEventListener('scroll', () => {
+    if (window.scrollY > 30) document.title = 'Scrolled';
+  });
+</script>
+</html>

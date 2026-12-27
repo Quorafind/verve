@@ -22,6 +22,28 @@ pub(crate) fn custom_value(value: &str) -> &str {
 // the blow-up is never passed on to descendants.
 pub(super) const MAX_VARIABLE_BYTES: usize = 64 * 1024;
 
+/// 检查所有直接变量名，包含备用值。间接变量名、取属性和 if() 需要
+/// 进入正式求值路径。样式表和行内声明用同一判定，避免漏掉后者。
+pub(super) fn all_variable_reads(value: &str, mut accept: impl FnMut(&str) -> bool) -> bool {
+    if !value.as_bytes().contains(&b'(') {
+        return true;
+    }
+    if value.contains("if(") || super::attr_fn::has_attr_call(value) {
+        return false;
+    }
+    for (at, _) in value.match_indices("var(") {
+        let name = value[at + 4..]
+            .split([',', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !name.starts_with("--") || name.contains(['(', '{', '}', '\\', '/']) || !accept(name) {
+            return false;
+        }
+    }
+    true
+}
+
 fn next_var(value: &str, from: usize) -> Option<usize> {
     next_substitution(value, from).and_then(|(at, is_if)| (!is_if).then_some(at))
 }

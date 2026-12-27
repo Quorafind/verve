@@ -1,0 +1,3 @@
+[
+  { "t": 0.1, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

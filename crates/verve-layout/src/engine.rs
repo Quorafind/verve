@@ -1,5 +1,7 @@
 //! The layout engine: a snapshot in, geometry and a display list out.
 
+mod position;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -354,6 +356,10 @@ impl LayoutEngine {
         self.stats.changed = changed;
         (self.stats.shaped_runs, self.stats.cache_hits) = self.shapes.take_counts();
         span.arg("relayout_nodes", self.stats.relayout_nodes as u64);
+        span.arg("full", u64::from(self.stats.full));
+        span.arg("nodes", changes.nodes.len() as u64);
+        span.arg("restyled", changes.restyled.len() as u64);
+        span.arg("removed", changes.removed.len() as u64);
         span.arg("shaped_runs", self.stats.shaped_runs as u64);
         span.arg("cache_hits", self.stats.cache_hits as u64);
         span.arg("changed", u64::from(changed));
@@ -391,6 +397,7 @@ impl LayoutEngine {
             if state.key.2 != key.2 {
                 self.svg_drawings.clear();
             } else {
+                let _span = trace::span("layout", "invalidate_svg");
                 svg::invalidate_drawings(
                     &mut self.svg_drawings,
                     &state.snapshot,
@@ -399,43 +406,115 @@ impl LayoutEngine {
                 );
             }
         }
-        if let Some(changed) = self.try_incremental(snapshot, changes, key, defer_paint) {
+        // 容器查询产生的第二遍与第一遍视口相同，只有继承自布局的实测值变化。
+        // 同样沿用这棵树，避免把第一遍刚建立的测量缓存当作普通 DOM 补丁丢弃。
+        let feedback = self.state.as_ref().is_some_and(|state| {
+            state.key.1 == key.1
+                && state.key.2 == key.2
+                && changes.nodes.is_empty()
+                && changes.removed.is_empty()
+                && !changes.restyled_all
+                && !changes.restyled.is_empty()
+                && snapshot.styles.has_containers()
+                && !state
+                    .snapshot
+                    .styles
+                    .shares_container_measurements(&snapshot.styles)
+                && state.tree.taffy.can_restore()
+        });
+        if !feedback
+            && let Some(changed) = self.try_incremental(snapshot, changes, key, defer_paint)
+        {
             return changed;
         }
         let _layout = trace::span("layout", "layout");
-        // A whole new tree is made from the snapshot alone: the old state is of use only for the
-        // list it drew (chunks that did not change are kept from it). Letting the rest go first
-        // keeps the peak at one tree and its tables, not two. When viewport width or font faces
-        // changed, almost every chunk's geometry/glyphs change too, so dropping the old display
-        // list upfront avoids holding two full display lists simultaneously during relayout.
-        let reuse_before = self
-            .state
-            .as_ref()
-            .is_none_or(|state| state.key.1[0] == key.1[0] && state.key.2 == key.2);
-        let old_state = self.state.take();
-        let before = if reuse_before {
-            old_state
-                .and_then(|state| state.list)
-                .or_else(|| self.prior_list.take())
-        } else {
-            drop(old_state);
-            self.prior_list = None;
-            None
-        };
+        let (previous, before) = self.take_previous(snapshot, changes, key, feedback);
         let mut tree = {
+            let _span = trace::span("layout", "build_boxes");
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TREE);
-            build(snapshot, &self.measurer, &self.fonts, &mut self.cache)
+            build(
+                snapshot,
+                &self.measurer,
+                &self.fonts,
+                &mut self.cache,
+                previous,
+            )
         };
-        self.stats.relayout_nodes = tree.boxes.len();
-        self.stats.full = true;
-        let laid = settled(&mut tree, &*self.measurer);
-        self.cache.update_remembered_sizes(&tree, &laid);
+        self.stats.full = !tree.taffy.start_settle();
+        let laid = self.settled_reusing(&mut tree);
+        if trace::enabled() {
+            tree.taffy.trace_probes();
+        }
+        self.stats.relayout_nodes = if self.stats.full {
+            tree.boxes.len()
+        } else {
+            tree.boxes
+                .iter()
+                .filter(|b| tree.taffy.solved(b.taffy))
+                .count()
+        };
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
         let changed = self.lay_out(snapshot, key, (tree, laid), before, None, defer_paint);
         if !snapshot.scroll_animations.is_empty() && !snapshot.scroll_offsets.is_empty() {
             let _ = self.apply_scroll_animations(defer_paint);
         }
         changed
+    }
+
+    /// 只有同一份文档、且这一步没有 DOM 或字体变动，才把原树交还
+    /// 构建器。旧绘制列表还需要相同的宽度，才能按原来的行宽复用图块。
+    fn take_previous(
+        &mut self,
+        snapshot: &Snapshot,
+        changes: &Changes,
+        key: (u64, [u32; 2], u64),
+        feedback: bool,
+    ) -> (Option<Box<crate::tree::Previous>>, Option<Arc<DisplayList>>) {
+        let Some(state) = self.state.take() else {
+            return (None, self.prior_list.take());
+        };
+        let before = if state.key.1[0] == key.1[0] && state.key.2 == key.2 {
+            state.list.or_else(|| self.prior_list.take())
+        } else {
+            self.prior_list = None;
+            None
+        };
+        if state.key.1 == key.1 && !feedback
+            || state.key.2 != key.2
+            || !changes.nodes.is_empty()
+            || !changes.removed.is_empty()
+        {
+            return (None, before);
+        }
+        self.cache
+            .rebind_viewport(&state.snapshot, snapshot, &changes.restyled, key.2);
+        if changes.restyled_all {
+            return (None, before);
+        }
+        self.scratch_laid = Some(state.laid);
+        let old = &state.snapshot;
+        if !state.tree.taffy.can_restore()
+            || state.tree.floats
+            || !state.tree.hoisted_parents.is_empty()
+            || !old
+                .dom
+                .get(old.dom.html)
+                .zip(snapshot.dom.get(snapshot.dom.html))
+                .is_some_and(|(a, b)| std::ptr::eq(a, b))
+            || !crate::incremental::same_inputs(old, snapshot, changes, &state.tree)
+        {
+            return (None, before);
+        }
+        let _span = trace::span("layout", "viewport_inputs");
+        (
+            Some(crate::tree::Previous::new(
+                state.tree,
+                old,
+                snapshot,
+                &changes.restyled,
+            )),
+            before,
+        )
     }
 
     fn try_same_key(
@@ -482,24 +561,28 @@ impl LayoutEngine {
             changes,
             &*self.measurer,
         );
+        if let Some(movement) =
+            position::Moves::prepare(state, snapshot, changes, &step, &*self.measurer)
+        {
+            let _span = trace::span("layout", "position");
+            state
+                .tree
+                .note_look_change(&state.snapshot, snapshot, changes);
+            let changed = movement.install(state);
+            return Some(self.apply_paint_step(snapshot, key, changed, defer_paint, true));
+        }
+        if trace::enabled() {
+            step.trace_update(&state.snapshot, snapshot, changes);
+        }
+        if matches!(&step, Step::Skip | Step::Paint(_)) {
+            state
+                .tree
+                .note_look_change(&state.snapshot, snapshot, changes);
+        }
         match step {
-            Step::Skip => {
-                state.adopt(snapshot, key);
-                let moved = state.moved_by(snapshot);
-                let scrolled = moved && self.scroll(defer_paint);
-                if !defer_paint
-                    && self
-                        .state
-                        .as_ref()
-                        .is_some_and(|s| s.list.is_none() || s.pending_paint.is_some())
-                {
-                    let _ = self.ensure_display_list();
-                    return Some(true);
-                }
-                Some(scrolled)
-            }
+            Step::Skip => self.adopt_without_layout(snapshot, key, defer_paint),
             Step::Paint(patches) => {
-                Some(self.apply_paint_step(snapshot, key, patches, defer_paint))
+                Some(self.apply_paint_step(snapshot, key, patches, defer_paint, false))
             }
             Step::Holders(holders) => {
                 self.run_holders_step(snapshot, changes, key, &holders, defer_paint)
@@ -519,6 +602,18 @@ impl LayoutEngine {
                 ) else {
                     return self.try_subtree_fallback(snapshot, changes, key, defer_paint);
                 };
+                if patch.can_repaint(&state.tree) {
+                    state
+                        .tree
+                        .note_look_change(&state.snapshot, snapshot, changes);
+                    return Some(self.apply_paint_step(
+                        snapshot,
+                        key,
+                        patch.into_looks(),
+                        defer_paint,
+                        false,
+                    ));
+                }
                 let _layout = trace::span("layout", "layout");
                 let state = self.state.take().expect("the state was just read");
                 Some(self.apply_patch_step(snapshot, key, state, patch, defer_paint))
@@ -528,6 +623,27 @@ impl LayoutEngine {
             }
             Step::Full => None,
         }
+    }
+
+    fn adopt_without_layout(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        defer_paint: bool,
+    ) -> Option<bool> {
+        let state = self.state.as_mut()?;
+        state.adopt(snapshot, key);
+        let scrolled = state.moved_by(snapshot) && self.scroll(defer_paint);
+        if !defer_paint
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.list.is_none() || s.pending_paint.is_some())
+        {
+            let _ = self.ensure_display_list();
+            return Some(true);
+        }
+        Some(scrolled)
     }
 
     fn run_holders_step(
@@ -618,6 +734,7 @@ impl LayoutEngine {
         prepared: PreparedSubtree,
         defer_paint: bool,
     ) -> bool {
+        state.tree.taffy.forget_settle();
         let container = prepared.container;
         let old_start = prepared.old_start;
         let old_end = prepared.old_end;
@@ -745,10 +862,11 @@ impl LayoutEngine {
         };
         let drawings = state.drawings.as_ref().expect("drawings checked above");
         let before = state.list.take().or_else(|| self.prior_list.take());
+        state.scroller_offsets = state.painted.scroll_map();
         let (built, rebuilt, reused) = list_for_with_skip(
             &state.tree,
             &state.laid,
-            &state.scrollers,
+            &state.scroller_offsets,
             &state.painted,
             &text,
             drawings,
@@ -761,7 +879,6 @@ impl LayoutEngine {
         let list = self.adopt(built);
         state.key = key;
         state.snapshot = snapshot.clone();
-        state.scroller_offsets = state.painted.scroll_map();
         state.lines = OnceLock::new();
         state.ranks = OnceLock::new();
         state.list = Some(list);
@@ -822,6 +939,7 @@ impl LayoutEngine {
         key: (u64, [u32; 2], u64),
         patches: Vec<(usize, Rc<crate::props::BoxProps>)>,
         defer_paint: bool,
+        repositioned: bool,
     ) -> bool {
         let state = self.state.as_mut().expect("paint step has state");
         let looks: Vec<usize> = patches.iter().map(|(index, _)| *index).collect();
@@ -829,11 +947,12 @@ impl LayoutEngine {
             !state.tree.boxes[index].anonymous
                 && svg::is_root(snapshot, state.tree.boxes[index].node)
         });
-        let transform_changed = patches
-            .iter()
-            .any(|(i, p)| state.tree.boxes[*i].props.transform() != p.transform());
+        let placement_changed = repositioned
+            || patches
+                .iter()
+                .any(|(i, p)| state.tree.boxes[*i].props.transform() != p.transform());
         let calm = !touched_svg
-            && !transform_changed
+            && !placement_changed
             && patches
                 .iter()
                 .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
@@ -843,7 +962,7 @@ impl LayoutEngine {
                 !b.anonymous && canvas_frame_only(&b.props, p, &state.snapshot, snapshot, b.node)
             });
         let opacity_only = !touched_svg
-            && !transform_changed
+            && !placement_changed
             && !canvas_only
             && patches.iter().all(|(i, p)| {
                 let b = &state.tree.boxes[*i];
@@ -858,12 +977,12 @@ impl LayoutEngine {
             state.drawings = None;
             state.located = OnceLock::new();
         }
-        if transform_changed {
-            state.located = OnceLock::new();
-            state.placed_fresh = false;
-            state.painted_stale = true;
+        let range_changed = if placement_changed {
             self.stats.moved = true;
-        }
+            position::refresh(state, snapshot, &looks, repositioned, touched_svg)
+        } else {
+            false
+        };
         // An outside marker is read again with its item: its colour is its own style's.
         reread_markers(
             &mut state.tree,
@@ -874,12 +993,12 @@ impl LayoutEngine {
         );
         state.adopt(snapshot, key);
         let scroll_moved = state.moved_by(snapshot);
-        let moved = scroll_moved || transform_changed;
+        let moved = scroll_moved || placement_changed;
         if defer_paint {
             return self.defer_paint_step(
                 looks,
-                (calm, canvas_only, opacity_only, transform_changed),
-                (touched_svg, scroll_moved, moved),
+                (calm, canvas_only, opacity_only, placement_changed),
+                (touched_svg, scroll_moved || range_changed, moved),
             );
         }
         if state.list.is_none() || state.pending_paint.is_some() {
@@ -925,6 +1044,8 @@ impl LayoutEngine {
                     && !crate::incremental::inside_an_atom(&state.tree, read.index)
                     && calm(&state.tree.boxes[read.index].props, &read.props)
             });
+        // 文字补丁可能引入相对单位，下一次缩放需重新核验这项条件。
+        state.tree.recheck_units_on_resize();
         self.stats.relayout_nodes = install(&mut state.tree, &self.measurer, rereads);
         state.tree.inline_changes.clear();
         state.tree.track_inline_changes = true;
@@ -1008,6 +1129,7 @@ impl LayoutEngine {
         patch: PreparedPatch,
         defer_paint: bool,
     ) -> bool {
+        state.tree.recheck_units_on_resize();
         let (look_indices, dirty, out_of_flow_only) =
             install_patch(&mut state.tree, &self.measurer, patch);
         if !look_indices.is_empty() {
@@ -1186,6 +1308,7 @@ impl LayoutEngine {
             .then(|| placements(&tree, &laid, |index| placed.rect[index]));
         drop(placing);
         let ranks = OnceLock::new();
+        let scroller_offsets = placed.scroll_map();
         let (drawings, list, caret_box) = if defer_paint {
             if let Some(before) = before {
                 self.prior_list = Some(before);
@@ -1194,14 +1317,13 @@ impl LayoutEngine {
         } else {
             let (drawings, list, caret_box) = self.paint_fresh_list(
                 snapshot,
-                (&tree, &laid, &scrollers, &placed),
+                (&tree, &laid, &scroller_offsets, &placed),
                 blocks.as_deref(),
                 &ranks,
                 before.as_deref(),
             );
             (Some(drawings), Some(list), caret_box)
         };
-        let scroller_offsets = placed.scroll_map();
         let located = build_located(&tree, &laid, &placed, blocks, drawings.as_ref());
         self.state = Some(State {
             key,
@@ -1231,7 +1353,7 @@ impl LayoutEngine {
     fn paint_fresh_list(
         &mut self,
         snapshot: &Snapshot,
-        (tree, laid, scrollers, placed): (&BoxTree, &Laid, &Scrollers, &Placed),
+        (tree, laid, offsets, placed): (&BoxTree, &Laid, &ScrollMap, &Placed),
         blocks: Option<&[Placement]>,
         ranks: &OnceLock<HashMap<NodeId, usize>>,
         before: Option<&DisplayList>,
@@ -1256,7 +1378,7 @@ impl LayoutEngine {
             &mut self.svg_drawings,
         );
         let (built, rebuilt, reused) =
-            list_for(tree, laid, scrollers, placed, &text, &drawings, before);
+            list_for(tree, laid, offsets, placed, &text, &drawings, before);
         self.stats.rebuilt_chunks = rebuilt;
         self.stats.reused_chunks = reused;
         let list = self.adopt(built);

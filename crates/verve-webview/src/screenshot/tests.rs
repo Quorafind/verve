@@ -4,6 +4,22 @@
 use super::*;
 use verve_layout::{Border, BorderLine, Fill as ListFill, PaintItem};
 
+#[test]
+fn clearing_svg_cache_only_affects_the_calling_render_thread() {
+    let key = (ImageKey(1), 1, 1, None);
+    SHARED_VECTOR_PIXMAPS.with(|slot| {
+        let pixel = Arc::new(Pixmap::new(1, 1).expect("pixel"));
+        slot.borrow_mut().insert(key, pixel.clone());
+        std::thread::spawn(clear_vector_cache)
+            .join()
+            .expect("render thread");
+        assert_eq!(Arc::strong_count(&pixel), 2);
+        clear_vector_cache();
+        assert_eq!(Arc::strong_count(&pixel), 1);
+        assert_eq!(slot.borrow().bytes, 0);
+    });
+}
+
 fn list(items: Vec<PaintItem>) -> DisplayList {
     DisplayList {
         revision: 1,
@@ -18,6 +34,75 @@ fn list(items: Vec<PaintItem>) -> DisplayList {
 fn pixel(picture: &Pixmap, x: u32, y: u32) -> [u8; 4] {
     let pixel = picture.pixel(x, y).expect("a pixel");
     [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+}
+
+#[test]
+fn device_viewport_scales_subpixel_boxes_glyph_size_and_pen_once() {
+    struct Sample(f32);
+    impl GlyphRaster for Sample {
+        fn glyph(&self, _: FontKey, _: u32, size: f32) -> Option<Arc<GlyphMask>> {
+            assert_eq!(size, self.0);
+            Some(Arc::new(GlyphMask {
+                left: 1,
+                top: -1,
+                width: 1,
+                height: 1,
+                coverage: vec![255],
+            }))
+        }
+    }
+    let list = list(vec![
+        PaintItem::Box(Box::new(verve_layout::BoxItem::solid(
+            1,
+            Rect::new(1.5, 1., 0.5, 1.),
+            [0.; 4],
+            [1., 0., 0., 1.],
+        ))),
+        PaintItem::Glyphs {
+            node: 2,
+            origin: [2., 10.],
+            font: FontKey(1),
+            size: 8.,
+            color: [0., 0., 0., 1.],
+            glyphs: vec![verve_layout::PlacedGlyph {
+                id: 1,
+                x: 4.,
+                font: FontKey(1),
+                byte: 0,
+                is_emoji: false,
+            }]
+            .into(),
+            orientation: verve_layout::GlyphOrientation::Horizontal,
+        },
+    ]);
+    let images = ImageTable::default();
+    let videos = VideoFrameTable::default();
+    let frame = render_viewport_with_text(
+        &list,
+        &images,
+        &videos,
+        (32, 24, 2.),
+        Some([1.; 4]),
+        &|_| None,
+        &Sample(16.),
+    )
+    .unwrap();
+    assert_eq!(pixel(&frame, 3, 2), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 2), [255; 4]);
+    // 字形左上角偏移已是设备像素，不再乘比例。
+    assert_eq!(pixel(&frame, 13, 19), [0, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 12, 19), [255; 4]);
+    let screenshot = render_with_text(
+        &list,
+        &images,
+        &videos,
+        (16, 12),
+        Some([1.; 4]),
+        &|_| None,
+        &Sample(8.),
+    )
+    .unwrap();
+    assert_eq!(pixel(&screenshot, 7, 9), [0, 0, 0, 255]);
 }
 
 fn mask_page(layers: Vec<verve_layout::MaskLayer>) -> DisplayList {
@@ -799,6 +884,154 @@ fn layout_and_render_html_with(
         .expect("spawn")
         .join()
         .expect("join")
+}
+
+#[test]
+#[cfg(feature = "gpui")]
+fn graph_card_keeps_one_bake_while_rows_cross_the_viewport() {
+    use crate::pictures::Pictures;
+    use crate::plan::{Shape, plan_within};
+
+    let html = r#"<style>
+        body { margin:0; padding-top:192px; height:1500px }
+        section { margin-left:12px; width:144px; height:168px; overflow:hidden; border-radius:12px }
+        article { margin:12px; background:#181818; box-shadow:0 3px 6px #0008 }
+        article div { height:24px; background:#700 }
+        article div:last-child { background:#0f0 }
+        </style>
+        <section><article><div></div><div></div><div></div>
+        <div></div><div></div><div></div></article></section>"#;
+    let (list, _) = layout_and_render_html(html, (180, 192), None, None);
+    let root = list.root.expect("scrollable page");
+    let viewport = Rect::new(0., 0., 180., 192.);
+    let mut pictures = Pictures::default();
+    let mut first = None;
+    let mut full_count = 0;
+    for offset in [192., 64., 106.25, 152., 192., 245., 292.75, 320., 213., 96.] {
+        let position = |node| (node == root).then_some([0., offset]);
+        let projected = plan_within(&list, &position, viewport);
+        let commands = &projected.commands;
+        let start = commands
+            .iter()
+            .position(|cmd| matches!(cmd.shape, Shape::RoundedClipBegin { .. }))
+            .expect("rounded card");
+        let Shape::RoundedClipBegin { bounds, radii } = commands[start].shape else {
+            unreachable!()
+        };
+        let group = &commands[start + 1..];
+        let end = group
+            .iter()
+            .position(|cmd| matches!(cmd.shape, Shape::RoundedClipEnd))
+            .expect("clip end");
+        let group = &group[..end];
+        assert!(
+            group
+                .iter()
+                .any(|cmd| matches!(cmd.shape, Shape::Shadow { .. }))
+        );
+        let baked = pictures
+            .rounded_clipped(&list, (bounds, radii, group), viewport, 1., None)
+            .expect("card pixels");
+        assert_eq!(baked.y, 192 - offset.round() as i32);
+        if let Some(previous) = &first {
+            assert!(Arc::ptr_eq(previous, &baked.image), "rebaked at {offset}");
+        } else {
+            first = Some(Arc::clone(&baked.image));
+            full_count = group.len();
+        }
+        let data = baked.image.as_bytes(0).unwrap();
+        let index = (144 * 144 + 72) * 4;
+        assert_eq!(&data[index..index + 4], &[0, 255, 0, 255], "last row");
+        assert_eq!(data[3], 0, "rounded corner");
+        pictures.end_frame();
+    }
+    let partial = |node| (node == root).then_some([0., 64.]);
+    let exact_count = list.placed_within(&partial, viewport).len();
+    assert_eq!(
+        list.placed_masked(&partial, Some(viewport)).0.len(),
+        exact_count
+    );
+    assert!(list.placed_for_paint(&partial, viewport).0.len() > exact_count);
+
+    let position = |node| (node == root).then_some([0., 192.]);
+    let short = Rect::new(0., 0., 180., 48.);
+    let visible = plan_within(&list, &position, short);
+    let fills = visible
+        .commands
+        .iter()
+        .filter(|cmd| matches!(cmd.shape, Shape::Fill { .. }))
+        .count();
+    assert!(
+        fills < full_count - 1,
+        "oversized card must still cull rows"
+    );
+}
+
+#[test]
+fn deferred_svg_repaint_never_flashes_the_unscrolled_page() {
+    const STACK: usize = 32 << 20;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            verve::set_thread_stack(STACK);
+            let mut runtime = verve::Runtime::new();
+            let document = verve_dom::install(
+                &mut runtime,
+                verve_dom::Options {
+                    viewport: (120., 80.),
+                    ..Default::default()
+                },
+            )
+            .expect("document");
+            runtime
+                .eval(
+                    r#"document.body.style.cssText = 'margin:0;background:#0f0f0f';
+                    document.body.innerHTML = `<div style="height:200px;background:white"></div>
+                      <svg style="display:block" width="40" height="80">
+                        <linearGradient id="light"><stop stop-color="red"/>
+                          <stop offset="1" stop-color="blue"/></linearGradient>
+                        <rect width="40" height="80" fill="url(#light)"/>
+                      </svg><div style="height:300px"></div>`;"#,
+                )
+                .expect("page");
+            let mut layout =
+                verve_page::PageLayout::install(&document, Arc::new(verve_layout::HeadlessMeasurer));
+            document.ensure_layout();
+            let (first, _) = layout.list();
+            let root = first.root.expect("scrollable page");
+            let draw = |list: &DisplayList| {
+                render(list, (120, 80), Some([1.; 4]), &|_| None).expect("frame")
+            };
+            assert_eq!(pixel(&draw(&first), 60, 20), [255; 4]);
+            let mut previous = None;
+            for (offset, shift) in [(200, 0.1), (208, 0.2), (216, 0.3), (204, 0.1)] {
+                runtime
+                    .eval(&format!(
+                        "scrollTo(0, {offset}); document.querySelector('svg').getBoundingClientRect();"
+                    ))
+                    .expect("scroll");
+                let (scrolled, _) = layout.list();
+                assert_eq!(scrolled.scrolls[&root][1], offset as f32);
+                runtime
+                    .eval(&format!(
+                        "document.getElementById('light').setAttribute('gradientTransform', \
+                         'translate({shift},0)'); window.scrollY;"
+                    ))
+                    .expect("scroll listener");
+                document.ensure_layout();
+                let (published, changed) = layout.list();
+                assert!(changed);
+                let picture = draw(&published);
+                assert_eq!(pixel(&picture, 60, 20), [15, 15, 15, 255], "offset {offset}");
+                assert_eq!(published.scrolls, scrolled.scrolls);
+                let gradient = pixel(&picture, 20, 20);
+                assert!(gradient[0] > 0 && gradient[1] == 0 && gradient[2] > 0);
+                assert_ne!(previous.replace(gradient), Some(gradient));
+            }
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
 }
 
 #[test]

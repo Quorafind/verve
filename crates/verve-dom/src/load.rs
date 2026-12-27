@@ -185,6 +185,8 @@ pub enum LoadEvent {
     Started,
     /// The page's document has come and replaces the last: `did-navigate`.
     Committed(String),
+    /// 同一文档中的逐次历史变动。宿主通过 [`Document::track_in_page_urls`] 启用。
+    InPageUrl(String),
     DomContentLoaded,
     Loaded,
     Failed {
@@ -431,6 +433,12 @@ pub(crate) struct Script {
 }
 
 impl Load {
+    pub(crate) fn in_page_url(&mut self, url: &Url) {
+        if self.track_in_page_urls {
+            self.events.push(LoadEvent::InPageUrl(url.to_string()));
+        }
+    }
+
     /// Lets go of what is kept for nodes that were freed.
     pub(crate) fn forget(&mut self, gone: &HashSet<crate::dom::NodeId>) {
         self.timings.forget(gone);
@@ -479,6 +487,7 @@ pub(crate) struct Load {
     pub active: bool,
     pub ready: Ready,
     pub events: Vec<LoadEvent>,
+    track_in_page_urls: bool,
     pub current_script: Option<crate::dom::NodeId>,
     /// A parser-inserted script is running, or one it ran: the one time `document.write` is
     /// taken while the page is read.
@@ -644,6 +653,11 @@ impl Document {
         self.pump_loads(runtime);
     }
 
+    /// 逐次报告顶层页面的 History API、片段导航和历史遍历，与提交、加载事件共用有序队列。
+    pub fn track_in_page_urls(&self) {
+        self.state.borrow_mut().load.track_in_page_urls = true;
+    }
+
     /// What happened since last asked, in order.
     pub fn take_load_events(&self) -> Vec<LoadEvent> {
         std::mem::take(&mut self.state.borrow_mut().load.events)
@@ -666,6 +680,41 @@ impl Document {
     /// The address of the page: where it was loaded from, after redirects.
     pub fn url(&self) -> String {
         self.state.borrow().url.to_string()
+    }
+
+    /// 使用元素所属文档的基址，包含 iframe 回退与动态更新的 `<base href>`。
+    pub fn base_url_for(&self, target: crate::NodeId) -> Url {
+        let state = self.state.borrow();
+        state.document_base(state.dom.node_document(target))
+    }
+
+    /// 菜单应指向命中的图片或媒体正在使用的资源，包括 srcset 和子 source。
+    pub fn current_src(&self, target: crate::NodeId) -> Option<String> {
+        let state = self.state.borrow();
+        let node = state.dom.get(target)?;
+        let source = match node.tag()? {
+            "img" => crate::canvas::sources::current(&state, target)?.0,
+            "video" | "audio" => {
+                if let Some(record) = state.media.records.get(&target) {
+                    if record.src_object.is_some() {
+                        return None;
+                    }
+                    if !record.data.src.is_empty() {
+                        return Some(record.data.src.clone());
+                    }
+                }
+                node.attr("src")?.to_owned()
+            }
+            _ => return None,
+        };
+        let source = source.trim();
+        if source.is_empty() {
+            return None;
+        }
+        self.base_url_for(target)
+            .join(source)
+            .ok()
+            .map(String::from)
     }
 
     /// How many requests are out or about to be, waiting for an answer, and one more when the
@@ -753,6 +802,7 @@ impl Document {
     }
 
     fn start_load(&self, runtime: &mut verve::Runtime, url: &Url) {
+        verve::browser_net::filter_document(runtime.context(), url);
         {
             let mut state = self.state.borrow_mut();
             state.set_url(url.clone());
@@ -1120,6 +1170,10 @@ impl Document {
                         frames::Kind::of(head.mime.as_deref()),
                         frames::Kind::Html | frames::Kind::Xml | frames::Kind::Other
                     );
+                // 流式页面在解析第一批字节前绑定最终站点，中间的跳转不影响例外规则。
+                if markup && self.state.borrow().url != head.url {
+                    verve::browser_net::filter_document(runtime.context(), &head.url);
+                }
                 streaming = Some(Streaming {
                     head,
                     markup,
@@ -1262,6 +1316,9 @@ impl Document {
             Err(error) => self.fail(result.url.as_str(), error.code, &error.description),
             Ok(bytes) => {
                 let url = result.url;
+                if self.state.borrow().url != url {
+                    verve::browser_net::filter_document(runtime.context(), &url);
+                }
                 let mime = result.mime.as_deref();
                 if svg::handles_mime(mime) {
                     svg::document_arrived(self, runtime, url, &result.headers, mime, bytes);

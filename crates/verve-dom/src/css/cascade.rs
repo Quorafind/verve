@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod media;
 mod walk;
+pub(super) use walk::Inputs;
 
 use walk::{Parts, Styled, Walk, inheritable, is_size_container, seed_ancestor_containers};
 
@@ -14,9 +16,9 @@ use super::layer::Place;
 use super::post::{Memo, resolved_line_height};
 use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
-use super::reach::{self, RootMode};
+use super::reach::{self, Axes, RootMode};
 use super::style_table::StyleTable;
-use super::styler::{Features, Styler};
+use super::styler::Styler;
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, NodeId};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -125,15 +127,15 @@ pub struct Computed {
     /// Materialized pseudo-element map with `pseudo_overlay` applied; `None` when no pseudo
     /// element is animated so [`Computed::pseudo`] stays zero-copy.
     pseudo_shown: Option<Arc<HashMap<(NodeId, PseudoElement), PseudoBox>>>,
-    /// Whether any cascaded `font-size` or CSS math expression resolved against viewport units.
-    uses_viewport: bool,
+    /// 只记录计算时读过视口的元素，伪元素的依赖记在宿主上。快照共享集合。
+    pub(super) viewport: Arc<reach::Viewport>,
+    viewport_pending: Option<reach::ViewportChange>,
+    /// 曾有直接子节点显式继承普通非继承属性的父节点。删除覆盖后最多多查直接子节点。
+    explicit_parents: Arc<FxHashSet<NodeId>>,
     /// Whether any cascaded color used `light-dark()`.
     uses_color_scheme: bool,
     /// Whether any cascaded declaration used `sibling-index()` or `sibling-count()`.
     uses_sibling_fn: bool,
-    /// Whether any cascaded element established a CSS size container (`container-type`), or is
-    /// an iframe with a document, whose viewport it is.
-    has_containers: bool,
     /// Post-layout content-box sizes `[w, h]` measured for size containers (shared copy-on-write).
     measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
     /// Reusable color and math parse cache kept across refreshes on the live document.
@@ -144,41 +146,91 @@ impl Computed {
     /// Whether any element in this cascade is one the layout has to say the size of: a CSS size
     /// container (`container-type`), or an iframe with a document.
     pub fn has_containers(&self) -> bool {
-        self.has_containers
+        !self.viewport.containers.is_empty()
+            || self.overlay.values().any(|style| is_size_container(style))
+    }
+
+    /// 布局只需回传建立尺寸容器的元素。动画层可以临时增加或撤销
+    /// container-type，但不会取消子文档对 iframe 视口的依赖。
+    pub fn size_containers<'a>(&'a self, dom: &'a Dom) -> impl Iterator<Item = NodeId> + 'a {
+        let declared = &self.viewport.containers;
+        let current = declared.iter().copied().filter(|id| {
+            self.overlay
+                .get(id)
+                .is_none_or(|style| is_size_container(style))
+                || dom.iframe_document(*id).is_some()
+        });
+        let added = self.overlay.iter().filter_map(|(&id, style)| {
+            (is_size_container(style) && !declared.contains(&id)).then_some(id)
+        });
+        current.chain(added)
     }
 
     /// The viewport of the frame `id` is in the document of, as it was last laid out; `None` in
     /// the window's own document.
     pub(crate) fn frame_viewport(&self, dom: &Dom, id: NodeId) -> Option<[f32; 2]> {
-        if !self.has_containers {
+        if !self.has_containers() {
             return None;
         }
         let host = dom.iframe_host(dom.node_document(id))?;
         self.measured_containers.get(&host).copied()
     }
 
-    /// Updates layout-measured content-box sizes `[w, h]` for size containers and returns the
-    /// container nodes whose measured size changed by more than `0.5px`.
-    pub(crate) fn update_measured_containers(
-        &mut self,
-        sizes: &[(NodeId, [f32; 2])],
-    ) -> Vec<NodeId> {
-        let mut changed = Vec::new();
-        for &(id, sz) in sizes {
-            let prev = self.measured_containers.get(&id).copied();
-            let differs = match prev {
-                Some([pw, ph]) => (pw - sz[0]).abs() > 0.5 || (ph - sz[1]).abs() > 0.5,
-                None => true,
-            };
-            if differs {
-                changed.push(id);
+    /// 返回 true 保证两份快照继承了同一轮实测输入。false 也可能只是
+    /// 不同来源的新表，并不意味着某个容器的尺寸一定变化。
+    pub fn shares_container_measurements(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.measured_containers, &other.measured_containers)
+    }
+
+    pub(super) fn has_measurements(&self) -> bool {
+        !self.measured_containers.is_empty()
+    }
+
+    /// 对照 scope::query_container_sizes 分轴找最近来源。未实测的 size
+    /// 容器可能提供推算值，也可能退回外层，遇到它就保留原有重算范围。
+    pub(super) fn measured_source(&self, dom: &Dom, id: NodeId, axis: Axes) -> Option<NodeId> {
+        let mut parent = dom.flat_parent(id);
+        while let Some(p) = parent {
+            if self.viewport.containers.contains(&p) {
+                let kind = self.styles.get(p)?.get("container-type")?.trim();
+                if kind.eq_ignore_ascii_case("size")
+                    || (axis == Axes::CQ_WIDTH && kind.eq_ignore_ascii_case("inline-size"))
+                {
+                    return self.measured_containers.contains_key(&p).then_some(p);
+                }
             }
+            if dom.is_iframe_document_root(p) {
+                break;
+            }
+            parent = dom.flat_parent(p);
         }
-        if !changed.is_empty() {
-            let map = Arc::make_mut(&mut self.measured_containers);
-            for &(id, sz) in sizes {
-                map.insert(id, sz);
+        None
+    }
+
+    /// 记录布局反馈的内容框尺寸。分数像素也能跨断点，写入与标脏必须成对。
+    pub(crate) fn update_measured_containers(&mut self, sizes: &[(NodeId, [f32; 2])]) -> bool {
+        let mut changed = false;
+        for &(id, sz) in sizes {
+            let mut delta = Axes::CONTAINER;
+            if let Some(old) = self.measured_containers.get(&id) {
+                delta = match (old[0] != sz[0], old[1] != sz[1]) {
+                    (true, true) => Axes::CONTAINER,
+                    (true, false) => Axes::CQ_WIDTH,
+                    (false, true) => Axes::CQ_HEIGHT,
+                    (false, false) => continue,
+                };
             }
+            Arc::make_mut(&mut self.measured_containers).insert(id, sz);
+            let pending = self
+                .viewport_pending
+                .get_or_insert_with(|| reach::ViewportChange::Measured(FxHashMap::default()));
+            match pending {
+                reach::ViewportChange::Measured(dirty) => {
+                    *dirty.entry(id).or_default() |= delta;
+                }
+                reach::ViewportChange::Resize(_, axes) => *axes = Axes::ALL,
+            }
+            changed = true;
         }
         changed
     }
@@ -325,15 +377,38 @@ impl Computed {
 
     /// Cascades `styler` onto every node in the document.
     pub fn cascade(dom: &Dom, styler: &Styler) -> Self {
-        let mut out = Computed::default();
+        Self::cascade_measured(dom, styler, Arc::default())
+    }
+
+    fn cascade_measured(
+        dom: &Dom,
+        styler: &Styler,
+        measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
+    ) -> Self {
+        let mut out = Self {
+            measured_containers,
+            ..Self::default()
+        };
+        out.cascade_all(dom, styler, Memo::default());
+        out
+    }
+
+    /// 对照级联只复用布局测量值，避免将实际尺寸与 CSS 猜测值比较。
+    pub(crate) fn compare_fresh(&self, dom: &Dom, styler: &Styler) -> Vec<NodeId> {
+        let fresh = Self::cascade_measured(dom, styler, Arc::clone(&self.measured_containers));
+        self.disagreements(&fresh)
+    }
+
+    /// 从根节点重算。首次计算和样式表刷新必须记录同一批视口依赖。
+    fn cascade_all(&mut self, dom: &Dom, styler: &Styler, memo: Memo) -> Compared {
         let mut pass = Pass::new(
             dom,
             styler,
-            out.root_metrics(dom),
-            Memo::default(),
-            Arc::clone(&out.measured_containers),
+            self.root_metrics(dom),
+            memo,
+            Arc::clone(&self.measured_containers),
         );
-        out.subtree(
+        self.subtree(
             &mut pass,
             dom,
             styler,
@@ -342,13 +417,11 @@ impl Computed {
             RootMode::Whole,
             None,
         );
-        out.boxes.count(dom, &out.styles);
-        out.uses_viewport = pass.walk.used_viewport;
-        out.uses_color_scheme = pass.walk.used_color_scheme;
-        out.uses_sibling_fn = pass.walk.used_sibling_fn;
-        out.has_containers = pass.walk.saw_container;
-        out.memo.0 = pass.walk.memo;
-        out
+        self.boxes.count(dom, &self.styles);
+        self.uses_color_scheme = pass.walk.used_color_scheme;
+        self.uses_sibling_fn = pass.walk.used_sibling_fn;
+        self.memo.0 = pass.walk.memo;
+        pass.compared
     }
 
     /// Brings every style up to date with `changed`: everything again when the sheets are not
@@ -361,7 +434,7 @@ impl Computed {
     /// out as it was). Its siblings are too when a selector reads them or counts them. An
     /// ancestor, for the `:has()` it may be the subject of, is worked out alone and its subtree
     /// only if its style changed, unless the rule goes on from it to what is beside or below it
-    /// (`.a:has(.x) > .b`); see [`Features`]. What is not reached is what it was.
+    /// (`.a:has(.x) > .b`). What is not reached is what it was.
     pub fn refresh(
         &mut self,
         dom: &Dom,
@@ -372,43 +445,15 @@ impl Computed {
         child_from: &HashMap<NodeId, usize>,
     ) -> Refreshed {
         let mut refreshed = Refreshed::default();
-        let empty = Arc::new(Style::new());
         let mut memo = std::mem::take(&mut self.memo.0);
         memo.sync_env(styler.environment());
+        let pending = self.viewport_pending.take();
+        memo.inputs.enabled = pending.is_some() && changed.is_empty();
         if self.key != Some(key) {
-            self.styles.clear();
-            if !self.pointer.is_empty() {
-                self.pointer = Arc::default();
-            }
-            self.boxes.clear();
-            self.uses_viewport = false;
-            self.uses_color_scheme = false;
-            self.uses_sibling_fn = false;
-            self.has_containers = false;
-            self.key = Some(key);
-            let mut pass = Pass::new(
-                dom,
-                styler,
-                self.root_metrics(dom),
-                memo,
-                Arc::clone(&self.measured_containers),
-            );
-            self.subtree(
-                &mut pass,
-                dom,
-                styler,
-                dom.document,
-                empty,
-                RootMode::Whole,
-                None,
-            );
-            self.uses_viewport = pass.walk.used_viewport;
-            self.uses_color_scheme = pass.walk.used_color_scheme;
-            self.uses_sibling_fn = pass.walk.used_sibling_fn;
-            self.has_containers = pass.walk.saw_container;
-            self.memo.0 = pass.walk.memo;
-            self.boxes.count(dom, &self.styles);
-            refreshed.compared = pass.compared;
+            memo.inputs = Inputs::default();
+            memo.root_theme = None;
+            self.reset_styles(key);
+            refreshed.compared = self.cascade_all(dom, styler, memo);
             return refreshed;
         }
         if touched.values().any(|touch| *touch == Touch::Children)
@@ -425,8 +470,10 @@ impl Computed {
             changed,
             touched,
             child_from,
+            pending.as_ref().map(|change| (&*self, change)),
         );
         if !roots.is_empty() {
+            let empty = Arc::new(Style::new());
             let mut pass = Pass::new(
                 dom,
                 styler,
@@ -434,10 +481,27 @@ impl Computed {
                 memo,
                 Arc::clone(&self.measured_containers),
             );
+            if pending.is_none() {
+                pass.inline_root = inline_change(dom, styler, changed, touched, &roots);
+            }
+            if changed.is_empty()
+                && let Some(reach::ViewportChange::Resize(dirty, _)) = pending
+                && !dirty.is_empty()
+            {
+                pass.media = media::MediaRestyle::begin(dirty, dom, styler, self);
+            }
             pass.walk.root_style = self.styles.get(dom.html).cloned();
             pass.walk.sync_root_viewport();
             for (root, mode) in roots {
-                if styler.has_container_queries || self.has_containers {
+                // 视口更新按祖先优先排序。继承值变化可能已带着后代一起重算，
+                // 但祖先也可能剪枝，因此只跳过本轮确实访问过的样式根。
+                if changed.is_empty()
+                    && mode == RootMode::StyleOnly
+                    && refreshed.before.contains_key(&root)
+                {
+                    continue;
+                }
+                if styler.has_container_queries || self.has_containers() {
                     seed_ancestor_containers(&mut pass.walk, root, &self.styles);
                 }
                 let inherited = if dom.is_iframe_document_root(root) {
@@ -457,10 +521,8 @@ impl Computed {
                     Some(&mut refreshed.before),
                 );
             }
-            self.uses_viewport |= pass.walk.used_viewport;
             self.uses_color_scheme |= pass.walk.used_color_scheme;
             self.uses_sibling_fn |= pass.walk.used_sibling_fn;
-            self.has_containers |= pass.walk.saw_container;
             self.memo.0 = pass.walk.memo;
             refreshed.compared = pass.compared;
         } else {
@@ -469,6 +531,21 @@ impl Computed {
         self.boxes.count(dom, &self.styles);
         self.rebuild_pseudo_shown();
         refreshed
+    }
+
+    fn reset_styles(&mut self, key: u64) {
+        self.styles.clear();
+        if !self.explicit_parents.is_empty() {
+            self.explicit_parents = Arc::default();
+        }
+        if !self.pointer.is_empty() {
+            self.pointer = Arc::default();
+        }
+        self.boxes.clear();
+        if !self.viewport.is_empty() {
+            self.viewport = Arc::default();
+        }
+        self.key = Some(key);
     }
 
     fn root_metrics(&self, dom: &Dom) -> (f32, f32) {
@@ -515,9 +592,51 @@ impl Computed {
         self.key == Some(key)
     }
 
-    /// Whether any cascaded `font-size` or math function depended on viewport units.
-    pub(crate) fn uses_viewport(&self) -> bool {
-        self.uses_viewport
+    /// 在触发 resize 之前标脏。根字号会影响任意深度的 rem，
+    /// 根元素本身需要重算时保留完整级联。
+    pub(crate) fn viewport_changed(
+        &mut self,
+        root: NodeId,
+        next: &super::media::Environment,
+    ) -> bool {
+        if self.viewport.is_empty() {
+            return false;
+        }
+        let mut changed = self.memo.0.resize_axes(next);
+        match &mut self.viewport_pending {
+            Some(reach::ViewportChange::Resize(_, axes)) => {
+                changed |= *axes;
+                *axes = changed;
+            }
+            pending => {
+                if pending.is_some() {
+                    changed = Axes::ALL;
+                }
+                *pending = Some(reach::ViewportChange::Resize(FxHashSet::default(), changed));
+            }
+        }
+        self.viewport
+            .nodes
+            .get(&root)
+            .is_some_and(|used| used.viewport_axes().intersects(changed))
+            || self.viewport.containers.contains(&root)
+    }
+
+    /// 媒体变更并未修改 style 属性，不触发属性选择器与兄弟范围扩展。
+    pub(crate) fn media_changed(&mut self, nodes: FxHashSet<NodeId>) {
+        if nodes.is_empty() {
+            return;
+        }
+        if let Some(reach::ViewportChange::Resize(current, axes)) = &mut self.viewport_pending {
+            *axes = Axes::ALL;
+            current.extend(nodes);
+        } else {
+            self.viewport_pending = Some(reach::ViewportChange::Resize(nodes, Axes::ALL));
+        }
+    }
+
+    pub(crate) fn viewport_pending(&self) -> bool {
+        self.viewport_pending.is_some()
     }
 
     /// Whether any cascaded color used `light-dark()`.
@@ -529,6 +648,13 @@ impl Computed {
     pub fn forget(&mut self, ids: &[NodeId]) {
         for &id in ids {
             self.styles.remove(id);
+            if self.explicit_parents.contains(&id) {
+                Arc::make_mut(&mut self.explicit_parents).remove(&id);
+            }
+            reach::Viewport::record(&mut self.viewport, id, Axes::default(), false);
+            if self.measured_containers.contains_key(&id) {
+                Arc::make_mut(&mut self.measured_containers).remove(&id);
+            }
             if self.pointer.contains(&id) {
                 Arc::make_mut(&mut self.pointer).remove(&id);
             }
@@ -540,6 +666,66 @@ impl Computed {
         }
         self.boxes.forget(ids);
         self.rebuild_pseudo_shown();
+    }
+
+    /// 复用时仍需登记所在文档和容器，后面的子孙可能依赖它们。
+    fn style_element(
+        &mut self,
+        pass: &mut Pass<'_>,
+        dom: &Dom,
+        id: NodeId,
+        inherited: &Arc<Style>,
+        old: Option<&Arc<Style>>,
+        before: Option<&PreviousStyles>,
+    ) -> (Styled, bool) {
+        if let (Some(media), Some(old)) = (&mut pass.media, old)
+            && let Some(parent) = dom.flat_parent(id)
+            && let Some(Some(previous)) = before.and_then(|styles| styles.get(&parent))
+            && let Some(style) = media.inherit(dom, id, old, previous, inherited)
+            && (Arc::ptr_eq(old, &style) || media.inherit_parts(&mut self.boxes, id, old, &style))
+        {
+            pass.walk.enter_document_of(id);
+            pass.walk
+                .record_container_state(id, &style, Some(inherited));
+            return (
+                Styled {
+                    style,
+                    pointer: self.pointer.contains(&id),
+                    parts: Vec::new(),
+                },
+                false,
+            );
+        }
+        pass.walk.used_viewport = Axes::default();
+        let styled = pass.walk.styled(id, inherited, Parts::Matching);
+        if styled.style.has_explicit_inherits()
+            && let Some(parent) = dom.flat_parent(id)
+            && !self.explicit_parents.contains(&parent)
+        {
+            Arc::make_mut(&mut self.explicit_parents).insert(parent);
+        }
+        (styled, true)
+    }
+
+    fn prepare_variables(
+        &self,
+        pass: &mut Pass<'_>,
+        dom: &Dom,
+        styler: &Styler,
+        id: NodeId,
+        old: Option<&Style>,
+        style: &Style,
+    ) {
+        if pass.inline_root == Some(id)
+            && let Some(previous) = old
+        {
+            pass.media = media::MediaRestyle::inline(dom, id, styler, self, previous, style);
+        } else if id == dom.html
+            && let Some(media) = &mut pass.media
+            && old.is_none_or(|old| !media.prepare(dom, styler, self, old, style))
+        {
+            pass.media = None;
+        }
     }
 
     /// Works out `root` and what is below it from `inherited`, sharing `pass` caches across roots.
@@ -555,69 +741,85 @@ impl Computed {
         root: NodeId,
         inherited: Arc<Style>,
         mode: RootMode,
-        mut before: Option<&mut HashMap<NodeId, Option<Arc<Style>>>>,
+        mut before: Option<&mut PreviousStyles>,
     ) {
         // A node's style is shared with the children that inherit from it, not copied for each.
-        let mut stack = vec![(root, inherited)];
-        while let Some((id, inherited)) = stack.pop() {
+        let mut stack = vec![(root, inherited, mode)];
+        while let Some((id, inherited, mode)) = stack.pop() {
             let is_element = dom.get(id).is_some_and(|node| node.is_element());
-            let (style, pointer, parts) = if is_element {
-                let Styled {
+            let old = self.styles.get(id).cloned();
+            let (
+                Styled {
                     style,
                     pointer,
                     parts,
-                } = pass.walk.styled(id, &inherited, Parts::Matching);
-                (style, pointer, parts)
+                },
+                updated,
+            ) = if is_element {
+                self.style_element(pass, dom, id, &inherited, old.as_ref(), before.as_deref())
             } else {
                 let (_, shared) = pass
                     .texts
                     .entry(Arc::as_ptr(&inherited))
                     .or_insert_with(|| (Arc::clone(&inherited), Arc::new(inheritable(&inherited))));
-                (Arc::clone(shared), false, Vec::new())
+                (
+                    Styled {
+                        style: Arc::clone(shared),
+                        pointer: false,
+                        parts: Vec::new(),
+                    },
+                    false,
+                )
             };
+            if updated && (id == dom.html || pass.inline_root == Some(id)) {
+                self.prepare_variables(pass, dom, styler, id, old.as_deref(), &style);
+            }
             let _time = profile::time(Phase::Bookkeeping);
-            let old = self.styles.get(id).cloned();
             let same = old
                 .as_ref()
                 .is_some_and(|old| is_same_style(&mut pass.compared, old, &style));
-            // What the counters are counted from, so that a refresh that touched none of it does
-            // not count them again.
-            if is_element {
+            // 仅重挂变量表时普通属性、列表属性和指针依赖均未动。仍保留差分、
+            // 容器查询判定和子树传播，以便后代读到新值。
+            if updated {
                 self.boxes.note_node(dom, id, old.as_deref(), &style);
             }
-            let is_container_change = !same
-                && (is_size_container(&style) || old.as_deref().is_some_and(is_size_container));
-            let descend = is_container_change
-                || match mode {
-                    RootMode::Whole => true,
-                    RootMode::Prune => !same,
-                    RootMode::StyleOnly => {
-                        !same
-                            && (dom.has_inline_inherit()
-                                || old.as_deref().is_none_or(|old| {
-                                    !same_propagated_style(old, &style, styler.features())
-                                }))
-                    }
-                };
-            if descend {
-                for child in dom.style_children(id) {
-                    let next = if dom.is_iframe_document_root(child) {
-                        Arc::new(Style::new())
-                    } else {
-                        Arc::clone(&style)
-                    };
-                    stack.push((child, next));
-                }
+            let container =
+                is_element && (is_size_container(&style) || dom.iframe_document(id).is_some());
+            let whole = mode == RootMode::Whole
+                || (!same && (container || old.as_deref().is_some_and(is_size_container)))
+                || (is_element
+                    && pass.walk.query_changed(
+                        id,
+                        old.as_deref(),
+                        &style,
+                        &inherited,
+                        before.as_deref(),
+                        container,
+                    ));
+            if whole || !same {
+                let local = old.as_deref().filter(|old| {
+                    !whole
+                        && mode == RootMode::StyleOnly
+                        && old.same_customs(&style)
+                        && old.same_inherited(&style)
+                });
+                let descend = if whole { RootMode::Whole } else { mode };
+                self.push_children(dom, id, local, &style, descend, &mut stack);
             }
             // A style that came out as it was stays the one the snapshots already share.
-            let style = old.clone().filter(|_| same).unwrap_or(style);
+            let style = old.as_ref().filter(|_| same).cloned().unwrap_or(style);
             if let Some(before) = before.as_deref_mut() {
                 before.entry(id).or_insert(old);
             }
-            if is_element {
+            if updated {
                 self.update_parts(pass, dom, styler, id, &style, parts);
+                // 即便计算值未变，50vw 改成等值 px 后也应解除依赖。
+                reach::Viewport::record(&mut self.viewport, id, pass.walk.used_viewport, container);
             }
             self.styles.insert(id, style);
+            if is_element && !updated {
+                continue;
+            }
             if pointer {
                 if !self.pointer.contains(&id) {
                     Arc::make_mut(&mut self.pointer).insert(id);
@@ -625,6 +827,37 @@ impl Computed {
             } else if self.pointer.contains(&id) {
                 Arc::make_mut(&mut self.pointer).remove(&id);
             }
+        }
+    }
+
+    /// 位置等非继承属性改变时，只沿显式读取该属性的子节点继续传播。
+    fn push_children(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        only_explicit: Option<&Style>,
+        style: &Arc<Style>,
+        mode: RootMode,
+        stack: &mut Vec<(NodeId, Arc<Style>, RootMode)>,
+    ) {
+        if only_explicit.is_some() && !self.explicit_parents.contains(&id) {
+            return;
+        }
+        for child in dom.style_children(id) {
+            if let Some(previous) = only_explicit
+                && self
+                    .styles
+                    .get(child)
+                    .is_some_and(|s| !s.reads_changed_own(previous, style))
+            {
+                continue;
+            }
+            let next = if dom.is_iframe_document_root(child) {
+                Arc::new(Style::new())
+            } else {
+                Arc::clone(style)
+            };
+            stack.push((child, next, mode));
         }
     }
 
@@ -660,18 +893,18 @@ impl Computed {
             self.boxes.set(dom, id, *part, made);
         }
         if item {
-            let made = pass
-                .markers
-                .entry(Arc::as_ptr(style))
-                .or_insert_with(|| {
+            let previous = std::mem::take(&mut pass.walk.used_viewport);
+            let (_, made, used_viewport) =
+                pass.markers.entry(Arc::as_ptr(style)).or_insert_with(|| {
                     let marker = pass
                         .walk
                         .part_style_shared(None, None, &[], style, (None, None));
-                    (Arc::clone(style), marker)
-                })
-                .1
-                .clone();
-            self.boxes.set(dom, id, PseudoElement::Marker, Some(made));
+                    (Arc::clone(style), marker, pass.walk.used_viewport)
+                });
+            pass.walk.used_viewport = previous;
+            pass.walk.used_viewport |= *used_viewport;
+            self.boxes
+                .set(dom, id, PseudoElement::Marker, Some(Arc::clone(made)));
         } else if !styler.parts.contains(&PseudoElement::Marker) {
             // It may have been a list item.
             self.boxes.set(dom, id, PseudoElement::Marker, None);
@@ -679,9 +912,14 @@ impl Computed {
     }
 }
 
+/// 节点在本次刷新前的样式，首次出现在树中的节点记为 None。
+type PreviousStyles = HashMap<NodeId, Option<Arc<Style>>>;
+
 /// Shared caches for one cascade/refresh pass across all roots.
 struct Pass<'a> {
     walk: Walk<'a>,
+    media: Option<media::MediaRestyle>,
+    inline_root: Option<NodeId>,
     /// What the text nodes under a node all come to, the same inheritable part of it, held
     /// with the parent so its address stays its own.
     texts: FxHashMap<*const Style, (Arc<Style>, Arc<Style>)>,
@@ -691,7 +929,7 @@ struct Pass<'a> {
     /// The `::marker` style of the list items that no rule is written for: it is a function of
     /// the item's style, so the items that share a style share it.
     /// The item's style is held with it, so that its address stands for it all the pass.
-    markers: FxHashMap<*const Style, (Arc<Style>, Arc<Style>)>,
+    markers: FxHashMap<*const Style, (Arc<Style>, Arc<Style>, Axes)>,
 }
 
 impl<'a> Pass<'a> {
@@ -704,6 +942,8 @@ impl<'a> Pass<'a> {
     ) -> Self {
         Self {
             walk: Walk::new_with_memo(dom, styler, root_metrics, memo, measured_containers),
+            media: None,
+            inline_root: None,
             texts: FxHashMap::default(),
             compared: Compared::default(),
             markers: FxHashMap::default(),
@@ -711,51 +951,48 @@ impl<'a> Pass<'a> {
     }
 }
 
-/// Whether `old` and `new` are identical on all properties that can propagate to descendants via
-/// inheritance (custom properties, CSS inherited properties, and any property explicitly declared
-/// `inherit` in the active stylesheets).
-fn same_propagated_style(old: &Style, new: &Style, features: &Features) -> bool {
-    if !old.same_customs(new) || !old.same_inherited(new) {
-        return false;
-    }
-    if features.inherit_all {
-        return old.own() == new.own();
-    }
-    if features.explicit_inherits.is_empty() {
-        return true;
-    }
-    for (key, value) in old.own() {
-        if features.explicit_inherits.contains(key) && new.own().get(key) != Some(value) {
-            return false;
-        }
-    }
-    for (key, value) in new.own() {
-        if features.explicit_inherits.contains(key) && old.own().get(key) != Some(value) {
-            return false;
-        }
-    }
-    true
-}
-
 /// What a pass has compared already: two styles by their addresses, held so that the addresses
 /// stay their own, and whether they are equal.
 type Compared = FxHashMap<(usize, usize), (Arc<Style>, Arc<Style>, bool)>;
 
+/// 仅单一行内样式写入可直接追踪变量，不跨越结构、选择器或视口更新。
+fn inline_change(
+    dom: &Dom,
+    styler: &Styler,
+    changed: &[NodeId],
+    touched: &HashMap<NodeId, Touch>,
+    roots: &[(NodeId, RootMode)],
+) -> Option<NodeId> {
+    let (&[id], &[(root, mode)]) = (changed, roots) else {
+        return None;
+    };
+    (root == id
+        && touched.get(&id) == Some(&Touch::Style)
+        && !styler.features().reads_style_attr
+        && (mode == RootMode::StyleOnly || id == dom.html))
+        .then_some(id)
+}
+
 /// Whether the style `old` is the one `new`, by address or else by content, remembering the answer
 /// for the pair: the rows of a list are all compared with the same two.
 fn is_same_style(compared: &mut Compared, old: &Arc<Style>, new: &Arc<Style>) -> bool {
-    Arc::ptr_eq(old, new)
-        || compared
-            .entry((Arc::as_ptr(old) as usize, Arc::as_ptr(new) as usize))
-            .or_insert_with(|| (Arc::clone(old), Arc::clone(new), **old == **new))
-            .2
+    if Arc::ptr_eq(old, new) {
+        return true;
+    }
+    if old.customs_definitely_differ(new) {
+        return false;
+    }
+    compared
+        .entry((Arc::as_ptr(old) as usize, Arc::as_ptr(new) as usize))
+        .or_insert_with(|| (Arc::clone(old), Arc::clone(new), **old == **new))
+        .2
 }
 
 /// What a [`Computed::refresh`] did.
 #[derive(Default)]
 pub struct Refreshed {
     /// The style each node it worked out had before, `None` for one that had none, by node.
-    pub before: HashMap<NodeId, Option<Arc<Style>>>,
+    pub before: PreviousStyles,
     compared: Compared,
 }
 

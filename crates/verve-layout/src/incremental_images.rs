@@ -182,7 +182,7 @@ fn classify_replaced_box(
         None,
     );
     let allow_fixed_flip = box_node.props.contains_fixed == next_props.contains_fixed
-        || !tree.subtree_has_fixed(index);
+        || !tree.transform_rebinds_descendants(index);
     if box_node
         .props
         .same_but_looks(&next_props, tree.style_of(index), allow_fixed_flip)

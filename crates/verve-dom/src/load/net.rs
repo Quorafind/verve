@@ -144,12 +144,11 @@ pub(crate) fn start_as(
     (url, destination): (Url, Destination),
     headers: Vec<(String, String)>,
     (cors, client): (CorsMode, Option<NodeId>),
-    wait: Wait,
+    mut wait: Wait,
 ) {
     let (token, inbox, loader) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
-        let load = &mut state.load;
         if headers.is_empty()
             && matches!(
                 destination,
@@ -161,31 +160,13 @@ pub(crate) fn start_as(
             )
             && !matches!(wait, Wait::Preload(_))
         {
-            let key = super::preload::PreloadKey {
-                url: url.to_string(),
-                destination,
-                cors,
+            let Some(next) = super::preload::attach(&mut state, &url, destination, cors, wait)
+            else {
+                return;
             };
-            match load.preloads.get_mut(&key) {
-                Some(super::preload::PreloadEntry::Fetching(waiters)) => {
-                    waiters.push(wait);
-                    return;
-                }
-                Some(super::preload::PreloadEntry::Done(_)) => {
-                    if let Some(super::preload::PreloadEntry::Done(result)) =
-                        load.preloads.remove(&key)
-                    {
-                        let token = load.next;
-                        load.next += 1;
-                        load.waiting.insert(token, wait);
-                        load.inbox.borrow_mut().push((token, result));
-                        load.resume = true;
-                        return;
-                    }
-                }
-                None => {}
-            }
+            wait = next;
         }
+        let load = &mut state.load;
         let token = load.next;
         load.next += 1;
         load.waiting.insert(token, wait);
@@ -244,10 +225,6 @@ fn send(
     loader: Option<std::rc::Rc<dyn super::Loader>>,
 ) {
     let scheme = request.url.scheme().to_owned();
-    let document = matches!(
-        request.destination,
-        Destination::Document | Destination::Frame
-    );
     // The window's document is read as it arrives.
     let pieces = matches!(request.destination, Destination::Document)
         .then(|| shared(context).borrow().load.pieces.clone());
@@ -298,7 +275,7 @@ fn send(
                 context,
                 (request.url, &request.headers, cors),
                 (inbox, token, pieces),
-                document,
+                request.destination,
             );
         }
         None => inbox.borrow_mut().push((
@@ -394,15 +371,26 @@ fn through_fetch(
     context: &mut Context,
     (url, headers, cors): (Url, &[(String, String)], Option<CorsLoad>),
     (inbox, token, pieces): (Inbox, u64, Option<Pieces>),
-    document: bool,
+    destination: Destination,
 ) {
+    use verve::browser_net::ResourceType;
+    let kind = match destination {
+        Destination::Document => ResourceType::MainFrame,
+        Destination::Frame => ResourceType::SubFrame,
+        Destination::Script | Destination::Module => ResourceType::Script,
+        Destination::Style => ResourceType::Stylesheet,
+        Destination::Image | Destination::Icon => ResourceType::Image,
+        Destination::Font => ResourceType::Font,
+        Destination::Media => ResourceType::Media,
+        Destination::Fetch => ResourceType::Xhr,
+    };
     let reply = Reply {
         inbox,
         token,
         url,
         response: None,
         cors: cors.is_some(),
-        document,
+        document: matches!(destination, Destination::Document | Destination::Frame),
         pieces,
     };
     let started = (|| -> JsResult<()> {
@@ -455,7 +443,7 @@ fn through_fetch(
         }
         // The DOM's own load: its headers are the browser's, not a page's.
         let call = |cx: &mut Context| {
-            verve::browser_net::as_host(cx, |cx| {
+            verve::browser_net::as_host_resource(cx, kind, |cx| {
                 verve::call(cx, &fetch, &JsValue::undefined(), &call_args)
             })
         };

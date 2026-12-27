@@ -1,5 +1,5 @@
 //! The input events `webContents` tells the main process of: `before-input-event`, which may stop
-//! a key reaching the page, and `context-menu`, which the page asks for with a right click.
+//! a key reaching the page, and `context-menu`, requested by the pointer or keyboard.
 //!
 //! The shell does not wait for JavaScript, so a key goes to the main process first only while a
 //! `before-input-event` listener exists: adding the first listener tells the Hub to have the shell
@@ -164,14 +164,17 @@ pub(crate) fn context_menu(context: &mut Context, contents: ContentsId, params: 
 fn edit_flags(context: &mut Context, params: &ContextMenuParams) -> JsResult<JsObject> {
     let (editable, selected) = (params.is_editable, !params.selection_text.is_empty());
     let flags = [
-        ("canUndo", editable),
-        ("canRedo", editable),
+        ("canUndo", params.can_undo),
+        ("canRedo", params.can_redo),
         ("canCut", editable && selected),
         ("canCopy", selected),
         ("canPaste", editable),
         ("canDelete", editable && selected),
         ("canSelectAll", true),
-        ("canEditRichly", editable),
+        (
+            "canEditRichly",
+            editable && params.form_control_type == "none",
+        ),
     ];
     let flags: Vec<_> = flags
         .iter()
@@ -249,9 +252,12 @@ fn params_object(
             ("misspelledWord", js_text("")),
             ("dictionarySuggestions", suggestions),
             ("frameCharset", js_text("UTF-8")),
-            ("formControlType", js_text("none")),
-            ("spellcheckEnabled", true.into()),
-            ("menuSourceType", js_text("mouse")),
+            ("formControlType", js_text(&params.form_control_type)),
+            ("spellcheckEnabled", (!params.is_password).into()),
+            (
+                "menuSourceType",
+                js_text(if params.keyboard { "keyboard" } else { "mouse" }),
+            ),
             ("mediaFlags", media.into()),
             ("editFlags", edit_flags.into()),
         ],

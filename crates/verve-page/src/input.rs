@@ -152,7 +152,7 @@ pub struct PageView {
 pub enum PersonOutcome {
     /// A `keydown` was not prevented by the page (accelerators / browser shortcuts may take it).
     KeyUnhandled(verve_dom::Key),
-    /// A secondary button release was not prevented by `contextmenu`.
+    /// A secondary button or menu key requested a menu and the page allowed it.
     ContextMenu {
         pointer: Pointer,
         target: Option<NodeId>,
@@ -180,6 +180,35 @@ pub fn dispatch_person_input(
         } => return pointer_input(runtime, document, kind, &pointer, target),
         PageInput::Key { down: true, key } => {
             let unhandled = document.key_down_unhandled(runtime, &key);
+            let m = key.modifiers;
+            if unhandled
+                && !m.ctrl
+                && !m.alt
+                && !m.meta
+                && (key.key == "ContextMenu" || (key.key == "F10" && m.shift))
+            {
+                if key.repeat {
+                    return None;
+                }
+                let focus = document.focused();
+                let target = focus.unwrap_or_else(|| document.body());
+                let rect = document
+                    .caret_rect()
+                    .or_else(|| focus.and_then(|id| document.rect(id)))
+                    .unwrap_or_default();
+                let pointer = Pointer {
+                    x: rect.x,
+                    y: rect.y + rect.height,
+                    modifiers: m,
+                    ..Pointer::default()
+                };
+                return document
+                    .context_menu_on(runtime, target, &pointer)
+                    .then_some(PersonOutcome::ContextMenu {
+                        pointer,
+                        target: Some(target),
+                    });
+            }
             return unhandled.then_some(PersonOutcome::KeyUnhandled(key));
         }
         PageInput::Key { down: false, key } => {
@@ -227,17 +256,18 @@ fn pointer_input(
                 None => document.pointer_down(runtime, pointer),
             };
         }
+        PointerKind::Up if pointer.button == 2 => {
+            let target = document.secondary_up(runtime, target, pointer)?;
+            return Some(PersonOutcome::ContextMenu {
+                pointer: *pointer,
+                target: Some(target),
+            });
+        }
         PointerKind::Up => {
-            let allowed = match live_node(document, target) {
+            match live_node(document, target) {
                 Some(node) => document.pointer_up_on(runtime, node, pointer),
                 None => document.pointer_up(runtime, pointer),
             };
-            if pointer.button == 2 && allowed {
-                return Some(PersonOutcome::ContextMenu {
-                    pointer: *pointer,
-                    target,
-                });
-            }
         }
         PointerKind::Move => match live_node(document, target) {
             Some(node) => document.pointer_move_on(runtime, node, pointer),

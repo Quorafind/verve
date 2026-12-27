@@ -460,12 +460,13 @@ fn four_dictionary_transitions_and_tail_delete_rollback() {
         JsValue::from(1024)
     );
 
-    // 3. Exceeding 64 outgoing transitions from one shared shape switches the 65th branch to dict.
+    // 3a. Exceeding 64 outgoing transitions from a non-empty shared shape switches the 65th branch
+    // to dictionary mode.
     let res = eval_obj(
         context,
         "const root = Object.create(null); \
          const arr = []; \
-         for (let i = 0; i < 65; i++) { const o = Object.create(root); o['b' + i] = i; arr.push(o); } \
+         for (let i = 0; i < 65; i++) { const o = Object.create(root); o.base = 0; o['b' + i] = i; arr.push(o); } \
          arr",
     );
     let obj_0 = res
@@ -482,6 +483,30 @@ fn four_dictionary_transitions_and_tail_delete_rollback() {
         .clone();
     assert!(!obj_0.borrow().shape().is_unique());
     assert!(obj_64.borrow().shape().is_unique());
+
+    // 3b. Empty root shapes (`property_count == 0`) allow up to `MAX_ROOT_SHAPE_BRANCHES` (1024)
+    // outgoing transitions before switching the 1025th branch to dictionary mode.
+    let root_res = eval_obj(
+        context,
+        "const emptyRoot = Object.create(null); \
+         const rootArr = []; \
+         for (let i = 0; i < 1025; i++) { const o = Object.create(emptyRoot); o['r' + i] = i; rootArr.push(o); } \
+         rootArr",
+    );
+    let root_obj_64 = root_res
+        .get(64, context)
+        .expect("64")
+        .as_object()
+        .expect("root obj 64")
+        .clone();
+    let root_obj_1024 = root_res
+        .get(1024, context)
+        .expect("1024")
+        .as_object()
+        .expect("root obj 1024")
+        .clone();
+    assert!(!root_obj_64.borrow().shape().is_unique());
+    assert!(root_obj_1024.borrow().shape().is_unique());
 
     // 4. Data <-> Accessor switches ordinary objects to dictionary, while prototype objects stay fast.
     let non_proto = eval_obj(

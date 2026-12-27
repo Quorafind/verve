@@ -1,5 +1,5 @@
-//! Verve Browser: a standalone, zero-Electron, multi-tab web browser built directly on Verve's
-//! pure web engine stack (`verve` -> `verve-dom` -> `verve-layout` -> `verve-page` -> `verve-webview`).
+//! Verve 浏览器。关闭默认特性即可在其他 GUI 中复用 [`shell`]、[`workspace`] 和
+//! [`page_guest::TabSession`]。默认的 `gpui` 前端负责窗口、控件和平台事件。
 
 pub mod address_bar;
 #[cfg(all(
@@ -7,19 +7,31 @@ pub mod address_bar;
     any(target_os = "windows", target_os = "macos")
 ))]
 pub mod alloc_trace;
+#[cfg(feature = "gpui")]
 pub mod app;
+pub mod boosts;
+#[cfg(feature = "gpui")]
 pub mod chrome;
 pub mod cookies;
 #[cfg_attr(not(feature = "devtools"), path = "ctl_stub.rs")]
 pub mod ctl;
-#[cfg(feature = "devtools")]
+#[cfg(all(feature = "gpui", feature = "devtools"))]
 pub mod devtools;
 #[cfg_attr(not(feature = "devtools"), path = "diag_stub.rs")]
 pub mod diag;
 pub mod discard;
+pub mod geometry;
 pub mod history;
+pub mod locations;
 pub mod net;
 pub mod page_guest;
+pub mod protection;
 pub mod proxy;
+pub mod shell;
+#[cfg(any(feature = "gpui", feature = "rune"))]
+pub mod terminal;
+pub mod timeline;
+#[cfg(feature = "gpui")]
 pub mod ui;
 pub mod url_bar;
+pub mod workspace;

@@ -104,12 +104,7 @@ pub struct PageClient {
 impl InternalFetch {
     /// What the realm's own `fetch` is: asked of the realm's hook, as an `xhr`.
     pub fn of_realm(cx: &Context) -> Self {
-        Self {
-            net: crate::browser_net::runtime_net(cx),
-            resource_type: ResourceType::Xhr,
-            initiator: None,
-            client: crate::browser_net::page_client(cx),
-        }
+        crate::browser_net::realm_fetch(cx)
     }
 }
 
@@ -141,6 +136,7 @@ enum Redirect {
 /// What the request is now: the redirects followed may have changed every part of it.
 struct Hop {
     url: url::Url,
+    resource_type: ResourceType,
     initial_origin: url::Origin,
     cross_origin_redirect: bool,
     method: String,
@@ -259,6 +255,15 @@ fn begin(
     }
     let mut url = url::Url::parse(&outgoing.url)
         .map_err(|_| crate::native::type_error(format!("Invalid URL: {}", outgoing.url)))?;
+    // 首跳在创建 Fetch、读取上传流或生成请求头前拦截，避免为拒绝的请求分配资源。
+    if crate::browser_net::filtered(cx, &url, how.resource_type) {
+        let cause = gate::blocked(cx);
+        if let OutgoingBody::Stream(stream) = &outgoing.body {
+            let _ = crate::streams::cancel_stream(cx, stream, cause.clone());
+        }
+        reject(resolvers, fetch_failed(cx, cause), cx);
+        return Ok(());
+    }
     let credentials = auth::of_url(&mut url);
     let referrer = how.client.as_ref().and_then(|client| {
         referrer::Referrer::of(
@@ -267,38 +272,49 @@ fn begin(
             &client.referrer,
         )
     });
-    let mut head = request_head(&outgoing, &url, how.resource_type, how.initiator.clone());
-    head.referrer = referrer
-        .as_ref()
-        .and_then(|r| r.header(&url))
-        .unwrap_or_default();
-    if let Some(net) = how.net.clone().filter(|net| net.custom(&url)) {
-        // A page's request: the same-origin policy decides before the host is asked.
-        let opaque = match &how.client {
-            Some(client) => {
-                let follow = !matches!(outgoing.redirect.as_str(), "manual" | "error");
-                let mut cors = Cors::new(
-                    &client.origin,
-                    &outgoing.mode,
-                    &outgoing.credentials,
-                    follow,
-                )
-                .asked_by(client.what)
-                .forced(client.preflight);
-                match cors.custom(&url, &net.cors_schemes()) {
-                    Ok(opaque) => opaque,
-                    Err(message) => {
-                        policy::refuse(&message, resolvers, cx);
-                        return Ok(());
+    // A local filter borrows the parsed URL. Only a full BrowserNet observer needs owned
+    // copies of the request, its headers and its referrer.
+    let gate = if let Some(net) = &how.net {
+        let mut head = request_head(&outgoing, &url, how.resource_type, how.initiator);
+        head.referrer = referrer
+            .as_ref()
+            .and_then(|r| r.header(&url))
+            .unwrap_or_default();
+        if net.custom(&url) {
+            // A page's request: the same-origin policy decides before the host is asked.
+            let opaque = match &how.client {
+                Some(client) => {
+                    let follow = !matches!(outgoing.redirect.as_str(), "manual" | "error");
+                    let mut cors = Cors::new(
+                        &client.origin,
+                        &outgoing.mode,
+                        &outgoing.credentials,
+                        follow,
+                    )
+                    .asked_by(client.what)
+                    .forced(client.preflight);
+                    match cors.custom(&url, &net.cors_schemes()) {
+                        Ok(opaque) => opaque,
+                        Err(message) => {
+                            policy::refuse(&message, resolvers, cx);
+                            return Ok(());
+                        }
                     }
                 }
-            }
-            None => false,
-        };
-        let body = outgoing.body;
-        let answer = (signal, resolvers.clone(), opaque);
-        return crate::browser_net::begin_custom(net, head, body, answer, cx);
-    }
+                None => false,
+            };
+            let body = outgoing.body;
+            let answer = (signal, resolvers.clone(), opaque);
+            return crate::browser_net::begin_custom(Rc::clone(net), head, body, answer, cx);
+        }
+        Some(Gate {
+            net: Rc::clone(net),
+            head,
+            response: None,
+        })
+    } else {
+        None
+    };
     let asked = (outgoing.method.as_str(), outgoing.headers.as_slice());
     if local::answered_without_network(asked, &url, how.net.as_ref(), resolvers, cx)? {
         return Ok(());
@@ -329,6 +345,7 @@ fn begin(
             message: HeapVal::undefined(),
             stream: None,
             hop: Hop {
+                resource_type: how.resource_type,
                 initial_origin: url.origin(),
                 cross_origin_redirect: false,
                 url,
@@ -355,11 +372,7 @@ fn begin(
                 auth: credentials,
                 authenticating: false,
             },
-            gate: how.net.map(|net| Gate {
-                net,
-                head,
-                response: None,
-            }),
+            gate,
         },
         cx.heap_mut(),
     );
@@ -375,10 +388,10 @@ fn begin(
         with(&fetch, |f| f.on_abort = HeapVal::from_js_value(listener));
     }
     match outgoing.body {
-        OutgoingBody::None => send(&fetch, cx),
+        OutgoingBody::None => send_checked(&fetch, cx),
         OutgoingBody::Bytes(bytes) => {
             with(&fetch, |f| f.hop.body = Some(bytes));
-            send(&fetch, cx);
+            send_checked(&fetch, cx);
         }
         OutgoingBody::Stream(stream) => {
             let bytes = crate::fetch::read_stream(&stream, cx)?;
@@ -424,8 +437,19 @@ fn request_head(
     }
 }
 
-/// Sends this hop's request; whatever stops it from going out fails the fetch.
+/// 重定向、预检、认证或异步读取上传流后，目标地址或过滤策略可能已经改变。
 fn send(fetch: &JsObject, cx: &mut Context) {
+    if with(fetch, |f| {
+        let hop = &f.hop;
+        crate::browser_net::filtered(cx, &hop.url, hop.resource_type)
+    }) {
+        fail(fetch, gate::blocked(cx), cx);
+    } else {
+        send_checked(fetch, cx);
+    }
+}
+
+fn send_checked(fetch: &JsObject, cx: &mut Context) {
     if let Err(error) = start(fetch, cx) {
         let cause = error_value(error, cx);
         fail(fetch, cause, cx);

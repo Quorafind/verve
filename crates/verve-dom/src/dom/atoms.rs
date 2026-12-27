@@ -319,7 +319,6 @@ const MAX_RAW_ATTR_CACHE_LEN: usize = 8;
 struct RawAttrEntry {
     raw: Box<[(Box<str>, Box<str>)]>,
     data: Arc<ElementData>,
-    inline_inherit: bool,
     slot_input: bool,
 }
 
@@ -339,7 +338,7 @@ impl ParseInterner {
     pub(crate) fn lookup_raw_html_attrs(
         &self,
         attrs: &[(String, String)],
-    ) -> Option<(Arc<ElementData>, bool, bool)> {
+    ) -> Option<(Arc<ElementData>, bool)> {
         if attrs.is_empty() || attrs.len() > MAX_RAW_ATTR_CACHE_LEN {
             return None;
         }
@@ -353,21 +352,14 @@ impl ParseInterner {
                         ek.as_ref() == ak.as_str() && ev.as_ref() == av.as_str()
                     })
             })
-            .map(|entry| {
-                (
-                    Arc::clone(&entry.data),
-                    entry.inline_inherit,
-                    entry.slot_input,
-                )
-            })
+            .map(|entry| (Arc::clone(&entry.data), entry.slot_input))
     }
 
-    /// Records the parsed [`ElementData`] and flags for a raw HTML attribute list.
+    /// Records the parsed [`ElementData`] and slot flag for a raw HTML attribute list.
     pub(crate) fn insert_raw_html_attrs(
         &mut self,
         attrs: &[(String, String)],
         data: &Arc<ElementData>,
-        inline_inherit: bool,
         slot_input: bool,
     ) {
         if attrs.is_empty() || attrs.len() > MAX_RAW_ATTR_CACHE_LEN {
@@ -382,7 +374,6 @@ impl ParseInterner {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             data: Arc::clone(data),
-            inline_inherit,
             slot_input,
         };
         if let Some(bucket) = self.raw_html_attrs.get_mut(&hash) {

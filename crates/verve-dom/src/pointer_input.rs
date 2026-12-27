@@ -176,7 +176,7 @@ impl Document {
     /// whether nothing prevented the click.
     pub fn pointer_up(&self, runtime: &mut verve::Runtime, pointer: &Pointer) -> bool {
         let target = self.pointer_target(pointer);
-        self.release(runtime, target, pointer)
+        self.release(runtime, target, pointer).is_some()
     }
 
     /// [`Document::pointer_up`] on `node`, without hit testing.
@@ -187,12 +187,52 @@ impl Document {
         pointer: &Pointer,
     ) -> bool {
         self.release(runtime, self.event_target(node, pointer), pointer)
+            .is_some()
     }
 
-    fn release(&self, runtime: &mut verve::Runtime, target: NodeId, pointer: &Pointer) -> bool {
+    /// 释放右键，返回实际收到且未取消 `contextmenu` 的节点。
+    /// 视图过期时重新命中一次，事件处理后不再按坐标猜测目标。
+    pub fn secondary_up(
+        &self,
+        runtime: &mut verve::Runtime,
+        target: Option<NodeId>,
+        pointer: &Pointer,
+    ) -> Option<NodeId> {
+        if pointer.button != 2 {
+            return None;
+        }
+        let target = match target.filter(|node| self.dom().is_connected(*node)) {
+            Some(node) => self.event_target(node, pointer),
+            None => self.pointer_target(pointer),
+        };
+        self.release(runtime, target, pointer)
+    }
+
+    /// 向指定元素单独派发可取消的菜单事件，键盘唤起时无需模拟按键或鼠标点击。
+    pub fn context_menu_on(
+        &self,
+        runtime: &mut verve::Runtime,
+        target: NodeId,
+        pointer: &Pointer,
+    ) -> bool {
+        let connected = self.dom().is_connected(target);
+        let allowed = connected && {
+            let init = person::fields(pointer, pointer.buttons, 0);
+            self.fire(runtime, target, "PointerEvent", "contextmenu", &init)
+        };
+        runtime.run_microtasks();
+        allowed && self.dom().is_connected(target)
+    }
+
+    fn release(
+        &self,
+        runtime: &mut verve::Runtime,
+        target: NodeId,
+        pointer: &Pointer,
+    ) -> Option<NodeId> {
         self.person(Act::Release);
         if let Some(dropped) = self.drag_released(runtime, target, pointer) {
-            return dropped;
+            return dropped.then_some(target);
         }
         let none = person::fields(pointer, pointer.buttons, 0);
         self.fire(runtime, target, "PointerEvent", "pointerup", &none);
@@ -222,17 +262,17 @@ impl Document {
             }
             None => Some(target),
         };
-        let mut allowed = true;
+        // 视图用 document 表示按下后移到页面之外。清理按压状态，但不打开任何菜单。
+        let mut allowed = pointer.button != 2;
         if let Some(clicked) = clicked {
             match pointer.button {
                 0 => {
                     let context = runtime.context();
-                    allowed = bind::events::click(context, clicked, &init, true).unwrap_or_else(
-                        |error| {
+                    allowed = bind::events::click(context, clicked, &init, Some(pointer.modifiers))
+                        .unwrap_or_else(|error| {
                             verve::report(context, &error);
                             true
-                        },
-                    );
+                        });
                     if allowed && let Some(btn) = pending_media_button {
                         self.media_clicked(runtime, clicked, btn, pointer);
                     }
@@ -240,18 +280,21 @@ impl Document {
                         self.fire(runtime, clicked, "MouseEvent", "dblclick", &init);
                     }
                 }
-                1 | 3 | 4 => {
-                    allowed = self.fire(runtime, clicked, "PointerEvent", "auxclick", &init);
-                }
-                _ => {
+                2 if clicked == self.document_node() => {}
+                2 => {
                     // Chromium says `auxclick` for the secondary button too, ahead of the menu.
                     self.fire(runtime, clicked, "PointerEvent", "auxclick", &init);
-                    allowed = self.fire(runtime, clicked, "PointerEvent", "contextmenu", &none);
+                    return self
+                        .context_menu_on(runtime, clicked, pointer)
+                        .then_some(clicked);
+                }
+                _ => {
+                    allowed = self.fire(runtime, clicked, "PointerEvent", "auxclick", &init);
                 }
             }
         }
         runtime.run_microtasks();
-        allowed
+        allowed.then_some(clicked.unwrap_or(target))
     }
 
     /// A press on `node` from start to end — down, up, click — as a pointer at its painted
@@ -265,7 +308,7 @@ impl Document {
             ..Pointer::default()
         };
         self.press_down(runtime, node, &pointer, false);
-        self.release(runtime, node, &pointer)
+        self.release(runtime, node, &pointer).is_some()
     }
 
     /// The wheel turned at `pointer`: `wheel` at the element under it. Answers whether nothing

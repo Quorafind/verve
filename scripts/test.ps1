@@ -6,6 +6,7 @@
 #   scripts/test.ps1 changed [base] [--dry-run] [-- <extra cargo test args>]
 #
 # Examples:
+#   scripts/test.ps1 browser window
 #   scripts/test.ps1 net http1
 #   scripts/test.ps1 boa jit-t2:arith -- --nocapture
 #   scripts/test.ps1 changed main --dry-run
@@ -176,6 +177,7 @@ $ModuleCatalog = [ordered]@{
         summary  = "Standalone multi-tab zero-trust browser shell (verve-browser)"
         sources  = "crates/verve-browser/"
         features = [ordered]@{
+            window      = "Rune headless window scripts, screenshots, and frontend unit tests"
             tabs        = "Multi-tab lifecycle, switching/closing, background discard policy, and history"
             policy      = "Address bar URL normalization, disallowed scheme blocking, cookies, proxy, sandbox"
             guest       = "WebPageGuest isolate lifecycle, media integration, FOUC, and code cache"
@@ -220,6 +222,7 @@ function Show-Usage {
     Write-Host "  scripts/test.ps1 <module> [feature] [--dry-run] [-- <extra cargo test args>]"
     Write-Host "  scripts/test.ps1 changed [base] [--dry-run] [-- <extra cargo test args>]"
     Write-Host ""
+    Write-Host "Use 'scripts/test.ps1 browser window' for headless Rune window tests."
     Write-Host "Run 'scripts/test.ps1 list' to view all modules, features, and source mappings."
 }
 
@@ -513,6 +516,12 @@ function Get-FeatureSteps {
         }
         "browser" {
             switch ($Feature) {
+                "window" {
+                    return @((New-Step -CargoArgs @(
+                        "-p", "verve-browser", "--no-default-features", "--features", "rune,devtools",
+                        "--bin", "verve-browser-rune", "--test", "rune"
+                    )))
+                }
                 "tabs" {
                     return @(
                         (New-Step -CargoArgs @("-p", "verve-browser", "--lib") -TestArgs @("app::", "discard::", "history::")),
@@ -531,7 +540,7 @@ function Get-FeatureSteps {
                 "gpu"     { return @((New-Step -CargoArgs @("-p", "verve-gpu", "--lib", "--test", "gpu"))) }
                 "page"    { return @((New-Step -CargoArgs @("-p", "verve-page", "--lib", "--test", "page"))) }
                 "webview" { return @((New-Step -CargoArgs @("-p", "verve-webview", "--lib"))) }
-                "browser" { return @((New-Step -CargoArgs @("-p", "verve-browser", "--lib", "--test", "browser", "--test", "gpu_smoke"))) }
+                "browser" { return Get-ModuleSteps -Module "browser" -Feature "" }
             }
         }
         "boa" {
@@ -606,7 +615,13 @@ function Get-ModuleSteps {
         "gpu"     { return @((New-Step -CargoArgs @("-p", "verve-gpu", "--lib", "--test", "gpu"))) }
         "page"    { return @((New-Step -CargoArgs @("-p", "verve-page", "--lib", "--test", "page"))) }
         "webview" { return @((New-Step -CargoArgs @("-p", "verve-webview", "--lib"))) }
-        "browser" { return @((New-Step -CargoArgs @("-p", "verve-browser", "--lib", "--test", "browser", "--test", "gpu_smoke"))) }
+        "browser" {
+            # Keep Rune and the default GPUI suite in separate feature sets.
+            return @(
+                Get-FeatureSteps -Module "browser" -Feature "window"
+                New-Step -CargoArgs @("-p", "verve-browser", "--lib", "--test", "browser", "--test", "gpu_smoke")
+            )
+        }
         "dom" {
             $all = @()
             foreach ($f in @("core", "css", "load", "editing", "media", "web")) {
@@ -703,6 +718,7 @@ function Map-PathToTargets {
         '^crates/verve-gpu/'                         { return @("gpu:") }
         '^crates/verve-page/'                        { return @("page:") }
         '^crates/verve-webview/'                     { return @("webview:") }
+        '^crates/verve-browser/(src/rune_ui/|tests/rune/|tests/rune\.rs$|tests/fixtures/rune[.-])' { return @("browser:window") }
         '^crates/verve-browser/'                     { return @("browser:") }
         '^boa/core/heap/'                            { return @("boa:heap") }
         '^boa/core/mir/'                             { return @("boa:mir") }

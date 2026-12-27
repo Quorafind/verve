@@ -28,7 +28,7 @@ pub type ObserverLayoutMark = ((u64, (f32, f32)), u64);
 /// 来源状态随文本一起缓存和释放，预加载转为样式表时也不能丢失。
 #[derive(Clone)]
 pub struct LinkSource {
-    pub text: String,
+    pub text: std::sync::Arc<str>,
     pub url: url::Url,
     pub origin_clean: bool,
 }
@@ -275,6 +275,7 @@ pub struct State {
     pub rects_stale: bool,
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
     pub requests: Vec<Request>,
+    pub link_preview_filter: Option<crate::request::LinkPreviewFilter>,
     /// The `FileList` each file input last answered `files` with, until its files change.
     pub file_lists: HashMap<NodeId, JsObject>,
     /// What editing keeps between calls: the undo histories and the composition.
@@ -465,6 +466,7 @@ impl State {
             rects_stale: false,
             scroll_offsets: HashMap::new(),
             requests: Vec::new(),
+            link_preview_filter: None,
             file_lists: HashMap::new(),
             editing: Default::default(),
             selection_seen: 0,
@@ -803,10 +805,18 @@ impl State {
         if !saw_diff {
             return false;
         }
-        let Some(matched) = self.collect_targeted_nodes(&targets) else {
+        if !self.mark_targets(&targets) {
+            return false;
+        }
+        self.styler = None;
+        true
+    }
+
+    /// 小范围的样式表编辑保留未命中节点的已计算样式。
+    fn mark_targets(&mut self, targets: &crate::css::SheetTargets) -> bool {
+        let Some(matched) = self.collect_targeted_nodes(targets) else {
             return false;
         };
-        self.styler = None;
         for id in matched {
             self.dom.mark_style(id);
         }
@@ -955,26 +965,39 @@ impl State {
         self.touch();
     }
 
-    /// Updates `self.env` to `env`. Triggers a full restyle only when an `@media` query flipped
-    /// or `recompute_styles` is true (for example, viewport units were resolved in the cascade).
-    pub(crate) fn sync_environment(&mut self, env: Environment, recompute_styles: bool) {
+    /// 更新媒体环境。只有样式表已经失效或索引正被共享时才重建索引。
+    pub(crate) fn sync_environment(
+        &mut self,
+        env: Environment,
+        recompute_styles: bool,
+        computed: &mut crate::css::Computed,
+    ) {
         self.read_style_elements();
-        let old = std::mem::replace(&mut self.env, env);
-        let media_flipped = self
-            .sheets
-            .iter()
-            .any(|r| r.sheet.media_changed(&old, &self.env));
-        if media_flipped || recompute_styles {
+        let resized = self.env.width != env.width || self.env.height != env.height;
+        self.env = env;
+        let Some(styler) = self
+            .styler
+            .as_mut()
+            .filter(|(key, _)| *key == self.sheets_key)
+            .and_then(|(_, styler)| Rc::get_mut(styler))
+        else {
             self.sheets_changed();
-        } else {
-            if let Some((_, styler)) = &mut self.styler {
-                if let Some(unique) = Rc::get_mut(styler) {
-                    unique.set_environment(self.env.clone());
-                } else {
-                    self.styler = None;
-                }
-            }
+            return;
+        };
+        let targets = styler.set_environment(&self.env, &self.dom);
+        if !recompute_styles
+            && let Some(targets) = targets
+            // 未处理的 DOM 变动可能仍需旧选择器的传播关系，不能只查新树。
+            && (targets.is_empty() || (resized && !self.dom.has_changes()))
+        {
+            computed.media_changed(targets);
             self.touch();
+            return;
+        }
+        self.sheets_changed();
+        // 强制刷新计算值，但规则索引已经同步，无需下次重新建立。
+        if let Some((key, _)) = &mut self.styler {
+            *key = self.sheets_key;
         }
     }
 
@@ -1038,6 +1061,12 @@ impl State {
         {
             return styler.clone();
         }
+        let styler = Rc::new(self.fresh_styler());
+        self.styler = Some((self.sheets_key, styler.clone()));
+        styler
+    }
+
+    pub(crate) fn fresh_styler(&self) -> Styler {
         let sheets: Vec<(Origin, &Sheet, NodeId)> = self
             .active_sheets()
             .map(|r| {
@@ -1051,8 +1080,6 @@ impl State {
             .collect();
         let mut styler = Styler::new(&sheets, &self.env);
         styler.set_fonts(Rc::clone(&self.font_table));
-        let styler = Rc::new(styler);
-        self.styler = Some((self.sheets_key, styler.clone()));
         styler
     }
 

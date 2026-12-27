@@ -21,6 +21,8 @@ use crate::svg::{self, Drawing};
 use crate::trace;
 use crate::tree::BoxTree;
 
+pub(crate) mod translation;
+
 /// Placement output computed when materializing a deferred display list.
 struct ResolvedPlacement {
     placed: Arc<Placed>,
@@ -322,12 +324,17 @@ impl LayoutEngine {
             return false;
         };
         state.pending_paint = None;
-        let placed = Arc::new(place(
-            &state.tree,
-            &state.laid,
-            &state.scrollers,
-            &state.scroll,
-        ));
+        // 局部平移已刷新位置，仍需让绘制器重新决定层叠、剪裁与分块。
+        let placed = if translation::reusable(&state) {
+            Arc::clone(&state.painted)
+        } else {
+            Arc::new(place(
+                &state.tree,
+                &state.laid,
+                &state.scrollers,
+                &state.scroll,
+            ))
+        };
         let blocks = self
             .selection
             .is_some()
@@ -350,10 +357,11 @@ impl LayoutEngine {
         };
         let drawings = state.drawings.as_ref().expect("drawings were ensured");
         let before = state.list.take().or_else(|| self.prior_list.take());
+        let scroller_offsets = placed.scroll_map();
         let (built, rebuilt, reused) = list_for(
             &state.tree,
             &state.laid,
-            &state.scrollers,
+            &scroller_offsets,
             &placed,
             &text,
             drawings,
@@ -372,7 +380,6 @@ impl LayoutEngine {
         } else {
             before.expect("unchanged list came from before")
         };
-        let scroller_offsets = placed.scroll_map();
         let located = build_located(
             &state.tree,
             &state.laid,
@@ -552,7 +559,8 @@ impl LayoutEngine {
         let saved_snapshot_offsets = prev.snapshot_offsets;
         let before_list = prev.list.or_else(|| self.prior_list.take());
         let driven = prev.snapshot.with_style_overrides(&overrides);
-        let mut tree = crate::tree::build(&driven, &self.measurer, &self.fonts, &mut self.cache);
+        let mut tree =
+            crate::tree::build(&driven, &self.measurer, &self.fonts, &mut self.cache, None);
         let laid = settled(&mut tree, &*self.measurer);
         self.lay_out(
             &driven,
@@ -776,7 +784,7 @@ impl LayoutEngine {
         let (built, rebuilt, reused) = list_for(
             &state.tree,
             &state.laid,
-            &state.scrollers,
+            &resolved.scroller_offsets,
             &resolved.placed,
             &text,
             drawings,
@@ -916,6 +924,10 @@ impl LayoutEngine {
                 std::mem::size_of_val(state.tree.boxes.as_slice()) as u64,
             ),
             ("holders", state.tree.holders.len() as u64),
+            (
+                "layout_measure_bytes",
+                state.tree.taffy.probe_bytes() as u64,
+            ),
             ("items", items as u64),
             (
                 "item_bytes",

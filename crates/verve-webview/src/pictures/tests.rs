@@ -154,9 +154,89 @@ fn a_newer_generation_of_a_canvas_gives_up_the_older_at_once() {
 }
 
 #[test]
-fn a_drawing_is_rasterised_for_the_size_asked_and_again_for_another() {
+fn a_cached_drawing_is_reused_without_resolving_its_source_again() {
     let mut pictures = Pictures::default();
     let key = ImageKey(11);
+    let source: Arc<[u8]> = Arc::from(
+        &br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="red"/></svg>"#[..],
+    );
+    let spec = [VectorSpec { key, source }];
+    let first = pictures
+        .page(key, 0, 1., &spec, [8., 4.])
+        .expect("a picture");
+    // The source may no longer be in this frame's display list after scrolling; a cache hit
+    // still has the pixels and must not search for it or rasterise them again.
+    let again = pictures
+        .page(key, 0, 1., &[], [8., 4.])
+        .expect("the cached picture");
+    assert!(Arc::ptr_eq(&first, &again));
+    assert!(pictures.take_retired().is_empty());
+}
+
+#[test]
+fn replacing_a_url_vector_retires_all_sizes_and_shows_new_pixels() {
+    let mut pictures = Pictures::default();
+    let key = ImageKey(13);
+    let table = |color: &str| {
+        let source = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="2" height="1" fill="{color}"/></svg>"#
+        );
+        let vector = verve_layout::VectorImage::new(Arc::from(source.into_bytes()));
+        Arc::new(ImageTable::default().with_vectors([(key, vector)].into()))
+    };
+    let red = table("red");
+    let list = DisplayList::default();
+    let bounds = Rect::new(0., 0., 16., 8.);
+    let group = [Command {
+        clip: None,
+        shape: Shape::Picture {
+            bounds,
+            visible: bounds,
+            radii: [0.; 4],
+            image: key,
+            frame: 0,
+            alpha: 1.,
+        },
+    }];
+    let bake = |pictures: &mut Pictures| {
+        pictures
+            .rounded_clipped(&list, (bounds, [2.; 4], &group), bounds, 1., None)
+            .expect("rounded SVG")
+            .image
+    };
+    let center = |image: &RenderImage| {
+        let index = (4 * 16 + 8) * 4;
+        bytes(image)[index..index + 4].to_vec()
+    };
+    pictures.set_table(Arc::clone(&red));
+    let red_card = bake(&mut pictures);
+    assert_eq!(center(&red_card), [0, 0, 255, 255]);
+    let small = pictures.page(key, 0, 1., &[], [8., 4.]).unwrap();
+    pictures.page(key, 0, 1., &[], [16., 8.]).unwrap();
+    pictures.end_frame();
+    pictures.set_table(Arc::new((*red).clone()));
+    assert!(Arc::ptr_eq(&red_card, &bake(&mut pictures)));
+    let reused = pictures.page(key, 0, 1., &[], [8., 4.]).unwrap();
+    assert!(Arc::ptr_eq(&small, &reused));
+    pictures.page(key, 0, 1., &[], [32., 16.]).unwrap();
+    assert_eq!(pictures.take_retired().len(), 1);
+    assert!(pictures.by_vector.contains_key(&(key, 8, 4)));
+    assert_eq!(pictures.by_vector.len(), 2);
+    pictures.set_table(table("blue"));
+    assert_eq!(pictures.take_retired().len(), 2);
+    assert_eq!(center(&bake(&mut pictures)), [255, 0, 0, 255]);
+    let blue = pictures.page(key, 0, 1., &[], [8., 4.]).unwrap();
+    assert_eq!(&bytes(&small)[..4], &[0, 0, 255, 255]);
+    assert_eq!(&bytes(&blue)[..4], &[255, 0, 0, 255]);
+    pictures.set_table(Arc::new(ImageTable::default()));
+    assert!(pictures.page(key, 0, 1., &[], [8., 4.]).is_none());
+    assert_eq!(center(&bake(&mut pictures)), [0; 4]);
+}
+
+#[test]
+fn alternating_drawing_sizes_keep_the_recent_pair_then_retire_both() {
+    let mut pictures = Pictures::default();
+    let key = ImageKey(12);
     let source: Arc<[u8]> = Arc::from(
         &br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="red"/></svg>"#[..],
     );
@@ -165,20 +245,39 @@ fn a_drawing_is_rasterised_for_the_size_asked_and_again_for_another() {
         .page(key, 0, 1., &spec, [8., 4.])
         .expect("a picture");
     assert_eq!(small.size(0).width.0, 8);
-    let again = pictures
-        .page(key, 0, 1., &spec, [8., 4.])
-        .expect("a picture");
-    assert!(Arc::ptr_eq(&small, &again));
-    // Drawn at the size it is shown at, not stretched from the first.
+    pictures.end_frame();
     let large = pictures
         .page(key, 0, 1., &spec, [16., 8.])
-        .expect("a picture");
+        .expect("another picture");
     assert_eq!((large.size(0).width.0, large.size(0).height.0), (16, 8));
     // Red and opaque, as BGRA.
     assert_eq!(&large.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
-    // One size at a time: the 8x4 one was given up when the 16x8 one was drawn.
-    assert_eq!(pictures.take_retired().len(), 1);
+    pictures.end_frame();
+
+    // Both sizes stay cached: alternating them must not rasterise either one again.
+    let small_again = pictures
+        .page(key, 0, 1., &spec, [8., 4.])
+        .expect("the first size again");
+    assert!(Arc::ptr_eq(&small, &small_again));
+    assert_eq!(&small_again.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+    pictures.end_frame();
+    let large_again = pictures
+        .page(key, 0, 1., &spec, [16., 8.])
+        .expect("the second size again");
+    assert!(Arc::ptr_eq(&large, &large_again));
+    assert!(pictures.take_retired().is_empty());
+    assert_eq!(pictures.by_vector.len(), 2);
+
+    // The existing idle grace and byte budget still release both when nothing draws them.
+    for _ in 0..VECTOR_IDLE_FRAMES {
+        pictures.end_frame();
+    }
+    assert_eq!(pictures.by_vector.len(), 2);
+    pictures.end_frame();
     assert_eq!(pictures.by_vector.len(), 1);
+    pictures.end_frame();
+    assert!(pictures.by_vector.is_empty());
+    assert_eq!(pictures.take_retired().len(), 2);
 }
 
 #[test]
@@ -391,7 +490,7 @@ fn effect_cache_invalidates_when_content_or_referenced_image_changes() {
 }
 
 #[test]
-fn idle_effect_bakes_retire_after_grace_frames() {
+fn repeating_a_bake_within_one_frame_does_not_extend_its_lifetime() {
     let mut pictures = Pictures::default();
     let list = DisplayList::default();
     let viewport = Rect::new(0., 0., 200., 200.);
@@ -404,9 +503,13 @@ fn idle_effect_bakes_retire_after_grace_frames() {
             paint: Paint::Solid([0.2, 0.5, 0.9, 1.]),
         },
     }];
-    let _ = pictures
+    let first = pictures
         .rounded_clipped(&list, (bounds, [4.; 4], &fill), viewport, 1., None)
         .expect("bake");
+    let repeated = pictures
+        .rounded_clipped(&list, (bounds, [4.; 4], &fill), viewport, 1., None)
+        .expect("repeat within the same frame");
+    assert!(Arc::ptr_eq(&first.image, &repeated.image));
     assert_eq!(pictures.by_mask.len(), 1);
     // Drawn on frame 0; kept through `MASK_IDLE_FRAMES` idle frames, then retired on the next.
     for _ in 0..=MASK_IDLE_FRAMES {
@@ -415,6 +518,79 @@ fn idle_effect_bakes_retire_after_grace_frames() {
     assert_eq!(pictures.by_mask.len(), 1);
     pictures.end_frame();
     assert!(pictures.by_mask.is_empty());
+    assert_eq!(pictures.take_retired().len(), 1);
+}
+
+#[test]
+fn a_reused_rounded_bake_survives_scroll_reversal() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 1016., 772.);
+    let draw = |pictures: &mut Pictures, top| {
+        let bounds = Rect::new(51., top, 445., 568.);
+        let commands = [Command {
+            clip: None,
+            shape: Shape::Fill {
+                bounds,
+                radii: [0.; 4],
+                paint: Paint::Solid([0.2, 0.5, 0.9, 1.]),
+            },
+        }];
+        pictures
+            .rounded_clipped(&list, (bounds, [8.; 4], &commands), viewport, 1., None)
+            .expect("card bake")
+    };
+
+    let start = Instant::now();
+    let frame = Duration::from_micros(16_667);
+    let first = draw(&mut pictures, 544.);
+    pictures.trim_masks(start);
+    let warmed = draw(&mut pictures, 534.);
+    assert!(Arc::ptr_eq(&first.image, &warmed.image));
+    pictures.trim_masks(start + frame);
+
+    for index in 2..=57 {
+        pictures.trim_masks(start + frame * index);
+    }
+    let returned = draw(&mut pictures, 497.);
+    assert!(Arc::ptr_eq(&first.image, &returned.image));
+    assert_eq!(returned.y, first.y - 47);
+    let returned_at = start + frame * 58;
+    pictures.trim_masks(returned_at);
+    pictures.trim_masks(returned_at + REUSED_MASK_MAX_IDLE);
+    assert!(pictures.by_mask.is_empty());
+    assert_eq!(pictures.take_retired().len(), 1);
+}
+
+#[test]
+fn reused_bakes_still_obey_the_idle_byte_budget() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let bounds = Rect::new(10., 10., 900., 450.);
+    let viewport = Rect::new(0., 0., 1016., 772.);
+    let start = Instant::now();
+    let frame = Duration::from_micros(16_667);
+
+    for index in 0..2 {
+        for red in [0.25, 0.5, 0.75] {
+            let commands = [Command {
+                clip: None,
+                shape: Shape::Fill {
+                    bounds,
+                    radii: [0.; 4],
+                    paint: Paint::Solid([red, 0.5, 0.9, 1.]),
+                },
+            }];
+            pictures
+                .rounded_clipped(&list, (bounds, [8.; 4], &commands), viewport, 1., None)
+                .expect("card bake");
+        }
+        pictures.trim_masks(start + frame * index);
+    }
+    assert_eq!(pictures.by_mask.len(), 3);
+    assert!(pictures.by_mask.values().all(|entry| entry.reused));
+    pictures.trim_masks(start + frame * 2);
+    assert_eq!(pictures.by_mask.len(), 2);
     assert_eq!(pictures.take_retired().len(), 1);
 }
 
@@ -604,6 +780,38 @@ fn modest_offscreen_bakes_stay_cached_while_scrolling_across_viewport_edges() {
         .expect("shadow edge");
     assert!(Arc::ptr_eq(&s0.image, &s1.image));
     assert_eq!(s1.y, s0.y - 60);
+}
+
+#[test]
+fn offscreen_shadows_do_not_displace_visible_effects() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 120., 120.);
+    let shadow = |top| ShadowSpec {
+        bounds: Rect::new(10., top, 90., 50.),
+        radii: [8.; 4],
+        offset: [0., -6.],
+        blur: 8.,
+        spread: 1.,
+        color: [0., 0., 0., 1.],
+    };
+    assert!(
+        pictures
+            .shadow_cutout(&list, shadow(240.), viewport, 1.)
+            .is_none()
+    );
+    assert!(pictures.by_mask.is_empty());
+    let edge = pictures
+        .shadow_cutout(&list, shadow(124.), viewport, 1.)
+        .expect("the shadow reaches the viewport before the box does");
+    let index = ((119 - edge.y) * edge.image.size(0).width.0 + 40 - edge.x) as usize;
+    assert!(edge.image.as_bytes(0).unwrap()[index * 4 + 3] > 0);
+    pictures.end_frame();
+    for _ in 0..=MASK_IDLE_FRAMES {
+        pictures.shadow_cutout(&list, shadow(240.), viewport, 1.);
+        pictures.end_frame();
+    }
+    assert!(pictures.by_mask.is_empty());
 }
 
 #[test]

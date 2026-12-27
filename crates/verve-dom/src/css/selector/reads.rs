@@ -110,6 +110,32 @@ impl Compound {
 }
 
 impl Selector {
+    /// :has() 的相对分支向下查找，但其中的 :is(.a:last-child > span) 会向上回读
+    /// .a 的后续兄弟。只在内层选择器实际跨过父子关系后才计入这种位置依赖。
+    pub(super) fn reads_ancestor_position(&self) -> bool {
+        fn reads(parts: &[(Compound, Combinator)], mut above: bool, relative: bool) -> bool {
+            for (compound, hop) in parts {
+                for pseudo in &compound.pseudo {
+                    match pseudo {
+                        Pseudo::Nth { last: true, .. } if above => return true,
+                        Pseudo::Is(list)
+                        | Pseudo::Not(list)
+                        | Pseudo::Where(list)
+                        | Pseudo::Nth { of: Some(list), .. }
+                            if list.0.iter().any(|inner| reads(&inner.parts, above, false)) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                above |= !relative && matches!(hop, Combinator::Child | Combinator::Descendant);
+            }
+            false
+        }
+        reads(&self.parts, false, true)
+    }
+
     /// The compounds of the selector that read what comes after their element among its
     /// siblings, as what each says of the element (the elements it could be), and whether it
     /// asks no more than whether anything does.

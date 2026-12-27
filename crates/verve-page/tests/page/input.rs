@@ -200,3 +200,89 @@ fn dispatch_person_input_routes_contextmenu_and_live_node_filter() {
         .expect("detach");
     assert_eq!(live_node(&doc, Some(box_id)), None);
 }
+
+#[test]
+fn context_menu_tracks_the_actual_element_and_current_base_after_dispatch() {
+    let (mut runtime, doc) = setup_input_doc();
+    runtime.eval(r#"
+        document.body.innerHTML = '<base href="/articles/"><a href="old">Card<img id="photo" alt="test" src="fallback.png" srcset="preview.png 1x"></a>';
+        document.getElementById('photo').addEventListener('contextmenu', e => {
+            e.target.parentNode.setAttribute('href', '../updated');
+        });
+    "#).unwrap();
+    let target = doc
+        .dom()
+        .element_by_id(doc.document_node(), "photo")
+        .unwrap();
+    let request = dispatch_person_input(
+        &mut runtime,
+        &doc,
+        PageInput::Pointer {
+            kind: PointerKind::Up,
+            target: Some(target),
+            pointer: Pointer {
+                button: 2,
+                x: 12.,
+                y: 30.,
+                ..Default::default()
+            },
+        },
+    );
+    let Some(PersonOutcome::ContextMenu { pointer, target }) = request else {
+        panic!("expected a menu")
+    };
+    let p = verve_page::context_menu_params(&doc, &pointer, target);
+    assert_eq!(p.link_url, "http://input.test/updated");
+    assert_eq!(p.link_text, "Card");
+    assert_eq!(p.alt_text, "test");
+    assert_eq!(p.media_type, "image");
+    assert_eq!(p.src_url, "http://input.test/articles/preview.png");
+    assert!(!p.keyboard);
+    assert_eq!((p.x, p.y), (12., 30.));
+}
+
+#[test]
+fn context_menu_shortcuts_respect_keydown_and_contextmenu_cancellation() {
+    let (mut runtime, doc) = setup_input_doc();
+    let field = doc.dom().element_by_id(doc.document_node(), "inp").unwrap();
+    doc.set_layout(
+        &mut runtime,
+        [(field, verve_dom::Rect::new(20., 15., 80., 24.))],
+    );
+    runtime
+        .eval(
+            r#"
+        window.addEventListener("keydown", e => { if (window.skipKey) e.preventDefault() });
+        window.addEventListener("contextmenu", e => {
+            __events.push(e.target.id + ':' + e.button);
+            if (window.skipMenu) e.preventDefault();
+        });
+    "#,
+        )
+        .unwrap();
+    let shift_f10 = || PageInput::Key {
+        down: true,
+        key: Key {
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Key::named("F10")
+        },
+    };
+    let request = dispatch_person_input(&mut runtime, &doc, shift_f10());
+    let Some(PersonOutcome::ContextMenu { pointer, target }) = request else {
+        panic!("expected a menu")
+    };
+    assert_eq!(target, Some(field));
+    assert_eq!((pointer.x, pointer.y), (20., 39.));
+    assert!(verve_page::context_menu_params(&doc, &pointer, target).keyboard);
+    runtime.eval("window.skipMenu = true").unwrap();
+    assert!(dispatch_person_input(&mut runtime, &doc, shift_f10()).is_none());
+    runtime.eval("window.skipKey = true").unwrap();
+    assert!(dispatch_person_input(&mut runtime, &doc, shift_f10()).is_none());
+    assert_eq!(
+        eval_text(&mut runtime, "__events.join(',')"),
+        "kd:F10,inp:0,kd:F10,inp:0,kd:F10"
+    );
+}

@@ -523,6 +523,56 @@ fn form_control_heights_track_real_font_metrics() {
 }
 
 #[test]
+fn placeholder_alpha_tracks_focus_without_hiding_the_value_or_dimming_twice() {
+    fn alpha(page: &Laid, id: &str) -> f32 {
+        let field = page.node(id);
+        page.list()
+            .placed(&|_| None)
+            .iter()
+            .find_map(|placed| match placed.item {
+                PaintItem::Glyphs {
+                    node,
+                    color,
+                    glyphs,
+                    ..
+                } if *node == field && !glyphs.is_empty() => Some(color[3] * placed.opacity),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing generated glyphs for {id}"))
+    }
+
+    on_page(|| {
+        let mut fields = page(
+            r#"<style>
+                input::placeholder { opacity: 0 }
+                input:focus::placeholder { opacity: 1 }
+                textarea { opacity: .5 }
+                textarea::placeholder { color: rgba(20, 40, 60, .5); opacity: 50% }
+                #hidden::placeholder { visibility: hidden }
+            </style>
+            <input id=email type=email placeholder="you@domain.com">
+            <textarea id=note placeholder="Note"></textarea>
+            <textarea id=hidden placeholder="Hidden"></textarea>"#,
+            "",
+        );
+        assert!(close(alpha(&fields, "email"), 0.));
+        assert!(close(alpha(&fields, "note"), 0.125));
+        assert!(close(alpha(&fields, "hidden"), 0.));
+        for (script, expected) in [
+            ("document.getElementById('email').focus()", 1.),
+            ("document.getElementById('email').blur()", 0.),
+            ("document.getElementById('email').value = 'a@b.com'", 1.),
+        ] {
+            crate::common::incremental::run(&mut fields.runtime, script);
+            let update = fields.document.update();
+            fields.engine.update(&update.snapshot, &update.changes);
+            fields.snapshot = update.snapshot;
+            assert!(close(alpha(&fields, "email"), expected), "{script}");
+        }
+    });
+}
+
+#[test]
 fn clicking_an_empty_field_with_a_placeholder_lands_at_byte_zero() {
     on_page(|| {
         let fields = page(

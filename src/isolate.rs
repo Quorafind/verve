@@ -61,6 +61,14 @@ pub trait Guest: 'static {
     /// the number of the last job done, for the view to carry.
     fn publish(&mut self, applied: u64, ran: bool) -> Option<Self::View>;
 
+    /// 在同一隔离线程的未读帧被下一帧替换时，允许增量发布者转移仍有效的字段。
+    /// 默认完整替换。持有帧槽锁，只能移动数据，不可阻塞或回调宿主。
+    fn merge_pending_view(_newer: &mut Self::View, _older: &mut Self::View)
+    where
+        Self: Sized,
+    {
+    }
+
     /// The handle that stops what the guest's scripts are running; see [`Isolate::interrupt`].
     /// Asked once, as the isolate starts.
     fn interrupt_handle(&mut self) -> Option<InterruptHandle> {
@@ -194,6 +202,11 @@ impl<G: Guest> Isolate<G> {
             shared,
             next: std::cell::Cell::new(0),
         })
+    }
+
+    /// Serial of the last job submitted by this handle, excluding wake-only pokes.
+    pub fn last_sent(&self) -> u64 {
+        self.next.get()
     }
 
     /// Sends `job`, to run after every job sent before it. Answers its number; see
@@ -432,8 +445,17 @@ fn run<G: Guest>(
             break;
         }
         let mut news = false;
-        if let Some(view) = view {
+        if let Some(mut view) = view {
             if let Ok(mut slot) = shared.view.lock() {
+                if let Some(older) = slot.as_mut()
+                    && let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                        G::merge_pending_view(&mut view, older);
+                    }))
+                {
+                    drop(slot);
+                    std::mem::forget(guest);
+                    return die(panic_message(&*panic));
+                }
                 *slot = Some(view);
             }
             news = true;

@@ -224,7 +224,17 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Option<Rect>,
     ) -> (Vec<Placed<'_>>, Vec<PlacedMask<'_>>) {
-        let walk = self.walk(offset_of, window, &|_| true);
+        let walk = self.walk(offset_of, window.map(CullWindow::Exact), &|_| true);
+        (walk.placed, walk.masks)
+    }
+
+    /// 保留与视口相交的小圆角组的完整绘制内容，便于滚动时复用整层像素。
+    pub fn placed_for_paint(
+        &self,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        window: Rect,
+    ) -> (Vec<Placed<'_>>, Vec<PlacedMask<'_>>) {
+        let walk = self.walk(offset_of, Some(CullWindow::Paint(window)), &|_| true);
         (walk.placed, walk.masks)
     }
 
@@ -236,7 +246,8 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Rect,
     ) -> Vec<Placed<'_>> {
-        self.walk(offset_of, Some(window), &|_| true).placed
+        self.walk(offset_of, Some(CullWindow::Exact(window)), &|_| true)
+            .placed
     }
 
     /// The caret of the text field `node` in the window, as wide as the caret is: where the
@@ -273,7 +284,7 @@ impl DisplayList {
     fn walk(
         &self,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
-        window: Option<Rect>,
+        window: Option<CullWindow>,
         keep: &dyn Fn(&PaintItem) -> bool,
     ) -> Walk<'_> {
         let mut walk = Walk {
@@ -290,7 +301,7 @@ impl DisplayList {
             for (seg_idx, (chunk, seg)) in chunks.iter().zip(segs.iter()).enumerate() {
                 if let Some(window) = window
                     && chunk.cullable
-                    && !chunk.is_seen(&now, &window)
+                    && !chunk.is_seen(&now, window)
                 {
                     continue;
                 }
@@ -317,7 +328,7 @@ impl DisplayList {
                     while chunks_iter.next_if(|c| c.range.start < global).is_some() {}
                     if let Some(chunk) = chunks_iter.next_if(|c| c.range.start == global)
                         && chunk.cullable
-                        && !chunk.is_seen(&now, &window)
+                        && !chunk.is_seen(&now, window)
                     {
                         let skip = chunk.range.end - global;
                         global = chunk.range.end;
@@ -594,7 +605,7 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Option<Rect>,
     ) -> Option<Option<(NodeId, [f32; 2])>> {
-        let walk = self.walk(offset_of, window, &|item| {
+        let walk = self.walk(offset_of, window.map(CullWindow::Exact), &|item| {
             matches!(item, PaintItem::Hitbox { .. } | PaintItem::Scroller { .. })
         });
         let scrollers = scrollers_of(&walk.placed, offset_of);
@@ -642,10 +653,16 @@ impl DisplayList {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CullWindow {
+    Exact(Rect),
+    Paint(Rect),
+}
+
 impl Chunk {
     /// Whether any of what the chunk draws can be on show in `window` while the items are
     /// under `now`: false only when it is known to be out of the window or out of the clip.
-    fn is_seen(&self, now: &Under, window: &Rect) -> bool {
+    fn is_seen(&self, now: &Under, window: CullWindow) -> bool {
         let Some(bounds) = self.bounds else {
             return true;
         };
@@ -658,7 +675,16 @@ impl Chunk {
         if let Some(m) = now.transform {
             shown = Affine2D { m }.map_rect(shown);
         }
-        shown.intersection(window).is_some()
+        let (CullWindow::Paint(view) | CullWindow::Exact(view)) = window;
+        // 小圆角层按整层缓存。滚动时若逐行剔除其子块，内容键会在每行出入视口时改变。
+        // 只扩展绘制遍历；长列表、整层离屏和指针命中仍按原窗口剔除。
+        (shown.intersection(&view).is_some()
+            || matches!(window, CullWindow::Paint(_))
+                && now.rounded_clip.is_some_and(|(bounds, _)| {
+                    bounds.width <= view.width
+                        && bounds.height <= view.height
+                        && bounds.intersection(&view).is_some()
+                }))
             && now
                 .clip
                 .is_none_or(|clip| shown.intersection(&clip).is_some())

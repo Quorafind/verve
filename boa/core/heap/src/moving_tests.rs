@@ -1886,3 +1886,84 @@ fn full_gc_compacts_honeycomb_sparse_byte_blocks() {
         assert_eq!(g.get(ng).as_ref().value().id, i as u64);
     }
 }
+
+#[test]
+fn immobile_raw_global_slot_pinning_clone_reuse_and_weak_isolation() {
+    use crate::raw::{
+        clone_raw_global, drop_raw_global, drop_raw_weak, raw_global_cell_ptr,
+        raw_global_from_cell, raw_global_from_cell_immobile, raw_weak_cell_ptr, raw_weak_from_cell,
+    };
+
+    let mut heap = Heap::with_config(HeapConfig {
+        gc_threshold_bytes: 1024 * 1024,
+        max_pooled_blocks: 0,
+        growth_factor_percent: 200,
+    });
+    heap.set_generational(true);
+    heap.set_move_all(true);
+    heap.set_verify_on_gc(true);
+
+    // 1. Same cell held by both a regular global slot and an immobile global slot stays pinned
+    //    across both minor and full move_all collections, and resumes moving once unpinned.
+    let shared_cell = heap.alloc_managed_raw(100u64);
+    let regular_slot = raw_global_from_cell(shared_cell);
+    let immobile_slot = raw_global_from_cell_immobile(shared_cell);
+    let immobile_clone = clone_raw_global(immobile_slot);
+    let weak_slot = raw_weak_from_cell(shared_cell);
+
+    // Dropping one handle of a cloned immobile slot keeps the shared slot live and immobile.
+    assert_eq!(drop_raw_global(immobile_slot), 1);
+
+    heap.collect_minor_with_verify(&[]);
+    assert_eq!(raw_global_cell_ptr(immobile_clone), Some(shared_cell));
+    assert_eq!(raw_global_cell_ptr(regular_slot), Some(shared_cell));
+    assert_eq!(raw_weak_cell_ptr(weak_slot), Some(shared_cell));
+
+    heap.collect_with_verify(&[]);
+    assert_eq!(raw_global_cell_ptr(immobile_clone), Some(shared_cell));
+    assert_eq!(raw_global_cell_ptr(regular_slot), Some(shared_cell));
+    assert_eq!(raw_weak_cell_ptr(weak_slot), Some(shared_cell));
+
+    // Release the final immobile handle; the slot returns to the free list and must not leak
+    // `FLAG_IMMOBILE` onto a subsequent regular allocation that reuses it.
+    let freed_slot_addr = immobile_clone.addr();
+    assert_eq!(drop_raw_global(immobile_clone), 0);
+
+    let reused_cell = heap.alloc_managed_raw(200u64);
+    let reused_regular_slot = raw_global_from_cell(reused_cell);
+    assert_eq!(
+        reused_regular_slot.addr(),
+        freed_slot_addr,
+        "regular allocation should reuse the just-freed immobile slot"
+    );
+
+    // After unpinning, both the previously-shared cell and the reused regular slot's target move.
+    heap.collect_with_verify(&[]);
+    let moved_shared = raw_global_cell_ptr(regular_slot).expect("regular slot still live");
+    let moved_reused = raw_global_cell_ptr(reused_regular_slot).expect("reused slot still live");
+    assert_ne!(
+        moved_shared, shared_cell,
+        "cell should become movable again once all immobile slots are dropped"
+    );
+    assert_ne!(
+        moved_reused, reused_cell,
+        "reused slot must not inherit FLAG_IMMOBILE from a prior immobile slot"
+    );
+    assert_eq!(
+        raw_weak_cell_ptr(weak_slot),
+        Some(moved_shared),
+        "weak slot must track the relocated cell after unpinning"
+    );
+
+    // Dropping the regular strong root lets full GC collect the cell and clear the weak slot.
+    assert_eq!(drop_raw_global(regular_slot), 0);
+    assert_eq!(drop_raw_global(reused_regular_slot), 0);
+    heap.collect_with_verify(&[]);
+    assert_eq!(
+        raw_weak_cell_ptr(weak_slot),
+        None,
+        "weak slot must clear once all strong/immobile roots are dropped"
+    );
+    assert_eq!(drop_raw_weak(weak_slot), 0);
+    assert!(heap.verify(&[]).is_ok());
+}

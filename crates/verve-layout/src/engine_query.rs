@@ -82,30 +82,22 @@ impl LayoutEngine {
         let Some(state) = self.state.as_ref() else {
             return Vec::new();
         };
-        if !state.snapshot.styles.has_containers() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (index, b) in state.tree.boxes.iter().enumerate() {
-            let is_container = state
-                .snapshot
-                .style(b.node, "container-type")
-                .is_some_and(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "inline-size" | "size"
-                    )
-                });
-            if is_container || state.snapshot.dom.iframe_document(b.node).is_some() {
+        // 匿名行盒会沿用宿主的 DOM 编号。按容器索引只取元素自己的盒，
+        // 避免多次上报并让最后一段文字的宽度覆盖容器的内容宽。
+        state
+            .snapshot
+            .styles
+            .size_containers(&state.snapshot.dom)
+            .filter_map(|id| {
+                let index = state.tree.box_of(id)?;
                 let border = state.laid.border[index];
                 let padding = state.laid.padding[index];
                 let size = state.laid.size[index];
                 let cw = (size[0] - border[3] - border[1] - padding[3] - padding[1]).max(0.);
                 let ch = (size[1] - border[0] - border[2] - padding[0] - padding[2]).max(0.);
-                out.push((b.node, [cw, ch]));
-            }
-        }
-        out
+                Some((id, [cw, ch]))
+            })
+            .collect()
     }
 
     /// Post-layout CSSOM resolved values (`width`, `height`, `margin-*`, `padding-*`, insets,

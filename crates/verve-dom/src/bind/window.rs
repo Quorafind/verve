@@ -24,6 +24,7 @@ use super::{
 };
 use crate::css::MediaQuery;
 use crate::state::{FrameClock, shared};
+use crate::storage::{StorageChange, WebStorageArea};
 
 // ─── Location and history ───────────────────────────────────────────────────────────────────
 
@@ -137,6 +138,9 @@ pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()
         let state = shared(context);
         let mut state = state.borrow_mut();
         state.move_to(new.clone());
+        if old != new {
+            state.load.in_page_url(&new);
+        }
         if replace {
             let at = state.history_at;
             state.history[at] = (JsValue::null(), new.to_string());
@@ -314,6 +318,8 @@ fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsR
         None => state.url.clone(),
     };
     state.move_to(new.clone());
+    // SPA 可以连续压入地址相同、状态不同的历史项，不能仅按最终 URL 去重。
+    state.load.in_page_url(&new);
     if replace {
         let at = state.history_at;
         state.history[at] = (state_value, new.to_string());
@@ -368,6 +374,7 @@ pub(crate) fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
             state.history_at = to as usize;
             let (value, url) = state.history[to as usize].clone();
             if let Ok(url) = url::Url::parse(&url) {
+                state.load.in_page_url(&url);
                 state.set_url(url);
             }
             state.touch();
@@ -441,22 +448,44 @@ fn storage_of(this: &JsValue) -> JsResult<u32> {
     handle_of(this, Kind::Plain).ok_or_else(|| type_error("Illegal invocation: not a Storage"))
 }
 
-fn with_storage<R>(
+fn shared_area(
     context: &Context,
     which: u32,
-    f: impl FnOnce(&mut std::collections::BTreeMap<String, String>) -> R,
-) -> R {
+) -> Option<std::sync::Arc<std::sync::Mutex<WebStorageArea>>> {
+    let state = shared(context);
+    state.borrow().storage.as_ref()?;
+    // 页面初装时仍是 about:blank。每次操作使用当前 realm 的源，包含重定向、子帧和沙箱。
+    let doc = super::frames::window_document(context);
+    let mut state = state.borrow_mut();
+    let origin = state.document_origin_value(doc);
+    state.storage.as_ref()?.shared_area(origin, which != 0)
+}
+
+fn change_storage(context: &mut Context, which: u32, change: StorageChange) -> JsResult<()> {
+    if let Some(area) = shared_area(context, which) {
+        let accepted = area
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .change(change);
+        return if accepted {
+            Ok(())
+        } else {
+            Err(dom_error(
+                context,
+                "The storage quota has been exceeded.",
+                "QuotaExceededError",
+            ))
+        };
+    }
     let state = shared(context);
     let mut state = state.borrow_mut();
-    let result = if which == 0 {
-        f(&mut state.local)
-    } else {
-        f(&mut state.session)
-    };
     if which == 0 {
+        change.apply(&mut state.local);
         state.persist_storage();
+    } else {
+        change.apply(&mut state.session);
     }
-    result
+    Ok(())
 }
 
 fn read_storage<R>(
@@ -464,6 +493,10 @@ fn read_storage<R>(
     which: u32,
     f: impl FnOnce(&std::collections::BTreeMap<String, String>) -> R,
 ) -> R {
+    if let Some(area) = shared_area(context, which) {
+        let area = area.lock().unwrap_or_else(|e| e.into_inner());
+        return f(&area.items);
+    }
     let state = shared(context);
     let state = state.borrow();
     if which == 0 {
@@ -484,18 +517,18 @@ const STORAGE_METHODS: &[Method] = &[
         let which = storage_of(this)?;
         let key = arg_text(args, 0, cx)?;
         let value = arg_text(args, 1, cx)?;
-        with_storage(cx, which, |s| s.insert(key, value));
+        change_storage(cx, which, StorageChange::Set(key, value))?;
         Ok(JsValue::undefined())
     }),
     ("removeItem", 1, |this, args, cx| {
         let which = storage_of(this)?;
         let key = arg_text(args, 0, cx)?;
-        with_storage(cx, which, |s| s.remove(&key));
+        change_storage(cx, which, StorageChange::Remove(key))?;
         Ok(JsValue::undefined())
     }),
     ("clear", 0, |this, _, cx| {
         let which = storage_of(this)?;
-        with_storage(cx, which, |s| s.clear());
+        change_storage(cx, which, StorageChange::Clear)?;
         Ok(JsValue::undefined())
     }),
     ("key", 1, |this, args, cx| {
@@ -567,8 +600,7 @@ impl LegacyPlatformObject for StorageProperties {
         };
         let key = name.to_std_string_escaped();
         let value = text_of(&value, context)?;
-        with_storage(context, which, |s| s.insert(key, value));
-        Ok(())
+        change_storage(context, which, StorageChange::Set(key, value))
     }
 
     fn delete_named(object: &JsObject, name: &JsString, context: &mut Context) -> JsResult<bool> {
@@ -576,7 +608,7 @@ impl LegacyPlatformObject for StorageProperties {
             return Ok(true);
         };
         let key = name.to_std_string_escaped();
-        with_storage(context, which, |s| s.remove(&key));
+        change_storage(context, which, StorageChange::Remove(key))?;
         Ok(true)
     }
 }

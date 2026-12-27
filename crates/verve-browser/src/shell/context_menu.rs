@@ -1,0 +1,435 @@
+//! 页面右键菜单。根据页面派发结束后的上下文生成项目，鼠标和键盘共用选中状态。
+//! 宿主负责在显示和执行时检查页面代次、焦点和其他弹层，再调用对应的页面操作。
+
+pub use verve_page::ContextMenuParams;
+
+use super::keys::KeyInput;
+use crate::url_bar::is_allowed_navigation;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Back,
+    Forward,
+    Reload,
+    CopyPage,
+    OpenLink,
+    Peek,
+    CopyLink,
+    OpenMedia,
+    CopyMedia,
+    Undo,
+    Redo,
+    Delete,
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    #[cfg(feature = "devtools")]
+    Console,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub action: Action,
+    pub label: &'static str,
+    pub enabled: bool,
+    /// 在本项之前绘制分组线。
+    pub separator: bool,
+}
+
+/// 菜单弹出时的浏览器状态。页面本身提供的内容由 `ContextMenuParams` 携带。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuContext {
+    pub tab: u64,
+    pub generation: u64,
+    pub little: bool,
+    pub preview: bool,
+    pub fullscreen: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub loading: bool,
+}
+
+/// 可选宿主能力与本次文档的状态分开。未实现的命令不会进入键盘导航序列。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuCapabilities {
+    pub link_preview: bool,
+    pub developer_console: bool,
+}
+
+/// 菜单打开期间宿主应拦截所有按键，包括没有菜单动作的按键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    Ignore,
+    Refresh,
+    Dismiss,
+    Choose(usize),
+}
+
+pub struct PageMenu {
+    tab: u64,
+    generation: u64,
+    params: Box<ContextMenuParams>,
+    items: Vec<Item>,
+    selected: Option<usize>,
+}
+
+impl PageMenu {
+    pub fn new(params: Box<ContextMenuParams>, context: MenuContext) -> Self {
+        Self::with_capabilities(
+            params,
+            context,
+            MenuCapabilities {
+                link_preview: true,
+                developer_console: true,
+            },
+        )
+    }
+
+    pub fn with_capabilities(
+        params: Box<ContextMenuParams>,
+        context: MenuContext,
+        capabilities: MenuCapabilities,
+    ) -> Self {
+        use Action::*;
+        let mut menu = Self {
+            tab: context.tab,
+            generation: context.generation,
+            params,
+            items: Vec::new(),
+            selected: None,
+        };
+        let little = context.little;
+        menu.link_actions(context, capabilities);
+        if !menu.params.src_url.is_empty() {
+            let (open, copy) = match menu.params.media_type.as_str() {
+                "image" => ("Open Image in New Tab", "Copy Image Address"),
+                "video" => ("Open Video in New Tab", "Copy Video Address"),
+                _ => ("Open Audio in New Tab", "Copy Audio Address"),
+            };
+            let copy = (CopyMedia, copy, true);
+            if is_allowed_navigation(&menu.params.src_url) {
+                let label = if little { "Open Media" } else { open };
+                menu.group(&[(OpenMedia, label, true), copy]);
+            } else {
+                menu.group(&[copy]);
+            }
+        }
+        let selected = !menu.params.selection_text.is_empty();
+        if menu.params.is_editable {
+            menu.group(&[
+                (Undo, "Undo", menu.params.can_undo),
+                (Redo, "Redo", menu.params.can_redo),
+            ]);
+            menu.group(&[
+                (Cut, "Cut", selected),
+                (Copy, "Copy", selected),
+                (Paste, "Paste", true),
+                (Delete, "Delete", selected),
+                (SelectAll, "Select All", true),
+            ]);
+        } else {
+            if selected {
+                menu.group(&[(Copy, "Copy", true), (SelectAll, "Select All", true)]);
+            }
+            menu.group(&[
+                (Back, "Back", context.can_back),
+                (Forward, "Forward", context.can_forward),
+                (
+                    Reload,
+                    if context.loading { "Stop" } else { "Reload" },
+                    true,
+                ),
+                (CopyPage, "Copy Page Address", true),
+            ]);
+            if !selected {
+                menu.group(&[(SelectAll, "Select All", true)]);
+            }
+        }
+        #[cfg(feature = "devtools")]
+        if capabilities.developer_console && !little && !context.fullscreen {
+            menu.group(&[(Console, "Developer Console", true)]);
+        }
+        if menu.params.keyboard {
+            menu.step(true);
+        }
+        menu
+    }
+
+    pub fn belongs_to(&self, tab: u64, generation: u64) -> bool {
+        self.tab == tab && self.generation == generation
+    }
+
+    pub fn params(&self) -> &ContextMenuParams {
+        &self.params
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// 只有选中项发生变化时才需要刷新。
+    pub fn hover(&mut self, index: usize) -> bool {
+        if self.selected == Some(index) || self.items.get(index).is_none_or(|item| !item.enabled) {
+            return false;
+        }
+        self.selected = Some(index);
+        true
+    }
+
+    /// 宿主确认焦点和文档代次后才能调用。菜单只消费一次，保留原始编辑目标和链接。
+    pub fn choose(self, index: usize) -> Option<(Action, Box<ContextMenuParams>)> {
+        let item = self.items.get(index).filter(|item| item.enabled)?;
+        Some((item.action, self.params))
+    }
+
+    pub fn on_key(&mut self, key: KeyInput<'_>) -> KeyOutcome {
+        match key.key {
+            "escape" | "menu" | "tab" => return KeyOutcome::Dismiss,
+            "up" => self.step(false),
+            "down" => self.step(true),
+            "home" => self.selected = self.items.iter().position(|i| i.enabled),
+            "end" => self.selected = self.items.iter().rposition(|i| i.enabled),
+            "enter" | "space" => {
+                return self.selected.map_or(KeyOutcome::Ignore, KeyOutcome::Choose);
+            }
+            _ => return KeyOutcome::Ignore,
+        }
+        KeyOutcome::Refresh
+    }
+
+    /// 只有当前组非空，才在它与上一组之间画一条线。
+    fn link_actions(&mut self, context: MenuContext, capabilities: MenuCapabilities) {
+        use Action::*;
+        let little = context.little;
+        if !self.params.link_url.is_empty() {
+            let link = &self.params.link_url;
+            let label = if little {
+                "Open Link"
+            } else {
+                "Open Link in New Tab"
+            };
+            let open = (OpenLink, label, true);
+            let copy = (CopyLink, "Copy Link Address", true);
+            if !is_allowed_navigation(link) {
+                self.group(&[copy]);
+            } else if capabilities.link_preview
+                && !little
+                && !context.preview
+                && link.starts_with("http")
+            {
+                self.group(&[open, (Peek, "Preview Link", true), copy]);
+            } else {
+                self.group(&[open, copy]);
+            }
+        }
+    }
+
+    fn group(&mut self, items: &[(Action, &'static str, bool)]) {
+        for (index, &(action, label, enabled)) in items.iter().enumerate() {
+            self.items.push(Item {
+                action,
+                label,
+                enabled,
+                separator: !self.items.is_empty() && index == 0,
+            });
+        }
+    }
+
+    fn step(&mut self, forward: bool) {
+        let n = self.items.len();
+        if n == 0 {
+            self.selected = None;
+            return;
+        }
+        let start = self.selected.unwrap_or(if forward { n - 1 } else { 0 });
+        self.selected = (1..=n)
+            .map(|i| {
+                if forward {
+                    (start + i) % n
+                } else {
+                    (start + n - i) % n
+                }
+            })
+            .find(|&i| self.items[i].enabled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Action::*;
+    use super::*;
+
+    fn key(name: &str) -> KeyInput<'_> {
+        KeyInput {
+            key: name,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hosts_can_omit_preview_and_console_without_changing_link_behavior() {
+        let mut menu = PageMenu::with_capabilities(
+            Box::new(ContextMenuParams {
+                link_url: "https://example.org/".into(),
+                keyboard: true,
+                ..Default::default()
+            }),
+            MenuContext::default(),
+            MenuCapabilities::default(),
+        );
+        assert_eq!(menu.items()[0].label, "Open Link in New Tab");
+        assert_eq!(menu.items()[1].action, CopyLink);
+        assert_eq!(menu.selected(), Some(0));
+        menu.on_key(key("up"));
+        assert_eq!(
+            menu.items()[menu.selected().expect("有可用项")].action,
+            SelectAll
+        );
+    }
+
+    #[test]
+    fn empty_or_disabled_menu_never_selects_an_item() {
+        for count in [0, 2] {
+            let mut menu = PageMenu::new(Box::default(), MenuContext::default());
+            menu.items.truncate(count);
+            assert!(menu.items().iter().all(|item| !item.enabled));
+            assert!(!menu.hover(0));
+            for name in ["up", "down", "home", "end"] {
+                menu.on_key(key(name));
+                assert_eq!(menu.selected(), None);
+            }
+            assert_eq!(menu.on_key(key("enter")), KeyOutcome::Ignore);
+            assert!(menu.choose(0).is_none());
+        }
+    }
+
+    #[test]
+    fn edit_menu_skips_disabled_commands_and_wraps_in_both_directions() {
+        let params = Box::new(ContextMenuParams {
+            keyboard: true,
+            is_editable: true,
+            can_redo: true,
+            ..Default::default()
+        });
+        let mut menu = PageMenu::new(
+            params,
+            MenuContext {
+                little: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(menu.selected(), Some(1));
+        assert_eq!(menu.items()[1].action, Redo);
+        assert!(!menu.hover(0));
+        assert!(!menu.hover(usize::MAX));
+        assert_eq!(menu.on_key(key("up")), KeyOutcome::Refresh);
+        assert_eq!(menu.selected(), Some(6));
+        menu.on_key(key("down"));
+        assert_eq!(menu.selected(), Some(1));
+        menu.on_key(key("down"));
+        assert_eq!(menu.selected(), Some(4));
+        assert_eq!(menu.items()[4].action, Paste);
+        menu.on_key(key("end"));
+        assert_eq!(menu.on_key(key("space")), KeyOutcome::Choose(6));
+        menu.on_key(key("home"));
+        assert_eq!(menu.on_key(key("enter")), KeyOutcome::Choose(1));
+        assert!(menu.hover(4));
+        assert!(!menu.hover(4));
+        assert_eq!(menu.on_key(key("enter")), KeyOutcome::Choose(4));
+        for name in ["tab", "menu", "escape"] {
+            assert_eq!(menu.on_key(key(name)), KeyOutcome::Dismiss);
+        }
+        let (action, target) = menu.choose(4).expect("可粘贴");
+        assert_eq!(action, Paste);
+        assert!(target.is_editable && target.can_redo);
+    }
+
+    #[test]
+    fn linked_media_and_selection_keep_group_boundaries_and_document_identity() {
+        let params = Box::new(ContextMenuParams {
+            link_url: "https://example.org/item".into(),
+            media_type: "image".into(),
+            src_url: "https://example.org/photo.png".into(),
+            selection_text: "文字".into(),
+            ..Default::default()
+        });
+        let menu = PageMenu::new(
+            params,
+            MenuContext {
+                tab: 8,
+                generation: 5,
+                fullscreen: true,
+                loading: true,
+                can_back: true,
+                ..Default::default()
+            },
+        );
+        assert!(menu.belongs_to(8, 5));
+        assert!(!menu.belongs_to(7, 5));
+        assert!(!menu.belongs_to(8, 6));
+        assert_eq!(menu.selected(), None);
+        assert_eq!(
+            menu.items()
+                .iter()
+                .map(|i| (i.action, i.separator))
+                .collect::<Vec<_>>(),
+            [
+                (OpenLink, false),
+                (Peek, false),
+                (CopyLink, false),
+                (OpenMedia, true),
+                (CopyMedia, false),
+                (Copy, true),
+                (SelectAll, false),
+                (Back, true),
+                (Forward, false),
+                (Reload, false),
+                (CopyPage, false),
+            ]
+        );
+        assert!(menu.items()[7].enabled && !menu.items()[8].enabled);
+        assert_eq!(menu.items()[9].label, "Stop");
+        assert!(menu.choose(8).is_none());
+    }
+
+    #[test]
+    fn restricted_navigation_and_window_modes_limit_available_commands() {
+        let params = ContextMenuParams {
+            link_url: "file:///blocked".into(),
+            src_url: "file:///blocked.png".into(),
+            ..Default::default()
+        };
+        let menu = PageMenu::new(Box::new(params), MenuContext::default());
+        assert!(
+            !menu
+                .items()
+                .iter()
+                .any(|i| matches!(i.action, OpenLink | OpenMedia | Peek))
+        );
+        assert_eq!(menu.items()[0].action, CopyLink);
+        assert_eq!(menu.items()[1].action, CopyMedia);
+        for little in [true, false] {
+            let params = Box::new(ContextMenuParams {
+                link_url: "https://example.org/".into(),
+                ..Default::default()
+            });
+            let menu = PageMenu::new(
+                params,
+                MenuContext {
+                    little,
+                    preview: !little,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(menu.items()[0].action, OpenLink);
+            assert!(!menu.items().iter().any(|i| i.action == Peek));
+            #[cfg(feature = "devtools")]
+            assert_eq!(menu.items().iter().any(|i| i.action == Console), !little);
+        }
+    }
+}

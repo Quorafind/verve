@@ -76,6 +76,21 @@ impl ResourceType {
     }
 }
 
+/// Synchronous, header-free policy for network hops, including worker traffic.
+/// Methods are called with the realm borrowed, so they must not run script or wait for IO.
+pub trait RequestFilter: Send + Sync {
+    /// Bind an immutable scope to the top-level document before any of its subresources start.
+    fn for_document(&self, url: &url::Url) -> Arc<dyn RequestFilter>;
+
+    /// Reject a request before cookies, preflight, proxy resolution or sockets.
+    fn blocks(&self, url: &url::Url, kind: ResourceType) -> bool;
+
+    /// Suppress speculative DNS and preconnect hints without counting an actual blocked load.
+    fn blocks_hint(&self, url: &url::Url) -> bool {
+        self.blocks(url, ResourceType::Other)
+    }
+}
+
 /// A request as the host sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestHead {
@@ -520,8 +535,9 @@ pub(crate) struct State {
     /// The realm is a web page's: its `Request`s and `Response`s guard their headers
     /// ([`crate::Runtime::set_web_page`]).
     web_page: bool,
-    /// The host's own request is being made ([`as_host`]).
-    host: bool,
+    /// The host's own request is being made ([`as_host_resource`]).
+    host: Option<ResourceType>,
+    pub filter: Option<Arc<dyn RequestFilter>>,
     /// The HTTP credentials that worked for the realm's pages.
     pub auth: crate::network::fetch::auth::Cache,
     inbox: Option<Arc<Inbox>>,
@@ -590,7 +606,16 @@ pub fn as_page_with<R>(
 /// `Request` it makes keeps the headers the host set, those a page may not set included (a
 /// media load's `Accept-Encoding: identity`), as the browser's own requests do in Chromium.
 pub fn as_host<R>(cx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
-    let before = std::mem::replace(&mut crate::shared(cx).browser.borrow_mut().host, true);
+    as_host_resource(cx, ResourceType::Xhr, f)
+}
+
+/// Like [`as_host`], retaining the DOM destination for the realm's network filter.
+pub fn as_host_resource<R>(
+    cx: &mut Context,
+    kind: ResourceType,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
+    let before = crate::shared(cx).browser.borrow_mut().host.replace(kind);
     let result = f(cx);
     crate::shared(cx).browser.borrow_mut().host = before;
     result
@@ -601,7 +626,7 @@ pub fn as_host<R>(cx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
 pub(crate) fn guards_headers(cx: &Context) -> bool {
     let shared = crate::shared(cx);
     let state = shared.browser.borrow();
-    state.web_page && !state.host
+    state.web_page && state.host.is_none()
 }
 
 /// Whether the realm is a web page's ([`crate::Runtime::set_web_page`]): its `fetch` reads a
@@ -610,10 +635,22 @@ pub(crate) fn web_page(cx: &Context) -> bool {
     crate::shared(cx).browser.borrow().web_page
 }
 
-/// The page the `fetch` called now is sent for ([`as_page`]). Taken: whatever that `fetch` runs
-/// (a getter of its init, a DOM load it starts) fetches as itself.
-pub(crate) fn page_client(cx: &Context) -> Option<PageClient> {
-    crate::shared(cx).browser.borrow_mut().page.take()
+/// Take the request context once. A nested fetch from an init getter cannot inherit MainFrame.
+pub(crate) fn realm_fetch(cx: &Context) -> InternalFetch {
+    let shared = crate::shared(cx);
+    let mut state = shared.browser.borrow_mut();
+    let kind = state
+        .host
+        .as_mut()
+        .map(|kind| std::mem::replace(kind, ResourceType::Xhr));
+    InternalFetch {
+        net: state.net.clone(),
+        resource_type: kind
+            .filter(|_| state.filter.is_some())
+            .unwrap_or(ResourceType::Xhr),
+        initiator: None,
+        client: state.page.take(),
+    }
 }
 
 /// The realm's cookie jar.
@@ -621,9 +658,22 @@ pub(crate) fn cookie_jar(cx: &Context) -> Option<Arc<dyn CookieJar>> {
     crate::shared(cx).browser.borrow().jar.clone()
 }
 
-/// The hook the realm's own `fetch` goes through.
-pub(crate) fn runtime_net(cx: &Context) -> Option<Rc<dyn BrowserNet>> {
-    crate::shared(cx).browser.borrow().net.clone()
+/// Bind the page once per top-level navigation. Workers keep their source page's scope.
+pub fn filter_document(cx: &Context, url: &url::Url) {
+    let shared = crate::shared(cx);
+    let mut state = shared.browser.borrow_mut();
+    if let Some(filter) = &state.filter {
+        state.filter = Some(filter.for_document(url));
+    }
+}
+
+pub(crate) fn filtered(cx: &Context, url: &url::Url, kind: ResourceType) -> bool {
+    crate::shared(cx)
+        .browser
+        .borrow()
+        .filter
+        .as_ref()
+        .is_some_and(|filter| filter.blocks(url, kind))
 }
 
 /// Whether anything waits on the host or has been said and not yet heard.
@@ -723,6 +773,11 @@ fn hear(ticket: u64, what: Inbound, cx: &mut Context) {
 }
 
 impl crate::Runtime {
+    /// Install a local filter inherited by this page's workers. Defaults to no filter.
+    pub fn set_request_filter(&mut self, filter: Option<Arc<dyn RequestFilter>>) {
+        crate::shared(&self.context).browser.borrow_mut().filter = filter;
+    }
+
     /// Puts the browser's network in the host's hands: from now on this realm's `fetch` asks
     /// `net` about each request, as the module documentation describes. `None` takes the hook
     /// away. Requests already under way finish as they began.

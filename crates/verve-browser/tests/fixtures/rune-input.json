@@ -1,0 +1,9 @@
+[
+  { "t": 0.1, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.2, "type": "click", "x": 389, "y": 396 },
+  { "t": 0.4, "type": "move", "key": "page-title:Saved", "wait_s": 10 },
+  { "t": 0.5, "type": "click", "x": 610, "y": 535 },
+  { "t": 0.7, "type": "type", "text": "Rune", "every": 0.05 },
+  { "t": 1.0, "type": "move", "key": "page-title:Saved | Rune", "wait_s": 10 },
+  { "t": 1.1, "type": "move", "key": "page-ready" }
+]

@@ -148,6 +148,38 @@ fn word_break_and_overflow_wrap_decide_where_a_long_word_breaks() {
 }
 
 #[test]
+fn overflow_wrap_respects_forbidden_and_forced_breaks() {
+    on_page(|| {
+        let page = page(
+            r#"<div id="nw" style="width:0;white-space:nowrap;overflow-wrap:break-word;overflow:hidden;text-overflow:ellipsis">hello — world</div>
+               <div id="any" style="width:4px;white-space:nowrap;overflow-wrap:anywhere"><span>abcd</span>efgh</div>
+               <div id="pre" style="width:0;white-space:pre;overflow-wrap:anywhere">abc
+def</div>
+               <div id="wrap" style="width:0;white-space:normal;overflow-wrap:anywhere">abcd</div>"#,
+        );
+        assert_eq!(height_of(&page, "nw"), 10.);
+        assert_eq!(height_of(&page, "any"), 10.);
+        assert_eq!(height_of(&page, "pre"), 20.);
+        assert_eq!(height_of(&page, "wrap"), 40.);
+    });
+}
+
+#[test]
+fn min_content_honors_overflow_wrap_only_when_wrapping_is_allowed() {
+    on_page(|| {
+        let page = page(
+            r#"<div id="wrap" style="width:min-content;overflow-wrap:anywhere">abcdefgh</div>
+               <div id="word" style="width:min-content;overflow-wrap:break-word">abcdefgh</div>
+               <div id="nw" style="width:min-content;white-space:nowrap;overflow-wrap:anywhere"><span>abcd</span>efgh</div>"#,
+        );
+        assert_eq!(height_of(&page, "wrap"), 80.);
+        assert_eq!(height_of(&page, "word"), 10.);
+        assert_eq!(page.rect("nw")[2], 40.);
+        assert_eq!(height_of(&page, "nw"), 10.);
+    });
+}
+
+#[test]
 fn text_indent_moves_the_start_of_the_first_line() {
     on_page(|| {
         let page = page(

@@ -75,7 +75,7 @@ pub use gradient::{
     ColorStop, EllipseSize, Extent, Gradient, GradientPosition, LinearDirection, RadialShape,
     gradient_line, is_gradient,
 };
-pub use images::{ImageFrames, ImageTable, canvas_key, canvas_slot, key_for_url};
+pub use images::{ImageFrames, ImageTable, VectorImage, canvas_key, canvas_slot, key_for_url};
 pub use impact::Impact;
 pub use incremental::UpdateStats;
 pub use inline::{

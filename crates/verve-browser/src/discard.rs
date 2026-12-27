@@ -9,7 +9,81 @@
 //!
 //! [`TabSession::discard`]: crate::page_guest::TabSession::discard
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::page_guest::TabSession;
+
+/// 隐藏后保留一小段时间的画面，快速切回时无需重绘。
+pub const SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(3);
+
+/// 每次收集只借用网址，候选列表返回后宿主即可独占会话。
+pub struct Candidate<'a> {
+    url: &'a str,
+    live_since: Option<Instant>,
+    eligible: bool,
+}
+
+impl<'a> Candidate<'a> {
+    pub fn new(session: &'a TabSession, hidden_since: Option<Instant>) -> Self {
+        Self {
+            url: session.url(),
+            live_since: hidden_since.filter(|_| !session.is_discarded()),
+            eligible: hidden_since.is_some() && session.can_schedule_auto_discard(),
+        }
+    }
+}
+
+/// 受保护的后台页也参与查重，但不占用可回收名额；已丢弃的页面不参与查重。
+pub fn candidates<'a>(
+    now: Instant,
+    active: usize,
+    tabs: impl Iterator<Item = Candidate<'a>>,
+) -> Vec<(Background, bool)> {
+    let mut newest = HashMap::new();
+    let mut active_url = None;
+    let mut eligible = Vec::new();
+    for (index, tab) in tabs.enumerate() {
+        if index == active {
+            active_url = Some(tab.url);
+            continue;
+        }
+        let Some(since) = tab.live_since else {
+            continue;
+        };
+        let entry = newest.entry(tab.url).or_insert((since, index));
+        *entry = (*entry).max((since, index));
+        if tab.eligible {
+            let hidden_for = now.saturating_duration_since(since);
+            eligible.push((Background { index, hidden_for }, tab.url));
+        }
+    }
+    eligible
+        .into_iter()
+        .map(|(tab, url)| {
+            let duplicate = active_url == Some(url) || newest[url].1 != tab.index;
+            (tab, duplicate)
+        })
+        .collect()
+}
+
+/// 冻结请求是异步的。等会话确认后再检查保护条件，不能仅凭网址相同回收。
+pub fn freeze_or_discard(session: &mut TabSession) -> bool {
+    if !session.can_discard_automatically() {
+        session.request_early_freeze();
+        return false;
+    }
+    if !session.discard() {
+        return false;
+    }
+    crate::diag::emit_lifecycle(
+        session.id(),
+        session.url(),
+        "tab_discarded",
+        "discarded confirmed frozen background tab to bound memory",
+    );
+    true
+}
 
 /// How many background tabs keep their page live, the most recently hidden first.
 pub const LIVE_HIDDEN_TABS: usize = 1;
@@ -23,6 +97,29 @@ pub const DISCARD_GRACE: Duration = Duration::from_secs(20);
 
 /// How long any background tab stays live once hidden.
 pub const DISCARD_IDLE: Duration = Duration::from_secs(3 * 60);
+
+/// 初次加载与用户手势相互独立。后台页可以立即运行，但不能在创建时获得焦点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialLoad {
+    Foreground,
+    Background,
+    Deferred,
+}
+
+/// 新页面与现有标签的关系。只保留判定所需的信息，宿主无需克隆 URL 或长期借用会话。
+pub struct ExistingTab {
+    duplicate: bool,
+    live_hidden: bool,
+}
+
+impl ExistingTab {
+    pub fn compare(requested: (u64, &str), existing: (u64, &str), live_hidden: bool) -> Self {
+        Self {
+            duplicate: requested == existing,
+            live_hidden,
+        }
+    }
+}
 
 /// A background tab whose page could be discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +152,33 @@ impl Default for Policy {
 }
 
 impl Policy {
+    /// 同一账号下已有此地址或窗口的后台保留名额已满时，等标签真正显示再加载。
+    pub fn initial_load(
+        &self,
+        foreground: bool,
+        tabs: impl IntoIterator<Item = ExistingTab>,
+    ) -> InitialLoad {
+        if foreground {
+            return InitialLoad::Foreground;
+        }
+        let mut remaining = self.live;
+        if remaining == 0 {
+            return InitialLoad::Deferred;
+        }
+        for tab in tabs {
+            if tab.duplicate {
+                return InitialLoad::Deferred;
+            }
+            if tab.live_hidden {
+                remaining -= 1;
+                if remaining == 0 {
+                    return InitialLoad::Deferred;
+                }
+            }
+        }
+        InitialLoad::Background
+    }
+
     /// Ranks `tabs` from the most recently hidden; ties go to the later tab in the strip.
     fn ranked(tabs: &[Background]) -> Vec<Background> {
         let mut ranked = tabs.to_vec();
@@ -122,7 +246,7 @@ impl Policy {
 
     /// Picks mature candidates, evicting duplicates before ordinary tabs at the hard cap.
     /// Only ordinary tabs compete for the most-recently-hidden live slots.
-    pub(crate) fn pick_duplicates_capped(
+    pub fn pick_duplicates_capped(
         &self,
         tabs: &[(Background, bool)],
         hard_cap: usize,
@@ -136,7 +260,7 @@ impl Policy {
     }
 
     /// Returns the next strictly positive deadline, ignoring candidates already due.
-    pub(crate) fn next_duplicates_due(
+    pub fn next_duplicates_due(
         &self,
         tabs: &[(Background, bool)],
         hard_cap: usize,
@@ -162,6 +286,61 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_background_openings_defer_for_live_budget_or_same_profile_url() {
+        use InitialLoad::*;
+        let policy = Policy::default();
+        let target = (1, "https://example.test/");
+        let same = || ExistingTab::compare(target, target, false);
+        let other_profile = || ExistingTab::compare(target, (2, target.1), false);
+        let hidden = || ExistingTab::compare(target, (2, "about:blank"), true);
+        assert_eq!(policy.initial_load(true, [same(), hidden()]), Foreground);
+        assert_eq!(policy.initial_load(false, [other_profile()]), Background);
+        assert_eq!(policy.initial_load(false, [same()]), Deferred);
+        assert_eq!(policy.initial_load(false, [hidden()]), Deferred);
+        let none = Policy { live: 0, ..policy };
+        assert_eq!(none.initial_load(false, []), Deferred);
+        let larger = Policy { live: 2, ..policy };
+        assert_eq!(larger.initial_load(false, [hidden()]), Background);
+        assert_eq!(larger.initial_load(false, [hidden(), hidden()]), Deferred);
+    }
+
+    #[test]
+    fn only_live_hidden_tabs_compete_and_protected_tabs_still_mark_duplicates() {
+        let now = Instant::now();
+        let hidden = |url, eligible| Candidate {
+            url,
+            live_since: Some(now),
+            eligible,
+        };
+        let visible = |url| Candidate {
+            url,
+            live_since: None,
+            eligible: false,
+        };
+        let tabs = [
+            hidden("active", true),
+            hidden("protected", true),
+            hidden("protected", false),
+            hidden("tie", true),
+            hidden("tie", true),
+            visible("active"),
+            hidden("other", true),
+            visible("other"),
+        ];
+        let result = candidates(now, 5, tabs.into_iter());
+        assert_eq!(
+            result,
+            [
+                (tab(0, 0), true),
+                (tab(1, 0), true),
+                (tab(3, 0), true),
+                (tab(4, 0), false),
+                (tab(6, 0), false)
+            ]
+        );
+    }
 
     fn tab(index: usize, secs: u64) -> Background {
         Background {

@@ -4,8 +4,8 @@ use gpui::{
     rgb,
 };
 
-use crate::address_bar::UrlEditor;
-use crate::ui::icons::{ChromeIcon, render_icon};
+use crate::address_bar::{AddressContent, AddressStyle as Style, UrlEditor};
+use crate::ui::icons::render_icon;
 use crate::ui::theme::BrowserTheme;
 
 #[allow(clippy::too_many_arguments)]
@@ -20,28 +20,21 @@ pub fn render<V: 'static>(
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
     let focused = focus.is_focused(window);
-    let (scheme_icon, scheme_color) = scheme_indicator(active_url, theme);
-    let border = if focused { theme.accent } else { theme.border };
-    let bg = if focused {
-        theme.address_focus
-    } else {
-        theme.address
-    };
-
+    let style = Style::new(active_url, focused, theme);
     div()
         .id("address-bar")
         .flex_1()
         .min_w(px(0.))
-        .h(px(30.))
-        .px(px(10.))
-        .rounded(px(10.))
-        .bg(rgb(bg))
+        .h(px(Style::HEIGHT))
+        .px(px(Style::PADDING))
+        .rounded(px(Style::RADIUS))
+        .bg(rgb(style.background))
         .border_1()
-        .border_color(rgb(border))
+        .border_color(rgb(style.border))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.))
+        .gap(px(Style::GAP))
         .overflow_hidden()
         .cursor_text()
         .track_focus(focus)
@@ -50,7 +43,7 @@ pub fn render<V: 'static>(
         })
         .on_click(cx.listener(on_click))
         .on_key_down(cx.listener(on_key))
-        .child(render_icon(scheme_icon, 14., scheme_color))
+        .child(render_icon(style.icon, Style::ICON_SIZE, style.icon_color))
         .child(render_url_content(editor, focused, theme))
         .into_any_element()
 }
@@ -64,56 +57,40 @@ fn render_url_content(editor: &UrlEditor, focused: bool, theme: BrowserTheme) ->
         .items_center()
         .whitespace_nowrap()
         .overflow_hidden()
-        .text_xs();
-
-    if editor.text().is_empty() {
-        return if focused {
-            container
-                .child(div().w(px(1.5)).h(px(14.)).bg(rgb(theme.accent)))
-                .child(
-                    div()
-                        .pl(px(2.))
-                        .text_color(rgb(theme.muted))
-                        .child("Search or enter URL…"),
-                )
-        } else {
-            container
+        .text_size(px(Style::TEXT_SIZE));
+    let caret = div()
+        .w(px(Style::CARET_WIDTH))
+        .h(px(Style::CARET_HEIGHT))
+        .flex_shrink_0()
+        .bg(rgb(theme.accent));
+    match editor.content(focused, "") {
+        AddressContent::Placeholder => container.when(focused, |c| c.child(caret)).child(
+            div()
+                .when(focused, |d| d.pl(px(2.)))
                 .text_color(rgb(theme.muted))
-                .child("Search or enter URL…")
-        };
-    }
-
-    if focused && editor.is_selected_all() {
-        return container.child(
+                .child(Style::PLACEHOLDER),
+        ),
+        AddressContent::Text(value) => container
+            .text_color(rgb(theme.text))
+            .child(value.to_owned()),
+        AddressContent::Selected(value) => container.child(
             div()
                 .px(px(2.))
                 .rounded(px(3.))
                 .bg(rgb(theme.accent))
                 .text_color(rgb(theme.page))
-                .child(editor.text().to_owned()),
-        );
-    }
-
-    if focused {
-        let (before, after) = editor.split_at_caret();
-        return container
+                .child(value.to_owned()),
+        ),
+        AddressContent::Editing { before, after, .. } => container
             .text_color(rgb(theme.text))
-            .child(before.to_owned())
-            .child(div().w(px(1.5)).h(px(14.)).bg(rgb(theme.accent)))
-            .child(after.to_owned());
-    }
-
-    container
-        .text_color(rgb(theme.text))
-        .child(editor.text().to_owned())
-}
-
-fn scheme_indicator(url: &str, theme: BrowserTheme) -> (ChromeIcon, u32) {
-    if url.starts_with("https://") {
-        (ChromeIcon::Lock, theme.positive)
-    } else if url.starts_with("http://") {
-        (ChromeIcon::Globe, 0x00d9_9b43)
-    } else {
-        (ChromeIcon::Sparkles, theme.accent)
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_ellipsis_start()
+                    .child(before.to_owned()),
+            )
+            .child(caret)
+            .child(div().min_w(px(0.)).truncate().child(after.to_owned())),
     }
 }

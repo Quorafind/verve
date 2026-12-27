@@ -7,17 +7,16 @@
 
 use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::{Context, JsError, JsResult, JsValue};
-use url::Url;
 use verve::Runtime;
 use verve::clone::Cloned;
 use verve::native::{self, arg};
-use verve_dom::{Document, Dom, NodeId, Pointer};
+use verve_dom::{Document, NodeId};
 
 use crate::api::define;
 use crate::api::ipc_renderer::outbox;
 use crate::api::web_frame::{SCRIPT_FAILED, evaluate};
 use crate::ipc;
-use crate::msg::{ContextMenuParams, EditCommand, FromRenderer, ToRendererInput};
+use crate::msg::{EditCommand, FromRenderer, ToRendererInput};
 use crate::preload::world_numbered;
 
 const NOT_CLONED: &str = "An object could not be cloned.";
@@ -157,9 +156,7 @@ fn selection(context: &mut Context) -> JsResult<JsValue> {
     native::invoke(&window.into(), "getSelection", &[], context)
 }
 
-/// What a person did to the page. The pointer, the wheel, the keys and typed text act on the
-/// document; a secondary button let go where the page did not prevent `contextmenu` is a context
-/// menu asked for, which the main process is told of.
+/// 页面未取消鼠标或键盘触发的 `contextmenu` 时，把同一份命中信息交给主进程。
 pub(crate) fn person(
     runtime: &mut Runtime,
     document: &Document,
@@ -168,90 +165,10 @@ pub(crate) fn person(
     match verve_page::dispatch_person_input(runtime, document, input)? {
         verve_page::PersonOutcome::KeyUnhandled(key) => Some(FromRenderer::KeyUnhandled(key)),
         verve_page::PersonOutcome::ContextMenu { pointer, target } => {
-            let params = menu_params(runtime, document, &pointer, target);
+            let params = verve_page::context_menu_params(document, &pointer, target);
             Some(FromRenderer::ContextMenu(params))
         }
     }
-}
-
-/// Where a context menu was asked for, as the page knows it.
-fn menu_params(
-    runtime: &mut Runtime,
-    document: &Document,
-    pointer: &Pointer,
-    target: Option<NodeId>,
-) -> ContextMenuParams {
-    let node = target
-        .or_else(|| document.hit_test(pointer.x, pointer.y))
-        .unwrap_or_else(|| document.body());
-    let base = Url::parse(&document.url()).ok();
-    let mut params = describe(&document.dom(), node, base.as_ref());
-    params.x = pointer.x;
-    params.y = pointer.y;
-    let context = runtime.context();
-    let selected = selection(context)
-        .and_then(|selection| native::invoke(&selection, "toString", &[], context))
-        .and_then(|text| native::text_of(&text, context));
-    params.selection_text = define::report(context, selected).unwrap_or_default();
-    params
-}
-
-/// What the element `node` and the ones around it say of a context menu there: the link it is in,
-/// the picture or media it is, whether it takes text.
-fn describe(dom: &Dom, node: NodeId, base: Option<&Url>) -> ContextMenuParams {
-    let resolve = |address: &str| match base {
-        Some(base) => base
-            .join(address)
-            .map_or_else(|_| address.to_owned(), String::from),
-        None => address.to_owned(),
-    };
-    let mut params = ContextMenuParams {
-        media_type: "none".into(),
-        ..ContextMenuParams::default()
-    };
-    let own = dom.get(node);
-    let attr = |name: &str| {
-        own.and_then(|n| n.attr(name))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    params.title_text = attr("title");
-    params.alt_text = attr("alt");
-    match own.and_then(|n| n.tag()) {
-        Some("img") => {
-            params.media_type = "image".into();
-            params.src_url = resolve(&attr("src"));
-        }
-        Some(kind @ ("audio" | "video")) => {
-            params.media_type = kind.into();
-            params.src_url = resolve(&attr("src"));
-        }
-        Some("canvas") => params.media_type = "canvas".into(),
-        _ => {}
-    }
-    let mut at = Some(node);
-    while let Some(id) = at {
-        let ancestor = dom.get(id);
-        if params.link_url.is_empty()
-            && let Some(href) = ancestor
-                .filter(|n| n.tag() == Some("a"))
-                .and_then(|n| n.attr("href"))
-        {
-            params.link_url = resolve(href);
-            params.link_text = dom.text_content(id);
-        }
-        params.is_editable |= ancestor.is_some_and(is_editable_field);
-        at = dom.parent(id);
-    }
-    params.is_editable |= dom.is_editable(node);
-    params
-}
-
-/// Whether the element is a text field a person can type in.
-fn is_editable_field(node: &verve_dom::Node) -> bool {
-    matches!(node.tag(), Some("input" | "textarea"))
-        && node.attr("readonly").is_none()
-        && node.attr("disabled").is_none()
 }
 
 /// The node the shell found under the pointer, if it is still in the document: a node a

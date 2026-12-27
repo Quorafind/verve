@@ -21,7 +21,7 @@ use core::ops::Deref;
 use boa_heap::{
     CellPtr, Heap, RawGlobalSlot, RawValue, Trace, ValueTag, Visitor, WeakSlot,
     cell_ptr_from_raw_value, clone_raw_global, drop_raw_global, raw_global_cell_ptr,
-    raw_global_equals, raw_global_from_cell, raw_value_slot_ref, weak_slot_ref,
+    raw_global_equals, raw_global_from_cell_immobile, raw_value_slot_ref, weak_slot_ref,
 };
 
 use crate::builtins::Number;
@@ -1013,7 +1013,7 @@ impl<T: Trace + 'static> RootedBox<T> {
     pub(crate) fn new_in(value: T, heap: &mut Heap) -> Self {
         let cell = heap.alloc_managed_raw(value);
         Self {
-            slot: raw_global_from_cell(cell),
+            slot: raw_global_from_cell_immobile(cell),
             _marker: PhantomData,
         }
     }
@@ -1049,7 +1049,7 @@ impl<T: Trace + 'static> RootedBox<T> {
     #[must_use]
     pub(crate) fn from_heap_box(boxed: &HeapBox<T>) -> Self {
         Self {
-            slot: raw_global_from_cell(boxed.cell_ptr()),
+            slot: raw_global_from_cell_immobile(boxed.cell_ptr()),
             _marker: PhantomData,
         }
     }

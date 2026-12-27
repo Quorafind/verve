@@ -12,6 +12,15 @@ use crate::fxhash::FxHashMap;
 
 const MAX_ATTR_DEPTH: usize = 8;
 
+/// Zero-allocation ASCII case-insensitive check for `attr(` inside a CSS declaration value.
+#[inline]
+pub(super) fn has_attr_call(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 5
+        && bytes.contains(&b'(')
+        && bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"attr("))
+}
+
 /// Tracks `attr()`-tainted properties across variable substitution for CSS Values 5
 /// `#attr-security` enforcement (URL / `image-set()` / registered `<url>` IACVT).
 #[derive(Default)]

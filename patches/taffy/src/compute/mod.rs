@@ -48,7 +48,7 @@ pub use self::block::{compute_block_layout, BlockContext, BlockFormattingContext
 pub use self::flexbox::compute_flexbox_layout;
 
 #[cfg(feature = "grid")]
-pub use self::grid::compute_grid_layout;
+pub use self::grid::{compute_grid_layout, measure_grid_tracks};
 
 #[cfg(feature = "float_layout")]
 pub use self::float::{BfcSlot, ContentSlot, FloatBand, FloatContext, FloatIntrinsicWidthCalculator, PlacedFloatedBox};

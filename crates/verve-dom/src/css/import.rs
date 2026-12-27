@@ -2,7 +2,7 @@
 //! layer of the rule that names one put around its rules.
 
 use super::media::{Environment, MediaQuery};
-use super::sheet::split_rules;
+use super::sheet::leading_statements;
 use super::supports;
 use super::syntax::split_outside;
 use crate::cssom::{ImportPrelude, media_text};
@@ -48,8 +48,7 @@ pub(crate) fn imports(
 ) -> Vec<Import> {
     let mut found = Vec::new();
     let mut before = inside.before.clone();
-    // A statement the sheet's end closes (`@import url(a.css)` with no `;`) is one too.
-    for rule in split_rules(&format!("{text}\n;")) {
+    for rule in leading_statements(text) {
         let Some(statement) = rule.strip_suffix(';').and_then(|r| r.strip_prefix('@')) else {
             // An empty statement is nothing; any other rule ends the place for imports.
             if rule.trim_matches([';', ' ', '\n']).is_empty() {
@@ -160,6 +159,23 @@ mod tests {
         );
         assert_eq!(
             read("@import 'a.css'; p { color: red } @import 'b.css';").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn leading_imports_stop_at_the_first_block_and_preserve_comment_boundaries() {
+        let found = read(
+            "/* header; { */ @layer base; /* } */ @ImPoRt /* ; { */ 'a.css' layer(a); @layer base { p {} } @import 'late.css';",
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].href, "a.css");
+        assert_eq!(found[0].scope.before, ["base"]);
+        assert!(leading_statements("/* notes */ @layer theme { p { color: red } }").is_empty());
+        assert!(leading_statements("div {} @import 'late.css';").is_empty());
+        assert_eq!(read("/* ignored */ @import 'last.css'")[0].href, "last.css");
+        assert_eq!(
+            read("@import 'semi;{in-name}.css'; /* unterminated").len(),
             1
         );
     }

@@ -39,30 +39,8 @@ pub(crate) fn popup_answered(hub: &Arc<Hub>, menu: MenuId, call: u64) {
     });
 }
 
-/// Whether a popup is open (the statics are process-wide), and the item it was closed with: muda reports the choice
-/// from inside the call that shows the menu, and the main process must hear it before it hears
-/// that the menu closed.
 #[cfg(any(windows, target_os = "macos"))]
-static POPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(any(windows, target_os = "macos"))]
-static CHOSEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-/// Keeps muda's `id` for the popup that is open; `false` when none is, and the id is to be
-/// queued as any other.
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn capture(id: &str) -> bool {
-    use std::sync::atomic::Ordering;
-    if !POPPING.load(Ordering::SeqCst) {
-        return false;
-    }
-    *CHOSEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.to_owned());
-    true
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) use real::Menus;
+pub(crate) use real::{Menus, capture};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use stub::Menus;
@@ -101,6 +79,52 @@ mod real {
     use verve_electron::msg::{MenuItemId, MenuItemKind, MenuItemSpec, MenuSpec};
 
     use super::*;
+
+    struct Popup {
+        items: Vec<MenuItemId>,
+        chosen: Option<MenuItemId>,
+    }
+
+    thread_local! {
+        // muda 在显示菜单的线程同步报告选择。其他线程或其他菜单的事件仍走普通队列。
+        static POPUP: std::cell::RefCell<Option<Popup>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn capture(id: &str) -> bool {
+        let Some(item) = item_of(id) else {
+            return false;
+        };
+        POPUP.with_borrow_mut(|popup| {
+            let Some(popup) = popup.as_mut().filter(|p| p.items.contains(&item)) else {
+                return false;
+            };
+            popup.chosen = Some(item);
+            true
+        })
+    }
+
+    fn popup_choice(items: Vec<MenuItemId>, show: impl FnOnce()) -> Option<MenuItemId> {
+        let previous = POPUP.replace(Some(Popup {
+            items,
+            chosen: None,
+        }));
+        show();
+        POPUP.replace(previous).and_then(|popup| popup.chosen)
+    }
+
+    #[test]
+    fn popup_choice_belongs_to_the_menu_being_shown() {
+        assert!(!capture("1"));
+        let chosen = popup_choice(vec![1, 2], || {
+            assert!(capture("2"));
+            assert!(!capture("3"));
+            assert!(!capture("menu-1"));
+            assert_eq!(popup_choice(vec![3], || assert!(capture("3"))), Some(3));
+        });
+        assert_eq!(chosen, Some(2));
+        assert_eq!(popup_choice(vec![1], || assert!(!capture("2"))), None);
+        assert!(!capture("1"));
+    }
 
     /// The handle of one native item, for a change that keeps the menu's shape.
     enum Live {
@@ -323,25 +347,26 @@ mod real {
             };
             let menu = &built.menu;
             hub.from_shell(FromShell::MenuWillShow { menu: id });
-            POPPING.store(true, std::sync::atomic::Ordering::SeqCst);
             let at = at
                 .map(|(x, y)| Position::Logical(LogicalPosition::new(f64::from(x), f64::from(y))));
-            // SAFETY: the handle is that of a window the shell has open, and this runs on its thread.
-            #[cfg(windows)]
-            unsafe {
-                menu.show_context_menu_for_hwnd(window.raw_handle(), at);
-            }
-            #[cfg(target_os = "macos")]
-            // SAFETY: as above; on macOS the handle is the window's `NSView`.
-            unsafe {
-                menu.show_context_menu_for_nsview(window.raw_handle() as _, at);
-            }
-            POPPING.store(false, std::sync::atomic::Ordering::SeqCst);
-            let chosen = (CHOSEN.lock())
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
+            let items = visible(&built.spec.items)
+                .into_iter()
+                .map(|item| item.id)
+                .collect();
+            let chosen = popup_choice(items, || {
+                // SAFETY: the handle is that of a window the shell has open, and this runs on its thread.
+                #[cfg(windows)]
+                unsafe {
+                    menu.show_context_menu_for_hwnd(window.raw_handle(), at);
+                }
+                #[cfg(target_os = "macos")]
+                // SAFETY: as above; on macOS the handle is the window's `NSView`.
+                unsafe {
+                    menu.show_context_menu_for_nsview(window.raw_handle() as _, at);
+                }
+            });
             // The choice first, then the close: a click is heard before the menu is said to be gone.
-            if let Some(menu_item) = chosen.as_deref().and_then(item_of) {
+            if let Some(menu_item) = chosen {
                 self.restore_check(menu_item);
                 hub.from_shell(FromShell::MenuClicked {
                     menu_item,

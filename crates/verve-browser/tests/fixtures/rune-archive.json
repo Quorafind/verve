@@ -1,0 +1,8 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.13, "type": "key", "name": "t", "cmd": true, "shift": true },
+  { "t": 0.22, "type": "move", "key": "palette-row-0", "wait_s": 5 },
+  { "t": 0.37, "type": "key", "name": "Enter" },
+  { "t": 0.55, "type": "move", "key": "page-title:Source", "wait_s": 5 },
+  { "t": 0.65, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

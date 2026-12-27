@@ -40,6 +40,13 @@ pub(crate) struct FieldHistory {
 }
 
 impl FieldHistory {
+    pub(crate) fn available(&self, draft: &Draft) -> (bool, bool) {
+        if draft.text() != self.text {
+            return (false, false);
+        }
+        (self.has(false), self.has(true))
+    }
+
     /// Notes an edit that changed `before` into `after`.
     fn record(&mut self, before: Draft, after: &Draft, kind: Edit) {
         if before.text() != self.text {

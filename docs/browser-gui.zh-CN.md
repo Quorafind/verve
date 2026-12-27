@@ -1,0 +1,192 @@
+# 浏览器 GUI 接入指南
+
+浏览器默认使用 GPUI。独立的 `verve-browser-rune` 是第二个真实宿主，
+用 Rune 创建工具栏、侧栏和窗口，接入同一套 Verve 页面线程。
+普通启动时它使用独立的 `Browser-Rune` 数据目录。离线截图和演示默认不写入用户会话。
+
+## 使用 Windows x64 压缩包
+
+解压后双击 `verve-browser-rune.exe` 可直接使用。与 GPUI 一样，Windows 普通启动
+只显示浏览器窗口。在解压目录打开 PowerShell 可运行以下命令，不需要 Rust、网络
+或桌面点击。`| Out-Host` 让 PowerShell 等到图形程序退出，返回后可以直接读取图片。
+
+```powershell
+.\verve-browser-rune.exe --demo --cpu --scale 1 --snap demo.png | Out-Host
+.\verve-browser-rune.exe --demo --cpu --scale 1 --script examples/rune-split.json --at 1.5 --snap split.png | Out-Host
+.\verve-browser-rune.exe --demo --cpu --scale 1 --script examples/rune-input.json --at 1.5 --snap input.png --tree input.json | Out-Host
+```
+
+第二条命令会在右侧打开设置，再点击左栏的网页。第三条命令检查网页输入，
+成功后 `input.json` 中会包含 `page-title:Saved | Rune`。下文中的源码链接适用于仓库检出目录。
+
+## 从仓库根目录试用
+
+```powershell
+# 仅构建可复用的浏览器库
+cargo check --locked -p verve-browser --no-default-features --lib
+
+# 日常窗口检查。省略 --demo 打开起始页，省略 --snap 和路径打开交互窗口
+cargo browser-window --demo --cpu --snap target/window.png
+
+# 单独编译带 JIT 和本地控制台的 Rune 优化版
+cargo browser-rune
+target/release/verve-browser-rune.exe --demo
+
+# 在默认配置上追加 Rune，同时生成两个浏览器
+cargo build --locked -p verve-browser --features rune
+```
+
+两条 Cargo 别名定义在 [config.toml](../.cargo/config.toml)。
+`browser-window` 会编译并运行调试版，后面的参数直接传给窗口。
+`browser-rune` 只生成 `target/release/verve-browser-rune`（Windows 后缀为 `.exe`）。
+两个别名都启用 `devtools`，可以按 F12 验证本地控制台。要测试精简的 Rune 宿主，
+使用 `cargo build --locked -p verve-browser --no-default-features --features rune --bin verve-browser-rune`。
+同时构建时不要用 `--bin verve-browser` 限定单一产物。手动运行
+[浏览器发布工作流](../.github/workflows/browser-release.yml) 时也可勾选 `rune`，
+额外生成独立的 Windows x64 ZIP、校验清单和演示截图。该选项默认关闭。
+
+首次解析依赖时，Cargo 需要能访问
+[Rune 源码](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)
+或有对应的本地缓存。Rune 的 CI 使用与上游一致的 Rust 1.99.1。
+特性是叠加关系，单独启用 Rune 时要关闭默认特性。
+验证实际产物依赖可用以下命令。原有 GPUI 窗口测试还需要开发依赖，
+所以 `cargo test` 可能会额外编译 GPUI 的测试支持。
+
+```powershell
+cargo tree --locked -p verve-browser --no-default-features --features rune -e normal,build --prefix none | Select-String '^(gpui |gpui_platform |rune )'
+```
+
+## 新宿主需要实现什么
+
+新建二进制或单独的 crate。单独引用时用
+`verve-browser = { path = "../verve-browser", default-features = false }`。
+GUI 类型只出现在宿主一侧。Rune 的入口在
+[main.rs](../crates/verve-browser/src/rune_ui/main.rs)，通过公共接口访问浏览器库。
+要先跑通一个最小宿主，可以从[无窗口集成测试](../crates/verve-browser/tests/browser/shell.rs)
+开始。它只通过公共接口加载内嵌网页、获取几何信息、发送点击，并检查新的页面标题。
+
+```powershell
+cargo test --locked -p verve-browser --no-default-features --test browser shell::
+```
+
+1. **创建会话**。用 `TabInit` 提供标签 ID、URL、逻辑视口、缩放、字体、
+   当前 Profile 的 Cookie 和窗口唤醒回调。`TabInit::open` 应用工作区偏好及恢复策略。
+   跨 Profile 必须使用对应的站点状态。休眠占位页仅在首次加载前允许重新绑定。
+2. **接收更新**。页面线程只负责唤醒事件循环，窗口线程在 `TabSession::poll`
+   取出视图和动作。打开或关闭标签的动作要延后到遍历结束再执行。
+   同一轮返回 `DocumentChanged` 时，视图来自旧文档。清空旧文档的输入状态和帧请求，
+   再使用新线程发布的画面。异步回调要核对标签 ID 和文档代次。
+3. **显示和驱动帧**。用 `shell::surface::present` 把视图提交到 `PageSurface`。
+   [GPUI](../crates/verve-browser/src/ui/surface.rs) 直接更新 `DomView`。
+   [Rune](../crates/verve-browser/src/rune_ui/browser.rs) 用 `SoftwareSurface`
+   保留最新快照、显示清单和媒体表，只栅格化可见分栏和预览页。用 `FrameScheduler::observe`
+   接收回执。有显示回调的宿主使用 `request` 和 `dispatch`，轮询宿主使用 `tick`。
+4. **适配输入**。把平台事件转换成 `shell::keys::KeyInput` 或 `verve_page::PageInput`。
+   可以复用 `UrlEditor`、`PaletteModel`、`PageMenu` 和 `verve_webview::popup::Popup`。
+   指针使用页面局部逻辑像素，输入法选区使用 UTF-16 偏移。视口调整时等待布局匹配，
+   焦点或文档变更时取消旧的输入和异步粘贴。
+5. **组装界面**。标签实现 `TabInfo` 即可借用 `Tabs` 做切换、排序、作用域及分屏决策。
+   实现 `CommandTab` 后可生成命令栏候选。`Navigation::apply` 统一处理地址提交、
+   前进、后退、停止与刷新。`WindowLayout`、`BrowserTheme`、`ChromeIcon` 共用尺寸、
+   颜色和图标。需要几何导出与历史截图时，可复用 `geometry::FrameSource`、
+   `geometry::Frame` 和 `timeline::SnapshotFrame`。
+
+## 工作台与操作
+
+Rune 与 GPUI 通过 [shell](../crates/verve-browser/src/shell.rs) 共享工作台状态与操作。
+新 GUI 可直接引用这些模块。应用层只需将操作结果转成各自的控件、焦点和窗口动作。
+
+- 工作区支持多空间、独立账号、主题、收藏、固定标签与文件夹、Today、归档及恢复。
+  `Ctrl+D` 切换固定，`Ctrl+Shift+D` 切换收藏，`Ctrl+Shift+T` 打开归档。
+  双击已保存入口的固定标签可改名。`data:` 演示页可临时固定，但没有可恢复的网址，
+  因此不会弹出改名框。导航到普通网页后，可从标签菜单设置固定网址。
+- `Ctrl+T` 打开命令栏。可搜索、编辑地址、管理空间和账号、选择标签操作。
+  `Ctrl+L` 聚焦地址栏，`Ctrl+Tab` 切换标签，`Ctrl+S` 折叠侧栏。
+- `Ctrl+Shift+=` 新建分栏，也可以拖放侧栏标签。拖动分隔条可调整比例。
+  按住 Shift 点击网页中的 HTTP(S) 链接，或用右键菜单打开 Peek。
+  可以将其保留为标签或移入分屏，Escape 返回来源页。
+- `Ctrl+,` 打开设置。常规、防护、扩展、存储和实验复用同一份设置项。
+  `verve://flag` 可切换紧凑收藏、最近标签切换器及折叠时悬停展开侧栏。
+- `Ctrl+Shift+B` 编辑当前站点的 Boost，包括调色、字体、CSS 和元素擦除。
+  JavaScript 使用共享的脚本信任确认。历史、快照、站点规则均跟随当前账号。
+- 在有存储目录的窗口中，`Ctrl+H` 查询访问记录，`Ctrl+Shift+S` 保存页面，
+  `Ctrl+Shift+H` 查看快照。快照按钮可复制路径、显示所在文件夹或重新打开页面。
+- 传入 `--little` 试用独立小窗。`--external URL` 只接收单个 HTTP(S) 链接，
+  可转交给使用相同数据根目录的主窗口。小窗支持保留页面，批量链接依次创建。
+- 启用 `devtools` 后，普通窗口支持 F12 或 `Ctrl+Shift+I` 打开底部控制台，
+  包括日志过滤、清空、命令历史、活动页表达式和 `:tabs`、`:mem`、`:clear`、`:help`。
+  日志按窗口和当前账号隔离，切换账号清空面板输入和历史。
+  Rune 不启动 GPUI 的远程控制服务。表达式沿用既有同步求值接口，超时为 5 秒。
+
+两个前端都自绘 36 逻辑像素高的标题栏，使用相同的 `TitlebarStyle`、`AddressStyle`
+和空间配色。展开侧栏时，导航和地址栏位于左上角，网页标题占用上方的可拖动区域。
+折叠后导航和地址栏移回顶栏，窄窗优先保留拖动区。Rune 通过 `Titlebar`、
+`window_drag` 和 `chrome_insets` 适配各平台。窗口控制按钮的尺寸、次序和交互由
+Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保留交通灯。
+
+## 会话、渲染与差异
+
+- 单独运行可执行文件会恢复上次的工作区。默认目录是 GPUI 数据目录的同级目录
+  `Browser-Rune`。不要指定另一个浏览器正在使用的目录。工作区被锁定时会提示并降级到内存。
+- `--demo`、`--in-memory` 和 Rune 工具参数默认使用内存。显式传入 `--data-dir DIR`
+  可用独立目录复测持久化，不能和 `--in-memory` 同时使用。
+- [RuneFonts](../crates/verve-browser/src/rune_ui/fonts.rs) 在专用线程调用系统排版引擎。
+  网页字体按文档注册，绘制和异步快照复用对应字形，不把网页字体注册给工具栏或其他页面。
+  混合字体列表优先匹配已注册的网页字体，再交系统回退。Linux 上按 CSS 和语言候选
+  补齐缺字，需要系统安装相应字体。可变网页字体按 CSS 和字体本身的范围选择
+  `wght` 字重，排版、度量和绘制使用相同坐标。每条规则最多缓存 64 个字重，
+  超过上限时尝试后续候选。其他变化轴仍用默认值，暂缺彩色字形。
+- [PagePixels](../crates/verve-browser/src/rune_ui/pixels.rs) 按设备像素比绘制可见网页，
+  输入和页面布局仍使用逻辑像素。单帧最多 64 MiB，单边上限 8192 像素。
+  设备缩放导致超限时会降低采样率，逻辑视口本身超限时显示提示。
+  网页使用软件栅格化。Rune 可使用 GPU 合成窗口，尚未接入 GPUI 的视频直出和网页 GPU 合成。
+
+## 离线复现与截图
+
+```powershell
+scripts/test.ps1 browser window
+# Bash 等价命令
+bash scripts/test.sh browser window
+
+cargo browser-window --dark --cpu --snap target/home.png
+cargo browser-window --demo --cpu --scale 1 --script crates/verve-browser/tests/fixtures/rune-input.json --snap target/rune-input.png --at 1.5
+```
+
+去掉 `--cpu` 可测试窗口 GPU 合成，加 `--dark` 可测试深色外观。
+默认截图使用 1200 × 800 逻辑像素，包含标题栏、侧栏和网页。
+单独使用 `--snap` 时，程序自动等待所有可见页面，加载等待上限为 30 秒。
+HTTP(S) 启动页在加载完成后默认再等 350 毫秒，本地演示不增加等待。
+可以在自动截图时传入 `--settle-ms 0` 截取首个就绪画面，或为载入后仍需执行
+脚本和动画的页面增加等待时间。此延迟按页面线程的实际时间计算，并计入总等待预算。
+可传入 `--tree target/window.json` 记录控件位置。用 `--scale 1` 固定为一倍设备像素。
+传入 `--script` 时由脚本自行等待控件键或标题，无需 `--settle-ms`。
+`--at` 是 Rune 的虚拟时间，单独固定它不能保证页面线程完成。
+
+- `rune-wait.json` 等待页面加载和绘制，可用 `--at 0.3`。
+- `rune-input.json` 点击收藏并输入文字，网页脚本把标题更新为 `Saved | Rune`。
+- `rune-tabs.json` 验证地址提交、历史、切换和关闭标签。
+- `rune-favorite.json` 将起始页加入收藏，离开该页后双击收藏回到原始网址。
+- `rune-temporary-pin.json` 验证临时固定项保留操作菜单，双击不会误弹改名框。
+- `rune-scroll.json` 检查网页收到滚轮且发生滚动。
+- `rune-popups.json` 使用集成测试里的专用表单，验证下拉框跳过禁用选项和右键菜单。
+- `rune-titlebar.json` 在 480 × 600 窄窗折叠侧栏后操作网页。
+- `rune-split.json` 在右栏打开设置，然后直接点击左侧网页并核对标题。
+- `rune-drag.json` 从侧栏拖出分屏，右移分隔线，再用独立测试目录重启核对两栏宽度。
+- `rune-workspace.json` 新建空间、文件夹和账号，测试用临时目录进行二次启动。
+- `rune-experiments.json` 开启三项实验并在折叠后悬停，检查浮动侧栏。
+- `rune-little.json` 验证小窗保留后把地址送回主窗口。
+- `rune-console.json` 检查控制台输入和页面标题变化，需启用 `devtools`。
+- `rune-pin.json` 验证双击固定标签后可用中文改名，页面原有标题保持不变。
+- `rune-archive.json` 从临时工作区恢复过期的后台标签，验证新会话和选中状态。
+
+固定标签、归档以及 `rune-peek.json`、`rune-boost.json`、`rune-snapshot.json` 由
+  [本机测试页](../crates/verve-browser/tests/rune/site.rs) 提供 HTTP 来源。
+  只访问 `127.0.0.1` 临时端口，无需互联网。受限环境需允许本机回环通信。
+
+这些用例使用 Rune 离屏事件循环，保持桌面焦点不变。若需要观察平台窗口，
+可配合 `--native --trace FILE --frames N --window-script FILE` 限帧录制。
+原生回放按照实际时间派发输入，跳过等待键，离屏脚本的时序不能直接照搬。
+
+脚本中模拟 Shift 点击时，先发 `{"hold":"shift"}`，再发点击和 `{"hold":""}`。
+等待异步动作时优先使用 `wait_s` 配合 `page-title:…`、`page-ready` 或具体控件键。
+页面输入节点跟随稳定的标签 ID。截图就绪标记独立存在，切换分栏时不会打断指针捕获。

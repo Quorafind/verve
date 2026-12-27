@@ -542,6 +542,29 @@ fn heap_bridge_slots_implement_boa_heap_trace() {
 }
 
 #[test]
+fn rooted_box_target_stays_immobile_across_move_all_collection() {
+    let mut context = ContextBuilder::new()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: true,
+            verify: true,
+        })
+        .build()
+        .expect("context build");
+
+    let rooted = super::RootedBox::new_in(123u64, context.heap_mut());
+    let before = core::ptr::from_ref(&*rooted);
+    context.collect_gc();
+    let after = core::ptr::from_ref(&*rooted);
+
+    assert_eq!(
+        before, after,
+        "RootedBox target must remain at a stable address across move_all GC"
+    );
+    assert_eq!(*rooted, 123);
+}
+
+#[test]
 fn sparse_properties_and_job_callback_survive_move_all() {
     use crate::job::{JobCallback, StoredJobCallback};
     use crate::property::{PropertyDescriptorBuilder, PropertyKey};

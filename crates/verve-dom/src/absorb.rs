@@ -14,10 +14,13 @@ impl Document {
     #[doc(hidden)]
     pub fn restyle_disagreements(&self) -> Vec<NodeId> {
         self.absorb();
-        let mut state = self.state.borrow_mut();
-        let styler = state.styler();
-        let fresh = css::Computed::cascade(&state.dom, &styler);
-        self.view.borrow().computed.disagreements(&fresh)
+        // 连规则索引也从头建立，避免对照检查复用错误的媒体开关。
+        let state = self.state.borrow();
+        let styler = state.fresh_styler();
+        self.view
+            .borrow()
+            .computed
+            .compare_fresh(&state.dom, &styler)
     }
 
     /// Brings the styles up to date and does nothing else, for the cascade benchmark.
@@ -35,12 +38,13 @@ impl Document {
         let key = state.sheets_key;
         let mut view = self.view.borrow_mut();
         let full = !view.computed.is_fresh(key);
-        if !full && !state.dom.has_changes() {
+        if !full && !state.dom.has_changes() && !view.computed.viewport_pending() {
             return;
         }
         refresh_focus_within(&mut view, &mut state.dom, styler.focus_within(), full);
         let changes = state.dom.take_changes();
         let _timed = verve::timing::style();
+        let started = _timed.as_ref().map(|_| web_time::Instant::now());
         // A new sheet restyles everything and the old styles are kept whole to compare with; a
         // change to some nodes keeps only the styles of the nodes it worked out again.
         let initial_full = full && view.computed.is_empty();
@@ -55,6 +59,15 @@ impl Document {
             &changes.touched,
             &changes.child_from,
         );
+        let refreshed_at = started.map(|start| {
+            let now = web_time::Instant::now();
+            let visited = if full {
+                view.computed.cascaded_entries().count()
+            } else {
+                refreshed.before.len()
+            };
+            (now - start, now, visited)
+        });
         let dom = &state.dom;
         let mut restyled = Vec::new();
         let mut before: HashMap<NodeId, Option<Arc<css::Style>>> =
@@ -169,6 +182,7 @@ impl Document {
                     .or_insert_with(|| view.computed.cascaded(*id));
             }
         }
+        let diffed_at = started.map(|_| web_time::Instant::now());
         let began = animation::restyle(
             state,
             &mut view.computed,
@@ -180,6 +194,17 @@ impl Document {
         let dom = &state.dom;
         if verve::timing::enabled() {
             use verve::timing::{Counter, count};
+            if let (Some((refresh, after_refresh, visited)), Some(after_diff)) =
+                (refreshed_at, diffed_at)
+            {
+                verve::timing::record_style_pass(
+                    full,
+                    changes.nodes.len(),
+                    visited,
+                    restyled.len(),
+                    [refresh, after_diff - after_refresh, after_diff.elapsed()],
+                );
+            }
             count(Counter::StyleDirty, changes.nodes.len());
             count(Counter::StyleRestyled, restyled.len());
             count(Counter::StyleFull, usize::from(full));

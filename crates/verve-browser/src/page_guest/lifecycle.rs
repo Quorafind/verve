@@ -25,6 +25,10 @@ const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
 /// detached nodes never accumulate into multi-dozen-megabyte sawtooth spikes.
 const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(6);
 
+// 只避让前台的计划清理，上限锚定原截止；连续滚轮不能无限推迟。
+const WHEEL_SWEEP_QUIET: Duration = Duration::from_millis(200);
+const WHEEL_SWEEP_MAX_DELAY: Duration = Duration::from_secs(2);
+
 /// First post-load cleanup delay: flushes startup bundles to the persistent code cache and marks
 /// initialization-only `CodeBlock`s for aging.
 const POST_LOAD_SWEEP_1: Duration = Duration::from_secs(2);
@@ -354,26 +358,41 @@ impl WebPageGuest {
         })
     }
 
-    fn periodic_sweep_due(&self) -> Option<Duration> {
+    fn post_load_sweep_at(&self) -> Option<Instant> {
+        let finished = self.lifecycle.load_finished_at?;
+        let delay = match self.lifecycle.post_load_stage {
+            0 => POST_LOAD_SWEEP_1,
+            1 => POST_LOAD_SWEEP_2,
+            2 => POST_LOAD_SWEEP_3,
+            _ => return None,
+        };
+        Some(finished + delay)
+    }
+
+    fn periodic_sweep_at(&self, post_load: Option<Instant>) -> Instant {
+        let active = self.lifecycle.last_sweep + ACTIVE_SWEEP_INTERVAL;
+        let due = post_load.map_or(active, |post_load| active.min(post_load));
+        if self.document.is_hidden() {
+            return due;
+        }
+        self.lifecycle.last_wheel.map_or(due, |last_wheel| {
+            due.max((last_wheel + WHEEL_SWEEP_QUIET).min(due + WHEEL_SWEEP_MAX_DELAY))
+        })
+    }
+
+    pub(super) fn periodic_sweep_due(&self, now: Instant) -> Option<Duration> {
         if self.can_idle_sweep() || (self.lifecycle.idle_swept && !self.document.is_hidden()) {
             return None;
         }
-        let active_due = ACTIVE_SWEEP_INTERVAL.saturating_sub(self.lifecycle.last_sweep.elapsed());
-        if self.lifecycle.hibernated {
-            return Some(active_due);
-        }
-        if let Some(finished) = self.lifecycle.load_finished_at {
-            let stage_delay = match self.lifecycle.post_load_stage {
-                0 => Some(POST_LOAD_SWEEP_1),
-                1 => Some(POST_LOAD_SWEEP_2),
-                2 => Some(POST_LOAD_SWEEP_3),
-                _ => None,
-            };
-            if let Some(delay) = stage_delay {
-                return Some(active_due.min(delay.saturating_sub(finished.elapsed())));
-            }
-        }
-        Some(active_due)
+        let post_load = if self.lifecycle.hibernated {
+            None
+        } else {
+            self.post_load_sweep_at()
+        };
+        Some(
+            self.periodic_sweep_at(post_load)
+                .saturating_duration_since(now),
+        )
     }
 
     fn trim_background_caches(&mut self) {
@@ -388,9 +407,9 @@ impl WebPageGuest {
         self.lifecycle.last_webgl_check = self.lifecycle.last_sweep;
     }
 
-    fn maybe_idle_sweep(&mut self) {
+    pub(super) fn maybe_idle_sweep(&mut self, now: Instant) {
         if !self.document.is_loading() && self.lifecycle.load_finished_at.is_none() {
-            self.lifecycle.load_finished_at = Some(Instant::now());
+            self.lifecycle.load_finished_at = Some(now);
         }
         if self.hibernate_due().is_some_and(|due| due.is_zero()) {
             if self.lifecycle.hibernated {
@@ -426,20 +445,10 @@ impl WebPageGuest {
             self.lifecycle.idle_swept = true;
             return;
         }
-        let next_post_load_stage = self.lifecycle.load_finished_at.and_then(|t| {
-            let elapsed = t.elapsed();
-            match self.lifecycle.post_load_stage {
-                0 if elapsed >= POST_LOAD_SWEEP_1 => Some(1),
-                1 if elapsed >= POST_LOAD_SWEEP_2 => Some(2),
-                2 if elapsed >= POST_LOAD_SWEEP_3 => Some(3),
-                _ => None,
-            }
-        });
-        if next_post_load_stage.is_some()
-            || self.lifecycle.last_sweep.elapsed() >= ACTIVE_SWEEP_INTERVAL
-        {
-            if let Some(stage) = next_post_load_stage {
-                self.lifecycle.post_load_stage = stage;
+        let post_load = self.post_load_sweep_at();
+        if now >= self.periodic_sweep_at(post_load) {
+            if post_load.is_some_and(|due| now >= due) {
+                self.lifecycle.post_load_stage += 1;
             }
             self.runtime.flush_code_cache();
             self.document.sweep(&mut self.runtime);
@@ -468,16 +477,39 @@ impl WebPageGuest {
             self.publish.needs_publish = true;
             return true;
         }
-        if self.document.holds_paint() {
+        let blocked = self.document.holds_paint();
+        if blocked {
             let since = *self.publish.blocking_since.get_or_insert_with(Instant::now);
             if since.elapsed() < BLOCKING_SHEET_TIMEOUT {
                 self.publish.needs_publish = true;
                 return true;
             }
-        } else {
+        }
+        if verve::timing::enabled()
+            && !self.publish.has_published_snapshot
+            && let Some(since) = self.publish.blocking_since
+        {
+            let reason = if blocked { "timeout" } else { "ready" };
+            eprintln!(
+                "[trace] paint_gate: reason={reason} held_ms={}",
+                since.elapsed().as_millis()
+            );
+        }
+        if !blocked {
             self.publish.blocking_since = None;
         }
         false
+    }
+
+    fn prepare_frame_layout(&mut self) -> f64 {
+        let start = verve_dom::img_trace::enabled().then(Instant::now);
+        {
+            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserLayout);
+            self.document.commit_canvases();
+            self.document.ensure_layout();
+            self.document.route_load_requests(&mut self.runtime);
+        }
+        start.map_or(0., |t| t.elapsed().as_secs_f64() * 1000.)
     }
 
     fn sync_publish_update(
@@ -579,7 +611,7 @@ impl Guest for WebPageGuest {
         }
         {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserSweep);
-            self.maybe_idle_sweep();
+            self.maybe_idle_sweep(Instant::now());
         }
         self.maybe_dump_memory(false);
     }
@@ -616,7 +648,7 @@ impl Guest for WebPageGuest {
                 IDLE_SWEEP_DELAY.saturating_sub(self.lifecycle.last_activity.elapsed())
             }
         });
-        let active_sweep = self.periodic_sweep_due();
+        let active_sweep = self.periodic_sweep_due(Instant::now());
         let hibernate = self.hibernate_due();
         let blocking_release = self
             .publish
@@ -671,14 +703,7 @@ impl Guest for WebPageGuest {
             std::mem::take(&mut self.publish.needs_publish) || !self.publish.has_published_snapshot;
         let ack = std::mem::take(&mut self.publish.ack_pending);
         let _pub_phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserPublish);
-        let t_lay = verve_dom::img_trace::enabled().then(Instant::now);
-        {
-            let _lay_phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserLayout);
-            self.document.commit_canvases();
-            self.document.ensure_layout();
-            self.document.route_load_requests(&mut self.runtime);
-        }
-        let lay_ms = t_lay.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let lay_ms = self.prepare_frame_layout();
         self.layout.follow_focus(&mut self.runtime, &self.document);
         self.layout
             .show_selection(&mut self.runtime, &self.document);
@@ -739,6 +764,15 @@ impl Guest for WebPageGuest {
         })
     }
 
+    fn merge_pending_view(newer: &mut PageView, older: &mut PageView) {
+        // 每次跨文档导航都有独立的隔离线程和帧槽。仅确认输入或更新媒体的帧
+        // 可以复用本槽尚未读走的 DOM，不能覆盖新快照、最新滚动量或作业编号。
+        if newer.update.is_none() && older.update.is_some() {
+            newer.update = older.update.take();
+            newer.ime_rect = older.ime_rect;
+        }
+    }
+
     fn interrupt_handle(&mut self) -> Option<InterruptHandle> {
         Some(self.runtime.interrupt_handle())
     }
@@ -753,3 +787,6 @@ impl Guest for WebPageGuest {
         self.document.shutdown_webgl();
     }
 }
+
+#[cfg(test)]
+mod coalescing;

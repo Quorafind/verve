@@ -70,7 +70,7 @@ impl InheritedProps {
 struct Customs {
     parent: Option<Arc<Customs>>,
     /// Local overrides (`Some(v)`) or tombstones (`None`, removing a parent entry).
-    own: FxHashMap<String, Option<String>>,
+    own: Own<Option<String>>,
     depth: u8,
     /// Cached `(logical_len, sum_of_entry_hashes)` across the full chain.
     summary: OnceLock<(usize, u64)>,
@@ -94,7 +94,7 @@ impl Customs {
                 .parent
                 .as_deref()
                 .map_or((0usize, 0u64), Customs::summary);
-            for (key, value) in &self.own {
+            for (key, value) in self.own.iter() {
                 if let Some(old) = self.parent.as_deref().and_then(|p| p.get(key)) {
                     len -= 1;
                     hash = hash.wrapping_sub(entry_hash(key, old));
@@ -122,7 +122,7 @@ impl Customs {
         let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut cur = Some(self);
         while let Some(layer) = cur {
-            for (key, value) in &layer.own {
+            for (key, value) in layer.own.iter() {
                 if seen.insert(key.as_str())
                     && let Some(val) = value
                 {
@@ -139,7 +139,7 @@ impl Customs {
         let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut cur = Some(self);
         while let Some(layer) = cur {
-            for (key, value) in &layer.own {
+            for (key, value) in layer.own.iter() {
                 if seen.insert(key.as_str())
                     && let Some(val) = value
                 {
@@ -216,7 +216,7 @@ impl Customs {
             cur = layer.parent.as_deref();
         }
         for depth in 0..count {
-            for (k, v) in &layers[depth].own {
+            for (k, v) in layers[depth].own.iter() {
                 if layers[..depth]
                     .iter()
                     .any(|above| above.own.contains_key(k))
@@ -236,7 +236,7 @@ impl Customs {
     fn layer_bytes(&self) -> (u64, u64) {
         let mut entries = 0u64;
         let mut bytes = 0u64;
-        for (k, v) in &self.own {
+        for (k, v) in self.own.iter() {
             entries += 1;
             bytes += k.capacity() as u64 + v.as_ref().map_or(0, |s| s.capacity() as u64);
         }
@@ -321,11 +321,65 @@ impl CustomsPool {
     }
 }
 
+type Ordinary = FxHashMap<String, String>;
+
+/// 级联阶段直接写入本地表，完成后才共享。第一次写入副本时恢复本地表，
+/// 避免为每条声明检查一次 Arc 的独占权。
+#[derive(Clone)]
+enum Own<V = String> {
+    Local(FxHashMap<String, V>),
+    Shared(Arc<FxHashMap<String, V>>),
+}
+
+impl<V> Default for Own<V> {
+    fn default() -> Self {
+        Self::Local(FxHashMap::default())
+    }
+}
+
+impl<V> std::ops::Deref for Own<V> {
+    type Target = FxHashMap<String, V>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Local(map) => map,
+            Self::Shared(map) => map,
+        }
+    }
+}
+
+impl<V: Clone> Own<V> {
+    fn into_map(self) -> FxHashMap<String, V> {
+        match self {
+            Self::Local(map) => map,
+            Self::Shared(map) => Arc::unwrap_or_clone(map),
+        }
+    }
+
+    fn make_mut(&mut self) -> &mut FxHashMap<String, V> {
+        if matches!(self, Self::Shared(_)) {
+            *self = Self::Local(std::mem::take(self).into_map());
+        }
+        match self {
+            Self::Local(map) => map,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+
+    fn share(&mut self) {
+        if let Self::Local(map) = self
+            && !map.is_empty()
+        {
+            *self = Self::Shared(Arc::new(std::mem::take(map)));
+        }
+    }
+}
+
 /// A node's properties, after the cascade.
 #[derive(Default)]
 pub struct Style {
     /// Non-inherited ordinary properties (and transient `\u{0}` sentinel keys during cascade).
-    own: FxHashMap<String, String>,
+    own: Own,
     /// Inherited ordinary properties, shared copy-on-write with the parent.
     inherited: Option<Arc<InheritedProps>>,
     /// Custom properties (`--*`), shared copy-on-write with the parent.
@@ -342,6 +396,12 @@ pub struct Style {
 
 impl Clone for Style {
     fn clone(&self) -> Self {
+        self.clone_with_customs(self.custom.clone())
+    }
+}
+
+impl Style {
+    fn clone_with_customs(&self, custom: Option<Arc<Customs>>) -> Self {
         let own_hash = OnceLock::new();
         if let Some(&h) = self.own_hash.get() {
             let _ = own_hash.set(h);
@@ -349,7 +409,7 @@ impl Clone for Style {
         Self {
             own: self.own.clone(),
             inherited: self.inherited.clone(),
-            custom: self.custom.clone(),
+            custom,
             touched: self.touched.clone(),
             own_hash,
             explicit_inherits: self.explicit_inherits.clone(),
@@ -369,7 +429,10 @@ impl Style {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            own: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
+            own: Own::Local(FxHashMap::with_capacity_and_hasher(
+                capacity,
+                Default::default(),
+            )),
             ..Self::default()
         }
     }
@@ -378,7 +441,7 @@ impl Style {
     /// properties from `self` by sharing their `Arc` layers copy-on-write.
     pub(super) fn inherit_from(&self) -> Self {
         Self {
-            own: FxHashMap::default(),
+            own: Own::default(),
             inherited: self.inherited.clone(),
             custom: self.custom.clone(),
             touched: Vec::new(),
@@ -392,6 +455,26 @@ impl Style {
         self.explicit_inherits.is_some()
     }
 
+    /// 使用级联终值上的继承标志，覆盖内联、逻辑属性以及 var() 的 inherit 回退。
+    pub(super) fn reads_changed_own(&self, before: &Self, after: &Self) -> bool {
+        self.explicit_inherits.as_ref().is_some_and(|props| {
+            props.iter().any(|name| match name.as_str() {
+                "*" => before.own() != after.own(),
+                "background-position-x" | "background-position-y" => {
+                    before.get("background-position") != after.get("background-position")
+                }
+                _ => before.get(name) != after.get(name),
+            })
+        })
+    }
+
+    pub(super) fn explicit_inherit_names(&self) -> impl Iterator<Item = &str> {
+        self.explicit_inherits
+            .iter()
+            .flat_map(|set| set.iter().map(String::as_str))
+    }
+
+    #[inline]
     pub(super) fn mark_explicit_inherit(&mut self, name: &str) {
         let set = self
             .explicit_inherits
@@ -428,7 +511,7 @@ impl Style {
         } else if is_plain_inherited(name) {
             self.inherited.as_deref()?.map.get(name)
         } else {
-            self.own.get(name)
+            self.own().get(name)
         }
     }
 
@@ -440,6 +523,7 @@ impl Style {
             let layer = self.customs_layer_mut();
             let entry = layer
                 .own
+                .make_mut()
                 .entry(name.to_owned())
                 .or_insert_with(|| Some(existing));
             entry.as_mut()
@@ -449,15 +533,44 @@ impl Style {
             }
             self.inherited_mut().map.get_mut(name)
         } else {
-            self.own_hash = OnceLock::new();
-            self.own.get_mut(name)
+            if matches!(&self.own, Own::Shared(map) if !map.contains_key(name)) {
+                return None;
+            }
+            self.own_mut().get_mut(name)
         }
     }
 
     /// Mutable iterator over non-inherited own properties (invalidates `own_hash`).
     pub(super) fn own_iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut String)> {
-        self.own_hash = OnceLock::new();
-        self.own.iter_mut()
+        self.own_mut().iter_mut()
+    }
+
+    /// 局部属性原地改写。共享模板只在首个值确实改变时复制一次。
+    pub(super) fn update_own_values(
+        &mut self,
+        mut update: impl FnMut(&str, &str) -> Option<String>,
+    ) {
+        let Own::Shared(source) = &self.own else {
+            for (name, value) in self.own_iter_mut() {
+                if let Some(next) = update(name, value) {
+                    *value = next;
+                }
+            }
+            return;
+        };
+        let mut changed = None;
+        for (name, value) in source.iter() {
+            if let Some(next) = update(name, value)
+                && next != *value
+            {
+                let map = changed.get_or_insert_with(|| (**source).clone());
+                *map.get_mut(name).expect("cloned property") = next;
+            }
+        }
+        if let Some(map) = changed {
+            self.own_hash = OnceLock::new();
+            self.own = Own::Local(map);
+        }
     }
 
     /// Whether this style holds any inherited ordinary properties.
@@ -469,6 +582,10 @@ impl Style {
     /// Mutable iterator over inherited ordinary properties (triggers copy-on-write if shared).
     pub(super) fn inherited_iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut String)> {
         self.inherited_mut().map.iter_mut()
+    }
+
+    pub(super) fn use_parent_properties(&mut self, parent: &Self) {
+        self.inherited.clone_from(&parent.inherited);
     }
 
     /// Whether `self` and `other` share the exact same `Arc` of inherited ordinary properties.
@@ -496,9 +613,19 @@ impl Style {
         &self.own
     }
 
+    #[inline]
+    fn own_mut(&mut self) -> &mut Ordinary {
+        self.own_hash = OnceLock::new();
+        self.own.make_mut()
+    }
+
+    pub(super) fn share_own(&mut self) {
+        self.own.share()
+    }
+
     /// Iterator over all ordinary (non-custom) properties: own + inherited.
     pub fn plain_iter(&self) -> impl Iterator<Item = (&String, &String)> + '_ {
-        self.own.iter().chain(
+        self.own().iter().chain(
             self.inherited
                 .as_deref()
                 .into_iter()
@@ -514,14 +641,16 @@ impl Style {
         if std::ptr::eq(self, other) {
             return true;
         }
-        for (name, value) in &self.own {
-            if other.own.get(name) != Some(value) && !visit(name) {
-                return false;
+        if !std::ptr::eq(self.own(), other.own()) {
+            for (name, value) in self.own() {
+                if other.own().get(name) != Some(value) && !visit(name) {
+                    return false;
+                }
             }
-        }
-        for name in other.own.keys() {
-            if !self.own.contains_key(name) && !visit(name) {
-                return false;
+            for name in other.own().keys() {
+                if !self.own().contains_key(name) && !visit(name) {
+                    return false;
+                }
             }
         }
         if self.shares_inherited_with(other) {
@@ -577,7 +706,7 @@ impl Style {
             } else {
                 None
             };
-            match layer.own.insert(name, Some(value)) {
+            match layer.own.make_mut().insert(name, Some(value)) {
                 Some(prev) => prev,
                 None => from_parent,
             }
@@ -589,8 +718,7 @@ impl Style {
             }
             self.inherited_mut().map.insert(name, value)
         } else {
-            self.own_hash = OnceLock::new();
-            self.own.insert(name, value)
+            self.own_mut().insert(name, value)
         }
     }
 
@@ -605,9 +733,9 @@ impl Style {
                 .as_deref()
                 .is_some_and(|p| p.get(name).is_some())
             {
-                layer.own.insert(name.to_owned(), None);
+                layer.own.make_mut().insert(name.to_owned(), None);
             } else {
-                layer.own.remove(name);
+                layer.own.make_mut().remove(name);
             }
             Some(prev)
         } else if is_plain_inherited(name) {
@@ -624,13 +752,15 @@ impl Style {
             }
             removed
         } else {
-            self.own_hash = OnceLock::new();
-            self.own.remove(name)
+            if matches!(&self.own, Own::Shared(map) if !map.contains_key(name)) {
+                return None;
+            }
+            self.own_mut().remove(name)
         }
     }
 
     pub fn len(&self) -> usize {
-        self.own.len()
+        self.own().len()
             + self.inherited.as_deref().map_or(0, |i| i.map.len())
             + self.custom.as_deref().map_or(0, Customs::len)
     }
@@ -658,8 +788,7 @@ impl Style {
 
     /// Keeps the properties `keep` says yes to.
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut String) -> bool) {
-        self.own_hash = OnceLock::new();
-        self.own.retain(|key, value| keep(key, value));
+        self.own_mut().retain(|key, value| keep(key, value));
         if self.has_inherited() {
             self.inherited_mut()
                 .map
@@ -713,11 +842,178 @@ impl Style {
     pub(super) fn visit_custom_layers(&self, mut visit: impl FnMut(usize, u64, u64)) {
         let mut cur = self.custom.as_ref();
         while let Some(layer) = cur {
-            let addr = Arc::as_ptr(layer) as usize;
+            let addr = std::ptr::from_ref(&*layer.own) as usize;
             let (entries, bytes) = layer.layer_bytes();
             visit(addr, entries, bytes);
             cur = layer.parent.as_ref();
         }
+    }
+
+    /// 同步继承值时只换变量表。未明确识别的局部覆盖回到常规级联。
+    pub(super) fn replace_customs(&self, parent: &Self) -> Self {
+        self.clone_with_customs(parent.custom.clone())
+    }
+
+    /// 仅在本次样式遍历期间使用。调用方持有旧值和新值的强引用。
+    pub(super) fn custom_key(&self) -> usize {
+        self.custom
+            .as_ref()
+            .map_or(0, |layer| Arc::as_ptr(layer) as usize)
+    }
+
+    pub(super) fn changed_customs<'a>(&'a self, other: &'a Self) -> FxHashSet<&'a str> {
+        let mut changed = FxHashSet::default();
+        self.check_custom_layers(other, &FxHashMap::default(), |key| {
+            if self.get(key) != other.get(key) {
+                changed.insert(key.as_str());
+            }
+            true
+        });
+        changed
+    }
+
+    pub(super) fn covered_changes(
+        &self,
+        other: &Self,
+        names: &FxHashSet<String>,
+        known: &FxHashMap<(usize, usize), bool>,
+    ) -> bool {
+        self.check_custom_layers(other, known, |key| {
+            names.contains(key) || self.get(key) == other.get(key)
+        })
+    }
+
+    /// 比较下层的小覆盖表，遇到已验证的共享基表即可停止。根级主题通常有上千项，
+    /// 直接展开继承链会为每个局部覆盖重复构造整个主题。
+    fn check_custom_layers<'a>(
+        &'a self,
+        other: &'a Self,
+        known: &FxHashMap<(usize, usize), bool>,
+        mut accept: impl FnMut(&'a String) -> bool,
+    ) -> bool {
+        let (mut a, mut b) = (self.custom.as_ref(), other.custom.as_ref());
+        let addr = |layer: Option<&Arc<Customs>>| layer.map_or(0, |l| Arc::as_ptr(l) as usize);
+        // 两侧局部覆盖的层数可能不同，主题自身也可有增量层。先找最近的已验证
+        // 层对，再只检查其上的覆盖。链长受 MAX_OVERLAY_DEPTH 约束，不分配。
+        if !known.is_empty() {
+            let mut left = a;
+            while let Some(x) = left {
+                let mut right = b;
+                while let Some(y) = right {
+                    if Arc::ptr_eq(x, y) || known.get(&(addr(left), addr(right))) == Some(&true) {
+                        for (mut current, base) in [(a, x), (b, y)] {
+                            while let Some(layer) = current {
+                                if Arc::ptr_eq(layer, base) {
+                                    break;
+                                }
+                                if !layer.own.keys().all(&mut accept) {
+                                    return false;
+                                }
+                                current = layer.parent.as_ref();
+                            }
+                        }
+                        return true;
+                    }
+                    right = y.parent.as_ref();
+                }
+                left = x.parent.as_ref();
+            }
+        }
+        loop {
+            let key = (addr(a), addr(b));
+            if key.0 == key.1 || known.get(&key) == Some(&true) {
+                return true;
+            }
+            let da = a.map(|layer| layer.depth);
+            let db = b.map(|layer| layer.depth);
+            if da >= db
+                && let Some(layer) = a
+            {
+                if !layer.own.keys().all(&mut accept) {
+                    return false;
+                }
+                a = layer.parent.as_ref();
+            }
+            if db >= da
+                && let Some(layer) = b
+            {
+                if !layer.own.keys().all(&mut accept) {
+                    return false;
+                }
+                b = layer.parent.as_ref();
+            }
+        }
+    }
+
+    /// 已排除读取或遮蔽变动变量的声明，仅迁移原先直接叠加在父级上的局部覆盖。
+    pub(super) fn rebase_customs(
+        &self,
+        previous: &Self,
+        parent: &Self,
+        names: &FxHashSet<String>,
+    ) -> Option<Self> {
+        self.rebase_with_coverage(previous, parent, names, None)
+    }
+
+    pub(super) fn rebase_with_coverage(
+        &self,
+        previous: &Self,
+        parent: &Self,
+        names: &FxHashSet<String>,
+        known: Option<&FxHashMap<(usize, usize), bool>>,
+    ) -> Option<Self> {
+        // 已知是直接覆盖时无需比较整表，避免 same_customs 顺带计算冷摘要。
+        let direct = self
+            .custom
+            .as_ref()
+            .and_then(|layer| layer.parent.as_ref())
+            .zip(previous.custom.as_ref())
+            .is_some_and(|(base, old)| Arc::ptr_eq(base, old));
+        if !direct {
+            return self
+                .same_customs(previous)
+                .then(|| self.replace_customs(parent));
+        }
+        let layer = self.custom.as_ref()?;
+        let base = layer.parent.as_ref()?;
+        let target = parent.custom.as_ref()?;
+        if target.depth >= MAX_OVERLAY_DEPTH || layer.own.keys().any(|k| names.contains(k)) {
+            return None;
+        }
+        let summary = OnceLock::new();
+        // 已验证的父层差异只涉及 names，且覆盖键与 names 不相交。
+        // 局部新增、覆盖和删除对摘要的贡献不变。不为此路径计算冷摘要。
+        if let (Some(&(len, hash)), Some(&(base_len, base_hash)), Some(&(next_len, next_hash))) = (
+            layer.summary.get(),
+            base.summary.get(),
+            target.summary.get(),
+        ) && let Some(known) = known
+            && known.get(&(previous.custom_key(), parent.custom_key())) == Some(&true)
+            && let Some(count) = next_len
+                .checked_add(len)
+                .and_then(|n| n.checked_sub(base_len))
+        {
+            let _ = summary.set((count, next_hash.wrapping_add(hash.wrapping_sub(base_hash))));
+        }
+        let custom = Arc::new(Customs {
+            parent: Some(Arc::clone(target)),
+            own: layer.own.clone(),
+            depth: target.depth + 1,
+            summary,
+        });
+        Some(self.clone_with_customs(Some(custom)))
+    }
+
+    /// 只用已计算的摘要排除相等，不为快速路径遍历变量表。
+    /// 摘要相等或尚未生成时仍需完整比较。
+    pub(super) fn customs_definitely_differ(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (&self.custom, &other.custom)
+            && !Arc::ptr_eq(a, b)
+            && let (Some(left), Some(right)) = (a.summary.get(), b.summary.get())
+        {
+            return left != right;
+        }
+        false
     }
 
     /// Whether two styles have identical custom properties (`--*`).
@@ -732,22 +1028,25 @@ impl Style {
     /// Interns this style's `Customs` layer through `pool` so unchanged custom maps reuse their
     /// previous `Arc` pointer across refreshes.
     pub(super) fn intern_customs(&mut self, pool: &mut CustomsPool) {
+        // 仅冻结刚构建的局部覆盖。根表无需重挂，子节点直接继承时也无需争用 Arc。
+        if let Some(layer) = self.custom.as_mut()
+            && layer.parent.is_some()
+            && matches!(layer.own, Own::Local(_))
+            && let Some(layer) = Arc::get_mut(layer)
+        {
+            layer.own.share();
+        }
         pool.intern(&mut self.custom);
     }
 
     /// Keeps only non-inherited own properties `keep` says yes to (never clones `inherited`).
     pub(super) fn retain_own(&mut self, mut keep: impl FnMut(&String) -> bool) {
-        let before = self.own.len();
-        self.own.retain(|key, _| keep(key));
-        if self.own.len() != before {
-            self.own_hash = OnceLock::new();
-        }
+        self.own_mut().retain(|key, _| keep(key));
     }
 
     /// Keeps the ordinary properties `keep` says yes to, and leaves the custom ones alone.
     pub(super) fn retain_plain(&mut self, mut keep: impl FnMut(&String) -> bool) {
-        self.own_hash = OnceLock::new();
-        self.own.retain(|key, _| keep(key));
+        self.own_mut().retain(|key, _| keep(key));
         let drop_any = self
             .inherited
             .as_deref()
@@ -757,6 +1056,25 @@ impl Style {
             if self.inherited.as_deref().is_some_and(|i| i.map.is_empty()) {
                 self.inherited = None;
             }
+        }
+    }
+
+    /// 父子初始值相等时继续共享变量表。仍记录本节点的声明，
+    /// 让变量替换、长度检查和 currentColor 解析与实际写入保持一致。
+    pub(super) fn seed_registered(&mut self, name: &str, inherits: bool, initial: Option<&str>) {
+        let existing = self.get(name).map(String::as_str);
+        if inherits && existing.is_some() {
+            return;
+        }
+        match initial {
+            Some(value) if existing == Some(value) => self.touched.push(name.to_owned()),
+            Some(value) => {
+                self.insert(name.to_owned(), value.to_owned());
+            }
+            None if existing.is_some() => {
+                self.remove(name);
+            }
+            None => {}
         }
     }
 
@@ -792,29 +1110,29 @@ impl Style {
             {
                 Customs {
                     parent: Some(Arc::clone(shared)),
-                    own: FxHashMap::default(),
+                    own: Own::default(),
                     depth: shared.depth + 1,
                     summary: OnceLock::new(),
                 }
             } else {
                 Customs {
                     parent: None,
-                    own: shared.flatten(),
+                    own: Own::Local(shared.flatten()),
                     depth: 0,
                     summary: OnceLock::new(),
                 }
             };
             self.custom = Some(Arc::new(next));
         }
-        let owned = Arc::get_mut(self.custom.as_mut().expect("custom set"))
-            .expect("custom layer is uniquely owned");
+        // 驻留池可能仍持有弱引用。写入前分离这些引用，避免唯一强引用也无法取可变值。
+        let owned = Arc::make_mut(self.custom.as_mut().expect("custom set"));
         owned.summary = OnceLock::new();
         owned
     }
 
     fn own_sum_hash(&self) -> u64 {
         *self.own_hash.get_or_init(|| {
-            self.own
+            self.own()
                 .iter()
                 .map(|(key, value)| entry_hash(key, value))
                 .fold(0u64, u64::wrapping_add)
@@ -829,7 +1147,7 @@ impl Style {
             .inherited
             .as_deref()
             .map_or((0usize, 0u64), |i| (i.map.len(), i.sum_hash()));
-        let plain = ((self.own.len() + inh_len) as u64)
+        let plain = ((self.own().len() + inh_len) as u64)
             .wrapping_add(own_sum)
             .wrapping_add(inh_sum);
         let custom = self.custom.as_deref().map_or(0, Customs::content_hash);
@@ -851,7 +1169,7 @@ fn entry_hash(key: &str, value: &str) -> u64 {
 
 impl PartialEq for Style {
     fn eq(&self, other: &Self) -> bool {
-        if self.own.len() != other.own.len()
+        if self.own().len() != other.own().len()
             || self.explicit_inherits.as_deref() != other.explicit_inherits.as_deref()
             || !self.same_inherited(other)
             || !self.same_customs(other)
@@ -863,7 +1181,7 @@ impl PartialEq for Style {
         {
             return false;
         }
-        self.own == other.own
+        std::ptr::eq(self.own(), other.own()) || self.own() == other.own()
     }
 }
 
@@ -911,7 +1229,7 @@ impl IntoIterator for Style {
     type IntoIter = std::vec::IntoIter<(String, String)>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let mut all: Vec<(String, String)> = self.own.into_iter().collect();
+        let mut all: Vec<(String, String)> = self.own.into_map().into_iter().collect();
         if let Some(inherited) = self.inherited {
             match Arc::try_unwrap(inherited) {
                 Ok(owned) => all.extend(owned.map),
@@ -924,7 +1242,13 @@ impl IntoIterator for Style {
             if custom.parent.is_none() {
                 match Arc::try_unwrap(custom) {
                     Ok(owned) => {
-                        all.extend(owned.own.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))));
+                        all.extend(
+                            owned
+                                .own
+                                .into_map()
+                                .into_iter()
+                                .filter_map(|(k, v)| v.map(|v| (k, v))),
+                        );
                     }
                     Err(shared) => {
                         all.extend(
@@ -966,6 +1290,225 @@ impl From<HashMap<String, String>> for Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn theme() -> Style {
+        let mut style = Style::new();
+        for i in 0..16 {
+            style.insert(format!("--theme-{i}"), i.to_string());
+        }
+        style
+    }
+
+    #[test]
+    fn rebase_shares_only_local_values_and_preserves_hot_summary() {
+        let previous = theme();
+        let mut parent = theme();
+        parent.insert("--theme-1".into(), "new".into());
+        parent.insert("--extra".into(), "yes".into());
+        let mut local = previous.clone();
+        local.insert("--local".into(), "a".into());
+        local.insert("--theme-2".into(), "override".into());
+        local.remove("--theme-3");
+        local.intern_customs(&mut CustomsPool::default());
+        let names = FxHashSet::from_iter(["--theme-1".to_owned(), "--extra".to_owned()]);
+        let pair = (previous.custom_key(), parent.custom_key());
+        let known = FxHashMap::from_iter([(pair, true)]);
+        assert!(previous.covered_changes(&parent, &names, &FxHashMap::default()));
+        let _ = parent.content_hash();
+        let mut rebased = local
+            .rebase_with_coverage(&previous, &parent, &names, Some(&known))
+            .unwrap();
+        let original = local.custom.as_ref().unwrap();
+        let moved = rebased.custom.as_ref().unwrap();
+        assert!(std::ptr::eq(&*original.own, &*moved.own));
+        assert!(Arc::ptr_eq(
+            moved.parent.as_ref().unwrap(),
+            parent.custom.as_ref().unwrap()
+        ));
+        let mut expected = parent.clone();
+        expected.insert("--local".into(), "a".into());
+        expected.insert("--theme-2".into(), "override".into());
+        expected.remove("--theme-3");
+        assert_eq!(
+            moved.summary.get().copied(),
+            Some(expected.custom.as_ref().unwrap().summary())
+        );
+        assert_eq!(rebased, expected);
+        rebased.get_mut("--local").unwrap().push('b');
+        rebased.remove("--theme-2");
+        rebased.insert("--theme-3".into(), "restored".into());
+        assert_eq!(local.get("--local").unwrap(), "a");
+        assert_eq!(local.get("--theme-2").unwrap(), "override");
+        assert!(local.get("--theme-3").is_none());
+        assert_ne!(rebased.content_hash(), expected.content_hash());
+    }
+
+    #[test]
+    fn rebase_never_preheats_or_guesses_a_summary() {
+        let previous = theme();
+        let mut parent = theme();
+        parent.remove("--theme-1");
+        let mut local = previous.clone();
+        local.insert("--local".into(), "a".into());
+        let mut names = FxHashSet::from_iter(["--theme-1".to_owned()]);
+        let pair = (previous.custom_key(), parent.custom_key());
+        let mut known = FxHashMap::from_iter([(pair, true)]);
+        let cold = local
+            .rebase_with_coverage(&previous, &parent, &names, Some(&known))
+            .unwrap();
+        for style in [&local, &parent, &cold] {
+            assert!(style.custom.as_ref().unwrap().summary.get().is_none());
+        }
+        let _ = local.content_hash();
+        let _ = parent.content_hash();
+        known.insert(pair, false);
+        let uncertain = local
+            .rebase_with_coverage(&previous, &parent, &names, Some(&known))
+            .unwrap();
+        assert!(uncertain.custom.as_ref().unwrap().summary.get().is_none());
+        assert_eq!(uncertain, cold);
+        names.insert("--local".into());
+        assert!(local.rebase_customs(&previous, &parent, &names).is_none());
+    }
+
+    #[test]
+    fn verified_parent_pair_skips_large_themes_at_different_depths() {
+        let theme = || {
+            let mut style = Style::new();
+            for i in 0..512 {
+                style.insert(format!("--var-{i}"), "1".into());
+            }
+            style
+        };
+        let a = theme();
+        let base = theme();
+        let mut b = base.clone();
+        b.insert("--var-1".into(), "2".into());
+        let mut before = a.clone();
+        let mut after = b.clone();
+        before.insert("--local".into(), "red".into());
+        after.insert("--local".into(), "blue".into());
+        for (old, new, from, to) in [(&a, &b, &before, &after), (&b, &a, &after, &before)] {
+            let mut known = FxHashMap::default();
+            known.insert((old.custom_key(), new.custom_key()), true);
+            let mut visits = 0;
+            assert!(from.check_custom_layers(to, &known, |_| {
+                visits += 1;
+                true
+            }));
+            assert_eq!(visits, 2);
+            assert!(!from.covered_changes(to, &FxHashSet::default(), &known));
+        }
+    }
+
+    #[test]
+    fn verified_theme_pair_covers_offset_chains_without_visiting_theme_entries() {
+        let mut old = Style::new();
+        let mut new = Style::new();
+        for i in 0..512 {
+            old.insert(format!("--k{i}"), "1".into());
+            new.insert(format!("--k{i}"), "1".into());
+        }
+        let previous = new.clone();
+        new.insert("--k1".into(), "2".into());
+        let mut local = old.clone();
+        local.insert("--extra".into(), "red".into());
+        let mut deep = local.clone();
+        deep.remove("--k2");
+        for (left, right, a, b) in [(&deep, &new, &old, &new), (&new, &deep, &new, &old)] {
+            let mut known = FxHashMap::default();
+            known.insert((a.custom_key(), b.custom_key()), true);
+            let mut count = 0;
+            assert!(left.check_custom_layers(right, &known, |_| {
+                count += 1;
+                true
+            }));
+            assert_eq!(count, 2);
+            let mut names = FxHashSet::default();
+            names.insert("--extra".into());
+            assert!(!left.covered_changes(right, &names, &known));
+            names.insert("--k2".into());
+            assert!(left.covered_changes(right, &names, &known));
+        }
+        assert_eq!(previous.get("--k1").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn rebasing_customs_shares_ordinary_properties_until_a_write() {
+        let mut base = Style::new();
+        assert!(base.own().is_empty());
+        base.insert("left".into(), "2px".into());
+        base.insert("top".into(), "3px".into());
+        base.share_own();
+        let original_hash = base.content_hash();
+        let mut parent = Style::new();
+        parent.insert("--theme".into(), "dark".into());
+        let mut next = base.replace_customs(&parent);
+        assert!(std::ptr::eq(next.own(), base.own()));
+        assert!(next.get_mut("right").is_none());
+        assert!(next.remove("right").is_none());
+        assert!(std::ptr::eq(next.own(), base.own()));
+        let previous_hash = next.content_hash();
+        next.get_mut("left").expect("left").push('0');
+        assert_ne!(previous_hash, next.content_hash());
+        assert_eq!(base.get("left").map(String::as_str), Some("2px"));
+        let mut copied = base.clone();
+        copied.retain_own(|name| name != "top");
+        assert_ne!(copied, base);
+        assert_eq!(base.len(), 2);
+        assert_eq!(base.content_hash(), original_hash);
+        let entries: FxHashMap<_, _> = base.clone().into_iter().collect();
+        assert_eq!(&entries, base.own());
+        base.retain_own(|_| false);
+        assert_eq!(base, Style::new());
+        assert_eq!(base.content_hash(), Style::new().content_hash());
+    }
+
+    #[test]
+    fn registered_initials_keep_shared_customs_until_a_real_override() {
+        let mut parent = Style::new();
+        for i in 0..32 {
+            parent.insert(format!("--theme-{i}"), format!("v{i}"));
+        }
+        parent.insert("--line".into(), "solid".into());
+        parent.insert("--accent-color".into(), "currentColor".into());
+        parent.clear_touched();
+        let before = parent.content_hash();
+        let mut child = parent.inherit_from();
+        child.seed_registered("--line", false, Some("solid"));
+        child.seed_registered("--accent-color", false, Some("currentColor"));
+        child.seed_registered("--theme-0", true, Some("initial"));
+        child.seed_registered("--absent", false, None);
+        assert!(matches!((&parent.custom, &child.custom),
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
+        assert_eq!(child.touched(), ["--line", "--accent-color"]);
+        assert_eq!(child.content_hash(), before);
+        child.seed_registered("--theme-1", false, Some("replacement"));
+        child.seed_registered("--theme-2", false, None);
+        child.seed_registered("--absent", true, Some("fallback"));
+        assert_eq!(child.get("--theme-0").map(String::as_str), Some("v0"));
+        assert_eq!(
+            child.get("--theme-1").map(String::as_str),
+            Some("replacement")
+        );
+        assert_eq!(child.get("--theme-2"), None);
+        assert_eq!(child.get("--absent").map(String::as_str), Some("fallback"));
+        assert_ne!(child.content_hash(), before);
+        assert_eq!(parent.content_hash(), before);
+        assert!(parent.touched().is_empty());
+    }
+
+    #[test]
+    fn registered_override_detaches_the_only_owner_from_interned_customs() {
+        let mut pool = CustomsPool::default();
+        let mut style = Style::new();
+        style.insert("--line".into(), "solid".into());
+        style.intern_customs(&mut pool);
+        let old = style.content_hash();
+        style.seed_registered("--line", false, Some("dotted"));
+        assert_eq!(style.get("--line").map(String::as_str), Some("dotted"));
+        assert_ne!(old, style.content_hash());
+    }
 
     #[test]
     fn inherited_cow_shares_parent_and_forks_on_override() {

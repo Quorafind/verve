@@ -9,7 +9,7 @@ static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 use super::animate::Keyframes;
 use super::apply::says_revert;
 use super::import::ImportScope;
-use super::media::{ContainerQuery, Environment, MediaQuery};
+use super::media::{ContainerQuery, MediaQuery};
 use super::selector::{Pseudo, SelectorList, TargetedKey};
 use super::supports;
 use super::syntax::{matching_brace, split_outside, split_slices, strip_comments};
@@ -233,7 +233,7 @@ pub struct Sheet {
     /// Parent element of the owning `<style>` element for implicit `@scope { ... }` rules.
     scope_root: Option<NodeId>,
     /// The text it was read from, comments and all: what the CSSOM shows.
-    source: String,
+    source: Arc<str>,
 }
 
 impl Sheet {
@@ -247,21 +247,24 @@ impl Sheet {
             is_user_agent: true,
             ..SheetParser::default()
         };
-        Self::read(text, &ImportScope::default(), parser)
+        Self::read(text.into(), &ImportScope::default(), parser)
     }
 
     /// Reads a sheet an `@import` brought, with what that puts around its rules.
     pub(crate) fn imported(text: &str, scope: &ImportScope) -> Self {
-        Self::read(text, scope, SheetParser::default())
+        Self::read(text.into(), scope, SheetParser::default())
     }
 
-    fn read(text: &str, scope: &ImportScope, mut parser: SheetParser) -> Self {
-        let source = text.to_owned();
-        let trimmed = text.trim();
+    pub(crate) fn from_link(source: Arc<str>, url: url::Url) -> Self {
+        Self::read(source, &ImportScope::default(), SheetParser::default()).with_base(url)
+    }
+
+    fn read(source: Arc<str>, scope: &ImportScope, mut parser: SheetParser) -> Self {
+        let trimmed = source.trim();
         let unwrapped = trimmed
             .strip_prefix("<![CDATA[")
             .and_then(|s| s.strip_suffix("]]>"))
-            .unwrap_or(text);
+            .unwrap_or(&source);
         for layer in &scope.before {
             parser.declare(layer);
         }
@@ -351,6 +354,10 @@ impl Sheet {
         &self.source
     }
 
+    pub(crate) fn shared_source(&self) -> Arc<str> {
+        Arc::clone(&self.source)
+    }
+
     pub fn len(&self) -> usize {
         self.rules.len()
     }
@@ -365,15 +372,6 @@ impl Sheet {
             || !self.keyframes.is_empty()
             || !self.layers.is_empty()
             || !self.properties.is_empty()
-    }
-
-    /// Whether any rule's `@media` applicability flips between `before` and `after`.
-    pub(crate) fn media_changed(&self, before: &Environment, after: &Environment) -> bool {
-        self.rules.iter().any(|rule| {
-            !rule.media.is_empty()
-                && rule.media.iter().all(|m| m.matches(before))
-                    != rule.media.iter().all(|m| m.matches(after))
-        })
     }
 
     /// If replacing `self` with `other` in place can only affect elements matching a bounded set of
@@ -400,14 +398,14 @@ impl Sheet {
     }
 }
 
-/// Subject IDs and classes that bound all elements reachable by a small in-place `<style>` edit.
+/// Subject IDs and classes bounding a small stylesheet edit or media query change.
 #[derive(Default)]
 pub(crate) struct SheetTargets {
     pub(crate) ids: Vec<String>,
     pub(crate) classes: Vec<String>,
 }
 
-fn collect_targeted_rule(rule: &Rule, targets: &mut SheetTargets) -> Option<()> {
+pub(super) fn collect_targeted_rule(rule: &Rule, targets: &mut SheetTargets) -> Option<()> {
     if !rule.containers.is_empty() || !rule.scopes.is_empty() || rule.starting {
         return None;
     }
@@ -444,6 +442,39 @@ fn collect_targeted_rule(rule: &Rule, targets: &mut SheetTargets) -> Option<()> 
         }
     }
     Some(())
+}
+
+/// @import 只能出现在样式表开头的语句区。遇到选择器或规则块就停止，
+/// 避免为每个外链样式表再次切分全部规则。语句内部有注释时由完整解析器
+/// 处理分隔符，以免把注释中的分号或花括号当成边界。
+pub(super) fn leading_statements(mut rest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let Some((_, after)) = comment.split_once("*/") else {
+                break;
+            };
+            rest = after;
+            continue;
+        }
+        if !rest.starts_with('@') {
+            break;
+        }
+        let stop = next_body_stop(rest);
+        let end = stop.map_or(rest.len(), |(i, _)| i);
+        if rest[..end].contains("/*") || stop.is_none() {
+            // 末尾的 @import 可以省略分号。
+            out.extend(split_rules(&format!("{rest}\n;")));
+            break;
+        }
+        if !matches!(stop, Some((_, b';'))) {
+            break;
+        }
+        out.push(rest[..=end].to_owned());
+        rest = &rest[end + 1..];
+    }
+    out
 }
 
 /// The top-level rules of a stylesheet as their own texts: what a CSSOM's `cssRules` lists.

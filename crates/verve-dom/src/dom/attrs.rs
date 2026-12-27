@@ -20,11 +20,21 @@ impl Dom {
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let name = self.attr_name(id, name).into_owned();
+        let observed = self.record_mutations || self.watch_attrs;
+        // 同值的 ARIA/data 属性仍通知观察者和自定义元素，但不需要重算样式。
+        if (name.starts_with("aria-") || name.starts_with("data-"))
+            && self.get(id).and_then(|node| node.attr(&name)) == Some(value)
+        {
+            if observed {
+                self.record_attr_write(id, name, value, Some(value.to_owned()));
+            }
+            return;
+        }
         if name == "form" {
             self.unlink_form(id);
         }
         self.renamed(id, &name, Some(value));
-        let old = if self.record_mutations || self.watch_attrs {
+        let old = if observed {
             self.get_attr(id, &name)
         } else {
             None
@@ -34,7 +44,6 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return;
         };
-        let mut saw_inherit = false;
         match name.as_str() {
             "class" => {
                 // The text as written, and the classes it names: split at ASCII whitespace only.
@@ -44,9 +53,6 @@ impl Dom {
             }
             "style" => {
                 let (style, important) = parse_style(value);
-                saw_inherit = style
-                    .iter()
-                    .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
                 let data = node.element_mut();
                 data.set_style_vecs(style, important);
                 // The attribute keeps its text as written; the declarations are what it says.
@@ -69,9 +75,6 @@ impl Dom {
                 }
             }
             _ => node.element_mut().upsert_attr(&name, value),
-        }
-        if saw_inherit {
-            self.inline_inherit = true;
         }
         if name == "style" && !value.trim().is_empty() {
             self.mark_raw_inline_style();
@@ -101,7 +104,13 @@ impl Dom {
         } else {
             self.mark(id);
         }
-        self.log_attr(id, &name, old.clone(), Some(value.to_owned()));
+        self.record_attr_write(id, name, value, old);
+    }
+
+    fn record_attr_write(&mut self, id: NodeId, name: String, value: &str, old: Option<String>) {
+        if self.watch_attrs {
+            self.log_attr(id, &name, old.clone(), Some(value.to_owned()));
+        }
         self.record(Mutation::Attributes {
             target: id,
             name,
@@ -282,9 +291,6 @@ impl Dom {
         } else {
             None
         };
-        let saw_inherit = style
-            .iter()
-            .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
         let attr_text = written_style(&style, &important);
         let Some(node) = self.node_mut(id) else {
             return;
@@ -292,9 +298,6 @@ impl Dom {
         let data = node.element_mut();
         data.set_style_vecs(style, important);
         data.upsert_attr("style", &attr_text);
-        if saw_inherit {
-            self.inline_inherit = true;
-        }
         self.mark_style(id);
         self.log_attr(id, "style", old.clone(), Some(attr_text));
         self.record(Mutation::Attributes {
@@ -344,7 +347,7 @@ impl Dom {
             return;
         };
         node.element_mut().add_class_in_place(token);
-        self.mark(id);
+        self.mark_class_token(id, token);
         if self.record_mutations {
             self.record(Mutation::Attributes {
                 target: id,
@@ -369,7 +372,7 @@ impl Dom {
             return;
         }
         node.element_mut().remove_class_in_place(token);
-        self.mark(id);
+        self.mark_class_token(id, token);
         if self.record_mutations {
             self.record(Mutation::Attributes {
                 target: id,
@@ -421,7 +424,6 @@ impl Dom {
             return;
         };
         let mut changed = false;
-        let mut saw_inherit = false;
         for &key in remove_keys {
             if node.style_value(key).is_some() {
                 node.element_mut().remove_style_prop(key);
@@ -434,25 +436,17 @@ impl Dom {
                     node.element_mut().remove_style_prop(key);
                     changed = true;
                 }
-            } else {
-                if node.style_value(key) != Some(value.as_str())
-                    || node.has_important(key) != important
-                {
-                    node.element_mut().set_style_prop(key, value, important);
-                    changed = true;
-                }
-                if value.trim().eq_ignore_ascii_case("inherit") {
-                    saw_inherit = true;
-                }
+            } else if node.style_value(key) != Some(value.as_str())
+                || node.has_important(key) != important
+            {
+                node.element_mut().set_style_prop(key, value, important);
+                changed = true;
             }
         }
         if !changed {
             return;
         }
         node.element_mut().mark_style_attr_dirty();
-        if saw_inherit {
-            self.inline_inherit = true;
-        }
         self.mark_style(id);
         let new_attr = self
             .watch_attrs
@@ -505,9 +499,6 @@ impl Dom {
             data.set_style_prop(property, value, important);
             // Defer serializing `style="..."` until an attribute read while keeping the attribute slot.
             data.mark_style_attr_dirty();
-        }
-        if value.trim().eq_ignore_ascii_case("inherit") {
-            self.inline_inherit = true;
         }
         self.mark_style(id);
         if self.record_mutations {

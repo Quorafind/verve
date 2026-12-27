@@ -108,6 +108,36 @@ impl Boxes {
         std::mem::take(&mut self.changed)
     }
 
+    /// 内容、属性与计数器均未变。先核对每个伪元素的覆盖关系，
+    /// 确保任意一个不能安全复用时仍可完整级联原来的宿主。
+    pub(super) fn inherit_variables(
+        &mut self,
+        id: NodeId,
+        parts: &[PseudoElement],
+        previous: &Style,
+        host: &Style,
+        names: &crate::fxhash::FxHashSet<String>,
+    ) -> bool {
+        let mut updates = Vec::with_capacity(parts.len());
+        for &part in parts {
+            let Some(pseudo) = self.boxes.get(&(id, part)) else {
+                return false;
+            };
+            let Some(style) = pseudo.style.rebase_customs(previous, host, names) else {
+                return false;
+            };
+            updates.push((part, Arc::new(style)));
+        }
+        let boxes = Arc::make_mut(&mut self.boxes);
+        for (part, style) in updates {
+            if let Some(pseudo) = boxes.get_mut(&(id, part)) {
+                pseudo.style = style;
+            }
+        }
+        self.changed.push(id);
+        true
+    }
+
     /// Notes what the rules written for `part` of `id` come to, `style`: the box it makes, if
     /// it makes one. A generated box only exists with a `content` that draws something.
     pub(super) fn set(

@@ -43,14 +43,25 @@ pub(super) struct PaintCtx<'a> {
 /// The page of a window, drawn from the state it shares with its view.
 pub(crate) struct DomElement {
     state: Rc<RefCell<DomState>>,
+    preview: bool,
 }
 
 impl DomElement {
     /// Registers what the frame listens to: the pointer, the wheel and, when a field has the
     /// keyboard, the platform's text input.
-    fn listen(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    fn listen(
+        &self,
+        bounds: Bounds<Pixels>,
+        surface: Option<gpui::HitboxId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let origin = bounds.origin;
-        self.state.borrow_mut().input.origin = origin;
+        {
+            let mut state = self.state.borrow_mut();
+            state.input.origin = origin;
+            state.input.surface = surface;
+        }
         let state = Rc::clone(&self.state);
         window.on_mouse_event(move |event: &gpui::FileDropEvent, phase, window, _| {
             if phase.bubble() && matches!(event, gpui::FileDropEvent::Exited) {
@@ -60,7 +71,10 @@ impl DomElement {
         });
         let state = Rc::clone(&self.state);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, _| {
-            if phase.bubble() && bounds.contains(&event.position) {
+            if phase.bubble()
+                && bounds.contains(&event.position)
+                && surface.is_none_or(|id| id.should_handle_scroll(window))
+            {
                 wheel::turned(&state, event, origin, window);
             }
         });
@@ -71,9 +85,9 @@ impl DomElement {
             }
         });
         let state = Rc::clone(&self.state);
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase.bubble() {
-                input::mouse_up(&state, event, origin, cx);
+                input::mouse_up(&state, event, bounds, window, cx);
             }
         });
         let state = Rc::clone(&self.state);
@@ -105,7 +119,17 @@ impl DomElement {
 
 impl DomElement {
     pub(crate) fn new(state: Rc<RefCell<DomState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            preview: false,
+        }
+    }
+
+    pub(crate) fn preview(state: Rc<RefCell<DomState>>) -> Self {
+        Self {
+            state,
+            preview: true,
+        }
     }
 }
 
@@ -156,13 +180,25 @@ impl Element for DomElement {
         {
             window.refresh();
         }
+        // 宿主独占拖动手势。沿用原绘制计划，跳过所有文本与链接的光标命中框。
+        if self.preview {
+            return Vec::new();
+        }
         // A wheel that is easing moves the prediction a frame at a time.
         if state.step_glides(std::time::Instant::now()) {
             window.request_animation_frame();
         }
+        // 首张绘制清单到达前也需要识别覆盖在页面上的宿主浮层。
+        let mut out: Vec<(Hitbox, CursorStyle)> = Vec::new();
+        if !bounds.is_empty() {
+            out.push((
+                window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                CursorStyle::Arrow,
+            ));
+        }
         let t_plan = t_pre.map(|_| Instant::now());
         let Some(plan) = state.plan() else {
-            return Vec::new();
+            return out;
         };
         let plan_ms = t_plan.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         // Every hitbox of the page is one of the frame, so the topmost box under the pointer says
@@ -171,14 +207,7 @@ impl Element for DomElement {
         // Start with one full-viewport Arrow hitbox so default-cursor containers that do not cover
         // any non-Arrow region below them do not each register a redundant GPUI hitbox.
         let mut texts = plan.texts.iter().peekable();
-        let mut out: Vec<(Hitbox, CursorStyle)> = Vec::new();
         let mut filter = CursorHitboxFilter::default();
-        if !bounds.is_empty() {
-            out.push((
-                window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                CursorStyle::Arrow,
-            ));
-        }
         for (index, hitbox) in plan.hitboxes.iter().enumerate() {
             while let Some(text) = texts.next_if(|text| text.after <= index) {
                 if let Some((_, shown)) = state.text_cursor(text.node) {
@@ -266,7 +295,14 @@ impl Element for DomElement {
             }
             self.blink(&plan, window, cx);
         }
-        self.listen(bounds, window, cx);
+        if !self.preview {
+            self.listen(
+                bounds,
+                hitboxes.first().map(|(surface, _)| surface.id),
+                window,
+                cx,
+            );
+        }
         drop(span);
         self.note_frame();
         if let Some(t) = t_paint {

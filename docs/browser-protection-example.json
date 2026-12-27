@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "name": "Quiet embeds",
+  "rules": [
+    {
+      "domain": "www.facebook.com",
+      "path_prefix": "/tr/",
+      "third_party": true,
+      "types": ["image", "ping", "xhr"]
+    },
+    {
+      "domain": "analytics.example.org",
+      "third_party": true
+    },
+    {
+      "domain": "analytics.example.org",
+      "path_prefix": "/public/",
+      "types": ["image"],
+      "allow": true
+    }
+  ]
+}

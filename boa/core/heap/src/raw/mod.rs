@@ -887,6 +887,25 @@ pub fn raw_global_from_cell(cell: CellPtr) -> RawGlobalSlot {
     slab.alloc(raw)
 }
 
+/// Allocates a new persistent [`RawGlobalSlot`] whose target is pinned against moving GC for as
+/// long as the slot is alive.
+///
+/// This backs engine-side `RootedBox` handles that expose `&T` references beyond a single
+/// allocation point; those references would dangle if a moving collection relocated the cell.
+#[inline]
+#[must_use]
+pub fn raw_global_from_cell_immobile(cell: CellPtr) -> RawGlobalSlot {
+    let slab_ptr =
+        read_owner_slab_checked(cell).expect("live non-forwarded cell must have an owning slab");
+    let raw = cell
+        .to_raw_value()
+        .expect("live cell fits in 48-bit aligned RawValue");
+    // SAFETY: `slab_ptr` points to `Heap.global_slab: Box<GlobalSlab>`, which is `!Unpin` and
+    // declared after all spaces in `Heap` so it outlives every live cell and finalizer.
+    let slab = unsafe { slab_ptr.as_ref() };
+    slab.alloc_immobile(raw)
+}
+
 /// Allocates a new persistent weak [`RawWeakSlot`] for `cell` in the [`crate::Heap`] that owns it,
 /// without requiring `&Heap` or thread-local storage.
 ///

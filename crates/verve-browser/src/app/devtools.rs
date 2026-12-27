@@ -5,9 +5,10 @@ mod enabled {
     use gpui::{Context, KeyDownEvent, Window};
 
     use super::super::BrowserWindow;
-    use crate::address_bar::{AddressKeyOutcome, handle_key};
+    use crate::address_bar::AddressKeyOutcome;
     use crate::devtools::{ConsoleFilter, DevToolsActions, PANEL_HEIGHT, render_panel};
     use crate::diag::Verdict;
+    use crate::shell::keys::{ConsoleShortcut, KeyInput};
 
     const HELP_TEXT: &str = "JS expressions evaluate in the active tab. Browser CLI commands: \
 :tabs, :mem, :open <url>, :open-bg <url>, :select <idx>, :nav <url>, :close [idx], \
@@ -22,14 +23,7 @@ mod enabled {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) -> bool {
-            let ks = &event.keystroke;
-            let accel = ks.modifiers.control || ks.modifiers.platform;
-            let toggle = (accel
-                && ks.modifiers.shift
-                && !ks.modifiers.alt
-                && ks.key.eq_ignore_ascii_case("i"))
-                || (ks.key == "f12" && !accel && !ks.modifiers.alt && !ks.modifiers.shift);
-            if toggle {
+            if KeyInput::from(event).toggles_devtools() {
                 self.toggle_devtools(window, cx);
                 cx.stop_propagation();
                 true
@@ -161,33 +155,20 @@ mod enabled {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            let ks = &event.keystroke;
-            let accel = ks.modifiers.control || ks.modifiers.platform;
-            if accel && !ks.modifiers.shift && !ks.modifiers.alt && ks.key == "l" {
-                self.clear_devtools(cx);
+            let input = KeyInput::from(event);
+            if let Some(shortcut) = input.console_shortcut() {
                 cx.stop_propagation();
+                let changed = match shortcut {
+                    ConsoleShortcut::Clear => return self.clear_devtools(cx),
+                    ConsoleShortcut::Previous => self.devtools.state.history_prev(),
+                    ConsoleShortcut::Next => self.devtools.state.history_next(),
+                };
+                if changed {
+                    cx.notify();
+                }
                 return;
             }
-            if !accel && !ks.modifiers.alt {
-                match ks.key.as_str() {
-                    "up" => {
-                        if self.devtools.state.history_prev() {
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "down" => {
-                        if self.devtools.state.history_next() {
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            match handle_key(&mut self.devtools.state.input, event, cx) {
+            match self.devtools.state.input.handle_key(input, cx) {
                 AddressKeyOutcome::Handled => {
                     self.devtools.state.reset_history_cursor();
                     cx.stop_propagation();

@@ -1,9 +1,9 @@
-//! Embeddable GPUI webview component for Verve.
+//! Verve 网页绘制计划、软件截图及可选的 GPUI 视图。
 //!
-//! Draws a [`verve_layout::DisplayList`] + [`verve_layout::ImageTable`] inside any GPUI view tree
-//! (fullscreen window or embedded sub-region below a browser toolbar), handles pointer/wheel
-//! prediction, IME composition, native `<select>` / picker popups, external file drops, and
-//! software rasterisation — with zero dependency on `verve-electron`.
+//! 各宿主都可用 [`plan`] 将 [`verve_layout::DisplayList`] 转成绘制命令，
+//! 用 [`screenshot`] 在无窗口环境中生成图像，用 [`popup`] 管理选择框。均不依赖 Electron。
+//! 默认的 `gpui` 特性提供 `DomView` 和 `GpuiMeasurer`，负责窗口绘制、文本测量、
+//! 指针与滚动预测、输入法、弹层和文件拖放。其他宿主可关闭默认特性。
 
 #[cfg(feature = "gpui")]
 pub mod app_region;
@@ -22,6 +22,7 @@ mod drop;
 mod dwrite_fonts;
 #[cfg(feature = "gpui")]
 mod echo;
+#[cfg(feature = "gpui")]
 mod effects_bake;
 #[cfg(feature = "gpui")]
 mod font_name;
@@ -53,8 +54,7 @@ mod picker;
 #[cfg(feature = "gpui")]
 mod pictures;
 pub mod plan;
-#[cfg(feature = "gpui")]
-mod popup;
+pub mod popup;
 mod raster;
 pub mod screenshot;
 #[cfg(all(test, feature = "gpui"))]

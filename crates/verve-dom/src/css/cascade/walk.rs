@@ -3,9 +3,15 @@
 
 use std::sync::Arc;
 
-use super::{Rank, Style};
+mod inputs;
+mod theme;
+
+pub(in crate::css) use inputs::Inputs;
+
+use super::{Axes, Rank, Style};
 use crate::css::ROOT_FONT_SIZE;
 use crate::css::apply::{apply, computed_axes, resolve_variables, says_revert, with_keywords};
+use crate::css::attr_fn::has_attr_call;
 use crate::css::calc::has_sibling_fn;
 use crate::css::hints;
 use crate::css::logical::WritingMode;
@@ -54,12 +60,14 @@ pub(super) struct Walk<'a> {
     /// What elements with the same parent style, the same declarations and nothing of their own
     /// (no inline style) came to: they are the same style, worked out once. The parent's style is
     /// held with it, so that its address stays its own.
-    shared: FxHashMap<Shared, (Arc<Style>, Arc<Style>, f32, f32)>,
+    shared: FxHashMap<Shared, (CachedStyle, f32, f32)>,
     /// What pseudo-element parts with the same host element style and declarations came to
     /// (for instance a universal `::selection` rule matched on every element).
-    part_shared: FxHashMap<PartShared, (Arc<Style>, Arc<Style>)>,
+    part_shared: FxHashMap<PartShared, CachedStyle>,
+    /// 仅保留本轮已验证的自定义属性层，不持有父节点的普通样式。
+    defaults: Option<FxHashMap<usize, Style>>,
     /// Whether any `font-size` or math function in this pass read viewport units.
-    pub(super) used_viewport: bool,
+    pub(super) used_viewport: Axes,
     /// Whether any color in this pass read `light-dark()`.
     pub(super) used_color_scheme: bool,
     /// Whether any declaration in this pass read `sibling-index()` or `sibling-count()`.
@@ -70,8 +78,6 @@ pub(super) struct Walk<'a> {
     pub(super) measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
     /// The style of the root element, whose font `rex`, `rch`, `rcap` and `ric` are measures of.
     pub(super) root_style: Option<Arc<Style>>,
-    /// Whether any element walked in this pass established a size container, or shows a document.
-    pub(super) saw_container: bool,
     /// The viewports of the documents in iframes, by the iframe.
     pub(super) frames: FxHashMap<NodeId, [f32; 2]>,
     active_frame: Option<NodeId>,
@@ -87,13 +93,26 @@ pub(super) struct Walk<'a> {
     siblings: SiblingCache,
 }
 
-/// Zero-allocation ASCII case-insensitive check for `attr(` inside a CSS declaration value.
-#[inline]
-fn has_attr_call(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 5
-        && bytes.contains(&b'(')
-        && bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"attr("))
+// 不同声明可能得到同一个 intern 后的 Style，视口依赖只属于本次计算的缓存项。
+struct CachedStyle {
+    _parent: Arc<Style>,
+    style: Arc<Style>,
+    used_viewport: Axes,
+}
+
+impl CachedStyle {
+    fn new(parent: &Arc<Style>, style: &Arc<Style>, used_viewport: Axes) -> Self {
+        Self {
+            _parent: Arc::clone(parent),
+            style: Arc::clone(style),
+            used_viewport,
+        }
+    }
+
+    fn reuse(&self, used_viewport: &mut Axes) -> Arc<Style> {
+        *used_viewport |= self.used_viewport;
+        Arc::clone(&self.style)
+    }
 }
 
 /// Maximum inline declarations on an element that still participate in [`Walk::shared`].
@@ -150,6 +169,12 @@ pub(super) enum Parts {
     Only(PseudoElement),
 }
 
+#[derive(Clone, Copy)]
+struct LengthPlan {
+    root: bool,
+    scan_own_math: bool,
+}
+
 /// What differs between the styles of the things a walk works out.
 #[derive(Clone, Copy, Default)]
 struct Cascading {
@@ -157,6 +182,9 @@ struct Cascading {
     root: bool,
     /// Some declaration of it says `revert-layer`.
     revert: bool,
+    /// 只对本轮声明有效，变量替换生成新的声明列表后需要重新检查。
+    reads_attributes: bool,
+    template: bool,
     resolved_axes: Option<(bool, WritingMode)>,
 }
 
@@ -184,13 +212,13 @@ impl<'a> Walk<'a> {
             pool: FxHashMap::default(),
             shared: FxHashMap::default(),
             part_shared: FxHashMap::default(),
-            used_viewport: false,
+            defaults: constant_registrations(styler).then(FxHashMap::default),
+            used_viewport: Axes::default(),
             used_color_scheme: false,
             used_sibling_fn: false,
             containers: FxHashMap::default(),
             measured_containers,
             root_style: None,
-            saw_container: false,
             frames: FxHashMap::default(),
             active_frame: None,
             document_roots: FxHashMap::default(),
@@ -224,15 +252,7 @@ impl<'a> Walk<'a> {
         container: (Option<f32>, Option<f32>),
     ) -> bool {
         let (inline, hints) = extra;
-        if inline.len() + hints.len() > MAX_SHARED_INLINE
-            || rules
-                .iter()
-                .any(|(_, d)| has_attr_call(&d.value) || has_sibling_fn(&d.value))
-            || inline
-                .iter()
-                .chain(hints)
-                .any(|d| has_attr_call(&d.value) || has_sibling_fn(&d.value))
-        {
+        if inline.len() + hints.len() > MAX_SHARED_INLINE {
             return false;
         }
         key.parent = Arc::as_ptr(inherited) as usize;
@@ -275,7 +295,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Makes `env` that of the document `id` is in.
-    fn enter_document_of(&mut self, id: NodeId) {
+    pub(super) fn enter_document_of(&mut self, id: NodeId) {
         if self.frames.is_empty() {
             return;
         }
@@ -351,14 +371,13 @@ impl<'a> Walk<'a> {
         (matched, part_pool)
     }
 
-    fn record_container_state(
+    pub(super) fn record_container_state(
         &mut self,
         id: NodeId,
         style: &Arc<Style>,
         parent_style: Option<&Arc<Style>>,
     ) -> bool {
         if self.dom.iframe_document(id).is_some() {
-            self.saw_container = true;
             let viewport = frame_viewport(
                 self.dom,
                 id,
@@ -370,13 +389,8 @@ impl<'a> Walk<'a> {
             self.frames.insert(id, viewport);
         }
         let size_container = is_size_container(style);
-        let named_container = style
-            .get("container-name")
-            .is_some_and(|n| !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("none"));
+        let named_container = is_named_container(style);
         if self.styler.has_container_queries || size_container || named_container {
-            if size_container {
-                self.saw_container = true;
-            }
             record_container_box(
                 self.dom,
                 id,
@@ -388,6 +402,33 @@ impl<'a> Walk<'a> {
             );
         }
         size_container || named_container
+    }
+
+    /// 具名容器可越过遮蔽变量的中间层。style(--x: inherit) 还会比较
+    /// 容器和其父元素，因此不能仅凭容器自身的样式相等就停止遍历。
+    pub(super) fn query_changed(
+        &self,
+        id: NodeId,
+        old: Option<&Style>,
+        style: &Style,
+        inherited: &Style,
+        before: Option<&super::PreviousStyles>,
+        container: bool,
+    ) -> bool {
+        if !self.styler.has_container_queries {
+            return false;
+        }
+        if old.is_some_and(|s| s.get("container-name") != style.get("container-name")) {
+            return true;
+        }
+        self.styler.has_style_queries
+            && (container || is_named_container(style))
+            && (old.is_some_and(|s| !s.same_customs(style))
+                || self
+                    .dom
+                    .flat_parent(id)
+                    .and_then(|p| before?.get(&p)?.as_ref())
+                    .is_some_and(|s| !s.same_customs(inherited)))
     }
 
     pub(super) fn styled_with(
@@ -410,6 +451,7 @@ impl<'a> Walk<'a> {
         let pending_sibling = if matches!(wanted, Parts::Matching) && !include_starting {
             match self.probe_sibling(id, node, inherited, root) {
                 SiblingProbe::Hit(hit) => {
+                    self.used_viewport |= hit.used_viewport;
                     return Styled {
                         style: hit.style,
                         pointer: hit.pointer,
@@ -422,6 +464,43 @@ impl<'a> Walk<'a> {
         } else {
             None
         };
+        let previous = std::mem::take(&mut self.used_viewport);
+        let (styled, reusable) =
+            self.style_element(id, node, inherited, wanted, include_starting, root);
+        if let Some(pending) = pending_sibling
+            && reusable
+        {
+            self.siblings.insert(
+                pending,
+                SharedSibling {
+                    style: Arc::clone(&styled.style),
+                    pointer: styled.pointer,
+                    parts: styled.parts.clone(),
+                    used_viewport: self.used_viewport,
+                },
+            );
+        }
+        self.used_viewport |= previous;
+        styled
+    }
+
+    fn sibling_position(&mut self, id: Option<NodeId>, has_sib: bool) -> (u32, u32) {
+        if !has_sib {
+            return (1, 1);
+        }
+        self.used_sibling_fn = true;
+        id.map_or((1, 1), |id| self.dom.sibling_position(id))
+    }
+
+    fn style_element(
+        &mut self,
+        id: NodeId,
+        node: &Node,
+        inherited: &Arc<Style>,
+        wanted: Parts,
+        include_starting: bool,
+        root: bool,
+    ) -> (Styled, bool) {
         let inline = inline_declarations(node);
         let hints = hints::presentational(self.dom, &self.env, id, node);
         let (mut matched, part_pool) = self.match_element_rules(
@@ -433,11 +512,6 @@ impl<'a> Walk<'a> {
         let has_revert = (self.styler.revert
             && matched.element.iter().any(|(_, d)| says_revert(d)))
             || inline.iter().chain(&hints).any(says_revert);
-        let cascading = Cascading {
-            root,
-            revert: has_revert,
-            ..Cascading::default()
-        };
         let container = query_container_sizes(self.dom, id, &self.containers);
         let has_attr = matched.element.iter().any(|(_, d)| has_attr_call(&d.value))
             || inline.iter().chain(&hints).any(|d| has_attr_call(&d.value));
@@ -449,11 +523,23 @@ impl<'a> Walk<'a> {
                 .iter()
                 .chain(&hints)
                 .any(|d| has_sibling_fn(&d.value));
-        let sibling_pos = if has_sib {
-            self.used_sibling_fn = true;
-            self.dom.sibling_position(id)
-        } else {
-            (1, 1)
+        let sibling_pos = self.sibling_position(Some(id), has_sib);
+        // 两级样式缓存共用同一判定，避免为命中的规则、内联样式和 HTML 提示重复扫描。
+        let can_share = !has_attr && !has_sib;
+        let cascading = Cascading {
+            root,
+            revert: has_revert,
+            reads_attributes: has_attr,
+            template: self.memo.inputs.enabled
+                && can_share
+                && !root
+                && !include_starting
+                && !has_revert
+                && inline.is_empty()
+                && hints.is_empty()
+                && self.active_frame.is_none()
+                && (3..=inputs::MAX_DECLARATIONS).contains(&matched.element.len()),
+            ..Cascading::default()
         };
         let style = self.resolve_element_style(
             Some(node),
@@ -462,7 +548,7 @@ impl<'a> Walk<'a> {
             &inline,
             &hints,
             cascading,
-            root,
+            can_share,
             container,
             sibling_pos,
         );
@@ -482,26 +568,17 @@ impl<'a> Walk<'a> {
             )
         };
         let pointer = matched.pointer;
+        // 条件未命中也要记录在宿主和兄弟缓存上，不污染相同声明的共享样式。
+        self.used_viewport |= matched.container_axes;
         self.matched = matched;
-        if let Some(pending) = pending_sibling
-            && !size_container
-            && !has_attr
-            && !has_sib
-        {
-            self.siblings.insert(
-                pending,
-                SharedSibling {
-                    style: Arc::clone(&style),
-                    pointer,
-                    parts: parts.clone(),
-                },
-            );
-        }
-        Styled {
-            style,
-            pointer,
-            parts,
-        }
+        (
+            Styled {
+                style,
+                pointer,
+                parts,
+            },
+            !size_container && can_share,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -513,25 +590,26 @@ impl<'a> Walk<'a> {
         inline: &'b [Declaration],
         hints: &'b [Declaration],
         cascading: Cascading,
-        root: bool,
+        can_share: bool,
         container: (Option<f32>, Option<f32>),
         sibling_pos: (u32, u32),
     ) -> Arc<Style> {
         let lookup = profile::time(Phase::SharedLookup);
         let mut key = std::mem::take(&mut self.shared_scratch);
-        let shareable = self.fill_shared_key(
-            &mut key,
-            inherited,
-            matched,
-            (inline, hints),
-            cascading,
-            container,
-        );
+        let shareable = can_share
+            && self.fill_shared_key(
+                &mut key,
+                inherited,
+                matched,
+                (inline, hints),
+                cascading,
+                container,
+            );
         let found = shareable.then(|| self.shared.get(&key)).flatten();
         drop(lookup);
-        if let Some((_, style, font_size, line_height)) = found {
-            let style = Arc::clone(style);
-            if root {
+        if let Some((cached, font_size, line_height)) = found {
+            let style = cached.reuse(&mut self.used_viewport);
+            if cascading.root {
                 self.root_font_size = *font_size;
                 self.root_line_height = *line_height;
                 let (vertical, gutter) = root_viewport_state(&style);
@@ -568,7 +646,7 @@ impl<'a> Walk<'a> {
         } else {
             self.compute(node, matched, inherited, cascading, container, sibling_pos)
         };
-        if root {
+        if cascading.root {
             self.root_font_size = font_size;
             self.root_line_height = line_height;
             let (vertical, gutter) = root_viewport_state(&style);
@@ -579,15 +657,14 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Interning);
             intern(&mut self.pool, style)
         };
-        if root {
+        if cascading.root {
             self.root_style = Some(Arc::clone(&style));
         }
         if shareable {
             self.shared.insert(
                 key,
                 (
-                    Arc::clone(inherited),
-                    Arc::clone(&style),
+                    CachedStyle::new(inherited, &style, self.used_viewport),
                     font_size,
                     line_height,
                 ),
@@ -672,22 +749,20 @@ impl<'a> Walk<'a> {
         key.sizes = self.sizes(container);
         if !has_attr
             && !has_sib
-            && let Some((_, style)) = self.part_shared.get(&key)
+            && let Some(cached) = self.part_shared.get(&key)
         {
-            let style = Arc::clone(style);
+            let style = cached.reuse(&mut self.used_viewport);
             self.part_shared_scratch = key;
             return style;
         }
-        let sibling_pos = if has_sib {
-            self.used_sibling_fn = true;
-            id.map_or((1, 1), |id| self.dom.sibling_position(id))
-        } else {
-            (1, 1)
-        };
+        let sibling_pos = self.sibling_position(id, has_sib);
         let cascading = Cascading {
             revert: has_revert,
+            reads_attributes: has_attr,
             ..Cascading::default()
         };
+        // 当前伪元素独立记账，不能把宿主或前一个伪元素的依赖写入它的缓存。
+        let previous = std::mem::take(&mut self.used_viewport);
         let made = self
             .compute(
                 node,
@@ -701,10 +776,11 @@ impl<'a> Walk<'a> {
         let style = intern(&mut self.pool, made);
         if !has_attr && !has_sib {
             self.part_shared
-                .insert(key, (Arc::clone(element), Arc::clone(&style)));
+                .insert(key, CachedStyle::new(element, &style, self.used_viewport));
         } else {
             self.part_shared_scratch = key;
         }
+        self.used_viewport |= previous;
         style
     }
 
@@ -719,11 +795,47 @@ impl<'a> Walk<'a> {
         container: (Option<f32>, Option<f32>),
         sibling_pos: (u32, u32),
     ) -> (Style, f32, f32) {
+        let registered = !self.styler.properties.is_empty()
+            && (cascading.root
+                || cascading.revert
+                || cascading.reads_attributes
+                || !self.reuses_defaults(matched, inherited));
+        let template = cascading.template && !registered;
+        if template
+            && let Some(replay) =
+                self.memo
+                    .inputs
+                    .apply(&self.styler.rules, matched, inherited, self.env.dark)
+        {
+            self.used_color_scheme |= replay.uses_scheme;
+            let plan = LengthPlan {
+                root: false,
+                scan_own_math: replay.scan_own_math,
+            };
+            return self.finish_values(replay.style, inherited, plan, container, sibling_pos);
+        }
         let mut style = {
             let _time = profile::time(Phase::Inheritance);
             inheritable(inherited)
         };
-        self.seed_registered_properties(&mut style);
+        if registered {
+            self.seed_registered_properties(&mut style);
+        }
+        let plan = if cascading.root
+            && !cascading.revert
+            && !cascading.reads_attributes
+            && inherited.custom_key() == 0
+            && self.active_frame.is_none()
+        {
+            theme::plan(
+                matched,
+                self.styler,
+                &mut style,
+                self.memo.root_theme.as_deref(),
+            )
+        } else {
+            None
+        };
         // What a node inherits is resolved already, so only a node that declares a custom
         // property or a `var()` has anything to work out; the rest would copy every inherited
         // custom property (a theme has hundreds) to find them unchanged.
@@ -733,12 +845,15 @@ impl<'a> Walk<'a> {
         if varied {
             self.note_window_conditions(matched);
         }
-        let has_attr = node.is_some() && matched.iter().any(|(_, d)| has_attr_call(&d.value));
+        let has_attr = node.is_some() && cascading.reads_attributes;
         let mapped_axes = {
             let _time = profile::time(Phase::Declarations);
             apply(
                 &mut style,
-                matched,
+                match &plan {
+                    Some(theme::Plan::Patch(patch)) => patch,
+                    _ => matched,
+                },
                 inherited,
                 cascading.revert,
                 cascading.resolved_axes,
@@ -751,8 +866,12 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Variables);
             let substitutes = varied
                 || has_attr
-                || !self.styler.properties.is_empty()
+                || registered
                 || style.own().keys().any(|key| key.starts_with('\u{0}'));
+            // 主题计划已确认没有声明注册属性，无需再逐一反查整张声明表。
+            if registered && plan.is_none() {
+                self.reset_registered_properties(&mut style, matched);
+            }
             substitutes
                 .then(|| self.substitute(&mut style, matched, inherited))
                 .flatten()
@@ -762,7 +881,9 @@ impl<'a> Walk<'a> {
             let said: Vec<_> = said.iter().map(|(rank, d)| (*rank, d)).collect();
             let revert = cascading.revert || said.iter().any(|(_, d)| says_revert(d));
             let cascading = Cascading {
+                template: false,
                 revert,
+                reads_attributes: said.iter().any(|(_, d)| has_attr_call(&d.value)),
                 resolved_axes: None,
                 ..cascading
             };
@@ -782,18 +903,25 @@ impl<'a> Walk<'a> {
             let axes = computed_axes(&style);
             if mapped != axes {
                 let cascading = Cascading {
+                    template: false,
                     resolved_axes: Some(axes),
                     ..cascading
                 };
                 return self.compute(node, matched, inherited, cascading, container, sibling_pos);
             }
         }
-        self.validate_registered_properties(&mut style, inherited);
+        if let Some(theme::Plan::Remember(base)) = plan {
+            self.memo.root_theme = theme::finish(base, &style);
+        }
+        if registered {
+            self.validate_registered_properties(&mut style, inherited);
+        }
         if let Some(areas) = style.get_mut("grid-template-areas")
             && let Some(normalized) = crate::css::serialize::grid_template_areas(areas)
         {
             *areas = normalized;
         }
+        let mut uses_scheme = false;
         {
             let _time = profile::time(Phase::Colors);
             if cascading.root
@@ -807,24 +935,46 @@ impl<'a> Walk<'a> {
                 inherited,
                 self.env.dark,
                 &mut self.memo,
-                &mut self.used_color_scheme,
+                &mut uses_scheme,
             );
+            self.used_color_scheme |= uses_scheme;
         }
         if cascading.root {
             let (vertical, gutter) = root_viewport_state(&style);
             self.root_vertical = vertical;
             self.viewport_gutter = gutter;
         }
+        if template {
+            self.memo.inputs.remember(
+                &self.styler.rules,
+                matched,
+                inherited,
+                &mut style,
+                self.env.dark,
+                uses_scheme,
+            );
+        }
+        let plan = LengthPlan {
+            root: cascading.root,
+            scan_own_math: true,
+        };
+        self.finish_values(style, inherited, plan, container, sibling_pos)
+    }
+
+    fn finish_values(
+        &mut self,
+        mut style: Style,
+        inherited: &Style,
+        plan: LengthPlan,
+        container: (Option<f32>, Option<f32>),
+        sibling_pos: (u32, u32),
+    ) -> (Style, f32, f32) {
         self.note_viewport_keyframes(&style);
-        let (font_size, line_height) = self.resolve_lengths(
-            &mut style,
-            inherited,
-            cascading.root,
-            container,
-            sibling_pos,
-        );
+        let (font_size, line_height) =
+            self.resolve_lengths(&mut style, inherited, plan, container, sibling_pos);
         style.clear_touched();
         style.intern_customs(&mut self.memo.customs);
+        style.share_own();
         (style, font_size, line_height)
     }
 
@@ -834,23 +984,17 @@ impl<'a> Walk<'a> {
         &mut self,
         style: &mut Style,
         inherited: &Style,
-        is_root: bool,
+        plan: LengthPlan,
         container: (Option<f32>, Option<f32>),
         sibling_pos: (u32, u32),
     ) -> (f32, f32) {
-        let root_sizes = if is_root {
+        let root_sizes = if plan.root {
             (ROOT_FONT_SIZE, ROOT_FONT_SIZE * 1.2)
         } else {
             (self.root_font_size, self.root_line_height)
         };
-        let sizes = self.resolve_font_and_math(
-            style,
-            inherited,
-            is_root,
-            root_sizes,
-            container,
-            sibling_pos,
-        );
+        let sizes =
+            self.resolve_font_and_math(style, inherited, plan, root_sizes, container, sibling_pos);
         let _time = profile::time(Phase::Absolutize);
         absolutize_inherited_lengths(style, inherited, sizes.0, root_sizes.0);
         sizes
@@ -865,7 +1009,6 @@ impl<'a> Walk<'a> {
         inherited: &Style,
     ) -> Option<Vec<(Rank, Declaration)>> {
         let env = self.env.clone();
-        self.reset_registered_properties(style, matched);
         let memo = &mut self.memo;
         // Of what a shorthand set, the shorthand's own grammar is the one to ask.
         let mut takes = |name: &str, value: &str| {
@@ -882,7 +1025,7 @@ impl<'a> Walk<'a> {
             .iter()
             .any(|(_, d)| d.value.contains("if(") && d.value.contains("media("))
         {
-            self.used_viewport = true;
+            self.used_viewport = Axes::BOTH;
             self.used_color_scheme = true;
         }
     }
@@ -894,26 +1037,53 @@ impl<'a> Walk<'a> {
                 .get("animation-name")
                 .is_some_and(|name| name.trim() != "none")
         {
-            self.used_viewport = true;
+            self.used_viewport = Axes::BOTH;
         }
+    }
+
+    // 非继承属性每次都要复位。只有父表已经是全部初值、且本轮没有写入
+    // 注册项时才能共用；var() 和未注册变量的替换仍走正常路径。
+    fn reuses_defaults(&mut self, matched: &[(Rank, &Declaration)], inherited: &Style) -> bool {
+        let Some(defaults) = &mut self.defaults else {
+            return false;
+        };
+        let properties = &self.styler.properties;
+        if matched.iter().any(|(_, d)| {
+            d.name == "all" || (d.name.starts_with("--") && properties.contains_key(&d.name))
+        }) {
+            return false;
+        }
+        let key = inherited.custom_key();
+        if defaults.contains_key(&key) {
+            return true;
+        }
+        if !properties
+            .values()
+            .all(|reg| inherited.get(&reg.name) == reg.initial_value.as_ref())
+        {
+            return false;
+        }
+        if defaults.len() < 32 {
+            defaults.insert(key, Style::new().replace_customs(inherited));
+        }
+        true
     }
 
     fn seed_registered_properties(&self, style: &mut Style) {
         for reg in self.styler.properties.values() {
-            if !reg.inherits {
-                style.remove(&reg.name);
-            }
-            if style.get(&reg.name).is_none()
-                && let Some(init) = &reg.initial_value
-            {
-                style.insert(reg.name.clone(), init.clone());
-            }
+            style.seed_registered(&reg.name, reg.inherits, reg.initial_value.as_deref());
         }
     }
 
     /// Gives the registered properties whose own declaration resets them the initial value they
     /// are registered with, which applying a declaration does not know of.
     fn reset_registered_properties(&self, style: &mut Style, matched: &[(Rank, &Declaration)]) {
+        // 仅有 var() 的读取者也会走变量替换，无自定义属性声明时无需逐项反查。
+        if self.styler.properties.is_empty()
+            || !matched.iter().any(|(_, d)| d.name.starts_with("--"))
+        {
+            return;
+        }
         for reg in self.styler.properties.values() {
             let mut own = matched.iter().filter(|(_, d)| d.name == reg.name);
             let reset = match own.next_back().and_then(|(_, d)| css_keyword(&d.value)) {
@@ -964,7 +1134,7 @@ impl<'a> Walk<'a> {
         &mut self,
         style: &mut Style,
         inherited: &Style,
-        is_root: bool,
+        plan: LengthPlan,
         root_sizes: (f32, f32),
         container: (Option<f32>, Option<f32>),
         sibling_pos: (u32, u32),
@@ -973,7 +1143,7 @@ impl<'a> Walk<'a> {
         let mut setting = Setting {
             env: &self.env,
             fonts: self.styler.fonts(),
-            root: self.root_style.as_deref().filter(|_| !is_root),
+            root: self.root_style.as_deref().filter(|_| !plan.root),
             root_sizes,
             container,
             root_vertical: self.root_vertical,
@@ -988,12 +1158,14 @@ impl<'a> Walk<'a> {
             &setting,
             &mut self.used_viewport,
         );
-        if is_root {
+        if plan.root {
             setting.root_sizes = (font_size, line_height);
         }
+        // 字号、行高只改继承表，普通属性仍是模板判定过的输入。
         compute_math(
             style,
             inherited,
+            plan.scan_own_math,
             setting.metrics(font_size, line_height),
             &setting,
             &mut self.memo,
@@ -1016,6 +1188,24 @@ fn intern(pool: &mut FxHashMap<u64, Vec<Arc<Style>>>, style: Style) -> Arc<Style
     made
 }
 
+/// 只接受已通过语法检查的简单字面量，避免跳过变量/属性替换、颜色解析和长度限制。
+fn constant_registrations(styler: &Styler) -> bool {
+    !styler.properties.is_empty()
+        && styler.properties.values().all(|reg| {
+            !reg.inherits
+                && reg.initial_value.as_deref().is_none_or(|value| {
+                    !value.is_empty()
+                        && value.len() <= 64
+                        && value
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b".#-+%".contains(&c))
+                        && !value.eq_ignore_ascii_case("currentcolor")
+                        && css_keyword(value).is_none()
+                        && crate::css::sheet::matches_property_syntax(&reg.syntax, value)
+                })
+        })
+}
+
 /// The properties of a parent a child takes unless something says otherwise.
 pub(super) fn inheritable(parent: &Style) -> Style {
     parent.inherit_from()
@@ -1033,17 +1223,22 @@ fn inline_declarations(node: &Node) -> Vec<Declaration> {
         .collect()
 }
 
+fn is_named_container(style: &Style) -> bool {
+    style
+        .get("container-name")
+        .is_some_and(|n| !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("none"))
+}
+
 pub(super) fn is_size_container(style: &Style) -> bool {
     style.get("container-type").is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "inline-size" | "size"
-        )
+        let v = v.trim();
+        v.eq_ignore_ascii_case("inline-size") || v.eq_ignore_ascii_case("size")
     })
 }
 
 /// Records the containers and the iframes `root` is inside for a `walk` that starts at it.
 pub(super) fn seed_ancestor_containers(walk: &mut Walk<'_>, root: NodeId, styles: &StyleTable) {
+    let _time = profile::time(Phase::Containers);
     let dom = walk.dom;
     let mut chain = Vec::new();
     let mut anc = dom.flat_parent(root);
@@ -1060,6 +1255,128 @@ pub(super) fn seed_ancestor_containers(walk: &mut Walk<'_>, root: NodeId, styles
                 walk.sync_root_viewport();
             }
             walk.record_container_state(id, style, parent_style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::{Origin, Sheet};
+
+    #[test]
+    fn constant_registrations_skip_only_matching_initial_layers() {
+        let mut dom = Dom::new();
+        let section = dom.create_element("section");
+        let normal = dom.create_element("span");
+        let reset = dom.create_element("strong");
+        let invalid = dom.create_element("b");
+        let explicit = dom.create_element("i");
+        dom.append(dom.body, section);
+        dom.append(dom.body, normal);
+        for child in [reset, invalid, explicit] {
+            dom.append(section, child);
+        }
+        dom.set_style(explicit, "--x", "inherit");
+        let sheet = Sheet::parse(
+            r#"
+            @property --x { syntax:"<length>"; inherits:false; initial-value:8px }
+            @property --empty { syntax:"*"; inherits:false }
+            :root { --shift:3px }
+            section { --x:12px; --empty:5px; container-name:box }
+            b { --x:orange }
+            span, strong, i { left:var(--x); top:var(--empty,var(--shift)) }
+            @container box style(--x:12px) { strong { right:var(--x) } }
+        "#,
+        );
+        let styler = Styler::new(
+            &[(Origin::Author, &sheet, dom.document)],
+            &Environment::default(),
+        );
+        let mut walk = Walk::new(&dom, &styler, (16., 19.2));
+        let mut fresh = Walk::new(&dom, &styler, (16., 19.2));
+        fresh.defaults = None;
+        let empty = Arc::new(Style::new());
+        let html = walk.styled(dom.html, &empty, Parts::Matching).style;
+        let body = walk.styled(dom.body, &html, Parts::Matching).style;
+        assert!(
+            walk.defaults
+                .as_ref()
+                .unwrap()
+                .contains_key(&html.custom_key())
+        );
+        let parent = walk.styled(section, &body, Parts::Matching).style;
+        assert_eq!(parent.get("--x").map(String::as_str), Some("12px"));
+        fresh.styled(section, &body, Parts::Matching);
+        for (id, inherited, x) in [
+            (normal, &body, "8px"),
+            (reset, &parent, "8px"),
+            (invalid, &parent, "8px"),
+            (explicit, &parent, "12px"),
+        ] {
+            let actual = walk.styled(id, inherited, Parts::Matching).style;
+            let full = fresh.styled(id, inherited, Parts::Matching).style;
+            assert_eq!(actual, full);
+            assert_eq!(actual.get("--x").map(String::as_str), Some(x));
+            assert!(actual.get("--empty").is_none());
+            if id != invalid {
+                assert_eq!(actual.get("left").map(String::as_str), Some(x));
+                assert_eq!(actual.get("top").map(String::as_str), Some("3px"));
+            }
+            if id == reset {
+                assert_eq!(actual.get("right").map(String::as_str), Some("8px"));
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_dependency_follows_cache_entries_not_interned_values() {
+        let mut dom = Dom::new();
+        let nodes = [
+            ("fluid shared", true),
+            ("fixed shared", false),
+            ("fixed generated", true),
+            ("fixed generated", true),
+            ("fixed shared", false),
+            ("fluid shared", true),
+        ]
+        .map(|(class, expected)| {
+            let id = dom.create_element("div");
+            dom.set_attr(id, "class", class);
+            dom.append(dom.body, id);
+            (id, expected)
+        });
+        let css = ".fluid { font-size: 2vw } .fixed { font-size: 20px }
+                   .shared::before { content: 'x'; font-size: 10px }
+                   .generated::before { content: 'x'; font-size: 1vw }";
+        let styler = Styler::new(
+            &[(Origin::Author, &Sheet::parse(css), dom.document)],
+            &Environment {
+                width: 1000.,
+                ..Environment::default()
+            },
+        );
+        let inherited = Arc::new(Style::new());
+        for wanted in [Parts::Only(PseudoElement::Before), Parts::Matching] {
+            let mut walk = Walk::new(&dom, &styler, (16., 19.2));
+            for (id, expected) in nodes {
+                let styled = walk.styled(id, &inherited, wanted);
+                assert!(
+                    styled
+                        .style
+                        .get("font-size")
+                        .is_some_and(|size| size == "20px")
+                );
+                assert_eq!(
+                    std::mem::take(&mut walk.used_viewport),
+                    if expected {
+                        Axes::WIDTH
+                    } else {
+                        Axes::default()
+                    },
+                    "node {id:?}"
+                );
+            }
         }
     }
 }

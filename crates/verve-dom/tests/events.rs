@@ -4,6 +4,8 @@ mod common;
 
 #[path = "events/clipboard.rs"]
 mod clipboard;
+#[path = "events/context_menu.rs"]
+mod context_menu;
 #[path = "events/drag.rs"]
 mod drag;
 #[path = "events/editing.rs"]

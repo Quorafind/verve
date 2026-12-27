@@ -7,6 +7,7 @@
 #   scripts/test.sh changed [base] [--dry-run] [-- <extra cargo test args>]
 #
 # Examples:
+#   scripts/test.sh browser window
 #   scripts/test.sh net http1
 #   scripts/test.sh boa jit-t2:arith -- --nocapture
 #   scripts/test.sh changed main --dry-run
@@ -31,6 +32,7 @@ Usage:
   scripts/test.sh <module> [feature] [--dry-run] [-- <extra cargo test args>]
   scripts/test.sh changed [base] [--dry-run] [-- <extra cargo test args>]
 
+Use 'scripts/test.sh browser window' for headless Rune window tests.
 Run 'scripts/test.sh list' to view all modules, features, and source mappings.
 EOF
 }
@@ -155,6 +157,7 @@ webview     GPUI webview component: DomView, AppRegion, keymap, frame_stats, scr
 
 browser     Standalone multi-tab zero-trust browser shell (verve-browser)
             sources: crates/verve-browser/
+            - window       Rune headless window scripts, screenshots, and frontend unit tests
             - tabs         Multi-tab lifecycle, switching/closing, background discard policy, and history
             - policy       Address bar URL normalization, disallowed scheme blocking, cookies, proxy, sandbox
             - guest        WebPageGuest isolate lifecycle, media integration, FOUC, and code cache
@@ -438,6 +441,9 @@ queue_feature() {
         webview:plan)
             add_step "-p verve-webview --lib" "plan:: text_measurer:: font_name:: bench::"
             ;;
+        browser:window)
+            add_step "-p verve-browser --no-default-features --features rune,devtools --bin verve-browser-rune --test rune"
+            ;;
         browser:tabs)
             add_step "-p verve-browser --lib" "app:: discard:: history::"
             add_step "-p verve-browser --test browser" "tabs_lifecycle:: discard_history::"
@@ -462,7 +468,7 @@ queue_feature() {
             add_step "-p verve-webview --lib"
             ;;
         browser:browser)
-            add_step "-p verve-browser --lib --test browser --test gpu_smoke"
+            queue_module browser ""
             ;;
         boa:heap)
             add_step "--manifest-path boa/Cargo.toml -p boa_heap"
@@ -549,7 +555,11 @@ queue_module() {
         gpu)       add_step "-p verve-gpu --lib --test gpu" ;;
         page)      add_step "-p verve-page --lib --test page" ;;
         webview)   add_step "-p verve-webview --lib" ;;
-        browser)   add_step "-p verve-browser --lib --test browser --test gpu_smoke" ;;
+        browser)
+            # Keep Rune and the default GPUI suite in separate feature sets.
+            queue_feature browser window
+            add_step "-p verve-browser --lib --test browser --test gpu_smoke"
+            ;;
         boa)       for f in heap mir masm regex jit-t1 jit-t2 builtins engine; do queue_feature boa "$f"; done ;;
         jit)       for f in t1 t2 diff verve; do queue_feature jit "$f"; done ;;
         *)
@@ -626,6 +636,8 @@ map_path_to_targets() {
         crates/verve-gpu/*)                      echo "gpu:" ;;
         crates/verve-page/*)                     echo "page:" ;;
         crates/verve-webview/*)                  echo "webview:" ;;
+        crates/verve-browser/src/rune_ui/*|crates/verve-browser/tests/rune/*|crates/verve-browser/tests/rune.rs|crates/verve-browser/tests/fixtures/rune[.-]*)
+            echo "browser:window" ;;
         crates/verve-browser/*)                  echo "browser:" ;;
         boa/core/heap/*)                         echo "boa:heap" ;;
         boa/core/mir/*)                          echo "boa:mir" ;;

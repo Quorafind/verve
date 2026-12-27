@@ -51,9 +51,11 @@ impl History {
         self.index = self.entries.len() - 1;
     }
 
-    /// Replaces the current entry's URL without altering the stack depth.
+    /// 跨文档替换不会新增后退步骤，也不能让新页面继承旧文档的标题。
+    /// 单页应用在同一文档内更新地址时使用 [Self::update_url]。
     pub fn replace(&mut self, url: String) {
         if let Some(entry) = self.entries.get_mut(self.index) {
+            entry.title = fallback_title(&url);
             entry.url = url;
         } else {
             self.push(url);
@@ -103,6 +105,9 @@ impl History {
 
 /// Produces a readable tab label when a page has not reported a `<title>` yet.
 pub fn fallback_title(url: &str) -> String {
+    if let Some(page) = crate::url_bar::InternalPage::parse(url) {
+        return page.title().to_owned();
+    }
     if url.eq_ignore_ascii_case(crate::url_bar::START_URL) {
         return "New Tab".to_owned();
     }
@@ -121,6 +126,23 @@ pub fn fallback_title(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_clears_the_previous_document_title_but_in_page_changes_keep_it() {
+        let mut history = History::new("https://first.test/".into());
+        history.push("https://second.test/".into());
+        history.update_title("First page".into());
+        history.replace("https://second.test/other".into());
+        assert_eq!(history.current().unwrap().title, "second.test");
+        history.update_title("New document".into());
+        history.update_url("https://second.test/other#chapter".into());
+        assert_eq!(history.current().unwrap().title, "New document");
+        assert_eq!(history.back().as_deref(), Some("https://first.test/"));
+        assert_eq!(
+            history.forward().as_deref(),
+            Some("https://second.test/other#chapter")
+        );
+    }
 
     #[test]
     fn push_back_forward_and_truncate_forward_stack() {
