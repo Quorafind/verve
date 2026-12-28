@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Verve — JavaScript, desktop apps &amp; browsing in pure Rust</title>
-  <meta name="description" content="One pure-Rust JavaScript and TypeScript runtime — zero Chromium, zero V8, zero JS polyfills — delivering a 27ms Node.js alternative, a single-binary Electron 39 replacement, and a standalone GPUI web browser.">
-  <meta name="keywords" content="Verve, Bushtit JS engine, Rust JavaScript runtime, TypeScript runtime, Node.js alternative, Electron replacement, zero Chromium, pure Rust browser, GPUI, Cranelift JIT, Immix GC, verve-browser">
+  <title>Verve — A GPU-accelerated browser built from scratch in Rust</title>
+  <meta name="description" content="Verve is a GPU-accelerated web browser built from scratch in Rust. Explore the browser, its JavaScript and TypeScript runtime, and tools for desktop apps.">
+  <meta name="keywords" content="Verve, Rust web browser, GPU acceleration, browser engine, WebGPU, Bushtit, JavaScript runtime, TypeScript, desktop apps">
   <meta name="author" content="Verve Contributors">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <meta name="theme-color" content="#f9f9f8">
@@ -18,18 +18,19 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Verve">
   <meta property="og:url" content="https://verve.rs/">
-  <meta property="og:title" content="Verve — JavaScript, desktop apps &amp; browsing in pure Rust">
-  <meta property="og:description" content="Zero Chromium, zero V8, zero JS polyfills. One pure-Rust runtime delivering a Node 22 &amp; TypeScript CLI, a single-binary Electron 39 replacement, and a standalone GPUI web browser.">
-  <meta property="og:image" content="https://verve.rs/og-image.jpg?v=2">
+  <meta property="og:title" content="Verve — A GPU-accelerated browser built from scratch in Rust">
+  <meta property="og:description" content="Verve is a GPU-accelerated web browser built from scratch in Rust. Explore the browser, its JavaScript and TypeScript runtime, and tools for desktop apps.">
+  <meta property="og:image" content="https://verve.rs/og-image.jpg?v=3">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Verve: JavaScript, desktop apps and browsing in pure Rust">
+  <meta property="og:image:alt" content="Verve — A GPU-accelerated browser built from scratch in Rust. Browser engine, JS/TS runtime and desktop apps.">
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Verve — JavaScript, desktop apps &amp; browsing in pure Rust">
-  <meta name="twitter:description" content="Pure-Rust Node.js &amp; TypeScript runtime, single-binary zero-Chromium Electron 39 replacement, and standalone GPUI web browser powered by the Bushtit JS engine.">
-  <meta name="twitter:image" content="https://verve.rs/og-image.jpg?v=2">
+  <meta name="twitter:title" content="Verve — A GPU-accelerated browser built from scratch in Rust">
+  <meta name="twitter:description" content="Verve is a GPU-accelerated web browser built from scratch in Rust. Explore the browser, its JavaScript and TypeScript runtime, and tools for desktop apps.">
+  <meta name="twitter:image" content="https://verve.rs/og-image.jpg?v=3">
+  <meta name="twitter:image:alt" content="Verve — A GPU-accelerated browser built from scratch in Rust. Browser engine, JS/TS runtime and desktop apps.">
 
   <!-- Editorial Serif + Technical Monospace -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -45,44 +46,43 @@
         "@type": "WebSite",
         "name": "Verve",
         "url": "https://verve.rs/",
-        "description": "A pure-Rust JavaScript and TypeScript runtime delivering a Node.js alternative, a zero-Chromium Electron replacement, and a standalone web browser."
+        "description": "Verve is a GPU-accelerated web browser built from scratch in Rust. Explore the browser, its JavaScript and TypeScript runtime, and tools for desktop apps."
       },
       {
         "@type": "SoftwareApplication",
-        "name": "Verve",
+        "name": "Verve Browser",
         "image": "https://verve.rs/favicon.svg?v=2",
-        "applicationCategory": "DeveloperApplication",
+        "applicationCategory": "BrowserApplication",
         "operatingSystem": "Windows, macOS, Linux",
-        "softwareVersion": "0.2.0 / browser 0.1.2",
         "license": "https://github.com/Quorafind/verve/blob/main/LICENSE-MIT",
         "url": "https://verve.rs/",
         "codeRepository": "https://github.com/Quorafind/verve",
-        "downloadUrl": "https://github.com/Quorafind/verve/releases",
-        "programmingLanguage": ["Rust", "JavaScript", "TypeScript"],
+        "downloadUrl": "https://github.com/Quorafind/verve/releases?q=browser-v",
+        "programmingLanguage": "Rust",
         "offers": {
           "@type": "Offer",
           "price": "0",
           "priceCurrency": "USD"
         },
-        "description": "One Rust runtime delivering three products with zero Chromium, zero V8, and zero JS polyfills: verve (Node 22 + TypeScript CLI), @verve/electron (single-binary Electron 39 replacement), and verve-browser (standalone multi-tab GPUI web browser)."
+        "description": "Verve is a GPU-accelerated web browser built from scratch in Rust. It uses its own page engine and runs JavaScript with Bushtit, without Chromium or V8."
       },
       {
         "@type": "FAQPage",
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "Does Verve use Chromium or V8?",
+            "name": "What is Verve?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. Verve has zero Chromium, zero V8, zero libuv, zero OpenSSL, and zero Skia C++. JavaScript runs on Bushtit — a pure-Rust engine with a bytecode interpreter, baseline & Cranelift optimizing JIT, and an Immix moving GC — while UI renders via verve-dom, verve-layout, verve-gpu, and GPUI."
+              "text": "Verve is a GPU-accelerated web browser built from scratch in Rust. Explore the browser, its JavaScript and TypeScript runtime, and tools for desktop apps."
             }
           },
           {
             "@type": "Question",
-            "name": "How fast is Verve compared to Node.js, Bun, and Deno?",
+            "name": "How does Verve use the GPU?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "On Windows release builds, Verve cold starts in 27.2 ms with 10.9 MB RSS compared to Node v22 (97.5 ms / 35.4 MB), Bun (109.7 ms / 104.2 MB), and Deno (253.7 ms / 45.4 MB), and loads 200 CommonJS modules 3.46x faster than Node."
+              "text": "The GPUI and Rune frontends share code for compositing page layers and presenting video on the GPU. Verve can fall back to software for unsupported effects and devices."
             }
           },
           {
@@ -90,7 +90,7 @@
             "name": "How well does Verve Browser support modern CSS and W3C Web Standards?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "In verve-browser v0.1.2, Verve passes 60,038 of 88,783 W3C WPT subtests (67.6%) across 17 core CSS specs (including 92.3% CSSOM, 97.7% CSS Color, 87.7% Selectors) and 527 of 816 pixel-accurate reftests (64.6%) with zero crashes."
+              "text": "In the v0.1.2 run, Verve Browser passed 60,038 of 88,783 W3C WPT subtests (67.6%) across 17 core CSS specs (including 92.3% CSSOM, 97.7% CSS Color, 87.7% Selectors) and 527 of 816 pixel-accurate reftests (64.6%) with zero crashes."
             }
           }
         ]
@@ -165,9 +165,9 @@
     }
 
     .topbar-inner {
-      max-width: var(--measure-max);
+      max-width: var(--frame-max);
       margin: 0 auto;
-      padding: 0 24px;
+      padding: 0 clamp(22px, 4vw, 48px);
       height: 54px;
       display: flex;
       align-items: center;
@@ -216,6 +216,7 @@
     .topnav {
       display: flex;
       align-items: center;
+      margin-left: auto;
       gap: 22px;
       font-size: 13px;
       color: var(--ink-secondary);
@@ -225,7 +226,13 @@
       transition: color 0.14s ease;
     }
 
-    .topnav a:hover {
+    .source-link {
+      color: var(--ink-secondary);
+      font-size: 13px;
+      white-space: nowrap;
+    }
+
+    .topnav a:hover, .source-link:hover {
       color: var(--ink);
     }
 
@@ -248,36 +255,47 @@
       border-bottom: 1px solid var(--rule);
     }
 
-    /* Hero section — centered measure inside the rails */
+    /* Browser overview */
     .hero {
-      max-width: var(--measure-max);
-      margin: 0 auto;
-      padding: 68px 24px 58px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+      align-items: center;
+      gap: clamp(28px, 4vw, 48px);
+      padding: clamp(36px, 5vw, 64px) clamp(22px, 4vw, 48px);
+    }
+
+    .browser-preview {
+      margin: 0;
+    }
+
+    .browser-preview img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border: 1px solid var(--rule-strong);
+      border-radius: 10px;
+      box-shadow: 0 12px 32px -10px rgb(24 24 52 / 18%);
+    }
+
+    .browser-preview figcaption {
+      margin-top: 14px;
+      color: var(--ink-muted);
+      font-size: 11.5px;
+      text-align: center;
     }
 
     .kicker {
       margin: 0 0 14px;
       font-size: 13px;
-      font-style: italic;
       color: var(--ink-secondary);
-    }
-
-    .kicker a {
-      color: var(--link);
-      text-decoration: underline;
-      text-underline-offset: 3px;
-      text-decoration-thickness: 1px;
-    }
-
-    .kicker a:hover {
-      text-decoration-thickness: 1.5px;
     }
 
     h1 {
       margin: 0 0 22px;
       font-family: var(--font-serif);
       font-weight: 400;
-      font-size: clamp(38px, 5.2vw, 56px);
+      font-size: clamp(35px, 4.6vw, 52px);
+      text-wrap: balance;
       line-height: 1.07;
       letter-spacing: -0.025em;
       color: var(--ink);
@@ -332,7 +350,7 @@
 
     .btn-secondary:hover {
       border-color: #a8a8a2;
-      background: #ffffff;
+      background: var(--surface-tint);
     }
 
     .runs-on {
@@ -342,10 +360,6 @@
       gap: 7px;
       font-size: 12.5px;
       color: var(--ink-muted);
-    }
-
-    .runs-label {
-      margin-right: 4px;
     }
 
     .pill {
@@ -369,48 +383,36 @@
       color: var(--ink-secondary);
     }
 
-    .pill-dashed {
-      background: transparent;
-      border: 1px dashed var(--rule-strong);
-      color: var(--ink-muted);
-    }
-
-    /* Key measured facts strip — pure data, no fake interaction */
-    .metrics-strip {
+    /* Browser features */
+    .features {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
       background: var(--surface);
     }
 
-    .metric-cell {
+    .feature {
       padding: 24px 26px;
       border-right: 1px solid var(--rule);
     }
 
-    .metric-cell:last-child {
+    .feature:last-child {
       border-right: 0;
     }
 
-    .metric-val {
+    .feature h2 {
       font-family: var(--font-serif);
       font-size: 30px;
       font-weight: 400;
       line-height: 1.1;
       letter-spacing: -0.02em;
       color: var(--ink);
-      margin-bottom: 6px;
+      margin: 0 0 8px;
     }
 
-    .metric-label {
+    .feature p {
+      margin: 0;
       font-size: 12.5px;
-      font-weight: 500;
-      color: var(--ink);
-      margin-bottom: 2px;
-    }
-
-    .metric-sub {
-      font-size: 11.5px;
-      color: var(--ink-muted);
+      color: var(--ink-secondary);
       line-height: 1.5;
     }
 
@@ -539,7 +541,7 @@
       grid-area: 1 / 1;
       place-self: stretch;
       min-width: 0;
-      background: rgba(249, 249, 248, 0.96);
+      background: var(--paper);
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -646,7 +648,7 @@
       letter-spacing: -0.015em;
     }
 
-    .product-ver {
+    .product-kind {
       font-size: 11.5px;
       color: var(--ink-muted);
     }
@@ -863,6 +865,11 @@
       line-height: 1.6;
     }
 
+    .stack-foot a {
+      color: var(--link);
+      text-decoration: underline;
+    }
+
     /* Benchmarks & Standards editorial table */
     .bench-grid {
       display: grid;
@@ -1063,16 +1070,25 @@
 
     /* Responsive adjustments */
     @media (max-width: 920px) {
-      .metrics-strip {
+      .hero {
+        grid-template-columns: minmax(0, 1fr);
+        max-width: var(--measure-max);
+        margin: 0 auto;
+      }
+
+      h1 {
+        font-size: clamp(34px, 7vw, 50px);
+      }
+
+      .features {
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
 
-      .metric-cell:nth-child(2) {
+      .feature:nth-child(2) {
         border-right: 0;
       }
 
-      .metric-cell:nth-child(1),
-      .metric-cell:nth-child(2) {
+      .feature:nth-child(-n+2) {
         border-bottom: 1px solid var(--rule);
       }
 
@@ -1122,17 +1138,42 @@
       }
 
       .topnav {
+        order: 1;
+        width: 100%;
+        justify-content: space-between;
         flex-wrap: wrap;
-        gap: 6px 14px;
-        font-size: 12px;
+        gap: 6px;
+        font-size: clamp(10px, 3.2vw, 12px);
+      }
+
+      .source-link {
+        margin-left: auto;
       }
 
       .topnav a {
         white-space: nowrap;
       }
 
-      .code-bar .tab-btn {
+      .tab-btn {
         padding: 0 6px;
+        font-size: 12px;
+      }
+
+      .code-bar {
+        gap: 4px;
+        padding: 0 10px;
+      }
+
+      .pg-bar .tabs {
+        flex-wrap: wrap;
+      }
+
+      .pg-bar .tab-btn {
+        min-height: 36px;
+      }
+
+      .code-foot {
+        flex-wrap: wrap;
       }
 
       .data-table {
@@ -1141,20 +1182,29 @@
       }
 
       .hero {
-        padding: 52px 18px 46px;
+        padding: 32px 18px;
       }
 
-      .metrics-strip {
+      .cta-row {
+        gap: 8px;
+      }
+
+      .btn {
+        padding: 0 10px;
+        font-size: 12px;
+      }
+
+      .features {
         grid-template-columns: 1fr;
       }
 
-      .metric-cell {
+      .feature {
         border-right: 0;
         border-bottom: 1px solid var(--rule);
         padding: 20px 18px;
       }
 
-      .metric-cell:last-child {
+      .feature:last-child {
         border-bottom: 0;
       }
 
@@ -1173,6 +1223,11 @@
       }
     }
   </style>
+  <noscript>
+    <style>
+      .pg-bar, .pg-grid, .code-bar, .copy-btn { display: none; }
+    </style>
+  </noscript>
 </head>
 <body>
   <header class="topbar">
@@ -1186,11 +1241,11 @@
       </a>
       <nav class="topnav" aria-label="Primary">
         <a href="#sandbox">Live Engine</a>
-        <a href="#products">Products</a>
+        <a href="#products">Ecosystem</a>
         <a href="#architecture">Architecture</a>
         <a href="#benchmarks">Benchmarks</a>
-        <a href="https://github.com/Quorafind/verve" rel="noopener">GitHub<span class="ext-arrow" aria-hidden="true">&#8599;</span></a>
       </nav>
+      <a class="source-link" href="https://github.com/Quorafind/verve" rel="noopener">GitHub<span class="ext-arrow" aria-hidden="true">&#8599;</span></a>
     </div>
   </header>
 
@@ -1198,84 +1253,65 @@
     <!-- Hero -->
     <section class="band" aria-labelledby="hero-title">
       <div class="hero">
-        <p class="kicker">
-          Pure Rust &middot;
-          <a href="https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md" rel="noopener">Bushtit JS</a>,
-          Immix GC &amp;
-          <a href="https://gpui.rs/" rel="noopener">GPUI</a>
-          &middot;
-          <a href="https://github.com/Quorafind/verve/releases/tag/browser-v0.1.2" rel="noopener">v0.2.0 / browser v0.1.2</a>
-        </p>
-
-        <h1 id="hero-title">
-          JavaScript, desktop apps<br>&amp; browsing in pure Rust
-        </h1>
-
-        <p class="lead">
-          Zero Chromium, zero V8, zero JS polyfills. One Rust runtime powering a 27&nbsp;ms Node.js &amp; TypeScript CLI, a single-binary Electron 39 replacement, and a standalone multi-tab web browser.
-        </p>
-
-        <div class="cta-row">
-          <a class="btn btn-primary" href="#start">Get Started</a>
-          <a class="btn btn-secondary" href="https://github.com/Quorafind/verve" rel="noopener">View on GitHub<span class="ext-arrow" aria-hidden="true">&#8599;</span></a>
+        <div class="hero-copy">
+          <p class="kicker">Verve Browser &middot; Open source</p>
+          <h1 id="hero-title">A GPU-accelerated browser <em>built from scratch in Rust.</em></h1>
+          <p class="lead">
+            Verve runs JavaScript, lays out pages and composites them on the GPU.
+            Its Rust engine also powers a JavaScript and TypeScript runtime,
+            embedded web views and desktop apps.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#start">Get Verve Browser</a>
+            <a class="btn btn-secondary" href="#sandbox">Try the engine</a>
+          </div>
+          <div class="runs-on" aria-label="Supported platforms">
+            <span class="pill">
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M11.18 8.35c-.02-1.66 1.35-2.46 1.41-2.5-.77-1.13-1.97-1.28-2.4-1.3-1.02-.1-2 .6-2.52.6-.52 0-1.32-.59-2.18-.57-1.12.02-2.16.65-2.74 1.66-1.17 2.02-.3 5.02.84 6.66.56.8 1.22 1.71 2.09 1.68.84-.03 1.16-.54 2.18-.54 1.01 0 1.3.54 2.19.52.9-.02 1.47-.82 2.02-1.63.64-.93.9-1.84.92-1.89-.02-.01-1.79-.69-1.81-2.69zM9.53 3.47c.46-.56.78-1.34.69-2.12-.67.03-1.48.45-1.96 1.01-.43.5-.8 1.29-.7 2.05.75.06 1.51-.38 1.97-.94z"/></svg>
+              macOS
+            </span>
+            <span class="pill">
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 2.75 7.4 1.9v5.7H1.5V2.75zm6.85-.99L14.5.9v6.7H8.35V1.76zM1.5 8.4h5.9v5.7l-5.9-.85V8.4zm6.85 0h6.15v6.7l-6.15-.86V8.4z"/></svg>
+              Windows
+            </span>
+            <span class="pill">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 13.5c-1.4 0-2-.8-1.5-2.1.6-1.5 1-3 1-5a3 3 0 1 1 6 0c0 2 .4 3.5 1 5 .5 1.3-.1 2.1-1.5 2.1H5.5Z"/><circle cx="7" cy="5.5" r=".5" fill="currentColor" stroke="none"/><circle cx="9" cy="5.5" r=".5" fill="currentColor" stroke="none"/></svg>
+              Linux
+            </span>
+          </div>
         </div>
-
-        <div class="runs-on" aria-label="Supported platforms">
-          <span class="runs-label">Runs on</span>
-          <span class="pill">
-            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M11.18 8.35c-.02-1.66 1.35-2.46 1.41-2.5-.77-1.13-1.97-1.28-2.4-1.3-1.02-.1-2 .6-2.52.6-.52 0-1.32-.59-2.18-.57-1.12.02-2.16.65-2.74 1.66-1.17 2.02-.3 5.02.84 6.66.56.8 1.22 1.71 2.09 1.68.84-.03 1.16-.54 2.18-.54 1.01 0 1.3.54 2.19.52.9-.02 1.47-.82 2.02-1.63.64-.93.9-1.84.92-1.89-.02-.01-1.79-.69-1.81-2.69zM9.53 3.47c.46-.56.78-1.34.69-2.12-.67.03-1.48.45-1.96 1.01-.43.5-.8 1.29-.7 2.05.75.06 1.51-.38 1.97-.94z"/></svg>
-            macOS
-          </span>
-          <span class="pill">
-            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 2.75 7.4 1.9v5.7H1.5V2.75zm6.85-.99L14.5.9v6.7H8.35V1.76zM1.5 8.4h5.9v5.7l-5.9-.85V8.4zm6.85 0h6.15v6.7l-6.15-.86V8.4z"/></svg>
-            Windows
-          </span>
-          <span class="pill">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 13.5c-1.4 0-2-.8-1.5-2.1.6-1.5 1-3 1-5a3 3 0 1 1 6 0c0 2 .4 3.5 1 5 .5 1.3-.1 2.1-1.5 2.1H5.5Z"/><circle cx="7" cy="5.5" r=".5" fill="currentColor" stroke="none"/><circle cx="9" cy="5.5" r=".5" fill="currentColor" stroke="none"/></svg>
-            Linux
-          </span>
-          <span class="pill">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M5.5 6.2 7.5 8l-2 1.8M8.8 9.8h2"/></svg>
-            x86_64 (Cranelift JIT)
-          </span>
-          <span class="pill pill-dashed">
-            aarch64 (interpreter)
-          </span>
-        </div>
+        <figure class="browser-preview">
+          <img src="/verve-browser.png" width="1024" height="650" fetchpriority="high" alt="Verve Browser with a vertical tab sidebar, workspace switcher and new tab shortcuts">
+          <figcaption>New tab in Verve Browser &middot; Rune preview</figcaption>
+        </figure>
       </div>
     </section>
 
-    <!-- Key Measured Facts Strip -->
-    <section class="band" aria-label="Key measured numbers">
-      <div class="metrics-strip">
-        <div class="metric-cell">
-          <div class="metric-val">27.2 ms</div>
-          <div class="metric-label">Cold start</div>
-          <div class="metric-sub">vs Node v22 (97.5 ms) &middot; 3.6&times;</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-val">10.9 MB</div>
-          <div class="metric-label">Runtime memory</div>
-          <div class="metric-sub">vs Node v22 (35.4 MB) &middot; 3.2&times;</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-val">38&ndash;45 MiB</div>
-          <div class="metric-label">Electron binary</div>
-          <div class="metric-sub">5.4&times; smaller on Obsidian 1.9.14</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-val">67.6% WPT</div>
-          <div class="metric-label">60,038 CSS subtests</div>
-          <div class="metric-sub">100% test262 JIT parity</div>
-        </div>
+    <section class="band features" aria-label="Browser features">
+      <div class="feature">
+        <h2>Workspaces</h2>
+        <p>Group tabs and pinned sites by project.</p>
+      </div>
+      <div class="feature">
+        <h2>Split view</h2>
+        <p>Read two pages side by side in one window.</p>
+      </div>
+      <div class="feature">
+        <h2>Graphics</h2>
+        <p>Run WebGL and WebGPU content on the GPU.</p>
+      </div>
+      <div class="feature">
+        <h2>Video</h2>
+        <p>Display decoded frames directly from GPU textures on supported devices.</p>
       </div>
     </section>
 
     <!-- Live WASM Browser Engine Playground -->
     <section class="band pg-wrap" id="sandbox" aria-labelledby="sandbox-title">
       <div class="section-head">
-        <p class="section-kicker">Compiled directly from Rust to WebAssembly &mdash; Bushtit JS + verve-dom + Taffy + tiny-skia &middot; zero iframe</p>
-        <h2 id="sandbox-title">Live Verve browser engine</h2>
+        <p class="section-kicker">Edit HTML, CSS and JavaScript locally in your browser</p>
+        <h2 id="sandbox-title">Try the Verve engine in WebAssembly</h2>
+        <noscript><p>Enable JavaScript to run the playground, or <a href="#start">try Verve locally</a>.</p></noscript>
       </div>
 
       <div class="pg-bar">
@@ -1305,12 +1341,13 @@
           <div class="pg-canvas-box">
             <canvas class="pg-canvas" id="pg-canvas" width="540" height="430" tabindex="0"></canvas>
             <div class="pg-overlay" id="pg-overlay">
-              <p class="pg-overlay-title">Run the real Rust engine in this canvas</p>
+              <p class="pg-overlay-title">Render a page with Verve</p>
               <p class="pg-overlay-sub">
-                Lazy-loads Verve compiled to WebAssembly (Bushtit JS + Immix GC + verve-dom + verve-layout + tiny-skia + bundled OFL fonts). Edit HTML/CSS/JS on the left, click buttons, type into inputs, or scroll inside the canvas.
+                Verve runs your code with Bushtit, builds the layout and draws it into this canvas with tiny-skia.
+                Choose an example, edit the source and press Render.
               </p>
               <button class="btn btn-primary" id="pg-load" type="button">Load Verve Engine (WASM)</button>
-              <p class="pg-overlay-note" id="pg-size">~4.5 MB Brotli on-demand &middot; zero iframe &middot; runs 100% locally in your browser</p>
+              <p class="pg-overlay-note" id="pg-size">~4.5 MB compressed &middot; loads on demand</p>
             </div>
           </div>
 
@@ -1319,27 +1356,45 @@
       </div>
     </section>
 
-    <!-- Three Products -->
+    <!-- Ecosystem -->
     <section class="band" id="products" aria-labelledby="products-title">
       <div class="section-head">
-        <p class="section-kicker">One workspace &mdash; zero V8, zero Chromium, zero Skia C++</p>
-        <h2 id="products-title">Three products, one pure-Rust stack</h2>
+        <p class="section-kicker">The Verve ecosystem</p>
+        <h2 id="products-title">One engine for browsing, scripting and desktop apps</h2>
       </div>
 
       <div class="products-grid">
         <article class="product-cell">
           <div>
             <div class="product-meta">
-              <h3 class="product-name">verve</h3>
-              <span class="product-ver">v0.2.0</span>
+              <h3 class="product-name">verve-browser</h3>
+              <span class="product-kind">Browser</span>
             </div>
             <p class="product-desc">
-              Standalone Node.js 22 &amp; TypeScript CLI and embeddable Rust isolate runtime with zero JS polyfills and default zero-trust permissions.
+              Browse in a native window or use the same page engine to check a site from the command line.
             </p>
             <ul class="product-list">
-              <li>Zero-config TypeScript via oxc + persistent bytecode cache</li>
-              <li>Native node:sqlite, N-API v10 addons, rustls, WebCrypto &amp; Wasm</li>
-              <li>Built-in <code>verve install</code> (never runs untrusted postinstall scripts)</li>
+              <li>A separate JavaScript isolate for each tab</li>
+              <li>Flexbox, Grid, SVG and CSS animations</li>
+              <li>Headless page checks and PNG screenshots</li>
+            </ul>
+          </div>
+          <code class="cmd-chip">$ verve-browser https://verve.rs</code>
+        </article>
+
+        <article class="product-cell">
+          <div>
+            <div class="product-meta">
+              <h3 class="product-name">verve</h3>
+              <span class="product-kind">JS / TS runtime</span>
+            </div>
+            <p class="product-desc">
+              Run scripts and services with Bushtit, the JavaScript engine that executes scripts in Verve tabs.
+            </p>
+            <ul class="product-list">
+              <li>Run TypeScript without a build step</li>
+              <li>Use Node.js APIs and npm packages</li>
+              <li>Embed a JavaScript isolate in a Rust app</li>
             </ul>
           </div>
           <code class="cmd-chip">$ verve run --allow-read app.ts</code>
@@ -1349,98 +1404,83 @@
           <div>
             <div class="product-meta">
               <h3 class="product-name">@verve/electron</h3>
-              <span class="product-ver">v39.2.0-verve.3</span>
+              <span class="product-kind">Desktop</span>
             </div>
             <p class="product-desc">
-              Single-binary (38&ndash;45&nbsp;MiB) drop-in Electron 39 replacement rendering desktop apps directly on the GPU through GPUI.
+              Build desktop apps with Electron APIs and the browser’s DOM, layout and GPU rendering code.
             </p>
             <ul class="product-list">
-              <li>Crash-isolated main &amp; renderer threads (~0.07&nbsp;ms IPC)</li>
-              <li>Proven on Obsidian 1.9.14: 5.4&times; smaller, 43% less idle RAM</li>
-              <li>Direct <code>.asar</code> boot or drop-in npm alias override</li>
+              <li>Separate main and renderer isolates</li>
+              <li>Native windows with GPUI</li>
+              <li>Launch an existing <code>.asar</code> archive</li>
             </ul>
           </div>
           <code class="cmd-chip">$ ./electron app.asar</code>
         </article>
-
-        <article class="product-cell">
-          <div>
-            <div class="product-meta">
-              <h3 class="product-name">verve-browser</h3>
-              <span class="product-ver">v0.1.2</span>
-            </div>
-            <p class="product-desc">
-              Multi-tab pure-Rust web browser with per-tab isolate sandboxing, HTTP/2 preload scanner, WebGL 1/2, WebGPU, and modern CSS layout.
-            </p>
-            <ul class="product-list">
-              <li>Per-tab zero-trust sandbox + clamped JIT budgets &amp; <code>--jitless</code></li>
-              <li>Float wrapping, Grid abspos, CSSOM, @scope, @container &amp; Web Animations</li>
-              <li>Built-in headless <code>--check</code> &amp; software <code>--screenshot</code></li>
-            </ul>
-          </div>
-          <code class="cmd-chip">$ verve-browser --check https://verve.rs</code>
-        </article>
       </div>
     </section>
 
-    <!-- Usage + Pure-Rust Architecture -->
+    <!-- Usage and architecture -->
     <section class="band" id="architecture" aria-labelledby="arch-title">
       <div class="section-head">
-        <p class="section-kicker">Direct API usage alongside the underlying pure-Rust stack</p>
-        <h2 id="arch-title">Usage &amp; pure-Rust architecture</h2>
+        <p class="section-kicker">Inside the Rust browser engine</p>
+        <h2 id="arch-title">From a URL to a frame on screen</h2>
       </div>
 
       <div class="arch-grid">
         <div class="code-col">
           <div class="code-bar">
             <div class="tabs" role="tablist" aria-label="Product usage examples">
-              <button class="tab-btn" role="tab" aria-selected="true" data-tab="cli">verve CLI</button>
-              <button class="tab-btn" role="tab" aria-selected="false" data-tab="electron">@verve/electron</button>
-              <button class="tab-btn" role="tab" aria-selected="false" data-tab="browser">verve-browser</button>
+              <button class="tab-btn" role="tab" aria-selected="true" data-tab="browser">Browser</button>
+              <button class="tab-btn" role="tab" aria-selected="false" data-tab="cli">CLI</button>
+              <button class="tab-btn" role="tab" aria-selected="false" data-tab="electron">Desktop</button>
             </div>
             <div class="code-bar-right">
-              <span class="code-file" id="code-file">app.ts</span>
+              <span class="code-file" id="code-file">verve-browser.sh</span>
               <button class="copy-btn" id="copy-example" type="button">Copy</button>
             </div>
           </div>
-          <div class="code-pane" id="code-pane" aria-live="polite"></div>
+          <div class="code-pane" id="code-pane" aria-live="polite">
+            <noscript><pre class="snippet-pre">verve-browser https://verve.rs
+verve-browser --check verve://start --web-fonts --screenshot start.png</pre></noscript>
+          </div>
           <div class="code-foot">
             <span>Run locally</span>
-            <code id="code-run">$ verve run --allow-read app.ts</code>
+            <code id="code-run">$ verve-browser https://verve.rs</code>
           </div>
         </div>
 
-        <aside class="stack-col" aria-label="Pure-Rust architecture layers">
+        <aside class="stack-col" aria-label="Browser engine architecture">
           <div>
-            <h3 class="stack-heading">Full stack in pure Rust</h3>
-            <p class="stack-sub">No V8, no Chromium, no libuv, no OpenSSL, no Skia C++.</p>
+            <h3 class="stack-heading">How Verve renders a page</h3>
+            <p class="stack-sub">Verve implements the browser engine in Rust without Chromium or V8.</p>
 
             <ul class="stack-list">
               <li>
-                <div class="stack-layer">JS / TS Engine</div>
-                <div class="stack-detail">Bushtit JS (bytecode interpreter, baseline &amp; Cranelift optimizing JIT), Immix moving GC, oxc TS stripper.</div>
+                <div class="stack-layer">Network</div>
+                <div class="stack-detail"><code>verve-net</code> fetches the document, stylesheets, scripts and images.</div>
               </li>
               <li>
-                <div class="stack-layer">Node &amp; Web APIs</div>
-                <div class="stack-detail">Native Rust <code>node:*</code>, <code>node:sqlite</code>, N-API v10, <code>rustls</code> TLS, WebCrypto, Fetch &amp; WebAssembly.</div>
+                <div class="stack-layer">HTML &amp; CSS</div>
+                <div class="stack-detail"><code>verve-dom</code> builds the document tree and applies CSS rules.</div>
               </li>
               <li>
-                <div class="stack-layer">DOM, CSS &amp; Layout</div>
-                <div class="stack-detail"><code>verve-dom</code> + <code>verve-layout</code> (Flow, Floats, Flexbox, Grid, Tables, CSSOM, Transitions &amp; Animations).</div>
+                <div class="stack-layer">JavaScript</div>
+                <div class="stack-detail">Bushtit runs page scripts that handle input and update the DOM.</div>
               </li>
               <li>
-                <div class="stack-layer">GPU &amp; Compositing</div>
-                <div class="stack-detail">GPUI windowing, <code>wgpu</code> (Metal / DirectX / Vulkan), WebGL 1/2, WebGPU, software screenshot backend.</div>
+                <div class="stack-layer">Layout</div>
+                <div class="stack-detail"><code>verve-layout</code> shapes text, positions elements and builds a display list.</div>
               </li>
               <li>
-                <div class="stack-layer">Security &amp; Isolation</div>
-                <div class="stack-detail">Default zero-trust CLI permissions, per-tab sandboxed isolates, clamped JIT budgets &amp; <code>--jitless</code>.</div>
+                <div class="stack-layer">GPU compositing</div>
+                <div class="stack-detail">GPUI and the experimental Rune frontend share GPU composition and video presentation code. Unsupported effects can fall back to software.</div>
               </li>
             </ul>
           </div>
 
           <p class="stack-foot">
-            Embed the runtime directly in Rust via the <code>verve</code> crate or ship standalone prebuilt binaries on macOS, Windows, and Linux.
+            Rust apps can embed the page engine through <a href="https://github.com/Quorafind/verve/tree/main/crates/verve-webview"><code>verve-webview</code></a>.
           </p>
         </aside>
       </div>
@@ -1449,13 +1489,54 @@
     <!-- Measured Benchmarks & Standards -->
     <section class="band" id="benchmarks" aria-labelledby="bench-title">
       <div class="section-head">
-        <p class="section-kicker">Measured on release builds &mdash; reproducible from source</p>
-        <h2 id="bench-title">Benchmarks &amp; web-standards compliance</h2>
+        <p class="section-kicker">Browser, desktop and command-line results</p>
+        <h2 id="bench-title">Web standards &amp; benchmarks</h2>
       </div>
 
       <div class="bench-grid">
         <div class="bench-col">
-          <h3 class="bench-title">Cold start, memory &amp; module graph loading</h3>
+          <h3 class="bench-title">Browser CSS, JavaScript parity &amp; desktop app size</h3>
+          <p class="bench-note">CSS results from verve-browser v0.1.2 &middot; 3,804 WPT testharness files + 816 pixel reftests</p>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Suite / Workload</th>
+                <th class="num">Result</th>
+                <th class="num">Rate / Gain</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="is-verve">
+                <td>W3C WPT CSS (17 core specs)</td>
+                <td class="num">60,038 / 88,783</td>
+                <td class="num">67.6%</td>
+              </tr>
+              <tr>
+                <td>&nbsp;&nbsp;Color / CSSOM / Selectors</td>
+                <td class="num">21,361 / 22,701</td>
+                <td class="num">97.7 &middot; 92.3 &middot; 87.7%</td>
+              </tr>
+              <tr>
+                <td>WPT Pixel Reftests (5 suites)</td>
+                <td class="num">527 / 816</td>
+                <td class="num">64.6% <span class="delta">(0 crash)</span></td>
+              </tr>
+              <tr class="is-verve">
+                <td>test262 (interpreter vs JIT)</td>
+                <td class="num">47,536 / 47,536</td>
+                <td class="num">100.0% <span class="delta">(0 diffs)</span></td>
+              </tr>
+              <tr>
+                <td>Obsidian 1.9.14 (@verve/electron)</td>
+                <td class="num">65.8 MiB vs 353 MiB</td>
+                <td class="num">5.4&times; <span class="delta">(-43% RAM)</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="bench-col">
+          <h3 class="bench-title">CLI cold start, memory &amp; module loading</h3>
           <p class="bench-note">Windows x86_64 release &middot; no cache (<code>-e 0</code> / 200 CJS / 120 TS)</p>
           <table class="data-table">
             <thead>
@@ -1499,108 +1580,58 @@
             </tbody>
           </table>
         </div>
-
-        <div class="bench-col">
-          <h3 class="bench-title">W3C WPT CSS, test262 &amp; real Electron app</h3>
-          <p class="bench-note">verve-browser v0.1.2 &middot; 3,804 WPT testharness files + 816 pixel reftests</p>
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Suite / Workload</th>
-                <th class="num">Result</th>
-                <th class="num">Rate / Gain</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr class="is-verve">
-                <td>W3C WPT CSS (17 core specs)</td>
-                <td class="num">60,038 / 88,783</td>
-                <td class="num">67.6%</td>
-              </tr>
-              <tr>
-                <td>&nbsp;&nbsp;Color / CSSOM / Selectors</td>
-                <td class="num">21,361 / 22,701</td>
-                <td class="num">97.7 &middot; 92.3 &middot; 87.7%</td>
-              </tr>
-              <tr>
-                <td>WPT Pixel Reftests (5 suites)</td>
-                <td class="num">527 / 816</td>
-                <td class="num">64.6% <span class="delta">(0 crash)</span></td>
-              </tr>
-              <tr class="is-verve">
-                <td>test262 (interpreter vs JIT)</td>
-                <td class="num">47,536 / 47,536</td>
-                <td class="num">100.0% <span class="delta">(0 diffs)</span></td>
-              </tr>
-              <tr>
-                <td>Obsidian 1.9.14 (@verve/electron)</td>
-                <td class="num">65.8 MiB vs 353 MiB</td>
-                <td class="num">5.4&times; <span class="delta">(-43% RAM)</span></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
       </div>
     </section>
 
     <!-- Get Started -->
     <section id="start" aria-labelledby="start-title">
       <div class="section-head">
-        <p class="section-kicker">Six-platform prebuilt binaries &mdash; MIT OR Apache-2.0</p>
-        <h2 id="start-title">Get started</h2>
+        <p class="section-kicker">Download the archive for your platform, extract it and open verve-browser.</p>
+        <h2 id="start-title">Get Verve Browser</h2>
       </div>
 
       <div class="start-grid">
         <div class="start-cell">
-          <div class="snippet-block">
-            <div class="snippet-top">
-              <span>Quick commands</span>
-              <button class="copy-btn" id="copy-start" type="button">Copy</button>
-            </div>
-            <pre class="snippet-pre" id="start-cmds"># Run TypeScript directly with default zero-trust permissions
-verve run --allow-read --allow-net server.ts
-
-# Drop-in replacement for Electron 39
-npm install -D electron@npm:@verve/electron
-
-# Verify any page headlessly with Verve Browser v0.1.2
-verve-browser --check https://verve.rs --screenshot out.png</pre>
-          </div>
-        </div>
-
-        <div class="start-cell">
           <ul class="link-list">
             <li>
-              <a href="https://github.com/Quorafind/verve/releases/tag/browser-v0.1.2" rel="noopener">
-                <span class="link-label">Verve Browser v0.1.2<span class="ext-arrow">&#8599;</span></span>
-                <span class="link-sub">macOS &middot; Win &middot; Linux</span>
+              <a href="https://github.com/Quorafind/verve/releases?q=browser-v" rel="noopener">
+                <span class="link-label">Download Verve Browser<span class="ext-arrow">&#8599;</span></span>
+                <span class="link-sub">macOS &middot; Windows &middot; Linux</span>
               </a>
             </li>
             <li>
-              <a href="https://github.com/Quorafind/verve/releases/tag/electron-v39.2.0-verve.3" rel="noopener">
-                <span class="link-label">Verve Electron v39.2.0-verve.3<span class="ext-arrow">&#8599;</span></span>
-                <span class="link-sub">Single-binary runtime</span>
+              <a href="https://github.com/Quorafind/verve#building-from-source" rel="noopener">
+                <span class="link-label">Build from source<span class="ext-arrow">&#8599;</span></span>
+                <span class="link-sub">GPUI &amp; Rune</span>
               </a>
             </li>
             <li>
-              <a href="https://github.com/Quorafind/verve/releases/tag/v0.2.0" rel="noopener">
-                <span class="link-label">Verve CLI v0.2.0<span class="ext-arrow">&#8599;</span></span>
-                <span class="link-sub">Node 22 + TS runtime</span>
+              <a href="https://github.com/Quorafind/verve/blob/main/docs/README.md" rel="noopener">
+                <span class="link-label">Documentation<span class="ext-arrow">&#8599;</span></span>
+                <span class="link-sub">Browser &middot; CLI &middot; Desktop</span>
               </a>
             </li>
             <li>
-              <a href="https://github.com/Quorafind/verve/blob/main/CHANGELOG.md" rel="noopener">
-                <span class="link-label">Changelog &amp; Docs<span class="ext-arrow">&#8599;</span></span>
-                <span class="link-sub">Architecture &amp; guides</span>
-              </a>
-            </li>
-            <li>
-              <a href="/llms.txt">
-                <span class="link-label">llms.txt</span>
-                <span class="link-sub">Machine-readable spec</span>
+              <a href="https://github.com/Quorafind/verve/releases" rel="noopener">
+                <span class="link-label">All releases<span class="ext-arrow">&#8599;</span></span>
+                <span class="link-sub">Including CLI &amp; Electron</span>
               </a>
             </li>
           </ul>
+        </div>
+
+        <div class="start-cell">
+          <div class="snippet-block">
+            <div class="snippet-top">
+              <span>With verve-browser on your PATH</span>
+              <button class="copy-btn" id="copy-start" type="button">Copy</button>
+            </div>
+            <pre class="snippet-pre" id="start-cmds"># Open a website
+verve-browser https://verve.rs
+
+# Capture the built-in start page offline
+verve-browser --check verve://start --web-fonts --screenshot start.png</pre>
+          </div>
         </div>
       </div>
     </section>
@@ -1608,7 +1639,7 @@ verve-browser --check https://verve.rs --screenshot out.png</pre>
 
   <footer>
     <div class="footer-inner">
-      <span class="footer-brand"><img src="/icons/verve-bw-mark-black.svg" width="20" height="20" alt="">Verve &mdash; pure-Rust JS/TS runtime, Electron replacement &amp; web browser. Licensed under MIT OR Apache-2.0.</span>
+      <span class="footer-brand"><img src="/icons/verve-bw-mark-black.svg" width="20" height="20" alt="">Verve &mdash; A GPU-accelerated browser built from scratch in Rust. MIT OR Apache-2.0.</span>
       <div class="footer-links">
         <a href="https://github.com/Quorafind/verve" rel="noopener">GitHub</a>
         <a href="https://github.com/Quorafind/verve/releases" rel="noopener">Releases</a>
@@ -1707,40 +1738,30 @@ app.whenReady().then(createWindow);
         },
         browser: {
           file: "verve-browser.sh",
-          cmd: "$ verve-browser --check https://verve.rs",
-          raw: `# Launch multi-tab sandboxed browser (zero Chromium)
+          cmd: "$ verve-browser https://verve.rs",
+          raw: `# Open a website
 verve-browser https://verve.rs
 
 # Run headless verification + software screenshot
 verve-browser \\
-  --check https://verve.rs \\
+  --check https://verve.rs --web-fonts \\
   --screenshot verve-check.png \\
   --timeout 15
 
-# Strict zero-JIT mode for locked-down environments
-verve-browser --jitless --check verve://start
-
-# Per-tab sandbox guarantees:
-#   - Zero Node globals, zero filesystem access
-#   - Clamped JIT memory (16 MiB live / 64 MiB total)
-#   - HTTP/2 preload scanner + WebGL 1/2 + WebGPU`,
+# Check the built-in start page without the JIT
+verve-browser --jitless --check verve://start`,
           lines: [
-            '<span class="cm"># Launch multi-tab sandboxed browser (zero Chromium)</span>',
+            '<span class="cm"># Open a website</span>',
             '<span class="fn">verve-browser</span> https://verve.rs',
             "",
             '<span class="cm"># Run headless verification + software screenshot</span>',
             '<span class="fn">verve-browser</span> \\',
-            '  --check https://verve.rs \\',
+            '  --check https://verve.rs --web-fonts \\',
             '  --screenshot verve-check.png \\',
             '  --timeout <span class="nu">15</span>',
             "",
-            '<span class="cm"># Strict zero-JIT mode for locked-down environments</span>',
-            '<span class="fn">verve-browser</span> --jitless --check verve://start',
-            "",
-            '<span class="cm"># Per-tab sandbox guarantees:</span>',
-            '<span class="cm">#   - Zero Node globals, zero filesystem access</span>',
-            '<span class="cm">#   - Clamped JIT memory (16 MiB live / 64 MiB total)</span>',
-            '<span class="cm">#   - HTTP/2 preload scanner + WebGL 1/2 + WebGPU</span>'
+            '<span class="cm"># Check the built-in start page without the JIT</span>',
+            '<span class="fn">verve-browser</span> --jitless --check verve://start'
           ]
         }
       };
@@ -1750,7 +1771,7 @@ verve-browser --jitless --check verve://start
       const runLabel = document.getElementById("code-run");
       const copyExampleBtn = document.getElementById("copy-example");
       const tabBtns = document.querySelectorAll("[data-tab]");
-      let currentKey = "cli";
+      let currentKey = document.querySelector('[data-tab][aria-selected="true"]').dataset.tab;
 
       function renderTab(key) {
         currentKey = key;
@@ -1790,7 +1811,7 @@ verve-browser --jitless --check verve://start
         return startCmds ? startCmds.textContent.trim() : "";
       });
 
-      renderTab("cli");
+      renderTab(currentKey);
     })();
   </script>
   <script type="module" src="/sandbox.js"></script>

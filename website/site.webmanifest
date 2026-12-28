@@ -1,5 +1,6 @@
 {
-  "name": "Verve — Pure Rust JS/TS Runtime, Electron Replacement & Browser",
+  "name": "Verve Browser",
+  "description": "A GPU-accelerated web browser built from scratch in Rust.",
   "short_name": "Verve",
   "start_url": "/",
   "display": "standalone",

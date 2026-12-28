@@ -1,27 +1,28 @@
 # Verve
 
-> Fast, lightweight JS, apps & browsing in pure Rust. Zero Chromium. Zero V8. Zero JS polyfills.
+> Verve is a GPU-accelerated web browser built from scratch in Rust.
 
-Verve (https://verve.rs, https://github.com/Quorafind/verve) is an open-source (MIT OR Apache-2.0) JavaScript and TypeScript runtime stack written natively in Rust (1.95).
+Verve is open source under MIT OR Apache-2.0. It uses its own page engine and the Bushtit JavaScript engine without Chromium or V8.
 
-## Products
+## Verve Browser
 
-- `verve` (v0.2.0): Standalone Node.js 22 & TypeScript CLI and embeddable Rust isolate runtime (`verve::Runtime`, `verve::isolate`). Features zero-config TypeScript via `oxc`, built-in `verve install` (never runs untrusted lifecycle scripts), default zero-trust permission sandbox, N-API v10 `.node` addons, native `node:sqlite`, `rustls` TLS, WebCrypto, WebAssembly (`wasmi`), and persistent bytecode code cache. Cold start 27.2 ms / 10.9 MB RSS (3.6x faster and 3.2x lighter than Node.js v22).
-- `@verve/electron` (v39.2.0-verve.3): Single-binary (~38-45 MiB) zero-Chromium drop-in replacement for Electron 39.2.0. Runs main and renderer isolates as crash-isolated Rust threads with ~0.07 ms IPC. Proven on Obsidian 1.9.14: 5.4x smaller footprint (65.8 MiB vs 353 MiB), 16% faster startup, 43% less idle RAM, 60 fps scrolling.
-- `verve-browser` (v0.1.2): Standalone multi-tab pure-Rust web browser with zero Electron or Chromium dependencies, built on `verve-dom`, `verve-layout` (Taffy + CJK shaping, 0.42 ms O(subtree) incremental layout), `verve-net` (shared HTTP/2 + preload scanner), `verve-gpu` (wgpu WebGL 1/2 & WebGPU), HTML5 media/MSE, and GPUI GPU rendering, with per-tab sandboxing and headless `--check` / `--screenshot` modes.
-- Live WebAssembly Engine Sandbox on `https://verve.rs/#sandbox`: The real pure-Rust Verve browser stack (Bushtit JS engine + Immix GC + `verve-dom` + `verve-layout` + `tiny-skia` + `rustybuzz`/`skrifa` + bundled OFL fonts) compiled to WebAssembly (~4.5 MB Brotli, lazy-loaded on demand) rendering editable HTML, CSS, JavaScript, Canvas 2D, and inline SVG pixel-by-pixel inside a `<canvas>` with zero iframes.
+- [Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v) for Windows, macOS or Linux. Run `verve-browser https://verve.rs` to open a website or `verve-browser --check verve://start --web-fonts --screenshot start.png` to capture the start page offline.
+- [Workspaces](https://github.com/Quorafind/verve/blob/main/docs/browser-workspaces.md) group tabs, pinned sites and split views.
+- [Online playground](https://verve.rs/#sandbox) runs a WebAssembly build locally. It renders HTML, CSS and JavaScript to a canvas using tiny-skia.
 
-## Engine, Benchmarks & Standards
+## Engine and ecosystem
 
-- Engine: Bushtit, a pure-Rust JS engine with a bytecode interpreter, baseline template JIT, Cranelift SSA optimizing compiler (with OSR & polymorphic SFI inlining), Immix generational moving GC, and regex JIT.
-- Cold Start & Module Loading (Windows x86_64 release): 27.2 ms / 10.9 MB RSS (`-e 0`), 200 CJS modules in 105.4 ms (3.46x faster than Node), 200 ESM in 124.5 ms (1.92x faster), 120 TS in 87.8 ms (3.06x faster).
-- ECMAScript Correctness: 47,536 / 47,536 official test262 differential checks (interpreter vs optimizing JIT) with 0 differences and 0 panics.
-- W3C WPT CSS Compliance (`verve-browser` v0.1.2): 60,038 / 88,783 passing subtests (67.6%) across 17 core CSS specs (3,804 files, 0 crashes) — CSS Color 97.7%, CSSOM 92.3%, Selectors 87.7%, CSS Sizing 67.7%, CSS Transitions 65.3%; plus 527 / 816 pixel-accurate reftests (64.6%) across 5 core suites.
+- `verve-net` loads resources, `verve-dom` builds the document tree and applies CSS, and `verve-layout` shapes text and places elements. Each tab runs JavaScript in a separate isolate.
+- GPUI and the experimental Rune frontend share GPU composition and video presentation code. Software rendering is available when needed. WebGL and WebGPU use `verve-gpu`.
+- [verve-webview](https://github.com/Quorafind/verve/tree/main/crates/verve-webview) embeds the page engine and renderer in Rust applications.
+- [Verve CLI](https://github.com/Quorafind/verve/blob/main/docs/verve-cli.md) runs JavaScript and TypeScript on the browser’s Bushtit engine. Rust applications can also embed the runtime.
+- [@verve/electron](https://github.com/Quorafind/verve/blob/main/docs/electron/compat.md) uses the same JavaScript, DOM, layout and rendering components to run desktop apps with Electron APIs.
 
-## Links
+## Compatibility and measurements
 
-- Website: https://verve.rs/
-- Source: https://github.com/Quorafind/verve
-- Releases: https://github.com/Quorafind/verve/releases
-- Documentation: https://github.com/Quorafind/verve/blob/main/docs/README.md
-- Benchmarks: https://github.com/Quorafind/verve/blob/main/docs/electron/perf-js.md
+The browser v0.1.2 CSS run passed 60,038 of 88,783 WPT subtests (67.6%) across 17 specifications and 527 of 816 pixel reftests (64.6%). The test262 differential run compared interpreter and JIT output. CLI startup and desktop app size are reported separately from browser measurements.
+
+- [Browser performance](https://github.com/Quorafind/verve/blob/main/docs/browser-performance.md)
+- [Benchmark results](https://verve.rs/#benchmarks)
+- [Documentation](https://github.com/Quorafind/verve/blob/main/docs/README.md)
+- [Source and build instructions](https://github.com/Quorafind/verve)
