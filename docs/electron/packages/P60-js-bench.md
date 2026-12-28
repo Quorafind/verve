@@ -73,7 +73,7 @@
 
 ## 不做
 
-不优化任何东西（发现的问题写进 `perf-js.md` 交给 P61、P64–P66）；不做应用级（窗口、首帧、IPC）测量，那是 P42 的 `scripts/electron-bench/`；
+不优化任何东西（发现的问题写进 `perf-js.md` 交给 P61、P64–P66）；不做应用级（窗口、首帧、IPC）测量，那是 P42 的 `scripts/temporary/electron-bench/`；
 不引入 JS 基准框架或 npm 依赖。
 
 ## 附录：基线所用的 `bench.js`

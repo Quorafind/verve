@@ -1,5 +1,5 @@
 //! `VERVE_TRACE_MEMORY`: what the process holds, once a second and once at exit, for
-//! `docs/electron/perf.md` and `scripts/electron-bench`.
+//! `docs/electron/perf.md` and `scripts/temporary/electron-bench`.
 //!
 //! The variable is `1` to write to standard error, or the path of a file to append to. Each line
 //! has the process's own figures (working set, private bytes, threads, heaps and where the

@@ -2,11 +2,12 @@
 # Offline compatibility verifier for mainstream third-party N-API `.node` packages.
 #
 # Usage:
-#   scripts/verify-napi-packages.sh                                      # self-check symbol table & print recipe
-#   scripts/verify-napi-packages.sh --node-modules /path/to/node_modules --verve target/release/verve
-#   scripts/verify-napi-packages.sh --node-modules /path/to/node_modules --electron target/release/electron
+#   scripts/temporary/verify-napi-packages.sh                                      # self-check symbol table & print recipe
+#   scripts/temporary/verify-napi-packages.sh --node-modules /path/to/node_modules --verve target/release/verve
+#   scripts/temporary/verify-napi-packages.sh --node-modules /path/to/node_modules --electron target/release/electron
 set -euo pipefail
-cd "$(dirname "$0")/.."
+script_dir=$(cd "$(dirname "$0")" && pwd)
+cd "$script_dir/../.."
 
 NODE_MODULES=""
 VERVE_EXE=""
@@ -20,7 +21,7 @@ while [ $# -gt 0 ]; do
         --electron) ELECTRON_EXE=$2; shift 2 ;;
         --out) OUT_REPORT=$2; shift 2 ;;
         -h|--help)
-            sed -n '2,8p' "$0"
+            sed -n '2,7p' "$script_dir/verify-napi-packages.sh"
             exit 0
             ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -41,7 +42,7 @@ To run offline package verification against preinstalled packages:
   1. Prepare an offline directory with:
      npm install @node-rs/crc32 bufferutil sqlite3 keytar @parcel/watcher
   2. Run:
-     scripts/verify-napi-packages.sh --node-modules <dir>/node_modules --verve target/release/verve
+     scripts/temporary/verify-napi-packages.sh --node-modules <dir>/node_modules --verve target/release/verve
 
 Configured package probes:
   - @node-rs/crc32     [napi-rs (Rust N-API)] (expected: pass)

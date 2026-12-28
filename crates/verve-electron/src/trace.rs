@@ -1,5 +1,5 @@
 //! `VERVE_TRACE_STARTUP`: when each stage of starting an app was reached, in microseconds since the
-//! process was created, for `docs/electron/perf.md` and `scripts/electron-bench`.
+//! process was created, for `docs/electron/perf.md` and `scripts/temporary/electron-bench`.
 //!
 //! The variable is `1` to write to standard error, or the path of a file to append to. Every
 //! thread marks the stage it reaches with [`mark`]; the first mark of a stage is the one kept, so

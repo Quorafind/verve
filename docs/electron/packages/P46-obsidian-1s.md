@@ -35,7 +35,7 @@
 - **垃圾回收**：次数、总暂停毫秒、最大一次。
 - **定时器与微任务**：`DOMContentLoaded` 前跑了多少、各花多少。
 
-再加一个测量脚本 `scripts/electron-bench/obsidian-start.ps1`（参照 `E:\verve-test\p46\obsidian-start.ps1`：外部计时，Electron
+再加一个测量脚本 `scripts/temporary/electron-bench/obsidian-start.ps1`（参照 `E:\verve-test\p46\obsidian-start.ps1`：外部计时，Electron
 与 Verve 交替，热身轮不计）。**协调者在安静的机器上测**，把结果写进 `perf.md` 新的 P46 一节，据此定第二阶段。
 
 ## 第二阶段（第一阶段之后定）
@@ -50,7 +50,7 @@
 
 ## 状态
 
-进行中。Obsidian 笔记打开中位数（本机、安静、交替 5 次，`scripts/electron-bench/obsidian-start.ps1`）：
+进行中。Obsidian 笔记打开中位数（本机、安静、交替 5 次，`scripts/temporary/electron-bench/obsidian-start.ps1`）：
 
 | 阶段 | Verve | Electron 39.8.10 |
 |---|---|---|

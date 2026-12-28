@@ -1,9 +1,9 @@
 # Offline compatibility verifier for mainstream third-party N-API `.node` packages.
 #
 # Usage:
-#   scripts/verify-napi-packages.ps1                                 # self-check symbol table & print recipe
-#   scripts/verify-napi-packages.ps1 -NodeModules path\to\node_modules -VerveExe target\release\verve.exe
-#   scripts/verify-napi-packages.ps1 -NodeModules path\to\node_modules -ElectronExe target\release\electron.exe
+#   scripts/temporary/verify-napi-packages.ps1                                 # self-check symbol table & print recipe
+#   scripts/temporary/verify-napi-packages.ps1 -NodeModules path\to\node_modules -VerveExe target\release\verve.exe
+#   scripts/temporary/verify-napi-packages.ps1 -NodeModules path\to\node_modules -ElectronExe target\release\electron.exe
 #
 # Covers:
 #   1. @node-rs/crc32     (napi-rs / Rust N-API)
@@ -20,7 +20,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root
 
 $probes = @(
@@ -123,7 +123,7 @@ if ($NodeModules -eq "") {
     Write-Host "No -NodeModules directory supplied; running in manifest self-check mode."
     Write-Host "To run offline package verification against preinstalled packages:"
     Write-Host "  1. Prepare an offline directory with npm install @node-rs/crc32 bufferutil sqlite3 keytar @parcel/watcher"
-    Write-Host "  2. Run: pwsh scripts/verify-napi-packages.ps1 -NodeModules <dir>\node_modules -VerveExe target\release\verve.exe"
+    Write-Host "  2. Run: pwsh scripts/temporary/verify-napi-packages.ps1 -NodeModules <dir>\node_modules -VerveExe target\release\verve.exe"
     Write-Host ""
     Write-Host "Configured package probes:"
     foreach ($p in $probes) {

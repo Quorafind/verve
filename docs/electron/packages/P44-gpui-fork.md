@@ -1,7 +1,7 @@
 # P44 GPUI 分叉：空闲不重画、驱动线程、设备移出启动关键路径
 
 **依赖**：P42（三项提案与测量工具：`perf.md`「Proposals for the GPUI fork」、`VERVE_TRACE_STARTUP`、`VERVE_TRACE_MEMORY`、
-`scripts/electron-bench/`）、P33（帧规则与 `real_frames` 测试）
+`scripts/temporary/electron-bench/`）、P33（帧规则与 `real_frames` 测试）
 **规模**：M  **修改**：GPUI 分叉 `Quorafind/zed-c`（用户 2026-11-29 允许修改）——本地克隆 `E:\verve-src\zed-c`、分支 `verve/p44`，
 起点为 Verve 现钉的 rev `e679b519`；Verve 一侧只在 `electron/p44-gpui-fork` 分支上用 `[patch."https://github.com/Quorafind/zed-c"]`
 指向本地克隆来构建与测量，必要时删掉被分叉改动取代的 Verve 代码（如 `gpu_warm.rs`）

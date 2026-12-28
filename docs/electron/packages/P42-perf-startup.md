@@ -1,6 +1,6 @@
 # P42 性能与启动
 
-**依赖**：M1–M3（P10、P11、P20、P34 至少已合并）；P01 的体积实测；P62（CJS 进缓存）、P67（缓存淘汰与并发写）、P63（`jit` feature）  **规模**：M  **修改**：`crates/verve-electron/`（启动流程、预热池、性能追踪）、`crates/verve-gpui/`（帧时间戳）、`boa/core/gc`（**允许，需记 `boa/SU.md`**：GC 阈值可配置）、新建 `scripts/electron-bench/` 与 `docs/electron/perf.md`
+**依赖**：M1–M3（P10、P11、P20、P34 至少已合并）；P01 的体积实测；P62（CJS 进缓存）、P67（缓存淘汰与并发写）、P63（`jit` feature）  **规模**：M  **修改**：`crates/verve-electron/`（启动流程、预热池、性能追踪）、`crates/verve-gpui/`（帧时间戳）、`boa/core/gc`（**允许，需记 `boa/SU.md`**：GC 阈值可配置）、新建 `scripts/temporary/electron-bench/` 与 `docs/electron/perf.md`
 
 ## 目标
 
@@ -88,12 +88,12 @@
 - 跨 isolate 共享只读数据：UA 样式表解析结果、字体数据等放进进程级 `OnceLock<Arc<…>>`。Boa 的对象和 interner 不能共享，不做尝试。
 - 目标分解（实测后修订）：进程基线 + GPUI ≤ 25 MB，主进程 isolate ≤ 10 MB，每个渲染器（quick-start 页面）≤ 15 MB。
 
-### 7. 测量方法（`scripts/electron-bench/`，需新增；报告写 `docs/electron/perf.md`，需新增）
+### 7. 测量方法（`scripts/temporary/electron-bench/`，需新增；报告写 `docs/electron/perf.md`，需新增）
 
 - **追踪**：`VERVE_ELECTRON_TRACE=1` 时，各线程把关键时间点（相对进程启动的微秒数）写进一个无锁环形缓冲，退出时输出 JSON：
   `process_start`、`main_script_start`、`app_ready`、`create_window`、`renderer_ready`、`load_start`、`dom_content_loaded`、
   `load`、`first_snapshot`、`first_present`（Shell 首次呈现含渲染器内容的帧）。不开时零开销（一个 relaxed 原子读）。
-- **跨运行时可比的指标**：基准应用（`scripts/electron-bench/apps/`，需新增：quick-start 副本、IPC 压测、2000 行列表）
+- **跨运行时可比的指标**：基准应用（`scripts/temporary/electron-bench/apps/`，需新增：quick-start 副本、IPC 压测、2000 行列表）
   在渲染器首个 `requestAnimationFrame` 回调里经 IPC 把 `Date.now()` 报给主进程打印；驱动程序记录子进程创建时刻。
   同一份应用代码分别用 Verve 和**真实 Electron 39.2.0** 运行，这个"首帧"定义对两者相同。
 - **驱动程序**：`crates/verve-electron/examples/bench.rs`（需新增，Rust，不依赖 Node）——启动 N 次（默认 15），配置交错运行
@@ -130,7 +130,7 @@
 分三段合并，报告与全部数字在 [`perf.md`](../perf.md)（机器：Ryzen 9 7950X、Windows 10 19044、NVIDIA；对照 Electron 39.8.10，同机同应用；
 README 第 1 节写的 39.2.0 改用协调者手上的 39.8.10）：
 
-- 第一段（51fba3275）：`VERVE_TRACE_STARTUP` 追踪点、`scripts/electron-bench/`（启动、整棵进程树的内存、空闲 CPU、`invoke`、list2000 滚动、
+- 第一段（51fba3275）：`VERVE_TRACE_STARTUP` 追踪点、`scripts/temporary/electron-bench/`（启动、整棵进程树的内存、空闲 CPU、`invoke`、list2000 滚动、
   代码缓存、追踪中位数）与 `perf.md` 第一版。追踪点关闭时每处一次 relaxed 原子读和一个分支。
 - 第二段 a（2f3759bcc）：冷启动到首帧 395 → 289 ms 中位（最好 271），Electron 486–531 ms。GPU 驱动在线程上预热（`VERVE_GPU_PREWARM=0` 关），
   主 isolate 与 GPUI 同时建、应用脚本仍等外壳就绪才跑。代码缓存接好（`<userData>/Code Cache/verve/<代>/main|renderer/`，代 = app.asar

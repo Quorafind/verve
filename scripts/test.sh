@@ -623,76 +623,77 @@ run_steps() {
     done
 }
 
+# 直接填充 run_changed 的局部数组，避免在 Git Bash 中每个变更文件都启动一个子进程。
 map_path_to_targets() {
     local p="$1"
     case "$p" in
-        crates/verve-http1/*)                    echo "net:http1" ;;
-        crates/verve-net/tests/cache.rs)         echo "net:cache" ;;
-        crates/verve-net/tests/http2.rs)         echo "net:h2" ;;
-        crates/verve-net/*)                      echo "net:cache"; echo "net:h2"; echo "net:transport" ;;
-        crates/verve-napi/*)                     echo "napi:" ;;
-        crates/verve-asar/*)                     echo "asar:" ;;
-        crates/verve-dom/tests/css/matrix.rs)    echo "dom:css-matrix" ;;
-        crates/verve-dom/*)                      echo "dom:" ;;
-        crates/verve-layout/*|crates/taffy/*)    echo "layout:" ;;
-        crates/verve-electron/*|tests/electron/*) echo "electron:" ;;
-        crates/verve-gpui/*)                     echo "gpui:" ;;
-        crates/verve-gpu/*)                      echo "gpu:" ;;
-        crates/verve-page/*)                     echo "page:" ;;
-        crates/verve-webview/*)                  echo "webview:" ;;
+        crates/verve-http1/*)                    mapped=("net:http1") ;;
+        crates/verve-net/tests/cache.rs)         mapped=("net:cache") ;;
+        crates/verve-net/tests/http2.rs)         mapped=("net:h2") ;;
+        crates/verve-net/*)                      mapped=("net:cache" "net:h2" "net:transport") ;;
+        crates/verve-napi/*)                     mapped=("napi:") ;;
+        crates/verve-asar/*)                     mapped=("asar:") ;;
+        crates/verve-dom/tests/css/matrix.rs)    mapped=("dom:css-matrix") ;;
+        crates/verve-dom/*)                      mapped=("dom:") ;;
+        crates/verve-layout/*|crates/taffy/*)    mapped=("layout:") ;;
+        crates/verve-electron/*|tests/electron/*) mapped=("electron:") ;;
+        crates/verve-gpui/*)                     mapped=("gpui:") ;;
+        crates/verve-gpu/*)                      mapped=("gpu:") ;;
+        crates/verve-page/*)                     mapped=("page:") ;;
+        crates/verve-webview/*)                  mapped=("webview:") ;;
         crates/verve-browser/src/rune_ui/*|crates/verve-browser/tests/rune/*|crates/verve-browser/tests/rune.rs|crates/verve-browser/tests/fixtures/rune[.-]*)
-            echo "browser:window" ;;
-        crates/verve-browser/*)                  echo "browser:" ;;
-        crates/boa/core/heap/*)                         echo "boa:heap" ;;
-        crates/boa/core/mir/*)                          echo "boa:mir" ;;
-        crates/boa/core/masm/*)                         echo "boa:masm" ;;
-        crates/boa/core/regex/*)                        echo "boa:regex" ;;
-        crates/boa/core/jit/src/tests/j6_baseline*)     echo "boa:jit-t1" ;;
+            mapped=("browser:window") ;;
+        crates/verve-browser/*)                  mapped=("browser:") ;;
+        crates/boa/core/heap/*)                  mapped=("boa:heap") ;;
+        crates/boa/core/mir/*)                   mapped=("boa:mir") ;;
+        crates/boa/core/masm/*)                  mapped=("boa:masm") ;;
+        crates/boa/core/regex/*)                 mapped=("boa:regex") ;;
+        crates/boa/core/jit/src/tests/j6_baseline*) mapped=("boa:jit-t1") ;;
         crates/boa/core/jit/src/tests/j7_opt/*.rs)
             local base="${p##*/}"
             local sub="${base%.rs}"
             if is_j7_submod "$sub"; then
-                echo "boa:jit-t2:$sub"
+                mapped=("boa:jit-t2:$sub")
             else
-                echo "boa:jit-t2"
+                mapped=("boa:jit-t2")
             fi
             ;;
-        crates/boa/core/jit/src/tests/j7_opt*)          echo "boa:jit-t2" ;;
+        crates/boa/core/jit/src/tests/j7_opt*)   mapped=("boa:jit-t2") ;;
         crates/boa/core/jit/*|crates/boa/core/core/src/vm/jit.rs|crates/boa/core/jit_abi/*)
-            echo "boa:jit-t1"; echo "boa:jit-t2" ;;
-        crates/boa/core/builtins/*)                     echo "boa:builtins"; echo "boa:engine" ;;
-        crates/boa/*)                                   echo "boa:engine" ;;
-        src/crypto*|tests/node_io/crypto*)       echo "node:crypto" ;;
-        src/stream*|src/streams.rs|tests/node_io/stream*) echo "node:stream" ;;
-        src/fs*|tests/fs.rs)                     echo "node:fs" ;;
-        src/child_process*|tests/node_io/child_process.rs|tests/run_as_node.rs) echo "node:child" ;;
-        tests/node_io.rs)                        echo "node:crypto"; echo "node:stream"; echo "node:child" ;;
-        src/sqlite*)                             echo "node:sqlite" ;;
-        src/network/proxy.rs|tests/net/proxy.rs) echo "net:proxy" ;;
-        src/fetch*|src/browser_net*|tests/net/fetch*|tests/net/browser_net.rs) echo "net:fetch" ;;
-        src/network/*|src/sockets.rs|src/transport.rs|tests/net/network.rs|tests/net/transport.rs|tests/net.rs) echo "net:transport" ;;
-        src/modules.rs|src/cjs_exports.rs|src/module_hooks.rs|src/import_map.rs|src/package_json.rs|tests/modules_cli/module*) echo "modules:cjs" ;;
-        src/esm*|tests/modules_cli/esm.rs)       echo "modules:esm" ;;
-        src/typescript.rs|tests/modules_cli/typescript.rs) echo "modules:ts" ;;
-        src/code_cache*|tests/modules_cli/code_cache.rs) echo "modules:code-cache" ;;
-        src/npm/*|tests/modules_cli/npm/*)       echo "modules:npm" ;;
-        src/world.rs|tests/isolation/world*)     echo "isolation:worlds" ;;
-        src/worker*|tests/isolation/worker*)     echo "isolation:workers" ;;
-        src/vm.rs|tests/isolation/vm.rs)         echo "isolation:vm" ;;
-        src/isolate.rs|src/embed.rs|src/hooks.rs|src/clone*|src/alloc_tag.rs|src/external_bytes.rs|tests/isolation/isolate.rs|tests/isolation/embedder_hooks.rs|tests/isolation/remote_port.rs|tests/isolation.rs) echo "isolation:embedder" ;;
-        src/dom_events*|tests/web/web_events.rs) echo "web:events" ;;
-        src/messaging*|tests/web/web_messaging.rs) echo "web:messaging" ;;
-        src/origin.rs|tests/web/origin.rs)       echo "web:origin" ;;
-        src/indexeddb*|tests/web/indexeddb.rs)   echo "web:idb" ;;
-        tests/web.rs)                            echo "web:" ;;
-        src/bin/verve.rs|src/cli*|src/js_profile.rs|tests/modules_cli/cli.rs|tests/modules_cli/js_profile.rs|tests/modules_cli/rebon.rs) echo "cli:cli" ;;
-        src/permission.rs|tests/modules_cli/permission.rs) echo "cli:permission" ;;
-        src/wasm.rs|tests/modules_cli/wasm.rs)   echo "cli:wasm" ;;
-        tests/modules_cli.rs)                    echo "modules:"; echo "cli:" ;;
-        tests/jit.rs)                            echo "cli:jit" ;;
-        src/addon.rs|tests/napi_suite*)          echo "napi:cli" ;;
-        src/*|tests/*)                           echo "node:core" ;;
-        *)                                       ;;
+            mapped=("boa:jit-t1" "boa:jit-t2") ;;
+        crates/boa/core/builtins/*)              mapped=("boa:builtins" "boa:engine") ;;
+        crates/boa/*)                            mapped=("boa:engine") ;;
+        src/crypto*|tests/node_io/crypto*)       mapped=("node:crypto") ;;
+        src/stream*|src/streams.rs|tests/node_io/stream*) mapped=("node:stream") ;;
+        src/fs*|tests/fs.rs)                     mapped=("node:fs") ;;
+        src/child_process*|tests/node_io/child_process.rs|tests/run_as_node.rs) mapped=("node:child") ;;
+        tests/node_io.rs)                        mapped=("node:crypto" "node:stream" "node:child") ;;
+        src/sqlite*)                             mapped=("node:sqlite") ;;
+        src/network/proxy.rs|tests/net/proxy.rs) mapped=("net:proxy") ;;
+        src/fetch*|src/browser_net*|tests/net/fetch*|tests/net/browser_net.rs) mapped=("net:fetch") ;;
+        src/network/*|src/sockets.rs|src/transport.rs|tests/net/network.rs|tests/net/transport.rs|tests/net.rs) mapped=("net:transport") ;;
+        src/modules.rs|src/cjs_exports.rs|src/module_hooks.rs|src/import_map.rs|src/package_json.rs|tests/modules_cli/module*) mapped=("modules:cjs") ;;
+        src/esm*|tests/modules_cli/esm.rs)       mapped=("modules:esm") ;;
+        src/typescript.rs|tests/modules_cli/typescript.rs) mapped=("modules:ts") ;;
+        src/code_cache*|tests/modules_cli/code_cache.rs) mapped=("modules:code-cache") ;;
+        src/npm/*|tests/modules_cli/npm/*)       mapped=("modules:npm") ;;
+        src/world.rs|tests/isolation/world*)     mapped=("isolation:worlds") ;;
+        src/worker*|tests/isolation/worker*)     mapped=("isolation:workers") ;;
+        src/vm.rs|tests/isolation/vm.rs)         mapped=("isolation:vm") ;;
+        src/isolate.rs|src/embed.rs|src/hooks.rs|src/clone*|src/alloc_tag.rs|src/external_bytes.rs|tests/isolation/isolate.rs|tests/isolation/embedder_hooks.rs|tests/isolation/remote_port.rs|tests/isolation.rs) mapped=("isolation:embedder") ;;
+        src/dom_events*|tests/web/web_events.rs) mapped=("web:events") ;;
+        src/messaging*|tests/web/web_messaging.rs) mapped=("web:messaging") ;;
+        src/origin.rs|tests/web/origin.rs)       mapped=("web:origin") ;;
+        src/indexeddb*|tests/web/indexeddb.rs)   mapped=("web:idb") ;;
+        tests/web.rs)                            mapped=("web:") ;;
+        src/bin/verve.rs|src/cli*|src/js_profile.rs|tests/modules_cli/cli.rs|tests/modules_cli/js_profile.rs|tests/modules_cli/rebon.rs) mapped=("cli:cli") ;;
+        src/permission.rs|tests/modules_cli/permission.rs) mapped=("cli:permission") ;;
+        src/wasm.rs|tests/modules_cli/wasm.rs)   mapped=("cli:wasm") ;;
+        tests/modules_cli.rs)                    mapped=("modules:" "cli:") ;;
+        tests/jit.rs)                            mapped=("cli:jit") ;;
+        src/addon.rs|tests/napi_suite*)          mapped=("napi:cli") ;;
+        src/*|tests/*)                           mapped=("node:core") ;;
+        *)                                       mapped=() ;;
     esac
 }
 
@@ -746,11 +747,9 @@ run_changed() {
     local has_all_j7=0
 
     local f t
+    local mapped=()
     for f in "${files[@]}"; do
-        local mapped=()
-        while IFS= read -r t; do
-            [ -n "$t" ] && mapped+=("$t")
-        done < <(map_path_to_targets "$f")
+        map_path_to_targets "$f"
         if [ "${#mapped[@]}" -eq 0 ]; then
             unmapped+=("$f")
             continue

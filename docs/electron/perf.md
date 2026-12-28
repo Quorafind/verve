@@ -51,7 +51,7 @@ rows that go into the tables below as they are, and write their raw samples unde
   `ready-to-show`, so the table shows where the time went in both runtimes. `cold` is a new
   `--user-data-dir` for every run; `warm` is one profile filled by an unmeasured run; Verve also
   has `warm-nojit` (warm, `VERVE_JIT=0`). 15 runs each.
-- **Command.** `scripts\electron-bench\startup.ps1 -Runtime verve -Exe <electron.exe>`
+- **Command.** `scripts\temporary\electron-bench\startup.ps1 -Runtime verve -Exe <electron.exe>`
 - **Raw.** `raw\startup-<label>-<config>.json`: every run's stages in ms after launch.
 
 ### Memory
@@ -63,7 +63,7 @@ rows that go into the tables below as they are, and write their raw samples unde
   every 5 ms (Toolhelp snapshot, `GetProcessMemoryInfo`, with `timeBeginPeriod(1)`) from launch
   to exit. Reported: the peak over the run, the sum at the first frame (the sample nearest the
   main process receiving it) and the sum 10 s later. One unmeasured run fills the profile; 5 runs.
-- **Command.** `scripts\electron-bench\memory.ps1 -Runtime verve -Exe <electron.exe>`
+- **Command.** `scripts\temporary\electron-bench\memory.ps1 -Runtime verve -Exe <electron.exe>`
 - **Raw.** `raw\memory-<label>-<config>-<run>.csv` (epoch ms, working set, private bytes, processes).
 
 ### IPC
@@ -76,7 +76,7 @@ rows that go into the tables below as they are, and write their raw samples unde
   (total over count). Chromium rounds `performance.now()` to 100 microseconds in a page that is
   not cross-origin isolated, so Electron's p50 for a fast call reads 0.0 or 0.1 ms; the mean is
   exact. The table gives the median over 3 runs of each figure.
-- **Command.** `scripts\electron-bench\ipc.ps1 -Runtime verve -Exe <electron.exe>`
+- **Command.** `scripts\temporary\electron-bench\ipc.ps1 -Runtime verve -Exe <electron.exe>`
 - **Raw.** `raw\ipc-<label>-<config>-<run>.json`: every call's time.
 
 ### Scroll
@@ -94,7 +94,7 @@ rows that go into the tables below as they are, and write their raw samples unde
   second the script says the wheel did not arrive; rerun with `-WheelInput sendinput`, which
   moves the real cursor and turns the real wheel (nothing else may be touched meanwhile).
   3 runs.
-- **Command.** `scripts\electron-bench\scroll.ps1 -Runtime verve -Exe <electron.exe>`
+- **Command.** `scripts\temporary\electron-bench\scroll.ps1 -Runtime verve -Exe <electron.exe>`
 - **Raw.** `raw\scroll-<label>-<config>-<run>.json` (callback times) and, for Verve,
   `...stderr.txt`.
 
@@ -104,7 +104,7 @@ rows that go into the tables below as they are, and write their raw samples unde
   shown and no input.
 - **How.** From 2 s after the first frame (the load is over), `GetProcessTimes` of every process
   of the tree at the start and the end of the 10 s window; the difference is summed. 5 runs.
-- **Command.** `scripts\electron-bench\idle-cpu.ps1 -Runtime verve -Exe <electron.exe>`
+- **Command.** `scripts\temporary\electron-bench\idle-cpu.ps1 -Runtime verve -Exe <electron.exe>`
 - **Raw.** `raw\idle-cpu-<label>-<config>.json`.
 
 ### Code cache
@@ -113,7 +113,7 @@ rows that go into the tables below as they are, and write their raw samples unde
   CommonJS (`cjs_hits`) and the renderer's ES modules (`hits`).
 - **How.** `apps/startup` runs twice on one `--user-data-dir` with `VERVE_TRACE_STARTUP=<file>`;
   each isolate writes its `code_cache_stats()` as it ends.
-- **Command.** `scripts\electron-bench\code-cache.ps1 -Exe <electron.exe>` (Verve only).
+- **Command.** `scripts\temporary\electron-bench\code-cache.ps1 -Exe <electron.exe>` (Verve only).
 - **Finding, from reading the code (not yet run).** Neither can hit in this phase, whatever the
   second run does, for reasons that belong to P42's step 2:
   1. Nothing in `verve-electron` or `verve-gpui` sets a cache directory: no call to
@@ -131,7 +131,7 @@ rows that go into the tables below as they are, and write their raw samples unde
 
 ### Trace (critical path)
 
-- **Command.** `scripts\electron-bench\trace.ps1 -Exe <electron.exe>` (Verve only): 9 warm runs
+- **Command.** `scripts\temporary\electron-bench\trace.ps1 -Exe <electron.exe>` (Verve only): 9 warm runs
   of `apps/startup` with `VERVE_TRACE_STARTUP`, and the median of each stage. See below.
 
 ## Results
@@ -698,7 +698,7 @@ touchpad.
 
 ## Other platforms
 
-The apps in `scripts/electron-bench/apps` are plain Electron JavaScript and run anywhere. The
+The apps in `scripts/temporary/electron-bench/apps` are plain Electron JavaScript and run anywhere. The
 scripts are Windows PowerShell 5.1 and use Win32 for what Node cannot do. A Linux or macOS port
 needs:
 
@@ -718,7 +718,7 @@ needs:
 ## P46: where Obsidian's start-up goes
 
 [P46](packages/P46-obsidian-1s.md) adds two kinds of line to `VERVE_TRACE_STARTUP` (same switch, nothing when it
-is off), and `scripts\electron-bench\obsidian-start.ps1` to measure Obsidian's window and note-open times from
+is off), and `scripts\temporary\electron-bench\obsidian-start.ps1` to measure Obsidian's window and note-open times from
 outside, Electron and Verve alternated (`-VerveExe`, `-ElectronDir`; each Verve run's trace lines go to
 `$OutDir\obsidian-trace\verve-run<n>.txt`). The numbers are the coordinator's, from a quiet machine; this section
 says what the lines mean.
