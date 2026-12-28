@@ -1,8 +1,8 @@
-//! # Taffy
+//! # Taffy in Verve
 //!
-//! Taffy is a flexible, high-performance library for **UI layout**.
-//! It currently implements the Flexbox, Grid and Block layout algorithms from the CSS specification. Support for other paradigms is planned.
-//! For more information on this and other future development plans see the [roadmap issue](https://github.com/DioxusLabs/taffy/issues/345).
+//! Local CSS layout algorithms for block, flexbox, grid and float formatting.
+//! Verve's native and WebAssembly renderers share this implementation through
+//! the `verve-layout` crate.
 //!
 //! ## Architecture
 //!
@@ -32,30 +32,14 @@
 //! When using the high-level API, Taffy will take care of node storage, caching and dispatching to the correct layout algorithm for a given node for you.
 //! See the [`TaffyTree`] struct for more details on this API.
 //!
-//! Examples which show usage of the high-level API include:
-//!
-//!   - [basic](https://github.com/DioxusLabs/taffy/blob/main/examples/basic.rs)
-//!   - [flexbox_gap](https://github.com/DioxusLabs/taffy/blob/main/examples/flexbox_gap.rs)
-//!   - [grid_holy_grail](https://github.com/DioxusLabs/taffy/blob/main/examples/grid_holy_grail.rs)
-//!   - [measure](https://github.com/DioxusLabs/taffy/blob/main/examples/measure.rs)
-//!   - [cosmic_text](https://github.com/DioxusLabs/taffy/blob/main/examples/cosmic_text.rs)
-//!
-//! In particular, the "measure" example shows how to integrate Taffy layout with other layout modalities such as text or image layout when using the high level API.
+//! The example in the crate README builds a flex container with two children
+//! and checks their computed sizes.
 //!
 //! ### Low-level API
 //!
-//! The low-level API consists of a [set of traits](crate::tree::traits) (notably the [`LayoutPartialTree`] trait) which define an interface behind which you must implement your own
-//! tree implementation, and a [set of functions](crate::compute) such as [`compute_flexbox_layout`] and [`compute_grid_layout`] which implement the layout algorithms (for a single node at a time), and are designed to be flexible
-//! and easy to integrate into a wider layout or UI system.
-//!
-//! When using this API, you must handle node storage, caching, and dispatching to the correct layout algorithm for a given node yourself.
-//! See the [`crate::tree::traits`] module for more details on this API.
-//!
-//! Examples which show usage of the low-level API are:
-//!
-//!   - [custom_tree_vec](https://github.com/DioxusLabs/taffy/blob/main/examples/custom_tree_vec.rs) which implements a custom Taffy tree using a `Vec` as an arena with NodeId's being index's into the Vec.
-//!   - [custom_tree_owned_partial](https://github.com/DioxusLabs/taffy/blob/main/examples/custom_tree_owned_partial.rs) which implements a custom Taffy tree using directly owned children with NodeId's being index's into vec on parent node.
-//!   - [custom_tree_owned_unsafe](https://github.com/DioxusLabs/taffy/blob/main/examples/custom_tree_owned_unsafe.rs) which implements a custom Taffy tree using directly owned children with NodeId's being pointers.
+//! Implement [`LayoutPartialTree`] to use the [layout algorithms](crate::compute)
+//! with an existing tree. The host manages node storage, caching and dispatch to
+//! algorithms such as [`compute_flexbox_layout`] and [`compute_grid_layout`].
 
 // document the feature flags for the crate by extracting the comments from Cargo.toml
 #![cfg_attr(feature = "document-features", doc = document_features::document_features!())]

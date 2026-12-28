@@ -113,8 +113,9 @@ $ModuleCatalog = [ordered]@{
     }
     layout = [ordered]@{
         summary  = "Box layout engine, incremental layout, CSS feature matrix, and behavior (verve-layout)"
-        sources  = "crates/verve-layout/"
+        sources  = "crates/verve-layout/, crates/taffy/"
         features = [ordered]@{
+            taffy        = "Local CSS layout algorithm unit tests"
             flow         = "Core unit tests, geometry, inline, logical, markers, pseudo boxes, text, controls"
             incremental  = "Incremental layout, subtree, images, lists, and pseudo updates"
             "css-matrix" = "CSS feature matrix integration suite"
@@ -431,6 +432,7 @@ function Get-FeatureSteps {
         }
         "layout" {
             switch ($Feature) {
+                "taffy"       { return @((New-Step -CargoArgs @("--manifest-path", "crates/taffy/Cargo.toml", "--locked", "--lib"))) }
                 "flow"        { return @((New-Step -CargoArgs @("-p", "verve-layout", "--lib", "--test", "flow"))) }
                 "incremental" { return @((New-Step -CargoArgs @("-p", "verve-layout", "--test", "incremental"))) }
                 "css-matrix"  { return @((New-Step -CargoArgs @("-p", "verve-layout", "--test", "css_feature_matrix"))) }
@@ -712,7 +714,7 @@ function Map-PathToTargets {
         '^crates/verve-asar/'                        { return @("asar:") }
         '^crates/verve-dom/tests/css/matrix\.rs$'    { return @("dom:css-matrix") }
         '^crates/verve-dom/'                         { return @("dom:") }
-        '^crates/verve-layout/'                      { return @("layout:") }
+        '^crates/(verve-layout|taffy)/'                      { return @("layout:") }
         '^(crates/verve-electron/|tests/electron/)'  { return @("electron:") }
         '^crates/verve-gpui/'                        { return @("gpui:") }
         '^crates/verve-gpu/'                         { return @("gpu:") }
@@ -720,20 +722,20 @@ function Map-PathToTargets {
         '^crates/verve-webview/'                     { return @("webview:") }
         '^crates/verve-browser/(src/rune_ui/|tests/rune/|tests/rune\.rs$|tests/fixtures/rune[.-])' { return @("browser:window") }
         '^crates/verve-browser/'                     { return @("browser:") }
-        '^crates/boa/core/heap/'                            { return @("boa:heap") }
-        '^crates/boa/core/mir/'                             { return @("boa:mir") }
-        '^crates/boa/core/masm/'                            { return @("boa:masm") }
-        '^crates/boa/core/regex/'                           { return @("boa:regex") }
-        '^crates/boa/core/builtins/'                        { return @("boa:builtins") }
-        '^crates/boa/core/jit/src/tests/j6_baseline'        { return @("boa:jit-t1") }
+        '^crates/boa/core/heap/'                     { return @("boa:heap") }
+        '^crates/boa/core/mir/'                      { return @("boa:mir") }
+        '^crates/boa/core/masm/'                     { return @("boa:masm") }
+        '^crates/boa/core/regex/'                    { return @("boa:regex") }
+        '^crates/boa/core/builtins/'                 { return @("boa:builtins") }
+        '^crates/boa/core/jit/src/tests/j6_baseline' { return @("boa:jit-t1") }
         '^crates/boa/core/jit/src/tests/j7_opt/([a-z]+)\.rs$' {
             $sub = $Matches[1]
             if ($sub -in $J7Submodules) { return @("boa:jit-t2:$sub") }
             return @("boa:jit-t2")
         }
-        '^crates/boa/core/jit/src/tests/j7_opt'             { return @("boa:jit-t2") }
+        '^crates/boa/core/jit/src/tests/j7_opt'      { return @("boa:jit-t2") }
         '^(crates/boa/core/jit/|crates/boa/core/core/src/vm/jit\.rs$|crates/boa/core/jit_abi/)' { return @("boa:jit-t1", "boa:jit-t2") }
-        '^crates/boa/'                                      { return @("boa:engine") }
+        '^crates/boa/'                               { return @("boa:engine") }
         '^(src/crypto|tests/node_io/crypto)'         { return @("node:crypto") }
         '^(src/stream|src/streams\.rs|tests/node_io/stream)' { return @("node:stream") }
         '^(src/fs|tests/fs\.rs)'                     { return @("node:fs") }

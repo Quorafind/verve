@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The style rules a machine can check (docs/electron/style.md §10), over the crates in this
-# workspace (the standalone engine has separate checks):
+# workspace (the standalone engine and layout dependency have separate checks):
 #
 #   1. File length: a new file has at most 1500 lines; a file already longer is listed in
 #      ci/style/large-files.txt with its length then, and may not grow past it.
@@ -34,7 +34,7 @@ ENCODING='hex|base64|unbase64|percent_decode|percent_decode_strict|decode_base64
 # Only the folders that exist: a crate without tests/ is not an error.
 managed_path() {
     case "$1" in
-        crates/boa/*) return 1 ;;
+        crates/boa/*|crates/taffy/*) return 1 ;;
         *) return 0 ;;
     esac
 }

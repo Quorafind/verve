@@ -152,6 +152,7 @@ cargo test --locked -p verve-browser
 src/                       Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
 crates/
   boa/                     Verve standalone JS engine workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
+  taffy/                   Local block, flexbox, grid and float algorithms used by verve-layout (MIT)
   verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia), optional WebGL/WebGPU
   verve-gpu/               Cross-platform wgpu-backed WebGPU & WebGL 1/2 engine
   verve-layout/            Block/Flex/Grid/Float layout (taffy), inline & CJK shaping, DisplayList

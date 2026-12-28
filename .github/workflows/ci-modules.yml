@@ -110,7 +110,7 @@ jobs:
                 crates/verve-dom/*)
                   hit[dom]=true
                   ;;
-                crates/verve-layout/*)
+                crates/verve-layout/*|crates/taffy/*)
                   hit[layout]=true
                   ;;
                 crates/verve-electron/*|tests/electron/*)

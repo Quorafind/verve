@@ -112,7 +112,8 @@ dom         DOM tree, CSS cascade, page loader, editing, media, and Web APIs (ve
             - web          DOM fetch, XHR, CORS, cookies, origin, permissions, transport, messaging
 
 layout      Box layout engine, incremental layout, CSS feature matrix, and behavior (verve-layout)
-            sources: crates/verve-layout/
+            sources: crates/verve-layout/, crates/taffy/
+            - taffy        Local CSS layout algorithm unit tests
             - flow         Core unit tests, geometry, inline, logical, markers, pseudo boxes, text, controls
             - incremental  Incremental layout, subtree, images, lists, and pseudo updates
             - css-matrix   CSS feature matrix integration suite
@@ -356,6 +357,9 @@ queue_feature() {
         dom:web)
             add_step "-p verve-dom --test web_apis"
             ;;
+        layout:taffy)
+            add_step "--manifest-path crates/taffy/Cargo.toml --locked --lib"
+            ;;
         layout:flow)
             add_step "-p verve-layout --lib --test flow"
             ;;
@@ -549,7 +553,7 @@ queue_module() {
         napi)      for f in p0 p1 p2 p3 conformance cli; do queue_feature napi "$f"; done ;;
         asar)      queue_feature asar "" ;;
         dom)       for f in core css load editing media web; do queue_feature dom "$f"; done ;;
-        layout)    for f in flow incremental css-matrix behavior; do queue_feature layout "$f"; done ;;
+        layout)    for f in taffy flow incremental css-matrix behavior; do queue_feature layout "$f"; done ;;
         electron)  for f in app ipc preload net system fixtures; do queue_feature electron "$f"; done ;;
         gpui)      for f in shell render window; do queue_feature gpui "$f"; done ;;
         gpu)       add_step "-p verve-gpu --lib --test gpu" ;;
@@ -630,7 +634,7 @@ map_path_to_targets() {
         crates/verve-asar/*)                     echo "asar:" ;;
         crates/verve-dom/tests/css/matrix.rs)    echo "dom:css-matrix" ;;
         crates/verve-dom/*)                      echo "dom:" ;;
-        crates/verve-layout/*)                   echo "layout:" ;;
+        crates/verve-layout/*|crates/taffy/*)    echo "layout:" ;;
         crates/verve-electron/*|tests/electron/*) echo "electron:" ;;
         crates/verve-gpui/*)                     echo "gpui:" ;;
         crates/verve-gpu/*)                      echo "gpu:" ;;

@@ -1534,6 +1534,8 @@ mod tests {
         assert_type_size::<Rect<LengthPercentage>>(32);
         assert_type_size::<Rect<LengthPercentageAuto>>(32);
         assert_type_size::<Rect<Dimension>>(32);
+        // 滚动条预留空间有四个边距和一个判别值，Style 还需按指针宽度对齐。
+        assert_type_size::<Option<Rect<f32>>>(20);
 
         // Alignment — `AlignContent` and `AlignItems` are structs of two `#[repr(u8)]` enums
         // (position keyword + safety modifier). Niche-packing in the safety byte (only 2 of
@@ -1562,12 +1564,12 @@ mod tests {
         assert_type_size::<GridTemplateComponent<String>>(56);
         assert_type_size::<GridPlacement<String>>(32);
         assert_type_size::<Line<GridPlacement<String>>>(64);
-        assert_type_size::<Style<String>>(552);
+        assert_type_size::<Style<String>>(576);
 
         // String-type dependent (Arc<str>)
         assert_type_size::<GridTemplateComponent<Arc<str>>>(56);
         assert_type_size::<GridPlacement<Arc<str>>>(24);
         assert_type_size::<Line<GridPlacement<Arc<str>>>>(48);
-        assert_type_size::<Style<Arc<str>>>(520);
+        assert_type_size::<Style<Arc<str>>>(544);
     }
 }

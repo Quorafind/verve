@@ -76,6 +76,7 @@ scripts/test.ps1 boa jit-t2:deopt -- --nocapture
 | `dom` | `editing` | `scripts/test.ps1 dom editing` | `verve-dom --test events` | `crates/verve-dom/src/{editing,input,form,...}` |
 | `dom` | `media` | `scripts/test.ps1 dom media` | `verve-dom --test canvas_media`（注：`canvas_off` 需 `--no-default-features`；`webgl`/`webgpu` 需 `--features gpu`） | `crates/verve-dom/src/{canvas,media,mse,...}` |
 | `dom` | `web` | `scripts/test.ps1 dom web` | `verve-dom --test web_apis` | `crates/verve-dom/src/{fetch,xhr,cors,cookie,...}` |
+| `layout` | `taffy` | `scripts/test.ps1 layout taffy` | `cargo test --manifest-path crates/taffy/Cargo.toml --locked --lib` | `crates/taffy/src/` |
 | `layout` | `flow` | `scripts/test.ps1 layout flow` | `verve-layout --lib --test flow` | `crates/verve-layout/src/` |
 | `layout` | `incremental` | `scripts/test.ps1 layout incremental` | `verve-layout --test incremental` | `crates/verve-layout/src/incremental*` |
 | `layout` | `css-matrix` | `scripts/test.ps1 layout css-matrix` | `verve-layout --test css_feature_matrix` | `crates/verve-layout/tests/css_matrix/` |

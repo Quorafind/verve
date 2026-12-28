@@ -139,6 +139,7 @@ cargo test --locked -p verve-browser
 src/                       Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
 crates/
   boa/                     Verve 独立内置 JS 引擎工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
+  taffy/                   verve-layout 使用的本地块级、弹性盒、网格和浮动布局算法（MIT）
   verve-dom/               无头 DOM、CSS 层叠、Canvas 2D（tiny-skia）与可选 WebGL/WebGPU
   verve-gpu/               基于 wgpu 的跨平台 WebGPU 与 WebGL 1/2 引擎
   verve-layout/            盒模型布局引擎（taffy）、行内/CJK 排版与 DisplayList

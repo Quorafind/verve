@@ -46,7 +46,6 @@ boa_interner = { path = "../boa/core/interner" }
 boa_macros = { path = "../boa/core/macros" }
 boa_parser = { path = "../boa/core/parser" }
 boa_string = { path = "../boa/core/string" }
-taffy = { path = "../../patches/taffy" }
 
 [profile.release]
 opt-level = "z"

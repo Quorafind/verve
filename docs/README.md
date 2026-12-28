@@ -36,12 +36,15 @@ The browser shares its JavaScript engine with the Verve CLI and embedded runtime
 - **[CSS 兼容进度](css-compat-progress.md)** — CSS 兼容批次、回归测试、性能复测结果与下一步候选。
 - **[Binary Size Budget](electron/size.md)** — Cargo release profile choices, feature flags, and size breakdown.
 - **[Boa Subtree Patches](../crates/boa/SU.md)** — Complete record of Verve's patches on top of Boa 0.22.0.
+- **[Taffy layout algorithms](../crates/taffy/README.md)** — Local block, flexbox, grid and float layout code and tests.
 
 ---
 
 ## Engineering Archive (Internal Implementation Packages)
 
-The documents below record the original milestone plan and per-package implementation contracts (`P00`–`P84`) kept for historical reference and contributor context:
+Earlier notes refer to `boa/` and `patches/taffy/`. The current paths are [`crates/boa/`](../crates/boa/) and [`crates/taffy/`](../crates/taffy/).
+
+The documents below record the original milestone plan and per-package implementation contracts (`P00`–`P84`).
 
 - **[Electron Architecture & Package Overview](electron/README.md)**
 - **[Coding Style & Lint Rules](electron/style.md)** — Checked automatically by `scripts/style-check.sh`.
