@@ -236,6 +236,10 @@ fn run() -> Result<(), String> {
     // 文件要保留到 Rune 的事件循环完成读取。
     let _wait_script = options.prepare_capture()?;
     #[cfg(windows)]
+    rune::set_app_icon_resource(1);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    rune::set_app_icon(include_bytes!("../../../../assets/verve-icons/verve.png").to_vec())?;
+    #[cfg(windows)]
     if !options.cpu {
         verve_browser::page_guest::use_window_video();
     }

@@ -71,14 +71,17 @@ impl BrowserWindow {
 
     fn build_address_bar(
         &self,
-        active_url: &str,
+        tab: &ActiveTabSnapshot,
         window: &Window,
         theme: BrowserTheme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         render_address_bar(
             &self.url_editor,
-            active_url,
+            &tab.active_url,
+            tab.loading
+                && !self.workspace.reduce_motion
+                && (self.little.is_some() || !(self.sidebar_open || self.sidebar_hover.visible)),
             &self.address_focus,
             window,
             theme,
@@ -101,7 +104,7 @@ impl BrowserWindow {
         }
 
         let nav = self.build_nav_buttons(tab, theme, cx);
-        let address = self.build_address_bar(&tab.active_url, window, theme, cx);
+        let address = self.build_address_bar(tab, window, theme, cx);
         if self.little.is_some() {
             return self.render_little(viewport, nav, address, window, theme, cx);
         }

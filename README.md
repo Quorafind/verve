@@ -1,4 +1,4 @@
-# Verve
+# <picture><source media="(prefers-color-scheme: dark)" srcset="assets/verve-icons/verve-bw-mark-white.svg"><img src="assets/verve-icons/verve-bw-mark-black.svg" width="38" height="38" align="middle" alt=""></picture> Verve
 
 **A lightweight Rust JavaScript/TypeScript runtime — delivering a standalone Node.js alternative (`verve`), a single-binary zero-Chromium Electron 39 replacement (`electron`), and a standalone multi-tab web browser (`verve-browser`).**
 

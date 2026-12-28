@@ -10,7 +10,8 @@
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <meta name="theme-color" content="#f9f9f8">
   <link rel="canonical" href="https://verve.rs/">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
   <link rel="manifest" href="/site.webmanifest">
 
   <!-- Open Graph -->
@@ -19,7 +20,7 @@
   <meta property="og:url" content="https://verve.rs/">
   <meta property="og:title" content="Verve — JavaScript, desktop apps &amp; browsing in pure Rust">
   <meta property="og:description" content="Zero Chromium, zero V8, zero JS polyfills. One pure-Rust runtime delivering a Node 22 &amp; TypeScript CLI, a single-binary Electron 39 replacement, and a standalone GPUI web browser.">
-  <meta property="og:image" content="https://verve.rs/og-image.jpg">
+  <meta property="og:image" content="https://verve.rs/og-image.jpg?v=2">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Verve: JavaScript, desktop apps and browsing in pure Rust">
@@ -28,7 +29,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Verve — JavaScript, desktop apps &amp; browsing in pure Rust">
   <meta name="twitter:description" content="Pure-Rust Node.js &amp; TypeScript runtime, single-binary zero-Chromium Electron 39 replacement, and standalone GPUI web browser powered by the Bushtit JS engine.">
-  <meta name="twitter:image" content="https://verve.rs/og-image.jpg">
+  <meta name="twitter:image" content="https://verve.rs/og-image.jpg?v=2">
 
   <!-- Editorial Serif + Technical Monospace -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -49,6 +50,7 @@
       {
         "@type": "SoftwareApplication",
         "name": "Verve",
+        "image": "https://verve.rs/favicon.svg?v=2",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Windows, macOS, Linux",
         "softwareVersion": "0.2.0 / browser 0.1.2",
@@ -174,11 +176,41 @@
     }
 
     .wordmark {
+      display: inline-flex;
+      align-items: center;
+      flex: none;
+      gap: 8px;
       font-family: var(--font-serif);
       font-size: 21px;
       font-weight: 600;
       letter-spacing: -0.02em;
       color: var(--ink);
+    }
+
+    .wordmark img {
+      display: block;
+    }
+
+    #pg-load::before {
+      content: "";
+      flex: none;
+      width: 20px;
+      height: 20px;
+      background: url("/icons/verve-bw-mark-white.svg") center / contain no-repeat;
+    }
+
+    #pg-load[aria-busy="true"] {
+      cursor: progress;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      #pg-load[aria-busy="true"]::before {
+        background-image: url("/icons/verve-loading.svg");
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
     }
 
     .topnav {
@@ -484,16 +516,16 @@
     }
 
     .pg-canvas-box {
-      position: relative;
       width: 100%;
       background: #ffffff;
-      display: flex;
-      align-items: center;
-      justify-content: center;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      place-items: center;
       overflow: hidden;
     }
 
     .pg-canvas {
+      grid-area: 1 / 1;
       display: block;
       width: 100%;
       max-width: 540px;
@@ -504,8 +536,9 @@
     }
 
     .pg-overlay {
-      position: absolute;
-      inset: 0;
+      grid-area: 1 / 1;
+      place-self: stretch;
+      min-width: 0;
       background: rgba(249, 249, 248, 0.96);
       display: flex;
       flex-direction: column;
@@ -1018,6 +1051,12 @@
       gap: 18px;
     }
 
+    .footer-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
     .footer-links a:hover {
       color: var(--ink);
     }
@@ -1042,7 +1081,7 @@
       .arch-grid,
       .bench-grid,
       .start-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
 
       .pg-stage-col,
@@ -1076,12 +1115,29 @@
       }
 
       .topbar-inner {
-        padding: 0 18px;
+        height: auto;
+        padding: 10px 18px;
+        gap: 10px;
+        flex-wrap: wrap;
       }
 
       .topnav {
-        gap: 14px;
+        flex-wrap: wrap;
+        gap: 6px 14px;
         font-size: 12px;
+      }
+
+      .topnav a {
+        white-space: nowrap;
+      }
+
+      .code-bar .tab-btn {
+        padding: 0 6px;
+      }
+
+      .data-table {
+        display: block;
+        overflow-x: auto;
       }
 
       .hero {
@@ -1121,7 +1177,13 @@
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="wordmark" href="/">Verve</a>
+      <a class="wordmark" href="/">
+        <picture>
+          <source media="(prefers-reduced-motion: no-preference) and (scripting: enabled)" srcset="/icons/verve-intro-short.svg">
+          <img src="/favicon.svg?v=2" width="32" height="32" alt="">
+        </picture>
+        Verve
+      </a>
       <nav class="topnav" aria-label="Primary">
         <a href="#sandbox">Live Engine</a>
         <a href="#products">Products</a>
@@ -1236,7 +1298,7 @@
 
         <div class="pg-stage-col">
           <div class="pg-stage-bar">
-            <span class="pg-url" id="pg-status">sandbox.verve.rs &middot; idle</span>
+            <span class="pg-url" id="pg-status" role="status">sandbox.verve.rs &middot; idle</span>
             <span class="pg-stats" id="pg-stats">0 bytes loaded</span>
           </div>
 
@@ -1546,7 +1608,7 @@ verve-browser --check https://verve.rs --screenshot out.png</pre>
 
   <footer>
     <div class="footer-inner">
-      <span>Verve &mdash; pure-Rust JS/TS runtime, Electron replacement &amp; web browser. Licensed under MIT OR Apache-2.0.</span>
+      <span class="footer-brand"><img src="/icons/verve-bw-mark-black.svg" width="20" height="20" alt="">Verve &mdash; pure-Rust JS/TS runtime, Electron replacement &amp; web browser. Licensed under MIT OR Apache-2.0.</span>
       <div class="footer-links">
         <a href="https://github.com/Quorafind/verve" rel="noopener">GitHub</a>
         <a href="https://github.com/Quorafind/verve/releases" rel="noopener">Releases</a>

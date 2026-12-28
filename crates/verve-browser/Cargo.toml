@@ -43,6 +43,7 @@ verve-layout = { path = "../verve-layout" }
 verve-page = { path = "../verve-page", features = ["media"] }
 verve-webview = { path = "../verve-webview", default-features = false }
 verve-net = { path = "../verve-net" }
+roxmltree = "0.21"
 gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, default-features = false, features = [
@@ -67,6 +68,9 @@ mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [features]
 default = ["gpui", "devtools"]

@@ -1,6 +1,7 @@
 //! 起始页只使用内联资源。进入站点和打开命令面板都走原生链接激活流程。
 
-const START_PAGE: &str = r##"<!doctype html>
+const START_PAGE: &str = concat!(
+    r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -69,11 +70,7 @@ const START_PAGE: &str = r##"<!doctype html>
     font-weight: 650;
     letter-spacing: -.05em;
   }
-  .mark {
-    border-radius: 16px;
-    background: linear-gradient(140deg, #8774ff, #4737c2);
-    box-shadow: 0 6px 16px rgba(79, 61, 196, .19);
-  }
+  .mark svg { display: block; width: 52px; height: 52px; }
   a {
     color: inherit;
     text-decoration: none;
@@ -164,10 +161,9 @@ const START_PAGE: &str = r##"<!doctype html>
 <body>
   <main>
     <h1>
-      <svg class="mark" width="52" height="52" viewBox="0 0 52 52" aria-hidden="true">
-        <path fill="#c6bfff" d="M9 13h9l8 19-4 8z"/>
-        <path fill="#fff" d="M22 40l12-27h9L30 40z"/>
-      </svg>
+      <span class="mark" aria-hidden="true">"##,
+    include_str!("../../../../assets/verve-icons/verve-shape-squircle.svg"),
+    r##"</span>
       <span>Verve</span>
     </h1>
     <!-- 内部操作交由宿主的 Open 请求处理，页面本身只允许导航至 HTTP(S)。 -->
@@ -226,7 +222,8 @@ const START_PAGE: &str = r##"<!doctype html>
     })();
   </script>
 </body>
-</html>"##;
+</html>"##
+);
 
 pub fn render() -> String {
     if cfg!(target_os = "macos") {
@@ -259,7 +256,11 @@ mod tests {
     fn start_page_does_not_load_third_party_assets() {
         let page = render();
         assert!(!page.contains(" src="));
-        assert!(!page.contains("url("));
+        // 品牌图标中的渐变仅引用同一 SVG 内的片段。
+        assert!(page.split("url(").skip(1).all(|url| url.starts_with('#')));
+        assert!(page.contains(include_str!(
+            "../../../../assets/verve-icons/verve-shape-squircle.svg"
+        )));
         assert!(!page.contains("<link "));
         assert_eq!(page.matches("href=\"https://").count(), 4);
     }

@@ -204,6 +204,7 @@ pub fn start_page_html() -> String {
 
 /// Built-in error page rendered when a navigation fails.
 pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
+    const MARK: &str = include_str!("../../../assets/verve-icons/verve-line-mark.svg");
     let safe_url = escape_html(url);
     let safe_desc = escape_html(description);
     format!(
@@ -228,7 +229,15 @@ pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
     border: 1px solid #e5e7eb;
     border-radius: 12px;
   }}
-  h1 {{ margin: 0 0 12px; font-size: 22px; color: #b91c1c; }}
+  h1 {{
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    margin: 0 0 12px;
+    font-size: 22px;
+    color: #b91c1c;
+  }}
+  h1 svg {{ display: block; width: 32px; height: 32px; }}
   p {{ margin: 0 0 10px; line-height: 1.6; color: #4b5563; }}
   code {{
     display: inline;
@@ -243,7 +252,7 @@ pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
 </head>
 <body>
   <div class="box">
-    <h1>This page could not be loaded</h1>
+    <h1><span aria-hidden="true">{MARK}</span><span>This page could not be loaded</span></h1>
     <p>Verve Browser could not open <code>{safe_url}</code>.</p>
     <p>Error: <code>{safe_desc} ({code})</code></p>
   </div>

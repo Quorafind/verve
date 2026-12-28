@@ -1,4 +1,4 @@
-# Verve
+# <picture><source media="(prefers-color-scheme: dark)" srcset="assets/verve-icons/verve-bw-mark-white.svg"><img src="assets/verve-icons/verve-bw-mark-black.svg" width="38" height="38" align="middle" alt=""></picture> Verve
 
 **基于纯 Rust 打造的轻量级 JavaScript / TypeScript 运行时 —— 同时提供独立的 Node.js 替代 CLI（`verve`）、单文件零 Chromium 的 Electron 39 替代运行时（`electron`），以及独立多标签浏览器（`verve-browser`）。**
 

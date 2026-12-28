@@ -621,7 +621,8 @@ function initPlayground() {
     if (sandbox || loading) return;
     loading = true;
     loadBtn.disabled = true;
-    loadBtn.textContent = "Downloading & compiling WASM...";
+    loadBtn.setAttribute("aria-busy", "true");
+    loadBtn.textContent = "Loading Verve Engine…";
     if (statusEl) statusEl.textContent = "Loading /wasm/verve_wasm_bg.wasm...";
 
     try {
@@ -639,10 +640,12 @@ function initPlayground() {
       }
       runRender();
     } catch (err) {
-      loading = false;
       loadBtn.disabled = false;
       loadBtn.textContent = "Retry loading Verve Engine";
       if (statusEl) statusEl.textContent = "Failed to load WASM: " + String(err);
+    } finally {
+      loading = false;
+      loadBtn.removeAttribute("aria-busy");
     }
   }
 

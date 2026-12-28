@@ -2,6 +2,7 @@
 
 use rune::{Color, El, col, el, row};
 use verve_browser::page_guest::TabSession;
+use verve_browser::shell::brand::Logo;
 use verve_browser::shell::icons::ChromeIcon as Icon;
 use verve_browser::shell::layout::{TOP_FRAME_HEIGHT, TitlebarStyle as Bar, truncate_title};
 use verve_browser::shell::navigation::Navigation;
@@ -80,11 +81,12 @@ pub(super) fn sidebar_header(s: &Browser, t: Theme, leading: f32) -> El {
         .center_y()
         .window_drag()
         .child(
-            el().size(Bar::BRAND_SIZE, Bar::BRAND_SIZE)
-                .radius(Bar::BUTTON_RADIUS)
-                .fill(Color::srgb(t.accent))
-                .center()
-                .child(label("V", 12., 700., 0xffffff)),
+            super::icons::logo(
+                Logo::for_load(s.current().session.is_loading(), s.workspace.reduce_motion),
+                s.loader.frame,
+                Bar::BRAND_SIZE,
+            )
+            .key("verve-brand"),
         )
         .child(toggle(t))
         .child(el().grow(1.));

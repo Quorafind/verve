@@ -2,7 +2,7 @@
 // Lays out a `dist/` like an Electron 39.2.0 release around a Verve executable, so that
 // electron-builder, electron-forge and @electron/packager take it for one (docs/electron/packages/P40).
 //
-//   node assemble-dist.mjs --platform win32-x64 --binary <electron.exe> --out <dist dir> [--icon <electron.ico>]
+//   node assemble-dist.mjs --platform darwin-arm64 --binary <electron> --out <dist dir> [--icon <icns or ico>]
 //
 // The layout is the one the P40 document lists; what a packager needed beyond it is recorded in
 // its section 5. Needs Node 18+ only.
@@ -24,7 +24,7 @@ function parseArgs (argv) {
     options[argv[i].slice(2)] = argv[i + 1];
   }
   if (!PLATFORMS.includes(options.platform) || !options.binary || !options.out) {
-    throw new Error(`usage: assemble-dist.mjs --platform <${PLATFORMS.join('|')}> --binary <exe> --out <dir> [--icon <ico>]`);
+    throw new Error(`usage: assemble-dist.mjs --platform <${PLATFORMS.join('|')}> --binary <exe> --out <dir> [--icon <icns or ico>]`);
   }
   return options;
 }
@@ -164,7 +164,11 @@ function assemble (options) {
     put(path.join(contents, 'Info.plist'), infoPlist());
     defaultApp(path.join(contents, 'Resources'));
     helperApps(path.join(contents, 'Frameworks'));
-    if (options.icon) put(path.join(contents, 'Resources', 'electron.icns'), icnsOf(largestPng(fs.readFileSync(options.icon))));
+    if (options.icon) {
+      const icon = fs.readFileSync(options.icon);
+      const icns = icon.toString('ascii', 0, 4) === 'icns' ? icon : icnsOf(largestPng(icon));
+      put(path.join(contents, 'Resources', 'electron.icns'), icns);
+    }
     return;
   }
   copyExecutable(options.binary, path.join(out, platform === 'win32' ? 'electron.exe' : 'electron'));

@@ -2,8 +2,65 @@
 
 use std::sync::OnceLock;
 
-use rune::{Color, El, OwnedIcon};
+use rune::{Color, El, ImageFilter, OwnedIcon, Pixels, Tx, WakeKey, el};
+use std::time::Duration;
+use verve_browser::shell::brand::{FRAME_COUNT, FRAME_TIME, Logo, SIDE};
 use verve_browser::shell::icons::ChromeIcon;
+
+use super::browser::Browser;
+
+/// 静态标识和已显示过的动画帧沿用同一份 Rune 图片。首次加载仅栅格化当前帧。
+pub(super) fn logo(kind: Logo, frame: usize, size: f32) -> El {
+    static STILLS: [OnceLock<Pixels>; 3] = [const { OnceLock::new() }; 3];
+    static LOADING: [OnceLock<Pixels>; FRAME_COUNT] = [const { OnceLock::new() }; FRAME_COUNT];
+    let cache = match kind {
+        Logo::App => &STILLS[0],
+        Logo::Black => &STILLS[1],
+        Logo::White => &STILLS[2],
+        Logo::Loading => &LOADING[frame % FRAME_COUNT],
+    };
+    let pixels = cache.get_or_init(|| {
+        let mut rgba = kind.bgra(frame);
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Pixels::from_rgba(SIDE, SIDE, rgba)
+    });
+    el().size(size, size)
+        .pixels(pixels)
+        .image_filter(ImageFilter::Linear)
+}
+
+#[derive(Default)]
+pub(super) struct Loader {
+    start: Option<f64>,
+    pub(super) frame: usize,
+}
+
+impl Browser {
+    pub(super) fn poll_loader(&mut self, tx: &mut Tx) -> bool {
+        const WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"loadicon"));
+        let visible = (self.workspace.sidebar_open || self.sidebar_hover) && !self.is_little();
+        if self.fullscreen
+            || !self.window_active
+            || self.workspace.reduce_motion
+            || (!visible && self.editing)
+            || !self.current().session.is_loading()
+        {
+            let active = self.loader.start.is_some();
+            self.loader = Loader::default();
+            return active;
+        }
+        // 使用 Rune 帧时钟，脚本快进与真实窗口都按设计稿的时长播放。
+        let now = tx.clock();
+        let elapsed = (now - *self.loader.start.get_or_insert(now)).max(0.);
+        let ticks = elapsed / FRAME_TIME.as_secs_f64();
+        let frame = ticks as usize % FRAME_COUNT;
+        let next = (ticks.floor() + 1.) * FRAME_TIME.as_secs_f64();
+        tx.wake_after_key(WAKE, Duration::from_secs_f64((next - elapsed).max(0.)));
+        std::mem::replace(&mut self.loader.frame, frame) != frame
+    }
+}
 
 fn source(name: ChromeIcon) -> &'static OwnedIcon {
     // Rune 按图标实例标识缓存栅格结果，换颜色、换尺寸或重建视图时沿用同一实例。

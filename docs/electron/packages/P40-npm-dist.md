@@ -327,7 +327,7 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 
 **偏离与备注**
 
-- 图标 `crates/verve-gpui/resources/windows/electron.ico` 是**占位**：蓝紫渐变圆角方块上的白色 V（16/32/48/256，PNG 图像，6,296 字节），原创，请用户换成正式图标。
+- 图标 `crates/verve-gpui/resources/windows/electron.ico` 使用 Verve 正式方圆标识，包含 16 至 256 像素的十种尺寸。运行 `node scripts/build-verve-icons.mjs` 可从 `assets/verve-icons/verve-shape-squircle.svg` 同步生成 Windows ICO、macOS ICNS 和 PNG。
 - `electron` 现在是 Windows **GUI 子系统**程序（契约第 6 节要求，避免从资源管理器启动时弹控制台）。最初只有 `--version`、`--help`、错误信息、`--headless` 与 `ELECTRON_RUN_AS_NODE` 才接父终端，主进程的 `console.log` 到不了终端（与官方不同，复审指出）；检查点 4 改成官方的做法（`main` 开头接，除非 `ELECTRON_NO_ATTACH_CONSOLE`）。（检查点 5 在 Node 模式下实测：`echo x | electron -e …` 的管道 stdin 可读；终端 stdin 仍未接。）
 - P10 原来对打包形态总是校验 `app.asar` 的文件摘要；现在只在 `EnableEmbeddedAsarIntegrityValidation` 开时校验（Electron 如此），默认构建不开。
 - `EnableCookieEncryption`、`GrantFileProtocolExtraPrivileges`：值可由 `Fuses::embedded().is_enabled(..)` 读到，但没有接线——P16 的 cookie 罐现在明文落盘（`hub/cookies.rs`），`file:` 权限没有对应的开关。已记录，留给 P16 的后续。

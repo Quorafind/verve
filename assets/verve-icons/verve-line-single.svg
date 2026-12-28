@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Verve">
+  <title>Verve</title>
+  <g fill="none" stroke="#24124D" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M84 176C112 280 172 368 252 430C340 352 408 232 428 84"/>
+    <circle cx="252" cy="138" r="50"/>
+  </g>
+</svg>

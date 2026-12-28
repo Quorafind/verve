@@ -272,6 +272,7 @@ impl BrowserWindow {
                 this.toggle_sidebar(window, cx);
             }),
             nav,
+            crate::shell::brand::Logo::for_load(loading, self.workspace.reduce_motion),
             theme,
             cx,
         );

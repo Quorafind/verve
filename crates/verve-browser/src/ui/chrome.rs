@@ -4,6 +4,7 @@ use gpui::{
     px, rgb,
 };
 
+use crate::shell::brand::Logo;
 use crate::shell::layout::{TitlebarStyle as Bar, truncate_title};
 use crate::ui::corners::{CONTENT_RADIUS, FRAME_RADIUS, corner_mask};
 use crate::ui::icons::{ChromeIcon, render_hover_icon, render_icon};
@@ -82,6 +83,7 @@ pub struct TopFrameProps<V: 'static> {
 pub(crate) fn render_sidebar_header<V: 'static>(
     on_toggle_sidebar: TabActionCallback<V>,
     nav: NavButtons,
+    brand: Logo,
     theme: BrowserTheme,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
@@ -100,16 +102,8 @@ pub(crate) fn render_sidebar_header<V: 'static>(
                 .w(px(Bar::BRAND_SIZE))
                 .h(px(Bar::BRAND_SIZE))
                 .flex_shrink_0()
-                .rounded(px(Bar::BUTTON_RADIUS))
-                .bg(rgb(theme.accent))
-                .text_color(rgb(0x00ff_ffff))
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .flex()
-                .items_center()
-                .justify_center()
                 .window_control_area(WindowControlArea::Drag)
-                .child("V"),
+                .child(crate::ui::icons::logo(brand, Bar::BRAND_SIZE)),
         )
         .child(sidebar_toggle_button(
             "sidebar-collapse-btn",

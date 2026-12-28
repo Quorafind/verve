@@ -12,6 +12,7 @@ use crate::ui::theme::BrowserTheme;
 pub fn render<V: 'static>(
     editor: &UrlEditor,
     active_url: &str,
+    show_loader: bool,
     focus: &FocusHandle,
     window: &Window,
     theme: BrowserTheme,
@@ -45,6 +46,12 @@ pub fn render<V: 'static>(
         .on_key_down(cx.listener(on_key))
         .child(render_icon(style.icon, Style::ICON_SIZE, style.icon_color))
         .child(render_url_content(editor, focused, theme))
+        .when(show_loader && !focused, |bar| {
+            bar.child(crate::ui::icons::logo(
+                crate::shell::brand::Logo::Loading,
+                17.,
+            ))
+        })
         .into_any_element()
 }
 

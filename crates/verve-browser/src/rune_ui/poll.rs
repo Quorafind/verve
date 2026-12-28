@@ -49,6 +49,7 @@ impl Browser {
         changed |= self.poll_journal();
         changed |= self.pump_boosts();
         changed |= self.poll_sidebar(tx);
+        changed |= self.poll_loader(tx);
         if let Some(text) = self.pending_clipboard.take() {
             tx.copy(text);
         }

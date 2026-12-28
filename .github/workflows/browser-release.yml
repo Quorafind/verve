@@ -134,6 +134,12 @@ jobs:
           mkdir -p stage
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "stage/${{ matrix.exe }}"
           cp LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md stage/
+          mkdir -p stage/assets/verve-icons
+          cp assets/verve-icons/verve-bw-mark-{black,white}.svg stage/assets/verve-icons/
+          case "${{ matrix.platform }}" in
+            darwin) cp assets/verve-icons/verve.icns stage/verve-browser.icns ;;
+            linux) cp assets/verve-icons/verve.png stage/verve-browser.png ;;
+          esac
       - name: Pack tar.gz (unix)
         if: matrix.platform != 'win32'
         run: tar -czf "$ARCHIVE" -C stage .
@@ -192,7 +198,8 @@ jobs:
       - name: Pack Rune zip and checksum
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path stage/docs, stage/examples | Out-Null
+          New-Item -ItemType Directory -Path stage/docs, stage/examples, stage/assets/verve-icons | Out-Null
+          Copy-Item -LiteralPath 'assets/verve-icons/verve-bw-mark-black.svg', 'assets/verve-icons/verve-bw-mark-white.svg' -Destination stage/assets/verve-icons
           Copy-Item -LiteralPath 'target/release/verve-browser-rune.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'README.md', 'README.zh-CN.md' -Destination stage
           Copy-Item -LiteralPath 'docs/browser-gui.zh-CN.md' -Destination stage/docs
           Copy-Item -LiteralPath 'crates/verve-browser/tests/fixtures/rune-input.json', 'crates/verve-browser/tests/fixtures/rune-split.json' -Destination stage/examples

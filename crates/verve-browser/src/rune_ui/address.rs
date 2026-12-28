@@ -67,5 +67,20 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
             }
         }
     }
-    field.child(content)
+    let mut field = field.child(content);
+    if !s.editing
+        && !s.workspace.reduce_motion
+        && s.current().session.is_loading()
+        && (s.is_little() || !(s.workspace.sidebar_open || s.sidebar_hover))
+    {
+        field = field.child(
+            super::icons::logo(
+                verve_browser::shell::brand::Logo::Loading,
+                s.loader.frame,
+                17.,
+            )
+            .key("verve-loader"),
+        );
+    }
+    field
 }

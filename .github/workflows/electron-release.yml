@@ -128,7 +128,7 @@ jobs:
         run: |
           node crates/verve-electron-npm/scripts/assemble-dist.mjs --platform ${{ matrix.platform }}-${{ matrix.arch }} \
             --binary "target/${{ matrix.target }}/release/${{ matrix.exe }}" --out dist \
-            --icon crates/verve-gpui/resources/windows/electron.ico
+            --icon assets/verve-icons/verve.icns
       - name: Sign the bundle ad hoc (macOS)
         if: matrix.platform == 'darwin'
         run: |

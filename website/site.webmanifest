@@ -3,11 +3,21 @@
   "short_name": "Verve",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0b0b0d",
-  "theme_color": "#ea580c",
+  "background_color": "#f9f9f8",
+  "theme_color": "#f9f9f8",
   "icons": [
     {
-      "src": "/favicon.svg",
+      "src": "/icons/verve-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/verve-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon.svg?v=2",
       "sizes": "any",
       "type": "image/svg+xml"
     }
