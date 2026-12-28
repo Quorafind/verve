@@ -40,12 +40,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [patch.crates-io]
-boa_ast = { path = "../../boa/core/ast" }
-boa_engine = { path = "../../boa/core/engine" }
-boa_interner = { path = "../../boa/core/interner" }
-boa_macros = { path = "../../boa/core/macros" }
-boa_parser = { path = "../../boa/core/parser" }
-boa_string = { path = "../../boa/core/string" }
+boa_ast = { path = "../boa/core/ast" }
+boa_engine = { path = "../boa/core/engine" }
+boa_interner = { path = "../boa/core/interner" }
+boa_macros = { path = "../boa/core/macros" }
+boa_parser = { path = "../boa/core/parser" }
+boa_string = { path = "../boa/core/string" }
 taffy = { path = "../../patches/taffy" }
 
 [profile.release]

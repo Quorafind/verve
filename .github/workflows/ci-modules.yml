@@ -129,11 +129,11 @@ jobs:
                 crates/verve-browser/*)
                   hit[browser]=true
                   ;;
-                boa/core/jit/*|boa/core/core/src/vm/jit.rs|boa/core/jit_abi/*|boa/core/mir/*|boa/core/masm/*)
+                crates/boa/core/jit/*|crates/boa/core/core/src/vm/jit.rs|crates/boa/core/jit_abi/*|crates/boa/core/mir/*|crates/boa/core/masm/*)
                   hit[boa]=true
                   hit[jit_stress]=true
                   ;;
-                boa/*)
+                crates/boa/*)
                   hit[boa]=true
                   ;;
                 src/crypto*|src/stream*|src/streams.rs|src/fs*|src/child_process*|src/sqlite*|tests/node_io*|tests/fs.rs|tests/run_as_node.rs)
@@ -348,7 +348,7 @@ jobs:
         with:
           components: rustfmt
       - name: Boa formatting
-        run: cargo fmt --manifest-path boa/Cargo.toml --all --check
+        run: cargo fmt --manifest-path crates/boa/Cargo.toml --all --check
       - name: Boa heap, masm, mir, regex, builtins, engine
         run: |
           bash scripts/test.sh boa heap
@@ -359,11 +359,11 @@ jobs:
           bash scripts/test.sh boa engine
       - name: Boa x86_64 JIT T1 & T2 (non-zero guard)
         run: |
-          t1_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
+          t1_count=$(cargo test --manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
           test "${t1_count}" -gt 0 || { echo "ERROR: j6_baseline matched 0 tests"; exit 1; }
           bash scripts/test.sh boa jit-t1
 
-          t2_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
+          t2_count=$(cargo test --manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
           test "${t2_count}" -gt 0 || { echo "ERROR: j7_opt matched 0 tests"; exit 1; }
           bash scripts/test.sh boa jit-t2
       - name: Verve JIT integration

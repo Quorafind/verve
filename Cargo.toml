@@ -28,7 +28,7 @@ path = "src/bin/verve.rs"
 members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout", "crates/verve-http1", "crates/verve-net"]
 # Verve's dedicated JS engine (Immix Moving GC, NaN-boxed RawValue, T1/T2 JIT, boa_regex)
 # lives in its own sub-workspace for independent engine/JIT verification and lint profiles.
-exclude = ["boa", "patches/taffy", "patches/resvg", "crates/verve-wasm"]
+exclude = ["crates/boa", "patches/taffy", "patches/resvg", "crates/verve-wasm"]
 
 [workspace.dependencies]
 # GPUI is Verve's fork of Zed's standalone `zed-industries/gpui` repository (0.3.0), carrying
@@ -39,7 +39,7 @@ gpui_platform = { git = "https://github.com/Quorafind/gpui", rev = "156ab9d44f90
 # Image decoding and encoding, once for `verve-dom` (`<img>`, canvas) and `verve-electron` (`nativeImage`): the
 # codecs the browser needs and no more.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
-boa_heap = { path = "boa/core/heap" }
+boa_heap = { path = "crates/boa/core/heap" }
 
 # The stricter lints every workspace member crate takes (`[lints] workspace = true`); see docs/electron/style.md.
 # The root `verve` crate adopts them once its remaining long functions are cleaned up.
@@ -223,16 +223,16 @@ wat = "1.251"
 # TLS tests sign a localhost certificate as they run: the repository keeps no private key.
 rcgen = "0.14"
 
-# Boa as Verve carries it in `boa/`: 0.22.0 with the fixes listed in `boa/SU.md`, and the
+# Boa as Verve carries it in `crates/boa/`: 0.22.0 with the fixes listed in `crates/boa/SU.md`, and the
 # interrupt handle isolates stop a script with. An embedder takes Boa from this repository too,
 # so its crates and Verve's always agree.
 [patch.crates-io]
-boa_ast = { path = "boa/core/ast" }
-boa_engine = { path = "boa/core/engine" }
-boa_interner = { path = "boa/core/interner" }
-boa_macros = { path = "boa/core/macros" }
-boa_parser = { path = "boa/core/parser" }
-boa_string = { path = "boa/core/string" }
+boa_ast = { path = "crates/boa/core/ast" }
+boa_engine = { path = "crates/boa/core/engine" }
+boa_interner = { path = "crates/boa/core/interner" }
+boa_macros = { path = "crates/boa/core/macros" }
+boa_parser = { path = "crates/boa/core/parser" }
+boa_string = { path = "crates/boa/core/string" }
 # Local patch for `taffy = 0.13.0` fixing the IEEE-754 `f32` ULP infinite loop in CSS Grid
 # `distribute_space_up_to_limits` (e.g. `47.76185 + (218.84532 - 47.76185) < 218.84532`).
 taffy = { path = "patches/taffy" }

@@ -48,7 +48,7 @@ Key rules enforced by `scripts/style-check.sh` and [`docs/electron/style.md`](do
 - **One native toolkit**: Reuse `verve::native` and `verve::encoding` instead of duplicating helpers.
 - **No `dbg!`, `todo!`, or `unimplemented!`** in library code, and avoid `unwrap()` in workspace crates that enable `[lints] workspace = true`.
 - **Binary size cap**: The stripped Windows x64 `electron.exe` release binary (with JIT) must stay under **40 MiB** (`41,943,040` bytes).
-- **Boa changes**: Any edit under `boa/` must be recorded in [`boa/SU.md`](boa/SU.md).
+- **Boa changes**: Any edit under `crates/boa/` must be recorded in [`crates/boa/SU.md`](crates/boa/SU.md).
 
 ## Licensing
 

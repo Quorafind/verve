@@ -28,7 +28,7 @@ scripts/test.ps1 net http1 -- --nocapture
 scripts/test.ps1 boa jit-t2:deopt -- --nocapture
 ```
 
-> 说明：`gpui` 模块会自动注入 `VERVE_NO_SYSTEM_DIALOGS=1`；`modules code-cache` 的库单测会自动附加 `--test-threads=1` 避免并发争抢缓存目录；`boa` 模块会自动附加 `--manifest-path boa/Cargo.toml`。
+> 说明：`gpui` 模块会自动注入 `VERVE_NO_SYSTEM_DIALOGS=1`；`modules code-cache` 的库单测会自动附加 `--test-threads=1` 避免并发争抢缓存目录；`boa` 模块会自动附加 `--manifest-path crates/boa/Cargo.toml`。
 
 ---
 
@@ -91,22 +91,22 @@ scripts/test.ps1 boa jit-t2:deopt -- --nocapture
 | `page` | `layout` / `images` / `media` / `input` | `scripts/test.ps1 page [feature]` | `verve-page --lib --test page`（单顶层 harness 按功能子模块过滤） | `crates/verve-page/` |
 | `webview` | `dom` / `input` / `screenshot` / `plan` | `scripts/test.ps1 webview [feature]` | `verve-webview --lib`（按 `dom_view`/`keymap`/`screenshot`/`plan` 等子模块过滤） | `crates/verve-webview/` |
 | `browser` | `window` / `tabs` / `policy` / `guest` / `gpu-smoke` | `scripts/test.ps1 browser [feature]` | `window` 使用 [Rune 整窗截图和交互](browser-gui.zh-CN.md#离线复现与截图)。全量先测 Rune，再执行默认的 `--lib --test browser --test gpu_smoke` | `crates/verve-browser/` |
-| `boa` | `heap` | `scripts/test.ps1 boa heap` | `cargo test --manifest-path boa/Cargo.toml -p boa_heap` | `boa/core/heap/` |
-| `boa` | `mir` | `scripts/test.ps1 boa mir` | `cargo test --manifest-path boa/Cargo.toml -p boa_mir` | `boa/core/mir/` |
-| `boa` | `masm` | `scripts/test.ps1 boa masm` | `cargo test --manifest-path boa/Cargo.toml -p boa_masm` | `boa/core/masm/` |
-| `boa` | `regex` | `scripts/test.ps1 boa regex` | `cargo test --manifest-path boa/Cargo.toml -p boa_regex` | `boa/core/regex/` |
-| `boa` | `jit-t1` | `scripts/test.ps1 boa jit-t1` | `boa_engine --features jit --lib tests::j6_baseline::`（`x86_64` / `aarch64`） | `boa/core/engine/src/tests/j6_baseline.rs` |
-| `boa` | `jit-t2` | `scripts/test.ps1 boa jit-t2` 或 `jit-t2:<submod>` | `boa_engine --features jit --lib tests::j7_opt::`（子模块：`arith`/`collections`/`deopt`/`diff`/`gc`/`ic`/`inline`/`osr`/`strings`） | `boa/core/engine/src/tests/j7_opt/` |
-| `boa` | `engine` | `scripts/test.ps1 boa engine` | `boa_engine --lib` | `boa/core/engine/` |
-| `jit` | `t1` / `t2` / `verve` | `scripts/test.ps1 jit [t1\|t2\|verve]` | T1 baseline / T2 optimizing / 根 `verve --features jit --test jit` | `boa/core/engine/src/vm/{jit,opt,baseline}/`, `tests/jit.rs` |
-| `jit` | `diff` | `scripts/test.ps1 jit diff` | 8 种子确定性 `T0 == T1 == T2 == Default` 差分测试 + 随机 deopt/moving-GC 差分测试（`j7_opt::diff`） | `boa/core/engine/src/tests/j7_opt/diff.rs` |
-| `jit` | `stress` | `scripts/test.ps1 jit stress` | 3 组压力矩阵跑 `j7_opt::`：`BOA_T2_SYNC=1 BOA_DEOPT_STRESS=first`、`BOA_T2_SYNC=1 BOA_GC_MOVE_ALL=1 BOA_HEAP_VERIFY=1`、`BOA_T2_SYNC=1 BOA_INVALIDATE_STRESS=1` | `boa/core/engine/src/vm/{opt,options,jit_compat}.rs` |
-| `jit` | `fuzz-check` | `scripts/test.ps1 jit fuzz-check` | `boa_engine --features jit,fuzz --lib tests::j7_opt::diff::`（验证 `--features jit,fuzz` 联合编译与无限/有限指令预算行为） | `boa/core/engine/src/tests/j7_opt/diff.rs` |
+| `boa` | `heap` | `scripts/test.ps1 boa heap` | `cargo test --manifest-path crates/boa/Cargo.toml -p boa_heap` | `crates/boa/core/heap/` |
+| `boa` | `mir` | `scripts/test.ps1 boa mir` | `cargo test --manifest-path crates/boa/Cargo.toml -p boa_mir` | `crates/boa/core/mir/` |
+| `boa` | `masm` | `scripts/test.ps1 boa masm` | `cargo test --manifest-path crates/boa/Cargo.toml -p boa_masm` | `crates/boa/core/masm/` |
+| `boa` | `regex` | `scripts/test.ps1 boa regex` | `cargo test --manifest-path crates/boa/Cargo.toml -p boa_regex` | `crates/boa/core/regex/` |
+| `boa` | `jit-t1` | `scripts/test.ps1 boa jit-t1` | `boa_jit --lib tests::j6_baseline::`（`x86_64` / `aarch64`） | `crates/boa/core/jit/src/tests/j6_baseline.rs` |
+| `boa` | `jit-t2` | `scripts/test.ps1 boa jit-t2` 或 `jit-t2:<submod>` | `boa_jit --lib tests::j7_opt::`（子模块：`arith`/`collections`/`deopt`/`diff`/`gc`/`ic`/`inline`/`osr`/`strings`） | `crates/boa/core/jit/src/tests/j7_opt/` |
+| `boa` | `engine` | `scripts/test.ps1 boa engine` | `boa_core --lib` 和 `boa_engine --features jit --tests` | `crates/boa/core/{core,engine}/` |
+| `jit` | `t1` / `t2` / `verve` | `scripts/test.ps1 jit [t1\|t2\|verve]` | T1 baseline / T2 optimizing / 根 `verve --features jit --test jit` | `crates/boa/core/jit/src/{baseline,opt}/`, `tests/jit.rs` |
+| `jit` | `diff` | `scripts/test.ps1 jit diff` | 8 种子确定性 `T0 == T1 == T2 == Default` 差分测试 + 随机 deopt/moving-GC 差分测试（`j7_opt::diff`） | `crates/boa/core/jit/src/tests/j7_opt/diff.rs` |
+| `jit` | `stress` | `scripts/test.ps1 jit stress` | 3 组压力矩阵跑 `j7_opt::`：`BOA_T2_SYNC=1 BOA_DEOPT_STRESS=first`、`BOA_T2_SYNC=1 BOA_GC_MOVE_ALL=1 BOA_HEAP_VERIFY=1`、`BOA_T2_SYNC=1 BOA_INVALIDATE_STRESS=1` | `crates/boa/core/core/src/vm/{jit,options}.rs` |
+| `jit` | `fuzz-check` | `scripts/test.ps1 jit fuzz-check` | `boa_jit --features fuzz --lib tests::j7_opt::diff::`（验证无限和有限指令预算下的 JIT 行为） | `crates/boa/core/jit/src/tests/j7_opt/diff.rs` |
 
 ### 模糊测试（Fuzz）与 Fuzzilli 入口盘点
 
-- **现有 `cargo-fuzz` 入口（`boa/tests/fuzz/`）**：独立 crate `boa_fuzz`（`libfuzzer-sys` + `arbitrary`），包含 `parser-idempotency`、`bytecompiler-implied`、`vm-implied` 三个语法感知 target，依赖 `boa_engine = { features = ["fuzz"] }` 并设置 `instructions_remaining(1 << 16)`；需在 Linux/macOS 下使用 `cargo fuzz run` 执行。
-- **`--features jit,fuzz` 联合行为**：`boa/core/engine/src/vm/{baseline,opt}/mod.rs` 仅在 `instructions_remaining != usize::MAX` 时禁用 JIT，当显式通过 `ContextBuilder::new().instructions_remaining(usize::MAX).build()` 构造无预算限制上下文时，T1/T2 JIT 完全激活（已由 `scripts/test.ps1 jit fuzz-check` 守护；注意 `ContextBuilder::default()` 在 `feature = "fuzz"` 下默认 `instructions_remaining = 0`，因此未设预算的 `Context::default()` 会立即触发 `NoInstructionsRemain`）。
+- **现有 `cargo-fuzz` 入口（`crates/boa/tests/fuzz/`）**：独立 crate `boa_fuzz`（`libfuzzer-sys` + `arbitrary`），包含 `parser-idempotency`、`bytecompiler-implied`、`vm-implied` 三个语法感知 target，依赖 `boa_engine = { features = ["fuzz"] }` 并设置 `instructions_remaining(1 << 16)`；需在 Linux/macOS 下使用 `cargo fuzz run` 执行。
+- **JIT 与 fuzz 指令预算**。`crates/boa/core/jit/src/baseline/mod.rs` 仅在 `instructions_remaining != usize::MAX` 时禁用 JIT，当显式通过 `ContextBuilder::new().instructions_remaining(usize::MAX).build()` 构造无预算限制上下文时，T1/T2 JIT 完全激活（已由 `scripts/test.ps1 jit fuzz-check` 守护；注意 `ContextBuilder::default()` 在 `feature = "fuzz"` 下默认 `instructions_remaining = 0`，因此未设预算的 `Context::default()` 会立即触发 `NoInstructionsRemain`）。
 - **Fuzzilli REPRL 外壳**：尚未落地独立二进制（规划见 `docs/jit-v2/08-verification.md` 与 `docs/jit-v2/09-stages.md` 中的 `J0-3`）；当前由 `scripts/test.ps1 jit diff` 与 `scripts/test.ps1 jit stress` 提供本地与 CI 差分/压力防线。
 
 ### 特殊 Feature 门控测试
@@ -143,7 +143,7 @@ fn cascade_hot_loop() { ... }
 
 1. **禁止在 `tests/` 根目录随意新增零散顶层 `.rs` 文件**：
    - 每个顶层 `tests/<name>.rs` 都会让 Cargo 独立编译并链接一个全新二进制，显著拖慢构建与磁盘开销。
-   - 新增测试用例必须归入对应**模块的功能测试文件**或**功能子目录模块**（例如 `crates/verve-layout/tests/css_matrix/<topic>.rs`、`boa/core/engine/src/tests/j7_opt/<topic>.rs`、`tests/<domain>/mod.rs`）。
+   - 新增测试用例必须归入对应**模块的功能测试文件**或**功能子目录模块**（例如 `crates/verve-layout/tests/css_matrix/<topic>.rs`、`crates/boa/core/jit/src/tests/j7_opt/<topic>.rs`、`tests/<domain>/mod.rs`）。
    - 仅当新建一个独立功能域且无法归入现有功能测试时，才允许新增顶层入口，并**必须同步更新** `scripts/test.ps1`、`scripts/test.sh` 与本文速查表。
 2. **单文件长度红线**：
    - 新测试文件同样受 `scripts/style-check.sh` 限制（≤ 1,500 行；推荐单文件 ≤ 1,000 行），超过即按主题拆成 `<suite>/mod.rs` + 子模块。

@@ -163,8 +163,8 @@ browser     Standalone multi-tab zero-trust browser shell (verve-browser)
             - guest        WebPageGuest isolate lifecycle, media integration, FOUC, and code cache
             - gpu-smoke    Browser WebGL/WebGPU offscreen GPU smoke integration tests
 
-boa         Boa JS engine & JIT v2 workspace (--manifest-path boa/Cargo.toml)
-            sources: boa/
+boa         Boa JS engine & JIT v2 workspace (--manifest-path crates/boa/Cargo.toml)
+            sources: crates/boa/
             - heap         boa_heap Immix GC and cell runtime
             - mir          boa_mir SSA IR, verifier, passes, and Cranelift lowering
             - masm         boa_masm macro-assembler and executable memory
@@ -175,7 +175,7 @@ boa         Boa JS engine & JIT v2 workspace (--manifest-path boa/Cargo.toml)
             - engine       boa_core library tests and boa_engine integration tests (including core_suite)
 
 jit         Dedicated JIT v2 verification: T1/T2 suites, differential checks, stress matrix, and jit+fuzz
-            sources: boa/core/{jit,core/src/vm/jit.rs,jit_abi,mir,masm}/, tests/jit.rs
+            sources: crates/boa/core/{jit,core/src/vm/jit.rs,jit_abi,mir,masm}/, tests/jit.rs
             - t1           boa_jit T1 baseline JIT tests (tests::j6_baseline)
             - t2           boa_jit T2 optimizing JIT tests (tests::j7_opt)
             - diff         Deterministic multi-seed T0 == T1 == T2 differential suite (j7_opt::diff)
@@ -471,22 +471,22 @@ queue_feature() {
             queue_module browser ""
             ;;
         boa:heap)
-            add_step "--manifest-path boa/Cargo.toml -p boa_heap"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_heap"
             ;;
         boa:mir)
-            add_step "--manifest-path boa/Cargo.toml -p boa_mir"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_mir"
             ;;
         boa:masm)
-            add_step "--manifest-path boa/Cargo.toml -p boa_masm"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_masm"
             ;;
         boa:regex)
-            add_step "--manifest-path boa/Cargo.toml -p boa_regex"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_regex"
             ;;
         boa:jit-t1)
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j6_baseline::"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j6_baseline::"
             ;;
         boa:jit-t2)
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt::"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt::"
             ;;
         boa:jit-t2:*)
             local sub="${feat#jit-t2:}"
@@ -494,31 +494,31 @@ queue_feature() {
                 echo "Unknown j7_opt submodule '$sub'. Available: arith, collections, deopt, diff, gc, ic, inline, osr, strings" >&2
                 exit 2
             fi
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt::${sub}::"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt::${sub}::"
             ;;
         boa:builtins)
-            add_step "--manifest-path boa/Cargo.toml -p boa_builtins"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_builtins"
             ;;
         boa:engine)
-            add_step "--manifest-path boa/Cargo.toml -p boa_core --lib"
-            add_step "--manifest-path boa/Cargo.toml -p boa_engine --features jit --tests"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_core --lib"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_engine --features jit --tests"
             ;;
         jit:t1)
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j6_baseline::"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j6_baseline::"
             ;;
         jit:t2)
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt::"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt::"
             ;;
         jit:diff)
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt::diff::"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt::diff::"
             ;;
         jit:stress)
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt::" "" "BOA_T2_SYNC=1 BOA_DEOPT_STRESS=first"
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt::" "" "BOA_T2_SYNC=1 BOA_GC_MOVE_ALL=1 BOA_HEAP_VERIFY=1"
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --lib tests::j7_opt::" "" "BOA_T2_SYNC=1 BOA_INVALIDATE_STRESS=1"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt::" "" "BOA_T2_SYNC=1 BOA_DEOPT_STRESS=first"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt::" "" "BOA_T2_SYNC=1 BOA_GC_MOVE_ALL=1 BOA_HEAP_VERIFY=1"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --lib tests::j7_opt::" "" "BOA_T2_SYNC=1 BOA_INVALIDATE_STRESS=1"
             ;;
         jit:fuzz-check)
-            add_step "--manifest-path boa/Cargo.toml -p boa_jit --features fuzz --lib tests::j7_opt::diff::"
+            add_step "--manifest-path crates/boa/Cargo.toml -p boa_jit --features fuzz --lib tests::j7_opt::diff::"
             ;;
         jit:verve)
             add_step "-p verve --features jit --test jit"
@@ -639,12 +639,12 @@ map_path_to_targets() {
         crates/verve-browser/src/rune_ui/*|crates/verve-browser/tests/rune/*|crates/verve-browser/tests/rune.rs|crates/verve-browser/tests/fixtures/rune[.-]*)
             echo "browser:window" ;;
         crates/verve-browser/*)                  echo "browser:" ;;
-        boa/core/heap/*)                         echo "boa:heap" ;;
-        boa/core/mir/*)                          echo "boa:mir" ;;
-        boa/core/masm/*)                         echo "boa:masm" ;;
-        boa/core/regex/*)                        echo "boa:regex" ;;
-        boa/core/jit/src/tests/j6_baseline*)     echo "boa:jit-t1" ;;
-        boa/core/jit/src/tests/j7_opt/*.rs)
+        crates/boa/core/heap/*)                         echo "boa:heap" ;;
+        crates/boa/core/mir/*)                          echo "boa:mir" ;;
+        crates/boa/core/masm/*)                         echo "boa:masm" ;;
+        crates/boa/core/regex/*)                        echo "boa:regex" ;;
+        crates/boa/core/jit/src/tests/j6_baseline*)     echo "boa:jit-t1" ;;
+        crates/boa/core/jit/src/tests/j7_opt/*.rs)
             local base="${p##*/}"
             local sub="${base%.rs}"
             if is_j7_submod "$sub"; then
@@ -653,11 +653,11 @@ map_path_to_targets() {
                 echo "boa:jit-t2"
             fi
             ;;
-        boa/core/jit/src/tests/j7_opt*)          echo "boa:jit-t2" ;;
-        boa/core/jit/*|boa/core/core/src/vm/jit.rs|boa/core/jit_abi/*)
+        crates/boa/core/jit/src/tests/j7_opt*)          echo "boa:jit-t2" ;;
+        crates/boa/core/jit/*|crates/boa/core/core/src/vm/jit.rs|crates/boa/core/jit_abi/*)
             echo "boa:jit-t1"; echo "boa:jit-t2" ;;
-        boa/core/builtins/*)                     echo "boa:builtins"; echo "boa:engine" ;;
-        boa/*)                                   echo "boa:engine" ;;
+        crates/boa/core/builtins/*)                     echo "boa:builtins"; echo "boa:engine" ;;
+        crates/boa/*)                                   echo "boa:engine" ;;
         src/crypto*|tests/node_io/crypto*)       echo "node:crypto" ;;
         src/stream*|src/streams.rs|tests/node_io/stream*) echo "node:stream" ;;
         src/fs*|tests/fs.rs)                     echo "node:fs" ;;

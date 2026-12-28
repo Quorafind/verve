@@ -2,7 +2,7 @@
 
 Verve runs JavaScript on Boa, a bytecode interpreter. This is the plan for compiling hot code to
 native code, and the record of its first two phases, which are built: a baseline JIT on Cranelift
-in `boa/core/engine/src/vm/jit/`, behind the `jit` feature of `boa_engine` and of `verve`. Phase 1
+in the original `boa_engine` VM. The current JIT lives in [`crates/boa/core/jit/`](../crates/boa/core/jit/), behind the `jit` feature of `boa_engine` and of `verve`. Phase 1
 compiled arithmetic, comparisons and branches; phase 2 added property and element access, fast
 helpers for the frequent instructions, calls between compiled functions, and generators and
 async functions.

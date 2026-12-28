@@ -35,7 +35,7 @@ The browser shares its JavaScript engine with the Verve CLI and embedded runtime
 - **[JS Throughput & Scaling Benchmarks](electron/perf-js.md)** — Reproducible JS benchmark suite (`scripts/js-bench/`) and optimization history.
 - **[CSS 兼容进度](css-compat-progress.md)** — CSS 兼容批次、回归测试、性能复测结果与下一步候选。
 - **[Binary Size Budget](electron/size.md)** — Cargo release profile choices, feature flags, and size breakdown.
-- **[Boa Subtree Patches](../boa/SU.md)** — Complete record of Verve's patches on top of Boa 0.22.0.
+- **[Boa Subtree Patches](../crates/boa/SU.md)** — Complete record of Verve's patches on top of Boa 0.22.0.
 
 ---
 

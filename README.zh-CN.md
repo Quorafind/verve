@@ -37,7 +37,7 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 
 ## 网页如何呈现在屏幕上
 
-1. **加载资源并运行脚本**。`verve-net` 获取网页资源，各标签页通过独立的隔离环境运行 [Bushtit JavaScript 引擎](boa/)。启用 JIT 的构建会限制各标签页的机器码用量，也支持通过 `--jitless` 关闭 JIT。
+1. **加载资源并运行脚本**。`verve-net` 获取网页资源，各标签页通过独立的隔离环境运行 [Bushtit JavaScript 引擎](crates/boa/)。启用 JIT 的构建会限制各标签页的机器码用量，也支持通过 `--jitless` 关闭 JIT。
 2. **计算样式和布局**。`verve-dom` 构建 DOM 并应用 CSS。`verve-layout` 结合 Taffy 布局和文字排版生成绘制清单。
 3. **绘制与合成**。`verve-page` 协调页面资源和 HTML5 媒体，支持 MSE。GPUI 和 Rune 共用 `verve-webview` 的绘制代码，在 GPU 上合成图层。设备或效果不支持时可回退到软件绘制。`verve-gpu` 通过 wgpu 提供 WebGL 1/2 和 WebGPU。
 
@@ -137,8 +137,8 @@ cargo test --locked -p verve-browser
 
 ```text
 src/                       Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
-boa/                       Verve 独立内置 JS 引擎工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
 crates/
+  boa/                     Verve 独立内置 JS 引擎工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
   verve-dom/               无头 DOM、CSS 层叠、Canvas 2D（tiny-skia）与可选 WebGL/WebGPU
   verve-gpu/               基于 wgpu 的跨平台 WebGPU 与 WebGL 1/2 引擎
   verve-layout/            盒模型布局引擎（taffy）、行内/CJK 排版与 DisplayList

@@ -62,7 +62,7 @@ pub enum Intrinsic {
 
 ### 做法
 
-- **源码位置**：`boa/core/engine/src/builtins/selfhost/*.js`，按规范的步骤写。
+- 原设计将自托管源码放在 `boa_engine` 的 `builtins/selfhost/*.js` 下，按规范的步骤写。当前内建函数位于 [`crates/boa/core/builtins/`](../../crates/boa/core/builtins/)。
 - **intrinsic 调用**：源码里写 `%ToObject(x)`、`%ToLength(x)`、`%IsCallable(f)`、`%ThrowTypeError(msgId)`、`%CreateDataProperty(o, k, v)` 这样的形式。
   - 自托管模式下的 parser 认这种语法，在普通代码里它是语法错误。
   - bytecompiler 把它们编译成 `CallIntrinsic`。

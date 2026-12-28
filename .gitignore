@@ -1,6 +1,11 @@
 target/
-boa/target/
-crates/verve-wasm/target/
+
+# Keep shared build settings, not local Cargo state or credentials.
+**/.cargo/*
+!/.cargo/config.toml
+!/crates/boa/.cargo/config.toml
+!/crates/verve-wasm/.cargo/config.toml
+
 website/wasm/
 .wrangler/
 dist-release/

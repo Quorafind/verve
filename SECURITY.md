@@ -16,7 +16,7 @@ If you discover a security vulnerability (such as a sandbox escape, ASAR integri
 
 Instead, please use GitHub's **Private Vulnerability Reporting** ("Report a vulnerability" in the repository's **Security** tab) with:
 
-1. Affected component (`verve` CLI, `electron`, `verve-asar`, `verve-dom`, or `boa/`).
+1. Affected component (`verve` CLI, `electron`, `verve-asar`, `verve-dom`, or `crates/boa/`).
 2. Minimal reproduction script or steps.
 3. Platform, architecture, and commit / release version.
 

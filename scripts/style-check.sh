@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The style rules a machine can check (docs/electron/style.md §10), over the crates in this
-# workspace (never boa/, which is upstream's):
+# workspace (the standalone engine has separate checks):
 #
 #   1. File length: a new file has at most 1500 lines; a file already longer is listed in
 #      ci/style/large-files.txt with its length then, and may not grow past it.
@@ -32,7 +32,17 @@ RETIRED='text|list|string|arg_string|plain_object|define_class|resolved|rejected
 ENCODING='hex|base64|unbase64|percent_decode|percent_decode_strict|decode_base64|data_url|data_url_strict'
 
 # Only the folders that exist: a crate without tests/ is not an error.
-existing() { for d in "$@"; do [ -d "$d" ] && echo "$d"; done; return 0; }
+managed_path() {
+    case "$1" in
+        crates/boa/*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+existing() {
+    for d in "$@"; do
+        if [ -d "$d" ] && managed_path "$d"; then echo "$d"; fi
+    done
+}
 # The folder names hold no spaces, so the list splits into find's arguments as it is.
 sources() { find $(existing src tests crates/*/src crates/*/tests) -name '*.rs' | sort; }
 library_sources() { find $(existing src crates/*/src) -name '*.rs' | sort; }
@@ -112,7 +122,7 @@ done < <(sources | xargs grep -nE '(//|/\*).*\b(TODO|FIXME|XXX)\b' | grep -vE '\
 
 # 4. Workspace member crates take the workspace lints.
 for manifest in crates/*/Cargo.toml; do
-    [ -f "$manifest" ] || continue
+    [ -f "$manifest" ] && managed_path "$manifest" || continue
     grep -qE '^\[lints\]' "$manifest" && grep -qE '^workspace *= *true' "$manifest" ||
         fail "$manifest must have \`[lints] workspace = true\`"
 done

@@ -43,7 +43,7 @@ P60 套件，取最近一次记录（JIT 列，ms）：
 
 Boa 的运行时有四个上限，任何 JIT 都绕不过去：
 
-1. **GC**（`boa/core/gc/src/lib.rs`）
+1. **GC**（旧版 `boa_gc`，当前实现见 [`boa_heap`](../../crates/boa/core/heap/)）
    - 每个对象一次 `Box::new`，记进 `strongs`。
    - 每次回收先对全部对象跑 `trace_non_roots` 算出根，再标记、再清扫。这是全堆、停顿式、不分代、不移动的回收。
    - `Gc` 每次 clone 或 drop 都要改 `GcHeader.ref_count`。
@@ -92,7 +92,7 @@ Boa 的运行时有四个上限，任何 JIT 都绕不过去：
 
 ## crate 布局
 
-新 crate 放在 `boa/core/` 下（Boa 工作区的 `core/*` 会自动收进来）：
+新 crate 放在 `crates/boa/core/` 下（Boa 工作区的 `core/*` 会自动收进来）：
 
 | crate | 内容 | 依赖 |
 |---|---|---|
@@ -121,7 +121,7 @@ Boa 的运行时有四个上限，任何 JIT 都绕不过去：
 
 ## 决定（默认值；要改就改这里，再改受影响的章节）
 
-1. **硬分叉 Boa。** 从 J1 起，`boa/SU.md` 里“rebase 到下一个上游 tag”的做法停止。上游的修复改为逐条挑选移植，parser 和规范层的内建最容易移植。
+1. **硬分叉 Boa。** 从 J1 起，`crates/boa/SU.md` 里“rebase 到下一个上游 tag”的做法停止。上游的修复改为逐条挑选移植，parser 和规范层的内建最容易移植。
 2. **GC 自研（`boa_heap`）。** MMTk 可以在 J1 之前做一次 spike，标准见 [01-heap.md](01-heap.md#mmtk-spike可选)；不满足就不用。
 3. **宿主 API 保持源码兼容。** `boa_engine` 的公开类型（`JsValue`、`JsObject`、`JsString`、`Context`、`NativeFunction`……）做成兼容外观，verve 宿主代码基本不改。热路径逐步改用新句柄。
 4. **先运行时，后编译器。** T2 的设计和 `boa_mir` 的独立部分可以提前做，但不在旧运行时上集成。

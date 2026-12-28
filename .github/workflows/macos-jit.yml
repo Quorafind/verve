@@ -11,7 +11,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'boa/**'
+      - 'crates/boa/**'
       - 'src/code_cache*'
       - 'src/fs*'
       - 'tests/jit.rs'
@@ -23,7 +23,7 @@ on:
       - '.github/workflows/macos-jit.yml'
   pull_request:
     paths:
-      - 'boa/**'
+      - 'crates/boa/**'
       - 'src/code_cache*'
       - 'src/fs*'
       - 'tests/jit.rs'
@@ -46,13 +46,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
       - name: Boa JIT compiler crates (boa_masm, boa_mir, boa_regex)
-        working-directory: boa
+        working-directory: crates/boa
         run: |
           cargo test --locked --release -p boa_masm
           cargo test --locked --release -p boa_mir
           cargo test --locked --release -p boa_regex
       - name: Boa JIT v2 T1 baseline & T2 optimizing compiler (non-zero guard)
-        working-directory: boa
+        working-directory: crates/boa
         run: |
           t1_count=$(cargo test --locked --release -p boa_jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
           echo "j6_baseline matched ${t1_count} tests"
@@ -117,7 +117,7 @@ jobs:
       - name: Unsigned, hardened with allow-jit, hardened without it
         run: sh ci/macos/jit-probe.sh target/${{ matrix.target }}/release/examples/jit_probe
       - name: Code goes in MAP_JIT pages and runs
-        working-directory: boa
+        working-directory: crates/boa
         run: cargo test --release -p boa_masm --lib exec --target ${{ matrix.target }}
 
   tests:
@@ -129,7 +129,7 @@ jobs:
       - name: POSIX directory descriptors and atomic storage writes
         run: cargo test --release --test fs
       - name: Boa JIT compiler & backend tests on aarch64 (non-zero guard)
-        working-directory: boa
+        working-directory: crates/boa
         run: |
           cargo test --locked --release -p boa_masm
           cargo test --locked --release -p boa_mir

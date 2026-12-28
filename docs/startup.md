@@ -350,12 +350,12 @@ All on the final tree, rebased on `docs/electron-plan` at 471082de (JIT phase 2,
 | Verve (all 445 tests) | lazy, eager, cache cold, cache warm (`code-cache-env`, `VERVE_CODE_CACHE`), JIT forced lazy and eager (`VERVE_JIT_THRESHOLD=0 BOA_JIT_THRESHOLD=0`) | all pass |
 | test262 (`language`, `built-ins`, `annexB`, `intl402`, `harness`; 52,095 results), carried over from the run at 65fdd840: the suite is not in this checkout | eager, lazy, lazy through the cache, JIT forced eager, JIT forced lazy through the cache, compared test by test with eager | 0 differences but `Atomics.notify` (`notify-two`, `notify-all-on-loc`, bigint `notify-all-on-loc`), which flip both ways between runs of the same configuration under load and pass in every mode run alone |
 
-Focused tests: `boa/core/engine/src/tests/lazy.rs` (early errors in uncalled functions,
+Focused tests cover [`lazy.rs`](../crates/boa/core/engine/tests/core_suite/engine/lazy.rs) (early errors in uncalled functions,
 `toString`/`name`/`length`/`prototype`, closures and TDZ, default parameters and `arguments`,
 classes with private members and `super`, generators and async functions, direct `eval` in
 functions, arrows and parameters, `with`, annex B, stack traces and `captureStackTrace`, template
 objects and regexps, closures made before the first call, recursion, `this`, a first call from
-another context, the JIT); `boa/core/engine/src/tests/code_cache.rs` (round trips eager and lazy
+another context, the JIT) and [`code_cache.rs`](../crates/boa/core/engine/tests/core_suite/engine/code_cache.rs) (round trips eager and lazy
 with imports, private fields and stack traces; refusal for another source and another global
 scope; every byte flipped three ways and every truncation, never a panic; direct `eval`; bodies
 read back when first called; a script that declares anything in the global scope, a block-level

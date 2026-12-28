@@ -37,7 +37,7 @@ GPUI is the default frontend. To try Rune, run `cargo browser-rune` for a releas
 
 ## How Verve renders a page
 
-1. **Load and run.** `verve-net` fetches resources. Each tab runs JavaScript in its own isolate using the [Bushtit engine](boa/). JIT builds limit generated code per tab and support `--jitless`.
+1. **Load and run.** `verve-net` fetches resources. Each tab runs JavaScript in its own isolate using the [Bushtit engine](crates/boa/). JIT builds limit generated code per tab and support `--jitless`.
 2. **Style and lay out.** `verve-dom` builds the DOM and applies CSS. `verve-layout` uses Taffy and text shaping to turn styled elements into a display list.
 3. **Paint and composite.** `verve-page` coordinates resources and HTML5 media, including MSE. GPUI and Rune share `verve-webview` drawing code and composite layers on the GPU, with software fallback for unsupported devices or effects. `verve-gpu` exposes WebGL 1/2 and WebGPU through wgpu.
 
@@ -150,8 +150,8 @@ cargo test --locked -p verve-browser
 
 ```text
 src/                       Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
-boa/                       Verve standalone JS engine workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
 crates/
+  boa/                     Verve standalone JS engine workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
   verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia), optional WebGL/WebGPU
   verve-gpu/               Cross-platform wgpu-backed WebGPU & WebGL 1/2 engine
   verve-layout/            Block/Flex/Grid/Float layout (taffy), inline & CJK shaping, DisplayList

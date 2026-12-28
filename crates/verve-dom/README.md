@@ -36,7 +36,7 @@ command line.
 ### Objects and memory
 
 One node has one object, held weakly (`JsObject::downgrade`, a Boa change recorded in
-`boa/SU.md`), so a node a script let go of is collected. Each object holds its parent's and
+[`crates/boa/SU.md`](../boa/SU.md)), so a node a script let go of is collected. Each object holds its parent's and
 its children's objects (through Verve's `dom_events::hold`), so a tree a script holds any part
 of — the root or a leaf — stays whole, with what was put on its nodes and their listeners; the
 document's own object is held by `window.document`, so everything in the document lives as long

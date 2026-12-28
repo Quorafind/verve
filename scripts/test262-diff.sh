@@ -10,7 +10,7 @@
 #   --mode-a <env>         Space-separated KEY=VAL env overrides for mode A (default: BOA_TIER=t0)
 #   --mode-b <env>         Space-separated KEY=VAL env overrides for mode B (default: BOA_TIER=t1-eager)
 #   --tester <bin>         Prebuilt boa_tester binary to reuse instead of building via cargo
-#   --config <file>        Path to test262_config.toml (default: boa/test262_config.toml)
+#   --config <file>        Path to test262_config.toml (default: crates/boa/test262_config.toml)
 #   --keep-output <dir>    Keep raw JSON outputs in <dir> instead of a temporary directory
 #   -h, --help             Show this help message
 set -euo pipefail
@@ -23,7 +23,7 @@ TEST262_DIR="E:/test262"
 MODE_A="BOA_TIER=t0"
 MODE_B="BOA_TIER=t1-eager"
 TESTER_BIN=""
-CONFIG_FILE="$REPO_ROOT/boa/test262_config.toml"
+CONFIG_FILE="$REPO_ROOT/crates/boa/test262_config.toml"
 KEEP_OUTPUT=""
 
 usage() {
@@ -126,10 +126,10 @@ if [ -n "$TESTER_BIN" ]; then
     [ -x "$TESTER_BIN" ] || die "tester binary is not executable: $TESTER_BIN"
     TESTER_CMD=("$TESTER_BIN")
 else
-    MANIFEST="$REPO_ROOT/boa/Cargo.toml"
+    MANIFEST="$REPO_ROOT/crates/boa/Cargo.toml"
     echo "Building boa_tester (release, boa_engine/jit)..." >&2
     cargo build --release --manifest-path "$MANIFEST" -p boa_tester --features boa_engine/jit
-    TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/boa/target}"
+    TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/crates/boa/target}"
     if [ -x "$TARGET_DIR/release/boa_tester.exe" ]; then
         TESTER_CMD=("$TARGET_DIR/release/boa_tester.exe")
     elif [ -x "$TARGET_DIR/release/boa_tester" ]; then
