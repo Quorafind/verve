@@ -2,13 +2,39 @@
 
 [中文说明](README.zh-CN.md)
 
-Ready-to-run scenarios for evaluating both **Verve Electron** (drop-in Electron 39 runtime) and **Verve CLI** (lightweight Node.js / Deno-style runtime).
+Explore **Verve Browser**, **Verve Electron**, and the **Verve CLI** with interactive examples and automated checks.
 
 Every scenario has **zero external npm dependencies** and can be tested in seconds.
 
 ---
 
-## 1. Electron Replacement Scenarios (`electron-asar/`)
+## 1. Verve Browser (`browser/`)
+
+Each example is one self-contained HTML file with no external requests. Run these commands from `examples/showcase/` or the unpacked showcase directory.
+
+- [Fern Valley](browser/01-trail-guide/index.html) · Switch trails, then step through a fictional hiking route. The SVG path, waypoint marker, walking time, and field notes update together.
+- [Pixel loom](browser/02-pixel-loom/index.html) · Choose a thread and tap the Canvas grid. Toggle mirror mode, undo a pair of stitches or reset the pattern. With the grid focused, use the arrow keys and Space.
+
+To explore in Verve, serve only the example directory on the loopback interface. The browser sandbox blocks direct `file://` navigation.
+
+```sh
+python -m http.server 8765 --bind 127.0.0.1 --directory browser
+# In another terminal with verve-browser on PATH
+verve-browser http://127.0.0.1:8765/01-trail-guide/
+verve-browser http://127.0.0.1:8765/02-pixel-loom/
+```
+
+The automated run needs no server. It passes both documents to `verve-browser --check` as data URLs and checks route changes, marker positions and pixel values after editing and undoing.
+
+```sh
+node browser/run-all.mjs verve-browser
+```
+
+Replace `verve-browser` with the path to your browser executable if needed. The remaining sections use the directory names in the built packs.
+
+---
+
+## 2. Electron Replacement Scenarios (`electron-asar/`)
 
 Launch any `.asar` package directly with Verve's `electron` binary — or simply drag and drop a `.asar` file onto `electron.exe` (or its welcome window):
 
@@ -37,7 +63,7 @@ You can pass either Verve's `electron.exe` or standard Electron's `electron.exe`
 
 ---
 
-## 2. Node.js Replacement Scenarios (`node-scenarios/`)
+## 3. Node.js Replacement Scenarios (`node-scenarios/`)
 
 Run individual scripts or the entire verification suite with `verve`:
 

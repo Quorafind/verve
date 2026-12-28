@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fern Valley · Trail guide</title>
+<style>
+  * { box-sizing: border-box }
+  body { background: #f7f5ec; color: #193f36; margin: 0; font: 16px/1.5 system-ui, sans-serif }
+  main { max-width: 1040px; padding: 44px 24px; margin: 0 auto }
+  header, nav, section, footer { display: flex; align-items: center; justify-content: space-between }
+  header { border-bottom: 1px solid #a4b6aa; padding-bottom: 18px }
+  small { font: bold 12px/1.4 monospace; letter-spacing: 1px; text-transform: uppercase }
+  h1, h2 { margin: 0; font: normal 50px/1.2 Georgia, serif }
+  h1 { margin-top: 6px }
+  h2 { font-size: 35px; margin: 12px 0 }
+  nav { gap: 6px }
+  button { cursor: pointer; padding: 11px 18px; border-radius: 22px; border: 1px solid #a4b6aa; background: transparent; color: inherit; font: bold 14px/1.3 system-ui, sans-serif }
+  button:hover { background: #dbe6cf }
+  button[aria-pressed="true"], #next { color: white; background: #193f36; border-color: #193f36 }
+  button:focus-visible { outline: 3px solid #d35529; outline-offset: 3px }
+  section { margin: 26px 0; gap: 36px }
+  svg { width: 62%; height: auto; background: #e6ecd1; border-radius: 18px }
+  article { flex: 1; min-width: 0 }
+  #description { min-height: 86px; margin: 0 0 16px; color: #415f53 }
+  #step { color: #a33f24 }
+  footer { border-top: 1px solid #a4b6aa; padding-top: 20px; gap: 18px }
+  footer b { display: block; font: normal 28px/1.4 Georgia, serif }
+  @media (max-width: 740px) {
+    main { padding: 24px 18px }
+    section, header { flex-direction: column; align-items: stretch; gap: 18px }
+    h1 { font-size: 42px }
+    nav { justify-content: start }
+    svg { width: 100% }
+    #description { min-height: 0 }
+    footer { flex-wrap: wrap }
+    footer b { font-size: 22px }
+    button { padding: 10px 14px }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><small>Field notes / 01</small><h1>Fern Valley</h1></div>
+    <nav aria-label="Trail">
+      <button id="lake" aria-pressed="true">Lake walk</button>
+      <button id="ridge" aria-pressed="false">Ridge trail</button>
+    </nav>
+  </header>
+  <section>
+    <svg viewBox="0 0 600 408" width="600" height="408" role="img" aria-label="Illustrated trail with the current stop marked in orange">
+      <path fill="#c1dbb1" d="M0 0H600V93C462 127 472 40 349 92S132 31 0 146Z"/>
+      <path fill="#c1dbb1" d="M600 408H0V311C160 398 232 240 322 288S392 372 600 279Z"/>
+      <g stroke="#97bc8e" stroke-width="1.5" fill="none">
+        <path d="M0 38Q60 11 124 43T271 48T438 25T600 55M0 65Q60 38 124 70T271 75T438 52T600 82"/>
+        <path d="M0 345C160 432 232 274 322 322S392 406 600 313M0 365C160 452 232 294 322 342S392 426 600 333"/>
+        <path d="M20 190Q30 148 103 137T234 191T196 291T45 267Z"/>
+        <path d="M40 190Q50 162 103 155T215 196T180 275T65 260Z"/>
+      </g>
+      <path fill="none" stroke="#7fbec0" stroke-width="13" d="M290 408C289 358 354 337 344 289S300 181 416 150S564 141 600 120"/>
+      <path fill="#8ac9cd" d="M320 156C374 123 506 120 523 198S444 246 400 278S282 300 260 238S286 177 320 156Z"/>
+      <path fill="none" stroke="#c4e8dd" stroke-width="3" d="M330 199h44m-11 14h43m18-37h36m-23 13h39"/>
+      <g fill="#386752">
+        <path d="M60 158l15-34 15 34zm36-22 14-32 14 32zm-4 35 17-38 17 38zM459 81l17-36 17 36zm31 13 14-33 14 33z"/>
+        <path d="M198 345l16-36 16 36zm35-8 13-30 13 30zM403 374l14-32 14 32zm27-12 15-35 15 35z"/>
+      </g>
+      <path id="route" fill="none" stroke="#193f36" stroke-width="6" stroke-linecap="round"/>
+      <g id="stops" fill="#fffef4" stroke="#193f36" stroke-width="4">
+        <circle r="7"/><circle r="7"/><circle r="7"/><circle r="7"/>
+      </g>
+      <circle id="marker" r="13" stroke="white" stroke-width="5" fill="#ec5120"/>
+      <path fill="#193f36" d="M552 68l11-36 11 36-11-8Z"/>
+    </svg>
+    <article aria-live="polite">
+      <small id="step"></small>
+      <h2 id="place"></h2>
+      <p id="description"></p>
+      <button id="previous">Previous</button>
+      <button id="next">Next stop</button>
+    </article>
+  </section>
+  <footer>
+    <div><small>Distance</small><b id="distance"></b></div>
+    <div><small>Elevation gain</small><b id="gain"></b></div>
+    <div><small>Walk time</small><b id="time"></b></div>
+    <small>Fictional routes</small>
+  </footer>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const start = [85, 305, 'Trailhead', 'Start beside the old stone wall and follow the path past the first stand of firs.'];
+  const trails = {
+    lake: {
+      distance: '4.2 km', gain: '85 m', time: '1 h 20',
+      path: 'M85 305Q90 229 164 242T250 298Q280 333 367 310T475 264',
+      stops: [start, [164, 242, 'Fern grove', 'Look beneath the canopy for the unfurling tips of young ferns.'],
+        [250, 298, 'South shore', 'The trail meets the water at a sheltered bay. Watch for ripples among the reeds.'],
+        [475, 264, 'Boat house', 'A wooden landing reaches over the lake. Look west across the water towards the valley.']]
+    },
+    ridge: {
+      distance: '7.8 km', gain: '420 m', time: '3 h 10',
+      path: 'M85 305Q74 216 140 204T220 116Q255 71 340 87T466 115Q569 113 546 236',
+      stops: [start, [220, 116, 'Wind gap', 'The path turns east through a narrow saddle. The lake comes into view below.'],
+        [340, 87, 'High ridge', 'A short climb brings you above the treeline, with views across both sides of the valley.'],
+        [546, 236, 'East bluff', 'The ridge drops towards a rocky shelf above the lake. Look back for the line of firs.']]
+    }
+  };
+  let trail;
+  let index;
+  function visit(i) {
+    index = (i + trail.stops.length) % trail.stops.length;
+    const [x, y, place, description] = trail.stops[index];
+    byId('marker').setAttribute('cx', x);
+    byId('marker').setAttribute('cy', y);
+    byId('step').textContent = 'Stop ' + (index + 1) + ' / ' + trail.stops.length;
+    byId('place').textContent = place;
+    byId('description').textContent = description;
+  }
+  function selectTrail(name) {
+    trail = trails[name];
+    for (const key of Object.keys(trails)) byId(key).setAttribute('aria-pressed', String(key === name));
+    for (const key of ['distance', 'gain', 'time']) byId(key).textContent = trail[key];
+    byId('route').setAttribute('d', trail.path);
+    const dots = document.querySelectorAll('#stops circle');
+    trail.stops.forEach(([x, y], i) => {
+      dots[i].setAttribute('cx', x);
+      dots[i].setAttribute('cy', y);
+    });
+    visit(0);
+  }
+  byId('lake').onclick = () => selectTrail('lake');
+  byId('ridge').onclick = () => selectTrail('ridge');
+  byId('next').onclick = () => visit(index + 1);
+  byId('previous').onclick = () => visit(index - 1);
+  selectTrail('lake');
+</script>
+</body>
+</html>

@@ -2,13 +2,39 @@
 
 [English](README.md)
 
-本套件提供开箱即用的双产品自测场景，方便快速体验 **Verve Electron**（单文件 Electron 39 替代运行时）与 **Verve CLI**（轻量级 Node.js / Deno 替代运行时）。
+本套件提供 **Verve 浏览器**、**Verve Electron** 与 **Verve CLI** 的交互示例和自动化检查。
 
 所有场景均**零外部 npm 依赖**，下载后几秒内即可跑通。
 
 ---
 
-## 一、Electron 替代常见场景（`electron-asar/`）
+## 一、Verve 浏览器（`browser/`）
+
+每个示例都是一份完整的 HTML，无需访问外网。以下命令在源码的 `examples/showcase/` 或自测包解压目录中执行。
+
+- [蕨谷步道](browser/01-trail-guide/index.html) · 选择湖畔或山脊路线，再逐站浏览虚构的徒步地图。SVG 路径、站点标记、步行时间和沿途笔记会同步更新。
+- [像素织机](browser/02-pixel-loom/index.html) · 选择线色后点按 Canvas 方格，切换镜像模式、撤销成对的针脚或恢复原图。聚焦画布后也可以用方向键移动、空格键落针。
+
+浏览器沙箱限制直接访问 `file://`。手动体验时，只需在本机回环地址提供示例目录。
+
+```sh
+python -m http.server 8765 --bind 127.0.0.1 --directory browser
+# 在另一个终端打开示例，需将 verve-browser 加入 PATH
+verve-browser http://127.0.0.1:8765/01-trail-guide/
+verve-browser http://127.0.0.1:8765/02-pixel-loom/
+```
+
+自动检查无需启动服务。脚本将两份文档作为 data URL 传给 `verve-browser --check`，验证切换路线与站点后的地图状态，以及落针和撤销后的像素值。
+
+```sh
+node browser/run-all.mjs verve-browser
+```
+
+如果浏览器不在 PATH 中，可以将 `verve-browser` 替换为可执行文件的路径。下文的 Electron 和 CLI 命令使用打包后的目录名。
+
+---
+
+## 二、Electron 替代常见场景（`electron-asar/`）
 
 直接使用 Verve 的 `electron` 可执行文件运行任意 `.asar`，或直接将 `.asar` 拖放到 `electron.exe`（或其欢迎窗口）上即可启动：
 
@@ -37,7 +63,7 @@ node electron-asar/run-all.mjs ./path/to/electron.exe
 
 ---
 
-## 二、Node.js 替代常见场景（`node-scenarios/`）
+## 三、Node.js 替代常见场景（`node-scenarios/`）
 
 使用 `verve` 一键运行全套场景，或单独运行任意场景：
 

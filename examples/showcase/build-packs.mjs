@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Builds the ready-to-run showcase test packs:
+//   - Copies the self-contained browser pages and offline checks (`browser/`)
 //   - Packs each Electron scenario under `electron/01..04-*` into a standalone `.asar`
 //   - Copies the installed-app replacement helper (`05-replace-existing-app/`)
 //   - Copies the Node.js-replacement scenario suite (`node/`)
@@ -55,8 +56,9 @@ for (const appName of ELECTRON_APPS) {
 
 copyDir(path.join(HERE, 'electron', '05-replace-existing-app'), path.join(outDir, 'replace-installed-app'));
 fs.copyFileSync(path.join(HERE, 'electron', 'run-all.mjs'), path.join(outDir, 'electron-asar', 'run-all.mjs'));
+copyDir(path.join(HERE, 'browser'), path.join(outDir, 'browser'));
 copyDir(path.join(HERE, 'node'), path.join(outDir, 'node-scenarios'));
 fs.copyFileSync(path.join(HERE, 'README.md'), path.join(outDir, 'README.md'));
 fs.copyFileSync(path.join(HERE, 'README.zh-CN.md'), path.join(outDir, 'README.zh-CN.md'));
 
-console.log('\nDone! Drag any .asar in electron-asar/ onto Verve electron.exe, or run node-scenarios/run-all.mjs with verve.');
+console.log('\nDone! Run node browser/run-all.mjs verve-browser, open an .asar with Electron, or run node-scenarios/run-all.mjs with verve.');
