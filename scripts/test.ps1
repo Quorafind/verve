@@ -18,8 +18,8 @@ Set-Location $RepoRoot
 
 $ModuleCatalog = [ordered]@{
     node = [ordered]@{
-        summary  = "Node.js core built-ins (verve root crate)"
-        sources  = "src/{node,assert,buffer,encoding,util,intl,zlib,events,blob,path,os,process,crypto,stream,streams,fs,child_process,sqlite}*"
+        summary  = "Node.js core built-ins (verve crate)"
+        sources  = "crates/verve/src/{node,assert,buffer,encoding,util,intl,zlib,events,blob,path,os,process,crypto,stream,streams,fs,child_process,sqlite}*"
         features = [ordered]@{
             core   = "Core Node runtime, buffer, encoding, util, intl, zlib, events, stack, symbols"
             crypto = "Node & WebCrypto symmetric/asymmetric/encrypted/X.509 tests"
@@ -31,19 +31,19 @@ $ModuleCatalog = [ordered]@{
     }
     net = [ordered]@{
         summary  = "HTTP/1 parser, network service pool/cache/TLS/H2, fetch and proxy"
-        sources  = "crates/verve-http1/, crates/verve-net/, src/{network,fetch,browser_net,sockets,transport}*"
+        sources  = "crates/verve-http1/, crates/verve-net/, crates/verve/src/{network,fetch,browser_net,sockets,transport}*"
         features = [ordered]@{
             http1     = "verve-http1 HTTP/1 message parser unit tests"
             cache     = "verve-net HTTP cache integration tests"
             h2        = "verve-net HTTP/2 framing, CONTINUATION, flow control, and reconnect tests"
             fetch     = "Fetch API, network fetch, and browser_net host hooks"
-            transport = "verve-net pool/exchange/backpressure/tls + root network & transport"
+            transport = "verve-net pool/exchange/backpressure/tls + verve network & transport"
             proxy     = "HTTP/HTTPS/SOCKS proxy selection and routing"
         }
     }
     modules = [ordered]@{
         summary  = "CJS/ESM loaders, TypeScript strip/transform, code cache, and npm installer"
-        sources  = "src/{modules,cjs_exports,esm*,import_map,module_hooks,package_json,typescript,code_cache*,npm}*"
+        sources  = "crates/verve/src/{modules,cjs_exports,esm*,import_map,module_hooks,package_json,typescript,code_cache*,npm}*"
         features = [ordered]@{
             cjs          = "CommonJS require, module hooks, and host module sources"
             esm          = "ECMAScript modules, TLA, cycles, and CJS interop"
@@ -54,7 +54,7 @@ $ModuleCatalog = [ordered]@{
     }
     isolation = [ordered]@{
         summary  = "Worlds, Web/Node workers, node:vm, isolates, and embedder hooks"
-        sources  = "src/{world,worker*,vm,isolate,embed,hooks,clone,alloc_tag,external_bytes}*"
+        sources  = "crates/verve/src/{world,worker*,vm,isolate,embed,hooks,clone,alloc_tag,external_bytes}*"
         features = [ordered]@{
             worlds   = "Isolated JS worlds and world module loading rules"
             workers  = "Worker threads, confinement, and host-sourced worker scripts"
@@ -63,8 +63,8 @@ $ModuleCatalog = [ordered]@{
         }
     }
     web = [ordered]@{
-        summary  = "Web platform primitives in root crate (events, messaging, origin, IndexedDB)"
-        sources  = "src/{dom_events,messaging,origin,indexeddb,web,navigator}*"
+        summary  = "Web platform primitives in verve crate (events, messaging, origin, IndexedDB)"
+        sources  = "crates/verve/src/{dom_events,messaging,origin,indexeddb,web,navigator}*"
         features = [ordered]@{
             events    = "DOM Event / EventTarget / CustomEvent semantics"
             messaging = "MessageChannel / MessagePort / structured clone"
@@ -74,17 +74,17 @@ $ModuleCatalog = [ordered]@{
     }
     cli = [ordered]@{
         summary  = "Verve CLI runner, permission model, JS profiler, WebAssembly, and JIT integration"
-        sources  = "src/bin/verve.rs, src/{cli*,permission,js_profile,wasm}.rs, tests/jit.rs"
+        sources  = "crates/verve/src/bin/verve.rs, crates/verve/src/{cli*,permission,js_profile,wasm}.rs, crates/verve/tests/jit.rs"
         features = [ordered]@{
             cli        = "CLI flags, profiler output, and Rebon acceptance harness"
             permission = "Runtime permission flags and confinement checks"
             wasm       = "WebAssembly (wasmi) runtime integration"
-            jit        = "Verve root JIT integration tests (--features jit)"
+            jit        = "Verve JIT integration tests (--features jit)"
         }
     }
     napi = [ordered]@{
         summary  = "Node-API (N-API v10) native addon runtime and CLI loading"
-        sources  = "crates/verve-napi/, src/addon.rs, tests/napi*.rs"
+        sources  = "crates/verve-napi/, crates/verve/build.rs, crates/verve/src/addon.rs, crates/verve/tests/napi*.rs"
         features = [ordered]@{
             p0          = "N-API P0 core addon tests"
             p1          = "N-API P1 addon tests"
@@ -203,7 +203,7 @@ $ModuleCatalog = [ordered]@{
     }
     jit = [ordered]@{
         summary  = "Dedicated JIT v2 verification: T1/T2 suites, differential checks, stress matrix, and jit+fuzz"
-        sources  = "crates/boa/core/{jit,jit_abi,mir,masm}/, crates/boa/core/core/src/vm/jit.rs, tests/jit.rs"
+        sources  = "crates/boa/core/{jit,jit_abi,mir,masm}/, crates/boa/core/core/src/vm/jit.rs, crates/verve/tests/jit.rs"
         features = [ordered]@{
             t1           = "boa_jit T1 baseline JIT tests (tests::j6_baseline)"
             t2           = "boa_jit T2 optimizing JIT tests (tests::j7_opt)"
@@ -752,36 +752,36 @@ function Map-PathToTargets {
         '^crates/boa/core/jit/src/tests/j7_opt'      { return @("boa:jit-t2") }
         '^(crates/boa/core/jit/|crates/boa/core/core/src/vm/jit\.rs$|crates/boa/core/jit_abi/)' { return @("boa:jit-t1", "boa:jit-t2") }
         '^crates/boa/'                               { return @("boa:engine") }
-        '^(src/crypto|tests/node_io/crypto)'         { return @("node:crypto") }
-        '^(src/stream|src/streams\.rs|tests/node_io/stream)' { return @("node:stream") }
-        '^(src/fs|tests/fs\.rs)'                     { return @("node:fs") }
-        '^(src/child_process|tests/node_io/child_process\.rs|tests/run_as_node\.rs)' { return @("node:child") }
-        '^tests/node_io\.rs$'                        { return @("node:crypto", "node:stream", "node:child") }
-        '^src/sqlite'                                { return @("node:sqlite") }
-        '^(src/network/proxy\.rs|tests/net/proxy\.rs)' { return @("net:proxy") }
-        '^(src/fetch|src/browser_net|tests/net/fetch|tests/net/browser_net\.rs)' { return @("net:fetch") }
-        '^(src/network/|src/sockets\.rs|src/transport\.rs|tests/net/network\.rs|tests/net/transport\.rs|tests/net\.rs$)' { return @("net:transport") }
-        '^(src/modules\.rs|src/cjs_exports\.rs|src/module_hooks\.rs|src/import_map\.rs|src/package_json\.rs|tests/modules_cli/module)' { return @("modules:cjs") }
-        '^(src/esm|tests/modules_cli/esm\.rs)'       { return @("modules:esm") }
-        '^(src/typescript\.rs|tests/modules_cli/typescript\.rs)' { return @("modules:ts") }
-        '^(src/code_cache|tests/modules_cli/code_cache\.rs)' { return @("modules:code-cache") }
-        '^(src/npm/|tests/modules_cli/npm/)'         { return @("modules:npm") }
-        '^(src/world\.rs|tests/isolation/world)'     { return @("isolation:worlds") }
-        '^(src/worker|tests/isolation/worker)'       { return @("isolation:workers") }
-        '^(src/vm\.rs|tests/isolation/vm\.rs)'       { return @("isolation:vm") }
-        '^(src/isolate\.rs|src/embed\.rs|src/hooks\.rs|src/clone|src/alloc_tag\.rs|src/external_bytes\.rs|tests/isolation/(isolate|embedder_hooks|remote_port)\.rs|tests/isolation\.rs$)' { return @("isolation:embedder") }
-        '^(src/dom_events|tests/web/web_events\.rs)' { return @("web:events") }
-        '^(src/messaging|tests/web/web_messaging\.rs)' { return @("web:messaging") }
-        '^(src/origin\.rs|tests/web/origin\.rs)'     { return @("web:origin") }
-        '^(src/indexeddb|tests/web/indexeddb\.rs)'   { return @("web:idb") }
-        '^tests/web\.rs$'                            { return @("web:") }
-        '^(src/bin/verve\.rs|src/cli|src/js_profile\.rs|tests/modules_cli/(cli|js_profile|rebon)\.rs)' { return @("cli:cli") }
-        '^(src/permission\.rs|tests/modules_cli/permission\.rs)' { return @("cli:permission") }
-        '^(src/wasm\.rs|tests/modules_cli/wasm\.rs)' { return @("cli:wasm") }
-        '^tests/modules_cli\.rs$'                    { return @("modules:", "cli:") }
-        '^tests/jit\.rs$'                            { return @("cli:jit") }
-        '^(src/addon\.rs|tests/napi_suite)'          { return @("napi:cli") }
-        '^(src/|tests/)'                             { return @("node:core") }
+        '^crates/verve/(src/crypto|tests/node_io/crypto)'         { return @("node:crypto") }
+        '^crates/verve/(src/stream|src/streams\.rs|tests/node_io/stream)' { return @("node:stream") }
+        '^crates/verve/(src/fs|tests/fs\.rs)'                     { return @("node:fs") }
+        '^crates/verve/(src/child_process|tests/node_io/child_process\.rs|tests/run_as_node\.rs)' { return @("node:child") }
+        '^crates/verve/tests/node_io\.rs$'                        { return @("node:crypto", "node:stream", "node:child") }
+        '^crates/verve/src/sqlite'                                { return @("node:sqlite") }
+        '^crates/verve/(src/network/proxy\.rs|tests/net/proxy\.rs)' { return @("net:proxy") }
+        '^crates/verve/(src/fetch|src/browser_net|tests/net/fetch|tests/net/browser_net\.rs)' { return @("net:fetch") }
+        '^crates/verve/(src/network/|src/sockets\.rs|src/transport\.rs|tests/net/network\.rs|tests/net/transport\.rs|tests/net\.rs$)' { return @("net:transport") }
+        '^crates/verve/(src/modules\.rs|src/cjs_exports\.rs|src/module_hooks\.rs|src/import_map\.rs|src/package_json\.rs|tests/modules_cli/module)' { return @("modules:cjs") }
+        '^crates/verve/(src/esm|tests/modules_cli/esm\.rs)'       { return @("modules:esm") }
+        '^crates/verve/(src/typescript\.rs|tests/modules_cli/typescript\.rs)' { return @("modules:ts") }
+        '^crates/verve/(src/code_cache|tests/modules_cli/code_cache\.rs)' { return @("modules:code-cache") }
+        '^crates/verve/(src/npm/|tests/modules_cli/npm/)'         { return @("modules:npm") }
+        '^crates/verve/(src/world\.rs|tests/isolation/world)'     { return @("isolation:worlds") }
+        '^crates/verve/(src/worker|tests/isolation/worker)'       { return @("isolation:workers") }
+        '^crates/verve/(src/vm\.rs|tests/isolation/vm\.rs)'       { return @("isolation:vm") }
+        '^crates/verve/(src/isolate\.rs|src/embed\.rs|src/hooks\.rs|src/clone|src/alloc_tag\.rs|src/external_bytes\.rs|tests/isolation/(isolate|embedder_hooks|remote_port)\.rs|tests/isolation\.rs$)' { return @("isolation:embedder") }
+        '^crates/verve/(src/dom_events|tests/web/web_events\.rs)' { return @("web:events") }
+        '^crates/verve/(src/messaging|tests/web/web_messaging\.rs)' { return @("web:messaging") }
+        '^crates/verve/(src/origin\.rs|tests/web/origin\.rs)'     { return @("web:origin") }
+        '^crates/verve/(src/indexeddb|tests/web/indexeddb\.rs)'   { return @("web:idb") }
+        '^crates/verve/tests/web\.rs$'                            { return @("web:") }
+        '^crates/verve/(src/bin/verve\.rs|src/cli|src/js_profile\.rs|tests/modules_cli/(cli|js_profile|rebon)\.rs)' { return @("cli:cli") }
+        '^crates/verve/(src/permission\.rs|tests/modules_cli/permission\.rs)' { return @("cli:permission") }
+        '^crates/verve/(src/wasm\.rs|tests/modules_cli/wasm\.rs)' { return @("cli:wasm") }
+        '^crates/verve/tests/modules_cli\.rs$'                    { return @("modules:", "cli:") }
+        '^crates/verve/(tests/jit\.rs$|examples/jit_probe\.rs$)'  { return @("cli:jit") }
+        '^crates/verve/(build\.rs$|src/addon\.rs|tests/napi_suite)' { return @("napi:cli") }
+        '^crates/verve/'                                          { return @("node:core") }
         default                                      { return @() }
     }
 }

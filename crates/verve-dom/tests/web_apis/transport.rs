@@ -21,7 +21,7 @@ use verve::browser_net::{
 use verve::transport::Transport;
 use verve_dom::{LoadRequest, LoadResult, Loader, Options};
 
-#[path = "../../../../tests/support/transport.rs"]
+#[path = "../../../verve/tests/support/transport.rs"]
 mod canned;
 
 use canned::{Answer, Fake};

@@ -494,7 +494,7 @@ JavaScript:
     `MAP_JIT` is refused the ordinary mapping is tried (a process that is not hardened, or holds
     `allow-unsigned-executable-memory`). A hardened process with neither entitlement runs
     interpreted. `.github/workflows/macos-jit.yml` checks all three on both architectures, with
-    `examples/jit_probe.rs`.
+    `crates/verve/examples/jit_probe.rs`.
   - AArch64 Linux: after writing code, `pipeline_flush_mt` issues a `membarrier(2)`
     (`MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE`) so that every thread's instruction stream sees
     it.

@@ -28,7 +28,7 @@ cargo test --locked -p verve-dom -p verve-layout -p verve-asar
 cargo test --locked -p verve-gpui --lib
 
 # Release binaries (with Cranelift JIT)
-cargo build --locked --release --bin verve --features jit
+cargo build --locked --release -p verve --bin verve --features jit
 cargo build --locked --release -p verve-gpui --bin electron --features jit
 ```
 

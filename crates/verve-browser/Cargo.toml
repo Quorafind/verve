@@ -65,7 +65,7 @@ required-features = ["renderer-process"]
 
 [dependencies]
 verve-browser-components = { path = "../verve-browser-components", optional = true }
-verve = { path = "../..", default-features = false, optional = true }
+verve = { path = "../verve", default-features = false, optional = true }
 verve-dom = { path = "../verve-dom", default-features = false, optional = true }
 verve-layout = { path = "../verve-layout", optional = true, default-features = false }
 verve-page = { path = "../verve-page", default-features = false, optional = true }

@@ -85,7 +85,7 @@ jobs:
             while IFS= read -r p; do
               [ -n "$p" ] || continue
               case "$p" in
-                Cargo.toml|Cargo.lock)
+                Cargo.toml|Cargo.lock|crates/verve/Cargo.toml)
                   for k in node net modules isolation web cli napi asar dom layout electron gpu page webview browser; do
                     hit[$k]=true
                   done
@@ -101,7 +101,7 @@ jobs:
                 crates/verve-http1/*|crates/verve-net/*)
                   hit[net]=true
                   ;;
-                crates/verve-napi/*|src/addon.rs|tests/napi_suite*)
+                crates/verve-napi/*|crates/verve/build.rs|crates/verve/src/addon.rs|crates/verve/tests/napi_suite*)
                   hit[napi]=true
                   ;;
                 crates/verve-asar/*)
@@ -136,29 +136,29 @@ jobs:
                 crates/boa/*)
                   hit[boa]=true
                   ;;
-                src/crypto*|src/stream*|src/streams.rs|src/fs*|src/child_process*|src/sqlite*|tests/node_io*|tests/fs.rs|tests/run_as_node.rs)
+                crates/verve/src/crypto*|crates/verve/src/stream*|crates/verve/src/streams.rs|crates/verve/src/fs*|crates/verve/src/child_process*|crates/verve/src/sqlite*|crates/verve/tests/node_io*|crates/verve/tests/fs.rs|crates/verve/tests/run_as_node.rs)
                   hit[node]=true
                   ;;
-                src/network/*|src/fetch*|src/browser_net*|src/sockets.rs|src/transport.rs|tests/net*)
+                crates/verve/src/network/*|crates/verve/src/fetch*|crates/verve/src/browser_net*|crates/verve/src/sockets.rs|crates/verve/src/transport.rs|crates/verve/tests/net*)
                   hit[net]=true
                   ;;
-                src/modules.rs|src/cjs_exports.rs|src/module_hooks.rs|src/import_map.rs|src/package_json.rs|src/esm*|src/typescript.rs|src/code_cache*|src/npm/*|tests/modules_cli/module*|tests/modules_cli/esm.rs|tests/modules_cli/typescript.rs|tests/modules_cli/code_cache.rs|tests/modules_cli/npm/*)
+                crates/verve/src/modules.rs|crates/verve/src/cjs_exports.rs|crates/verve/src/module_hooks.rs|crates/verve/src/import_map.rs|crates/verve/src/package_json.rs|crates/verve/src/esm*|crates/verve/src/typescript.rs|crates/verve/src/code_cache*|crates/verve/src/npm/*|crates/verve/tests/modules_cli/module*|crates/verve/tests/modules_cli/esm.rs|crates/verve/tests/modules_cli/typescript.rs|crates/verve/tests/modules_cli/code_cache.rs|crates/verve/tests/modules_cli/npm/*)
                   hit[modules]=true
                   ;;
-                src/world.rs|src/worker*|src/vm.rs|src/isolate.rs|src/embed.rs|src/hooks.rs|src/clone*|src/alloc_tag.rs|src/external_bytes.rs|tests/isolation*)
+                crates/verve/src/world.rs|crates/verve/src/worker*|crates/verve/src/vm.rs|crates/verve/src/isolate.rs|crates/verve/src/embed.rs|crates/verve/src/hooks.rs|crates/verve/src/clone*|crates/verve/src/alloc_tag.rs|crates/verve/src/external_bytes.rs|crates/verve/tests/isolation*)
                   hit[isolation]=true
                   ;;
-                src/dom_events*|src/messaging*|src/origin.rs|src/indexeddb*|tests/web*)
+                crates/verve/src/dom_events*|crates/verve/src/messaging*|crates/verve/src/origin.rs|crates/verve/src/indexeddb*|crates/verve/tests/web*)
                   hit[web]=true
                   ;;
-                src/bin/verve.rs|src/cli*|src/js_profile.rs|src/permission.rs|src/wasm.rs|tests/modules_cli/cli.rs|tests/modules_cli/js_profile.rs|tests/modules_cli/rebon.rs|tests/modules_cli/permission.rs|tests/modules_cli/wasm.rs|tests/jit.rs)
+                crates/verve/src/bin/verve.rs|crates/verve/src/cli*|crates/verve/src/js_profile.rs|crates/verve/src/permission.rs|crates/verve/src/wasm.rs|crates/verve/tests/modules_cli/cli.rs|crates/verve/tests/modules_cli/js_profile.rs|crates/verve/tests/modules_cli/rebon.rs|crates/verve/tests/modules_cli/permission.rs|crates/verve/tests/modules_cli/wasm.rs|crates/verve/tests/jit.rs|crates/verve/examples/jit_probe.rs)
                   hit[cli]=true
                   ;;
-                tests/modules_cli.rs)
+                crates/verve/tests/modules_cli.rs)
                   hit[modules]=true
                   hit[cli]=true
                   ;;
-                src/*|tests/*)
+                crates/verve/*)
                   hit[node]=true
                   ;;
               esac

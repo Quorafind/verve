@@ -80,7 +80,7 @@ jobs:
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
       - name: Build verve CLI (with JIT)
         shell: bash
-        run: cargo build --locked --release --bin verve --features jit --target ${{ matrix.target }}
+        run: cargo build --locked --release -p verve --bin verve --features jit --target ${{ matrix.target }}
       - name: Sign ad hoc with allow-jit (macOS)
         if: matrix.platform == 'darwin'
         run: |

@@ -16,7 +16,7 @@ const VERVE: &str = env!("CARGO_BIN_EXE_verve");
 fn checkout() -> Option<PathBuf> {
     let path = std::env::var_os("VERVE_REBON_CHECKOUT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../reboncode-verve"));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../reboncode-verve"));
     let path = std::fs::canonicalize(path).ok()?;
     let path = match path.to_string_lossy().strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),

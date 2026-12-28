@@ -36,38 +36,38 @@ scripts/test.ps1 boa jit-t2:deopt -- --nocapture
 
 | 模块 | 子功能 | 推荐命令（`scripts/test.ps1` / `test.sh`） | 实际映射的核心测试目标 | 对应源码目录 / 文件 |
 |---|---|---|---|---|
-| `node` | `core` | `scripts/test.ps1 node core` | `verve --lib {buffer,encoding,intl,path,querystring,zlib}` + `--test core` | `src/{node,assert,buffer,encoding,util,intl,zlib,events,blob,path,os,process,querystring,readline,string_decoder,timers,timing,url,node_url,url_pattern,domain,report,uncaught,native,lib,globals,jobs,vfs}*` |
-| `node` | `crypto` | `scripts/test.ps1 node crypto` | `verve --lib crypto` + `--test node_io -- crypto:: crypto_asymmetric:: crypto_encrypted:: crypto_x509::` | `src/crypto*` |
-| `node` | `stream` | `scripts/test.ps1 node stream` | `verve --lib stream` + `--test node_io -- stream:: streams:: stream_web::` | `src/stream*`, `src/streams.rs` |
-| `node` | `fs` | `scripts/test.ps1 node fs` | `verve --lib fs` + `--test fs` | `src/fs*` |
-| `node` | `child` | `scripts/test.ps1 node child` | `verve --lib child_process` + `--test node_io child_process::` + `--test run_as_node` | `src/child_process*` |
-| `node` | `sqlite` | `scripts/test.ps1 node sqlite` | `verve --lib sqlite::`（默认 features 已含 `sqlite`） | `src/sqlite/` |
+| `node` | `core` | `scripts/test.ps1 node core` | `verve --lib {buffer,encoding,intl,path,querystring,zlib}` + `--test core` | `crates/verve/src/{node,assert,buffer,encoding,util,intl,zlib,events,blob,path,os,process,querystring,readline,string_decoder,timers,timing,url,node_url,url_pattern,domain,report,uncaught,native,lib,globals,jobs,vfs}*` |
+| `node` | `crypto` | `scripts/test.ps1 node crypto` | `verve --lib crypto` + `--test node_io -- crypto:: crypto_asymmetric:: crypto_encrypted:: crypto_x509::` | `crates/verve/src/crypto*` |
+| `node` | `stream` | `scripts/test.ps1 node stream` | `verve --lib stream` + `--test node_io -- stream:: streams:: stream_web::` | `crates/verve/src/stream*`, `crates/verve/src/streams.rs` |
+| `node` | `fs` | `scripts/test.ps1 node fs` | `verve --lib fs` + `--test fs` | `crates/verve/src/fs*` |
+| `node` | `child` | `scripts/test.ps1 node child` | `verve --lib child_process` + `--test node_io child_process::` + `--test run_as_node` | `crates/verve/src/child_process*` |
+| `node` | `sqlite` | `scripts/test.ps1 node sqlite` | `verve --lib sqlite::`（默认 features 已含 `sqlite`） | `crates/verve/src/sqlite/` |
 | `net` | `http1` | `scripts/test.ps1 net http1` | `verve-http1` 全量单测 | `crates/verve-http1/` |
 | `net` | `cache` | `scripts/test.ps1 net cache` | `verve-net --test cache` | `crates/verve-net/src/cache*` |
 | `net` | `h2` | `scripts/test.ps1 net h2` | `verve-net --test http2` | `crates/verve-net/src/http2.rs` |
-| `net` | `fetch` | `scripts/test.ps1 net fetch` | `verve --lib fetch` + `--test net -- fetch:: fetch_network:: browser_net::` | `src/fetch*`, `src/browser_net*` |
-| `net` | `transport` | `scripts/test.ps1 net transport` | `verve-net --lib --test pool exchange backpressure tls` + `verve --test net -- network:: transport::` | `crates/verve-net/`, `src/network/`, `src/sockets.rs`, `src/transport.rs` |
-| `net` | `proxy` | `scripts/test.ps1 net proxy` | `verve --lib network::proxy` + `--test net proxy::` | `src/network/proxy.rs` |
-| `modules` | `cjs` | `scripts/test.ps1 modules cjs` | `verve --test modules_cli -- modules:: module_hooks:: module_source::` | `src/{modules,cjs_exports,module_hooks,import_map,package_json}.rs` |
-| `modules` | `esm` | `scripts/test.ps1 modules esm` | `verve --test modules_cli esm::` | `src/esm*.rs` |
-| `modules` | `ts` | `scripts/test.ps1 modules ts` | `verve --test modules_cli typescript::` | `src/typescript.rs` |
-| `modules` | `code-cache` | `scripts/test.ps1 modules code-cache` | `verve --lib code_cache -- --test-threads=1` + `--test modules_cli code_cache::` | `src/code_cache*.rs` |
-| `modules` | `npm` | `scripts/test.ps1 modules npm` | `verve --lib npm` + `--test modules_cli npm::` | `src/npm/` |
-| `isolation` | `worlds` | `scripts/test.ps1 isolation worlds` | `verve --test isolation -- worlds:: world_modules::` | `src/world.rs` |
-| `isolation` | `workers` | `scripts/test.ps1 isolation workers` | `verve --test isolation -- worker:: worker_confinement:: worker_source::` | `src/worker*.rs` |
-| `isolation` | `vm` | `scripts/test.ps1 isolation vm` | `verve --test isolation vm::` | `src/vm.rs` |
-| `isolation` | `embedder` | `scripts/test.ps1 isolation embedder` | `verve --test isolation -- isolate:: embedder_hooks:: remote_port::` | `src/{isolate,embed,hooks,clone,alloc_tag,external_bytes}*` |
-| `web` | `events` | `scripts/test.ps1 web events` | `verve --test web web_events::` | `src/dom_events*` |
-| `web` | `messaging` | `scripts/test.ps1 web messaging` | `verve --test web web_messaging::` | `src/messaging*` |
-| `web` | `origin` | `scripts/test.ps1 web origin` | `verve --lib origin` + `--test web origin::` | `src/origin.rs` |
-| `web` | `idb` | `scripts/test.ps1 web idb` | `verve --lib indexeddb` + `--test web indexeddb::` | `src/indexeddb*` |
-| `cli` | `cli` | `scripts/test.ps1 cli cli` | `verve --lib cli` + `--test modules_cli -- cli:: js_profile:: rebon::` | `src/bin/verve.rs`, `src/cli*.rs`, `src/js_profile.rs` |
-| `cli` | `permission` | `scripts/test.ps1 cli permission` | `verve --lib permission` + `--test modules_cli permission::` | `src/permission.rs` |
-| `cli` | `wasm` | `scripts/test.ps1 cli wasm` | `verve --test modules_cli wasm::` | `src/wasm.rs` |
-| `cli` | `jit` | `scripts/test.ps1 cli jit` | `verve --features jit --test jit` | `tests/jit.rs` 与 `verve` JIT 接线 |
+| `net` | `fetch` | `scripts/test.ps1 net fetch` | `verve --lib fetch` + `--test net -- fetch:: fetch_network:: browser_net::` | `crates/verve/src/fetch*`, `crates/verve/src/browser_net*` |
+| `net` | `transport` | `scripts/test.ps1 net transport` | `verve-net --lib --test pool exchange backpressure tls` + `verve --test net -- network:: transport::` | `crates/verve-net/`, `crates/verve/src/network/`, `crates/verve/src/sockets.rs`, `crates/verve/src/transport.rs` |
+| `net` | `proxy` | `scripts/test.ps1 net proxy` | `verve --lib network::proxy` + `--test net proxy::` | `crates/verve/src/network/proxy.rs` |
+| `modules` | `cjs` | `scripts/test.ps1 modules cjs` | `verve --test modules_cli -- modules:: module_hooks:: module_source::` | `crates/verve/src/{modules,cjs_exports,module_hooks,import_map,package_json}.rs` |
+| `modules` | `esm` | `scripts/test.ps1 modules esm` | `verve --test modules_cli esm::` | `crates/verve/src/esm*.rs` |
+| `modules` | `ts` | `scripts/test.ps1 modules ts` | `verve --test modules_cli typescript::` | `crates/verve/src/typescript.rs` |
+| `modules` | `code-cache` | `scripts/test.ps1 modules code-cache` | `verve --lib code_cache -- --test-threads=1` + `--test modules_cli code_cache::` | `crates/verve/src/code_cache*.rs` |
+| `modules` | `npm` | `scripts/test.ps1 modules npm` | `verve --lib npm` + `--test modules_cli npm::` | `crates/verve/src/npm/` |
+| `isolation` | `worlds` | `scripts/test.ps1 isolation worlds` | `verve --test isolation -- worlds:: world_modules::` | `crates/verve/src/world.rs` |
+| `isolation` | `workers` | `scripts/test.ps1 isolation workers` | `verve --test isolation -- worker:: worker_confinement:: worker_source::` | `crates/verve/src/worker*.rs` |
+| `isolation` | `vm` | `scripts/test.ps1 isolation vm` | `verve --test isolation vm::` | `crates/verve/src/vm.rs` |
+| `isolation` | `embedder` | `scripts/test.ps1 isolation embedder` | `verve --test isolation -- isolate:: embedder_hooks:: remote_port::` | `crates/verve/src/{isolate,embed,hooks,clone,alloc_tag,external_bytes}*` |
+| `web` | `events` | `scripts/test.ps1 web events` | `verve --test web web_events::` | `crates/verve/src/dom_events*` |
+| `web` | `messaging` | `scripts/test.ps1 web messaging` | `verve --test web web_messaging::` | `crates/verve/src/messaging*` |
+| `web` | `origin` | `scripts/test.ps1 web origin` | `verve --lib origin` + `--test web origin::` | `crates/verve/src/origin.rs` |
+| `web` | `idb` | `scripts/test.ps1 web idb` | `verve --lib indexeddb` + `--test web indexeddb::` | `crates/verve/src/indexeddb*` |
+| `cli` | `cli` | `scripts/test.ps1 cli cli` | `verve --lib cli` + `--test modules_cli -- cli:: js_profile:: rebon::` | `crates/verve/src/bin/verve.rs`, `crates/verve/src/cli*.rs`, `crates/verve/src/js_profile.rs` |
+| `cli` | `permission` | `scripts/test.ps1 cli permission` | `verve --lib permission` + `--test modules_cli permission::` | `crates/verve/src/permission.rs` |
+| `cli` | `wasm` | `scripts/test.ps1 cli wasm` | `verve --test modules_cli wasm::` | `crates/verve/src/wasm.rs` |
+| `cli` | `jit` | `scripts/test.ps1 cli jit` | `verve --features jit --test jit` | `crates/verve/tests/jit.rs` 与 `verve` JIT 接线 |
 | `napi` | `p0` / `p1` / `p2` / `p3` | `scripts/test.ps1 napi p0`（等） | `verve-napi --test addon_p0`（`p1`/`p2`/`p3`） | `crates/verve-napi/` |
 | `napi` | `conformance` | `scripts/test.ps1 napi conformance` | `verve-napi --lib --test addon_conformance` | `crates/verve-napi/` |
-| `napi` | `cli` | `scripts/test.ps1 napi cli` | `verve --test napi_suite` | `src/addon.rs` |
+| `napi` | `cli` | `scripts/test.ps1 napi cli` | `verve --test napi_suite` | `crates/verve/src/addon.rs` |
 | `asar` | *(默认)* | `scripts/test.ps1 asar` | `verve-asar`（单测 + `asar` 集成测试） | `crates/verve-asar/` |
 | `dom` | `core` | `scripts/test.ps1 dom core` | `verve-dom --lib --test dom` | `crates/verve-dom/src/{dom,arena,tree,shadow,xml,...}` |
 | `dom` | `css` | `scripts/test.ps1 dom css` | `verve-dom --test css`（含 `css::matrix`） | `crates/verve-dom/src/css*` |
@@ -99,7 +99,7 @@ scripts/test.ps1 boa jit-t2:deopt -- --nocapture
 | `boa` | `jit-t1` | `scripts/test.ps1 boa jit-t1` | `boa_jit --lib tests::j6_baseline::`（`x86_64` / `aarch64`） | `crates/boa/core/jit/src/tests/j6_baseline.rs` |
 | `boa` | `jit-t2` | `scripts/test.ps1 boa jit-t2` 或 `jit-t2:<submod>` | `boa_jit --lib tests::j7_opt::`（子模块：`arith`/`collections`/`deopt`/`diff`/`gc`/`ic`/`inline`/`osr`/`strings`） | `crates/boa/core/jit/src/tests/j7_opt/` |
 | `boa` | `engine` | `scripts/test.ps1 boa engine` | `boa_core --lib` 和 `boa_engine --features jit --tests` | `crates/boa/core/{core,engine}/` |
-| `jit` | `t1` / `t2` / `verve` | `scripts/test.ps1 jit [t1\|t2\|verve]` | T1 baseline / T2 optimizing / 根 `verve --features jit --test jit` | `crates/boa/core/jit/src/{baseline,opt}/`, `tests/jit.rs` |
+| `jit` | `t1` / `t2` / `verve` | `scripts/test.ps1 jit [t1\|t2\|verve]` | T1 baseline / T2 optimizing / `verve --features jit --test jit` | `crates/boa/core/jit/src/{baseline,opt}/`, `crates/verve/tests/jit.rs` |
 | `jit` | `diff` | `scripts/test.ps1 jit diff` | 8 种子确定性 `T0 == T1 == T2 == Default` 差分测试 + 随机 deopt/moving-GC 差分测试（`j7_opt::diff`） | `crates/boa/core/jit/src/tests/j7_opt/diff.rs` |
 | `jit` | `stress` | `scripts/test.ps1 jit stress` | 3 组压力矩阵跑 `j7_opt::`：`BOA_T2_SYNC=1 BOA_DEOPT_STRESS=first`、`BOA_T2_SYNC=1 BOA_GC_MOVE_ALL=1 BOA_HEAP_VERIFY=1`、`BOA_T2_SYNC=1 BOA_INVALIDATE_STRESS=1` | `crates/boa/core/core/src/vm/{jit,options}.rs` |
 | `jit` | `fuzz-check` | `scripts/test.ps1 jit fuzz-check` | `boa_jit --features fuzz --lib tests::j7_opt::diff::`（验证无限和有限指令预算下的 JIT 行为） | `crates/boa/core/jit/src/tests/j7_opt/diff.rs` |

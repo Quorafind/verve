@@ -31,6 +31,9 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 pkg_args=()
+if [ -z "$pkg" ] && [ "$bin" = verve ]; then
+    pkg=verve
+fi
 if [ -n "$pkg" ]; then
     pkg_args=(-p "$pkg")
 fi

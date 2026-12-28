@@ -19,7 +19,7 @@ renderer-process = []
 [dependencies]
 verve-dom = { path = "../verve-dom", default-features = false }
 # Names the phase a thread is in, for the memory trace's allocator (`verve::alloc_tag`).
-verve = { path = "../..", default-features = false }
+verve = { path = "../verve", default-features = false }
 # The layout algorithms: the same copy and the same features as GPUI's own (`=0.13.0`), plus
 # nothing — block flow with floats, flexbox and grid.
 taffy = { path = "../taffy", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout", "content_size", "calc"] }
@@ -38,7 +38,7 @@ resvg = { version = "0.46.0", optional = true, default-features = false, feature
 
 [dev-dependencies]
 # The tests lay out real pages: a runtime with a document, on a thread with room for Boa's stack.
-verve = { path = "../..", default-features = false }
+verve = { path = "../verve", default-features = false }
 serde_json = "1"
 # The compare test draws on a canvas; without this the page has no 2D context (`getContext` is `null`).
 verve-dom = { path = "../verve-dom", features = ["canvas"] }

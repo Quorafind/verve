@@ -2952,7 +2952,6 @@ dependencies = [
  "iana-time-zone",
  "libc",
  "md-5",
- "memmap2",
  "mio",
  "p256",
  "p384",

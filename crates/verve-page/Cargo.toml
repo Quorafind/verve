@@ -23,7 +23,7 @@ media = ["dep:windows", "dep:windows-core"]
 renderer-process = ["dep:serde", "verve-dom/renderer-process"]
 
 [dependencies]
-verve = { path = "../..", default-features = false }
+verve = { path = "../verve", default-features = false }
 verve-dom = { path = "../verve-dom", default-features = false }
 verve-layout = { path = "../verve-layout", default-features = false }
 image = { workspace = true }

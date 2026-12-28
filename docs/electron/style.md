@@ -1,23 +1,23 @@
 # 代码风格（Verve 全仓库）
 
 > 目的：几十个包、几个实现者写出来的代码，读起来像一个人写的。本文的规则**都来自 Verve 现有代码的主流写法**，
-> 不是新发明；拿不准时，照 `src/path.rs`（模块文档、分层）和 `src/native.rs`（工具箱）的样子写。
+> 不是新发明；拿不准时，照 `crates/verve/src/path.rs`（模块文档、分层）和 `crates/verve/src/native.rs`（工具箱）的样子写。
 > 能机器检查的由 `scripts/style-check.sh` 和 clippy 检查（见文末），其余由合并前的风格审查（[`review.md`](review.md)）把关。
 
 ## 1. 一个工具箱
 
-**所有 crate 共用 `verve::native` 一套原生函数工具**（P03 把 `src/native.rs` 公开为 `verve::native`）。
+**所有 crate 共用 `verve::native` 一套原生函数工具**（P03 把 `crates/verve/src/native.rs` 公开为 `verve::native`）。
 
 - 禁止在别的 crate 或模块里再写一份 `arg`、`js_text`、`text_of`、`type_error`、`coded_error`、`object`、`function`、
-  `closure`、`get`、`array`、`list_of`、`class`/`ClassSpec`/`plain_class`、`constructor`、`hidden`、`exports`… 缺什么就**加进 `src/native.rs`**，
+  `closure`、`get`、`array`、`list_of`、`class`/`ClassSpec`/`plain_class`、`constructor`、`hidden`、`exports`… 缺什么就**加进 `crates/verve/src/native.rs`**，
   其他人一起用。`style-check` 会拦下这些名字的新定义。
-- 同理：base64、data: URL、percent-decode 只在 `src/encoding.rs`（R1 公开为 `verve::encoding`）；EventEmitter 子类只用
+- 同理：base64、data: URL、percent-decode 只在 `crates/verve/src/encoding.rs`（R1 公开为 `verve::encoding`）；EventEmitter 子类只用
   `verve::events` 的辅助；结构化克隆只用 `verve::clone`。
 - verve-dom 的 `bind/mod.rs` 曾有一套同名不同签名的副本（`text`、`list`、`string`、`arg_string`、`plain_object`…），R1 已迁到
   `verve::native` 并删除；`style-check` 拦下 verve-dom 里这些名字的重新定义，`ci/style/toolkit-copies.txt` 已清空。verve-dom 自己的
   `webidl_class`（登记在文档的类表里、方法可枚举、带 `toStringTag`）不是 `native::class`，名字也不同；`struct ClassSpec` 只在
-  `src/native.rs`。
-- 切换 Realm 只用 `verve::in_world` / `verve::in_realm`（`src/world.rs`，返回时放回原来的 Realm）；别处手写 `enter_realm` 会被
+  `crates/verve/src/native.rs`。
+- 切换 Realm 只用 `verve::in_world` / `verve::in_realm`（`crates/verve/src/world.rs`，返回时放回原来的 Realm）；别处手写 `enter_realm` 会被
   `style-check` 拦下。
 - Electron 的 API 定义辅助（P02 的 `api/define.rs`）**建立在 `verve::native` 之上**，只加 Electron 特有的部分
   （句柄映射、已销毁检查、参数提取），不另起一套。
@@ -80,7 +80,7 @@ pub(crate) fn bare_name(name: &str) -> &str {
 - 类：`native::class(context, ClassSpec { … })`；方法表用 `&[(name, length, fn)]` 的数组（照 `exports`/`methods`）。
   一张表看得到一个类的全部方法，不要散落的 `set` 调用。
 - 参数：`arg(args, i)` 取值，统一的提取辅助做校验；错误是 Node 的形态：`coded_error(context, msg, "ERR_INVALID_ARG_TYPE")`。
-- 继承 EventEmitter：照 `src/sockets.rs`；两种继承（`class X extends`、`util.inherits`）都要成立。
+- 继承 EventEmitter：照 `crates/verve/src/sockets.rs`；两种继承（`class X extends`、`util.inherits`）都要成立。
 - 不支持的功能：对象存在，调用抛 `coded_error(context, "<api> is not supported by Verve", "ERR_NOT_SUPPORTED")`。
 - 每个方法的 Rust 实现只做"取参数 → 调一个有类型的 Rust 函数 → 包装结果"。业务逻辑写在不碰 `JsValue` 的普通 Rust 函数里，
   这样能单测、能复用。
@@ -112,7 +112,7 @@ pub(crate) fn bare_name(name: &str) -> &str {
 | 参数个数 | 7 | clippy `too_many_arguments` |
 | 文件行数 | 1500（新文件）；旧超长文件不得增长 | `scripts/style-check.sh` |
 | 工具箱副本（含 R1 退役的名字） | 0 | `scripts/style-check.sh` |
-| 手写 `enter_realm` | 只在 `src/world.rs` | `scripts/style-check.sh` |
+| 手写 `enter_realm` | 只在 `crates/verve/src/world.rs` | `scripts/style-check.sh` |
 | 嵌套层级 | 3 | 审查 |
 | PR 净增（不含测试与夹具） | ~1500 行 | 审查 |
 

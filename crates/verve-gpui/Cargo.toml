@@ -35,7 +35,7 @@ image = { workspace = true }
 # The system's handle of a GPUI window, for the parts of a window GPUI does not do.
 raw-window-handle = "0.6"
 # `file://` addresses are decoded the way the rest of the app does.
-verve = { path = "../..", default-features = false }
+verve = { path = "../verve", default-features = false }
 
 # The Win32 calls GPUI does not make for a window: frame, limits, owner, taskbar, displays (`platform/windows.rs`).
 [target.'cfg(windows)'.dependencies]

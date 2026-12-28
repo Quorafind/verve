@@ -20,6 +20,9 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 $pkgArgs = @()
+if ($Package -eq "" -and $Bin -eq "verve") {
+    $Package = "verve"
+}
 if ($Package -ne "") {
     $pkgArgs = @("-p", $Package)
 }

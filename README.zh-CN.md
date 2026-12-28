@@ -128,7 +128,7 @@ Rust 程序可通过 `verve::Runtime` 直接执行 JavaScript，也可以通过 
 
 ```sh
 # 构建独立 Node.js / TypeScript CLI（含 JIT v2）
-cargo build --locked --release --bin verve --features jit
+cargo build --locked --release -p verve --bin verve --features jit
 
 # 构建单文件 Electron 39 替代运行时（含 JIT v2）
 cargo build --locked --release -p verve-gpui --bin electron --features jit
@@ -142,8 +142,8 @@ cargo test --locked -p verve-browser
 ### 仓库结构
 
 ```text
-src/                       Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
 crates/
+  verve/                   Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
   boa/                     Verve 独立内置 JS 引擎工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
   taffy/                   verve-layout 使用的本地块级、弹性盒、网格和浮动布局算法（MIT）
   verve-dom/               无头 DOM、CSS 层叠、Canvas 2D（tiny-skia）与可选 WebGL/WebGPU

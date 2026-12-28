@@ -27,7 +27,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wasm-bindgen = "=0.2.127"
-verve = { path = "../..", default-features = false }
+verve = { path = "../verve", default-features = false }
 verve-dom = { path = "../verve-dom" }
 verve-layout = { path = "../verve-layout" }
 verve-page = { path = "../verve-page" }

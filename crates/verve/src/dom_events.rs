@@ -1247,6 +1247,25 @@ fn set_handler_in(
     }
 }
 
+/// 从当前接收者读取指定事件的处理函数，供 DOM 的静态访问器复用。
+pub fn handler_getter(this: &JsValue, kind: &str, context: &mut Context) -> JsResult<JsValue> {
+    with_holder(this, context, |data, _| handler_in(data, kind))
+}
+
+/// 以赋值时所在的世界登记处理函数，接收者也可以是窗口。
+pub fn handler_setter(
+    this: &JsValue,
+    args: &[JsValue],
+    kind: &str,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let world = crate::world::current_world(context);
+    with_holder(this, context, |data, inner| {
+        set_handler_in(data, kind, arg(args, 0), world, inner.heap_mut())
+    })?;
+    Ok(JsValue::undefined())
+}
+
 /// `onabort`, `onmessage`… on a prototype — or on the global object, for the window's — an
 /// accessor for each event type in `kinds`.
 pub fn handler_accessors(
@@ -1260,11 +1279,7 @@ pub fn handler_accessors(
             context,
             &format!("get on{kind}"),
             0,
-            |this, _, kind: &JsString, cx| {
-                with_holder(this, cx, |data, _| {
-                    handler_in(data, &kind.to_std_string_escaped())
-                })
-            },
+            |this, _, kind: &JsString, cx| handler_getter(this, &kind.to_std_string_escaped(), cx),
             key.clone(),
         );
         let setter = closure(
@@ -1272,17 +1287,7 @@ pub fn handler_accessors(
             &format!("set on{kind}"),
             1,
             |this, args, kind: &JsString, cx| {
-                let world = crate::world::current_world(cx);
-                with_holder(this, cx, |data, inner| {
-                    set_handler_in(
-                        data,
-                        &kind.to_std_string_escaped(),
-                        arg(args, 0),
-                        world,
-                        inner.heap_mut(),
-                    )
-                })?;
-                Ok(JsValue::undefined())
+                handler_setter(this, args, &kind.to_std_string_escaped(), cx)
             },
             key,
         );

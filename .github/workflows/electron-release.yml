@@ -121,7 +121,7 @@ jobs:
       - name: JIT probe (macOS)
         if: matrix.platform == 'darwin'
         run: |
-          cargo build --locked --release --features jit --example jit_probe --target ${{ matrix.target }}
+          cargo build --locked --release -p verve --features jit --example jit_probe --target ${{ matrix.target }}
           sh ci/macos/jit-probe.sh target/${{ matrix.target }}/release/examples/jit_probe
       - name: Assemble dist/
         shell: bash

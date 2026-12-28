@@ -4,7 +4,7 @@
 #
 #   1. File length: a new file has at most 1500 lines; a file already longer is listed in
 #      ci/style/large-files.txt with its length then, and may not grow past it.
-#   2. One toolkit: the helpers in src/native.rs and src/encoding.rs are defined there only, and
+#   2. One toolkit: the helpers in crates/verve/src/native.rs and crates/verve/src/encoding.rs are defined there only, and
 #      so are `ClassSpec` and, in verve-dom only, the names its `bind` module's copies had
 #      (`text`, `list`, `string`, `arg_string`, ...): other crates and kernel modules have
 #      unrelated functions of those names (`path::string`, `Clipboard::text`), so the retired
@@ -12,7 +12,7 @@
 #      (empty since R1); a new copy fails.
 #   3. No dbg!, todo! or unimplemented! in library code; a TODO comment names its package (P31: …).
 #   4. Every new crate (verve-electron, verve-gpui, verve-layout, verve-net) takes the workspace lints.
-#   5. A realm is entered only in src/world.rs (`verve::in_realm` / `in_world`, which put the
+#   5. A realm is entered only in crates/verve/src/world.rs (`verve::in_realm` / `in_world`, which put the
 #      previous realm back); everyone else calls those.
 #
 # `scripts/style-check.sh --baseline` rewrites the two lists from the tree as it is: run it
@@ -23,8 +23,8 @@ cd "$(dirname "$0")/.."
 MAX_LINES=1500
 LARGE=ci/style/large-files.txt
 COPIES=ci/style/toolkit-copies.txt
-# Each helper has one home: the native-function toolkit in src/native.rs, the encoders in
-# src/encoding.rs. A definition of one of these names anywhere else is a copy.
+# Each helper has one home: the native-function toolkit in crates/verve/src/native.rs, the encoders in
+# crates/verve/src/encoding.rs. A definition of one of these names anywhere else is a copy.
 NATIVE='arg|arg_text|js_text|text_of|type_error|range_error|coded_error|coded_error_value|object|function|closure|hidden|methods|exports|accessors|get|invoke|list_of|list_from|array|global|class|instance|constructor|plain_class|illegal_constructor'
 # Names that were copies once and were retired in R1 (verve-dom's `bind` helpers and the like):
 # they come back only through verve::native.
@@ -44,8 +44,8 @@ existing() {
     done
 }
 # The folder names hold no spaces, so the list splits into find's arguments as it is.
-sources() { find $(existing src tests crates/*/src crates/*/tests) -name '*.rs' | sort; }
-library_sources() { find $(existing src crates/*/src) -name '*.rs' | sort; }
+sources() { find $(existing crates/*/src crates/*/tests) -name '*.rs' | sort; }
+library_sources() { find $(existing crates/*/src) -name '*.rs' | sort; }
 
 # Each check reads every file with one command rather than one command per file: on Windows a
 # process costs Git Bash a fork, and a few thousand of them per commit stall the machine.
@@ -65,10 +65,10 @@ definitions() {
 
 toolkit_copies() {
     {
-        library_sources | grep -xF src/native.rs | tr '\n' '\0' | definitions "$ENCODING"
-        library_sources | grep -xF src/encoding.rs | tr '\n' '\0' | definitions "$NATIVE"
+        library_sources | grep -xF crates/verve/src/native.rs | tr '\n' '\0' | definitions "$ENCODING"
+        library_sources | grep -xF crates/verve/src/encoding.rs | tr '\n' '\0' | definitions "$NATIVE"
         library_sources | grep '^crates/verve-dom/src/' | tr '\n' '\0' | definitions "$RETIRED"
-        library_sources | grep -vxE 'src/(native|encoding)\.rs' | tr '\n' '\0' |
+        library_sources | grep -vxE 'crates/verve/src/(native|encoding)\.rs' | tr '\n' '\0' |
             definitions "$NATIVE|$ENCODING"
     } | sed -E 's/^([^:]+):.*fn ([a-z_0-9]+).*/\1 \2/' | sort -u -k1,1 -k2,2
     return 0
@@ -108,8 +108,8 @@ done < <(toolkit_copies | grep -vxFf "$COPIES" || true)
 
 # A class spec of its own: native::PlainClass and the toolkit's ClassSpec are the ones.
 while IFS= read -r hit; do
-    fail "$hit (a class spec lives in src/native.rs only)"
-done < <(library_sources | grep -vxF src/native.rs | tr '\n' '\0' |
+    fail "$hit (a class spec lives in crates/verve/src/native.rs only)"
+done < <(library_sources | grep -vxF crates/verve/src/native.rs | tr '\n' '\0' |
     { xargs -0 -r grep -nHE '^ *(pub(\([a-z]+\))? )?struct ClassSpec\b' || true; })
 
 # 3. Banned macros and anonymous TODOs.
@@ -120,9 +120,10 @@ while IFS= read -r hit; do
     fail "$hit (a TODO names the package that owns it: \`// P31: …\`)"
 done < <(sources | xargs grep -nE '(//|/\*).*\b(TODO|FIXME|XXX)\b' | grep -vE '\bP[0-9]{2}\b' || true)
 
-# 4. Workspace member crates take the workspace lints.
+# 4. Workspace member crates take the workspace lints (`crates/verve` opts in after long-function cleanup).
 for manifest in crates/*/Cargo.toml; do
     [ -f "$manifest" ] && managed_path "$manifest" || continue
+    [ "$manifest" != "crates/verve/Cargo.toml" ] || continue
     grep -qE '^\[lints\]' "$manifest" && grep -qE '^workspace *= *true' "$manifest" ||
         fail "$manifest must have \`[lints] workspace = true\`"
 done
@@ -130,7 +131,7 @@ done
 # 5. Realms are entered only through verve::in_realm / in_world.
 while IFS= read -r hit; do
     fail "$hit (enter a realm with verve::in_world / in_realm, which put the previous one back)"
-done < <(library_sources | grep -vxF src/world.rs | tr '\n' '\0' |
+done < <(library_sources | grep -vxF crates/verve/src/world.rs | tr '\n' '\0' |
     { xargs -0 -r grep -nHE '\benter_realm\(' || true; })
 
 if [ "$failed" -ne 0 ]; then

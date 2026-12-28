@@ -15,7 +15,7 @@ use crate::cookies::BrowserCookies;
 use crate::page_guest::{PageConfig, WebPageGuest};
 use crate::protection::{Plugin, Settings};
 
-#[path = "../../../../../tests/support/transport.rs"]
+#[path = "../../../../verve/tests/support/transport.rs"]
 mod canned;
 use canned::{Answer, Fake};
 

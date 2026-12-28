@@ -137,7 +137,7 @@ boa_string = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 
 ```sh
 # Build the standalone Node.js/TypeScript CLI (with JIT v2)
-cargo build --locked --release --bin verve --features jit
+cargo build --locked --release -p verve --bin verve --features jit
 
 # Build the drop-in Electron 39 binary (with JIT v2)
 cargo build --locked --release -p verve-gpui --bin electron --features jit
@@ -151,8 +151,8 @@ cargo test --locked -p verve-browser
 ### Repository Structure
 
 ```text
-src/                       Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
 crates/
+  verve/                   Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
   boa/                     Verve standalone JS engine workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
   taffy/                   Local block, flexbox, grid and float algorithms used by verve-layout (MIT)
   verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia), optional WebGL/WebGPU

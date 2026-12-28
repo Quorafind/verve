@@ -95,13 +95,13 @@ electron.exe（crates/verve-electron 的 bin）
 
 ```
 crates/
+  verve/              Verve 内核：只允许 P03、P11、P12、P14、P17、P20、P21、P42、P62、P67、P68 修改（P12、P20 只补 P03 留下的跨 isolate `MessagePort` 与 `ModuleSource`/`ImportMap`；P21 只补 P03 留下的 `create_world`/`enter_world`、带宿主路径的 `File` 与跨 world 的监听器顺序；P14 只把 `crates/verve/src/crypto.rs` 的 AES 辅助函数经 `verve::crypto_primitives` 公开）（P42 还可改 crates/boa/core/gc；性能线 P61、P62、P64–P66、P68–P75 可改 crates/boa/core 的 engine 与 string；都需记入 crates/boa/SU.md）
   verve-dom/          已有：无头 DOM + CSS 层叠（P22–P25 补齐）
   verve-asar/         新：app.asar 读取器与 `verve::vfs::Overlay` 实现（P11），只依赖 verve
   verve-electron/     新：Electron API、Hub、主进程/渲染器 Guest、无头 Shell（依赖 verve-asar；纯逻辑库，无 bin）
   verve-layout/       新：布局引擎（taffy + 行内排版 + 层叠上下文 → DisplayList），不依赖 GPUI（P30/P31）
   verve-gpui/         新：`electron` 二进制（src/bin/electron.rs）、GPUI Shell、DomView（回放 DisplayList）、TextMeasurer 的 GPUI 实现、输入桥接、菜单托盘
   verve-electron-npm/ 新：npm 包模板与平台包脚本（P40，非 Rust）
-src/                  Verve 内核：只允许 P03、P11、P12、P14、P17、P20、P21、P42、P62、P67、P68 修改（P12、P20 只补 P03 留下的跨 isolate `MessagePort` 与 `ModuleSource`/`ImportMap`；P21 只补 P03 留下的 `create_world`/`enter_world`、带宿主路径的 `File` 与跨 world 的监听器顺序；P14 只把 `src/crypto.rs` 的 AES 辅助函数经 `verve::crypto_primitives` 公开）（P42 还可改 boa/core/gc；性能线 P61、P62、P64–P66、P68–P75 可改 boa/core 的 engine 与 string；都需记入 boa/SU.md）
 docs/electron/        本方案
 tests/electron/       夹具应用与无头验收（P00）
 ```

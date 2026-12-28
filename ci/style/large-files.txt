@@ -1,8 +1,8 @@
-src/buffer.rs 1725
-src/code_cache.rs 1578
-src/dom_events.rs 1768
-src/fetch.rs 1649
-src/fs.rs 1881
-src/intl.rs 1984
-src/network/http.rs 1555
-src/path.rs 1507
+crates/verve/src/buffer.rs 1725
+crates/verve/src/code_cache.rs 1578
+crates/verve/src/dom_events.rs 1768
+crates/verve/src/fetch.rs 1649
+crates/verve/src/fs.rs 1881
+crates/verve/src/intl.rs 1984
+crates/verve/src/network/http.rs 1555
+crates/verve/src/path.rs 1507

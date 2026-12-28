@@ -12,10 +12,12 @@ on:
     branches: [main]
     paths:
       - 'crates/boa/**'
-      - 'src/code_cache*'
-      - 'src/fs*'
-      - 'tests/jit.rs'
-      - 'tests/fs.rs'
+      - 'crates/verve/src/code_cache*'
+      - 'crates/verve/src/fs*'
+      - 'crates/verve/tests/jit.rs'
+      - 'crates/verve/tests/fs.rs'
+      - 'crates/verve/examples/jit_probe.rs'
+      - 'crates/verve/Cargo.toml'
       - 'crates/verve-dom/**'
       - 'ci/macos/**'
       - 'Cargo.toml'
@@ -24,10 +26,12 @@ on:
   pull_request:
     paths:
       - 'crates/boa/**'
-      - 'src/code_cache*'
-      - 'src/fs*'
-      - 'tests/jit.rs'
-      - 'tests/fs.rs'
+      - 'crates/verve/src/code_cache*'
+      - 'crates/verve/src/fs*'
+      - 'crates/verve/tests/jit.rs'
+      - 'crates/verve/tests/fs.rs'
+      - 'crates/verve/examples/jit_probe.rs'
+      - 'crates/verve/Cargo.toml'
       - 'crates/verve-dom/**'
       - 'ci/macos/**'
       - 'Cargo.toml'
@@ -65,11 +69,11 @@ jobs:
           cargo test --locked --release -p boa_jit --lib tests::j7_opt::
       - name: Verve JIT integration tests (forced and defaults)
         run: |
-          jit_count=$(cargo test --locked --release --features jit --test jit -- --list | grep -c ': test$')
+          jit_count=$(cargo test --locked --release -p verve --features jit --test jit -- --list | grep -c ': test$')
           echo "verve --test jit matched ${jit_count} tests"
           test "${jit_count}" -gt 0 || { echo "ERROR: verve --test jit matched 0 tests"; exit 1; }
-          VERVE_JIT_THRESHOLD=0 cargo test --locked --release --features jit --test jit
-          cargo test --locked --release --features jit --test jit
+          VERVE_JIT_THRESHOLD=0 cargo test --locked --release -p verve --features jit --test jit
+          cargo test --locked --release -p verve --features jit --test jit
 
   dom:
     name: DOM (${{ matrix.os }})
@@ -95,7 +99,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
       - name: Cache permissions and worker inheritance
-        run: cargo test --locked --lib code_cache::tests -- --test-threads=1
+        run: cargo test --locked -p verve --lib code_cache::tests -- --test-threads=1
 
   probe:
     name: Probe (${{ matrix.target }})
@@ -113,7 +117,7 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin'
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
       - name: Build the probe
-        run: cargo build --release --features jit --example jit_probe --target ${{ matrix.target }}
+        run: cargo build --release -p verve --features jit --example jit_probe --target ${{ matrix.target }}
       - name: Unsigned, hardened with allow-jit, hardened without it
         run: sh ci/macos/jit-probe.sh target/${{ matrix.target }}/release/examples/jit_probe
       - name: Code goes in MAP_JIT pages and runs
@@ -127,7 +131,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
       - name: POSIX directory descriptors and atomic storage writes
-        run: cargo test --release --test fs
+        run: cargo test --release -p verve --test fs
       - name: Boa JIT compiler & backend tests on aarch64 (non-zero guard)
         working-directory: crates/boa
         run: |
@@ -146,5 +150,5 @@ jobs:
           cargo test --locked --release -p boa_jit --lib tests::j7_opt::
       - name: Verve's JIT integration tests on aarch64
         run: |
-          VERVE_JIT_THRESHOLD=0 cargo test --locked --release --features jit --test jit
-          cargo test --locked --release --features jit --test jit
+          VERVE_JIT_THRESHOLD=0 cargo test --locked --release -p verve --features jit --test jit
+          cargo test --locked --release -p verve --features jit --test jit

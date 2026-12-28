@@ -11,7 +11,7 @@ fn main() {
     let manifest_dir =
         std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let def_path = manifest_dir
-        .join("crates")
+        .join("..")
         .join("verve-napi")
         .join("exports")
         .join("napi.def");

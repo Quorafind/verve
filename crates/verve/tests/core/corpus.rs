@@ -74,7 +74,7 @@ fn corpus() -> Option<PathBuf> {
     let dir = std::env::var_os("VERVE_CORPUS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../obsidian-corpus/plugins")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../obsidian-corpus/plugins")
         });
     dir.is_dir().then_some(dir)
 }

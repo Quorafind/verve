@@ -11,7 +11,7 @@ publish = false
 # and property is a native Rust function on Verve's Boa.
 
 [dependencies]
-verve = { path = "../..", default-features = false }
+verve = { path = "../verve", default-features = false }
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 boa_heap = { workspace = true }
 # An `<a>`'s and `location`'s parts, read as a browser reads them.
@@ -74,7 +74,7 @@ path = "src/bin/verve-dom.rs"
 required-features = ["node"]
 
 [dev-dependencies]
-verve = { path = "../..", default-features = false, features = ["npm"] }
+verve = { path = "../verve", default-features = false, features = ["npm"] }
 # The WOFF2 tests pack their fonts with brotli's encoder.
 brotli = "8"
 

@@ -42,8 +42,8 @@ show_list() {
     cat <<'EOF'
 Available modules and features:
 
-node        Node.js core built-ins (verve root crate)
-            sources: src/{node,assert,buffer,encoding,util,intl,zlib,events,blob,path,os,process,crypto,stream,streams,fs,child_process,sqlite}*
+node        Node.js core built-ins (verve crate)
+            sources: crates/verve/src/{node,assert,buffer,encoding,util,intl,zlib,events,blob,path,os,process,crypto,stream,streams,fs,child_process,sqlite}*
             - core         Core Node runtime, buffer, encoding, util, intl, zlib, events, stack, symbols
             - crypto       Node & WebCrypto symmetric/asymmetric/encrypted/X.509 tests
             - stream       Node streams and WHATWG Web Streams
@@ -52,16 +52,16 @@ node        Node.js core built-ins (verve root crate)
             - sqlite       Native node:sqlite (DatabaseSync, StatementSync, backup)
 
 net         HTTP/1 parser, network service pool/cache/TLS/H2, fetch and proxy
-            sources: crates/verve-http1/, crates/verve-net/, src/{network,fetch,browser_net,sockets,transport}*
+            sources: crates/verve-http1/, crates/verve-net/, crates/verve/src/{network,fetch,browser_net,sockets,transport}*
             - http1        verve-http1 HTTP/1 message parser unit tests
             - cache        verve-net HTTP cache integration tests
             - h2           verve-net HTTP/2 framing, CONTINUATION, flow control, and reconnect tests
             - fetch        Fetch API, network fetch, and browser_net host hooks
-            - transport    verve-net pool/exchange/backpressure/tls + root network & transport
+            - transport    verve-net pool/exchange/backpressure/tls + verve network & transport
             - proxy        HTTP/HTTPS/SOCKS proxy selection and routing
 
 modules     CJS/ESM loaders, TypeScript strip/transform, code cache, and npm installer
-            sources: src/{modules,cjs_exports,esm*,import_map,module_hooks,package_json,typescript,code_cache*,npm}*
+            sources: crates/verve/src/{modules,cjs_exports,esm*,import_map,module_hooks,package_json,typescript,code_cache*,npm}*
             - cjs          CommonJS require, module hooks, and host module sources
             - esm          ECMAScript modules, TLA, cycles, and CJS interop
             - ts           TypeScript stripping and transform (oxc)
@@ -69,28 +69,28 @@ modules     CJS/ESM loaders, TypeScript strip/transform, code cache, and npm ins
             - npm          Built-in npm dependency resolver and tarball installer
 
 isolation   Worlds, Web/Node workers, node:vm, isolates, and embedder hooks
-            sources: src/{world,worker*,vm,isolate,embed,hooks,clone,alloc_tag,external_bytes}*
+            sources: crates/verve/src/{world,worker*,vm,isolate,embed,hooks,clone,alloc_tag,external_bytes}*
             - worlds       Isolated JS worlds and world module loading rules
             - workers      Worker threads, confinement, and host-sourced worker scripts
             - vm           node:vm contexts and script execution
             - embedder     Isolate lifecycle, embedder hooks, and cross-isolate MessagePorts
 
-web         Web platform primitives in root crate (events, messaging, origin, IndexedDB)
-            sources: src/{dom_events,messaging,origin,indexeddb,web,navigator}*
+web         Web platform primitives in verve crate (events, messaging, origin, IndexedDB)
+            sources: crates/verve/src/{dom_events,messaging,origin,indexeddb,web,navigator}*
             - events       DOM Event / EventTarget / CustomEvent semantics
             - messaging    MessageChannel / MessagePort / structured clone
             - origin       WHATWG Origin parsing and comparisons
             - idb          IndexedDB transactions, indices, and persistence
 
 cli         Verve CLI runner, permission model, JS profiler, WebAssembly, and JIT integration
-            sources: src/bin/verve.rs, src/{cli*,permission,js_profile,wasm}.rs, tests/jit.rs
+            sources: crates/verve/src/bin/verve.rs, crates/verve/src/{cli*,permission,js_profile,wasm}.rs, crates/verve/tests/jit.rs
             - cli          CLI flags, profiler output, and Rebon acceptance harness
             - permission   Runtime permission flags and confinement checks
             - wasm         WebAssembly (wasmi) runtime integration
-            - jit          Verve root JIT integration tests (--features jit)
+            - jit          Verve JIT integration tests (--features jit)
 
 napi        Node-API (N-API v10) native addon runtime and CLI loading
-            sources: crates/verve-napi/, src/addon.rs, tests/napi*.rs
+            sources: crates/verve-napi/, crates/verve/build.rs, crates/verve/src/addon.rs, crates/verve/tests/napi*.rs
             - p0           N-API P0 core addon tests
             - p1           N-API P1 addon tests
             - p2           N-API P2 addon tests
@@ -178,7 +178,7 @@ boa         Boa JS engine & JIT v2 workspace (--manifest-path crates/boa/Cargo.t
             - engine       boa_core library tests and boa_engine integration tests (including core_suite)
 
 jit         Dedicated JIT v2 verification: T1/T2 suites, differential checks, stress matrix, and jit+fuzz
-            sources: crates/boa/core/{jit,core/src/vm/jit.rs,jit_abi,mir,masm}/, tests/jit.rs
+            sources: crates/boa/core/{jit,core/src/vm/jit.rs,jit_abi,mir,masm}/, crates/verve/tests/jit.rs
             - t1           boa_jit T1 baseline JIT tests (tests::j6_baseline)
             - t2           boa_jit T2 optimizing JIT tests (tests::j7_opt)
             - diff         Deterministic multi-seed T0 == T1 == T2 differential suite (j7_opt::diff)
@@ -680,36 +680,36 @@ map_path_to_targets() {
             mapped=("boa:jit-t1" "boa:jit-t2") ;;
         crates/boa/core/builtins/*)              mapped=("boa:builtins" "boa:engine") ;;
         crates/boa/*)                            mapped=("boa:engine") ;;
-        src/crypto*|tests/node_io/crypto*)       mapped=("node:crypto") ;;
-        src/stream*|src/streams.rs|tests/node_io/stream*) mapped=("node:stream") ;;
-        src/fs*|tests/fs.rs)                     mapped=("node:fs") ;;
-        src/child_process*|tests/node_io/child_process.rs|tests/run_as_node.rs) mapped=("node:child") ;;
-        tests/node_io.rs)                        mapped=("node:crypto" "node:stream" "node:child") ;;
-        src/sqlite*)                             mapped=("node:sqlite") ;;
-        src/network/proxy.rs|tests/net/proxy.rs) mapped=("net:proxy") ;;
-        src/fetch*|src/browser_net*|tests/net/fetch*|tests/net/browser_net.rs) mapped=("net:fetch") ;;
-        src/network/*|src/sockets.rs|src/transport.rs|tests/net/network.rs|tests/net/transport.rs|tests/net.rs) mapped=("net:transport") ;;
-        src/modules.rs|src/cjs_exports.rs|src/module_hooks.rs|src/import_map.rs|src/package_json.rs|tests/modules_cli/module*) mapped=("modules:cjs") ;;
-        src/esm*|tests/modules_cli/esm.rs)       mapped=("modules:esm") ;;
-        src/typescript.rs|tests/modules_cli/typescript.rs) mapped=("modules:ts") ;;
-        src/code_cache*|tests/modules_cli/code_cache.rs) mapped=("modules:code-cache") ;;
-        src/npm/*|tests/modules_cli/npm/*)       mapped=("modules:npm") ;;
-        src/world.rs|tests/isolation/world*)     mapped=("isolation:worlds") ;;
-        src/worker*|tests/isolation/worker*)     mapped=("isolation:workers") ;;
-        src/vm.rs|tests/isolation/vm.rs)         mapped=("isolation:vm") ;;
-        src/isolate.rs|src/embed.rs|src/hooks.rs|src/clone*|src/alloc_tag.rs|src/external_bytes.rs|tests/isolation/isolate.rs|tests/isolation/embedder_hooks.rs|tests/isolation/remote_port.rs|tests/isolation.rs) mapped=("isolation:embedder") ;;
-        src/dom_events*|tests/web/web_events.rs) mapped=("web:events") ;;
-        src/messaging*|tests/web/web_messaging.rs) mapped=("web:messaging") ;;
-        src/origin.rs|tests/web/origin.rs)       mapped=("web:origin") ;;
-        src/indexeddb*|tests/web/indexeddb.rs)   mapped=("web:idb") ;;
-        tests/web.rs)                            mapped=("web:") ;;
-        src/bin/verve.rs|src/cli*|src/js_profile.rs|tests/modules_cli/cli.rs|tests/modules_cli/js_profile.rs|tests/modules_cli/rebon.rs) mapped=("cli:cli") ;;
-        src/permission.rs|tests/modules_cli/permission.rs) mapped=("cli:permission") ;;
-        src/wasm.rs|tests/modules_cli/wasm.rs)   mapped=("cli:wasm") ;;
-        tests/modules_cli.rs)                    mapped=("modules:" "cli:") ;;
-        tests/jit.rs)                            mapped=("cli:jit") ;;
-        src/addon.rs|tests/napi_suite*)          mapped=("napi:cli") ;;
-        src/*|tests/*)                           mapped=("node:core") ;;
+        crates/verve/src/crypto*|crates/verve/tests/node_io/crypto*) mapped=("node:crypto") ;;
+        crates/verve/src/stream*|crates/verve/src/streams.rs|crates/verve/tests/node_io/stream*) mapped=("node:stream") ;;
+        crates/verve/src/fs*|crates/verve/tests/fs.rs) mapped=("node:fs") ;;
+        crates/verve/src/child_process*|crates/verve/tests/node_io/child_process.rs|crates/verve/tests/run_as_node.rs) mapped=("node:child") ;;
+        crates/verve/tests/node_io.rs)           mapped=("node:crypto" "node:stream" "node:child") ;;
+        crates/verve/src/sqlite*)                mapped=("node:sqlite") ;;
+        crates/verve/src/network/proxy.rs|crates/verve/tests/net/proxy.rs) mapped=("net:proxy") ;;
+        crates/verve/src/fetch*|crates/verve/src/browser_net*|crates/verve/tests/net/fetch*|crates/verve/tests/net/browser_net.rs) mapped=("net:fetch") ;;
+        crates/verve/src/network/*|crates/verve/src/sockets.rs|crates/verve/src/transport.rs|crates/verve/tests/net/network.rs|crates/verve/tests/net/transport.rs|crates/verve/tests/net.rs) mapped=("net:transport") ;;
+        crates/verve/src/modules.rs|crates/verve/src/cjs_exports.rs|crates/verve/src/module_hooks.rs|crates/verve/src/import_map.rs|crates/verve/src/package_json.rs|crates/verve/tests/modules_cli/module*) mapped=("modules:cjs") ;;
+        crates/verve/src/esm*|crates/verve/tests/modules_cli/esm.rs) mapped=("modules:esm") ;;
+        crates/verve/src/typescript.rs|crates/verve/tests/modules_cli/typescript.rs) mapped=("modules:ts") ;;
+        crates/verve/src/code_cache*|crates/verve/tests/modules_cli/code_cache.rs) mapped=("modules:code-cache") ;;
+        crates/verve/src/npm/*|crates/verve/tests/modules_cli/npm/*) mapped=("modules:npm") ;;
+        crates/verve/src/world.rs|crates/verve/tests/isolation/world*) mapped=("isolation:worlds") ;;
+        crates/verve/src/worker*|crates/verve/tests/isolation/worker*) mapped=("isolation:workers") ;;
+        crates/verve/src/vm.rs|crates/verve/tests/isolation/vm.rs) mapped=("isolation:vm") ;;
+        crates/verve/src/isolate.rs|crates/verve/src/embed.rs|crates/verve/src/hooks.rs|crates/verve/src/clone*|crates/verve/src/alloc_tag.rs|crates/verve/src/external_bytes.rs|crates/verve/tests/isolation/isolate.rs|crates/verve/tests/isolation/embedder_hooks.rs|crates/verve/tests/isolation/remote_port.rs|crates/verve/tests/isolation.rs) mapped=("isolation:embedder") ;;
+        crates/verve/src/dom_events*|crates/verve/tests/web/web_events.rs) mapped=("web:events") ;;
+        crates/verve/src/messaging*|crates/verve/tests/web/web_messaging.rs) mapped=("web:messaging") ;;
+        crates/verve/src/origin.rs|crates/verve/tests/web/origin.rs) mapped=("web:origin") ;;
+        crates/verve/src/indexeddb*|crates/verve/tests/web/indexeddb.rs) mapped=("web:idb") ;;
+        crates/verve/tests/web.rs)               mapped=("web:") ;;
+        crates/verve/src/bin/verve.rs|crates/verve/src/cli*|crates/verve/src/js_profile.rs|crates/verve/tests/modules_cli/cli.rs|crates/verve/tests/modules_cli/js_profile.rs|crates/verve/tests/modules_cli/rebon.rs) mapped=("cli:cli") ;;
+        crates/verve/src/permission.rs|crates/verve/tests/modules_cli/permission.rs) mapped=("cli:permission") ;;
+        crates/verve/src/wasm.rs|crates/verve/tests/modules_cli/wasm.rs) mapped=("cli:wasm") ;;
+        crates/verve/tests/modules_cli.rs)       mapped=("modules:" "cli:") ;;
+        crates/verve/tests/jit.rs|crates/verve/examples/jit_probe.rs) mapped=("cli:jit") ;;
+        crates/verve/build.rs|crates/verve/src/addon.rs|crates/verve/tests/napi_suite*) mapped=("napi:cli") ;;
+        crates/verve/*)                          mapped=("node:core") ;;
         *)                                       mapped=() ;;
     esac
 }
