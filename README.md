@@ -1,31 +1,55 @@
 # <picture><source media="(prefers-color-scheme: dark)" srcset="assets/verve-icons/verve-bw-mark-white.svg"><img src="assets/verve-icons/verve-bw-mark-black.svg" width="38" height="38" align="middle" alt=""></picture> Verve
 
-**A lightweight Rust JavaScript/TypeScript runtime — delivering a standalone Node.js alternative (`verve`), a single-binary zero-Chromium Electron 39 replacement (`electron`), and a standalone multi-tab web browser (`verve-browser`).**
+**Verve is a GPU-accelerated web browser built from scratch in Rust.**
 
-[中文文档](README.zh-CN.md) · [CLI Guide](docs/verve-cli.md) · [Showcase & Self-Test Packs](examples/showcase/README.md) · [Documentation Index](docs/README.md) · [Changelog](CHANGELOG.md)
+Verve loads pages, runs JavaScript, lays out text and images, and composites the result in a native window without Chromium or V8. Its Rust engine also powers a JavaScript and TypeScript runtime, [embedded web views](crates/verve-webview/), desktop apps and the [online playground](https://verve.rs/#sandbox).
+
+[Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v) · [Build from source](#building-from-source) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [中文文档](README.zh-CN.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust 1.95](https://img.shields.io/badge/rust-1.95-orange.svg)](Cargo.toml)
+[![Browser CI Rust 1.98](https://img.shields.io/badge/browser%20CI-Rust%201.98-orange.svg)](.github/workflows/browser-release.yml)
 [![Electron API 39.2.0](https://img.shields.io/badge/Electron%20API-39.2.0-47848f.svg)](docs/electron/README.md)
 [![Node API 22](https://img.shields.io/badge/Node%20API-22.x-339933.svg)](docs/verve-cli.md)
 
----
+## Quick start
 
-## Why Verve?
+Download the `verve-browser-v…` archive for Windows, macOS, or Linux from [browser releases](https://github.com/Quorafind/verve/releases?q=browser-v). Choose x64 or arm64, extract it, then open `verve-browser.exe` on Windows or run `./verve-browser` on macOS or Linux.
 
-Traditional JavaScript desktop and server stacks pull in hundreds of megabytes of C++ runtime and Chromium. Verve rebuilds the stack in **Rust** (zero Chromium, zero V8/libuv/OpenSSL/Skia C++, zero JS polyfills — only OS window/GPU FFI and `ring`'s audited crypto primitives underneath):
+With `verve-browser` on your PATH, open a site or capture the built-in start page offline.
 
-- **Zero JS polyfills**: Every Node.js module, Web API, DOM node, CSS cascade rule, layout box, and Electron API is implemented natively in Rust on top of Verve's standalone JS engine (`boa/*`) featuring **JIT v2** (T0 interpreter + `boa_masm` T1 template JIT + `boa_mir`/Cranelift T2 SSA optimizing compiler), an Immix generational moving GC (`boa_heap`), and a persistent bytecode code cache.
-- **Zero Chromium**: Desktop apps render via `verve-dom` (DOM + CSS cascade) → `verve-layout` (Taffy + inline/CJK text shaping on the renderer thread) → [GPUI](https://www.gpui.rs/) GPU-accelerated painting.
-- **Single-process, multi-threaded isolates**: Electron's main process and each renderer run in isolated Rust threads (`verve::isolate`) with independent heaps, structured-clone IPC, and crash isolation — cutting memory and IPC overhead dramatically.
+```sh
+verve-browser https://verve.rs
+verve-browser --check verve://start --web-fonts --screenshot start.png
+```
 
----
+To try the engine without installing anything, [edit HTML, CSS, and JavaScript in the playground](https://verve.rs/#sandbox). It runs a WebAssembly build locally in your current browser.
 
-## Three Products, One Codebase
+## Building from source
 
-### 1. `verve` — Lightweight Node.js & TypeScript Runtime
+Browser release builds use Rust 1.98 for GPUI and 1.99.1 for the experimental Rune frontend. On Linux, install the [system packages used by CI](.github/workflows/browser-release.yml). Run these commands from the repository root.
 
-A single-binary Rust runtime (~32.7 ms cold start vs ~101.1 ms on Node.js) built for running modern JS/TS scripts, services, and tools safely:
+```sh
+cargo build --locked --release -p verve-browser --bin verve-browser --features jit
+./target/release/verve-browser https://verve.rs
+```
+
+GPUI is the default frontend. To try Rune, run `cargo browser-rune` for a release build or `cargo browser-window --demo --cpu --snap target/window.png` for an offline window capture. See the [GUI guide](docs/browser-gui.zh-CN.md) for the shared browser controls and window tests.
+
+## How Verve renders a page
+
+1. **Load and run.** `verve-net` fetches resources. Each tab runs JavaScript in its own isolate using the [Bushtit engine](boa/). JIT builds limit generated code per tab and support `--jitless`.
+2. **Style and lay out.** `verve-dom` builds the DOM and applies CSS. `verve-layout` uses Taffy and text shaping to turn styled elements into a display list.
+3. **Paint and composite.** `verve-page` coordinates resources and HTML5 media, including MSE. GPUI and Rune share `verve-webview` drawing code and composite layers on the GPU, with software fallback for unsupported devices or effects. `verve-gpu` exposes WebGL 1/2 and WebGPU through wgpu.
+
+The browser can put background tabs to sleep or discard them to free memory. Browser v0.2.0 also preserves scroll position during deferred SVG repaints, tracks gradients across SVG roots, and reuses eligible rounded cards at viewport edges.
+
+## The Verve ecosystem
+
+The CLI and embedded runtime share the browser’s JavaScript engine. Desktop apps also reuse the DOM, layout, and GPU rendering code. The engine combines a bytecode interpreter, a baseline JIT, a Cranelift optimizing JIT, an Immix generational GC, and a persistent bytecode cache.
+
+### JavaScript and TypeScript CLI
+
+Use [`verve`](docs/verve-cli.md) to run scripts, services, and tools from a single executable.
 
 - **Native Node 22 + Web APIs**: CommonJS & ESM interop (`exports`/`imports`, `require(esm)`), Node-API (N-API v10) `.node` native addons, `fs`, `path`, `os`, `crypto` (hashes, HMAC, PBKDF2/HKDF/scrypt, AES, RSA, ECDSA/ECDH P-256/P-384, Ed25519, X25519), `zlib` (gzip/deflate/brotli), `stream`, `buffer`, `http`/`https`, `tls` (rustls), `net`, `dgram`, `dns`, `child_process`, `worker_threads`, `vm`, `util`, `assert`, `async_hooks`, `readline`, plus `fetch`, `WebSocket`, Web Streams, WebCrypto, `URL`/`URLPattern`, `Origin`, `MessageChannel`/`BroadcastChannel`, `Blob`/`File`, `Intl`, `WebAssembly` (wasmi), and `indexedDB`.
 - **Zero-config TypeScript**: Run `.ts`, `.mts`, and `.cts` directly (in-place type stripping via `oxc` with automatic transform fallback for `enum` / parameter properties).
@@ -33,19 +57,119 @@ A single-binary Rust runtime (~32.7 ms cold start vs ~101.1 ms on Node.js) built
 - **Zero-trust permission sandbox**: Permissions are enforced by default (`ERR_ACCESS_DENIED`), accepting both Deno flags (`--allow-read`, `--allow-write`, `--allow-net`, `--allow-run`, `-A`) and Node flags (`--permission`, `--allow-fs-read`, `--allow-fs-write`).
 - **Fast repeats**: Persistent user-signed bytecode code cache is enabled automatically.
 
-### 2. `electron` (`@verve/electron`) — Drop-in Electron 39 Replacement
+```sh
+# Run JavaScript or TypeScript directly (zero config)
+verve run --allow-read=. app.ts
+verve run --allow-net server.mjs
+verve run -e "console.log(process.versions)"
+
+# Grant everything (Deno-compatible shortcut)
+verve run -A script.js
+
+# Install package.json dependencies without Node or npm
+verve install
+```
+
+See the full flag and API reference in [docs/verve-cli.md](docs/verve-cli.md).
+
+### Desktop apps with `@verve/electron`
+
+The `electron` executable runs the main process and each renderer on separate Rust threads. Each isolate has its own heap and exchanges messages via structured-clone IPC. See the [compatibility matrix](docs/electron/compat.md) for supported Electron 39 APIs and known gaps.
 
 A single lightweight executable (including JIT v2 and N-API v10) implementing Electron 39.2.0's APIs (`app`, `BrowserWindow`, `webContents`, `webFrameMain`, `ipcMain`/`ipcRenderer`, `contextBridge`, `preload`, `protocol`, `session`, `net`, `dialog`, `Menu`, `Tray`, `clipboard`, `shell`, `screen`, `nativeTheme`, `nativeImage`, `safeStorage`, `globalShortcut`, `Notification`, `utilityProcess`, Electron fuses, and `.asar` integrity validation).
 
-### 3. `verve-browser` — Standalone Multi-Tab Web Browser
+1. **Direct `.asar` execution (fastest way to try)**:
+   ```sh
+   ./electron path/to/app.asar
+   # Or double-click electron.exe and drag-and-drop any .asar file onto its window.
+   ```
+2. **npm alias in an Electron project**:
+   ```sh
+   npm i -D electron@npm:@verve/electron
+   npx electron .
+   ```
+   Supports `electron-builder` (`electronDist: "node_modules/electron/dist"`, `electronVersion: "39.2.0"`), `@electron/packager`, `electron-forge`, and `@electron/fuses`.
+3. **Download mirror (`@electron/get`)** or **in-place exe swap**:
+   ```sh
+   ELECTRON_MIRROR=https://github.com/Quorafind/verve/releases/download/
+   ELECTRON_CUSTOM_DIR=electron-v{{ version }}
+   ```
+   See [docs/electron/replace-installed-app.md](docs/electron/replace-installed-app.md) for replacing an installed app's executable safely.
 
-Browser v0.2.0 keeps the current scroll position across deferred SVG repaints, tracks gradient dependencies across SVG roots, and reuses eligible rounded cards as their contents cross the viewport edge.
+## Try the Showcase & Self-Test Packs
 
-A zero-Electron, zero-Chromium multi-tab web browser built directly on `verve` (JIT v2 with clamped per-tab code budgets & `--jitless`), `verve-dom`, `verve-layout`, `verve-page`, `verve-webview`, `verve-gpu` (WebGL 1/2 & WebGPU), and GPUI — featuring per-tab zero-trust sandboxing, HTML5 media/MSE, background tab hibernation/discard, and headless `--check` / `--screenshot` verification.
+Find desktop app and CLI examples in [`examples/showcase/`](examples/showcase/README.md) or download `verve-showcase-pack.zip` from releases that include it.
 
----
+- **Electron `.asar` packs** include a live IPC benchmark, a CSS-themed dashboard, a 2,000-row scrolling test, a CJK/emoji Markdown editor, and a script to test Verve on a copy of an installed Electron app.
+- **Node.js CLI scenarios**: Native `http` + `fetch` REST server, zero-config `.ts`/`.mts`/`.cts` interop, `stream` + `zlib` + `crypto` pipeline, zero-trust sandbox demo, and a side-by-side `verve` vs `node` benchmark runner.
 
-## Real-World Benchmarks
+```sh
+# Build the .asar showcase packs locally
+node examples/showcase/build-packs.mjs --out dist-showcase
+
+# Run all Node.js scenarios
+verve run -A examples/showcase/node/run-all.mjs target/release/verve
+
+# Run all Electron .asar scenarios automatically
+node examples/showcase/electron/run-all.mjs target/release/electron dist-showcase/electron-asar
+```
+
+## Embedding Verve in Rust
+
+Verve can also be embedded directly into any Rust application via `verve::Runtime` and `verve::isolate` (each isolate runs on its own thread with panic containment and `Isolate::interrupt`):
+
+```toml
+[dependencies]
+verve = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
+
+[patch.crates-io]
+boa_ast = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
+boa_engine = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
+boa_interner = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
+boa_macros = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
+boa_parser = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
+boa_string = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
+```
+
+## Build the CLI and desktop runtime
+
+```sh
+# Build the standalone Node.js/TypeScript CLI (with JIT v2)
+cargo build --locked --release --bin verve --features jit
+
+# Build the drop-in Electron 39 binary (with JIT v2)
+cargo build --locked --release -p verve-gpui --bin electron --features jit
+
+# Run tests
+cargo test --locked
+cargo test --locked -p verve-electron
+cargo test --locked -p verve-browser
+```
+
+### Repository Structure
+
+```text
+src/                       Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
+boa/                       Verve standalone JS engine workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
+crates/
+  verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia), optional WebGL/WebGPU
+  verve-gpu/               Cross-platform wgpu-backed WebGPU & WebGL 1/2 engine
+  verve-layout/            Block/Flex/Grid/Float layout (taffy), inline & CJK shaping, DisplayList
+  verve-page/              Shared Electron-free page engine glue (layout bridge, images, HTML5 media/MSE)
+  verve-webview/           Shared page painting and embeddable GPUI webview
+  verve-browser/           Multi-tab browser (`verve-browser`, `verve-browser-rune`, `verve-wpt`)
+  verve-napi/              Node-API (N-API v10) native `.node` addon host
+  verve-asar/              .asar archive reader, integrity validator & VFS overlay
+  verve-electron/          Electron 39 API, Hub, main/renderer isolates & headless test shell
+  verve-gpui/              GPUI window shell, display list painter, native menu/tray & `electron` binary
+  verve-electron-npm/      @verve/electron npm package templates & dist/asar packagers
+examples/showcase/         Ready-to-run Electron (.asar) & Node.js CLI self-test scenarios
+docs/                      User guides, compatibility matrix, JIT & architecture docs
+```
+
+## Desktop app and CLI benchmarks
+
+The first two tables measure desktop apps under Verve and Electron. The remaining tests compare the Verve CLI with Node.js. For browser measurements, see the [browser benchmark guide](scripts/browser-bench/README.md).
 
 Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, stripped release build with Cranelift JIT) against **Electron 39.8.10**:
 
@@ -108,140 +232,6 @@ Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, median of 5 runs; full met
 | `test262` JIT differential (`t0` vs `t2-eager`) | — | **47,536 / 47,536 (0 diffs, 0 panics)** | Verified across `language` & `built-ins` |
 
 > Note: Native JIT v2 codegen currently targets `x86_64` and falls back cleanly to the T0 interpreter on `aarch64`.
-
----
-
-## Quick Start
-
-### Using `verve` (Node.js / TypeScript Replacement)
-
-Download the release archive for your platform from [GitHub Releases](https://github.com/Quorafind/verve/releases) or build from source:
-
-```sh
-# Run JavaScript or TypeScript directly (zero config)
-verve run --allow-read=. app.ts
-verve run --allow-net server.mjs
-verve run -e "console.log(process.versions)"
-
-# Grant everything (Deno-compatible shortcut)
-verve run -A script.js
-
-# Install package.json dependencies without Node or npm
-verve install
-```
-
-See the full flag and API reference in [docs/verve-cli.md](docs/verve-cli.md).
-
-### Using Verve `electron` (3 Drop-in Paths)
-
-1. **Direct `.asar` execution (fastest way to try)**:
-   ```sh
-   ./electron path/to/app.asar
-   # Or double-click electron.exe and drag-and-drop any .asar file onto its window.
-   ```
-2. **npm alias in any Electron project**:
-   ```sh
-   npm i -D electron@npm:@verve/electron
-   npx electron .
-   ```
-   Supports `electron-builder` (`electronDist: "node_modules/electron/dist"`, `electronVersion: "39.2.0"`), `@electron/packager`, `electron-forge`, and `@electron/fuses`.
-3. **Download mirror (`@electron/get`)** or **in-place exe swap**:
-   ```sh
-   ELECTRON_MIRROR=https://github.com/Quorafind/verve/releases/download/
-   ELECTRON_CUSTOM_DIR=electron-v{{ version }}
-   ```
-   See [docs/electron/replace-installed-app.md](docs/electron/replace-installed-app.md) for replacing an installed app's executable safely.
-
----
-
-## Try the Showcase & Self-Test Packs
-
-Ready-to-run test packs covering both products live in [`examples/showcase/`](examples/showcase/README.md) (and are attached to every GitHub Release as `verve-showcase-pack.zip`):
-
-- **Electron `.asar` packs**: Quick Start + live IPC benchmark, SPA Dashboard with CSS variable theming, 2,000-row scroll HUD, CJK/Emoji Markdown editor with async file I/O, and a zero-risk script to test Verve on a copy of an installed Electron app.
-- **Node.js CLI scenarios**: Native `http` + `fetch` REST server, zero-config `.ts`/`.mts`/`.cts` interop, `stream` + `zlib` + `crypto` pipeline, zero-trust sandbox demo, and a side-by-side `verve` vs `node` benchmark runner.
-
-```sh
-# Build the .asar showcase packs locally
-node examples/showcase/build-packs.mjs --out dist-showcase
-
-# Run all Node.js scenarios
-verve run -A examples/showcase/node/run-all.mjs target/release/verve
-
-# Run all Electron .asar scenarios automatically
-node examples/showcase/electron/run-all.mjs target/release/electron dist-showcase/electron-asar
-```
-
----
-
-## Embedding Verve in Rust
-
-Verve can also be embedded directly into any Rust application via `verve::Runtime` and `verve::isolate` (each isolate runs on its own thread with panic containment and `Isolate::interrupt`):
-
-```toml
-[dependencies]
-verve = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-
-[patch.crates-io]
-boa_ast = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-boa_engine = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-boa_interner = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-boa_macros = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-boa_parser = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-boa_string = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-```
-
----
-
-## Building From Source
-
-Requires **Rust 1.95** (and on Linux, GPUI system packages: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config`):
-
-```sh
-# Build the standalone Node.js/TypeScript CLI (with JIT v2)
-cargo build --locked --release --bin verve --features jit
-
-# Build the drop-in Electron 39 binary (with JIT v2)
-cargo build --locked --release -p verve-gpui --bin electron --features jit
-
-# Build the standalone multi-tab web browser (with JIT v2)
-cargo build --locked --release -p verve-browser --bin verve-browser --features jit
-
-# Capture a full Rune window offline or build its standalone release (Rust 1.99.1 in CI)
-cargo browser-window --demo --cpu --snap target/window.png
-cargo browser-rune
-
-# Run tests
-cargo test --locked
-cargo test --locked -p verve-electron
-cargo test --locked -p verve-browser
-```
-
-The default desktop frontend is GPUI. See the [GUI adapter guide](docs/browser-gui.zh-CN.md)
-for the shared shell, Rune preview, and headless interaction tests.
-
-### Repository Structure
-
-```text
-src/                       Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
-boa/                       Verve standalone JS engine workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
-crates/
-  verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia), optional WebGL/WebGPU
-  verve-gpu/               Cross-platform wgpu-backed WebGPU & WebGL 1/2 engine
-  verve-layout/            Block/Flex/Grid/Float layout (taffy), inline & CJK shaping, DisplayList
-  verve-page/              Shared Electron-free page engine glue (layout bridge, images, HTML5 media/MSE)
-  verve-webview/           Embeddable GPUI webview component
-  verve-browser/           Standalone multi-tab sandboxed web browser (`verve-browser`, `verve-wpt`)
-  verve-napi/              Node-API (N-API v10) native `.node` addon host
-  verve-asar/              .asar archive reader, integrity validator & VFS overlay
-  verve-electron/          Electron 39 API, Hub, main/renderer isolates & headless test shell
-  verve-gpui/              GPUI window shell, display list painter, native menu/tray & `electron` binary
-  verve-electron-npm/      @verve/electron npm package templates & dist/asar packagers
-examples/showcase/         Ready-to-run Electron (.asar) & Node.js CLI self-test scenarios
-docs/                      User guides, compatibility matrix, JIT & architecture docs
-```
-
----
 
 ## Known Limitations (v0.2.1 / v39.2.0-verve.4 / browser v0.2.0)
 

@@ -3,7 +3,7 @@ name = "verve"
 version = "0.2.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Verve: a lightweight Rust JavaScript/TypeScript runtime (Node.js-compatible CLI, embeddable isolate runtime, and the core of Verve's single-binary Electron replacement)."
+description = "The Rust JavaScript and TypeScript runtime behind Verve Browser, the Verve CLI and Electron-compatible desktop apps."
 publish = false
 
 # A Node-shaped place for a plugin's main.js to run: CommonJS `require`, `module.exports`,

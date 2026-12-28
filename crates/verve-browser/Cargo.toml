@@ -3,7 +3,7 @@ name = "verve-browser"
 version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Verve multi-tab browser with a reusable shell and optional GPUI and Rune frontends."
+description = "A GPU-accelerated web browser built from scratch in Rust, with GPUI and Rune frontends."
 publish = false
 
 [[bin]]

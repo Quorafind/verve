@@ -1,31 +1,55 @@
 # <picture><source media="(prefers-color-scheme: dark)" srcset="assets/verve-icons/verve-bw-mark-white.svg"><img src="assets/verve-icons/verve-bw-mark-black.svg" width="38" height="38" align="middle" alt=""></picture> Verve
 
-**基于纯 Rust 打造的轻量级 JavaScript / TypeScript 运行时 —— 同时提供独立的 Node.js 替代 CLI（`verve`）、单文件零 Chromium 的 Electron 39 替代运行时（`electron`），以及独立多标签浏览器（`verve-browser`）。**
+**Verve 是一款用 Rust 从零构建的 GPU 加速浏览器。**
 
-[English README](README.md) · [CLI 使用指南](docs/verve-cli.md) · [常见场景自测包](examples/showcase/README.zh-CN.md) · [文档总目录](docs/README.md) · [更新日志](CHANGELOG.md)
+从加载网页、执行 JavaScript 到图文排版和窗口合成，Verve 都使用自己的 Rust 浏览器引擎，无需 Chromium 或 V8。围绕这套引擎，Verve 还提供 JavaScript 和 TypeScript 运行时、[嵌入式 WebView](crates/verve-webview/)、桌面应用框架和[在线实验室](https://verve.rs/#sandbox)。
+
+[下载浏览器](https://github.com/Quorafind/verve/releases?q=browser-v) · [从源码构建](#从源码构建) · [文档目录](docs/README.md) · [更新日志](CHANGELOG.md) · [English README](README.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust 1.95](https://img.shields.io/badge/rust-1.95-orange.svg)](Cargo.toml)
+[![Browser CI Rust 1.98](https://img.shields.io/badge/browser%20CI-Rust%201.98-orange.svg)](.github/workflows/browser-release.yml)
 [![Electron API 39.2.0](https://img.shields.io/badge/Electron%20API-39.2.0-47848f.svg)](docs/electron/README.md)
 [![Node API 22](https://img.shields.io/badge/Node%20API-22.x-339933.svg)](docs/verve-cli.md)
 
----
+## 快速上手
 
-## 为什么选择 Verve？
+从[浏览器发布页](https://github.com/Quorafind/verve/releases?q=browser-v) 下载与操作系统和处理器架构（x64 或 arm64）对应的 `verve-browser-v…` 压缩包。解压后，Windows 用户双击 `verve-browser.exe`，macOS 和 Linux 用户在解压目录运行 `./verve-browser`。
 
-传统 JavaScript 服务端与桌面端方案动辄引入数百 MB 的 C++ 运行时与整套 Chromium。Verve 用 **Rust** 重构了整条核心技术栈（无 Chromium、无 V8/libuv/OpenSSL/Skia C++、零 JS 垫片，仅底层调用系统窗口/GPU FFI 及 `ring` 密码学原语）：
+将 `verve-browser` 加入 PATH 后，可以从命令行打开网站，也可以离线截取内置起始页。
 
-- **零 JS 垫片**：全部 Node.js 模块、Web API、DOM 节点、CSS 层叠引擎、布局引擎与 Electron API 均为 Rust 原生实现，运行在 Verve 独立演进的内置 Rust JS 引擎（`boa/*`）之上，内置三层 **JIT v2**（T0 解释器 + `boa_masm` T1 模板 JIT + `boa_mir`/Cranelift T2 SSA 优化编译器）、自研 Immix 分代移动 GC（`boa_heap`）与持久化字节码代码缓存。
-- **零 Chromium**：桌面端应用由 `verve-dom`（DOM + CSS 层叠）→ `verve-layout`（Taffy + 渲染线程行内/CJK 排版）→ [GPUI](https://www.gpui.rs/) GPU 硬件加速绘制完成。
-- **单进程多线程 Isolate 架构**：Electron 主进程与每个渲染页面各自运行在独立的 Rust 线程（`verve::isolate`）中，拥有独立堆内存、崩溃隔离与结构化克隆线程间 IPC，大幅降低内存占用与通信延迟。
+```sh
+verve-browser https://verve.rs
+verve-browser --check verve://start --web-fonts --screenshot start.png
+```
 
----
+也可以直接在[在线实验室](https://verve.rs/#sandbox) 修改 HTML、CSS 和 JavaScript，查看实时渲染结果。实验室通过 WebAssembly 在当前浏览器中本地运行 Verve 引擎。
 
-## 三大产品线一览
+## 从源码构建
 
-### 1. `verve` —— 轻量级 Node.js / TypeScript 替代运行时
+浏览器的发布流程使用 Rust 1.98 构建 GPUI 版，使用 1.99.1 构建实验性的 Rune 版。Linux 用户需先安装 [CI 使用的系统开发库](.github/workflows/browser-release.yml)。在仓库根目录运行以下命令。
 
-单文件 Rust 可执行程序（冷启动 ~32.7 ms vs Node.js ~101.1 ms），开箱即可安全运行现代 JS / TS 脚本与服务：
+```sh
+cargo build --locked --release -p verve-browser --bin verve-browser --features jit
+./target/release/verve-browser https://verve.rs
+```
+
+默认桌面前端为 GPUI。运行 `cargo browser-rune` 可构建 Rune 发布版，运行 `cargo browser-window --demo --cpu --snap target/window.png` 可离线截取 Rune 整窗。两端共用的浏览器控件和窗口测试见[浏览器 GUI 接入指南](docs/browser-gui.zh-CN.md)。
+
+## 网页如何呈现在屏幕上
+
+1. **加载资源并运行脚本**。`verve-net` 获取网页资源，各标签页通过独立的隔离环境运行 [Bushtit JavaScript 引擎](boa/)。启用 JIT 的构建会限制各标签页的机器码用量，也支持通过 `--jitless` 关闭 JIT。
+2. **计算样式和布局**。`verve-dom` 构建 DOM 并应用 CSS。`verve-layout` 结合 Taffy 布局和文字排版生成绘制清单。
+3. **绘制与合成**。`verve-page` 协调页面资源和 HTML5 媒体，支持 MSE。GPUI 和 Rune 共用 `verve-webview` 的绘制代码，在 GPU 上合成图层。设备或效果不支持时可回退到软件绘制。`verve-gpu` 通过 wgpu 提供 WebGL 1/2 和 WebGPU。
+
+浏览器可以让后台标签页休眠或释放其内存。浏览器 v0.2.0 还会在 SVG 延迟重绘时保留滚动位置，跟踪跨 SVG 的渐变引用，并在内容跨越视口边缘时复用符合条件的圆角卡片。
+
+## Verve 生态
+
+命令行工具和嵌入式运行时复用浏览器的 JavaScript 引擎，桌面应用还共用 DOM、布局和 GPU 绘制代码。脚本引擎包含字节码解释器、基线 JIT、基于 Cranelift 的优化 JIT、Immix 分代垃圾回收器和持久化字节码缓存。
+
+### JavaScript 和 TypeScript 命令行工具
+
+[`verve`](docs/verve-cli.md) 是一个可直接运行脚本、服务和工具的单文件程序。
 
 - **原生 Node 22 + Web API**：支持 CommonJS 与 ESM 双向互操作（`exports`/`imports`、条件导出、`require(esm)`）、Node-API（N-API v10）`.node` 原生插件，完整内置 `fs`、`path`、`os`、`crypto`（摘要、HMAC、PBKDF2/HKDF/scrypt、AES、RSA、ECDSA/ECDH P-256/P-384、Ed25519、X25519）、`zlib`（gzip/deflate/brotli）、`stream`、`buffer`、`http`/`https`、`tls`（rustls）、`net`、`dgram`、`dns`、`child_process`、`worker_threads`、`vm`、`util`、`assert`、`async_hooks`、`readline`，以及 `fetch`、`WebSocket`、Web Streams、WebCrypto、`URL`/`URLPattern`、`Origin`、`MessageChannel`/`BroadcastChannel`、`Blob`/`File`、`Intl`、`WebAssembly`（wasmi）与 `indexedDB`。
 - **零配置运行 TypeScript**：直接运行 `.ts`、`.mts`、`.cts`（基于 `oxc` 原地类型擦除，遇到 `enum` / 构造参数属性自动降级转译）。
@@ -33,19 +57,106 @@
 - **默认零信任权限沙盒**：默认拦截未授权的磁盘读写、联网与子进程调用（抛 `ERR_ACCESS_DENIED`），同时兼容 Deno 风格参数（`--allow-read`、`--allow-write`、`--allow-net`、`--allow-run`、`-A`）与 Node 风格参数（`--permission`、`--allow-fs-read`、`--allow-fs-write`）。
 - **默认持久化代码缓存**：重复运行脚本自动命中本地字节码缓存。
 
-### 2. `electron`（`@verve/electron`）—— 可直接替换的 Electron 39 运行时
+```sh
+# 零配置直接运行 JavaScript 或 TypeScript
+verve run --allow-read=. app.ts
+verve run --allow-net server.mjs
+verve run -e "console.log(process.versions)"
+
+# 一键授予全部权限（兼容 Deno 写法）
+verve run -A script.js
+
+# 无需 Node / npm 直接安装 package.json 依赖
+verve install
+```
+
+完整命令行参数与 API 支持说明见 [docs/verve-cli.md](docs/verve-cli.md)。
+
+### 使用 `@verve/electron` 运行桌面应用
+
+`electron` 在不同的 Rust 线程上运行主进程和各个渲染器。每个隔离环境拥有独立堆，通过结构化克隆传递消息。Electron 39 API 的支持情况和已知差异见[兼容性矩阵](docs/electron/compat.md)。
 
 单文件轻量可执行程序（含 JIT v2 与 N-API v10），对齐 Electron 39.2.0 API（`app`、`BrowserWindow`、`webContents`、`webFrameMain`、`ipcMain`/`ipcRenderer`、`contextBridge`、`preload`、`protocol`、`session`、`net`、`dialog`、`Menu`、`Tray`、`clipboard`、`shell`、`screen`、`nativeTheme`、`nativeImage`、`safeStorage`、`globalShortcut`、`Notification`、`utilityProcess`、Electron Fuses 与 `.asar` 完整性校验）。
 
-### 3. `verve-browser` —— 独立纯 Rust 多标签浏览器
+1. **直接运行 `.asar`（最快体验方式）**：
+   ```sh
+   ./electron path/to/app.asar
+   # 或者直接双击打开 electron.exe，把任意 .asar 文件拖进窗口即可启动。
+   ```
+2. **在现有 Electron 项目中使用 npm 别名**：
+   ```sh
+   npm i -D electron@npm:@verve/electron
+   npx electron .
+   ```
+   已实测兼容 `electron-builder`（配置 `electronDist: "node_modules/electron/dist"`、`electronVersion: "39.2.0"`）、`@electron/packager`、`electron-forge` 与 `@electron/fuses`。
+3. **下载镜像（`@electron/get`）或直接替换已安装应用 exe**：
+   ```sh
+   ELECTRON_MIRROR=https://github.com/Quorafind/verve/releases/download/
+   ELECTRON_CUSTOM_DIR=electron-v{{ version }}
+   ```
+   替换现有已安装桌面应用（如 Obsidian）的安全操作步骤见 [docs/electron/replace-installed-app.md](docs/electron/replace-installed-app.md)。
 
-浏览器 v0.2.0 在 SVG 延迟重绘时保留当前滚动位置，跟踪跨 SVG 的渐变引用，并在子内容跨越视口边缘时复用符合条件的圆角卡片。
+## 开箱即用的常见场景自测包
 
-零 Electron、零 Chromium 的独立多标签桌面浏览器，直接构建于 `verve`（默认开启 JIT v2 并收紧每标签页代码预算，支持 `--jitless`）、`verve-dom`、`verve-layout`、`verve-page`、`verve-webview`、`verve-gpu`（WebGL 1/2 与 WebGPU）与 GPUI 之上，提供每标签页零信任 Isolate 沙盒、HTML5 媒体/MSE、后台休眠/丢弃与无头 `--check` / `--screenshot` 验证模式。
+桌面应用和命令行示例位于 [`examples/showcase/`](examples/showcase/README.zh-CN.md)。部分版本也提供 `verve-showcase-pack.zip` 下载。
 
----
+- **Electron `.asar` 自测包**包含实时 IPC 测速、支持明暗主题的任务面板、2,000 行列表滚动测试、支持中日韩文字和表情的 Markdown 编辑器，以及在已安装应用的副本上测试 Verve 的脚本。
+- **Node.js 替代自测套装**：原生 `http` + `fetch` REST 服务、零配置 `.ts`/`.mts`/`.cts` 互操作、`stream` + `zlib` + `crypto` 管道、默认零信任权限沙盒演示，以及一键对比本机 `node` 的基准测试脚本。
 
-## 实测对比数据
+```sh
+# 本地一键构建全套 .asar 自测包
+node examples/showcase/build-packs.mjs --out dist-showcase
+
+# 一键跑通全部 Node.js 替代场景
+verve run -A examples/showcase/node/run-all.mjs target/release/verve
+
+# 一键自动化验收全部 Electron .asar 场景
+node examples/showcase/electron/run-all.mjs target/release/electron dist-showcase/electron-asar
+```
+
+## 在 Rust 中嵌入运行时
+
+Rust 程序可通过 `verve::Runtime` 直接执行 JavaScript，也可以通过 `verve::isolate` 在专用线程中运行脚本，并使用 `Isolate::interrupt` 中断执行。依赖配置见[英文示例](README.md#embedding-verve-in-rust)。
+
+## 构建命令行工具和桌面运行时
+
+```sh
+# 构建独立 Node.js / TypeScript CLI（含 JIT v2）
+cargo build --locked --release --bin verve --features jit
+
+# 构建单文件 Electron 39 替代运行时（含 JIT v2）
+cargo build --locked --release -p verve-gpui --bin electron --features jit
+
+# 运行测试套件
+cargo test --locked
+cargo test --locked -p verve-electron
+cargo test --locked -p verve-browser
+```
+
+### 仓库结构
+
+```text
+src/                       Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
+boa/                       Verve 独立内置 JS 引擎工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
+crates/
+  verve-dom/               无头 DOM、CSS 层叠、Canvas 2D（tiny-skia）与可选 WebGL/WebGPU
+  verve-gpu/               基于 wgpu 的跨平台 WebGPU 与 WebGL 1/2 引擎
+  verve-layout/            盒模型布局引擎（taffy）、行内/CJK 排版与 DisplayList
+  verve-page/              无 Electron 依赖的公共页面桥接层（布局桥接、图片解码、HTML5 媒体/MSE）
+  verve-webview/           公共网页绘制和可嵌入的 GPUI WebView 组件
+  verve-browser/           独立多标签沙盒浏览器（`verve-browser`、`verve-browser-rune`、`verve-wpt`）
+  verve-napi/              Node-API（N-API v10）`.node` 原生插件宿主
+  verve-asar/              .asar 归档读取器、完整性校验与 VFS 覆盖层
+  verve-electron/          Electron 39 API、Hub、主/渲染器 Isolate 与无头验收壳
+  verve-gpui/              GPUI 窗口壳、DisplayList 绘制器、原生菜单/托盘与 `electron` 二进制
+  verve-electron-npm/      @verve/electron npm 包模板与发行/.asar 打包脚本
+examples/showcase/         开箱即用的 Electron（.asar）与 Node.js CLI 常见场景自测包
+docs/                      用户指南、兼容矩阵、JIT 与架构文档
+```
+
+## 桌面应用与命令行工具基准
+
+前两张表对比 Verve 和 Electron 运行桌面应用的表现，后续测试对比 Verve CLI 和 Node.js。浏览器的测试方法见[浏览器基准指南](scripts/browser-bench/README.md)。
 
 测试环境：Windows 10 x64（Ryzen 9 7950X，Rust 1.95，strip + LTO release 构建，开启 Cranelift JIT），对比官方 **Electron 39.8.10**：
 
@@ -108,121 +219,6 @@
 | `test262` JIT 差分回归（`t0` vs `t2-eager`） | — | **47,536 / 47,536（0 差异 / 0 panic）** | 覆盖全部 `language` 与 `built-ins` |
 
 > 说明：当前 JIT v2 机器码后端覆盖 `x86_64`，`aarch64` 自动安全回退至 T0 解释器。
-
----
-
-## 快速上手
-
-### 使用 `verve`（Node.js / TypeScript 替代）
-
-前往 [GitHub Releases](https://github.com/Quorafind/verve/releases) 下载对应平台的预编译包，或从源码编译：
-
-```sh
-# 零配置直接运行 JavaScript 或 TypeScript
-verve run --allow-read=. app.ts
-verve run --allow-net server.mjs
-verve run -e "console.log(process.versions)"
-
-# 一键授予全部权限（兼容 Deno 写法）
-verve run -A script.js
-
-# 无需 Node / npm 直接安装 package.json 依赖
-verve install
-```
-
-完整命令行参数与 API 支持说明见 [docs/verve-cli.md](docs/verve-cli.md)。
-
-### 使用 Verve `electron`（三种接入路径）
-
-1. **直接运行 `.asar`（最快体验方式）**：
-   ```sh
-   ./electron path/to/app.asar
-   # 或者直接双击打开 electron.exe，把任意 .asar 文件拖进窗口即可启动。
-   ```
-2. **在现有 Electron 项目中用 npm 别名无痛替换**：
-   ```sh
-   npm i -D electron@npm:@verve/electron
-   npx electron .
-   ```
-   已实测兼容 `electron-builder`（配置 `electronDist: "node_modules/electron/dist"`、`electronVersion: "39.2.0"`）、`@electron/packager`、`electron-forge` 与 `@electron/fuses`。
-3. **下载镜像（`@electron/get`）或直接替换已安装应用 exe**：
-   ```sh
-   ELECTRON_MIRROR=https://github.com/Quorafind/verve/releases/download/
-   ELECTRON_CUSTOM_DIR=electron-v{{ version }}
-   ```
-   替换现有已安装桌面应用（如 Obsidian）的安全操作步骤见 [docs/electron/replace-installed-app.md](docs/electron/replace-installed-app.md)。
-
----
-
-## 开箱即用的常见场景自测包
-
-仓库 [`examples/showcase/`](examples/showcase/README.zh-CN.md)（以及每次 GitHub Release 附带的 `verve-showcase-pack.zip`）内置全套零依赖自测包：
-
-- **Electron `.asar` 自测套装**：Quick Start + 实时 IPC 测速、深浅主题 SPA 任务面板、2,000 行大列表滚动帧率 HUD、中日韩/Emoji Markdown 异步文件编辑器，以及零风险沙盒副本替换脚本。
-- **Node.js 替代自测套装**：原生 `http` + `fetch` REST 服务、零配置 `.ts`/`.mts`/`.cts` 互操作、`stream` + `zlib` + `crypto` 管道、默认零信任权限沙盒演示，以及一键对比本机 `node` 的基准测试脚本。
-
-```sh
-# 本地一键构建全套 .asar 自测包
-node examples/showcase/build-packs.mjs --out dist-showcase
-
-# 一键跑通全部 Node.js 替代场景
-verve run -A examples/showcase/node/run-all.mjs target/release/verve
-
-# 一键自动化验收全部 Electron .asar 场景
-node examples/showcase/electron/run-all.mjs target/release/electron dist-showcase/electron-asar
-```
-
----
-
-## 从源码构建
-
-需要 **Rust 1.95**（Linux 还需安装 GPUI 系统开发库：`libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config`）：
-
-```sh
-# 构建独立 Node.js / TypeScript CLI（含 JIT v2）
-cargo build --locked --release --bin verve --features jit
-
-# 构建单文件 Electron 39 替代运行时（含 JIT v2）
-cargo build --locked --release -p verve-gpui --bin electron --features jit
-
-# 构建独立纯 Rust 多标签浏览器（含 JIT v2）
-cargo build --locked --release -p verve-browser --bin verve-browser --features jit
-
-# Rune 整窗离线截图与独立优化构建（CI 使用 Rust 1.99.1）
-cargo browser-window --demo --cpu --snap target/window.png
-cargo browser-rune
-
-# 运行测试套件
-cargo test --locked
-cargo test --locked -p verve-electron
-cargo test --locked -p verve-browser
-```
-
-默认桌面前端仍为 GPUI。共享交互层、Rune 实验范围及无窗口交互测试见
-[浏览器 GUI 接入指南](docs/browser-gui.zh-CN.md)。
-
-### 仓库结构
-
-```text
-src/                       Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
-boa/                       Verve 独立内置 JS 引擎工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
-crates/
-  verve-dom/               无头 DOM、CSS 层叠、Canvas 2D（tiny-skia）与可选 WebGL/WebGPU
-  verve-gpu/               基于 wgpu 的跨平台 WebGPU 与 WebGL 1/2 引擎
-  verve-layout/            盒模型布局引擎（taffy）、行内/CJK 排版与 DisplayList
-  verve-page/              无 Electron 依赖的公共页面桥接层（布局桥接、图片解码、HTML5 媒体/MSE）
-  verve-webview/           可嵌入的 GPUI WebView 组件
-  verve-browser/           独立多标签沙盒浏览器（`verve-browser`、`verve-wpt`）
-  verve-napi/              Node-API（N-API v10）`.node` 原生插件宿主
-  verve-asar/              .asar 归档读取器、完整性校验与 VFS 覆盖层
-  verve-electron/          Electron 39 API、Hub、主/渲染器 Isolate 与无头验收壳
-  verve-gpui/              GPUI 窗口壳、DisplayList 绘制器、原生菜单/托盘与 `electron` 二进制
-  verve-electron-npm/      @verve/electron npm 包模板与发行/.asar 打包脚本
-examples/showcase/         开箱即用的 Electron（.asar）与 Node.js CLI 常见场景自测包
-docs/                      用户指南、兼容矩阵、JIT 与架构文档
-```
-
----
 
 ## 已知限制（v0.2.1 / v39.2.0-verve.4 / browser v0.2.0）
 

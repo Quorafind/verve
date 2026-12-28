@@ -1,10 +1,21 @@
 # Verve Documentation
 
-Welcome to the Verve documentation index. Documents are organized into **user guides**, **engine & performance references**, and **internal engineering design records**.
+Verve is a GPU-accelerated web browser built from scratch in Rust. [Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v), [build it from source](../README.md#building-from-source) or [try the engine online](https://verve.rs/#sandbox).
+
+The browser shares its JavaScript engine with the Verve CLI and embedded runtime. Desktop apps and embedded [web views](../crates/verve-webview/) also reuse the page layout and rendering code.
 
 ---
 
 ## User Guides
+
+### Browser
+
+- **[Workspaces](browser-workspaces.md)** ([中文指南](browser-workspaces.zh-CN.md)) — Navigate tabs, manage spaces and open split views.
+- **[Automation](browser-automation.md)** — Control the browser and inspect pages from scripts.
+- **[Website protection](browser-protection.md)** (中文) — Manage ad blocking, tracking protection and local rules.
+- **[GPUI and Rune](browser-gui.zh-CN.md)** (中文) — Build and test the native browser windows.
+
+### Runtime and desktop apps
 
 - **[Verve CLI (Node.js & TypeScript Replacement)](verve-cli.md)** — Running `.js`/`.mjs`/`.cjs`/`.ts`/`.mts`/`.cts`, `verve install`, zero-trust permissions, code cache, proxy settings, and supported Node 22 + Web APIs.
 - **[Showcase & Self-Test Packs](../examples/showcase/README.md)** ([中文指南](../examples/showcase/README.zh-CN.md)) — Ready-to-run Electron `.asar` packs and Node.js CLI verification scenarios.
@@ -15,6 +26,8 @@ Welcome to the Verve documentation index. Documents are organized into **user gu
 ---
 
 ## Engine, Performance & Architecture
+
+- **[Browser performance](browser-performance.md)** ([中文指南](browser-performance.zh-CN.md)) — Measure page loading and rendering in Verve Browser.
 
 - **[Cranelift JIT Design & Coverage](jit.md)** — How Boa's baseline JIT works in Verve, runtime toggles (`VERVE_JIT=0`, `--jitless`), macOS `MAP_JIT` signing, and safety model.
 - **[Startup & Code Cache Architecture](startup.md)** — Bytecode cache signing, warm/cold startup behavior.
