@@ -424,7 +424,7 @@ impl BrowserWindow {
         } else if s.is_loading() {
             Icon::Clock
         } else if s.url() == START_URL {
-            return crate::ui::icons::logo(crate::shell::brand::Logo::mark(self.dark), 15.);
+            return crate::ui::icons::logo(crate::shell::brand::Logo::Mark, theme.brand(), 15.);
         } else if selected && self.split_active() {
             Icon::Split
         } else {

@@ -18,6 +18,7 @@ use crate::cookies::BrowserCookies;
 use crate::history::{History, fallback_title};
 use crate::timeline::VisitKind;
 use crate::url_bar::{InternalPage, START_URL, is_allowed_navigation};
+use crate::workspace::SpaceColor;
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
@@ -139,6 +140,7 @@ pub struct TabSession {
     viewport: Viewport,
     viewport_tail: Option<ViewportTail>,
     dark: bool,
+    start_color: SpaceColor,
     reduce_motion: bool,
     visible: bool,
     measurer: Arc<dyn TextMeasurer>,
@@ -222,6 +224,7 @@ impl TabInit {
     ) -> TabSession {
         let visible = self.visible;
         let mut session = TabSession::new_discarded(self);
+        session.start_color = workspace.current().color;
         session.set_motion_on_next_load(workspace.reduce_motion);
         #[cfg(feature = "devtools")]
         if let Some(log) = console {
@@ -279,6 +282,7 @@ impl TabSession {
             viewport: init.viewport,
             viewport_tail: None,
             dark: init.dark,
+            start_color: SpaceColor::Iris,
             reduce_motion: false,
             visible: false,
             measurer: init.measurer,
@@ -301,6 +305,19 @@ impl TabSession {
     /// 只随下一份新文档生效，避免打断正在编辑的网页，也不唤醒已冻结的后台页。
     pub fn set_motion_on_next_load(&mut self, reduced: bool) {
         self.reduce_motion = reduced;
+    }
+
+    /// 空间切换或重新选色时只替换内置起始页的样式，保留焦点和导航历史。
+    pub fn set_start_color(&mut self, color: SpaceColor) {
+        if self.start_color == color {
+            return;
+        }
+        self.start_color = color;
+        if self.url().eq_ignore_ascii_case(START_URL)
+            && let Some(isolate) = &self.isolate
+        {
+            isolate.send(move |guest, _| guest.apply_start_color(color));
+        }
     }
 
     pub fn id(&self) -> u64 {
@@ -1041,6 +1058,7 @@ impl TabSession {
         let pinned_links = self.pinned && self.pinned_links;
         let shift_click = self.shift_click;
         let reduce_motion = self.reduce_motion;
+        let start_color = self.start_color;
         if let Ok(isolate) =
             Isolate::spawn(options, move || WebPageGuest::new(config), move || wake())
         {
@@ -1068,9 +1086,28 @@ impl TabSession {
                     guest.grant_media_activation();
                 }
                 guest.load_url(&url);
+                if start_color != SpaceColor::Iris && url.eq_ignore_ascii_case(START_URL) {
+                    guest.apply_start_color(start_color);
+                }
             });
             self.isolate = Some(isolate);
         }
+    }
+}
+
+impl WebPageGuest {
+    fn apply_start_color(&mut self, color: SpaceColor) {
+        const SHEET: &str = "verve-start-theme";
+        if self.document.awaiting_commit() || self.document.url() != START_URL {
+            return;
+        }
+        if color == SpaceColor::Iris {
+            verve_dom::remove_stylesheet(self.runtime.context(), SHEET);
+        } else {
+            let css = crate::url_bar::start_page::palette_css(color);
+            verve_dom::insert_stylesheet(self.runtime.context(), SHEET, &css, false);
+        }
+        self.publish.needs_publish = true;
     }
 }
 

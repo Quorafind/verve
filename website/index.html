@@ -8,9 +8,10 @@
   <meta name="keywords" content="Verve, Rust web browser, GPU acceleration, browser engine, WebGPU, Bushtit, JavaScript runtime, TypeScript, desktop apps">
   <meta name="author" content="Verve Contributors">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
-  <meta name="theme-color" content="#f9f9f8">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f9f9f8">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#19191e">
   <link rel="canonical" href="https://verve.rs/">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
   <link rel="manifest" href="/site.webmanifest">
 
@@ -51,7 +52,7 @@
       {
         "@type": "SoftwareApplication",
         "name": "Verve Browser",
-        "image": "https://verve.rs/favicon.svg?v=2",
+        "image": "https://verve.rs/favicon.svg?v=3",
         "applicationCategory": "BrowserApplication",
         "operatingSystem": "Windows, macOS, Linux",
         "license": "https://github.com/Quorafind/verve/blob/main/LICENSE-MIT",
@@ -101,6 +102,7 @@
 
   <style>
     :root {
+      color-scheme: light dark;
       --paper: #f9f9f8;
       --surface: #ffffff;
       --surface-tint: #fbfbfa;
@@ -127,6 +129,30 @@
       --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
       --frame-max: 1120px;
       --measure-max: 720px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #19191e;
+        --surface: #202026;
+        --surface-tint: #25252d;
+        --ink: #f5f4fa;
+        --ink-secondary: #d0cfd9;
+        --ink-muted: #afadbb;
+        --ink-faint: #94929f;
+        --rule: #393941;
+        --rule-strong: #51515d;
+        --link: #beb4ff;
+        --btn-bg: #f4f3f9;
+        --btn-bg-hover: #deddea;
+        --btn-fg: #19191e;
+        --syn-kw: #ccb1ff;
+        --syn-type: #a9c7ff;
+        --syn-fn: #89d9ff;
+        --syn-str: #81dacf;
+        --syn-num: #8ce4c1;
+        --syn-comment: #aaa8b7;
+      }
     }
 
     *, *::before, *::after {
@@ -196,7 +222,8 @@
       flex: none;
       width: 20px;
       height: 20px;
-      background: url("/icons/verve-bw-mark-white.svg") center / contain no-repeat;
+      background: currentColor;
+      mask: url("/icons/verve-bw-mark-white.svg") center / contain no-repeat;
     }
 
     #pg-load[aria-busy="true"] {
@@ -205,8 +232,15 @@
 
     @media (prefers-reduced-motion: no-preference) {
       #pg-load[aria-busy="true"]::before {
-        background-image: url("/icons/verve-loading.svg");
+        /* The primary button has the opposite luminance to the page. */
+        color-scheme: dark;
+        mask: none;
+        background: url("/icons/verve-loading.svg?v=3") center / contain no-repeat;
       }
+    }
+
+    @media (prefers-reduced-motion: no-preference) and (prefers-color-scheme: dark) {
+      #pg-load[aria-busy="true"]::before { color-scheme: light; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1064,6 +1098,15 @@
       gap: 8px;
     }
 
+    .footer-brand::before {
+      content: "";
+      flex: none;
+      width: 20px;
+      height: 20px;
+      background: currentColor;
+      mask: url("/icons/verve-bw-mark-black.svg") center / contain no-repeat;
+    }
+
     .footer-links a:hover {
       color: var(--ink);
     }
@@ -1234,8 +1277,8 @@
     <div class="topbar-inner">
       <a class="wordmark" href="/">
         <picture>
-          <source media="(prefers-reduced-motion: no-preference) and (scripting: enabled)" srcset="/icons/verve-intro-short.svg">
-          <img src="/favicon.svg?v=2" width="32" height="32" alt="">
+          <source media="(prefers-reduced-motion: no-preference) and (scripting: enabled)" srcset="/icons/verve-intro-short.svg?v=3">
+          <img src="/favicon.svg?v=3" width="32" height="32" alt="">
         </picture>
         Verve
       </a>
@@ -1281,7 +1324,10 @@
           </div>
         </div>
         <figure class="browser-preview">
-          <img src="/verve-browser.png" width="1024" height="650" fetchpriority="high" alt="Verve Browser with a vertical tab sidebar, workspace switcher and new tab shortcuts">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="/verve-browser-dark.png">
+            <img src="/verve-browser.png" width="1024" height="650" fetchpriority="high" alt="Verve Browser with a vertical tab sidebar, workspace switcher and new tab shortcuts">
+          </picture>
           <figcaption>New tab in Verve Browser &middot; Rune preview</figcaption>
         </figure>
       </div>
@@ -1639,7 +1685,7 @@ verve-browser --check verve://start --web-fonts --screenshot start.png</pre>
 
   <footer>
     <div class="footer-inner">
-      <span class="footer-brand"><img src="/icons/verve-bw-mark-black.svg" width="20" height="20" alt="">Verve &mdash; A GPU-accelerated browser built from scratch in Rust. MIT OR Apache-2.0.</span>
+      <span class="footer-brand">Verve &mdash; A GPU-accelerated browser built from scratch in Rust. MIT OR Apache-2.0.</span>
       <div class="footer-links">
         <a href="https://github.com/Quorafind/verve" rel="noopener">GitHub</a>
         <a href="https://github.com/Quorafind/verve/releases" rel="noopener">Releases</a>

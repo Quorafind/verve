@@ -103,7 +103,11 @@ pub(crate) fn render_sidebar_header<V: 'static>(
                 .h(px(Bar::BRAND_SIZE))
                 .flex_shrink_0()
                 .window_control_area(WindowControlArea::Drag)
-                .child(crate::ui::icons::logo(brand, Bar::BRAND_SIZE)),
+                .child(crate::ui::icons::logo(
+                    brand,
+                    theme.brand(),
+                    Bar::BRAND_SIZE,
+                )),
         )
         .child(sidebar_toggle_button(
             "sidebar-collapse-btn",

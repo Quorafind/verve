@@ -15,6 +15,40 @@ fn init(url: &str) -> TabInit {
 }
 
 #[test]
+fn start_color_follows_the_workspace_without_navigating_or_restyling_other_pages() {
+    let mut workspace = crate::workspace::Workspace::default();
+    workspace.current_mut().color = SpaceColor::Pine;
+    let mut tab = init(START_URL).open(
+        &workspace,
+        crate::workspace::Tier::Pinned(None),
+        String::new(),
+        false,
+        false,
+    );
+    let accent = |tab: &TabSession| {
+        tab.eval_blocking(
+            "getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()".into(),
+            Duration::from_secs(3),
+        )
+        .expect("read start page palette")
+    };
+    let generation = tab.generation();
+    assert_eq!(accent(&tab), "#107663");
+    tab.set_start_color(SpaceColor::Rose);
+    assert_eq!(accent(&tab), "#b13f67");
+    tab.set_dark(true);
+    assert_eq!(accent(&tab), "#ff9fc2");
+    tab.set_start_color(SpaceColor::Iris);
+    assert_eq!(accent(&tab), "#b6aaff");
+    assert_eq!(tab.generation(), generation);
+    tab.navigate("about:blank".into(), false);
+    tab.set_start_color(SpaceColor::Clay);
+    assert_eq!(accent(&tab), "");
+    assert!(tab.back());
+    assert_eq!(accent(&tab), "#f5b081");
+}
+
+#[test]
 fn workspace_session_applies_policies_before_first_show_and_locks_the_profile() {
     let mut workspace = crate::workspace::Workspace::default();
     workspace.reduce_motion = true;

@@ -221,6 +221,7 @@ impl Browser {
             }
         }
         let now = Instant::now();
+        let color = self.workspace.current().color;
         for i in 0..self.tabs.len() {
             let visible = self.model().tab_visible(i);
             let tab = &mut self.tabs[i];
@@ -241,6 +242,9 @@ impl Browser {
                     tab.surface.open_select = None;
                 }
                 _ => {}
+            }
+            if visible {
+                tab.session.set_start_color(color);
             }
         }
         self.archive_check = None;

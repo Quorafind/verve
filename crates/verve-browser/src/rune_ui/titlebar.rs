@@ -83,6 +83,7 @@ pub(super) fn sidebar_header(s: &Browser, t: Theme, leading: f32) -> El {
         .child(
             super::icons::logo(
                 Logo::for_load(s.current().session.is_loading(), s.workspace.reduce_motion),
+                t.brand(),
                 s.loader.frame,
                 Bar::BRAND_SIZE,
             )

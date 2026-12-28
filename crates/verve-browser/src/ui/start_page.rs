@@ -1,6 +1,11 @@
 //! 起始页只使用内联资源。进入站点和打开命令面板都走原生链接激活流程。
 
-const START_PAGE: &str = concat!(
+use std::sync::LazyLock;
+
+use crate::shell::theme::BrowserTheme;
+use crate::workspace::SpaceColor;
+
+const TEMPLATE: &str = concat!(
     r##"<!doctype html>
 <html lang="en">
 <head>
@@ -16,12 +21,9 @@ const START_PAGE: &str = concat!(
     background: #f7f8fc;
     --base: #f7f8fc;
     --edge: rgba(247, 248, 252, 0);
-    --top: #e6e5fc;
-    --glow: #e4e3fc;
     --surface: #fff;
     --line: rgba(66, 59, 120, .13);
     --muted: #62647c;
-    --accent: #5b4cda;
     --hover: rgba(255, 255, 255, .75);
     --keys: #f0f0f8;
   }
@@ -31,16 +33,14 @@ const START_PAGE: &str = concat!(
       background: #15151f;
       --base: #15151f;
       --edge: rgba(21, 21, 31, 0);
-      --top: #292549;
-      --glow: #2b274d;
       --surface: #29293a;
       --line: rgba(203, 196, 248, .17);
       --muted: #b3b4cd;
-      --accent: #beb4ff;
       --hover: rgba(215, 208, 255, .07);
       --keys: #353548;
     }
   }
+  /* space palette */
   * { box-sizing: border-box; }
   body {
     min-height: 100vh;
@@ -51,7 +51,7 @@ const START_PAGE: &str = concat!(
     align-items: center;
     /* 轴向渐变直接交给 GPU，分屏改变宽度时无需重新栅格化整页背景。 */
     background: linear-gradient(90deg, var(--base) 5%, var(--edge) 50%, var(--base) 95%),
-                linear-gradient(180deg, var(--top), var(--glow) 8%, var(--base) 91%);
+                linear-gradient(180deg, var(--top), var(--mark-bg) 8%, var(--base) 91%);
   }
   main {
     width: 100%;
@@ -71,6 +71,10 @@ const START_PAGE: &str = concat!(
     letter-spacing: -.05em;
   }
   .mark svg { display: block; width: 52px; height: 52px; }
+  .mark stop[offset="0"] { stop-color: var(--mark-top); }
+  .mark stop[offset="1"] { stop-color: var(--mark-bottom); }
+  .mark g path { fill: var(--mark-ink); stroke: var(--mark-ink); }
+  .mark circle { fill: var(--mark-dot); }
   a {
     color: inherit;
     text-decoration: none;
@@ -225,12 +229,37 @@ const START_PAGE: &str = concat!(
 </html>"##
 );
 
-pub fn render() -> String {
-    if cfg!(target_os = "macos") {
-        START_PAGE.replace("Ctrl+", "Cmd+")
+/// 与窗口使用同一套空间色。两种外观放在同一张样式表，改变明暗无需重新载入文档。
+pub(crate) fn palette_css(color: SpaceColor) -> String {
+    // 宿主样式表在文档样式之前插入，换色规则要比内置默认值更具体。
+    let selector = if color == SpaceColor::Iris {
+        ":root"
     } else {
-        START_PAGE.to_owned()
+        "html:root"
+    };
+    let rule = |dark| {
+        let theme = BrowserTheme::new(dark).tinted(color, dark);
+        let mark = super::brand_css(theme.address, theme.accent);
+        format!("{selector} {{ --top: #{:06x}; {mark} }}", theme.chrome)
+    };
+    format!(
+        "{}\n  @media (prefers-color-scheme: dark) {{ {} }}",
+        rule(false),
+        rule(true)
+    )
+}
+
+static START_PAGE: LazyLock<String> = LazyLock::new(|| {
+    let page = TEMPLATE.replace("/* space palette */", &palette_css(SpaceColor::Iris));
+    if cfg!(target_os = "macos") {
+        page.replace("Ctrl+", "Cmd+")
+    } else {
+        page
     }
+});
+
+pub fn render() -> String {
+    START_PAGE.clone()
 }
 
 #[cfg(test)]
@@ -250,6 +279,22 @@ mod tests {
             assert!(page.contains(&format!("<kbd>{modifier}+{key}</kbd>")));
         }
         assert!(page.contains("Sandbox Verified"));
+    }
+
+    #[test]
+    fn one_gradient_tracks_both_page_themes() {
+        let page = render();
+        assert_eq!(page.matches("id=\"lime\"").count(), 1);
+        assert!(page.contains(&palette_css(SpaceColor::Iris)));
+        for color in SpaceColor::ALL {
+            let css = palette_css(color);
+            for dark in [false, true] {
+                assert!(css.contains(&format!("--accent: #{:06x}", color.accent(dark))));
+            }
+        }
+        assert!(page.contains("stop-color: var(--mark-top)"));
+        assert!(page.contains("stop-color: var(--mark-bottom)"));
+        assert!(page.contains("fill: var(--mark-dot)"));
     }
 
     #[test]

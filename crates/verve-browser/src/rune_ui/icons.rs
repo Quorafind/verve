@@ -4,30 +4,23 @@ use std::sync::OnceLock;
 
 use rune::{Color, El, ImageFilter, OwnedIcon, Pixels, Tx, WakeKey, el};
 use std::time::Duration;
-use verve_browser::shell::brand::{FRAME_COUNT, FRAME_TIME, Logo, SIDE};
+use verve_browser::shell::brand::{BrandPalette, FRAME_COUNT, FRAME_TIME, Logo, LogoCache, SIDE};
 use verve_browser::shell::icons::ChromeIcon;
 
 use super::browser::Browser;
 
 /// 静态标识和已显示过的动画帧沿用同一份 Rune 图片。首次加载仅栅格化当前帧。
-pub(super) fn logo(kind: Logo, frame: usize, size: f32) -> El {
-    static STILLS: [OnceLock<Pixels>; 3] = [const { OnceLock::new() }; 3];
-    static LOADING: [OnceLock<Pixels>; FRAME_COUNT] = [const { OnceLock::new() }; FRAME_COUNT];
-    let cache = match kind {
-        Logo::App => &STILLS[0],
-        Logo::Black => &STILLS[1],
-        Logo::White => &STILLS[2],
-        Logo::Loading => &LOADING[frame % FRAME_COUNT],
-    };
-    let pixels = cache.get_or_init(|| {
-        let mut rgba = kind.bgra(frame);
+pub(super) fn logo(kind: Logo, palette: BrandPalette, frame: usize, size: f32) -> El {
+    static IMAGES: LogoCache<Pixels> = LogoCache::new();
+    let pixels = IMAGES.get(palette, kind, frame, || {
+        let mut rgba = kind.bgra(palette, frame);
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         Pixels::from_rgba(SIDE, SIDE, rgba)
     });
     el().size(size, size)
-        .pixels(pixels)
+        .pixels(&pixels)
         .image_filter(ImageFilter::Linear)
 }
 

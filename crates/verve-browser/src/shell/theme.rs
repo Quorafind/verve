@@ -16,18 +16,24 @@ pub struct BrowserTheme {
     pub negative: u32,
 }
 
+pub(super) fn mix(base: u32, color: u32, amount: u32) -> u32 {
+    let channel = |shift: u32| {
+        let a = (color >> shift) & 255;
+        let b = (base >> shift) & 255;
+        ((a * amount + b * (100 - amount)) / 100) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
 impl BrowserTheme {
-    /// 空间色只染浏览器外框，页面、图标和正文保持系统明暗模式下的对比度。
+    pub fn brand(self) -> super::brand::BrandPalette {
+        super::brand::BrandPalette::new(self.chrome, self.accent)
+    }
+
+    /// 空间色用于浏览器外框和品牌标识，页面与正文保持系统明暗模式下的对比度。
     pub fn tinted(mut self, color: crate::workspace::SpaceColor, dark: bool) -> Self {
         let accent = color.accent(dark);
-        let tint = |base: u32, amount: u32| -> u32 {
-            let channel = |shift: u32| {
-                let a = (accent >> shift) & 255;
-                let b = (base >> shift) & 255;
-                ((a * amount + b * (100 - amount)) / 100) << shift
-            };
-            channel(16) | channel(8) | channel(0)
-        };
+        let tint = |base, amount| mix(base, accent, amount);
         self.accent = accent;
         self.chrome = tint(
             if dark { 0x17181d } else { 0xffffff },

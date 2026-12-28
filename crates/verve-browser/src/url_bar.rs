@@ -202,9 +202,23 @@ pub fn start_page_html() -> String {
     start_page::render()
 }
 
+/// 页面底色和强调色同时驱动原生窗口使用的品牌配色。切换主题只需更新 CSS，
+/// 不必复制 SVG、修改渐变引用或依赖页面脚本。
+fn brand_css(background: u32, accent: u32) -> String {
+    let palette = crate::shell::brand::BrandPalette::new(background, accent);
+    format!(
+        "--mark-bg: #{background:06x}; --accent: #{accent:06x}; \
+         --mark-top: #{:06x}; --mark-bottom: #{:06x}; --mark-ink: #{:06x}; --mark-dot: #{:06x}; \
+         --line-ink: #{:06x}; --line-dot: #{:06x};",
+        palette.top, palette.bottom, palette.ink, palette.dot, palette.mark, palette.mark_dot
+    )
+}
+
 /// Built-in error page rendered when a navigation fails.
 pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
     const MARK: &str = include_str!("../../../assets/verve-icons/verve-line-mark.svg");
+    let light = brand_css(0xffffff, 0x4b5563);
+    let dark = brand_css(0x242730, 0xc2cbdb);
     let safe_url = escape_html(url);
     let safe_desc = escape_html(description);
     format!(
@@ -214,6 +228,7 @@ pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
 <meta charset="utf-8">
 <title>Unable to load page</title>
 <style>
+  :root {{ color-scheme: light dark; {light} }}
   body {{
     margin: 0;
     padding: 72px 24px;
@@ -225,7 +240,7 @@ pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
     max-width: 600px;
     margin: 0 auto;
     padding: 28px 32px;
-    background: #ffffff;
+    background: var(--mark-bg);
     border: 1px solid #e5e7eb;
     border-radius: 12px;
   }}
@@ -238,7 +253,9 @@ pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
     color: #b91c1c;
   }}
   h1 svg {{ display: block; width: 32px; height: 32px; }}
-  p {{ margin: 0 0 10px; line-height: 1.6; color: #4b5563; }}
+  h1 svg g {{ stroke: var(--line-ink); }}
+  h1 svg circle {{ stroke: var(--line-dot); }}
+  p {{ margin: 0 0 10px; line-height: 1.6; color: var(--accent); }}
   code {{
     display: inline;
     padding: 2px 6px;
@@ -247,6 +264,13 @@ pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
     font-family: Consolas, monospace;
     font-size: 13px;
     color: #111827;
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{ {dark} }}
+    body {{ background: #15171d; color: #f4f6fc; }}
+    .box {{ border-color: #393f4c; }}
+    h1 {{ color: #ff9b96; }}
+    code {{ background: #181a22; color: #f4f6fc; }}
   }}
 </style>
 </head>
@@ -360,5 +384,17 @@ mod tests {
         let html = error_page_html("https://x/<script>", -105, "ERR_NAME & <bad>");
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("ERR_NAME &amp; &lt;bad&gt;"));
+    }
+
+    #[test]
+    fn error_page_uses_one_inline_mark_for_both_panel_colors() {
+        let html = error_page_html("https://example.org", -1, "offline");
+        assert_eq!(html.matches("<svg ").count(), 1);
+        assert!(html.contains(&brand_css(0xffffff, 0x4b5563)));
+        assert!(html.contains(&brand_css(0x242730, 0xc2cbdb)));
+        assert!(html.contains("stroke: var(--line-ink)"));
+        assert!(html.contains("stroke: var(--line-dot)"));
+        assert!(html.contains("fill=\"none\""));
+        assert!(!html.contains("<script"));
     }
 }

@@ -5,10 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>404 — Verve</title>
   <meta name="robots" content="noindex">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
   <style>
     :root {
+      color-scheme: light dark;
       --paper: #f9f9f8;
       --surface: #ffffff;
       --ink: #171717;
@@ -17,6 +18,15 @@
       --rule-strong: #d4d4ce;
       --serif: "Newsreader", Georgia, "Times New Roman", serif;
       --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #19191e;
+        --surface: #202026;
+        --ink: #f5f4fa;
+        --muted: #d0cfd9;
+        --rule: #393941;
+      }
     }
     * { box-sizing: border-box; }
     body {
@@ -44,6 +54,13 @@
       font-style: italic;
       color: var(--muted);
     }
+    .code::before {
+      content: "";
+      width: 36px;
+      height: 36px;
+      background: currentColor;
+      mask: url("/icons/verve-line-framed.svg") center / contain no-repeat;
+    }
     h1 {
       margin: 10px 0 12px;
       font-family: var(--serif);
@@ -62,17 +79,17 @@
       display: inline-block;
       padding: 8px 16px;
       border-radius: 4px;
-      background: #1c1c1e;
-      color: #ffffff;
+      background: var(--ink);
+      color: var(--surface);
       text-decoration: none;
       font-size: 13px;
     }
-    a:hover { background: #2e2e32; }
+    a:hover { background: var(--muted); }
   </style>
 </head>
 <body>
   <main class="box">
-    <div class="code"><img src="/icons/verve-line-framed.svg" width="36" height="36" alt="Verve">Error 404</div>
+    <div class="code">Verve &middot; Error 404</div>
     <h1>Page not found</h1>
     <p>The page you requested does not exist on verve.rs.</p>
     <a href="/">Back to verve.rs</a>

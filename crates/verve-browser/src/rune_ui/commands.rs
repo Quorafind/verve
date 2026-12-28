@@ -35,6 +35,7 @@ impl Browser {
             Action::Profile(id) => self.switch_profile(id),
             Action::Color(color) => {
                 self.workspace.current_mut().color = color;
+                self.refresh_visibility();
                 self.persist_workspace();
             }
             Action::Tab(id) => self.select(id),

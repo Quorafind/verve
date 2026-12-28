@@ -298,7 +298,7 @@ fn leading(s: &Browser, t: Theme, i: usize, selected: bool) -> El {
     } else if session.is_loading() {
         Icon::Clock
     } else if session.url() == START_URL {
-        return crate::icons::logo(verve_browser::shell::brand::Logo::mark(s.dark), 0, 15.);
+        return crate::icons::logo(verve_browser::shell::brand::Logo::Mark, t.brand(), 0, 15.);
     } else if selected && s.model().split_active() {
         Icon::Split
     } else {

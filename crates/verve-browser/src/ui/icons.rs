@@ -1,26 +1,26 @@
 use gpui::prelude::*;
 use gpui::{ImageFrame, RenderImage, SharedString, Svg, img, px, rgb, svg};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use crate::shell::brand::{FRAME_COUNT, FRAME_TIME, Logo, SIDE};
+use crate::shell::brand::{BrandPalette, FRAME_COUNT, FRAME_TIME, Logo, LogoCache, SIDE};
 
 pub use crate::shell::icons::ChromeIcon;
 
 /// 同一图像跨窗口复用。GPUI 仅在动画元素可见、窗口激活时推进帧。
-pub(crate) fn logo(kind: Logo, size: f32) -> gpui::AnyElement {
-    static IMAGES: [OnceLock<Arc<RenderImage>>; 4] = [const { OnceLock::new() }; 4];
-    let data = IMAGES[kind as usize].get_or_init(|| {
+pub(crate) fn logo(kind: Logo, palette: BrandPalette, size: f32) -> gpui::AnyElement {
+    static IMAGES: LogoCache<Arc<RenderImage>> = LogoCache::new();
+    let data = IMAGES.get(palette, kind, 0, || {
         let count = if kind == Logo::Loading {
             FRAME_COUNT
         } else {
             1
         };
         Arc::new(RenderImage::from_frames((0..count).map(|index| {
-            ImageFrame::from_bgra(SIDE, SIDE, kind.bgra(index), FRAME_TIME)
+            ImageFrame::from_bgra(SIDE, SIDE, kind.bgra(palette, index), FRAME_TIME)
                 .expect("valid Verve logo frame")
         })))
     });
-    let image = img(data.clone()).size(px(size)).flex_shrink_0();
+    let image = img(data).size(px(size)).flex_shrink_0();
     if kind == Logo::Loading {
         image.id("verve-loader").into_any_element()
     } else {

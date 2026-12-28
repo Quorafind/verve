@@ -163,6 +163,7 @@ impl BrowserWindow {
             Action::Profile(id) => self.switch_profile(id, window, cx),
             Action::Color(color) => {
                 self.workspace.current_mut().color = color;
+                self.sync_visibility(window, cx);
                 self.persist_workspace();
                 cx.notify();
             }

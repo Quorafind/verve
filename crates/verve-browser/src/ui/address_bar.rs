@@ -49,6 +49,7 @@ pub fn render<V: 'static>(
         .when(show_loader && !focused, |bar| {
             bar.child(crate::ui::icons::logo(
                 crate::shell::brand::Logo::Loading,
+                theme.brand(),
                 17.,
             ))
         })

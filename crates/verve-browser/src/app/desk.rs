@@ -371,6 +371,7 @@ impl BrowserWindow {
     pub(super) fn sync_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 先确定每栏尺寸，再唤醒休眠标签，首帧媒体查询就能读到对应分栏宽度。
         self.sync_active_viewport(window, cx);
+        let color = self.workspace.current().color;
         for i in 0..self.tabs.len() {
             let visible = self.tab_visible(i);
             match (visible, self.tabs[i].hidden_since.is_some()) {
@@ -381,6 +382,9 @@ impl BrowserWindow {
                 }
                 (false, false) => self.mark_tab_hidden(i, cx),
                 _ => {}
+            }
+            if visible {
+                self.tabs[i].session.borrow_mut().set_start_color(color);
             }
         }
     }

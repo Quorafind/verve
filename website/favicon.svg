@@ -1,5 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Verve">
   <title>Verve</title>
+  <style>
+    stop[offset="0"] { stop-color: #6458ca; }
+    stop[offset="1"] { stop-color: #4b3d9e; }
+    path[stroke] { fill: #fff; stroke: #fff; }
+    circle, ellipse { fill: #ffc5ba; }
+    @media (prefers-color-scheme: dark) {
+      stop[offset="0"] { stop-color: #c3b9ff; }
+      stop[offset="1"] { stop-color: #aea2f3; }
+      path[stroke] { fill: #24124d; stroke: #24124d; }
+      circle, ellipse { fill: #98200e; }
+    }
+  </style>
   <defs><linearGradient id="lime" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#DDF84A"/><stop offset="1" stop-color="#B9E51C"/></linearGradient></defs>
   <path fill="url(#lime)" d="M256 16C432 16 496 80 496 256S432 496 256 496 16 432 16 256 80 16 256 16Z"/>
   <g transform="translate(256 256) scale(1) translate(-258 -262)">

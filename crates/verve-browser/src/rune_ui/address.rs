@@ -76,6 +76,7 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
         field = field.child(
             super::icons::logo(
                 verve_browser::shell::brand::Logo::Loading,
+                t.brand(),
                 s.loader.frame,
                 17.,
             )
