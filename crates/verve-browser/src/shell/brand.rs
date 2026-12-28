@@ -26,6 +26,17 @@ pub struct BrandPalette {
 }
 
 impl BrandPalette {
+    /// 原稿的底色、笔画和红点作为一组保留。透明小标仍需适配实际承载它的背景。
+    pub(super) fn with_original_icon(self) -> Self {
+        Self {
+            top: 0xddf84a,
+            bottom: 0xb9e51c,
+            ink: 0x24124d,
+            dot: 0xff4b33,
+            ..self
+        }
+    }
+
     pub fn new(background: u32, accent: u32) -> Self {
         const VIOLET: u32 = 0x24124d;
         const CORAL: u32 = 0xffc5ba;
@@ -241,6 +252,27 @@ mod tests {
     }
 
     #[test]
+    fn default_icons_match_the_supplied_artwork_in_both_appearances() {
+        for (kind, frame, svg) in [
+            (Logo::App, 0, APP),
+            (Logo::Loading, 0, FRAMES[0].as_str()),
+            (Logo::Loading, 16, FRAMES[16].as_str()),
+        ] {
+            let original = verve_layout::rasterize_svg(svg.as_bytes(), SIDE, SIDE)
+                .expect("bundled artwork must rasterize");
+            for dark in [false, true] {
+                let plain = BrowserTheme::new(dark);
+                for theme in [plain, plain.tinted(SpaceColor::Iris, dark)] {
+                    assert!(
+                        kind.bgra(theme.brand(), frame) == original,
+                        "{kind:?} frame {frame} dark={dark}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn marks_have_matching_silhouettes_and_the_icon_is_transparent_at_corners() {
         let light = Logo::Mark.bgra(BrowserTheme::new(false).brand(), 0);
         let dark = Logo::Mark.bgra(BrowserTheme::new(true).brand(), 0);
@@ -282,12 +314,15 @@ mod tests {
             for color in SpaceColor::ALL {
                 let theme = BrowserTheme::new(dark).tinted(color, dark);
                 let palette = theme.brand();
-                assert!(gradients.insert((palette.top, palette.bottom)));
                 assert_eq!(palette.mark, theme.accent);
-                for stop in [palette.top, palette.bottom] {
-                    assert!(contrast(stop, theme.chrome) >= 3.);
-                    assert!(contrast(stop, palette.ink) >= 4.5);
-                    assert!(contrast(stop, palette.dot) >= 3.);
+                // 默认图标按原稿像素验证；自选空间的渐变仍须根据背景调整对比度。
+                if color != SpaceColor::Iris {
+                    assert!(gradients.insert((palette.top, palette.bottom)));
+                    for stop in [palette.top, palette.bottom] {
+                        assert!(contrast(stop, theme.chrome) >= 3.);
+                        assert!(contrast(stop, palette.ink) >= 4.5);
+                        assert!(contrast(stop, palette.dot) >= 3.);
+                    }
                 }
                 for background in [theme.chrome, theme.tab_active, theme.tab_hover] {
                     assert!(contrast(background, palette.mark) >= 3.);

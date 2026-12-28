@@ -1,5 +1,8 @@
+use crate::workspace::SpaceColor;
+
 #[derive(Clone, Copy)]
 pub struct BrowserTheme {
+    space_color: SpaceColor,
     pub chrome: u32,
     pub toolbar: u32,
     pub page: u32,
@@ -27,13 +30,19 @@ pub(super) fn mix(base: u32, color: u32, amount: u32) -> u32 {
 
 impl BrowserTheme {
     pub fn brand(self) -> super::brand::BrandPalette {
-        super::brand::BrandPalette::new(self.chrome, self.accent)
+        let palette = super::brand::BrandPalette::new(self.chrome, self.accent);
+        if self.space_color == SpaceColor::Iris {
+            palette.with_original_icon()
+        } else {
+            palette
+        }
     }
 
     /// 空间色用于浏览器外框和品牌标识，页面与正文保持系统明暗模式下的对比度。
-    pub fn tinted(mut self, color: crate::workspace::SpaceColor, dark: bool) -> Self {
+    pub fn tinted(mut self, color: SpaceColor, dark: bool) -> Self {
         let accent = color.accent(dark);
         let tint = |base, amount| mix(base, accent, amount);
+        self.space_color = color;
         self.accent = accent;
         self.chrome = tint(
             if dark { 0x17181d } else { 0xffffff },
@@ -56,6 +65,7 @@ impl BrowserTheme {
     pub fn new(dark: bool) -> Self {
         if dark {
             Self {
+                space_color: SpaceColor::Iris,
                 chrome: 0x001a_1b22,
                 toolbar: 0x0020_222b,
                 page: 0x0014_151b,
@@ -73,6 +83,7 @@ impl BrowserTheme {
             }
         } else {
             Self {
+                space_color: SpaceColor::Iris,
                 chrome: 0x00ee_eef4,
                 toolbar: 0x00f6_f6fa,
                 page: 0x00ff_ffff,

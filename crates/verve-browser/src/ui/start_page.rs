@@ -239,8 +239,12 @@ pub(crate) fn palette_css(color: SpaceColor) -> String {
     };
     let rule = |dark| {
         let theme = BrowserTheme::new(dark).tinted(color, dark);
-        let mark = super::brand_css(theme.address, theme.accent);
-        format!("{selector} {{ --top: #{:06x}; {mark} }}", theme.chrome)
+        let mark = theme.brand();
+        format!(
+            "{selector} {{ --top: #{:06x}; --mark-bg: #{:06x}; --accent: #{:06x}; \
+             --mark-top: #{:06x}; --mark-bottom: #{:06x}; --mark-ink: #{:06x}; --mark-dot: #{:06x}; }}",
+            theme.chrome, theme.address, theme.accent, mark.top, mark.bottom, mark.ink, mark.dot
+        )
     };
     format!(
         "{}\n  @media (prefers-color-scheme: dark) {{ {} }}",
@@ -279,6 +283,18 @@ mod tests {
             assert!(page.contains(&format!("<kbd>{modifier}+{key}</kbd>")));
         }
         assert!(page.contains("Sandbox Verified"));
+    }
+
+    #[test]
+    fn default_page_preserves_the_original_icon_when_the_page_theme_changes() {
+        let page = render();
+        let original = "--mark-top: #ddf84a; --mark-bottom: #b9e51c; --mark-ink: #24124d; --mark-dot: #ff4b33;";
+        assert_eq!(page.matches(original).count(), 2);
+        for color in SpaceColor::ALL {
+            if color != SpaceColor::Iris {
+                assert!(!palette_css(color).contains(original));
+            }
+        }
     }
 
     #[test]

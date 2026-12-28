@@ -202,23 +202,21 @@ pub fn start_page_html() -> String {
     start_page::render()
 }
 
-/// 页面底色和强调色同时驱动原生窗口使用的品牌配色。切换主题只需更新 CSS，
-/// 不必复制 SVG、修改渐变引用或依赖页面脚本。
-fn brand_css(background: u32, accent: u32) -> String {
+/// 错误页使用透明线稿，描边与圆点需要和面板底色保持对比。
+fn error_palette_css(background: u32, accent: u32) -> String {
     let palette = crate::shell::brand::BrandPalette::new(background, accent);
     format!(
         "--mark-bg: #{background:06x}; --accent: #{accent:06x}; \
-         --mark-top: #{:06x}; --mark-bottom: #{:06x}; --mark-ink: #{:06x}; --mark-dot: #{:06x}; \
          --line-ink: #{:06x}; --line-dot: #{:06x};",
-        palette.top, palette.bottom, palette.ink, palette.dot, palette.mark, palette.mark_dot
+        palette.mark, palette.mark_dot
     )
 }
 
 /// Built-in error page rendered when a navigation fails.
 pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
     const MARK: &str = include_str!("../../../assets/verve-icons/verve-line-mark.svg");
-    let light = brand_css(0xffffff, 0x4b5563);
-    let dark = brand_css(0x242730, 0xc2cbdb);
+    let light = error_palette_css(0xffffff, 0x4b5563);
+    let dark = error_palette_css(0x242730, 0xc2cbdb);
     let safe_url = escape_html(url);
     let safe_desc = escape_html(description);
     format!(
@@ -390,8 +388,8 @@ mod tests {
     fn error_page_uses_one_inline_mark_for_both_panel_colors() {
         let html = error_page_html("https://example.org", -1, "offline");
         assert_eq!(html.matches("<svg ").count(), 1);
-        assert!(html.contains(&brand_css(0xffffff, 0x4b5563)));
-        assert!(html.contains(&brand_css(0x242730, 0xc2cbdb)));
+        assert!(html.contains(&error_palette_css(0xffffff, 0x4b5563)));
+        assert!(html.contains(&error_palette_css(0x242730, 0xc2cbdb)));
         assert!(html.contains("stroke: var(--line-ink)"));
         assert!(html.contains("stroke: var(--line-dot)"));
         assert!(html.contains("fill=\"none\""));

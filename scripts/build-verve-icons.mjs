@@ -1,7 +1,7 @@
 // Run "node scripts/build-verve-icons.mjs" with ImageMagick 7 + librsvg.
 // The outputs are checked in so that ordinary builds need no image tools.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const icons = new URL('../assets/verve-icons/', import.meta.url);
@@ -9,31 +9,11 @@ const source = fileURLToPath(new URL('verve-shape-squircle.svg', icons));
 const website = new URL('../website/', import.meta.url);
 mkdirSync(new URL('icons/', website), { recursive: true });
 
-// 外链 SVG 继承宿主的 color-scheme。官网的纸色和深色面板各用一套 Iris 配色。
-// 原稿及动画关键帧保持不变，浏览器切换主题时无需重新加载动画。
-const palette = `<style>
-    stop[offset="0"] { stop-color: #6458ca; }
-    stop[offset="1"] { stop-color: #4b3d9e; }
-    path[stroke] { fill: #fff; stroke: #fff; }
-    circle, ellipse { fill: #ffc5ba; }
-    @media (prefers-color-scheme: dark) {
-      stop[offset="0"] { stop-color: #c3b9ff; }
-      stop[offset="1"] { stop-color: #aea2f3; }
-      path[stroke] { fill: #24124d; stroke: #24124d; }
-      circle, ellipse { fill: #98200e; }
-    }
-  </style>`;
-for (const [name, output] of [
-  ['shape-squircle', 'favicon.svg'],
-  ['intro-short', 'icons/verve-intro-short.svg'],
-  ['loading', 'icons/verve-loading.svg']
-]) {
-  const svg = readFileSync(new URL(`verve-${name}.svg`, icons), 'utf8');
-  writeFileSync(new URL(output, website), svg.replace('<defs>', `${palette}\n  <defs>`));
-}
-for (const name of ['bw-mark-black', 'bw-mark-white', 'line-framed']) {
+// 网站和安装包共用原稿的绿底和红点。静态图与动画都直接复制，避免重新着色。
+for (const name of ['shape-squircle', 'intro-short', 'loading', 'bw-mark-black', 'bw-mark-white', 'line-framed']) {
   const file = `verve-${name}.svg`;
-  copyFileSync(new URL(file, icons), new URL(`icons/${file}`, website));
+  const output = name === 'shape-squircle' ? 'favicon.svg' : `icons/${file}`;
+  copyFileSync(new URL(file, icons), new URL(output, website));
 }
 if (process.argv.includes('--web-svg-only')) process.exit(0);
 
