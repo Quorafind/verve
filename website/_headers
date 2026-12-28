@@ -25,5 +25,11 @@
 /sandbox.js
   Cache-Control: public, max-age=300
 
+/preview.js
+  Cache-Control: public, max-age=300
+
+/fonts/*
+  Cache-Control: public, max-age=2592000
+
 /wasm/*
   Cache-Control: public, max-age=3600

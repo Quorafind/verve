@@ -1,6 +1,8 @@
 // Live Verve Engine Playground — lazy-loads the real pure-Rust Verve browser engine
 // compiled to WebAssembly (Bushtit JS + verve-dom + verve-layout + tiny-skia + bundled OFL fonts).
 
+import { initPreview } from "./preview.js?v=6";
+
 const PRESETS = {
   app: {
     label: "01 · Interactive App",
@@ -510,6 +512,146 @@ const PRESETS = {
   }
 };
 
+// 预览和编辑器共用一次下载和编译，各自持有独立的文档与帧缓冲。
+let enginePromise;
+function loadEngine() {
+  if (!enginePromise) {
+    enginePromise = import("./wasm/verve_wasm.js").then(async mod => ({
+      wasmExports: await mod.default(),
+      VerveSandbox: mod.VerveSandbox,
+    })).catch(error => {
+      enginePromise = null;
+      throw error;
+    });
+  }
+  return enginePromise;
+}
+
+function createView(canvas, { wasmExports, VerveSandbox }, onReport = () => {}) {
+  const ctx = canvas.getContext("2d");
+  const sandbox = new VerveSandbox(canvas.width, canvas.height);
+  let rafId = 0;
+  let pendingMove = null;
+  let moveScheduled = false;
+
+  function applyReport(rawJson) {
+    let rep;
+    try {
+      rep = JSON.parse(rawJson);
+    } catch {
+      return;
+    }
+    if (!rep || !rep.ok) return;
+
+    if (rep.dirty) {
+      const ptr = sandbox.framebuffer_ptr();
+      const len = sandbox.framebuffer_len();
+      const w = sandbox.width();
+      const h = sandbox.height();
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const view = new Uint8ClampedArray(wasmExports.memory.buffer, ptr, len);
+      const img = new ImageData(view, w, h);
+      ctx.putImageData(img, 0, 0);
+    }
+
+    if (rep.cursor) {
+      canvas.style.cursor = rep.cursor;
+    }
+
+    onReport(rep);
+
+    if (rep.wants_frame && !rafId) {
+      rafId = requestAnimationFrame(tickLoop);
+    }
+  }
+
+  function tickLoop(now) {
+    rafId = 0;
+    applyReport(sandbox.tick(now));
+  }
+
+  function render(html) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+    pendingMove = null;
+    applyReport(sandbox.load_html(html));
+  }
+
+  function canvasPoint(e) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = canvas.width / Math.max(1, rect.width);
+    const sy = canvas.height / Math.max(1, rect.height);
+    return [(e.clientX - rect.left) * sx, (e.clientY - rect.top) * sy];
+  }
+
+  canvas.addEventListener("pointermove", function (e) {
+    const pt = canvasPoint(e);
+    pendingMove = { x: pt[0], y: pt[1], buttons: e.buttons };
+    if (!moveScheduled) {
+      moveScheduled = true;
+      requestAnimationFrame(function () {
+        moveScheduled = false;
+        if (!pendingMove) return;
+        const m = pendingMove;
+        pendingMove = null;
+        applyReport(sandbox.pointer_move(m.x, m.y, m.buttons));
+      });
+    }
+  });
+
+  canvas.addEventListener("pointerdown", function (e) {
+    canvas.focus({ preventScroll: true });
+    const pt = canvasPoint(e);
+    applyReport(sandbox.pointer_down(pt[0], pt[1], e.button, e.buttons, e.detail || 1));
+  });
+
+  canvas.addEventListener("pointerup", function (e) {
+    const pt = canvasPoint(e);
+    applyReport(sandbox.pointer_up(pt[0], pt[1], e.button, e.buttons, e.detail || 1));
+  });
+
+  canvas.addEventListener("pointerleave", function () {
+    applyReport(sandbox.pointer_leave());
+  });
+
+  canvas.addEventListener("wheel", function (e) {
+    if (document.activeElement !== canvas) return;
+    e.preventDefault();
+    const pt = canvasPoint(e);
+    applyReport(sandbox.wheel(pt[0], pt[1], e.deltaX, e.deltaY));
+  }, { passive: false });
+
+  canvas.addEventListener("keydown", function (e) {
+    if (e.key === "Tab" || e.key === "Escape") return;
+    const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (printable) {
+      e.preventDefault();
+      applyReport(sandbox.insert_text(e.key));
+      return;
+    }
+    if (["Backspace", "Delete", "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
+      e.preventDefault();
+      applyReport(sandbox.key_down(e.key, e.code, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey));
+    }
+  });
+
+  canvas.addEventListener("keyup", function (e) {
+    if (e.key === "Tab" || e.key === "Escape") return;
+    applyReport(sandbox.key_up(e.key, e.code, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey));
+  });
+
+  function resize(width, height) {
+    if (!width || !height || (width === canvas.width && height === canvas.height)) return;
+    pendingMove = null;
+    applyReport(sandbox.resize(width, height));
+  }
+
+  return { render, resize };
+}
+
 function initPlayground() {
   const editor = document.getElementById("pg-editor");
   const fileEl = document.getElementById("pg-file");
@@ -523,14 +665,9 @@ function initPlayground() {
   const consoleEl = document.getElementById("pg-console");
   const canvas = document.getElementById("pg-canvas");
   if (!editor || !canvas || !loadBtn) return;
-
-  const ctx = canvas.getContext("2d");
   let currentPreset = "app";
-  let wasmExports = null;
-  let sandbox = null;
+  let view;
   let loading = false;
-  let rafId = 0;
-  let pendingMove = null;
 
   function selectPreset(key, autoRender) {
     currentPreset = key;
@@ -540,38 +677,12 @@ function initPlayground() {
     presetBtns.forEach(function (btn) {
       btn.setAttribute("aria-selected", btn.dataset.preset === key ? "true" : "false");
     });
-    if (autoRender && sandbox) {
+    if (autoRender && view) {
       runRender();
     }
   }
 
-  function applyReport(rawJson) {
-    let rep;
-    try {
-      rep = JSON.parse(rawJson);
-    } catch {
-      return;
-    }
-    if (!rep || !rep.ok) return;
-
-    if (rep.dirty && sandbox && wasmExports) {
-      const ptr = sandbox.framebuffer_ptr();
-      const len = sandbox.framebuffer_len();
-      const w = sandbox.width();
-      const h = sandbox.height();
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
-      const view = new Uint8ClampedArray(wasmExports.memory.buffer, ptr, len);
-      const img = new ImageData(new Uint8ClampedArray(view), w, h);
-      ctx.putImageData(img, 0, 0);
-    }
-
-    if (rep.cursor) {
-      canvas.style.cursor = rep.cursor;
-    }
-
+  function updateMetrics(rep) {
     if (statsEl) {
       statsEl.textContent =
         "DOM " + rep.dom_nodes +
@@ -589,36 +700,14 @@ function initPlayground() {
         consoleEl.textContent = last.join("  |  ");
       }
     }
-
-    if (rep.wants_frame && !rafId) {
-      rafId = requestAnimationFrame(tickLoop);
-    }
-  }
-
-  function tickLoop(now) {
-    rafId = 0;
-    if (!sandbox) return;
-    applyReport(sandbox.tick(now));
   }
 
   function runRender() {
-    if (!sandbox) return;
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
-    applyReport(sandbox.load_html(editor.value));
-  }
-
-  function canvasPoint(e) {
-    const rect = canvas.getBoundingClientRect();
-    const sx = canvas.width / Math.max(1, rect.width);
-    const sy = canvas.height / Math.max(1, rect.height);
-    return [(e.clientX - rect.left) * sx, (e.clientY - rect.top) * sy];
+    view.render(editor.value);
   }
 
   async function bootEngine() {
-    if (sandbox || loading) return;
+    if (view || loading) return;
     loading = true;
     loadBtn.disabled = true;
     loadBtn.setAttribute("aria-busy", "true");
@@ -627,18 +716,14 @@ function initPlayground() {
 
     try {
       const t0 = performance.now();
-      const mod = await import("./wasm/verve_wasm.js");
-      wasmExports = await mod.default();
-      const w = canvas.width || 540;
-      const h = canvas.height || 430;
-      sandbox = new mod.VerveSandbox(w, h);
+      view = createView(canvas, await loadEngine(), updateMetrics);
+      runRender();
       const bootMs = (performance.now() - t0).toFixed(0);
       if (overlay) overlay.hidden = true;
       if (renderBtn) renderBtn.disabled = false;
       if (statusEl) {
         statusEl.textContent = "Live · " + bootMs + " ms boot · 100% Verve";
       }
-      runRender();
     } catch (err) {
       loadBtn.disabled = false;
       loadBtn.textContent = "Retry loading Verve Engine";
@@ -659,7 +744,7 @@ function initPlayground() {
 
   if (renderBtn) {
     renderBtn.addEventListener("click", function () {
-      if (!sandbox) {
+      if (!view) {
         bootEngine();
       } else {
         runRender();
@@ -676,72 +761,18 @@ function initPlayground() {
   editor.addEventListener("keydown", function (e) {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
-      if (!sandbox) bootEngine();
+      if (!view) bootEngine();
       else runRender();
     }
-  });
-
-  canvas.addEventListener("pointermove", function (e) {
-    if (!sandbox) return;
-    const pt = canvasPoint(e);
-    pendingMove = { x: pt[0], y: pt[1], buttons: e.buttons };
-    if (!canvas._moveScheduled) {
-      canvas._moveScheduled = true;
-      requestAnimationFrame(function () {
-        canvas._moveScheduled = false;
-        if (!sandbox || !pendingMove) return;
-        const m = pendingMove;
-        pendingMove = null;
-        applyReport(sandbox.pointer_move(m.x, m.y, m.buttons));
-      });
-    }
-  });
-
-  canvas.addEventListener("pointerdown", function (e) {
-    if (!sandbox) return;
-    canvas.focus({ preventScroll: true });
-    const pt = canvasPoint(e);
-    applyReport(sandbox.pointer_down(pt[0], pt[1], e.button, e.buttons, e.detail || 1));
-  });
-
-  canvas.addEventListener("pointerup", function (e) {
-    if (!sandbox) return;
-    const pt = canvasPoint(e);
-    applyReport(sandbox.pointer_up(pt[0], pt[1], e.button, e.buttons, e.detail || 1));
-  });
-
-  canvas.addEventListener("pointerleave", function () {
-    if (!sandbox) return;
-    applyReport(sandbox.pointer_leave());
-  });
-
-  canvas.addEventListener("wheel", function (e) {
-    if (!sandbox) return;
-    e.preventDefault();
-    const pt = canvasPoint(e);
-    applyReport(sandbox.wheel(pt[0], pt[1], e.deltaX, e.deltaY));
-  }, { passive: false });
-
-  canvas.addEventListener("keydown", function (e) {
-    if (!sandbox) return;
-    const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
-    if (printable) {
-      e.preventDefault();
-      applyReport(sandbox.insert_text(e.key));
-      return;
-    }
-    if (["Backspace", "Delete", "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Tab", "Escape"].includes(e.key)) {
-      e.preventDefault();
-      applyReport(sandbox.key_down(e.key, e.code, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey));
-    }
-  });
-
-  canvas.addEventListener("keyup", function (e) {
-    if (!sandbox) return;
-    applyReport(sandbox.key_up(e.key, e.code, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey));
   });
 
   selectPreset("app", false);
 }
 
 initPlayground();
+initPreview(loadEngine, (canvas, engine, key) => {
+  const view = createView(canvas, engine);
+  const reload = () => view.render(PRESETS[key].html);
+  reload();
+  return { reload, resize: view.resize };
+});

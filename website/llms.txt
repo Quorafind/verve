@@ -6,14 +6,14 @@ Verve is open source under MIT OR Apache-2.0. It uses its own page engine and th
 
 ## Verve Browser
 
-- [Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v) for Windows, macOS or Linux. Run `verve-browser https://verve.rs` to open a website or `verve-browser --check verve://start --web-fonts --screenshot start.png` to capture the start page offline.
-- [Workspaces](https://github.com/Quorafind/verve/blob/main/docs/browser-workspaces.md) group tabs, pinned sites and split views.
+- [Download Verve Browser v0.1.5](https://github.com/Quorafind/verve/releases/tag/browser-v0.1.5) for Windows, macOS or Linux. Run `verve-browser https://verve.rs` to open a website or `verve-browser --check verve://start --screenshot start.png` to capture the start page offline.
+- The interactive website preview shows the experimental Rune interface, including workspaces, split views and shortcuts.
 - [Online playground](https://verve.rs/#sandbox) runs a WebAssembly build locally. It renders HTML, CSS and JavaScript to a canvas using tiny-skia.
 
 ## Engine and ecosystem
 
 - `verve-net` loads resources, `verve-dom` builds the document tree and applies CSS, and `verve-layout` shapes text and places elements. Each tab runs JavaScript in a separate isolate.
-- GPUI and the experimental Rune frontend share GPU composition and video presentation code. Software rendering is available when needed. WebGL and WebGPU use `verve-gpu`.
+- Browser v0.1.5 uses GPUI. In development builds, GPUI and Rune share GPU compositing and video presentation code. Software rendering is available when needed. WebGL and WebGPU use `verve-gpu`.
 - [verve-webview](https://github.com/Quorafind/verve/tree/main/crates/verve-webview) embeds the page engine and renderer in Rust applications.
 - [Verve CLI](https://github.com/Quorafind/verve/blob/main/docs/verve-cli.md) runs JavaScript and TypeScript on the browser’s Bushtit engine. Rust applications can also embed the runtime.
 - [@verve/electron](https://github.com/Quorafind/verve/blob/main/docs/electron/compat.md) uses the same JavaScript, DOM, layout and rendering components to run desktop apps with Electron APIs.
@@ -22,7 +22,6 @@ Verve is open source under MIT OR Apache-2.0. It uses its own page engine and th
 
 The browser v0.1.2 CSS run passed 60,038 of 88,783 WPT subtests (67.6%) across 17 specifications and 527 of 816 pixel reftests (64.6%). The test262 differential run compared interpreter and JIT output. CLI startup and desktop app size are reported separately from browser measurements.
 
-- [Browser performance](https://github.com/Quorafind/verve/blob/main/docs/browser-performance.md)
 - [Benchmark results](https://verve.rs/#benchmarks)
 - [Documentation](https://github.com/Quorafind/verve/blob/main/docs/README.md)
 - [Source and build instructions](https://github.com/Quorafind/verve)
