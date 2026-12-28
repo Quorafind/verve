@@ -34,7 +34,7 @@ use crate::builtins::{
     array::ARRAY_EXOTIC_INTERNAL_METHODS,
     array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
     function::{CONSTRUCTOR_INTERNAL_METHODS, FUNCTION_INTERNAL_METHODS, OrdinaryFunction},
-    map::ordered_map::OrderedMap,
+    map::{MapIterator, map_iterator::RawMapStep, ordered_map::OrderedMap},
     typed_array::{TypedArray, TypedArrayKind, object::TYPED_ARRAY_EXOTIC_INTERNAL_METHODS},
 };
 use crate::heap::{HeapRefCell, HeapVal, TracedValue};
@@ -1780,6 +1780,51 @@ pub fn cell_map_delete_raw(cell: CellPtr, key: RawValue) -> Option<bool> {
     let mut map = unsafe { &*ptr }.borrow_mut();
     // Removing an entry can never introduce a new old->young reference.
     Some(map.remove_raw(key))
+}
+
+/// 仅初始化堆外的锁计数器，不增加 GC 引用。空 Map 也要保留锁以观察后续插入。
+#[inline]
+pub(crate) fn cell_map_iterator_lock_handle(cell: CellPtr) -> std::rc::Rc<Cell<u32>> {
+    assert!(cell_is_map(cell), "Map iterator requires a Map");
+    map_cell_ensure_inner(cell).borrow_mut().lock_handle()
+}
+
+/// 迭代器持有的 Map 在加锁时已初始化。每步重新借用，保留重入冲突的回退路径。
+#[inline]
+pub(crate) fn cell_map_iterator_entries(
+    map: &crate::heap::HeapObj<OrderedMap<JsValue>>,
+) -> Option<Ref<'_, OrderedMap<JsValue>>> {
+    let cell = map.cell_ptr();
+    if !cell_is_map(cell) {
+        return None;
+    }
+    map_cell_ensure_inner(cell).try_borrow().ok()
+}
+
+/// 最后一个迭代器释放锁后，只移除墓碑并重排已有条目，不增加 GC 引用。
+#[inline]
+pub(crate) fn cell_map_compact_after_iteration(cell: CellPtr) {
+    assert!(cell_is_map(cell), "Map iterator requires a Map");
+    map_cell_ensure_inner(cell).borrow_mut().drop_tombstones();
+}
+
+/// 仅允许移动游标或移除迭代器已有的 Map 引用，不向调用方暴露免写屏障的可变借用。
+#[inline]
+pub(crate) fn cell_advance_map_iterator(cell: CellPtr, require_entry: bool) -> RawMapStep {
+    if cell_is_fixed_layout(cell) {
+        return RawMapStep::NotApplicable;
+    }
+    let Some(slot) = cell_native_ref(cell)
+        .data
+        .as_any_refcell()
+        .downcast_ref::<HeapRefCell<NativeSlot<MapIterator>>>()
+    else {
+        return RawMapStep::NotApplicable;
+    };
+    let Ok(mut guard) = slot.try_borrow_mut() else {
+        return RawMapStep::NotApplicable;
+    };
+    guard.inner.advance_raw_inner(require_entry)
 }
 
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]

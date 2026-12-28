@@ -3,6 +3,8 @@
 //! The conservative token walk recognizes the assignments and reexports emitted by common
 //! bundlers, but never infers named exports by executing a module or enumerating its result.
 
+#![cfg(feature = "node")]
+
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

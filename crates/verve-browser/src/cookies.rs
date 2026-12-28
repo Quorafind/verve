@@ -17,6 +17,8 @@ use verve_dom::{CookieBackend, StorageBackend, WebStorageArea};
 use crate::net::{CacheProfile, Partition};
 
 mod persistence;
+#[cfg(feature = "renderer-process")]
+pub(crate) mod renderer;
 
 /// The most bytes of a cookie's name and value together (RFC 6265bis 5.6).
 const MAX_PAIR: usize = 4096;
@@ -52,6 +54,7 @@ type Areas = Arc<Mutex<HashMap<OriginValue, Area>>>;
 pub struct BrowserCookies {
     entries: Arc<Mutex<Entries>>,
     cache: CacheProfile,
+    pub(crate) styles: verve_dom::css::LinkSheetCache,
     local: Areas,
     #[cfg(windows)]
     persistence: Option<Arc<persistence::Writer>>,
@@ -182,13 +185,17 @@ impl BrowserCookies {
     }
 
     pub(crate) fn document_storage(&self) -> Box<dyn StorageBackend> {
-        Box::new(DocumentStorage {
+        Box::new(self.storage())
+    }
+
+    fn storage(&self) -> DocumentStorage {
+        DocumentStorage {
             local: Arc::clone(&self.local),
             session: self.session.clone().unwrap_or_default(),
             #[cfg(windows)]
             persistence: self.persistence.clone(),
             opaque: Mutex::default(),
-        })
+        }
     }
 
     /// The `name=value` pairs of the cookies that go with `url`, longest path first, then

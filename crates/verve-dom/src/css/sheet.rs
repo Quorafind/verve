@@ -1,8 +1,8 @@
 //! Stylesheets: a `<style>`'s text read into rules, at-rules and their nesting.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -236,6 +236,146 @@ pub struct Sheet {
     source: Arc<str>,
 }
 
+/// 一个浏览器 Profile 的外链样式表解析结果。仅由调用方确认可共享的网络原文使用。
+/// 缓存不保存元素、CSSOM、媒体匹配结果或请求权限。
+#[derive(Clone, Default)]
+pub struct LinkSheetCache(Arc<Mutex<Vec<CachedLink>>>);
+
+struct CachedLink {
+    origin: Box<str>,
+    sheet: Arc<Sheet>,
+    units: usize,
+}
+
+impl CachedLink {
+    fn matches(&self, origin: &str, url: &url::Url) -> bool {
+        &*self.origin == origin && self.sheet.base() == Some(url)
+    }
+
+    // 除源文本外再限制解析后的规模，避免密集的小规则、嵌套展开或大量声明占满内存。
+    fn units(sheet: &Sheet, expanded_bytes: usize) -> usize {
+        let cost = |d: &Declaration| 1 + (d.name.len() + d.value.len()) / 64;
+        let layers = sheet
+            .layers
+            .iter()
+            .map(|name| 1 + name.len() / 64)
+            .sum::<usize>();
+        // 展开后的短选择器也会为类名、伪类及其参数分配独立对象，按更高密度计费。
+        let mut units =
+            expanded_bytes.div_ceil(8) + sheet.rules.len() + layers + sheet.properties.len();
+        for rule in &sheet.rules {
+            // 作用域边界会深拷贝根与限制选择器，无法仅凭条件数量估算。
+            if !rule.scopes.is_empty() || units > LinkSheetCache::MAX_UNITS {
+                return LinkSheetCache::MAX_UNITS + 1;
+            }
+            units += rule.declarations.iter().map(cost).sum::<usize>();
+            for query in &rule.media {
+                units += 1 + query.text().len() / 64;
+            }
+            for query in &rule.containers {
+                let name = query.name.as_deref().map_or(0, str::len);
+                units += 1 + (name + query.condition.len()) / 64;
+            }
+            for selector in &rule.selectors.0 {
+                units += selector.parts.len();
+            }
+        }
+        for frames in sheet.keyframes.values() {
+            units += 1 + frames.declarations().map(cost).sum::<usize>();
+        }
+        for face in &sheet.font_faces {
+            units += 1;
+            for (name, value) in &face.descriptors {
+                units += 1 + (name.len() + value.len()) / 64;
+            }
+        }
+        units
+    }
+}
+
+impl LinkSheetCache {
+    const MAX_ENTRIES: usize = 32;
+    const MAX_TEXT: usize = 3 * 1024 * 1024;
+    const MAX_SINGLE: usize = 1024 * 1024;
+    const MAX_UNITS: usize = 128 * 1024;
+
+    pub(crate) fn parse(&self, origin: &str, url: &url::Url, text: Arc<str>) -> Sheet {
+        if text.is_empty()
+            || text.len() > Self::MAX_SINGLE
+            || origin.len() > 8192
+            || url.as_str().len() > 8192
+            || !matches!(url.scheme(), "http" | "https")
+            || !url::Url::parse(origin).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https") && u.origin().ascii_serialization() == origin
+            })
+        {
+            return Sheet::from_link(text, url.clone());
+        }
+
+        // 每个来源和最终响应地址只保留一个版本。锁外核对全文，不能用 URL 或哈希替代。
+        let candidate = {
+            let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .find(|e| e.matches(origin, url))
+                .map(|e| Arc::clone(&e.sheet))
+        };
+        if let Some(template) = candidate
+            && template.source() == text.as_ref()
+        {
+            {
+                let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(at) = entries
+                    .iter()
+                    .position(|e| Arc::ptr_eq(&e.sheet, &template))
+                {
+                    entries[..=at].rotate_right(1);
+                }
+            }
+            // 文档各自拥有样式表版本；只共享不可变的规则和文本。
+            let mut sheet = (*template).clone();
+            sheet.id = NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed);
+            return sheet;
+        }
+
+        let (sheet, expanded_bytes) = Sheet::read_link(text, url.clone());
+        if let Some(units) = expanded_bytes
+            .map(|bytes| CachedLink::units(&sheet, bytes))
+            .filter(|&units| units <= Self::MAX_UNITS)
+        {
+            self.insert(CachedLink {
+                origin: origin.into(),
+                sheet: Arc::new(sheet.clone()),
+                units,
+            });
+        }
+        sheet
+    }
+
+    fn insert(&self, entry: CachedLink) {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let replaced = entries
+            .iter()
+            .position(|e| e.origin == entry.origin && e.sheet.base() == entry.sheet.base())
+            .map(|at| entries.remove(at));
+        entries.insert(0, entry);
+        let (mut text, mut units) = (0, 0);
+        let keep = entries
+            .iter()
+            .take(Self::MAX_ENTRIES)
+            .take_while(|e| {
+                text += e.sheet.source().len();
+                units += e.units;
+                text <= Self::MAX_TEXT && units <= Self::MAX_UNITS
+            })
+            .count();
+        let evicted = entries.split_off(keep);
+        // 大表析构可能逐条释放规则，不能阻塞其他标签页。
+        drop(entries);
+        drop((replaced, evicted));
+    }
+}
+
 impl Sheet {
     pub fn parse(text: &str) -> Self {
         Self::imported(text, &ImportScope::default())
@@ -247,19 +387,28 @@ impl Sheet {
             is_user_agent: true,
             ..SheetParser::default()
         };
-        Self::read(text.into(), &ImportScope::default(), parser)
+        Self::read(text.into(), &ImportScope::default(), parser).0
     }
 
     /// Reads a sheet an `@import` brought, with what that puts around its rules.
     pub(crate) fn imported(text: &str, scope: &ImportScope) -> Self {
-        Self::read(text.into(), scope, SheetParser::default())
+        Self::read(text.into(), scope, SheetParser::default()).0
     }
 
     pub(crate) fn from_link(source: Arc<str>, url: url::Url) -> Self {
-        Self::read(source, &ImportScope::default(), SheetParser::default()).with_base(url)
+        Self::read_link(source, url).0
     }
 
-    fn read(source: Arc<str>, scope: &ImportScope, mut parser: SheetParser) -> Self {
+    fn read_link(source: Arc<str>, url: url::Url) -> (Self, Option<usize>) {
+        let (sheet, bytes) = Self::read(source, &ImportScope::default(), SheetParser::default());
+        (sheet.with_base(url), bytes)
+    }
+
+    fn read(
+        source: Arc<str>,
+        scope: &ImportScope,
+        mut parser: SheetParser,
+    ) -> (Self, Option<usize>) {
         let trimmed = source.trim();
         let unwrapped = trimmed
             .strip_prefix("<![CDATA[")
@@ -292,7 +441,12 @@ impl Sheet {
             }
         }
         parser.block(&strip_comments(unwrapped), &scope.media, &scope.path);
-        Self {
+        // 命名空间 URI 会复制到匹配的属性选择器中，未计量时不跨文档保留。
+        let bytes = parser
+            .namespaces
+            .is_empty()
+            .then_some(parser.expanded_bytes);
+        let sheet = Self {
             id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
             base: None,
             font_faces: parser.font_faces,
@@ -302,7 +456,8 @@ impl Sheet {
             properties: parser.properties,
             scope_root: None,
             source,
-        }
+        };
+        (sheet, bytes)
     }
 
     /// Sets the owning `<style>` element's parent node for implicit `@scope` rules.
@@ -372,6 +527,28 @@ impl Sheet {
             || !self.keyframes.is_empty()
             || !self.layers.is_empty()
             || !self.properties.is_empty()
+    }
+
+    /// 只处理有主体键的小型普通外链。全局定义、导入和无法圈定的目标走完整级联。
+    pub(crate) fn append_targets(&self) -> Option<SheetTargets> {
+        if self.rules.is_empty()
+            || self.rules.len() > 64
+            || !self.font_faces.is_empty()
+            || !self.layers.is_empty()
+            || !self.properties.is_empty()
+            || !self.keyframes.is_empty()
+            || self.scope_root().is_some()
+            || self.source().contains('@')
+        {
+            return None;
+        }
+        let mut targets = SheetTargets::default();
+        let mut remaining = 64usize;
+        for rule in &self.rules {
+            remaining = remaining.checked_sub(rule.selectors.0.len())?;
+            collect_targeted_rule(rule, &mut targets)?;
+        }
+        Some(targets)
     }
 
     /// If replacing `self` with `other` in place can only affect elements matching a bounded set of
@@ -506,6 +683,8 @@ pub fn split_rules(css: &str) -> Vec<String> {
 /// A sheet read rule by rule, keeping the layers it declares in the order it meets them.
 #[derive(Default)]
 struct SheetParser {
+    /// 嵌套规则实际保留的展开选择器长度。仅解析时使用，不在规则上增加字段。
+    expanded_bytes: usize,
     rules: Vec<Arc<Rule>>,
     layers: Vec<String>,
     keyframes: HashMap<String, Arc<Keyframes>>,
@@ -741,6 +920,7 @@ impl SheetParser {
                 }
                 Some((open, b'{')) => {
                     if !pending.is_empty() {
+                        self.expanded_bytes = self.expanded_bytes.saturating_add(parent.len());
                         self.push_rule(
                             selectors.clone(),
                             std::mem::take(&mut pending),
@@ -758,6 +938,8 @@ impl SheetParser {
                         let expanded = expand_nested_selector(parent, prelude);
                         if let Ok(nested_sel) = SelectorList::parse(&expanded) {
                             if !inner.contains('{') {
+                                self.expanded_bytes =
+                                    self.expanded_bytes.saturating_add(expanded.len());
                                 self.push_rule(nested_sel, declarations(inner), media, path);
                             } else {
                                 self.parse_style_body(
@@ -782,6 +964,7 @@ impl SheetParser {
             }
         }
         if !pending.is_empty() || !had_nested {
+            self.expanded_bytes = self.expanded_bytes.saturating_add(parent.len());
             self.push_rule(selectors.clone(), pending, media, path);
         }
     }
@@ -1299,4 +1482,125 @@ fn is_length_value(value: &str) -> bool {
             .strip_suffix(u)
             .is_some_and(|n| !n.is_empty() && n.parse::<f32>().is_ok())
     })
+}
+
+#[cfg(test)]
+mod link_cache_tests {
+    use super::*;
+
+    const ORIGIN: &str = "https://example.org";
+    const CSS: &str = ".a { background-image: url(logo.png) }";
+
+    #[test]
+    fn link_cache_shares_rules_but_not_document_versions_or_mutations() {
+        fn shared<T: Send + Sync + Clone>() {}
+        shared::<LinkSheetCache>();
+        let cache = LinkSheetCache::default();
+        let url = url::Url::parse("https://cdn.test/a/main.css").unwrap();
+        let mut first = cache.parse(ORIGIN, &url, CSS.into());
+        let next = cache.clone().parse(ORIGIN, &url, CSS.into());
+        assert_ne!(first.id(), next.id());
+        assert!(Arc::ptr_eq(&first.rules[0], &next.rules[0]));
+        assert!(Arc::ptr_eq(&first.source, &next.source));
+
+        first.set_scope_root(Some(12));
+        Arc::make_mut(&mut first.rules[0]).declarations.clear();
+        let third = cache.parse(ORIGIN, &url, CSS.into());
+        assert_eq!(third.scope_root(), None);
+        assert!(
+            third.rules[0].declarations[0]
+                .value
+                .contains("https://cdn.test/a/logo.png")
+        );
+        assert!(Arc::ptr_eq(&next.rules[0], &third.rules[0]));
+    }
+
+    #[test]
+    fn link_cache_checks_profile_origin_response_url_and_complete_source() {
+        let cache = LinkSheetCache::default();
+        let url = url::Url::parse("https://cdn.test/a/main.css").unwrap();
+        let first = cache.parse(ORIGIN, &url, CSS.into());
+        let redirected = url.join("../b/main.css").unwrap();
+        for other in [
+            LinkSheetCache::default().parse(ORIGIN, &url, CSS.into()),
+            cache.parse("https://sub.example.org", &url, CSS.into()),
+            cache.parse(ORIGIN, &redirected, CSS.into()),
+            cache.parse(ORIGIN, &url, CSS.replace("logo", "icon").into()),
+        ] {
+            assert!(!Arc::ptr_eq(&first.rules[0], &other.rules[0]));
+        }
+        let opaque = cache.parse("null", &url, CSS.into());
+        let another = cache.parse("null", &url, CSS.into());
+        assert!(!Arc::ptr_eq(&opaque.rules[0], &another.rules[0]));
+        let changed = cache.parse(ORIGIN, &url, CSS.replace("logo", "icon").into());
+        assert!(
+            changed.rules[0].declarations[0]
+                .value
+                .contains("https://cdn.test/a/icon.png")
+        );
+    }
+
+    #[test]
+    fn link_cache_charges_expanded_selectors_and_copied_conditions() {
+        let url = url::Url::parse("https://cdn.test/expanded.css").unwrap();
+        let long = "a".repeat(8192);
+        // 原文很小，但每条子规则各自保存展开的父选择器或外层条件。
+        for (outer, inner, count) in [
+            (format!(".{long}"), "&.x{color:red}", 128),
+            (format!(".{long}"), "@media all{color:red}", 128),
+            (format!("@media ({long})"), ".x{color:red}", 1024),
+            (
+                format!("@container {long} (width > 0px)"),
+                ".x{color:red}",
+                1024,
+            ),
+            (format!("@scope (.{long})"), ".x{color:red}", 2),
+        ] {
+            let cache = LinkSheetCache::default();
+            let text: Arc<str> = format!("{outer}{{{}}}", inner.repeat(count)).into();
+            assert!(text.len() < LinkSheetCache::MAX_SINGLE);
+            let sheet = cache.parse(ORIGIN, &url, text);
+            assert_eq!(sheet.rules.len(), count);
+            assert!(cache.0.lock().unwrap().is_empty());
+        }
+        let cache = LinkSheetCache::default();
+        let namespaced = "@namespace x 'urn:test'; [x|class] { color: red }";
+        let sheet = cache.parse(ORIGIN, &url, namespaced.into());
+        assert_eq!(sheet.rules.len(), 1);
+        assert!(cache.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn link_cache_keeps_ordinary_media_and_nested_rules() {
+        let cache = LinkSheetCache::default();
+        let url = url::Url::parse("https://cdn.test/media.css").unwrap();
+        let text = "@media (min-width: 30em) { .card { &.active { color: red } } }";
+        let first = cache.parse(ORIGIN, &url, text.into());
+        let second = cache.parse(ORIGIN, &url, text.into());
+        assert_eq!(first.rules.len(), 1);
+        assert_eq!(first.rules[0].media.len(), 1);
+        assert!(Arc::ptr_eq(&first.rules[0], &second.rules[0]));
+    }
+
+    #[test]
+    fn link_cache_evicts_least_recently_used_and_skips_oversize_sources() {
+        let cache = LinkSheetCache::default();
+        let url = |i| url::Url::parse(&format!("https://cdn.test/{i}.css")).unwrap();
+        let first = cache.parse(ORIGIN, &url(0), CSS.into());
+        let second = cache.parse(ORIGIN, &url(1), CSS.into());
+        for i in 2..LinkSheetCache::MAX_ENTRIES {
+            cache.parse(ORIGIN, &url(i), CSS.into());
+        }
+        cache.parse(ORIGIN, &url(0), CSS.into());
+        cache.parse(ORIGIN, &url(LinkSheetCache::MAX_ENTRIES), CSS.into());
+        let kept = cache.parse(ORIGIN, &url(0), CSS.into());
+        let evicted = cache.parse(ORIGIN, &url(1), CSS.into());
+        assert!(Arc::ptr_eq(&kept.rules[0], &first.rules[0]));
+        assert!(!Arc::ptr_eq(&evicted.rules[0], &second.rules[0]));
+
+        let large: Arc<str> = format!("{CSS}{}", " ".repeat(LinkSheetCache::MAX_SINGLE)).into();
+        let a = cache.parse(ORIGIN, &url(0), large.clone());
+        let b = cache.parse(ORIGIN, &url(0), large);
+        assert!(!Arc::ptr_eq(&a.rules[0], &b.rules[0]));
+    }
 }

@@ -27,7 +27,7 @@ use boa_masm::{AsmError, Assembler, Label};
 use boa_core::vm::cache_ir::{STUB_JIT_ENTRY_OFFSET, STUB_NEXT_OFFSET};
 use boa_core::vm::opcode::RegisterOperand;
 
-use super::super::compiler::BaselineBackend;
+use super::super::compiler::{BaselineBackend, StrictEqJump};
 use super::super::ops::{
     ArithOp, BinOpSite, BitOp, CmpJumpSite, CmpOp, EXTERNAL_RC_TAG_BASE, EXTERNAL_RC_TAG_SPAN,
     INT32_TAG_HI, IcSite, IcSiteArgs, MAX_T1_REGISTERS, NullishJumpKind, OBJ_TAG_HI,
@@ -548,14 +548,14 @@ impl BaselineBackend for AArch64Backend {
 
     fn emit_strict_eq_jump(
         &mut self,
-        jump_on_eq: bool,
+        kind: StrictEqJump,
         target: Label,
         lhs: RegisterOperand,
         rhs: RegisterOperand,
         done: Label,
         slow: Label,
     ) {
-        self.emit_strict_eq_jump_impl(jump_on_eq, target, lhs, rhs, done, slow);
+        self.emit_strict_eq_jump_impl(kind, target, lhs, rhs, done, slow);
     }
 
     fn emit_jump_loop(&mut self, target: Label, back_dist: u32, done: Label, slow: Label) {

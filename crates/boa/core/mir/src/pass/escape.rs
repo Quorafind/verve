@@ -1199,6 +1199,7 @@ const fn is_non_escaping_guard(op: &Op) -> bool {
             | Op::GuardObject(_)
             | Op::GuardNotRc(_)
             | Op::TestShape(_, _)
+            | Op::TestShapeDynamic(_, _)
             | Op::TestNotRc(_)
             | Op::CmpTaggedIdentity(_, _)
     )

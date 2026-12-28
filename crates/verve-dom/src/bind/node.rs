@@ -278,7 +278,10 @@ fn kept_under(context: &Context) -> verve::WorldId {
 
 /// The node's object, if it still has one.
 pub fn existing_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
-    let world = kept_under(context);
+    wrapper_in(context, kept_under(context), id)
+}
+
+fn wrapper_in(context: &Context, world: verve::WorldId, id: NodeId) -> Option<JsObject> {
     shared(context)
         .borrow()
         .wrappers
@@ -288,8 +291,7 @@ pub fn existing_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
 
 /// The node's object in any other world, if one is alive: the one whose listeners the node's
 /// object here shares.
-fn sibling_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
-    let world = kept_under(context);
+fn sibling_wrapper(context: &Context, world: verve::WorldId, id: NodeId) -> Option<JsObject> {
     let state = shared(context);
     let state = state.borrow();
     (0..state.worlds)
@@ -319,24 +321,33 @@ fn class_name(dom: &Dom, id: NodeId) -> Option<&'static str> {
 /// The object that stands for `id`: the same one for as long as anything can see it. `null`
 /// for an id that names nothing.
 pub fn wrap(context: &mut Context, id: NodeId) -> JsValue {
-    if let Some(object) = existing_wrapper(context, id) {
+    let world = kept_under(context);
+    if let Some(object) = wrapper_in(context, world, id) {
         return object.into();
     }
-    let Some(object) = make_wrapper(context, id) else {
+    let Some(object) = make_wrapper(context, world, id) else {
         return JsValue::null();
     };
-    link(context, id, &object);
+    link(context, world, id, &object);
     object.into()
 }
 
-fn make_wrapper(context: &mut Context, id: NodeId) -> Option<JsObject> {
-    let world = kept_under(context);
-    // Made of the classes of the realm of its document's window, as a browser makes it.
-    let home = super::frames::class_world(context, id);
-    // Making the world of the node's window may have made the node's object (its `document`).
-    if let Some(made) = existing_wrapper(context, id) {
-        return Some(made);
-    }
+fn make_wrapper(context: &mut Context, world: verve::WorldId, id: NodeId) -> Option<JsObject> {
+    // 隔离世界使用自己的原型。主窗口没有子文档时也无需沿祖先链查找窗口。
+    // frame 和主窗口共用包装对象表，但各有原型，不能只按表的键判定。
+    let home = if world != verve::MAIN_WORLD
+        || (verve::current_world(context) == verve::MAIN_WORLD
+            && !read_dom(context, Dom::has_iframe_documents))
+    {
+        world
+    } else {
+        let home = super::frames::class_world(context, id);
+        // 初始化子窗口可能重入并创建同一节点的包装对象。
+        if let Some(made) = wrapper_in(context, world, id) {
+            return Some(made);
+        }
+        home
+    };
     let prototype = {
         let state = shared(context);
         let state = state.borrow();
@@ -346,7 +357,7 @@ fn make_wrapper(context: &mut Context, id: NodeId) -> Option<JsObject> {
             state.prototype(home, class_name(&state.dom, id)?)
         }
     };
-    let sibling = sibling_wrapper(context, id);
+    let sibling = sibling_wrapper(context, world, id);
     let object =
         super::legacy::node_object(context, id, prototype, host_id_of(id), sibling.as_ref());
     shared(context)
@@ -375,20 +386,19 @@ pub fn adopt(context: &mut Context, id: NodeId, object: &JsObject) {
         .borrow_mut()
         .wrappers
         .insert((world, id), object.downgrade());
-    link(context, id, object);
+    link(context, world, id, object);
 }
 
-fn link(context: &mut Context, mut id: NodeId, object: &JsObject) {
-    let world = kept_under(context);
+fn link(context: &mut Context, world: verve::WorldId, mut id: NodeId, object: &JsObject) {
     let mut object = object.clone();
     loop {
         let Some(parent) = read_dom(context, |dom| dom.parent(id)) else {
             shared(context).borrow_mut().links.remove(&(world, id));
             break;
         };
-        let existing = existing_wrapper(context, parent);
+        let existing = wrapper_in(context, world, parent);
         let fresh = existing.is_none();
-        let Some(parent_object) = existing.or_else(|| make_wrapper(context, parent)) else {
+        let Some(parent_object) = existing.or_else(|| make_wrapper(context, world, parent)) else {
             break;
         };
         verve::dom_events::hold(&object, |held| held.push(parent_object.clone().into()));
@@ -417,24 +427,23 @@ pub fn relink(context: &mut Context) {
     let worlds = shared(context).borrow().worlds;
     for world in 0..worlds {
         let own = verve::object_world(context, world) == world;
-        if own && verve::world_realm(context, world).is_some() {
-            verve::in_world(context, world, |cx| relink_world(cx, moved.clone()));
+        if own && let Some(realm) = verve::world_realm(context, world) {
+            verve::in_realm(context, &realm, |cx| relink_world(cx, world, &moved));
         }
     }
 }
 
 /// [`relink`] for the objects of the world that is running.
-fn relink_world(context: &mut Context, moved: Vec<NodeId>) {
-    let world = verve::current_world(context);
+fn relink_world(context: &mut Context, world: verve::WorldId, moved: &[NodeId]) {
     let mut seen = std::collections::HashSet::new();
     let mut due = Vec::new();
     let mut removed =
         std::collections::HashMap::<NodeId, std::collections::HashSet<JsObject>>::new();
-    for id in moved {
-        if !seen.insert(id) {
+    for &id in moved {
+        if moved.len() > 1 && !seen.insert(id) {
             continue;
         }
-        let Some(object) = existing_wrapper(context, id) else {
+        let Some(object) = wrapper_in(context, world, id) else {
             continue;
         };
         let (old, new) = {
@@ -445,9 +454,14 @@ fn relink_world(context: &mut Context, moved: Vec<NodeId>) {
         if old == new {
             continue;
         }
+        // 单个新节点首次挂载时没有旧边要删除，可以直接建立双向保活关系。
+        if moved.len() == 1 && old.is_none() {
+            link(context, world, id, &object);
+            return;
+        }
         if let Some(old) = old {
             removed.entry(old).or_default().insert(object.clone());
-            if let Some(old_object) = existing_wrapper(context, old) {
+            if let Some(old_object) = wrapper_in(context, world, old) {
                 verve::dom_events::hold(&object, |held| {
                     held.retain(|o| !o.equals_js_object(&old_object));
                 });
@@ -457,14 +471,14 @@ fn relink_world(context: &mut Context, moved: Vec<NodeId>) {
     }
     // 同一父节点的 JS 保活边也一次删除，否则批量 DOM 搬移仍会退化成平方级。
     for (parent, removed) in removed {
-        if let Some(object) = existing_wrapper(context, parent) {
+        if let Some(object) = wrapper_in(context, world, parent) {
             verve::dom_events::hold(&object, |held| {
                 held.retain(|o| !removed.contains(&o.to_js_object()));
             });
         }
     }
     for (id, object) in due {
-        link(context, id, &object);
+        link(context, world, id, &object);
     }
 }
 

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 
 // 内置 HTML 也是无窗口页面会话的导航目标，加载它无需初始化桌面前端。
+// 起始页依赖桌面壳层配色与快捷链接，关闭 shell 时整块裁剪。
+#[cfg(feature = "shell")]
 #[path = "ui/start_page.rs"]
 pub mod start_page;
 
@@ -64,6 +66,7 @@ impl InternalPage {
         !matches!(self, Self::Flags)
     }
 
+    #[cfg(feature = "shell")]
     pub(crate) fn canonical_url(raw: String) -> String {
         Self::parse(&raw).map_or(raw, |page| page.url().to_owned())
     }
@@ -198,11 +201,13 @@ pub fn escape_html(input: &str) -> String {
 }
 
 /// Built-in start page rendered by the browser UI without network I/O.
+#[cfg(feature = "shell")]
 pub fn start_page_html() -> String {
     start_page::render()
 }
 
 /// 错误页使用透明线稿，描边与圆点需要和面板底色保持对比。
+#[cfg(feature = "shell")]
 fn error_palette_css(background: u32, accent: u32) -> String {
     let palette = crate::shell::brand::BrandPalette::new(background, accent);
     format!(
@@ -213,6 +218,7 @@ fn error_palette_css(background: u32, accent: u32) -> String {
 }
 
 /// Built-in error page rendered when a navigation fails.
+#[cfg(feature = "shell")]
 pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
     const MARK: &str = include_str!("../../../assets/verve-icons/verve-line-mark.svg");
     let light = error_palette_css(0xffffff, 0x4b5563);
@@ -378,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "shell")]
     fn escapes_error_page_inputs() {
         let html = error_page_html("https://x/<script>", -105, "ERR_NAME & <bad>");
         assert!(html.contains("&lt;script&gt;"));
@@ -385,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "shell")]
     fn error_page_uses_one_inline_mark_for_both_panel_colors() {
         let html = error_page_html("https://example.org", -1, "offline");
         assert_eq!(html.matches("<svg ").count(), 1);

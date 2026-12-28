@@ -9,7 +9,7 @@
 use boa_parser::Source;
 
 use boa_core::{
-    Context, JsValue,
+    Context, JsValue, NativeFunction, js_string,
     vm::{JitOptions, TierMode},
 };
 
@@ -65,6 +65,91 @@ fn t1_eager_executes_loops_recursion_closures_exceptions_and_generators() {
     assert!(stats.compiled >= 5, "expected compiled >= 5, got {stats:?}");
     assert!(stats.entries >= 5, "expected entries >= 5, got {stats:?}");
     assert!(stats.code_bytes > 0, "expected code_bytes > 0");
+}
+
+#[test]
+fn t1_call_reg_resumes_after_moving_gc_and_exception_unwind() {
+    for tier in [TierMode::T0, TierMode::T1Eager] {
+        let ctx = &mut Context::default();
+        ctx.jit_options_mut().apply_tier(tier);
+        ctx.heap_mut().set_move_all(true);
+        ctx.heap_mut().set_verify_on_gc(true);
+        ctx.register_global_callable(
+            js_string!("moveHeap"),
+            0,
+            NativeFunction::from_fn_ptr(|_, _, ctx| {
+                ctx.collect_heap();
+                Ok(JsValue::undefined())
+            }),
+        )
+        .expect("register moving GC callback");
+        let result = ctx
+            .eval(Source::from_bytes(
+                r#"
+                function inner(token, fail) {
+                    moveHeap();
+                    if (fail) throw token;
+                    return token.value;
+                }
+                function outer() {
+                    const token = { value: 40 };
+                    try {
+                        inner(token, true);
+                        return -1;
+                    } catch (error) {
+                        if (error !== token) return -2;
+                        token.value++;
+                    } finally {
+                        token.value++;
+                    }
+                    return inner(token, false);
+                }
+                outer()
+                "#,
+            ))
+            .expect("catch the original object and resume the caller");
+        assert_eq!(result.as_number(), Some(42.0));
+        if tier == TierMode::T1Eager {
+            assert!(ctx.jit_stats().t1_entries >= 3);
+        }
+    }
+}
+
+#[test]
+fn t1_integer_case_keeps_strict_equality_and_switch_control_flow() {
+    let script = r#"
+        function select(tag) {
+            let n = 0;
+            switch (tag) {
+                case 0: return 10;
+                case 1:
+                case 2: n = 20; break;
+                default: n = 40; break;
+                case 3: n = 30;
+                case 4: n += 1; break;
+                case 3: return -1;
+                case 300: return 50;
+                case 70000: return 60;
+                case "3": return 70;
+            }
+            return n;
+        }
+        const obj = { valueOf() { throw new Error('unexpected coercion'); } };
+        [0, -0, 1, 2, 3.0, 4, 300, 70000, 3.5, NaN, Infinity, obj,
+         new Number(3), "3", "0", true, 3n].map(select).join(',')
+    "#;
+    for tier in [TierMode::T0, TierMode::T1Eager] {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(tier);
+        let result = ctx.eval(Source::from_bytes(script)).expect("switch result");
+        assert_eq!(
+            result.as_string().expect("string").to_std_string_escaped(),
+            "10,10,20,20,31,1,50,60,40,40,40,40,40,70,40,40,40"
+        );
+        if tier == TierMode::T1Eager {
+            assert!(ctx.jit_stats().t1_entries >= 17);
+        }
+    }
 }
 
 #[test]

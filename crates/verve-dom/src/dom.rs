@@ -21,6 +21,8 @@ mod copies;
 mod direction;
 mod edit;
 mod fields;
+#[cfg(feature = "renderer-process")]
+pub(crate) mod host;
 mod id_index;
 mod ids;
 mod iframe;
@@ -53,7 +55,7 @@ pub use mutation::Mutation;
 pub use names::{camel_name, css_name, parse_style};
 pub use node::{ControlState, ElementData, Instruction, Namespace, Node, NodeId, NodeKind};
 pub use popover::PopoverState;
-pub(crate) use query::parse_selector_cached;
+pub(crate) use query::{parse_selector_cached, release_selector_cache};
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
 pub use ranges::{Direction, RangeData, RangeError};
 use shadow::Shadows;
@@ -226,8 +228,8 @@ impl Default for Dom {
 }
 
 impl Dom {
-    pub fn new() -> Self {
-        let mut dom = Self {
+    fn empty_arena() -> Self {
+        Self {
             slots: SlotTable::new(),
             free: Vec::new(),
             live: 0,
@@ -289,7 +291,11 @@ impl Dom {
             top_layer: Vec::new(),
             popovers: popover::Popovers::default(),
             fullscreen: None,
-        };
+        }
+    }
+
+    pub fn new() -> Self {
+        let mut dom = Self::empty_arena();
         let document = dom.create_document();
         if let Some(slot) = dom.slots.get_mut(split(document).0) {
             slot.connected = true;

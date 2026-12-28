@@ -305,6 +305,78 @@ fn plan_of(items: Vec<PaintItem>) -> Plan {
 }
 
 #[test]
+fn paint_plan_keeps_scrolled_effects_and_optional_hits_without_cursor_text() {
+    let hit = |node| PaintItem::Hitbox {
+        node,
+        bounds: Rect::new(0., 0., 200., 50.),
+        cursor: Cursor::Pointer,
+        app_region: None,
+    };
+    let mut items = vec![
+        PaintItem::PushScroll { node: 9 },
+        PaintItem::PushOpacity {
+            node: 1,
+            opacity: 0.5,
+        },
+        hit(1),
+        boxed(vec![Fill::Color(RED)], Border::NONE, Vec::new()),
+        words(2, &[0., 6.]),
+        words(2, &[0., 6.]),
+        hit(3),
+        PaintItem::PopOpacity,
+        PaintItem::PopScroll,
+    ];
+    items.extend(masked_box(
+        verve_layout::MaskItem {
+            bounds: Rect::new(0., 0., 100., 50.),
+            scrolls: Vec::new(),
+            layers: Vec::new(),
+            clip_shape: None,
+        },
+        4,
+    ));
+    let list = list(items);
+    let offset = |node| (node == 9).then_some([0., 5.]);
+    let window = Rect::new(0., 0., 120., 80.);
+    let full = plan_within(&list, &offset, window);
+    assert_eq!(full.texts.len(), 1);
+    assert_eq!(full.hitboxes.len(), 3);
+    for include_hits in [false, true] {
+        let paint = paint_plan_within(&list, &offset, window, include_hits);
+        assert_eq!(paint.commands, full.commands);
+        assert_eq!(paint.texts.capacity(), 0);
+        if include_hits {
+            assert_eq!(paint.hitboxes, full.hitboxes);
+        } else {
+            assert_eq!(paint.hitboxes.capacity(), 0);
+        }
+    }
+}
+
+#[test]
+fn paint_plan_does_not_reserve_commands_for_hitboxes() {
+    let list = list(
+        (1..=256)
+            .map(|node| PaintItem::Hitbox {
+                node,
+                bounds: Rect::new(0., 0., 20., 10.),
+                cursor: Cursor::Pointer,
+                app_region: None,
+            })
+            .collect(),
+    );
+    let window = Rect::new(0., 0., 120., 80.);
+    let hits = paint_plan_within(&list, &|_| None, window, true);
+    assert_eq!(hits, plan_within(&list, &|_| None, window));
+    assert_eq!(hits.hitboxes.len(), 256);
+    assert_eq!(hits.commands.capacity(), 0);
+    assert_eq!(
+        paint_plan_within(&list, &|_| None, window, false),
+        Plan::default()
+    );
+}
+
+#[test]
 fn transparent_blended_cards_skip_paint_not_hit_testing() {
     let bounds = Rect::new(20., 30., 450., 570.);
     let card = |opacity| {

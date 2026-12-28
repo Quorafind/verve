@@ -17,21 +17,30 @@
 //! a second `require` answers the same `module.exports`, and deleting the entry makes the next
 //! `require` run the file afresh, as in Node.
 
+#[cfg(feature = "node")]
 use std::path::{Path, PathBuf};
 
+use boa_engine::{Context, JsError, JsNativeError, JsResult, JsValue};
+#[cfg(feature = "node")]
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Module, Source,
-    heap::HeapVal, js_string, object::builtins::JsArray, script::Script,
+    JsObject, JsString, Module, Source, heap::HeapVal, js_string, object::builtins::JsArray,
+    script::Script,
 };
 
+#[cfg(feature = "node")]
 use crate::fs::sys;
+#[cfg(feature = "node")]
 use crate::native::{
     ClassSpec, arg, arg_text, array, class, closure, function, get, hidden, js_text, object,
     text_of,
 };
+#[cfg(feature = "node")]
 use crate::vfs::View;
 
+pub(crate) use crate::esm::shared::clean;
+
 /// What a name names: a built-in module, or a file.
+#[cfg(feature = "node")]
 enum Resolved {
     Builtin(String),
     File(PathBuf),
@@ -56,7 +65,7 @@ pub(crate) fn is_builtin(context: &Context, name: &str) -> bool {
     let state = crate::shared(context);
     state.builtins.borrow().contains_key(bare)
         || state.lazy.borrow().contains_key(bare)
-        || (node_table_answers(name) && crate::node::MODULES.iter().any(|(n, _)| *n == bare))
+        || (node_table_answers(name) && state.bindings.modules.iter().any(|(n, _)| *n == bare))
         || state
             .families
             .borrow()
@@ -82,6 +91,28 @@ pub(crate) fn forget_world(context: &Context, world: crate::WorldId) {
     crate::shared(context).builtins.borrow_mut().remove(&key);
 }
 
+/// 宿主按前缀注册的模块工厂；Node 表之外，两边共用这一条查找路径。
+fn family_maker(context: &Context, bare: &str) -> Option<crate::ModuleMaker> {
+    crate::shared(context)
+        .families
+        .borrow()
+        .iter()
+        .find(|(prefix, _)| bare.starts_with(prefix.as_str()))
+        .map(|(_, make)| *make)
+}
+
+/// 宿主绑定表里的工厂：Node 用它的完整表，网页用 [`crate::node::WEB`] 里的网络工厂。
+fn binding_maker(context: &Context, name: &str, bare: &str) -> Option<crate::ModuleMaker> {
+    let modules = &crate::shared(context).bindings.modules;
+    if !node_table_answers(name) {
+        return None;
+    }
+    modules
+        .iter()
+        .find(|(n, _)| *n == bare)
+        .map(|(_, make)| *make)
+}
+
 /// The built-in module `name`, made now if it has not been yet; `None` when there is none.
 pub(crate) fn builtin(context: &mut Context, name: &str) -> JsResult<Option<JsValue>> {
     let bare = bare_name(name);
@@ -104,7 +135,7 @@ pub(crate) fn builtin(context: &mut Context, name: &str) -> JsResult<Option<JsVa
     let key = if crate::node::PREFIX_ONLY.contains(&bare) {
         format!("node:{bare}")
     } else {
-        per_world(bare, context)
+        scoped
     };
     if let Some(exports) = crate::shared(context)
         .builtins
@@ -114,19 +145,7 @@ pub(crate) fn builtin(context: &mut Context, name: &str) -> JsResult<Option<JsVa
     {
         return Ok(Some(exports.clone()));
     }
-    let maker = crate::node::MODULES
-        .iter()
-        .filter(|_| node_table_answers(name))
-        .find(|(n, _)| *n == bare)
-        .map(|(_, make)| *make)
-        .or_else(|| {
-            crate::shared(context)
-                .families
-                .borrow()
-                .iter()
-                .find(|(prefix, _)| bare.starts_with(prefix.as_str()))
-                .map(|(_, make)| *make)
-        });
+    let maker = binding_maker(context, name, bare).or_else(|| family_maker(context, bare));
     let Some(make) = maker else { return Ok(None) };
     let exports = make(context, bare)?;
     crate::shared(context)
@@ -148,6 +167,7 @@ fn type_error_not_found(name: &str) -> JsError {
         .into()
 }
 
+#[cfg(feature = "node")]
 fn not_found(context: &mut Context, name: &str) -> JsError {
     let error = JsNativeError::error()
         .with_message(format!("Cannot find module '{name}'"))
@@ -161,31 +181,14 @@ fn not_found(context: &mut Context, name: &str) -> JsError {
     JsError::from_opaque(error.into())
 }
 
-/// `path` with `.` and `..` worked out and its separators made the system's, so a file has one
-/// key in the cache however it was named — `C:/vault/a.js`, `C:\vault\lib\..\a.js`.
-pub(crate) fn clean(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
+#[cfg(feature = "node")]
 fn path_text(path: &Path) -> JsValue {
     js_text(&path.to_string_lossy())
 }
 
 /// Extensions tried when `require('./foo')` omits one; TypeScript comes after JavaScript so
 /// existing JS resolution priority is unchanged.
+#[cfg(feature = "node")]
 const RESOLVE_EXTS: &[&str] = &[
     "js",
     "json",
@@ -197,6 +200,7 @@ const RESOLVE_EXTS: &[&str] = &[
     "cts",
 ];
 
+#[cfg(feature = "node")]
 const INDEX_FILES: &[&str] = &[
     "index.js",
     "index.json",
@@ -210,6 +214,7 @@ const INDEX_FILES: &[&str] = &[
 
 /// Strips TypeScript syntax when `path` is `.ts`/`.mts`/`.cts`; borrows `source` untouched
 /// otherwise.
+#[cfg(feature = "node")]
 pub(crate) fn preprocess_source<'a>(
     path: &Path,
     source: &'a str,
@@ -226,6 +231,7 @@ pub(crate) fn preprocess_source<'a>(
 }
 
 /// The file `base` names: itself, with an extension added, or as a folder.
+#[cfg(feature = "node")]
 fn as_file_or_folder(view: &View, base: &Path) -> Option<PathBuf> {
     if sys::is_file(view, base) {
         return Some(base.to_path_buf());
@@ -259,6 +265,7 @@ fn as_file_or_folder(view: &View, base: &Path) -> Option<PathBuf> {
 
 /// A `main` named in a `package.json`: the file, with an extension added, or its folder's
 /// `index.js` — but not that folder's own `package.json` again.
+#[cfg(feature = "node")]
 fn as_file_or_folder_plain(view: &View, base: &Path) -> Option<PathBuf> {
     if sys::is_file(view, base) {
         return Some(base.to_path_buf());
@@ -273,6 +280,7 @@ fn as_file_or_folder_plain(view: &View, base: &Path) -> Option<PathBuf> {
     sys::is_file(view, &index).then_some(index)
 }
 
+#[cfg(feature = "node")]
 fn is_path(name: &str) -> bool {
     name.starts_with("./")
         || name.starts_with("../")
@@ -285,6 +293,7 @@ fn is_path(name: &str) -> bool {
 }
 
 /// What `name`, required from a module in `folder`, names.
+#[cfg(feature = "node")]
 fn resolve(context: &mut Context, folder: &Path, name: &str) -> JsResult<Resolved> {
     let _resolving = crate::permission::Resolving::enter(context);
     if is_builtin(context, name) && !is_path(name) {
@@ -331,6 +340,7 @@ fn resolve(context: &mut Context, folder: &Path, name: &str) -> JsResult<Resolve
 
 /// The folders a package is looked for in from `folder`: `require.resolve.paths`, and
 /// `module.paths`.
+#[cfg(feature = "node")]
 fn lookup_paths(folder: &Path) -> Vec<JsValue> {
     let mut out = Vec::new();
     let mut at = Some(folder);
@@ -344,6 +354,7 @@ fn lookup_paths(folder: &Path) -> Vec<JsValue> {
 }
 
 /// `require(name)` from a module in `folder`; `parent` is that module, when there is one.
+#[cfg(feature = "node")]
 pub(crate) fn require(
     context: &mut Context,
     folder: &Path,
@@ -359,12 +370,14 @@ pub(crate) fn require(
 }
 
 /// The cache: `require.cache`, the module objects of every file run, by path.
+#[cfg(feature = "node")]
 fn cache(context: &Context) -> JsObject {
     crate::shared(context).module_cache.clone()
 }
 
 /// A file required: answered from the cache, or read and run (or, a `.json`, parsed; a
 /// `.node` addon, refused).
+#[cfg(feature = "node")]
 pub(crate) fn load_file(
     context: &mut Context,
     path: &Path,
@@ -394,20 +407,13 @@ pub(crate) fn load_file(
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     if path.extension().is_some_and(|ext| ext == "json") {
         let module = module_object(context, path, parent)?;
-        let parse = context
-            .intrinsics()
-            .objects()
-            .json()
-            .get(js_string!("parse"), context)?;
-        let value = crate::call(context, &parse, &JsValue::undefined(), &[js_text(text)]).map_err(
-            |error| {
-                JsNativeError::syntax().with_message(format!(
-                    "{}: {}",
-                    path.display(),
-                    crate::describe(context, &error)
-                ))
-            },
-        )?;
+        let value = crate::esm::shared::parse_json(text, context).map_err(|error| {
+            JsNativeError::syntax().with_message(format!(
+                "{}: {}",
+                path.display(),
+                crate::describe(context, &error)
+            ))
+        })?;
         module.set(js_string!("exports"), value.clone(), false, context)?;
         module.set(js_string!("loaded"), true, false, context)?;
         cache(context).set(key, module, false, context)?;
@@ -436,6 +442,7 @@ pub(crate) fn load_file(
 
 /// What a file is: a CommonJS module — its wrapper compiled, when the source is what decided
 /// it — or a module.
+#[cfg(feature = "node")]
 pub(crate) enum Format {
     CommonJs(Option<Script>),
     Module,
@@ -449,6 +456,7 @@ pub(crate) enum Format {
 /// A source that is neither answers CommonJS, as it always has, without its wrapper: refusing it
 /// here would fail the load, and so a whole graph, before the code before it runs. Run as a
 /// CommonJS module, it is parsed again and fails where Node fails it — at the run.
+#[cfg(feature = "node")]
 pub(crate) fn format(path: &Path, source: &str, context: &mut Context) -> JsResult<Format> {
     let loader = crate::shared(context).esm.clone();
     if let Some(script) = loader.take_cjs_wrapper(path, source) {
@@ -472,6 +480,7 @@ pub(crate) fn format(path: &Path, source: &str, context: &mut Context) -> JsResu
 }
 
 /// The CJS side of a synchronous CJS -> ESM -> CJS cycle cannot expose partial exports.
+#[cfg(feature = "node")]
 pub(crate) fn import_cjs(context: &mut Context, path: &Path) -> JsResult<JsValue> {
     let key = JsString::from(path.to_string_lossy().as_ref());
     let cached = cache(context).get(key, context)?;
@@ -489,6 +498,7 @@ pub(crate) fn import_cjs(context: &mut Context, path: &Path) -> JsResult<JsValue
 }
 
 /// The prototype of every module object: `require('module').prototype`.
+#[cfg(feature = "node")]
 fn module_prototype(context: &mut Context) -> JsResult<JsObject> {
     let module = node_module_class(context)?;
     module
@@ -498,6 +508,7 @@ fn module_prototype(context: &mut Context) -> JsResult<JsObject> {
 }
 
 /// The `Module` class, which `require('module')` answers.
+#[cfg(feature = "node")]
 fn node_module_class(context: &mut Context) -> JsResult<JsObject> {
     node_module(context, "module")?
         .as_object()
@@ -506,6 +517,7 @@ fn node_module_class(context: &mut Context) -> JsResult<JsObject> {
 
 /// A module object for the file at `path`: `id`, `filename`, `path`, `exports`, `loaded`,
 /// `parent`, `children`, `paths`, and its own `require`.
+#[cfg(feature = "node")]
 fn module_object(
     context: &mut Context,
     path: &Path,
@@ -546,6 +558,7 @@ fn module_object(
 
 /// Runs `source` as the CommonJS module at `filename`, with Node's module wrapper, and answers
 /// its `module.exports` — at once from the cache, when it has run already.
+#[cfg(feature = "node")]
 pub(crate) fn run_module(
     context: &mut Context,
     filename: &Path,
@@ -556,6 +569,7 @@ pub(crate) fn run_module(
 }
 
 /// As [`run_module`], with the module's wrapper compiled already, when the loader has it.
+#[cfg(feature = "node")]
 pub(crate) fn run_module_with(
     context: &mut Context,
     filename: &Path,
@@ -615,6 +629,7 @@ pub(crate) fn run_module_with(
 }
 
 /// Forgets the module run from `filename`, so the next `require` of it runs it afresh.
+#[cfg(feature = "node")]
 pub(crate) fn forget(context: &mut Context, filename: &Path) {
     let path = url::Url::parse(&filename.to_string_lossy())
         .ok()
@@ -632,6 +647,7 @@ pub(crate) fn forget(context: &mut Context, filename: &Path) {
 
 /// The folder a `require` resolves relative names against, kept as text in the functions that
 /// need it.
+#[cfg(feature = "node")]
 fn folder_of(captured: &JsValue) -> PathBuf {
     PathBuf::from(crate::print(captured))
 }
@@ -639,6 +655,7 @@ fn folder_of(captured: &JsValue) -> PathBuf {
 /// Node's own module wrapper, word for word, around `source`: the script a CommonJS module is.
 /// Its first line stays the file's, so a line number in an error is the line in the file. A byte
 /// order mark and a `#!` line, which Node reads as nothing, are left out.
+#[cfg(feature = "node")]
 pub(crate) fn wrapper(source: &str) -> String {
     const PREFIX: &str = "(function (exports, require, module, __filename, __dirname) { ";
     const SUFFIX: &str = "\n})";
@@ -657,6 +674,7 @@ pub(crate) fn wrapper(source: &str) -> String {
 
 /// A module's own `require`, resolving relative names against `folder`, with `resolve`
 /// (and `resolve.paths`), `cache` and `main` on it.
+#[cfg(feature = "node")]
 pub(crate) fn require_function(
     context: &mut Context,
     folder: &Path,
@@ -774,6 +792,7 @@ pub(crate) fn require_function(
 
 /// `require.extensions` / `Module._extensions`: what each kind of file is read as. Only
 /// listed — code that reads it to know what is loadable finds `.js`, `.json` and `.cjs`.
+#[cfg(feature = "node")]
 fn extensions(context: &mut Context) -> JsResult<JsObject> {
     let extensions = object(context);
     for ext in [".js", ".json", ".cjs"] {
@@ -784,6 +803,7 @@ fn extensions(context: &mut Context) -> JsResult<JsObject> {
 }
 
 /// A `require` for the file at `filename` (a path or a `file:` URL): `createRequire`.
+#[cfg(feature = "node")]
 fn create_require(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let given = arg(args, 0);
     let mut text = match given.as_object() {
@@ -810,6 +830,7 @@ fn create_require(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
 
 /// `require('module')`: the `Module` class, with `createRequire`, `builtinModules`,
 /// `isBuiltin`, `_load`, `_resolveFilename`, `_extensions`, `_cache` and `wrap`.
+#[cfg(feature = "node")]
 pub(crate) fn module_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     let (module, prototype) = class(
         context,
@@ -905,7 +926,7 @@ pub(crate) fn module_module(context: &mut Context, _: &str) -> JsResult<JsValue>
         },
     )?;
     let _ = prototype;
-    let mut names: Vec<&str> = crate::node::MODULES.iter().map(|(name, _)| *name).collect();
+    let mut names = crate::node::NAMES.to_vec();
     names.sort_unstable();
     let builtins: Vec<JsValue> = names.iter().map(|n| js_text(n)).collect();
     let builtins = array(context, builtins);

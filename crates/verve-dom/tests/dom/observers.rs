@@ -172,6 +172,107 @@ fn resize_observer_reports_initial_box_after_existing_layout() {
 }
 
 #[test]
+fn resize_observer_keeps_registration_order_across_sparse_changes_and_reobserve() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            const batches = [];
+            const ro = new ResizeObserver(entries => {
+                batches.push(entries.map(e => e.target.id + ':' + e.contentRect.width).join(','));
+                if (batches.length === 1) {
+                    ro.unobserve(items[7]);
+                    ro.observe(items[7]);
+                }
+            });
+            const items = Array.from({length: 512}, (_, i) => {
+                const item = document.createElement('div');
+                item.id = 'n' + i;
+                document.body.appendChild(item);
+                ro.observe(item);
+                return item;
+            });
+            "#,
+        );
+        let nodes = {
+            let dom = page.document.dom();
+            dom.children(dom.body).to_vec()
+        };
+        // 首次采样仅两个非零目标。回调重新注册 n7 后，它在下一次采样排到最后。
+        page.document.set_layout(
+            &mut page.runtime,
+            [
+                (nodes[7], Rect::new(0., 0., 10., 10.)),
+                (nodes[511], Rect::new(0., 0., 20., 10.)),
+            ],
+        );
+        assert_eq!(page.eval("batches.join('|')"), "n7:10,n511:20");
+        page.document.deliver_layout(&mut page.runtime);
+        for x in 1..=8 {
+            page.document.update_layout(
+                &mut page.runtime,
+                [(nodes[511], Rect::new(x as f32, 0., 20., 10.))],
+            );
+        }
+        assert_eq!(page.eval("batches.join('|')"), "n7:10,n511:20|n7:10");
+        page.document.update_layout(
+            &mut page.runtime,
+            [
+                (nodes[7], Rect::new(0., 0., 15., 10.)),
+                (nodes[511], Rect::new(0., 0., 30., 10.)),
+                (nodes[128], Rect::new(0., 0., 5., 10.)),
+            ],
+        );
+        assert_eq!(page.eval("batches[2]"), "n128:5,n511:30,n7:15");
+        page.eval("ro.disconnect(); ro.observe(items[128]);");
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(page.eval("batches.slice(3).join('|')"), "n128:5");
+        assert_eq!(page.console(), "");
+    });
+}
+
+#[test]
+fn intersection_sampling_tracks_targets_shifted_by_a_reentrant_getter() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            document.body.innerHTML = '<div id="a"></div><div id="b"></div>';
+            const a = document.getElementById('a'), b = document.getElementById('b');
+            const hits = [];
+            const io = new IntersectionObserver(entries => {
+                for (const e of entries) if (e.target === b) hits.push(e.isIntersecting);
+            });
+            io.observe(a);
+            io.observe(b);
+            Object.defineProperty(io, 'thresholds', {
+                get() { io.unobserve(a); return [0]; }
+            });
+            "#,
+        );
+        let a = page.find("#a");
+        let b = page.find("#b");
+        // 读取配置时 a 被移除，b 的采样结果仍应写回 b，而不是旧索引。
+        page.document.set_layout(
+            &mut page.runtime,
+            [
+                (a, Rect::new(0., 0., 10., 10.)),
+                (b, Rect::new(0., 700., 10., 10.)),
+            ],
+        );
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(page.eval("hits.join()"), "false");
+        page.document
+            .update_layout(&mut page.runtime, [(b, Rect::new(0., 0., 10., 10.))]);
+        assert_eq!(page.eval("hits.join()"), "false,true");
+        assert_eq!(page.console(), "");
+    });
+}
+
+#[test]
 fn intersection_observer_honors_root_margin_and_thresholds() {
     on_page(|| {
         let mut page = Page::new(Options {

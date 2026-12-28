@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use crate::shell::sidebar::QUICK_LINKS;
 use crate::shell::theme::BrowserTheme;
 use crate::workspace::SpaceColor;
 
@@ -179,35 +180,7 @@ const TEMPLATE: &str = concat!(
       <kbd>Ctrl+T</kbd>
     </a>
     <nav aria-label="Quick links">
-      <a href="https://github.com/">
-        <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
-          <rect width="44" height="44" rx="13" fill="#34364c"/>
-          <path d="M15 13v18m14-18v2c0 9-14 3-14 11" fill="none" stroke="#fff" stroke-width="2.4"/>
-          <g fill="#34364c" stroke="#fff" stroke-width="2.4"><circle cx="15" cy="13" r="3"/><circle cx="15" cy="31" r="3"/><circle cx="29" cy="13" r="3"/></g>
-        </svg>
-        <span>GitHub</span>
-      </a>
-      <a href="https://developer.mozilla.org/">
-        <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
-          <rect width="44" height="44" rx="13" fill="#3978da"/>
-          <path d="M16 15l-7 7 7 7m12-14 7 7-7 7m-3-18-6 22" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-        </svg>
-        <span>MDN</span>
-      </a>
-      <a href="https://en.wikipedia.org/">
-        <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
-          <rect width="44" height="44" rx="13" fill="#178378"/>
-          <path d="M22 15q-5-4-13-2v18q7-2 13 2 6-4 13-2V13q-8-2-13 2v18" stroke="#fff" stroke-width="2.2" stroke-linejoin="round" fill="none"/>
-        </svg>
-        <span>Wikipedia</span>
-      </a>
-      <a href="https://news.ycombinator.com/">
-        <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
-          <rect width="44" height="44" rx="13" fill="#df692e"/>
-          <path d="M11 12h18v18a2 2 0 0 0 4 0V18h-4m2 14H13a2 2 0 0 1-2-2zM16 18h8m-8 5h8m-8 5h4" stroke="#fff" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
-        </svg>
-        <span>Hacker News</span>
-      </a>
+      <!-- quick links -->
     </nav>
   </main>
   <footer aria-label="Keyboard shortcuts">
@@ -254,7 +227,18 @@ pub(crate) fn palette_css(color: SpaceColor) -> String {
 }
 
 static START_PAGE: LazyLock<String> = LazyLock::new(|| {
-    let page = TEMPLATE.replace("/* space palette */", &palette_css(SpaceColor::Iris));
+    let links = QUICK_LINKS
+        .iter()
+        .map(|link| {
+            format!(
+                r#"<a href="https://{}/">{}<span>{}</span></a>"#,
+                link.host, link.svg, link.name
+            )
+        })
+        .collect::<String>();
+    let page = TEMPLATE
+        .replace("/* space palette */", &palette_css(SpaceColor::Iris))
+        .replace("<!-- quick links -->", &links);
     if cfg!(target_os = "macos") {
         page.replace("Ctrl+", "Cmd+")
     } else {

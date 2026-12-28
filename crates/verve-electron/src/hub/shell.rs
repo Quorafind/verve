@@ -51,6 +51,11 @@ impl Theme {
 
 /// The shell's end of the Hub: what the OS thread does with what the main process asks of it.
 pub trait ShellPort: Send + Sync {
+    /// Cargo 可能只为底层 Electron 合并特性，组件能力由实际窗口宿主声明。
+    fn supports_browser_components(&self) -> bool {
+        false
+    }
+
     /// Takes a message. Answers before the Hub wakes the shell.
     fn send(&self, msg: ToShell);
 
@@ -73,6 +78,12 @@ pub trait ShellPort: Send + Sync {
 pub(super) type ShellObserver = Arc<dyn Fn(&FromShell) + Send + Sync>;
 
 impl Hub {
+    #[cfg(feature = "browser-components")]
+    pub(crate) fn supports_browser_components(&self) -> bool {
+        let shell = lock(&self.shell).clone();
+        shell.is_some_and(|shell| shell.supports_browser_components())
+    }
+
     /// Asks the shell for something: a window, a menu, the end of the app.
     pub fn to_shell(&self, msg: ToShell) {
         self.log_to_shell(&msg);

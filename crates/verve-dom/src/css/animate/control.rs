@@ -73,12 +73,16 @@ impl AnimationStore {
 
     /// Takes `id` to the end it plays towards, now. An animation that cannot finish returns false.
     pub(crate) fn finish(&mut self, id: u32) -> bool {
-        let Some(r) = self.find(id) else { return false };
+        let now = self.now;
+        let Some(r) = self.find_mut(id) else {
+            return false;
+        };
         if r.rate >= 0. && !r.timing.end().is_finite() {
             return false;
         }
         if r.state != PlayState::Finished {
-            self.end_inner(id, true);
+            let event = r.finish(now);
+            self.events.push(event);
         }
         true
     }

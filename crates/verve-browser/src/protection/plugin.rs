@@ -75,6 +75,16 @@ struct InputRule {
 }
 
 impl Plugin {
+    /// 子进程只需按规则包区分例外，不需要原始名称或用户选择的文件名。
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn for_renderer(&self, id: usize) -> Self {
+        Self {
+            name: id.to_string(),
+            enabled: true,
+            rules: self.rules.clone(),
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

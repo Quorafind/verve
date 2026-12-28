@@ -260,7 +260,26 @@ impl GraphCtx {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let obj = self.reg_val(object);
         match self.ic_plan(slot) {
-            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+            IcPlan::Mono(MonoIc::Uninitialized) => {
+                if (self.frame.snap.deopt_count >= 1
+                    || self.frame.snap.invocation_count >= 64
+                    || (self.frame.snap.profiler_ticks >= 2048 && !self.can_soft_deopt_cold()))
+                    && !self.in_osr_tail
+                    && !self.in_inline_ctor()
+                    && let Some(after_fs) = self.after_call_frame_state(next_pc, dst)
+                {
+                    self.is_pure_read_only = false;
+                    let key_val = self.reg_val(key);
+                    let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(3)));
+                    let ret = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![obj, key_val, mode]),
+                        Some(after_fs),
+                    );
+                    self.set_reg(dst, ret, TypeSet::ANY_JS);
+                    return Ok(false);
+                }
+                self.emit_cold_unreached_or_needs_fb(pc)
+            }
             IcPlan::Mono(MonoIc::DenseElementLoad) => {
                 self.b.emit_void(Op::GuardDenseArray(obj), Some(fs));
                 let elems = self.b.emit_val(
@@ -354,7 +373,24 @@ impl GraphCtx {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
         match self.ic_plan(slot) {
-            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+            IcPlan::Mono(MonoIc::Uninitialized) => {
+                if (self.frame.snap.deopt_count >= 1
+                    || self.frame.snap.invocation_count >= 64
+                    || (self.frame.snap.profiler_ticks >= 2048 && !self.can_soft_deopt_cold()))
+                    && !self.in_osr_tail
+                    && !self.in_inline_ctor()
+                    && self.frame.cur_strict == self.outer_strict
+                    && let Some(post_fs) = self.frame_state(next_pc)
+                {
+                    let key_val = self.reg_val(key);
+                    let _ = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::SetKeyedGeneric, vec![obj, key_val, val]),
+                        Some(post_fs),
+                    );
+                    return Ok(false);
+                }
+                self.emit_cold_unreached_or_needs_fb(pc)
+            }
             IcPlan::Mono(MonoIc::DenseElementStore) => {
                 if !self.in_inline_ctor() && self.frame.cur_strict == self.outer_strict {
                     self.b.emit_void(

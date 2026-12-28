@@ -1,13 +1,13 @@
 //! Custom properties (CSS Variables 1): how the value of one is kept, and how a `var()` or an
 //! `if()` is replaced by what it stands for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::media::Environment;
 use super::sheet::RegisteredProperty;
 use super::style::Style;
 use super::syntax::split_slices;
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 /// A custom property's value as it is kept: without the white space around it, or one space
 /// when that is all there is (CSS Variables 1 §2.1).
@@ -322,13 +322,22 @@ pub(super) fn resolve_custom_into(
     if !has_waiter {
         // Fast path for the common case (no `if()` or indirect `var()` names).
         let dependencies = var_dependencies(custom);
+        if dependencies.is_empty() {
+            // 无本地依赖时，原深度优先遍历的完成顺序就是输入的迭代顺序。
+            for (name, raw) in custom {
+                if let Some(value) = substitute(raw, &*resolved, 0) {
+                    resolved.insert(name.clone(), value);
+                }
+            }
+            return;
+        }
         let order = finishing_order(custom, &dependencies);
         let invalid = cyclic_names(&order, &dependencies);
         for name in order {
-            if !invalid.contains(&name)
-                && let Some(value) = substitute(&custom[&name], &*resolved, 0)
+            if !invalid.contains(name)
+                && let Some(value) = substitute(&custom[name], &*resolved, 0)
             {
-                resolved.insert(name, value);
+                resolved.insert(name.to_owned(), value);
             }
         }
         return;
@@ -349,107 +358,91 @@ pub(super) fn resolve_custom_into(
     }
 }
 
-/// For each custom property, the custom properties its value reads through `var()`.
-fn var_dependencies(custom: &HashMap<String, String>) -> HashMap<String, Vec<String>> {
-    custom
-        .iter()
-        .map(|(name, value)| {
-            let mut dependencies = Vec::new();
-            let mut from = 0;
-            while let Some(start) = next_var(value, from) {
-                from = start + 4;
-                let name = value[from..].split([',', ')']).next().unwrap_or("").trim();
-                if custom.contains_key(name) {
-                    dependencies.push(name.to_owned());
-                }
+// 图只存本地边，名称借用自同一次级联的键和值。没有本地边时无需分配。
+type Dependencies<'a> = FxHashMap<&'a str, Vec<&'a str>>;
+
+fn var_dependencies(custom: &HashMap<String, String>) -> Dependencies<'_> {
+    let mut dependencies = Dependencies::default();
+    for (name, value) in custom {
+        let mut from = 0;
+        while let Some(start) = next_var(value, from) {
+            // 继续扫描备用值，即便首选项能读到值，备用值中的引用仍参与判环。
+            from = start + 4;
+            let read = value[from..].split([',', ')']).next().unwrap_or("").trim();
+            if custom.contains_key(read) {
+                dependencies.entry(name.as_str()).or_default().push(read);
             }
-            (name.clone(), dependencies)
-        })
-        .collect()
+        }
+    }
+    dependencies
 }
 
 /// The names in the order a depth-first walk over `dependencies` finishes them: what a name
 /// reads before it, unless they read each other.
-fn finishing_order(
-    custom: &HashMap<String, String>,
-    dependencies: &HashMap<String, Vec<String>>,
-) -> Vec<String> {
-    let mut visited = HashSet::new();
-    let mut order = Vec::new();
-    for name in custom.keys() {
-        if visited.insert(name.clone()) {
-            finish_from(name, dependencies, &mut visited, &mut order);
+fn finishing_order<'a>(
+    custom: &'a HashMap<String, String>,
+    dependencies: &Dependencies<'a>,
+) -> Vec<&'a str> {
+    let mut visited = FxHashSet::default();
+    let mut order = Vec::with_capacity(custom.len());
+    let mut stack = Vec::new();
+    for name in custom.keys().map(String::as_str) {
+        if !visited.insert(name) {
+            continue;
+        }
+        stack.push((name, 0));
+        while let Some((at, index)) = stack.last_mut() {
+            let Some(&next) = dependencies.get(*at).and_then(|reads| reads.get(*index)) else {
+                order.push(*at);
+                stack.pop();
+                continue;
+            };
+            *index += 1;
+            if visited.insert(next) {
+                stack.push((next, 0));
+            }
         }
     }
     order
 }
 
-/// The depth-first walk from `start`: each name is pushed on `order` once all it reads is.
-fn finish_from(
-    start: &str,
-    dependencies: &HashMap<String, Vec<String>>,
-    visited: &mut HashSet<String>,
-    order: &mut Vec<String>,
-) {
-    let mut stack = vec![(start.to_owned(), 0)];
-    while let Some((name, index)) = stack.last().cloned() {
-        let Some(next) = dependencies[&name].get(index) else {
-            stack.pop();
-            order.push(name);
-            continue;
-        };
-        stack.last_mut().expect("the stack was just read from").1 += 1;
-        if visited.insert(next.clone()) {
-            stack.push((next.clone(), 0));
-        }
-    }
-}
-
 /// The names that read themselves, directly or through others: each strongly connected component
 /// of more than one name, or of one that reads itself. Walks back over the whole component, not
 /// only the path one back edge came along.
-fn cyclic_names(order: &[String], dependencies: &HashMap<String, Vec<String>>) -> HashSet<String> {
-    let mut reversed = HashMap::<String, Vec<String>>::new();
-    for (name, dependencies) in dependencies {
-        for dependency in dependencies {
-            reversed
-                .entry(dependency.clone())
-                .or_default()
-                .push(name.clone());
+fn cyclic_names<'a>(order: &[&'a str], dependencies: &Dependencies<'a>) -> FxHashSet<&'a str> {
+    let mut reversed = Dependencies::default();
+    for (&name, reads) in dependencies {
+        for &read in reads {
+            reversed.entry(read).or_default().push(name);
         }
     }
-    let mut visited = HashSet::new();
-    let mut invalid = HashSet::new();
-    for name in order.iter().rev() {
-        if !visited.insert(name.clone()) {
+    let mut visited = FxHashSet::default();
+    let mut invalid = FxHashSet::default();
+    let mut component = Vec::new();
+    let mut stack = Vec::new();
+    for &name in order.iter().rev() {
+        if !visited.insert(name) {
             continue;
         }
-        let component = component_of(name, &reversed, &mut visited);
-        if component.len() > 1 || dependencies[name].contains(name) {
-            invalid.extend(component);
+        component.clear();
+        stack.push(name);
+        while let Some(at) = stack.pop() {
+            component.push(at);
+            for &next in reversed.get(at).into_iter().flatten() {
+                if visited.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        if component.len() > 1
+            || dependencies
+                .get(name)
+                .is_some_and(|reads| reads.contains(&name))
+        {
+            invalid.extend(component.iter().copied());
         }
     }
     invalid
-}
-
-/// Everything that can reach `start` by reading, not yet `visited`: its strongly connected
-/// component, when the walk goes in finishing order.
-fn component_of(
-    start: &str,
-    reversed: &HashMap<String, Vec<String>>,
-    visited: &mut HashSet<String>,
-) -> Vec<String> {
-    let mut component = Vec::new();
-    let mut stack = vec![start.to_owned()];
-    while let Some(at) = stack.pop() {
-        component.push(at.clone());
-        for next in reversed.get(&at).into_iter().flatten() {
-            if visited.insert(next.clone()) {
-                stack.push(next.clone());
-            }
-        }
-    }
-    component
 }
 
 /// Where a custom property is looked up when a `var()` or `if()` is read.
@@ -564,14 +557,16 @@ pub(super) fn substitute_env_outcome<L: Lookup + ?Sized>(
         } else {
             let (written, fallback) = var_arguments(inner);
             // The name may itself be substituted, and one that comes to no name is not set.
+            let indirect;
             let name = if next_substitution(written, 0).is_some() {
-                match substitute_env_outcome(written, custom, env, depth + 1) {
+                indirect = match substitute_env_outcome(written, custom, env, depth + 1) {
                     SubOutcome::Value(val) => val,
                     SubOutcome::Cycle => return SubOutcome::Cycle,
                     SubOutcome::Invalid => String::new(),
-                }
+                };
+                indirect.as_str()
             } else {
-                written.to_owned()
+                written
             };
             let name = unbraced(name.trim());
             if is_custom_name(name) {
@@ -601,7 +596,12 @@ pub(super) fn substitute_env_outcome<L: Lookup + ?Sized>(
         if out.len().saturating_add(replacement.len()) > MAX_VARIABLE_BYTES {
             return SubOutcome::Invalid;
         }
-        push_tokens(&mut out, &replacement);
+        // 空输出没有需要分隔的前一个词元，直接接管替换结果的缓冲区。
+        if out.is_empty() {
+            out = replacement;
+        } else {
+            push_tokens(&mut out, &replacement);
+        }
         from = end + 1;
     }
     if out.len().saturating_add(value.len() - from) > MAX_VARIABLE_BYTES {
@@ -609,4 +609,125 @@ pub(super) fn substitute_env_outcome<L: Lookup + ?Sized>(
     }
     push_tokens(&mut out, &value[from..]);
     SubOutcome::Value(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_keeps_token_boundaries_and_nested_fallbacks() {
+        let vars = HashMap::from([
+            ("--n".to_owned(), "12".to_owned()),
+            ("--unit".to_owned(), "px".to_owned()),
+            ("--space".to_owned(), " ".to_owned()),
+        ]);
+        for (input, expected) in [
+            ("var(--n)", "12"),
+            ("var(--n)px", "12 px"),
+            ("var(--n)var(--unit)", "12 px"),
+            ("var(--n)var(--space)var(--unit)", "12 px"),
+            ("var(--space)var(--n) ", " 12 "),
+            ("+var(--n)", "+ 12"),
+            ("calc(var(--n) * 1px)", "calc(12 * 1px)"),
+            ("var(--missing,)var(--unit)", "px"),
+            ("var(--a,var(--b,var(--n)))%", "12 %"),
+            ("'var(--n)'", "'var(--n)'"),
+        ] {
+            assert_eq!(
+                substitute(input, &vars, 0).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        assert_eq!(substitute("var(--n)var(--missing)", &vars, 0), None);
+    }
+
+    #[test]
+    fn transfer_checks_byte_limit_before_and_after_replacement() {
+        let max = "é".repeat(MAX_VARIABLE_BYTES / 2);
+        let vars = HashMap::from([
+            ("--ok".to_owned(), max.clone()),
+            ("--over".to_owned(), format!("{max}!")),
+        ]);
+        assert_eq!(substitute("var(--ok)", &vars, 0), Some(max));
+        for input in [
+            "var(--over)",
+            "var(--ok)!",
+            "!var(--ok)",
+            "var(--x,var(--over))",
+        ] {
+            assert_eq!(substitute(input, &vars, 0), None, "{input}");
+        }
+    }
+
+    fn resolve(custom: &HashMap<String, String>) -> Style {
+        let mut inherited = Style::new();
+        inherited.insert("--base".into(), "7px".into());
+        let mut resolved = inherited.clone();
+        resolve_custom_into(
+            custom,
+            &mut resolved,
+            &inherited,
+            &FxHashMap::default(),
+            &Environment::default(),
+        );
+        resolved
+    }
+
+    #[test]
+    fn independent_reads_skip_the_graph_but_keep_substitution_limits() {
+        let mut custom = HashMap::from([("--a".into(), "var(--base)".into())]);
+        assert!(var_dependencies(&custom).is_empty());
+        assert_eq!(resolve(&custom).get("--a").unwrap(), "7px");
+        custom.insert("--b".into(), "var(--missing,var(--base))".into());
+        custom.insert("--quoted".into(), "'var(--a)'".into());
+        custom.insert("--bad".into(), "var(--missing)".into());
+        custom.insert("--large".into(), "x".repeat(MAX_VARIABLE_BYTES + 1));
+        assert!(var_dependencies(&custom).is_empty());
+        let resolved = resolve(&custom);
+        assert_eq!(resolved.get("--b").unwrap(), "7px");
+        assert_eq!(resolved.get("--quoted").unwrap(), "'var(--a)'");
+        assert!(resolved.get("--bad").is_none());
+        assert!(resolved.get("--large").is_none());
+    }
+
+    #[test]
+    fn unused_fallback_edges_still_invalidate_entire_components() {
+        let custom = HashMap::from([
+            ("--self".into(), "var(--base,var(--self))".into()),
+            ("--a".into(), "var(--b,var(--c))".into()),
+            ("--b".into(), "var(--a)".into()),
+            ("--c".into(), "var(--b)".into()),
+            ("--d".into(), "var(--c,var(--base))".into()),
+            ("--e".into(), "var(--d)".into()),
+        ]);
+        let resolved = resolve(&custom);
+        for name in ["--self", "--a", "--b", "--c"] {
+            assert!(resolved.get(name).is_none(), "{name}");
+        }
+        assert_eq!(resolved.get("--e").unwrap(), "7px");
+    }
+
+    #[test]
+    fn indirect_reads_and_untaken_if_cycles_stay_demand_driven() {
+        let custom = HashMap::from([
+            ("--name".into(), "--base".into()),
+            ("--a".into(), "var(var(--name))".into()),
+            (
+                "--b".into(),
+                "if(style(--base: 7px): var(--a); else: var(--b))".into(),
+            ),
+        ]);
+        assert_eq!(resolve(&custom).get("--b").unwrap().trim(), "7px");
+    }
+
+    #[test]
+    fn long_dependency_chains_do_not_spend_substitution_depth() {
+        let mut custom = HashMap::from([("--v0".into(), "var(--base)".into())]);
+        for i in 1..=2048 {
+            custom.insert(format!("--v{i}"), format!("var(--v{})", i - 1));
+        }
+        assert_eq!(resolve(&custom).get("--v2048").unwrap(), "7px");
+    }
 }

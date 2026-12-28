@@ -21,6 +21,7 @@ use super::Identity;
 /// A request as the server read it.
 #[derive(Debug)]
 pub struct Asked {
+    pub stream: u32,
     /// The connection it came on, counting from 0 in the order they were accepted.
     pub connection: usize,
     pub method: String,
@@ -244,6 +245,7 @@ async fn stream(
         bytes.extend_from_slice(&piece);
     }
     let asked = Asked {
+        stream: respond.stream_id().as_u32(),
         connection,
         method: parts.method.to_string(),
         authority: parts

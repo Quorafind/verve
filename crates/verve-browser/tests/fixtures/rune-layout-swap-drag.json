@@ -1,0 +1,10 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "click", "key": "layout-handle", "hold": 0.03 },
+  { "t": 0.20, "type": "drag", "key": "layout-heading-left", "to": "layout-card-tabs", "dur": 0.23 },
+  { "t": 0.52, "type": "click", "key": "layout-done", "hold": 0.03 },
+  { "t": 0.75, "type": "click", "key": "layout-handle", "hold": 0.03 },
+  { "t": 0.88, "type": "drag", "key": "layout-heading-right", "to": "layout-drop-left", "dur": 0.23 },
+  { "t": 1.22, "type": "key", "name": "Escape" },
+  { "t": 1.40, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

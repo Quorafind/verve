@@ -36,6 +36,14 @@ pub use traced::TracedValue;
 use crate::context::Context;
 use crate::vm::{GcZeal, HeapOptions, Vm};
 
+// 泛型关联常量可能在多个代码生成单元中拥有不同的地址。
+// 先按固定大小排除无关对象，再由堆验证实际类型。
+#[inline]
+fn is_managed_cell<T: Trace + 'static>(cell: CellPtr, kind: &CellKind) -> bool {
+    matches!(kind.size, SizeRule::Fixed(n) if n == size_of::<ManagedCell<T>>())
+        && cell.is_managed::<T>()
+}
+
 /// Converts [`GcZeal`] into [`Heap::set_zeal`]'s allocation interval.
 #[must_use]
 pub(crate) const fn gc_zeal_to_heap_every(zeal: GcZeal) -> Option<u32> {
@@ -200,39 +208,64 @@ impl Context {
         self.process_pending_finalizations();
     }
 
-    /// Ages compiled JIT code across idle GC cycles when no JS frame is active, detaching
-    /// unexecuted cold functions so the immediately following heap collection reclaims their
-    /// executable slabs and T2 metadata.
+    /// Ages compiled JIT code, cold bytecode, and cold `FeedbackVector`s in two fused live-heap
+    /// passes when no JS frame is active, returning `true` if any references were detached and a
+    /// follow-up full GC should reclaim them.
     ///
     /// Caller must run a full GC immediately beforehand so `for_each_live_cell` visits only live,
     /// accurately relocated heap cells.
-    #[cfg(feature = "jit")]
-    fn age_cold_jit_code(&mut self) -> bool {
+    fn age_cold_for_collect_gc(&mut self) -> bool {
         if self.vm.frames.len() > 1 {
             return false;
         }
-        let stats = self.vm.jit_state.stats();
-        if stats.live_functions == 0 {
-            return false;
-        }
-        let max_live = self.vm.jit_options.max_live_code_bytes;
-        let high_pressure = max_live > 0 && stats.live_code_bytes >= max_live.saturating_mul(3) / 4;
-        let mut flushed = 0usize;
+        #[cfg(feature = "jit")]
+        let (jit_active, high_pressure) = {
+            let stats = self.vm.jit_state.stats();
+            let max_live = self.vm.jit_options.max_live_code_bytes;
+            let pressure = max_live > 0 && stats.live_code_bytes >= max_live.saturating_mul(3) / 4;
+            (stats.live_functions > 0, pressure)
+        };
+        #[cfg(feature = "jit")]
+        let mut jit_flushed = 0usize;
+        #[cfg(feature = "jit")]
+        let sfi_kind = &raw const crate::vm::sfi::SFI_CELL_KIND;
+        let mut flushed_codes = rustc_hash::FxHashMap::<usize, CellPtr>::default();
+
         self.heap.for_each_live_cell(|cell, kind| {
-            if core::ptr::eq(kind, &raw const crate::vm::sfi::SFI_CELL_KIND)
+            #[cfg(feature = "jit")]
+            if jit_active
+                && core::ptr::eq(kind, sfi_kind)
                 && crate::vm::sfi::SharedFunctionInfo::age_jit_code(cell, high_pressure)
             {
-                flushed += 1;
+                jit_flushed += 1;
+                return;
+            }
+            if is_managed_cell::<crate::vm::CodeBlock>(cell, kind)
+                && let Some(stub_cell) = crate::vm::CodeBlock::age_for_flush_cell(cell, false)
+            {
+                flushed_codes.insert(cell.addr(), stub_cell);
             }
         });
-        if flushed > 0 {
-            self.heap.for_each_live_cell(|cell, kind| {
-                if core::ptr::eq(kind, &raw const crate::vm::sfi::SFI_CELL_KIND) {
-                    crate::vm::sfi::SharedFunctionInfo::retry_budget_deferred(cell);
-                }
-            });
-        }
-        flushed > 0
+
+        #[cfg(feature = "jit")]
+        let retry_jit = jit_flushed > 0;
+        #[cfg(not(feature = "jit"))]
+        let retry_jit = false;
+        let mut detached_any = retry_jit || !flushed_codes.is_empty();
+        let fn_kind = &raw const crate::object::cell::FUNCTION_OBJECT_CELL_KIND;
+        self.heap.for_each_live_cell(|cell, kind| {
+            #[cfg(feature = "jit")]
+            if retry_jit && core::ptr::eq(kind, sfi_kind) {
+                crate::vm::sfi::SharedFunctionInfo::retry_budget_deferred(cell);
+                return;
+            }
+            if core::ptr::eq(kind, fn_kind)
+                && crate::object::cell::cell_function_flush_if_cold(cell, &flushed_codes)
+            {
+                detached_any = true;
+            }
+        });
+        detached_any
     }
 
     /// Advances two-epoch bytecode and feedback-vector aging when no JS frame is active, flushing
@@ -246,10 +279,9 @@ impl Context {
         if self.vm.frames.len() > 1 {
             return false;
         }
-        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
         let mut flushed_codes = rustc_hash::FxHashMap::<usize, CellPtr>::default();
         self.heap.for_each_live_cell(|cell, kind| {
-            if core::ptr::eq(kind, code_block_kind)
+            if is_managed_cell::<crate::vm::CodeBlock>(cell, kind)
                 && let Some(stub_cell) = crate::vm::CodeBlock::age_for_flush_cell(cell, force)
             {
                 flushed_codes.insert(cell.addr(), stub_cell);
@@ -267,34 +299,17 @@ impl Context {
         detached_any
     }
 
-    /// Trims descriptor lookup hash caches and dead weak shape transition tables after full GC.
-    fn trim_shape_caches(&self) {
+    /// Trims descriptor lookup hash caches, dead weak shape transition tables, transient
+    /// `CachedModule` caches, and idle UTF-8 script source buffers in a single live-heap pass
+    /// after full GC.
+    fn trim_post_gc_caches(&self, force: bool) {
         let shape_kind = &raw const crate::object::shape::v2::SHAPE_CELL_KIND;
+        let gc_epoch = self.heap.stats().collections.wrapping_add(1).max(1);
         self.heap.for_each_live_cell(|cell, kind| {
             if core::ptr::eq(kind, shape_kind) {
                 crate::object::shape::v2::ShapeCell::trim_idle_caches(cell);
-            }
-        });
-    }
-
-    /// Releases transient decoded string/scope caches retained by live mmap-backed `CachedModule`
-    /// instances after full GC.
-    fn trim_cached_modules(&self) {
-        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
-        let gc_epoch = self.heap.stats().collections.wrapping_add(1).max(1);
-        self.heap.for_each_live_cell(|cell, kind| {
-            if core::ptr::eq(kind, code_block_kind) {
+            } else if is_managed_cell::<crate::vm::CodeBlock>(cell, kind) {
                 crate::vm::CodeBlock::trim_cached_module_for_cell(cell, gc_epoch);
-            }
-        });
-    }
-
-    /// Compresses large idle UTF-8 script source buffers held by live `CodeBlock` cells.
-    fn compress_idle_sources(&self, force: bool) {
-        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
-        let gc_epoch = self.heap.stats().collections.wrapping_add(1).max(1);
-        self.heap.for_each_live_cell(|cell, kind| {
-            if core::ptr::eq(kind, code_block_kind) {
                 crate::vm::CodeBlock::compress_source_if_idle_for_cell(cell, gc_epoch, force);
             }
         });
@@ -306,17 +321,10 @@ impl Context {
         // Run full GC first so every allocated cell visited below is guaranteed live and all
         // cross-cell pointers (`cached_stub`, `sfi`, `transitions`, etc.) have been relocated.
         self.collect_heap();
-        #[cfg(feature = "jit")]
-        let jit_flushed = self.age_cold_jit_code();
-        #[cfg(not(feature = "jit"))]
-        let jit_flushed = false;
-        let bc_flushed = self.age_cold_bytecode_and_feedback(false);
-        if jit_flushed || bc_flushed {
+        if self.age_cold_for_collect_gc() {
             self.collect_heap();
         }
-        self.trim_shape_caches();
-        self.trim_cached_modules();
-        self.compress_idle_sources(false);
+        self.trim_post_gc_caches(false);
         self.heap.trim_free_pools(4);
         #[cfg(feature = "jit")]
         (crate::vm::jit::hooks().clear_thread_caches)();
@@ -360,9 +368,7 @@ impl Context {
 
         let _ = self.age_cold_bytecode_and_feedback(true);
         self.collect_heap();
-        self.trim_shape_caches();
-        self.trim_cached_modules();
-        self.compress_idle_sources(true);
+        self.trim_post_gc_caches(true);
         self.heap.trim_free_pools(0);
         #[cfg(feature = "jit")]
         (crate::vm::jit::hooks().clear_thread_caches)();
@@ -380,10 +386,9 @@ impl Context {
     /// cells on this context's heap (for memory telemetry).
     #[must_use]
     pub fn code_block_memory_summary(&self) -> (usize, usize, usize) {
-        let code_block_kind = managed_shape::<crate::vm::CodeBlock>().kind;
         let (mut compiled, mut lazy, mut bytes) = (0usize, 0usize, 0usize);
         self.heap.for_each_live_cell(|cell, kind| {
-            if core::ptr::eq(kind, code_block_kind) {
+            if is_managed_cell::<crate::vm::CodeBlock>(cell, kind) {
                 let (is_compiled, sz) = crate::vm::CodeBlock::offheap_summary_for_cell(cell);
                 if is_compiled {
                     compiled += 1;
@@ -400,8 +405,6 @@ impl Context {
     /// source text buffers, `CachedModule` backings, and `DescriptorArrayData` tables).
     #[must_use]
     pub fn detailed_offheap_summary(&self) -> String {
-        let cb_k = managed_shape::<crate::vm::CodeBlock>().kind;
-        let desc_k = managed_shape::<crate::object::shape::v2::DescriptorArrayData>().kind;
         let mut seen_src = rustc_hash::FxHashSet::default();
         let mut seen_mod = rustc_hash::FxHashSet::default();
         let mut seen_sinfo = rustc_hash::FxHashSet::default();
@@ -409,7 +412,7 @@ impl Context {
         let mut desc_cnt = 0usize;
         let mut desc_bytes = 0usize;
         self.heap.for_each_live_cell(|cell, kind| {
-            if core::ptr::eq(kind, cb_k) {
+            if is_managed_cell::<crate::vm::CodeBlock>(cell, kind) {
                 crate::vm::CodeBlock::inspect_offheap_for_cell(
                     cell,
                     &mut seen_src,
@@ -417,7 +420,7 @@ impl Context {
                     &mut seen_sinfo,
                     &mut acc,
                 );
-            } else if core::ptr::eq(kind, desc_k) {
+            } else if is_managed_cell::<crate::object::shape::v2::DescriptorArrayData>(cell, kind) {
                 desc_cnt += 1;
                 desc_bytes +=
                     crate::object::shape::v2::DescriptorArrayData::estimated_offheap_bytes_for_cell(
@@ -456,11 +459,6 @@ impl Context {
     /// Detailed live-cell histogram distinguishing major `ManagedCell<T>` payloads by type name.
     #[must_use]
     pub fn detailed_cell_histogram(&self) -> Vec<(&'static str, usize, usize)> {
-        let cb_k = managed_shape::<crate::vm::CodeBlock>().kind;
-        let decl_k = managed_shape::<crate::environments::DeclarativeEnvironment>().kind;
-        let env_node_k = managed_shape::<crate::environments::EnvironmentNode>().kind;
-        let desc_k = managed_shape::<crate::object::shape::v2::DescriptorArrayData>().kind;
-        let proto_k = managed_shape::<crate::object::prototype::ProtoInfo>().kind;
         let mut by_kind: rustc_hash::FxHashMap<&'static str, (usize, usize)> =
             rustc_hash::FxHashMap::default();
         for (name, cnt, bytes) in self.heap.live_cell_histogram() {
@@ -468,19 +466,19 @@ impl Context {
                 by_kind.insert(name, (cnt, bytes));
             }
         }
-        self.heap.for_each_live_cell(|_cell, kind| {
+        self.heap.for_each_live_cell(|cell, kind| {
             if kind.name != "ManagedCell" {
                 return;
             }
-            let label = if core::ptr::eq(kind, cb_k) {
+            let label = if is_managed_cell::<crate::vm::CodeBlock>(cell, kind) {
                 "CodeBlock"
-            } else if core::ptr::eq(kind, decl_k) {
+            } else if is_managed_cell::<crate::environments::DeclarativeEnvironment>(cell, kind) {
                 "DeclEnv"
-            } else if core::ptr::eq(kind, env_node_k) {
+            } else if is_managed_cell::<crate::environments::EnvironmentNode>(cell, kind) {
                 "EnvNode"
-            } else if core::ptr::eq(kind, desc_k) {
+            } else if is_managed_cell::<crate::object::shape::v2::DescriptorArrayData>(cell, kind) {
                 "DescArray"
-            } else if core::ptr::eq(kind, proto_k) {
+            } else if is_managed_cell::<crate::object::prototype::ProtoInfo>(cell, kind) {
                 "ProtoInfo"
             } else {
                 "ManagedOther"

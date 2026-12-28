@@ -2,6 +2,7 @@
 //! RSA encryption/decryption (OAEP & PKCS#1 v1.5), and ECDH / X25519 key agreement.
 
 use p256::ecdsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
+#[cfg(feature = "node")]
 use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
 use rsa::{BigUint, Oaep, Pkcs1v15Encrypt, Pkcs1v15Sign, Pss, RsaPrivateKey};
 use sha1::Sha1;
@@ -22,6 +23,8 @@ pub(crate) enum RsaEncPadding {
     Oaep { hash: HashAlg },
 }
 
+/// The padding of `privateEncrypt`/`publicDecrypt`, which only `node:crypto` has.
+#[cfg(feature = "node")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RsaPrivEncPadding {
     Pkcs1v15,
@@ -339,6 +342,7 @@ fn fixed_be(n: &BigUint, width: usize) -> Vec<u8> {
 }
 
 /// RSA private-key encryption (`RSA_private_encrypt`, PKCS#1 v1.5 type-1 block or raw).
+#[cfg(feature = "node")]
 pub(crate) fn rsa_private_encrypt(
     key: &AsymKey,
     data: &[u8],
@@ -378,6 +382,7 @@ pub(crate) fn rsa_private_encrypt(
 }
 
 /// RSA public-key decryption (`RSA_public_decrypt`, PKCS#1 v1.5 type-1 block or raw).
+#[cfg(feature = "node")]
 pub(crate) fn rsa_public_decrypt(
     key: &AsymKey,
     data: &[u8],

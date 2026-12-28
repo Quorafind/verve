@@ -14,9 +14,9 @@ use verve_gpu::webgl::state::WebGlAttributes;
 use crate::bind::{Accessor, Kind, WebIdlClass, extend_prototype, handle_of, webidl_class};
 use crate::canvas::context2d::CanvasOwner;
 use crate::canvas::store::{
-    CanvasId, ContextMode, canvas_object, illegal_invocation, owner_value_of,
+    CanvasId, CanvasStore, ContextMode, canvas_object, illegal_invocation, owner_value_of,
 };
-use crate::dom::NodeId;
+use crate::dom::{Dom, Namespace, NodeId};
 use crate::state::shared;
 
 /// Extracts the `CanvasId` behind a `WebGLRenderingContext` or `WebGL2RenderingContext`.
@@ -131,6 +131,44 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+// 离树的能力探测只有在同文档已有绘制目标时才值得预热。只在首个上下文尝试
+// 有界查找，避免构造整棵 DOM 的后代列表或触发布局。漏判仍走正常的资源初始化。
+fn should_prewarm_adapter(
+    dom: &Dom,
+    canvas: &CanvasStore,
+    node: NodeId,
+    hidden: bool,
+    first: bool,
+) -> bool {
+    const PROBE_SLOTS: usize = 2048;
+    let html_canvas = |id| {
+        dom.get(id).is_some_and(|n| {
+            n.namespace == Namespace::Html
+                && n.tag() == Some("canvas")
+                && n.attr("hidden").is_none()
+        })
+    };
+    if hidden || !html_canvas(node) {
+        return false;
+    }
+    if dom.is_connected(node) {
+        return true;
+    }
+    if !first {
+        return false;
+    }
+    let document = dom.node_document(node);
+    (0..PROBE_SLOTS)
+        .filter_map(|index| dom.id_at(index))
+        .any(|id| {
+            // 已返回过上下文的画布已锁定模式，不是离树探测之后的新绘制目标。
+            dom.is_connected(id)
+                && html_canvas(id)
+                && !canvas.elements.contains_key(&id)
+                && dom.node_document(id) == document
+        })
+}
+
 /// Returns (or creates) a WebGL 1 or WebGL 2 context for `<canvas>` `node`.
 pub fn context_for_element(
     node: NodeId,
@@ -168,6 +206,10 @@ pub fn context_for_element(
             state.canvas.owners.insert(id, CanvasOwner::Element(node));
             state.canvas.modes.insert(id, mode);
             state.canvas.elements.insert(node, id);
+            let first = state.canvas.gpu.webgl.len() == 1 || state.canvas.elements.len() == 1;
+            if should_prewarm_adapter(&state.dom, &state.canvas, node, state.hidden, first) {
+                verve_gpu::webgl::prewarm_shared_webgl_adapter();
+            }
             id
         }
     };
@@ -630,26 +672,46 @@ const GL_CONSTANTS: &[(&str, u32)] = &[
 ];
 
 fn install_gl_constants(context: &mut Context, target: &JsObject) -> JsResult<()> {
-    for &(name, value) in GL_CONSTANTS {
-        define_const(context, target, name, value)?;
+    use boa_engine::string::{JsStr, StaticString};
+
+    // 两个构造器及各自的原型只共享只读键名，属性仍按表中顺序逐个定义。
+    static NAMES: [StaticString; GL_CONSTANTS.len()] = {
+        let mut names = [StaticString::new(JsStr::latin1(b"")); GL_CONSTANTS.len()];
+        let mut i = 0;
+        while i < GL_CONSTANTS.len() {
+            let name = GL_CONSTANTS[i].0;
+            assert!(name.is_ascii());
+            names[i] = StaticString::new(JsStr::latin1(name.as_bytes()));
+            i += 1;
+        }
+        names
+    };
+    for (name, &(_, value)) in NAMES.iter().zip(GL_CONSTANTS) {
+        define_const(context, target, JsString::from_static(name), value)?;
     }
     for i in 0..32u32 {
-        define_const(context, target, &format!("TEXTURE{i}"), gl::TEXTURE0 + i)?;
+        let name = JsString::from(format!("TEXTURE{i}"));
+        define_const(context, target, name, gl::TEXTURE0 + i)?;
     }
     for i in 0..16u32 {
         define_const(
             context,
             target,
-            &format!("COLOR_ATTACHMENT{i}"),
+            JsString::from(format!("COLOR_ATTACHMENT{i}")),
             gl::COLOR_ATTACHMENT0 + i,
         )?;
     }
     Ok(())
 }
 
-fn define_const(context: &mut Context, target: &JsObject, name: &str, value: u32) -> JsResult<()> {
+fn define_const(
+    context: &mut Context,
+    target: &JsObject,
+    name: JsString,
+    value: u32,
+) -> JsResult<()> {
     target.define_property_or_throw(
-        JsString::from(name),
+        name,
         PropertyDescriptor::builder()
             .value(value)
             .writable(false)
@@ -658,4 +720,58 @@ fn define_const(context: &mut Context, target: &JsObject, name: &str, value: u32
         context,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_prewarm_requires_a_foreground_html_canvas_in_the_same_document() {
+        let mut dom = Dom::new();
+        let canvas = CanvasStore::default();
+        let eligible = |dom: &Dom, node, hidden, first| {
+            should_prewarm_adapter(dom, &canvas, node, hidden, first)
+        };
+        let body = dom.body;
+        let probe = dom.create_element("canvas");
+        assert!(!eligible(&dom, probe, false, true));
+        let foreign = dom.create_element_ns("canvas", Namespace::Svg);
+        assert!(dom.append(body, foreign));
+        assert!(!eligible(&dom, probe, false, true));
+
+        let target = dom.create_element("canvas");
+        assert!(dom.append(body, target));
+        assert!(eligible(&dom, probe, false, true));
+        assert!(!eligible(&dom, probe, true, true));
+        assert!(!eligible(&dom, probe, false, false));
+        assert!(!eligible(&dom, foreign, false, true));
+        assert!(!eligible(&dom, target, true, true));
+        assert!(eligible(&dom, target, false, false));
+
+        let other = dom.create_document();
+        dom.set_owner(probe, other);
+        assert!(!eligible(&dom, probe, false, true));
+    }
+
+    #[test]
+    fn adapter_prewarm_skips_hidden_and_locked_targets() {
+        let mut dom = Dom::new();
+        let mut canvas = CanvasStore::default();
+        let probe = dom.create_element("canvas");
+        let target = dom.create_element("canvas");
+        assert!(dom.append(dom.body, target));
+        dom.set_attr(target, "hidden", "");
+        assert!(!should_prewarm_adapter(&dom, &canvas, probe, false, true));
+        assert!(!should_prewarm_adapter(&dom, &canvas, target, false, true));
+        dom.remove_attr(target, "hidden");
+        assert!(should_prewarm_adapter(&dom, &canvas, probe, false, true));
+        let id = canvas.allocate();
+        canvas.elements.insert(target, id);
+        canvas.modes.insert(id, ContextMode::TwoD);
+        assert!(!should_prewarm_adapter(&dom, &canvas, probe, false, true));
+        let free = dom.create_element("canvas");
+        assert!(dom.append(dom.body, free));
+        assert!(should_prewarm_adapter(&dom, &canvas, probe, false, true));
+    }
 }

@@ -115,14 +115,18 @@ impl FastState {
             });
         };
 
-        let obj_shape_root = TempRoot::new(obj_shape_cell);
-        let proto_root = TempRoot::new(proto_cell);
-        let validity_cell = match heap {
-            Some(heap) => ensure_valid_cell(proto_root.cell_ptr(), heap),
-            None => existing_valid_cell(proto_root.cell_ptr())?,
+        // 命中时只读取已有标记，不分配堆对象。新建标记可能移动对象，需保留临时根。
+        let (obj_shape_cell, validity_cell) = if let Some(valid) = existing_valid_cell(proto_cell) {
+            (obj_shape_cell, valid)
+        } else {
+            let heap = heap?;
+            let obj_shape_root = TempRoot::new(obj_shape_cell);
+            let proto_root = TempRoot::new(proto_cell);
+            let valid = ensure_valid_cell(proto_root.cell_ptr(), heap);
+            (obj_shape_root.cell_ptr(), valid)
         };
         Some(Self {
-            obj_shape: ShapeView::from_cell(obj_shape_root.cell_ptr()).to_heap_shape(),
+            obj_shape: ShapeView::from_cell(obj_shape_cell).to_heap_shape(),
             obj_unique_count,
             proto_validity: Some(HeapValidityCell::from_cell_ptr(validity_cell)),
             keys,
@@ -162,7 +166,8 @@ impl FastState {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-for-in-iterator-objects
 #[derive(Debug, Clone, Trace, JsData)]
-pub(crate) struct ForInIterator {
+#[doc(hidden)]
+pub struct ForInIterator {
     object: HeapObj,
     fast: Option<FastState>,
     done: bool,
@@ -339,5 +344,78 @@ impl ForInIterator {
         drop(iterator);
         mark_dirty_cell(iterator_obj.cell_ptr());
         res
+    }
+
+    /// Creates a standard `ForInIterator` for `boa_jit` runtime helpers.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn create_for_in_iterator_jit(object: JsObject, context: &mut Context) -> JsObject {
+        Self::create_for_in_iterator(object, context)
+    }
+
+    /// Reconstructs a mid-iteration `ForInIterator` during T2 deoptimization, preserving the
+    /// exact ECMA-262 `visited_keys` / `remaining_keys` boundary.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn create_for_in_iterator_at(
+        object: JsObject,
+        visited: Vec<JsString>,
+        remaining: Vec<JsString>,
+        context: &mut Context,
+    ) -> JsObject {
+        let mut iter = Self::new(object);
+        iter.object_was_visited = true;
+        iter.visited_keys.extend(visited);
+        iter.remaining_keys.extend(remaining);
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            context.intrinsics().constructors().iterator().prototype(),
+            iter,
+            &mut context.heap,
+        )
+        .upcast()
+    }
+
+    /// Collects `(obj_shape_cell, proto_validity_cell, enumerable_string_keys)` for a plain
+    /// non-dictionary ordinary object whose prototype chain has no indexed properties and no
+    /// enumerable string keys (used by T2 `for...in` enum-cache lowering).
+    #[doc(hidden)]
+    pub fn try_collect_fast_for_in_keys(
+        obj_cell: CellPtr,
+        heap: &mut Heap,
+    ) -> Option<(CellPtr, Option<CellPtr>, Vec<JsString>)> {
+        if !has_ordinary_for_in_methods(cell_vtable(obj_cell)) {
+            return None;
+        }
+        let (obj_shape_cell, direct_proto, keys) = {
+            let obj_ref = cell_try_borrow::<ErasedObjectData>(obj_cell).ok()?;
+            let obj_props = obj_ref.properties();
+            if !obj_props.indexed_properties_is_empty() {
+                return None;
+            }
+            let obj_sv = obj_props.shape();
+            if obj_sv.is_unique() {
+                return None;
+            }
+            let direct_proto = obj_sv.prototype_ptr();
+            if let Some(proto_cell) = direct_proto
+                && !prototype_chain_has_no_enumerable_keys(proto_cell)
+            {
+                return None;
+            }
+            let mut keys = Vec::new();
+            obj_sv.collect_enumerable_string_keys(&mut keys);
+            (obj_sv.cell_ptr(), direct_proto, keys)
+        };
+        let Some(proto_cell) = direct_proto else {
+            return Some((obj_shape_cell, None, keys));
+        };
+        if let Some(valid) = existing_valid_cell(proto_cell) {
+            return Some((obj_shape_cell, Some(valid), keys));
+        }
+        let obj_shape_root = TempRoot::new(obj_shape_cell);
+        let proto_root = TempRoot::new(proto_cell);
+        let valid = ensure_valid_cell(proto_root.cell_ptr(), heap);
+        Some((obj_shape_root.cell_ptr(), Some(valid), keys))
     }
 }

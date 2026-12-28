@@ -20,6 +20,9 @@ pub enum ChromeIcon {
     Plus,
     TabClose,
     Sidebar,
+    SidebarRight,
+    Layout,
+    TabBar,
     Lock,
     Shield,
     Globe,
@@ -62,8 +65,22 @@ pub enum ChromeIcon {
 }
 
 impl ChromeIcon {
+    pub fn for_component(component: super::components::Component) -> Self {
+        use super::components::Component;
+        match component {
+            Component::Navigation => Self::Back,
+            Component::Address => Self::Search,
+            Component::Favorites => Self::Star,
+            Component::Pinned => Self::Pin,
+            Component::Tabs => Self::Layers,
+            Component::TabBar => Self::TabBar,
+            Component::Spaces => Self::Spaces,
+            Component::Tools => Self::Settings,
+        }
+    }
+
     /// Complete list of chrome icons for exhaustive validation in tests.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 50] = [
         Self::Back,
         Self::Forward,
         Self::Reload,
@@ -72,6 +89,9 @@ impl ChromeIcon {
         Self::Plus,
         Self::TabClose,
         Self::Sidebar,
+        Self::SidebarRight,
+        Self::Layout,
+        Self::TabBar,
         Self::Lock,
         Self::Shield,
         Self::Globe,
@@ -137,6 +157,9 @@ impl ChromeIcon {
             Self::TabClose => {
                 br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"><path d="M4.25 4.25l7.5 7.5"/><path d="M11.75 4.25l-7.5 7.5"/></svg>"##
             }
+            Self::SidebarRight => line_icon!(r#"<rect width="18" height="18" x="3" y="3" rx="3"/><path d="M15 3v18"/>"#),
+            Self::Layout => line_icon!(r#"<rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 9h20M8 9v12M16 9v12"/>"#),
+            Self::TabBar => line_icon!(r#"<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M2 10h20M10 4v6M17 4v6"/>"#),
             Self::Sidebar => {
                 br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><path d="M9 3v18"/></svg>"##
             }

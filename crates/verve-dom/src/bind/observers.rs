@@ -587,33 +587,31 @@ fn size_object(context: &mut Context, width: f32, height: f32) -> JsResult<JsVal
 /// DOM mutations cannot force repeated synchronous layouts for subsequent observers.
 pub fn deliver_layout(context: &mut Context) -> JsResult<bool> {
     let pending_doc = crate::Document::at(context).is_some_and(|d| d.has_pending_update());
-    let (observers, skip) = {
+    let observers = {
         let state = shared(context);
         let state = state.borrow();
-        let mut list = Vec::new();
-        let mut has_unseen_target = false;
-        for o in &state.observers {
-            if o.watch == Watch::Mutation || o.targets.is_empty() {
-                continue;
-            }
-            if !has_unseen_target {
-                has_unseen_target = match o.watch {
-                    Watch::Resize => o.targets.iter().any(|t| !t.resize_seen),
-                    Watch::Intersection => o.targets.iter().any(|t| t.intersecting.is_none()),
-                    Watch::Mutation => false,
-                };
-            }
-            list.push((o.id, o.watch, o.world));
-        }
         let key = (state.layout_key(), state.observer_layout_gen);
-        let unchanged = state.layout_hook.is_some()
+        // 只有可能复用上一次采样时，才需要检查是否有新目标。
+        if state.layout_hook.is_some()
             && !state.rects_stale
             && !pending_doc
-            && !has_unseen_target
-            && state.observer_delivered == Some(key);
-        (list, unchanged)
+            && state.observer_delivered == Some(key)
+            && state.observers.iter().all(|o| match o.watch {
+                Watch::Resize => o.targets.iter().all(|t| t.resize_seen),
+                Watch::Intersection => o.targets.iter().all(|t| t.intersecting.is_some()),
+                Watch::Mutation => true,
+            })
+        {
+            return Ok(false);
+        }
+        state
+            .observers
+            .iter()
+            .filter(|o| o.watch != Watch::Mutation && !o.targets.is_empty())
+            .map(|o| (o.id, o.watch, o.world))
+            .collect::<Vec<_>>()
     };
-    if observers.is_empty() || skip {
+    if observers.is_empty() {
         return Ok(false);
     }
     // Phase 1: sample all resize and intersection entries against one coherent layout snapshot.
@@ -660,31 +658,50 @@ fn deliver_entries(id: u32, entries: Vec<JsValue>, context: &mut Context) -> JsR
     Ok(true)
 }
 
+// 采样时通常保留注册顺序。读取观察器选项或构造条目时可能重入 JS，
+// 导致目标移位或被移除，写回前必须验证索引对应的节点。
+fn sampled_target(
+    observer: &mut ObserverRecord,
+    index: usize,
+    node: NodeId,
+) -> Option<&mut ObservedTarget> {
+    if observer.targets.get(index).is_some_and(|t| t.node == node) {
+        observer.targets.get_mut(index)
+    } else {
+        observer.targets.iter_mut().find(|t| t.node == node)
+    }
+}
+
 fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
-    let targets: Vec<(NodeId, Option<[f32; 4]>)> = with_record(id, context, |o| {
-        o.targets.iter().map(|t| (t.node, t.last)).collect()
+    let targets = with_record(id, context, |o| {
+        o.targets
+            .iter()
+            .map(|t| (t.node, t.last.map(|r| [r[2], r[3]]), t.resize_seen))
+            .collect::<Vec<_>>()
     })
     .unwrap_or_default();
     let mut out = Vec::new();
-    for (node, last) in targets {
+    for (index, (node, last, seen)) in targets.into_iter().enumerate() {
         if !read_dom(context, |dom| dom.exists(node)) {
             continue;
         }
         let now = super::element::painted_size(context, node);
-        if last.is_some_and(|l| l[2] == now.width && l[3] == now.height) {
-            with_record(id, context, |o| {
-                if let Some(t) = o.targets.iter_mut().find(|t| t.node == node) {
-                    t.resize_seen = true;
-                }
-            });
+        let changed = last != Some([now.width, now.height]);
+        if seen && !changed {
             continue;
         }
         with_record(id, context, |o| {
-            if let Some(t) = o.targets.iter_mut().find(|t| t.node == node) {
-                t.last = Some([now.x, now.y, now.width, now.height]);
+            if let Some(t) = sampled_target(o, index, node) {
+                if changed {
+                    t.last = Some([now.x, now.y, now.width, now.height]);
+                }
                 t.resize_seen = true;
             }
         });
+        // 首次采样为零尺寸也要标记已见，但不发通知。
+        if !changed {
+            continue;
+        }
         let entry = native::object(context);
         let prototype = crate::state::class_prototype(context, "ResizeObserverEntry");
         entry.set_prototype_in(Some(prototype), context.heap_mut());
@@ -728,7 +745,7 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
         .unwrap_or_default();
     let (bounds, thresholds) = intersection_config(context, object.as_ref())?;
     let mut out = Vec::new();
-    for (node, last_band) in targets {
+    for (index, (node, last_band)) in targets.into_iter().enumerate() {
         if !read_dom(context, |dom| dom.exists(node)) {
             continue;
         }
@@ -750,7 +767,7 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
             continue;
         }
         with_record(id, context, |o| {
-            if let Some(t) = o.targets.iter_mut().find(|t| t.node == node) {
+            if let Some(t) = sampled_target(o, index, node) {
                 t.intersecting = Some(intersecting);
                 t.threshold_band = Some(band);
             }

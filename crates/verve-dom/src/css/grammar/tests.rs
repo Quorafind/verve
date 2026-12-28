@@ -9,6 +9,29 @@ fn refuses(property: &str, value: &str) -> bool {
 }
 
 #[test]
+fn grammar_cache_only_parses_referenced_rules_once() {
+    // 相同长度、首尾和中间字节，必须沿同一条链按完整名称查找。
+    let index = GrammarIndex::<2>::new(&[("abca", "one | two")], &[("axca", "<color>")]);
+    assert_eq!(bucket("abca"), bucket("axca"));
+    for missing in ["", "ayca", "未知", "ABCA"] {
+        assert!(index.get(missing).is_none());
+    }
+    assert!(index.parsed.iter().all(|slot| slot.get().is_none()));
+    let first = index.get("abca").unwrap();
+    assert!(matches!(first, Node::One(_)));
+    assert!(std::ptr::eq(first, index.get("abca").unwrap()));
+    assert!(index.parsed[1].get().is_none());
+    assert!(matches!(index.get("axca"), Some(Node::Type(name, _)) if name == "color"));
+}
+
+#[test]
+fn grammar_index_keeps_the_last_rule_for_a_duplicate_name() {
+    let index = GrammarIndex::<2>::new(&[("same", "bad")], &[("same", "new")]);
+    assert!(matches!(index.get("same"), Some(Node::Keyword(value)) if value == "new"));
+    assert!(index.parsed[0].get().is_none());
+}
+
+#[test]
 fn every_grammar_is_read() {
     for (name, _) in PRODUCTIONS.iter().chain(painting::PRODUCTIONS) {
         assert!(grammar_of(name, false).is_some(), "<{name}>");

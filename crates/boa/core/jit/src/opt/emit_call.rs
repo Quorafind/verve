@@ -341,6 +341,25 @@ impl GraphCtx {
                         call_state::MONOMORPHIC_FN | call_state::MONOMORPHIC_SFI
                     )
                 {
+                    if argc == 2
+                        && rstate == call_state::MONOMORPHIC_FN
+                        && self.frame.snap.object_has_own_property_fn == Some(rtarget)
+                    {
+                        let recv_fn = self.reg_val(this_reg);
+                        self.emit_guard_fn(recv_fn, rtarget, fs);
+                        let after_fs = self
+                            .after_call_frame_state(next_pc, dst)
+                            .ok_or(BuildFailure::Unsupported)?;
+                        let obj_v = self.frame.state[start];
+                        let key_v = self.frame.state[start + 1];
+                        let mode_v = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
+                        let ret = self.b.emit_val(
+                            Op::CallRuntime(RuntimeFn::HasOwnProperty, vec![obj_v, key_v, mode_v]),
+                            Some(after_fs),
+                        );
+                        self.set_reg(dst, ret, TypeSet::BOOL);
+                        return Ok(false);
+                    }
                     match self.try_emit_fn_call_inlined(
                         dst,
                         this_reg,
@@ -469,6 +488,31 @@ impl GraphCtx {
                     Some(after_fs),
                 );
                 self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 1j-2: `Object.prototype.hasOwnProperty(key)` and `Object.hasOwn(obj, key)`.
+            if !self.in_inline_ctor()
+                && ((argc == 1 && self.frame.snap.object_has_own_property_fn == Some(target_cell))
+                    || (argc == 2 && self.frame.snap.object_has_own_fn == Some(target_cell)))
+            {
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                self.emit_guard_fn(callee, target_cell, fs);
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let (obj_v, key_v, obj_first) = if argc == 1 {
+                    (self.reg_val(this_reg), self.frame.state[start], 0)
+                } else {
+                    (self.frame.state[start], self.frame.state[start + 1], 1)
+                };
+                let mode_v = self.c_val(ConstVal::Raw(RawValue::from_i32(obj_first)));
+                let ret = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::HasOwnProperty, vec![obj_v, key_v, mode_v]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::BOOL);
                 return Ok(false);
             }
 

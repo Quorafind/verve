@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+fn fallback_metadata_only_needed_for_first_usable_run_per_font() {
+    let mut recorded = HashSet::new();
+    let mut run = gpui::ShapedRun {
+        font_id: FontId(7),
+        glyphs: (0..7)
+            .map(|index| gpui::ShapedGlyph {
+                id: gpui::GlyphId(10 + index as u32),
+                position: gpui::Point::default(),
+                index,
+                is_emoji: false,
+            })
+            .collect(),
+    };
+    assert!(first_fallback_samples(&mut recorded, "       ", &run).is_none());
+    assert!(recorded.is_empty());
+    let expected = vec![('a', 11), ('b', 13), ('c', 14), ('d', 15)];
+    assert_eq!(
+        first_fallback_samples(&mut recorded, " aabcde", &run),
+        Some(expected)
+    );
+    assert!(first_fallback_samples(&mut recorded, "xyz", &run).is_none());
+    run.font_id = FontId(8);
+    assert_eq!(
+        first_fallback_samples(&mut recorded, "x", &run),
+        Some(vec![('x', 10)])
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn emoji_only_fallback_skips_localization_tables() {
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    let measurer = GpuiMeasurer::new(system);
+    let request = FontRequest {
+        lang: *b"ENG ",
+        ..FontRequest::default()
+    };
+    let key = measurer.resolve(&["Arial".to_owned()], request);
+    let run = measurer.shape("A🧙‍♀️B", key, 20.);
+    // 不同 Windows 字体版本会把组合表情拆成不同的字形。仅出现过
+    // 非表情字形的字体需要查本地化表，包括同时包含文字和表情的字体。
+    let text_fonts: HashSet<_> = run
+        .glyphs
+        .iter()
+        .filter(|glyph| !glyph.is_emoji)
+        .map(|glyph| GpuiMeasurer::font_id(glyph.font))
+        .collect();
+    assert!(!text_fonts.is_empty());
+    let inner = measurer.lock();
+    let queried: HashSet<_> = inner.halt_by_id.keys().copied().collect();
+    assert_eq!(queried, text_fonts);
+}
+
+#[test]
 fn alloc_font_key_separates_fallback_variants_while_preserving_font_id() {
     let mut variants = HashMap::new();
     let primary = FontId(42);

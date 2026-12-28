@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use verve_dom::fxhash::FxHashMap;
 use verve_dom::{NodeId, OffsetBox, Rect, Snapshot};
 
 use crate::layout::Laid;
@@ -25,7 +24,7 @@ pub(crate) struct Geometry<'a> {
     pub snapshot: &'a Snapshot,
     pub tree: &'a BoxTree,
     pub laid: &'a Laid,
-    pub sticky: &'a FxHashMap<u32, [f32; 2]>,
+    pub sticky_shift: &'a dyn Fn(usize) -> [f32; 2],
     /// The lines of each inline element in layout coordinates, worked out by `fill` when first
     /// wanted: most reads are of boxes.
     pub lines: &'a OnceLock<HashMap<NodeId, Vec<Rect>>>,
@@ -200,7 +199,13 @@ impl Geometry<'_> {
                 rect: Rect::new(0., 0., width, height),
             };
         }
-        let pushed = self.sticky.get(&(index as u32)).copied().unwrap_or([0.; 2]);
+        // 只有粘性盒本身的偏移包含吸附位移。子孙仍按布局坐标计算，
+        // 滚动后读取它们或 client* 时不需要重建整页的视口位置表。
+        let pushed = if node.props.position == Position::Sticky {
+            (self.sticky_shift)(index)
+        } else {
+            [0.; 2]
+        };
         let rect = Rect::new(at[0] + pushed[0], at[1] + pushed[1], width, height);
         let parent = if node.props.position == Position::Fixed {
             self.fixed_parent(node.node, node.parent())

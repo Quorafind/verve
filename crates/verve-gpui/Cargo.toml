@@ -19,6 +19,7 @@ gpui_platform = { workspace = true }
 # A wake from any thread, turned into a task on the OS thread by the shell's pump.
 async-channel = "2"
 verve-electron = { path = "../verve-electron", default-features = false }
+verve-browser = { path = "../verve-browser", optional = true, default-features = false, features = ["gpui"] }
 # Shared page-level protocol and Electron-free GPUI webview component.
 verve-page = { path = "../verve-page" }
 verve-webview = { path = "../verve-webview" }
@@ -54,6 +55,7 @@ windows-sys = { version = "0.61", features = [
 # GPUI's test platform: windows, keys and the input handler without a screen (`src/support_tests.rs`).
 # A dev-dependency, so no build of the `electron` binary has it (`cargo tree -e normal`).
 gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["text-system", "headless-renderer"] }
 
 # The icon, manifest and version information of electron.exe (`build.rs`, Windows only). GPUI
 # already has this crate in the graph for its own manifest, so no crate joins the lockfile.
@@ -81,6 +83,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBu
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSGeometry", "NSObject", "NSString", "objc2-core-foundation", "std"] }
 
 [features]
+# 仅在应用显式启用时给原有 Electron 页面挂载浏览器控件。
+browser-components = ["dep:verve-browser", "verve-electron/browser-components"]
 # The `electron` binary with Boa's JIT in its isolates (`crates/verve-electron`'s `jit`); see
 # `docs/jit.md`. Off by default.
 jit = ["verve-electron/jit"]

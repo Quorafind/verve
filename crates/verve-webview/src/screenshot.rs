@@ -6,16 +6,19 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(feature = "png")]
 use std::path::Path;
 use std::sync::Arc;
 
-use image::codecs::png::PngEncoder;
-use image::{ExtendedColorType, ImageEncoder};
+#[cfg(feature = "png")]
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use tiny_skia::{
     BlendMode as SkiaBlendMode, Color, FillRule, FilterQuality, Mask, Paint, Path as SkiaPath,
     PathBuilder, Pattern, Pixmap, PixmapPaint, PremultipliedColorU8, SpreadMode, Transform,
 };
-use verve_dom::canvas::{blur_pixels, unpremultiply};
+use verve_dom::canvas::blur_pixels;
+#[cfg(feature = "png")]
+use verve_dom::canvas::unpremultiply;
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
     BorderLine, DecorationStyle, DisplayList, FilterOp, FontKey, Glyphs, ImageKey, ImageTable, Rgba,
@@ -24,11 +27,12 @@ use verve_page::VideoFrameTable;
 
 mod borders;
 mod filters;
+pub mod glyph;
 mod skia;
 mod viewport;
 
 pub use crate::masked::layer_rect;
-pub use viewport::{LayerRaster, render_viewport_with_text};
+pub use viewport::{LayerRaster, raster_target, render_viewport_with_text};
 
 pub(crate) use filters::{apply_filters, filter_backdrop, filter_group_len, filter_margin};
 pub(crate) use skia::rounded;
@@ -163,7 +167,7 @@ pub fn render_with_videos(
         list,
         images,
         videos,
-        size,
+        Pixmap::new(size.0.max(1), size.1.max(1))?,
         background,
         || plan::plan(list, offset_of).commands,
         None,
@@ -180,11 +184,88 @@ pub struct GlyphMask {
     pub coverage: Vec<u8>,
 }
 
+impl GlyphMask {
+    /// 设备像素笔位先取整，再加字形偏移。损伤计算与实际绘制共用落点。
+    fn top_left(&self, px: f32, py: f32) -> (i32, i32) {
+        (
+            (px.round() as i32).saturating_add(self.left),
+            (py.round() as i32).saturating_add(self.top),
+        )
+    }
+
+    fn clipped_size(&self, (x, y): (i32, i32), (w, h): (u32, u32)) -> Option<(u32, u32)> {
+        let width = self
+            .width
+            .checked_sub(x.min(0).unsigned_abs())?
+            .min(w.saturating_sub(x.max(0) as u32));
+        let height = self
+            .height
+            .checked_sub(y.min(0).unsigned_abs())?
+            .min(h.saturating_sub(y.max(0) as u32));
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    /// 未旋转字形在设备画布上可能覆盖的像素，不包含外部裁剪或变换。
+    #[cfg(feature = "renderer-process")]
+    pub fn visible_ink(&self, px: f32, py: f32, viewport: (u32, u32)) -> Option<Rect> {
+        let (x, y) = self.top_left(px, py);
+        let (width, height) = self.clipped_size((x, y), viewport)?;
+        Some(Rect::new(
+            x.max(0) as f32,
+            y.max(0) as f32,
+            width as f32,
+            height as f32,
+        ))
+    }
+
+    /// 按设备像素裁剪后再着色。把负原点直接传给图像采样会在局部画布边缘
+    /// 重复最外侧的笔画。旋转、缩放或平移的字形交由原变换路径处理。
+    fn tinted(
+        &self,
+        position: (i32, i32),
+        clip: Option<(u32, u32)>,
+        [r, g, b, a]: Rgba,
+    ) -> Option<(i32, i32, Pixmap)> {
+        let (mut x, mut y) = position;
+        let (mut width, mut height) = (self.width, self.height);
+        let (mut left, mut top) = (0, 0);
+        if let Some(viewport) = clip {
+            (width, height) = self.clipped_size(position, viewport)?;
+            left = x.min(0).unsigned_abs();
+            top = y.min(0).unsigned_abs();
+            x = x.max(0);
+            y = y.max(0);
+        }
+        let mut tinted = Pixmap::new(width, height)?;
+        let channel = |value: f32, coverage: f32| (value * coverage * 255.).round() as u8;
+        let rows = self
+            .coverage
+            .chunks_exact(self.width as usize)
+            .skip(top as usize);
+        for (row, target) in rows.zip(tinted.pixels_mut().chunks_exact_mut(width as usize)) {
+            for (pixel, &cover) in target.iter_mut().zip(&row[left as usize..]) {
+                let alpha = a * f32::from(cover) / 255.;
+                *pixel = PremultipliedColorU8::from_rgba(
+                    channel(r, alpha),
+                    channel(g, alpha),
+                    channel(b, alpha),
+                    channel(1., alpha),
+                )
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
+        Some((x, y, tinted))
+    }
+}
+
 /// What draws the text of a screenshot: the text system that shaped the page, which knows the
 /// fonts its [`FontKey`]s name.
 pub trait GlyphRaster {
     /// Glyph `glyph` of `font` at `size` pixels; `None` when it has nothing to draw.
     fn glyph(&self, font: FontKey, glyph: u32, size: f32) -> Option<Arc<GlyphMask>>;
+
+    /// 释放可重建的字形缓存，保留已发布清单引用的字体和字形编号。
+    fn release_cached_glyphs(&self) {}
 }
 
 /// [`render_with_videos`] with the page's text, made into coverage by `glyphs`.
@@ -201,7 +282,7 @@ pub fn render_with_text(
         list,
         images,
         videos,
-        size,
+        Pixmap::new(size.0.max(1), size.1.max(1))?,
         background,
         || plan::plan(list, offset_of).commands,
         Some((glyphs, 1.)),
@@ -212,12 +293,11 @@ fn render_inner<C: AsRef<[Command]>>(
     list: &DisplayList,
     images: &ImageTable,
     videos: &VideoFrameTable,
-    (width, height): (u32, u32),
+    mut picture: Pixmap,
     background: Option<Rgba>,
     commands: impl FnOnce() -> C,
     glyphs: Option<(&dyn GlyphRaster, f32)>,
 ) -> Option<Pixmap> {
-    let mut picture = Pixmap::new(width.max(1), height.max(1))?;
     if let Some([r, g, b, a]) = background {
         picture.fill(Color::from_rgba(r, g, b, a)?);
     }
@@ -228,6 +308,7 @@ fn render_inner<C: AsRef<[Command]>>(
 }
 
 /// [`render`] as PNG bytes, with the list's own scroll offsets.
+#[cfg(feature = "png")]
 pub fn png(
     list: &DisplayList,
     images: &ImageTable,
@@ -239,6 +320,7 @@ pub fn png(
 
 /// [`png`] with the frames `videos` holds drawn where the list shows its videos (without
 /// them a ready `<video>` is an empty box).
+#[cfg(feature = "png")]
 pub fn png_with_videos(
     list: &DisplayList,
     images: &ImageTable,
@@ -252,6 +334,7 @@ pub fn png_with_videos(
 }
 
 /// A rendered picture as PNG bytes.
+#[cfg(feature = "png")]
 pub fn encode_png(picture: Pixmap) -> Result<Vec<u8>, String> {
     let (width, height) = (picture.width(), picture.height());
     // The picture is premultiplied; a PNG is straight.
@@ -265,6 +348,7 @@ pub fn encode_png(picture: Pixmap) -> Result<Vec<u8>, String> {
 }
 
 /// Writes [`png`] to `path`.
+#[cfg(feature = "png")]
 pub fn write(
     path: &Path,
     list: &DisplayList,
@@ -283,6 +367,7 @@ pub fn write(
 }
 
 /// Writes [`png_with_videos`] to `path`.
+#[cfg(feature = "png")]
 pub fn write_with_videos(
     path: &Path,
     list: &DisplayList,
@@ -340,13 +425,16 @@ pub(crate) struct Painter<'a> {
     /// The gradients rasterised so far.
     rasters: Vec<(ImageKey, Pixmap)>,
     /// The mask of the clip the last shape was drawn under.
-    mask: Option<(Rect, Mask)>,
+    mask: Option<(Rect, Arc<Mask>)>,
     /// Active 2D affine transforms stack (`Shape::TransformBegin` / `TransformEnd`).
     transforms: Vec<Transform>,
     /// Active `mix-blend-mode` stack (`Shape::BlendBegin` / `BlendEnd`).
     blends: Vec<SkiaBlendMode>,
     /// 离屏子组也应沿用同一个字体系统与字形笔位比例。
     pub(crate) glyphs: Option<(&'a dyn GlyphRaster, f32)>,
+    // 局部刷新时顶层字形和圆角组按整帧计算，在贴回画布时才平移。
+    #[cfg(feature = "renderer-process")]
+    patch_origin: (i32, i32),
 }
 
 impl<'a> Painter<'a> {
@@ -382,6 +470,8 @@ impl<'a> Painter<'a> {
             transforms: Vec::new(),
             blends: Vec::new(),
             glyphs: None,
+            #[cfg(feature = "renderer-process")]
+            patch_origin: (0, 0),
         }
     }
 
@@ -469,6 +559,19 @@ impl<'a> Painter<'a> {
     }
 
     fn draw_rounded_clip(&mut self, bounds: Rect, radii: [f32; 4], group: &[Command]) {
+        #[cfg(feature = "renderer-process")]
+        let (dx, dy) = self.patch_origin;
+        #[cfg(not(feature = "renderer-process"))]
+        let (dx, dy) = (0, 0);
+        let visible = Rect::new(
+            bounds.x - dx as f32,
+            bounds.y - dy as f32,
+            bounds.width,
+            bounds.height,
+        );
+        if self.outside(visible) {
+            return;
+        }
         let Some((left, top, width, height)) = masked::device_rect(bounds, 1.) else {
             return;
         };
@@ -516,8 +619,8 @@ impl<'a> Painter<'a> {
             ..PixmapPaint::default()
         };
         self.picture.draw_pixmap(
-            left,
-            top,
+            left.saturating_sub(dx),
+            top.saturating_sub(dy),
             out.as_ref(),
             &paint,
             self.current_transform(),
@@ -637,7 +740,7 @@ impl<'a> Painter<'a> {
                     [1., 1., 1., 1.],
                     glyphs,
                     *orientation,
-                    clip_mask.as_ref(),
+                    clip_mask.as_deref(),
                 );
             }
         }
@@ -684,7 +787,43 @@ impl<'a> Painter<'a> {
         );
     }
 
+    // 局部栅格沿用全页命令。坐标已按 DPR 缩放并扣除绘制原点。
+    // 只对覆盖范围已知的形状剔除，给边缘取整和抗锯齿留一个设备像素。
+    fn outside(&self, shown: Rect) -> bool {
+        let xf = self.current_transform();
+        if !xf.is_finite()
+            || !(xf.is_identity() || xf.is_translate())
+            || shown.width < 0.
+            || shown.height < 0.
+        {
+            return false;
+        }
+        let left = shown.x + xf.tx;
+        let top = shown.y + xf.ty;
+        let right = (shown.x + shown.width) + xf.tx;
+        let bottom = (shown.y + shown.height) + xf.ty;
+        [left, top, right, bottom].into_iter().all(f32::is_finite)
+            && (right < -1.
+                || bottom < -1.
+                || left > self.picture.width() as f32 + 1.
+                || top > self.picture.height() as f32 + 1.)
+    }
+
     fn draw(&mut self, command: &Command) {
+        let outside = match &command.shape {
+            Shape::Picture {
+                bounds, visible, ..
+            } => visible
+                .intersection(bounds)
+                .is_none_or(|shown| self.outside(shown)),
+            Shape::Fill { bounds, .. }
+            | Shape::EllipticalFill { bounds, .. }
+            | Shape::Caret { bounds, .. } => self.outside(*bounds),
+            _ => false,
+        };
+        if outside {
+            return;
+        }
         let mask = command.clip.and_then(|clip| self.mask_of(clip));
         match &command.shape {
             Shape::TransformBegin(m) => {
@@ -704,18 +843,18 @@ impl<'a> Painter<'a> {
             | Shape::Border { .. }
             | Shape::StyledBorder { .. }
             | Shape::Shadow { inset: false, .. }
-            | Shape::Caret { .. } => self.draw_box_shape(&command.shape, mask.as_ref()),
+            | Shape::Caret { .. } => self.draw_box_shape(&command.shape, mask.as_deref()),
             Shape::BackdropFilter {
                 bounds,
                 radii,
                 filters,
-            } => self.backdrop_filter(*bounds, *radii, filters, mask.as_ref()),
+            } => self.backdrop_filter(*bounds, *radii, filters, mask.as_deref()),
             Shape::Decoration {
                 bounds,
                 color,
                 style,
                 ..
-            } => self.decoration(*bounds, *color, *style, mask.as_ref()),
+            } => self.decoration(*bounds, *color, *style, mask.as_deref()),
             Shape::Picture {
                 bounds,
                 visible,
@@ -728,7 +867,7 @@ impl<'a> Painter<'a> {
                 *visible,
                 *radii,
                 (*image, *frame, *alpha),
-                mask.as_ref(),
+                mask.as_deref(),
             ),
             Shape::Video {
                 bounds,
@@ -736,7 +875,7 @@ impl<'a> Painter<'a> {
                 radii,
                 node,
                 alpha,
-            } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), mask.as_ref()),
+            } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), mask.as_deref()),
             Shape::Glyphs {
                 origin,
                 size,
@@ -744,7 +883,14 @@ impl<'a> Painter<'a> {
                 glyphs,
                 orientation,
                 ..
-            } => self.draw_glyphs(*origin, *size, *color, glyphs, *orientation, mask.as_ref()),
+            } => self.draw_glyphs(
+                *origin,
+                *size,
+                *color,
+                glyphs,
+                *orientation,
+                mask.as_deref(),
+            ),
             Shape::FilterBegin { .. }
             | Shape::FilterEnd
             | Shape::Shadow { .. }
@@ -881,63 +1027,59 @@ impl<'a> Painter<'a> {
         (raster, scale): (&dyn GlyphRaster, f32),
         origin: [f32; 2],
         size: f32,
-        [r, g, b, a]: Rgba,
+        color: Rgba,
         glyphs: &Glyphs,
         orientation: verve_layout::GlyphOrientation,
         mask: Option<&Mask>,
     ) {
+        use verve_layout::GlyphOrientation::{
+            Horizontal, SidewaysLr, VerticalSideways, VerticalUpright,
+        };
         let paint = PixmapPaint {
             blend_mode: self.current_blend(),
             ..PixmapPaint::default()
         };
         let transform = self.current_transform();
-        let channel = |value: f32, coverage: f32| (value * coverage * 255.).round() as u8;
+        let clip = transform
+            .is_identity()
+            .then_some((self.picture.width(), self.picture.height()));
         for glyph in glyphs.iter() {
             // moved_all 已变换基线原点和字号，只有共享 Glyphs 内的笔位仍是 CSS 像素。
             let advance = glyph.x * scale;
             let Some(coverage) = raster.glyph(glyph.font, glyph.id, size) else {
                 continue;
             };
-            let Some(mut tinted) = Pixmap::new(coverage.width, coverage.height) else {
-                continue;
+            let pen = match orientation {
+                Horizontal => Some((origin[0] + advance, origin[1])),
+                VerticalUpright => {
+                    Some((origin[0] - size * 0.5, origin[1] + advance + size * 0.85))
+                }
+                VerticalSideways | SidewaysLr => None,
             };
-            for (pixel, &cover) in tinted.pixels_mut().iter_mut().zip(&coverage.coverage) {
-                let alpha = a * f32::from(cover) / 255.;
-                *pixel = PremultipliedColorU8::from_rgba(
-                    channel(r, alpha),
-                    channel(g, alpha),
-                    channel(b, alpha),
-                    channel(1., alpha),
-                )
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
-            }
-            match orientation {
-                verve_layout::GlyphOrientation::Horizontal => {
-                    let x = (origin[0] + advance).round() as i32 + coverage.left;
-                    let y = origin[1].round() as i32 + coverage.top;
-                    self.picture
-                        .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
-                }
-                verve_layout::GlyphOrientation::VerticalUpright => {
-                    let x = (origin[0] - size * 0.5).round() as i32 + coverage.left;
-                    let y = (origin[1] + advance + size * 0.85).round() as i32 + coverage.top;
-                    self.picture
-                        .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
-                }
-                verve_layout::GlyphOrientation::VerticalSideways
-                | verve_layout::GlyphOrientation::SidewaysLr => {
-                    let angle = if orientation == verve_layout::GlyphOrientation::SidewaysLr {
-                        -90.0
-                    } else {
-                        90.0
-                    };
-                    let placed_xf = transform
-                        .pre_translate(origin[0], origin[1])
-                        .pre_rotate(angle)
-                        .pre_translate(advance + coverage.left as f32, coverage.top as f32);
-                    self.picture
-                        .draw_pixmap(0, 0, tinted.as_ref(), &paint, placed_xf, mask);
-                }
+            let (x, y, placed) = if let Some((px, py)) = pen {
+                let (x, y) = coverage.top_left(px, py);
+                #[cfg(feature = "renderer-process")]
+                let (x, y) = (
+                    x.saturating_sub(self.patch_origin.0),
+                    y.saturating_sub(self.patch_origin.1),
+                );
+                (x, y, transform)
+            } else {
+                let angle = if orientation == SidewaysLr {
+                    -90.0
+                } else {
+                    90.0
+                };
+                let placed = transform
+                    .pre_translate(origin[0], origin[1])
+                    .pre_rotate(angle)
+                    .pre_translate(advance + coverage.left as f32, coverage.top as f32);
+                (0, 0, placed)
+            };
+            let clip = if pen.is_some() { clip } else { None };
+            if let Some((x, y, tinted)) = coverage.tinted((x, y), clip, color) {
+                self.picture
+                    .draw_pixmap(x, y, tinted.as_ref(), &paint, placed, mask);
             }
         }
     }
@@ -1107,6 +1249,16 @@ impl<'a> Painter<'a> {
         (key, frame, alpha): (ImageKey, u32, f32),
         mask: Option<&Mask>,
     ) {
+        if mask.is_none()
+            && alpha == 1.
+            && radii == [0.; 4]
+            && self.current_blend() == SkiaBlendMode::SourceOver
+            && self.current_transform().is_identity()
+            && visible.intersection(&bounds) == Some(bounds)
+            && self.copy_opaque_picture(key, frame, bounds)
+        {
+            return;
+        }
         let Some(pixmap) = self
             .page_pixmap(key, frame)
             .or_else(|| self.vector_pixmap(key, bounds))
@@ -1114,6 +1266,44 @@ impl<'a> Painter<'a> {
             return;
         };
         self.draw_pixmap(&pixmap, bounds, visible, radii, alpha, mask);
+    }
+
+    /// 整数平移的原尺寸图在 tiny-skia 中按最近邻采样。完全不透明时，
+    /// SourceOver 等价于覆盖，直接换通道写入可省掉每张图的临时位图。
+    fn copy_opaque_picture(&mut self, key: ImageKey, frame: u32, bounds: Rect) -> bool {
+        let Some(frames) = self.images.get(key) else {
+            return false;
+        };
+        let (w, h) = (frames.width, frames.height);
+        let (x, y) = (bounds.x as u32, bounds.y as u32);
+        if w == 0
+            || h == 0
+            || bounds != Rect::new(x as f32, y as f32, w as f32, h as f32)
+            || w > self.picture.width().saturating_sub(x)
+            || h > self.picture.height().saturating_sub(y)
+        {
+            return false;
+        }
+        let Some((bytes, _)) = frames.frames.get(frame as usize) else {
+            return false;
+        };
+        // 写入前检查整帧。即使最后一个像素有透明度，回退时也要保留原底色。
+        let row_len = w as usize * 4;
+        if bytes.len() != row_len * h as usize
+            || bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
+        {
+            return false;
+        }
+        let stride = self.picture.width() as usize * 4;
+        let start = y as usize * stride + x as usize * 4;
+        let target = &mut self.picture.data_mut()[start..];
+        for (src, dst) in bytes.chunks_exact(row_len).zip(target.chunks_mut(stride)) {
+            let pixels = dst[..row_len].as_chunks_mut::<4>().0;
+            for (out, &[b, g, r, a]) in pixels.iter_mut().zip(src.as_chunks::<4>().0) {
+                *out = [r, g, b, a];
+            }
+        }
+        true
     }
 
     /// A live video frame stretched over `bounds` and cut to `visible`.
@@ -1183,6 +1373,7 @@ impl<'a> Painter<'a> {
     }
 
     /// The SVG under `key` rasterised to fill `bounds` (one pixel to a CSS pixel), made once.
+    #[cfg(feature = "svg")]
     fn vector_pixmap(&mut self, key: ImageKey, bounds: Rect) -> Option<Arc<Pixmap>> {
         let (width, height) = clamp_svg_raster_size(bounds.width, bounds.height);
         if let Some((_, pixmap)) = self
@@ -1221,6 +1412,11 @@ impl<'a> Painter<'a> {
         Some(pixmap)
     }
 
+    #[cfg(not(feature = "svg"))]
+    fn vector_pixmap(&mut self, _key: ImageKey, _bounds: Rect) -> Option<Arc<Pixmap>> {
+        None
+    }
+
     /// The frame of a page picture as a premultiplied pixmap, made once.
     fn page_pixmap(&mut self, key: ImageKey, frame: u32) -> Option<Arc<Pixmap>> {
         if let Some((_, pixmap)) = self.pages.iter().find(|(seen, _)| *seen == (key, frame)) {
@@ -1233,7 +1429,15 @@ impl<'a> Painter<'a> {
         Some(pixmap)
     }
 
-    fn mask_of(&mut self, clip: Rect) -> Option<Mask> {
+    fn mask_of(&mut self, clip: Rect) -> Option<Arc<Mask>> {
+        // 裁剪在设备坐标中进行。覆盖整个目标时无需分配逐像素的遮罩。
+        if clip.x <= 0.
+            && clip.y <= 0.
+            && clip.x + clip.width >= self.picture.width() as f32
+            && clip.y + clip.height >= self.picture.height() as f32
+        {
+            return None;
+        }
         if let Some((seen, mask)) = &self.mask
             && *seen == clip
         {
@@ -1247,7 +1451,9 @@ impl<'a> Painter<'a> {
             clip.height.max(0.),
         )?);
         mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
-        self.mask = Some((clip, mask.clone()));
+        // 画笔只借用遮罩。相邻命令同一裁剪框可共享底层缓冲区。
+        let mask = Arc::new(mask);
+        self.mask = Some((clip, Arc::clone(&mask)));
         Some(mask)
     }
 
@@ -1487,5 +1693,7 @@ pub(crate) fn outer_shadow_radii(radii: [f32; 4], spread: f32, shadow_size: [f32
     out
 }
 
+#[cfg(test)]
+mod glyph_bounds;
 #[cfg(test)]
 mod tests;

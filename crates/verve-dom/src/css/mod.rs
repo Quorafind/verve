@@ -133,7 +133,7 @@ pub(crate) use serialize::{
     box_sides, computed as computed_text, computed_edge, computed_images, computed_position,
     is_local_or_whole, sides_text, specified as specified_text, with_urls,
 };
-pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
+pub use sheet::{Declaration, FontFaceRule, LinkSheetCache, Sheet, declarations, split_rules};
 pub(crate) use sheet::{SheetTargets, scope_selector, valid_float_value, valid_import_scope};
 pub use styler::Styler;
 pub use supports::property_label;

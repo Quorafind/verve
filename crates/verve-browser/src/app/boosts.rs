@@ -92,6 +92,8 @@ impl BrowserWindow {
                 observe(&session, rx, cx);
             }
         }
+        #[cfg(feature = "renderer-process")]
+        let stale = stale || self.poll_boost_pick(window, cx);
         stale
     }
 

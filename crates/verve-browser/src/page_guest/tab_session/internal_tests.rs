@@ -73,7 +73,7 @@ fn assert_native(tab: &mut TabSession, page: InternalPage) {
     assert_eq!(tab.title(), page.title());
     assert!(!tab.is_loading());
     assert!(!tab.is_discarded());
-    assert!(tab.isolate.is_none());
+    assert!(tab.renderer.is_none());
     assert!(!tab.committed);
     let (view, actions) = tab.poll();
     assert!(view.is_none() && actions.is_empty());
@@ -110,7 +110,7 @@ fn native_history_restores_without_creating_a_web_guest() {
 #[test]
 fn crossing_the_native_boundary_retires_and_recreates_the_web_guest() {
     let mut tab = TabSession::new(init("about:blank"));
-    assert!(tab.isolate.is_some());
+    assert!(tab.renderer.is_some());
     let generation = tab.generation();
     let frames = tab.live_videos.clone();
     tab.navigate_with_activation("verve://settings/protection".into(), false, true);
@@ -118,7 +118,7 @@ fn crossing_the_native_boundary_retires_and_recreates_the_web_guest() {
     assert!(!Arc::ptr_eq(&frames, &tab.live_videos));
     assert_native(&mut tab, InternalPage::Protection);
     assert!(tab.back());
-    assert!(tab.isolate.is_some());
+    assert!(tab.renderer.is_some());
     assert_eq!(tab.internal_page(), None);
     assert_eq!(tab.url(), "about:blank");
     assert!(tab.forward());

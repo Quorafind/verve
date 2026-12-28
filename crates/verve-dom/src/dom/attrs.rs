@@ -1,7 +1,9 @@
 //! A node's attributes, classes and inline style: written, read and logged for the observers.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use super::marks::Touch;
 use super::{AttrChange, Dom, Mutation, Namespace, NodeId, parse_style};
 
 impl Dom {
@@ -44,11 +46,18 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return;
         };
+        let mut class_change = None;
         match name.as_str() {
             "class" => {
                 // The text as written, and the classes it names: split at ASCII whitespace only.
+                let existing = node.attr("class").is_some();
                 let data = node.element_mut();
-                data.set_classes_vec(class_words(value).map(str::to_owned).collect());
+                // 直接构造最终的类名列表，避免在每次同步写入时分配中间 String。
+                let classes: Box<[Arc<str>]> = class_words(value).map(Arc::from).collect();
+                if existing {
+                    class_change = single_class_change(&data.classes, &classes);
+                }
+                data.classes = classes;
                 data.upsert_attr("class", value);
             }
             "style" => {
@@ -99,10 +108,10 @@ impl Dom {
             self.note_iframe_navigation(id);
         }
         self.note_slot_input(Some(&name));
-        if name == "style" {
-            self.mark_style(id);
+        if let Some(change) = class_change {
+            self.mark_touched(id, change);
         } else {
-            self.mark(id);
+            self.mark_attr(id, &name);
         }
         self.record_attr_write(id, name, value, old);
     }
@@ -185,11 +194,7 @@ impl Dom {
             }
             node.element_mut().remove_attr(&name);
             node.prune_empty_element();
-            if name == "style" {
-                self.mark_style(id);
-            } else {
-                self.mark(id);
-            }
+            self.mark_attr(id, &name);
         }
         if let Some(old_type) = old_type {
             self.input_type_changed(id, &old_type);
@@ -346,8 +351,9 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return;
         };
+        let created = node.classes().is_empty() && node.attr("class").is_none();
         node.element_mut().add_class_in_place(token);
-        self.mark_class_token(id, token);
+        self.mark_class_token(id, token, created);
         if self.record_mutations {
             self.record(Mutation::Attributes {
                 target: id,
@@ -372,7 +378,7 @@ impl Dom {
             return;
         }
         node.element_mut().remove_class_in_place(token);
-        self.mark_class_token(id, token);
+        self.mark_class_token(id, token, false);
         if self.record_mutations {
             self.record(Mutation::Attributes {
                 target: id,
@@ -566,6 +572,21 @@ impl Dom {
             }
         }
     }
+}
+
+/// 比较已解析的类名。只有跳过一个词后前后序列完全相同，才等价于单个类名增删。
+/// 原始属性文本可能同时改变空白，读取 [class] 的规则仍由样式系统保守处理。
+fn single_class_change(old: &[Arc<str>], new: &[Arc<str>]) -> Option<Touch> {
+    let (short, long) = if old.len() < new.len() {
+        (old, new)
+    } else {
+        (new, old)
+    };
+    if long.len() != short.len() + 1 {
+        return None;
+    }
+    let at = short.iter().zip(long).take_while(|(a, b)| a == b).count();
+    (short[at..] == long[at + 1..]).then(|| Touch::class_token(&long[at]))
 }
 
 pub(crate) fn class_words(value: &str) -> impl Iterator<Item = &str> {

@@ -826,6 +826,7 @@ impl FeedbackVector {
             return;
         }
         if aux == 0 {
+            let is_js_fn = cell_is_function(recv);
             let fb_root = TempRoot::new(cell);
             let recv_root = TempRoot::new(recv);
             let poly = PolyCallCell::alloc_single_in(recv_root.cell_ptr(), heap);
@@ -836,10 +837,11 @@ impl FeedbackVector {
             {
                 let raw = poly.to_raw_value().expect("PolyCallCell fits in RawValue");
                 live_entry.strong.set(raw);
-                // Record as same-SFI (`aux = 2`) from the start so shared methods like
-                // `EventEmitter.prototype.emit` inline sibling listener closures without a
-                // `GuardFail` deopt across repeated emitter instances.
-                live_entry.aux.set(2);
+                // Record JS receivers as same-SFI (`aux = 2`) from the start so shared methods
+                // like `EventEmitter.prototype.emit` inline sibling listener closures without a
+                // `GuardFail` deopt across repeated emitter instances. Native function receivers
+                // (e.g. `hasOwnProperty.call(obj, key)`) lack an SFI and stay pinned (`aux = 1`).
+                live_entry.aux.set(if is_js_fn { 2 } else { 1 });
                 mark_dirty_cell(fb_live);
             }
             return;
@@ -850,11 +852,6 @@ impl FeedbackVector {
             return;
         };
         let poly = PolyCallCell::from_cell(poly_cell);
-        let Some(new_sfi) = cell_function_sfi(recv) else {
-            entry.aux.set(4);
-            entry.strong.set(RawValue::NULL);
-            return;
-        };
         if aux == 1 {
             let Some(prev) = poly.targets[0].get() else {
                 poly.targets[0].set(Some(recv));
@@ -864,10 +861,20 @@ impl FeedbackVector {
             if prev == recv {
                 return;
             }
+            let Some(new_sfi) = cell_function_sfi(recv) else {
+                entry.aux.set(4);
+                entry.strong.set(RawValue::NULL);
+                return;
+            };
             if cell_is_function(prev) && cell_function_sfi(prev) == Some(new_sfi) {
                 poly.targets[0].set(Some(recv));
                 entry.aux.set(2);
                 mark_dirty_cell(poly_cell);
+                return;
+            }
+            if !cell_is_function(prev) {
+                entry.aux.set(4);
+                entry.strong.set(RawValue::NULL);
                 return;
             }
             poly.targets[1].set(Some(recv));
@@ -875,6 +882,11 @@ impl FeedbackVector {
             mark_dirty_cell(poly_cell);
             return;
         }
+        let Some(new_sfi) = cell_function_sfi(recv) else {
+            entry.aux.set(4);
+            entry.strong.set(RawValue::NULL);
+            return;
+        };
         if aux == 2 {
             let Some(prev) = poly.targets[0].get() else {
                 poly.targets[0].set(Some(recv));

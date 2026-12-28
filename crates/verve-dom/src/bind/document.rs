@@ -14,12 +14,23 @@ use super::{
 use crate::dom::{Dom, Namespace, NodeId, NodeKind};
 use crate::state::shared;
 
-/// The document a document's member is asked of: a parsed one, or the window's.
 /// The embedder's cookie jar, if the page has one: `document.cookie` goes to it.
-fn jar_of(context: &Context) -> Option<std::rc::Rc<dyn crate::CookieBackend>> {
-    shared(context).borrow().cookies.clone()
+fn jar_of(
+    context: &mut Context,
+    doc: NodeId,
+) -> JsResult<Option<std::rc::Rc<dyn crate::CookieBackend>>> {
+    // 沙箱中的页面仍有真实 URL，但缺少 allow-same-origin 时只能使用不透明源。
+    if shared(context).borrow().sandboxed(doc, "allow-same-origin") {
+        return Err(dom_error(
+            context,
+            "The document is sandboxed.",
+            "SecurityError",
+        ));
+    }
+    Ok(shared(context).borrow().cookies.clone())
 }
 
+/// The document a document's member is asked of: a parsed one, or the window's.
 fn document_of(this: &JsValue, context: &Context) -> NodeId {
     read_dom(context, |dom| {
         node_id(this)
@@ -839,7 +850,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
             if !read_dom(cx, |dom| dom.has_window(doc)) {
                 return Ok(js_text(""));
             }
-            if let Some(jar) = jar_of(cx) {
+            if let Some(jar) = jar_of(cx, doc)? {
                 let url = shared(cx).borrow().document_url(doc).to_string();
                 return Ok(js_text(&jar.get(&url)));
             }
@@ -853,7 +864,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
             if !read_dom(cx, |dom| dom.has_window(doc)) {
                 return Ok(JsValue::undefined());
             }
-            if let Some(jar) = jar_of(cx) {
+            if let Some(jar) = jar_of(cx, doc)? {
                 let url = shared(cx).borrow().document_url(doc).to_string();
                 jar.set(&url, &given);
                 return Ok(JsValue::undefined());

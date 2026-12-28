@@ -1,0 +1,180 @@
+//! 页面唯一的命令集。宿主的回调只留在本进程，不传递闭包、指针或系统句柄。
+use verve::isolate::Isolate;
+use verve_page::{ContextMenuParams, PageInput};
+
+#[cfg(feature = "renderer-process")]
+use super::process::RendererProcess;
+use super::{MenuEdit, WebPageGuest, input};
+
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub(super) enum Job {
+    Input(PageInput),
+    LinkPreviews {
+        pinned: bool,
+        shift: bool,
+    },
+    Visibility {
+        visible: bool,
+        epoch: u64,
+    },
+    ManualFreeze(bool),
+    EarlyFreeze,
+    Stop,
+    ExitFullscreen,
+    Edit(Box<ContextMenuParams>, MenuEdit),
+    Evaluate(String),
+    Flush,
+    #[cfg(feature = "renderer-process")]
+    PickBoost {
+        site: String,
+        node: verve_dom::NodeId,
+        point: [f32; 2],
+    },
+    Boost {
+        site: String,
+        css: String,
+        script: Option<String>,
+    },
+    #[cfg(all(feature = "devtools", feature = "gpui"))]
+    ControlClick {
+        target: verve_dom::NodeId,
+        hitbox: verve_dom::NodeId,
+        point: [f32; 2],
+        #[cfg_attr(feature = "renderer-process", serde(with = "deadline"))]
+        deadline: std::time::Instant,
+    },
+}
+
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub(super) enum Reply {
+    Value(Result<String, String>),
+    Boost(Result<(), String>),
+    #[cfg(feature = "renderer-process")]
+    PickBoost(Option<crate::boosts::PickPath>),
+    #[cfg(all(feature = "devtools", feature = "gpui"))]
+    Click(bool),
+    Done,
+}
+
+pub(super) type Complete = Box<dyn FnOnce(Reply) + Send>;
+
+impl Job {
+    pub(super) fn apply(self, guest: &mut WebPageGuest) -> Reply {
+        match self {
+            Self::Input(input) => guest.apply_input(input),
+            Self::LinkPreviews { pinned, shift } => {
+                input::configure_link_previews(&guest.document, pinned, shift)
+            }
+            Self::Visibility { visible, epoch } => guest.set_tab_visibility(visible, epoch),
+            Self::ManualFreeze(frozen) => guest.set_manual_freeze(frozen),
+            Self::EarlyFreeze => guest.request_early_freeze(),
+            Self::Stop => guest.stopped = true,
+            Self::ExitFullscreen => {
+                if guest.document.exit_fullscreen(&mut guest.runtime) {
+                    guest.publish.needs_publish = true;
+                }
+            }
+            Self::Edit(params, edit) => guest.edit_from_menu(&params, edit),
+            Self::Evaluate(script) => return Reply::Value(guest.eval_string(&script)),
+            Self::Flush => guest.flush_and_trace(),
+            #[cfg(feature = "renderer-process")]
+            Self::PickBoost { site, node, point } => {
+                return Reply::PickBoost(guest.pick_boost(&site, node, point));
+            }
+            Self::Boost { site, css, script } => {
+                return Reply::Boost(guest.apply_boost(&site, &css, script.as_deref()));
+            }
+            #[cfg(all(feature = "devtools", feature = "gpui"))]
+            Self::ControlClick {
+                target,
+                hitbox,
+                point,
+                deadline,
+            } => {
+                return Reply::Click(
+                    std::time::Instant::now() < deadline
+                        && guest.control_click(target, hitbox, point, deadline),
+                );
+            }
+        }
+        Reply::Done
+    }
+}
+
+// 单调时钟只属于当前进程。把排队和传输时间也计入控制请求的过期判断。
+#[cfg(all(feature = "renderer-process", feature = "devtools", feature = "gpui"))]
+mod deadline {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::{Instant, SystemTime};
+
+    pub fn serialize<S: Serializer>(time: &Instant, writer: S) -> Result<S::Ok, S::Error> {
+        SystemTime::now()
+            .checked_add(time.saturating_duration_since(Instant::now()))
+            .ok_or_else(|| serde::ser::Error::custom("invalid deadline"))?
+            .serialize(writer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(reader: D) -> Result<Instant, D::Error> {
+        let until = SystemTime::deserialize(reader)?;
+        let left = until.duration_since(SystemTime::now()).unwrap_or_default();
+        Instant::now()
+            .checked_add(left)
+            .ok_or_else(|| serde::de::Error::custom("invalid deadline"))
+    }
+}
+
+pub(super) enum Renderer {
+    Local(Isolate<WebPageGuest>),
+    #[cfg(feature = "renderer-process")]
+    Process(RendererProcess),
+}
+
+impl Renderer {
+    pub(super) fn local(&self) -> Option<&Isolate<WebPageGuest>> {
+        match self {
+            Self::Local(isolate) => Some(isolate),
+            #[cfg(feature = "renderer-process")]
+            Self::Process(_) => None,
+        }
+    }
+
+    pub(super) fn send(&self, job: Job) -> u64 {
+        self.submit(job, None)
+    }
+
+    pub(super) fn request(&self, job: Job, complete: impl FnOnce(Reply) + Send + 'static) {
+        self.submit(job, Some(Box::new(complete)));
+    }
+
+    fn submit(&self, job: Job, complete: Option<Complete>) -> u64 {
+        match self {
+            Self::Local(isolate) => {
+                if matches!(job, Job::Stop) {
+                    isolate.interrupt();
+                }
+                isolate.send(move |guest, _| {
+                    let result = job.apply(guest);
+                    if let Some(complete) = complete {
+                        complete(result);
+                    }
+                })
+            }
+            #[cfg(feature = "renderer-process")]
+            Self::Process(process) => process.submit(job, complete),
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if let Some(page) = self.local() {
+            page.retire();
+        }
+    }
+}

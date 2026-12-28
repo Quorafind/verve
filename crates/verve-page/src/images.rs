@@ -824,23 +824,37 @@ impl PageImages {
     }
 }
 
+/// Precomputed 24-bit fixed-point reciprocal `ceil((255 << 24) / a)` for `a in 1..=254`,
+/// matching `((c * 255 + a / 2) / a).min(255)` bit-for-bit across all 65,024 `(c, a)` pairs
+/// without hardware integer division.
+const UNPREMUL_SCALE_24: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut a = 1usize;
+    while a < 255 {
+        let au = a as u64;
+        table[a] = (255u64 << 24).div_ceil(au);
+        a += 1;
+    }
+    table
+};
+
 /// The pixels of a canvas as the shell draws them: straight-alpha BGRA in a single pass.
 fn surface(frame: &CanvasFrame) -> ImageFrames {
     let src = &frame.pixels;
-    let mut pixels = Vec::with_capacity(src.len());
-    for px in src.chunks_exact(4) {
+    let mut pixels = vec![0u8; src.len() & !3];
+    for (px, dst) in src.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
         let a = px[3];
         if a == 255 {
-            pixels.extend_from_slice(&[px[2], px[1], px[0], 255]);
-        } else if a == 0 {
-            pixels.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            let alpha = u32::from(a);
-            let half = alpha / 2;
-            let b = ((u32::from(px[2]) * 255 + half) / alpha).min(255) as u8;
-            let g = ((u32::from(px[1]) * 255 + half) / alpha).min(255) as u8;
-            let r = ((u32::from(px[0]) * 255 + half) / alpha).min(255) as u8;
-            pixels.extend_from_slice(&[b, g, r, a]);
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
+            dst[3] = 255;
+        } else if a != 0 {
+            let scale = UNPREMUL_SCALE_24[usize::from(a)];
+            dst[0] = (((u64::from(px[2]) * scale + (1 << 23)) >> 24).min(255)) as u8;
+            dst[1] = (((u64::from(px[1]) * scale + (1 << 23)) >> 24).min(255)) as u8;
+            dst[2] = (((u64::from(px[0]) * scale + (1 << 23)) >> 24).min(255)) as u8;
+            dst[3] = a;
         }
     }
     ImageFrames {
@@ -1452,5 +1466,42 @@ mod tests {
         let (table, changed) = images.table();
         assert!(changed);
         assert_eq!(table.len(), 16);
+    }
+
+    #[test]
+    fn surface_unpremultiply_matches_integer_division_bit_for_bit() {
+        let mut rgba = Vec::with_capacity(256 * 256 * 4);
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                rgba.extend_from_slice(&[c, c.wrapping_add(17), c.wrapping_mul(3), a]);
+            }
+        }
+        let frame = CanvasFrame {
+            width: 256,
+            height: 256,
+            generation: 1,
+            pixels: Arc::from(rgba.as_slice()),
+        };
+        let out = surface(&frame);
+        let got = &out.frames[0].0;
+        assert_eq!(got.len(), rgba.len());
+        for (src, dst) in rgba.chunks_exact(4).zip(got.chunks_exact(4)) {
+            let a = src[3];
+            let expected = if a == 255 {
+                [src[2], src[1], src[0], 255]
+            } else if a == 0 {
+                [0, 0, 0, 0]
+            } else {
+                let alpha = u32::from(a);
+                let half = alpha / 2;
+                [
+                    ((u32::from(src[2]) * 255 + half) / alpha).min(255) as u8,
+                    ((u32::from(src[1]) * 255 + half) / alpha).min(255) as u8,
+                    ((u32::from(src[0]) * 255 + half) / alpha).min(255) as u8,
+                    a,
+                ]
+            };
+            assert_eq!(dst, expected, "mismatch for rgba={src:?}");
+        }
     }
 }

@@ -37,6 +37,8 @@ pub trait PageSurface {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Presentation {
     pub redraw: bool,
+    /// 宿主控件、输入法和确认状态可单独刷新，不必重新栅格化网页。
+    pub content_changed: bool,
     /// 静态页面可能只更新布局尺寸，宿主仍需结束缩放预览并恢复输入。
     pub viewport_changed: bool,
     pub ime_changed: bool,
@@ -69,14 +71,12 @@ pub fn present(
     let list_shown = page_view
         .display_list
         .is_some_and(|list| surface.show_list(list));
-    redraw |= list_shown;
     let t2 = trace.then(Instant::now);
     let image_count = page_view.images.len();
     let images_changed = surface.show_images(page_view.images);
-    redraw |= images_changed;
-    if !direct_videos {
-        redraw |= surface.show_videos(page_view.videos);
-    }
+    let videos_changed = !direct_videos && surface.show_videos(page_view.videos);
+    let content_changed = list_shown || images_changed || videos_changed;
+    redraw |= content_changed;
     if let Some(select) = page_view.open_select {
         redraw |= surface.open_popup(select);
     }
@@ -100,6 +100,7 @@ pub fn present(
     }
     Presentation {
         redraw,
+        content_changed,
         viewport_changed: previous_viewport != surface.published_viewport(),
         ime_changed,
     }
@@ -289,7 +290,9 @@ mod tests {
         view.display_list = Some(list.clone());
         view.ime_rect = caret;
         let shown = present(&mut surface, view, false);
-        assert!(shown.redraw && shown.ime_changed && shown.viewport_changed);
+        assert!(
+            shown.redraw && shown.content_changed && shown.ime_changed && shown.viewport_changed
+        );
         assert_eq!(surface.hit(70., 10.), Some(node));
 
         let mut ack = acknowledgement(&surface);
@@ -299,6 +302,11 @@ mod tests {
         }));
         assert_eq!(present(&mut surface, ack, false), Presentation::default());
         assert_eq!(surface.ime_rect, caret);
+        let mut popup = acknowledgement(&surface);
+        popup.open_select = Some(node);
+        let shown = present(&mut surface, popup, false);
+        assert!(shown.redraw && !shown.content_changed);
+        assert_eq!(surface.open_select.take(), Some(node));
         let mut resize = acknowledgement(&surface);
         resize.update = Some(resized);
         resize.ime_rect = caret;
@@ -354,7 +362,9 @@ mod tests {
         older.images = images.clone();
         older.open_select = Some(9);
         let shown = present(&mut surface, older, true);
-        assert!(shown.redraw && !shown.viewport_changed && !shown.ime_changed);
+        assert!(
+            shown.redraw && shown.content_changed && !shown.viewport_changed && !shown.ime_changed
+        );
         assert!(Arc::ptr_eq(&surface.videos, &newest));
         assert!(Arc::ptr_eq(&surface.images, &images));
         assert_eq!(surface.open_select.take(), Some(9));

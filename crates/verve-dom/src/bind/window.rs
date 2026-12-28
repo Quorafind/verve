@@ -24,7 +24,7 @@ use super::{
 };
 use crate::css::MediaQuery;
 use crate::state::{FrameClock, shared};
-use crate::storage::{StorageChange, WebStorageArea};
+use crate::storage::{StorageChange, StorageOperation, StorageRead, StorageReply};
 
 // ─── Location and history ───────────────────────────────────────────────────────────────────
 
@@ -448,61 +448,62 @@ fn storage_of(this: &JsValue) -> JsResult<u32> {
     handle_of(this, Kind::Plain).ok_or_else(|| type_error("Illegal invocation: not a Storage"))
 }
 
-fn shared_area(
-    context: &Context,
-    which: u32,
-) -> Option<std::sync::Arc<std::sync::Mutex<WebStorageArea>>> {
+fn access_storage(context: &Context, which: u32, op: StorageOperation) -> StorageReply {
     let state = shared(context);
-    state.borrow().storage.as_ref()?;
-    // 页面初装时仍是 about:blank。每次操作使用当前 realm 的源，包含重定向、子帧和沙箱。
-    let doc = super::frames::window_document(context);
+    let op = if state.borrow().storage.is_some() {
+        // 页面初装时仍是 about:blank。每次操作使用当前 realm 的源，包含重定向、子帧和沙箱。
+        let doc = super::frames::window_document(context);
+        let mut state = state.borrow_mut();
+        let origin = state.document_origin_value(doc);
+        match state
+            .storage
+            .as_ref()
+            .expect("installed storage")
+            .access(origin, which != 0, op)
+        {
+            Ok(reply) => return reply,
+            Err(op) => op,
+        }
+    } else {
+        op
+    };
     let mut state = state.borrow_mut();
-    let origin = state.document_origin_value(doc);
-    state.storage.as_ref()?.shared_area(origin, which != 0)
+    let items = if which == 0 {
+        &mut state.local
+    } else {
+        &mut state.session
+    };
+    match op {
+        StorageOperation::Read(read) => read.read(items),
+        StorageOperation::Change(change) => {
+            change.apply(items);
+            if which == 0 {
+                state.persist_storage();
+            }
+            StorageReply::Flag(true)
+        }
+    }
 }
 
 fn change_storage(context: &mut Context, which: u32, change: StorageChange) -> JsResult<()> {
-    if let Some(area) = shared_area(context, which) {
-        let accepted = area
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .change(change);
-        return if accepted {
-            Ok(())
-        } else {
-            Err(dom_error(
-                context,
-                "The storage quota has been exceeded.",
-                "QuotaExceededError",
-            ))
-        };
-    }
-    let state = shared(context);
-    let mut state = state.borrow_mut();
-    if which == 0 {
-        change.apply(&mut state.local);
-        state.persist_storage();
+    if matches!(
+        access_storage(context, which, StorageOperation::Change(change)),
+        StorageReply::Flag(true)
+    ) {
+        Ok(())
     } else {
-        change.apply(&mut state.session);
+        Err(dom_error(
+            context,
+            "The storage quota has been exceeded.",
+            "QuotaExceededError",
+        ))
     }
-    Ok(())
 }
 
-fn read_storage<R>(
-    context: &Context,
-    which: u32,
-    f: impl FnOnce(&std::collections::BTreeMap<String, String>) -> R,
-) -> R {
-    if let Some(area) = shared_area(context, which) {
-        let area = area.lock().unwrap_or_else(|e| e.into_inner());
-        return f(&area.items);
-    }
-    let state = shared(context);
-    let state = state.borrow();
-    if which == 0 {
-        f(&state.local)
-    } else {
-        f(&state.session)
+fn storage_value(context: &Context, which: u32, read: StorageRead) -> Option<JsValue> {
+    match access_storage(context, which, StorageOperation::Read(read)) {
+        StorageReply::Value(Some(value)) => Some(js_text(&value)),
+        _ => None,
     }
 }
 
@@ -510,8 +511,7 @@ const STORAGE_METHODS: &[Method] = &[
     ("getItem", 1, |this, args, cx| {
         let which = storage_of(this)?;
         let key = arg_text(args, 0, cx)?;
-        Ok(read_storage(cx, which, |s| s.get(&key).cloned())
-            .map_or(JsValue::null(), |v| js_text(&v)))
+        Ok(storage_value(cx, which, StorageRead::Get(key)).unwrap_or_else(JsValue::null))
     }),
     ("setItem", 2, |this, args, cx| {
         let which = storage_of(this)?;
@@ -534,8 +534,7 @@ const STORAGE_METHODS: &[Method] = &[
     ("key", 1, |this, args, cx| {
         let which = storage_of(this)?;
         let at = arg(args, 0).to_number(cx)? as usize;
-        Ok(read_storage(cx, which, |s| s.keys().nth(at).cloned())
-            .map_or(JsValue::null(), |k| js_text(&k)))
+        Ok(storage_value(cx, which, StorageRead::Key(at)).unwrap_or_else(JsValue::null))
     }),
 ];
 
@@ -543,7 +542,11 @@ const STORAGE_ACCESSORS: &[Accessor] = &[(
     "length",
     Some(|this, _, cx| {
         let which = storage_of(this)?;
-        Ok(read_storage(cx, which, |s| s.len()).into())
+        let count = match access_storage(cx, which, StorageOperation::Read(StorageRead::Length)) {
+            StorageReply::Length(n) => n,
+            _ => 0,
+        };
+        Ok(count.into())
     }),
     None,
 )];
@@ -565,7 +568,14 @@ impl LegacyPlatformObject for StorageProperties {
             return Ok(false);
         };
         let key = name.to_std_string_escaped();
-        Ok(read_storage(context, which, |s| s.contains_key(&key)))
+        Ok(matches!(
+            access_storage(
+                context,
+                which,
+                StorageOperation::Read(StorageRead::Has(key))
+            ),
+            StorageReply::Flag(true)
+        ))
     }
 
     fn get_named(
@@ -577,16 +587,19 @@ impl LegacyPlatformObject for StorageProperties {
             return Ok(None);
         };
         let key = name.to_std_string_escaped();
-        Ok(read_storage(context, which, |s| s.get(&key).cloned()).map(|v| js_text(&v)))
+        Ok(storage_value(context, which, StorageRead::Get(key)))
     }
 
     fn names(object: &JsObject, context: &mut Context) -> JsResult<Vec<JsString>> {
         let Some(which) = storage_id(object) else {
             return Ok(Vec::new());
         };
-        Ok(read_storage(context, which, |s| {
-            s.keys().map(|k| JsString::from(k.as_str())).collect()
-        }))
+        match access_storage(context, which, StorageOperation::Read(StorageRead::Keys)) {
+            StorageReply::Keys(keys) => {
+                Ok(keys.iter().map(|k| JsString::from(k.as_str())).collect())
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 
     fn set_named(

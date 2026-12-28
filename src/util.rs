@@ -23,8 +23,11 @@ use boa_engine::{Context, JsResult, JsString, JsValue, js_string};
 
 use crate::native::{array, exports, js_text, object};
 
-pub(crate) use format_eq::{console_text, deep_equal, format};
+#[cfg(feature = "node")]
+pub(crate) use format_eq::deep_equal;
+pub(crate) use format_eq::{console_text, format};
 pub(crate) use inspect::{Compact, Options, default_options, inspect, quote, symbol_for};
+#[cfg(feature = "node")]
 pub(crate) use types::types_module;
 
 /// `require('util')`.

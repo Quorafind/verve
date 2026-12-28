@@ -34,11 +34,16 @@
 //! **Not supported**: a proxy reached over TLS (`https://`) and SOCKS (`socks5://`). A request
 //! that would go through one fails with `ERR_PROXY_INVALID_CONFIG` rather than going direct.
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
+#[cfg(any(feature = "native-http", feature = "node"))]
 use boa_heap::Trace;
 use std::net::IpAddr;
+#[cfg(any(feature = "native-http", feature = "node"))]
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 use crate::native::get;
 
 /// The proxy variables a realm routes its requests by: Node's `NODE_USE_ENV_PROXY`, for an
@@ -51,6 +56,28 @@ pub struct ProxyEnv {
     pub https_proxy: Option<String>,
     /// `NO_PROXY`: the hosts that are reached directly.
     pub no_proxy: Option<String>,
+}
+
+// Web Worker 继承同一份只读探测结果（包括没有代理），解析缓存留在各自的 realm。
+type Detection = LazyLock<Option<ProxyEnv>, fn() -> Option<ProxyEnv>>;
+
+#[derive(Clone)]
+pub(crate) enum Source {
+    Fixed(ProxyEnv),
+    Detect(Arc<Detection>),
+}
+
+impl Source {
+    pub(crate) fn detected_by(detect: fn() -> Option<ProxyEnv>) -> Self {
+        Self::Detect(Arc::new(LazyLock::new(detect)))
+    }
+
+    pub(crate) fn env(&self) -> Option<&ProxyEnv> {
+        match self {
+            Self::Fixed(env) => Some(env),
+            Self::Detect(snapshot) => LazyLock::force(snapshot).as_ref(),
+        }
+    }
 }
 
 impl ProxyEnv {
@@ -120,6 +147,7 @@ pub(crate) struct Proxy {
 }
 
 /// How a connection reaches its target through a proxy.
+#[cfg(any(feature = "native-http", feature = "node"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Via {
     pub proxy: Proxy,
@@ -129,17 +157,20 @@ pub(crate) struct Via {
 }
 
 /// A [`Via`] as a value only Rust makes: the hidden `__verveVia` of a connection's options.
+#[cfg(any(feature = "native-http", feature = "node"))]
 #[derive(Trace, JsData)]
 struct ViaData {
     #[boa_heap(ignore)]
     via: Via,
 }
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn via_object(via: Via, cx: &mut Context) -> JsObject {
     JsObject::from_proto_and_data_in(None, ViaData { via }, cx.heap_mut())
 }
 
 /// The route a connection's options carry, if they carry one.
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn via_of(options: &JsValue, cx: &mut Context) -> JsResult<Option<Via>> {
     let value = get(options, "__verveVia", cx)?;
     Ok(value
@@ -149,6 +180,7 @@ pub(crate) fn via_of(options: &JsValue, cx: &mut Context) -> JsResult<Option<Via
 
 /// The route the request's options chose themselves, if they did: `Some(None)` is a direct
 /// connection, whatever the agent's configuration says.
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn chosen(options: &JsValue, cx: &mut Context) -> JsResult<Option<Option<Via>>> {
     if let Some(via) = via_of(options, cx)? {
         return Ok(Some(Some(via)));
@@ -159,6 +191,7 @@ pub(crate) fn chosen(options: &JsValue, cx: &mut Context) -> JsResult<Option<Opt
 }
 
 /// Sends a request through the `http:` proxy `(host, port)`, whatever the agent's configuration says.
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn via(
     options: &JsObject,
     (host, port): (String, u16),
@@ -175,11 +208,13 @@ pub(crate) fn via(
 }
 
 /// Sends a request straight to its server, whatever the agent's configuration says.
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn direct(options: &JsObject, cx: &mut Context) -> JsResult<()> {
     crate::native::hidden(options, js_string!("__verveDirect"), true, cx)
 }
 
 /// An agent's own proxy configuration, from its `proxyEnv`.
+#[cfg(any(feature = "native-http", feature = "node"))]
 #[derive(Trace, JsData)]
 pub(crate) struct ConfigData {
     #[boa_heap(ignore)]
@@ -187,6 +222,7 @@ pub(crate) struct ConfigData {
 }
 
 /// `proxyEnv` as Node's `Agent` takes it: an object with the variables' names as keys.
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn config_of_env(value: &JsValue, cx: &mut Context) -> JsResult<Config> {
     let mut vars = Vec::new();
     for name in ["http_proxy", "https_proxy", "no_proxy"] {

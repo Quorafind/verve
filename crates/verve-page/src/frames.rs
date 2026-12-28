@@ -5,18 +5,31 @@
 //! since the picture first appeared in a display list: [`frame_at`] answers it, and how long
 //! until it changes, so that the page can sleep till then.
 
+#[cfg(any(feature = "image-gif", feature = "image-png", feature = "image-webp"))]
 use std::io::Cursor;
+#[cfg(any(
+    test,
+    feature = "image-gif",
+    feature = "image-png",
+    feature = "image-webp"
+))]
 use std::sync::Arc;
 use std::time::Duration;
 
+use image::ImageFormat;
+#[cfg(feature = "image-gif")]
 use image::codecs::gif::GifDecoder;
+#[cfg(feature = "image-png")]
 use image::codecs::png::PngDecoder;
+#[cfg(feature = "image-webp")]
 use image::codecs::webp::WebPDecoder;
-use image::{AnimationDecoder, Frame, ImageFormat};
+#[cfg(any(feature = "image-gif", feature = "image-png", feature = "image-webp"))]
+use image::{AnimationDecoder, Frame};
 use verve_layout::ImageFrames;
 
 /// Frames of a picture that take longer to hold than this are not read: they would take more
 /// RAM than the pictures of a whole page should.
+#[cfg(any(feature = "image-gif", feature = "image-png", feature = "image-webp"))]
 const MOST_BYTES: usize = 32 << 20;
 
 /// A frame that asks to be shown for no longer than this is shown for [`SLOWEST_BLINK`], as
@@ -92,13 +105,21 @@ fn webp_has_anim(bytes: &[u8]) -> bool {
 /// not a picture at all).
 pub fn animated(bytes: &[u8]) -> Option<ImageFrames> {
     let format = may_be_animated(bytes)?;
+    #[cfg(not(any(feature = "image-gif", feature = "image-png", feature = "image-webp")))]
+    {
+        let _ = format;
+        return None;
+    }
+    #[cfg(any(feature = "image-gif", feature = "image-png", feature = "image-webp"))]
     let frames = match format {
+        #[cfg(feature = "image-gif")]
         ImageFormat::Gif => {
             let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
             let mut read = read(decoder.into_frames())?;
             read.loops = gif_loops(bytes);
             read
         }
+        #[cfg(feature = "image-webp")]
         ImageFormat::WebP => {
             let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
             if !decoder.has_animation() {
@@ -108,6 +129,7 @@ pub fn animated(bytes: &[u8]) -> Option<ImageFrames> {
             read.loops = webp_loops(bytes);
             read
         }
+        #[cfg(feature = "image-png")]
         ImageFormat::Png => {
             let decoder = PngDecoder::new(Cursor::new(bytes)).ok()?;
             if !decoder.is_apng().ok()? {
@@ -119,9 +141,11 @@ pub fn animated(bytes: &[u8]) -> Option<ImageFrames> {
         }
         _ => return None,
     };
+    #[cfg(any(feature = "image-gif", feature = "image-png", feature = "image-webp"))]
     (frames.frames.len() > 1).then_some(frames)
 }
 
+#[cfg(any(feature = "image-gif", feature = "image-png", feature = "image-webp"))]
 fn read(frames: image::Frames<'_>) -> Option<ImageFrames> {
     let mut out: Vec<(Arc<[u8]>, Duration)> = Vec::new();
     let (mut width, mut height) = (0, 0);
@@ -151,6 +175,7 @@ fn read(frames: image::Frames<'_>) -> Option<ImageFrames> {
 
 /// How many times a GIF plays: once without the NETSCAPE2.0 loop extension, for ever when it
 /// counts 0, and the count and one more otherwise (the count is how many times it repeats).
+#[cfg_attr(not(feature = "image-gif"), allow(dead_code))]
 fn gif_loops(bytes: &[u8]) -> u32 {
     const EXTENSION: &[u8] = b"NETSCAPE2.0";
     let Some(at) = bytes
@@ -169,6 +194,7 @@ fn gif_loops(bytes: &[u8]) -> u32 {
 }
 
 /// How many times an APNG plays: the `num_plays` of its `acTL` chunk (0 is for ever).
+#[cfg_attr(not(feature = "image-png"), allow(dead_code))]
 fn apng_loops(bytes: &[u8]) -> u32 {
     let Some(at) = bytes.windows(4).position(|window| window == b"acTL") else {
         return 0;
@@ -180,6 +206,7 @@ fn apng_loops(bytes: &[u8]) -> u32 {
 
 /// How many times an animated WebP plays: the loop count in its `ANIM` chunk, 2 bytes little
 /// endian after the 4 of the background colour (0 is for ever).
+#[cfg_attr(not(feature = "image-webp"), allow(dead_code))]
 fn webp_loops(bytes: &[u8]) -> u32 {
     let Some(at) = bytes.windows(4).position(|window| window == b"ANIM") else {
         return 0;

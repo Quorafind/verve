@@ -10,6 +10,7 @@ The browser shares its JavaScript engine with the Verve CLI and embedded runtime
 
 ### Browser
 
+- **[Verve 浏览器与 Electron 窗口布局](browser-components.zh-CN.md)** — 在主窗口拖放面板，或按需将原生控件挂到 Electron 窗口。
 - **[Workspaces](browser-workspaces.md)** ([中文指南](browser-workspaces.zh-CN.md)) — Navigate tabs, manage spaces and open split views.
 - **[Automation](browser-automation.md)** — Control the browser and inspect pages from scripts.
 - **[Website protection](browser-protection.md)** (中文) — Manage ad blocking, tracking protection and local rules.

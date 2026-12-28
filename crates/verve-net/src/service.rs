@@ -155,6 +155,16 @@ impl NetService {
     /// Sends `request` and answers `sink`. The first 512 KB of the body reach the sink as they are
     /// read, the rest a chunk for each [`NetService::pull`].
     pub fn start(&self, request: Request, sink: Box<dyn Sink>) {
+        self.start_with_class(request, sink, crate::RequestClass::Other);
+    }
+
+    /// Like [`Self::start`], with a hint for opening the first batch of HTTP/2 streams.
+    pub fn start_with_class(
+        &self,
+        request: Request,
+        sink: Box<dyn Sink>,
+        class: crate::RequestClass,
+    ) {
         let id = request.id;
         let (pulls, credit) = mpsc::unbounded_channel();
         let sink = Guarded::new(sink);
@@ -163,7 +173,13 @@ impl NetService {
             id,
             sink: sink.clone(),
         };
-        let pools = self.pools.clone();
+        let pools = self
+            .pools
+            .for_request(if request.method == "GET" && request.body.is_none() {
+                class
+            } else {
+                crate::RequestClass::Other
+            });
         let cache = Arc::clone(&self.cache);
         let task_sink = sink.clone();
         // The task's end takes the entry out; holding the table until it is in keeps a task that

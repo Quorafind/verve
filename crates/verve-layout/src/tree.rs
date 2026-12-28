@@ -414,6 +414,8 @@ impl TreeFeatures {
 
 /// The boxes of a page, in an order where a parent always comes before its children.
 pub(crate) struct BoxTree {
+    #[cfg(test)]
+    pub(crate) preserved_boxes: usize,
     pub boxes: Vec<BoxNode>,
     /// Flat child index pool indexed by [`BoxNode::children_start`] and [`BoxNode::children_len`].
     child_pool: Vec<u32>,
@@ -502,6 +504,12 @@ pub(crate) struct Builder<'a> {
     pub decor_cache: FxHashMap<NodeId, Arc<[TextDecoration]>>,
 }
 
+/// 视口更新有机会只修订尺寸。DOM 更新必须重建拓扑、验证节点身份并完整求解。
+pub(crate) enum Reuse {
+    Viewport(Box<Previous>),
+    Solver(Box<Previous>),
+}
+
 /// The boxes of the document and a taffy tree holding their styles, ready to be laid out. Text is
 /// measured with `measurer`; `fonts` are the faces the page registered.
 pub(crate) fn build(
@@ -509,15 +517,21 @@ pub(crate) fn build(
     measurer: &Arc<dyn TextMeasurer>,
     fonts: &FontRegistry,
     cache: &mut LayoutCache,
-    mut previous: Option<Box<Previous>>,
+    reuse: Option<Reuse>,
 ) -> BoxTree {
+    let (mut previous, rebuild) = match reuse {
+        Some(Reuse::Viewport(old)) => (Some(old), false),
+        Some(Reuse::Solver(old)) => (Some(old), true),
+        None => (None, false),
+    };
     if let Some(prior) = &mut previous {
-        if prior.patch_metrics(snapshot, measurer, fonts, cache) {
+        if !rebuild && prior.patch_metrics(snapshot, measurer, fonts, cache) {
             return previous.expect("metrics patched").tree;
         }
-        prior.prepare_branches(snapshot);
+        prior.prepare_branches(snapshot, rebuild);
     }
-    let boxes = Vec::with_capacity(previous.as_ref().map_or(0, |p| p.tree.boxes.len()));
+    let capacity = previous.as_ref().map_or(0, |p| p.tree.boxes.len());
+    let boxes = Vec::with_capacity(capacity);
     let root_font_size = root_font_size(snapshot);
     cache.prepare(snapshot.viewport, root_font_size, fonts.generation());
     let mut builder = Builder {
@@ -540,7 +554,15 @@ pub(crate) fn build(
     };
     let mut top = Vec::new();
     builder.visit(snapshot.dom.html, None, None, &mut top);
-    builder.finish(snapshot.viewport)
+    builder.finish(snapshot.viewport, rebuild)
+}
+
+/// 片段引用会将外部定义嵌入盒属性，不能只按样式指针复用。此前尚未解析
+/// 成功的引用也要检查，因为这次结构变更可能刚插入对应定义。
+fn references_svg(style: &verve_dom::css::Style) -> bool {
+    ["mask-image", "clip-path", "filter", "backdrop-filter"]
+        .iter()
+        .any(|key| style.get(key).is_some_and(|value| value.contains('#')))
 }
 
 impl<'a> Builder<'a> {
@@ -610,7 +632,7 @@ impl<'a> Builder<'a> {
         blockify: bool,
         grid: crate::props::ParentFlow,
     ) -> Rc<BoxProps> {
-        if let Some(props) = self.previous.as_ref().and_then(|prior| prior.props(node)) {
+        if let Some(props) = self.previous.as_mut().and_then(|prior| prior.props(node)) {
             return props;
         }
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
@@ -618,6 +640,7 @@ impl<'a> Builder<'a> {
             && !self.snapshot.dom.is_window_document_root(node)
             && !self.snapshot.dom.is_in_top_layer(node)
             && is_cacheable_box(tag, arc, areas)
+            && !references_svg(arc)
             && (self.snapshot.pseudo.is_empty()
                 || ![
                     ScrollbarPart::Scrollbar,
@@ -944,31 +967,47 @@ impl Builder<'_> {
         &mut self,
         ghosts: usize,
         floats: bool,
+        rebuild: bool,
     ) -> Option<(LayoutTree<Ifc>, Slots, Vec<usize>)> {
-        let Some(old) = self.previous.take() else {
+        let size = self.boxes.len() + ghosts + 1;
+        let fresh = || {
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
-            return Some((
-                LayoutTree::with_capacity(self.boxes.len() + ghosts + 1),
+            (
+                LayoutTree::with_capacity(size),
                 Slots::default(),
                 Vec::new(),
-            ));
+            )
+        };
+        let Some(old) = self.previous.take() else {
+            return Some(fresh());
         };
         if floats
             || !self.cell_placements.is_empty()
             || self.boxes.iter().any(|b| b.props.rendered_legend)
+            || (rebuild && !old.tree.taffy.fits_rebuild(size))
         {
+            // 已从新快照读取全部属性和行内内容时，只需丢弃旧求解器。
+            // 仅检查 preserved 不够，原子盒也可能单独借用了旧属性。
+            let complete = rebuild && old.preserved.is_empty() && !old.reused_props;
+            drop(old);
+            return complete.then(fresh);
+        }
+        let preserved = old.preserved;
+        let (taffy, slots) = Slots::prepare(old.tree, &mut self.boxes, rebuild);
+        // 复用段没有新建行内内容。若父级核对或匿名盒配对使旧槽失效，必须重读。
+        if rebuild && !slots.retained_all(&self.boxes, &preserved) {
             return None;
         }
         crate::trace::instant(
             "layout",
             "splice_boxes",
             &[
-                ("preserved", old.preserved.len() as u64),
+                ("preserved", preserved.len() as u64),
                 ("total", self.boxes.len() as u64),
+                ("solver_only", u64::from(rebuild && preserved.is_empty())),
             ],
         );
-        let (taffy, slots) = Slots::prepare(old.tree, &mut self.boxes);
-        Some((taffy, slots, old.preserved))
+        Some((taffy, slots, preserved))
     }
 
     fn index_boxes(&mut self) -> (Vec<usize>, FxHashMap<NodeId, u32>) {
@@ -997,7 +1036,7 @@ impl Builder<'_> {
             .collect()
     }
 
-    fn finish(mut self, viewport: (f32, f32)) -> BoxTree {
+    fn finish(mut self, viewport: (f32, f32), rebuild: bool) -> BoxTree {
         // Room for every node at once (a box, a ghost for the ones that follow one, the root):
         // the tree's tables grow by doubling otherwise, which leaves up to half of each unused and
         // holds the old and the new table together while one grows.
@@ -1016,7 +1055,8 @@ impl Builder<'_> {
             .previous
             .as_ref()
             .is_some_and(|prior| prior.tree.fixed_units);
-        let Some((mut taffy, slots, preserved)) = self.prepare_solver(ghosts, floats) else {
+        let Some((mut taffy, slots, preserved)) = self.prepare_solver(ghosts, floats, rebuild)
+        else {
             return build(self.snapshot, &self.measurer, self.fonts, self.cache, None);
         };
         // The root element starts a block formatting context: nothing collapses through it.
@@ -1026,6 +1066,8 @@ impl Builder<'_> {
             Rc::make_mut(&mut root.props).style_mut().display = taffy::Display::FlowRoot;
         }
         let mut style_pool = StylePool::default();
+        #[cfg(test)]
+        let preserved_boxes = preserved.len();
         let (mut atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool, &slots, preserved);
         atoms.sort_by_key(|a| std::cmp::Reverse(a.depth));
         join_children(&mut self.boxes, &child_pool, &mut taffy, &mut style_pool);
@@ -1047,6 +1089,8 @@ impl Builder<'_> {
         let top_layer = self.top_layer_indices(&by_node);
         let atoms_count = atoms.len();
         BoxTree {
+            #[cfg(test)]
+            preserved_boxes,
             boxes: self.boxes,
             child_pool,
             taffy,
@@ -1373,6 +1417,62 @@ fn flatten_children(boxes: &mut [BoxNode], box_children: &[Vec<usize>]) -> Vec<u
 mod tests {
     use super::*;
     use crate::paint_style::Paint;
+
+    #[test]
+    fn dom_rebuild_keeps_an_unchanged_branch_and_rejects_global_inputs() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut runtime = verve::Runtime::new();
+                let document = verve_dom::install(&mut runtime, verve_dom::Options::default())
+                    .expect("install document");
+                runtime
+                    .eval(
+                        r#"document.body.innerHTML = '<main><div>initial</div></main><aside></aside><article><canvas></canvas></article>';
+                        const feed = document.querySelector('main');
+                        const c = document.querySelector('canvas');
+                        document.querySelector('aside').innerHTML =
+                            '<p>static <i style="display:inline-block">atom</i></p>'.repeat(20)"#,
+                    )
+                    .unwrap();
+                let mut engine = crate::LayoutEngine::new(Arc::new(crate::HeadlessMeasurer));
+                let first = document.update();
+                engine.update(&first.snapshot, &first.changes);
+                for (step, script) in [
+                    "c.getContext('2d').fillRect(0, 0, 10, 10)",
+                    "c.getContext('2d').fillRect(1, 1, 8, 8)",
+                    "document.documentElement.style.fontSize = '22px'",
+                ].into_iter().enumerate() {
+                    runtime.eval(script).unwrap();
+                    runtime.eval("feed.appendChild(document.createElement('div'))").unwrap();
+                    let mut update = document.update();
+                    let (&canvas, frame) = update.snapshot.canvases.iter().next().expect("painted canvas");
+                    // 模拟帧与 DOM 独立提交，不能靠变化名单碰巧命中画布。
+                    update.changes.nodes.retain(|&id| id != canvas);
+                    let stats = engine.update_geometry(&update.snapshot, &update.changes);
+                    assert!(stats.full, "{stats:?}");
+                    let tree = &engine.state.as_ref().unwrap().tree;
+                    let picture = tree.boxes[tree.box_of(canvas).unwrap()].props.picture().unwrap();
+                    assert_eq!(picture.kind, crate::replaced::ReplacedKind::Picture(
+                        crate::images::canvas_key(canvas, frame.generation)
+                    ));
+                    if step < 2 {
+                        assert!(tree.preserved_boxes >= 20, "{}", tree.preserved_boxes);
+                    } else {
+                        assert_eq!(tree.preserved_boxes, 0);
+                    }
+                    let mut fresh = crate::LayoutEngine::new(Arc::new(crate::HeadlessMeasurer));
+                    fresh.update(&update.snapshot, &verve_dom::Changes::default());
+                    for (id, rect) in fresh.rects() {
+                        assert_eq!(engine.rect(id), Some(rect));
+                        assert_eq!(engine.offset_box(id), fresh.offset_box(id));
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
 
     #[test]
     fn box_node_and_props_stay_compact() {

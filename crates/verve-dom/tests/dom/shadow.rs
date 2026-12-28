@@ -161,6 +161,64 @@ fn an_empty_slot_shows_its_own_children() {
 }
 
 #[test]
+fn manual_slot_only_shows_current_host_children_and_restores_returned_nodes() {
+    on_page(|| {
+        let mut page = shadow_page();
+        page.eval(
+            r#"
+            const a = hosted('words<i></i>', '<slot><em>fallback</em></slot>',
+                             { slotAssignment: 'manual' });
+            const b = hosted('', '<slot></slot>');
+            const manual = a.root.firstChild, named = b.root.firstChild;
+            const text = a.host.firstChild, wrapper = a.host.lastChild;
+            manual.assign(text);
+            "#,
+        );
+        page.runtime.run_microtasks();
+        page.eval(
+            r#"
+            let moved = 0, automatic = 0;
+            manual.addEventListener('slotchange', () => moved++);
+            named.addEventListener('slotchange', () => automatic++);
+            b.host.appendChild(text);
+            "#,
+        );
+        assert_eq!(
+            page.eval(
+                r#"[manual.assignedNodes().length,
+                    manual.assignedNodes({flatten:true})[0] === manual.firstChild,
+                    named.assignedNodes()[0] === text].join(',')"#
+            ),
+            "0,true,true"
+        );
+        {
+            let dom = page.document.dom();
+            let hosts = dom.children(dom.body);
+            let manual = dom.children(dom.shadow_root(hosts[0]).expect("manual root"))[0];
+            let named = dom.children(dom.shadow_root(hosts[1]).expect("named root"))[0];
+            let text = dom.children(hosts[1])[0];
+            assert_eq!(dom.flat_children(manual), dom.children(manual));
+            assert_eq!(dom.flat_parent(text), Some(named));
+        }
+        page.runtime.run_microtasks();
+        assert_eq!(page.eval("[moved, automatic].join()"), "1,1");
+        // 移入原宿主的后代仍不参与分配。只有回到直接子级时才恢复手工记录。
+        page.eval("wrapper.appendChild(text)");
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("[manual.assignedNodes().length, moved, automatic].join()"),
+            "0,1,2"
+        );
+        page.eval("a.host.appendChild(text)");
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("[manual.assignedNodes()[0] === text, moved, automatic].join()"),
+            "true,2,2"
+        );
+    });
+}
+
+#[test]
 fn a_manual_assignment_takes_only_what_assign_names() {
     on_page(|| {
         let mut page = shadow_page();

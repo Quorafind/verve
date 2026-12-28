@@ -6,6 +6,11 @@ use verve_layout::HeadlessMeasurer;
 
 use super::*;
 
+#[cfg(feature = "jit")]
+use crate::sandbox::{
+    TAB_JIT_MAX_COMPILED_FUNCS, TAB_JIT_MAX_LIVE_BYTES, TAB_JIT_MAX_TOTAL_BYTES, TAB_JIT_THRESHOLD,
+};
+
 fn start_test_server() -> (String, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
     listener.set_nonblocking(true).expect("nonblocking");
@@ -250,7 +255,7 @@ fn background_hibernation_releases_layout_and_preserves_js_state() {
     );
 }
 
-fn test_config(viewport: (f32, f32)) -> PageConfig {
+pub(super) fn test_config(viewport: (f32, f32)) -> PageConfig {
     PageConfig {
         viewport,
         scale: 1.,
@@ -666,6 +671,52 @@ fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
 }
 
 #[test]
+fn active_animation_sweep_also_handles_nearby_first_post_load_cleanup() {
+    let mut guest = headless_guest(true);
+    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
+    let now = Instant::now();
+    // 首次加载用了约 4.5 秒，活动页的第六秒与加载后第二秒只相隔半秒。
+    guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(1500));
+    guest.lifecycle.last_sweep = now - Duration::from_secs(6);
+    let collections = guest.runtime.heap_stats().full_collections;
+    guest.maybe_idle_sweep(now);
+    assert!(guest.runtime.heap_stats().full_collections > collections);
+    assert_eq!(guest.lifecycle.post_load_stage, 1);
+    assert_eq!(
+        guest.periodic_sweep_due(now),
+        Some(Duration::from_millis(4500))
+    );
+    let collections = guest.runtime.heap_stats().full_collections;
+    guest.maybe_idle_sweep(now + Duration::from_millis(500));
+    assert_eq!(guest.runtime.heap_stats().full_collections, collections);
+    guest.maybe_idle_sweep(now + Duration::from_millis(4500));
+    assert_eq!(guest.lifecycle.post_load_stage, 2);
+    assert!(guest.runtime.heap_stats().full_collections > collections);
+}
+
+#[test]
+fn active_sweep_keeps_early_and_background_post_load_cleanup() {
+    for (visible, elapsed) in [(true, 500), (false, 1500)] {
+        let mut guest = headless_guest(true);
+        eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
+        if !visible {
+            guest.set_tab_visibility(false, 1);
+        }
+        let now = Instant::now();
+        guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(elapsed));
+        guest.lifecycle.last_sweep = now - Duration::from_secs(6);
+        let collections = guest.runtime.heap_stats().full_collections;
+        guest.maybe_idle_sweep(now);
+        assert!(guest.runtime.heap_stats().full_collections > collections);
+        assert_eq!(guest.lifecycle.post_load_stage, 0);
+        assert_eq!(
+            guest.periodic_sweep_due(now),
+            Some(Duration::from_millis(2000 - elapsed))
+        );
+    }
+}
+
+#[test]
 fn foreground_sweep_waits_for_wheel_quiet_without_starving() {
     let mut guest = headless_guest(true);
     eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
@@ -855,6 +906,79 @@ fn hidden_pages_hold_resize_observations_until_shown() {
         eval(&mut guest, "String(__calls)"),
         "2",
         "delivered once shown"
+    );
+}
+
+#[cfg(feature = "renderer-process")]
+#[test]
+fn renderer_coalesces_hidden_idle_sweep_with_first_early_hibernation() {
+    let mut guest = headless_guest(true);
+    guest.lifecycle.release_hidden_early = true;
+    guest.set_tab_visibility(false, 1);
+    let now = Instant::now();
+    // 将隐藏时间固定在计时起点，避免测试线程被抢占时错过短暂的等待窗口。
+    guest.lifecycle.hidden_since = Some(now + Duration::from_secs(5));
+    guest.lifecycle.idle_swept = false;
+    let before = guest.runtime.heap_stats().full_collections;
+    assert_eq!(guest.next_due(), Some(Duration::from_millis(80)));
+    guest.maybe_idle_sweep(now);
+    assert_eq!(guest.runtime.heap_stats().full_collections, before);
+    assert!(!guest.lifecycle.idle_swept);
+    assert_eq!(guest.next_due(), Some(Duration::from_millis(80)));
+
+    guest.lifecycle.hidden_since = Some(now - Duration::from_millis(80));
+    assert_eq!(guest.next_due(), Some(Duration::ZERO));
+    guest.maybe_idle_sweep(now);
+    assert!(guest.lifecycle.hibernated && guest.lifecycle.idle_swept);
+    assert!(guest.runtime.heap_stats().full_collections > before);
+
+    // 后台脚本重新活动后仍可立即执行普通清理。
+    guest.lifecycle.idle_swept = false;
+    assert_eq!(guest.next_due(), Some(Duration::ZERO));
+    guest.maybe_idle_sweep(now);
+    assert!(guest.lifecycle.idle_swept);
+}
+
+#[cfg(feature = "renderer-process")]
+#[test]
+fn renderer_releases_hidden_layout_early_without_freezing_the_document() {
+    let mut guest = headless_guest(true);
+    guest.lifecycle.release_hidden_early = true;
+    guest.document.load_html(
+        &mut guest.runtime,
+        "https://page.test/",
+        "<!doctype html><input id=draft style='width:160px'>",
+    );
+    guest.tick();
+    assert!(guest.publish(1, true).is_some());
+    eval(
+        &mut guest,
+        "document.getElementById('draft').value = 'kept'",
+    );
+    guest.apply_input(PageInput::Visibility(false));
+    guest.lifecycle.hidden_since = Some(Instant::now() - Duration::from_millis(250));
+    guest.tick();
+    assert!(guest.lifecycle.hibernated && !guest.lifecycle.frozen);
+    assert!(!guest.layout.holds_layout());
+    assert_eq!(
+        eval(
+            &mut guest,
+            "String(document.getElementById('draft').offsetWidth > 0)"
+        ),
+        "true"
+    );
+    guest.tick();
+    assert!(
+        guest
+            .hibernate_due()
+            .is_some_and(|delay| delay > Duration::from_secs(1))
+    );
+    guest.apply_input(PageInput::Visibility(true));
+    assert!(!guest.lifecycle.hibernated);
+    assert!(guest.publish(2, false).is_some());
+    assert_eq!(
+        eval(&mut guest, "document.getElementById('draft').value"),
+        "kept"
     );
 }
 
@@ -1126,6 +1250,25 @@ fn blocking_head_stylesheet_holds_fouc_and_applies_link_and_font_styles() {
         .expect("eval styles");
     assert_eq!(styles, "rgb(0, 0, 0)|none|rgb(175, 175, 175)|10px");
     stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn sandbox_web_globals_keep_browser_timers_and_encoding() {
+    let mut guest = WebPageGuest::new(test_config((800., 600.)));
+    guest.load_url("about:blank");
+    let result = guest
+        .eval_string(
+            "(() => {
+                const names = ['global', 'require', 'process', 'Buffer', 'setImmediate', 'clearImmediate'];
+                const web = [setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask, Worker];
+                return [names.every(key => !(key in globalThis)),
+                        web.every(fn => typeof fn === 'function'),
+                        new TextDecoder().decode(new TextEncoder().encode('ok')),
+                        atob(btoa('bytes'))].join(',');
+            })()",
+        )
+        .expect("sandbox globals");
+    assert_eq!(result, "true,true,ok,bytes");
 }
 
 #[cfg(feature = "jit")]

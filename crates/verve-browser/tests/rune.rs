@@ -10,8 +10,12 @@ use verve_browser::address_bar::AddressStyle;
 use verve_browser::shell::layout::{TOP_FRAME_HEIGHT, TitlebarStyle};
 use verve_browser::workspace::WorkspaceFile;
 
+#[path = "rune/components.rs"]
+mod components;
 #[path = "rune/composition.rs"]
 mod composition;
+#[path = "rune/sidebar.rs"]
+mod sidebar;
 #[path = "rune/site.rs"]
 mod site;
 

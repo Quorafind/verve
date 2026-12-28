@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Builds the ready-to-run showcase test packs:
 //   - Copies the self-contained browser pages and offline checks (`browser/`)
-//   - Packs each Electron scenario under `electron/01..04-*` into a standalone `.asar`
+//   - Packs each Electron app under `electron/` into a standalone `.asar`
 //   - Copies the installed-app replacement helper (`05-replace-existing-app/`)
 //   - Copies the Node.js-replacement scenario suite (`node/`)
 //   - Copies the bilingual showcase READMEs and automated runners
@@ -21,6 +21,7 @@ const ELECTRON_APPS = [
   '02-spa-dashboard',
   '03-list2000-scroll',
   '04-cjk-markdown-files',
+  '06-browser-components',
 ];
 
 function outDirFromArgs(argv) {

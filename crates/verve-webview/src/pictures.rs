@@ -101,9 +101,38 @@ struct Picture {
 /// Cached GPU texture for a single decoded page image frame (animated images upload only the
 /// currently displayed frame and retire the previous one on frame advance).
 struct PagePicture {
-    frames: Arc<ImageFrames>,
+    // 窗口图块直接由 picture.plain 持有，不构造通用帧表。
+    frames: Option<Arc<ImageFrames>>,
     frame: usize,
     picture: Picture,
+}
+
+enum PageSource<'a> {
+    Decoded(&'a Arc<ImageFrames>),
+    #[cfg(feature = "renderer-process")]
+    Tile(&'a Arc<RenderImage>),
+}
+
+impl<'a> PageSource<'a> {
+    fn lookup(table: &'a ImageTable, key: ImageKey) -> Option<Self> {
+        // 换表和绘制都先查原始表面，get 会按需创建截图用的像素副本。
+        #[cfg(feature = "renderer-process")]
+        if let Some(tile) = table.bgra_tile::<crate::WindowTile>(key) {
+            return Some(Self::Tile(&tile.image));
+        }
+        table.get(key).map(Self::Decoded)
+    }
+
+    fn matches(&self, cached: &PagePicture) -> bool {
+        match self {
+            Self::Decoded(frames) => cached
+                .frames
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, frames)),
+            #[cfg(feature = "renderer-process")]
+            Self::Tile(image) => Arc::ptr_eq(&cached.picture.plain, image),
+        }
+    }
 }
 
 /// How many bytes of pixels the page pictures that a frame did not draw are kept for, the least
@@ -295,10 +324,18 @@ impl Pictures {
         viewport: Rect,
         scale: f32,
         text_system: Option<&Arc<TextSystem>>,
+        host_document: Option<u64>,
     ) -> Option<Baked> {
         use std::hash::Hash;
+        // 宿主浮层不读取直通视频，也不复用其他文档的结果。网页自己的 CSS 路径不变。
+        if host_document.is_some() && (!self.by_video.is_empty() || !self.videos.is_empty()) {
+            return None;
+        }
         let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
         let mut hasher = self.effect_hasher(list, scale, 4, under, shift);
+        if let Some(document) = host_document {
+            document.hash(&mut hasher);
+        }
         hash_rect_shifted(&mut hasher, bounds, shift, scale);
         radii.map(f32::to_bits).hash(&mut hasher);
         hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
@@ -688,20 +725,19 @@ impl Pictures {
 
     /// The pictures the page has decoded, as of now.
     pub(crate) fn set_table(&mut self, table: Arc<ImageTable>) {
-        // What the renderer has let go of (a picture far from the window, once the list was still)
-        // is given up here at once, and its pixels with it.
-        let gone: Vec<ImageKey> = self
-            .by_page
-            .keys()
-            .filter(|key| table.get(**key).is_none())
-            .copied()
-            .collect();
-        for key in gone {
-            if let Some(mut entry) = self.by_page.remove(&key) {
-                entry.picture.give_up(&mut self.retired);
-            }
+        if Arc::ptr_eq(&self.table, &table) {
+            return;
         }
+        // 同一个图块键可以在下一帧换像素。换表时就交还旧纹理，
+        // 避免页面在这一帧静止后，旧纹理一直等到再次绘制才被回收。
         let retired = &mut self.retired;
+        self.by_page.retain(|key, entry| {
+            let keep = PageSource::lookup(&table, *key).is_some_and(|new| new.matches(entry));
+            if !keep {
+                entry.picture.give_up(retired);
+            }
+            keep
+        });
         self.by_vector.retain(|&(key, _, _), picture| {
             let same_source = match (self.table.vector(key), table.vector(key)) {
                 (None, None) => true,
@@ -890,19 +926,18 @@ impl Pictures {
         frame: usize,
         opacity: f32,
     ) -> Option<Arc<RenderImage>> {
-        let frames_ref = self.table.get(key)?;
-        let frame_count = frames_ref.frames.len();
-        if frame_count == 0 {
-            return None;
-        }
-        let frame_idx = frame.min(frame_count - 1);
+        let source = PageSource::lookup(&self.table, key)?;
+        let frame_idx = match &source {
+            PageSource::Decoded(frames) => frame.min(frames.frames.len().checked_sub(1)?),
+            #[cfg(feature = "renderer-process")]
+            PageSource::Tile(_) => 0,
+        };
         if let Some(seen) = self.by_page.get_mut(&key)
-            && Arc::ptr_eq(&seen.frames, frames_ref)
+            && source.matches(seen)
             && seen.frame == frame_idx
         {
             return shown(&mut seen.picture, opacity, &mut self.retired);
         }
-        let frames = Arc::clone(frames_ref);
         if let Some(mut old) = self.by_page.remove(&key) {
             old.picture.give_up(&mut self.retired);
         }
@@ -922,7 +957,14 @@ impl Pictures {
             }
         }
         let t0 = crate::img_diag::enabled().then(std::time::Instant::now);
-        let plain = Arc::new(page_picture(&frames, frame_idx)?);
+        let (frames, plain) = match source {
+            PageSource::Decoded(frames) => (
+                Some(Arc::clone(frames)),
+                Arc::new(page_picture(frames, frame_idx)?),
+            ),
+            #[cfg(feature = "renderer-process")]
+            PageSource::Tile(image) => (None, Arc::clone(image)),
+        };
         if let Some(t) = t0 {
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             crate::img_diag::with_mut(|d| {

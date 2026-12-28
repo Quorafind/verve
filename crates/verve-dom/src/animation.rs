@@ -56,74 +56,7 @@ pub(crate) fn restyle(
     {
         state.requests.push(Request::Frame);
     }
-    overlay(state, computed)
-}
-
-/// The style of every node and pseudo-element an animation drives at the time of the last frame,
-/// and of the descendants that inherit what it animates.
-fn overlay(state: &State, computed: &mut Computed) -> Vec<NodeId> {
-    let mut shown = state
-        .animations
-        .styles(state.now, |node| computed.cascaded(node));
-    let animated: Vec<NodeId> = shown.keys().copied().collect();
-    for node in animated {
-        pass_down(state, computed, node, &mut shown);
-    }
-    let pseudo_shown = state
-        .animations
-        .pseudo_styles(state.now, |node, part| computed.cascaded_pseudo(node, part));
-    let mut changed = computed.set_overlay(shown);
-    let pseudo_changed = computed.set_pseudo_overlay(pseudo_shown);
-    if !pseudo_changed.is_empty() {
-        changed.extend(pseudo_changed);
-        changed.sort_unstable();
-        changed.dedup();
-    }
-    changed
-}
-
-/// What `node`'s animations make of the properties its descendants inherit, given to the
-/// descendants that take them from it: a child of an element that is changing color is changing
-/// color too.
-fn pass_down(
-    state: &State,
-    computed: &Computed,
-    node: NodeId,
-    shown: &mut HashMap<NodeId, Arc<Style>>,
-) {
-    let (Some(values), Some(base)) = (
-        state.animations.animated(node, state.now),
-        computed.cascaded(node),
-    ) else {
-        return;
-    };
-    for (property, value) in values.iter() {
-        let default_inherited = is_inherited(property);
-        let animates = |n| {
-            state
-                .animations
-                .animated(n, state.now)
-                .is_some_and(|a| a.contains_key(property))
-        };
-        let mut stack = state.dom.style_children(node);
-        while let Some(child) = stack.pop() {
-            let Some(style) = computed.cascaded(child) else {
-                continue;
-            };
-            let inherits_here = if default_inherited {
-                style.get(property) == base.get(property) || style.is_explicit_inherit(property)
-            } else {
-                style.is_explicit_inherit(property)
-            };
-            // A child with a value of its own, or one an animation drives, is not inheriting.
-            if !inherits_here || animates(child) {
-                continue;
-            }
-            let entry = shown.entry(child).or_insert_with(|| style.clone());
-            Arc::make_mut(entry).insert(property.clone(), value.clone());
-            stack.extend(state.dom.style_children(child));
-        }
-    }
+    state.animations.overlay(dom, computed, state.now)
 }
 
 /// What an ancestor's animation makes of the properties `node` inherits from it, for the style
@@ -233,7 +166,9 @@ pub(crate) fn sync_overlay(context: &Context) {
     document.absorb();
     let state = document.state.borrow();
     let mut view = document.view.borrow_mut();
-    let changed = overlay(&state, &mut view.computed);
+    let changed = state
+        .animations
+        .overlay(&state.dom, &mut view.computed, state.now);
     if !changed.is_empty() {
         view.cached_snapshot = None;
         for node in changed {
@@ -268,7 +203,7 @@ pub(crate) fn advance(context: &mut Context, now: f64) -> bool {
         state.now = now;
         let dom = &state.dom;
         state.animations.advance(now, |node| dom.is_connected(node));
-        for node in overlay(state, &mut view.computed) {
+        for node in state.animations.overlay(dom, &mut view.computed, now) {
             view.restyled.insert(node);
             view.partitions.insert(dom.partition_of(node));
         }

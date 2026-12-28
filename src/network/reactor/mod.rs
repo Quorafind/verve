@@ -14,11 +14,10 @@ mod tunnel;
 #[cfg(not(target_arch = "wasm32"))]
 mod udp;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "node"))]
+use mio::net::{TcpListener, TcpStream};
 #[cfg(not(target_arch = "wasm32"))]
-use mio::{
-    Poll, Token, Waker,
-    net::{TcpListener, TcpStream},
-};
+use mio::{Poll, Token, Waker};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 use std::{
@@ -60,11 +59,13 @@ pub(crate) enum Command {
     UdpConnect(Id, Id, String, u16),
     UdpOption(Id, String, String, String),
     /// The parent's end of a child process's pipe, to be polled like a socket.
+    #[cfg(feature = "node")]
     Pipe(Id, crate::child_process::Io, crate::child_process::Flow),
     /// Writes bytes along with an ancillary file descriptor over a Unix IPC socketpair.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "node"))]
     PipeWriteWithFd(Id, Vec<u8>, std::os::fd::OwnedFd),
     /// Exports a live TCP socket or listener for IPC handle transfer.
+    #[cfg(feature = "node")]
     ExportHandle {
         id: Id,
         target_pid: u32,
@@ -80,18 +81,20 @@ pub(crate) enum Command {
         >,
     },
     /// Registers an already-connected TCP stream transferred over IPC.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "node"))]
     ImportSocket(Id, TcpStream),
     /// Registers an already-listening TCP listener transferred over IPC.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "node"))]
     ImportListener(Id, TcpListener),
     /// A child process to report on when it ends.
+    #[cfg(feature = "node")]
     Track(Id, crate::child_process::Process),
     /// Signal a tracked child process.
+    #[cfg(feature = "node")]
     Kill(Id, i32),
     /// A tracked child process may have ended: Windows' wake-up from its wait callback. On Unix
     /// the reactor looks at every turn.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "node"))]
     Reap,
     Stop,
 }

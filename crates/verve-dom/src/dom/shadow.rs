@@ -423,7 +423,8 @@ impl Dom {
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|id| self.exists(*id))
+                // 换父只暂停手工分配，移回原宿主的直接子级后仍按原顺序生效。
+                .filter(|&id| self.parent(id) == Some(shadow.host))
                 .collect(),
         }
     }

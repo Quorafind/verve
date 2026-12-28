@@ -13,7 +13,7 @@ use boa_heap::CellPtr;
 
 use boa_core::Context;
 use boa_core::heap::TracedValue;
-use boa_core::vm::opcode::{Opcode, dispatch_opcode_outline};
+use boa_core::vm::opcode::{Opcode, dispatch_opcode, dispatch_opcode_outline};
 
 use boa_jit_abi::RawValue;
 
@@ -121,11 +121,14 @@ pub(crate) extern "C" fn rt_call_reg_fast(
     let depth = rctx.frame_depth;
     debug_assert_eq!(context.vm.frames.len(), depth);
 
-    let byte = context.vm.frame().code_block.bytecode.bytes[pc as usize];
-    let opcode = Opcode::decode(byte);
+    // 编译器仅为 CallReg 生成此入口，沿用 T0 的参数解码与异常处理。
+    debug_assert_eq!(
+        Opcode::decode(context.vm.frame().code_block.bytecode.bytes[pc as usize]),
+        Opcode::CallReg
+    );
     context.vm.frame_mut().pc = pc;
 
-    let mut flow = dispatch_opcode_outline(context, opcode, pc as usize);
+    let mut flow = dispatch_opcode(context, Opcode::CallReg, pc as usize);
     if matches!(flow, ControlFlow::Continue(()))
         && context.vm.frames.len() == depth + 1
         && rctx.native_depth < MAX_T1_INLINE_DEPTH

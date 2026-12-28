@@ -37,6 +37,9 @@ impl Document {
         let styler = state.styler();
         let key = state.sheets_key;
         let mut view = self.view.borrow_mut();
+        if let Some(previous) = state.append_from.take() {
+            view.computed.accept_link_append(previous, key);
+        }
         let full = !view.computed.is_fresh(key);
         if !full && !state.dom.has_changes() && !view.computed.viewport_pending() {
             return;

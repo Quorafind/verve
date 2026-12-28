@@ -8,6 +8,7 @@
 #
 # Examples:
 #   scripts/test.sh browser window
+#   scripts/test.sh browser components
 #   scripts/test.sh net http1
 #   scripts/test.sh boa jit-t2:arith -- --nocapture
 #   scripts/test.sh changed main --dry-run
@@ -157,8 +158,9 @@ webview     GPUI webview component: DomView, AppRegion, keymap, frame_stats, scr
             - plan         DisplayList viewport planning, text measurer, font names, and bench helpers
 
 browser     Standalone multi-tab zero-trust browser shell (verve-browser)
-            sources: crates/verve-browser/
+            sources: crates/verve-browser/, crates/verve-browser-components/
             - window       Rune headless window scripts, screenshots, and frontend unit tests
+            - components   Browser layout, GPUI, Electron feature on/off, and headless Rune
             - tabs         Multi-tab lifecycle, switching/closing, background discard policy, and history
             - policy       Address bar URL normalization, disallowed scheme blocking, cookies, proxy, sandbox
             - guest        WebPageGuest isolate lifecycle, media integration, FOUC, and code cache
@@ -337,7 +339,7 @@ queue_feature() {
             add_step "-p verve-asar"
             ;;
         dom:core)
-            add_step "-p verve-dom --lib --test dom"
+            add_step "-p verve-dom --features node --lib --test dom"
             ;;
         dom:css)
             add_step "-p verve-dom --test css"
@@ -445,8 +447,16 @@ queue_feature() {
         webview:plan)
             add_step "-p verve-webview --lib" "plan:: text_measurer:: font_name:: bench::"
             ;;
+        browser:components)
+            add_step "-p verve-browser-components"
+            add_step "-p verve-browser --lib" "components"
+            add_step "-p verve-gpui --features browser-components --lib" "components" "VERVE_NO_SYSTEM_DIALOGS=1"
+            add_step "-p verve-electron --features browser-components --test app" "browser_components"
+            add_step "-p verve-electron --test app" "browser_components"
+            add_step "-p verve-browser --no-default-features --features rune,web,devtools --test rune" "components::"
+            ;;
         browser:window)
-            add_step "-p verve-browser --no-default-features --features rune,devtools --bin verve-browser-rune --test rune"
+            add_step "-p verve-browser --no-default-features --features rune,web,devtools --bin verve-browser-rune --test rune"
             ;;
         browser:tabs)
             add_step "-p verve-browser --lib" "app:: discard:: history::"
@@ -636,6 +646,13 @@ map_path_to_targets() {
         crates/verve-dom/tests/css/matrix.rs)    mapped=("dom:css-matrix") ;;
         crates/verve-dom/*)                      mapped=("dom:") ;;
         crates/verve-layout/*|crates/taffy/*)    mapped=("layout:") ;;
+        crates/verve-browser-components/*|crates/verve-browser/tests/rune/components.rs|\
+        crates/verve-browser/src/app/components.rs|crates/verve-browser/src/app/components/*|crates/verve-browser/src/app/tests/components.rs|crates/verve-browser/src/app/tests/components/*|\
+        crates/verve-browser/src/ui/components.rs|crates/verve-browser/src/ui/components/*|\
+        crates/verve-gpui/src/components.rs|crates/verve-gpui/src/components/*|\
+        crates/verve-electron/src/api/browser_components.rs|crates/verve-electron/src/api/browser_components/*|\
+        crates/verve-electron/tests/app/browser_components.rs|crates/verve-electron/tests/app/browser_components/*)
+            mapped=("browser:components") ;;
         crates/verve-electron/*|tests/electron/*) mapped=("electron:") ;;
         crates/verve-gpui/*)                     mapped=("gpui:") ;;
         crates/verve-gpu/*)                      mapped=("gpu:") ;;
@@ -773,7 +790,8 @@ run_changed() {
         [ -n "$t" ] || continue
         local m="${t%%:*}"
         local feat="${t#*:}"
-        if [ -n "$feat" ] && [[ "$whole_mods" == *" $m "* ]]; then
+        # The default browser suite does not enable the optional GPUI and Electron hosts.
+        if [ "$t" != "browser:components" ] && [ -n "$feat" ] && [[ "$whole_mods" == *" $m "* ]]; then
             continue
         fi
         if [ "$has_all_j7" = "1" ] && [[ "$t" == boa:jit-t2:* ]]; then

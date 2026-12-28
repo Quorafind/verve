@@ -13,6 +13,8 @@ extern crate boa_builtins as _;
 extern crate boa_jit as _;
 
 pub use boa_core::*;
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use boa_jit::set_background_jit_worker_limit;
 
 /// Boa's ECMAScript built-in object implementations.
 pub mod builtins {

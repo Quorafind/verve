@@ -1274,9 +1274,10 @@ impl GraphCtx {
             let argc = raw_args.len() as i32;
             VirtualArgsState {
                 args_reg: *areg,
-                argc,
-                entry_fs: call_fs,
+                const_argc: Some(argc),
+                entry_fs: Some(call_fs),
                 len_read_pcs: len_pcs.clone(),
+                elem_read_pcs: FxHashMap::default(),
                 cold_escape_blocks: cold.clone(),
             }
         });

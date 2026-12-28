@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 use rune::{Color, El, ImageFilter, OwnedIcon, Pixels, Tx, WakeKey, el};
 use std::time::Duration;
 use verve_browser::shell::brand::{BrandPalette, FRAME_COUNT, FRAME_TIME, Logo, LogoCache, SIDE};
+use verve_browser::shell::components::Component;
 use verve_browser::shell::icons::ChromeIcon;
+use verve_browser::shell::sidebar::{QUICK_LINKS, QuickLink};
 
 use super::browser::Browser;
 
@@ -13,14 +15,29 @@ use super::browser::Browser;
 pub(super) fn logo(kind: Logo, palette: BrandPalette, frame: usize, size: f32) -> El {
     static IMAGES: LogoCache<Pixels> = LogoCache::new();
     let pixels = IMAGES.get(palette, kind, frame, || {
-        let mut rgba = kind.bgra(palette, frame);
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        Pixels::from_rgba(SIDE, SIDE, rgba)
+        pixels_from_bgra(kind.bgra(palette, frame), SIDE)
     });
+    image(&pixels, size)
+}
+
+pub(super) fn quick_link(index: usize, size: f32) -> El {
+    static IMAGES: [OnceLock<Pixels>; QUICK_LINKS.len()] =
+        [const { OnceLock::new() }; QUICK_LINKS.len()];
+    let pixels =
+        IMAGES[index].get_or_init(|| pixels_from_bgra(QUICK_LINKS[index].bgra(), QuickLink::SIDE));
+    image(pixels, size)
+}
+
+fn pixels_from_bgra(mut bytes: Vec<u8>, side: u32) -> Pixels {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Pixels::from_rgba(side, side, bytes)
+}
+
+fn image(pixels: &Pixels, size: f32) -> El {
     el().size(size, size)
-        .pixels(&pixels)
+        .pixels(pixels)
         .image_filter(ImageFilter::Linear)
 }
 
@@ -33,12 +50,14 @@ pub(super) struct Loader {
 impl Browser {
     pub(super) fn poll_loader(&mut self, tx: &mut Tx) -> bool {
         const WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"loadicon"));
-        let visible = (self.workspace.sidebar_open || self.sidebar_hover) && !self.is_little();
         if self.fullscreen
             || !self.window_active
             || self.workspace.reduce_motion
-            || (!visible && self.editing)
             || !self.current().session.is_loading()
+            || (!self.component_visible(Component::Navigation)
+                && (self.editing
+                    || (!self.is_little()
+                        && !self.workspace.components.is_visible(Component::Address))))
         {
             let active = self.loader.start.is_some();
             self.loader = Loader::default();

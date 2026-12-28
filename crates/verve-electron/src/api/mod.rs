@@ -3,6 +3,8 @@
 //! made the first time a script requires the module.
 
 pub(crate) mod app;
+#[cfg(feature = "browser-components")]
+mod browser_components;
 pub(crate) mod browser_window;
 pub(crate) mod clipboard;
 pub(crate) mod command_line;

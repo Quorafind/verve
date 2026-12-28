@@ -38,7 +38,7 @@ pub(in crate::opt) use scan::{
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
 pub(in crate::opt) const MAX_T2_REGISTERS: u32 = 120;
 /// Maximum bytecode length compiled by T2.
-pub(in crate::opt) const MAX_T2_BYTECODE_LEN: usize = 16384;
+pub(in crate::opt) const MAX_T2_BYTECODE_LEN: usize = 32768;
 /// Maximum formal argument index copied into the stack argument buffer for T2 calls (`0..14`).
 pub(crate) const MAX_T2_ARGS: u32 = 14;
 
@@ -205,8 +205,11 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         return Err(BuildFailure::Unsupported);
     }
 
-    let scanned = scan_for_t2(bytes, &code.handlers).ok_or(BuildFailure::Unsupported)?;
-    let has_for_of_handlers = !scanned.for_of.loops.is_empty();
+    let scanned =
+        scan_for_t2(bytes, &code.handlers, code.strict()).ok_or(BuildFailure::Unsupported)?;
+    let iter_loop_count = scanned.for_of.loop_count();
+    let for_in_mask = scanned.for_of.for_in_mask;
+    let has_for_of_handlers = scanned.for_of.has_for_of();
     let has_try_handlers = !scanned.try_handler_ranges.is_empty();
     let live_in = compute_reg_liveness_with_for_of(
         &scanned.decoded,
@@ -214,6 +217,11 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         code.register_count as usize,
         &scanned.for_of,
     );
+    let top_virtual_args = validate_top_level_virtual_args(code, &scanned, &live_in)
+        .ok_or(BuildFailure::Unsupported)?;
+    let virtual_args_meta = top_virtual_args.as_ref().and_then(|(va, create_end_pc)| {
+        u16::try_from(va.args_reg).ok().map(|r| (r, *create_end_pc))
+    });
     let snap = OptSnapshot::capture_with_depth_and_env(
         context,
         code,
@@ -232,7 +240,7 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         code.register_count as usize,
         scanned.max_arg_count,
         code.strict(),
-        scanned.pure_for_self_call,
+        scanned.pure_for_self_call && top_virtual_args.is_none(),
         warm_for_cold_deopt,
         snap,
         &scanned.reachable,
@@ -240,7 +248,8 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         scanned.for_of,
         scanned.try_handler_ranges,
     );
-    if has_try_handlers {
+    ctx.frame.virtual_args = top_virtual_args.map(|(va, _)| va);
+    if has_try_handlers || virtual_args_meta.is_some() {
         ctx.is_pure_read_only = false;
     }
     ctx.caller_has_loop = has_loop;
@@ -285,20 +294,265 @@ pub(crate) fn build_mir_from_bytecode_with_self(
             osr_end_pc: 0,
             osr_enclosing_pc: None,
             osr_entry_for_of: false,
+            iter_loop_count,
+            for_in_mask,
+            virtual_args: virtual_args_meta,
         },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
     })
 }
 
-/// Virtualized strict-mode `arguments` metadata for an inlined callee whose `arguments` binding
-/// is only used for `.length` on the hot path and escaped exclusively inside pure-prologue cold
-/// branches (lowered directly to `Deopt(entry_fs, Unreached)`).
+/// Validates a top-level strict-mode function's entry-block `CreateUnmappedArgumentsObject`
+/// so read-only `arguments.length` (`RuntimeFn::GetActualArgc`) and `arguments[i]`
+/// (`RuntimeFn::GetActualArg` + `GuardNotHole`) execute without allocating an `UnmappedArguments`
+/// object, while any non-entry cold escape block deoptimizes cleanly and materializes `arguments`.
+///
+/// Returns `Some(None)` when the function has no `CreateUnmappedArgumentsObject`, `Some(Some(...))`
+/// when virtualized safely, or `None` to decline T2 compilation.
+fn validate_top_level_virtual_args(
+    code: &CodeBlock,
+    scanned: &ScannedT2,
+    live_in: &FxHashMap<u32, u128>,
+) -> Option<Option<(VirtualArgsState, u32)>> {
+    let first_end = scanned.all_leaders.get(1).copied().unwrap_or(u32::MAX);
+    let mut create_info: Option<(usize, u32, u32, u32)> = None;
+    for (idx, d) in scanned.decoded.iter().enumerate() {
+        if let Instruction::CreateUnmappedArgumentsObject { dst } = d.instr {
+            if !code.strict() || d.pc >= first_end || create_info.is_some() {
+                return None;
+            }
+            create_info = Some((idx, d.pc, d.next_pc, u32::from(dst)));
+        }
+    }
+    let Some((create_idx, create_pc, create_next_pc, tmp_reg)) = create_info else {
+        return Some(None);
+    };
+    let (args_reg, init_move_pc, create_end_pc) = match scanned.decoded.get(create_idx + 1) {
+        Some(next)
+            if next.pc < first_end
+                && matches!(
+                    next.instr,
+                    Instruction::Move { dst, src }
+                        if u32::from(src) == tmp_reg && u32::from(dst) != tmp_reg
+                ) =>
+        {
+            let Instruction::Move { dst, .. } = next.instr else {
+                unreachable!()
+            };
+            (u32::from(dst), Some(next.pc), next.next_pc)
+        }
+        _ => (tmp_reg, None, create_next_pc),
+    };
+    let reg_count = code.register_count as usize;
+    if (args_reg as usize) >= reg_count || args_reg >= 128 {
+        return None;
+    }
+    let args_bit = 1u128 << args_reg;
+    let all_live: u128 = if reg_count + 1 >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << (reg_count + 1)) - 1
+    };
+
+    let is_len_read_of = |instr: &Instruction, reg: u32| -> bool {
+        match *instr {
+            Instruction::GetLengthProperty { value, .. } => u32::from(value) == reg,
+            Instruction::GetPropertyByName {
+                value, ic_index, ..
+            } => {
+                u32::from(value) == reg
+                    && code
+                        .ic
+                        .get(usize::from(ic_index))
+                        .is_some_and(|s| s.as_str() == "length")
+            }
+            _ => false,
+        }
+    };
+    let is_elem_read_of = |instr: &Instruction, reg: u32| -> bool {
+        matches!(
+            *instr,
+            Instruction::GetPropertyByValue {
+                key,
+                receiver,
+                object,
+                ..
+            } if u32::from(receiver) == reg && u32::from(object) == reg && u32::from(key) != reg
+        )
+    };
+
+    let is_pure_idx_instr = |instr: &Instruction| -> bool {
+        matches!(
+            instr,
+            Instruction::Move { .. }
+                | Instruction::StoreUndefined { .. }
+                | Instruction::StoreNull { .. }
+                | Instruction::StoreTrue { .. }
+                | Instruction::StoreFalse { .. }
+                | Instruction::StoreZero { .. }
+                | Instruction::StoreOne { .. }
+                | Instruction::StoreInt8 { .. }
+                | Instruction::StoreInt16 { .. }
+                | Instruction::StoreInt32 { .. }
+                | Instruction::StoreFloat { .. }
+                | Instruction::StoreDouble { .. }
+                | Instruction::GetArgument { .. }
+                | Instruction::Add { .. }
+                | Instruction::Sub { .. }
+                | Instruction::Mul { .. }
+                | Instruction::BitAnd { .. }
+                | Instruction::BitOr { .. }
+                | Instruction::BitXor { .. }
+                | Instruction::ShiftLeft { .. }
+                | Instruction::ShiftRight { .. }
+                | Instruction::UnsignedShiftRight { .. }
+                | Instruction::Inc { .. }
+                | Instruction::Dec { .. }
+        )
+    };
+
+    let mut len_read_pcs: FxHashSet<u32> = FxHashSet::default();
+    let mut elem_read_pcs: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut cold_escape_blocks: FxHashSet<u32> = FxHashSet::default();
+
+    for &lpc in &scanned.reachable {
+        let pos = scanned.all_leaders.binary_search(&lpc).unwrap_or(0);
+        let next_leader = scanned.all_leaders.get(pos + 1).copied();
+        let next_bound = next_leader.unwrap_or(u32::MAX);
+        let start = scanned.decoded.partition_point(|d| d.pc < lpc);
+        let end = next_leader.map_or(scanned.decoded.len(), |nl| {
+            scanned.decoded.partition_point(|d| d.pc < nl)
+        });
+        let slice = &scanned.decoded[start..end];
+        let mut escapes = false;
+        let mut idx = 0usize;
+        while idx < slice.len() {
+            let item = &slice[idx];
+            if item.pc >= next_bound {
+                break;
+            }
+            let is_init_instr = item.pc == create_pc || Some(item.pc) == init_move_pc;
+            if !is_init_instr {
+                // Pattern: `Move { dst: tmp, src: args_reg }; [pure index ops]; GetLengthProperty/GetPropertyByValue(tmp)`
+                // where `tmp` is dead immediately after the access and restarting from the `Move`
+                // on `GuardNotHole` deopt is strictly idempotent (no input register clobbered).
+                if let Instruction::Move { dst: tmp, src } = item.instr
+                    && u32::from(src) == args_reg
+                    && u32::from(tmp) != args_reg
+                {
+                    let tmp_u32 = u32::from(tmp);
+                    let tmp_bit = if (tmp_u32 as usize) < reg_count && tmp_u32 < 128 {
+                        1u128 << tmp_u32
+                    } else {
+                        0
+                    };
+                    if tmp_bit != 0 {
+                        let mut matched_end: Option<usize> = None;
+                        let mut ext_inputs = 0u128;
+                        let mut written_mid = tmp_bit;
+                        let max_j = slice.len().min(idx + 12);
+                        for j in (idx + 1)..max_j {
+                            let cand = &slice[j];
+                            if cand.pc >= next_bound {
+                                break;
+                            }
+                            let (cr, cw) = instr_reg_rw(&cand.instr, reg_count, all_live);
+                            if (cr & tmp_bit) != 0 {
+                                let tmp_live_after = slice.get(j + 1).is_some_and(|after| {
+                                    (live_in.get(&after.pc).copied().unwrap_or(u128::MAX) & tmp_bit)
+                                        != 0
+                                });
+                                let final_inputs = ext_inputs | ((cr & !tmp_bit) & !written_mid);
+                                let idempotent = (written_mid & final_inputs) == 0;
+                                if !tmp_live_after && idempotent {
+                                    if is_len_read_of(&cand.instr, tmp_u32) {
+                                        len_read_pcs.insert(cand.pc);
+                                        matched_end = Some(j + 1);
+                                    } else if is_elem_read_of(&cand.instr, tmp_u32) {
+                                        elem_read_pcs.insert(cand.pc, item.pc);
+                                        matched_end = Some(j + 1);
+                                    }
+                                }
+                                break;
+                            }
+                            if (cw & (tmp_bit | args_bit)) != 0
+                                || (cr & args_bit) != 0
+                                || !is_pure_idx_instr(&cand.instr)
+                            {
+                                break;
+                            }
+                            ext_inputs |= cr & !written_mid;
+                            written_mid |= cw;
+                        }
+                        if let Some(next_idx) = matched_end {
+                            idx = next_idx;
+                            continue;
+                        }
+                    }
+                }
+                let (reads, writes) = instr_reg_rw(&item.instr, reg_count, all_live);
+                if (writes & args_bit) != 0 {
+                    // Reject any overwrite of `args_reg` so deopt can unconditionally materialize.
+                    return None;
+                }
+                if (reads & args_bit) != 0 {
+                    if is_len_read_of(&item.instr, args_reg) {
+                        len_read_pcs.insert(item.pc);
+                    } else if is_elem_read_of(&item.instr, args_reg) {
+                        elem_read_pcs.insert(item.pc, item.pc);
+                    } else {
+                        escapes = true;
+                        break;
+                    }
+                }
+            }
+            if scanned.for_of.by_loop_pc.contains_key(&item.pc)
+                || branch_target(&item.instr).is_some()
+                || matches!(
+                    item.instr,
+                    Instruction::Return
+                        | Instruction::Throw { .. }
+                        | Instruction::ThrowNewTypeError { .. }
+                        | Instruction::JumpTable { .. }
+                )
+            {
+                break;
+            }
+            idx += 1;
+        }
+        if escapes {
+            if lpc == 0 {
+                return None;
+            }
+            cold_escape_blocks.insert(lpc);
+        }
+    }
+
+    Some(Some((
+        VirtualArgsState {
+            args_reg,
+            const_argc: None,
+            entry_fs: None,
+            len_read_pcs,
+            elem_read_pcs,
+            cold_escape_blocks,
+        },
+        create_end_pc,
+    )))
+}
+
+/// Virtualized strict-mode `arguments` metadata for top-level functions (dynamic `GetActualArgc` /
+/// `GetActualArg`) or inlined callees (constant `argc`, cold escape back to `entry_fs`).
 pub(in crate::opt) struct VirtualArgsState {
     pub(super) args_reg: u32,
-    pub(super) argc: i32,
-    pub(super) entry_fs: FsId,
+    /// `Some(argc)` for inlined callees; `None` for top-level dynamic `RuntimeFn::GetActualArgc`.
+    pub(super) const_argc: Option<i32>,
+    /// Entry `FrameState` used by inlined callees on cold escape (`None` for top-level functions).
+    pub(super) entry_fs: Option<FsId>,
     pub(super) len_read_pcs: FxHashSet<u32>,
+    /// Maps `GetPropertyByValue` PC -> restart PC (either the preceding `Move` or itself).
+    pub(super) elem_read_pcs: FxHashMap<u32, u32>,
     pub(super) cold_escape_blocks: FxHashSet<u32>,
 }
 
@@ -378,6 +632,8 @@ pub(in crate::opt) struct LoweringFrame {
     pub(super) env_stack_idx: Option<u32>,
     /// Intra-block virtual operand stack for `PushFromRegister`/`PopIntoRegister`/`Pop`.
     pub(super) vstack: Vec<(ValueId, TypeSet)>,
+    /// Intra-block compile-time binding index stack for `GetLocator`/`GetNameAndLocator`/`SetNameByLocator`.
+    pub(super) binding_stack: Vec<IndexOperand>,
     pub(super) snap: OptSnapshot,
     /// Per-bytecode-PC backward register liveness bitmask (`bit i` = register `i` live, `bit reg_count` = accumulator).
     pub(super) live_in: FxHashMap<u32, u128>,
@@ -587,6 +843,7 @@ impl GraphCtx {
             env_param,
             env_stack_idx: None,
             vstack: Vec::new(),
+            binding_stack: Vec::new(),
             snap,
             live_in,
             inline_depth: 0,
@@ -641,6 +898,7 @@ impl GraphCtx {
             env_param,
             env_stack_idx: None,
             vstack: Vec::new(),
+            binding_stack: Vec::new(),
             snap,
             live_in,
             inline_depth: 0,
@@ -727,10 +985,15 @@ impl GraphCtx {
         if !self.frame.vstack.is_empty() {
             return None;
         }
-        if let Some(ref va) = self.frame.virtual_args {
+        if !self.frame.binding_stack.is_empty() && self.frame.inline_frame.is_some() {
+            return None;
+        }
+        if let Some(ref va) = self.frame.virtual_args
+            && let Some(efs) = va.entry_fs
+        {
             let live_mask = self.frame.live_in.get(&pc).copied().unwrap_or(u128::MAX);
             if va.args_reg < 128 && ((live_mask >> va.args_reg) & 1) != 0 {
-                return Some(va.entry_fs);
+                return Some(efs);
             }
         }
         let in_try = self.cur_outer_in_try();
@@ -785,7 +1048,12 @@ impl GraphCtx {
                     }
                 } else if has_try_vstack {
                     FsValue::Value(v)
-                } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, pc) {
+                } else if has_iters
+                    && self
+                        .for_of
+                        .slot_to_loop(i - base_slots)
+                        .is_some_and(|lid| self.for_of.is_active_at(lid, pc))
+                {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut
@@ -805,6 +1073,15 @@ impl GraphCtx {
         if in_try {
             self.b.record_try_exc_pc(fs_id, self.cur_outer_pc);
         }
+        if self.frame.inline_frame.is_none() && !self.frame.binding_stack.is_empty() {
+            let indices: Box<[u32]> = self
+                .frame
+                .binding_stack
+                .iter()
+                .map(|&idx| u32::from(idx))
+                .collect();
+            self.b.record_binding_stack(fs_id, indices);
+        }
         Some(fs_id)
     }
 
@@ -814,6 +1091,9 @@ impl GraphCtx {
         dst: RegisterOperand,
     ) -> Option<FsId> {
         if !self.frame.vstack.is_empty() {
+            return None;
+        }
+        if !self.frame.binding_stack.is_empty() && self.frame.inline_frame.is_some() {
             return None;
         }
         let in_try = self.cur_outer_in_try();
@@ -880,7 +1160,10 @@ impl GraphCtx {
                     FsValue::Value(v)
                 } else if i != dst_idx
                     && has_iters
-                    && self.for_of.is_active_at((i - base_slots) / 2, next_pc)
+                    && self
+                        .for_of
+                        .slot_to_loop(i - base_slots)
+                        .is_some_and(|lid| self.for_of.is_active_at(lid, next_pc))
                 {
                     FsValue::Value(v)
                 } else {
@@ -901,6 +1184,15 @@ impl GraphCtx {
         if in_try {
             self.b.record_try_exc_pc(fs_id, self.cur_outer_pc);
         }
+        if self.frame.inline_frame.is_none() && !self.frame.binding_stack.is_empty() {
+            let indices: Box<[u32]> = self
+                .frame
+                .binding_stack
+                .iter()
+                .map(|&idx| u32::from(idx))
+                .collect();
+            self.b.record_binding_stack(fs_id, indices);
+        }
         Some(fs_id)
     }
 
@@ -909,6 +1201,7 @@ impl GraphCtx {
         self.frame.warm_for_cold_deopt
             && !self.frame.cur_block_is_header
             && self.frame.vstack.is_empty()
+            && self.frame.binding_stack.is_empty()
             && !self.in_inline_ctor()
     }
 

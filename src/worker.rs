@@ -65,15 +65,16 @@ fn apply_grant_network(runtime: &mut Runtime, grant: &Grant) {
     runtime.set_cookie_jar(grant.cookie_jar.clone());
     runtime.set_transport(grant.transport.clone());
     runtime.set_request_filter(grant.filter.clone());
+    #[cfg(feature = "native-http")]
     for pem in &grant.trusted {
         let _ = runtime.add_trusted_certificates(pem);
     }
-    runtime.set_proxy_env(grant.proxy.clone());
+    crate::network::set_realm_proxy(runtime.context(), grant.proxy.clone());
 }
 
 /// A runtime made a worker's: `self`, `postMessage`, `close`, the `message` listeners.
 fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_bindings(grant.bindings);
     apply_grant_network(&mut runtime, &grant);
     runtime.set_worker_permissions(grant.permissions);
     // What a worker's own workers are, and the page's limits on modules: stated, never left to
@@ -87,6 +88,7 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     let context = runtime.context();
     *shared(context).blobs.borrow_mut() = grant.blobs;
     *shared(context).broadcast.borrow_mut() = grant.broadcast;
+    #[cfg(feature = "code-cache")]
     shared(context)
         .code_cache_protection
         .borrow_mut()
@@ -143,6 +145,7 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
         context.register_global_property(JsString::from(name), function, Attribute::all())?;
     }
     scope::install(context)?;
+    #[cfg(feature = "node")]
     if grant.node {
         let require = runtime.global_require();
         runtime.context().register_global_property(
@@ -150,20 +153,10 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
             require,
             Attribute::all(),
         )?;
-    } else {
-        take_node_globals(runtime.context())?;
+    } else if grant.bindings.process.is_some() {
+        crate::globals::remove_node_globals(runtime.context())?;
     }
     Ok(runtime)
-}
-
-/// Takes [`crate::NODE_GLOBALS`] off a worker without Node: a realm made by [`Runtime::new`]
-/// has them, and a worker that has them has `process` to reach the rest with.
-fn take_node_globals(context: &mut Context) -> JsResult<()> {
-    let global = context.global_object();
-    for name in crate::NODE_GLOBALS {
-        global.delete_property_or_throw(JsString::from(name), context)?;
-    }
-    Ok(())
 }
 
 fn listener_key(kind: &JsValue, context: &mut Context) -> JsResult<Option<JsString>> {
@@ -345,10 +338,13 @@ const WORKER_STACK: usize = 16 * 1024 * 1024;
 /// What a worker's realm is granted, as its page's embedder set it for the page's workers.
 #[derive(Clone)]
 struct Grant {
+    bindings: crate::node::Bindings,
     permissions: crate::Permissions,
+    #[cfg(feature = "code-cache")]
     code_cache_protection: crate::code_cache::Protection,
+    #[cfg(feature = "native-http")]
     trusted: Vec<Vec<u8>>,
-    proxy: Option<crate::ProxyEnv>,
+    proxy: Option<crate::network::proxy::Source>,
     /// Whether the worker has Node: see [`crate::Runtime::set_workers_node`]. A worker without
     /// it is granted no file and no `file:` module, and resolves modules as the web does.
     node: bool,
@@ -469,7 +465,7 @@ impl Fetcher {
         let mut client = self.remote_client.borrow_mut();
         let outcome = (|| {
             let (rt, bell) = client.get_or_insert_with(|| {
-                let mut rt = Runtime::new();
+                let mut rt = Runtime::with_bindings(self.grant.bindings);
                 apply_grant_network(&mut rt, &self.grant);
                 let bell = Arc::new(FetchBell::default());
                 let ring = Arc::clone(&bell);
@@ -1107,7 +1103,7 @@ fn grant_of(context: &Context) -> Grant {
     // The network is what the embedder granted workers; the disk and workers are the page's
     // own, so a worker is no way around them — and a worker without Node has no disk at all,
     // whatever the page's realm keeps for its preload.
-    let node = state.workers_node.get();
+    let node = state.bindings.process.is_some() && state.workers_node.get();
     let disk = |access: &crate::FsAccess| {
         if node {
             access.clone()
@@ -1116,6 +1112,7 @@ fn grant_of(context: &Context) -> Grant {
         }
     };
     Grant {
+        bindings: state.bindings,
         permissions: crate::Permissions {
             fs_read: disk(&network.permissions.fs_read),
             fs_write: disk(&network.permissions.fs_write),
@@ -1126,6 +1123,7 @@ fn grant_of(context: &Context) -> Grant {
         node,
         // A worker is as local as its page, and a page that never said is not.
         local_refused: state.esm.refuses_local() || (!node && !state.esm.local_stated()),
+        #[cfg(feature = "code-cache")]
         code_cache_protection: state.code_cache_protection.borrow().clone(),
         setup: state.worker_setup.get(),
         cookie_jar: state.browser.borrow().jar.clone(),
@@ -1133,8 +1131,9 @@ fn grant_of(context: &Context) -> Grant {
         filter: state.browser.borrow().filter.clone(),
         blobs: state.blobs.borrow().clone(),
         broadcast: state.broadcast.borrow().clone(),
+        #[cfg(feature = "native-http")]
         trusted: network.trusted.clone(),
-        proxy: network.proxy.as_ref().map(|(env, _)| env.clone()),
+        proxy: network.proxy.clone(),
     }
 }
 

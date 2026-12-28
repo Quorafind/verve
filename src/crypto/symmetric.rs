@@ -182,6 +182,7 @@ impl DigestBuf {
 }
 
 /// Inline streaming hash avoiding `Box<dyn DynDigest>` allocation for common algorithms.
+#[cfg(feature = "node")]
 pub(super) enum Hasher {
     Sha256(sha2::Sha256),
     Sha512(sha2::Sha512),
@@ -190,6 +191,7 @@ pub(super) enum Hasher {
     Dyn(Box<dyn DynDigest>),
 }
 
+#[cfg(feature = "node")]
 impl Hasher {
     #[inline]
     pub(super) fn new(alg: HashAlg) -> Self {

@@ -33,22 +33,40 @@ use crate::opt::runtime::{
     sync_jit_bump,
 };
 
-/// Zero-GC, zero-`RefCell` lookup of an own named data property on a plain ordinary object.
+/// Returns `true` if `s` cannot possibly be an ECMA-262 array index (non-empty and first code unit
+/// is not an ASCII digit `'0'..='9'`), allowing zero-allocation `ShapeCell::lookup_non_index_str`.
 #[inline]
-fn fast_ordinary_get_own_data_raw(
+fn is_non_index_js_str(s: boa_string::JsStr<'_>) -> bool {
+    match s.get(0) {
+        Some(b) => !matches!(b, 0x30..=0x39),
+        None => true,
+    }
+}
+
+/// Calls `f` with a borrowed `JsStr` for either `HEAP_STRING_TAG` or `STRING_TAG` without cloning.
+#[inline]
+fn with_borrowed_raw_str<R>(
+    raw: RawValue,
+    f: impl FnOnce(boa_string::JsStr<'_>) -> R,
+) -> Option<R> {
+    if raw.tag() == ValueTag::HeapString {
+        let cell = boa_heap::heap_string_ptr_from_raw_value(raw)?;
+        // SAFETY: `cell` is a live `StringCell` under no-GC.
+        let s = unsafe { boa_core::object::string_cell::string_cell_as_js_str(cell) };
+        Some(f(s))
+    } else if raw.tag() == ValueTag::String {
+        boa_core::value::inner::with_string_leaf_str(raw, f)
+    } else {
+        None
+    }
+}
+
+/// Reads an own data property slot value described by `details` on `obj_cell`.
+#[inline]
+fn read_ordinary_slot_raw(
     obj_cell: CellPtr,
-    pkey: &boa_core::property::PropertyKey,
+    details: boa_core::object::shape::v2::PropertyDetails,
 ) -> Option<RawValue> {
-    if !matches!(pkey, boa_core::property::PropertyKey::String(_))
-        || !boa_core::object::cell::cell_is_ordinary(obj_cell)
-    {
-        return None;
-    }
-    let shape = cell_shape(obj_cell);
-    if shape.is_dictionary() {
-        return None;
-    }
-    let details = shape.lookup(pkey)?;
     if details.attributes.is_accessor_descriptor() {
         return None;
     }
@@ -67,6 +85,79 @@ fn fast_ordinary_get_own_data_raw(
         }
     };
     (!raw.is_hole()).then_some(raw)
+}
+
+/// Zero-allocation lookup for `obj[str_key]` on small non-dictionary ordinary objects.
+#[inline]
+fn fast_ordinary_get_named_js_str(obj_cell: CellPtr, key_raw: RawValue) -> Option<RawValue> {
+    if !boa_core::object::cell::cell_is_ordinary(obj_cell)
+        || !ptr::eq(
+            boa_core::object::cell::cell_vtable(obj_cell),
+            &ORDINARY_INTERNAL_METHODS,
+        )
+    {
+        return None;
+    }
+    let shape = cell_shape(obj_cell);
+    if shape.is_dictionary() {
+        return None;
+    }
+    with_borrowed_raw_str(key_raw, |s| {
+        if !is_non_index_js_str(s) {
+            return None;
+        }
+        let details_opt = shape.lookup_non_index_str(s)?;
+        match details_opt {
+            Some(details) => read_ordinary_slot_raw(obj_cell, details),
+            None => {
+                if let Some(proto) = shape.prototype_ptr() {
+                    let parent = cell_shape(proto);
+                    if !parent.is_ordinary_kind()
+                        || parent.prototype_ptr().is_some()
+                        || parent.lookup_non_index_str(s)?.is_some()
+                    {
+                        return None;
+                    }
+                }
+                Some(RawValue::UNDEFINED)
+            }
+        }
+    })?
+}
+
+/// Returns own named data or a proven missing value on a short ordinary prototype chain.
+#[inline]
+fn fast_ordinary_get_named_raw(
+    obj_cell: CellPtr,
+    pkey: &boa_core::property::PropertyKey,
+) -> Option<RawValue> {
+    if !matches!(pkey, boa_core::property::PropertyKey::String(_))
+        || !boa_core::object::cell::cell_is_ordinary(obj_cell)
+        || !ptr::eq(
+            boa_core::object::cell::cell_vtable(obj_cell),
+            &ORDINARY_INTERNAL_METHODS,
+        )
+    {
+        return None;
+    }
+    let shape = cell_shape(obj_cell);
+    if shape.is_dictionary() {
+        return None;
+    }
+    let Some(details) = shape.lookup(pkey) else {
+        // 每次读取都检查当前原型。lookup_slot 同时识别字典属性和访问器。
+        if let Some(proto) = shape.prototype_ptr() {
+            let parent = cell_shape(proto);
+            if !parent.is_ordinary_kind()
+                || parent.prototype_ptr().is_some()
+                || parent.lookup_slot(pkey).is_some()
+            {
+                return None;
+            }
+        }
+        return Some(RawValue::UNDEFINED);
+    };
+    read_ordinary_slot_raw(obj_cell, details)
 }
 
 /// Zero-GC, zero-`RefCell` keyed write (`obj[str_key] = val`) on a plain extensible ordinary object:
@@ -95,8 +186,53 @@ fn fast_ordinary_set_keyed_raw(
         return false;
     }
     let shape = cell_shape(obj_cell);
-    if shape.is_dictionary() {
+    if shape.is_dictionary()
+        || !ptr::eq(
+            boa_core::object::cell::cell_vtable(obj_cell),
+            &ORDINARY_INTERNAL_METHODS,
+        )
+    {
         return false;
+    }
+    // Zero-allocation fast path for overwriting an existing non-index string slot on small shapes.
+    if let Some(Some(details)) = with_borrowed_raw_str(key_raw, |s| {
+        is_non_index_js_str(s)
+            .then(|| shape.lookup_non_index_str(s))
+            .flatten()
+            .flatten()
+    }) {
+        if details.attributes.is_accessor_descriptor()
+            || !details
+                .attributes
+                .contains(boa_core::object::shape::slot::SlotAttributes::WRITABLE)
+        {
+            return false;
+        }
+        match details.location {
+            boa_core::object::shape::v2::SlotLocation::InObject(idx) => {
+                if (idx as usize) >= usize::from(shape.inobject_capacity.get()) {
+                    return false;
+                }
+                cell_set_inobject(obj_cell, idx as usize, TracedValue::clone_from_raw(val_raw));
+                return true;
+            }
+            boa_core::object::shape::v2::SlotLocation::OutOfObject(idx) => {
+                let Some(slots) =
+                    boa_core::object::slots::SlotArray::from_raw_value(hdr.slots_raw())
+                else {
+                    return false;
+                };
+                if idx >= slots.capacity() {
+                    return false;
+                }
+                let tv = TracedValue::clone_from_raw(val_raw);
+                if tv.needs_rc_finalizer() {
+                    boa_heap::register_cell_finalizer(slots.cell_ptr());
+                }
+                slots.set(idx, tv);
+                return true;
+            }
+        }
     }
     let Some(key_str) = TracedValue::clone_from_raw(key_raw)
         .into_js_value()
@@ -472,6 +608,16 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
                 }
             }
 
+            if matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
+                && let Some(raw) = fast_ordinary_get_named_js_str(obj_cell, key_raw)
+            {
+                let bits = raw.to_bits();
+                if is_external_rc_bits(bits) {
+                    pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
+                }
+                return bits;
+            }
+
             let fast_key = if let Some(idx_i32) = key_raw.as_i32()
                 && let Ok(idx) = u32::try_from(idx_i32)
             {
@@ -490,19 +636,12 @@ pub(in crate::opt) extern "C" fn rt_t2_array_push_slow(
                 None
             };
             if let Some(pkey) = fast_key {
-                if let Some(raw) = fast_ordinary_get_own_data_raw(obj_cell, &pkey) {
+                if let Some(raw) = fast_ordinary_get_named_raw(obj_cell, &pkey) {
                     let bits = raw.to_bits();
                     if is_external_rc_bits(bits) {
                         pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
                     }
                     return bits;
-                }
-                if !shape.is_dictionary()
-                    && shape.prototype_ptr().is_none()
-                    && matches!(pkey, boa_core::property::PropertyKey::String(_))
-                    && shape.lookup(&pkey).is_none()
-                {
-                    return UNDEFINED_BITS;
                 }
                 let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
                 if ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
@@ -919,6 +1058,16 @@ pub(in crate::opt) extern "C" fn rt_t2_reflect_get(
     {
         let obj = cell_to_js_object::<ErasedObjectData>(target_cell);
         if ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
+            if matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
+                && let Some(raw) = fast_ordinary_get_named_js_str(target_cell, key_raw)
+            {
+                let bits = raw.to_bits();
+                if is_external_rc_bits(bits) {
+                    pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
+                }
+                return bits;
+            }
+
             let fast_key = if let Some(idx_i32) = key_raw.as_i32()
                 && let Ok(idx) = u32::try_from(idx_i32)
             {
@@ -937,7 +1086,7 @@ pub(in crate::opt) extern "C" fn rt_t2_reflect_get(
                 None
             };
             if let Some(pkey) = fast_key {
-                if let Some(raw) = fast_ordinary_get_own_data_raw(target_cell, &pkey) {
+                if let Some(raw) = fast_ordinary_get_named_raw(target_cell, &pkey) {
                     let bits = raw.to_bits();
                     if is_external_rc_bits(bits) {
                         pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
@@ -1014,6 +1163,130 @@ pub(in crate::opt) extern "C" fn rt_t2_reflect_get(
             }
             bits
         }
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+    }
+}
+
+/// Zero-GC, zero-allocation fast path for `Object.prototype.hasOwnProperty(key)` and
+/// `Object.hasOwn(obj, key)` on ordinary objects with string, non-negative int32, or symbol keys.
+#[inline]
+pub(in crate::opt) fn try_has_own_property_fast(
+    obj_raw: RawValue,
+    key_raw: RawValue,
+) -> Option<bool> {
+    let obj_cell = boa_heap::cell_ptr_from_raw_value(obj_raw)?;
+    if !boa_core::object::cell::cell_is_ordinary(obj_cell)
+        || !ptr::eq(
+            boa_core::object::cell::cell_vtable(obj_cell),
+            &ORDINARY_INTERNAL_METHODS,
+        )
+    {
+        return None;
+    }
+    let shape = cell_shape(obj_cell);
+    if matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
+        && let Some(Some(found)) = with_borrowed_raw_str(key_raw, |s| {
+            is_non_index_js_str(s)
+                .then(|| shape.lookup_non_index_str(s).map(|d| d.is_some()))
+                .flatten()
+        })
+    {
+        return Some(found);
+    }
+    let fast_key = if matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString) {
+        TracedValue::clone_from_raw(key_raw)
+            .into_js_value()
+            .as_string()
+            .map(boa_core::property::PropertyKey::from)
+    } else if let Some(idx_i32) = key_raw.as_i32()
+        && let Ok(idx) = u32::try_from(idx_i32)
+    {
+        Some(boa_core::property::PropertyKey::from(idx))
+    } else if key_raw.tag() == ValueTag::Symbol {
+        TracedValue::clone_from_raw(key_raw)
+            .into_js_value()
+            .as_symbol()
+            .map(boa_core::property::PropertyKey::from)
+    } else {
+        None
+    }?;
+    if matches!(fast_key, boa_core::property::PropertyKey::String(_)) && !shape.is_dictionary() {
+        return Some(shape.lookup(&fast_key).is_some());
+    }
+    let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
+    Some(obj.borrow().properties().contains_key(&fast_key))
+}
+
+/// Safepoint-backed `Object.prototype.hasOwnProperty(key)` / `Object.hasOwn(obj, key)` fast path.
+///
+/// Handles ordinary objects with string, non-negative int32, or symbol keys without allocating a
+/// `CallFrame`, `JsValue` argument slice, or entering a safepoint/bump-sync wrapper.
+pub(in crate::opt) extern "C" fn rt_t2_has_own_property(
+    jcx: *mut JitContext,
+    obj_bits: u64,
+    key_bits: u64,
+    obj_first_bits: u64,
+) -> u64 {
+    let obj_raw = RawValue::from_bits(obj_bits);
+    let key_raw = RawValue::from_bits(key_bits);
+
+    // Zero-GC fast path for ordinary objects with string/int32/symbol keys.
+    if let Some(has) = try_has_own_property_fast(obj_raw, key_raw) {
+        return RawValue::from_bool(has).to_bits();
+    }
+
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: obj_bits,
+            this_bits: key_bits,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+    context.enforce_heap_limit_at_gc_safepoint();
+
+    let obj_val = TracedValue::clone_from_raw(obj_raw).into_js_value();
+    let key_val = TracedValue::clone_from_raw(key_raw).into_js_value();
+    let obj_first = RawValue::from_bits(obj_first_bits).as_i32().unwrap_or(0) != 0;
+    let res = (|| -> boa_core::JsResult<bool> {
+        let (obj, key) = if obj_first {
+            // `Object.hasOwn(O, P)`: ToObject(O) before ToPropertyKey(P).
+            let obj = obj_val.to_object(context)?;
+            let key = key_val.to_property_key(context)?;
+            (obj, key)
+        } else {
+            // `Object.prototype.hasOwnProperty(V)`: ToPropertyKey(V) before ToObject(this).
+            let key = key_val.to_property_key(context)?;
+            let obj = obj_val.to_object(context)?;
+            (obj, key)
+        };
+        obj.has_own_property(key, context)
+    })();
+    match res {
+        Ok(b) => RawValue::from_bool(b).to_bits(),
         Err(err) => {
             context.vm.pending_exception = Some(err);
             exec.jcx.pending_exception = 1;

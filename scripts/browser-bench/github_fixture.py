@@ -149,6 +149,26 @@ def prepare(html: str, fetch_css: Callable[[str], str]) -> tuple[str, dict]:
     return "".join(parser.parts), {"stylesheets": parser.count, "unique_stylesheets": len(parser.cache)}
 
 
+def read_inline(path: Path) -> bytes:
+    """仅复用本机生成的固定片段。校验清理规则仍适用，提供给浏览器的字节保持不变。"""
+    with path.open("rb") as source:
+        data = source.read(MAX_FRAGMENT + 1)
+    if not data or len(data) > MAX_FRAGMENT:
+        raise ValueError("离线样本为空或过大")
+
+    def reject_external(_url):
+        raise ValueError("离线样本包含外部样式表")
+
+    parser = _Fragment(reject_external)
+    text = data.decode("utf-8")
+    parser.feed(text)
+    parser.close()
+    # 清理后的片段再处理一次应完全不变，防止把原站脚本或外部资源交给窗口。
+    if parser.skipped or parser.in_style or "".join(parser.parts) != text or "<style>" not in text:
+        raise ValueError("离线样本未按当前规则清理")
+    return data
+
+
 def capture(destination: Path) -> dict:
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)

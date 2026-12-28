@@ -174,10 +174,10 @@ pub(crate) fn settled(tree: &mut BoxTree, measurer: &dyn TextMeasurer) -> Laid {
 pub(crate) struct Located {
     pub(crate) placed: Arc<Placed>,
     /// The lines of every block of inline content, placed on the screen.
-    pub(crate) blocks: Vec<Placement>,
+    pub(crate) blocks: OnceLock<Vec<Placement>>,
     /// The border box of an inline element on each line it has content on.
-    pub(crate) spans: HashMap<NodeId, Vec<Rect>>,
-    pub(crate) rects: HashMap<NodeId, Rect>,
+    pub(crate) spans: OnceLock<HashMap<NodeId, Vec<Rect>>>,
+    pub(crate) rects: OnceLock<HashMap<NodeId, Rect>>,
 }
 
 impl State {
@@ -208,23 +208,48 @@ impl State {
             let placed = if self.placed_fresh {
                 Arc::clone(&self.painted)
             } else {
+                let _span = trace::span("layout", "query_place");
                 Arc::new(place(&self.tree, &self.laid, &self.scrollers, &self.scroll))
             };
-            let blocks = placements(&self.tree, &self.laid, |index| placed.rect[index]);
-            let spans = query::span_rects(&blocks);
-            let rects = rects_of(
-                &self.tree,
-                &self.laid,
-                &placed,
-                &spans,
-                self.drawings.as_ref(),
-            );
             Located {
                 placed,
-                blocks,
-                spans,
-                rects,
+                blocks: OnceLock::new(),
+                spans: OnceLock::new(),
+                rects: OnceLock::new(),
             }
+        })
+    }
+
+    // 三张表随同一次定位一起失效。读取一个普通盒只需 placed，
+    // 选区只需行盒，行内片段和完整矩形表分别在首次读取时构建。
+    pub(crate) fn blocks(&self) -> &[Placement] {
+        let located = self.located();
+        located.blocks.get_or_init(|| {
+            let _span = trace::span("layout", "query_blocks");
+            placements(&self.tree, &self.laid, |index| located.placed.rect[index])
+        })
+    }
+
+    pub(crate) fn spans(&self) -> &HashMap<NodeId, Vec<Rect>> {
+        self.located().spans.get_or_init(|| {
+            let blocks = self.blocks();
+            let _span = trace::span("layout", "query_spans");
+            query::span_rects(blocks)
+        })
+    }
+
+    pub(crate) fn rects(&self) -> &HashMap<NodeId, Rect> {
+        let located = self.located();
+        located.rects.get_or_init(|| {
+            let spans = self.spans();
+            let _span = trace::span("layout", "query_rects");
+            rects_of(
+                &self.tree,
+                &self.laid,
+                &located.placed,
+                spans,
+                self.drawings.as_ref(),
+            )
         })
     }
 
@@ -429,6 +454,7 @@ impl LayoutEngine {
         }
         let _layout = trace::span("layout", "layout");
         let (previous, before) = self.take_previous(snapshot, changes, key, feedback);
+        let rebuild = matches!(previous, Some(crate::tree::Reuse::Solver(_)));
         let mut tree = {
             let _span = trace::span("layout", "build_boxes");
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TREE);
@@ -440,12 +466,14 @@ impl LayoutEngine {
                 previous,
             )
         };
-        self.stats.full = !tree.taffy.start_settle();
+        // DOM 结构变化仍需重建盒树拓扑，单独统计真正参加求解的盒数。
+        let retained = tree.taffy.start_settle();
+        self.stats.full = rebuild || !retained;
         let laid = self.settled_reusing(&mut tree);
         if trace::enabled() {
             tree.taffy.trace_probes();
         }
-        self.stats.relayout_nodes = if self.stats.full {
+        self.stats.relayout_nodes = if !retained {
             tree.boxes.len()
         } else {
             tree.boxes
@@ -461,15 +489,14 @@ impl LayoutEngine {
         changed
     }
 
-    /// 只有同一份文档、且这一步没有 DOM 或字体变动，才把原树交还
-    /// 构建器。旧绘制列表还需要相同的宽度，才能按原来的行宽复用图块。
+    /// 缩放和 DOM 变化都可保留静态分支。结构变化时还要重新校验求解节点身份。
     fn take_previous(
         &mut self,
         snapshot: &Snapshot,
         changes: &Changes,
         key: (u64, [u32; 2], u64),
         feedback: bool,
-    ) -> (Option<Box<crate::tree::Previous>>, Option<Arc<DisplayList>>) {
+    ) -> (Option<crate::tree::Reuse>, Option<Arc<DisplayList>>) {
         let Some(state) = self.state.take() else {
             return (None, self.prior_list.take());
         };
@@ -479,10 +506,12 @@ impl LayoutEngine {
             self.prior_list = None;
             None
         };
-        if state.key.1 == key.1 && !feedback
-            || state.key.2 != key.2
-            || !changes.nodes.is_empty()
+        let resize = state.key.1 != key.1 || feedback;
+        let dom_changed = !changes.nodes.is_empty();
+        if state.key.2 != key.2
             || !changes.removed.is_empty()
+            || (resize && dom_changed)
+            || (!resize && !dom_changed)
         {
             return (None, before);
         }
@@ -505,16 +534,15 @@ impl LayoutEngine {
         {
             return (None, before);
         }
+        if dom_changed {
+            let solver = crate::tree::Reuse::Solver(crate::tree::Previous::for_dom(
+                state.tree, old, snapshot, changes,
+            ));
+            return (Some(solver), before);
+        }
         let _span = trace::span("layout", "viewport_inputs");
-        (
-            Some(crate::tree::Previous::new(
-                state.tree,
-                old,
-                snapshot,
-                &changes.restyled,
-            )),
-            before,
-        )
+        let previous = crate::tree::Previous::new(state.tree, old, snapshot, &changes.restyled);
+        (Some(crate::tree::Reuse::Viewport(previous)), before)
     }
 
     fn try_same_key(
@@ -1324,7 +1352,7 @@ impl LayoutEngine {
             );
             (Some(drawings), Some(list), caret_box)
         };
-        let located = build_located(&tree, &laid, &placed, blocks, drawings.as_ref());
+        let located = build_located(&placed, blocks);
         self.state = Some(State {
             key,
             snapshot: snapshot.clone(),

@@ -1,10 +1,13 @@
 """合成数据回归，不启动浏览器、编译器或网络。"""
 
 import json
+import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -142,6 +145,194 @@ class ReportTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_independent_job_and_host_clocks(self):
+        for count, delta, expected in [(1, -156250, 0), (1, 156250, 0), (3, -156250, None)]:
+            with self.subTest(count=count, delta=delta):
+                usage = runner.JobAccounting(user=200000000, kernel=8437500, total=count)
+                row = runner.cpu_accounting(usage, 208437500 - delta)
+                self.assertEqual(row["cpu_ms"], 20843.75)
+                self.assertEqual(row["job_minus_host_ms"], delta / 10000)
+                self.assertEqual(row["children_cpu_ms"], expected)
+                row.update(process_count=count, wall_ms=21270.5, peak_commit_bytes=594 * 2**20)
+                report = runner.process_report(dict(renderer_process=count > 1, rebuilt=True,
+                                                    live=[dict(round=1, process_stats=row)]))
+                self.assertIn(f"{delta / 10000:+.4f} ms", report)
+                self.assertIn("| 0.00 | 594.00 |" if count == 1 else "| 不可估 | 594.00 |", report)
+
+    @unittest.skipUnless(sys.platform == "win32" and sys.getwindowsversion().major >= 10,
+                         "需要 Windows 10+ Job Object")
+    def test_job_includes_already_exited_children_and_only_this_run(self):
+        # 两个子进程先后退出且内存不重叠，不能只看采样时刻仍活着的 PID。
+        child = ("import time; data=bytearray(16*1024*1024); end=time.process_time()+0.08\n"
+                 "while time.process_time()<end: pass")
+        parent = ("import subprocess, sys, os\n"
+                  "print(os.getpid())\n"
+                  "print('诊断'.encode().hex(), file=sys.stderr)\n"
+                  "for _ in range(2):\n"
+                  f" subprocess.run([sys.executable, '-B', '-S', '-c', {child!r}],"
+                  " creationflags=subprocess.DETACHED_PROCESS, check=True)")
+        # 浏览器是 GUI 子系统。普通 python.exe 在 CREATE_NO_WINDOW 下仍可能
+        # 携带 conhost.exe，使精确的父子数断言失效。
+        with (TemporaryDirectory() as directory, patch("builtins.print"),
+              patch.object(runner, "WINDOW_FLAGS", subprocess.DETACHED_PROCESS)):
+            root = Path(directory)
+            cmd = [sys.executable, "-B", "-S", "-c"]
+            stats = {}
+            output, error = runner.execute(root, "nested", cmd + [parent], process_stats=stats)
+            self.assertEqual(int(output), stats["host_pid"])
+            self.assertEqual(error.strip(), "诊断".encode().hex())
+            self.assertEqual(stats["process_count"], 3)
+            self.assertGreaterEqual(stats["children_cpu_ms"], 120)
+            self.assertAlmostEqual(stats["cpu_ms"], stats["host_cpu_ms"] + stats["children_cpu_ms"])
+            self.assertAlmostEqual(stats["cpu_ms"], stats["kernel_ms"] + stats["user_ms"])
+            self.assertGreaterEqual(stats["peak_process_commit_bytes"], 16 * 1024**2)
+            self.assertGreaterEqual(stats["peak_commit_bytes"], stats["peak_process_commit_bytes"])
+            self.assertEqual(json.loads((root / "nested.process.json").read_text()), stats)
+            solo = {}
+            runner.execute(root, "solo", cmd + ["pass"], process_stats=solo)
+            self.assertEqual(solo["process_count"], 1)
+            self.assertEqual(solo["children_cpu_ms"], 0)
+
+    @unittest.skipUnless(sys.platform == "win32" and sys.getwindowsversion().major >= 10,
+                         "需要 Windows 10+ Job Object")
+    def test_timeout_only_detaches_accounting(self):
+        # 观测器先超时，随后才给合成进程写入许可。进程须能独立完成并正常退出。
+        script = ("import sys\nfrom pathlib import Path\nfrom time import monotonic, sleep\n"
+                  "root = Path(sys.argv[1])\n"
+                  "end = monotonic() + 4\n"
+                  "while monotonic() < end:\n"
+                  " if (root / 'release').exists():\n"
+                  "  (root / 'done').touch()\n"
+                  "  break\n"
+                  " sleep(.01)")
+        with TemporaryDirectory() as directory, open(os.devnull, "wb") as devnull:
+            root = Path(directory)
+            cmd = [sys.executable, "-B", "-S", "-c", script, directory]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner.WindowsJob().run(Path.cwd(), cmd, devnull, devnull, {}, timeout=0)
+            (root / "release").touch()
+            deadline = monotonic() + 5
+            while monotonic() < deadline and not (root / "done").exists():
+                sleep(0.01)
+            self.assertTrue((root / "done").exists())
+
+    @unittest.skipUnless(sys.platform == "win32" and sys.getwindowsversion().major >= 10,
+                         "需要 Windows 10+ Job Object")
+    def test_sampled_tail_includes_child_after_parent_exit(self):
+        # 父进程结束后子进程才开始计算，确保终点取 Job 排空时刻。
+        child = """
+import time
+time.sleep(.35)
+until = time.process_time() + .12
+while time.process_time() < until:
+    pass
+"""
+        parent = f"""
+import subprocess, sys, time
+for n in (1, 2):
+    time.sleep(.22)
+    print('[check] pass=%d done' % n, file=sys.stderr, flush=True)
+subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}],
+                 creationflags=subprocess.CREATE_NO_WINDOW,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+"""
+        with TemporaryDirectory() as directory:
+            stats = {}
+            runner.execute(Path(directory), "sampled", [sys.executable, "-I", "-B", "-c", parent],
+                           process_stats=stats, samples=True)
+            trace = stats["samples"]
+            self.assertLessEqual(0, stats["spawn_ms"])
+            self.assertLessEqual(stats["spawn_ms"], stats["wall_ms"])
+            self.assertLessEqual(stats["spawn_ms"], trace["visits"][0]["first_blind_ms"] + .001)
+            self.assertGreaterEqual(trace["tail"]["active_at_exit"], 1)
+            self.assertGreaterEqual(trace["tail"]["cpu_ms"], 100)
+            parts = [*trace["visits"], trace["tail"]]
+            for key in ("cpu_ms", "user_ms", "kernel_ms"):
+                self.assertAlmostEqual(sum(row[key] for row in parts), stats[key])
+            for part in parts:
+                self.assertAlmostEqual(part["cpu_ms"], part["user_ms"] + part["kernel_ms"])
+
+    def test_resource_segments_keep_unknown_fields_separate_from_zero(self):
+        row = dict(cpu_ms=0.0, peak_private_bytes=3 * 2**20,
+                   peak_private_working_set_bytes=None, samples=9, max_interval_ms=43)
+        stats = dict(cpu_ms=64, host_cpu_ms=24, process_count=3,
+                     peak_commit_bytes=8 * 2**20, wall_ms=2000,
+                     samples=dict(visits=[row, dict(row, cpu_ms=4, user_ms=3, kernel_ms=1,
+                                                   memory_comparable=False, max_memory_interval_ms=146,
+                                                   job_peak_commit_bytes=7 * 2**20)],
+                                  tail=dict(row, cpu_ms=None)))
+        report = runner.process_report(dict(renderer_process=True, rebuilt=True, process_samples=True,
+                                            live=[dict(round=1, process_stats=stats)]))
+        self.assertIn("| 1 | 首访 | 0.00 | 不可估 | 不可估 | 3.00 | 不可估 | 9 | 43.00 |", report)
+        self.assertIn("| 1 | 复访 | 4.00 | 3.00 | 1.00 | 不可估 | 不可估 | 9 | 43.00 | 146.00 | 不可比 |", report)
+        self.assertIn("| 1 | 截图及退出 | 不可估 |", report)
+        self.assertIn("| 146.00 | 不可比 | 7.00 |", report)
+
+    def test_build_flag_and_accounting_belong_to_each_pair_of_visits(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(sys, "argv", ["github_home.py", "--renderer-process",
+                                            "--data-dir", str(root), "--label", "pair",
+                                            "--rounds", "1"]):
+                args = runner.options()
+            args.process_stats = True
+
+            metrics = dict(cpu_ms=42, process_count=3, host_cpu_ms=12, children_cpu_ms=30,
+                           peak_commit_bytes=64 * 2**20, wall_ms=123)
+
+            def web(_folder, _browser, _reduced, index, stats, *, samples):
+                self.assertFalse(samples)
+                self.assertEqual(index, 1)
+                stats.update(metrics)
+                return example()["live"][0]["visits"]
+
+            with (patch.object(runner, "fingerprint", return_value={}),
+                  patch.object(runner, "measure_engine"), patch("builtins.print"),
+                  patch.object(runner, "measure_web", side_effect=web),
+                  patch.object(runner, "execute") as execute):
+                self.assertEqual(runner.run(args), 0)
+                args.label, args.no_build = "wrong-mode", True
+                metrics["process_count"] = 1
+                self.assertEqual(runner.run(args), 1)
+                args.label, args.renderer_process = "wrong-baseline", False
+                metrics["process_count"] = 3
+                self.assertEqual(runner.run(args), 1)
+                execute.assert_called_once()
+            command = execute.call_args.args[2]
+            self.assertIn("verve-browser/renderer-process", command)
+            self.assertIn("verve-browser/jit", command)
+            self.assertNotIn("verve-browser/renderer-process", runner.CARGO)
+            result = json.loads((root / "runs/pair/summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(result["renderer_process"])
+            self.assertTrue(result["process_stats"])
+            self.assertEqual(result["live"][0]["process_stats"], dict(metrics, process_count=3))
+            self.assertEqual(len(result["live"][0]["visits"]), 2)
+            report = (root / "runs/pair/report.md").read_text(encoding="utf-8")
+            self.assertIn("| 1 | 3 | 123.00 | 42.00 | 12.00 | 30.00 | 64.00 |", report)
+            bad = json.loads((root / "runs/wrong-mode/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(bad["status"], "incomplete")
+            self.assertIn("独立渲染进程", bad["errors"][0])
+            bad = json.loads((root / "runs/wrong-baseline/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(bad["status"], "incomplete")
+            self.assertIn("单进程基线", bad["errors"][0])
+
+    def test_sampled_run_also_enables_final_accounting(self):
+        with (patch.object(sys, "platform", "win32"),
+              patch.object(sys, "getwindowsversion", create=True, return_value=SimpleNamespace(major=10)),
+              patch.object(sys, "argv", ["github_home.py", "--process-samples"])):
+            args = runner.options()
+        self.assertTrue(args.process_stats)
+        self.assertTrue(args.process_samples)
+
+    def test_accounting_requires_a_supported_live_run(self):
+        for flags in (["--process-stats", "--offline"], ["--process-stats"],
+                      ["--process-samples"], ["--process-samples", "--offline"]):
+            with (patch.object(sys, "platform", "linux"),
+                  patch.object(sys, "argv", ["github_home.py", *flags]),
+                  patch("sys.stderr"), self.assertRaises(SystemExit) as exit_code):
+                runner.options()
+            self.assertEqual(exit_code.exception.code, 2)
+
     def test_fixed_public_navigation_and_viewport(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -213,7 +404,8 @@ class RunnerTests(unittest.TestCase):
             root = Path(directory)
             args = SimpleNamespace(label="extended", data_dir=root, target_dir=root,
                                    reduce_motion=False, offline=True, rounds=1, baseline=None,
-                                   no_build=False, extended=True)
+                                   no_build=False, extended=True, renderer_process=False,
+                                   process_stats=False, process_samples=False)
             with (patch.object(runner, "fingerprint", return_value={}),
                   patch.object(runner, "measure_engine"), patch("builtins.print"),
                   patch.object(runner, "execute", return_value=("result", "")) as execute,
@@ -225,12 +417,36 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(execute.call_args_list[1].args[2][-1], "--verify")
                 parse.assert_called_once_with("result", "result")
 
+    def test_renderer_count_must_match_the_two_navigations(self):
+        for count in (2, 4):
+            with self.subTest(count=count), TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = SimpleNamespace(label="mismatch", data_dir=root, target_dir=root,
+                                       reduce_motion=False, offline=False, rounds=1, baseline=None,
+                                       no_build=True, extended=False, renderer_process=True,
+                                       process_stats=True, process_samples=False)
+
+                def measure(folder, browser, motion, index, stats, *, samples):
+                    stats["process_count"] = count
+                    return [{}, {}]
+
+                with (patch.object(runner, "fingerprint", return_value={}),
+                      patch.object(runner, "measure_web", side_effect=measure),
+                      patch.object(runner, "measure_engine") as local, patch("builtins.print")):
+                    self.assertEqual(runner.run(args), 1)
+                    local.assert_called_once()
+                result = json.loads((root / "runs/mismatch/summary.json").read_bytes())
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["live"], [])
+                self.assertIn(f"预期 3 个进程，实际 {count} 个", result["errors"][0])
+
     def test_partial_failure_saves_evidence_and_no_label_reuse(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             args = SimpleNamespace(label="sample", data_dir=root, target_dir=root,
                                    reduce_motion=False, offline=False, rounds=1,
-                                   baseline=None, no_build=True, extended=False)
+                                   baseline=None, no_build=True, extended=False,
+                                   renderer_process=False, process_stats=False, process_samples=False)
             with (patch.object(runner, "fingerprint", return_value={}),
                   patch.object(runner, "measure_web",
                                side_effect=subprocess.TimeoutExpired("test", 59)),

@@ -6,7 +6,6 @@ use crate::{
     heap::TracedValue,
     object::{
         cell::{alloc_ordinary_cell_in, cell_set_inobject},
-        cell_to_js_object,
         shape::{slot::SlotAttributes, v2::ShapeCell},
     },
     property::PropertyKey,
@@ -84,10 +83,10 @@ impl StoreObjectLiteral {
             s
         });
         let obj = alloc_ordinary_cell_in(shape, ObjectFlags::EMPTY, &mut context.heap);
-        context.vm.set_register(
-            dst.into(),
-            cell_to_js_object::<OrdinaryObject>(obj).upcast().into(),
-        );
+        // 分配完直接交给当前帧持有，写回寄存器前不允许触发 GC。
+        context
+            .vm
+            .set_register_raw(dst.into(), TracedValue::from_cell_ptr(obj));
     }
 }
 
@@ -109,15 +108,17 @@ impl InitInObjectSlot {
     ) {
         let obj = context
             .vm
-            .get_register(object.into())
-            .as_object()
+            .get_register_slot(object.into())
+            .as_cell_ptr()
             .expect("InitInObjectSlot target");
-        let val = context.vm.get_register(value.into()).clone();
-        cell_set_inobject(
-            obj.cell_ptr(),
-            u32::from(index) as usize,
-            TracedValue::from_js_value(val),
-        );
+        // 克隆槽值会保留引用计数。空洞和原先转成 JS 值时一样按 undefined 写入。
+        let source = context.vm.get_register_slot(value.into());
+        let val = if source.is_hole() {
+            TracedValue::undefined()
+        } else {
+            source.clone()
+        };
+        cell_set_inobject(obj, u32::from(index) as usize, val);
     }
 }
 

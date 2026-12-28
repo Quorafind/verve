@@ -1,11 +1,6 @@
 //! 浏览器外框与网页使用同一组逻辑像素尺寸。窗口适配器只需传入可用尺寸。
 
-/// Default width of the collapsible left vertical sidebar.
-pub const DEFAULT_SIDEBAR_WIDTH: f32 = 244.;
-/// Minimum user-resizable width of the sidebar.
-pub const MIN_SIDEBAR_WIDTH: f32 = 196.;
-/// Maximum user-resizable width of the sidebar.
-pub const MAX_SIDEBAR_WIDTH: f32 = 360.;
+pub use super::components::{DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
 /// Height of the slim integrated top window frame bar above the canvas.
 pub const TOP_FRAME_HEIGHT: f32 = 36.;
 
@@ -67,6 +62,9 @@ pub const CONTENT_RADIUS: f32 = FRAME_RADIUS - 1.;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowLayout {
     pub sidebar: Option<f32>,
+    pub right_sidebar: Option<f32>,
+    /// 自定义顶部组件占用的额外行高，系统标题栏单独计算。
+    pub top_extra: f32,
     pub fullscreen: bool,
     pub tools_height: f32,
 }
@@ -79,7 +77,7 @@ impl WindowLayout {
         } else {
             (
                 self.sidebar.unwrap_or_default() + FRAME_PAD + 1.,
-                TOP_FRAME_HEIGHT + 1.,
+                TOP_FRAME_HEIGHT + self.top_extra + 1.,
             )
         }
     }
@@ -88,8 +86,11 @@ impl WindowLayout {
             (0., 0.)
         } else {
             (
-                self.sidebar.unwrap_or_default() + 2. * FRAME_PAD + 2.,
-                TOP_FRAME_HEIGHT + FRAME_PAD + 2.,
+                self.sidebar.unwrap_or_default()
+                    + self.right_sidebar.unwrap_or_default()
+                    + 2. * FRAME_PAD
+                    + 2.,
+                TOP_FRAME_HEIGHT + self.top_extra + FRAME_PAD + 2.,
             )
         };
         (
@@ -145,14 +146,23 @@ mod tests {
         let mut layout = WindowLayout {
             sidebar: Some(DEFAULT_SIDEBAR_WIDTH),
             tools_height: 150.,
-            fullscreen: false,
+            ..Default::default()
         };
         assert_eq!(layout.content_size((1200., 800.)), (938., 604.));
+        layout.right_sidebar = Some(222.);
+        layout.top_extra = 40.;
+        assert_eq!(layout.content_origin(), (253., 77.));
+        assert_eq!(layout.content_size((1200., 800.)), (716., 564.));
+        layout.right_sidebar = None;
+        layout.top_extra = 0.;
         layout.sidebar = None;
         assert_eq!(layout.content_size((1200., 800.)), (1182., 604.));
         assert_eq!(layout.content_size((15., 12.)), (0., 0.));
         assert_eq!(layout.initial_size((15., 12.)), (320., 240.));
         layout.fullscreen = true;
+        layout.right_sidebar = Some(300.);
+        layout.top_extra = 80.;
+        assert_eq!(layout.content_origin(), (0., 0.));
         layout.tools_height = 0.;
         assert_eq!(layout.content_size((300., 150.)), (300., 150.));
     }

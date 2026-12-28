@@ -15,6 +15,7 @@ use web_time::Instant;
 
 use boa_engine::Context;
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 use super::reactor::{Event, Id};
 use crate::browser_net::Inbound;
 
@@ -24,9 +25,11 @@ const NAP: Duration = Duration::from_millis(50);
 /// A nested beat under way: see the module documentation. Every `begin` has its `end`.
 pub struct Focus {
     /// The last network id made before it began.
+    #[cfg(any(feature = "native-http", feature = "node"))]
     mark: Id,
     /// The last host ticket made before it began.
     ticket: u64,
+    #[cfg(any(feature = "native-http", feature = "node"))]
     held: VecDeque<(Id, Event)>,
     heard: VecDeque<(u64, Inbound)>,
     aside: Option<crate::jobs::Aside>,
@@ -73,11 +76,16 @@ impl Focus {
     /// Marks where the realm stands: what is made from now on is the focus's own.
     pub fn begin(cx: &mut Context) -> Self {
         let shared = crate::shared(cx);
+        #[cfg(any(feature = "native-http", feature = "node"))]
         let mark = {
             let mut network = shared.network.borrow_mut();
             network.focused += 1;
             network.next
         };
+        #[cfg(not(any(feature = "native-http", feature = "node")))]
+        {
+            shared.network.borrow_mut().focused += 1;
+        }
         let ticket = crate::browser_net::fresh_id();
         let aside = Some(shared.jobs.set_aside());
         let bell = Arc::new(Bell::default());
@@ -88,8 +96,10 @@ impl Focus {
             net.focus_begin(ticket, cx);
         }
         Self {
+            #[cfg(any(feature = "native-http", feature = "node"))]
             mark,
             ticket,
+            #[cfg(any(feature = "native-http", feature = "node"))]
             held: VecDeque::new(),
             heard: VecDeque::new(),
             aside,
@@ -129,6 +139,7 @@ impl Focus {
     fn beat(&mut self, cx: &mut Context) -> usize {
         let mut count = self.net.as_ref().map_or(0, |net| net.focus_beat(cx));
         count += crate::browser_net::deliver_after(self.ticket, &mut self.heard, cx);
+        #[cfg(any(feature = "native-http", feature = "node"))]
         for _ in 0..1024 {
             let Some((id, event)) = super::next_event(cx) else {
                 break;
@@ -153,12 +164,18 @@ impl Focus {
         if let Some(aside) = self.aside.take() {
             shared.jobs.put_back(aside);
         }
+        #[cfg(any(feature = "native-http", feature = "node"))]
         {
             let mut network = shared.network.borrow_mut();
-            network.focused = network.focused.saturating_sub(1);
             let mut held = std::mem::take(&mut self.held);
             held.append(&mut network.revoked);
             network.revoked = held;
+            network.focused = network.focused.saturating_sub(1);
+        }
+        #[cfg(not(any(feature = "native-http", feature = "node")))]
+        {
+            let mut network = shared.network.borrow_mut();
+            network.focused = network.focused.saturating_sub(1);
         }
         crate::browser_net::put_back(std::mem::take(&mut self.heard), cx);
         shared.wake.replace(self.waker.take());

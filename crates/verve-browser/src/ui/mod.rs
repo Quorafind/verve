@@ -2,6 +2,7 @@
 
 pub mod address_bar;
 pub mod chrome;
+pub mod components;
 pub(crate) mod corners;
 pub mod icons;
 pub mod keys;

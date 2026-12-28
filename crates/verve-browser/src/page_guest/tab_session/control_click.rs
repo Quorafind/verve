@@ -5,7 +5,7 @@ use std::time::Instant;
 use verve_dom::{NodeId, Pointer};
 use verve_page::{PageInput, PointerKind};
 
-use super::{TabSession, WebPageGuest};
+use super::{Job, Reply, TabSession, WebPageGuest};
 use crate::geometry::disabled;
 
 impl TabSession {
@@ -18,19 +18,22 @@ impl TabSession {
         deadline: Instant,
         complete: impl FnOnce(bool) + Send + 'static,
     ) {
-        if let Some(isolate) = &self.isolate {
-            isolate.send(move |guest, _| {
-                complete(
-                    Instant::now() < deadline
-                        && guest.control_click(target, hitbox, point, deadline),
-                );
-            });
+        if let Some(renderer) = &self.renderer {
+            renderer.request(
+                Job::ControlClick {
+                    target,
+                    hitbox,
+                    point,
+                    deadline,
+                },
+                move |reply| complete(matches!(reply, Reply::Click(true))),
+            );
         }
     }
 }
 
 impl WebPageGuest {
-    fn control_click(
+    pub(in crate::page_guest) fn control_click(
         &mut self,
         target: NodeId,
         hitbox: NodeId,

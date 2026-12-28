@@ -16,7 +16,7 @@ mod remote;
 use std::sync::Arc;
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue,
+    Context, JsObject, JsResult, JsValue,
     heap::{HeapBox, HeapObj, HeapRefCell, HeapVal},
     js_string,
     native_function::NativeFunctionPointer,
@@ -26,10 +26,12 @@ use boa_heap::Trace;
 
 use crate::clone::Cloned;
 use crate::dom_events::{
-    Kind, TargetData, dispatch, dom, dom_exception_error, handler_accessors, new_event,
-    new_event_of, set_handler, web_class, with_target,
+    Kind, TargetData, dispatch, dom, dom_exception_error, handler_accessors, new_event_of,
+    set_handler, web_class, with_target,
 };
-use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_of, type_error};
+use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, type_error};
+#[cfg(feature = "websocket")]
+use crate::{dom_events::new_event, native::text_of};
 pub(crate) use broadcast::{BroadcastHub, next_isolate_id};
 pub use broadcast::{RealmActiveCheck, set_realm_active_check};
 pub use remote::{PortEnd, PortEvent, remote_port_pair};
@@ -41,6 +43,7 @@ pub(crate) struct Messaging {
     pub(crate) message_port: HeapObj,
     port_proto: HeapObj,
     pub(crate) broadcast_channel: HeapObj,
+    #[cfg(feature = "websocket")]
     pub(crate) websocket: HeapObj,
     channels: HeapRefCell<Vec<(u64, HeapObj)>>,
     /// The ports driven by an end that lives in another isolate; see [`adopt_port`].
@@ -113,6 +116,7 @@ pub(crate) fn make_classes(
         CHANNEL_ACCESSORS,
     )?;
     handler_accessors(context, &channel_proto, &["message", "messageerror"])?;
+    #[cfg(feature = "websocket")]
     let (websocket, socket_proto) = web_class(
         context,
         "WebSocket",
@@ -122,11 +126,13 @@ pub(crate) fn make_classes(
         SOCKET_METHODS,
         SOCKET_ACCESSORS,
     )?;
+    #[cfg(feature = "websocket")]
     handler_accessors(
         context,
         &socket_proto,
         &["open", "message", "error", "close"],
     )?;
+    #[cfg(feature = "websocket")]
     for target in [&websocket, &socket_proto] {
         for (name, value) in [
             ("CONNECTING", 0),
@@ -135,7 +141,7 @@ pub(crate) fn make_classes(
             ("CLOSED", 3),
         ] {
             target.define_property_or_throw(
-                JsString::from(name),
+                boa_engine::JsString::from(name),
                 boa_engine::property::PropertyDescriptor::builder()
                     .value(value)
                     .writable(false)
@@ -150,6 +156,7 @@ pub(crate) fn make_classes(
         message_port: HeapObj::from_js_object(message_port),
         port_proto: HeapObj::from_js_object(port_proto),
         broadcast_channel: HeapObj::from_js_object(broadcast_channel),
+        #[cfg(feature = "websocket")]
         websocket: HeapObj::from_js_object(websocket),
         channels: HeapRefCell::new(Vec::new()),
         remotes: HeapRefCell::new(Vec::new()),
@@ -1106,6 +1113,7 @@ const CHANNEL_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPo
 
 // ─── WebSocket ──────────────────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "websocket")]
 fn make_socket(
     prototype: &JsObject,
     args: &[JsValue],
@@ -1179,6 +1187,7 @@ fn make_socket(
 }
 
 /// The connection failing: `error`, then `close` with code 1006.
+#[cfg(feature = "websocket")]
 fn fail_socket(
     _: &JsValue,
     _: &[JsValue],
@@ -1222,6 +1231,7 @@ fn fail_socket(
     Ok(JsValue::undefined())
 }
 
+#[cfg(feature = "websocket")]
 pub(crate) fn socket_part<R>(
     this: &JsValue,
     f: impl FnOnce(&mut String, &mut u16, &mut String, &mut f64) -> R,
@@ -1237,6 +1247,7 @@ pub(crate) fn socket_part<R>(
     })?
 }
 
+#[cfg(feature = "websocket")]
 const SOCKET_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("send", 1, |this, args, cx| {
         let state = socket_part(this, |_, state, _, _| *state)?;
@@ -1299,6 +1310,7 @@ const SOCKET_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
 ];
 
+#[cfg(feature = "websocket")]
 const SOCKET_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPointer>)] = &[
     (
         "url",
@@ -1354,6 +1366,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         ("BroadcastChannel", |cx| {
             Ok(dom(cx)?.messaging.broadcast_channel.to_js_object().into())
         }),
+        #[cfg(feature = "websocket")]
         ("WebSocket", |cx| {
             Ok(dom(cx)?.messaging.websocket.to_js_object().into())
         }),

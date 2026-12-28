@@ -13,9 +13,12 @@ use crate::inline::Fragment;
 use crate::inline::query::{self, Placement, View};
 use crate::place::{self, scrollport_box};
 
+#[cfg(test)]
+mod lazy_tests;
+
 impl LayoutEngine {
     /// Whether the boxes have been placed since the last update or scroll: what asks where they
-    /// are (`rects`, `offset*`, `scrollIntoView`) does that when it is first asked, so a scroll
+    /// are (`rects`, sticky offsets, `scrollIntoView`) does that when first asked, so a scroll
     /// nobody asks about leaves this false.
     pub fn is_placed(&self) -> bool {
         self.state
@@ -26,13 +29,9 @@ impl LayoutEngine {
     /// The border box of every element that has a box, in viewport coordinates (scrolling and
     /// `transform` applied).
     pub fn rects(&self) -> impl Iterator<Item = (NodeId, Rect)> + '_ {
-        self.state.iter().flat_map(|state| {
-            state
-                .located()
-                .rects
-                .iter()
-                .map(|(node, rect)| (*node, *rect))
-        })
+        self.state
+            .iter()
+            .flat_map(|state| state.rects().iter().map(|(node, rect)| (*node, *rect)))
     }
 
     /// The `client*` box of an element: its padding box less reserved scrollbar gutters,
@@ -51,16 +50,23 @@ impl LayoutEngine {
     fn geometry<T>(&self, ask: impl FnOnce(&Geometry) -> Option<T>) -> Option<T> {
         let state = self.state.as_ref()?;
         let fill = || layout_lines(&state.tree, &state.laid);
-        let sticky = if state.placed_fresh {
-            &state.painted.sticky
-        } else {
-            &state.located().placed.sticky
+        let sticky_shift = |index: usize| {
+            let placed = if state.placed_fresh {
+                &state.painted
+            } else {
+                &state.located().placed
+            };
+            placed
+                .sticky
+                .get(&(index as u32))
+                .copied()
+                .unwrap_or([0.; 2])
         };
         ask(&Geometry {
             snapshot: &state.snapshot,
             tree: &state.tree,
             laid: &state.laid,
-            sticky,
+            sticky_shift: &sticky_shift,
             lines: &state.lines,
             fill: &fill,
         })
@@ -298,12 +304,15 @@ impl LayoutEngine {
     /// One element's border box.
     pub fn rect(&self, node: NodeId) -> Option<Rect> {
         let state = self.state.as_ref()?;
-        if state.placed_fresh
-            && let Some(index) = state.tree.box_of(node)
-        {
-            return Some(state.painted.rect[index]);
+        if let Some(index) = state.tree.box_of(node) {
+            let placed = if state.placed_fresh {
+                &state.painted
+            } else {
+                &state.located().placed
+            };
+            return Some(placed.rect[index]);
         }
-        state.located().rects.get(&node).copied()
+        state.rects().get(&node).copied()
     }
 
     /// Bounding viewport rect for `node`: its own box if it has one, otherwise the union of all
@@ -314,10 +323,7 @@ impl LayoutEngine {
             return Some(rect);
         }
         let state = self.state.as_ref()?;
-        let rects = &state.located().rects;
-        if let Some(rect) = rects.get(&node).copied() {
-            return Some(rect);
-        }
+        let rects = state.rects();
         let mut out: Option<Rect> = None;
         let mut stack = vec![node];
         while let Some(id) = stack.pop() {
@@ -339,7 +345,7 @@ impl LayoutEngine {
     /// Line fragments for an inline element, or `None` when `node` is not an inline span with line
     /// fragments.
     pub fn inline_fragments(&self, node: NodeId) -> Option<Vec<Rect>> {
-        self.state.as_ref()?.located().spans.get(&node).cloned()
+        self.state.as_ref()?.spans().get(&node).cloned()
     }
 
     /// The boxes of an element that `getClientRects` lists: one for a block-level element, and
@@ -348,7 +354,7 @@ impl LayoutEngine {
         match self
             .state
             .as_ref()
-            .and_then(|state| state.located().spans.get(&node))
+            .and_then(|state| state.spans().get(&node))
         {
             Some(lines) => lines.clone(),
             None => self.rect(node).into_iter().collect(),
@@ -368,8 +374,7 @@ impl LayoutEngine {
     pub fn fragments(&self) -> impl Iterator<Item = (NodeId, Vec<Rect>)> + '_ {
         self.state.iter().flat_map(|state| {
             state
-                .located()
-                .spans
+                .spans()
                 .iter()
                 .map(|(node, rects)| (*node, rects.clone()))
         })
@@ -455,7 +460,7 @@ impl LayoutEngine {
         View {
             snapshot: &state.snapshot,
             measurer: &*self.measurer,
-            blocks: &state.located().blocks,
+            blocks: state.blocks(),
             ranks: &state.ranks,
         }
     }
@@ -464,15 +469,11 @@ impl LayoutEngine {
     pub fn scroll_extent(&self, node: NodeId) -> Option<[f32; 2]> {
         let state = self.state.as_ref()?;
         let index = state.tree.box_of(node)?;
-        Some(if place::scrolls(&state.tree, index) {
-            if state.placed_fresh {
-                state.painted.content_of(index)
-            } else {
-                state.located().placed.content_of(index)
-            }
-        } else {
-            state.laid.scroll_size(index)
-        })
+        Some(
+            state
+                .scrollers
+                .content_size(&state.tree, &state.laid, index),
+        )
     }
 
     /// How far an element is scrolled; `[0, 0]` for one that does not scroll.

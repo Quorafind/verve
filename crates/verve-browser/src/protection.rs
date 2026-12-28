@@ -17,7 +17,8 @@ use url::Url;
 use verve::browser_net::ResourceType;
 use verve::origin::OriginValue;
 
-use index::{BlockedBy, Index};
+pub(crate) use index::BlockedBy;
+use index::Index;
 pub use plugin::Plugin;
 
 /// 设置与计数按 Profile 共享，不记录单个请求的地址或查询参数。
@@ -107,6 +108,44 @@ struct Inner {
     ads: AtomicU64,
     trackers: AtomicU64,
     plugins: AtomicU64,
+    #[cfg(feature = "renderer-process")]
+    renderers: std::sync::Mutex<Subscribers>,
+}
+
+/// 默认规则两端内置。自定义规则在变更时只序列化一次，订阅者共享这份不可变缓冲。
+#[cfg(feature = "renderer-process")]
+pub(crate) type Rules = Option<Arc<serde_bytes::ByteBuf>>;
+#[cfg(feature = "renderer-process")]
+pub(crate) type RuleListener = dyn Fn(Rules) + Send + Sync;
+#[cfg(feature = "renderer-process")]
+#[derive(Debug, Default)]
+struct Subscribers {
+    current: Rules,
+    listeners: Vec<std::sync::Weak<RuleListener>>,
+}
+
+#[cfg(feature = "renderer-process")]
+impl Settings {
+    fn renderer_rules(&self) -> Rules {
+        if *self == Self::default() {
+            return None;
+        }
+        // 只下发启用的声明规则。沿用扁平清单编码，不递归序列化编译后的路径树。
+        let rules = Self {
+            ads: self.ads,
+            trackers: self.trackers,
+            paused: self.paused.clone(),
+            plugins: self
+                .plugins
+                .iter()
+                .filter(|p| p.enabled)
+                .enumerate()
+                .map(|(i, p)| p.for_renderer(i))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&rules).expect("validated rule data");
+        Some(Arc::new(serde_bytes::ByteBuf::from(bytes)))
+    }
 }
 
 /// 克隆只共享同一 Profile 的策略和计数器。
@@ -121,6 +160,8 @@ impl Default for Protection {
             ads: AtomicU64::new(0),
             trackers: AtomicU64::new(0),
             plugins: AtomicU64::new(0),
+            #[cfg(feature = "renderer-process")]
+            renderers: std::sync::Mutex::default(),
         }))
     }
 }
@@ -142,9 +183,57 @@ impl Protection {
 
     fn install_validated(&self, settings: &Settings) {
         let index = Index::shared(settings);
+        #[cfg(feature = "renderer-process")]
+        let rules = settings.renderer_rules();
+        #[cfg(feature = "renderer-process")]
+        let mut subscribers = self.0.renderers.lock().unwrap_or_else(|e| e.into_inner());
+        self.replace_index(index);
+        #[cfg(feature = "renderer-process")]
+        {
+            subscribers.current = rules.clone();
+            let mut active = Vec::new();
+            subscribers.listeners.retain(|weak| {
+                let Some(send) = weak.upgrade() else {
+                    return false;
+                };
+                active.push(send);
+                true
+            });
+            // 入队会编码消息。释放订阅锁后再通知，避免大规则表阻塞新标签握手。
+            drop(subscribers);
+            for send in active {
+                send(rules.clone());
+            }
+        }
+    }
+
+    fn replace_index(&self, index: Arc<Index>) {
         let enabled = !index.is_empty();
         self.0.index.store(index);
         self.0.enabled.store(enabled, Ordering::Release);
+    }
+
+    /// 在同一把锁下订阅并读取握手时的初始配置。回调只向 IPC 写线程投递后续变更。
+    #[cfg(feature = "renderer-process")]
+    pub(crate) fn subscribe(&self, send: &Arc<RuleListener>) -> Rules {
+        let mut subscribers = self.0.renderers.lock().unwrap_or_else(|e| e.into_inner());
+        subscribers.listeners.retain(|weak| weak.strong_count() > 0);
+        subscribers.listeners.push(Arc::downgrade(send));
+        subscribers.current.clone()
+    }
+
+    /// 页面和 Worker 只查本地索引，不在持有 JS realm 时阻塞等待请求防护 RPC。
+    #[cfg(feature = "renderer-process")]
+    pub(crate) fn install_renderer_rules(&self, rules: Rules) -> std::io::Result<()> {
+        let settings: Settings = match rules {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => Settings::default(),
+        };
+        settings
+            .validate()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        self.replace_index(Index::shared(&settings));
+        Ok(())
     }
 
     pub fn enabled(&self) -> bool {
@@ -165,18 +254,29 @@ impl Protection {
     }
 
     pub fn blocks(&self, site: &PageSite, url: &Url, kind: ResourceType) -> bool {
-        let counter = match self.reason(site, url, kind) {
-            None => return false,
-            Some(BlockedBy::Ads) => &self.0.ads,
-            Some(BlockedBy::Trackers) => &self.0.trackers,
-            Some(BlockedBy::Plugin) => &self.0.plugins,
+        let Some(reason) = self.reason(site, url, kind) else {
+            return false;
         };
-        counter.fetch_add(1, Ordering::Relaxed);
+        self.record(reason);
         true
     }
 
+    pub(crate) fn record(&self, reason: BlockedBy) {
+        let counter = match reason {
+            BlockedBy::Ads => &self.0.ads,
+            BlockedBy::Trackers => &self.0.trackers,
+            BlockedBy::Plugin => &self.0.plugins,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[inline]
-    fn reason(&self, site: &PageSite, url: &Url, kind: ResourceType) -> Option<BlockedBy> {
+    pub(crate) fn reason(
+        &self,
+        site: &PageSite,
+        url: &Url,
+        kind: ResourceType,
+    ) -> Option<BlockedBy> {
         if !self.enabled()
             || kind == ResourceType::MainFrame
             || !matches!(url.scheme(), "http" | "https" | "ws" | "wss")

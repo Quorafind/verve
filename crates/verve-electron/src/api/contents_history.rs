@@ -76,8 +76,10 @@ const OPS: &[(&str, usize, Op)] = &[
         }
         Ok(native::array(cx, all))
     }),
-    ("clear", 0, |r, _, _| {
+    ("clear", 0, |r, _, _cx| {
         r.page_state.history.borrow_mut().clear();
+        #[cfg(feature = "browser-components")]
+        super::browser_components::publish_page(_cx, r);
         Ok(JsValue::undefined())
     }),
     ("removeEntryAtIndex", 1, |r, args, cx| {
@@ -87,6 +89,10 @@ const OPS: &[(&str, usize, Op)] = &[
             .history
             .borrow_mut()
             .remove(whole(index).unwrap_or(usize::MAX));
+        #[cfg(feature = "browser-components")]
+        if removed {
+            super::browser_components::publish_page(cx, r);
+        }
         Ok(removed.into())
     }),
 ];
@@ -110,7 +116,11 @@ fn whole(index: f64) -> Option<usize> {
     (index >= 0. && index.fract() == 0.).then_some(index as usize)
 }
 
-fn go_offset(record: &Rc<WindowRecord>, offset: i32, context: &mut Context) -> JsResult<JsValue> {
+pub(super) fn go_offset(
+    record: &Rc<WindowRecord>,
+    offset: i32,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let target = record.page_state.history.borrow().index_at(offset);
     if let Some(index) = target {
         navigation::go_to_index(context, record, index as i64)?;

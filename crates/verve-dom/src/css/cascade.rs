@@ -143,6 +143,11 @@ pub struct Computed {
 }
 
 impl Computed {
+    /// 仅丢弃可重建的解析和级联缓存，保留当前样式、动画和视口依赖。
+    pub(crate) fn release_scratch_memo(&mut self) {
+        self.memo = ScratchMemo::default();
+    }
+
     /// Whether any element in this cascade is one the layout has to say the size of: a CSS size
     /// container (`container-type`), or an iframe with a document.
     pub fn has_containers(&self) -> bool {
@@ -587,6 +592,17 @@ impl Computed {
         out
     }
 
+    /// 版本必须连续，不能将待处理的视口目标映射到新的规则编号。
+    pub(crate) fn accept_link_append(&mut self, previous: u64, key: u64) {
+        if self.key == Some(previous) && !self.viewport_pending() && !self.is_empty() {
+            // 新表命中重排父节点时，整树标记会覆盖 Children，计数器仍依赖新的树序。
+            self.boxes.mark_dirty();
+            self.memo.0.inputs = Inputs::default();
+            self.memo.0.root_theme = None;
+            self.key = Some(key);
+        }
+    }
+
     /// Whether these styles were worked out from the sheets `key` stands for.
     pub fn is_fresh(&self, key: u64) -> bool {
         self.key == Some(key)
@@ -786,6 +802,8 @@ impl Computed {
             let container =
                 is_element && (is_size_container(&style) || dom.iframe_document(id).is_some());
             let whole = mode == RootMode::Whole
+                // 根字号等可能直接影响深层的 rem，即使中间节点的继承样式没有变化。
+                || (id == dom.html && !same)
                 || (!same && (container || old.as_deref().is_some_and(is_size_container)))
                 || (is_element
                     && pass.walk.query_changed(

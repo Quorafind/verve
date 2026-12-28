@@ -2,6 +2,10 @@
 
 /// A box, in CSS pixels from the viewport's top left.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,

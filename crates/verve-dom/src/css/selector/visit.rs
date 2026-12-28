@@ -1,7 +1,15 @@
 //! Static selector traversal: collecting combinators, pseudo-classes, anchors, `[style]` reads,
 //! and sibling targets for incremental restyle reachability.
 
-use super::{Combinator, Compound, Pseudo, Reach, Selector};
+use super::{AttrSelector, Combinator, Compound, Pseudo, Reach, Selector};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nesting {
+    Top,
+    /// 仅通过单一复合选择器的 :is()、:where()、:not() 留在最终目标上。
+    SameSubject,
+    Other,
+}
 
 /// What [`Selector::visit`] meets.
 pub(in crate::css) enum Visit<'a> {
@@ -28,11 +36,14 @@ pub(in crate::css) enum Visit<'a> {
     },
     /// A compound whose own element is evaluated against `:empty`.
     EmptySubject(&'a Compound),
-    /// A selector reads the `style` attribute (`[style]`, `[style*=...]`, etc.).
-    StyleAttr,
-    /// :has() 内任一层选择器依赖的类名，或直接读取 class 属性。
-    HasClass(&'a str),
-    HasClassAttr,
+    /// 无论命名空间如何，按本地名登记属性依赖。仅直接目标上的读取可以局部刷新。
+    Attribute {
+        attr: &'a AttrSelector,
+        local: bool,
+        same_subject: bool,
+    },
+    /// 祖先、兄弟、作用域边界或嵌套选择器上的类名。
+    ClassDependency(&'a str),
     /// A sibling element on the right side of a `+` or `~` combinator (`None` shape matches any
     /// element), with its optional direct parent shape (when bounded by `>`) and whether only the
     /// immediate next sibling is reached.
@@ -54,7 +65,7 @@ impl Selector {
         in_has: bool,
         f: &mut dyn FnMut(Visit<'_>, bool),
     ) {
-        self.visit_covered(subject, in_has, false, (false, false), false, f);
+        self.visit_covered(subject, in_has, Nesting::Top, (false, false), false, f);
     }
 
     fn emit_sibling_target(
@@ -102,18 +113,37 @@ impl Selector {
         &self,
         subject: bool,
         in_has: bool,
-        nested: bool,
+        nesting: Nesting,
         (covered_has, covered_empty): (bool, bool),
         mut above: bool,
         f: &mut dyn FnMut(Visit<'_>, bool),
     ) {
+        let nested = nesting != Nesting::Top;
         if let Some(relative) = self.relative {
             f(Visit::Relative(relative), in_has);
         }
         for (at, (compound, combinator)) in self.parts.iter().enumerate() {
             let subject = subject && at == 0;
             f(Visit::Combinator(*combinator), in_has);
-            compound.visit_attribute_reads(in_has, f);
+            // 嵌套选择器及 ::slotted()、::part() 这类跨树选择器可读取规则目标之外的属性。
+            let same_subject =
+                subject && !in_has && nesting != Nesting::Other && compound.reach == Reach::Own;
+            let local = same_subject && !nested;
+            if !local {
+                for class in &compound.classes {
+                    f(Visit::ClassDependency(class), in_has);
+                }
+            }
+            for attr in &compound.attrs {
+                f(
+                    Visit::Attribute {
+                        attr,
+                        local,
+                        same_subject,
+                    },
+                    in_has,
+                );
+            }
             // :has() 内嵌的非相对选择器可从候选节点回溯到锚点以外的兄弟。
             if (!in_has || self.relative.is_none())
                 && matches!(combinator, Combinator::Next | Combinator::Subsequent)
@@ -145,7 +175,7 @@ impl Selector {
                 }
                 match pseudo {
                     Pseudo::Has(list) => list.0.iter().for_each(|inner| {
-                        inner.visit_covered(true, true, true, (true, true), false, f)
+                        inner.visit_covered(true, true, Nesting::Other, (true, true), false, f)
                     }),
                     Pseudo::Not(list)
                     | Pseudo::Is(list)
@@ -154,10 +184,20 @@ impl Selector {
                     | Pseudo::Slotted(list) => {
                         for inner in &list.0 {
                             let same_element = !in_has && inner.parts.len() == 1;
+                            let nesting = if same_subject
+                                && same_element
+                                && matches!(
+                                    pseudo,
+                                    Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Where(_)
+                                ) {
+                                Nesting::SameSubject
+                            } else {
+                                Nesting::Other
+                            };
                             inner.visit_covered(
                                 subject,
                                 in_has,
-                                true,
+                                nesting,
                                 (same_element, covered_empty || same_element),
                                 above,
                                 f,
@@ -166,7 +206,14 @@ impl Selector {
                     }
                     Pseudo::Nth { of: Some(list), .. } | Pseudo::HostContext(list) => {
                         for inner in &list.0 {
-                            inner.visit_covered(subject, in_has, true, (false, false), above, f);
+                            inner.visit_covered(
+                                subject,
+                                in_has,
+                                Nesting::Other,
+                                (false, false),
+                                above,
+                                f,
+                            );
                         }
                     }
                     _ => {}
@@ -220,28 +267,6 @@ impl Compound {
             },
             false,
         );
-    }
-
-    fn visit_attribute_reads(&self, in_has: bool, f: &mut dyn FnMut(Visit<'_>, bool)) {
-        if in_has {
-            for class in &self.classes {
-                f(Visit::HasClass(class), true);
-            }
-            if self
-                .attrs
-                .iter()
-                .any(|attr| attr.name.eq_ignore_ascii_case("class"))
-            {
-                f(Visit::HasClassAttr, true);
-            }
-        }
-        if self
-            .attrs
-            .iter()
-            .any(|attr| attr.name.eq_ignore_ascii_case("style"))
-        {
-            f(Visit::StyleAttr, in_has);
-        }
     }
 
     /// Whether this compound directly evaluates a pseudo matching `pred` on the same element

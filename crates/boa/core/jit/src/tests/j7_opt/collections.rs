@@ -907,6 +907,52 @@ fn o31_map_for_of_entry_both_live_and_deopt_fallback() {
 }
 
 #[test]
+fn map_entry_pair_survives_delete_and_moving_gc() {
+    use boa_core::{NativeFunction, js_string};
+
+    let script = r#"
+        function visit(src) {
+            let sum = 0;
+            for (const [key, value] of src) {
+                src.delete(key);
+                moveHeap();
+                sum += key.length + value.length;
+            }
+            return sum;
+        }
+        let result = 0;
+        for (let i = 0; i < 8; ++i) {
+            const entries = new Map();
+            entries.set('K'.repeat(512) + i, 'V'.repeat(512) + i);
+            entries.set('obj' + i, { length: i });
+            result += visit(entries);
+            if (entries.size !== 0) throw new Error('entry skipped');
+        }
+        result
+    "#;
+    for tier in [TierMode::T0, TierMode::T2Eager] {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(tier);
+        ctx.heap_mut().set_move_all(true);
+        ctx.heap_mut().set_verify_on_gc(true);
+        ctx.register_global_callable(
+            js_string!("moveHeap"),
+            0,
+            NativeFunction::from_fn_ptr(|_, _, ctx| {
+                ctx.collect_heap();
+                Ok(boa_core::JsValue::undefined())
+            }),
+        )
+        .expect("register moving GC callback");
+        let result = ctx.eval(Source::from_bytes(script)).expect("Map iteration");
+        assert_eq!(result.as_number(), Some(8268.0));
+        if tier == TierMode::T2Eager {
+            assert!(ctx.jit_stats().t2_entries > 0);
+        }
+    }
+}
+
+#[test]
 fn o31_typeof_fusion_and_array_is_array_fast_paths() {
     let script = r#"
         function classify(x) {

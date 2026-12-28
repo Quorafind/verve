@@ -44,15 +44,26 @@ impl GraphCtx {
             }
             self.frame.pending_poly_method = None;
             self.frame.vstack.clear();
+            self.frame.binding_stack.clear();
             self.deferred_typeof = None;
             self.recent_typeof_fs = None;
             self.fresh_nursery_objs.clear();
 
-            if let Some(ref va) = self.frame.virtual_args
-                && va.cold_escape_blocks.contains(&leader_pc)
+            if let Some(va_entry_fs) = self
+                .frame
+                .virtual_args
+                .as_ref()
+                .filter(|va| va.cold_escape_blocks.contains(&leader_pc))
+                .map(|va| va.entry_fs)
             {
+                let fs = match va_entry_fs {
+                    Some(efs) => efs,
+                    None => self
+                        .frame_state(leader_pc)
+                        .ok_or(BuildFailure::Unsupported)?,
+                };
                 self.b.terminate(Terminator::Deopt {
-                    fs: va.entry_fs,
+                    fs,
                     reason: DeoptReason::Unreached,
                 });
                 continue;
@@ -89,6 +100,7 @@ impl GraphCtx {
                 {
                     if !self.frame.cur_block_is_header
                         && self.frame.vstack.is_empty()
+                        && self.frame.binding_stack.is_empty()
                         && self.frame.pending_poly_method.is_none()
                         && !self.in_inline_ctor()
                     {
@@ -136,7 +148,10 @@ impl GraphCtx {
             if !terminated {
                 self.flush_try_vstack()?;
             }
-            if !self.frame.vstack.is_empty() || self.frame.pending_poly_method.is_some() {
+            if !self.frame.vstack.is_empty()
+                || !self.frame.binding_stack.is_empty()
+                || self.frame.pending_poly_method.is_some()
+            {
                 return Err(BuildFailure::Unsupported);
             }
             if !terminated {
@@ -227,11 +242,14 @@ impl GraphCtx {
         if !keep_recent_typeof {
             self.recent_typeof_fs = None;
         }
-        if let Some((argc, is_len_read)) = self
-            .frame
-            .virtual_args
-            .as_ref()
-            .map(|va| (va.argc, va.len_read_pcs.contains(&pc)))
+        if let Some((const_argc, is_len_read, elem_restart_pc)) =
+            self.frame.virtual_args.as_ref().map(|va| {
+                (
+                    va.const_argc,
+                    va.len_read_pcs.contains(&pc),
+                    va.elem_read_pcs.get(&pc).copied(),
+                )
+            })
         {
             match *instr {
                 Instruction::CreateUnmappedArgumentsObject { dst } => {
@@ -243,7 +261,29 @@ impl GraphCtx {
                 | Instruction::GetPropertyByName { dst, .. }
                     if is_len_read =>
                 {
-                    self.emit_const_i32(dst, argc);
+                    if let Some(argc) = const_argc {
+                        self.emit_const_i32(dst, argc);
+                    } else {
+                        let argc_val = self
+                            .b
+                            .emit_val(Op::CallRuntime(RuntimeFn::GetActualArgc, Vec::new()), None);
+                        self.set_reg(dst, argc_val, TypeSet::INT32);
+                    }
+                    return Ok(false);
+                }
+                Instruction::GetPropertyByValue { dst, key, .. }
+                    if let Some(restart_pc) = elem_restart_pc =>
+                {
+                    let fs = self
+                        .frame_state(restart_pc)
+                        .ok_or(BuildFailure::Unsupported)?;
+                    let key_val = self.reg_val(key);
+                    let arg_val = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::GetActualArg, vec![key_val]),
+                        None,
+                    );
+                    self.b.emit_void(Op::GuardNotHole(arg_val), Some(fs));
+                    self.set_reg(dst, arg_val, TypeSet::ANY_JS);
                     return Ok(false);
                 }
                 _ => {}
@@ -551,8 +591,89 @@ impl GraphCtx {
                 self.emit_get_name(dst, binding_index, pc)?;
                 Ok(false)
             }
+            Instruction::GetLocator { binding_index } => {
+                let meta = self
+                    .frame
+                    .snap
+                    .bindings
+                    .get(usize::from(binding_index))
+                    .copied()
+                    .unwrap_or(crate::opt::snapshot::BindingMeta::Other);
+                if matches!(
+                    meta,
+                    crate::opt::snapshot::BindingMeta::GlobalDeclarative(_)
+                        | crate::opt::snapshot::BindingMeta::StackDeclarative {
+                            can_store: true,
+                            ..
+                        }
+                ) {
+                    self.frame.binding_stack.push(binding_index);
+                    Ok(false)
+                } else if !self.frame.cur_block_is_header
+                    && self.frame.vstack.is_empty()
+                    && self.frame.binding_stack.is_empty()
+                    && self.frame.pending_poly_method.is_none()
+                    && !self.in_inline_ctor()
+                {
+                    let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                    self.b.terminate(Terminator::Deopt {
+                        fs,
+                        reason: DeoptReason::Unreached,
+                    });
+                    Ok(true)
+                } else {
+                    Err(BuildFailure::Unsupported)
+                }
+            }
+            Instruction::GetNameAndLocator { dst, binding_index } => {
+                let meta = self
+                    .frame
+                    .snap
+                    .bindings
+                    .get(usize::from(binding_index))
+                    .copied()
+                    .unwrap_or(crate::opt::snapshot::BindingMeta::Other);
+                if matches!(
+                    meta,
+                    crate::opt::snapshot::BindingMeta::GlobalDeclarative(_)
+                        | crate::opt::snapshot::BindingMeta::StackDeclarative {
+                            can_store: true,
+                            ..
+                        }
+                ) {
+                    self.emit_get_name(dst, binding_index, pc)?;
+                    self.frame.binding_stack.push(binding_index);
+                    Ok(false)
+                } else if !self.frame.cur_block_is_header
+                    && self.frame.vstack.is_empty()
+                    && self.frame.binding_stack.is_empty()
+                    && self.frame.pending_poly_method.is_none()
+                    && !self.in_inline_ctor()
+                {
+                    let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                    self.b.terminate(Terminator::Deopt {
+                        fs,
+                        reason: DeoptReason::Unreached,
+                    });
+                    Ok(true)
+                } else {
+                    Err(BuildFailure::Unsupported)
+                }
+            }
             Instruction::SetName { src, binding_index } => {
                 self.emit_set_name(src, binding_index, pc)?;
+                Ok(false)
+            }
+            Instruction::SetNameByLocator { src } => {
+                let &binding_index = self
+                    .frame
+                    .binding_stack
+                    .last()
+                    .ok_or(BuildFailure::Unsupported)?;
+                // Peek before emitting so any `FrameState` captured at `pc` preserves `binding_index`
+                // on `CallFrame::binding_stack` for T0/T1 re-execution of `SetNameByLocator`.
+                self.emit_set_name(src, binding_index, pc)?;
+                let _ = self.frame.binding_stack.pop();
                 Ok(false)
             }
             Instruction::GetNameGlobal {
@@ -661,6 +782,10 @@ impl GraphCtx {
             } => self.emit_construct_reg(dst, func, args_start, argument_count, slot, pc, next_pc),
             Instruction::GetIterator { src } => {
                 self.emit_for_of_get_iterator(src, pc)?;
+                Ok(false)
+            }
+            Instruction::CreateForInIterator { src } => {
+                self.emit_for_in_create(src, pc)?;
                 Ok(false)
             }
             Instruction::IteratorNext => self.emit_for_of_step(pc),

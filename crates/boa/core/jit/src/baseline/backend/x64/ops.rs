@@ -13,6 +13,7 @@ use boa_masm::x64::{Cond, Gpr, Mem, Xmm};
 
 use boa_core::vm::opcode::RegisterOperand;
 
+use super::super::super::compiler::StrictEqJump;
 use super::super::super::ops::{
     ArithOp, BOOL_TAG_HI, BUDGET_OFFSET, BinOpSite, BitOp, CmpJumpSite, CmpOp, HEAP_STRING_TAG_HI,
     INT32_TAG_HI, NON_FLOAT_TAG_BASE, NON_FLOAT_TAG_SPAN, NullishJumpKind, UnaryIntOp,
@@ -594,18 +595,22 @@ impl X64Backend {
         }
     }
 
-    /// Emits inline `Case` (`jump_on_eq = true`) or `JumpIfNotEqual` (`jump_on_eq = false`) for
-    /// `Int32` and `HeapString` operands.
+    /// Emits `Case` or `JumpIfNotEqual`, omitting the string template for integer cases.
     pub(super) fn emit_strict_eq_jump_impl(
         &mut self,
-        jump_on_eq: bool,
+        kind: StrictEqJump,
         target: Label,
         lhs: RegisterOperand,
         rhs: RegisterOperand,
         done: Label,
         slow: Label,
     ) {
-        let check_heap_str = self.asm.new_label();
+        let jump_on_eq = kind != StrictEqJump::NotEqual;
+        let check_heap_str = if kind == StrictEqJump::IntegerCase {
+            slow
+        } else {
+            self.asm.new_label()
+        };
         let on_eq = if jump_on_eq { target } else { done };
         let on_ne = if jump_on_eq { done } else { target };
 
@@ -623,6 +628,10 @@ impl X64Backend {
         self.asm.jcc(Cond::Ne, slow);
         self.asm.cmp32_rr(Gpr::Rax, Gpr::Rdx);
         self.asm.jcc(Cond::E, on_eq);
+        if kind == StrictEqJump::IntegerCase {
+            let _ = self.asm.bind(done);
+            return;
+        }
         if !jump_on_eq {
             self.asm.jmp(target);
         } else {

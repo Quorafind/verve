@@ -118,9 +118,10 @@ impl Browser {
 
     pub(super) fn leave_fixed(&mut self, index: usize) {
         let id = self.tabs[index].meta.id;
+        let next = self.model().after_leaving_fixed(index);
         self.workspace.current_mut().split.remove(id);
         if index == self.active {
-            if let Some(other) = self.model().after_leaving_fixed(index) {
+            if let Some(other) = next {
                 self.select(self.tabs[other].meta.id);
             } else {
                 self.open(START_URL.to_owned(), true);

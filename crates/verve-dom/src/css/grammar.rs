@@ -10,7 +10,6 @@
 //! type cannot be worked out here passes for any numeric type; and a property with no grammar in
 //! [`PROPERTIES`] takes anything.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use super::calc::{Metrics, math_text_with_vars};
@@ -501,23 +500,85 @@ fn image(token: &Token) -> bool {
     }
 }
 
-/// What the grammar names: a production's grammar or a property's, parsed once.
+// 属性表和类型表固定不变。编译时只建立槽号索引，进程内按需解析命中的语法。
+// 分桶只用于缩小候选范围，必须核对完整名称。0 表示链尾，其余为序号加一。
+type Rules = &'static [(&'static str, &'static str)];
+const BUCKETS: usize = 512;
+
+struct GrammarIndex<const N: usize> {
+    base: Rules,
+    painting: Rules,
+    heads: [u16; BUCKETS],
+    next: [u16; N],
+    parsed: [OnceLock<Box<Node>>; N],
+}
+
+const fn bucket(name: &str) -> usize {
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+    // 只要低位。自定义属性和无法识别的长名称也不能让下标计算溢出。
+    let length = len % BUCKETS;
+    (((length * 61 + bytes[0] as usize) * 61 + bytes[len - 1] as usize) * 61
+        + bytes[len / 2] as usize)
+        % BUCKETS
+}
+
+impl<const N: usize> GrammarIndex<N> {
+    const fn new(base: Rules, painting: Rules) -> Self {
+        assert!(N == base.len() + painting.len() && N <= u16::MAX as usize);
+        let mut index = Self {
+            base,
+            painting,
+            heads: [0; BUCKETS],
+            next: [0; N],
+            parsed: [const { OnceLock::new() }; N],
+        };
+        let mut i = 0;
+        while i < N {
+            let slot = bucket(index.rule(i).0);
+            index.next[i] = index.heads[slot];
+            #[allow(clippy::cast_possible_truncation)]
+            let key = (i + 1) as u16;
+            index.heads[slot] = key;
+            i += 1;
+        }
+        index
+    }
+
+    const fn rule(&self, i: usize) -> (&'static str, &'static str) {
+        if i < self.base.len() {
+            self.base[i]
+        } else {
+            self.painting[i - self.base.len()]
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Node> {
+        let mut key = self.heads[bucket(name)];
+        while key != 0 {
+            let i = usize::from(key - 1);
+            let (candidate, text) = self.rule(i);
+            if name == candidate {
+                return Some(self.parsed[i].get_or_init(|| Box::new(parse_grammar(text))));
+            }
+            key = self.next[i];
+        }
+        None
+    }
+}
+
 fn grammar_of(name: &str, property: bool) -> Option<&'static Node> {
-    static PARSED: OnceLock<HashMap<String, Node>> = OnceLock::new();
-    let parsed = PARSED.get_or_init(|| {
-        let mut out = HashMap::new();
-        for (name, text) in PRODUCTIONS.iter().chain(painting::PRODUCTIONS) {
-            out.insert(format!("<{name}>"), parse_grammar(text));
-        }
-        for (name, text) in properties() {
-            out.insert((*name).to_owned(), parse_grammar(text));
-        }
-        out
-    });
+    static PROPERTY_RULES: GrammarIndex<{ PROPERTIES.len() + painting::PROPERTIES.len() }> =
+        GrammarIndex::new(PROPERTIES, painting::PROPERTIES);
+    static TYPE_RULES: GrammarIndex<{ PRODUCTIONS.len() + painting::PRODUCTIONS.len() }> =
+        GrammarIndex::new(PRODUCTIONS, painting::PRODUCTIONS);
     if property {
-        parsed.get(name)
+        PROPERTY_RULES.get(name)
     } else {
-        parsed.get(&format!("<{name}>"))
+        TYPE_RULES.get(name)
     }
 }
 

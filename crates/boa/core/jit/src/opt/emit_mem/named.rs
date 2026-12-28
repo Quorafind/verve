@@ -468,6 +468,27 @@ impl GraphCtx {
         } else {
             self.frame_state(pc).ok_or(BuildFailure::Unsupported)?
         };
+        let plan = if self.frame.snap.deopt_count >= 2
+            && !self.in_osr_tail
+            && !self.in_inline_ctor()
+            && self.frame.cur_strict == self.outer_strict
+            && self.frame.pending_poly_method.is_none()
+            && ic_fb.is_some()
+            && matches!(
+                plan,
+                IcPlan::Mono(
+                    MonoIc::OwnFixedLoad { .. }
+                        | MonoIc::OwnDynamicLoad { .. }
+                        | MonoIc::ProtoLoad { .. }
+                )
+            ) {
+            match plan {
+                IcPlan::Mono(m) => IcPlan::Poly(vec![m]),
+                other => other,
+            }
+        } else {
+            plan
+        };
         let is_mega = matches!(plan, IcPlan::MegaPoly(_));
         match plan {
             IcPlan::Mono(MonoIc::Uninitialized) => {
@@ -949,6 +970,18 @@ impl GraphCtx {
                 .flatten()
         {
             plan = IcPlan::Mono(fb_ic);
+        }
+        if self.frame.snap.deopt_count >= 2
+            && !self.in_osr_tail
+            && !self.in_inline_ctor()
+            && self.frame.cur_strict == self.outer_strict
+            && matches!(
+                plan,
+                IcPlan::Mono(MonoIc::OwnFixedStore { .. } | MonoIc::OwnDynamicStore { .. })
+            )
+            && let IcPlan::Mono(m) = plan
+        {
+            plan = IcPlan::Poly(vec![m]);
         }
         let is_mega = matches!(plan, IcPlan::MegaPoly(_));
         match plan {

@@ -5,6 +5,10 @@ use verve_dom::{Document, NodeId, Pointer};
 
 /// What a person did to the viewport, as the page under it is told.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum PageInput {
     /// The page's viewport, in CSS pixels, and the window's scale factor.
     Viewport {
@@ -26,13 +30,14 @@ pub enum PageInput {
     },
     /// The wheel turned `dx`, `dy` (as the page's `wheel` event has them). With `smooth` (a mouse
     /// wheel's notch, not a touchpad's pixels) the scroll it causes eases in along
-    /// [`verve_layout::Smooth`], a frame at a time, from the instant the shell saw the notch (the
-    /// shell and the renderer share a process, so one clock); otherwise it is made at once.
+    /// [`verve_layout::Smooth`], a frame at a time, from the instant the shell saw the notch.
+    /// Otherwise the page scrolls immediately.
     Wheel {
         pointer: verve_dom::Pointer,
         dx: f32,
         dy: f32,
         target: Option<verve_dom::NodeId>,
+        #[cfg_attr(feature = "renderer-process", serde(with = "wheel_age"))]
         smooth: Option<web_time::Instant>,
     },
     Key {
@@ -63,6 +68,10 @@ pub enum PageInput {
     /// The answer to a file input's dialog (`Request::ChooseFiles`).
     Files {
         node: verve_dom::NodeId,
+        #[cfg_attr(
+            all(feature = "renderer-process", any(unix, windows)),
+            serde(with = "verve_dom::native_paths")
+        )]
         paths: Vec<std::path::PathBuf>,
     },
     /// A value was chosen in the pop-up of a colour, date or time input.
@@ -72,8 +81,37 @@ pub enum PageInput {
     },
 }
 
+// Instant 只在本进程有意义。发送时记录滚轮事件已经过的时长，
+// 接收时用渲染进程自己的单调时钟还原。None 仍代表立即滚动。
+#[cfg(feature = "renderer-process")]
+mod wheel_age {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use web_time::{Duration, Instant};
+
+    pub fn serialize<S: Serializer>(
+        stamp: &Option<Instant>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        stamp.as_ref().map(Instant::elapsed).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Instant>, D::Error> {
+        Option::<Duration>::deserialize(input)?
+            .map(|age| {
+                Instant::now()
+                    .checked_sub(age)
+                    .ok_or_else(|| serde::de::Error::custom("wheel timestamp out of range"))
+            })
+            .transpose()
+    }
+}
+
 /// A drag from outside the window, as the shell sees it.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum DragInput {
     /// It came into the window at `pointer`, carrying `data`.
     Enter {
@@ -90,6 +128,10 @@ pub enum DragInput {
 
 /// What an input method is doing with the field or editable region that has the keyboard.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum CompositionEvent {
     /// It is composing `text` at the caret, replacing what it composed before; `selection` is
     /// where its caret sits inside `text`, in UTF-16 units.
@@ -105,6 +147,10 @@ pub enum CompositionEvent {
 
 /// What a pointer did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum PointerKind {
     Down,
     Up,
@@ -276,4 +322,80 @@ fn pointer_input(
         PointerKind::Leave => document.pointer_leave(runtime),
     }
     None
+}
+
+#[cfg(all(test, feature = "renderer-process"))]
+mod wire_tests {
+    use super::*;
+    use web_time::{Duration, Instant};
+
+    fn round_trip(input: PageInput) -> PageInput {
+        let bytes = postcard::to_allocvec(&input).expect("encode input");
+        postcard::from_bytes(&bytes).expect("decode input")
+    }
+
+    #[test]
+    fn wheel_preserves_smoothing_and_already_elapsed_time() {
+        let age = Duration::from_millis(40);
+        let stamp = Instant::now() - age;
+        for smooth in [None, Some(stamp)] {
+            let input = PageInput::Wheel {
+                pointer: Pointer::default(),
+                dx: 0.,
+                dy: -72.,
+                target: Some(42),
+                smooth,
+            };
+            let PageInput::Wheel {
+                smooth: decoded, ..
+            } = round_trip(input)
+            else {
+                panic!("expected wheel");
+            };
+            assert_eq!(decoded.is_some(), smooth.is_some());
+            if let Some(start) = decoded {
+                assert!(start >= stamp && start.elapsed() >= age);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn file_picker_drag_and_clipboard_preserve_non_unicode_paths() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        #[cfg(unix)]
+        let name: OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let name: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        let paths = vec![PathBuf::from("图像.png"), PathBuf::from(name)];
+        for input in [
+            PageInput::Files {
+                node: 7,
+                paths: paths.clone(),
+            },
+            PageInput::Drag(DragInput::Enter {
+                data: verve_dom::ExternalDrag {
+                    files: paths.clone(),
+                    ..Default::default()
+                },
+                pointer: Pointer::default(),
+            }),
+            PageInput::ClipboardContents {
+                call: 12,
+                data: verve_dom::ClipboardData {
+                    files: paths.clone(),
+                    ..Default::default()
+                },
+            },
+        ] {
+            let decoded = match round_trip(input) {
+                PageInput::Files { paths, .. } => paths,
+                PageInput::Drag(DragInput::Enter { data, .. }) => data.files,
+                PageInput::ClipboardContents { data, .. } => data.files,
+                _ => panic!("expected file input"),
+            };
+            assert_eq!(decoded, paths);
+        }
+    }
 }

@@ -201,7 +201,7 @@ struct Launch {
     env: Vec<(String, String)>,
     electron: bool,
     no_warnings: bool,
-    proxy: Option<crate::ProxyEnv>,
+    proxy: Option<crate::network::proxy::Source>,
     trusted: Vec<Vec<u8>>,
     code_cache_protection: crate::code_cache::Protection,
     parent_wake: Arc<WakeSlot>,
@@ -528,7 +528,7 @@ fn build_launch(
     let net = state.network.borrow();
     let permissions = net.permissions.clone();
     let worker_permissions = net.worker_permissions.clone();
-    let proxy = net.proxy.as_ref().map(|(env, _)| env.clone());
+    let proxy = net.proxy.clone();
     let trusted = net.trusted.clone();
     let code_cache_protection = state.code_cache_protection.borrow().clone();
     let parent_wake = Arc::clone(&state.wake);
@@ -694,7 +694,7 @@ fn run_worker_thread(launch: Launch, inbox: Receiver<ToWorker>, out: Sender<From
     for pem in &launch.trusted {
         let _ = runtime.add_trusted_certificates(pem);
     }
-    runtime.set_proxy_env(launch.proxy);
+    crate::network::set_realm_proxy(runtime.context(), launch.proxy);
     *shared(runtime.context()).cwd.borrow_mut() = launch.cwd.clone();
     shared(runtime.context())
         .code_cache_protection
@@ -903,9 +903,12 @@ fn parent_port_keeps_alive(ws: &NodeWorkerSelf, context: &mut Context) -> bool {
 
 fn worker_alive(runtime: &mut Runtime, ws: &NodeWorkerSelf) -> bool {
     let context = runtime.context();
+    #[cfg(feature = "web-worker")]
+    if crate::worker::alive(context) {
+        return true;
+    }
     crate::has_ref_timers(context)
         || parent_port_keeps_alive(ws, context)
-        || crate::worker::alive(context)
         || alive(context)
         || crate::network::keeps_alive(context)
         || crate::addon::has_active(context)

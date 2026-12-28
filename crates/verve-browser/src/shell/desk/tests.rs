@@ -32,6 +32,20 @@ fn tab(workspace: &Workspace) -> SavedTab {
 }
 
 #[test]
+fn stale_folder_actions_leave_the_favorite_and_session_untouched() {
+    let mut w = Workspace::default();
+    let mut tabs = [tab(&w)];
+    let folder = w.create_folder("Original".into());
+    let favorite = favorite_tier(&mut w, &tabs[0]).unwrap();
+    change_tier(&mut w, &mut tabs, 0, favorite, 1).unwrap();
+    w.active = w.create_space("Other".into(), Some(w.current().profile));
+    assert!(!change_tier(&mut w, &mut tabs, 0, Tier::Pinned(Some(folder)), 2).unwrap());
+    assert_eq!(w.favorites.len(), 1);
+    assert_eq!(tabs[0].tier, favorite);
+    assert_eq!(tabs[0].last_seen, 1);
+}
+
+#[test]
 fn pinning_a_shared_favorite_preserves_its_entry_and_other_profiles() {
     let mut w = Workspace::default();
     let mut tabs = vec![tab(&w)];

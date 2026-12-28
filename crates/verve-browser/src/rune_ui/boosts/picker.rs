@@ -1,7 +1,8 @@
 //! 只在原文档的页面坐标中选取。抬起时重新命中，避免将手势透传给网页。
 
 use rune::{Color, Cursor, Drag, El, Phase, PointerButton, Tx, el};
-use verve_browser::boosts::{Action, Section, pick_at};
+use verve_browser::boosts::{Section, pick_at};
+use verve_browser::shell::tabs::TabInfo;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 use verve_dom::{NodeId, Rect};
 
@@ -35,13 +36,42 @@ fn drag(s: &mut Browser, d: &mut Drag, tx: &mut Tx) {
         s.toast("Pick an element inside the page body.");
         return;
     };
-    if let (Some(edit), Some(snapshot)) = (&mut s.boosts.edit, &s.tabs[s.active].surface.snapshot)
-        && edit.model.pick(snapshot, node)
+    let tab = &s.tabs[s.active];
+    let (Some(edit), Some(snapshot)) = (&mut s.boosts.edit, &tab.surface.snapshot) else {
+        return;
+    };
+    if let Some(ok) = edit
+        .model
+        .pick(&tab.session, tab.meta().profile, snapshot, node, [d.x, d.y])
     {
-        s.boost_action(Action::Section(Section::Design), tx);
-        s.preview_boost();
-    } else {
-        s.toast("Pick an element inside the page body.");
+        s.finish_boost_pick(ok);
+    }
+}
+
+impl Browser {
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn poll_boost_pick(&mut self) -> bool {
+        let Some(edit) = self.boosts.edit.as_mut() else {
+            return false;
+        };
+        let tab = &self.tabs[self.active];
+        let result = edit.model.poll_pick(&tab.session, tab.meta().profile);
+        if let Some(ok) = result {
+            self.finish_boost_pick(ok);
+        }
+        result.is_some()
+    }
+
+    fn finish_boost_pick(&mut self, ok: bool) {
+        if ok {
+            if let Some(edit) = self.boosts.edit.as_mut() {
+                edit.pointer = None;
+            }
+            self.boosts.field_epoch = self.boosts.field_epoch.wrapping_add(1);
+            self.preview_boost();
+        } else {
+            self.toast("Pick an element inside the page body.");
+        }
     }
 }
 

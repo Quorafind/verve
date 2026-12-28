@@ -10,8 +10,8 @@ use crate::{
     property::PropertyKey,
     vm::{
         cache_ir::{
-            IcKind, attach_get_keyed, attach_get_length, attach_get_named, run_ic_chain_get,
-            try_megamorphic_get,
+            IcKind, attach_get_keyed, attach_get_length, attach_get_named,
+            interp::try_load_own_register, run_ic_chain_get, try_megamorphic_get,
         },
         feedback::FeedbackVector,
         opcode::{IndexOperand, Operation, RegisterOperand, nullish_base_error},
@@ -20,11 +20,12 @@ use crate::{
 
 #[inline(always)]
 fn same_receiver(object: &JsValue, receiver: &JsValue) -> bool {
-    match (object.as_object(), receiver.as_object()) {
-        (Some(a), Some(b)) => JsObject::equals(&a, &b),
-        (None, None) => std::ptr::eq(object, receiver),
-        _ => false,
-    }
+    // 普通命名读取和 length 传入同一引用，只有独立接收者才需要比较对象身份。
+    std::ptr::eq(object, receiver)
+        || object
+            .with_object(|a| receiver.with_object(|b| JsObject::equals(a, b)))
+            .flatten()
+            .unwrap_or(false)
 }
 
 fn get_by_name<const LENGTH: bool>(
@@ -264,6 +265,20 @@ fn get_by_value<const PUSH_KEY: bool>(
     Ok(())
 }
 
+#[inline(always)]
+fn get_direct_by_name<const LENGTH: bool>(
+    (dst, object, index, slot): (RegisterOperand, RegisterOperand, IndexOperand, IndexOperand),
+    context: &mut Context,
+) -> JsResult<()> {
+    // 先取得独立的槽值再写回，同一寄存器既作来源又作目标时也成立。
+    if let Some(value) = try_load_own_register(context, object.into(), slot.into()) {
+        context.vm.set_register_raw(dst.into(), value);
+        return Ok(());
+    }
+    let object = context.vm.get_register(object.into());
+    get_by_name::<LENGTH>((dst, &object, &object, index, slot), context)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GetLengthProperty;
 
@@ -273,8 +288,7 @@ impl GetLengthProperty {
         (dst, object, index, slot): (RegisterOperand, RegisterOperand, IndexOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into());
-        get_by_name::<true>((dst, &object, &object, index, slot), context)
+        get_direct_by_name::<true>((dst, object, index, slot), context)
     }
 }
 
@@ -294,8 +308,7 @@ impl GetPropertyByName {
         (dst, object, index, slot): (RegisterOperand, RegisterOperand, IndexOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into());
-        get_by_name::<false>((dst, &object, &object, index, slot), context)
+        get_direct_by_name::<false>((dst, object, index, slot), context)
     }
 }
 

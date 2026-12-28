@@ -17,9 +17,13 @@ export function initPreview(loadEngine, renderSample) {
   let opener;
   let sidebarBeforeExpand;
 
+  let active;
   const resize = new ResizeObserver(([entry]) => {
     const width = entry.contentRect.width;
-    if (width) root.style.setProperty("--scale", width / 1024);
+    if (!width) return;
+    root.style.setProperty("--scale", width / 1024);
+    // 外层 transform 不会触发画布自己的 ResizeObserver。
+    active?.resize();
   });
   resize.observe(get("slot"));
   function toggleSidebar() {
@@ -104,16 +108,7 @@ export function initPreview(loadEngine, renderSample) {
     retry.hidden = busy;
   }
 
-  // 使用画布在窗口内的布局尺寸。外层缩放只改变显示比例，避免缩小时再次排版。
-  let active;
-  const viewport = new ResizeObserver(entries => {
-    for (const { target } of entries) {
-      if (target === active?.canvas) active.resize(target.clientWidth, target.clientHeight);
-    }
-  });
-
   async function display() {
-    viewport.disconnect();
     active = null;
     closeMenu();
     if (dialog.open && !tabs.hidden && getComputedStyle(tabs).position === "absolute") toggleSidebar();
@@ -150,14 +145,12 @@ export function initPreview(loadEngine, renderSample) {
         canvas.tabIndex = 0;
         canvas.setAttribute("aria-label", get("title").textContent + " in Verve Engine");
         content.append(canvas);
-        canvas.width = canvas.clientWidth;
-        canvas.height = canvas.clientHeight;
         page = { canvas, ...renderSample(canvas, engine, key) };
         pages.set(key, page);
       }
       active = page;
       page.canvas.hidden = false;
-      viewport.observe(page.canvas);
+      active.resize();
     } catch {
       if (key !== history[index]) return;
       content.querySelector("canvas:not([hidden])")?.remove();

@@ -8981,22 +8981,33 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "mimalloc-safe",
+ "postcard",
  "roxmltree 0.21.2",
  "rune",
  "rustybuzz",
  "serde",
+ "serde_bytes",
  "serde_json",
  "skrifa 0.36.0",
  "tempfile",
  "tiny-skia 0.11.4",
  "url",
  "verve",
+ "verve-browser-components",
  "verve-dom",
  "verve-layout",
  "verve-net",
  "verve-page",
  "verve-webview",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-browser-components"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -9013,6 +9024,7 @@ dependencies = [
  "image",
  "roxmltree 0.21.2",
  "rustybuzz",
+ "serde",
  "serde_json",
  "skrifa 0.36.0",
  "tiny-skia 0.11.4",
@@ -9038,6 +9050,7 @@ dependencies = [
  "url",
  "verve",
  "verve-asar",
+ "verve-browser-components",
  "verve-dom",
  "verve-layout",
  "verve-page",
@@ -9075,6 +9088,7 @@ dependencies = [
  "tray-icon",
  "url",
  "verve",
+ "verve-browser",
  "verve-dom",
  "verve-electron",
  "verve-layout",
@@ -9137,6 +9151,8 @@ name = "verve-page"
 version = "0.1.0"
 dependencies = [
  "image",
+ "postcard",
+ "serde",
  "verve",
  "verve-dom",
  "verve-layout",
@@ -9154,6 +9170,7 @@ dependencies = [
  "gpui_platform",
  "gpui_renderer_d3d11",
  "image",
+ "skrifa 0.36.0",
  "tiny-skia 0.11.4",
  "url",
  "verve",

@@ -4,6 +4,197 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 #[test]
+fn descriptor_probe_template_target_proxy() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const key = Symbol('unique');
+        const payload = {};
+        const visits = [];
+        const target = new Proxy({}, {
+            defineProperty(t, k, d) {
+                visits.push([k, d]);
+                return Reflect.defineProperty(t, k, d);
+            },
+            set() {throw Error('unexpected Set')}
+        });
+        const attrs = {writable: true, value: payload, configurable: true, enumerable: false};
+        Object.defineProperty(target, key, attrs);
+        Object.defineProperty(target, 'partial', {value: 4});
+        const full = visits[0][1];
+        const partial = visits[1][1];
+        visits.length === 2 && visits[0][0] === key && visits[1][0] === 'partial'
+            && full !== attrs && Object.getPrototypeOf(full) === Object.prototype
+            && Reflect.ownKeys(full).join() === 'value,writable,enumerable,configurable'
+            && full.value === payload && full.writable && !full.enumerable && full.configurable
+            && Reflect.ownKeys(partial).join() === 'value' && partial.value === 4
+            && target[key] === payload && target.partial === 4
+    "#})]);
+}
+
+#[test]
+fn descriptor_probe_template_prototype_setter_and_unique_keys() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const source = Object.create(null);
+        const keys = [Symbol('same'), Symbol('same'), '__proto__', '01', '1'];
+        for (let i = 0; i < keys.length; ++i) source[keys[i]] = {i};
+        let calls = 0;
+        Object.defineProperty(Object.prototype, 'value', {
+            configurable: true, set(v) {++calls}
+        });
+        let ok = true;
+        try {
+            const descs = Object.getOwnPropertyDescriptors(source);
+            for (let i = 0; i < keys.length; ++i) {
+                const k = keys[i];
+                const d = descs[k];
+                const other = Object.getOwnPropertyDescriptor(source, k);
+                ok = ok && d !== other && d.value === source[k] && d.value.i === i
+                    && Object.getPrototypeOf(d) === Object.prototype
+                    && Object.keys(d).join() === 'value,writable,enumerable,configurable';
+                d.value = null;
+                ok = ok && other.value === source[k];
+            }
+        } finally {
+            delete Object.prototype.value;
+        }
+        ok && calls === 0
+    "#})]);
+}
+
+#[test]
+fn descriptor_probe_fresh_ordered_objects() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const read = Object.getOwnPropertyDescriptor;
+        const source = Object.create(null);
+        const key = Symbol('field');
+        Object.defineProperty(source, key, {value: undefined, configurable: true});
+        const a = read(source, key);
+        const b = read(source, key);
+        a.value = 5;
+        delete a.configurable;
+        const accessor = {get x() {throw Error('unexpected read')}};
+        const d = read(accessor, 'x');
+        const names = Object.keys(b).join(',');
+        const flags = Object.keys(b).every(k => {
+            const p = read(b, k);
+            return p.writable && p.enumerable && p.configurable;
+        });
+        a !== b && flags && Object.getPrototypeOf(b) === Object.prototype
+            && names === 'value,writable,enumerable,configurable'
+            && b.value === undefined && !b.writable && !b.enumerable && b.configurable
+            && read(source, key).value === undefined && read(source, 'absent') === undefined
+            && Object.keys(d).join(',') === 'get,set,enumerable,configurable'
+            && typeof d.get === 'function' && d.set === undefined
+    "#})]);
+}
+
+#[test]
+fn descriptor_probe_data_and_observable_fallback() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const obj = Object.create(null);
+        const define = d => Object.defineProperty(obj, 'x', d);
+        const val = {};
+        const d = {value: val, writable: 0, configurable: {}, enumerable: 'yes'};
+        define(d);
+        const p = Object.getOwnPropertyDescriptor(obj, 'x');
+        let ok = p.value === val && !p.writable && p.configurable && p.enumerable;
+        const log = [];
+        Object.setPrototypeOf(d, {
+            get get() {log.push('g'); return undefined},
+            get set() {log.push('s'); return undefined}
+        });
+        try {define(d); ok = false} catch (e) {ok = ok && e instanceof TypeError}
+        Object.setPrototypeOf(d, {get get() {throw val}, get set() {log.push('bad')}});
+        try {define(d); ok = false} catch (e) {ok = ok && e === val}
+        const inherited = {value: 42};
+        const mixed = {
+            __proto__: inherited,
+            get enumerable() {delete this.value; log.push('e'); return false},
+            configurable: true, value: 1, writable: true
+        };
+        define(mixed);
+        ok && obj.x === 42 && log.join(',') === 'g,s,e'
+    "#})]);
+}
+
+#[test]
+fn descriptor_probe_proxy_order() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const log = [];
+        const source = {enumerable:true, configurable:true, value:17, writable:true};
+        const proxy = new Proxy(source, {
+            has(t,k) {log.push('h'+k); return k in t},
+            get(t,k) {log.push('g'+k); return t[k]}
+        });
+        const target = {};
+        Object.defineProperty(target, 'x', proxy);
+        const d = Object.getOwnPropertyDescriptor(new Proxy(target, {
+            getOwnPropertyDescriptor(t,k) {log.push(k); return source}
+        }), 'x');
+        target.x === 17 && d.value === 17 && log.join(',') ===
+            'henumerable,genumerable,hconfigurable,gconfigurable,hvalue,gvalue,hwritable,gwritable,hget,hset,x'
+    "#})]);
+}
+
+#[test]
+fn object_keys_enumerates_descriptors_in_creation_order_without_reading_values() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const proto = { inherited: true };
+        const obj = {
+            __proto__: proto,
+            z: 1,
+            [Symbol('hidden')]: 2,
+            get a() { throw new Error('unexpected getter'); },
+            '01': 3
+        };
+        Object.defineProperty(obj, 'hidden', { value: 4 });
+        const first = Object.keys(obj);
+        first[0] = 'changed';
+        const prefix = Object.keys(obj).join(',') === 'z,a,01';
+        obj.b = 5;
+        delete obj.z;
+        obj.z = 6;
+        class Example { #private = 1; publicField = 2; }
+        prefix && Object.keys(obj).join(',') === 'a,01,b,z'
+            && Object.keys(new Example()).join(',') === 'publicField'
+            && Object.keys(Object.create(null)).length === 0
+    "#})]);
+}
+
+#[test]
+fn object_keys_reads_only_the_receivers_descriptor_prefix() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const left = {}, right = {};
+        left.row = right.row = {};
+        right.extra = true;
+        const short = Object.keys(left).join(',') === 'row';
+        Object.defineProperty(left, 'row', { enumerable: false });
+        short && Object.keys(left).length === 0
+            && Object.keys(right).join(',') === 'row,extra'
+    "#})]);
+}
+
+#[test]
+fn object_keys_preserves_indices_exotics_and_proxy_traps() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const obj = { last: 1, 10: 2, 2: 3, '01': 4 };
+        const log = [];
+        const proxy = new Proxy({ a: 1, b: 2 }, {
+            ownKeys() { log.push('keys'); return ['b', Symbol(), 'a']; },
+            getOwnPropertyDescriptor(target, key) {
+                log.push(key);
+                return Object.getOwnPropertyDescriptor(target, key);
+            }
+        });
+        Object.keys(obj).join(',') === '2,10,last,01'
+            && Object.keys(['x', , 'z']).join(',') === '0,2'
+            && Object.keys(new String('ab')).join(',') === '0,1'
+            && Object.keys(new Uint8Array(2)).join(',') === '0,1'
+            && Object.keys(proxy).join(',') === 'b,a'
+            && log.join(',') === 'keys,b,a'
+    "#})]);
+}
+
+#[test]
 fn object_create_length() {
     run_test_actions([TestAction::assert_eq("Object.create.length", 2)]);
 }

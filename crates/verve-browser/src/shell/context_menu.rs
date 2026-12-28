@@ -12,6 +12,8 @@ pub enum Action {
     Forward,
     Reload,
     CopyPage,
+    #[cfg(feature = "renderer-process")]
+    CopyRendererPid(u32),
     OpenLink,
     Peek,
     CopyLink,
@@ -37,6 +39,16 @@ pub struct Item {
     pub separator: bool,
 }
 
+impl Item {
+    pub fn caption(&self) -> std::borrow::Cow<'static, str> {
+        #[cfg(feature = "renderer-process")]
+        if let Action::CopyRendererPid(pid) = self.action {
+            return format!("{} {pid}", self.label).into();
+        }
+        self.label.into()
+    }
+}
+
 /// 菜单弹出时的浏览器状态。页面本身提供的内容由 `ContextMenuParams` 携带。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuContext {
@@ -48,6 +60,8 @@ pub struct MenuContext {
     pub can_back: bool,
     pub can_forward: bool,
     pub loading: bool,
+    #[cfg(feature = "renderer-process")]
+    pub renderer_pid: Option<u32>,
 }
 
 /// 可选宿主能力与本次文档的状态分开。未实现的命令不会进入键盘导航序列。
@@ -149,6 +163,11 @@ impl PageMenu {
         #[cfg(feature = "devtools")]
         if capabilities.developer_console && !little && !context.fullscreen {
             menu.group(&[(Console, "Developer Console", true)]);
+        }
+        #[cfg(feature = "renderer-process")]
+        if let Some(pid) = context.renderer_pid {
+            // 进程号只取自浏览器持有的子进程句柄，不接受网页提供的标识。
+            menu.group(&[(CopyRendererPid(pid), "Copy Renderer PID", true)]);
         }
         if menu.params.keyboard {
             menu.step(true);
@@ -263,6 +282,31 @@ impl PageMenu {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn renderer_pid_belongs_to_the_current_document() {
+        let menu = PageMenu::new(
+            Box::default(),
+            MenuContext {
+                tab: 17,
+                generation: 4,
+                renderer_pid: Some(3956),
+                ..Default::default()
+            },
+        );
+        let last = menu.items().last().expect("renderer item");
+        assert_eq!(last.caption(), "Copy Renderer PID 3956");
+        assert_eq!(last.action, CopyRendererPid(3956));
+        assert!(!menu.belongs_to(17, 5));
+        let builtin = PageMenu::new(Box::default(), MenuContext::default());
+        assert!(
+            !builtin
+                .items()
+                .iter()
+                .any(|item| matches!(item.action, CopyRendererPid(_)))
+        );
+    }
 
     fn key(name: &str) -> KeyInput<'_> {
         KeyInput {

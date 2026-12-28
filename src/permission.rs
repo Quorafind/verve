@@ -355,13 +355,19 @@ fn check(
     // The code cache's directory and secret are the runtime's: what JavaScript could write there
     // would run as the code of the modules it loads, whatever else it is granted.
     // 访问拒绝规则独立于普通授权，也不取决于当前执行环境是否启用缓存。
+    #[cfg(feature = "code-cache")]
     let has_cc_protection = crate::code_cache::has_protection(context);
+    #[cfg(not(feature = "code-cache"))]
+    let has_cc_protection = false;
+    #[cfg(not(feature = "code-cache"))]
+    let _ = subtree;
     let grants = grants(context);
     let need_grant_check = !((writing && grants.writes_all()) || (!writing && grants.reads_all()));
     if !has_cc_protection && !need_grant_check {
         return Ok(());
     }
     let resolved = real(path, follow);
+    #[cfg(feature = "code-cache")]
     if has_cc_protection && crate::code_cache::protects_resolved(context, &resolved, subtree) {
         let permission = if writing {
             "FileSystemWrite"

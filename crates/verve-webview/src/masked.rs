@@ -145,13 +145,16 @@ fn combine(how: Composite, above: f32, below: f32) -> f32 {
 /// `commands` with their places moved to a picture whose top left is `(x, y)` device pixels at
 /// `scale`. 字形笔位由绘制时使用的栅格器按设备比例处理。
 pub(crate) fn moved_all(commands: &[Command], origin: (i32, i32), scale: f32) -> Vec<Command> {
-    commands
-        .iter()
-        .filter_map(|command| moved(command, origin, scale))
-        .collect()
+    let mut out = Vec::with_capacity(commands.len());
+    out.extend(
+        commands
+            .iter()
+            .filter_map(|command| moved(command, origin, scale)),
+    );
+    out
 }
 
-fn moved(command: &Command, (x, y): (i32, i32), k: f32) -> Option<Command> {
+pub(crate) fn moved(command: &Command, (x, y): (i32, i32), k: f32) -> Option<Command> {
     let to = Move {
         x: x as f32,
         y: y as f32,
@@ -393,6 +396,7 @@ fn rasterize_clip_shape(
     (x, y, width, height): (i32, i32, u32, u32),
     scale: f32,
 ) -> Option<Vec<f32>> {
+    #[cfg(feature = "svg")]
     if let ClipPathShape::SvgClip { svg } = shape {
         return verve_layout::rasterize_svg_alpha(svg.as_bytes(), width, height);
     }

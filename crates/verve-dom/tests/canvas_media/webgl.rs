@@ -19,6 +19,30 @@ fn page(html: &str) -> Page {
 }
 
 #[test]
+fn webgl_constants_are_own_enumerable_data_properties_before_context_creation() {
+    on_page(|| {
+        let mut p = page("<!doctype html>");
+        let out = p.eval(
+            "const targets = [WebGLRenderingContext, WebGLRenderingContext.prototype,
+                              WebGL2RenderingContext, WebGL2RenderingContext.prototype];
+             const keys = obj => Object.keys(obj).filter(key => /^[A-Z0-9_]+$/.test(key));
+             const names = keys(targets[0]);
+             names.length === 362 && names[0] === 'DEPTH_BUFFER_BIT' &&
+             names[313] === 'SIGNALED' && names[314] === 'TEXTURE0' &&
+             names[345] === 'TEXTURE31' && names[346] === 'COLOR_ATTACHMENT0' &&
+             names[361] === 'COLOR_ATTACHMENT15' &&
+             targets.every(obj => keys(obj).join() === names.join() &&
+               names.every(name => {
+                 const d = Object.getOwnPropertyDescriptor(obj, name);
+                 return d.enumerable && !d.configurable && !d.writable &&
+                        typeof d.value === 'number' && d.value === targets[0][name];
+               }));",
+        );
+        assert_eq!(out, "true");
+    });
+}
+
+#[test]
 fn webgl_context_creation_constants_and_mode_locking() {
     on_page(|| {
         let mut p = page(

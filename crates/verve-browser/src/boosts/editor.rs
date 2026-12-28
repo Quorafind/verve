@@ -120,6 +120,8 @@ pub struct BoostEditor {
     draft: Boost,
     section: Section,
     previewed: bool,
+    #[cfg(feature = "renderer-process")]
+    pending_pick: Option<async_channel::Receiver<Option<super::PickPath>>>,
 }
 
 impl BoostEditor {
@@ -137,6 +139,8 @@ impl BoostEditor {
             site,
             section: Section::Design,
             previewed: false,
+            #[cfg(feature = "renderer-process")]
+            pending_pick: None,
         })
     }
 
@@ -186,17 +190,60 @@ impl BoostEditor {
         Some(session.submit_boost(self.site.clone(), css, None))
     }
 
-    /// 成功后由宿主切回设计页。只接受当前站点的真实元素，不能直接提供 CSS 片段。
-    pub fn pick(&mut self, snapshot: &verve_dom::Snapshot, node: verve_dom::NodeId) -> bool {
-        if self.section != Section::Picker || origin(&snapshot.url).as_deref() != Some(&self.site) {
-            return false;
+    /// 本地页面立即完成。进程模式一次只接受一个请求，返回 None 时由宿主轮询。
+    pub fn pick(
+        &mut self,
+        session: &TabSession,
+        profile: u64,
+        snapshot: &verve_dom::Snapshot,
+        node: verve_dom::NodeId,
+        _point: [f32; 2],
+    ) -> Option<bool> {
+        if self.section != Section::Picker || !self.matches(session, profile) {
+            return Some(false);
         }
-        let Some(path) = selector(&snapshot.dom, node) else {
+        #[cfg(feature = "renderer-process")]
+        {
+            if self.pending_pick.is_some() {
+                return None;
+            }
+            match session.request_boost_pick(&self.site, node, _point) {
+                Ok(Some(rx)) => {
+                    self.pending_pick = Some(rx);
+                    return None;
+                }
+                Ok(None) => {}
+                Err(()) => return Some(false),
+            }
+        }
+        if origin(&snapshot.url).as_deref() != Some(&self.site) {
+            return Some(false);
+        }
+        Some(self.record_pick(selector(&snapshot.dom, node)))
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub fn poll_pick(&mut self, session: &TabSession, profile: u64) -> Option<bool> {
+        let path = match self.pending_pick.as_ref()?.try_recv() {
+            Ok(path) => path,
+            Err(async_channel::TryRecvError::Empty) => return None,
+            Err(async_channel::TryRecvError::Closed) => None,
+        };
+        self.pending_pick = None;
+        if self.section != Section::Picker || !self.matches(session, profile) {
+            return None;
+        }
+        Some(self.record_pick(path.and_then(|path| path.css())))
+    }
+
+    fn record_pick(&mut self, path: Option<String>) -> bool {
+        let Some(path) = path else {
             return false;
         };
         if !self.draft.hidden.contains(&path) {
             self.draft.hidden.push(path);
         }
+        self.section = Section::Design;
         true
     }
 
@@ -279,6 +326,10 @@ impl BoostEditor {
         }
         match action {
             Action::Section(section) => {
+                #[cfg(feature = "renderer-process")]
+                {
+                    self.pending_pick = None;
+                }
                 let preview = matches!(self.section, Section::Custom(_));
                 self.section = section;
                 return Ok(Effect::Section { preview });
@@ -356,16 +407,17 @@ mod tests {
             section,
             draft: Boost::default(),
             previewed: false,
+            #[cfg(feature = "renderer-process")]
+            pending_pick: None,
         }
     }
 
-    #[test]
-    fn editing_is_bound_to_the_committed_document_and_profile() -> Result<(), &'static str> {
+    fn discarded_session() -> TabSession {
         use crate::{cookies::BrowserCookies, page_guest::TabInit};
         use std::sync::Arc;
         use verve_layout::HeadlessMeasurer;
 
-        let mut session = TabSession::new_discarded(TabInit {
+        TabSession::new_discarded(TabInit {
             id: 7,
             url: "https://example.test/page".into(),
             viewport: (640., 480., 1.),
@@ -375,7 +427,47 @@ mod tests {
             cookies: BrowserCookies::new(),
             remote_fonts: false,
             wake: Arc::new(|| {}),
-        });
+        })
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn renderer_pick_drops_cancelled_and_stale_replies() {
+        use crate::boosts::PickPath;
+        let mut session = discarded_session();
+        session.committed = true;
+        let mut store = BoostStore::default();
+        let mut edit = BoostEditor::open(&session, 3, &store).unwrap();
+        let path = || {
+            Some(PickPath {
+                anchor: Some("ad".into()),
+                steps: vec![],
+            })
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        edit.section = Section::Picker;
+        edit.pending_pick = Some(rx);
+        assert_eq!(edit.poll_pick(&session, 3), None);
+        edit.apply_action(Action::Section(Section::Design), None, &mut store)
+            .unwrap();
+        assert!(tx.is_closed());
+        edit.section = Section::Picker;
+        let (tx, rx) = async_channel::bounded(1);
+        edit.pending_pick = Some(rx);
+        assert!(tx.try_send(path()).is_ok());
+        assert_eq!(edit.poll_pick(&session, 4), None);
+        assert!(edit.draft.hidden.is_empty());
+        let (tx, rx) = async_channel::bounded(1);
+        edit.pending_pick = Some(rx);
+        assert!(tx.try_send(path()).is_ok());
+        assert_eq!(edit.poll_pick(&session, 3), Some(true));
+        assert_eq!(edit.section, Section::Design);
+        assert_eq!(edit.draft.hidden, ["#ad"]);
+    }
+
+    #[test]
+    fn editing_is_bound_to_the_committed_document_and_profile() -> Result<(), &'static str> {
+        let mut session = discarded_session();
         let mut store = BoostStore::default();
         assert!(BoostEditor::open(&session, 3, &store).is_none());
         // 模拟提交后的元数据，不启动页面线程或网络请求。

@@ -304,6 +304,8 @@ pub(crate) struct OptSnapshot {
     pub(crate) weak_map_has_fn: Option<CellPtr>,
     pub(crate) weak_map_delete_fn: Option<CellPtr>,
     pub(crate) reflect_get_fn: Option<CellPtr>,
+    pub(crate) object_has_own_property_fn: Option<CellPtr>,
+    pub(crate) object_has_own_fn: Option<CellPtr>,
     pub(crate) bindings: Vec<BindingMeta>,
     pub(crate) string_literals: Vec<Option<JsString>>,
     /// Immortal `PermSpace` `StringCell` (`HEAP_STRING_TAG`) equivalents for short Latin-1 literals.
@@ -640,6 +642,15 @@ impl OptSnapshot {
         let reflect_get_fn = fast_fns
             .reflect_get
             .and_then(|fp| snapshot_builtin_method(&reflect_obj, "get", fp));
+        let object_ctor = context.intrinsics().constructors().object();
+        let object_proto_obj = object_ctor.prototype();
+        let object_ctor_obj = object_ctor.constructor();
+        let object_has_own_property_fn = fast_fns
+            .object_has_own_property
+            .and_then(|fp| snapshot_builtin_method(&object_proto_obj, "hasOwnProperty", fp));
+        let object_has_own_fn = fast_fns
+            .object_has_own
+            .and_then(|fp| snapshot_builtin_method(&object_ctor_obj, "hasOwn", fp));
         let map_ctor_fn = Some(map_ctor.constructor().cell_ptr());
         let set_ctor_fn = Some(set_ctor.constructor().cell_ptr());
         let math_fns = snapshot_math_fns(context);
@@ -718,6 +729,8 @@ impl OptSnapshot {
             weak_map_has_fn,
             weak_map_delete_fn,
             reflect_get_fn,
+            object_has_own_property_fn,
+            object_has_own_fn,
             bindings,
             string_literals,
             string_literal_raws,

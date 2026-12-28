@@ -23,6 +23,7 @@ getrandom = "0.3"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+verve = { path = "../..", default-features = false, features = ["node"] }
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 
 [lints]

@@ -43,6 +43,7 @@ Launch any `.asar` package directly with Verve's `electron` binary — or simply
 ./electron electron-asar/02-spa-dashboard.asar
 ./electron electron-asar/03-list2000-scroll.asar
 ./electron electron-asar/04-cjk-markdown-files.asar
+./electron electron-asar/06-browser-components.asar
 ```
 
 | Scenario | What it tests |
@@ -51,6 +52,7 @@ Launch any `.asar` package directly with Verve's `electron` binary — or simply
 | `02-spa-dashboard.asar` | Interactive SPA workspace: dark/light CSS custom-property theme switching, instant search filtering, batch DOM updates (100+ items), and layout timing |
 | `03-list2000-scroll.asar` | 2,000-row DOM layout and smooth 60 fps scrolling with live FPS / `scrollHeight` HUD |
 | `04-cjk-markdown-files.asar` | Chinese / Japanese / Korean / Emoji typography, inline SVG icons, live Markdown preview, native `dialog` open/save, and non-blocking `fs.promises` I/O |
+| `06-browser-components.asar` | Verve Coastal Studies. With `browser-components` enabled, move panels between sidebars, switch top tabs and hide individual buttons. Standard Electron and builds without the feature open the offline gallery. |
 | `replace-installed-app/` | Zero-risk PowerShell helper to test Verve on a sandboxed **copy** of any installed Electron app (e.g., Obsidian) without touching your original installation or profile |
 
 ### Automated Verification

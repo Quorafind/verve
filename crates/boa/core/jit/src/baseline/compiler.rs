@@ -33,6 +33,13 @@ use super::runtime::{rt_call_reg_fast, rt_exec_opcode, rt_return};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::trampoline::t1_unwind_spec;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrictEqJump {
+    Case,
+    IntegerCase,
+    NotEqual,
+}
+
 /// Medium-grained native template emitter implemented by each target architecture.
 pub(crate) trait BaselineBackend: Sized {
     fn new() -> Self;
@@ -83,7 +90,7 @@ pub(crate) trait BaselineBackend: Sized {
     );
     fn emit_strict_eq_jump(
         &mut self,
-        jump_on_eq: bool,
+        kind: StrictEqJump,
         target: Label,
         lhs: RegisterOperand,
         rhs: RegisterOperand,
@@ -244,6 +251,7 @@ impl<'a, B: BaselineBackend> BaselineCompiler<'a, B> {
     /// Pass 2: single-pass instruction emission recording `(bytecode_pc, native_offset)`.
     fn emit_body(&mut self, bytes: &[u8]) -> Result<(), CompileError> {
         let mut pc = 0usize;
+        let mut last_integer_dst = None;
         while pc < bytes.len() {
             let pc_u32 = u32::try_from(pc).map_err(|_| CompileError::TooLarge)?;
             if let Some(&lbl) = self.labels.get(&pc_u32) {
@@ -255,7 +263,15 @@ impl<'a, B: BaselineBackend> BaselineCompiler<'a, B> {
 
             let (instr, next_pc) = boa_core::vm::opcode::Bytecode::next_instruction_in(bytes, pc);
             let next_u32 = u32::try_from(next_pc).map_err(|_| CompileError::TooLarge)?;
-            self.emit_instruction(&instr, pc_u32, next_u32);
+            self.emit_instruction(&instr, pc_u32, next_u32, last_integer_dst);
+            last_integer_dst = match instr {
+                Instruction::StoreZero { dst }
+                | Instruction::StoreOne { dst }
+                | Instruction::StoreInt8 { dst, .. }
+                | Instruction::StoreInt16 { dst, .. }
+                | Instruction::StoreInt32 { dst, .. } => Some(u32::from(dst)),
+                _ => None,
+            };
             pc = next_pc;
         }
         Ok(())
@@ -390,7 +406,13 @@ impl<'a, B: BaselineBackend> BaselineCompiler<'a, B> {
         });
     }
 
-    fn emit_instruction(&mut self, instr: &Instruction, pc: u32, next_pc: u32) {
+    fn emit_instruction(
+        &mut self,
+        instr: &Instruction,
+        pc: u32,
+        next_pc: u32,
+        last_integer_dst: Option<u32>,
+    ) {
         match *instr {
             Instruction::Move { dst, src } => {
                 if u32::from(dst) != u32::from(src) {
@@ -618,14 +640,26 @@ impl<'a, B: BaselineBackend> BaselineCompiler<'a, B> {
             } => {
                 let target = self.label_for_pc(u32::from(address));
                 let (done, slow) = self.alloc_done_slow(pc, next_pc);
+                // 可能从其他分支或恢复点直接进入 Case，因此仅精简模板，仍检查两个标签。
+                let kind = if last_integer_dst == Some(u32::from(condition)) {
+                    StrictEqJump::IntegerCase
+                } else {
+                    StrictEqJump::Case
+                };
                 self.backend
-                    .emit_strict_eq_jump(true, target, value, condition, done, slow);
+                    .emit_strict_eq_jump(kind, target, value, condition, done, slow);
             }
             Instruction::JumpIfNotEqual { address, lhs, rhs } => {
                 let target = self.label_for_pc(u32::from(address));
                 let (done, slow) = self.alloc_done_slow(pc, next_pc);
-                self.backend
-                    .emit_strict_eq_jump(false, target, lhs, rhs, done, slow);
+                self.backend.emit_strict_eq_jump(
+                    StrictEqJump::NotEqual,
+                    target,
+                    lhs,
+                    rhs,
+                    done,
+                    slow,
+                );
             }
             Instruction::JumpIfNotLessThan {
                 address,
@@ -789,4 +823,48 @@ impl<'a, B: BaselineBackend> BaselineCompiler<'a, B> {
         let code = self.backend.finish()?;
         Ok((code, self.pc_map.into_boxed_slice()))
     }
+}
+
+#[test]
+fn integer_case_template_is_smaller_and_keeps_pc_map() {
+    use boa_core::builtins::function::OrdinaryFunction;
+    use boa_core::vm::opcode::Bytecode;
+
+    fn check<B: BaselineBackend>(cb: &CodeBlock) {
+        let (_, pc_map) = compile_baseline_bytes::<B>(cb, &[], usize::MAX).expect("compile switch");
+        let mut pc = 0;
+        let mut sizes = Vec::new();
+        for (i, &(bc, offset)) in pc_map.iter().enumerate() {
+            assert_eq!(bc as usize, pc);
+            let (instr, next) = Bytecode::next_instruction_in(&cb.bytecode.bytes, pc);
+            if matches!(instr, Instruction::Case { .. }) {
+                sizes.push(pc_map[i + 1].1 - offset);
+            }
+            pc = next;
+        }
+        assert_eq!(pc, cb.bytecode.bytes.len());
+        assert_eq!(sizes.len(), 2);
+        eprintln!(
+            "{} Case bytes: integer={}, generic={}",
+            std::any::type_name::<B>(),
+            sizes[0],
+            sizes[1]
+        );
+        assert!(sizes[0] > 0 && sizes[0] < sizes[1], "{sizes:?}");
+    }
+
+    let mut ctx = boa_core::Context::default();
+    let function = ctx
+        .eval(boa_parser::Source::from_bytes(
+            "(function(x) { switch (x) { case 3: return 1; case true: return 2; } })",
+        ))
+        .expect("eval")
+        .as_object()
+        .expect("function");
+    let ordinary = function
+        .downcast_ref::<OrdinaryFunction>()
+        .expect("ordinary");
+    check::<super::backend::aarch64::AArch64Backend>(ordinary.codeblock());
+    #[cfg(target_arch = "x86_64")]
+    check::<super::backend::x64::X64Backend>(ordinary.codeblock());
 }

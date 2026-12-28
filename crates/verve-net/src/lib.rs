@@ -33,6 +33,19 @@ pub use service::{NetConfig, NetService, Resolve};
 
 use url::Url;
 
+/// A local scheduling hint for a batch awaiting a new HTTP/2 connection.
+/// It does not affect headers, caching, connection keys or authorization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RequestClass {
+    /// Navigation, application requests and other traffic that must not wait.
+    #[default]
+    Other,
+    /// External styles, including an explicit style preload.
+    Stylesheet,
+    /// Scripts, images, fonts and media competing with styles during startup.
+    Asset,
+}
+
 /// How a request reaches its origin.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {

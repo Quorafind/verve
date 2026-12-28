@@ -575,6 +575,7 @@ pub(crate) fn run_all(kind: Kind, options: Options, data: &[u8]) -> Result<Vec<u
 
 /// Node's options object, read: `level`, brotli's `params`, `maxOutputLength`. The rest
 /// (`windowBits`, `memLevel`, `strategy`, `chunkSize`, `finishFlush`) are accepted as they are.
+#[cfg(feature = "node")]
 pub(crate) fn options_of(value: &JsValue, context: &mut Context) -> JsResult<Options> {
     let mut options = Options::default();
     if !value.is_object() {
@@ -612,6 +613,7 @@ pub(crate) fn options_of(value: &JsValue, context: &mut Context) -> JsResult<Opt
 
 /// The bytes a zlib function is given: a buffer, a typed array, a `DataView`, an `ArrayBuffer`
 /// or a string (as UTF-8).
+#[cfg(feature = "node")]
 fn input_bytes(value: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
     if value.is_string() {
         return Ok(text_of(value, context)?.into_bytes());
@@ -629,12 +631,14 @@ fn input_bytes(value: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
 }
 
 /// A codec as JavaScript holds it.
+#[cfg(feature = "node")]
 #[derive(Trace, JsData)]
 struct CodecData {
     #[boa_heap(ignore)]
     codec: RefCell<Codec>,
 }
 
+#[cfg(feature = "node")]
 fn with_codec(
     this: &JsValue,
     f: impl FnOnce(&mut Codec) -> Result<Vec<u8>, ZlibError>,
@@ -655,6 +659,7 @@ fn with_codec(
     }
 }
 
+#[cfg(feature = "node")]
 const CODEC_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("push", 1, |this, args, cx| {
         let data = input_bytes(&arg(args, 0), cx)?;
@@ -669,6 +674,7 @@ const CODEC_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 /// A codec of `kind` that JavaScript (or native code holding it) can feed: `push(chunk)`,
 /// `flush()` and `finish()` each answer a `Buffer` of what came out, and throw Node's zlib
 /// errors (with `code` and `errno`).
+#[cfg(feature = "node")]
 pub(crate) fn codec_object(
     context: &mut Context,
     kind: Kind,
@@ -687,6 +693,7 @@ pub(crate) fn codec_object(
 }
 
 /// `gzipSync(buffer, options)` and the rest.
+#[cfg(feature = "node")]
 fn sync(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let data = input_bytes(&arg(args, 0), context)?;
     let options = options_of(&arg(args, 1), context)?;
@@ -707,6 +714,7 @@ fn sync(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResult<JsValue
 }
 
 /// `gzip(buffer, options, callback)` and the rest: done now, answered once this turn is over.
+#[cfg(feature = "node")]
 fn with_callback(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let callback = args
         .iter()
@@ -735,6 +743,7 @@ fn with_callback(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
 }
 
 /// The `transform` of a zlib stream: the chunk through the codec, what came out pushed on.
+#[cfg(feature = "node")]
 fn stream_transform(
     this: &JsValue,
     args: &[JsValue],
@@ -765,6 +774,7 @@ fn stream_transform(
 }
 
 /// The `flush` of a zlib stream, at its end: what was left, and the trailer.
+#[cfg(feature = "node")]
 fn stream_flush(
     _: &JsValue,
     args: &[JsValue],
@@ -775,6 +785,7 @@ fn stream_flush(
     answer_stream(&arg(args, 0), outcome, context)
 }
 
+#[cfg(feature = "node")]
 fn answer_stream(
     callback: &JsValue,
     outcome: JsResult<JsValue>,
@@ -797,6 +808,7 @@ fn answer_stream(
 
 /// `createGzip(options)` and the rest: a `Transform` from Node's `stream` module, its
 /// `transform` and `flush` feeding a codec.
+#[cfg(feature = "node")]
 fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let options_value = arg(args, 0);
     let options = options_of(&options_value, context)?;
@@ -879,6 +891,7 @@ fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
 }
 
 /// Each kind's functions: `xSync`, `x` with a callback, `createX`, and the class `X`.
+#[cfg(feature = "node")]
 const KINDS: &[(Kind, &str, &str, &str)] = &[
     (Kind::Deflate, "deflate", "createDeflate", "Deflate"),
     (Kind::Inflate, "inflate", "createInflate", "Inflate"),
@@ -910,16 +923,19 @@ const KINDS: &[(Kind, &str, &str, &str)] = &[
         "BrotliDecompress",
     ),
 ];
+#[cfg(feature = "node")]
 #[derive(Clone, Copy)]
 struct KindBox(Kind);
 
 // SAFETY: a `Kind` holds no garbage-collected value.
+#[cfg(feature = "node")]
 impl boa_heap::Trace for KindBox {
     #[inline]
     fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// zlib's numbers, as `zlib.constants` has them.
+#[cfg(feature = "node")]
 const CONSTANTS: &[(&str, f64)] = &[
     ("Z_NO_FLUSH", 0.),
     ("Z_PARTIAL_FLUSH", 1.),
@@ -1031,6 +1047,7 @@ const CONSTANTS: &[(&str, f64)] = &[
 ];
 
 /// `require('zlib')`.
+#[cfg(feature = "node")]
 pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     let module = object(context);
     for (kind, name, create, class) in KINDS {
@@ -1126,7 +1143,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     module.set(js_string!("codes"), codes, false, context)?;
     Ok(module.into())
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod tests {
     use super::*;
 
@@ -1192,6 +1209,7 @@ mod tests {
         assert_eq!(all(Kind::Inflate, &[]).unwrap_err(), ZlibError::truncated());
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn a_codec_handle_is_fed_from_javascript() {
         let mut rt = crate::Runtime::new();
@@ -1237,6 +1255,7 @@ mod tests {
 // ─── CompressionStream and DecompressionStream ──────────────────────────────────────────────
 
 /// A web compression stream's codec, held by its transformer.
+#[cfg(feature = "compression-streams")]
 #[derive(Trace, JsData)]
 struct WebCodec {
     #[boa_heap(ignore)]
@@ -1245,6 +1264,7 @@ struct WebCodec {
 
 /// Feeds the codec `f`, and enqueues what comes out as a `Uint8Array` — the chunks the web's
 /// streams answer, where Node's answer `Buffer`s.
+#[cfg(feature = "compression-streams")]
 fn web_codec_step(
     state: &JsObject,
     controller: &JsValue,
@@ -1268,6 +1288,7 @@ fn web_codec_step(
 /// writable side, with a codec of `format` — `gzip`, `deflate` or `deflate-raw` — between them.
 /// Chunks written must be `BufferSource`s; what is read is `Uint8Array`s. A decompression stream
 /// whose input stops short of its end errors when it is closed, as the standard says.
+#[cfg(feature = "compression-streams")]
 fn construct_web_codec(
     this: &JsValue,
     args: &[JsValue],
@@ -1329,6 +1350,7 @@ fn construct_web_codec(
 }
 
 /// The web's two compression classes, as globals made the first time they are read.
+#[cfg(feature = "compression-streams")]
 pub(crate) fn install(context: &mut Context) -> JsResult<()> {
     crate::native::lazy_global(context, "CompressionStream", |cx| {
         let (class, _) = crate::streams::pair_class(

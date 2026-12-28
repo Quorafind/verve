@@ -410,11 +410,8 @@ pub(in crate::opt) const ITER_STEP_MODE_ENTRY_VALUE: i32 = 2;
 /// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with dead `v`, returning `k`.
 pub(in crate::opt) const ITER_STEP_MODE_ENTRY_KEY: i32 = 3;
 /// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with both `k` and `v` live,
-/// returning `k` and stashing `v` into `T2ExecCtx::iter_entry_val`.
+/// returning `k` and passing `v` via `JitContext::iter_second_val`.
 pub(in crate::opt) const ITER_STEP_MODE_ENTRY_BOTH: i32 = 4;
-/// `RuntimeFn::IterStep` mode: reads and clears `T2ExecCtx::iter_entry_val` right after
-/// `ITER_STEP_MODE_ENTRY_BOTH`.
-pub(in crate::opt) const ITER_STEP_MODE_TAKE_VAL: i32 = 5;
 /// Internal sentinel returned by `rt_t2_iter_step` (never escapes to JS) instructing T2 to
 /// deoptimize back to `IteratorNext` without advancing the iterator.
 pub(in crate::opt) const ITER_STEP_DEOPT_BITS: u64 = OTHER_TAG | 3;
@@ -455,15 +452,6 @@ pub(in crate::opt) extern "C" fn rt_t2_iter_step(
     let mode = RawValue::from_bits(mode_bits)
         .as_i32()
         .unwrap_or(ITER_STEP_MODE_NORMAL);
-    if mode == ITER_STEP_MODE_TAKE_VAL {
-        let val_raw = exec.iter_entry_val.replace(RawValue::UNDEFINED);
-        let bits = val_raw.to_bits();
-        if is_external_rc_bits(bits) {
-            pin_rc_return(exec, context, TracedValue::clone_from_raw(val_raw));
-        }
-        return bits;
-    }
-
     let slot = RawValue::from_bits(neg_slot_bits)
         .as_i32()
         .filter(|&n| n < 0)
@@ -473,20 +461,20 @@ pub(in crate::opt) extern "C" fn rt_t2_iter_step(
     };
 
     // Zero-GC fast paths (no heap allocation, no JS execution, no safepoint/bump-sync overhead).
-    if let Some((stepper, iter_cell)) = context
-        .vm
-        .frame()
-        .iterators
-        .get(slot)
-        .and_then(|r| r.stepper().map(|s| (s, r.iterator_cell_ptr())))
+    let entry_mode = is_entry_step_mode(mode);
+    if entry_mode && !entry_destructuring_is_unobservable(context) {
+        return ITER_STEP_DEOPT_BITS;
+    }
+    if let Some(record) = context.vm.frame_mut().iterators.get_mut(slot)
+        && let Some(stepper) = record.stepper()
     {
-        if is_entry_step_mode(mode) {
-            if matches!(stepper, Stepper::Map) && entry_destructuring_is_unobservable(context) {
+        let iter_cell = record.iterator_cell_ptr();
+        if entry_mode {
+            if matches!(stepper, Stepper::Map) {
                 match MapIterator::advance_entry_raw_cell(iter_cell) {
                     RawMapStep::Next(k_raw, Some(v_raw)) => {
-                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
-                            rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
-                        }
+                        // 原始 Map 步进不执行 JS 或 GC，可在同一条记录上保存退优化状态。
+                        record.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
                         if mode == ITER_STEP_MODE_ENTRY_BOTH {
                             let v_bits = v_raw.to_bits();
                             if is_external_rc_bits(v_bits) {
@@ -534,9 +522,7 @@ pub(in crate::opt) extern "C" fn rt_t2_iter_step(
             } else if matches!(stepper, Stepper::Map) {
                 match MapIterator::advance_raw_cell(iter_cell) {
                     RawMapStep::Next(first, second) => {
-                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
-                            rec_mut.finish_unboxed_raw_step(Some((first, second)));
-                        }
+                        record.finish_unboxed_raw_step(Some((first, second)));
                         return UNDEFINED_BITS;
                     }
                     RawMapStep::Done => {
@@ -549,9 +535,7 @@ pub(in crate::opt) extern "C" fn rt_t2_iter_step(
         } else if matches!(stepper, Stepper::Map) {
             match MapIterator::advance_raw_cell(iter_cell) {
                 RawMapStep::Next(val_raw, None) => {
-                    if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
-                        rec_mut.finish_unboxed_raw_step(Some((val_raw, None)));
-                    }
+                    record.finish_unboxed_raw_step(Some((val_raw, None)));
                     let bits = val_raw.to_bits();
                     if is_external_rc_bits(bits) {
                         pin_rc_return(exec, context, TracedValue::clone_from_raw(val_raw));
@@ -565,9 +549,7 @@ pub(in crate::opt) extern "C" fn rt_t2_iter_step(
                 RawMapStep::Next(k_raw, Some(v_raw)) => {
                     // `Map` entry yielded as an Array (`for (const e of m)`): record raw step and
                     // materialize the 2-element Array below under safepoint protection.
-                    if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
-                        rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
-                    }
+                    record.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
                     let had_bump = exec.bump_start != 0;
                     let _bump_guard = if had_bump {
                         sync_jit_bump(exec, &mut context.heap);
@@ -598,7 +580,7 @@ pub(in crate::opt) extern "C" fn rt_t2_iter_step(
                 RawMapStep::NotApplicable => {}
             }
         }
-    } else if is_entry_step_mode(mode) {
+    } else if entry_mode {
         return ITER_STEP_DEOPT_BITS;
     }
 
@@ -1006,5 +988,281 @@ pub(in crate::opt) extern "C" fn rt_t2_instance_of(
             exec.jcx.pending_exception = 1;
             UNDEFINED_BITS
         }
+    }
+}
+
+#[inline]
+const fn for_in_cache_slot(shape_addr: usize) -> usize {
+    ((shape_addr >> 4) ^ (shape_addr >> 11)) & 63
+}
+
+/// Safepoint-protected `CreateForInIterator(obj)` for T2 `for...in` loops.
+///
+/// For plain non-dictionary ordinary objects with no indexed properties and an enumerable-free
+/// prototype chain, returns a GC-managed `ElementsCell` (`OBJECT_TAG`) whose layout is
+/// `[orig_shape, proto_validity_or_null, key_0, ..., key_{N-1}]`, cached per GC epoch by
+/// `ShapeCell` address. All other targets (arrays, proxies, objects with enumerable prototype
+/// properties, primitives) push a standard `ForInIterator` onto `frame.iterators` and return a
+/// negative `Int32` handle `-(slot + 1)` (or `ITER_STEP_DEOPT_BITS` inside native T2-to-T2 calls).
+pub(in crate::opt) extern "C" fn rt_t2_create_for_in_iter(
+    jcx: *mut JitContext,
+    obj_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (_, context) = unsafe { unpack_exec(jcx) };
+
+    let obj_raw = RawValue::from_bits(obj_bits);
+    // Zero-GC, zero-safepoint cache hit path for plain ordinary objects with no indexed elements.
+    if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(obj_raw)
+        && boa_core::object::cell::cell_is_ordinary(obj_cell)
+        && ptr::eq(
+            boa_core::object::cell::cell_vtable(obj_cell),
+            &ORDINARY_INTERNAL_METHODS,
+        )
+        && boa_core::object::cell::cell_header(obj_cell).elements_raw() == RawValue::NULL
+    {
+        let shape_addr = boa_core::object::cell::cell_shape_ptr(obj_cell).addr();
+        let epoch = context.heap.stats().collections;
+        let state = crate::baseline::state::jit_state_mut(context);
+        if state.for_in_cache_epoch == epoch {
+            let slot = for_in_cache_slot(shape_addr);
+            let (cached_shape, cached_bits) = state.for_in_cache[slot];
+            if cached_shape == shape_addr
+                && cached_bits != 0
+                && let Some(elems_cell) =
+                    boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(cached_bits))
+            {
+                let elems = boa_core::object::elements::Elements::from_cell(elems_cell);
+                let proto_val_raw = elems.get_raw(1);
+                let proto_ok = proto_val_raw == RawValue::NULL
+                    || boa_heap::cell_ptr_from_raw_value(proto_val_raw)
+                        .is_some_and(boa_core::object::prototype::ValidityCell::is_valid_cell);
+                if proto_ok {
+                    return cached_bits;
+                }
+                state.for_in_cache[slot] = (0, 0);
+            }
+        }
+    }
+
+    rt_t2_create_for_in_iter_slow(jcx, obj_bits)
+}
+
+#[cold]
+#[inline(never)]
+fn rt_t2_create_for_in_iter_slow(jcx: *mut JitContext, obj_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: obj_bits,
+            this_bits: UNDEFINED_BITS,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+    context.enforce_heap_limit_at_gc_safepoint();
+
+    // Re-read `obj_bits` safely? No — `obj_bits` was rooted via `callee_bits` in `ActiveT2Safepoint`,
+    // which is pinned (non-moving) for the duration of this helper.
+    let obj_raw = RawValue::from_bits(obj_bits);
+    if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(obj_raw)
+        && let Some((shape_cell, proto_validity, keys)) =
+            boa_core::builtins::object::for_in_iterator::ForInIterator::try_collect_fast_for_in_keys(
+                obj_cell,
+                &mut context.heap,
+            )
+    {
+        if let Ok(cap) = u32::try_from(keys.len().saturating_add(2)) {
+            let shape_root = boa_core::object::shape::v2::TempRoot::new(shape_cell);
+            let val_root = proto_validity.map(boa_core::object::shape::v2::TempRoot::new);
+            let elems = boa_core::object::elements::Elements::alloc_in(cap, &mut context.heap);
+            let elems_root = boa_core::object::shape::v2::TempRoot::new(elems.cell_ptr());
+
+            let live_shape = shape_root.cell_ptr();
+            let live_elems = boa_core::object::elements::Elements::from_cell(elems_root.cell_ptr());
+            let shape_raw = live_shape.to_raw_value().unwrap_or(RawValue::NULL);
+            live_elems.set_raw(0, TracedValue::from_non_rc_bits(shape_raw.to_bits()));
+            let val_bits = val_root
+                .as_ref()
+                .and_then(|r| r.cell_ptr().to_raw_value())
+                .map_or(NULL_BITS, RawValue::to_bits);
+            live_elems.set_raw(1, TracedValue::from_non_rc_bits(val_bits));
+
+            let perm_tbl = exec.jcx.perm_latin1_chars;
+            let mut has_ext_rc = false;
+            for (i, key_str) in keys.into_iter().enumerate() {
+                let key_traced = if key_str.len()
+                    <= boa_core::object::string_cell::MAX_HEAP_STRING_BYTES
+                    && let boa_string::JsStrVariant::Latin1(bytes) = key_str.as_str().variant()
+                {
+                    if bytes.is_empty() {
+                        TracedValue::from_js_value(boa_core::JsValue::from(
+                            boa_string::StaticJsStrings::EMPTY_STRING,
+                        ))
+                    } else if bytes.len() == 1 {
+                        if perm_tbl != 0 {
+                            // SAFETY: `perm_latin1_chars` points to 256 immortal `PermSpace` raw bits.
+                            let bits =
+                                unsafe { *(perm_tbl as *const u64).add(usize::from(bytes[0])) };
+                            TracedValue::clone_from_raw(RawValue::from_bits(bits))
+                        } else {
+                            TracedValue::from_js_value(boa_core::JsValue::from(
+                                boa_string::StaticJsStrings::latin1_char(bytes[0]),
+                            ))
+                        }
+                    } else {
+                        let cell = boa_core::object::string_cell::alloc_latin1_string_cell_in(
+                            bytes.len(),
+                            &mut context.heap,
+                            |dst| dst.copy_from_slice(bytes),
+                        );
+                        let bits = cell.to_raw_value().map_or(UNDEFINED_BITS, |r| {
+                            boa_jit_abi::HEAP_STRING_TAG | (r.to_bits() & boa_jit_abi::POINTER_MASK)
+                        });
+                        TracedValue::from_non_rc_bits(bits)
+                    }
+                } else {
+                    has_ext_rc = true;
+                    let tv = TracedValue::from_js_value(boa_core::JsValue::from(key_str));
+                    pin_rc_return(exec, context, tv.clone());
+                    tv
+                };
+                // Re-fetch `elems_root` after potential GC in `alloc_latin1_string_cell_in`.
+                let cur_elems =
+                    boa_core::object::elements::Elements::from_cell(elems_root.cell_ptr());
+                #[allow(clippy::cast_possible_truncation)]
+                cur_elems.set_raw((i + 2) as u32, key_traced);
+            }
+
+            let final_elems = elems_root.cell_ptr();
+            let final_shape_addr = shape_root.cell_ptr().addr();
+            if let Some(elems_raw) = final_elems.to_raw_value() {
+                let elems_bits = elems_raw.to_bits();
+                if !has_ext_rc {
+                    let epoch = context.heap.stats().collections;
+                    let state = crate::baseline::state::jit_state_mut(context);
+                    if state.for_in_cache_epoch != epoch {
+                        state.for_in_cache = [(0, 0); 64];
+                        state.for_in_cache_epoch = epoch;
+                    }
+                    state.for_in_cache[for_in_cache_slot(final_shape_addr)] =
+                        (final_shape_addr, elems_bits);
+                }
+                return elems_bits;
+            }
+        }
+    }
+
+    // Slow path: fall back to a standard `ForInIterator` on `frame.iterators`. Inside a native
+    // T2-to-T2 trampoline call, deopt cleanly right before `CreateForInIterator` so the child
+    // VM frame owns its own iterator.
+    if !exec.native_sp_head.is_null() {
+        return ITER_STEP_DEOPT_BITS;
+    }
+    let val = TracedValue::clone_from_raw(obj_raw).into_js_value();
+    let obj = match val.to_object(context) {
+        Ok(o) => o,
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            return UNDEFINED_BITS;
+        }
+    };
+    let iter_obj =
+        boa_core::builtins::object::for_in_iterator::ForInIterator::create_for_in_iterator_jit(
+            obj, context,
+        );
+    let rec = boa_core::builtins::iterable::IteratorRecord::with_stepper(
+        iter_obj,
+        boa_core::JsValue::undefined(),
+        Stepper::ForIn,
+    )
+    .into_stored();
+    let iters = &mut context.vm.frame_mut().iterators;
+    let slot = iters.len();
+    iters.push(rec);
+    exec.active_generic_iters = exec.active_generic_iters.saturating_add(1);
+    let neg_id = i32::try_from(slot)
+        .ok()
+        .and_then(|s| s.checked_add(1))
+        .and_then(i32::checked_neg)
+        .unwrap_or(-1);
+    RawValue::from_i32(neg_id).to_bits()
+}
+
+/// Zero-GC helper returning the actual call-site argument count (`arguments.length`) as a tagged
+/// `Int32` for VM frames, `try_direct_t2_call` frames, and native T2-to-T2 trampoline frames.
+pub(in crate::opt) extern "C" fn rt_t2_get_actual_argc(jcx: *mut JitContext) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    let argc = if !exec.native_sp_head.is_null() {
+        // SAFETY: `native_sp_head` points to the live stack-allocated `NativeT2Link`.
+        unsafe { (*exec.native_sp_head).orig_argc }
+    } else if !exec.direct_args_ptr.is_null() {
+        exec.direct_argc
+    } else {
+        context.vm.frame().argument_count
+    };
+    let argc_i32 = i32::try_from(argc).unwrap_or(i32::MAX);
+    RawValue::from_i32(argc_i32).to_bits()
+}
+
+/// Zero-GC helper reading actual call-site argument `idx` (`arguments[idx]`).
+///
+/// Returns `HOLE_BITS` on non-Int32 / negative indices or out-of-bounds reads when
+/// `ProtectorKind::NoElements` is invalidated so T2 deoptimizes cleanly and materializes the
+/// real `UnmappedArguments` object.
+pub(in crate::opt) extern "C" fn rt_t2_get_actual_arg(jcx: *mut JitContext, idx_bits: u64) -> u64 {
+    let Some(idx_i32) = RawValue::from_bits(idx_bits).as_i32() else {
+        return HOLE_BITS;
+    };
+    let Ok(idx) = usize::try_from(idx_i32) else {
+        return HOLE_BITS;
+    };
+    // SAFETY: `jcx` points to offset `0` of the live `T2ExecCtx` with active `Context`.
+    let (exec, context) = unsafe { unpack_exec(jcx) };
+    if !exec.native_sp_head.is_null() {
+        // SAFETY: `native_sp_head` points to the live stack-allocated `NativeT2Link`.
+        let link = unsafe { &*exec.native_sp_head };
+        if idx < link.orig_argc as usize && !link.orig_args_ptr.is_null() {
+            // SAFETY: Caller keeps `orig_args_ptr[0..orig_argc]` live for the call duration.
+            return unsafe { *link.orig_args_ptr.add(idx) };
+        }
+    } else if !exec.direct_args_ptr.is_null() {
+        if idx < exec.direct_argc as usize {
+            // SAFETY: `try_direct_t2_call` keeps `direct_args_ptr[0..direct_argc]` live.
+            return unsafe { *exec.direct_args_ptr.add(idx) };
+        }
+    } else {
+        let frame = context.vm.frame();
+        let raw_args = context.vm.stack.get_arguments_raw(frame);
+        if let Some(arg) = raw_args.get(idx) {
+            return arg.to_bits();
+        }
+    }
+    if context.protectors().is_intact(ProtectorKind::NoElements) {
+        UNDEFINED_BITS
+    } else {
+        HOLE_BITS
     }
 }

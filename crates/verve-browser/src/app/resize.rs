@@ -6,11 +6,44 @@ use gpui::{
     Window, canvas, div, px, rgb, rgba,
 };
 
-use super::{BrowserTab, BrowserWindow};
+use super::{BrowserTab, BrowserWindow, Dock};
+use crate::shell::layout::resize_sidebar;
 pub(super) use crate::shell::panes::PaneDrag;
 use crate::shell::panes::layout_ready;
 use crate::ui::theme::BrowserTheme;
 use crate::workspace::Split;
+
+pub(super) struct SidebarDrag {
+    pub(super) dock: Dock,
+    pub(super) width: f32,
+    initial_width: f32,
+    offset: f32,
+}
+
+impl SidebarDrag {
+    pub(super) fn begin(dock: Dock, width: f32, event: &MouseDownEvent, window: &Window) -> Self {
+        let position = Self::from_edge(dock, event.position.x.into(), window);
+        Self {
+            dock,
+            width,
+            initial_width: width,
+            offset: position - width,
+        }
+    }
+
+    fn from_edge(dock: Dock, x: f32, window: &Window) -> f32 {
+        if dock == Dock::Right {
+            f32::from(window.viewport_size().width) - x
+        } else {
+            x
+        }
+    }
+
+    fn sample(&mut self, x: f32, window: &Window) -> bool {
+        let width = Self::from_edge(self.dock, x, window) - self.offset;
+        resize_sidebar(&mut self.width, width)
+    }
+}
 
 /// 延展页面画布底色。首个覆盖视口的背景框来自 HTML 或 body 的画布传播。
 fn page_canvas(
@@ -51,8 +84,8 @@ impl BrowserTab {
 }
 
 impl BrowserWindow {
-    fn pane_pointer(&self, window_x: f32) -> f32 {
-        window_x - self.window_layout().content_origin().0
+    fn pane_pointer(&self, window_x: f32, window: &Window) -> f32 {
+        window_x - self.window_layout(window).content_origin().0
     }
 
     pub(super) fn begin_split_resize(
@@ -68,7 +101,7 @@ impl BrowserWindow {
             at,
             self.expected_viewport(window).0,
             window.scale_factor(),
-            self.pane_pointer(event.position.x.into()),
+            self.pane_pointer(event.position.x.into(), window),
             event.click_count == 2,
         ) else {
             return;
@@ -78,17 +111,19 @@ impl BrowserWindow {
     }
 
     fn resize_motion(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.resizing_sidebar && self.resizing_pane.is_none() {
+        if !self.dragging_resize() {
             return;
         }
         cx.stop_propagation();
         let x = f32::from(e.position.x);
         if e.pressed_button != Some(MouseButton::Left) {
             self.finish_resize(None, false, window, cx);
-        } else if self.resizing_sidebar {
-            self.set_sidebar_width(x, window, cx);
+        } else if let Some(drag) = &mut self.resizing_sidebar {
+            if drag.sample(x, window) {
+                cx.notify();
+            }
         } else {
-            let pointer = self.pane_pointer(x);
+            let pointer = self.pane_pointer(x, window);
             if self
                 .resizing_pane
                 .as_mut()
@@ -116,12 +151,30 @@ impl BrowserWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.resizing_pane.is_none() && !self.resizing_sidebar {
+        if !self.dragging_resize() {
             return;
         }
-        self.resizing_sidebar = false;
+        if let Some(mut drag) = self.resizing_sidebar.take() {
+            if let Some(x) = x {
+                drag.sample(x, window);
+            }
+            // 窄窗里的实际宽度可能小于偏好值。仅按下再放开不能覆盖原值。
+            if !cancel && drag.width != drag.initial_width {
+                let mut config = self.saved_component_config();
+                match drag.dock {
+                    Dock::Left => {
+                        self.sidebar_width = drag.width;
+                        config.left_width = drag.width;
+                    }
+                    Dock::Right => config.right_width = drag.width,
+                    Dock::Top => {}
+                }
+                self.workspace.set_component_config(config);
+            }
+            self.sync_active_viewport(window, cx);
+        }
         if let Some(drag) = self.resizing_pane.take() {
-            let pointer = x.map(|x| self.pane_pointer(x));
+            let pointer = x.map(|x| self.pane_pointer(x, window));
             let width = self.expected_viewport(window).0;
             let split = &mut self.workspace.current_mut().split;
             if cancel {
@@ -151,7 +204,8 @@ impl BrowserWindow {
             .published_viewport()
             .filter(|&(w, h)| w > 0. && h > 0.)
             .unwrap_or(tab.last_viewport);
-        let dragging = self.resizing_pane.is_some() && self.split_active();
+        let dragging = self.resizing_sidebar.is_some()
+            || (self.resizing_pane.is_some() && self.split_active());
         if !dragging && (w, h) == tab.last_viewport {
             return view.into_any_element();
         }
@@ -224,7 +278,7 @@ impl BrowserWindow {
     }
 
     pub(super) fn dragging_resize(&self) -> bool {
-        self.resizing_sidebar || self.resizing_pane.is_some()
+        self.resizing_sidebar.is_some() || self.resizing_pane.is_some()
     }
 
     pub(super) fn resize_layer(&self, window: &Window, theme: BrowserTheme) -> Option<AnyElement> {
@@ -243,7 +297,7 @@ impl BrowserWindow {
             let (width, height) = self.expected_viewport(window);
             let split = &self.workspace.current().split;
             let at = drag.divider();
-            let (left, top) = self.window_layout().content_origin();
+            let (left, top) = self.window_layout(window).content_origin();
             let x = left + split.edge(at, width, window.scale_factor()) + Split::GAP * 0.5;
             let pct = (split.panes.get(at)?.weight * 100.).round() as u32;
             layer = layer

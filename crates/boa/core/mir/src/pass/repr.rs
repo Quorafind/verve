@@ -71,6 +71,7 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::LoadFrameReg(_)
         | Op::GuardBounds(_, _)
         | Op::TestShape(_, _)
+        | Op::TestShapeDynamic(_, _)
         | Op::TestNotRc(_)
         | Op::TestDenseArray(_, _)
         | Op::TestDenseStore(_, _, _)

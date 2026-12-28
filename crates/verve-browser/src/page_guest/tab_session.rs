@@ -2,6 +2,8 @@
 
 #[path = "../boosts/guest.rs"]
 mod boost_guest;
+#[cfg(feature = "renderer-process")]
+mod boost_pick;
 #[cfg(all(feature = "devtools", feature = "gpui"))]
 mod control_click;
 
@@ -13,6 +15,7 @@ use verve::isolate::{Isolate, Options as IsolateOptions};
 use verve_layout::TextMeasurer;
 use verve_page::{LiveVideoFrames, PageInput, PageView, VideoFrameTable};
 
+use super::job::{Job, Renderer, Reply};
 use super::{PageConfig, TabAction, TabEvent, WebPageGuest};
 use crate::cookies::BrowserCookies;
 use crate::history::{History, fallback_title};
@@ -21,7 +24,7 @@ use crate::url_bar::{InternalPage, START_URL, is_allowed_navigation};
 use crate::workspace::SpaceColor;
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
-const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
+pub(super) const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// 同一地址的默认端口、主机名大小写、空路径等规范化不代表发生了重定向。
 fn same_address(requested: &str, committed: &str) -> bool {
@@ -77,6 +80,10 @@ enum ManualFreeze {
 type Viewport = (f32, f32, f32);
 
 /// 由宿主菜单触发的页面编辑操作，粘贴文本由宿主读取。
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum MenuEdit {
     Undo,
     Redo,
@@ -147,7 +154,7 @@ pub struct TabSession {
     cookies: BrowserCookies,
     remote_fonts: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
-    isolate: Option<Isolate<WebPageGuest>>,
+    renderer: Option<Renderer>,
     /// Direct UI-thread video frame channel populated when the active media backend supports it.
     live_videos: Arc<Mutex<Option<Arc<LiveVideoFrames>>>>,
     last_live_video_rev: u64,
@@ -289,7 +296,7 @@ impl TabSession {
             cookies: init.cookies.for_tab(),
             remote_fonts: init.remote_fonts,
             wake: init.wake,
-            isolate: None,
+            renderer: None,
             live_videos: Arc::new(Mutex::new(None)),
             last_live_video_rev: 0,
             discarded: true,
@@ -314,7 +321,7 @@ impl TabSession {
         }
         self.start_color = color;
         if self.url().eq_ignore_ascii_case(START_URL)
-            && let Some(isolate) = &self.isolate
+            && let Some(isolate) = self.renderer.as_ref().and_then(Renderer::local)
         {
             isolate.send(move |guest, _| guest.apply_start_color(color));
         }
@@ -366,11 +373,10 @@ impl TabSession {
     }
 
     fn refresh_link_previews(&self) {
-        if let Some(isolate) = &self.isolate {
-            let pinned_links = self.pinned && self.pinned_links;
-            let shift_click = self.shift_click;
-            let _ = isolate.send(move |guest, _| {
-                super::input::configure_link_previews(&guest.document, pinned_links, shift_click);
+        if let Some(renderer) = &self.renderer {
+            renderer.send(Job::LinkPreviews {
+                pinned: self.pinned && self.pinned_links,
+                shift: self.shift_click,
             });
         }
     }
@@ -460,11 +466,8 @@ impl TabSession {
     /// Stops an in-flight load and interrupts any running script.
     pub fn stop(&mut self) {
         self.loading = false;
-        if let Some(isolate) = &self.isolate {
-            isolate.interrupt();
-            let _ = isolate.send(|guest, _| {
-                guest.stopped = true;
-            });
+        if let Some(renderer) = &self.renderer {
+            renderer.send(Job::Stop);
         }
     }
 
@@ -475,7 +478,11 @@ impl TabSession {
             return;
         }
         let tab_id = self.id;
-        if let Some(isolate) = &self.isolate {
+        #[cfg(feature = "renderer-process")]
+        if let Some(Renderer::Process(process)) = &self.renderer {
+            process.attach_diag();
+        }
+        if let Some(isolate) = self.renderer.as_ref().and_then(Renderer::local) {
             let _ = isolate.send(move |guest, _| {
                 guest.attach_diag(tab_id);
             });
@@ -487,7 +494,11 @@ impl TabSession {
         self.console = Arc::downgrade(console);
         let target = self.console.clone();
         let id = self.id;
-        if let Some(isolate) = &self.isolate {
+        #[cfg(feature = "renderer-process")]
+        if let Some(Renderer::Process(process)) = &self.renderer {
+            process.route_console(target.clone());
+        }
+        if let Some(isolate) = self.renderer.as_ref().and_then(Renderer::local) {
             let _ = isolate.send(move |guest, _| {
                 guest.attach_diag(id);
                 if let Some(watch) = &guest.diag {
@@ -504,10 +515,24 @@ impl TabSession {
             return;
         }
         self.viewport = next;
-        if let Some(isolate) = &self.isolate {
-            self.viewport_tail
-                .get_or_insert_default()
-                .enqueue(isolate, next);
+        match &self.renderer {
+            Some(Renderer::Local(isolate)) => {
+                self.viewport_tail
+                    .get_or_insert_default()
+                    .enqueue(isolate, next);
+            }
+            #[cfg(feature = "renderer-process")]
+            Some(Renderer::Process(process)) => {
+                process.submit(
+                    Job::Input(PageInput::Viewport {
+                        width,
+                        height,
+                        scale,
+                    }),
+                    None,
+                );
+            }
+            None => {}
         }
     }
 
@@ -523,9 +548,11 @@ impl TabSession {
             self.spawn_and_load(url, true);
             return;
         }
-        if let Some(isolate) = &self.isolate {
-            let epoch = self.freeze.epoch;
-            isolate.send(move |guest, _| guest.set_tab_visibility(visible, epoch));
+        if let Some(renderer) = &self.renderer {
+            renderer.send(Job::Visibility {
+                visible,
+                epoch: self.freeze.epoch,
+            });
         }
     }
 
@@ -536,7 +563,7 @@ impl TabSession {
 
     pub fn can_toggle_background_freeze(&self) -> bool {
         !self.visible
-            && self.isolate.is_some()
+            && self.renderer.is_some()
             && !matches!(self.freeze.manual, ManualFreeze::Pending { .. })
             && (self.freeze.frozen || (!self.loading && !self.keep_alive))
     }
@@ -551,8 +578,8 @@ impl TabSession {
         if !frozen && !self.freeze.frozen {
             return false;
         }
-        let Some(isolate) = self
-            .isolate
+        let Some(renderer) = self
+            .renderer
             .as_ref()
             .filter(|_| self.can_toggle_background_freeze())
         else {
@@ -561,7 +588,7 @@ impl TabSession {
         self.freeze.manual = ManualFreeze::Pending {
             was_held: matches!(self.freeze.manual, ManualFreeze::Held),
         };
-        isolate.send(move |guest, _| guest.set_manual_freeze(frozen));
+        renderer.send(Job::ManualFreeze(frozen));
         true
     }
 
@@ -577,13 +604,13 @@ impl TabSession {
     }
 
     pub fn request_early_freeze(&mut self) -> bool {
-        let Some(isolate) = self.isolate.as_ref().filter(|_| {
+        let Some(renderer) = self.renderer.as_ref().filter(|_| {
             self.can_schedule_auto_discard() && !self.freeze.frozen && !self.freeze.early_requested
         }) else {
             return false;
         };
         self.freeze.early_requested = true;
-        isolate.send(|guest, _| guest.request_early_freeze());
+        renderer.send(Job::EarlyFreeze);
         true
     }
 
@@ -592,7 +619,7 @@ impl TabSession {
     pub fn can_discard(&self) -> bool {
         !self.visible
             && !self.discarded
-            && self.isolate.is_some()
+            && self.renderer.is_some()
             && !self.typed.get()
             && !self.keep_alive
     }
@@ -601,7 +628,7 @@ impl TabSession {
     /// discarded (allows reclaiming duplicate auto-playing video tabs while preserving unique
     /// background audio tabs such as music players).
     pub fn can_discard_duplicate(&self) -> bool {
-        !self.visible && !self.discarded && self.isolate.is_some() && !self.typed.get()
+        !self.visible && !self.discarded && self.renderer.is_some() && !self.typed.get()
     }
 
     /// Lets a background tab's page go: its isolate, and with it the script state, document,
@@ -622,13 +649,17 @@ impl TabSession {
         self.discard_unchecked()
     }
 
+    /// 固定项保留入口，已结束的渲染进程无法再响应普通冻结请求。
+    #[cfg(feature = "renderer-process")]
+    pub fn discard_exited_renderer(&mut self) {
+        self.discard_unchecked();
+    }
+
     fn discard_unchecked(&mut self) -> bool {
         self.viewport_tail = None;
         self.visit = VisitKind::Restore;
         self.committed = false;
-        if let Some(old) = self.isolate.take() {
-            old.retire();
-        }
+        self.renderer = None;
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
         self.discarded = true;
@@ -640,9 +671,7 @@ impl TabSession {
     /// Closes the tab's page now: its isolate is retired, whoever still holds this session.
     pub fn close(&mut self) {
         self.viewport_tail = None;
-        if let Some(old) = self.isolate.take() {
-            old.retire();
-        }
+        self.renderer = None;
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
         self.freeze.reset();
@@ -715,100 +744,44 @@ impl TabSession {
 
     /// Sends one [`PageInput`] to the active isolate and returns its job serial number.
     pub fn send_input(&self, input: PageInput) -> u64 {
-        let Some(isolate) = &self.isolate else {
+        let Some(renderer) = &self.renderer else {
             return 0;
         };
         if matches!(input, PageInput::Text(_) | PageInput::Composition(_)) {
             self.typed.set(true);
         }
-        isolate.send(move |guest, _| guest.apply_input(input))
+        renderer.send(Job::Input(input))
     }
 
     /// 菜单打开期间脚本仍会运行。只允许原控件或原编辑区接收剪贴板内容。
     pub fn edit_from_menu(&self, params: Box<verve_page::ContextMenuParams>, edit: MenuEdit) {
-        let (Some(isolate), Some(target)) = (&self.isolate, params.target) else {
+        let Some(renderer) = self.renderer.as_ref().filter(|_| params.target.is_some()) else {
             return;
         };
         if !matches!(edit, MenuEdit::Copy | MenuEdit::SelectAll) {
             self.typed.set(true);
         }
-        isolate.send(move |guest, _| {
-            let doc = &guest.document;
-            if guest.lifecycle.frozen || doc.is_hidden() || !doc.dom().is_connected(target) {
-                return;
-            }
-            let focus = doc.focused();
-            if params.is_editable {
-                let host = doc.dom().editing_host(target);
-                if !(doc.is_text_field(target) && focus == Some(target)
-                    || host.is_some() && host == focus)
-                {
-                    return;
-                }
-            } else if !matches!(edit, MenuEdit::Copy | MenuEdit::SelectAll)
-                || focus.is_some_and(|id| doc.is_text_field(id) && id != target)
-            {
-                return;
-            }
-            if matches!(edit, MenuEdit::Copy | MenuEdit::Cut | MenuEdit::Delete)
-                && (params.selection_text.is_empty()
-                    || doc.context_selection(target) != params.selection_text)
-            {
-                return;
-            }
-            match edit {
-                MenuEdit::Undo => {
-                    doc.exec_command(&mut guest.runtime, "undo", "");
-                }
-                MenuEdit::Redo => {
-                    doc.exec_command(&mut guest.runtime, "redo", "");
-                }
-                MenuEdit::Delete => {
-                    doc.exec_command(&mut guest.runtime, "delete", "");
-                }
-                MenuEdit::Copy => {
-                    doc.copy(&mut guest.runtime);
-                }
-                MenuEdit::Cut => {
-                    doc.cut(&mut guest.runtime);
-                }
-                MenuEdit::Paste(text) => doc.paste(
-                    &mut guest.runtime,
-                    &verve_dom::ClipboardData {
-                        text: Some(text),
-                        ..Default::default()
-                    },
-                ),
-                MenuEdit::SelectAll => {
-                    doc.exec_command(&mut guest.runtime, "selectAll", "");
-                }
-            }
-            guest.publish.ack_pending = true;
-            guest.layout.follow_caret(&mut guest.runtime, doc);
-            guest.note_activity();
-        });
+        renderer.send(Job::Edit(params, edit));
     }
 
     /// Exits DOM fullscreen mode in the active isolate if one is open (e.g. on `Escape`).
     pub fn exit_fullscreen(&self) {
-        if let Some(isolate) = &self.isolate {
-            let _ = isolate.send(|guest, _| {
-                if guest.document.exit_fullscreen(&mut guest.runtime) {
-                    guest.publish.needs_publish = true;
-                }
-            });
+        if let Some(renderer) = &self.renderer {
+            renderer.send(Job::ExitFullscreen);
         }
     }
 
     /// Sends an evaluation closure to the active isolate (used in tests and CLI verification).
     pub fn eval_blocking(&self, script: String, timeout: Duration) -> Result<String, String> {
-        let isolate = self
-            .isolate
+        let renderer = self
+            .renderer
             .as_ref()
             .ok_or_else(|| "no active isolate".to_owned())?;
         let (tx, rx) = std::sync::mpsc::channel();
-        isolate.send(move |guest, _| {
-            let _ = tx.send(guest.eval_string(&script));
+        renderer.request(Job::Evaluate(script), move |reply| {
+            if let Reply::Value(value) = reply {
+                let _ = tx.send(value);
+            }
         });
         rx.recv_timeout(timeout)
             .map_err(|_| "eval timed out".to_owned())?
@@ -821,9 +794,10 @@ impl TabSession {
         timeout: Duration,
     ) -> Result<R, String> {
         let isolate = self
-            .isolate
+            .renderer
             .as_ref()
-            .ok_or_else(|| "no active isolate".to_owned())?;
+            .and_then(Renderer::local)
+            .ok_or_else(|| "a Rust closure requires an in-process document".to_owned())?;
         let (tx, rx) = std::sync::mpsc::channel();
         isolate.send(move |guest, _| {
             let _ = tx.send(job(guest));
@@ -834,22 +808,66 @@ impl TabSession {
 
     /// Flushes persistent caches and prints startup trace summaries when enabled.
     pub fn flush_and_trace_blocking(&self, timeout: Duration) {
-        let _ = self.with_guest_blocking(
-            |guest| {
-                guest.flush_and_trace();
-            },
-            timeout,
-        );
+        if let Some(renderer) = &self.renderer {
+            let (tx, rx) = std::sync::mpsc::channel();
+            renderer.request(Job::Flush, move |_| {
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(timeout);
+        }
+    }
+
+    /// 操作系统实际分配的 PID。内置页、尚未启动或已丢弃的标签没有渲染 PID。
+    #[cfg(feature = "renderer-process")]
+    pub fn renderer_pid(&self) -> Option<u32> {
+        match &self.renderer {
+            Some(Renderer::Process(process)) => process.pid(),
+            _ => None,
+        }
+    }
+
+    /// 无窗口检查在本轮 poll 消费的帧信息。桌面窗口直接拿到完整视图。
+    #[cfg(feature = "renderer-process")]
+    pub fn renderer_observation(&self) -> Option<super::process::Observation> {
+        match &self.renderer {
+            Some(Renderer::Process(process)) => process.observation(),
+            _ => None,
+        }
+    }
+
+    /// 截取 --check 选定的帧。文件路径始终只在宿主侧使用。
+    #[cfg(feature = "renderer-process")]
+    pub fn renderer_capture(
+        &self,
+        frame: super::process::Observation,
+        size: (u32, u32),
+        timeout: Duration,
+    ) -> std::io::Result<Vec<u8>> {
+        match &self.renderer {
+            Some(Renderer::Process(process)) => process.capture(frame, size, timeout),
+            _ => Err(std::io::Error::other("no renderer to capture")),
+        }
     }
 
     /// Drains the newest view and any queued page events from the active isolate.
     pub fn poll(&mut self) -> (Option<PageView>, Vec<TabAction>) {
-        let Some(isolate) = &self.isolate else {
-            return (None, Vec::new());
+        let (view, events, dead) = match &mut self.renderer {
+            None => return (None, Vec::new()),
+            Some(Renderer::Local(isolate)) => (
+                isolate.take_view(),
+                isolate.take_events(),
+                matches!(isolate.health(), verve::isolate::Health::Dead(_)),
+            ),
+            #[cfg(feature = "renderer-process")]
+            Some(Renderer::Process(process)) => match process.poll() {
+                Some((view, events)) => (view, events, false),
+                None => {
+                    // 退出优先于排队的导航或重载，不能为已被结束的标签重启进程。
+                    self.close();
+                    return (None, vec![TabAction::RendererExited]);
+                }
+            },
         };
-        let view = isolate.take_view();
-        let events = isolate.take_events();
-        let dead = matches!(isolate.health(), verve::isolate::Health::Dead(_));
         let mut actions = Vec::new();
         let mut meta_dirty = false;
         if dead && self.loading {
@@ -1008,28 +1026,28 @@ impl TabSession {
         true
     }
 
-    fn spawn_and_load(&mut self, url: String, user_activated: bool) {
+    /// 先断开上一代文档及其视频源。原生页面和两种渲染方式都经过这里。
+    fn reset_document(&mut self) {
         self.viewport_tail = None;
         self.committed = false;
-        if let Some(old) = self.isolate.take() {
-            old.retire();
-        }
+        self.renderer = None;
         self.discarded = false;
         self.freeze = BackgroundFreeze::default();
         self.typed.set(false);
         self.keep_alive = false;
         self.generation += 1;
-        let live_videos = Arc::new(Mutex::new(None));
-        self.live_videos = Arc::clone(&live_videos);
+        self.live_videos = Arc::default();
         self.last_live_video_rev = 0;
-        // 跨入原生页也必须废弃旧文档和视频帧，但不建立网络连接或页面线程。
+    }
+
+    fn spawn_and_load(&mut self, url: String, user_activated: bool) {
+        self.reset_document();
         if self.internal_page().is_some() {
             self.loading = false;
             return;
         }
         crate::net::preconnect_url(&url);
-        let is_builtin =
-            url.eq_ignore_ascii_case(START_URL) || url.eq_ignore_ascii_case("about:blank");
+        let is_builtin = is_builtin(&url);
         self.loading = !is_builtin;
         if let Some(entry) = self.history.current()
             && entry.title.is_empty()
@@ -1045,57 +1063,170 @@ impl TabSession {
             cookies: self.cookies.clone(),
             remote_fonts: self.remote_fonts,
             frame_waker: Some(Arc::clone(&self.wake)),
-            live_videos: Some(live_videos),
+            live_videos: Some(Arc::clone(&self.live_videos)),
         };
         let wake = Arc::clone(&self.wake);
-        let options = IsolateOptions {
-            name: format!("browser-tab-{}-g{}", self.id, self.generation),
-            stack_size: TAB_STACK_SIZE,
-            idle: Duration::from_millis(250),
+        let load = Load {
+            tab_id: self.id,
+            url,
+            grant_media: user_activated && !is_builtin,
+            pinned_links: self.pinned && self.pinned_links,
+            shift_click: self.shift_click,
+            reduce_motion: self.reduce_motion,
+            start_color: self.start_color,
         };
-        let grant_media = user_activated && !is_builtin;
-        let tab_id = self.id;
-        let pinned_links = self.pinned && self.pinned_links;
-        let shift_click = self.shift_click;
-        let reduce_motion = self.reduce_motion;
-        let start_color = self.start_color;
-        if let Ok(isolate) =
-            Isolate::spawn(options, move || WebPageGuest::new(config), move || wake())
-        {
+        #[cfg(feature = "renderer-process")]
+        if !is_builtin && let Some(settings) = super::process::settings() {
+            let process = super::process::RendererProcess::start(
+                settings,
+                self.generation,
+                load,
+                config,
+                wake,
+                #[cfg(feature = "devtools")]
+                self.console.clone(),
+            );
+            self.renderer = Some(Renderer::Process(process));
+            return;
+        }
+        let options = load.options(self.generation);
+        let create = move || {
+            // 普通站点交给子进程后，打开内置新标签页不必再在宿主启动媒体探针。
+            #[cfg(all(feature = "renderer-process", windows))]
+            if is_builtin && super::process::settings().is_some() {
+                return WebPageGuest::new_with_media(config, super::process::deferred());
+            }
+            WebPageGuest::new(config)
+        };
+        if let Ok(isolate) = Isolate::spawn(options, create, move || wake()) {
             let poker = isolate.poker();
             #[cfg(feature = "devtools")]
             let console = self.console.clone();
             let _ = isolate.send(move |guest, _| {
                 guest.attach_waker(poker);
-                guest.attach_diag(tab_id);
+                guest.attach_diag(load.tab_id);
                 #[cfg(feature = "devtools")]
                 if let Some(watch) = &guest.diag {
                     watch.route_to(console);
                 }
-                if reduce_motion {
-                    guest.document.set_reduced_motion(&mut guest.runtime, true);
-                }
-                if pinned_links || !shift_click {
-                    super::input::configure_link_previews(
-                        &guest.document,
-                        pinned_links,
-                        shift_click,
-                    );
-                }
-                if grant_media {
-                    guest.grant_media_activation();
-                }
-                guest.load_url(&url);
-                if start_color != SpaceColor::Iris && url.eq_ignore_ascii_case(START_URL) {
-                    guest.apply_start_color(start_color);
-                }
+                load.run(guest);
             });
-            self.isolate = Some(isolate);
+            self.renderer = Some(Renderer::Local(isolate));
+        }
+    }
+}
+
+pub(super) fn is_builtin(url: &str) -> bool {
+    url.eq_ignore_ascii_case(START_URL) || url.eq_ignore_ascii_case("about:blank")
+}
+
+/// 两种运行方式在执行第一个脚本前应用同样的页面策略。
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub(super) struct Load {
+    pub(super) tab_id: u64,
+    pub(super) url: String,
+    grant_media: bool,
+    pinned_links: bool,
+    shift_click: bool,
+    reduce_motion: bool,
+    start_color: SpaceColor,
+}
+
+impl Load {
+    pub(super) fn options(&self, generation: u64) -> IsolateOptions {
+        IsolateOptions {
+            name: format!("browser-tab-{}-g{generation}", self.tab_id),
+            stack_size: TAB_STACK_SIZE,
+            idle: Duration::from_millis(250),
+        }
+    }
+
+    pub(super) fn run(self, guest: &mut WebPageGuest) {
+        if self.reduce_motion {
+            guest.document.set_reduced_motion(&mut guest.runtime, true);
+        }
+        if self.pinned_links || !self.shift_click {
+            super::input::configure_link_previews(
+                &guest.document,
+                self.pinned_links,
+                self.shift_click,
+            );
+        }
+        if self.grant_media {
+            guest.grant_media_activation();
+        }
+        guest.load_url(&self.url);
+        if self.start_color != SpaceColor::Iris && self.url.eq_ignore_ascii_case(START_URL) {
+            guest.apply_start_color(self.start_color);
         }
     }
 }
 
 impl WebPageGuest {
+    pub(super) fn edit_from_menu(
+        &mut self,
+        params: &verve_page::ContextMenuParams,
+        edit: MenuEdit,
+    ) {
+        let Some(target) = params.target else { return };
+        let doc = &self.document;
+        if self.lifecycle.frozen || doc.is_hidden() || !doc.dom().is_connected(target) {
+            return;
+        }
+        let focus = doc.focused();
+        if params.is_editable {
+            let host = doc.dom().editing_host(target);
+            if !(doc.is_text_field(target) && focus == Some(target)
+                || host.is_some() && host == focus)
+            {
+                return;
+            }
+        } else if !matches!(edit, MenuEdit::Copy | MenuEdit::SelectAll)
+            || focus.is_some_and(|id| doc.is_text_field(id) && id != target)
+        {
+            return;
+        }
+        if matches!(edit, MenuEdit::Copy | MenuEdit::Cut | MenuEdit::Delete)
+            && (params.selection_text.is_empty()
+                || doc.context_selection(target) != params.selection_text)
+        {
+            return;
+        }
+        match edit {
+            MenuEdit::Undo => {
+                doc.exec_command(&mut self.runtime, "undo", "");
+            }
+            MenuEdit::Redo => {
+                doc.exec_command(&mut self.runtime, "redo", "");
+            }
+            MenuEdit::Delete => {
+                doc.exec_command(&mut self.runtime, "delete", "");
+            }
+            MenuEdit::Copy => {
+                doc.copy(&mut self.runtime);
+            }
+            MenuEdit::Cut => {
+                doc.cut(&mut self.runtime);
+            }
+            MenuEdit::Paste(text) => doc.paste(
+                &mut self.runtime,
+                &verve_dom::ClipboardData {
+                    text: Some(text),
+                    ..Default::default()
+                },
+            ),
+            MenuEdit::SelectAll => {
+                doc.exec_command(&mut self.runtime, "selectAll", "");
+            }
+        }
+        self.publish.ack_pending = true;
+        self.layout.follow_caret(&mut self.runtime, doc);
+        self.note_activity();
+    }
+
     fn apply_start_color(&mut self, color: SpaceColor) {
         const SHEET: &str = "verve-start-theme";
         if self.document.awaiting_commit() || self.document.url() != START_URL {
@@ -1108,14 +1239,6 @@ impl WebPageGuest {
             verve_dom::insert_stylesheet(self.runtime.context(), SHEET, &css, false);
         }
         self.publish.needs_publish = true;
-    }
-}
-
-impl Drop for TabSession {
-    fn drop(&mut self) {
-        if let Some(old) = self.isolate.take() {
-            old.retire();
-        }
     }
 }
 

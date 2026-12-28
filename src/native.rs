@@ -41,7 +41,12 @@ const KEY_CACHE_MAX_LEN: usize = 64;
 
 thread_local! {
     static HOST_KEY_CACHE: RefCell<HashMap<Box<str>, JsString>> =
-        RefCell::new(HashMap::with_capacity(128));
+        RefCell::new(HashMap::new());
+}
+
+/// 已发布属性持有独立的 JsString 引用，休眠只归还当前线程的查找表。
+pub(crate) fn release_host_keys() {
+    HOST_KEY_CACHE.take();
 }
 
 /// Returns a cached [`JsString`] for short ASCII host property/method/error-code keys so repeated
@@ -57,11 +62,26 @@ pub fn intern_key(key: &str) -> JsString {
             return existing.clone();
         }
         let s = JsString::from(key);
+        if map.is_empty() {
+            map.reserve(128);
+        }
         if map.len() < KEY_CACHE_LIMIT {
             map.insert(Box::from(key), s.clone());
         }
         s
     })
+}
+
+#[test]
+fn idle_release_preserves_host_keys_and_rebuilds_cache() {
+    release_host_keys();
+    let key = intern_key("retainedHostProperty");
+    assert_eq!(HOST_KEY_CACHE.with_borrow(HashMap::len), 1);
+    release_host_keys();
+    release_host_keys();
+    assert_eq!(HOST_KEY_CACHE.with_borrow(HashMap::capacity), 0);
+    assert_eq!(key, intern_key("retainedHostProperty"));
+    assert_eq!(HOST_KEY_CACHE.with_borrow(HashMap::len), 1);
 }
 
 /// Promise resolving functions stored inside GC-traced structs or closure captures.

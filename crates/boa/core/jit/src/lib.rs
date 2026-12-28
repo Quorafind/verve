@@ -26,6 +26,9 @@ extern crate boa_core as boa_engine;
 pub(crate) mod baseline;
 pub(crate) mod opt;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use opt::bg::set_background_jit_worker_limit;
+
 #[cfg(test)]
 mod tests;
 

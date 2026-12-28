@@ -4,6 +4,9 @@
 用 Rune 创建工具栏、侧栏和窗口，接入同一套 Verve 页面线程。
 普通启动时它使用独立的 `Browser-Rune` 数据目录。离线截图和演示默认不写入用户会话。
 
+在主窗口按 `Ctrl+Shift+U` 可调整双侧栏、顶部标签和各组按钮。
+[自定义浏览器与 Electron 窗口](browser-components.zh-CN.md) 说明拖放、工作区恢复和可选的主进程 API。
+
 ## 使用 Windows x64 压缩包
 
 解压后双击 `verve-browser-rune.exe` 可直接使用。与 GPUI 一样，Windows 普通启动
@@ -19,11 +22,98 @@
 第二条命令会在右侧打开设置，再点击左栏的网页。第三条命令检查网页输入，
 成功后 `input.json` 中会包含 `page-title:Saved | Rune`。下文中的源码链接适用于仓库检出目录。
 
+## 裁剪网页内核
+
+只加载网页或渲染 HTML 时，用 `verve-render`，不需要窗口、标签页或 Electron。
+从仓库根目录按需执行一条。两条命令默认生成同名程序，需同时保留时指定不同的 `--target-dir`。
+
+```powershell
+cargo build --locked --release -p verve-browser --no-default-features --features minimal --bin verve-render
+'<p style="width:91px">Verve</p><script>document.title = String(document.querySelector("p").offsetWidth)</script>' | target/release/verve-render.exe -
+
+cargo build --locked --release -p verve-browser --no-default-features --features minimal,png-output --bin verve-render
+target/release/verve-render.exe example.com target/page.png
+```
+
+分发时优先体积，可将上述 `--release` 换成 `--profile small`，输出目录改为
+`target/small`。例如只保留无窗口布局：
+
+```powershell
+cargo build --locked --profile small -p verve-browser --no-default-features --features minimal --bin verve-render
+target/small/verve-render.exe example.com
+
+cargo build --locked --profile small -p verve-browser --no-default-features --features minimal,png-output --bin verve-render
+target/small/verve-render.exe example.com target/page.png
+```
+
+`small` 继承 Release 的 fat LTO、单代码生成单元、去符号和 panic 展开，
+但将通用代码及 Boa 解释器、解析器、正则等改为 `opt-level = "z"`。
+这可能降低脚本执行速度，不是默认桌面发布配置。
+
+`-` 从标准输入读取 UTF-8 HTML，基准地址为 `about:blank`。地址模式支持裸域名、
+本机端口、HTTP(S)、`data:` 和 `about:blank`，不把搜索词或文件路径发送给搜索服务。
+无窗口宿主在加载完成后取一帧，不等待应用自定义的异步就绪条件。可在 Rust 中调用
+`headless::render(Source::Html { base, html })` 指定外链资源的基准 URL。
+脚本使用网页权限，不能读写本机文件；仍允许出站网络，不宜直接用于处理不可信的服务端 URL。
+
+以 `--no-default-features` 为起点，开关按依赖关系叠加：
+
+- 不加特性时只编译 `url_bar` 库（地址与搜索词识别）。不生成浏览器可执行文件。
+- `js`：Verve 网页运行时；`dom` 再加 HTML、CSS 和网页脚本；
+  `layout` 再加排版、JS 几何查询和绘制列表。当前 DOM 依赖 JS，不能单独关闭解释器。
+- `render-core`：无窗口单页入口，支持标准输入、`data:` 和 `about:blank`。
+  采用固定字宽估算，返回绘制列表，不生成像素。未选网络后端时不能加载 HTTP(S)。
+- `minimal` = `render-core,net-service`：使用独立 `verve-net` 连接池和 HTTP(S)，
+  保留 TLS 证书验证、权限与跨域检查，不引入运行时原生 socket 栈或 Node 模块工厂。
+- `headless` = `render-core,native-http`：兼容原生 HTTP(S) 路径。
+  `native-http` 会编入内部 `events/stream/net/tls/http/https` 工厂，不向网页开放 `require`。
+- `web-crypto`、`indexeddb`、`web-worker`、`websocket`、`intl`、`url-pattern`、
+  `compression-streams` 可以分别开启，`web-platform` 一次开启这七项。
+  `websocket` 需要 `native-http`，与 `net-service` 同开时两套后端都会编入。
+  `code-cache` 独立控制脚本磁盘缓存；不启用时直接解析源码。
+- `image-png`、`image-jpeg`、`image-gif`、`image-webp`、`image-bmp`、`image-ico`
+  选择图片格式；ICO 包含 BMP 和 PNG，`image-codecs` 开启全部。
+- `svg` 启用 SVG 子元素几何测量、向量光栅化和 SVG 裁剪；`svg-images` 再支持 SVG 内嵌位图。
+  关闭时保留外层 SVG 元素的 CSS 布局和绘制列表中的矢量源码，不提供内部几何测量和绘制。
+- `canvas`：Canvas 2D；`paint` 加入软件绘制（需要 Canvas）。`png-output` 启用
+  `render-core,paint,image-png`，复用 Playground 的四款内置字体，输出 1280×800 PNG。
+  `svg-filters` 打开依赖 PNG 中间格式的 SVG 滤镜；基础 `paint` 不再强制启用 PNG。
+  `png` 是 `headless,png-output,svg-filters` 的兼容组合。用 `minimal,png-output` 避免重复编入网络后端。
+  内置字体不覆盖所有文字，可由宿主通过 `layout` 和 `paint` 提供字体。
+- `wasm`、`jit`：网页 WebAssembly 与 JS 即时编译，互不依赖。
+- `gpu`：网页 WebGL/WebGPU，需要 Canvas；`media`：系统媒体后端；
+  `gpu-video`：GPUI 视频纹理通路，需要 `gpui` 和 `media`。单页命令行不播放视频。
+- `shell`：多标签页、工作区、内置页和输入，包含 `paint,web-platform,image-codecs,code-cache`，
+  不启用 `node-host`，不限定前端；
+  `gpui` 或 `rune` 再加入桌面窗口。`renderer-process` 需要 `shell` 和 `net-service`。
+- `web` 组合 `net-service,wasm,gpu,media`。默认编译 `gpui,web,gpu-video,devtools`；
+  两个 Rune 别名都保留 `web`，无需为精简构建更改默认版。
+
+用 `cargo tree --locked -p verve-browser --no-default-features --features minimal -e normal,build`
+确认依赖。不要用工作区全量构建或测试目录估算体积：其他成员可能合并 Cargo 特性，测试还会引入 GPUI。
+
+`boa_engine` 指向仓库内的 [Boa 分叉](../crates/boa/core/engine/src/lib.rs)，
+负责解析、编译和执行 JavaScript。`verve::Runtime` 通过 `ContextBuilder` 创建这个引擎的
+上下文，接入任务队列、模块加载、定时器、网络、Worker 等宿主能力；`verve-dom` 再安装网页对象。
+单独链接 Boa 的探针已经包含在运行时的功能范围内，不能把两种 EXE 大小相加。
+
+根包 `verve` 关闭默认特性时，`Runtime::new()` 创建网页宿主，不编译 Node 模块表、
+CommonJS 加载器、`process`、`child_process`、`worker_threads` 和 `node:vm`。
+`node` 开启 Node 宿主及其原生 HTTP、WebCrypto、脚本缓存依赖，但不自动开启整套
+`web-platform`。`npm`、`napi`、`sqlite`、`typescript` 需要 `node`。
+普通 CLI 与 Electron 保留两组能力；精简 CLI 要显式传
+`cargo build -p verve --no-default-features --features node --bin verve`。
+
+浏览器始终优先 `Runtime::new_web()`，即使其他工作区成员合并了 `verve/node`。
+只有浏览器特性 `node-host` 才改用 `Runtime::new()`，依然删除网页的 Node 全局并使用
+Web 模块解析规则。运行时仍共享 Boa、任务队列、URL、字节处理与 Fetch 使用的 Web Streams；
+并非两个独立的 JS 引擎。`minimal` 不适合依赖可选 Web API 或真实字体测量的页面。
+
 ## 从仓库根目录试用
 
 ```powershell
 # 仅构建可复用的浏览器库
-cargo check --locked -p verve-browser --no-default-features --lib
+cargo check --locked -p verve-browser --no-default-features --features shell --lib
 
 # 日常窗口检查。省略 --demo 打开起始页，省略 --snap 和路径打开交互窗口
 cargo browser-window --demo --cpu --snap target/window.png
@@ -59,14 +149,14 @@ cargo tree --locked -p verve-browser --no-default-features --features rune -e no
 ## 新宿主需要实现什么
 
 新建二进制或单独的 crate。单独引用时用
-`verve-browser = { path = "../verve-browser", default-features = false }`。
+`verve-browser = { path = "../verve-browser", default-features = false, features = ["shell"] }`。
 GUI 类型只出现在宿主一侧。Rune 的入口在
 [main.rs](../crates/verve-browser/src/rune_ui/main.rs)，通过公共接口访问浏览器库。
 要先跑通一个最小宿主，可以从[无窗口集成测试](../crates/verve-browser/tests/browser/shell.rs)
 开始。它只通过公共接口加载内嵌网页、获取几何信息、发送点击，并检查新的页面标题。
 
 ```powershell
-cargo test --locked -p verve-browser --no-default-features --test browser shell::
+cargo test --locked -p verve-browser --no-default-features --features shell --test browser shell::
 ```
 
 1. **创建会话**。用 `TabInit` 提供标签 ID、URL、逻辑视口、缩放、字体、
@@ -216,6 +306,14 @@ HTTP(S) 启动页在加载完成后默认再等 350 毫秒，本地演示不增�
 - `rune-titlebar.json` 在 480 × 600 窄窗折叠侧栏后操作网页。
 - `rune-split.json` 在右栏打开设置，然后直接点击左侧网页并核对标题。
 - `rune-drag.json` 从侧栏拖出分屏，右移分隔线，再用独立测试目录重启核对两栏宽度。
+- `rune-drop-page.json` 直接拖到网页右半区，`rune-drop-pane.json` 再拖到右栏的左半区。
+  检查非目标栏宽度、整高视口、侧栏成员顺序、焦点和重启状态。
+  `rune-drop-preview.json` 在 1.5 秒截取指针刚越过中线的帧，检查高亮框完整落在右半区。
+- `rune-sidebar-group.json` 在五个测试网站里重排同一行的三个窗格，再调整网页分隔线。
+  `rune-split-detach.json` 退出分屏后检查原有层级，`rune-sidebar-narrow.json` 在四层文件夹中检查四个窄栏图标的点击范围。
+- `rune-nested-folder.json` 新建两层文件夹，把标签拖入子文件夹，重启检查归属。
+- `rune-theme-opening.json` 在面板刚打开且滑块正在调整时检查网页字形是否透出。
+  `rune-theme-apply.json` 检查确认后保留的主题、强度和颗粒。上述侧栏脚本使用 `tests/rune/sidebar.rs` 构造的初始工作区。
 - `rune-workspace.json` 新建空间、文件夹和账号，测试用临时目录进行二次启动。
 - `rune-experiments.json` 开启三项实验并在折叠后悬停，检查浮动侧栏。
 - `rune-little.json` 验证小窗保留后把地址送回主窗口。

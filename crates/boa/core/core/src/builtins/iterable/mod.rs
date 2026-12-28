@@ -1043,9 +1043,10 @@ impl IteratorRecord {
     }
 
     /// Creates a new `IteratorRecord` pre-bound to a built-in [`Stepper`].
+    #[doc(hidden)]
     #[inline]
     #[must_use]
-    pub(crate) fn with_stepper(iterator: JsObject, next_method: JsValue, stepper: Stepper) -> Self {
+    pub fn with_stepper(iterator: JsObject, next_method: JsValue, stepper: Stepper) -> Self {
         Self {
             iterator,
             next_method,

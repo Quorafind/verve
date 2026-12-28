@@ -3,6 +3,7 @@
 //   - stateDiff:  normalized store selectors + immutable tree reconcile over 5,000 entities
 //   - eventBus:   DOM-style capture/bubble event dispatch over deep component tree
 //   - schemaVal:  JSON payload validation & coercion (form / API state hydration)
+//   - componentProps: list rendering with nested data and sparse optional properties
 //
 //   node frontend.js            all tests, one JSON object
 //   node frontend.js <test>     one test, one JSON object
@@ -191,6 +192,34 @@ function runSchemaVal() {
     return ok;
 }
 
+// 反复创建列表项。八分之一的项显式提供可选属性，其他项只包含键和行数据。
+function createItem(props) {
+    return {
+        key: props.key, id: props.row.id, ref: props.ref,
+        className: props.className, style: props.style,
+    };
+}
+
+function runComponentProps() {
+    const rows = Array.from({ length: 256 }, (_, id) => ({ id }));
+    const style = { width: 4 };
+    let checksum = 0;
+    for (let pass = 0; pass < 48; pass++) {
+        const items = rows.map(row => ((row.id + pass) & 7) === 0
+            ? createItem({ key: row.id, row, ref: row, className: 'on', style })
+            : createItem({ key: row.id, row }));
+        for (const item of items) {
+            checksum += item.key + item.id;
+            if (item.ref) checksum++;
+            if (item.className) checksum += item.className.length;
+            if (item.style) checksum += item.style.width;
+        }
+    }
+    // 每轮两个 0..255 之和，另有 32 个项各贡献 1 + 2 + 4。
+    if (checksum !== 48 * (255 * 256 + 32 * 7)) throw new Error('componentProps checksum');
+    return checksum;
+}
+
 const tests = {
     markdown: () => {
         const doc = getMarkdownDoc();
@@ -201,6 +230,7 @@ const tests = {
     stateDiff: () => { sink = runStateDiff(); },
     eventBus: () => { sink = runEventBus(); },
     schemaVal: () => { sink = runSchemaVal(); },
+    componentProps: () => { sink = runComponentProps(); },
 };
 
 if (TARGET === '--list') {

@@ -7,17 +7,31 @@ description = "Shared page engine glue for Verve embedders: layout/DOM bridge, a
 publish = false
 
 [features]
+default = ["canvas", "image-codecs", "verve-layout/svg-images"]
+image-codecs = ["image-png", "image-jpeg", "image-gif", "image-webp", "image-bmp", "image-ico"]
+image-png = ["image/png", "verve-dom/image-png"]
+image-jpeg = ["image/jpeg", "verve-dom/image-jpeg"]
+image-gif = ["image/gif", "verve-dom/image-gif"]
+image-webp = ["image/webp", "verve-dom/image-webp"]
+image-bmp = ["image/bmp", "verve-dom/image-bmp"]
+image-ico = ["image/ico", "verve-dom/image-ico", "image-bmp", "image-png"]
+canvas = ["verve-dom/canvas"]
 # Enables native OS media decoding backends (e.g. Windows Media Foundation loaded dynamically at
 # runtime). Off by default so embedders like `verve-electron` keep zero extra binary footprint
 # unless explicitly opted in.
 media = ["dep:windows", "dep:windows-core"]
+renderer-process = ["dep:serde", "verve-dom/renderer-process"]
 
 [dependencies]
 verve = { path = "../..", default-features = false }
-verve-dom = { path = "../verve-dom" }
-verve-layout = { path = "../verve-layout" }
+verve-dom = { path = "../verve-dom", default-features = false }
+verve-layout = { path = "../verve-layout", default-features = false }
 image = { workspace = true }
 web-time = "1.1"
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+
+[dev-dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

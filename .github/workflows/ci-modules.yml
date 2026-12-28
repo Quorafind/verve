@@ -333,6 +333,15 @@ jobs:
       - name: Check browser core and optional frontends
         run: |
           cargo check --locked -p verve-browser --no-default-features --lib
+          cargo check --locked -p verve-browser --no-default-features --features shell --lib
+          cargo check --locked -p verve-browser --no-default-features --features headless --bin verve-render
+          cargo check --locked -p verve-browser --no-default-features --features minimal,png-output --bin verve-render
+          cargo check --locked -p verve-browser --no-default-features --features minimal,web-platform --bin verve-render
+          cargo test --locked -p verve --no-default-features --lib globals::tests::
+          cargo test --locked -p verve --no-default-features --features node --lib globals::tests::
+          cargo test --locked -p verve --no-default-features --features web-platform --lib globals::tests::
+          cargo test --locked -p verve-browser --no-default-features --features minimal --lib headless::
+          cargo test --locked -p verve-browser --no-default-features --features headless --lib headless::
           cargo check --locked -p verve-browser --no-default-features --features rune --bin verve-browser-rune
           cargo check --locked -p verve-browser --features rune --bins
       - run: bash scripts/test.sh browser

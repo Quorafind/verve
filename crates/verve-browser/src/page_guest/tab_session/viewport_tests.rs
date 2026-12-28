@@ -27,11 +27,18 @@ fn read(tab: &TabSession, script: &str) -> String {
     tab.eval_blocking(script.into(), WAIT).expect("read page")
 }
 
+fn local(tab: &TabSession) -> &Isolate<WebPageGuest> {
+    tab.renderer
+        .as_ref()
+        .and_then(Renderer::local)
+        .expect("local page")
+}
+
 // 等页面线程实际进入栅栏后再投递尺寸，避免测试依赖两条线程的执行速度。
 fn hold(tab: &TabSession) -> (u64, mpsc::Sender<()>) {
     let (entered, ready) = mpsc::channel();
     let (release, resume) = mpsc::channel();
-    let id = tab.isolate.as_ref().unwrap().send(move |_, _| {
+    let id = local(tab).send(move |_, _| {
         let _ = entered.send(());
         let _ = resume.recv_timeout(WAIT);
     });
@@ -40,7 +47,7 @@ fn hold(tab: &TabSession) -> (u64, mpsc::Sender<()>) {
 }
 
 fn finish(tab: &TabSession, gate: (u64, mpsc::Sender<()>)) -> u64 {
-    let isolate = tab.isolate.as_ref().unwrap();
+    let isolate = local(tab);
     let end = isolate.send(|_, _| {});
     gate.1.send(()).expect("release page");
     isolate.wait_for(end, WAIT).expect("published resized page");
@@ -84,7 +91,7 @@ fn viewport_scale_only_updates_do_not_fire_resize() {
     tab.set_viewport(640., 480., 1.25);
     tab.set_viewport(640., 480., 2.);
     tab.set_viewport(640., 480., 2.);
-    let isolate = tab.isolate.as_ref().unwrap();
+    let isolate = local(&tab);
     let scale_job = isolate.last_sent();
     assert_eq!(scale_job, gate.0 + 1);
     let tail = tab.viewport_tail.as_ref().unwrap();
@@ -93,8 +100,9 @@ fn viewport_scale_only_updates_do_not_fire_resize() {
     isolate.wait_for(scale_job, WAIT).expect("scale applied");
     // 没有插入任何其他作业时，已被取走的队尾也必须重新投递。
     tab.set_viewport(640., 480., 1.5);
-    assert_eq!(tab.isolate.as_ref().unwrap().last_sent(), scale_job + 1);
+    assert_eq!(local(&tab).last_sent(), scale_job + 1);
     assert_eq!(read(&tab, "sizes.length"), "0");
+    assert_eq!(read(&tab, "devicePixelRatio"), "1.5");
     assert_eq!(tab.viewport, (640., 480., 1.5));
 }
 
@@ -123,7 +131,7 @@ fn viewport_bursts_preserve_click_and_eval_order() {
     tab.set_viewport(730., 530., 1.);
     // 和 eval_blocking 使用同一条通道，在释放栅栏前继续排入后续尺寸。
     let (send, result) = mpsc::channel();
-    tab.isolate.as_ref().unwrap().send(move |guest, _| {
+    local(&tab).send(move |guest, _| {
         let _ = send.send(guest.eval_string("innerWidth"));
     });
     tab.set_viewport(740., 540., 1.);
@@ -154,10 +162,7 @@ fn viewport_bursts_resume_at_last_frozen_size() {
     let gate = hold(&tab);
     tab.set_viewport(700., 500., 1.);
     tab.set_viewport(720., 520., 1.);
-    tab.isolate
-        .as_ref()
-        .unwrap()
-        .send(|guest, _| guest.set_tab_visibility(true, 8));
+    local(&tab).send(|guest, _| guest.set_tab_visibility(true, 8));
     tab.set_viewport(810., 610., 1.);
     let jobs = finish(&tab, gate);
     assert_eq!(read(&tab, "sizes.join(',')"), "720x520,810x610");

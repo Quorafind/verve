@@ -99,12 +99,15 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     }
     // A page's workers are new realms: they have Node where the host says so, not because the
     // kernel's own default (`verve run`'s) is to give it.
+    #[cfg(feature = "web-worker")]
     runtime.set_workers_node(options.workers_node);
     // An error a listener, a timer or a callback throws is the window's `error` event first.
     runtime.set_error_reporter(Some(load::report_to_window));
     runtime.set_import_base(Some(import_base(&state)));
+    #[cfg(feature = "web-worker")]
     load::install_worker_source(runtime, &state);
     // Its workers have `XMLHttpRequest`.
+    #[cfg(feature = "web-worker")]
     runtime.set_worker_setup(Some(crate::worker::install));
     runtime.run_microtasks();
     Document::of(runtime).ok_or_else(|| "the document did not install".to_owned())

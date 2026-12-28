@@ -37,6 +37,36 @@ fn pixel(picture: &Pixmap, x: u32, y: u32) -> [u8; 4] {
 }
 
 #[test]
+fn viewport_reuses_storage_and_clears_the_previous_background() {
+    struct Empty;
+    impl GlyphRaster for Empty {
+        fn glyph(&self, _: FontKey, _: u32, _: f32) -> Option<Arc<GlyphMask>> {
+            None
+        }
+    }
+    let raster = LayerRaster {
+        list: &list(vec![]),
+        images: &ImageTable::default(),
+        videos: &VideoFrameTable::default(),
+        glyphs: &Empty,
+        scale: 1.25,
+    };
+    let paint = |size, bg, previous| {
+        raster
+            .render_viewport(size, bg, &|_| None, previous)
+            .expect("frame")
+    };
+    let first = paint((25, 15), Some([1.; 4]), None);
+    let ptr = first.data().as_ptr();
+    assert_eq!(pixel(&first, 12, 8), [255; 4]);
+    let second = paint((25, 15), None, Some(first));
+    assert_eq!(second.data().as_ptr(), ptr);
+    assert_eq!(pixel(&second, 12, 8), [0; 4]);
+    let last = paint((30, 20), Some([1., 0., 0., 1.]), Some(second));
+    assert_eq!(pixel(&last, 29, 19), [255, 0, 0, 255]);
+}
+
+#[test]
 fn device_viewport_scales_subpixel_boxes_glyph_size_and_pen_once() {
     struct Sample(f32);
     impl GlyphRaster for Sample {
@@ -272,6 +302,246 @@ fn table_of(key: ImageKey, width: u32, bgra: &[u8]) -> ImageTable {
 }
 
 #[test]
+fn clip_masks_share_storage_and_covering_rectangles_need_no_bitmap() {
+    let list = list(vec![]);
+    let images = ImageTable::default();
+    let videos = VideoFrameTable::default();
+    let mut painter = Painter::over(Pixmap::new(8, 8).unwrap(), &list, &images, &videos);
+    assert!(painter.mask_of(Rect::new(-1.25, 0., 9.25, 8.)).is_none());
+    let rect = Rect::new(2., 0., 6., 8.);
+    let first = painter.mask_of(rect).unwrap();
+    assert!(Arc::ptr_eq(&first, &painter.mask_of(rect).unwrap()));
+    let other = painter.mask_of(Rect::new(0., 0., 7., 8.)).unwrap();
+    assert!(!Arc::ptr_eq(&first, &other));
+    assert_eq!(&first.data()[..3], &[0, 0, 255]);
+    assert_eq!(&other.data()[6..8], &[255, 0]);
+}
+
+#[test]
+fn a_disjoint_rounded_group_never_paints_its_contents() {
+    let list = list(vec![]);
+    let images = ImageTable::default();
+    let videos = VideoFrameTable::default();
+    let mut painter = Painter::over(Pixmap::new(8, 8).unwrap(), &list, &images, &videos);
+    let bounds = Rect::new(2., 30., 4., 6.);
+    let fill = Command {
+        clip: Some(Rect::new(2., 0., 6., 8.)),
+        shape: Shape::Fill {
+            bounds,
+            radii: [1.; 4],
+            paint: Fill::Solid([1.; 4]),
+        },
+    };
+    painter.draw(&fill);
+    assert!(painter.mask.is_none());
+    painter.draw_rounded_clip(bounds, [1.; 4], std::slice::from_ref(&fill));
+    assert!(painter.picture.data().iter().all(|&x| x == 0));
+    painter.transforms.push(Transform::from_translate(0., -29.));
+    painter.draw_rounded_clip(bounds, [1.; 4], &[Command { clip: None, ..fill }]);
+    assert!(painter.picture.data().iter().any(|&x| x != 0));
+}
+
+#[test]
+fn opaque_picture_matches_skia_at_device_pixel_edges() {
+    let key = ImageKey(44);
+    let bytes = [
+        0, 128, 255, 255, 254, 1, 2, 255, 3, 4, 5, 255, 67, 89, 45, 255, 9, 7, 5, 255, 255, 0, 0,
+        255,
+    ];
+    let images = table_of(key, 3, &bytes);
+    let list = list(vec![]);
+    let videos = VideoFrameTable::default();
+    // 含非零局部原点和 2 倍 DPR，第二例恰好触及画布右下角。
+    for (x, y, background) in [(0., 0., Color::TRANSPARENT), (5., 6., Color::WHITE)] {
+        let bounds = Rect::new((256. + x) / 2., (128. + y) / 2., 1.5, 1.);
+        let commands = masked::moved_all(
+            &[Command {
+                clip: Some(Rect::new(128., 64., 4., 4.)),
+                shape: Shape::Picture {
+                    bounds,
+                    visible: bounds,
+                    radii: [0.; 4],
+                    image: key,
+                    frame: 0,
+                    alpha: 1.,
+                },
+            }],
+            (256, 128),
+            2.,
+        );
+        let mut canvas = Pixmap::new(8, 8).unwrap();
+        canvas.fill(background);
+        let mut actual = Painter::over(canvas.clone(), &list, &images, &videos);
+        actual.run(&commands);
+        assert!(actual.pages.is_empty());
+        assert_eq!(
+            pixel(&actual.picture, x as u32, y as u32),
+            [255, 128, 0, 255]
+        );
+        let mut reference = Painter::over(canvas, &list, &images, &videos);
+        let pixmap = reference.page_pixmap(key, 0).unwrap();
+        let target = Rect::new(x, y, 3., 2.);
+        reference.draw_pixmap(&pixmap, target, target, [0.; 4], 1., None);
+        assert_eq!(actual.picture.data(), reference.picture.data());
+    }
+}
+
+#[test]
+fn opaque_picture_falls_back_before_writing_any_pixels() {
+    let key = ImageKey(45);
+    let list = list(vec![]);
+    let videos = VideoFrameTable::default();
+    let rect = Rect::new(2., 2., 2., 2.);
+    let mut bytes = [20, 50, 200, 255].repeat(4);
+    for case in [
+        "alpha",
+        "opacity",
+        "clip",
+        "crop",
+        "radius",
+        "blend",
+        "transform",
+        "fraction",
+        "scale",
+        "edge",
+    ] {
+        bytes[15] = if case == "alpha" { 128 } else { 255 };
+        let images = table_of(key, 2, &bytes);
+        let bounds = match case {
+            "fraction" => Rect::new(2.25, 2., 2., 2.),
+            "scale" => Rect::new(2., 2., 3., 2.),
+            "edge" => Rect::new(-1., 2., 2., 2.),
+            _ => rect,
+        };
+        let half = Rect::new(2., 2., 1., 2.);
+        let visible = if case == "crop" { half } else { bounds };
+        let radii = if case == "radius" { [1.; 4] } else { [0.; 4] };
+        let alpha = if case == "opacity" { 0.5 } else { 1. };
+        let clip = (case == "clip").then_some(half);
+        let paint = || {
+            let mut canvas = Pixmap::new(6, 6).unwrap();
+            canvas.fill(Color::from_rgba8(12, 80, 130, 127));
+            let mut painter = Painter::over(canvas, &list, &images, &videos);
+            if case == "blend" {
+                painter.blends.push(SkiaBlendMode::Multiply);
+            }
+            if case == "transform" {
+                painter.transforms.push(Transform::from_translate(1., 0.));
+            }
+            painter
+        };
+        let mut actual = paint();
+        if case == "alpha" {
+            let before = actual.picture.clone();
+            assert!(!actual.copy_opaque_picture(key, 0, bounds));
+            assert_eq!(actual.picture.data(), before.data());
+        }
+        actual.draw(&Command {
+            clip,
+            shape: Shape::Picture {
+                bounds,
+                visible,
+                radii,
+                image: key,
+                frame: 0,
+                alpha,
+            },
+        });
+        assert_eq!(actual.pages.len(), 1, "{case}");
+        let mut reference = paint();
+        let mask = clip.and_then(|clip| reference.mask_of(clip));
+        let pixmap = reference.page_pixmap(key, 0).unwrap();
+        reference.draw_pixmap(&pixmap, bounds, visible, radii, alpha, mask.as_deref());
+        assert_eq!(actual.picture.data(), reference.picture.data(), "{case}");
+    }
+}
+
+#[test]
+fn disjoint_pictures_skip_bitmap_conversion_and_mask_allocation() {
+    let key = ImageKey(42);
+    let images = table_of(key, 1, &[7, 50, 210, 255]);
+    let list = list(vec![]);
+    let videos = VideoFrameTable::default();
+    let mut painter = Painter::over(Pixmap::new(8, 8).unwrap(), &list, &images, &videos);
+    for (x, y, tx, ty) in [
+        (-12., 1., 0., 0.),
+        (1., -12., 0., 0.),
+        (10., 1., 0., 0.),
+        (1., 10., 0., 0.),
+        (1., 1., 10., 0.),
+        (1., 1., 0., -12.),
+    ] {
+        let bounds = Rect::new(x, y, 6., 6.);
+        painter.transforms.push(Transform::from_translate(tx, ty));
+        painter.draw(&Command {
+            clip: Some(Rect::new(0., 0., 7., 8.)),
+            shape: Shape::Picture {
+                bounds,
+                visible: bounds,
+                radii: [0.; 4],
+                image: key,
+                frame: 0,
+                alpha: 1.,
+            },
+        });
+        painter.transforms.pop();
+        assert!(painter.pages.is_empty());
+        assert!(painter.mask.is_none());
+    }
+}
+
+#[test]
+fn picture_culling_preserves_partial_clipped_and_transformed_pixels() {
+    let key = ImageKey(43);
+    let images = table_of(key, 2, &[7, 50, 210, 255, 170, 90, 0, 128]);
+    let list = list(vec![]);
+    let videos = VideoFrameTable::default();
+    let paint = || Painter::over(Pixmap::new(8, 8).unwrap(), &list, &images, &videos);
+    // 模拟局部绘制的设备原点和非整数 DPR。后两例的未变换矩形完全在画布外。
+    for (x, xf) in [
+        (202., Transform::identity()),
+        (214., Transform::from_translate(-10.25, 0.25)),
+        (214., Transform::from_scale(0.5, 1.)),
+    ] {
+        let bounds = Rect::new(x, 103., 8., 5.);
+        let commands = masked::moved_all(
+            &[Command {
+                clip: Some(Rect::new(205., 104., 6., 3.)),
+                shape: Shape::Picture {
+                    bounds,
+                    visible: bounds,
+                    radii: [0.5; 4],
+                    image: key,
+                    frame: 0,
+                    alpha: 0.75,
+                },
+            }],
+            (256, 128),
+            1.25,
+        );
+        let mut actual = paint();
+        actual.transforms.push(xf);
+        actual.run(&commands);
+        let mut reference = paint();
+        reference.transforms.push(xf);
+        let command = &commands[0];
+        let Shape::Picture {
+            bounds,
+            visible,
+            radii,
+            ..
+        } = &command.shape
+        else {
+            unreachable!()
+        };
+        let mask = command.clip.and_then(|clip| reference.mask_of(clip));
+        reference.page_picture(*bounds, *visible, *radii, (key, 0, 0.75), mask.as_deref());
+        assert!(reference.picture.data().iter().any(|&b| b != 0));
+        assert_eq!(actual.picture.data(), reference.picture.data());
+    }
+}
+
+#[test]
 fn a_picture_smaller_than_its_clip_leaves_the_rest_to_the_page() {
     // `object-fit: contain` of a 2:1 picture in a 40x10 box: it fills the middle only.
     let key = ImageKey(6);
@@ -395,6 +665,7 @@ fn a_clip_keeps_a_scrolled_box_inside_its_container() {
 }
 
 #[test]
+#[cfg(feature = "svg")]
 fn an_svg_is_drawn_at_the_size_it_is_shown_at() {
     let key = ImageKey(8);
     let source = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="1" height="1" fill="red"/><rect x="1" width="1" height="1" fill="blue"/></svg>"#;
@@ -754,7 +1025,7 @@ fn clamp_svg_raster_size_bounds_oversized_targets() {
 }
 
 #[test]
-fn zero_dimensions_clamp_to_1px_and_transparent_png_encodes_cleanly() {
+fn zero_dimensions_clamp_to_1px_and_transparent_pixmap_is_clear() {
     let empty = list(Vec::new());
     let clamped_w = render(&empty, (0, 20), Some([1.; 4]), &|_| None).expect("clamped width");
     assert_eq!((clamped_w.width(), clamped_w.height()), (1, 20));
@@ -763,7 +1034,12 @@ fn zero_dimensions_clamp_to_1px_and_transparent_png_encodes_cleanly() {
 
     let clear = render(&empty, (8, 8), None, &|_| None).expect("transparent pixmap");
     assert_eq!(pixel(&clear, 4, 4), [0, 0, 0, 0]);
+}
 
+#[cfg(feature = "png")]
+#[test]
+fn transparent_png_encodes_cleanly() {
+    let empty = list(Vec::new());
     let encoded = png(
         &empty,
         &ImageTable::default(),
@@ -1214,6 +1490,7 @@ fn sticky_thead_rows_and_sticky_tr_stick_rigidly_while_scrolling() {
 }
 
 #[test]
+#[cfg(feature = "svg-filters")]
 fn svg_url_clip_path_mask_filter_and_light_dark_image_render_correctly() {
     let html = r##"<style>
         body { margin: 0; background: #ffffff; }

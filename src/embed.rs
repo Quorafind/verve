@@ -6,12 +6,18 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use boa_engine::{Context, JsResult, JsValue};
+#[cfg(feature = "node")]
+use boa_engine::JsResult;
+use boa_engine::{Context, JsValue};
 
 use crate::esm::{ImportBase, ModuleRules};
+#[cfg(feature = "node")]
+use crate::native;
 use crate::vfs;
 use crate::{ImportMap, WorldId};
-use crate::{Level, ModuleMaker, ProcessInfo, Runtime, native, navigator, process, shared};
+use crate::{Level, ModuleMaker, Runtime, navigator, shared};
+#[cfg(feature = "node")]
+use crate::{ProcessInfo, process};
 
 /// Where a console line came from, when the runtime knows: the file it was written in, and the
 /// line and column in it.
@@ -143,6 +149,7 @@ impl Runtime {
     /// # Errors
     ///
     /// A property of `process` that could not be written.
+    #[cfg(feature = "node")]
     pub fn set_process_info(&mut self, info: ProcessInfo) -> JsResult<()> {
         *shared(&self.context).process.borrow_mut() = info.clone();
         let process = native::global(&mut self.context, "process").unwrap_or_default();
@@ -157,6 +164,7 @@ impl Runtime {
     /// `require` and the ES module loader go through it from the next call on; files already
     /// open stay as they are. See [`vfs::Overlay`].
     pub fn set_vfs(&mut self, overlay: Option<std::sync::Arc<dyn vfs::Overlay>>) {
+        #[cfg(feature = "node")]
         let holds = overlay.is_some();
         let state = shared(&self.context);
         state.vfs.borrow_mut().overlay = overlay;
@@ -164,6 +172,7 @@ impl Runtime {
         // `process.noAsar` exists where there is something for it to put aside. Only a
         // `process` that cannot be changed refuses, and then the embedder still has
         // `set_no_asar`.
+        #[cfg(feature = "node")]
         let _ = if holds {
             process::expose_no_asar(&mut self.context)
         } else {
@@ -261,6 +270,7 @@ impl Runtime {
     /// when the script did not come, or never starts when the page terminated it first. Module
     /// workers (`{ type: 'module' }`) resolve relative static and dynamic imports against the
     /// worker's URL and fetch same-origin dependencies through `source`. `None` takes the hook away.
+    #[cfg(feature = "web-worker")]
     pub fn set_worker_host(&mut self, host: Option<WorkerHost>) {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
@@ -279,6 +289,7 @@ impl Runtime {
     /// grants are, so that a page whose own realm keeps Node for a preload cannot hand it to a
     /// worker. With `true` the worker's files are this realm's, a refusal of `file:` modules is
     /// inherited, and the worker has a global `require`. Workers of such a worker are the same.
+    #[cfg(feature = "web-worker")]
     pub fn set_workers_node(&mut self, on: bool) {
         shared(&self.context).workers_node.set(on);
     }
@@ -286,6 +297,7 @@ impl Runtime {
     /// Says what the realm of every worker this realm starts from now on is set up with (see
     /// [`WorkerSetup`]); `None`, the default, for the runtime's own alone. Workers of such a
     /// worker are the same.
+    #[cfg(feature = "web-worker")]
     pub fn set_worker_setup(&mut self, setup: Option<WorkerSetup>) {
         shared(&self.context).worker_setup.set(setup);
     }

@@ -2,6 +2,7 @@
 
 mod boosts;
 mod commands;
+mod components;
 mod context_menu;
 #[cfg(feature = "devtools")]
 mod control;
@@ -15,6 +16,7 @@ mod render;
 mod resize;
 mod settings;
 mod sidebar;
+mod sidebar_menu;
 mod switcher;
 
 use crate::shell::frame::FrameScheduler;
@@ -37,6 +39,7 @@ use crate::cookies::BrowserCookies;
 use crate::discard::{self, Background, MAX_LIVE_HIDDEN_TABS, Policy, SURFACE_RELEASE_DELAY};
 use crate::locations::Locations;
 use crate::page_guest::{TabAction, TabInit, TabSession};
+use crate::shell::components::{Dock, Edit, Editor};
 use crate::shell::keys::KeyInput;
 use crate::shell::layout::{self, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, WindowLayout};
 #[cfg(test)]
@@ -116,6 +119,12 @@ pub struct BrowserWindow {
     palette: Entity<Palette>,
     commands: commands::CommandBar,
     page_menu: Option<context_menu::PageMenu>,
+    component_editor: Editor,
+    component_focus: FocusHandle,
+    component_return_focus: Option<(u64, gpui::WeakFocusHandle)>,
+    sidebar_menu: Option<crate::shell::sidebar::SidebarMenu>,
+    sidebar_menu_scroll: gpui::ScrollHandle,
+    sidebar_slider: Option<crate::shell::sidebar::Slider>,
     /// 菜单接收的按键即使已关闭菜单，也要拦住对应的 keyup。
     menu_key: Option<String>,
     resizing_pane: Option<resize::PaneDrag>,
@@ -139,12 +148,14 @@ pub struct BrowserWindow {
     /// Whether the left Arc vertical sidebar is currently expanded.
     sidebar_open: bool,
     sidebar_hover: sidebar::Hover,
-    sidebar_scroll: gpui::UniformListScrollHandle,
+    sidebar_scroll: [gpui::UniformListScrollHandle; 3],
+    address_scroll: gpui::ScrollHandle,
+    reveal_address: bool,
     reveal_tab: bool,
     /// Current logical width of the left vertical sidebar in pixels.
     sidebar_width: f32,
-    /// True while dragging the vertical splitter to resize the sidebar.
-    resizing_sidebar: bool,
+    /// 调宽预览不写入工作区，避免网页元数据异步保存把半次拖动落盘。
+    resizing_sidebar: Option<resize::SidebarDrag>,
     /// Active insertion slot (`0..=tabs.len()`) highlighted while dragging a tab.
     tab_drop_slot: Option<usize>,
     /// Pending OS fullscreen transition `(target_fullscreen, started_at)`.
@@ -273,7 +284,7 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
         launch: desk::Launch,
     ) -> Self {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "gpu-video"))]
         crate::page_guest::use_window_video();
         let (opened, saved, warning) = launch.open(&wake_tx);
         let palette = cx.new(Palette::new);
@@ -304,6 +315,8 @@ impl BrowserWindow {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.menu_key = None;
+                this.dismiss_component_menu(window, cx);
+                this.dismiss_sidebar_menu(cx);
                 if this.page_menu.take().is_some() {
                     cx.notify();
                 }
@@ -366,6 +379,12 @@ impl BrowserWindow {
             palette,
             commands: Default::default(),
             page_menu: None,
+            component_editor: Editor::default(),
+            component_focus: cx.focus_handle(),
+            component_return_focus: None,
+            sidebar_menu: None,
+            sidebar_menu_scroll: Default::default(),
+            sidebar_slider: None,
             menu_key: None,
             journal: Default::default(),
             boost_panel: boosts::BoostPanel::new(cx.focus_handle()),
@@ -390,9 +409,11 @@ impl BrowserWindow {
             sidebar_open,
             sidebar_hover: Default::default(),
             sidebar_scroll: Default::default(),
+            address_scroll: gpui::ScrollHandle::new(),
+            reveal_address: false,
             reveal_tab: true,
             sidebar_width,
-            resizing_sidebar: false,
+            resizing_sidebar: None,
             tab_drop_slot: None,
             fullscreen_transition: None,
             discard: Policy::default(),
@@ -415,6 +436,8 @@ impl BrowserWindow {
             return;
         }
         let mut pending = Vec::new();
+        #[cfg(feature = "renderer-process")]
+        let mut exited = Vec::new();
         let mut save = false;
         for idx in 0..self.tabs.len() {
             let visible = self.tab_visible(idx);
@@ -427,7 +450,17 @@ impl BrowserWindow {
                     changed = true;
                 }
             }
+            #[cfg(feature = "renderer-process")]
+            let source = (
+                self.tabs[idx].id,
+                self.tabs[idx].session.borrow().generation(),
+            );
             let (view_opt, actions) = self.tabs[idx].session.borrow_mut().poll();
+            #[cfg(feature = "renderer-process")]
+            if matches!(actions.as_slice(), [TabAction::RendererExited]) {
+                exited.push(source);
+                continue;
+            }
             if let Some(page_view) = view_opt
                 && visible
             {
@@ -449,6 +482,12 @@ impl BrowserWindow {
                 }
             }
             self.pump_surface(idx, visible, window, cx);
+        }
+        // 删除会重排标签，待整批收完后按原文档身份处理，后台页也不能漏掉。
+        #[cfg(feature = "renderer-process")]
+        for (id, generation) in exited {
+            self.renderer_exited(id, generation, window, cx);
+            changed = true;
         }
         self.persist_metadata(save, Instant::now(), cx);
         for (source, action) in pending {
@@ -535,6 +574,8 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         match action {
+            #[cfg(feature = "renderer-process")]
+            TabAction::RendererExited => unreachable!("renderer exits are handled after polling"),
             TabAction::ContextMenu(params) => is_active && self.open_page_menu(params, window, cx),
             TabAction::MetaChanged => true,
             TabAction::DocumentChanged(generation) => {
@@ -587,6 +628,11 @@ impl BrowserWindow {
         }
         self.finish_resize(None, true, window, cx);
         self.dom_fullscreen = on;
+        if on && self.component_overlay_open() {
+            cx.stop_active_drag(window);
+            self.component_editor = Editor::default();
+            self.component_return_focus = None;
+        }
         self.sync_visibility(window, cx);
         if on {
             self.focus_active_page(window, cx);
@@ -972,14 +1018,6 @@ impl BrowserWindow {
         })
     }
 
-    fn window_layout(&self) -> WindowLayout {
-        WindowLayout {
-            sidebar: self.sidebar_open.then_some(self.sidebar_width),
-            fullscreen: self.dom_fullscreen,
-            tools_height: self.devtools_reserved_height(),
-        }
-    }
-
     fn current_viewport(&self, window: &Window) -> (f32, f32) {
         if let Some(tab) = self.tabs.get(self.active) {
             let (w, h) = tab.last_viewport;
@@ -988,20 +1026,21 @@ impl BrowserWindow {
             }
         }
         let bounds = window.viewport_size();
-        self.window_layout()
+        self.window_layout(window)
             .initial_size((bounds.width.into(), bounds.height.into()))
     }
 
     /// Toggles the collapsible Arc vertical sidebar (`Ctrl+S` / sidebar icon).
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
-        self.sidebar_hover = Default::default();
-        self.reveal_tab = self.sidebar_open;
-        self.persist_workspace();
-        self.resizing_sidebar = false;
-        self.tab_drop_slot = None;
-        self.sync_active_viewport(window, cx);
-        cx.notify();
+        let config = self.component_config();
+        let dock = if config.visible(Dock::Left).next().is_none()
+            && config.visible(Dock::Right).next().is_some()
+        {
+            Dock::Right
+        } else {
+            Dock::Left
+        };
+        self.apply_layout_edit(Edit::Toggle(dock), window, cx);
     }
 
     /// Clamps and updates the left sidebar width while resyncing the active tab viewport.
@@ -1058,13 +1097,28 @@ impl BrowserWindow {
         self.move_tab_to_slot(from, slot, window, cx)
     }
 
-    fn mark_tab_hidden(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn mark_tab_hidden(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         tab.session.borrow_mut().set_visible(false);
         tab.last_seen = now_ms();
         tab.hidden_since = Some(Instant::now());
+        // 仅在可见性切换时同步释放，避免迟到的隐藏通知清掉已恢复的画面。
+        #[cfg(feature = "renderer-process")]
+        if tab
+            .view
+            .read(cx)
+            .list()
+            .as_deref()
+            .is_some_and(crate::page_guest::is_projected_frame)
+        {
+            tab.surface_released = true;
+            tab.frames.document_changed();
+            tab.view.update(cx, |v, _| v.release_surface(_window));
+            verve_page::allocator::purge();
+            return;
+        }
         tab.surface_released = false;
         let wake = self.wake_tx.clone();
         let timer = cx
@@ -1107,6 +1161,47 @@ impl BrowserWindow {
         }
     }
 
+    #[cfg(feature = "renderer-process")]
+    fn renderer_exited(
+        &mut self,
+        id: u64,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
+        if self.tabs[index].session.borrow().generation() != generation {
+            return;
+        }
+        // 来源页退出不能连带关闭仍在工作的预览。
+        if self.peek_parent() == Some(id) {
+            self.keep_peek(window, cx);
+        }
+        if self.tabs[index].tier.fixed() {
+            if self.tab_in_scope(index) {
+                self.close_tab(index, window, cx);
+            } else {
+                self.workspace.forget_tab(id);
+                self.persist_workspace();
+            }
+            // 固定入口继续保留，下次选择时重新加载，不能复用已死亡的页面。
+            let tab = &mut self.tabs[index];
+            tab.session.borrow_mut().discard_exited_renderer();
+            tab.view.update(cx, |v, _| v.release_surface(window));
+            tab.surface_released = true;
+        } else if !self.tab_in_scope(index) {
+            self.remove_tab(index, window, cx);
+            self.persist_workspace();
+        } else if self.tabs.len() == 1 {
+            self.remove_tab(index, window, cx);
+            self.open_tab(START_URL.into(), true, window, cx);
+        } else {
+            self.close_tab(index, window, cx);
+        }
+    }
+
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tab_in_scope(index) {
             return;
@@ -1115,18 +1210,35 @@ impl BrowserWindow {
             self.dismiss_peek(window, cx);
             return;
         }
+        let id = self.tabs[index].id;
+        let index = if self.peek_parent() == Some(id) {
+            self.dismiss_peek(window, cx);
+            let Some(i) = self.tab_scope().scoped_index(id) else {
+                return;
+            };
+            i
+        } else {
+            index
+        };
+        if self.workspace.current().split.contains(id) {
+            self.resizing_pane = None;
+        }
         if self.tabs[index].tier.fixed() {
             self.leave_fixed(index, window, cx);
             return;
         }
-        if self.peek_parent() == Some(self.tabs[index].id) {
-            self.dismiss_peek(window, cx);
-        }
-        let return_to = self.tabs[index]
-            .settings
-            .as_ref()
-            .filter(|_| self.active == index)
-            .and_then(|page| page.return_to);
+        // 删除会重排标签，同时双栏会解散，先记下要恢复的稳定 ID。
+        let return_to = self
+            .tab_scope()
+            .active_pane_neighbor(index)
+            .map(|i| self.tabs[i].id)
+            .or_else(|| {
+                self.tabs[index]
+                    .settings
+                    .as_ref()
+                    .filter(|_| self.active == index)
+                    .and_then(|page| page.return_to)
+            });
         self.remove_tab(index, window, cx);
         if let Some(i) = return_to
             .and_then(|id| self.tab_index(id))
@@ -1248,6 +1360,10 @@ impl BrowserWindow {
     }
 
     fn focus_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_address = true;
+        if self.dom_fullscreen {
+            self.exit_active_fullscreen(window, cx);
+        }
         let cur = self
             .tabs
             .get(self.active)
@@ -1338,14 +1454,14 @@ impl BrowserWindow {
 
     fn expected_viewport(&self, window: &Window) -> (f32, f32) {
         let bounds = window.viewport_size();
-        self.window_layout()
+        self.window_layout(window)
             .content_size((bounds.width.into(), bounds.height.into()))
     }
 
     fn sync_active_viewport(&mut self, window: &Window, cx: &Context<Self>) {
         self.scale = window.scale_factor();
-        // 分屏拖动时只更新宿主裁剪。页面布局、脚本和纹理沿用上次提交的尺寸。
-        if self.resizing_pane.is_some() {
+        // 分屏或侧栏拖动时只更新宿主裁剪。页面布局、脚本和纹理沿用上次提交的尺寸。
+        if self.dragging_resize() {
             return;
         }
         if let Some((want_fs, since)) = self.fullscreen_transition {

@@ -1,0 +1,11 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "click", "key": "tab-1" },
+  { "t": 0.20, "type": "move", "key": "split-row", "wait_s": 5 },
+  { "t": 0.25, "type": "click", "key": "tab-2" },
+  { "t": 0.35, "type": "move", "key": "divider-1", "wait_s": 5 },
+  { "t": 0.45, "type": "drag", "key": "tab-4", "dx": -168, "dy": 0, "dur": 0.25 },
+  { "t": 0.78, "type": "click", "key": "tab-3" },
+  { "t": 0.91, "type": "drag", "key": "divider-0", "dx": 52, "dy": 0, "dur": 0.18 },
+  { "t": 1.24, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

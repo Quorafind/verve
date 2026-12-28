@@ -7,6 +7,7 @@
 #
 # Examples:
 #   scripts/test.ps1 browser window
+#   scripts/test.ps1 browser components
 #   scripts/test.ps1 net http1
 #   scripts/test.ps1 boa jit-t2:arith -- --nocapture
 #   scripts/test.ps1 changed main --dry-run
@@ -176,9 +177,10 @@ $ModuleCatalog = [ordered]@{
     }
     browser = [ordered]@{
         summary  = "Standalone multi-tab zero-trust browser shell (verve-browser)"
-        sources  = "crates/verve-browser/"
+        sources  = "crates/verve-browser/, crates/verve-browser-components/"
         features = [ordered]@{
             window      = "Rune headless window scripts, screenshots, and frontend unit tests"
+            components  = "Browser layout, GPUI, Electron feature on/off, and headless Rune"
             tabs        = "Multi-tab lifecycle, switching/closing, background discard policy, and history"
             policy      = "Address bar URL normalization, disallowed scheme blocking, cookies, proxy, sandbox"
             guest       = "WebPageGuest isolate lifecycle, media integration, FOUC, and code cache"
@@ -421,7 +423,7 @@ function Get-FeatureSteps {
         }
         "dom" {
             switch ($Feature) {
-                "core"       { return @((New-Step -CargoArgs @("-p", "verve-dom", "--lib", "--test", "dom"))) }
+                "core"       { return @((New-Step -CargoArgs @("-p", "verve-dom", "--features", "node", "--lib", "--test", "dom"))) }
                 "css"        { return @((New-Step -CargoArgs @("-p", "verve-dom", "--test", "css"))) }
                 "css-matrix" { return @((New-Step -CargoArgs @("-p", "verve-dom", "--test", "css", "matrix::"))) }
                 "load"       { return @((New-Step -CargoArgs @("-p", "verve-dom", "--test", "loading"))) }
@@ -518,9 +520,19 @@ function Get-FeatureSteps {
         }
         "browser" {
             switch ($Feature) {
+                "components" {
+                    return @(
+                        (New-Step -CargoArgs @("-p", "verve-browser-components")),
+                        (New-Step -CargoArgs @("-p", "verve-browser", "--lib") -TestArgs @("components")),
+                        (New-Step -CargoArgs @("-p", "verve-gpui", "--features", "browser-components", "--lib") -TestArgs @("components") -EnvVars @{ VERVE_NO_SYSTEM_DIALOGS = "1" }),
+                        (New-Step -CargoArgs @("-p", "verve-electron", "--features", "browser-components", "--test", "app") -TestArgs @("browser_components")),
+                        (New-Step -CargoArgs @("-p", "verve-electron", "--test", "app") -TestArgs @("browser_components")),
+                        (New-Step -CargoArgs @("-p", "verve-browser", "--no-default-features", "--features", "rune,web,devtools", "--test", "rune") -TestArgs @("components::"))
+                    )
+                }
                 "window" {
                     return @((New-Step -CargoArgs @(
-                        "-p", "verve-browser", "--no-default-features", "--features", "rune,devtools",
+                        "-p", "verve-browser", "--no-default-features", "--features", "rune,web,devtools",
                         "--bin", "verve-browser-rune", "--test", "rune"
                     )))
                 }
@@ -715,6 +727,10 @@ function Map-PathToTargets {
         '^crates/verve-dom/tests/css/matrix\.rs$'    { return @("dom:css-matrix") }
         '^crates/verve-dom/'                         { return @("dom:") }
         '^crates/(verve-layout|taffy)/'                      { return @("layout:") }
+        '^crates/verve-browser-components/' { return @("browser:components") }
+        '^crates/verve-browser/(src/(app/(tests/)?|ui/)components(\.rs$|/)|tests/rune/components\.rs$)' { return @("browser:components") }
+        '^crates/verve-gpui/src/components(\.rs$|/)' { return @("browser:components") }
+        '^crates/verve-electron/(src/api|tests/app)/browser_components(\.rs$|/)' { return @("browser:components") }
         '^(crates/verve-electron/|tests/electron/)'  { return @("electron:") }
         '^crates/verve-gpui/'                        { return @("gpui:") }
         '^crates/verve-gpu/'                         { return @("gpu:") }
@@ -852,7 +868,8 @@ function Invoke-Changed {
         $idx = $t.IndexOf(':')
         $m = $t.Substring(0, $idx)
         $feat = $t.Substring($idx + 1)
-        if (-not [string]::IsNullOrEmpty($feat) -and $wholeMods.Contains($m)) { continue }
+        # The default browser suite does not enable the optional GPUI and Electron hosts.
+        if ($t -ne "browser:components" -and -not [string]::IsNullOrEmpty($feat) -and $wholeMods.Contains($m)) { continue }
         if ($hasAllJ7 -and $t -like "boa:jit-t2:*") { continue }
         $finalTargets.Add($t)
     }

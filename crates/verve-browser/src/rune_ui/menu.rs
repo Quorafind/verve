@@ -30,6 +30,8 @@ impl Browser {
             can_back: tab.session.can_back(),
             can_forward: tab.session.can_forward(),
             loading: tab.session.is_loading(),
+            #[cfg(feature = "renderer-process")]
+            renderer_pid: tab.session.renderer_pid(),
             little: self.is_little(),
             preview: self.model().peek_parent().is_some(),
         };
@@ -79,6 +81,8 @@ impl Browser {
             Back => return self.navigate(Navigation::Back),
             Forward => return self.navigate(Navigation::Forward),
             Reload => return self.navigate(Navigation::ReloadOrStop),
+            #[cfg(feature = "renderer-process")]
+            CopyRendererPid(pid) => return tx.copy(pid.to_string()),
             CopyPage => {
                 if let Some(url) = verve_browser::shell::navigation::copy_url(tab.session.url()) {
                     tx.copy(url);
@@ -156,10 +160,11 @@ fn entries(menu: &PageMenu, t: BrowserTheme) -> (El, f32) {
             );
         }
         height += ROW;
+        let caption = item.caption();
         let mut entry = row()
             .key(item_key(index))
             .role("menuitem")
-            .label(item.label)
+            .label(caption.clone())
             .w_full()
             .h(ROW)
             .px(10.)
@@ -167,7 +172,7 @@ fn entries(menu: &PageMenu, t: BrowserTheme) -> (El, f32) {
             .radius(5.)
             .disabled(!item.enabled)
             .child(
-                text(item.label)
+                text(caption)
                     .font(TextStyle::new(13., 450.))
                     .truncate()
                     .color(Color::srgb(if item.enabled { t.text } else { t.muted })),

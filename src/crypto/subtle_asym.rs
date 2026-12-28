@@ -1,14 +1,18 @@
 //! WebCrypto `crypto.subtle` asymmetric support: RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP,
-//! ECDSA (P-256 / P-384), ECDH (P-256 / P-384), Ed25519, and X25519.
+//! ECDSA (P-256 / P-384), ECDH (P-256 / P-384), Ed25519, and X25519 — and the JWK objects that
+//! `node:crypto`'s `KeyObject.export({ format: 'jwk' })` shares with `subtle.exportKey`.
 
 use boa_engine::{
-    Context, JsData, JsObject, JsResult, JsValue, js_string, object::builtins::JsUint8Array,
+    Context, JsData, JsObject, JsResult, JsString, JsValue, js_string,
+    object::builtins::JsUint8Array,
 };
 use boa_heap::Trace;
 use rsa::traits::PublicKeyParts as _;
 
-use super::keys::{AsymKey, Curve, parse_pkcs8_der, parse_raw_public, parse_spki_der};
-use super::node_asym::{jwk_object_from_key, key_from_jwk_object};
+use super::keys::{
+    AsymKey, Curve, key_from_jwk, key_to_jwk_fields, parse_pkcs8_der, parse_raw_public,
+    parse_spki_der,
+};
 use super::ops::{
     RsaEncPadding, RsaSignPadding, derive_shared_secret, generate_ec, generate_ed25519,
     generate_rsa, generate_x25519, rsa_decrypt, rsa_encrypt, sign_asymmetric, verify_asymmetric,
@@ -17,7 +21,37 @@ use super::{
     HashAlg, algorithm_name, array_buffer, buffer_member, dom_error, hash_member, not_supported,
     number_member, usages_of,
 };
-use crate::native::{arg, array, get, js_text, object, text_of, type_error};
+use crate::native::{arg, array, coded_error, get, js_text, object, text_of, type_error};
+
+// ─── JWK objects ────────────────────────────────────────────────────────────────────────────
+// `node:crypto`'s `KeyObject.export({ format: 'jwk' })` and `crypto.subtle`'s
+// `importKey`/`exportKey` both speak JWK, so the two directions live with the web bindings that
+// `node` compiles too.
+
+pub(super) fn jwk_object_from_key(key: &AsymKey, context: &mut Context) -> JsResult<JsObject> {
+    let fields = key_to_jwk_fields(key)
+        .map_err(|m| coded_error(context, &m, "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE"))?;
+    let jwk = object(context);
+    for (k, v) in fields {
+        jwk.set(JsString::from(k), js_text(&v), false, context)?;
+    }
+    Ok(jwk)
+}
+
+pub(super) fn key_from_jwk_object(jwk: &JsValue, context: &mut Context) -> Result<AsymKey, String> {
+    let mut fields = std::collections::HashMap::<String, String>::new();
+    for name in [
+        "kty", "crv", "x", "y", "d", "n", "e", "p", "q", "dp", "dq", "qi",
+    ] {
+        if let Ok(val) = get(jwk, name, context)
+            && let Some(s) = val.as_string()
+        {
+            fields.insert(name.to_owned(), s.to_std_string_escaped());
+        }
+    }
+    key_from_jwk(|k| fields.get(k).cloned())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AsymWebAlg {
     RsaPkcs1(HashAlg),

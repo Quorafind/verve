@@ -779,10 +779,17 @@ fn hash_of(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// Picks up to 4 distinct non-whitespace `(char, glyph_id)` samples from a shaped fallback run.
-fn collect_fallback_samples(text: &str, glyphs: &[gpui::ShapedGlyph]) -> Vec<(char, u16)> {
+/// 每个回退字体仅在首次取得有效样本时记录，空白段不占用后续机会。
+fn first_fallback_samples(
+    recorded: &mut HashSet<FontId>,
+    text: &str,
+    shaped: &gpui::ShapedRun,
+) -> Option<Vec<(char, u16)>> {
+    if recorded.contains(&shaped.font_id) {
+        return None;
+    }
     let mut samples = Vec::new();
-    for g in glyphs {
+    for g in &shaped.glyphs {
         let Ok(gid) = u16::try_from(g.id.0) else {
             continue;
         };
@@ -800,7 +807,11 @@ fn collect_fallback_samples(text: &str, glyphs: &[gpui::ShapedGlyph]) -> Vec<(ch
             break;
         }
     }
-    samples
+    if samples.is_empty() {
+        return None;
+    }
+    recorded.insert(shaped.font_id);
+    Some(samples)
 }
 
 fn line_gap_em(family: &str) -> f32 {
@@ -1104,16 +1115,11 @@ impl TextMeasurer for GpuiMeasurer {
         }
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::ShapeStart);
         let layout = shape_line(&mut inner, &self.core.system, text, font, size);
-        let (own_ids, fallback_meta) = inner
+        let (own_ids, lang) = inner
             .fonts
             .get(&font)
-            .map(|r| {
-                (
-                    Some((r.primary_id, r.fallbacks_id)),
-                    Some((r.base.weight.0, r.base.style, r.fallbacks.clone())),
-                )
-            })
-            .unwrap_or((None, None));
+            .map(|r| (Some((r.primary_id, r.fallbacks_id)), r.lang))
+            .unwrap_or((None, [0; 4]));
         let mut glyphs: Vec<PlacedGlyph> = layout
             .runs
             .iter()
@@ -1126,25 +1132,24 @@ impl TextMeasurer for GpuiMeasurer {
                 let drawn = if is_own {
                     font
                 } else {
-                    if !inner.recorded_fallbacks.contains(&shaped.font_id) {
-                        let samples = collect_fallback_samples(text, &shaped.glyphs);
-                        if !samples.is_empty() {
-                            inner.recorded_fallbacks.insert(shaped.font_id);
-                            let (weight, style, fallbacks) = fallback_meta.clone().unwrap_or((
-                                400.,
-                                FontStyle::Normal,
-                                Vec::new(),
-                            ));
-                            crate::glyph_raster::register_fallback_hint(
-                                shaped.font_id,
-                                crate::glyph_raster::FallbackFontHint {
-                                    weight,
-                                    style,
-                                    fallbacks,
-                                    samples,
-                                },
-                            );
-                        }
+                    if let Some(samples) =
+                        first_fallback_samples(&mut inner.recorded_fallbacks, text, shaped)
+                    {
+                        // 只在实际登记时复制回退链，不为普通文字或已知回退字体分配。
+                        let (weight, style, fallbacks) = inner
+                            .fonts
+                            .get(&font)
+                            .map(|r| (r.base.weight.0, r.base.style, r.fallbacks.clone()))
+                            .unwrap_or((400., FontStyle::Normal, Vec::new()));
+                        crate::glyph_raster::register_fallback_hint(
+                            shaped.font_id,
+                            crate::glyph_raster::FallbackFontHint {
+                                weight,
+                                style,
+                                fallbacks,
+                                samples,
+                            },
+                        );
                     }
                     FontKey(shaped.font_id.0 as u64)
                 };
@@ -1158,15 +1163,16 @@ impl TextMeasurer for GpuiMeasurer {
             })
             .collect();
         let mut width = f32::from(layout.width);
-        let lang = inner
-            .fonts
-            .get(&font)
-            .map_or([0; 4], |resolved| resolved.lang);
         if lang != [0; 4] {
             let mut delta = 0.;
             for run in glyphs.chunk_by_mut(|before, after| before.font == after.font) {
-                let table = self.glyph_table(&mut inner, Self::font_id(run[0].font));
-                let table = table.filter(|table| table.has_localization(lang));
+                // 纯表情段无需本地化。组合表情的字形和单码点不对应，反查回退字体
+                // 可能遍历整个系统字体集。仍需保留前面字形引起的横向偏移。
+                let table = run
+                    .iter()
+                    .find(|glyph| !glyph.is_emoji)
+                    .and_then(|glyph| self.glyph_table(&mut inner, Self::font_id(glyph.font)))
+                    .filter(|table| table.has_localization(lang));
                 if table.is_none() && delta == 0. {
                     continue;
                 }

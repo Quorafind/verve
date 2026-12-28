@@ -1,0 +1,11 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "click", "key": "space-theme", "hold": 0.03 },
+  { "t": 0.18, "type": "click", "key": "theme-color-Pine", "hold": 0.03 },
+  { "t": 0.32, "type": "drag", "key": "theme-intensity", "dx": 55, "dy": 0, "dur": 0.12 },
+  { "t": 0.54, "type": "drag", "key": "theme-grain", "dx": -50, "dy": 0, "dur": 0.12 },
+  { "t": 0.74, "type": "click", "key": "theme-done", "hold": 0.03 },
+  { "t": 0.90, "type": "click", "key": "space-theme", "hold": 0.03 },
+  { "t": 1.02, "type": "click", "key": "theme-reset", "hold": 0.03 },
+  { "t": 1.13, "type": "key", "name": "Escape" }
+]

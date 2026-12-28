@@ -1,0 +1,554 @@
+//! 子进程入口。输入管道随父进程而关闭，即使 JS 卡住也能结束进程。
+//! 文档线程执行脚本和布局，主线程按宿主发放的单帧额度栅格化。
+#[cfg(windows)]
+pub(super) mod media;
+
+use std::collections::HashMap;
+use std::io::{self, BufReader};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+
+use verve::isolate::{Health, Isolate};
+use verve_page::PageInput;
+use verve_webview::screenshot::GlyphRaster;
+
+use super::super::{PageConfig, WebPageGuest, job::Job, sandbox_runtime};
+use super::wire::{self, Start, ToHost, ToPage};
+use super::{Mode, frame::Encoder, inspection::Inspector, invalid};
+use crate::{cookies::renderer as profile, net::renderer as network};
+
+fn emit(message: ToHost) -> io::Result<()> {
+    // 帧中大块像素直接写入管道，其他消息在持锁前完成编码。报文不可交错。
+    use std::io::Write;
+    if matches!(message, ToHost::Frame(_) | ToHost::Screenshot(_)) {
+        return wire::write_pixels(&mut io::stdout().lock(), message);
+    }
+    let bytes = wire::encode(&message)?;
+    drop(message);
+    let mut output = io::stdout().lock();
+    output.write_all(&bytes)?;
+    output.flush()
+}
+
+pub(super) fn send(message: ToHost) {
+    if let Err(error) = emit(message) {
+        eprintln!("renderer output: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[derive(Default)]
+struct Calls {
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, mpsc::SyncSender<profile::Response>>>,
+}
+
+impl Calls {
+    fn request(&self, request: profile::Request) -> Option<profile::Response> {
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ticket, tx);
+        send(ToHost::Profile(ticket, request));
+        // 只有文档线程可同步读取站点状态。独立的输入线程在管道断开时终止进程。
+        rx.recv().ok()
+    }
+
+    fn answer(&self, ticket: u64, response: profile::Response) -> io::Result<()> {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&ticket)
+            .ok_or_else(|| invalid("unknown profile response"))?;
+        tx.send(response)
+            .map_err(|_| invalid("profile receiver gone"))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Presentation {
+    visible: bool,
+    generation_start: u64,
+    dark: bool,
+    scale: f32,
+}
+
+/// 只有绘制线程取帧，只有输入线程归还额度。两者共用一个状态，
+/// 避免回执落在检查额度与登记等待之间，导致帧槽无人再读。
+struct FrameCredit(AtomicU8);
+
+impl FrameCredit {
+    const READY: u8 = 0;
+    const BUSY: u8 = 1;
+    const DEFERRED: u8 = 2;
+
+    fn new() -> Self {
+        Self(AtomicU8::new(Self::READY))
+    }
+
+    fn take<T>(&self, visible: bool, take_view: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !visible {
+            // 冻结时丢弃帧槽，取消等待但不能提前归还旧帧的额度。
+            drop(take_view());
+            let _ = self.0.compare_exchange(
+                Self::DEFERRED,
+                Self::BUSY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return None;
+        }
+        // 回执先到就直接读帧槽，否则由回执唤醒。等待期间由 Isolate 合并快照。
+        let state = self.0.compare_exchange(
+            Self::BUSY,
+            Self::DEFERRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if state != Err(Self::READY) {
+            return None;
+        }
+        let view = take_view()?;
+        self.0.store(Self::BUSY, Ordering::Release);
+        Some(view)
+    }
+
+    fn consumed(&self) -> bool {
+        self.0.swap(Self::READY, Ordering::AcqRel) == Self::DEFERRED
+    }
+}
+
+struct Control {
+    page: Mutex<Isolate<WebPageGuest>>,
+    wake: verve::Waker,
+    calls: Arc<Calls>,
+    profile: Arc<profile::Client>,
+    net: Arc<network::Client>,
+    diagnostics: Arc<AtomicBool>,
+    display: Arc<Mutex<Presentation>>,
+    credit: FrameCredit,
+    capture: AtomicU64,
+}
+
+impl Control {
+    fn read(&self, mut reader: BufReader<io::Stdin>) -> io::Result<()> {
+        loop {
+            match wire::read::<ToPage>(&mut reader)? {
+                ToPage::Start(_) => return Err(invalid("duplicate renderer start")),
+                ToPage::Profile(0, rules) => self.profile.receive(rules)?,
+                ToPage::Profile(ticket, value) => self.calls.answer(ticket, value)?,
+                ToPage::Network(response) => self.net.receive(response),
+                ToPage::Diagnostics => self.diagnostics.store(true, Ordering::Release),
+                ToPage::Capture(token) => {
+                    if token == 0 || self.capture.swap(token, Ordering::AcqRel) != 0 {
+                        return Err(invalid("invalid capture request"));
+                    }
+                    (self.wake)();
+                }
+                ToPage::FrameConsumed => {
+                    if self.credit.consumed() {
+                        (self.wake)();
+                    }
+                }
+                ToPage::Interrupt => {
+                    self.page
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .interrupt();
+                }
+                ToPage::Job { serial, mut job } => {
+                    let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+                    if page.last_sent() != serial {
+                        return Err(invalid("out-of-order renderer job"));
+                    }
+                    let display = Arc::clone(&self.display);
+                    let wake = Arc::clone(&self.wake);
+                    page.send(move |guest, _| {
+                        // 只在文档线程应用对应命令时更新绘制参数，不能抢跑到旧帧前面。
+                        match &mut job {
+                            Job::Input(PageInput::Viewport { scale, .. }) => {
+                                display.lock().unwrap_or_else(PoisonError::into_inner).scale =
+                                    *scale;
+                            }
+                            Job::Input(PageInput::ColorScheme { dark }) => {
+                                display.lock().unwrap_or_else(PoisonError::into_inner).dark = *dark;
+                            }
+                            Job::Visibility { visible, .. }
+                            | Job::Input(PageInput::Visibility(visible)) => {
+                                let mut state =
+                                    display.lock().unwrap_or_else(PoisonError::into_inner);
+                                if state.visible != *visible {
+                                    state.visible = *visible;
+                                    state.generation_start = serial + 1;
+                                    wake();
+                                }
+                            }
+                            Job::Input(
+                                PageInput::Pointer { target, .. } | PageInput::Wheel { target, .. },
+                            ) => {
+                                // UI 只持有裁剪过的投影。真实命中要尊重完整布局的变换与滚动。
+                                if *target != Some(guest.document.dom().document) {
+                                    *target = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                        let flush = matches!(job, Job::Flush);
+                        let result = job.apply(guest);
+                        if flush {
+                            verve::js_profile::flush();
+                        }
+                        send(ToHost::Reply(serial, result));
+                    });
+                }
+            }
+        }
+    }
+
+    fn present(
+        &self,
+        signal: mpsc::Receiver<()>,
+        glyphs: Option<&dyn GlyphRaster>,
+        mut inspector: Option<Inspector>,
+        rgba_tiles: bool,
+    ) -> io::Result<()> {
+        let mut encoder = Encoder::default();
+        if rgba_tiles {
+            encoder.use_rgba_tiles();
+        }
+        let mut hidden = false;
+        while signal.recv().is_ok() {
+            let token = self.capture.swap(0, Ordering::AcqRel);
+            if token != 0 {
+                let inspector = inspector
+                    .as_ref()
+                    .ok_or_else(|| invalid("capture outside check mode"))?;
+                emit(ToHost::Screenshot(inspector.capture(token, glyphs)?))?;
+            }
+            let (events, view, display) = {
+                let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Health::Dead(reason) = page.health() {
+                    return Err(io::Error::other(reason));
+                }
+                // 读出帧槽前不能让新的可见性命令生效，否则会误丢恢复后的首帧。
+                let display = self.display.lock().unwrap_or_else(PoisonError::into_inner);
+                let view = self.credit.take(display.visible, || {
+                    page.take_view()
+                        .filter(|view| view.applied >= display.generation_start)
+                });
+                (page.take_events(), view, *display)
+            };
+            // 同一轮提交与标题要一起交给宿主，不能在两者之间唤醒窗口。
+            // 事件独立于帧额度，隐藏页的冻结回执也不能等待绘制。
+            if !events.is_empty() {
+                emit(ToHost::Events(events))?;
+            }
+            if !display.visible && !hidden {
+                encoder.reset();
+                if let Some(glyphs) = glyphs {
+                    glyphs.release_cached_glyphs();
+                }
+                // SVG 栅格缓存归绘制线程所有，页面线程冻结无法清除它。
+                verve_webview::screenshot::clear_vector_cache();
+                verve_page::allocator::purge();
+                emit(ToHost::Hidden)?;
+            }
+            hidden = !display.visible;
+            if let Some(view) = view {
+                if let Some(inspector) = &mut inspector {
+                    let timings = verve::timing::enabled() || verve_layout::trace::enabled();
+                    emit(ToHost::Observed(inspector.observe(view, timings)?))?;
+                } else {
+                    encoder.set_scale(display.scale);
+                    emit(ToHost::Frame(Box::new(encoder.encode(
+                        view,
+                        glyphs,
+                        display.dark,
+                    )?)))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn make_guest(
+    config: PageConfig,
+    profile: Arc<profile::Client>,
+    network: Option<Arc<network::Client>>,
+    lookup_proxy: bool,
+    #[cfg(feature = "devtools")] diagnostics: Arc<AtomicBool>,
+) -> WebPageGuest {
+    let partition = config.cookies.partition();
+    let shared = network.is_some();
+    let mut runtime = sandbox_runtime(
+        network.map(|transport| transport as Arc<dyn verve::transport::Transport>),
+        (lookup_proxy && !shared)
+            .then(crate::proxy::detect)
+            .flatten(),
+    );
+    if lookup_proxy && shared {
+        // 共享 HTTP 已在宿主选路。仅在本地套接字（如 WebSocket）首次需要时探测。
+        runtime.set_proxy_detector(crate::proxy::detect);
+    }
+    runtime.set_request_filter(Some(profile.clone()));
+    let cookies: Box<dyn verve_dom::CookieBackend> = if shared {
+        // HTTP Cookie 由宿主按请求附加，只有 document.cookie 可走脚本接口。
+        Box::new((*profile).clone())
+    } else {
+        eprintln!("verve renderer: shared network disabled, using temporary cookies");
+        runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
+        Box::new(config.cookies.clone())
+    };
+    #[cfg(feature = "devtools")]
+    runtime.set_console_sink(Some(Box::new(move |level, message, position| {
+        if diagnostics.load(Ordering::Acquire) {
+            use verve::Level;
+            send(ToHost::Console {
+                level: match level {
+                    Level::Log => 0,
+                    Level::Info => 1,
+                    Level::Warn => 2,
+                    Level::Error => 3,
+                    Level::Debug => 4,
+                },
+                message: message.to_owned(),
+                position: position.map(|p| (p.file.clone(), p.line, p.column)),
+            });
+        }
+    })));
+    #[cfg(windows)]
+    let media = media::deferred();
+    #[cfg(not(windows))]
+    let media = verve_page::default_media_backend();
+    let mut guest = WebPageGuest::install(
+        config,
+        media,
+        partition,
+        runtime,
+        Box::new((*profile).clone()),
+        cookies,
+    );
+    guest.lifecycle.release_hidden_early = true;
+    guest
+}
+
+pub(super) fn run(
+    id: u64,
+    generation: u64,
+    fonts: impl FnOnce() -> Result<super::Fonts, String>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(io::stdin());
+    let ToPage::Start(start) = wire::read::<ToPage>(&mut reader)? else {
+        return Err(invalid("expected renderer startup"));
+    };
+    if (start.load.tab_id, start.generation) != (id, generation) {
+        return Err(invalid("renderer identity mismatch"));
+    }
+    // 每份文档独占进程。限制单个进程的 T2 后台编译并发，避免每个标签
+    // 都创建一整组编译线程和临时缓冲。热点判断与同步编译策略不变。
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = verve::boa_engine::set_background_jit_worker_limit(std::num::NonZeroUsize::MIN);
+    }
+    if start.trace {
+        super::trace::forward();
+    }
+    let Start {
+        mode,
+        viewport,
+        remote_fonts,
+        timings,
+        ..
+    } = *start;
+    let inspector = match mode {
+        Mode::Check { capture_tab } => Some(Inspector::new(
+            (viewport.0 as u32, viewport.1 as u32),
+            capture_tab == Some(id),
+        )),
+        _ => None,
+    };
+    crate::locations::initialize(None)?;
+    if timings {
+        verve::timing::enable(|_| {});
+        if inspector.is_some() {
+            verve::timing::set_tick(crate::shell::frame::sample_startup);
+        }
+    }
+    let (measurer, glyphs) = if (mode == Mode::Headless || inspector.is_some()) && !remote_fonts {
+        let measurer: Arc<dyn verve_layout::TextMeasurer> =
+            Arc::new(verve_layout::HeadlessMeasurer);
+        (measurer, None)
+    } else {
+        let (measurer, glyphs) = fonts().map_err(io::Error::other)?;
+        (measurer, Some(glyphs))
+    };
+    emit(ToHost::Ready {
+        id,
+        generation,
+        pid: std::process::id(),
+    })?;
+    let (control, signal) = Control::spawn(*start, measurer)?;
+    let input = Arc::clone(&control);
+    thread::Builder::new()
+        .name("renderer-control".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            // 输入端独立于脚本和绘制。父进程消失、断管或读取异常都不能留下孤儿。
+            let status =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| input.read(reader)))
+                {
+                    Ok(Ok(())) => 0,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
+                    Ok(Err(error)) => {
+                        eprintln!("renderer input: {error}");
+                        1
+                    }
+                    Err(_) => 1,
+                };
+            std::process::exit(status);
+        })?;
+    control.present(signal, glyphs.as_deref(), inspector, mode == Mode::Rune)
+}
+
+impl Control {
+    fn spawn(
+        start: Start,
+        measurer: Arc<dyn verve_layout::TextMeasurer>,
+    ) -> io::Result<(Arc<Self>, mpsc::Receiver<()>)> {
+        let Start {
+            load,
+            viewport,
+            scale,
+            dark,
+            visible,
+            remote_fonts,
+            network,
+            lookup_proxy,
+            rules,
+            diagnostics,
+            generation,
+            ..
+        } = start;
+        let calls = Arc::<Calls>::default();
+        let caller = Arc::clone(&calls);
+        let profile = profile::Client::new(
+            Arc::new(move |request| caller.request(request)),
+            Arc::new(|request| send(ToHost::Profile(0, request))),
+        );
+        profile.receive(rules)?;
+        let net = network::Client::new(Arc::new(|request| send(ToHost::Network(request))));
+        let diagnostics = Arc::new(AtomicBool::new(diagnostics));
+        let config = PageConfig {
+            viewport,
+            scale,
+            dark,
+            visible,
+            measurer,
+            remote_fonts,
+            cookies: crate::cookies::BrowserCookies::new(),
+            frame_waker: None,
+            live_videos: None,
+        };
+        let (tx, signal) = mpsc::sync_channel(1);
+        let wake: verve::Waker = Arc::new(move || {
+            let _ = tx.try_send(());
+        });
+        let client = Arc::clone(&profile);
+        let transport = network.then(|| Arc::clone(&net));
+        #[cfg(feature = "devtools")]
+        let diag = Arc::clone(&diagnostics);
+        let changed = Arc::clone(&wake);
+        let page = Isolate::spawn(
+            load.options(generation),
+            move || {
+                make_guest(
+                    config,
+                    client,
+                    transport,
+                    lookup_proxy,
+                    #[cfg(feature = "devtools")]
+                    diag,
+                )
+            },
+            move || changed(),
+        )?;
+        let poker = page.poker();
+        page.send(move |guest, _| {
+            guest.attach_waker(poker);
+            guest.diag_tab_id = load.tab_id;
+            load.run(guest);
+        });
+        let control = Arc::new(Self {
+            page: Mutex::new(page),
+            wake,
+            calls,
+            profile,
+            net,
+            diagnostics,
+            display: Arc::new(Mutex::new(Presentation {
+                visible,
+                generation_start: 1,
+                dark,
+                scale,
+            })),
+            credit: FrameCredit::new(),
+            capture: AtomicU64::new(0),
+        });
+        Ok((control, signal))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameCredit;
+
+    #[test]
+    fn early_ack_needs_no_wake_and_empty_slots_spend_no_credit() {
+        let credit = FrameCredit::new();
+        assert_eq!(credit.take(true, || Some(1)), Some(1));
+        assert!(!credit.consumed());
+        assert_eq!(credit.take(true, || None::<u64>), None);
+        assert_eq!(credit.take(true, || Some(2)), Some(2));
+        assert!(!credit.consumed());
+    }
+
+    #[test]
+    fn late_ack_wakes_once_and_keeps_the_newest_pending_view() {
+        let credit = FrameCredit::new();
+        assert_eq!(credit.take(true, || Some(1)), Some(1));
+        let mut slot = None;
+        for version in 2..=8 {
+            slot = Some(version);
+            assert_eq!(credit.take(true, || slot.take()), None);
+            assert_eq!(slot, Some(version));
+        }
+        assert!(credit.consumed());
+        assert!(!credit.consumed());
+        assert_eq!(credit.take(true, || slot.take()), Some(8));
+    }
+
+    #[test]
+    fn hiding_discards_the_slot_but_restore_still_respects_the_old_ack() {
+        for ack_before_restore in [false, true] {
+            let credit = FrameCredit::new();
+            assert_eq!(credit.take(true, || Some(1)), Some(1));
+            let mut slot = Some(2);
+            assert_eq!(credit.take(true, || slot.take()), None);
+            assert_eq!(credit.take(false, || slot.take()), None);
+            assert!(slot.is_none());
+            slot = Some(3);
+            if ack_before_restore {
+                assert!(!credit.consumed());
+            } else {
+                assert_eq!(credit.take(true, || slot.take()), None);
+                assert!(credit.consumed());
+            }
+            assert_eq!(credit.take(true, || slot.take()), Some(3));
+        }
+    }
+}

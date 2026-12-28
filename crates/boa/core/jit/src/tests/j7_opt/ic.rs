@@ -6,6 +6,67 @@ use super::t2_eager_context;
 use boa_core::{Context, vm::TierMode};
 
 #[test]
+fn t2_missing_named_reads_recheck_the_live_prototype() {
+    let ctx = &mut t2_eager_context();
+    ctx.heap_mut().set_move_all(true);
+    ctx.heap_mut().set_verify_on_gc(true);
+    ctx.eval(Source::from_bytes(
+        r#"
+        const row = { id: 42 };
+        function readProbe(o) { return o.probeField; }
+        function readKey(o, k) { return o[k]; }
+        function check(actual, expected) {
+            if (actual !== expected) throw Error("unexpected property result");
+        }
+        for (let i = 0; i < 256; ++i) {
+            check(readProbe(row), undefined);
+            check(readKey(row, "probeField"), undefined);
+        }
+        "#,
+    ))
+    .expect("warm missing named reads");
+    crate::opt::bg::wait_bg_compiles_for_test(ctx);
+    ctx.collect_heap();
+    ctx.eval(Source::from_bytes(
+        r#"
+        check(readProbe(row), undefined);
+        Object.prototype.probeField = 17;
+        check(readProbe(row), 17);
+        check(readKey(row, "probeField"), 17);
+        delete Object.prototype.probeField;
+        check(readProbe(row), undefined);
+
+        let calls = 0;
+        const parent = Object.create(null);
+        Object.setPrototypeOf(row, parent);
+        check(readProbe(row), undefined);
+        Object.defineProperty(parent, "probeField", {
+            configurable: true, get() { ++calls; return this.id; }
+        });
+        check(readProbe(row), 42);
+        check(Reflect.get(row, "probeField", { id: 91 }), 91);
+        check(calls, 2);
+        delete parent.probeField;
+        check(readProbe(row), undefined);
+        const key = Symbol("probeField");
+        parent[key] = 3;
+        parent[7] = 4;
+        check(readKey(row, key), 3);
+        check(readKey(row, "7"), 4);
+        Object.setPrototypeOf(parent, { probeField: 5 });
+        check(readProbe(row), 5);
+        const proxy = new Proxy(Object.create(null), {
+            get(t, k, receiver) { ++calls; return receiver.id + 1; }
+        });
+        Object.setPrototypeOf(row, proxy);
+        check(readProbe(row), 43);
+        check(calls, 3);
+        "#,
+    ))
+    .expect("recheck prototype and preserve receiver semantics");
+}
+
+#[test]
 fn t2_optimizes_objects_prototypes_dense_and_typed_arrays() {
     let ctx = &mut t2_eager_context();
     ctx.heap_mut().set_move_all(true);

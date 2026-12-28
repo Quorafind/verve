@@ -1,13 +1,14 @@
 //! Rune 只负责把浏览器模型映射到窗口控件。页面内容来自 Verve 的显示清单。
 
-use rune::{Color, Cx, El, PointerButton, TextStyle, col, el, row, text};
+use rune::{Color, Cx, El, PointerButton, ScrollSpec, TextStyle, col, el, row, text};
+use verve_browser::shell::components::Dock;
 use verve_browser::shell::icons::ChromeIcon as Icon;
 use verve_browser::shell::layout::{FRAME_PAD, FRAME_RADIUS, TitlebarStyle as Bar};
 use verve_browser::shell::theme::BrowserTheme as Theme;
 
 use super::{
-    boosts, browser::Browser, icons::icon, journal, little, menu, panes, prompt, select, settings,
-    sidebar, sidebar_layout, switcher, titlebar,
+    boosts, browser::Browser, customize, icons::icon, journal, little, menu, panes, prompt, select,
+    settings, sidebar, sidebar_layout, switcher, titlebar,
 };
 
 pub(super) fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
@@ -25,11 +26,13 @@ pub(super) fn button(
     enabled: bool,
     press: fn(&mut Browser),
 ) -> El {
-    let ink = Color::srgb(if enabled && img != Icon::Sidebar {
-        t.text
-    } else {
-        t.muted
-    });
+    let ink = Color::srgb(
+        if enabled && !matches!(img, Icon::Sidebar | Icon::SidebarRight) {
+            t.text
+        } else {
+            t.muted
+        },
+    );
     let b = el()
         .key(key)
         .role("button")
@@ -53,7 +56,12 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
     if s.gpu.replace(gpu) != gpu {
         (s.wake)();
     }
-    let t = Theme::new(s.dark).tinted(s.workspace.current().color, s.dark);
+    let t = match &s.sidebar_menu {
+        Some(menu) if menu.kind == verve_browser::shell::sidebar::MenuKind::Theme => {
+            Theme::for_glass(menu.color, menu.glass, s.dark)
+        }
+        _ => Theme::for_space(s.workspace.current(), s.dark),
+    };
     let size = cx.window_size();
     let mut root = if s.fullscreen {
         page(s, s.active, t, 0.)
@@ -70,13 +78,15 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
         .child(root);
     for overlay in [
         panes::peek(s, t, size),
-        sidebar_layout::floating(s, t, cx.chrome_insets().leading),
+        sidebar_layout::floating(s, t, cx),
+        sidebar::overlay(s, t, cx),
         journal::overlay(s, t, size),
         boosts::overlay(s, t, size),
         prompt::overlay(s, t, size),
         switcher::overlay(s, t, size),
         select::overlay(s, t),
         menu::overlay(s, t, size),
+        customize::overlay(s, t, cx),
     ]
     .into_iter()
     .flatten()
@@ -108,16 +118,19 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
 fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
     cx.caption_color(Color::srgb(t.muted));
     let insets = cx.chrome_insets();
-    let mut root = row()
-        .key("desktop")
-        .w_full()
-        .h_full()
-        .fill(Color::srgb(t.chrome));
-    let layout = s.window_layout();
-    if layout.sidebar.is_some() {
+    let (components, layout) = s.component_layout(cx.window_size());
+    let panels = sidebar::Panels::new(s, t);
+    let mut root = super::glass::desktop(
+        row().key("desktop").w_full().h_full(),
+        s,
+        cx,
+        t.glass,
+        layout,
+    );
+    if let Some(left) = layout.sidebar {
         root = root
-            .child(sidebar::sidebar(s, t, insets.leading))
-            .child(sidebar_layout::grip(t));
+            .child(panels.side(Dock::Left, left, insets.leading))
+            .child(sidebar_layout::grip(t, Dock::Left));
     }
     let (w, h) = layout.content_size(cx.window_size());
     let (width, height) = (w + 2., h + 2.);
@@ -130,7 +143,11 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
         .fill(Color::srgb(t.page))
         .shadow(2., 6., Color::BLACK.alpha(0.07))
         .child(panes::pages(s, t, cx.window_size(), (w, h), cx.env().scale));
-    let content = col()
+    // 系统按钮占用的空间只需留一次，侧栏若覆盖了整段按钮区，中间的顶栏不再重复留白。
+    let leading = (insets.leading - layout.sidebar.unwrap_or_default()).max(0.);
+    let trailing = (insets.trailing - layout.right_sidebar.unwrap_or_default()).max(0.);
+    let (title, address) = titlebar::top(s, t, width, leading, trailing, &components);
+    let mut content = col()
         .key("browser-content")
         .h_full()
         .pl(if layout.sidebar.is_some() {
@@ -138,16 +155,37 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
         } else {
             FRAME_PAD
         })
-        .pr(FRAME_PAD)
-        .child(titlebar::top(s, t, width, insets.leading, insets.trailing))
-        .child(frame);
+        .pr(if layout.right_sidebar.is_some() {
+            0.
+        } else {
+            FRAME_PAD
+        })
+        .child(title);
+    if layout.top_extra > 0. {
+        let mut top = col()
+            .key("top-components")
+            .w(width)
+            .h(layout.top_extra)
+            .scroll(ScrollSpec::default());
+        for component in components.top {
+            top = top.child(panels.top_row(component, width));
+        }
+        content = content.child(top);
+    }
+    content = content.child(frame);
     #[cfg(feature = "devtools")]
     let content = if let Some(panel) = super::console::panel(s) {
         content.child(panel)
     } else {
         content
     };
-    root.child(content)
+    root = root.child(content);
+    if let Some(right) = layout.right_sidebar {
+        root = root
+            .child(sidebar_layout::grip(t, Dock::Right))
+            .child(panels.side(Dock::Right, right, insets.trailing));
+    }
+    root.children(address)
 }
 
 pub(super) fn page(s: &Browser, index: usize, t: Theme, radius: f32) -> El {

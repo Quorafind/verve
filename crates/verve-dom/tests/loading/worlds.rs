@@ -72,6 +72,48 @@ fn a_node_has_an_object_in_each_world_and_expandos_are_not_shared() {
 }
 
 #[test]
+fn first_child_and_sibling_keep_each_world_s_expandos_across_relink_and_gc() {
+    on_page(|| {
+        let (mut page, world) = two_worlds();
+        // 只通过 DOM 保活，两个世界都不留下指向子节点的全局变量。
+        page.eval(
+            r#"document.body.innerHTML = '<section><span>a</span></section><div></div>';
+               (() => {
+                 const list = document.body.firstChild;
+                 const item = document.createElement('span');
+                 item.mark = 'main';
+                 list.appendChild(item);
+               })();"#,
+        );
+        assert_eq!(
+            in_world(
+                &mut page,
+                world,
+                r#"(() => {
+                     const list = document.body.firstChild;
+                     const item = list.firstChild.nextSibling;
+                     if (item.mark !== undefined) return 'shared';
+                     item.mark = 'isolated';
+                     list.nextSibling.appendChild(item);
+                     return item === list.nextSibling.firstChild;
+                   })()"#,
+            ),
+            "true"
+        );
+        page.document.sweep(&mut page.runtime);
+        page.document.sweep(&mut page.runtime);
+        let check = r#"(() => {
+            const list = document.body.firstChild;
+            const item = list.nextSibling.firstChild;
+            return [list.firstChild.nextSibling === null, item instanceof HTMLSpanElement,
+                    item.parentNode === list.nextSibling, item.mark].join();
+        })()"#;
+        assert_eq!(page.eval(check), "true,true,true,main");
+        assert_eq!(in_world(&mut page, world, check), "true,true,true,isolated");
+    });
+}
+
+#[test]
 fn a_built_in_of_one_world_is_not_the_others() {
     on_page(|| {
         let (mut page, world) = two_worlds();

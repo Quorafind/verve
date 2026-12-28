@@ -68,6 +68,7 @@ mod storage;
 mod update;
 mod window_state;
 pub mod woff;
+#[cfg(feature = "web-worker")]
 mod worker;
 mod world;
 mod xml;
@@ -100,10 +101,14 @@ pub use controls::range_drag::SliderRun;
 pub use controls::select_keys::TypeAhead;
 pub use cookies::{CookieBackend, cookie_expires};
 pub use css::{Computed, Environment, FontQuery, FontUnitProvider, FontUnits, Style};
+#[cfg(feature = "renderer-process")]
+pub use dom::host::{HostSnapshot, bounded_vec};
 pub use dom::{Direction, RangeData, RangeError};
 pub use dom::{Dom, Namespace, Node, NodeId, NodeKind};
 pub use drag::{DropEffect, ExternalDrag};
 pub use field::{Draft, utf8_offset_to_utf16, utf16_offset_to_utf8};
+#[cfg(all(feature = "renderer-process", any(unix, windows)))]
+pub use input::native_paths;
 pub use input::{Key, Modifiers, Pointer};
 pub use install::install;
 pub(crate) use install::install_classes;
@@ -123,7 +128,10 @@ pub use rect::Rect;
 pub use request::Request;
 pub use snapshot::{Snapshot, SnapshotData};
 pub use state::FrameClock;
-pub use storage::{FileStorage, StorageBackend, WebStorageArea};
+pub use storage::{
+    FileStorage, StorageBackend, StorageChange, StorageOperation, StorageRead, StorageReply,
+    WebStorageArea,
+};
 pub use world::{create_world, insert_stylesheet, remove_stylesheet};
 
 use state::{Shared, SheetOwner, shared};
@@ -301,27 +309,50 @@ impl Document {
     /// The viewport's size: `innerWidth`, `innerHeight`, what `@media` asks of. The window
     /// hears `resize`, and `matchMedia` lists whose answer moved hear `change`.
     pub fn set_viewport(&self, runtime: &mut verve::Runtime, width: f32, height: f32) {
-        {
+        let scale = self.state.borrow().env.device_pixel_ratio;
+        self.set_viewport_with_scale(runtime, width, height, scale);
+    }
+
+    /// 同时更新 CSS 视口和设备像素比。仅切换显示密度时通知媒体查询，
+    /// 不触发窗口 resize，避免脚本把未改变的逻辑尺寸重新布局一遍。
+    pub fn set_viewport_with_scale(
+        &self,
+        runtime: &mut verve::Runtime,
+        width: f32,
+        height: f32,
+        scale: f32,
+    ) {
+        let resized = {
             let mut state = self.state.borrow_mut();
-            if state.env.width == width && state.env.height == height {
+            let resized = state.env.width != width || state.env.height != height;
+            let scale = if scale.is_finite() && scale > 0. {
+                scale
+            } else {
+                state.env.device_pixel_ratio
+            };
+            if !resized && state.env.device_pixel_ratio == scale {
                 return;
             }
             let mut next = state.env.clone();
             next.width = width;
             next.height = height;
+            next.device_pixel_ratio = scale;
             let computed = &mut self.view.borrow_mut().computed;
             let full = computed.viewport_changed(state.dom.html, &next);
             state.sync_environment(next, full, computed);
+            resized
+        };
+        if resized {
+            let context = runtime.context();
+            let global: JsValue = context.global_object().into();
+            let _ = bind::events::fire(
+                context,
+                &global,
+                "UIEvent",
+                "resize",
+                &[("bubbles", false.into()), ("cancelable", false.into())],
+            );
         }
-        let context = runtime.context();
-        let global: JsValue = context.global_object().into();
-        let _ = bind::events::fire(
-            context,
-            &global,
-            "UIEvent",
-            "resize",
-            &[("bubbles", false.into()), ("cancelable", false.into())],
-        );
         self.notify_media_changes(runtime);
     }
 
@@ -637,8 +668,13 @@ impl Document {
             state.scroll_extents.clear();
             state.scroll_extents.shrink_to_fit();
         }
-        self.view.borrow_mut().cached_snapshot = None;
+        {
+            let mut view = self.view.borrow_mut();
+            view.cached_snapshot = None;
+            view.computed.release_scratch_memo();
+        }
         let _ = self.sweep(runtime);
+        dom::release_selector_cache();
         runtime.release_idle_caches();
     }
 }
@@ -670,6 +706,87 @@ mod tests {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<super::Snapshot>();
         send_sync::<super::Changes>();
+    }
+
+    #[test]
+    fn idle_release_preserves_selectors_styles_and_live_nodes() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    document.body.innerHTML = '<div class="card" style="width:var(--w)"></div>';
+                    document.body.style.setProperty('--w', '17px');
+                    window.keptNode = document.querySelector('body > .card');
+                    window.keptStyle = getComputedStyle(keptNode);
+                    "#,
+                )
+                .expect("create live node and style");
+            let old = doc.snapshot();
+            let selector = "body > .card";
+            let node = old.dom.query(old.dom.document, selector).expect("card");
+            let held = crate::dom::parse_selector_cached(selector).expect("parse selector");
+            assert_eq!(old.styles.get(node, "width"), Some("17px"));
+
+            doc.release_transient_caches(&mut runtime);
+            doc.release_transient_caches(&mut runtime);
+            let rebuilt = crate::dom::parse_selector_cached(selector).expect("reparse selector");
+            assert!(!std::sync::Arc::ptr_eq(&held, &rebuilt));
+            assert_eq!(held.select(&doc.dom(), [node], None, true), vec![node]);
+            assert_eq!(doc.computed().get(node, "width"), Some("17px"));
+            let result = runtime
+                .eval(
+                    r#"
+                    document.body.style.setProperty('--w', '23px');
+                    [keptNode === document.querySelector('body > .card'), keptStyle.width].join('/');
+                    "#,
+                )
+                .expect("reuse node and update style");
+            assert_eq!(verve::print(&result), "true/23px");
+            assert_eq!(old.styles.get(node, "width"), Some("17px"));
+        });
+    }
+
+    #[test]
+    fn viewport_scale_updates_script_media_and_snapshot_without_spurious_resize() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            doc.set_viewport(&mut runtime, 640., 480.);
+            runtime
+                .eval(
+                    r#"
+                    document.head.innerHTML = '<style>body {width:10px} @media (min-resolution:144dpi) { body {width:20px} }</style>';
+                    window.query = matchMedia('(resolution: 1dppx)');
+                    window.events = [];
+                    query.addEventListener('change', e => events.push('media:' + e.matches));
+                    addEventListener('resize', () => events.push('size:' + innerWidth + '@' + devicePixelRatio));
+                    "#,
+                )
+                .expect("watch viewport");
+            let values = |runtime: &mut verve::Runtime| {
+                verve::print(
+                    &runtime
+                        .eval("[devicePixelRatio,query.matches,getComputedStyle(document.body).width,events.join(',')].join('/')")
+                        .expect("read viewport"),
+                )
+            };
+            assert_eq!(values(&mut runtime), "1/true/10px/");
+            doc.set_viewport_with_scale(&mut runtime, 640., 480., 1.5);
+            doc.set_viewport_with_scale(&mut runtime, 640., 480., 1.5);
+            doc.set_viewport_with_scale(&mut runtime, 640., 480., f32::NAN);
+            assert_eq!(values(&mut runtime), "1.5/false/20px/media:false");
+            let snapshot = doc.snapshot();
+            assert_eq!(snapshot.device_pixel_ratio, 1.5);
+            assert_eq!(snapshot.viewport, (640., 480.));
+            doc.set_viewport(&mut runtime, 720., 480.);
+            doc.set_viewport_with_scale(&mut runtime, 800., 600., 1.);
+            assert_eq!(
+                values(&mut runtime),
+                "1/true/10px/media:false,size:720@1.5,size:800@1,media:true"
+            );
+        });
     }
 
     #[test]

@@ -1,0 +1,13 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "key", "name": ",", "cmd": true },
+  { "t": 0.18, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
+  { "t": 0.25, "type": "click", "key": "tabBar-tab-1", "hold": 0.03 },
+  { "t": 0.38, "type": "move", "key": "page-title:Target", "wait_s": 5 },
+  { "t": 0.45, "type": "secondary-click", "key": "tabBar-tab-2", "hold": 0.03 },
+  { "t": 0.55, "type": "move", "key": "command-palette", "wait_s": 5 },
+  { "t": 0.62, "type": "key", "name": "Escape" },
+  { "t": 0.76, "type": "click", "key": "tabBar-close-2", "hold": 0.03 },
+  { "t": 0.92, "type": "click", "key": "page-ready", "hold": 0.03, "wait_s": 10 },
+  { "t": 1.12, "type": "move", "key": "page-title:Hit", "wait_s": 5 }
+]

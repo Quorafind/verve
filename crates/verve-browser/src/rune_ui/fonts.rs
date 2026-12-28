@@ -10,6 +10,7 @@ use verve_layout::{
     FontKey, FontMetrics, FontRequest, GlyphBuf, HeadlessMeasurer, PlacedGlyph, ShapedRun,
     TextMeasurer,
 };
+use verve_webview::screenshot::glyph::OutlineRaster;
 use verve_webview::screenshot::{GlyphMask, GlyphRaster};
 
 #[cfg(any(test, all(unix, not(target_vendor = "apple"))))]
@@ -20,10 +21,15 @@ type Job = Box<dyn FnOnce(&mut SystemTextEngine) + Send>;
 type RunKey = (FontKey, u32, Arc<str>);
 type MaskKey = (FontKey, u16, u32);
 
+// 与布局层的整形缓存预算一致，避免长文本让每个渲染进程额外保留数 MiB。
+#[cfg(feature = "renderer-process")]
+const RUN_BUDGET: usize = 2 << 20;
+
 pub(super) struct RuneFonts {
     sender: mpsc::Sender<Option<Job>>,
     worker: Option<thread::JoinHandle<()>>,
     cache: Mutex<Cache>,
+    outlines: OutlineRaster,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -62,12 +68,39 @@ struct Cache {
     keys: HashMap<Style, FontKey>,
     metrics: HashMap<(FontKey, u32), FontMetrics>,
     runs: HashMap<RunKey, Arc<ShapedRun>>,
+    #[cfg(feature = "renderer-process")]
+    run_bytes: usize,
     masks: HashMap<MaskKey, Option<Arc<GlyphMask>>>,
     mask_bytes: usize,
     web: HashMap<FontKey, Weak<web::Face>>,
 }
 
 impl Cache {
+    #[cfg(not(feature = "renderer-process"))]
+    fn remember_run(&mut self, key: RunKey, run: &Arc<ShapedRun>) {
+        if self.runs.len() >= 2048 {
+            self.runs.clear();
+        }
+        self.runs.insert(key, run.clone());
+    }
+
+    #[cfg(feature = "renderer-process")]
+    fn remember_run(&mut self, key: RunKey, run: &Arc<ShapedRun>) {
+        let cost = key.2.len() + run.glyphs.byte_size() + 160;
+        if cost > RUN_BUDGET {
+            return;
+        }
+        if self.run_bytes + cost > RUN_BUDGET || self.runs.len() >= 2048 {
+            self.runs.clear();
+            self.run_bytes = 0;
+        }
+        // 等待整形时同一条目可能已写入，重复请求只计一次。
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.runs.entry(key) {
+            self.run_bytes += cost;
+            entry.insert(run.clone());
+        }
+    }
+
     fn style(&self, key: FontKey) -> Style {
         self.styles
             .get(key.0 as usize)
@@ -122,6 +155,7 @@ impl RuneFonts {
             sender,
             worker: Some(worker),
             cache: Mutex::default(),
+            outlines: OutlineRaster::default(),
         })
     }
 
@@ -276,17 +310,28 @@ impl TextMeasurer for RuneFonts {
             })
         });
         if text.len() <= 512 && run.glyphs.len() <= 512 {
-            let mut cache = self.cache();
-            if cache.runs.len() >= 2048 {
-                cache.runs.clear();
-            }
-            cache.runs.insert(key, run.clone());
+            self.cache().remember_run(key, &run);
         }
         run
     }
 }
 
 impl GlyphRaster for RuneFonts {
+    #[cfg(feature = "renderer-process")]
+    fn release_cached_glyphs(&self) {
+        // 清理 SystemTextEngine 会使旧清单的 face 编号失效。只移走可重建的
+        // 两张表，在锁外归还容量，并保留样式、度量及文档字体的弱引用。
+        let _released = {
+            let mut cache = self.cache();
+            cache.run_bytes = 0;
+            cache.mask_bytes = 0;
+            (
+                std::mem::take(&mut cache.runs),
+                std::mem::take(&mut cache.masks),
+            )
+        };
+    }
+
     fn glyph(&self, font: FontKey, glyph: u32, size: f32) -> Option<Arc<GlyphMask>> {
         let glyph = u16::try_from(glyph).ok()?;
         let remote = if web::is_web(font) {
@@ -347,6 +392,45 @@ mod tests {
         assert_eq!(cache.mask_bytes, 0);
     }
 
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn hidden_renderer_releases_both_tables_but_keeps_font_keys() {
+        let fonts = RuneFonts {
+            sender: mpsc::channel().0,
+            worker: None,
+            cache: Mutex::default(),
+            outlines: OutlineRaster::default(),
+        };
+        let font = fonts.resolve(&["serif".into()], FontRequest::default());
+        let text = "A".repeat(512);
+        let run = HeadlessMeasurer.shape(&text, font, 18.);
+        let mask = Arc::new(GlyphMask {
+            left: 0,
+            top: -1,
+            width: 1,
+            height: 1,
+            coverage: vec![255],
+        });
+        {
+            let mut cache = fonts.cache();
+            for size in 1..=1024 {
+                cache.remember_run((font, (size as f32).to_bits(), text.as_str().into()), &run);
+                assert!(cache.run_bytes <= RUN_BUDGET);
+            }
+            assert!(!cache.runs.is_empty() && cache.runs.len() < 1024);
+            cache.remember_mask((font, 1, 18f32.to_bits()), Some(mask.clone()));
+            assert_eq!(cache.mask_bytes, 1);
+        }
+        fonts.release_cached_glyphs();
+        fonts.release_cached_glyphs();
+        let cache = fonts.cache();
+        assert_eq!((cache.run_bytes, cache.mask_bytes), (0, 0));
+        assert_eq!((cache.runs.capacity(), cache.masks.capacity()), (0, 0));
+        assert_eq!(cache.style(font).family, "serif");
+        assert_eq!(Arc::strong_count(&run), 1);
+        assert_eq!(Arc::strong_count(&mask), 1);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn shape_on_page_thread_and_rasterize_on_another() {
@@ -368,6 +452,15 @@ mod tests {
             assert!(mask.top < 0 && mask.coverage.iter().any(|&a| a > 0));
             let large = fonts.glyph(glyph.font, glyph.id, 36.).expect("缩放");
             assert!(large.height > mask.height);
+            #[cfg(feature = "renderer-process")]
+            {
+                fonts.release_cached_glyphs();
+                let restored = fonts
+                    .glyph(glyph.font, glyph.id, 36.)
+                    .expect("复用原字体编号");
+                assert_eq!(restored.coverage, large.coverage);
+                assert!(!Arc::ptr_eq(&restored, &large));
+            }
         }
     }
 }

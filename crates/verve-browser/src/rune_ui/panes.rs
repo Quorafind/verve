@@ -7,11 +7,10 @@ pub(super) use peek::peek;
 
 use rune::{Color, El, col, el, row};
 use verve_browser::shell::icons::ChromeIcon as Icon;
-use verve_browser::shell::layout::{CONTENT_RADIUS, truncate_title};
-use verve_browser::shell::panes::PANE_HEADER;
+use verve_browser::shell::layout::CONTENT_RADIUS;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 use verve_browser::url_bar::START_URL;
-use verve_browser::workspace::{Split, Tier};
+use verve_browser::workspace::Tier;
 
 use super::{browser::Browser, icons::icon, sidebar::dragged_tab, view};
 
@@ -27,10 +26,18 @@ impl Panes {
     pub(super) fn dragging(&self) -> bool {
         self.drag.is_some()
     }
+
+    pub(super) fn clear_drop(&mut self) {
+        self.drop_at = None;
+    }
 }
 
 impl Browser {
     pub(super) fn split_with(&mut self, host: u64, target: u64, left: bool) {
+        self.apply_split(host, target, left, None);
+    }
+
+    fn apply_split(&mut self, host: u64, target: u64, left: bool, page_width: Option<f32>) {
         self.panes.drop_at = None;
         let scope = self.model();
         if host == target || self.is_little() || self.fullscreen || scope.peek_parent().is_some() {
@@ -44,12 +51,12 @@ impl Browser {
             return;
         }
         self.cancel_pane_drag();
-        if !self
-            .workspace
-            .current_mut()
-            .split
-            .insert(host, target, left)
-        {
+        let split = &mut self.workspace.current_mut().split;
+        let inserted = match page_width {
+            Some(width) => split.insert_at_page(host, target, left, width),
+            None => split.insert(host, target, left),
+        };
+        if !inserted {
             self.toast(SPLIT_LIMIT);
             return;
         }
@@ -64,8 +71,7 @@ impl Browser {
             self.current().session.exit_fullscreen();
             self.fullscreen = false;
         }
-        if self.model().split_active() && self.workspace.current().split.panes.len() >= Split::LIMIT
-        {
+        if !self.model().can_add_pane() {
             self.toast(SPLIT_LIMIT);
             return;
         }
@@ -81,25 +87,9 @@ impl Browser {
         self.activate(self.active);
     }
 
-    fn detach_pane(&mut self, id: u64) {
-        let scope = self.model();
-        let split = &self.workspace.current().split;
-        if !scope.split_active() || scope.peek_parent().is_some() || !split.contains(id) {
+    pub(super) fn detach_pane(&mut self, id: u64) {
+        let Some(selected) = self.model().after_detaching_pane(id) else {
             return;
-        }
-        let selected = if self.current().meta.id == id {
-            let Some(other) = split
-                .panes
-                .iter()
-                .filter(|p| p.id != id)
-                .filter_map(|p| scope.tab_index(p.id))
-                .find(|&i| scope.tab_in_scope(i))
-            else {
-                return;
-            };
-            other
-        } else {
-            self.active
         };
         self.cancel_pane_drag();
         self.workspace.current_mut().split.remove(id);
@@ -136,13 +126,20 @@ pub(super) fn pages(
             .size(width, content.1)
             .min_w(0.)
             .clip_rounded(0.);
-        if split {
-            pane = pane.child(header(s, t, index, width));
-        }
         let page = view::page(s, index, t, 0.).clip_corners(scope.page_corners(index));
         pane = pane.child(el().key("pane-content").size(width, height).child(page));
+        if split && index == s.active {
+            // 焦点标记不参与高度分配，网页顶端仍可点击。
+            pane = pane.child(
+                el().key(format!("pane-active-{}", tab.meta.id))
+                    .absolute(0., 0.)
+                    .w_full()
+                    .h(2.)
+                    .fill(Color::srgb(t.accent)),
+            );
+        }
         if !s.fullscreen && !s.is_little() && scope.peek_parent().is_none() {
-            pane = drop_target(s, pane, tab.meta.id, width, t);
+            pane = drop_target(s, pane, tab.meta.id, (width, height), content.0, t);
         }
         viewport = viewport.child(pane);
     }
@@ -152,89 +149,74 @@ pub(super) fn pages(
     viewport
 }
 
-fn header(s: &Browser, t: Theme, index: usize, width: f32) -> El {
-    let tab = &s.tabs[index];
-    let id = tab.meta.id;
-    let selected = s.model().base_id() == Some(id);
-    let accent = if selected { t.accent } else { t.muted };
-    let title = truncate_title(tab.display_title(&s.workspace), 100);
-    let mut activate = row()
-        .key(format!("pane-header-{id}"))
-        .role("button")
-        .label(&title)
-        .min_w(0.)
-        .grow(1.)
-        .shrink()
-        .h_full()
-        .gap(8.)
-        .center_y()
-        .on_press(move |b: &mut Browser| b.select(id));
-    if width >= 90. {
-        let img = if tab.session.internal_page().is_some() {
-            Icon::Settings
-        } else {
-            Icon::Globe
-        };
-        activate = activate.child(icon(img, 13., Color::srgb(accent)));
-    }
-    let detach = el()
-        .key(format!("detach-{id}"))
-        .role("button")
-        .label("Remove from split")
-        .size(21., 21.)
-        .center()
-        .radius(6.)
-        .hover(Color::srgb(t.tab_hover))
-        .on_press(move |b: &mut Browser| b.detach_pane(id))
-        .child(icon(Icon::ClosePane, 14., Color::srgb(t.muted)));
-    row()
-        .key("pane-controls")
-        .w_full()
-        .h(PANE_HEADER)
-        .px(if width >= 80. { 9. } else { 3. })
-        .center_y()
-        .fill(Color::srgb(if selected { t.tab_active } else { t.chrome }))
-        .child(activate.child(view::label(title, 12., 450., t.text).min_w(0.).shrink()))
-        .child(detach)
-        .child(
-            el().absolute(0., PANE_HEADER - 1.)
-                .w_full()
-                .h(1.)
-                .fill(Color::srgb(if selected { t.accent } else { t.border })),
-        )
-}
-
-fn drop_target(s: &Browser, pane: El, host: u64, width: f32, t: Theme) -> El {
+fn drop_target(
+    s: &Browser,
+    pane: El,
+    host: u64,
+    (width, height): (f32, f32),
+    content_width: f32,
+    t: Theme,
+) -> El {
     let mut pane = pane
         .accepts_payload(move |b: &Browser, payload| {
-            dragged_tab(b, payload).is_some_and(|id| id != host)
+            dragged_tab(b, payload).is_some_and(|id| b.model().can_drop_on_page(host, id))
         })
-        .on_payload_hover(move |b: &mut Browser, hover, _| {
+        .on_payload_hover(move |b: &mut Browser, hover, tx| {
             if let Some(p) = hover.point() {
-                b.panes.drop_at = Some((host, p.x < p.w * 0.5));
+                let next = Some((host, p.x < p.w * 0.5));
+                // Rune 默认会插值绝对定位。跨越中线时必须让预览立即跳到可放置的半区。
+                if b.panes.drop_at != next {
+                    tx.instant();
+                }
+                // 拖出悬浮侧栏时，立即露出其下的完整网页，最左一栏也能接收放置。
+                b.sidebar_hover = false;
+                b.hover_due = None;
+                b.panes.drop_at = next;
             } else if b.panes.drop_at.is_some_and(|(id, _)| id == host) {
+                tx.instant();
                 b.panes.drop_at = None;
             }
         })
-        .on_payload_drop(move |b: &mut Browser, payload, p, _| {
+        .on_payload_drop(move |b: &mut Browser, payload, p, tx| {
             b.panes.drop_at = None;
-            if let Some(target) = dragged_tab(b, payload) {
-                b.split_with(host, target, p.x < p.w * 0.5);
+            if let Some(target) = dragged_tab(b, payload)
+                && b.model().can_drop_on_page(host, target)
+            {
+                // 在网页区只拆开被指向的那一栏。松手时重新取左右位置，不复用上一帧落点。
+                tx.instant();
+                b.apply_split(host, target, p.x < p.w * 0.5, Some(content_width));
             }
         });
     if let Some((id, left)) = s.panes.drop_at
         && id == host
     {
-        let half = width * 0.5;
-        pane = pane.child(
-            el().key("pane-drop")
-                .absolute(if left { 0. } else { half }, 0.)
-                .w(half)
-                .h_full()
-                .radius(12.)
-                .fill(Color::srgb(t.accent).alpha(0.14))
-                .border(2., Color::srgb(t.accent)),
-        );
+        pane = pane.child(drop_preview(width, height, left, t));
     }
     pane
+}
+
+fn drop_preview(width: f32, height: f32, left: bool, t: Theme) -> El {
+    let half = width * 0.5;
+    let inset = 6_f32.min(half * 0.1).min(height * 0.1);
+    let accent = Color::srgb(t.accent);
+    let mut preview = el()
+        .key("pane-drop")
+        .transition(rune::Transition::none())
+        .absolute(if left { inset } else { half + inset }, inset)
+        .size((half - 2. * inset).max(1.), (height - 2. * inset).max(1.))
+        .radius(12.)
+        .fill(accent.alpha(0.15))
+        .border(2., accent.alpha(0.86))
+        .center();
+    if half >= 64. && height >= 64. {
+        preview = preview.child(
+            el().size(42., 42.)
+                .radius(12.)
+                .center()
+                .fill(Color::srgb(t.tab_active))
+                .shadow(3., 12., Color::BLACK.alpha(0.16))
+                .child(icon(Icon::Split, 22., accent)),
+        );
+    }
+    preview
 }

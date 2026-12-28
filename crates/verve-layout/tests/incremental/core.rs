@@ -1017,26 +1017,68 @@ fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
 #[test]
 fn a_percent_atom_in_a_block_as_wide_as_its_content_is_what_a_layout_from_nothing_has() {
     on_page(|| {
-        let badge = r#"<span style="display: inline-block; width: 50%">badge</span>"#;
+        let badge = r#"<span id="badge" style="display: inline-block; width: 50%">badge</span>"#;
         // The block itself, and one that takes its width from a box that is as wide as its content.
-        for holder in [
-            format!(r#"<div style="display: flex"><div id="h">label {badge}</div></div>"#),
-            format!(r#"<div style="display: flex"><div><p id="h">label {badge}</p></div></div>"#),
-            format!(r#"<table><tr><td><p id="h">label {badge}</p></td></tr></table>"#),
-            format!(
-                r#"<div style="position: absolute"><div><p id="h">label {badge}</p></div></div>"#
+        // 两个静态兄弟可复用。表格需全量求解，脱离文档流的分支还可复用外层盒。
+        for (holder, reused) in [
+            (
+                format!(r#"<div style="display: flex"><div id="h">label {badge}</div></div>"#),
+                2,
+            ),
+            (
+                format!(
+                    r#"<div style="display: flex"><div><p id="h">label {badge}</p></div></div>"#
+                ),
+                2,
+            ),
+            (
+                format!(r#"<table><tr><td><p id="h">label {badge}</p></td></tr></table>"#),
+                0,
+            ),
+            (
+                format!(
+                    r#"<div style="position: absolute"><div><p id="h">label {badge}</p></div></div>"#
+                ),
+                4,
             ),
         ] {
-            let mut page = small(&format!("{holder}<div>next</div>"));
-            for script in [
-                "document.getElementById('h').firstChild.data = 'label with some more words than before, about fifty pixels more ';",
-                "document.getElementById('h').firstChild.data = 'label';",
+            let mut page = small(&format!(
+                r#"<div id="static">before</div>{holder}<div id="next">next</div>"#
+            ));
+            let geometry = |page: &Kept| {
+                let dom = page.document.dom();
+                ["#static", "#h", "#badge", "#next"].map(|selector| {
+                    let node = dom.query(dom.document, selector).unwrap();
+                    page.engine.rect(node).unwrap()
+                })
+            };
+            let initial = geometry(&page);
+            for (expanded, script) in [
+                (
+                    true,
+                    "document.getElementById('h').firstChild.data = 'label with some more words than before, about fifty pixels more ';",
+                ),
+                (
+                    false,
+                    "document.getElementById('h').firstChild.data = 'label ';",
+                ),
             ] {
+                // edit 逐项对照全新布局的所有矩形、文本片段和绘制项。
                 let stats = page.edit(script);
-                assert!(
-                    !stats.edited && stats.relayout_nodes == page.from_scratch,
-                    "{holder}: {stats:?}"
-                );
+                assert!(stats.full && !stats.edited, "{holder}: {stats:?}");
+                let expected = page.from_scratch - reused;
+                assert_eq!(stats.relayout_nodes, expected, "{holder}: {stats:?}");
+                let current = geometry(&page);
+                assert_eq!(current[0], initial[0], "{holder}");
+                if reused == 4 {
+                    assert_eq!(current[3], initial[3], "{holder}");
+                }
+                if expanded {
+                    assert!(current[1].width > initial[1].width, "{holder}");
+                    assert!(current[2].width > initial[2].width, "{holder}");
+                } else {
+                    assert_eq!(current, initial, "{holder}");
+                }
             }
         }
     });

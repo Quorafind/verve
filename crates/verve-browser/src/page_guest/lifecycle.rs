@@ -29,6 +29,12 @@ const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(6);
 const WHEEL_SWEEP_QUIET: Duration = Duration::from_millis(200);
 const WHEEL_SWEEP_MAX_DELAY: Duration = Duration::from_secs(2);
 
+// 前台首次加载后清理在连续重帧/长任务（如框架水合与首屏入场动画）期间短暂避让，
+// 上限锚定原截止，不推迟后台标签页或后续周期清理。
+const HEAVY_TURN_THRESHOLD: Duration = Duration::from_millis(16);
+const HEAVY_SWEEP_QUIET: Duration = Duration::from_millis(300);
+const HEAVY_SWEEP_MAX_DELAY: Duration = Duration::from_secs(3);
+
 /// First post-load cleanup delay: flushes startup bundles to the persistent code cache and marks
 /// initialization-only `CodeBlock`s for aging.
 const POST_LOAD_SWEEP_1: Duration = Duration::from_secs(2);
@@ -153,9 +159,6 @@ impl WebPageGuest {
             epoch: self.lifecycle.visibility_epoch,
             frozen: false,
         });
-        if let Some(scale) = self.lifecycle.deferred_scale.take() {
-            self.images.set_scale(scale);
-        }
         self.flush_viewport();
         if let Some(dark) = self.lifecycle.deferred_color_scheme.take() {
             self.document.set_color_scheme(&mut self.runtime, dark);
@@ -325,6 +328,19 @@ impl WebPageGuest {
             && self.media.next_due.is_none()
     }
 
+    /// 仅在 can_idle_sweep 成立时查询。初次早休眠已包含完整清理，
+    /// 等待期间只由 hibernate_due 唤醒，避免再安排一次零延迟 GC。
+    fn idle_sweep_delay(&self) -> Option<Duration> {
+        if !self.document.is_hidden() {
+            return Some(IDLE_SWEEP_DELAY.saturating_sub(self.lifecycle.last_activity.elapsed()));
+        }
+        #[cfg(feature = "renderer-process")]
+        if self.lifecycle.release_hidden_early && !self.lifecycle.hibernated {
+            return None;
+        }
+        Some(Duration::ZERO)
+    }
+
     /// Notes whether the layout was used (laid out, or asked for geometry) since the last look.
     fn note_layout_use(&mut self) {
         let uses = self.layout.uses();
@@ -334,17 +350,20 @@ impl WebPageGuest {
         }
     }
 
-    /// How long until this hidden page hibernates: [`HIBERNATE_DELAY`] after it was hidden, and,
-    /// once hibernated, again when a script has laid it out since (by reading geometry) and the
-    /// layout has then gone unused for as long. `None` when there is nothing to release.
+    /// 隐藏后首次回收可重建缓存。后台脚本再次使用布局时仍保留完整的空闲期，
+    /// 避免每次读取几何信息都重新布局。此处不改变脚本冻结和标签丢弃条件。
     pub(super) fn hibernate_due(&self) -> Option<Duration> {
         if !self.document.is_hidden() {
             return None;
         }
-        let delay = if self.document.is_loading() {
-            HIBERNATE_LOADING_CAP
-        } else {
-            HIBERNATE_DELAY
+        let delay = match self.document.is_loading() {
+            true => HIBERNATE_LOADING_CAP,
+            // 独立进程的宿主表面已经释放，短暂等待可避免连续切换时立即重建。
+            #[cfg(feature = "renderer-process")]
+            false if self.lifecycle.release_hidden_early && !self.lifecycle.hibernated => {
+                Duration::from_millis(80)
+            }
+            false => HIBERNATE_DELAY,
         };
         let hidden = self
             .lifecycle
@@ -375,9 +394,15 @@ impl WebPageGuest {
         if self.document.is_hidden() {
             return due;
         }
-        self.lifecycle.last_wheel.map_or(due, |last_wheel| {
+        let due = self.lifecycle.last_wheel.map_or(due, |last_wheel| {
             due.max((last_wheel + WHEEL_SWEEP_QUIET).min(due + WHEEL_SWEEP_MAX_DELAY))
-        })
+        });
+        if self.lifecycle.post_load_stage == 0
+            && let Some(last_heavy) = self.lifecycle.last_heavy_turn
+        {
+            return due.max((last_heavy + HEAVY_SWEEP_QUIET).min(due + HEAVY_SWEEP_MAX_DELAY));
+        }
+        due
     }
 
     pub(super) fn periodic_sweep_due(&self, now: Instant) -> Option<Duration> {
@@ -433,9 +458,7 @@ impl WebPageGuest {
             return;
         }
         if self.can_idle_sweep() {
-            if !self.document.is_hidden()
-                && self.lifecycle.last_activity.elapsed() < IDLE_SWEEP_DELAY
-            {
+            if self.idle_sweep_delay() != Some(Duration::ZERO) {
                 return;
             }
             self.runtime.flush_code_cache();
@@ -447,7 +470,15 @@ impl WebPageGuest {
         }
         let post_load = self.post_load_sweep_at();
         if now >= self.periodic_sweep_at(post_load) {
-            if post_load.is_some_and(|due| now >= due) {
+            // 前台动画持续运行时，活动页的定期清理可能撞上首次加载后清理。
+            // 已进入首次窗口的后半段就合并这一轮，不推迟定期回收或后两次清理。
+            if post_load.is_some_and(|due| {
+                now >= due
+                    || (self.lifecycle.post_load_stage == 0
+                        && due.duration_since(now) <= POST_LOAD_SWEEP_1 / 2
+                        && !self.document.is_hidden()
+                        && self.document.wants_frame())
+            }) {
                 self.lifecycle.post_load_stage += 1;
             }
             self.runtime.flush_code_cache();
@@ -490,10 +521,10 @@ impl WebPageGuest {
             && let Some(since) = self.publish.blocking_since
         {
             let reason = if blocked { "timeout" } else { "ready" };
-            eprintln!(
+            crate::shell::frame::write_timing(format_args!(
                 "[trace] paint_gate: reason={reason} held_ms={}",
                 since.elapsed().as_millis()
-            );
+            ));
         }
         if !blocked {
             self.publish.blocking_since = None;
@@ -573,6 +604,7 @@ impl Guest for WebPageGuest {
             self.process_freeze_request();
             return;
         }
+        let work_started = Instant::now();
         self.flush_viewport();
         self.flush_pointer_move();
         let resume_first_frame =
@@ -609,9 +641,13 @@ impl Guest for WebPageGuest {
         if self.lifecycle.frozen || resume_first_frame {
             return;
         }
+        let now = Instant::now();
+        if !self.document.is_hidden() && now.duration_since(work_started) >= HEAVY_TURN_THRESHOLD {
+            self.lifecycle.last_heavy_turn = Some(now);
+        }
         {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserSweep);
-            self.maybe_idle_sweep(Instant::now());
+            self.maybe_idle_sweep(now);
         }
         self.maybe_dump_memory(false);
     }
@@ -641,13 +677,10 @@ impl Guest for WebPageGuest {
             (self.images.pending() > 0 && !self.images.wakes()).then_some(Duration::from_millis(5));
         let frame = self.images.next_frame(Instant::now());
         let release = self.images.next_release();
-        let idle_sweep = self.can_idle_sweep().then(|| {
-            if self.document.is_hidden() {
-                Duration::ZERO
-            } else {
-                IDLE_SWEEP_DELAY.saturating_sub(self.lifecycle.last_activity.elapsed())
-            }
-        });
+        let idle_sweep = self
+            .can_idle_sweep()
+            .then(|| self.idle_sweep_delay())
+            .flatten();
         let active_sweep = self.periodic_sweep_due(Instant::now());
         let hibernate = self.hibernate_due();
         let blocking_release = self
@@ -767,6 +800,9 @@ impl Guest for WebPageGuest {
     fn merge_pending_view(newer: &mut PageView, older: &mut PageView) {
         // 每次跨文档导航都有独立的隔离线程和帧槽。仅确认输入或更新媒体的帧
         // 可以复用本槽尚未读走的 DOM，不能覆盖新快照、最新滚动量或作业编号。
+        if newer.update.is_none() {
+            newer.open_select = newer.open_select.or(older.open_select);
+        }
         if newer.update.is_none() && older.update.is_some() {
             newer.update = older.update.take();
             newer.ime_rect = older.ime_rect;

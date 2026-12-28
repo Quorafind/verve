@@ -1401,8 +1401,12 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )?;
 
-    crate::buffer::install(context)?;
-    crate::native::keep_buffer_class(context)
+    #[cfg(feature = "native-http")]
+    {
+        crate::buffer::install(context)?;
+        crate::native::keep_buffer_class(context)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

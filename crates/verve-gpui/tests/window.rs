@@ -3,6 +3,9 @@
 #[cfg(windows)]
 mod support;
 
+#[cfg(all(windows, feature = "browser-components"))]
+#[path = "window/browser_components.rs"]
+mod browser_components;
 #[cfg(windows)]
 #[path = "window/idle_cpu.rs"]
 mod idle_cpu;

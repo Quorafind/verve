@@ -66,52 +66,55 @@ pub(crate) fn build_osr_mir_from_bytecode(
         return Err(BuildFailure::Unsupported);
     }
     let mut entry_for_of_loop: Option<usize> = None;
-    let for_of = if code.handlers.is_empty() {
-        ForOfPlan::default()
-    } else if code.is_generator() || code.is_async() || code.is_async_generator() {
+    let for_of = if code.is_generator() || code.is_async() || code.is_async_generator() {
         ForOfPlan::default()
     } else if let Some(plan) = analyze_for_of_handlers(&decoded, &code.handlers) {
-        // OSR enters with empty virtual iterator slots unless entering directly at the single
-        // active `for-of` loop's `IteratorNext` header while the VM frame already holds its
-        // live iterator on top of `frame.iterators`.
-        let mut mid_loops = plan
-            .by_get_iter
-            .iter()
-            .filter_map(|(&get_iter_pc, &loop_id)| {
-                let spec = plan.loops[loop_id];
-                (loop_header_pc > get_iter_pc && loop_header_pc <= spec.continue_pc)
-                    .then_some(loop_id)
-            });
-        let first_mid = mid_loops.next();
-        let second_mid = mid_loops.next();
-        let can_use_plan = match (first_mid, second_mid) {
-            (None, _) => true,
-            (Some(lid), None)
-                if plan.loops[lid].loop_pc == loop_header_pc
-                    && !context.vm.frame().iterators.is_empty() =>
-            {
-                entry_for_of_loop = Some(lid);
-                true
-            }
-            _ => false,
-        };
-        if !can_use_plan {
-            ForOfPlan::default()
-        } else {
-            let mut leader_set: BTreeSet<u32> = all_leaders.into_iter().collect();
-            for spec in &plan.loops {
-                leader_set.insert(spec.loop_pc);
-                if let Some(entry) = spec.entry {
-                    leader_set.insert(entry.after_if_pc);
-                } else {
-                    leader_set.insert(spec.iter_val_pc);
-                }
-                if (spec.after_exit_pc as usize) < bytes.len() {
-                    leader_set.insert(spec.after_exit_pc);
-                }
-            }
-            all_leaders = leader_set.into_iter().collect();
+        if plan.loops.is_empty() {
             plan
+        } else {
+            // OSR enters with empty virtual iterator slots unless entering directly at the single
+            // active `for-of`/`for-in` loop's `IteratorNext` header while the VM frame already
+            // holds its live iterator on top of `frame.iterators`.
+            let mut mid_loops = plan
+                .by_get_iter
+                .iter()
+                .chain(plan.by_create_for_in.iter())
+                .filter_map(|(&create_pc, &loop_id)| {
+                    let spec = plan.loops[loop_id];
+                    (loop_header_pc > create_pc && loop_header_pc <= spec.continue_pc)
+                        .then_some(loop_id)
+                });
+            let first_mid = mid_loops.next();
+            let second_mid = mid_loops.next();
+            let can_use_plan = match (first_mid, second_mid) {
+                (None, _) => true,
+                (Some(lid), None)
+                    if plan.loops[lid].loop_pc == loop_header_pc
+                        && !context.vm.frame().iterators.is_empty() =>
+                {
+                    entry_for_of_loop = Some(lid);
+                    true
+                }
+                _ => false,
+            };
+            if !can_use_plan {
+                ForOfPlan::default()
+            } else {
+                let mut leader_set: BTreeSet<u32> = all_leaders.into_iter().collect();
+                for spec in &plan.loops {
+                    leader_set.insert(spec.loop_pc);
+                    if let Some(entry) = spec.entry {
+                        leader_set.insert(entry.after_if_pc);
+                    } else {
+                        leader_set.insert(spec.iter_val_pc);
+                    }
+                    if (spec.after_exit_pc as usize) < bytes.len() {
+                        leader_set.insert(spec.after_exit_pc);
+                    }
+                }
+                all_leaders = leader_set.into_iter().collect();
+                plan
+            }
         }
     } else {
         ForOfPlan::default()
@@ -144,18 +147,24 @@ pub(crate) fn build_osr_mir_from_bytecode(
         &for_of,
     )
     .ok_or(BuildFailure::Unsupported)?;
-    let has_for_of = !for_of.loops.is_empty();
-    if has_for_of {
-        // Ensure every reached `for-of` loop is strictly nested within the OSR loop body,
-        // except the single active entry `for-of` loop whose `IteratorNext` is `loop_header_pc`.
-        for (&get_iter_pc, &loop_id) in &for_of.by_get_iter {
+    let has_iter_loops = !for_of.loops.is_empty();
+    let has_for_of = for_of.has_for_of();
+    let iter_loop_count = for_of.loop_count();
+    let for_in_mask = for_of.for_in_mask;
+    if has_iter_loops {
+        // Ensure every reached `for-of`/`for-in` loop is strictly nested within the OSR loop body,
+        // except the single active entry loop whose `IteratorNext` is `loop_header_pc`.
+        for (&create_pc, &loop_id) in for_of
+            .by_get_iter
+            .iter()
+            .chain(for_of.by_create_for_in.iter())
+        {
             if entry_for_of_loop == Some(loop_id) {
                 continue;
             }
             let spec = for_of.loops[loop_id];
             let loop_reached = reachable.contains(&spec.loop_pc);
-            if loop_reached && (get_iter_pc < loop_header_pc || spec.continue_pc > max_backedge_pc)
-            {
+            if loop_reached && (create_pc < loop_header_pc || spec.continue_pc > max_backedge_pc) {
                 return Err(BuildFailure::Unsupported);
             }
         }
@@ -243,6 +252,9 @@ pub(crate) fn build_osr_mir_from_bytecode(
             osr_end_pc: max_backedge_pc,
             osr_enclosing_pc: enclosing_loop_pc,
             osr_entry_for_of: entry_for_of_loop.is_some(),
+            iter_loop_count,
+            for_in_mask,
+            virtual_args: None,
         },
         expected_fn: ctx.expected_fn,
         consts: ctx.consts,
@@ -436,7 +448,8 @@ fn build_osr_ctx(
         #[allow(clippy::cast_possible_truncation)]
         let r = Reg::new((base_slots + 2 + max_arg_count as usize) as u16);
         let neg_slot = b.emit_val(Op::LoadFrameReg(r), None);
-        let idx_slot = base_slots + entry_lid * 2 + 1;
+        let spec = for_of.loops[entry_lid];
+        let idx_slot = base_slots + spec.slot_offset + if spec.is_for_in { 2 } else { 1 };
         if idx_slot < loaded_state.len() {
             loaded_state[idx_slot] = neg_slot;
         }
@@ -488,6 +501,7 @@ fn emit_osr_blocks(
         ctx.frame.pending_poly_method = None;
         ctx.in_osr_tail = false;
         ctx.frame.vstack.clear();
+        ctx.frame.binding_stack.clear();
         ctx.deferred_typeof = None;
         ctx.recent_typeof_fs = None;
         ctx.fresh_nursery_objs.clear();
@@ -587,7 +601,10 @@ fn emit_osr_blocks(
             }
         }
 
-        if !ctx.frame.vstack.is_empty() || ctx.frame.pending_poly_method.is_some() {
+        if !ctx.frame.vstack.is_empty()
+            || !ctx.frame.binding_stack.is_empty()
+            || ctx.frame.pending_poly_method.is_some()
+        {
             return Err(BuildFailure::Unsupported);
         }
         if !terminated {

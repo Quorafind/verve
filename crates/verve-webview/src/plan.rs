@@ -333,7 +333,7 @@ pub enum Paint {
 /// container to, if it is not the one in the list.
 pub fn plan(list: &DisplayList, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Plan {
     let (items, masks) = list.placed_masked(offset_of, None);
-    lower(items, &masks, offset_of)
+    lower(items, &masks, offset_of, Interaction::Full)
 }
 
 /// [`plan()`] 的视口剔除版本，保留部分可见的小圆角组供整组绘制。
@@ -343,30 +343,48 @@ pub fn plan_within(
     window: Rect,
 ) -> Plan {
     let (items, masks) = list.placed_for_paint(offset_of, window);
-    lower(items, &masks, offset_of)
+    lower(items, &masks, offset_of, Interaction::Full)
 }
 
-/// Identifies `PushOpacity` groups that contain at least one surface item (`Box`/`Image`/etc.)
-/// overlapping another visual item, so only genuinely overlapping groups pay for offscreen
-/// isolated group-opacity compositing.
-fn isolated_opacity_groups(items: &[Placed<'_>]) -> verve_dom::fxhash::FxHashSet<usize> {
+/// 与 [`plan_within`] 生成相同的绘制命令，省去文字光标区域。
+/// 仅当宿主需要更新命中区域时传入 `include_hits`。
+pub fn paint_plan_within(
+    list: &DisplayList,
+    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    window: Rect,
+    include_hits: bool,
+) -> Plan {
+    let (items, masks) = list.placed_for_paint(offset_of, window);
+    let interaction = if include_hits {
+        Interaction::Hits
+    } else {
+        Interaction::None
+    };
+    lower(items, &masks, offset_of, interaction)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interaction {
+    Full,
+    Hits,
+    None,
+}
+
+/// 只有表面和其他内容重叠时才隔离透明度组。顺便统计绘制项，避免给命中框预留命令空间。
+fn paint_requirements(items: &[Placed<'_>]) -> (usize, verve_dom::fxhash::FxHashSet<usize>) {
     let mut isolated = verve_dom::fxhash::FxHashSet::default();
-    if !items.iter().any(|p| p.opacity_group.is_some()) {
-        return isolated;
-    }
+    let mut count = 0;
     let mut by_group: verve_dom::fxhash::FxHashMap<usize, (bool, Vec<Rect>)> =
         verve_dom::fxhash::FxHashMap::default();
     for placed in items {
+        if matches!(placed.item, PaintItem::Hitbox { .. }) {
+            continue;
+        }
+        count += 1;
         let Some((gid, _)) = placed.opacity_group else {
             continue;
         };
-        if isolated.contains(&gid) {
-            continue;
-        }
-        if matches!(
-            placed.item,
-            PaintItem::Hitbox { .. } | PaintItem::Scroller { .. }
-        ) {
+        if isolated.contains(&gid) || matches!(placed.item, PaintItem::Scroller { .. }) {
             continue;
         }
         let is_surface = matches!(
@@ -394,7 +412,7 @@ fn isolated_opacity_groups(items: &[Placed<'_>]) -> verve_dom::fxhash::FxHashSet
             entry.1.push(rect);
         }
     }
-    isolated
+    (count, isolated)
 }
 
 fn text_clip_plan(bounds: Rect, fills: &[Fill], opacity: f32) -> TextClipPlan {
@@ -413,15 +431,22 @@ fn lower(
     items: Vec<Placed<'_>>,
     masks: &[PlacedMask<'_>],
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    interaction: Interaction,
 ) -> Plan {
     let _span = trace::span("shell", "plan");
     let mut out = Plan::default();
-    out.commands.reserve(items.len());
-    let isolated = isolated_opacity_groups(&items);
+    let (count, isolated) = paint_requirements(&items);
+    out.commands.reserve(count);
     let mut scopes = EffectScopes::new();
     let mut made: Vec<Option<Arc<MaskPlan>>> = vec![None; masks.len()];
     let mut item_cmds: Vec<Command> = Vec::new();
     for (at, raw_placed) in items.iter().enumerate() {
+        if matches!(raw_placed.item, PaintItem::Hitbox { .. }) {
+            if interaction != Interaction::None {
+                out.hitboxes.extend(raw_placed.hitbox());
+            }
+            continue;
+        }
         let want_opacity = raw_placed
             .opacity_group
             .filter(|(gid, _)| isolated.contains(gid));
@@ -449,7 +474,7 @@ fn lower(
             }
             PaintItem::Glyphs { .. } => {
                 lower_glyphs(placed, dst);
-                if !is_shadow(&items, at) {
+                if interaction == Interaction::Full && !is_shadow(&items, at) {
                     out.texts.extend(text_box(placed, out.hitboxes.len()));
                 }
             }
@@ -474,7 +499,6 @@ fn lower(
                 }
             }
             PaintItem::BorderImage(_) => lower_border_image(placed, dst),
-            PaintItem::Hitbox { .. } => out.hitboxes.extend(placed.hitbox()),
             PaintItem::Control(_) => crate::controls::lower(placed, dst),
             _ => {}
         }

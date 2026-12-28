@@ -1,5 +1,138 @@
 use super::*;
 
+fn fade(store: &mut AnimationStore, node: NodeId, timing: Timing) -> u32 {
+    store.push(
+        node,
+        None,
+        Drives::Animation {
+            name: "fade".into(),
+            keyframes: Arc::new(Keyframes::parse("from { opacity: 0 } to { opacity: 1 }")),
+            interval: Easing::Linear,
+            timeline: None,
+            list_index: 0,
+        },
+        timing,
+        Arc::default(),
+    )
+}
+
+#[test]
+fn advance_keeps_the_active_buffer_and_releases_a_finished_batch() {
+    let mut store = AnimationStore::default();
+    let timing = Timing {
+        duration: 100.,
+        ..Timing::default()
+    };
+    store.running.reserve_exact(512);
+    let ids: Vec<_> = (1..=512)
+        .map(|node| fade(&mut store, node, timing.clone()))
+        .collect();
+    let buffer = store.running.as_ptr();
+    store.advance(0., |_| true);
+    store.take_events();
+    store.advance(50., |_| true);
+    assert_eq!(store.running.as_ptr(), buffer);
+    assert!(!store.has_events());
+    store.advance(100., |_| true);
+    let ended = store.take_events();
+    assert!(
+        ended
+            .iter()
+            .all(|event| event.kind == EventKind::AnimationEnd)
+    );
+    assert!(ended.iter().map(|event| event.id).eq(ids));
+    assert!(store.is_empty());
+    assert_eq!(store.running.capacity(), 0);
+}
+
+#[test]
+fn advance_keeps_cancellations_starts_and_endings_in_phase_order() {
+    let mut store = AnimationStore::default();
+    let once = Timing {
+        duration: 100.,
+        ..Timing::default()
+    };
+    let end = fade(&mut store, 1, once.clone());
+    let gone = fade(&mut store, 2, once.clone());
+    let looping = fade(
+        &mut store,
+        3,
+        Timing {
+            iterations: 3.,
+            ..once.clone()
+        },
+    );
+    let filled = fade(
+        &mut store,
+        4,
+        Timing {
+            fill: Fill::Forwards,
+            ..once.clone()
+        },
+    );
+    store.start_transition((5, None), "opacity", ("0", "1"), once.clone(), false, false);
+    let removed = store.running.last().unwrap().id;
+    let backward = store.push(
+        6,
+        None,
+        Drives::Script {
+            raw: Arc::default(),
+            keyframes: Arc::default(),
+        },
+        once.clone(),
+        Arc::default(),
+    );
+    let scroll = fade(&mut store, 7, once.clone());
+    if let Drives::Animation { timeline, .. } = &mut store.find_mut(scroll).unwrap().drives {
+        *timeline = ScrollTimeline::parse("scroll()");
+    }
+    store.advance(0., |_| true);
+    store.take_events();
+    store.seek(backward, 50.);
+    store.set_rate(backward, -1.);
+    let instant = fade(&mut store, 8, Timing::default());
+    let paused = fade(&mut store, 9, once);
+    store.pause(paused);
+
+    // 同帧断连的 CSS 效果先静默取消，脱离文档的脚本动画仍要正常反向结束。
+    store.advance(125., |node| !matches!(node, 2 | 5 | 6));
+    let events = store.take_events();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.id, e.kind, e.silent))
+            .collect::<Vec<_>>(),
+        [
+            (gone, EventKind::AnimationCancel, true),
+            (removed, EventKind::TransitionCancel, true),
+            (looping, EventKind::AnimationIteration, false),
+            (instant, EventKind::AnimationStart, false),
+            (paused, EventKind::AnimationStart, false),
+            (end, EventKind::AnimationEnd, false),
+            (filled, EventKind::AnimationEnd, false),
+            (backward, EventKind::Finish, false),
+            (instant, EventKind::AnimationEnd, false),
+        ]
+    );
+    assert_eq!((events[7].time, events[7].elapsed), (0., 0.));
+    assert_eq!(
+        store.running.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [looping, filled, backward, scroll, paused]
+    );
+    assert!(store.animated(1, 125.).is_none());
+    assert_eq!(store.animated(4, 125.).unwrap()["opacity"], "1");
+    assert_eq!(store.find(backward).unwrap().hold, Some(0.));
+    assert_eq!(store.find(scroll).unwrap().start, None);
+    assert_eq!(store.find(paused).unwrap().state, PlayState::Paused);
+    store.advance(130., |_| true);
+    assert!(!store.has_events());
+    // 脚本显式 finish 即使没有 fill 也保留对象，重复调用不再派发事件。
+    assert!(store.finish(looping));
+    assert!(store.finish(looping));
+    assert_eq!(store.find(looping).unwrap().hold, Some(300.));
+    assert_eq!(store.take_events().len(), 1);
+}
+
 #[test]
 fn keyframes_take_the_base_value_at_both_ends() {
     let keyframes = Keyframes::parse("50% { opacity: 0.5 }");

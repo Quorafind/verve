@@ -379,6 +379,7 @@ fn canonicalize_op(op: &Op, replacements: &HashMap<ValueId, ValueId>) -> Op {
         | Op::LoadFrameReg(_)
         | Op::GuardShape(_, _)
         | Op::TestShape(_, _)
+        | Op::TestShapeDynamic(_, _)
         | Op::ToBool(_)
         | Op::GuardInt32(_)
         | Op::GuardNumber(_)

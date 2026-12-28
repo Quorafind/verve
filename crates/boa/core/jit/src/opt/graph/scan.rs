@@ -67,13 +67,14 @@ pub(in crate::opt) fn scan_ctor_bytecode(
 }
 
 /// Decodes bytecode for top-level T2 compilation, allowing unsupported opcodes inside non-entry
-/// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`
-/// and permitting verified synchronous array `for-of` exception-closing handlers.
+/// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`,
+/// verified synchronous `for-of` / `for-in` loops, and strict-mode entry `arguments` virtualization.
 pub(in crate::opt) fn scan_for_t2(
     bytes: &[u8],
     handlers: &[boa_core::vm::code_block::Handler],
+    allow_virtual_args: bool,
 ) -> Option<ScannedT2> {
-    scan_for_t2_inner(bytes, handlers, false)
+    scan_for_t2_inner(bytes, handlers, allow_virtual_args)
 }
 
 /// Decodes bytecode for an inline callee, additionally allowing strict-mode entry-block
@@ -212,6 +213,7 @@ fn scan_for_t2_inner(
             if matches!(
                 item.instr,
                 Instruction::SetName { .. }
+                    | Instruction::SetNameByLocator { .. }
                     | Instruction::SetPropertyByName { .. }
                     | Instruction::SetPropertyByValue { .. }
                     | Instruction::This { .. }
@@ -320,7 +322,10 @@ pub(in crate::opt) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::IsObject { .. }
                 | Instruction::GetPrototype { .. }
                 | Instruction::GetName { .. }
+                | Instruction::GetLocator { .. }
+                | Instruction::GetNameAndLocator { .. }
                 | Instruction::SetName { .. }
+                | Instruction::SetNameByLocator { .. }
                 | Instruction::GetNameGlobal { .. }
                 | Instruction::GetPropertyByName { .. }
                 | Instruction::GetPropertyByNameWithThis { .. }

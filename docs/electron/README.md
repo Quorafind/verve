@@ -1,5 +1,7 @@
 # Verve Electron：可直接替换的 Electron
 
+如需在应用中使用原生侧栏、地址栏和横向标签，请参阅[可选浏览器组件](../browser-components.zh-CN.md)。默认构建不启用该扩展。
+
 > 本目录是 **Verve 替换 Electron** 的总体方案和分包任务书。每个 `packages/Pxx-*.md` 是一个可独立交付的工作包，
 > 写给实现者（DeepSeek）看：目标、要改的文件、接口契约、步骤、验收、不做什么。
 > 动手前先读完本文和 [`conventions.md`](conventions.md)。

@@ -4,13 +4,13 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, CursorStyle, HitboxBehavior, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    WeakEntity, Window, canvas, fill, point, px, rgba, size,
+    Bounds, Context, CursorStyle, HitboxBehavior, MouseButton, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, WeakEntity, Window, canvas, fill, point, px, rgba, size,
 };
 use verve_dom::{NodeId, Rect, Snapshot};
 use verve_webview::{DomReadHandle, OverlayFn};
 
-use super::{Action, BrowserWindow, Section};
+use super::{BrowserWindow, Section};
 use crate::boosts::pick_at;
 
 pub(super) fn overlay(browser: WeakEntity<BrowserWindow>) -> OverlayFn {
@@ -47,16 +47,18 @@ pub(super) fn overlay(browser: WeakEntity<BrowserWindow>) -> OverlayFn {
                             return;
                         }
                         let edit = browser.boost_panel.edit.as_mut().expect("active picker");
-                        if picked
-                            .as_ref()
-                            .is_some_and(|(snapshot, node, _)| edit.model.pick(snapshot, *node))
-                        {
-                            browser.boost_action(Action::Section(Section::Design), window, cx);
-                            browser.preview_boost(cx);
-                            window.focus(&browser.boost_panel.focus, cx);
-                            cx.notify();
-                        } else {
-                            browser.toast("Pick an element inside the page body.", cx);
+                        let tab = &browser.tabs[browser.active];
+                        let result = picked.map_or(Some(false), |(snapshot, node, _, point)| {
+                            edit.model.pick(
+                                &tab.session.borrow(),
+                                tab.profile,
+                                &snapshot,
+                                node,
+                                point,
+                            )
+                        });
+                        if let Some(ok) = result {
+                            browser.finish_boost_pick(ok, window, cx);
                         }
                     });
                 });
@@ -70,11 +72,37 @@ pub(super) fn overlay(browser: WeakEntity<BrowserWindow>) -> OverlayFn {
     })
 }
 
+impl BrowserWindow {
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn poll_boost_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = self.boost_panel.edit.as_mut() else {
+            return false;
+        };
+        let tab = &self.tabs[self.active];
+        let result = edit.model.poll_pick(&tab.session.borrow(), tab.profile);
+        if let Some(ok) = result {
+            self.finish_boost_pick(ok, window, cx);
+        }
+        result.is_some()
+    }
+
+    fn finish_boost_pick(&mut self, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if ok {
+            self.boost_section(Section::Picker, cx);
+            self.preview_boost(cx);
+            window.focus(&self.boost_panel.focus, cx);
+            cx.notify();
+        } else {
+            self.toast("Pick an element inside the page body.", cx);
+        }
+    }
+}
+
 fn element_at(
     read: &DomReadHandle,
     bounds: Bounds<Pixels>,
     point: Point<Pixels>,
-) -> Option<(Snapshot, NodeId, Rect)> {
+) -> Option<(Snapshot, NodeId, Rect, [f32; 2])> {
     let local = bounds.localize(&point)?;
     let snapshot = read.snapshot()?;
     let viewport = Rect::new(0., 0., bounds.size.width.into(), bounds.size.height.into());
@@ -87,11 +115,11 @@ fn element_at(
             [local.x.into(), local.y.into()],
         )
     })??;
-    Some((snapshot, node, rect))
+    Some((snapshot, node, rect, [local.x.into(), local.y.into()]))
 }
 
 fn highlight(read: &DomReadHandle, bounds: Bounds<Pixels>, window: &mut Window) {
-    let Some((_, _, r)) = element_at(read, bounds, window.mouse_position()) else {
+    let Some((_, _, r, _)) = element_at(read, bounds, window.mouse_position()) else {
         return;
     };
     let area = Bounds::new(

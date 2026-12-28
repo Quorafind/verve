@@ -1,7 +1,7 @@
 // Live Verve Engine Playground — lazy-loads the real pure-Rust Verve browser engine
 // compiled to WebAssembly (Bushtit JS + verve-dom + verve-layout + tiny-skia + bundled OFL fonts).
 
-import { initPreview } from "./preview.js?v=6";
+import { initPreview } from "./preview.js?v=7";
 
 const PRESETS = {
   app: {
@@ -516,8 +516,8 @@ const PRESETS = {
 let enginePromise;
 function loadEngine() {
   if (!enginePromise) {
-    enginePromise = import("./wasm/verve_wasm.js").then(async mod => ({
-      wasmExports: await mod.default(),
+    enginePromise = import("./wasm/verve_wasm.js?v=7").then(async mod => ({
+      wasmExports: await mod.default({ module_or_path: new URL("./wasm/verve_wasm_bg.wasm?v=7", import.meta.url) }),
       VerveSandbox: mod.VerveSandbox,
     })).catch(error => {
       enginePromise = null;
@@ -527,9 +527,22 @@ function loadEngine() {
   return enginePromise;
 }
 
-function createView(canvas, { wasmExports, VerveSandbox }, onReport = () => {}) {
+function createView(canvas, { wasmExports, VerveSandbox }, onReport = () => {}, fixedSize) {
   const ctx = canvas.getContext("2d");
-  const sandbox = new VerveSandbox(canvas.width, canvas.height);
+  // CSS 尺寸控制排版和命中。仅物理采样率跟随设备密度和预览框的外层缩放。
+  function measure() {
+    const box = canvas.getBoundingClientRect();
+    if (!box.width || !box.height) return null;
+    const width = fixedSize?.width ?? canvas.clientWidth;
+    const height = fixedSize?.height ?? canvas.clientHeight;
+    const density = window.devicePixelRatio;
+    const scale = Math.fround(box.width / Math.max(1, width) * density);
+    return { width, height, scale, density };
+  }
+  let size = measure() ?? fixedSize ?? { width: 540, height: 430 };
+  const sandbox = new VerveSandbox(size.width, size.height, size.scale);
+  let logicalWidth = sandbox.width();
+  let logicalHeight = sandbox.height();
   let rafId = 0;
   let pendingMove = null;
   let moveScheduled = false;
@@ -546,8 +559,7 @@ function createView(canvas, { wasmExports, VerveSandbox }, onReport = () => {}) 
     if (rep.dirty) {
       const ptr = sandbox.framebuffer_ptr();
       const len = sandbox.framebuffer_len();
-      const w = sandbox.width();
-      const h = sandbox.height();
+      const { pixel_width: w, pixel_height: h } = rep;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -582,8 +594,8 @@ function createView(canvas, { wasmExports, VerveSandbox }, onReport = () => {}) 
 
   function canvasPoint(e) {
     const rect = canvas.getBoundingClientRect();
-    const sx = canvas.width / Math.max(1, rect.width);
-    const sy = canvas.height / Math.max(1, rect.height);
+    const sx = logicalWidth / Math.max(1, rect.width);
+    const sy = logicalHeight / Math.max(1, rect.height);
     return [(e.clientX - rect.left) * sx, (e.clientY - rect.top) * sy];
   }
 
@@ -643,11 +655,37 @@ function createView(canvas, { wasmExports, VerveSandbox }, onReport = () => {}) 
     applyReport(sandbox.key_up(e.key, e.code, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey));
   });
 
-  function resize(width, height) {
-    if (!width || !height || (width === canvas.width && height === canvas.height)) return;
-    pendingMove = null;
-    applyReport(sandbox.resize(width, height));
+  let resizeFrame = 0;
+  function resize() {
+    if (resizeFrame || canvas.hidden) return;
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = 0;
+      const next = measure();
+      if (!next) return;
+      const unchanged = next.width === size.width && next.height === size.height && next.scale === size.scale;
+      size = next;
+      if (unchanged) return;
+      pendingMove = null;
+      applyReport(sandbox.resize(size.width, size.height, size.scale));
+      logicalWidth = sandbox.width();
+      logicalHeight = sandbox.height();
+    });
   }
+
+  // 移到另一台显示器时，画布的 CSS 宽高可能完全不变。
+  new ResizeObserver(resize).observe(canvas);
+  function watchDensity() {
+    const query = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    query.addEventListener("change", () => {
+      watchDensity();
+      resize();
+    }, { once: true });
+  }
+  watchDensity();
+  // 部分宿主在后台变焦时延迟派发媒体查询事件，重新交互时再核对一次。
+  canvas.addEventListener("pointerenter", () => {
+    if (size.density !== window.devicePixelRatio) resize();
+  });
 
   return { render, resize };
 }
@@ -716,7 +754,10 @@ function initPlayground() {
 
     try {
       const t0 = performance.now();
-      view = createView(canvas, await loadEngine(), updateMetrics);
+      view = createView(canvas, await loadEngine(), updateMetrics, {
+        width: canvas.width,
+        height: canvas.height,
+      });
       runRender();
       const bootMs = (performance.now() - t0).toFixed(0);
       if (overlay) overlay.hidden = true;

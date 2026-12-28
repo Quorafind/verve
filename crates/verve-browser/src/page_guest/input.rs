@@ -42,8 +42,7 @@ impl WebPageGuest {
                     height,
                     scale,
                 } => {
-                    self.publish.pending_viewport = Some((width, height));
-                    self.lifecycle.deferred_scale = Some(scale);
+                    self.publish.pending_viewport = Some((width, height, scale));
                 }
                 PageInput::ColorScheme { dark } => {
                     self.lifecycle.deferred_color_scheme = Some(dark);
@@ -77,8 +76,7 @@ impl WebPageGuest {
             scale,
         } = input
         {
-            self.images.set_scale(scale);
-            self.publish.pending_viewport = Some((width, height));
+            self.publish.pending_viewport = Some((width, height, scale));
             self.publish.ack_pending = true;
             return;
         }
@@ -113,8 +111,11 @@ impl WebPageGuest {
     }
 
     pub(super) fn flush_viewport(&mut self) {
-        if let Some((width, height)) = self.publish.pending_viewport.take() {
-            self.document.set_viewport(&mut self.runtime, width, height);
+        if let Some((width, height, scale)) = self.publish.pending_viewport.take() {
+            // 合并连续变更后，图片选择、媒体查询和脚本只看到同一组最终尺寸与密度。
+            self.images.set_scale(scale);
+            self.document
+                .set_viewport_with_scale(&mut self.runtime, width, height, scale);
         }
     }
 

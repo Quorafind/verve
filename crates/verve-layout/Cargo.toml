@@ -6,6 +6,12 @@ license = "MIT OR Apache-2.0"
 description = "Box layout for Verve's pages: a document's snapshot laid out by taffy on the renderer's own thread, and the display list that draws it."
 publish = false
 
+[features]
+default = ["svg", "svg-images"]
+svg = ["dep:resvg"]
+svg-images = ["svg", "resvg/raster-images"]
+renderer-process = []
+
 # Layout runs where the page's script runs, so a script that changes the document and reads its
 # geometry in the next line is answered from the new layout. Nothing here knows GPUI: text is
 # measured through `TextMeasurer`, and whoever draws replays the `DisplayList`.
@@ -20,7 +26,7 @@ taffy = { path = "../taffy", default-features = false, features = ["std", "taffy
 
 # Inline SVG: parsed and drawn by the copy of resvg and usvg that GPUI links, with the same
 # features, so the graph holds one of each.
-resvg = { version = "0.46.0", default-features = false, features = ["text", "raster-images"] }
+resvg = { version = "0.46.0", optional = true, default-features = false, features = ["text"] }
 
 # UAX #14, where a line may break. cosmic-text uses it too on Linux and macOS, so there is no second copy of the tables
 # there; on Windows (DirectWrite) it is new code in electron.exe, about 21 KB.
@@ -28,7 +34,7 @@ unicode-linebreak = "0.1"
 web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-resvg = { version = "0.46.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.46.0", optional = true, default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 [dev-dependencies]
 # The tests lay out real pages: a runtime with a document, on a thread with room for Boa's stack.

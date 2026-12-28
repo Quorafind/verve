@@ -61,12 +61,29 @@ pub fn on_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R
 /// profile of its own. The binary ends itself; a watchdog kills this one process after `seconds`
 /// if it does not.
 pub fn run(name: &str, args: &[&str], env: &[(&str, &str)], seconds: u64) -> std::process::Output {
+    run_window(name, None, args, env, seconds)
+}
+
+/// 让真实窗口和已有应用测试共用独立用户目录及子进程超时保护。
+pub fn run_window(
+    name: &str,
+    script: Option<&str>,
+    args: &[&str],
+    env: &[(&str, &str)],
+    seconds: u64,
+) -> Output {
     let dir: PathBuf =
         std::env::temp_dir().join(format!("verve-gpui-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a directory for the profile");
-    let app = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/electron/apps")
-        .join(name);
+    let app = if let Some(script) = script {
+        let path = dir.join("main.js");
+        std::fs::write(&path, script).expect("the app's script");
+        path
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/electron/apps")
+            .join(name)
+    };
     let mut command = Command::new(env!("CARGO_BIN_EXE_electron"));
     command.args(args);
     command

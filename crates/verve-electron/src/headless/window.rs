@@ -62,6 +62,8 @@ pub struct HeadlessWindow {
 
 /// A window and what its operations need to remember besides what [`HeadlessWindow`] shows.
 pub(super) struct Window {
+    #[cfg(feature = "browser-components")]
+    pub(super) browser_components: Option<verve_browser_components::Config>,
     pub(super) shown: HeadlessWindow,
     focusable: bool,
     resizable: bool,
@@ -97,6 +99,8 @@ impl Window {
             }
         };
         Self {
+            #[cfg(feature = "browser-components")]
+            browser_components: options.browser_components.clone(),
             shown: HeadlessWindow {
                 id,
                 contents,
@@ -121,11 +125,16 @@ impl Window {
 
     /// The size of the page in a window of this outside size: what the page's viewport is.
     pub(super) fn viewport_of(&self, width: f32, height: f32) -> (f32, f32) {
-        crate::window_state::WindowState::inside_of(
+        let content = crate::window_state::WindowState::inside_of(
             width,
             height,
             self.frame && !self.shown.fullscreen,
-        )
+        );
+        #[cfg(feature = "browser-components")]
+        if let Some(config) = self.browser_components.as_ref() {
+            return config.electron_viewport(content);
+        }
+        content
     }
 
     /// Does `op` to the window, answering the events it makes.
@@ -147,6 +156,11 @@ impl Window {
             WindowOp::Focus => self.set_focus(true, &mut events),
             WindowOp::Blur => self.set_focus(false, &mut events),
             WindowOp::SetTitle(title) => self.shown.title.clone_from(title),
+            #[cfg(feature = "browser-components")]
+            WindowOp::SetBrowserComponents(config) => {
+                self.browser_components.clone_from(config);
+                events.push(WindowEvent::BrowserComponentsApplied);
+            }
             WindowOp::SetBounds {
                 x,
                 y,

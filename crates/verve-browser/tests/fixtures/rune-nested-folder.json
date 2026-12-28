@@ -1,0 +1,15 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "click", "key": "sidebar-create", "hold": 0.02 },
+  { "t": 0.17, "type": "click", "key": "menu-new-folder", "hold": 0.02 },
+  { "t": 0.24, "type": "move", "key": "command-palette", "wait_s": 5 },
+  { "t": 0.28, "type": "type", "text": "Reading", "every": 0.01 },
+  { "t": 0.39, "type": "key", "name": "Enter" },
+  { "t": 0.51, "type": "secondary-click", "key": "folder-3" },
+  { "t": 0.61, "type": "move", "key": "palette-row-1", "wait_s": 5 },
+  { "t": 0.65, "type": "click", "key": "palette-row-1", "hold": 0.03 },
+  { "t": 0.75, "type": "type", "text": "Articles", "every": 0.01 },
+  { "t": 0.90, "type": "key", "name": "Enter" },
+  { "t": 1.00, "type": "move", "key": "folder-4", "wait_s": 5 },
+  { "t": 1.10, "type": "drag", "key": "tab-1", "dx": 0, "dy": -84, "dur": 0.22 }
+]

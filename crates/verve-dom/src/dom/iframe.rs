@@ -67,6 +67,11 @@ impl Dom {
         self.iframes.host_of_doc(doc)
     }
 
+    /// 仍有子文档挂在窗口上时，创建节点包装对象才需要区分窗口。
+    pub(crate) fn has_iframe_documents(&self) -> bool {
+        !self.iframes.hosts.is_empty()
+    }
+
     /// The document `id` is in, a shadow tree's being its host's; the window's for a node in
     /// none.
     pub fn node_document(&self, id: NodeId) -> NodeId {

@@ -23,10 +23,18 @@ use crate::{Document, Request};
 
 /// What the clipboard holds, as the shell read it: handed to a paste, or to a script that reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ClipboardData {
     pub text: Option<String>,
     pub html: Option<String>,
     /// Files copied in the system's file manager.
+    #[cfg_attr(
+        all(feature = "renderer-process", any(unix, windows)),
+        serde(with = "crate::input::native_paths")
+    )]
     pub files: Vec<PathBuf>,
     /// A picture, as PNG.
     pub image_png: Option<Vec<u8>>,

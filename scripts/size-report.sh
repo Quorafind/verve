@@ -36,6 +36,13 @@ if [ -n "$pkg" ]; then
 fi
 
 feature_args=()
+if [[ "$bin" = verve || "$bin" = verve-dom ]] && [ -n "$features" ]; then
+    if [ "$features" = none ]; then
+        features=node
+    elif [[ ",$features," != *,node,* ]]; then
+        features="node,$features"
+    fi
+fi
 if [ -n "$features" ] && [ "$features" != none ]; then
     feature_args=(--no-default-features --features "$features")
 elif [ "$features" = none ]; then

@@ -83,22 +83,45 @@ impl Dom {
 
 /// How a node that is marked changed was reached when it did not change itself: what the restyle
 /// has to do about it is less than for a node whose own state changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Touch {
     /// Only its list of children changed: a child came or went.
     Children,
+    /// 唯一的非空文本子节点被等方向的非空文本替换。父子双方的标记必须仍然有效。
+    TextReplacement,
+    /// 文本未改变父级的 :empty、dir=auto 或任何元素的相对位置。
+    TextData,
     /// Only what a selector asks of it from outside changed (the button is held down on
     /// something inside it, for `:active`): its own style is worked out again, and what is below
     /// it only if that came out different.
     Subject,
     /// Only its inline `style` declarations changed (no other attribute, class or tree change).
     Style,
-    /// 仅通过 classList 增删单个类名。其他写入仍按完整属性变化处理。
+    /// 仅增删单个类名，可能同时改变 class 属性的空白。
     ClassToken(u64),
+    /// 增删单个类名并改写内联样式，不能使用纯内联更新的缓存。
+    ClassAndStyle(u64),
+    /// 首次 add 前没有 class 属性，故原始属性选择器之前均不匹配新增的属性。
+    /// 再次增删会产生不同标记，按混合写入完整失效。
+    ClassCreated(u64),
+    /// 只改写了同一个 data-* 或 aria-* 属性。选择器依赖按名称过滤。
+    DataOrAria(u64),
+}
+
+impl Touch {
+    pub(crate) fn class_token(token: &str) -> Self {
+        Self::ClassToken(selector_key(token))
+    }
+
+    pub(crate) fn data_or_aria(name: &str) -> Option<Self> {
+        let prefix = name.get(..5)?;
+        (prefix.eq_ignore_ascii_case("data-") || prefix.eq_ignore_ascii_case("aria-"))
+            .then(|| Self::DataOrAria(selector_key(name)))
+    }
 }
 
 /// 只用来排除不可能命中的依赖。大小写折叠和哈希碰撞最多多刷新一些节点。
-pub(crate) fn class_token_key(token: &str) -> u64 {
+fn selector_key(token: &str) -> u64 {
     use std::hash::Hasher;
     let mut key = crate::fxhash::FxHasher::default();
     for byte in token.bytes() {
@@ -148,16 +171,40 @@ impl Dom {
         self.mark_touched(id, Touch::Style);
     }
 
-    pub(super) fn mark_class_token(&mut self, id: NodeId, token: &str) {
-        self.mark_touched(id, Touch::ClassToken(class_token_key(token)));
+    pub(super) fn mark_class_token(&mut self, id: NodeId, token: &str, created: bool) {
+        let touch = if created {
+            Touch::ClassCreated(selector_key(token))
+        } else {
+            Touch::class_token(token)
+        };
+        self.mark_touched(id, touch);
     }
 
-    /// Marks `id` changed as `how`; a node that is marked in two ways is changed all over.
-    fn mark_touched(&mut self, id: NodeId, how: Touch) {
-        let keep = !self.changed_set.contains(&id) || self.touched.get(&id) == Some(&how);
+    pub(super) fn mark_attr(&mut self, id: NodeId, name: &str) {
+        if name == "style" {
+            self.mark_style(id);
+        } else if let Some(touch) = Touch::data_or_aria(name) {
+            self.mark_touched(id, touch);
+        } else {
+            self.mark(id);
+        }
+    }
+
+    /// 只合并可以同时追踪的写入。完整失效的节点不能被后续写入重新缩小范围。
+    pub(super) fn mark_touched(&mut self, id: NodeId, how: Touch) {
+        let merged = if !self.changed_set.contains(&id) {
+            Some(how)
+        } else {
+            match (self.touched.get(&id).copied(), how) {
+                (Some(old), new) if old == new => Some(old),
+                (Some(Touch::ClassToken(key) | Touch::ClassAndStyle(key)), Touch::Style)
+                | (Some(Touch::Style), Touch::ClassToken(key)) => Some(Touch::ClassAndStyle(key)),
+                _ => None,
+            }
+        };
         self.mark(id);
-        if keep {
-            self.touched.insert(id, how);
+        if let Some(change) = merged {
+            self.touched.insert(id, change);
         }
     }
 

@@ -53,6 +53,47 @@ fn children(mut parent: El, layers: &[Layer], videos: Option<&Videos>) -> El {
 }
 
 impl Scene {
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn retire_tiles(&mut self) {
+        for (_, handle) in self.images.values() {
+            handle.set(0, 0, Vec::new());
+        }
+    }
+
+    fn next_revision() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn refresh_tiles(&mut self, images: &verve_layout::ImageTable) -> bool {
+        // 烘焙图层可能也引用了图片。只有全部像素都能直接更新时才走这里。
+        if !self.baked.is_empty() || self.images.len() != images.len() {
+            return false;
+        }
+        let mut changed = Vec::new();
+        for (&(image, frame), (old, handle)) in &mut self.images {
+            let Some((w, h, bytes)) = images.rgba_tile(image) else {
+                return false;
+            };
+            if frame != 0 || handle.size() != (w, h) || bytes.len() != w as usize * h as usize * 4 {
+                return false;
+            }
+            if !std::ptr::eq(old.as_ptr(), Arc::as_ptr(bytes)) {
+                changed.push((old, handle, w, h, bytes));
+            }
+        }
+        // set_shared 会通知窗口，所有键、尺寸和长度通过检查后再提交这一批。
+        if !changed.is_empty() {
+            for (old, handle, w, h, bytes) in changed {
+                handle.set_shared(w, h, bytes.clone());
+                *old = Arc::downgrade(bytes);
+            }
+            self.revision = Self::next_revision();
+        }
+        true
+    }
+
     pub(super) fn view(&self, tab: u64, videos: Option<&Videos>) -> El {
         let version = (self.revision, videos.map(Videos::generation));
         rune::memo(format!("page-gpu-{tab}"), version, || {
@@ -64,7 +105,7 @@ impl Scene {
         commands: &[Command],
         raster: &LayerRaster<'_>,
         window: Rect,
-        background: Rgba,
+        background: Option<Rgba>,
         direct: bool,
         previous: Option<&Self>,
     ) -> Option<Self> {
@@ -74,6 +115,8 @@ impl Scene {
             direct,
             previous,
             images: Images::new(),
+            #[cfg(feature = "renderer-process")]
+            tile_updates: Vec::new(),
             baked: HashMap::new(),
             remaining: MAX_PIXELS,
             steps: 0,
@@ -90,17 +133,23 @@ impl Scene {
             })
             .unwrap_or(0);
         if prefix > 0 {
-            builder.bake(&commands[..prefix], window, Some(background), &mut layers)?;
+            builder.bake(&commands[..prefix], window, background, &mut layers)?;
         }
         builder.compose(&commands[prefix..], &mut layers, 0)?;
+        // 只有整帧通过尺寸和图层预算校验后才能更新在用纹理。复用同位置的句柄
+        // 也使 Rune 可以覆盖原图集槽位，避免每次颜色变化都分配新页。
+        #[cfg(feature = "renderer-process")]
+        for (pixels, w, h, bytes) in builder.tile_updates {
+            pixels.set_shared(w, h, bytes);
+        }
         // 标签换代、主题切换和仅资源更新时，清单 revision 可能不变。
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let revision = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = el()
-            .absolute(0., 0.)
-            .w_full()
-            .h_full()
-            .fill(color(background));
+        let revision = Self::next_revision();
+        let root = el().absolute(0., 0.).w_full().h_full();
+        let root = if let Some(bg) = background {
+            root.fill(color(bg))
+        } else {
+            root
+        };
         Some(Self {
             revision,
             root,
@@ -116,6 +165,8 @@ struct Builder<'a> {
     window: Rect,
     direct: bool,
     previous: Option<&'a Scene>,
+    #[cfg(feature = "renderer-process")]
+    tile_updates: Vec<(Pixels, u32, u32, Arc<[u8]>)>,
     images: Images,
     baked: HashMap<u64, Pixels>,
     remaining: u64,
@@ -195,7 +246,7 @@ impl Builder<'_> {
                     image,
                     frame,
                     alpha,
-                } if self.raster.images.get(*image).is_some() => {
+                } if self.raster.images.has_raster(*image) => {
                     if let Some(placement) =
                         MediaBox::new(*bounds, *visible, *radii, *alpha, first.clip, self.window)
                     {
@@ -231,9 +282,20 @@ impl Builder<'_> {
     fn picture(&mut self, image: ImageKey, frame: u32) -> Option<&Pixels> {
         let key = (image, frame);
         if !self.images.contains_key(&key) {
-            let frames = self.raster.images.get(image)?;
-            let (bytes, _) = frames.frames.get(frame as usize)?;
-            let (w, h) = (frames.width, frames.height);
+            #[cfg(feature = "renderer-process")]
+            let tile = self.raster.images.rgba_tile(image);
+            #[cfg(not(feature = "renderer-process"))]
+            let tile: Option<(u32, u32, &Arc<[u8]>)> = None;
+            let (w, h, bytes) = if let Some(tile) = tile {
+                if frame != 0 {
+                    return None;
+                }
+                tile
+            } else {
+                let frames = self.raster.images.get(image)?;
+                let (bytes, _) = frames.frames.get(frame as usize)?;
+                (frames.width, frames.height, bytes)
+            };
             self.reserve(w, h)?;
             if bytes.len() != w as usize * h as usize * 4 {
                 return None;
@@ -241,10 +303,17 @@ impl Builder<'_> {
             let source = Arc::downgrade(bytes);
             let previous = self.previous.and_then(|scene| scene.images.get(&key));
             let pixels = if let Some((old, pixels)) = previous
-                && old.ptr_eq(&source)
+                && (old.ptr_eq(&source) || tile.is_some())
                 && pixels.size() == (w, h)
             {
+                #[cfg(feature = "renderer-process")]
+                if !old.ptr_eq(&source) {
+                    self.tile_updates
+                        .push((pixels.clone(), w, h, bytes.clone()));
+                }
                 pixels.clone()
+            } else if tile.is_some() {
+                Pixels::from_shared(w, h, bytes.clone())
             } else {
                 let mut rgba = bytes.to_vec();
                 for pixel in rgba.as_chunks_mut::<4>().0 {

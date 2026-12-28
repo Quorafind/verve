@@ -75,6 +75,8 @@ pub use gradient::{
     ColorStop, EllipseSize, Extent, Gradient, GradientPosition, LinearDirection, RadialShape,
     gradient_line, is_gradient,
 };
+#[cfg(feature = "renderer-process")]
+pub use images::BgraSurface;
 pub use images::{ImageFrames, ImageTable, VectorImage, canvas_key, canvas_slot, key_for_url};
 pub use impact::Impact;
 pub use incremental::UpdateStats;
@@ -89,5 +91,8 @@ pub use measure::{
     HeadlessMeasurer, PlacedGlyph, ShapedRun, Slant, TextMeasurer,
 };
 pub use smooth::{Glides, Smooth};
-pub use svg::{apply_svg_filter_png, rasterize as rasterize_svg, rasterize_svg_alpha};
+#[cfg(feature = "svg-images")]
+pub use svg::apply_svg_filter_png;
+#[cfg(feature = "svg")]
+pub use svg::{rasterize as rasterize_svg, rasterize_svg_alpha};
 pub use transform::Affine2D;

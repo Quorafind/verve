@@ -564,6 +564,7 @@ pub(in crate::opt) fn instr_reg_rw(
             function_object: dst,
         }
         | Instruction::GetName { dst, .. }
+        | Instruction::GetNameAndLocator { dst, .. }
         | Instruction::GetNameGlobal { dst, .. }
         | Instruction::StoreEmptyObject { dst }
         | Instruction::StoreObjectLiteral { dst, .. }
@@ -583,8 +584,10 @@ pub(in crate::opt) fn instr_reg_rw(
         | Instruction::SetNameByLocator { src }
         | Instruction::PutLexicalValue { src, .. }
         | Instruction::GetIterator { src }
+        | Instruction::CreateForInIterator { src }
         | Instruction::Throw { src } => (rb(src), 0),
         Instruction::Pop
+        | Instruction::GetLocator { .. }
         | Instruction::Jump { .. }
         | Instruction::JumpLoop { .. }
         | Instruction::IteratorNext
@@ -704,6 +707,7 @@ const fn is_liveness_transparent(instr: &Instruction) -> bool {
                 | Instruction::Throw { .. }
                 | Instruction::ThrowNewTypeError { .. }
                 | Instruction::GetIterator { .. }
+                | Instruction::CreateForInIterator { .. }
                 | Instruction::IteratorNext
                 | Instruction::IteratorDone { .. }
                 | Instruction::IteratorValue { .. }

@@ -149,6 +149,25 @@ impl DescriptorArrayData {
         (found < count).then(|| entries[found as usize].details)
     }
 
+    fn lookup_non_index_str(
+        &self,
+        key: boa_string::JsStr<'_>,
+        count: u32,
+    ) -> Option<Option<PropertyDetails>> {
+        let limit = count as usize;
+        if limit > LINEAR_LOOKUP_LIMIT {
+            return None;
+        }
+        let entries = self.entries.borrow();
+        debug_assert!(limit <= entries.len());
+        Some(
+            entries[..limit]
+                .iter()
+                .find(|entry| matches!(&entry.key, PropertyKey::String(s) if s.as_str() == key))
+                .map(|entry| entry.details),
+        )
+    }
+
     fn try_append_shared(&self, expected_len: u32, entry: &DescriptorEntry) -> bool {
         let mut entries = self.entries.borrow_mut();
         if entries.len() != expected_len as usize {
@@ -189,13 +208,13 @@ impl DescriptorArrayData {
             .collect()
     }
 
-    fn collect_enumerable_string_keys(&self, count: u32, out: &mut Vec<JsString>) {
+    fn collect_enumerable_string_keys<T: From<JsString>>(&self, count: u32, out: &mut Vec<T>) {
         let entries = self.entries.borrow();
         for entry in &entries[..count as usize] {
             if entry.details.attributes.enumerable()
                 && let PropertyKey::String(s) = &entry.key
             {
-                out.push(s.clone());
+                out.push(T::from(s.clone()));
             }
         }
     }
@@ -853,6 +872,25 @@ impl ShapeCell {
         borrow_descriptors(desc_ptr).lookup(key, self.property_count.get())
     }
 
+    /// Zero-allocation lookup for a non-array-index string key on small non-dictionary shapes.
+    /// Returns `Some(result)` when resolved without allocating a `JsString`/`PropertyKey`,
+    /// or `None` when the caller should fall back to `lookup(&PropertyKey)`.
+    #[must_use]
+    pub fn lookup_non_index_str(
+        &self,
+        key: boa_string::JsStr<'_>,
+    ) -> Option<Option<PropertyDetails>> {
+        if self.is_dictionary() {
+            return None;
+        }
+        let count = self.property_count.get();
+        if count == 0 {
+            return Some(None);
+        }
+        let desc_ptr = self.descriptors_ptr()?;
+        borrow_descriptors(desc_ptr).lookup_non_index_str(key, count)
+    }
+
     #[must_use]
     pub fn lookup_slot(&self, key: &PropertyKey) -> Option<Slot> {
         if self.is_dictionary() {
@@ -878,6 +916,21 @@ impl ShapeCell {
         }
         self.descriptors_ptr()
             .map_or_else(Vec::new, |ptr| borrow_descriptors(ptr).keys(count))
+    }
+
+    /// 普通对象可直接按共享描述符的有效前缀收集键，无需读取属性值。
+    pub(crate) fn enumerable_own_key_values(&self) -> Option<Vec<crate::JsValue>> {
+        if !self.is_ordinary_kind() || self.is_dictionary() {
+            return None;
+        }
+        let count = self.property_count();
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let descriptors = borrow_descriptors(self.descriptors_ptr()?);
+        let mut keys = Vec::with_capacity(count as usize);
+        descriptors.collect_enumerable_string_keys(count, &mut keys);
+        Some(keys)
     }
 
     pub fn collect_enumerable_string_keys(&self, out: &mut Vec<JsString>) {

@@ -239,17 +239,58 @@ pub fn pick_element(dom: &Dom, mut node: NodeId) -> Option<NodeId> {
     Some(node)
 }
 
-/// 优先选唯一的 ID。结构路径按标签及同类兄弟序号构造，避免保存页面文案或输入值。
+/// 进程边界仅传递结构，不接收可直接写入用户样式表的 CSS。
+#[cfg_attr(feature = "renderer-process", derive(Serialize, Deserialize))]
+pub(crate) struct PickPath {
+    anchor: Option<String>,
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "verve_dom::bounded_vec::<_, _, 64>")
+    )]
+    steps: Vec<(Option<String>, u32)>,
+}
+
+impl PickPath {
+    fn css(&self) -> Option<String> {
+        if self.steps.len() > 64 {
+            return None;
+        }
+        let mut css = match &self.anchor {
+            Some(id) if simple_ident(id) => format!("#{id}"),
+            None if !self.steps.is_empty() => "body".to_owned(),
+            _ => return None,
+        };
+        for (tag, nth) in &self.steps {
+            if *nth == 0 || *nth as usize > verve_dom::dom::DEFAULT_MAX_NODES {
+                return None;
+            }
+            match tag {
+                Some(name) if simple_ident(name) => write!(css, " > {name}:nth-of-type({nth})"),
+                None => write!(css, " > :nth-child({nth})"),
+                _ => return None,
+            }
+            .ok()?;
+        }
+        Some(css)
+    }
+}
+
 pub(crate) fn selector(dom: &Dom, node: NodeId) -> Option<String> {
+    pick_path(dom, node).map(|(_, css)| css)
+}
+
+/// 唯一 ID 和兄弟序号必须在原始文档中计算，宿主的投影会省略不可见兄弟。
+pub(crate) fn pick_path(dom: &Dom, node: NodeId) -> Option<(PickPath, String)> {
     let target = pick_element(dom, node)?;
     let mut path = Vec::new();
+    let mut anchor = None;
     let mut node = target;
     while node != dom.body {
         let item = dom.get(node)?;
         if let Some(id) = item.attr("id").filter(|id| simple_ident(id)) {
             let candidate = format!("#{id}");
             if dom.query_all(dom.document, &candidate) == [node] {
-                path.push(candidate);
+                anchor = Some(id.to_owned());
                 break;
             }
         }
@@ -267,19 +308,16 @@ pub(crate) fn selector(dom: &Dom, node: NodeId) -> Option<String> {
             .filter(|name| !by_type || *name == tag)
             .count()
             + 1;
-        path.push(if by_type {
-            format!("{tag}:nth-of-type({nth})")
-        } else {
-            format!(":nth-child({nth})")
-        });
+        path.push((by_type.then(|| tag.to_owned()), u32::try_from(nth).ok()?));
         node = parent;
     }
-    if node == dom.body {
-        path.push("body".to_owned());
-    }
     path.reverse();
-    let selector = path.join(" > ");
-    (dom.query_all(dom.document, &selector) == [target]).then_some(selector)
+    let path = PickPath {
+        anchor,
+        steps: path,
+    };
+    let selector = path.css()?;
+    (dom.query_all(dom.document, &selector) == [target]).then_some((path, selector))
 }
 
 #[test]

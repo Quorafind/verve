@@ -12,6 +12,10 @@ use super::browser::Browser;
 impl Browser {
     /// 同一帧的快照决定焦点，绘制清单决定锚点和选项。切换文档时不沿用旧节点。
     pub fn refresh_select(&mut self) {
+        if self.layout_open() {
+            self.close_select();
+            return;
+        }
         let surface = &mut self.tabs[self.active].surface;
         let request = surface.open_select.take();
         if request.is_none() && self.select.is_none() {

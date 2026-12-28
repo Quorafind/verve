@@ -198,6 +198,7 @@ impl DomElement {
             ctx.viewport,
             scale,
             Some(cx.text_system()),
+            None,
         );
         if let Some(baked) = baked {
             let mask = clip.map(|c| ContentMask {

@@ -1,4 +1,4 @@
-//! 在媒体查询切换时沿用上一棵布局树。盒子序号会随 display 改变，
+//! 在媒体查询切换或 DOM 变化时沿用上一棵求解树。盒子序号会随 display 改变，
 //! 布局节点只按 DOM 身份配对。匿名文本盒还需核对其宿主和实际行内内容。
 use std::rc::Rc;
 
@@ -17,7 +17,17 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    pub(super) fn prepare(mut old: BoxTree, boxes: &mut [BoxNode]) -> (LayoutTree<Ifc>, Self) {
+    pub(super) fn retained_all(&self, boxes: &[BoxNode], preserved: &[usize]) -> bool {
+        preserved
+            .iter()
+            .all(|&i| self.nodes[i] == Some(boxes[i].taffy))
+    }
+
+    pub(super) fn prepare(
+        mut old: BoxTree,
+        boxes: &mut [BoxNode],
+        rebuild: bool,
+    ) -> (LayoutTree<Ifc>, Self) {
         let mut anonymous = FxHashMap::<_, Vec<_>>::default();
         for (idx, node) in old.boxes.iter().enumerate().rev() {
             if node.anonymous {
@@ -33,6 +43,22 @@ impl Slots {
             } else {
                 old.by_node.remove(&node.node).map(|n| n as usize)
             };
+            // 同一节点可能被移到原有子节点下。按父先子后的顺序校验真实包含块和
+            // 扁平父级。换父的整段先拆除旧边，再建新节点，避免短暂成环或带入旧网格。
+            let previous = previous.filter(|&idx| {
+                if !rebuild {
+                    return true;
+                }
+                let before = &old.boxes[idx];
+                let same = |prior: Option<usize>, next: Option<usize>| match (prior, next) {
+                    (Some(a), Some(b)) => nodes.get(b) == Some(&Some(old.boxes[a].taffy)),
+                    (None, None) => true,
+                    _ => false,
+                };
+                before.atomic == node.atomic
+                    && same(before.parent(), node.parent())
+                    && same(before.flat_parent(), node.flat_parent())
+            });
             nodes.push(previous.map(|idx| {
                 kept[idx] = true;
                 let before = &old.boxes[idx];

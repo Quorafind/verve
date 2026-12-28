@@ -14,7 +14,8 @@
 //! connect jobs stop. A secure pool whose origin is not known to speak only HTTP/1.1 opens one
 //! connection first, and its other requests wait for it up to [`NetConfig::session_wait`] (300 ms,
 //! as Chromium throttles them) before they open their own: it may come up as a session that
-//! carries them all.
+//! carries them all. For an unknown HTTPS origin through a proxy, each such interval admits
+//! one more tunnel until a connection negotiates the protocol.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use bytes::Bytes;
 use h2::client::SendRequest;
 use tokio::runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until};
 
@@ -34,7 +35,7 @@ use crate::failure::Failure;
 use crate::http2::{self, Session, State};
 use crate::service::NetConfig;
 use crate::stream::Stream;
-use crate::{Request, Route};
+use crate::{Request, RequestClass, Route};
 
 /// What makes two requests share connections.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -106,16 +107,36 @@ pub(crate) struct Shared {
     pub state: Arc<State>,
     /// Whether the session had carried a request before: one lost on it may be sent again.
     pub reused: bool,
+    opening: Option<Opening>,
     manager: UnboundedSender<Message>,
 }
 
+// 只协调同一连接刚建立时的首批 HEADERS。最后一份样式发出或被取消
+// 即释放整批，不等待响应、下载或脚本执行，也不阻塞连接池的管理任务。
+enum Opening {
+    Style(watch::Sender<()>),
+    Asset(watch::Receiver<()>),
+}
+
 impl Shared {
-    fn of(session: &Session, manager: &UnboundedSender<Message>) -> Self {
+    fn of(session: &Session, manager: &UnboundedSender<Message>, opening: Option<Opening>) -> Self {
         Self {
             sender: session.sender.clone(),
             state: Arc::clone(&session.state),
             reused: session.state.begin(),
+            opening,
             manager: manager.clone(),
+        }
+    }
+
+    pub(crate) async fn before_headers(&mut self) -> Option<watch::Sender<()>> {
+        match self.opening.take() {
+            Some(Opening::Style(sent)) => Some(sent),
+            Some(Opening::Asset(mut styles)) => {
+                let _ = styles.changed().await;
+                None
+            }
+            None => None,
         }
     }
 }
@@ -200,6 +221,7 @@ enum Message {
     Acquire {
         key: Arc<PoolKey>,
         fresh: bool,
+        class: RequestClass,
         reply: Reply,
     },
     /// Speculatively warms one connection/HTTP2 session for `key` if none is open or opening.
@@ -222,9 +244,17 @@ enum Message {
 #[derive(Clone)]
 pub(crate) struct Handle {
     manager: UnboundedSender<Message>,
+    class: RequestClass,
 }
 
 impl Handle {
+    pub(crate) fn for_request(&self, class: RequestClass) -> Self {
+        Self {
+            manager: self.manager.clone(),
+            class,
+        }
+    }
+
     /// The first connection of `key`'s pool to come free, or a stream of its session; the
     /// failure of the connect job that was given this request's place when it failed.
     pub(crate) async fn acquire(&self, key: &Arc<PoolKey>, fresh: bool) -> Result<Lease, Failure> {
@@ -232,6 +262,7 @@ impl Handle {
         let message = Message::Acquire {
             key: Arc::clone(key),
             fresh,
+            class: self.class,
             reply,
         };
         if self.manager.send(message).is_err() {
@@ -273,7 +304,10 @@ pub(crate) fn spawn(runtime: &runtime::Handle, config: &NetConfig) -> Handle {
         jobs: 0,
     };
     runtime.spawn(manager.run(inbox));
-    Handle { manager: sender }
+    Handle {
+        manager: sender,
+        class: RequestClass::Other,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -311,6 +345,9 @@ struct Pool {
     /// Until when the pool's requests wait for the connection it is opening, which may come up as
     /// a session, before they open connections of their own.
     held_until: Option<Instant>,
+    /// This pool started probing an unknown HTTPS origin through a proxy. Another pool for
+    /// the same host can negotiate first without changing the pace of this probe.
+    stagger_tunnels: bool,
     /// Oldest first.
     waiters: VecDeque<Waiter>,
 }
@@ -323,6 +360,7 @@ struct Idle {
 struct Waiter {
     reply: Reply,
     fresh: bool,
+    class: RequestClass,
 }
 
 impl Idle {
@@ -371,11 +409,23 @@ impl Pool {
     fn dispatch(&mut self, full: bool, manager: &UnboundedSender<Message>) {
         self.prune();
         if let Some(session) = &self.session {
+            let styles = (self.waiters.len() > 1
+                && self
+                    .waiters
+                    .iter()
+                    .any(|w| w.class == RequestClass::Stylesheet)
+                && self.waiters.iter().any(|w| w.class == RequestClass::Asset))
+            .then(|| watch::channel(()).0);
             for waiter in std::mem::take(&mut self.waiters) {
                 if waiter.reply.is_closed() {
                     continue;
                 }
-                let lease = Lease::Shared(Shared::of(session, manager));
+                let opening = styles.as_ref().and_then(|batch| match waiter.class {
+                    RequestClass::Stylesheet => Some(Opening::Style(batch.clone())),
+                    RequestClass::Asset => Some(Opening::Asset(batch.subscribe())),
+                    RequestClass::Other => None,
+                });
+                let lease = Lease::Shared(Shared::of(session, manager, opening));
                 // A request that gave up since drops its lease with the reply.
                 let _ = waiter.reply.send(Ok(lease));
             }
@@ -502,7 +552,12 @@ impl Manager {
             };
             let Some(message) = message else { return };
             match message {
-                Message::Acquire { key, fresh, reply } => self.acquire(&key, fresh, reply),
+                Message::Acquire {
+                    key,
+                    fresh,
+                    class,
+                    reply,
+                } => self.acquire(&key, fresh, class, reply),
                 Message::Preconnect(key) => self.preconnect(&key),
                 Message::Release(connection) => self.keep(connection),
                 Message::Connected { key, job, outcome } => self.connected(&key, job, outcome),
@@ -513,10 +568,14 @@ impl Manager {
         }
     }
 
-    fn acquire(&mut self, key: &Arc<PoolKey>, fresh: bool, reply: Reply) {
+    fn acquire(&mut self, key: &Arc<PoolKey>, fresh: bool, class: RequestClass, reply: Reply) {
         let full = self.is_full(key);
         let pool = self.pools.entry(Arc::clone(key)).or_default();
-        pool.waiters.push_back(Waiter { reply, fresh });
+        pool.waiters.push_back(Waiter {
+            reply,
+            fresh,
+            class,
+        });
         pool.dispatch(full, &self.sender);
         self.settle(key);
     }
@@ -551,6 +610,11 @@ impl Manager {
         // A job stopped by a session that came up may have ended first: what it opened is used
         // or dropped all the same.
         pool.connecting.remove(&job);
+        if pool.stagger_tunnels {
+            // 握手成功即按协商结果调度。失败也释放本轮等待，让排队的请求及时补位。
+            pool.held_until = None;
+            pool.stagger_tunnels = outcome.is_err() && !pool.connecting.is_empty();
+        }
         match outcome {
             Ok(Opened::Http1(connection)) => {
                 self.protocols.insert(key.origin(), false);
@@ -621,8 +685,6 @@ impl Manager {
     /// with a usable session needs no connection, and one that is held waits for the connection
     /// it is opening.
     fn wants_connection(&mut self, key: &PoolKey) -> bool {
-        let now = Instant::now();
-        let multiplex = self.may_multiplex(key);
         let Some(pool) = self.pools.get_mut(key) else {
             return false;
         };
@@ -631,17 +693,14 @@ impl Manager {
         if pool.waiters.is_empty() || pool.session.is_some() {
             return false;
         }
-        let held = multiplex && pool.held_until.is_some_and(|until| now < until);
-        if held && !pool.connecting.is_empty() {
+        if !pool.connecting.is_empty()
+            && pool.held_until.is_some_and(|until| Instant::now() < until)
+            && (pool.stagger_tunnels
+                || (key.secure && self.protocols.get(&key.origin()) != Some(&false)))
+        {
             return false;
         }
         pool.waiters.len() > pool.connecting.len()
-    }
-
-    /// Whether a connection of `key`'s pool may come up as HTTP/2: it is secure, and its origin
-    /// is not known to speak only HTTP/1.1.
-    fn may_multiplex(&self, key: &PoolKey) -> bool {
-        key.secure && self.protocols.get(&key.origin()) != Some(&false)
     }
 
     /// Whether the pool can have one more connection: a pool at its limit, or the process at its
@@ -676,15 +735,26 @@ impl Manager {
     }
 
     fn open(&mut self, key: &Arc<PoolKey>) {
-        let multiplex = self.may_multiplex(key);
         let Some(pool) = self.pools.get_mut(key.as_ref()) else {
             return;
         };
         let job = self.jobs;
         self.jobs += 1;
-        // The first connection of a pool that may speak HTTP/2 is waited for, for a while.
-        if multiplex && pool.connecting.is_empty() {
-            pool.held_until = Some(Instant::now() + self.limits.session_wait);
+        if key.secure && !self.limits.session_wait.is_zero() {
+            let hold = if pool.connecting.is_empty() {
+                let protocol = self.protocols.get(&key.origin());
+                pool.stagger_tunnels = protocol.is_none()
+                    && matches!(key.route, Route::Proxy { .. })
+                    && pool.idle.is_empty();
+                protocol != Some(&false)
+            } else {
+                // 代理 CONNECT 和 TLS 可能跨过多个等待周期。每轮只放行一个备用隧道，
+                // 复用连接池原有的到期调度，避免冷启动时一次占满所有连接槽。
+                pool.stagger_tunnels
+            };
+            if hold {
+                pool.held_until = Some(Instant::now() + self.limits.session_wait);
+            }
         }
         let slot = Slot::take(key, &pool.count, &self.total, &self.sender);
         let task = tokio::spawn(connect(
@@ -793,4 +863,55 @@ async fn connect(
     // A service that has stopped has no pool to tell.
     let _ = manager.send(Message::Connected { key, job, outcome });
     drop(spare);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn cancelling_a_dispatched_style_lease_releases_waiting_assets() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let tcp = TcpStream::connect(listener.local_addr().expect("loopback address"))
+            .await
+            .expect("connect");
+        let (_peer, _) = listener.accept().await.expect("accept");
+        let session = http2::handshake(Stream::Plain(tcp))
+            .await
+            .expect("HTTP/2 preface")
+            .run(());
+        let (manager, _messages) = mpsc::unbounded_channel();
+        let mut pool = Pool::default();
+        let mut queue = |class| {
+            let (reply, answer) = oneshot::channel();
+            pool.waiters.push_back(Waiter {
+                reply,
+                fresh: false,
+                class,
+            });
+            answer
+        };
+        let asset = queue(RequestClass::Asset);
+        let cancelled = queue(RequestClass::Stylesheet);
+        pool.install(session, &manager);
+        let Lease::Shared(mut asset) = asset.await.expect("dispatch").expect("lease") else {
+            panic!("expected an HTTP/2 lease");
+        };
+        // 已分发的租约仍在 oneshot 内。先确认资源确实被挡住，再模拟样式任务被取消。
+        let waiting = asset.before_headers();
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("asset bypassed the queued stylesheet"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(cancelled);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .expect("cancelled style kept its ticket")
+                .is_none()
+        );
+    }
 }

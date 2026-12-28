@@ -67,6 +67,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::StoreHeaderShape(v, _)
         | Op::LoadTypedLength(v) => *v = map(*v),
         Op::GuardBounds(a, b)
+        | Op::TestShapeDynamic(a, b)
         | Op::AddI32(a, b, _)
         | Op::SubI32(a, b, _)
         | Op::MulI32(a, b, _)

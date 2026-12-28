@@ -28,6 +28,7 @@ pub(super) struct ReactorLoop {
     pub(super) pending: Pending,
     pub(super) accepted: HashMap<Id, (Id, TcpStream)>,
     pub(super) accept_id: u64,
+    #[cfg(feature = "node")]
     pipes: crate::child_process::Pipes,
 }
 
@@ -55,6 +56,7 @@ impl ReactorLoop {
             pending: HashMap::new(),
             accepted: HashMap::new(),
             accept_id: 1_u64 << 52,
+            #[cfg(feature = "node")]
             pipes: crate::child_process::Pipes::default(),
         }
     }
@@ -77,6 +79,7 @@ impl ReactorLoop {
             }
             self.pump_datagrams();
             self.pump_sockets();
+            #[cfg(feature = "node")]
             self.pipes.pump(&self.out);
             if self
                 .poll
@@ -98,6 +101,7 @@ impl ReactorLoop {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             };
+            #[cfg(feature = "node")]
             let Some(command) = self.pipes.command(command, &self.poll, &self.out) else {
                 continue;
             };
@@ -132,19 +136,23 @@ impl ReactorLoop {
                 self.handle_udp_option(id, &name, &value, &extra);
             }
             Command::Stop => return false,
-            // Taken by `pipes` above; only a name here for the match to be whole.
+            // Taken by `pipes` above; only names here for the match to be whole.
+            #[cfg(feature = "node")]
             Command::Pipe(..) | Command::Track(..) | Command::Kill(..) => {}
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "node"))]
             Command::PipeWriteWithFd(..) => {}
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "node"))]
             Command::Reap => {}
+            #[cfg(feature = "node")]
             Command::ExportHandle {
                 id,
                 target_pid,
                 keep_open,
                 reply,
             } => self.handle_export_handle(id, target_pid, keep_open, reply),
+            #[cfg(feature = "node")]
             Command::ImportSocket(id, stream) => self.handle_import_socket(id, stream),
+            #[cfg(feature = "node")]
             Command::ImportListener(id, socket) => self.handle_import_listener(id, socket),
             Command::Proxies(list) => self.proxies = list,
             Command::Connect(id, host, port, family) => self.handle_connect(id, host, port, family),
@@ -228,7 +236,11 @@ impl ReactorLoop {
 
     fn handle_ready_event(&mut self, ready: &mio::event::Event) {
         let id = ready.token().0 as Id;
-        if id == 0 || self.pipes.ready(id, ready) {
+        if id == 0 {
+            return;
+        }
+        #[cfg(feature = "node")]
+        if self.pipes.ready(id, ready) {
             return;
         }
         if self.datagrams.contains_key(&id) {

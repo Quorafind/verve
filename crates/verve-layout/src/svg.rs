@@ -9,8 +9,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "svg")]
+use std::sync::OnceLock;
 
+#[cfg(feature = "svg")]
 use resvg::{tiny_skia, usvg};
 use verve_dom::dom::Namespace;
 use verve_dom::html::qualified_name;
@@ -456,6 +459,7 @@ fn escape(text: &str, out: &mut String) {
 
 /// The fonts SVG text is set in: shares the process-wide system `fontdb::Database` from
 /// `verve-dom` when available so SVG and canvas do not scan and keep duplicate font databases.
+#[cfg(feature = "svg")]
 fn fonts() -> Arc<usvg::fontdb::Database> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     Arc::clone(FONTS.get_or_init(|| {
@@ -472,6 +476,7 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
 }
 
 /// The tree of `source`, if it is SVG.
+#[cfg(feature = "svg")]
 pub fn parse(source: &[u8]) -> Option<usvg::Tree> {
     // A drawing reads nothing from the machine or the network: `<image>` and `feImage` take a
     // `data:` address and no other (Chromium: an http page, and an SVG in an `<img>`, load no
@@ -490,6 +495,7 @@ pub fn parse(source: &[u8]) -> Option<usvg::Tree> {
 }
 
 /// `source` drawn into `width` by `height` device pixels, as straight-alpha BGRA.
+#[cfg(feature = "svg")]
 pub fn rasterize(source: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let tree = parse(source)?;
     let size = tree.size();
@@ -677,6 +683,7 @@ fn estimate_filter_margin(snapshot: &Snapshot, filter_node: NodeId) -> f32 {
 
 /// Rasterizes an SVG document into per-pixel alpha coverage (`0.0..=1.0`) at `width` x `height`
 /// device pixels, used for same-document SVG `<clipPath>` evaluation.
+#[cfg(feature = "svg")]
 pub fn rasterize_svg_alpha(source: &[u8], width: u32, height: u32) -> Option<Vec<f32>> {
     let tree = parse(source)?;
     let size = tree.size();
@@ -700,6 +707,7 @@ pub fn rasterize_svg_alpha(source: &[u8], width: u32, height: u32) -> Option<Vec
 
 /// Applies a same-document SVG `<filter id="...">` (serialized in `defs`) to an offscreen PNG
 /// image (`width` x `height` device pixels at `scale`), returning premultiplied RGBA8 pixels.
+#[cfg(feature = "svg-images")]
 pub fn apply_svg_filter_png(
     png_bytes: Vec<u8>,
     width: u32,
@@ -752,6 +760,7 @@ pub fn apply_svg_filter_png(
 /// The box of each element of `text` that has an `id`, in the drawing's own pixels (its content
 /// box's top left is the origin): the fill's bounding box, as `getBBox` answers it. The drawing
 /// itself is under `""`.
+#[cfg(feature = "svg")]
 fn id_boxes(text: &str) -> HashMap<String, Boxes> {
     let mut out = HashMap::new();
     let Some(tree) = parse(text.as_bytes()) else {
@@ -773,6 +782,7 @@ fn id_boxes(text: &str) -> HashMap<String, Boxes> {
     out
 }
 
+#[cfg(feature = "svg")]
 fn collect(group: &usvg::Group, out: &mut HashMap<String, Boxes>) {
     for child in group.children() {
         if !child.id().is_empty() {
@@ -1105,17 +1115,21 @@ pub(crate) fn drawings(
         }
         let written = write(snapshot, found.node, [content.width, content.height]);
         let key = key_of(&written.text);
+        #[cfg(feature = "svg")]
         let known = cache
             .entry(key)
             .or_insert_with(|| Arc::new(id_boxes(&written.text)))
             .clone();
+        #[cfg(feature = "svg")]
         kept.insert(key, Arc::clone(&known));
+        #[cfg(feature = "svg")]
         let boxes: Arc<[(NodeId, Rect)]> = written
             .ids
             .iter()
             .filter_map(|(id, node)| Some((*node, known.get(id)?.window)))
             .collect();
         // The drawing itself is measured by `getBBox` alone: its box is the layout's.
+        #[cfg(feature = "svg")]
         let bboxes: Arc<[(NodeId, Rect)]> = written
             .ids
             .iter()
@@ -1125,8 +1139,14 @@ pub(crate) fn drawings(
         let drawing = Drawing {
             key,
             source: Arc::from(written.text.into_bytes()),
+            #[cfg(feature = "svg")]
             boxes,
+            #[cfg(feature = "svg")]
             bboxes,
+            #[cfg(not(feature = "svg"))]
+            boxes: Arc::default(),
+            #[cfg(not(feature = "svg"))]
+            bboxes: Arc::default(),
         };
         prior.insert(
             found.node,
@@ -1205,11 +1225,12 @@ pub(crate) fn client_rects<'a>(
     })
 }
 
+#[cfg(feature = "svg")]
 fn rect_of(rect: usvg::Rect) -> Rect {
     Rect::new(rect.x(), rect.y(), rect.width(), rect.height())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "svg"))]
 mod tests {
     use super::*;
 
@@ -1250,7 +1271,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "svg-images"))]
 mod reading {
     use super::*;
 

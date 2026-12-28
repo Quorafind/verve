@@ -79,9 +79,9 @@ pub(super) enum AttrCase {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct AttrSelector {
+pub(super) struct AttrSelector {
     ns: AttrNs,
-    name: String,
+    pub(super) name: String,
     test: Option<(AttrOp, String, AttrCase)>,
 }
 
@@ -696,7 +696,7 @@ fn is_html_ci_attr(name: &str) -> bool {
     )
 }
 
-fn match_attr(dom: &Dom, id: NodeId, node: &Node, attr: &AttrSelector) -> bool {
+pub(super) fn match_attr(dom: &Dom, id: NodeId, node: &Node, attr: &AttrSelector) -> bool {
     let is_html = dom.in_html_document(id) && node.namespace == Namespace::Html;
     let check_value = |have: &str, has_ns: bool| -> bool {
         let Some((op, want, case)) = &attr.test else {

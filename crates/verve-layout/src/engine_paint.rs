@@ -11,25 +11,16 @@ use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::engine::{LayoutEngine, Located, Selection, State, next_revision, settled};
 use crate::engine_helpers::{
-    editable_caret, is_editable_focus, list_changed, list_for, placements, rects_of, scroll_table,
+    editable_caret, is_editable_focus, list_changed, list_for, placements, scroll_table,
 };
 use crate::inline::query::{self, Placement, View};
 use crate::layout::Laid;
 use crate::paint::{self, Text};
-use crate::place::{self, Placed, ScrollMap, place};
-use crate::svg::{self, Drawing};
+use crate::place::{self, Placed, place};
+use crate::svg;
 use crate::trace;
-use crate::tree::BoxTree;
 
 pub(crate) mod translation;
-
-/// Placement output computed when materializing a deferred display list.
-struct ResolvedPlacement {
-    placed: Arc<Placed>,
-    scroller_offsets: ScrollMap,
-    blocks: Option<Vec<Placement>>,
-    located: Option<OnceLock<Located>>,
-}
 
 impl LayoutEngine {
     /// Repaints the boxes in `looks` whose appearance changed. When every changed box sits in a
@@ -380,13 +371,7 @@ impl LayoutEngine {
         } else {
             before.expect("unchanged list came from before")
         };
-        let located = build_located(
-            &state.tree,
-            &state.laid,
-            &placed,
-            blocks,
-            state.drawings.as_ref(),
-        );
+        let located = build_located(&placed, blocks);
         self.state = Some(State {
             located,
             painted: placed,
@@ -684,6 +669,12 @@ impl LayoutEngine {
             &mut self.svg_cache,
             &mut self.svg_drawings,
         );
+        // 在 SVG 绘图建立前读过的矩形表不包含图形子元素。行盒和片段仍有效。
+        if !drawings.is_empty()
+            && let Some(located) = state.located.get_mut()
+        {
+            located.rects.take();
+        }
         state.drawings = Some(drawings);
     }
 
@@ -763,10 +754,26 @@ impl LayoutEngine {
             return Arc::default();
         };
         let before = self.prior_list.take();
-        let resolved = self.resolved_placement(state.painted_stale, &state);
-        let selection = match resolved.blocks.as_deref() {
-            Some(blocks) => self.selection_boxes(&state.snapshot, blocks, &state.ranks),
-            None => HashMap::new(),
+        let selection = if self.selection.is_some() {
+            self.selection_boxes(&state.snapshot, state.blocks(), &state.ranks)
+        } else {
+            HashMap::new()
+        };
+        // 滚动后脚本或选区可能已按当前偏移完成定位，绘制时直接使用同一份结果。
+        let (placed, scroller_offsets) = if state.painted_stale {
+            let placed = match state.located.get() {
+                Some(located) => Arc::clone(&located.placed),
+                None => Arc::new(place(
+                    &state.tree,
+                    &state.laid,
+                    &state.scrollers,
+                    &state.scroll,
+                )),
+            };
+            let offsets = placed.scroll_map();
+            (placed, offsets)
+        } else {
+            (state.painted.clone(), state.scroller_offsets.clone())
         };
         let caret = editable_caret(
             &state.snapshot,
@@ -784,8 +791,8 @@ impl LayoutEngine {
         let (built, rebuilt, reused) = list_for(
             &state.tree,
             &state.laid,
-            &resolved.scroller_offsets,
-            &resolved.placed,
+            &scroller_offsets,
+            &placed,
             &text,
             drawings,
             before.as_deref(),
@@ -802,11 +809,10 @@ impl LayoutEngine {
         };
         let placed_fresh = state.painted_stale || state.placed_fresh;
         self.state = Some(State {
-            located: resolved.located.unwrap_or(state.located),
-            painted: resolved.placed,
+            painted: placed,
             painted_stale: false,
             placed_fresh,
-            scroller_offsets: resolved.scroller_offsets,
+            scroller_offsets,
             list: Some(list.clone()),
             caret_box: caret.map(|c| c.box_index),
             pending_paint: None,
@@ -814,61 +820,6 @@ impl LayoutEngine {
         });
         self.measurer.finish_layout();
         list
-    }
-
-    fn resolved_placement(&self, stale: bool, state: &State) -> ResolvedPlacement {
-        let need_blocks = self.selection.is_some();
-        if stale {
-            let placed = Arc::new(place(
-                &state.tree,
-                &state.laid,
-                &state.scrollers,
-                &state.scroll,
-            ));
-            let scroller_offsets = placed.scroll_map();
-            let (blocks, located) = if need_blocks {
-                let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
-                let spans = query::span_rects(&blocks);
-                let located = OnceLock::from(Located {
-                    rects: rects_of(
-                        &state.tree,
-                        &state.laid,
-                        &placed,
-                        &spans,
-                        state.drawings.as_ref(),
-                    ),
-                    placed: placed.clone(),
-                    blocks: blocks.clone(),
-                    spans,
-                });
-                (Some(blocks), Some(located))
-            } else {
-                (None, Some(OnceLock::new()))
-            };
-            ResolvedPlacement {
-                placed,
-                scroller_offsets,
-                blocks,
-                located,
-            }
-        } else {
-            let placed = state.painted.clone();
-            let blocks = need_blocks.then(|| {
-                state
-                    .located
-                    .get()
-                    .map(|loc| loc.blocks.clone())
-                    .unwrap_or_else(|| {
-                        placements(&state.tree, &state.laid, |index| placed.rect[index])
-                    })
-            });
-            ResolvedPlacement {
-                placed,
-                scroller_offsets: state.scroller_offsets.clone(),
-                blocks,
-                located: None,
-            }
-        }
     }
 
     /// The display list to paint.
@@ -970,21 +921,16 @@ pub(crate) fn scroll_steady(state: &State, laid: &Laid, snapshot: &Snapshot) -> 
 /// Builds a pre-populated [`Located`] cell when `blocks` were already placed for a selection, or
 /// leaves the cell empty so full-tree rect/span tables are built lazily on demand.
 pub(crate) fn build_located(
-    tree: &BoxTree,
-    laid: &Laid,
     placed: &Arc<Placed>,
     blocks: Option<Vec<Placement>>,
-    drawings: Option<&HashMap<usize, Drawing>>,
 ) -> OnceLock<Located> {
     let Some(blocks) = blocks else {
         return OnceLock::new();
     };
-    let _locating = trace::span("layout", "locate");
-    let spans = query::span_rects(&blocks);
     OnceLock::from(Located {
-        rects: rects_of(tree, laid, placed, &spans, drawings),
+        rects: OnceLock::new(),
         placed: Arc::clone(placed),
-        blocks,
-        spans,
+        blocks: OnceLock::from(blocks),
+        spans: OnceLock::new(),
     })
 }

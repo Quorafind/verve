@@ -45,6 +45,8 @@ pub struct FastBuiltinFns {
     pub string_includes: Option<NativeFunctionPointer>,
     pub regexp_exec: Option<NativeFunctionPointer>,
     pub regexp_test: Option<NativeFunctionPointer>,
+    pub object_has_own_property: Option<NativeFunctionPointer>,
+    pub object_has_own: Option<NativeFunctionPointer>,
 }
 
 impl fmt::Debug for FastBuiltinFns {
@@ -250,6 +252,8 @@ pub const fn noop_hooks() -> BuiltinsHooks {
             string_includes: None,
             regexp_exec: None,
             regexp_test: None,
+            object_has_own_property: None,
+            object_has_own: None,
         },
     }
 }

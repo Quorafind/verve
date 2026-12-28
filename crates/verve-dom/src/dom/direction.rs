@@ -41,7 +41,7 @@ fn strong(c: char) -> Option<TextDirection> {
 }
 
 /// The direction of the first strongly directional character of `text`.
-fn first_strong(text: &str) -> Option<TextDirection> {
+pub(super) fn first_strong(text: &str) -> Option<TextDirection> {
     text.chars().find_map(strong)
 }
 

@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use boa_engine::{
-    Context, JsBigInt, JsData, JsObject, JsResult, JsString, JsValue, js_string,
+    Context, JsBigInt, JsData, JsObject, JsResult, JsValue, js_string,
     native_function::NativeFunctionPointer,
 };
 use boa_heap::Trace;
@@ -14,19 +14,17 @@ use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use rsa::traits::PublicKeyParts as _;
 
 use super::encrypted::{EncCipher, encrypt_legacy_pem, encrypt_pkcs8_der};
-use super::keys::{
-    AsymKey, Curve, encode_pem, key_from_jwk, key_to_jwk_fields, parse_private_bytes,
-    parse_public_bytes,
-};
+use super::keys::{AsymKey, Curve, encode_pem, parse_private_bytes, parse_public_bytes};
 use super::ops::{
     RsaEncPadding, RsaPrivEncPadding, RsaSignPadding, derive_shared_secret, generate_ec,
     generate_ed25519, generate_rsa, generate_x25519, rsa_decrypt, rsa_encrypt, rsa_private_encrypt,
     rsa_public_decrypt, sign_asymmetric, verify_asymmetric,
 };
-use super::subtle_asym::AsymCryptoKey;
+use super::subtle::KeyData;
+use super::subtle_asym::{AsymCryptoKey, jwk_object_from_key, key_from_jwk_object};
 use super::{
-    HashAlg, KeyData, SecretKey, answer_later, bytes_out, data_bytes, emitter_prototype,
-    hash_alg_arg, make_secret, maker, number_member, same_bytes, secret_of,
+    HashAlg, SecretKey, answer_later, bytes_out, data_bytes, emitter_prototype, hash_alg_arg,
+    make_secret, maker, number_member, same_bytes, secret_of,
 };
 use crate::native::{
     arg, arg_text, array, coded_error, get, js_text, methods, object, text_of, type_error,
@@ -124,30 +122,6 @@ pub(super) fn make_asym_key_object(key: AsymKey, context: &mut Context) -> JsRes
     )?;
     obj.set(js_string!("asymmetricKeyDetails"), details, false, context)?;
     Ok(obj.into())
-}
-
-pub(super) fn jwk_object_from_key(key: &AsymKey, context: &mut Context) -> JsResult<JsObject> {
-    let fields = key_to_jwk_fields(key)
-        .map_err(|m| coded_error(context, &m, "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE"))?;
-    let jwk = object(context);
-    for (k, v) in fields {
-        jwk.set(JsString::from(k), js_text(&v), false, context)?;
-    }
-    Ok(jwk)
-}
-
-pub(super) fn key_from_jwk_object(jwk: &JsValue, context: &mut Context) -> Result<AsymKey, String> {
-    let mut fields = std::collections::HashMap::<String, String>::new();
-    for name in [
-        "kty", "crv", "x", "y", "d", "n", "e", "p", "q", "dp", "dq", "qi",
-    ] {
-        if let Ok(val) = get(jwk, name, context)
-            && let Some(s) = val.as_string()
-        {
-            fields.insert(name.to_owned(), s.to_std_string_escaped());
-        }
-    }
-    key_from_jwk(|k| fields.get(k).cloned())
 }
 
 pub(super) fn export_asym_key(

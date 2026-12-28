@@ -35,6 +35,8 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 
 GPUI is the default frontend. To try Rune, run `cargo browser-rune` for a release build or `cargo browser-window --demo --cpu --snap target/window.png` for an offline window capture. See the [GUI guide](docs/browser-gui.zh-CN.md) for the shared browser controls and window tests.
 
+Enable the experimental [`renderer-process` feature](docs/renderer-process.zh-CN.md) to run each loaded web page in a separate process. Ending a page process closes its ordinary tab. This feature isolates page crashes and provides no OS permission sandbox.
+
 ## How Verve renders a page
 
 1. **Load and run.** `verve-net` fetches resources. Each tab runs JavaScript in its own isolate using the [Bushtit engine](crates/boa/). JIT builds limit generated code per tab and support `--jitless`.

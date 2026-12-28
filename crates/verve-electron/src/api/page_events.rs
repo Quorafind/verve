@@ -38,6 +38,16 @@ pub(crate) fn page_event(context: &mut Context, contents: ContentsId, event: Pag
         object: &object,
         contents,
     };
+    #[cfg(feature = "browser-components")]
+    let browser_update = matches!(
+        event,
+        PageEvent::DidStartLoading
+            | PageEvent::DidNavigate { .. }
+            | PageEvent::DidNavigateInPage { .. }
+            | PageEvent::DidFinishLoad
+            | PageEvent::DidFailLoad { .. }
+            | PageEvent::TitleUpdated(_)
+    );
     match event {
         PageEvent::DidStartLoading => page.started(context),
         PageEvent::DidNavigate { url } => page.committed(context, &url),
@@ -71,6 +81,10 @@ pub(crate) fn page_event(context: &mut Context, contents: ContentsId, event: Pag
             window_events::update_ready(&record, |ready| ready.paintable = true)
         }
         PageEvent::Frame(event) => super::sub_frames::frame_event(context, contents, event),
+    }
+    #[cfg(feature = "browser-components")]
+    if browser_update {
+        super::browser_components::publish_page(context, &record);
     }
     window_events::ready_to_show_if_due(context, &record);
 }
@@ -206,6 +220,8 @@ pub(crate) fn render_process_gone(
         record.page_state.crashed.set(true);
         record.page_state.unresponsive.set(false);
         record.page_state.loading.set(false);
+        #[cfg(feature = "browser-components")]
+        super::browser_components::publish_page(context, &record);
         state.calls.fail(context, contents);
         let (name, exit_code) = gone_reason(reason);
         let details = define::record(

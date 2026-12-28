@@ -10,12 +10,15 @@ mod capture;
 mod commands;
 #[cfg(feature = "devtools")]
 mod console;
+mod customize;
 mod desk;
 mod events;
 mod fonts;
+mod glass;
 mod icons;
 mod input;
 mod journal;
+mod layout_actions;
 mod little;
 mod menu;
 mod panes;
@@ -233,13 +236,18 @@ fn run() -> Result<(), String> {
     let Some(mut options) = Options::parse(std::env::args().skip(1))? else {
         return Ok(());
     };
+    #[cfg(feature = "renderer-process")]
+    verve_browser::page_guest::process::enable(
+        std::env::current_exe().map_err(|error| error.to_string())?,
+        verve_browser::page_guest::process::Mode::Rune,
+    );
     // 文件要保留到 Rune 的事件循环完成读取。
     let _wait_script = options.prepare_capture()?;
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     rune::set_app_icon(include_bytes!("../../../../assets/verve-icons/verve.png").to_vec())?;
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "media"))]
     if !options.cpu {
         verve_browser::page_guest::use_window_video();
     }
@@ -308,11 +316,38 @@ fn browser_app(browser: Browser) -> rune::App<Browser> {
         .on_close(Browser::window_closed);
     if cpu_only {
         app = app.cpu_first(CpuFirst::Only);
+    } else if !little {
+        // 主窗口才向系统申请桌面材质。CPU 启动或合成器拒绝时，视图绘制不透明色层。
+        #[cfg(windows)]
+        {
+            app = app
+                .transparent(true)
+                .window_backdrop(rune::WindowBackdrop::Acrylic);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            app = app
+                .transparent(true)
+                .window_backdrop(rune::WindowBackdrop::Blur);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            app = app.transparent(true);
+        }
     }
     app
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(windows, feature = "renderer-process"))]
+    verve_browser::system_heap::init();
+    #[cfg(feature = "renderer-process")]
+    if let Some(code) = verve_browser::page_guest::process::worker_entry(|| {
+        let fonts = std::sync::Arc::new(fonts::RuneFonts::new()?);
+        Ok((fonts.clone(), fonts))
+    }) {
+        return code;
+    }
     verve_browser::terminal::attach_parent_console();
     match run() {
         Ok(()) => ExitCode::SUCCESS,

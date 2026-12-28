@@ -268,6 +268,8 @@ pub extern "Rust" fn __boa_builtins_hooks() -> BuiltinsHooks {
             string_includes: Some(string::String::includes),
             regexp_exec: Some(regexp::RegExpBuiltin::exec),
             regexp_test: Some(regexp::RegExpBuiltin::test),
+            object_has_own_property: Some(object::ObjectBuiltin::has_own_property),
+            object_has_own: Some(object::ObjectBuiltin::has_own),
         },
     }
 }

@@ -791,6 +791,16 @@ impl JsObject {
         kind: PropertyNameKind,
         context: &mut Context,
     ) -> JsResult<Vec<JsValue>> {
+        // 仅取键时可跳过逐项构造属性描述符。索引顺序和特殊对象仍由内部方法处理。
+        if matches!(kind, PropertyNameKind::Key)
+            && std::ptr::eq(self.vtable(), &raw const ORDINARY_INTERNAL_METHODS)
+            && let Ok(obj) = self.try_borrow()
+            && obj.properties().indexed_properties_is_empty()
+            && let Some(keys) = obj.shape().shape_cell().enumerable_own_key_values()
+        {
+            return Ok(keys);
+        }
+
         // 1. Assert: Type(O) is Object.
         // 2. Let ownKeys be ? O.[[OwnPropertyKeys]]().
         let own_keys =

@@ -11,8 +11,8 @@
 
 use boa_jit_abi::{ELEMENTS_CAPACITY_OFFSET, OBJECT_ELEMENTS_OFFSET, RuntimeFn};
 use boa_mir::{
-    ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr,
-    Terminator, TypeSet,
+    BitOp, ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, JsTypeTag, OnOverflow, Op,
+    ProtectorId, Repr, Terminator, TypeSet,
 };
 use rustc_hash::FxHashMap;
 
@@ -27,8 +27,8 @@ use super::helpers::{
 };
 use super::snapshot::u32_off;
 
-/// Maximum number of verified `for-of` loops per T2-compiled function (bounds hidden state slots).
-const MAX_FOR_OF_LOOPS: usize = 4;
+/// Maximum number of verified `for-of` / `for-in` loops per T2-compiled function.
+const MAX_FOR_OF_LOOPS: usize = 8;
 
 /// Verified `[key, value]` entry-destructuring metadata emitted by
 /// `ByteCompiler::compile_entry_binding` for `for (const [k, v] of expr)` loops.
@@ -44,12 +44,17 @@ pub(super) struct ForOfEntrySpec {
     pub(super) val_local: RegisterOperand,
 }
 
-/// Verified bytecode layout of a single synchronous `for (const x of expr)` or
-/// `for (const [k, v] of expr)` loop.
+/// Verified bytecode layout of a single synchronous `for (const x of expr)`,
+/// `for (const [k, v] of expr)`, or `for (var k in obj)` loop.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ForOfLoopSpec {
-    /// Zero-based index into `ForOfPlan::loops` (ascending by `get_iter_pc`).
+    /// Zero-based index into `ForOfPlan::loops` (ascending by iterator-create PC).
     pub(super) id: usize,
+    /// `true` for `CreateForInIterator` loops (3 virtual slots: `[obj, keys, idx]`),
+    /// `false` for `GetIterator` `for-of` loops (2 virtual slots: `[arr, idx]`).
+    pub(super) is_for_in: bool,
+    /// Slot offset relative to `base_slots = reg_count + 1`.
+    pub(super) slot_offset: usize,
     /// PC of `Instruction::IteratorNext` (loop header).
     pub(super) loop_pc: u32,
     /// PC of `Instruction::IteratorDone` (immediately after `IteratorNext`).
@@ -62,7 +67,7 @@ pub(super) struct ForOfLoopSpec {
     pub(super) val_reg: RegisterOperand,
     /// Optional `[k, v]` entry-binding spec when header uses `Instruction::IteratorEntry`.
     pub(super) entry: Option<ForOfEntrySpec>,
-    /// PC of the cold exception-close `catch` block (`h1.end`).
+    /// PC of the cold exception-close `catch` block (`h1.end`), or `continue_pc` for `for-in`.
     pub(super) catch_pc: u32,
     /// PC of `Instruction::JumpLoop { address: loop_pc }`.
     pub(super) continue_pc: u32,
@@ -70,20 +75,51 @@ pub(super) struct ForOfLoopSpec {
     pub(super) after_exit_pc: u32,
 }
 
-/// Verified per-function `for-of` loop lowering plan.
+/// Verified per-function `for-of` / `for-in` loop lowering plan.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ForOfPlan {
     pub(super) loops: Vec<ForOfLoopSpec>,
     pub(super) by_get_iter: FxHashMap<u32, usize>,
+    pub(super) by_create_for_in: FxHashMap<u32, usize>,
     pub(super) by_loop_pc: FxHashMap<u32, usize>,
     pub(super) by_iter_val: FxHashMap<u32, usize>,
+    pub(super) total_extra_slots: usize,
+    pub(super) for_in_mask: u16,
 }
 
 impl ForOfPlan {
-    /// Number of extra virtual `(arr, idx)` state slots appended after `reg_count + 1`.
+    /// Number of extra virtual iterator state slots appended after `reg_count + 1`.
     #[inline]
     pub(super) const fn extra_slots(&self) -> usize {
-        self.loops.len() * 2
+        self.total_extra_slots
+    }
+
+    /// Number of verified `for-of`/`for-in` loops (`<= MAX_FOR_OF_LOOPS`).
+    #[inline]
+    pub(super) fn loop_count(&self) -> u8 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.loops.len() as u8
+        }
+    }
+
+    /// Returns `true` when at least one loop in this plan is a `for-of` loop (requiring
+    /// `ArrayIterator` protector close checks on abnormal throw unwind).
+    #[inline]
+    pub(super) fn has_for_of(&self) -> bool {
+        self.loops.iter().any(|s| !s.is_for_in)
+    }
+
+    /// Maps an extra virtual slot index `rel = slot - (reg_count + 1)` back to its `loop_id`.
+    #[inline]
+    pub(super) fn slot_to_loop(&self, rel: usize) -> Option<usize> {
+        for spec in &self.loops {
+            let width = if spec.is_for_in { 3 } else { 2 };
+            if rel >= spec.slot_offset && rel < spec.slot_offset + width {
+                return Some(spec.id);
+            }
+        }
+        None
     }
 
     /// Returns `true` when `loop_id`'s virtual iterator is logically on `frame.iterators` at `pc`.
@@ -95,10 +131,11 @@ impl ForOfPlan {
         pc >= spec.loop_pc && pc <= spec.continue_pc
     }
 
-    /// Returns `true` when `pc` is any of the verified `for-of` header/body-entry opcodes.
+    /// Returns `true` when `pc` is any of the verified `for-of` / `for-in` header opcodes.
     #[inline]
     pub(super) fn is_managed_pc(&self, pc: u32) -> bool {
         self.by_get_iter.contains_key(&pc)
+            || self.by_create_for_in.contains_key(&pc)
             || self.by_loop_pc.contains_key(&pc)
             || self.by_iter_val.contains_key(&pc)
     }
@@ -147,14 +184,18 @@ fn match_sync_iterator_close(decoded: &[DecodedInst], start: usize) -> Option<(u
     Some((start + 5, end_pc))
 }
 
-/// Validates that `handlers` consists exclusively of standard synchronous `for-of` exception-close
-/// pairs (`ByteCompiler::compile_for_of_loop`) with no early `break`/`return` iterator closes
-/// inside loop bodies. Returns `Some(empty)` when `handlers` is empty, or `None` to reject T2.
+/// Validates that `handlers` and any `CreateForInIterator` loops consist exclusively of standard
+/// synchronous `for-of` / `for-in` patterns (`ByteCompiler::compile_for_of_loop` /
+/// `compile_for_in_loop`) with no early `break`/`return` iterator closes inside loop bodies.
+/// Returns `Some(empty)` when neither handlers nor `for-in` loops exist, or `None` to reject T2.
 pub(super) fn analyze_for_of_handlers(
     decoded: &[DecodedInst],
     handlers: &[Handler],
 ) -> Option<ForOfPlan> {
-    if handlers.is_empty() {
+    let has_for_in = decoded
+        .iter()
+        .any(|d| matches!(d.instr, Instruction::CreateForInIterator { .. }));
+    if handlers.is_empty() && !has_for_in {
         return Some(ForOfPlan::default());
     }
     if handlers.len() > MAX_FOR_OF_LOOPS * 6 {
@@ -168,15 +209,110 @@ pub(super) fn analyze_for_of_handlers(
     let mut plan = ForOfPlan::default();
 
     for (i, item) in decoded.iter().enumerate() {
-        let Instruction::GetIterator { .. } = item.instr else {
-            continue;
-        };
         if skip_ranges
             .iter()
             .any(|&(s, e)| item.pc >= s && item.pc < e)
         {
             continue;
         }
+        if matches!(item.instr, Instruction::CreateForInIterator { .. }) {
+            if plan.loops.len() >= MAX_FOR_OF_LOOPS {
+                return None;
+            }
+            let header = decoded.get(i + 1..i + 5)?;
+            if !matches!(header[0].instr, Instruction::IteratorNext) {
+                return None;
+            }
+            let Instruction::IteratorDone { dst: done_reg } = header[1].instr else {
+                return None;
+            };
+            let Instruction::JumpIfTrue {
+                address: exit_addr,
+                value: jt_val,
+            } = header[2].instr
+            else {
+                return None;
+            };
+            if usize::from(jt_val) != usize::from(done_reg) {
+                return None;
+            }
+            let Instruction::IteratorValue { dst: val_reg } = header[3].instr else {
+                return None;
+            };
+            let loop_pc = header[0].pc;
+            let done_pc = header[1].pc;
+            let iter_val_pc = header[3].pc;
+            let body_start_pc = header[3].next_pc;
+            let exit_pc = u32::from(exit_addr);
+            let exit_idx = *pc_to_idx.get(&exit_pc)?;
+            if exit_idx == 0 {
+                return None;
+            }
+            let Instruction::JumpLoop { address: back_addr } = decoded[exit_idx - 1].instr else {
+                return None;
+            };
+            if u32::from(back_addr) != loop_pc {
+                return None;
+            }
+            let continue_pc = decoded[exit_idx - 1].pc;
+            let (_, after_exit_pc) = match_sync_iterator_close(decoded, exit_idx)?;
+
+            // Conservatively forbid early `Return` / `IteratorPop` / `GetAsyncIterator` /
+            // `GetIterator` inside `for-in` bodies and any branch escaping `[loop_pc, continue_pc]`
+            // (allowing `continue;` back to `loop_pc` and nested `for-in` loops).
+            let body_start_idx = *pc_to_idx.get(&body_start_pc)?;
+            if body_start_idx > exit_idx - 1 {
+                return None;
+            }
+            if decoded[body_start_idx..exit_idx - 1].iter().any(|d| {
+                let escapes_body = branch_target(&d.instr)
+                    .is_some_and(|t| t < loop_pc || t > continue_pc)
+                    || matches!(
+                        d.instr,
+                        Instruction::JumpTable { ref addresses, .. }
+                            if addresses.iter().any(|&a| {
+                                let t = u32::from(a);
+                                t < loop_pc || t > continue_pc
+                            })
+                    );
+                escapes_body
+                    || matches!(
+                        d.instr,
+                        Instruction::Return
+                            | Instruction::IteratorPop { .. }
+                            | Instruction::GetAsyncIterator { .. }
+                            | Instruction::GetIterator { .. }
+                    )
+            }) {
+                return None;
+            }
+
+            let id = plan.loops.len();
+            let slot_offset = plan.total_extra_slots;
+            plan.total_extra_slots += 3;
+            plan.for_in_mask |= 1u16 << id;
+            plan.by_create_for_in.insert(item.pc, id);
+            plan.by_loop_pc.insert(loop_pc, id);
+            plan.by_iter_val.insert(iter_val_pc, id);
+            plan.loops.push(ForOfLoopSpec {
+                id,
+                is_for_in: true,
+                slot_offset,
+                loop_pc,
+                done_pc,
+                iter_val_pc,
+                body_start_pc,
+                val_reg,
+                entry: None,
+                catch_pc: continue_pc,
+                continue_pc,
+                after_exit_pc,
+            });
+            continue;
+        }
+        let Instruction::GetIterator { .. } = item.instr else {
+            continue;
+        };
         if plan.loops.len() >= MAX_FOR_OF_LOOPS {
             return None;
         }
@@ -360,11 +496,15 @@ pub(super) fn analyze_for_of_handlers(
             skip_ranges.push((es.slow_pc, es.after_if_pc));
         }
         let id = plan.loops.len();
+        let slot_offset = plan.total_extra_slots;
+        plan.total_extra_slots += 2;
         plan.by_get_iter.insert(item.pc, id);
         plan.by_loop_pc.insert(loop_pc, id);
         plan.by_iter_val.insert(iter_val_pc, id);
         plan.loops.push(ForOfLoopSpec {
             id,
+            is_for_in: false,
+            slot_offset,
             loop_pc,
             done_pc,
             iter_val_pc,
@@ -385,7 +525,9 @@ pub(super) fn analyze_for_of_handlers(
     let mut managed_close_ranges: Vec<(u32, u32)> =
         Vec::with_capacity(plan.loops.len() * 2 + skip_ranges.len());
     for spec in &plan.loops {
-        managed_close_ranges.push((spec.catch_pc, spec.continue_pc));
+        if !spec.is_for_in {
+            managed_close_ranges.push((spec.catch_pc, spec.continue_pc));
+        }
         managed_close_ranges.push((spec.continue_pc, spec.after_exit_pc));
     }
     managed_close_ranges.extend(skip_ranges);
@@ -417,7 +559,7 @@ impl GraphCtx {
         };
         let spec = self.for_of.loops[loop_id];
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-        let arr_slot = self.frame.reg_count + 1 + loop_id * 2;
+        let arr_slot = self.frame.reg_count + 1 + spec.slot_offset;
         let idx_slot = arr_slot + 1;
         let src_val = self.reg_val(src);
         let undef = self.c_val(ConstVal::Undefined);
@@ -529,6 +671,276 @@ impl GraphCtx {
         Ok(())
     }
 
+    /// Emits T2 virtual slot initialization for `Instruction::CreateForInIterator { value }`:
+    /// invokes `RuntimeFn::CreateForInIter` which returns either a cached `ElementsCell` enum-cache
+    /// (`[orig_shape, proto_validity_or_null, key_0..key_{N-1}]`) or a negative `Int32` iterator
+    /// stack handle for non-fast targets.
+    pub(super) fn emit_for_in_create(
+        &mut self,
+        src: RegisterOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        let Some(&loop_id) = self.for_of.by_create_for_in.get(&pc) else {
+            return Err(BuildFailure::Unsupported);
+        };
+        let spec = self.for_of.loops[loop_id];
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let obj_slot = self.frame.reg_count + 1 + spec.slot_offset;
+        let keys_slot = obj_slot + 1;
+        let idx_slot = obj_slot + 2;
+        let src_val = self.reg_val(src);
+        let undef = self.c_val(ConstVal::Undefined);
+        let zero_raw = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(0)));
+
+        // Post-CreateForInIter FrameState: if invalidated during `CreateForInIter`, store result
+        // into `keys_slot` with `obj_slot = src_val`, `idx_slot = 0` so `deopt.rs` materializes
+        // either the fast enum-cache (`keys_slot` = ElementsCell) or slow handle (`keys_slot < 0`).
+        let saved_obj = self.frame.state[obj_slot];
+        let saved_keys = self.frame.state[keys_slot];
+        let saved_idx = self.frame.state[idx_slot];
+        self.frame.state[obj_slot] = src_val;
+        self.frame.state[keys_slot] = undef;
+        self.frame.state[idx_slot] = zero_raw;
+        let keys_reg =
+            RegisterOperand::from(u32::try_from(keys_slot).map_err(|_| BuildFailure::Unsupported)?);
+        let after_create_fs = self
+            .after_call_frame_state(spec.loop_pc, keys_reg)
+            .ok_or(BuildFailure::Unsupported)?;
+        self.frame.state[obj_slot] = saved_obj;
+        self.frame.state[keys_slot] = saved_keys;
+        self.frame.state[idx_slot] = saved_idx;
+
+        self.is_pure_read_only = false;
+        let res = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::CreateForInIter, vec![src_val]),
+            Some(after_create_fs),
+        );
+        let deopt_sentinel = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_bits(
+            ITER_STEP_DEOPT_BITS,
+        )));
+        let is_deopt = self
+            .b
+            .emit_val(Op::CmpTaggedIdentity(res, deopt_sentinel), None);
+        let (deopt_bb, chk_kind_bb, fast_bb, gen_bb, merge_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let m_obj = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+        let m_keys = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+        let m_idx = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::INT32);
+
+        self.b.br(is_deopt, deopt_bb, chk_kind_bb);
+
+        self.b.switch_to_block(deopt_bb);
+        self.b.terminate(Terminator::Deopt {
+            fs,
+            reason: DeoptReason::GuardFail,
+        });
+
+        self.b.switch_to_block(chk_kind_bb);
+        let is_neg_handle = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::TestTypeTag(res, JsTypeTag::Number)),
+            None,
+        );
+        self.b.br(is_neg_handle, gen_bb, fast_bb);
+
+        self.b.switch_to_block(fast_bb);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![src_val, res, zero_raw],
+        });
+
+        self.b.switch_to_block(gen_bb);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![undef, undef, res],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        self.frame.state[obj_slot] = m_obj;
+        self.frame.state_ty[obj_slot] = TypeSet::ANY_JS;
+        self.frame.state[keys_slot] = m_keys;
+        self.frame.state_ty[keys_slot] = TypeSet::ANY_JS;
+        self.frame.state[idx_slot] = m_idx;
+        self.frame.state_ty[idx_slot] = TypeSet::INT32;
+        Ok(())
+    }
+
+    /// Emits fused `IteratorNext` + `IteratorDone` + `JumpIfTrue(exit)` + `IteratorValue(dst)`
+    /// for a verified `for-in` loop: zero-C-call inline enum-cache stepping (`idx >= 0`) with
+    /// shape/elements/prototype-validity checks, plus generic `IterStep` fallback (`idx < 0`).
+    fn emit_for_in_step(
+        &mut self,
+        spec: ForOfLoopSpec,
+        fs: boa_mir::FsId,
+        done_fs: boa_mir::FsId,
+    ) -> Result<bool, BuildFailure> {
+        let obj_slot = self.frame.reg_count + 1 + spec.slot_offset;
+        let keys_slot = obj_slot + 1;
+        let idx_slot = obj_slot + 2;
+        let obj = self.frame.state[obj_slot];
+        let keys = self.frame.state[keys_slot];
+        let idx_tagged = self.frame.state[idx_slot];
+
+        let body_bb = *self
+            .frame
+            .pc_to_block
+            .get(&spec.iter_val_pc)
+            .ok_or(BuildFailure::Unsupported)?;
+
+        let idx_i32 = self.b.emit_val(Op::UnboxInt32(idx_tagged), None);
+        let zero = self.c_i32(0);
+        let is_fast_mode = self.b.emit_val(Op::CmpI32(IntCmp::Ge, idx_i32, zero), None);
+
+        let (fast_bb, gen_bb, done_bb, deopt_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.br(is_fast_mode, fast_bb, gen_bb);
+
+        self.b.switch_to_block(deopt_bb);
+        self.b.terminate(Terminator::Deopt {
+            fs,
+            reason: DeoptReason::GuardFail,
+        });
+
+        // Exhausted exit shared by fast & generic modes.
+        self.b.switch_to_block(done_bb);
+        let mut exit_state = self.frame.state.clone();
+        let undef = self.c_val(ConstVal::Undefined);
+        exit_state[obj_slot] = undef;
+        exit_state[keys_slot] = undef;
+        exit_state[idx_slot] = undef;
+        if let Some(&after_bb) = self.frame.pc_to_block.get(&spec.after_exit_pc) {
+            self.b.terminate(Terminator::Jump {
+                target: after_bb,
+                args: exit_state,
+            });
+        } else {
+            let saved = core::mem::replace(&mut self.frame.state, exit_state);
+            self.terminate_return();
+            self.frame.state = saved;
+        }
+
+        // Fast mode: pure inline machine code reading `keys_cell[idx + 2]`.
+        self.b.switch_to_block(fast_bb);
+        let cap = self.b.emit_val(
+            Op::LoadField(
+                keys,
+                FieldKind::Fixed,
+                u32_off(ELEMENTS_CAPACITY_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let two = self.c_i32(2);
+        let slot_idx = self
+            .b
+            .emit_val(Op::AddI32(idx_i32, two, OnOverflow::Wrap), None);
+        let in_bounds = self
+            .b
+            .emit_val(Op::CmpI32(IntCmp::Ult, slot_idx, cap), None);
+        let chk_shape_bb = self.b.create_block();
+        self.b.br(in_bounds, chk_shape_bb, done_bb);
+
+        // Verify `obj`'s hidden shape is unchanged (catches property deletion/transition).
+        self.b.switch_to_block(chk_shape_bb);
+        let expected_shape = self.b.emit_val(Op::LoadElement(keys, zero), None);
+        let shape_ok = self
+            .b
+            .emit_val(Op::TestShapeDynamic(obj, expected_shape), None);
+        let chk_elems_bb = self.b.create_block();
+        self.b.br(shape_ok, chk_elems_bb, deopt_bb);
+
+        // Verify `obj` still has no indexed elements (`elements == NULL`).
+        self.b.switch_to_block(chk_elems_bb);
+        let elems = self.b.emit_val(
+            Op::LoadField(
+                obj,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let null_v = self.c_val(ConstVal::Null);
+        let no_elems = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+        let chk_proto_bb = self.b.create_block();
+        self.b.br(no_elems, chk_proto_bb, deopt_bb);
+
+        // Verify prototype chain ValidityCell (if present) is still valid.
+        self.b.switch_to_block(chk_proto_bb);
+        let one = self.c_i32(1);
+        let proto_val = self.b.emit_val(Op::LoadElement(keys, one), None);
+        let proto_is_null = self
+            .b
+            .emit_val(Op::CmpTaggedIdentity(proto_val, null_v), None);
+        let (chk_proto_valid_bb, load_key_bb) = (self.b.create_block(), self.b.create_block());
+        self.b.br(proto_is_null, load_key_bb, chk_proto_valid_bb);
+
+        self.b.switch_to_block(chk_proto_valid_bb);
+        let vword = self.b.emit_val(
+            Op::LoadField(proto_val, FieldKind::Fixed, 8, Repr::Int32),
+            None,
+        );
+        let mask_ff = self.c_i32(0xFF);
+        let vbyte = self
+            .b
+            .emit_val(Op::BitOpI32(BitOp::And, vword, mask_ff), None);
+        let proto_ok = self.b.emit_val(Op::CmpI32(IntCmp::Ne, vbyte, zero), None);
+        self.b.br(proto_ok, load_key_bb, deopt_bb);
+
+        self.b.switch_to_block(load_key_bb);
+        let key_val = self.b.emit_val(Op::LoadElement(keys, slot_idx), None);
+        let next_idx = self
+            .b
+            .emit_val(Op::AddI32(idx_i32, one, OnOverflow::Deopt), Some(fs));
+        let next_idx_boxed = self.b.emit_val(Op::BoxInt32(next_idx), None);
+
+        let mut fast_body_state = self.frame.state.clone();
+        fast_body_state[idx_slot] = next_idx_boxed;
+        fast_body_state[usize::from(spec.val_reg)] = key_val;
+        self.b.terminate(Terminator::Jump {
+            target: body_bb,
+            args: fast_body_state,
+        });
+
+        // Slow mode: generic `ForInIterator` pushed on `frame.iterators`.
+        self.b.switch_to_block(gen_bb);
+        self.is_pure_read_only = false;
+        let mode_val = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(
+            ITER_STEP_MODE_NORMAL,
+        )));
+        let gen_val = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::IterStep, vec![idx_tagged, mode_val]),
+            Some(done_fs),
+        );
+        let hole = self.c_val(ConstVal::Hole);
+        let is_done = self.b.emit_val(Op::CmpTaggedIdentity(gen_val, hole), None);
+        let gen_body_bb = self.b.create_block();
+        self.b.br(is_done, done_bb, gen_body_bb);
+
+        self.b.switch_to_block(gen_body_bb);
+        let mut gen_body_state = self.frame.state.clone();
+        gen_body_state[usize::from(spec.val_reg)] = gen_val;
+        self.b.terminate(Terminator::Jump {
+            target: body_bb,
+            args: gen_body_state,
+        });
+        Ok(true)
+    }
+
     /// Emits fused `IteratorNext` + `IteratorDone` + `JumpIfTrue(exit)` + `IteratorValue(dst)`
     /// dispatching between the zero-overhead dense-array indexed fast path (`idx >= 0`) and the
     /// general synchronous iterator helper (`idx < 0`), terminating the header block.
@@ -541,7 +953,10 @@ impl GraphCtx {
         let done_fs = self
             .frame_state(spec.done_pc)
             .ok_or(BuildFailure::Unsupported)?;
-        let arr_slot = self.frame.reg_count + 1 + spec.id * 2;
+        if spec.is_for_in {
+            return self.emit_for_in_step(spec, fs, done_fs);
+        }
+        let arr_slot = self.frame.reg_count + 1 + spec.slot_offset;
         let idx_slot = arr_slot + 1;
         let arr = self.frame.state[arr_slot];
         let idx_tagged = self.frame.state[idx_slot];

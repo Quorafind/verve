@@ -7,7 +7,7 @@
   { "t": 0.55, "type": "key", "name": "Enter" },
   { "t": 0.63, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
   { "t": 0.70, "type": "move", "key": "page-ready", "wait_s": 10 },
-  { "t": 0.80, "type": "click", "x": 389, "y": 428 },
+  { "t": 0.80, "type": "click", "x": 389, "y": 396 },
   { "t": 1.05, "type": "move", "key": "page-title:Saved", "wait_s": 10 },
   { "t": 1.15, "type": "move", "key": "page-ready", "wait_s": 10 }
 ]

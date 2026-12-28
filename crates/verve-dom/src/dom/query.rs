@@ -16,7 +16,11 @@ const SELECTOR_CACHE_CAP: usize = 64;
 
 thread_local! {
     static SELECTOR_CACHE: RefCell<Vec<(Box<str>, Arc<SelectorList>)>> =
-        RefCell::new(Vec::with_capacity(SELECTOR_CACHE_CAP));
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn release_selector_cache() {
+    SELECTOR_CACHE.take();
 }
 
 /// Parses `selector`, reusing a thread-local LRU cache of recently parsed selector lists.
@@ -40,7 +44,9 @@ pub(crate) fn parse_selector_cached(selector: &str) -> Result<Arc<SelectorList>,
     let parsed = Arc::new(SelectorList::parse(selector)?);
     SELECTOR_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= SELECTOR_CACHE_CAP {
+        if cache.is_empty() {
+            cache.reserve(SELECTOR_CACHE_CAP);
+        } else if cache.len() >= SELECTOR_CACHE_CAP {
             cache.remove(0);
         }
         cache.push((selector.into(), Arc::clone(&parsed)));

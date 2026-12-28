@@ -17,8 +17,52 @@ pub fn platform() -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Bindings {
+    pub modules: &'static [(&'static str, crate::ModuleMaker)],
+    pub process: Option<fn(&mut boa_engine::Context) -> boa_engine::JsResult<()>>,
+}
+
+#[cfg(feature = "node")]
+pub(crate) const DEFAULT: Bindings = Bindings {
+    modules: MODULES,
+    process: Some(crate::process::install),
+};
+
+#[cfg(not(feature = "node"))]
+pub(crate) const DEFAULT: Bindings = WEB;
+
+// fetch 和 WebSocket 共用这些原生模块；网页不需要其余 Node 工厂。
+pub(crate) const WEB: Bindings = Bindings {
+    #[cfg(not(feature = "native-http"))]
+    modules: &[],
+    #[cfg(feature = "native-http")]
+    modules: &[
+        ("events", crate::events::events_module),
+        ("stream", crate::stream::stream_module),
+        ("net", crate::sockets::net_module),
+        ("tls", crate::sockets::tls_module),
+        ("http", crate::sockets::http_module),
+        ("https", crate::sockets::https_module),
+    ],
+    process: None,
+};
+
+// ESM 只需要模块名。编译期提取，避免解析器把全部工厂链接到网页宿主。
+#[cfg(feature = "node")]
+pub(crate) const NAMES: &[&str] = &{
+    let mut names = [""; MODULES.len()];
+    let mut index = 0;
+    while index < MODULES.len() {
+        names[index] = MODULES[index].0;
+        index += 1;
+    }
+    names
+};
+
 /// Node's modules, by the names `require` answers them to — each made the first time it is
 /// required, and kept.
+#[cfg(feature = "node")]
 pub(crate) const MODULES: &[(&str, crate::ModuleMaker)] = &[
     ("path", crate::path::module),
     ("path/posix", crate::path::posix_module),

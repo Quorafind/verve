@@ -24,6 +24,193 @@ fn command(shape: Shape) -> Command {
     Command { clip: None, shape }
 }
 
+#[cfg(feature = "renderer-process")]
+#[test]
+fn projected_updates_validate_all_tiles_before_changing_any_handle() {
+    let keys = [
+        verve_layout::canvas_key(1, 0),
+        verve_layout::canvas_key(2, 0),
+    ];
+    let original: Arc<[u8]> = Arc::from([10, 20, 30, 255]);
+    let images = ImageTable::from_rgba_tiles(keys.map(|k| (k, 1, 1, original.clone())));
+    let raster = LayerRaster {
+        list: &DisplayList::default(),
+        images: &images,
+        videos: &VideoFrameTable::default(),
+        glyphs: &Counter::default(),
+        scale: 1.,
+    };
+    let commands = keys.map(|image| {
+        let bounds = Rect::new(0., 0., 1., 1.);
+        command(Shape::Picture {
+            bounds,
+            visible: bounds,
+            radii: [0.; 4],
+            image,
+            frame: 0,
+            alpha: 1.,
+        })
+    });
+    let mut scene = Scene::build(
+        &commands,
+        &raster,
+        Rect::new(0., 0., 2., 1.),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let revision = scene.revision;
+    // 按实际遍历顺序构造第二块错误的报文，确保第一块已进入候选更新。
+    let order: Vec<_> = scene.images.keys().map(|&(key, _)| key).collect();
+    let next: Arc<[u8]> = Arc::from([1, 2, 3, 255]);
+    for bad in [
+        (order[1], 2, 1, Arc::from([0; 8])),
+        (order[1], 1, 1, Arc::from([0; 3])),
+        (verve_layout::canvas_key(3, 0), 1, 1, next.clone()),
+    ] {
+        let invalid = ImageTable::from_rgba_tiles([(order[0], 1, 1, next.clone()), bad]);
+        assert!(!scene.refresh_tiles(&invalid));
+        assert_eq!(scene.revision, revision);
+        for (old, handle) in scene.images.values() {
+            assert!(old.ptr_eq(&Arc::downgrade(&original)));
+            assert_eq!(handle.to_rgba().unwrap().2.as_slice(), original.as_ref());
+        }
+    }
+}
+
+#[cfg(feature = "renderer-process")]
+#[test]
+fn projected_scene_reuses_layers_only_for_matching_geometry_and_environment() {
+    use super::super::{Frame, PagePixels};
+    use verve_layout::{ObjectFit, PaintItem, canvas_key};
+
+    let key = canvas_key(0, 0);
+    let list = |revision, x| {
+        let bounds = Rect::new(x, 0., 1., 1.);
+        DisplayList {
+            revision,
+            items: vec![PaintItem::Image {
+                node: 0,
+                bounds,
+                clip: bounds,
+                image: key,
+                fit: ObjectFit::Fill,
+                frame: 0,
+            }]
+            .into(),
+            ..Default::default()
+        }
+    };
+    let first = list(u64::MAX, 0.);
+    let moved = list(u64::MAX - 1, 1.);
+    let initial = ImageTable::from_rgba_tiles([(key, 1, 1, Arc::from([9, 7, 5, 255]))]);
+    let rgba: Arc<[u8]> = Arc::from([6, 1, 2, 255]);
+    let changed = ImageTable::from_rgba_tiles([(key, 1, 1, rgba.clone())]);
+    let mut page = PagePixels::default();
+    let mut paint = |list: &DisplayList, images: &ImageTable, scale, dark, gpu| {
+        assert!(page.paint(Frame {
+            list,
+            images,
+            videos: &VideoFrameTable::default(),
+            direct: None,
+            sink: None,
+            glyphs: &Counter::default(),
+            viewport: (2., 1., scale),
+            dark,
+            gpu,
+        }));
+        let scene = page.scene.as_ref().unwrap();
+        assert!(!scene.layers.is_empty());
+        (
+            scene.layers.as_ptr(),
+            scene.revision,
+            scene.images[&(key, 0)].1.clone(),
+        )
+    };
+    let (layers, revision, handle) = paint(&first, &initial, 1., false, false);
+    assert_eq!(paint(&first, &initial, 1., false, false).1, revision);
+    let (same, updated, _) = paint(&first, &changed, 1., false, false);
+    assert_eq!(same, layers);
+    assert_ne!(updated, revision);
+    assert_eq!(handle.to_rgba().unwrap().2.as_slice(), rgba.as_ref());
+    assert_eq!(paint(&first, &changed, 1., false, false).1, updated);
+    let hits_changed = DisplayList {
+        revision: u64::MAX - 2,
+        items: verve_layout::PaintItems::from_segments(vec![
+            first.items.segments()[0].clone(),
+            Arc::default(),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(paint(&hits_changed, &changed, 1., false, false).1, updated);
+    let geometry = paint(&moved, &changed, 1., false, false).1;
+    assert_ne!(geometry, updated);
+    let scaled = paint(&moved, &changed, 2., false, false).1;
+    assert_ne!(scaled, geometry);
+    let themed = paint(&moved, &changed, 2., true, false).1;
+    assert_ne!(themed, scaled);
+    assert_ne!(paint(&moved, &changed, 2., true, true).1, themed);
+    let (_, _, handle) = paint(&moved, &changed, 2., true, false);
+    page.retire_cpu_images();
+    assert_eq!(handle.size(), (0, 0));
+}
+
+#[test]
+#[cfg(feature = "renderer-process")]
+fn projected_scene_shares_rgba_bytes_and_reuses_the_previous_handle() {
+    let key = verve_layout::canvas_key(1, 0);
+    let bytes: Arc<[u8]> = Arc::from([171, 81, 9, 255, 42, 70, 121, 255]);
+    let images = ImageTable::from_rgba_tiles([(key, 2, 1, bytes.clone())]);
+    let raster = LayerRaster {
+        list: &DisplayList::default(),
+        images: &images,
+        videos: &VideoFrameTable::default(),
+        glyphs: &Counter::default(),
+        scale: 1.,
+    };
+    let bounds = Rect::new(0., 0., 2., 1.);
+    let commands = [command(Shape::Picture {
+        bounds,
+        visible: bounds,
+        radii: [0.; 4],
+        image: key,
+        frame: 0,
+        alpha: 1.,
+    })];
+    let build = |previous: Option<&Scene>| {
+        Scene::build(&commands, &raster, bounds, None, false, previous).unwrap()
+    };
+    let initial = Arc::strong_count(&bytes);
+    let first = build(None);
+    assert_eq!(Arc::strong_count(&bytes), initial + 1);
+    let next = build(Some(&first));
+    assert_eq!(Arc::strong_count(&bytes), initial + 1);
+    assert_eq!(
+        next.images[&(key, 0)].1.to_rgba().unwrap().2.as_slice(),
+        bytes.as_ref()
+    );
+
+    // 同一图块的像素变化时保持 Rune 纹理身份。失败的组装不能污染已显示的画面。
+    let replacement: Arc<[u8]> = Arc::from([7, 12, 30, 255, 40, 80, 4, 255]);
+    let fresh = ImageTable::from_rgba_tiles([(key, 2, 1, replacement.clone())]);
+    let raster = LayerRaster {
+        images: &fresh,
+        ..raster
+    };
+    let mut too_many = commands.to_vec();
+    too_many.resize(4097, commands[0].clone());
+    let pixels = next.images[&(key, 0)].1.clone();
+    assert!(Scene::build(&too_many, &raster, bounds, None, false, Some(&next)).is_none());
+    assert_eq!(pixels.to_rgba().unwrap().2.as_slice(), bytes.as_ref());
+    let changed = Scene::build(&commands, &raster, bounds, None, false, Some(&next)).unwrap();
+    assert_eq!(pixels.to_rgba().unwrap().2.as_slice(), replacement.as_ref());
+    assert_eq!(
+        changed.images[&(key, 0)].1.to_rgba().unwrap().2.as_slice(),
+        replacement.as_ref()
+    );
+}
+
 #[test]
 fn gpu_reuses_translated_text_but_repaints_changed_ink() {
     let glyphs = Counter::default();
@@ -54,7 +241,7 @@ fn gpu_reuses_translated_text_but_repaints_changed_ink() {
             &[text],
             &raster,
             Rect::new(0., 0., 200., 200.),
-            [1.; 4],
+            Some([1.; 4]),
             true,
             previous,
         )
@@ -96,7 +283,7 @@ fn rotated_content_only_rasterizes_its_device_bounds() {
         &commands,
         &raster,
         Rect::new(0., 0., 1600., 1200.),
-        [1.; 4],
+        Some([1.; 4]),
         true,
         None,
     )
@@ -136,7 +323,8 @@ fn video_slot_precedes_overlay_and_backdrop_requires_software_pixels() {
         alpha: 1.,
     });
     let mut items = vec![fill.clone(), video, fill];
-    let build = |commands: &[Command]| Scene::build(commands, &raster, bounds, [1.; 4], true, None);
+    let build =
+        |commands: &[Command]| Scene::build(commands, &raster, bounds, Some([1.; 4]), true, None);
     let scene = build(&items).unwrap();
     assert!(matches!(
         scene.layers.as_slice(),

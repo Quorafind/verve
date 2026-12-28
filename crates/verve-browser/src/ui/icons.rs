@@ -1,13 +1,59 @@
 use gpui::prelude::*;
-use gpui::{ImageFrame, RenderImage, SharedString, Svg, img, px, rgb, svg};
-use std::sync::Arc;
+use gpui::{FontWeight, ImageFrame, RenderImage, SharedString, Svg, div, img, px, rgb, svg};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use crate::shell::brand::{BrandPalette, FRAME_COUNT, FRAME_TIME, Logo, LogoCache, SIDE};
+use crate::shell::sidebar::{QUICK_LINKS, QuickLink, SiteBadge, site_badge};
 
 pub use crate::shell::icons::ChromeIcon;
 
+pub fn quick_link(index: usize, size: f32) -> gpui::AnyElement {
+    static IMAGES: [OnceLock<Arc<RenderImage>>; QUICK_LINKS.len()] =
+        [const { OnceLock::new() }; QUICK_LINKS.len()];
+    let Some(image) = IMAGES.get(index) else {
+        return render_icon(ChromeIcon::Globe, size, 0x727682).into_any_element();
+    };
+    let data = image.get_or_init(|| {
+        let frame = ImageFrame::from_bgra(
+            QuickLink::SIDE,
+            QuickLink::SIDE,
+            QUICK_LINKS[index].bgra(),
+            Duration::ZERO,
+        )
+        .expect("valid quick link icon");
+        Arc::new(RenderImage::from_frames([frame]))
+    });
+    img(data.clone())
+        .size(px(size))
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+/// 浏览器和嵌入宿主共用本地站点徽标，不为绘制标签再发出网络请求。
+pub fn site_symbol(url: &str, title: &str, dark: bool, size: f32) -> gpui::AnyElement {
+    let (letter, background) = match site_badge(url, title, dark) {
+        SiteBadge::Artwork(index) => return quick_link(index, size),
+        SiteBadge::Letter(letter, color) => (letter, color),
+    };
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(size * 0.3))
+        .bg(rgb(background))
+        .text_color(rgb(0xffffff))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(size * 0.65))
+        .line_height(px(size))
+        .flex()
+        .justify_center()
+        .items_center()
+        .child(letter)
+        .into_any_element()
+}
+
 /// 同一图像跨窗口复用。GPUI 仅在动画元素可见、窗口激活时推进帧。
-pub(crate) fn logo(kind: Logo, palette: BrandPalette, size: f32) -> gpui::AnyElement {
+pub fn logo(kind: Logo, palette: BrandPalette, size: f32) -> gpui::AnyElement {
     static IMAGES: LogoCache<Arc<RenderImage>> = LogoCache::new();
     let data = IMAGES.get(palette, kind, 0, || {
         let count = if kind == Logo::Loading {

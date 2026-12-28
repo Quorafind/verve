@@ -9,7 +9,7 @@ use verve_page::ContextMenuParams;
 use super::BrowserWindow;
 use crate::page_guest::{MenuEdit, TabAction};
 pub(super) use crate::shell::context_menu::PageMenu;
-use crate::shell::context_menu::{Action, KeyOutcome, MenuContext};
+use crate::shell::context_menu::{Action, Item, KeyOutcome, MenuContext};
 use crate::shell::keys::TextClipboard;
 use crate::ui::palette::modal_shield;
 use crate::ui::theme::BrowserTheme;
@@ -46,6 +46,8 @@ impl BrowserWindow {
             can_back: session.can_back(),
             can_forward: session.can_forward(),
             loading: session.is_loading(),
+            #[cfg(feature = "renderer-process")]
+            renderer_pid: session.renderer_pid(),
         };
         self.page_menu = Some(PageMenu::new(params, context));
         true
@@ -78,6 +80,8 @@ impl BrowserWindow {
             Back => self.go_back(window, cx),
             Forward => self.go_forward(window, cx),
             Reload => self.reload_or_stop(window, cx),
+            #[cfg(feature = "renderer-process")]
+            CopyRendererPid(pid) => cx.write_text(pid.to_string()),
             CopyPage | CopyLink | CopyMedia => {
                 let text = match action {
                     CopyLink => params.link_url,
@@ -157,6 +161,49 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    fn page_menu_item(
+        i: usize,
+        item: &Item,
+        selected: bool,
+        theme: BrowserTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let caption = match item.caption() {
+            std::borrow::Cow::Borrowed(label) => gpui::SharedString::from(label),
+            std::borrow::Cow::Owned(label) => gpui::SharedString::from(label),
+        };
+        let mut row = div()
+            .id(("page-menu-item", i))
+            .debug_selector(move || format!("page-menu-item-{i}"))
+            .role(gpui::Role::MenuItem)
+            .aria_disabled(!item.enabled)
+            .aria_label(caption.clone())
+            .h(px(ROW))
+            .px(px(10.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .child(caption);
+        if item.enabled {
+            row = row
+                .when(selected, |row| row.bg(rgb(theme.tab_active)))
+                .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                    if let Some(menu) = &mut this.page_menu
+                        && menu.hover(i)
+                    {
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.choose_menu_item(i, window, cx);
+                    cx.stop_propagation();
+                }));
+        } else {
+            row = row.opacity(0.45);
+        }
+        row.into_any_element()
+    }
+
     pub(super) fn render_page_menu(
         &mut self,
         window: &Window,
@@ -208,38 +255,13 @@ impl BrowserWindow {
             if item.separator {
                 panel = panel.child(div().my(px(4.)).mx(px(6.)).h(px(1.)).bg(rgb(theme.border)));
             }
-            let mut row = div()
-                .id(("page-menu-item", i))
-                .debug_selector(move || format!("page-menu-item-{i}"))
-                .role(gpui::Role::MenuItem)
-                .aria_disabled(!item.enabled)
-                .aria_label(item.label)
-                .h(px(ROW))
-                .px(px(10.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .child(item.label);
-            if item.enabled {
-                row = row
-                    .when(menu.selected() == Some(i), |row| {
-                        row.bg(rgb(theme.tab_active))
-                    })
-                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-                        if let Some(menu) = &mut this.page_menu
-                            && menu.hover(i)
-                        {
-                            cx.notify();
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.choose_menu_item(i, window, cx);
-                        cx.stop_propagation();
-                    }));
-            } else {
-                row = row.opacity(0.45);
-            }
-            panel = panel.child(row);
+            panel = panel.child(Self::page_menu_item(
+                i,
+                item,
+                menu.selected() == Some(i),
+                theme,
+                cx,
+            ));
         }
         Some(
             div()

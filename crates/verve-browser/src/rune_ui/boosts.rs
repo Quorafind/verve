@@ -147,6 +147,8 @@ impl Browser {
                 self.boosts.observe(tab, rx);
             }
         }
+        #[cfg(feature = "renderer-process")]
+        let stale = stale || self.poll_boost_pick();
         if let Some(error) = self
             .boosts
             .poll(self.tabs.get(self.active).map(Document::of))

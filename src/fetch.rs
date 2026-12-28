@@ -572,6 +572,16 @@ fn headers_list(headers: &JsObject) -> Vec<(String, String)> {
     with_headers(headers, |h| h.list.clone())
 }
 
+/// The Cache-Control fields kept by a network response, without invoking page code.
+/// A synthetic response has no network provenance and cannot opt in to reuse.
+pub fn fetch_cache_control(response: &JsObject) -> Option<String> {
+    let response = response.downcast_ref::<Response>()?;
+    response.cross_origin_redirect?;
+    let headers = response.headers.to_js_object();
+    let headers = headers.downcast_ref::<Headers>()?;
+    header_get(&headers.list, "cache-control")
+}
+
 fn content_type(headers: &JsObject) -> String {
     with_headers(headers, |h| header_get(&h.list, "content-type")).unwrap_or_default()
 }

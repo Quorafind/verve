@@ -19,7 +19,9 @@ impl BrowserWindow {
     }
 
     pub(super) fn basic_interaction_blocked(&self) -> bool {
-        self.page_menu.is_some()
+        self.component_overlay_open()
+            || self.page_menu.is_some()
+            || self.sidebar_menu.is_some()
             || self.palette_open()
             || self.boosts_open()
             || self.snapshot_open()
@@ -128,9 +130,7 @@ impl BrowserWindow {
             return;
         }
         self.exit_active_fullscreen(window, cx);
-        if self.split_active()
-            && self.workspace.current().split.panes.len() >= crate::workspace::Split::LIMIT
-        {
+        if !self.tab_scope().can_add_pane() {
             self.toast("Up to four pages fit in one split view.", cx);
             return;
         }
@@ -169,6 +169,13 @@ impl BrowserWindow {
             }
             Action::Tab(id) => self.jump_to_tab(id, window, cx),
             Action::Tier(id, tier) => self.change_tier(id, tier, cx),
+            Action::MoveFolder(id, parent) => {
+                if self.workspace.current_mut().move_folder(id, parent) {
+                    self.reveal_tab = true;
+                    self.persist_workspace();
+                    cx.notify();
+                }
+            }
             Action::BackToPin(id) => self.return_to_pin(id, window, cx),
             Action::ReplacePin(id) => self.replace_pin(id, cx),
             Action::ResetTabName(id) => self.set_pin_name(id, None, cx),
@@ -176,6 +183,7 @@ impl BrowserWindow {
             Action::Launch(id) => self.select_favorite(id, window, cx),
             Action::Split(id) => self.split_with(self.tabs[self.active].id, id, false, window, cx),
             Action::NewPane => self.open_new_pane(window, cx),
+            Action::DetachPane(id) => self.take_out_pane(id, window, cx),
             Action::StopSplit => self.end_split(window, cx),
             Action::Balance => {
                 self.workspace.current_mut().split.balance();

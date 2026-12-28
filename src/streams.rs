@@ -38,7 +38,9 @@ pub(crate) use readable::{
     readable_of_chunks, source_close, source_desired_size, source_enqueue, source_error,
 };
 pub(crate) use readers::{acquire_reader, read, release_reader, tee_with_clone};
+#[cfg(feature = "compression-streams")]
 pub(crate) use transform::{native_transform, pair_class, pair_instance, transform_enqueue};
+#[cfg(feature = "native-http")]
 pub(crate) use writable::{is_writable, new_writable};
 
 // ─── Installing them ────────────────────────────────────────────────────────────────────────

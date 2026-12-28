@@ -118,6 +118,12 @@ pub fn change_tier(
     if meta.tier == tier || matches!(meta.tier, Tier::Peek { .. }) {
         return Ok(false);
     }
+    // 旧命令可能来自另一个空间。写入悬空引用会让整个工作区无法恢复。
+    if let Tier::Pinned(Some(id)) = tier
+        && !workspace.current().folders.iter().any(|f| f.id == id)
+    {
+        return Ok(false);
+    }
     let pin = if matches!(tier, Tier::Pinned(_)) {
         match meta.tier {
             Tier::Pinned(_) => tab.with_entry(|entry| entry.pin.cloned()),

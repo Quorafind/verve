@@ -27,6 +27,7 @@ use crate::native::{ClassSpec, arg, class, coded_type_error, function, get, hidd
 mod classes;
 mod common;
 mod compose;
+#[cfg(feature = "node")]
 mod file;
 mod readable;
 mod readable_ext;
@@ -34,6 +35,7 @@ mod web;
 mod writable;
 mod writable_finish;
 
+#[cfg(feature = "node")]
 pub(crate) use file::{create_read_stream, create_write_stream};
 pub(crate) use writable::PassThroughFastIc;
 
@@ -42,9 +44,11 @@ use classes::{
     WRITABLE_ACCESSORS, WRITABLE_METHODS, duplex_init, transform_final, transform_init,
 };
 // Re-imported here for `stream_module` and sibling `file`/`web` adapters (`use super::...`).
+#[cfg(feature = "node")]
+use common::emit;
 use common::{
-    Handler, buffer_class, default_high_water_mark, emit, error_or_destroy, error_value, flag,
-    is_buffer, is_bytes, module_class, module_value, next_tick, put, rstate, sget, state_closure,
+    Handler, buffer_class, default_high_water_mark, error_or_destroy, error_value, flag, is_buffer,
+    is_bytes, module_class, module_value, next_tick, put, rstate, sget, state_closure,
     state_prototype, stream_setup, then, to_buffer, wstate,
 };
 use compose::{add_abort_signal, eos, finished, finished_promise, pipeline, pipeline_promise};
@@ -360,7 +364,7 @@ pub(crate) fn legacy_module(context: &mut Context, name: &str) -> JsResult<JsVal
     Ok(module_class(context, class)?.into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod tests {
     use crate::Runtime;
 

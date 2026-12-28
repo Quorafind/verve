@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use crate::browser_net::{Inbound, Inbox, ResponseHead};
+use crate::browser_net::{Inbound, Inbox, ResourceType, ResponseHead};
 
 pub use crate::fetch::CacheMode;
 
@@ -40,6 +40,13 @@ pub enum ConnectionHint {
 /// 3. A failure with no head, when the request got no answer. An end with no head is a hang-up,
 ///    which fails the request as `ECONNRESET`.
 pub trait Transport: Send + Sync {
+    /// True only for a broker that routes every HTTP hop and connection hint itself.
+    /// It must ignore the placeholder direct route, enforce its proxy policy (including
+    /// errors), and never use a renderer-supplied route to establish a connection.
+    fn resolves_proxy(&self) -> bool {
+        false
+    }
+
     /// Sends `request`. The answer comes through `reply`, from any thread.
     fn start(&self, request: TransportRequest, reply: TransportReply);
 
@@ -118,16 +125,24 @@ pub enum TransportRoute {
 pub struct TransportReply {
     ticket: u64,
     inbox: Arc<Inbox>,
+    resource_type: ResourceType,
     finished: bool,
 }
 
 impl TransportReply {
-    pub(crate) fn new(ticket: u64, inbox: Arc<Inbox>) -> Self {
+    pub(crate) fn new(ticket: u64, inbox: Arc<Inbox>, resource_type: ResourceType) -> Self {
         Self {
             ticket,
             inbox,
+            resource_type,
             finished: false,
         }
+    }
+
+    /// The initiating resource for this hop. Transports can use it to schedule the
+    /// request without guessing from a URL or putting a synthetic header on the wire.
+    pub fn resource_type(&self) -> ResourceType {
+        self.resource_type
     }
 
     /// The one final head. Informational responses (1xx) are not passed on.
@@ -241,8 +256,19 @@ pub fn connection_hint(context: &boa_engine::Context, url: &url::Url, hint: Conn
         }
         state.transport.clone()
     };
-    if let Some(transport) = transport
-        && let Some(route) = hint_route(url, crate::network::proxy_config(context).as_deref())
+    let Some(transport) = transport else {
+        return;
+    };
+    if transport.resolves_proxy() {
+        // 代理可能负责 DNS。只转发建连提示，禁止本地提前解析目的地址。
+        if matches!(hint, ConnectionHint::Connect { .. })
+            && matches!(url.scheme(), "http" | "https")
+        {
+            transport.connection_hint(url, hint, TransportRoute::Direct);
+        }
+        return;
+    }
+    if let Some(route) = hint_route(url, crate::network::proxy_config(context).as_deref())
         && (hint != ConnectionHint::Dns || route == TransportRoute::Direct)
     {
         transport.connection_hint(url, hint, route);

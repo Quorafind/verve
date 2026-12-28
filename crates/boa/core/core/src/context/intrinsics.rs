@@ -1771,6 +1771,7 @@ impl IntrinsicObjects {
 #[allow(missing_docs)]
 pub struct ObjectTemplates {
     iterator_result: ObjectTemplate,
+    data_descriptor: ObjectTemplate,
     ordinary_object: ObjectTemplate,
     array: ObjectTemplate,
     regexp_match_array: ObjectTemplate,
@@ -1871,6 +1872,7 @@ struct OrdinaryTemplates {
     ordinary_object: RootedTemplate,
     function_prototype: RootedTemplate,
     iterator_result: RootedTemplate,
+    data_descriptor: RootedTemplate,
     with_resolvers: RootedTemplate,
     wait_async: RootedTemplate,
 }
@@ -1904,6 +1906,16 @@ fn build_ordinary_templates(
             heap,
         );
 
+    let mut data_descriptor = ordinary_object.clone();
+    for key in [
+        js_string!("value"),
+        js_string!("writable"),
+        js_string!("enumerable"),
+        js_string!("configurable"),
+    ] {
+        data_descriptor.property(key.into(), Attribute::all(), heap);
+    }
+
     let mut with_resolvers = ordinary_object.clone();
     with_resolvers
         .property(js_string!("promise").into(), Attribute::all(), heap)
@@ -1919,6 +1931,7 @@ fn build_ordinary_templates(
         ordinary_object,
         function_prototype,
         iterator_result,
+        data_descriptor,
         with_resolvers,
         wait_async,
     }
@@ -2104,6 +2117,7 @@ impl ObjectTemplates {
 
         Self {
             iterator_result: ord.iterator_result.finish(),
+            data_descriptor: ord.data_descriptor.finish(),
             ordinary_object: ord.ordinary_object.finish(),
             array: array.finish(),
             regexp_match_array: regexp_match_array.finish(),
@@ -2142,6 +2156,10 @@ impl ObjectTemplates {
     /// 3. `"value"`: (`WRITABLE`, `CONFIGURABLE`, `ENUMERABLE`)
     pub(crate) const fn iterator_result(&self) -> &ObjectTemplate {
         &self.iterator_result
+    }
+
+    pub(crate) const fn data_descriptor(&self) -> &ObjectTemplate {
+        &self.data_descriptor
     }
 
     /// Cached ordinary object template.

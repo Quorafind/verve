@@ -13,13 +13,26 @@ const SOURCE: &str = r#"<!doctype html><meta charset="utf-8"><title>Source</titl
 const PREVIEW: &str = r#"<!doctype html><title>Preview</title>
     <body style="background:#def"><h1>Preview</h1>Side by side</body>"#;
 
+const CLICK: &str = r##"<!doctype html><title>Waiting</title>
+    <style>body{margin:0;background:#e0e0e0}</style>
+    <script>
+      let count = 0;
+      document.addEventListener("click", () => {
+        count++;
+        document.body.style.background = count === 1 ? "#c04040" : "#287848";
+        document.title = count === 1 ? "Changed" : "Verified";
+      });
+    </script>"##;
+
 fn respond(mut stream: TcpStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut request = String::new();
     BufReader::new(&stream).read_line(&mut request)?;
-    let body = if request.starts_with("GET /preview ") {
+    let body = if request.starts_with("GET /click ") {
+        CLICK
+    } else if request.starts_with("GET /preview ") {
         PREVIEW
     } else {
         SOURCE
@@ -73,6 +86,23 @@ fn assert_background(window: &Window, at: (u32, u32), expected: [u8; 3]) {
             .all(|(v, target)| v.abs_diff(target) <= 3),
         "pixel at {at:?}: {rgb:?}, expected {expected:?}"
     );
+}
+
+#[test]
+fn page_ready_waits_for_pixels_of_the_latest_click() {
+    let root = tempfile::tempdir().expect("isolated click test");
+    let window = with_site(|url| {
+        let page = format!("{url}click");
+        capture_session(
+            [page.as_str()],
+            Some("rune-click-pixels.json"),
+            (1200, 800),
+            Some(root.path()),
+        )
+    });
+    assert!(window.element("page-title:Verified").is_some());
+    // 标题通知可以先到。此时不能截图到第一次点击的红色画面。
+    assert_background(&window, (750, 400), [0x28, 0x78, 0x48]);
 }
 
 #[test]

@@ -13,6 +13,7 @@ use boa_masm::aarch64::{Cond, Fpr, Gpr, Mem};
 
 use boa_core::vm::opcode::RegisterOperand;
 
+use super::super::super::compiler::StrictEqJump;
 use super::super::super::ops::{
     ArithOp, BOOL_TAG_HI, BUDGET_OFFSET, BinOpSite, BitOp, CmpJumpSite, CmpOp, HEAP_STRING_TAG_HI,
     INT32_TAG_HI, NON_FLOAT_TAG_BASE, NON_FLOAT_TAG_SPAN, NullishJumpKind, UnaryIntOp,
@@ -588,18 +589,22 @@ impl AArch64Backend {
         }
     }
 
-    /// Emits inline `Case` (`jump_on_eq = true`) or `JumpIfNotEqual` (`jump_on_eq = false`) for
-    /// `Int32` and `HeapString` operands.
+    /// Emits `Case` or `JumpIfNotEqual`, omitting the string template for integer cases.
     pub(super) fn emit_strict_eq_jump_impl(
         &mut self,
-        jump_on_eq: bool,
+        kind: StrictEqJump,
         target: Label,
         lhs: RegisterOperand,
         rhs: RegisterOperand,
         done: Label,
         slow: Label,
     ) {
-        let check_heap_str = self.asm.new_label();
+        let jump_on_eq = kind != StrictEqJump::NotEqual;
+        let check_heap_str = if kind == StrictEqJump::IntegerCase {
+            slow
+        } else {
+            self.asm.new_label()
+        };
         let on_eq = if jump_on_eq { target } else { done };
         let on_ne = if jump_on_eq { done } else { target };
 
@@ -615,6 +620,10 @@ impl AArch64Backend {
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.cmp32_reg(Gpr::X0, Gpr::X1);
         self.asm.b_cond(Cond::Eq, on_eq);
+        if kind == StrictEqJump::IntegerCase {
+            let _ = self.asm.bind(done);
+            return;
+        }
         self.asm.b(on_ne);
 
         // HeapString fast path: bit equality -> equal; different len or 1-byte Latin-1 -> exact.

@@ -36,6 +36,13 @@ pub(crate) struct BoaJitState {
     pub(crate) t2_shared_deopt_buf: Box<[u64; MAX_DEOPT_SLOTS]>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) bg_opt: BgOptState,
+    /// Per-GC-epoch direct-mapped cache mapping `ShapeCell` address -> `ElementsCell` raw bits
+    /// (`[orig_shape, proto_validity_or_null, key_0..key_{N-1}]`) for zero-alloc `for...in`.
+    /// Automatically invalidated whenever `heap.stats().collections` advances (zero GC rooting).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) for_in_cache_epoch: u64,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) for_in_cache: [(usize, u64); 64],
 }
 
 impl BoaJitState {
@@ -53,6 +60,10 @@ impl BoaJitState {
             t2_shared_deopt_buf: Box::new([0u64; MAX_DEOPT_SLOTS]),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             bg_opt: BgOptState::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            for_in_cache_epoch: u64::MAX,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            for_in_cache: [(0, 0); 64],
         }
     }
 }
@@ -105,6 +116,8 @@ impl JitState for BoaJitState {
             self.bg_opt.clear_in_flight();
             self.t2_rc_pin_pool.clear();
             self.t2_rc_pin_pool.shrink_to_fit();
+            self.for_in_cache_epoch = u64::MAX;
+            self.for_in_cache = [(0, 0); 64];
         }
         boa_mir::lower::clear_thread_caches();
     }

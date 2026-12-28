@@ -2,7 +2,7 @@
 //!
 //! The page's display list says, for every element whose style has `-webkit-app-region: drag` or
 //! `no-drag`, where it is ([`regions_of`]): an [`AppRegion`] per element, in paint order (a later
-//! one is on top of an earlier one), in the window's own coordinates. The drag area is what the
+//! one is on top of an earlier one), in page-local coordinates. The drag area is what the
 //! `drag` rectangles cover minus what a later `no-drag` one does (a button in a title bar), and a
 //! drag rectangle after a `no-drag` one covers it again.
 //! Each rectangle of the area becomes a hitbox the system asks about when it works out where a
@@ -18,14 +18,14 @@ use verve_dom::Rect;
 /// One element's `-webkit-app-region`, with the box it was laid out in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppRegion {
-    /// Where the element is, in the window's content area.
+    /// Where the element is, relative to the page.
     pub rect: Rect,
     /// `true` for `drag`, `false` for `no-drag`.
     pub drag: bool,
 }
 
 /// The regions a page's display list holds: its hitboxes that have a `-webkit-app-region`, placed
-/// in the window.
+/// on the page.
 pub fn regions_of(list: &verve_layout::DisplayList) -> Vec<AppRegion> {
     // Nearly every page has none: looking for one costs a pass over the items, where placing every
     // hitbox of a list of thousands of boxes costs a vector of them, once for each list a scroll makes.
@@ -107,20 +107,37 @@ pub fn drag_area(regions: &[AppRegion]) -> Vec<Rect> {
     area
 }
 
-fn bounds_of(rect: Rect) -> Bounds<Pixels> {
-    Bounds::new(
-        point(px(rect.x), px(rect.y)),
-        size(px(rect.width), px(rect.height)),
-    )
+/// 原生窗口和 GPUI 必须裁剪到相同的网页范围，避免工具栏或侧栏变成网页的拖窗区。
+pub fn project_drag_rect(rect: Rect, viewport: Rect) -> Option<Rect> {
+    let x = rect.x.max(0.);
+    let y = rect.y.max(0.);
+    let width = (rect.x + rect.width).min(viewport.width) - x;
+    let height = (rect.y + rect.height).min(viewport.height) - y;
+    (width > 0. && height > 0.).then(|| Rect::new(x + viewport.x, y + viewport.y, width, height))
+}
+
+fn bounds_in(rect: Rect, viewport: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let bounds = Rect::new(
+        viewport.origin.x.into(),
+        viewport.origin.y.into(),
+        viewport.size.width.into(),
+        viewport.size.height.into(),
+    );
+    let visible = project_drag_rect(rect, bounds)?;
+    Some(Bounds::new(
+        point(px(visible.x), px(visible.y)),
+        size(px(visible.width), px(visible.height)),
+    ))
 }
 
 /// The layer that puts the drag area into a window's frame: it draws nothing.
 pub(crate) fn layer(regions: &[AppRegion], hole: Option<Rect>) -> impl IntoElement {
     let area = drag_area_without(regions, hole);
     canvas(
-        move |_, window, _| {
+        move |bounds, window, _| {
             area.into_iter()
-                .map(|rect| window.insert_hitbox(bounds_of(rect), HitboxBehavior::Normal))
+                .filter_map(|rect| bounds_in(rect, bounds))
+                .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
                 .collect::<Vec<Hitbox>>()
         },
         move |_, hitboxes, window, _| {
@@ -131,6 +148,8 @@ pub(crate) fn layer(regions: &[AppRegion], hole: Option<Rect>) -> impl IntoEleme
         },
     )
     .absolute()
+    .left_0()
+    .top_0()
     .size_full()
 }
 
@@ -174,6 +193,24 @@ mod tests {
 
     fn covered(area: &[Rect]) -> f32 {
         area.iter().map(|piece| piece.width * piece.height).sum()
+    }
+
+    #[test]
+    fn embedded_drag_regions_are_clipped_before_being_moved_to_the_window() {
+        let viewport = Bounds::new(point(px(244.), px(80.)), size(px(500.), px(300.)));
+        assert_eq!(
+            bounds_in(rect(-20., -10., 900., 42.), viewport),
+            Some(Bounds::new(viewport.origin, size(px(500.), px(32.))))
+        );
+        assert_eq!(
+            bounds_in(rect(470., 280., 60., 60.), viewport),
+            Some(Bounds::new(
+                point(px(714.), px(360.)),
+                size(px(30.), px(20.))
+            ))
+        );
+        assert_eq!(bounds_in(rect(500., 0., 1., 1.), viewport), None);
+        assert_eq!(bounds_in(rect(0., -40., 600., 40.), viewport), None);
     }
 
     #[test]

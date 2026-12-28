@@ -10,7 +10,6 @@ pub const PEEK_HEADER: f32 = 42.;
 pub const PEEK_INSET: f32 = 7.;
 pub const PEEK_RADIUS: f32 = 16.;
 pub const PEEK_CONTENT_RADIUS: f32 = PEEK_RADIUS - PEEK_INSET - 1.;
-pub const PANE_HEADER: f32 = 32.;
 
 /// Peek 覆盖整个窗口，卡片尺寸不受当前侧栏或分屏比例影响。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,10 +52,7 @@ impl<T: TabInfo> Tabs<'_, T> {
             for (at, pane) in split.panes.iter().enumerate() {
                 if let Some(index) = self.tab_index(pane.id).filter(|&i| self.tab_in_scope(i)) {
                     let next = split.edge(at, content.0, scale);
-                    out.push((
-                        index,
-                        ((next - edge).max(1.), (content.1 - PANE_HEADER).max(1.)),
-                    ));
+                    out.push((index, ((next - edge).max(1.), content.1)));
                     edge = next + Split::GAP;
                 }
             }
@@ -74,7 +70,7 @@ impl<T: TabInfo> Tabs<'_, T> {
         out
     }
 
-    /// 与宿主绘制的圆角共用尺寸，分屏页签栏覆盖上沿，内部分隔线保持直角。
+    /// 分屏直接铺满网页区，首尾窗格沿外框裁切，内部分隔线保持直角。
     /// 半径顺序为左上、右上、右下、左下。
     pub fn page_corners(&self, index: usize) -> [f32; 4] {
         if self.fullscreen {
@@ -95,7 +91,9 @@ impl<T: TabInfo> Tabs<'_, T> {
                     0.
                 }
             };
-            return [0., 0., radius(panes.last()), radius(panes.first())];
+            let left = radius(panes.first());
+            let right = radius(panes.last());
+            return [left, right, right, left];
         }
         [CONTENT_RADIUS; 4]
     }
@@ -272,11 +270,17 @@ mod tests {
         let content = (1008., 700.);
         let viewports = scope.pane_viewports(window, content, 1.25);
         assert_eq!(viewports.len(), 3);
-        assert_eq!(viewports[0], (0, (500.8, 668.)));
-        assert_eq!(viewports[1], (1, (1008. - 500.8 - Split::GAP, 668.)));
+        assert_eq!(viewports[0], (0, (500.8, content.1)));
+        assert_eq!(viewports[1], (1, (1008. - 500.8 - Split::GAP, content.1)));
         assert_eq!(viewports[2], (2, (1064., 705.)));
-        assert_eq!(scope.page_corners(0), [0., 0., 0., CONTENT_RADIUS]);
-        assert_eq!(scope.page_corners(1), [0., 0., CONTENT_RADIUS, 0.]);
+        assert_eq!(
+            scope.page_corners(0),
+            [CONTENT_RADIUS, 0., 0., CONTENT_RADIUS]
+        );
+        assert_eq!(
+            scope.page_corners(1),
+            [0., CONTENT_RADIUS, CONTENT_RADIUS, 0.]
+        );
         assert_eq!(scope.page_corners(2), [0., 0., 8., 8.]);
 
         scope.fullscreen = true;

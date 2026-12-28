@@ -986,6 +986,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "node")]
     fn ancestor_probe(name: &str, secret: bool, operation: &str, renamed: bool) -> String {
         let fixture = Fixture::new(name);
         let ancestor = fixture.0.join("ancestor");
@@ -1054,10 +1055,12 @@ mod tests {
         result
     }
 
+    #[cfg(feature = "node")]
     fn probe_result(runtime: &mut crate::Runtime) -> String {
         crate::print(&runtime.eval("globalThis.result").unwrap())
     }
 
+    #[cfg(feature = "node")]
     fn assert_ancestor_renames_denied(secret: bool) {
         let mut results = Vec::new();
         for (family, operation) in [
@@ -1084,16 +1087,19 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn javascript_cannot_rename_cache_ancestors() {
         assert_ancestor_renames_denied(false);
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn javascript_cannot_rename_secret_ancestors() {
         assert_ancestor_renames_denied(true);
     }
 
+    #[cfg(feature = "node")]
     fn assert_ancestor_removals_denied(secret: bool) {
         let mut results = Vec::new();
         for (family, operation) in [
@@ -1135,16 +1141,19 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn javascript_cannot_recursively_remove_cache_ancestors() {
         assert_ancestor_removals_denied(false);
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn javascript_cannot_recursively_remove_secret_ancestors() {
         assert_ancestor_removals_denied(true);
     }
 
+    #[cfg(all(feature = "node", feature = "web-worker"))]
     #[test]
     fn workers_and_descendants_inherit_cache_denials() {
         let fixture = Fixture::new("worker-protection");
@@ -1258,6 +1267,7 @@ mod tests {
         assert_eq!(fs::read(&ordinary_file).unwrap(), b"ordinary-ok!");
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn ordinary_siblings_can_be_written_renamed_and_removed() {
         let fixture = Fixture::new("ordinary-siblings");

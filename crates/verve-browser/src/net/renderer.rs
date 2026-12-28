@@ -1,0 +1,236 @@
+//! 每份文档独占一条双向管道，各 Worker 仍用该文档的 Transport。
+//! 只传一跳 HTTP 请求，Profile、连接池、代理路由和 HTTP Cookie 都由宿主决定。
+
+mod server;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+use verve::transport::{
+    CacheMode, ConnectionHint, Transport, TransportReply, TransportRequest, TransportRoute,
+};
+
+pub(crate) use server::Server;
+use verve_net::RequestClass;
+
+const MAX_REQUESTS: usize = 512;
+const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_HEAD: usize = 256 * 1024;
+const MAX_HEADERS: usize = 1024;
+
+type Headers = Vec<(String, String)>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CacheMode")]
+enum WireCache {
+    Default,
+    NoStore,
+    Reload,
+    NoCache,
+    ForceCache,
+    OnlyIfCached,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RequestClass")]
+enum WireClass {
+    Other,
+    Stylesheet,
+    Asset,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Hop {
+    // 仅携带连接调度提示，不能由页面指定分区、路由或请求权限。
+    #[serde(with = "WireClass")]
+    class: RequestClass,
+    id: u64,
+    method: String,
+    url: String,
+    #[serde(deserialize_with = "read_headers")]
+    headers: Headers,
+    #[serde(with = "serde_bytes")]
+    body: Option<Vec<u8>>,
+    lenient: bool,
+    credentials: bool,
+    #[serde(with = "WireCache")]
+    cache: CacheMode,
+}
+
+impl Hop {
+    fn size(&self) -> Option<usize> {
+        let body = self.body.as_ref().map_or(0, Vec::len);
+        let head = self.method.len()
+            + self.url.len()
+            + self
+                .headers
+                .iter()
+                .map(|(n, v)| n.len() + v.len() + 4)
+                .sum::<usize>();
+        (body <= MAX_BODY && head <= MAX_HEAD && self.headers.len() <= MAX_HEADERS)
+            .then_some(head + body)
+    }
+}
+
+// 先读元素数，避免子端用很短的空字符串序列诱使宿主分配巨大的 Vec。
+fn read_headers<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Headers, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Headers;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded HTTP headers")
+        }
+
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Headers, S::Error> {
+            let count = seq.size_hint().unwrap_or_default();
+            if count > MAX_HEADERS {
+                return Err(serde::de::Error::invalid_length(count, &self));
+            }
+            let mut headers = Vec::with_capacity(count);
+            while let Some(pair) = seq.next_element()? {
+                if headers.len() == MAX_HEADERS {
+                    return Err(serde::de::Error::invalid_length(MAX_HEADERS + 1, &self));
+                }
+                headers.push(pair);
+            }
+            Ok(headers)
+        }
+    }
+    de.deserialize_seq(Visitor)
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Request {
+    Start(Hop),
+    Pull(u64),
+    Cancel(u64),
+    Connect { origin: String, credentials: bool },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Response {
+    Head(u64, u16, String, Headers),
+    Chunk(u64, #[serde(with = "serde_bytes")] Vec<u8>),
+    End(u64),
+    Fail(u64, String, String),
+}
+
+pub(crate) struct Client {
+    send: Arc<dyn Fn(Request) + Send + Sync>,
+    pending: Mutex<HashMap<u64, TransportReply>>,
+}
+
+impl Client {
+    pub(crate) fn new(send: Arc<dyn Fn(Request) + Send + Sync>) -> Arc<Self> {
+        Arc::new(Self {
+            send,
+            pending: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn receive(&self, response: Response) {
+        // 取消和已写入管道的响应可以交叉。后者不能再唤醒已释放的文档。
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        match response {
+            Response::Head(id, status, reason, headers) => {
+                if let Some(reply) = pending.get(&id) {
+                    reply.head(status, reason, headers);
+                }
+            }
+            Response::Chunk(id, data) => {
+                if let Some(reply) = pending.get(&id) {
+                    reply.chunk(data);
+                }
+            }
+            Response::End(id) => {
+                if let Some(reply) = pending.remove(&id) {
+                    reply.end();
+                }
+            }
+            Response::Fail(id, code, message) => {
+                if let Some(reply) = pending.remove(&id) {
+                    reply.fail(&code, message);
+                }
+            }
+        }
+    }
+
+    fn connect(&self, url: &Url, credentials: bool) {
+        if matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| host.len() <= MAX_HEAD)
+        {
+            (self.send)(Request::Connect {
+                origin: url.origin().ascii_serialization(),
+                credentials,
+            });
+        }
+    }
+}
+
+impl Transport for Client {
+    fn resolves_proxy(&self) -> bool {
+        // Hop 不携带路由，HTTP 和预连接都由 Server 按宿主配置重新决策。
+        true
+    }
+
+    fn start(&self, request: TransportRequest, reply: TransportReply) {
+        let hop = Hop {
+            class: super::request_class(reply.resource_type()),
+            id: request.id,
+            method: request.method,
+            url: request.url.into(),
+            headers: request.headers,
+            body: request.body,
+            lenient: request.lenient,
+            credentials: request.credentials,
+            cache: request.cache,
+        };
+        let fits = hop.size().is_some();
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if !fits || pending.len() >= MAX_REQUESTS {
+            drop(pending);
+            reply.fail("ENOBUFS", "renderer HTTP request limit exceeded".into());
+            return;
+        }
+        pending.insert(hop.id, reply);
+        drop(pending);
+        (self.send)(Request::Start(hop));
+    }
+
+    fn pull(&self, id: u64) {
+        if self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&id)
+        {
+            (self.send)(Request::Pull(id));
+        }
+    }
+
+    fn cancel(&self, id: u64) {
+        let reply = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        if reply.is_some() {
+            (self.send)(Request::Cancel(id));
+        }
+    }
+
+    fn preconnect(&self, url: &Url, with_tls: bool) {
+        if with_tls {
+            self.connect(url, true);
+        }
+    }
+
+    fn connection_hint(&self, url: &Url, hint: ConnectionHint, _: TransportRoute) {
+        if let ConnectionHint::Connect { credentials } = hint {
+            self.connect(url, credentials);
+        }
+    }
+}

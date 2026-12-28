@@ -19,6 +19,19 @@ pub trait StorageBackend {
     ) -> Option<Arc<Mutex<WebStorageArea>>> {
         None
     }
+
+    /// 一次操作只访问当前源的一个区域。文件后端交回原操作，由文档读写自己的副本。
+    fn access(
+        &self,
+        origin: OriginValue,
+        session: bool,
+        op: StorageOperation,
+    ) -> Result<StorageReply, StorageOperation> {
+        let Some(area) = self.shared_area(origin, session) else {
+            return Err(op);
+        };
+        Ok(area.lock().unwrap_or_else(|e| e.into_inner()).access(op))
+    }
 }
 
 /// 同一源的实时存储。按键维护已用字节数，写入和配额检查在同一把锁内完成。
@@ -29,10 +42,78 @@ pub struct WebStorageArea {
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-pub(crate) enum StorageChange {
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum StorageChange {
     Set(String, String),
     Remove(String),
     Clear,
+}
+
+/// 保留操作的粒度：读单键时不复制整个区域，写入时也不覆盖其他标签的并发修改。
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum StorageOperation {
+    Read(StorageRead),
+    Change(StorageChange),
+}
+
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum StorageRead {
+    Get(String),
+    Has(String),
+    Key(usize),
+    Length,
+    Keys,
+}
+
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum StorageReply {
+    Value(Option<String>),
+    Flag(bool),
+    Length(usize),
+    Keys(Vec<String>),
+}
+
+#[cfg(feature = "renderer-process")]
+impl StorageOperation {
+    /// 超过整个区域配额的键不可能存在。超大写入也应返回配额错误，不能撑爆进程通道。
+    pub fn over_quota_reply(&self) -> Option<StorageReply> {
+        let limit = WebStorageArea::LIMIT;
+        match self {
+            Self::Change(StorageChange::Set(k, v)) if k.len() + v.len() > limit => {
+                Some(StorageReply::Flag(false))
+            }
+            Self::Change(StorageChange::Remove(k)) if k.len() > limit => {
+                Some(StorageReply::Flag(true))
+            }
+            Self::Read(StorageRead::Get(k)) if k.len() > limit => Some(StorageReply::Value(None)),
+            Self::Read(StorageRead::Has(k)) if k.len() > limit => Some(StorageReply::Flag(false)),
+            _ => None,
+        }
+    }
+}
+
+impl StorageRead {
+    pub(crate) fn read(self, items: &BTreeMap<String, String>) -> StorageReply {
+        match self {
+            Self::Get(key) => StorageReply::Value(items.get(&key).cloned()),
+            Self::Has(key) => StorageReply::Flag(items.contains_key(&key)),
+            Self::Key(index) => StorageReply::Value(items.keys().nth(index).cloned()),
+            Self::Length => StorageReply::Length(items.len()),
+            Self::Keys => StorageReply::Keys(items.keys().cloned().collect()),
+        }
+    }
 }
 
 impl StorageChange {
@@ -51,6 +132,13 @@ impl StorageChange {
 
 impl WebStorageArea {
     const LIMIT: usize = 5 * 1024 * 1024;
+
+    pub fn access(&mut self, op: StorageOperation) -> StorageReply {
+        match op {
+            StorageOperation::Read(read) => read.read(&self.items),
+            StorageOperation::Change(change) => StorageReply::Flag(self.change(change)),
+        }
+    }
 
     /// 从宿主快照恢复，沿用脚本写入时的配额，拒绝部分还原。
     pub fn restore(items: BTreeMap<String, String>) -> Option<Self> {

@@ -27,30 +27,44 @@ pub use boa_heap;
 
 mod addon;
 pub mod alloc_tag;
+#[cfg(feature = "node")]
 mod assert;
 pub mod blob;
 pub mod browser_net;
 mod buffer;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "node", not(target_arch = "wasm32")))]
 mod child_process;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "node", target_arch = "wasm32"))]
 #[path = "child_process/wasm.rs"]
 mod child_process;
+#[cfg(feature = "node")]
 mod cjs_exports;
+#[cfg(feature = "node")]
 pub mod cli;
+#[cfg(feature = "node")]
 mod cli_install;
 pub mod clone;
+#[cfg(feature = "code-cache")]
 mod code_cache;
+#[cfg_attr(not(feature = "code-cache"), path = "script_load.rs")]
 mod code_cache_load;
+#[cfg(feature = "code-cache")]
 mod code_cache_mark;
+#[cfg(feature = "code-cache")]
 mod code_cache_memory;
+#[cfg(feature = "code-cache")]
 mod code_cache_pack;
+#[cfg(feature = "code-cache")]
 mod code_cache_stats;
+#[cfg(feature = "code-cache")]
 mod code_cache_sweep;
+#[cfg(feature = "crypto-primitives")]
 mod crypto;
 /// AES-GCM and AES-CBC on bytes, for formats an embedder keeps compatible with Chromium's (`safeStorage`).
+#[cfg(feature = "crypto-primitives")]
 pub use crypto::primitives as crypto_primitives;
 pub mod dom_events;
+#[cfg(feature = "node")]
 mod domain;
 mod embed;
 pub mod encoding;
@@ -60,44 +74,67 @@ pub mod events;
 pub mod external_bytes;
 pub use external_bytes::ExternalBytes;
 mod fetch;
+#[cfg(feature = "node")]
 mod fs;
+#[cfg(not(feature = "node"))]
+mod fs {
+    #[path = "source.rs"]
+    pub(crate) mod sys;
+}
 mod globals;
+#[cfg_attr(not(feature = "node"), path = "web_hooks.rs")]
 mod hooks;
 mod import_map;
+#[cfg(feature = "indexeddb")]
 mod indexeddb;
+#[cfg(feature = "intl")]
 mod intl;
 pub mod isolate;
 mod jobs;
 pub mod js_profile;
 pub mod messaging;
+#[cfg(feature = "node")]
 mod module_hooks;
 mod modules;
 pub mod native;
 mod navigator;
 mod network;
 mod node;
+#[cfg(feature = "node")]
 mod node_url;
 #[cfg(feature = "npm")]
 pub mod npm;
 pub mod origin;
+#[cfg(feature = "node")]
 mod os;
 mod package_json;
+#[cfg(feature = "node")]
 mod path;
 mod permission;
+#[cfg(feature = "node")]
 mod process;
 mod querystring;
 pub use querystring::query_string;
+#[cfg(feature = "node")]
 mod readline;
+#[cfg(feature = "node")]
 mod report;
+#[cfg(feature = "native-http")]
 mod sockets;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+#[cfg(feature = "native-http")]
 mod stream;
 mod streams;
+#[cfg(feature = "native-http")]
 mod string_decoder;
 mod timers;
-pub use fetch::{fetch_cross_origin_redirect, forbidden_request_header, xhr_body};
-pub(crate) use timers::{has_ref_timers, ref_timer, set_timer};
+pub use fetch::{
+    fetch_cache_control, fetch_cross_origin_redirect, forbidden_request_header, xhr_body,
+};
+pub(crate) use timers::set_timer;
+#[cfg(feature = "node")]
+pub(crate) use timers::{has_ref_timers, ref_timer};
 pub use timers::{set_timeout, set_timeout_as};
 pub mod timing;
 pub mod transport;
@@ -107,20 +144,27 @@ mod uncaught;
 pub use uncaught::{ErrorReporter, report, report_to_console, reporting};
 mod url;
 mod url_fast;
+#[cfg(feature = "url-pattern")]
 mod url_pattern;
 mod util;
 pub mod vfs;
+#[cfg(feature = "node")]
 mod vm;
 #[cfg(feature = "wasm")]
 mod wasm;
 mod web;
+#[cfg(feature = "web-worker")]
 mod worker;
+#[cfg(feature = "node")]
 mod worker_threads;
 mod world;
+#[cfg(any(feature = "compression-streams", feature = "node"))]
 mod zlib;
 
+#[cfg(feature = "code-cache")]
 pub use code_cache::CodeCacheStats;
 pub use code_cache_load::classic_script;
+#[cfg(feature = "code-cache")]
 pub use code_cache_memory::CodeCacheMemory;
 
 /// The user's own code cache secret: 32 random bytes in a file only they can read, outside any
@@ -132,6 +176,7 @@ pub use code_cache_memory::CodeCacheMemory;
 ///
 /// If there is no such place, or the file or its folder is not private to the user, or the file
 /// is not a secret.
+#[cfg(feature = "code-cache")]
 pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
     code_cache::user_secret().map(|(secret, _)| secret)
 }
@@ -142,15 +187,14 @@ pub use embed::{
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
-pub use navigator::electron_user_agent;
+pub use navigator::{CHROME_VERSION, ELECTRON_VERSION, electron_user_agent};
 pub use network::dns::{map_host, mapped_host};
 pub use network::focus::Focus;
 pub use network::{ListenPermission, NetworkDiagnostics, NetworkRule, ProxyEnv};
 pub use permission::{FsAccess, Permissions};
-pub use process::{
-    CHROME_VERSION, ELECTRON_VERSION, ExitBehavior, MODULES_VERSION, NODE_VERSION, ProcessInfo,
-    UncaughtBehavior,
-};
+#[cfg(feature = "node")]
+pub use process::{ExitBehavior, MODULES_VERSION, NODE_VERSION, ProcessInfo, UncaughtBehavior};
+#[cfg(feature = "native-http")]
 pub use sockets::status_text;
 pub use world::{
     MAIN_WORLD, WorldId, caller_world, current_world, discard_world, in_realm, in_world,
@@ -160,7 +204,9 @@ pub use world::{
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "code-cache", feature = "indexeddb"))]
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use boa_engine::{
@@ -256,6 +302,7 @@ impl WakeSlot {
 
 /// What the runtime's native functions share, kept in the context's host data.
 struct Shared {
+    bindings: node::Bindings,
     clock: Box<dyn Fn() -> Millis>,
     next_timer: Cell<u32>,
     timers: RefCell<BTreeMap<u32, timers::Timer>>,
@@ -270,6 +317,7 @@ struct Shared {
     lazy_values: RefCell<HashMap<String, JsValue>>,
     /// `require.cache`: the module object of every file run, by its path. A second `require`
     /// of the same file answers the same `module.exports`, as Node's cache does.
+    #[cfg(feature = "node")]
     module_cache: JsObject,
     /// The URL-keyed ESM graph, shared by dynamic imports and require(esm).
     esm: Rc<esm::Loader>,
@@ -299,15 +347,20 @@ struct Shared {
     network: RefCell<network::State>,
     /// The host's say over `fetch`: see [`browser_net`].
     browser: RefCell<browser_net::State>,
+    #[cfg(feature = "node")]
     fs_io: RefCell<fs::async_io::State>,
+    #[cfg(feature = "web-worker")]
     workers: RefCell<Vec<worker::WorkerSlot>>,
+    #[cfg(feature = "node")]
     node_workers: RefCell<Vec<worker_threads::NodeWorkerSlot>>,
+    #[cfg(feature = "node")]
     node_worker_self: RefCell<Option<Rc<worker_threads::NodeWorkerSelf>>>,
     /// Whether `--expose-gc` is active in this realm (inherited by `worker_threads.Worker`).
     expose_gc: Cell<bool>,
     /// Microtask and `process.nextTick` scheduler shared with Boa's `JobExecutor`.
     jobs: Rc<jobs::Microtasks>,
     /// What the host says of the document and its origin, and how it fetches a worker's script.
+    #[cfg(feature = "web-worker")]
     worker_host: RefCell<Option<WorkerHost>>,
     /// What hears an uncaught error before the console: see [`Runtime::set_error_reporter`].
     error_reporter: Cell<Option<ErrorReporter>>,
@@ -315,12 +368,16 @@ struct Shared {
     /// console only.
     reporting: Cell<bool>,
     /// Whether the workers this realm starts have Node: see [`Runtime::set_workers_node`].
+    #[cfg(feature = "web-worker")]
     workers_node: std::cell::Cell<bool>,
     /// What the workers this realm starts are set up with: see [`Runtime::set_worker_setup`].
+    #[cfg(feature = "web-worker")]
     worker_setup: Cell<Option<WorkerSetup>>,
     /// In a worker's own realm: its messages, coming and going.
+    #[cfg(feature = "web-worker")]
     port: RefCell<Option<worker::Port>>,
     /// IndexedDB's databases, transactions and cursors.
+    #[cfg(feature = "indexeddb")]
     idb: RefCell<indexeddb::IdbState>,
     /// WebAssembly's modules and instances.
     #[cfg(feature = "wasm")]
@@ -331,17 +388,22 @@ struct Shared {
     /// Who to wake when the network or a worker has something for this realm.
     wake: std::sync::Arc<WakeSlot>,
     /// Set when this realm is a process of its own (`verve run`): see `process::Profile`.
+    #[cfg(feature = "node")]
     profile: RefCell<Option<Rc<process::Profile>>>,
     /// What this realm's `process` is, as its embedder described it: see [`ProcessInfo`].
+    #[cfg(feature = "node")]
     process: RefCell<ProcessInfo>,
     /// The virtual filesystem this realm reads through: see [`vfs`].
     vfs: RefCell<vfs::Layers>,
     /// Where compiled modules are kept between runs, if anywhere: see `code_cache`.
+    #[cfg(feature = "code-cache")]
     code_cache: RefCell<code_cache::Shared>,
     /// 即使 Worker 自身不启用缓存，也会继承这些访问拒绝规则。
+    #[cfg(feature = "code-cache")]
     code_cache_protection: RefCell<code_cache::Protection>,
     /// `verve run`'s default folder before the cache has proved worth keeping: all it holds is what
     /// this run has loaded.
+    #[cfg(feature = "code-cache")]
     code_cache_deferred: RefCell<Option<code_cache_mark::Deferred>>,
     /// The `Buffer` class the runtime made, which its own streams, files and network make
     /// buffers with whatever the global `Buffer` is later: see [`native::buffer_class`].
@@ -350,17 +412,23 @@ struct Shared {
     buffer_proto: RefCell<Option<JsObject>>,
     /// Shared no-op callback reused by `Writable.write` when no callback is passed (enables
     /// `afterWriteTickInfo` batching instead of allocating a fresh `nop` function per write).
+    #[cfg(feature = "native-http")]
     stream_nop: RefCell<Option<JsObject>>,
     /// Cached built-in `PassThrough.prototype`, `PassThrough.prototype._transform`, and
     /// `Readable.prototype.push` so `PassThrough` writes can take the direct streaming fast path.
+    #[cfg(feature = "native-http")]
     stream_pass_through_proto: RefCell<Option<JsObject>>,
+    #[cfg(feature = "native-http")]
     stream_pass_through_transform: RefCell<Option<JsObject>>,
+    #[cfg(feature = "native-http")]
     stream_readable_push: RefCell<Option<JsObject>>,
     /// Per-realm shape-slot inline cache for `PassThrough` fast-path state validation.
+    #[cfg(feature = "native-http")]
     stream_pass_through_ic: RefCell<stream::PassThroughFastIc>,
     /// Per-realm shape-slot inline cache for `EventEmitter._events` lookup.
     events_fast_ic: RefCell<events::EventEmitterFastIc>,
     /// Cached `fs.Stats.prototype` to avoid repeated `node_module("fs")` lookups on `statSync`.
+    #[cfg(feature = "node")]
     fs_stats_proto: RefCell<Option<JsObject>>,
     /// Cached `URL` and `URLSearchParams` constructors & prototypes so their constructors,
     /// `URL.parse`, and `URL.prototype.searchParams` stay plain `NativeFunctionPointer`s.
@@ -373,7 +441,9 @@ struct Shared {
     /// Cached `{ read, written }` shared-shape template object for `TextEncoder.encodeInto`.
     encode_into_template: RefCell<Option<JsObject>>,
     /// Cached shared instance shapes for `node:crypto` `Hash` and `Hmac` objects.
+    #[cfg(feature = "node")]
     crypto_hash_shape: RefCell<Option<boa_engine::object::shape::Shape>>,
+    #[cfg(feature = "node")]
     crypto_hmac_shape: RefCell<Option<boa_engine::object::shape::Shape>>,
 }
 
@@ -404,6 +474,7 @@ impl Runtime {
     pub fn set_permissions(&mut self, permissions: Permissions) {
         let state = shared(&self.context);
         let mut net = state.network.borrow_mut();
+        #[cfg(feature = "native-http")]
         if !net.permissions.same_network(&permissions) {
             net.reactor = None;
             let sockets = net.targets.keys().copied().collect::<Vec<_>>();
@@ -449,6 +520,7 @@ impl Runtime {
     /// `tls.connect` without a `ca` of their own — as Node's `NODE_EXTRA_CA_CERTS` does — here
     /// and in the workers started from now on. Answers how many certificates it read; a PEM
     /// with none is an error.
+    #[cfg(feature = "native-http")]
     pub fn add_trusted_certificates(&mut self, pem: &[u8]) -> std::io::Result<usize> {
         let count = network::tls::certificates(pem)?.len();
         if count == 0 {
@@ -475,17 +547,28 @@ impl Runtime {
     /// as they are. See the `proxy` module of `network` for what is proxied and how `NO_PROXY`
     /// matches.
     pub fn set_proxy_env(&mut self, proxy: Option<ProxyEnv>) {
-        network::set_realm_proxy(&self.context, proxy);
+        network::set_realm_proxy(&self.context, proxy.map(network::proxy::Source::Fixed));
     }
 
-    /// The proxy [`Runtime::set_proxy_env`] set, if any.
+    /// Resolve the socket proxy on first use, once for this realm and its future workers.
+    /// A transport that resolves its own routes does not need the socket configuration.
+    /// Replaces any previous configuration. An existing reactor refreshes immediately.
+    pub fn set_proxy_detector(&mut self, detect: fn() -> Option<ProxyEnv>) {
+        network::set_realm_proxy(
+            &self.context,
+            Some(network::proxy::Source::detected_by(detect)),
+        );
+    }
+
+    /// The configured proxy, resolving the detector on first read.
     pub fn proxy_env(&self) -> Option<ProxyEnv> {
         shared(&self.context)
             .network
             .borrow()
             .proxy
-            .as_ref()
-            .map(|(env, _)| env.clone())
+            .as_ref()?
+            .env()
+            .cloned()
     }
 
     /// Read counters without waiting for any network thread.
@@ -497,10 +580,15 @@ impl Runtime {
     /// Local tasks and timers alone can be held without growing a cross-thread queue.
     pub fn has_background_freeze_blockers(&self) -> bool {
         let context = &self.context;
+        #[cfg(feature = "web-worker")]
+        if worker::alive(context) {
+            return true;
+        }
+        #[cfg(feature = "node")]
+        if worker_threads::alive(context) || worker_threads::has_pending(context) {
+            return true;
+        }
         network::active(context)
-            || worker::alive(context)
-            || worker_threads::alive(context)
-            || worker_threads::has_pending(context)
             || messaging::has_external_channels(context)
             || addon::has_active(context)
     }
@@ -512,16 +600,34 @@ impl Runtime {
 
     /// A runtime on the system's monotonic clock.
     pub fn new() -> Self {
+        Self::with_bindings(node::DEFAULT)
+    }
+
+    /// 仅安装网页宿主，不提供 Node 全局、Node Worker 或本地模块。
+    /// 网络与文件权限仍需由嵌入方按页面策略设置。
+    pub fn new_web() -> Self {
+        Self::with_bindings(node::WEB)
+    }
+
+    fn with_bindings(bindings: node::Bindings) -> Self {
         let start = web_time::Instant::now();
-        Self::with_clock(move || start.elapsed().as_secs_f64() * 1000.)
+        Self::build(move || start.elapsed().as_secs_f64() * 1000., bindings)
     }
 
     /// A runtime on a clock of the host's choosing — a test's, which only moves when told to.
     pub fn with_clock(clock: impl Fn() -> Millis + 'static) -> Self {
+        Self::build(clock, node::DEFAULT)
+    }
+
+    fn build(clock: impl Fn() -> Millis + 'static, bindings: node::Bindings) -> Self {
         let trace_init = globals::trace_init_enabled();
         let t_start = trace_init.then(web_time::Instant::now);
         let microtasks = Rc::new(jobs::Microtasks::default());
         let esm = Rc::new(esm::Loader::default());
+        if bindings.process.is_none() {
+            esm.set_web_only(true);
+            esm.refuse_local(true);
+        }
         let mut builder = ContextBuilder::new()
             .host_hooks(Rc::new(hooks::Hooks))
             .job_executor(microtasks.clone())
@@ -559,8 +665,9 @@ impl Runtime {
                 code_cache::CodeCache::open(std::path::Path::new(&dir), secret, vec![file]).ok()
             })
             .map(Rc::new);
-        #[cfg(not(feature = "code-cache-env"))]
+        #[cfg(all(feature = "code-cache", not(feature = "code-cache-env")))]
         let code_cache: code_cache::Shared = None;
+        #[cfg(feature = "code-cache")]
         let code_cache_protection = code_cache
             .as_ref()
             .map(|cache| cache.protection())
@@ -572,13 +679,16 @@ impl Runtime {
                 "0" | "off" | "false" | "no"
             )
         }));
+        #[cfg(feature = "node")]
         let module_cache = JsObject::with_null_proto_in(context.heap_mut());
         context.insert_data(Rc::new(Shared {
+            bindings,
             clock: Box::new(clock),
             next_timer: Cell::new(1),
             timers: RefCell::new(BTreeMap::new()),
             builtins: RefCell::new(HashMap::new()),
             families: RefCell::new(Vec::new()),
+            #[cfg(feature = "node")]
             module_cache,
             esm,
             cwd: RefCell::new(
@@ -600,38 +710,58 @@ impl Runtime {
             broadcast: RefCell::new(messaging::BroadcastHub::default()),
             network: RefCell::new(network::State::default()),
             browser: RefCell::default(),
+            #[cfg(feature = "node")]
             fs_io: RefCell::default(),
+            #[cfg(feature = "web-worker")]
             workers: RefCell::new(Vec::new()),
+            #[cfg(feature = "node")]
             node_workers: RefCell::new(Vec::new()),
+            #[cfg(feature = "node")]
             node_worker_self: RefCell::new(None),
             expose_gc: Cell::new(false),
             jobs: microtasks,
+            #[cfg(feature = "web-worker")]
             worker_host: RefCell::new(None),
             error_reporter: Cell::new(None),
             reporting: Cell::new(false),
-            workers_node: std::cell::Cell::new(true),
+            #[cfg(feature = "web-worker")]
+            workers_node: std::cell::Cell::new(bindings.process.is_some()),
+            #[cfg(feature = "web-worker")]
             worker_setup: Cell::new(None),
+            #[cfg(feature = "web-worker")]
             port: RefCell::new(None),
+            #[cfg(feature = "indexeddb")]
             idb: RefCell::new(indexeddb::IdbState::default()),
             #[cfg(feature = "wasm")]
             wasm: RefCell::new(wasm::WasmState::default()),
             #[cfg(feature = "napi")]
             addon: addon::AddonState::default(),
             wake: std::sync::Arc::default(),
+            #[cfg(feature = "node")]
             profile: RefCell::new(None),
+            #[cfg(feature = "node")]
             process: RefCell::new(ProcessInfo::default()),
             vfs: RefCell::new(vfs::Layers::default()),
+            #[cfg(feature = "code-cache")]
             code_cache: RefCell::new(code_cache),
+            #[cfg(feature = "code-cache")]
             code_cache_protection: RefCell::new(code_cache_protection),
+            #[cfg(feature = "code-cache")]
             code_cache_deferred: RefCell::default(),
             buffer_class: RefCell::default(),
             buffer_proto: RefCell::default(),
+            #[cfg(feature = "native-http")]
             stream_nop: RefCell::default(),
+            #[cfg(feature = "native-http")]
             stream_pass_through_proto: RefCell::default(),
+            #[cfg(feature = "native-http")]
             stream_pass_through_transform: RefCell::default(),
+            #[cfg(feature = "native-http")]
             stream_readable_push: RefCell::default(),
+            #[cfg(feature = "native-http")]
             stream_pass_through_ic: RefCell::default(),
             events_fast_ic: RefCell::default(),
+            #[cfg(feature = "node")]
             fs_stats_proto: RefCell::default(),
             url_class: RefCell::default(),
             url_proto: RefCell::default(),
@@ -640,7 +770,9 @@ impl Runtime {
             url_params_proto: RefCell::default(),
             url_params_instance_shape: RefCell::default(),
             encode_into_template: RefCell::default(),
+            #[cfg(feature = "node")]
             crypto_hash_shape: RefCell::default(),
+            #[cfg(feature = "node")]
             crypto_hmac_shape: RefCell::default(),
         }));
         let t_globals = trace_init.then(web_time::Instant::now);
@@ -663,7 +795,10 @@ impl Runtime {
     pub fn set_lazy_compile(&mut self, lazy: bool) {
         self.context.set_lazy_compile(lazy);
     }
+}
 
+#[cfg(feature = "code-cache")]
+impl Runtime {
     /// Keeps the compiled code of the ES modules this runtime loads in `dir`, and reads it back
     /// in later runs instead of parsing and compiling the same source again. Off by default.
     /// Entries are signed with `secret`, and only an authentic entry for the very source text,
@@ -740,7 +875,9 @@ impl Runtime {
     pub fn flush_code_cache(&mut self) {
         code_cache::flush_now(&mut self.context);
     }
+}
 
+impl Runtime {
     /// Whether functions are compiled when first called; see [`Runtime::set_lazy_compile`].
     pub fn lazy_compile(&self) -> bool {
         self.context.lazy_compile()
@@ -809,7 +946,10 @@ impl Runtime {
     pub fn heap_stats(&self) -> boa_engine::heap::HeapStats {
         self.context.heap_stats()
     }
+}
 
+#[cfg(feature = "node")]
+impl Runtime {
     /// Makes `require` answer every module whose name starts with `prefix` with what `make`
     /// makes for that name — once for each name.
     pub fn define_builtin_family(&mut self, prefix: &str, make: ModuleMaker) {
@@ -879,7 +1019,9 @@ impl Runtime {
         self.run_microtasks();
         result
     }
+}
 
+impl Runtime {
     /// Loads native ESM source. The promise fulfills with its namespace; top-level await may
     /// leave it pending until the host drives timers or completes the awaited operation.
     pub fn load_esm(
@@ -922,12 +1064,14 @@ impl Runtime {
 
     /// Additional package conditions, following Node's --conditions. Defaults stay Node's;
     /// browser conditions are opt-in and never grant network permissions.
+    #[cfg(feature = "node")]
     pub fn set_module_conditions(&mut self, conditions: Vec<String>) {
         shared(&self.context).esm.conditions(conditions);
     }
 
     /// Forgets a module run from `filename`, so loading it again runs it afresh — what
     /// disabling a plugin and enabling it again needs.
+    #[cfg(feature = "node")]
     pub fn forget_module(&mut self, filename: &Path) {
         modules::forget(&mut self.context, filename);
     }
@@ -955,11 +1099,13 @@ impl Runtime {
     pub fn run_microtasks(&mut self) {
         let _timed = timing::span(timing::Account::Micro);
         let _ = self.context.run_jobs();
+        #[cfg(feature = "code-cache")]
         code_cache::flush(&mut self.context, false);
     }
 
     /// Where IndexedDB keeps its databases — one JSON file each. With none, they live in memory
     /// for as long as the runtime does.
+    #[cfg(feature = "indexeddb")]
     pub fn set_storage_dir(&mut self, dir: Option<PathBuf>) {
         indexeddb::set_dir(&self.context, dir);
     }
@@ -967,24 +1113,25 @@ impl Runtime {
     /// One beat of the workers this realm started: their messages delivered both ways, their
     /// timers run. Answers whether anything happened.
     pub fn run_workers(&mut self) -> bool {
-        let busy = network::poll(&mut self.context, None) > 0;
-        let busy = worker::run_workers(&mut self.context, None) || busy;
-        let busy = worker_threads::poll(&mut self.context) || busy;
-        let busy = messaging::poll(&mut self.context) || busy;
-        let busy = addon::poll(&mut self.context) || busy;
-        let busy = hooks::drain_destroys(&mut self.context) || busy;
-        self.run_microtasks();
-        busy
+        self.poll_workers(None)
     }
 
     /// [`Runtime::run_workers`], stopping at `deadline` once something has been heard: what is
     /// left is heard on a later call.
     pub fn run_workers_until(&mut self, deadline: web_time::Instant) -> bool {
-        let busy = network::poll(&mut self.context, Some(deadline)) > 0;
-        let busy = worker::run_workers(&mut self.context, Some(deadline)) || busy;
+        self.poll_workers(Some(deadline))
+    }
+
+    fn poll_workers(&mut self, deadline: Option<web_time::Instant>) -> bool {
+        let busy = network::poll(&mut self.context, deadline) > 0;
+        #[cfg(feature = "web-worker")]
+        let busy = worker::run_workers(&mut self.context, deadline) || busy;
+        #[cfg(feature = "node")]
         let busy = worker_threads::poll(&mut self.context) || busy;
         let busy = messaging::poll(&mut self.context) || busy;
+        #[cfg(feature = "node")]
         let busy = addon::poll(&mut self.context) || busy;
+        #[cfg(feature = "node")]
         let busy = hooks::drain_destroys(&mut self.context) || busy;
         self.run_microtasks();
         busy
@@ -999,6 +1146,7 @@ impl Runtime {
     /// Waits, up to `timeout`, until a worker busy with a message has something for this realm;
     /// answers whether one has. The window never needs it — it hears its workers on its beat —
     /// but a host on a test's clock has to let their threads catch up.
+    #[cfg(feature = "web-worker")]
     pub fn wait_for_workers(&mut self, timeout: std::time::Duration) -> bool {
         worker::wait(&self.context, timeout)
     }
@@ -1044,19 +1192,25 @@ impl Runtime {
             .reduce(f64::min);
         let woken = state.wake.is_set();
         // A worker's, on this realm's clock.
+        #[cfg(feature = "web-worker")]
         let worker = worker::next_due(&self.context, woken).map(|wait| self.now() + wait);
-        let worker = if worker_threads::has_pending(&self.context)
-            || messaging::has_pending(&self.context)
-        {
+        #[cfg(not(feature = "web-worker"))]
+        let worker = None;
+        #[cfg(feature = "node")]
+        let (pending, alive) = (
+            worker_threads::has_pending(&self.context),
+            worker_threads::alive(&self.context),
+        );
+        #[cfg(not(feature = "node"))]
+        let (pending, alive) = (false, false);
+        let worker = if pending || messaging::has_pending(&self.context) {
             Some(self.now())
         } else {
             worker
         };
         let looking = network::active(&self.context) && (!woken || network::queued(&self.context))
             || !woken
-                && (messaging::active(&self.context)
-                    || addon::has_active(&self.context)
-                    || worker_threads::alive(&self.context));
+                && (messaging::active(&self.context) || addon::has_active(&self.context) || alive);
         let own = if looking {
             Some(own.map_or(self.now() + 1., |due| due.min(self.now() + 1.)))
         } else {
@@ -1093,6 +1247,7 @@ impl Runtime {
         network::poll(&mut self.context, deadline);
         // Drain N-API GC finalizers and async_hooks destroy events before `setImmediate`/timers so
         // `test_async_context/test-gcable*` and `test_make_callback/test-async-hooks` observe them.
+        #[cfg(feature = "node")]
         if addon::poll(&mut self.context) | hooks::drain_destroys(&mut self.context) {
             self.run_microtasks();
         }
@@ -1138,6 +1293,7 @@ impl Runtime {
             }
         }
         // The IndexedDB databases changed since they were last written, if it is time.
+        #[cfg(feature = "indexeddb")]
         state.idb.borrow_mut().flush_due(now);
         fired
     }
@@ -1207,6 +1363,7 @@ impl Runtime {
     /// Flushes JIT machine code, feedback vectors, inline caches, and idle GC/allocator pools
     /// for a hibernated background isolate while preserving all live JavaScript state.
     pub fn release_idle_caches(&mut self) {
+        native::release_host_keys();
         self.context.release_idle_caches();
     }
 }
@@ -1226,6 +1383,7 @@ pub(crate) fn shared(context: &Context) -> Rc<Shared> {
 }
 
 /// What `require(specifier)` answers, from a host's native function; see [`Runtime::require`].
+#[cfg(feature = "node")]
 pub fn require(context: &mut Context, specifier: &str) -> JsResult<JsValue> {
     let cwd = PathBuf::from(shared(context).cwd.borrow().clone());
     modules::require(context, &cwd, specifier, None)
@@ -1255,6 +1413,7 @@ pub(crate) fn console_line_at(
     at: Option<SourcePos>,
 ) {
     let state = shared(context);
+    #[cfg(feature = "node")]
     if let Some(profile) = state.profile.borrow().as_ref() {
         profile.console(level, &text);
         return;
@@ -1366,6 +1525,7 @@ pub(crate) fn microtask(context: &mut Context, callback: JsValue, args: Vec<JsVa
     context.enqueue_job(PromiseJob::from_callback(callback, args, None).into());
 }
 
+#[cfg(feature = "native-http")]
 pub(crate) fn next_tick(context: &mut Context, callback: JsValue, args: Vec<JsValue>) {
     let jobs = shared(context).jobs.clone();
     jobs.push_next_tick(PromiseJob::from_callback(callback, args, None), context);

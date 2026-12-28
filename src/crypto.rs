@@ -1,47 +1,81 @@
 //! Cryptography: the web's `crypto` (`getRandomValues`, `randomUUID`, `crypto.subtle`) and
 //! Node's `crypto` module — hashes, HMAC, PBKDF2, HKDF, scrypt, AES (GCM/CBC/CTR/ECB/KW),
 //! RSA (generate, PKCS#1 v1.5, PSS, OAEP), ECDSA/ECDH (P-256, P-384), Ed25519, and X25519.
+//!
+//! Two features assemble it, and neither changes an algorithm:
+//!
+//! - `web-crypto` compiles the `crypto` global: `Crypto`, `SubtleCrypto`, `CryptoKey`,
+//!   `getRandomValues`, `randomUUID` and `crypto.subtle`.
+//! - `node` compiles `require('crypto')` — `Hash`, `Hmac`, `Cipher`, `KeyObject`, the key pair
+//!   functions and `X509Certificate` — and turns on `web-crypto` as well, since
+//!   `crypto.webcrypto` and `crypto.subtle` are the same objects.
+//!
+//! Whatever the features, the layer with no JavaScript value in front of it stays compiled:
+//! the ciphers and digests of `symmetric`, the codecs of `keys`, `encrypted` and `pkcs12`, and
+//! `primitives`. `node:tls` reads passphrase-protected keys and PKCS#12 bundles through the
+//! codecs, and `verve-electron` reaches `safeStorage`'s AES through `primitives`.
+
+// ─── Always: the primitives `node:tls` and `safeStorage` stand on ───────────────────────────
 
 mod encrypted;
 mod keys;
-mod node_asym;
-mod node_cipher;
-mod ops;
 mod pkcs12;
 pub mod primitives;
-mod subtle;
-mod subtle_asym;
 mod symmetric;
+
+pub(crate) use keys::decrypt_private_key_pkcs8_der;
+pub(crate) use pkcs12::parse_pfx;
+pub(crate) use symmetric::random_bytes;
+use symmetric::{
+    Aes, HashAlg, Mac, cbc_blocks, from_hex, gcm_open, gcm_seal, pad, pbkdf2, same_bytes, unpad,
+};
+
+// ─── WebCrypto: the `crypto` global ─────────────────────────────────────────────────────────
+
+#[cfg(feature = "web-crypto")]
+mod ops;
+#[cfg(feature = "web-crypto")]
+mod subtle;
+#[cfg(feature = "web-crypto")]
+mod subtle_asym;
+
+#[cfg(feature = "web-crypto")]
+use crate::native::{get, type_error};
+#[cfg(feature = "web-crypto")]
+use boa_engine::{Context, JsResult, JsValue, js_string, object::builtins::JsUint8Array};
+#[cfg(feature = "web-crypto")]
+use subtle::{
+    algorithm_name, buffer_member, dom_error, hash_member, make_illegal_class, not_supported,
+    usages_of, web_crypto,
+};
+
+// ─── Node's `crypto` module: `node` turns `web-crypto` on too ───────────────────────────────
+
+#[cfg(feature = "node")]
+mod node_asym;
+#[cfg(feature = "node")]
+mod node_cipher;
+#[cfg(feature = "node")]
 #[cfg_attr(not(feature = "x509"), path = "crypto/x509_off.rs")]
 mod x509;
 
+#[cfg(feature = "node")]
+use crate::native::{arg, arg_text, array, coded_error, hidden, js_text, methods, object, text_of};
+#[cfg(feature = "node")]
 use boa_engine::{
-    Context, JsError, JsObject, JsResult, JsString, JsValue, heap::HeapObj, js_string,
-    native_function::NativeFunctionPointer, object::builtins::JsUint8Array,
+    JsError, JsObject, JsString, heap::HeapObj, native_function::NativeFunctionPointer,
 };
-
-pub(crate) use keys::decrypt_private_key_pkcs8_der;
+#[cfg(feature = "node")]
 use node_cipher::{
     CIPHERS, HASHES, KEY_OBJECT_METHODS, SecretKey, key_bytes, make_secret, secret_of,
 };
-pub(crate) use pkcs12::parse_pfx;
-use subtle::{
-    KeyData, algorithm_name, buffer_member, dom_error, hash_member, make_illegal_class,
-    not_supported, usages_of, web_crypto,
-};
-pub(crate) use symmetric::random_bytes;
-use symmetric::{
-    Aes, HashAlg, Mac, cbc_blocks, from_hex, gcm_open, gcm_seal, hkdf, pad, pbkdf2, random_uuid,
-    same_bytes, unpad,
-};
-
-use crate::native::{
-    arg, arg_text, array, coded_error, get, hidden, js_text, methods, object, text_of, type_error,
-};
+#[cfg(feature = "node")]
+use symmetric::{hkdf, random_uuid};
 
 // ─── Shared helpers: randomness, bytes, arguments, prototypes ───────────────────────────────
 
 /// Fills the bytes of a typed array (or `DataView`, or `ArrayBuffer`) in place with random ones.
+#[cfg(feature = "web-crypto")]
 fn fill_random(
     target: &JsValue,
     offset: Option<usize>,
@@ -83,6 +117,7 @@ fn fill_random(
 }
 
 /// A string as bytes in one of Node's encodings.
+#[cfg(feature = "node")]
 fn encode_text(text: &str, encoding: &str) -> JsResult<Vec<u8>> {
     Ok(match encoding.to_ascii_lowercase().as_str() {
         "" | "utf8" | "utf-8" | "buffer" => text.as_bytes().to_vec(),
@@ -98,6 +133,7 @@ fn encode_text(text: &str, encoding: &str) -> JsResult<Vec<u8>> {
 
 /// What `data` is as bytes: a string in `encoding` (UTF-8 by default), or a buffer, typed array,
 /// `DataView` or `ArrayBuffer` as it is.
+#[cfg(feature = "node")]
 fn data_bytes(data: &JsValue, encoding: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
     if data.is_string() {
         let text = text_of(data, context)?;
@@ -126,6 +162,7 @@ fn data_bytes(data: &JsValue, encoding: &JsValue, context: &mut Context) -> JsRe
 }
 
 /// Bytes as Node answers them: a `Buffer`, or a string in `encoding` (stack-buffered for slices).
+#[cfg(feature = "node")]
 fn bytes_out_slice(bytes: &[u8], encoding: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     if !encoding.is_string() {
         return crate::encoding::make_buffer(context, bytes.to_vec());
@@ -178,6 +215,7 @@ fn bytes_out_slice(bytes: &[u8], encoding: &JsValue, context: &mut Context) -> J
 }
 
 /// Bytes as Node answers them: a `Buffer`, or a string in `encoding`.
+#[cfg(feature = "node")]
 fn bytes_out(bytes: Vec<u8>, encoding: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     if !encoding.is_string() {
         return crate::encoding::make_buffer(context, bytes);
@@ -202,10 +240,12 @@ fn bytes_out(bytes: Vec<u8>, encoding: &JsValue, context: &mut Context) -> JsRes
     Ok(js_text(&text))
 }
 
+#[cfg(feature = "web-crypto")]
 fn array_buffer(bytes: Vec<u8>, context: &mut Context) -> JsResult<JsValue> {
     JsUint8Array::from_iter(bytes, context)?.buffer(context)
 }
 
+#[cfg(feature = "web-crypto")]
 fn number_member(algorithm: &JsValue, key: &str, context: &mut Context) -> JsResult<Option<f64>> {
     let value = get(algorithm, key, context)?;
     if value.is_undefined() {
@@ -214,6 +254,7 @@ fn number_member(algorithm: &JsValue, key: &str, context: &mut Context) -> JsRes
     Ok(Some(value.to_number(context)?))
 }
 
+#[cfg(feature = "node")]
 fn hash_alg_arg(value: &JsValue, context: &mut Context) -> JsResult<HashAlg> {
     if let Some(s) = value.as_string()
         && let boa_engine::string::JsStrVariant::Latin1(bytes) = s.as_str().variant()
@@ -232,6 +273,7 @@ fn hash_alg_arg(value: &JsValue, context: &mut Context) -> JsResult<HashAlg> {
     })
 }
 
+#[cfg(feature = "node")]
 fn length_arg(value: &JsValue, name: &str, context: &mut Context) -> JsResult<usize> {
     let n = value.to_number(context)?;
     if !n.is_finite() || n < 0. || n.fract() != 0. || n > 2_147_483_647. {
@@ -244,6 +286,7 @@ fn length_arg(value: &JsValue, name: &str, context: &mut Context) -> JsResult<us
 
 /// Calls `callback(error, value)` or `callback(null, value)` once this turn is over: Node's
 /// asynchronous forms, done synchronously and answered later.
+#[cfg(feature = "node")]
 fn answer_later(
     callback: &JsValue,
     outcome: JsResult<JsValue>,
@@ -258,6 +301,7 @@ fn answer_later(
 }
 
 /// A prototype inheriting `EventEmitter.prototype`, with `list` on it.
+#[cfg(feature = "node")]
 fn emitter_prototype(
     context: &mut Context,
     list: &[(&str, usize, NativeFunctionPointer)],
@@ -271,6 +315,7 @@ fn emitter_prototype(
 
 /// A function of the module that makes objects on `prototype` (`createHash`), and the class
 /// Node exports for them (`Hash`) — which makes them too.
+#[cfg(feature = "node")]
 fn maker(
     context: &mut Context,
     module: &JsObject,
@@ -304,6 +349,7 @@ fn maker(
 
 // ─── Global WebCrypto installation ──────────────────────────────────────────────────────────
 
+#[cfg(feature = "web-crypto")]
 pub(crate) fn install(context: &mut Context) -> JsResult<()> {
     crate::native::lazy_global(context, "Crypto", |cx| make_illegal_class(cx, "Crypto"))?;
     crate::native::lazy_global(context, "SubtleCrypto", |cx| {
@@ -317,6 +363,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
 
 // ─── Node's crypto: the module ──────────────────────────────────────────────────────────────
 
+#[cfg(feature = "node")]
 fn unsupported(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Err(coded_error(
         context,
@@ -325,6 +372,7 @@ fn unsupported(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<Js
     ))
 }
 
+#[cfg(feature = "node")]
 fn random_int(args: &[JsValue], context: &mut Context) -> JsResult<f64> {
     let numbers: Vec<&JsValue> = args.iter().filter(|a| a.is_number()).collect();
     let (min, max) = match numbers.as_slice() {
@@ -355,6 +403,7 @@ fn random_int(args: &[JsValue], context: &mut Context) -> JsResult<f64> {
     }
 }
 
+#[cfg(feature = "node")]
 fn scrypt_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<u8>> {
     let password = data_bytes(&arg(args, 0), &JsValue::undefined(), context)?;
     let salt = data_bytes(&arg(args, 1), &JsValue::undefined(), context)?;
@@ -405,6 +454,7 @@ fn scrypt_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(feature = "node")]
 fn pbkdf2_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<u8>> {
     let password = data_bytes(&arg(args, 0), &JsValue::undefined(), context)?;
     let salt = data_bytes(&arg(args, 1), &JsValue::undefined(), context)?;
@@ -427,6 +477,7 @@ fn pbkdf2_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<u8>> {
     Ok(pbkdf2(alg, &password, &salt, iterations as u32, length))
 }
 
+#[cfg(feature = "node")]
 fn hkdf_args(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let alg = hash_alg_arg(&arg(args, 0), context)?;
     let key = key_bytes(&arg(args, 1), &JsValue::undefined(), context)?;
@@ -438,6 +489,7 @@ fn hkdf_args(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     array_buffer(out, context)
 }
 
+#[cfg(feature = "node")]
 const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("hash", 3, |_, args, cx| {
         let alg = hash_alg_arg(&arg(args, 0), cx)?;
@@ -634,6 +686,7 @@ const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 /// `require('crypto')`.
+#[cfg(feature = "node")]
 pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     let module = object(context);
     crate::native::exports(context, &module, CRYPTO_FUNCTIONS)?;

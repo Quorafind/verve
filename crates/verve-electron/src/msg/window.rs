@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(feature = "browser-components")]
+use verve_browser_components::Config;
+
 use super::WindowId;
 
 /// `new BrowserWindow(options)`, as the shell needs it. The defaults are Electron's.
@@ -58,6 +61,9 @@ pub struct WindowOptions {
     pub skip_taskbar: bool,
     /// Whether it starts in kiosk mode.
     pub kiosk: bool,
+    /// 主进程显式启用的原生浏览器界面。普通 Electron 窗口没有组件或额外留白。
+    #[cfg(feature = "browser-components")]
+    pub browser_components: Option<Config>,
 }
 
 impl Default for WindowOptions {
@@ -88,6 +94,8 @@ impl Default for WindowOptions {
             modal: false,
             skip_taskbar: false,
             kiosk: false,
+            #[cfg(feature = "browser-components")]
+            browser_components: None,
         }
     }
 }
@@ -158,6 +166,14 @@ pub enum WindowOp {
     SetParent(Option<WindowId>),
     /// `moveTop`: above every other window, without the focus.
     MoveTop,
+    #[cfg(feature = "browser-components")]
+    SetBrowserComponents(Option<Config>),
+    #[cfg(feature = "browser-components")]
+    SetBrowserCustomizing(bool),
+    #[cfg(feature = "browser-components")]
+    SetBrowserTabs(BrowserTabs),
+    #[cfg(feature = "browser-components")]
+    SetBrowserPage(BrowserPage),
 }
 
 /// What happened to a window.
@@ -195,4 +211,53 @@ pub enum WindowEvent {
     /// The system's handle of the window (`HWND`, `NSView*` as Electron's is), once, after it opens: what
     /// `getNativeWindowHandle()` answers and the dialogs and menus of P14 and P15 attach to.
     NativeHandle(u64),
+    /// 已处理一次主进程发出的布局替换，可从队列中区分替换前、后的用户提交。
+    #[cfg(feature = "browser-components")]
+    BrowserComponentsApplied,
+    #[cfg(feature = "browser-components")]
+    BrowserComponentsChanged(Config),
+    #[cfg(feature = "browser-components")]
+    BrowserAction(BrowserAction),
+}
+
+/// 标签由应用管理，标识符只在所属窗口内有效，不代表 WebContents 或系统窗口。
+#[cfg(feature = "browser-components")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserTab {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub pinned: bool,
+    pub favorite: bool,
+}
+
+#[cfg(feature = "browser-components")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserTabs {
+    pub tabs: Vec<BrowserTab>,
+    pub active_id: Option<String>,
+}
+
+/// 来自当前 WebContents 的已提交状态。地址编辑中的文本不进入该结构。
+#[cfg(feature = "browser-components")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserPage {
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+#[cfg(feature = "browser-components")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserAction {
+    Back,
+    Forward,
+    Reload,
+    Navigate(String),
+    NewTab,
+    SelectTab(String),
+    CloseTab(String),
+    Command(String),
 }

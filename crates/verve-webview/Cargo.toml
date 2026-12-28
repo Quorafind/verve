@@ -7,16 +7,21 @@ description = "Embeddable GPUI webview component for Verve: renders verve-layout
 publish = false
 
 [features]
-default = ["gpui"]
-gpui = ["dep:gpui"]
+default = ["gpui", "png", "svg-filters", "verve-page/image-codecs", "verve-dom/web-platform"]
+png = ["image/png"]
+svg = ["verve-layout/svg"]
+svg-filters = ["svg", "image/png", "verve-layout/svg-images"]
+gpui = ["dep:gpui", "svg"]
+renderer-process = ["verve-layout/renderer-process", "gpui_renderer_d3d11?/compact-image-atlas"]
 gpu-video = ["dep:gpui_renderer_d3d11", "verve-page/media"]
 
 [dependencies]
 gpui = { workspace = true, optional = true }
-verve-dom = { path = "../verve-dom" }
-verve-layout = { path = "../verve-layout" }
-verve-page = { path = "../verve-page" }
+verve-dom = { path = "../verve-dom", default-features = false, features = ["canvas"] }
+verve-layout = { path = "../verve-layout", default-features = false }
+verve-page = { path = "../verve-page", default-features = false, features = ["canvas"] }
 url = "2.5"
+skrifa = { version = "0.36", default-features = false, features = ["std"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 image = { workspace = true }
 web-time = "1.1"

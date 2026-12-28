@@ -296,6 +296,7 @@ pub(crate) enum Wait {
     /// A page's own `fetch`, answered by the loader: how to resolve and reject it.
     Fetch(JsFunction, JsFunction),
     /// A worker's script: the runtime's hook hears the text (and final URL), or why there is none.
+    #[cfg(feature = "web-worker")]
     Worker(verve::WorkerScriptKind, verve::WorkerScript),
     /// A host-initiated fetch (such as media byte-range loading) answered through a Rust callback.
     Callback(Box<dyn FnOnce(LoadResult)>),
@@ -307,7 +308,9 @@ impl Wait {
     /// Whether `load` waits for it.
     fn holds_load(&self) -> bool {
         match self {
-            Wait::Fetch(..) | Wait::Worker(..) | Wait::Callback(_) | Wait::Preload(_) => false,
+            Wait::Fetch(..) | Wait::Callback(_) | Wait::Preload(_) => false,
+            #[cfg(feature = "web-worker")]
+            Wait::Worker(..) => false,
             Wait::Module { blocks_load, .. } | Wait::Sheet { blocks_load, .. } => *blocks_load,
             _ => true,
         }
@@ -330,6 +333,7 @@ impl Wait {
 /// waits in the state until the next `pump_loads` sends it. The runtime asks this state for the
 /// document's address, and which origin an address has (a custom scheme's, only when it is
 /// standard), instead of reading the page's own `location`, which a script can replace.
+#[cfg(feature = "web-worker")]
 pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate::Shared) {
     if !state.borrow().load.active {
         return;
@@ -363,6 +367,7 @@ pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate:
 /// (a status of 200 to 299) and, for `SameOrigin` fetches, its final address after any redirect
 /// has the document's origin; else why not. `Classic` (`importScripts()`) is fetched `no-cors`
 /// and allows cross-origin addresses and redirects.
+#[cfg(feature = "web-worker")]
 fn worker_script(
     state: &crate::Shared,
     kind: verve::WorkerScriptKind,
@@ -446,6 +451,7 @@ impl Load {
         self.forced.retain(|node| !gone.contains(node));
         self.ordered.retain(|node| !gone.contains(node));
         self.linked.retain(|node, _| !gone.contains(node));
+        self.style_preloads.retain(|node, _| !gone.contains(node));
         self.explicitly_enabled.retain(|node| !gone.contains(node));
         self.preferred_styles.retain(|doc, _| !gone.contains(doc));
         self.import_ranks
@@ -523,6 +529,8 @@ pub(crate) struct Load {
     /// switching `rel="preload"` -> `rel="stylesheet"` or toggling `media`/`disabled` reuses the
     /// same fetch without duplicate requests while changing `href` starts a fresh load.
     pub(crate) linked: HashMap<crate::dom::NodeId, String>,
+    /// 显式样式预加载的原始凭证模式。在途和已完成的响应都按此模式校验。
+    style_preloads: HashMap<crate::dom::NodeId, CorsMode>,
     /// 显式移除 disabled 的 link；节点断开时仍保留，克隆不继承。
     explicitly_enabled: HashSet<crate::dom::NodeId>,
     preferred_styles: HashMap<crate::dom::NodeId, String>,
@@ -540,6 +548,7 @@ pub(crate) struct Load {
     /// Sheets to ask for once the state is free of the borrow that found them.
     wanted: Vec<(Url, Wait)>,
     /// Worker scripts the runtime asked for (`new Worker(url)`, `importScripts`), and who hears.
+    #[cfg(feature = "web-worker")]
     pub(crate) workers: Vec<(Url, verve::WorkerScriptKind, verve::WorkerScript)>,
     /// The modules asked for, so one that several graphs import is fetched once.
     mods: HashMap<String, modules::Mod>,
@@ -591,6 +600,18 @@ pub(crate) struct Load {
 }
 
 impl Load {
+    /// Whether a worker script is still waiting to be sent through the loader.
+    fn has_worker_requests(&self) -> bool {
+        #[cfg(feature = "web-worker")]
+        {
+            !self.workers.is_empty()
+        }
+        #[cfg(not(feature = "web-worker"))]
+        {
+            false
+        }
+    }
+
     /// Drops cached ES module source strings once initial load has completed and no module graph
     /// or dynamic import is still loading.
     pub(crate) fn clear_idle_module_sources(&mut self) {
@@ -610,6 +631,12 @@ impl Load {
 }
 
 impl Document {
+    /// Allows documents in one browser profile to reuse parsed public stylesheet rules.
+    /// Each document still loads the resource and checks its response independently.
+    pub fn set_link_sheet_cache(&self, cache: crate::css::LinkSheetCache) {
+        self.state.borrow_mut().link_sheet_cache = Some(cache);
+    }
+
     /// Loads `url` into this (fresh) document: fetches it through the loader, parses it as it
     /// arrives, runs its scripts in HTML's order. Progress comes back through
     /// [`Document::take_load_events`].
@@ -794,7 +821,7 @@ impl Document {
             && (state.load.ready != Ready::Complete
                 || !state.load.frame_parses.is_empty()
                 || !state.load.waiting.is_empty()
-                || !state.load.workers.is_empty()
+                || state.load.has_worker_requests()
                 || !state.load.dyn_imports.is_empty()
                 || !state.load.dyn_ready.is_empty()
                 || !state.load.module_preloads.is_empty()
@@ -820,6 +847,7 @@ impl Document {
             state.touch();
         }
         // The page's workers fetch their scripts through its loader from now on.
+        #[cfg(feature = "web-worker")]
         install_worker_source(runtime, &self.state);
         // Electron's rule: only a page that is a local file may read local files.
         runtime.set_local_modules(url.scheme() == "file");
@@ -958,32 +986,33 @@ impl Document {
     /// The images, fonts, worker scripts, dynamic module imports, and preloads the page asked for
     /// are fetched through the loader.
     fn route_requests(&self, runtime: &mut verve::Runtime) -> bool {
-        let (wanted, scripts, dyn_imports, preloads) = {
+        let (wanted, dyn_imports, preloads) = {
             let mut state = self.state.borrow_mut();
             (
                 std::mem::take(&mut state.load.wanted),
-                std::mem::take(&mut state.load.workers),
                 std::mem::take(&mut state.load.dyn_imports),
                 std::mem::take(&mut state.load.module_preloads),
             )
         };
-        let mut did = !wanted.is_empty()
-            || !scripts.is_empty()
-            || !dyn_imports.is_empty()
-            || !preloads.is_empty();
+        let mut did = !wanted.is_empty() || !dyn_imports.is_empty() || !preloads.is_empty();
+        #[cfg(feature = "web-worker")]
+        {
+            let scripts = std::mem::take(&mut self.state.borrow_mut().load.workers);
+            did |= !scripts.is_empty();
+            for (url, kind, script) in scripts {
+                net::start(
+                    runtime.context(),
+                    url,
+                    Destination::Script,
+                    Wait::Worker(kind, script),
+                );
+            }
+        }
         for (url, id) in dyn_imports {
             modules::begin_dynamic(runtime.context(), url, id);
         }
         for (node, url) in preloads {
             modules::preload(runtime.context(), node, url);
-        }
-        for (url, kind, script) in scripts {
-            net::start(
-                runtime.context(),
-                url,
-                Destination::Script,
-                Wait::Worker(kind, script),
-            );
         }
         for (url, wait) in wanted {
             net::start(runtime.context(), url, Destination::Style, wait);
@@ -1115,13 +1144,14 @@ impl Document {
             Wait::Sheet {
                 node,
                 blocking,
+                blocks_load,
                 url,
                 cors,
-                ..
             } => sheets::fetched(
                 self,
                 node,
                 blocking,
+                !blocks_load,
                 &url,
                 cors,
                 net::Received { result, origin },
@@ -1151,6 +1181,7 @@ impl Document {
                 _ => self.settle_font(runtime, face, FontOutcome::Failed),
             },
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
+            #[cfg(feature = "web-worker")]
             Wait::Worker(kind, script) => script(worker_script(&self.state, kind, result)),
             Wait::Callback(done) => done(result),
             Wait::Preload(key) => {
@@ -1193,7 +1224,7 @@ impl Document {
                     None => {
                         stream.held.extend_from_slice(&bytes);
                         if stream.knows_encoding() {
-                            self.commit_stream(stream);
+                            self.commit_stream(runtime, stream);
                         }
                     }
                 }
@@ -1220,7 +1251,7 @@ impl Document {
 
     /// The document's encoding is known from what is held: it commits, and the parser reads
     /// what is held.
-    fn commit_stream(&self, stream: &mut Streaming) {
+    fn commit_stream(&self, runtime: &mut verve::Runtime, stream: &mut Streaming) {
         let url = &stream.head.url;
         let local = !net::is_network(url.scheme());
         let mime = stream.head.mime.as_deref();
@@ -1230,6 +1261,7 @@ impl Document {
         // A byte order mark the decoder found wins over the encoding chosen.
         self.commit(url.clone(), &stream.head.headers, decoder.encoding());
         stream.decoder = Some(decoder);
+        preload::warm_head(self, runtime, &stream.head, &text);
         let mut state = self.state.borrow_mut();
         let mut parser = StreamParser::new(&state.dom, state.dom.document);
         parser.feed(&text);
@@ -1240,7 +1272,7 @@ impl Document {
     /// and one too short to have committed, is read whole.
     fn end_stream(&self, runtime: &mut verve::Runtime, mut stream: Streaming) {
         if stream.markup && stream.decoder.is_none() {
-            self.commit_stream(&mut stream);
+            self.commit_stream(runtime, &mut stream);
         }
         match stream.decoder.as_mut() {
             Some(decoder) => {

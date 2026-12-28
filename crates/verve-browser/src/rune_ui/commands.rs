@@ -19,18 +19,7 @@ impl Browser {
                 self.exit_page_fullscreen();
                 self.prompt(mode);
             }
-            Action::Name(Name::Pinned(id)) => {
-                let name = clean_name(text);
-                if !name.is_empty() {
-                    self.set_pin_name(id, Some(name));
-                }
-            }
-            Action::Name(target) => {
-                if let Some(next) = target.apply(&mut self.workspace, text) {
-                    self.command(next);
-                }
-                self.persist_workspace();
-            }
+            Action::Name(target) => self.apply_name(target, text),
             Action::Space(id) => self.switch_space(id),
             Action::Profile(id) => self.switch_profile(id),
             Action::Color(color) => {
@@ -40,6 +29,11 @@ impl Browser {
             }
             Action::Tab(id) => self.select(id),
             Action::Tier(id, tier) => self.set_tier(id, tier),
+            Action::MoveFolder(id, parent) => {
+                if self.workspace.current_mut().move_folder(id, parent) {
+                    self.persist_workspace();
+                }
+            }
             Action::BackToPin(id) => self.return_to_pin(id),
             Action::ReplacePin(id) => self.replace_pin(id),
             Action::ResetTabName(id) => self.set_pin_name(id, None),
@@ -47,6 +41,7 @@ impl Browser {
             Action::Launch(id) => self.select_favorite(id),
             Action::Split(id) => self.split_with(self.current().meta.id, id, false),
             Action::NewPane => self.open_new_pane(),
+            Action::DetachPane(id) => self.detach_pane(id),
             Action::StopSplit => self.end_split(),
             Action::Balance => {
                 self.workspace.current_mut().split.balance();
@@ -90,6 +85,20 @@ impl Browser {
             Action::Reload => self.navigate(Navigation::ReloadOrStop),
             Action::Keep => self.keep_peek(),
         }
+    }
+
+    fn apply_name(&mut self, target: Name, text: &str) {
+        if let Name::Pinned(id) = target {
+            let name = clean_name(text);
+            if !name.is_empty() {
+                self.set_pin_name(id, Some(name));
+            }
+            return;
+        }
+        if let Some(next) = target.apply(&mut self.workspace, text) {
+            self.command(next);
+        }
+        self.persist_workspace();
     }
 
     pub(super) fn open_settings(&mut self, section: Section) {

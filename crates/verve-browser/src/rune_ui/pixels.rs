@@ -1,10 +1,11 @@
 //! 页面发布时生成场景，普通视频换帧只更新场景引用的原生表面。
 
 use rune::{El, ImageFilter, Pixels};
+use verve_browser::shell::frame::{MAX_PIXELS, MAX_SIDE};
 use verve_dom::Rect;
 use verve_layout::{DisplayList, ImageTable};
 use verve_page::{LiveVideoFrames, VideoFrameTable};
-use verve_webview::plan::{Shape, plan_within};
+use verve_webview::plan::{Command, Shape, paint_plan_within};
 use verve_webview::screenshot::{GlyphRaster, LayerRaster};
 
 use super::video::Videos;
@@ -23,41 +24,60 @@ pub(super) struct Frame<'a> {
     pub gpu: bool,
 }
 
+impl Frame<'_> {
+    fn report_video_bounds(&self, commands: &[Command]) {
+        if let Some(sink) = self.sink {
+            for command in commands {
+                if let Shape::Video { node, bounds, .. } = command.shape {
+                    sink.report_bounds(node, bounds, self.viewport.2);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PagePixels {
     image: Pixels,
     viewport: Option<(f32, f32, f32)>,
     scene: Option<Scene>,
+    #[cfg(feature = "renderer-process")]
+    projection: Option<(std::sync::Weak<[verve_layout::PaintItem]>, bool)>,
+    scene_on_cpu: bool,
     gpu_requested: bool,
 }
 
-// 新旧帧可能同时驻留。每帧最多 64 MiB，单边不超过 Rune 的纹理尺寸上限。
-const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_SIDE: u32 = 8192;
-
 fn raster_target((w, h, scale): (f32, f32, f32)) -> Option<(u32, u32, f32)> {
-    if ![w, h, scale].iter().all(|v| v.is_finite() && *v > 0.) {
+    let target = verve_webview::screenshot::raster_target((w, h, scale), MAX_SIDE, MAX_PIXELS)?;
+    // Rune 只在 1 倍逻辑视口可容纳时自动降采样。主动指定的缩略比例仍可用。
+    // 极限比例可能恰好与请求值相等，但向下取整后会少一列或一行，此处按像素判断。
+    if (w.max(h) > MAX_SIDE as f32
+        || u64::from(w.ceil() as u32) * u64::from(h.ceil() as u32) > MAX_PIXELS)
+        && ((w * scale).round() > target.0 as f32 || (h * scale).round() > target.1 as f32)
+    {
         return None;
     }
-    let fits = |x: u32, y: u32| {
-        x <= MAX_SIDE && y <= MAX_SIDE && u64::from(x) * u64::from(y) <= MAX_PIXELS
-    };
-    let width = (w * scale).round().max(1.) as u32;
-    let height = (h * scale).round().max(1.) as u32;
-    if fits(width, height) {
-        return Some((width, height, scale));
-    }
-    // 仅设备比例导致超限时降低采样率，保留完整 CSS 视口，不裁切页面。
-    if !fits(w.ceil() as u32, h.ceil() as u32) {
-        return None;
-    }
-    let bounded = (MAX_SIDE as f32 / w.max(h)).min((MAX_PIXELS as f32 / (w * h)).sqrt());
-    let width = (w * bounded).floor().max(1.) as u32;
-    let height = (h * bounded).floor().max(1.) as u32;
-    fits(width, height).then_some((width, height, bounded))
+    Some(target)
 }
 
 impl PagePixels {
+    // 新文档或已隐藏页面不再显示这批像素。Rune 上帧仍可能持有句柄，
+    // 导航交接时提前归还 CPU 字节，避免它们与下一页的整张位图重叠。
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn retire_cpu_images(&mut self) {
+        if self.gpu_requested {
+            return;
+        }
+        if self.image.size() != (0, 0) {
+            self.image.set(0, 0, Vec::new());
+        }
+        if self.projection.is_some()
+            && let Some(scene) = &mut self.scene
+        {
+            scene.retire_tiles();
+        }
+    }
+
     pub(super) fn gpu_requested(&self) -> bool {
         self.gpu_requested
     }
@@ -68,7 +88,7 @@ impl PagePixels {
 
     pub(super) fn present(&self, content: El, tab: u64, videos: Option<&Videos>, gpu: bool) -> El {
         match &self.scene {
-            Some(scene) if gpu => content.child(scene.view(tab, videos)),
+            Some(scene) if gpu || self.scene_on_cpu => content.child(scene.view(tab, videos)),
             // 设备切回 CPU 的这一帧不能向它提交 NativeSurface。
             Some(_) => content,
             None => content
@@ -85,25 +105,49 @@ impl PagePixels {
         self.viewport == Some(viewport)
     }
 
+    // 投影清单首段是绘制几何，第二段是命中框。Weak 保证旧地址不会被新文档重用。
+    #[cfg(feature = "renderer-process")]
+    fn refresh_projection(&mut self, frame: &Frame<'_>) -> bool {
+        let Some((visuals, dark)) = &self.projection else {
+            return false;
+        };
+        *dark == frame.dark
+            && frame
+                .list
+                .items
+                .segments()
+                .first()
+                .is_some_and(|items| std::ptr::eq(visuals.as_ptr(), std::sync::Arc::as_ptr(items)))
+            && self.viewport == Some(frame.viewport)
+            && self.scene_on_cpu != frame.gpu
+            && self
+                .scene
+                .as_mut()
+                .is_some_and(|scene| scene.refresh_tiles(frame.images))
+    }
+
     pub(super) fn paint(&mut self, frame: Frame<'_>) -> bool {
         self.gpu_requested = frame.gpu;
         let Some((width, height, scale)) = raster_target(frame.viewport) else {
             return false;
         };
+        #[cfg(feature = "renderer-process")]
+        let projected =
+            frame.direct.is_none() && verve_browser::page_guest::is_projected_frame(frame.list);
+        #[cfg(feature = "renderer-process")]
+        let reusable = projected && frame.sink.is_none() && frame.videos.is_empty();
+        #[cfg(feature = "renderer-process")]
+        if reusable && self.refresh_projection(&frame) {
+            return true;
+        }
         let background = if frame.dark {
             [0.1, 0.1, 0.1, 1.]
         } else {
             [1.; 4]
         };
         let window = Rect::new(0., 0., width as f32 / scale, height as f32 / scale);
-        let commands = plan_within(frame.list, &|_| None, window).commands;
-        if let Some(sink) = frame.sink {
-            for command in &commands {
-                if let Shape::Video { node, bounds, .. } = command.shape {
-                    sink.report_bounds(node, bounds, frame.viewport.2);
-                }
-            }
-        }
+        let commands = paint_plan_within(frame.list, &|_| None, window, false).commands;
+        frame.report_video_bounds(&commands);
         let raster = LayerRaster {
             list: frame.list,
             images: frame.images,
@@ -111,12 +155,23 @@ impl PagePixels {
             glyphs: frame.glyphs,
             scale,
         };
-        if frame.gpu
+        // 独立渲染进程已完成栅格化。纯图块场景不含 NativeSurface，
+        // CPU 窗口也能直接复用未变化的 Pixels，避免再绘制一张整页位图。
+        #[cfg(feature = "renderer-process")]
+        let use_scene = frame.gpu
+            // 空白页切换无需临时分配整屏 RGBA 和额外的纹理图集页。
+            // 很小的离屏目标继续使用单个位图句柄。
+            || (commands.is_empty() && u64::from(width) * u64::from(height) >= 256 * 256)
+            || projected;
+        #[cfg(not(feature = "renderer-process"))]
+        let use_scene = frame.gpu;
+        if use_scene
             && let Some(scene) = Scene::build(
                 &commands,
                 &raster,
                 window,
-                background,
+                // CPU 场景的非空投影已带整页底色。再铺一层会在圆角边缘重复混合。
+                (frame.gpu || commands.is_empty()).then_some(background),
                 frame.direct.is_some(),
                 self.scene.as_ref(),
             )
@@ -125,6 +180,17 @@ impl PagePixels {
                 self.image = Pixels::default();
             }
             self.scene = Some(scene);
+            #[cfg(feature = "renderer-process")]
+            {
+                self.projection = frame
+                    .list
+                    .items
+                    .segments()
+                    .first()
+                    .filter(|_| reusable)
+                    .map(|items| (std::sync::Arc::downgrade(items), frame.dark));
+            }
+            self.scene_on_cpu = !frame.gpu;
             self.viewport = Some(frame.viewport);
             return true;
         }
@@ -140,6 +206,10 @@ impl PagePixels {
         };
         // 不透明底色下预乘与直通 RGBA 相同，直接转移缓冲区并唤醒引用此句柄的视图。
         self.scene = None;
+        #[cfg(feature = "renderer-process")]
+        {
+            self.projection = None;
+        }
         self.image.set(width, height, picture.take());
         self.viewport = Some(frame.viewport);
         true
@@ -191,6 +261,57 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn projected_tiles_reuse_scene_layers_even_on_cpu() {
+        let mut page = PagePixels::default();
+        let list = DisplayList {
+            revision: u64::MAX,
+            items: vec![verve_layout::PaintItem::Box(Box::new(
+                verve_layout::BoxItem::solid(0, Rect::new(0., 0., 4., 4.), [0.; 4], [1.; 4]),
+            ))]
+            .into(),
+            ..Default::default()
+        };
+        assert!(page.paint(Frame {
+            list: &list,
+            images: &ImageTable::default(),
+            videos: &VideoFrameTable::default(),
+            glyphs: &NoText,
+            direct: None,
+            sink: None,
+            viewport: (4., 4., 1.),
+            dark: false,
+            gpu: false,
+        }));
+        assert!(page.composited() && page.scene_on_cpu && !page.gpu_requested());
+        assert!(paint(&mut page, (4., 4., 1.), false));
+        assert!(!page.composited());
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn retired_document_releases_pixels_still_held_by_the_window() {
+        let mut page = PagePixels::default();
+        assert!(paint(&mut page, (4., 4., 1.), false));
+        let previous = page.image.clone();
+        assert_eq!(previous.size(), (4, 4));
+        page.retire_cpu_images();
+        assert_eq!(previous.size(), (0, 0));
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn empty_viewport_uses_background_without_a_full_image() {
+        let mut page = PagePixels::default();
+        for dark in [false, true] {
+            assert!(paint(&mut page, (938., 754., 1.), dark));
+            assert!(page.composited() && page.scene_on_cpu);
+            assert!(page.image.to_rgba().is_none());
+            assert!(page.matches((938., 754., 1.)));
+        }
+    }
+
     #[test]
     fn invalid_sizes_keep_the_last_frame() {
         let mut page = PagePixels::default();
@@ -217,6 +338,10 @@ mod tests {
         assert!(page.matches(viewport));
         assert!(!page.matches((10.5, 4.5, 1.)));
         assert_eq!(raster_target((10., 8., 1.25)), Some((13, 10, 1.25)));
+        assert_eq!(raster_target((16_384., 100., 0.5)), Some((8192, 50, 0.5)));
+        assert_eq!(raster_target((16_384., 100., 1.)), None);
+        let limit = (MAX_PIXELS as f32 / (3072. * 5468.2)).sqrt();
+        assert_eq!(raster_target((3072., 5468.2, limit)), None);
         assert_eq!(
             raster_target((3072., 3072., 2.)),
             Some((4096, 4096, 4. / 3.))

@@ -1,0 +1,12 @@
+[
+  { "t": 0.00, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.03, "type": "secondary-click", "key": "component-address", "hold": 0.02 },
+  { "t": 0.09, "type": "click", "key": "layout-customize", "hold": 0.02, "wait_s": 5 },
+  { "t": 0.16, "type": "drag", "key": "layout-card-tabs", "to": "layout-drop-right", "dur": 0.09 },
+  { "t": 0.31, "type": "drag", "key": "layout-card-spaces", "to": "layout-drop-right", "dur": 0.09 },
+  { "t": 0.46, "type": "drag", "key": "layout-card-spaces", "to": "layout-card-tabs", "dur": 0.09 },
+  { "t": 0.61, "type": "drag", "key": "layout-card-tabBar", "to": "layout-drop-top", "dur": 0.09 },
+  { "t": 0.76, "type": "click", "key": "layout-done", "hold": 0.03 },
+  { "t": 1.34, "type": "move", "key": "tabBar-tab-1", "wait_s": 5 },
+  { "t": 1.42, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

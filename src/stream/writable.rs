@@ -1107,7 +1107,7 @@ pub(super) fn uncork(this: &JsValue, _: &[JsValue], context: &mut Context) -> Js
     Ok(JsValue::undefined())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod tests {
     use super::*;
     use crate::Runtime;

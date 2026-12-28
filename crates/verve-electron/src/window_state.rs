@@ -88,6 +88,10 @@ pub(crate) struct Sides {
 /// One window's cached state.
 #[derive(Clone, Debug)]
 pub(crate) struct WindowState {
+    #[cfg(feature = "browser-components")]
+    pub browser_components: Option<verve_browser_components::Config>,
+    #[cfg(feature = "browser-components")]
+    pub pending_layouts: usize,
     pub bounds: Rect,
     /// The bounds the window goes back to when it is no longer maximized or full screen.
     pub normal: Rect,
@@ -130,6 +134,10 @@ impl WindowState {
             }
         };
         let mut state = Self {
+            #[cfg(feature = "browser-components")]
+            browser_components: options.browser_components.clone(),
+            #[cfg(feature = "browser-components")]
+            pending_layouts: 0,
             bounds,
             normal: bounds,
             min_size: options.min_size.unwrap_or_default(),
@@ -272,6 +280,11 @@ impl WindowState {
             WindowOp::SetTitle(title) => self.title.clone_from(title),
             WindowOp::SetOpacity(opacity) => self.opacity = *opacity,
             WindowOp::SetBackgroundColor([r, g, b, _]) => self.background = [*r, *g, *b],
+            #[cfg(feature = "browser-components")]
+            WindowOp::SetBrowserComponents(config) => {
+                self.browser_components.clone_from(config);
+                self.pending_layouts += 1;
+            }
             _ => {}
         }
     }
@@ -358,6 +371,10 @@ impl WindowState {
             WindowEvent::EnterFullScreen => self.fullscreen = true,
             WindowEvent::LeaveFullScreen => self.fullscreen = false,
             WindowEvent::NativeHandle(handle) => self.handle = *handle,
+            #[cfg(feature = "browser-components")]
+            WindowEvent::BrowserComponentsApplied => {
+                self.pending_layouts = self.pending_layouts.saturating_sub(1);
+            }
             _ => {}
         }
     }

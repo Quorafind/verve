@@ -136,6 +136,31 @@ impl Selector {
         reads(&self.parts, false, true)
     }
 
+    /// 仅当所有位置条件都作用于最终目标本身，才可根据该元素的样式差异剪枝。
+    /// :is(.a .b:last-child) 的位置仍在目标上，:is(.a:last-child .b) 则不在。
+    pub(in crate::css) fn positions_on_subject(&self) -> bool {
+        fn local(selector: &Selector, subject: bool) -> bool {
+            selector.relative.is_none()
+                && selector.parts.iter().enumerate().all(|(at, (part, _))| {
+                    let here = subject && at == 0;
+                    part.reach == Reach::Own
+                        && part.pseudo.iter().all(|pseudo| match pseudo {
+                            Pseudo::Nth { of, .. } => here && of.is_none(),
+                            Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
+                                list.0.iter().all(|inner| local(inner, here))
+                            }
+                            Pseudo::Has(_)
+                            | Pseudo::Host(_)
+                            | Pseudo::HostContext(_)
+                            | Pseudo::Slotted(_)
+                            | Pseudo::Part(_) => false,
+                            _ => true,
+                        })
+                })
+        }
+        local(self, true)
+    }
+
     /// The compounds of the selector that read what comes after their element among its
     /// siblings, as what each says of the element (the elements it could be), and whether it
     /// asks no more than whether anything does.

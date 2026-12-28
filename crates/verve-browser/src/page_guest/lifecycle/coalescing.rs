@@ -60,6 +60,21 @@ fn acknowledgement_keeps_only_the_latest_unread_dom_update() {
 }
 
 #[test]
+fn unread_select_survives_an_ack_but_not_a_replacement_snapshot() {
+    let mut tab = open();
+    edit(&tab, "select");
+    let mut original = acknowledge(&mut tab);
+    original.open_select = Some(7);
+    let mut newer = acknowledge(&mut tab);
+    WebPageGuest::merge_pending_view(&mut newer, &mut original);
+    assert_eq!(newer.open_select, Some(7));
+    edit(&tab, "other");
+    let mut changed = acknowledge(&mut tab);
+    WebPageGuest::merge_pending_view(&mut changed, &mut newer);
+    assert!(changed.open_select.is_none());
+}
+
+#[test]
 fn navigation_cannot_merge_an_unread_snapshot_into_another_document() {
     let mut tab = open();
     edit(&tab, "old");
@@ -72,4 +87,62 @@ fn navigation_cannot_merge_an_unread_snapshot_into_another_document() {
     let update = view.update.expect("new document");
     let dom = &update.snapshot.dom;
     assert_eq!(dom.get_attr(dom.body, "id"), None);
+}
+
+#[test]
+fn heavy_foreground_turns_defer_only_initial_post_load_sweep_with_cap() {
+    let tab = open();
+    tab.with_guest_blocking(
+        |guest| {
+            let now = Instant::now();
+            guest.lifecycle.last_sweep = now;
+            guest.lifecycle.load_finished_at = Some(now);
+            guest.lifecycle.post_load_stage = 0;
+            guest.lifecycle.last_wheel = None;
+
+            let base_due = now + POST_LOAD_SWEEP_1;
+            guest.lifecycle.last_heavy_turn = None;
+            assert_eq!(guest.periodic_sweep_at(Some(base_due)), base_due);
+
+            // 前台处于连续重负载启动帧时，首次加载后清理短暂避让 300ms。
+            guest.lifecycle.last_heavy_turn = Some(base_due);
+            assert_eq!(
+                guest.periodic_sweep_at(Some(base_due)),
+                base_due + HEAVY_SWEEP_QUIET
+            );
+
+            // 连续重负载不得无限推迟，严格锚定上限。
+            guest.lifecycle.last_heavy_turn = Some(base_due + Duration::from_secs(10));
+            assert_eq!(
+                guest.periodic_sweep_at(Some(base_due)),
+                base_due + HEAVY_SWEEP_MAX_DELAY
+            );
+
+            // 后续阶段不受首屏重负载避让影响。
+            guest.lifecycle.post_load_stage = 1;
+            assert_eq!(guest.periodic_sweep_at(Some(base_due)), base_due);
+        },
+        TIMEOUT,
+    )
+    .expect("verify foreground sweep deferral");
+}
+
+#[test]
+fn hidden_tabs_never_defer_post_load_sweep_for_heavy_turns() {
+    let mut tab = open();
+    tab.set_visible(false);
+    barrier(&tab);
+    tab.with_guest_blocking(
+        |guest| {
+            let now = Instant::now();
+            guest.lifecycle.last_sweep = now;
+            guest.lifecycle.load_finished_at = Some(now);
+            guest.lifecycle.post_load_stage = 0;
+            let base_due = now + POST_LOAD_SWEEP_1;
+            guest.lifecycle.last_heavy_turn = Some(base_due);
+            assert_eq!(guest.periodic_sweep_at(Some(base_due)), base_due);
+        },
+        TIMEOUT,
+    )
+    .expect("verify hidden sweep unaffected");
 }

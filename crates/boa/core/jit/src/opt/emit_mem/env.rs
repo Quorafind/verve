@@ -204,10 +204,11 @@ impl GraphCtx {
         // slots; allow arbitrary-type writes once the target `ContextCell` slot is already marked
         // mutated (guarded by `env_val === expected_ctx`), otherwise restrict to scalar/string writes.
         let use_mutated_ctx_guard = !is_lexical
-            && !matches!(
-                val_ty,
-                TypeSet::INT32 | TypeSet::DOUBLE | TypeSet::BOOL | TypeSet::STRING
-            );
+            && (mutated_ctx.is_some()
+                || !matches!(
+                    val_ty,
+                    TypeSet::INT32 | TypeSet::DOUBLE | TypeSet::BOOL | TypeSet::STRING
+                ));
         if use_mutated_ctx_guard && mutated_ctx.is_none() {
             return Err(BuildFailure::Unsupported);
         }

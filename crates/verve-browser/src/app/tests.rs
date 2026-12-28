@@ -5,7 +5,11 @@ use gpui::{
 
 use super::*;
 
+#[cfg(debug_assertions)]
+mod components;
 mod paint;
+#[cfg(feature = "renderer-process")]
+mod renderer_exit;
 mod split_motion;
 mod workspaces;
 
@@ -511,7 +515,7 @@ fn tab_drag_reorder_updates_tab_order_and_tracks_active_tab(cx: &mut TestAppCont
 
     // 使用列表本次布局的真实坐标，不依赖标题栏、地址框和平台边距。
     let (start, mid, end) = window.read_with(cx, |browser, _| {
-        let scroll = browser.sidebar_scroll.0.borrow();
+        let scroll = browser.sidebar_scroll[0].0.borrow();
         let origin = scroll.base_handle.bounds().origin + scroll.base_handle.offset();
         let height = scroll
             .last_item_size

@@ -39,9 +39,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use boa_engine::{
-    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Script, Source,
+    Context, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, Script, Source,
     context::{intrinsics::Intrinsics, snapshot::CompiledRealmSnapshot},
-    error::{EngineError, RuntimeLimitError},
     heap::{HeapRefCell, HeapVal},
     js_string,
     module::{ModuleRequest, Referrer},
@@ -319,6 +318,8 @@ fn create_context(
     NEXT_GLOBAL.with(|next| next.take());
     let realm = made?;
     in_realm(context, &realm, |cx| -> JsResult<()> {
+        #[cfg(feature = "intl")]
+        #[cfg(feature = "intl")]
         crate::intl::install(cx)?;
         #[cfg(feature = "wasm")]
         crate::wasm::install(cx)?;
@@ -401,15 +402,6 @@ fn timeout_of(options: &JsValue, context: &mut Context) -> JsResult<Option<u64>>
     Ok(Some(ms as u64))
 }
 
-/// Whether `error` is the host's interrupt (`InterruptHandle::interrupt`) coming back: not a
-/// failure of the script, so nothing reports it.
-pub(crate) fn interrupted(error: &JsError) -> bool {
-    matches!(
-        error.as_engine(),
-        Some(EngineError::RuntimeLimit(RuntimeLimitError::Interrupted))
-    )
-}
-
 /// Runs `f`, interrupted after `timeout` ms by a watchdog thread, as V8's `TerminateExecution`
 /// stops a script past Node's `timeout`.
 fn with_timeout<R>(
@@ -443,7 +435,7 @@ fn with_timeout<R>(
     // Asked after the script was done, the request would stop whatever ran next.
     handle.clear();
     match out {
-        Err(error) if interrupted(&error) => Err(coded_error(
+        Err(error) if crate::uncaught::interrupted(&error) => Err(coded_error(
             context,
             &format!("Script execution timed out after {ms}ms"),
             "ERR_SCRIPT_EXECUTION_TIMEOUT",

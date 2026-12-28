@@ -12,7 +12,10 @@
 //! [`AppRegion`]s the window is dragged by are the list's own hitboxes.
 
 mod capture;
+#[cfg(feature = "browser-components")]
+mod components;
 mod dialog;
+mod drag_areas;
 mod frame_timer;
 pub(crate) mod inspector;
 mod menu;
@@ -278,6 +281,10 @@ struct Port {
 }
 
 impl ShellPort for Port {
+    fn supports_browser_components(&self) -> bool {
+        cfg!(feature = "browser-components")
+    }
+
     fn send(&self, msg: ToShell) {
         self.inbox.queue(msg);
     }
@@ -304,6 +311,57 @@ impl ShellPort for Port {
 #[cfg(test)]
 mod tests {
     use super::file_of;
+
+    #[test]
+    fn browser_components_follow_the_gpui_host_feature() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                verve::set_thread_stack(64 << 20);
+                let hub = super::Hub::new(verve_electron::ElectronOptions {
+                    app_path: ".".into(),
+                    dark: false,
+                });
+                let (wake, _woken) = async_channel::bounded(1);
+                hub.set_shell(std::sync::Arc::new(super::Port {
+                    inbox: super::Inbox::new(wake),
+                }));
+                let mut runtime = verve::Runtime::new();
+                verve_electron::api::install(&mut runtime, hub);
+                let electron = runtime.require("electron").expect("electron");
+                verve::native::define_global(runtime.context(), "electron", electron)
+                    .expect("global electron");
+                // 用后续选项中断构造，避免为能力检测启动页面线程。
+                let result = runtime.eval(
+                    r#"(() => {
+                        const {BrowserWindow} = electron;
+                        let reads = 0;
+                        const stop = {};
+                        try {
+                            new BrowserWindow({
+                                get browserComponents() { reads++; return true; },
+                                get webPreferences() { throw stop; }
+                            });
+                        } catch (err) {
+                            if (err !== stop) throw err;
+                        }
+                        const methods = ['getBrowserComponents', 'setBrowserComponents',
+                            'setBrowserComponentVisible', 'setBrowserControlVisible',
+                            'setBrowserCustomizing', 'setBrowserTabs'];
+                        return JSON.stringify([reads, ...new Set(methods.map(k => typeof BrowserWindow.prototype[k]))]);
+                    })()"#,
+                );
+                let expected = if cfg!(feature = "browser-components") {
+                    r#"[1,"function"]"#
+                } else {
+                    r#"[0,"undefined"]"#
+                };
+                assert_eq!(verve::print(&result.expect("BrowserWindow API")), expected);
+            })
+            .expect("test thread")
+            .join()
+            .expect("host feature check");
+    }
 
     #[test]
     fn a_file_url_names_its_decoded_path_and_other_urls_name_none() {

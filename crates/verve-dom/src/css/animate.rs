@@ -14,6 +14,7 @@ mod control;
 mod declared;
 mod events;
 mod keyframes;
+mod overlay;
 mod scroll;
 mod timing;
 
@@ -23,7 +24,6 @@ use declared::{
 };
 pub(crate) use events::{Event, EventKind, Outcome};
 pub(crate) use keyframes::Keyframes;
-use keyframes::join_position_axes;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 pub(crate) use timing::{Direction, Fill, PlayState, Timing};
 
@@ -300,6 +300,17 @@ impl Running {
         }
     }
 
+    /// 自然结束和脚本 finish() 共用终点。先固定播放位置，让事件读取正确的 currentTime。
+    fn finish(&mut self, now: f64) -> Event {
+        let (end, elapsed) = if self.rate < 0. {
+            (0., 0.)
+        } else {
+            (self.timing.end(), self.timing.active())
+        };
+        (self.hold, self.start, self.state) = (Some(end), None, PlayState::Finished);
+        self.event(self.ending(), elapsed, now)
+    }
+
     /// The kind of event that tells it was cancelled.
     fn cancelled(&self) -> EventKind {
         match self.drives {
@@ -534,6 +545,7 @@ impl AnimationStore {
             }
             false
         });
+        self.trim_running();
         cancelled
     }
 
@@ -764,18 +776,33 @@ impl AnimationStore {
     /// Forgets the animations of nodes that are gone. No one is told, bar whoever waits on
     /// `finished`, who hears that it was cancelled.
     pub(crate) fn forget(&mut self, ids: &[NodeId]) {
-        let now = self.now;
         self.disconnected_targets.retain(|node| !ids.contains(node));
         self.disconnected_events
             .retain(|event| event.script || !ids.contains(&event.node));
-        let (gone, kept): (Vec<Running>, Vec<Running>) = std::mem::take(&mut self.running)
-            .into_iter()
-            .partition(|r| ids.contains(&r.node));
-        self.running = kept;
-        self.events.extend(gone.iter().map(|r| Event {
-            silent: true,
-            ..r.event(r.cancelled(), 0., now)
-        }));
+        self.retain_silently(|r| !ids.contains(&r.node));
+        self.trim_running();
+    }
+
+    /// 按原顺序通知等待 finished 的对象，仍在运行的项原地保留。
+    fn retain_silently(&mut self, keep: impl Fn(&Running) -> bool) {
+        self.running.retain(|r| {
+            if keep(r) {
+                return true;
+            }
+            self.events.push(Event {
+                silent: true,
+                ..r.event(r.cancelled(), 0., self.now)
+            });
+            false
+        });
+    }
+
+    /// 小批动画复用缓冲区。峰值过后只在低于四分之一容量时缩容，留出一倍增长空间。
+    fn trim_running(&mut self) {
+        let capacity = self.running.capacity();
+        if capacity > 64 && self.running.len() < capacity / 4 {
+            self.running.shrink_to(self.running.len() * 2);
+        }
     }
 
     /// Lets go of the script animations that are over, or cancelled, and nothing holds the
@@ -790,6 +817,7 @@ impl AnimationStore {
                 matches!(r.state, PlayState::Finished | PlayState::Idle) && !holds && !held(r.id);
             !gone
         });
+        self.trim_running();
     }
 
     /// Advances everything to `now`: gives what has no place on the timeline its place, queues
@@ -799,14 +827,7 @@ impl AnimationStore {
         self.now = now;
         // A script's animation goes on in a tree of its own; a style's does not outlive its
         // element's place in the document.
-        let (kept, gone): (Vec<Running>, Vec<Running>) = std::mem::take(&mut self.running)
-            .into_iter()
-            .partition(|r| r.is_script() || connected(r.node));
-        self.running = kept;
-        self.events.extend(gone.iter().map(|r| Event {
-            silent: true,
-            ..r.event(r.cancelled(), 0., now)
-        }));
+        self.retain_silently(|r| r.is_script() || connected(r.node));
         let mut ended = Vec::new();
         for r in &mut self.running {
             let paused_start = r.state == PlayState::Paused
@@ -856,121 +877,18 @@ impl AnimationStore {
                 }
             }
         }
-        for id in ended {
-            self.end(id);
+        // 结束事件必须排在本帧所有开始和迭代事件之后。两列顺序相同，只需合并扫描一次。
+        if !ended.is_empty() {
+            let mut ended = ended.into_iter().peekable();
+            self.running.retain_mut(|r| {
+                if ended.next_if_eq(&r.id).is_none() {
+                    return true;
+                }
+                self.events.push(r.finish(now));
+                r.is_script() || (!r.is_transition() && r.timing.fill.holds_after())
+            });
         }
-    }
-
-    /// `id` got to its end: its event, and out of the store unless something keeps its effect —
-    /// a script's animation, a fill that holds the last frame.
-    fn end(&mut self, id: u32) {
-        self.end_inner(id, false);
-    }
-
-    fn end_inner(&mut self, id: u32, keep_for_script: bool) {
-        let now = self.now;
-        let Some(at) = self.running.iter().position(|r| r.id == id) else {
-            return;
-        };
-        let r = &mut self.running[at];
-        let end = if r.rate < 0. { 0. } else { r.timing.end() };
-        let elapsed = if r.rate < 0. { 0. } else { r.timing.active() };
-        let mut event = r.event(r.ending(), elapsed, now);
-        event.time = end;
-        let keeps =
-            keep_for_script || r.is_script() || (!r.is_transition() && r.timing.fill.holds_after());
-        if keeps {
-            (r.hold, r.start, r.state) = (Some(end), None, PlayState::Finished);
-        } else {
-            self.running.remove(at);
-        }
-        self.events.push(event);
-    }
-
-    /// The style of every node an animation drives at `now`, over what `base` gives it.
-    pub(crate) fn styles(
-        &self,
-        now: f64,
-        base: impl Fn(NodeId) -> Option<Arc<Style>>,
-    ) -> HashMap<NodeId, Arc<Style>> {
-        let mut nodes: Vec<NodeId> = self
-            .running
-            .iter()
-            .filter(|r| r.pseudo.is_none())
-            .map(|r| r.node)
-            .collect();
-        nodes.sort_unstable();
-        nodes.dedup();
-        let mut out = HashMap::new();
-        for node in nodes {
-            let Some(base) = base(node) else { continue };
-            if let Some(mut animated) = self.animated(node, now) {
-                join_position_axes(&base, &mut animated);
-                let mut style = (*base).clone();
-                style.extend(animated);
-                out.insert(node, Arc::new(style));
-            }
-        }
-        out
-    }
-
-    /// The style of every pseudo-element an animation drives at `now`, over what `base` gives it.
-    pub(crate) fn pseudo_styles(
-        &self,
-        now: f64,
-        base: impl Fn(NodeId, PseudoElement) -> Option<Arc<Style>>,
-    ) -> HashMap<(NodeId, PseudoElement), Arc<Style>> {
-        let mut targets: Vec<(NodeId, PseudoElement)> = self
-            .running
-            .iter()
-            .filter_map(|r| r.pseudo.map(|part| (r.node, part)))
-            .collect();
-        targets.sort_unstable();
-        targets.dedup();
-        let mut out = HashMap::new();
-        for (node, part) in targets {
-            let Some(base) = base(node, part) else {
-                continue;
-            };
-            if let Some(mut animated) = self.animated_pseudo(node, part, now) {
-                join_position_axes(&base, &mut animated);
-                let mut style = (*base).clone();
-                style.extend(animated);
-                out.insert((node, part), Arc::new(style));
-            }
-        }
-        out
-    }
-
-    /// What the animations on `node` make of its properties at `now`, and only those; `None`
-    /// when none of them applies anything.
-    pub(crate) fn animated(&self, node: NodeId, now: f64) -> Option<Style> {
-        self.animated_target((node, None), now)
-    }
-
-    /// What the animations on `(node, part)` make of its properties at `now`.
-    pub(crate) fn animated_pseudo(
-        &self,
-        node: NodeId,
-        part: PseudoElement,
-        now: f64,
-    ) -> Option<Style> {
-        self.animated_target((node, Some(part)), now)
-    }
-
-    fn animated_target(&self, target: (NodeId, Option<PseudoElement>), now: f64) -> Option<Style> {
-        let mut running: Vec<&Running> = self
-            .running
-            .iter()
-            .filter(|r| (r.node, r.pseudo) == target)
-            .collect();
-        running.sort_by_key(|r| (r.layer(), r.list_index(), r.id));
-        let mut style: Option<Style> = None;
-        let registered = &self.registered;
-        for values in running.iter().filter_map(|r| r.values(now, registered)) {
-            style.get_or_insert_with(Style::new).extend(values);
-        }
-        style
+        self.trim_running();
     }
 
     /// Starts and stops the transitions and animations the cascade now asks for of `nodes`,

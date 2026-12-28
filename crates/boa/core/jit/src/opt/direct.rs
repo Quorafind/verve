@@ -359,6 +359,8 @@ impl DirectT2CallbackImpl {
             fast_call_limit: 0,
             iter_entry_val: Cell::new(RawValue::UNDEFINED),
             rc_pin_bytes: 0,
+            direct_args_ptr: ptr::null(),
+            direct_argc: 0,
         };
         Some(Box::new(DirectT2BatchImpl {
             entry_ptr: target.entry_ptr,
@@ -570,6 +572,8 @@ fn invoke_direct(
         fast_call_limit: 0,
         iter_entry_val: Cell::new(RawValue::UNDEFINED),
         rc_pin_bytes: 0,
+        direct_args_ptr: ptr::null(),
+        direct_argc: 0,
     };
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();
@@ -677,6 +681,8 @@ fn resolve_stateful_t2_meta(
             || opt.osr_pc.is_some()
             || opt.is_invalidated()
             || opt.has_for_of_handlers
+            || opt.iter_loop_count > 0
+            || opt.virtual_args.is_some()
         {
             return None;
         }
@@ -929,6 +935,8 @@ pub(crate) fn try_for_each_dense_t2(
         fast_call_limit,
         iter_entry_val: Cell::new(RawValue::UNDEFINED),
         rc_pin_bytes: 0,
+        direct_args_ptr: ptr::null(),
+        direct_argc: 0,
     };
     if meta.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);
@@ -1273,6 +1281,8 @@ pub(crate) fn try_call_js_fast(
         fast_call_limit,
         iter_entry_val: Cell::new(RawValue::UNDEFINED),
         rc_pin_bytes: 0,
+        direct_args_ptr: ptr::null(),
+        direct_argc: 0,
     };
     if meta.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);
@@ -1496,6 +1506,8 @@ pub(crate) fn try_regexp_replace_latin1_t2(
         fast_call_limit,
         iter_entry_val: Cell::new(RawValue::UNDEFINED),
         rc_pin_bytes: 0,
+        direct_args_ptr: ptr::null(),
+        direct_argc: 0,
     };
     refresh_jit_bump(&mut exec_ctx, &context.heap);
 

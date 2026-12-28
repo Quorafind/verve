@@ -5,7 +5,7 @@
 //! These open real windows, on the screen of whoever runs them: a few seconds of an 800 x 600
 //! window that is shown, hidden, maximized, minimized, put on full screen and closed. They are
 //! `#[ignore]`d for that reason; run them with
-//! `cargo test -p verve-gpui --test shell_windows -- --ignored --test-threads=1`.
+//! `cargo test -p verve-gpui --test window shell_windows -- --ignored --test-threads=1`.
 #![cfg(windows)]
 
 #[path = "../../../verve-electron/tests/support/contract.rs"]
@@ -275,15 +275,88 @@ fn the_system_asks_the_drag_area_where_the_window_is_dragged_by(rig: &Rig, contr
     op(rig, 31, WindowOp::Destroy);
 }
 
+/// 不重新发布网页的拖动区域，只切换宿主布局，核对系统看到的实际命中。
+#[cfg(feature = "browser-components")]
+fn page_drag_moves_with_the_components(rig: &Rig, control: &Control) {
+    use verve_browser::shell::components::Config;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_RBUTTONDOWN, WM_RBUTTONUP};
+
+    let mut layout = Config::default();
+    let options = WindowOptions {
+        frame: false,
+        width: 800.,
+        height: 500.,
+        browser_components: Some(layout.clone()),
+        ..hidden()
+    };
+    let hwnd = open(rig, 32, options);
+    control.set_app_regions(
+        32,
+        vec![AppRegion {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: 800.,
+                height: 40.,
+            },
+            drag: true,
+        }],
+    );
+    op(rig, 32, WindowOp::ShowInactive);
+    // SAFETY: the test keeps the window alive until the final Destroy.
+    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let drags = |x, y| hit_test(hwnd, px(x), px(y)) == HTCAPTION as isize;
+    let expect_strip = |x, y, expected, label: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while drags(x, y) != expected {
+            assert!(std::time::Instant::now() < deadline, "{label}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    expect_strip(380., 60., true, "page strip below the top bar");
+    assert!(!drags(100., 60.), "left components");
+    assert!(!drags(380., 20.), "top components");
+
+    // 只给测试窗口的导航组件发右键消息，不改变桌面实际指针位置。
+    let at = ((px(20.) as isize) << 16) | px(68.) as isize;
+    // SAFETY: the test owns the live window and these messages only carry coordinates.
+    unsafe {
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, at);
+        SendMessageW(hwnd, WM_RBUTTONDOWN, 2, at);
+        SendMessageW(hwnd, WM_RBUTTONUP, 0, at);
+    }
+    expect_strip(380., 60., false, "component menu shields page drag");
+    op(rig, 32, WindowOp::SetBrowserCustomizing(false));
+    expect_strip(380., 60., true, "closed menu restores page drag");
+    std::mem::swap(&mut layout.left, &mut layout.right);
+    op(rig, 32, WindowOp::SetBrowserComponents(Some(layout)));
+    expect_strip(100., 60., true, "page moved to the left");
+    assert!(!drags(680., 60.), "right components");
+    op(rig, 32, WindowOp::SetBrowserCustomizing(true));
+    expect_strip(380., 60., false, "editor covers the page");
+    op(rig, 32, WindowOp::SetBrowserComponents(None));
+    expect_strip(380., 20., true, "unmounted the top bar");
+    assert!(!drags(380., 60.), "restored page origin");
+    op(rig, 32, WindowOp::Destroy);
+}
+
 /// What the system is answered when it asks where the point (`x`, `y`) of the window's content is.
 fn hit_test(hwnd: HWND, x: i32, y: i32) -> isize {
-    let mut at = POINT { x, y };
     // SAFETY: `hwnd` is alive; the messages carry coordinates only.
     unsafe {
-        ClientToScreen(hwnd, &mut at);
-        // The window learns where the mouse is from a move: GPUI decides what is under it.
         let client = ((y as isize) << 16) | (x as isize & 0xffff);
         SendMessageW(hwnd, WM_MOUSEMOVE, 0, client);
+    }
+    query_hit(hwnd, x, y)
+}
+
+fn query_hit(hwnd: HWND, x: i32, y: i32) -> isize {
+    let mut at = POINT { x, y };
+    // SAFETY: the test owns this live window and only sends screen coordinates.
+    unsafe {
+        ClientToScreen(hwnd, &mut at);
         let screen = ((at.y as isize) << 16) | (at.x as isize & 0xffff);
         SendMessageW(hwnd, WM_NCHITTEST, 0, screen)
     }
@@ -401,6 +474,10 @@ fn a_full_screen_window_is_not_dragged_or_maximized(rig: &Rig, control: &Control
         "and the box comes back"
     );
     assert_eq!(hit_test(hwnd, 100, 20), HTCAPTION as isize);
+    // 恢复后系统可以先询问另一处命中，再投递鼠标移动。不能沿用旧位置。
+    assert_eq!(query_hit(hwnd, 100, 200), HTCLIENT as isize);
+    assert_eq!(hit_test(hwnd, 100, 200), HTCLIENT as isize);
+    assert_eq!(query_hit(hwnd, 100, 20), HTCAPTION as isize);
     op(rig, 61, WindowOp::SetResizable(false));
     assert_eq!(
         long(hwnd, GWL_STYLE) & WS_MAXIMIZEBOX,
@@ -457,6 +534,8 @@ fn the_gpui_shell_keeps_its_contract_on_a_real_display() {
         the_options_of_a_window_reach_its_hwnd(rig, control);
         a_modal_child_blocks_its_parent_until_it_goes(rig, control);
         the_system_asks_the_drag_area_where_the_window_is_dragged_by(rig, control);
+        #[cfg(feature = "browser-components")]
+        page_drag_moves_with_the_components(rig, control);
         the_displays_are_told_with_a_primary_one_and_a_scale(rig, control);
         a_users_close_asks_and_a_silent_main_process_is_given_up_on(rig, control);
         a_full_screen_window_is_not_dragged_or_maximized(rig, control);

@@ -85,6 +85,98 @@ fn assert_dark_canvas_at(cx: &mut VisualTestContext, x: f32) {
 }
 
 #[gpui::test]
+fn closing_or_detaching_keeps_the_neighbor_in_the_same_split(cx: &mut TestAppContext) {
+    use crate::app::commands::Action;
+
+    let (view, cx) = open_test_browser(vec!["about:blank".into(); 5], cx);
+    view.update_in(cx, |b, window, cx| {
+        let [left, middle, unrelated, right, last] = std::array::from_fn(|i| b.tabs[i].id);
+        b.change_tier(right, Tier::Pinned(None), cx);
+        b.split_with(left, middle, false, window, cx);
+        b.split_with(middle, right, false, window, cx);
+        b.split_with(right, last, false, window, cx);
+        b.select_tab(b.tab_index(middle).unwrap(), window, cx);
+        b.close_tab(b.active, window, cx);
+        assert_eq!(b.tabs[b.active].id, right);
+        assert_eq!(b.workspace.current().split.panes.len(), 3);
+        assert!(!b.tab_visible(b.tab_index(unrelated).unwrap()));
+
+        b.close_tab(b.active, window, cx);
+        assert_eq!(b.tabs[b.active].id, last);
+        assert_eq!(b.tabs[b.tab_index(right).unwrap()].tier, Tier::Pinned(None));
+        assert_eq!(b.workspace.current().split.panes.len(), 2);
+        b.run_action(Action::DetachPane(last), "", window, cx);
+        assert_eq!(b.tabs[b.active].id, left);
+        assert!(b.workspace.current().split.panes.is_empty());
+        assert!(b.tab_index(last).is_some());
+        assert_eq!(b.tabs.len(), 4);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn detaching_an_inactive_member_from_the_sidebar_keeps_the_focused_page(cx: &mut TestAppContext) {
+    let (view, cx) = open_test_browser(vec!["about:blank".into(); 3], cx);
+    view.update_in(cx, |b, window, cx| {
+        b.split_with(1, 2, false, window, cx);
+        b.split_with(2, 3, false, window, cx);
+    });
+    wait_for_layout(&view, cx);
+    // 网页从窗格顶端开始。焦点提示不能再从网页视口中扣掉一行标题的高度。
+    let panes = ["pane-1", "pane-2", "pane-3"].map(|key| cx.debug_bounds(key).expect("pane"));
+    view.read_with(cx, |b, cx| {
+        for (tab, pane) in b.tabs.iter().zip(panes) {
+            let [_, y] = tab.view.read(cx).read_handle().window_origin();
+            assert!((y - f32::from(pane.top())).abs() <= 1.);
+            assert!((tab.last_viewport.1 - f32::from(pane.size.height)).abs() <= 1.);
+        }
+    });
+    assert!(cx.debug_bounds("pane-active-3").is_some());
+    assert!(cx.debug_bounds("pane-active-1").is_none());
+    let member = cx
+        .debug_bounds("tab-0")
+        .expect("first split member")
+        .center();
+    cx.simulate_mouse_down(member, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(member, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    super::workspaces::submit("Remove from split", cx);
+    view.read_with(cx, |b, _| {
+        assert_eq!(b.tabs[b.active].id, 3);
+        assert!(!b.workspace.current().split.contains(1));
+        assert_eq!(b.workspace.current().split.panes.len(), 2);
+        assert_eq!(b.tabs.len(), 3);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn dropping_on_the_source_page_or_divider_cancels_the_preview(cx: &mut TestAppContext) {
+    let (view, cx) = open_test_browser(vec!["about:blank".into(); 3], cx);
+    let original = view.update_in(cx, |b, window, cx| {
+        b.split_with(1, 2, false, window, cx);
+        b.workspace.current().split.clone()
+    });
+    cx.run_until_parked();
+    let target = cx.debug_bounds("pane-1").expect("first page").center() - point(px(32.), px(0.));
+    for (source, cancel_at) in [("tab-1", "pane-2"), ("tab-2", "divider-0")] {
+        super::workspaces::drag_over(source, target, cx);
+        assert!(cx.debug_bounds("pane-drop-1").is_some());
+        let end = cx.debug_bounds(cancel_at).expect("invalid target").center();
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pane-drop-1").is_none());
+        view.read_with(cx, |b, _| assert!(b.pane_drop.is_none()));
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |b, _| {
+            assert_eq!(b.tabs[b.active].id, 2);
+            assert_eq!(b.workspace.current().split, original);
+        });
+    }
+}
+
+#[gpui::test]
 fn a_lazy_split_starts_with_the_pane_viewport(cx: &mut TestAppContext) {
     let (view, cx) = open_test_browser(vec![DARK.into()], cx);
     cx.simulate_resize(gpui::size(px(1230.), px(840.)));

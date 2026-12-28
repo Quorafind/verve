@@ -1245,6 +1245,7 @@ pub(super) struct CompiledMirData {
     allocations: Vec<boa_mir::VirtualObject>,
     frame_states: Vec<boa_mir::FrameState>,
     try_exc_pcs: Vec<(u32, u32)>,
+    binding_stacks: Vec<(u32, Box<[u32]>)>,
     effects: MirEffectSummary,
     pipe_us: u128,
     lower_us: u128,
@@ -1291,6 +1292,9 @@ pub(super) struct OptCompileMeta {
     pub(super) osr_end_pc: u32,
     pub(super) osr_enclosing_pc: Option<u32>,
     pub(super) osr_entry_for_of: bool,
+    pub(super) iter_loop_count: u8,
+    pub(super) for_in_mask: u16,
+    pub(super) virtual_args: Option<(u16, u32)>,
 }
 
 /// Runs the MIR optimization pipeline and Cranelift lowering on a pure-`Send` [`boa_mir::Func`].
@@ -1367,7 +1371,9 @@ pub(super) fn optimize_and_lower_mir(
                 | boa_jit_abi::RuntimeFn::StringCmp
                 | boa_jit_abi::RuntimeFn::ParseFloat
                 | boa_jit_abi::RuntimeFn::ToNumber
-                | boa_jit_abi::RuntimeFn::TypeOf,
+                | boa_jit_abi::RuntimeFn::TypeOf
+                | boa_jit_abi::RuntimeFn::GetActualArgc
+                | boa_jit_abi::RuntimeFn::GetActualArg,
                 _,
             ) => {}
             boa_mir::Op::CallRuntime(
@@ -1416,11 +1422,17 @@ pub(super) fn optimize_and_lower_mir(
         .iter()
         .map(|&(fs, pc)| (fs.raw(), pc))
         .collect();
+    let binding_stacks = func
+        .binding_stacks
+        .iter()
+        .map(|(fs, st)| (fs.raw(), st.clone()))
+        .collect();
     Some(CompiledMirData {
         output,
         allocations,
         frame_states,
         try_exc_pcs,
+        binding_stacks,
         effects: MirEffectSummary {
             has_obj_alloc,
             has_str_concat,
@@ -1716,12 +1728,19 @@ fn finalize_opt_code(
     let uses_this = meta.flags.has(OptMetaFlags::USES_THIS);
     let uses_env_chain = meta.flags.has(OptMetaFlags::USES_ENV_CHAIN);
     let has_for_of_handlers = meta.flags.has(OptMetaFlags::FOR_OF_HANDLERS);
-    let is_pure_read_only =
-        meta_pure && !has_obj_alloc && !has_str_concat && !has_other_side_effect;
-    let is_pure_alloc_string =
-        meta_pure && has_str_concat && !has_obj_alloc && !has_other_side_effect;
+    let has_virtual_args = meta.virtual_args.is_some();
+    let is_pure_read_only = meta_pure
+        && !has_virtual_args
+        && !has_obj_alloc
+        && !has_str_concat
+        && !has_other_side_effect;
+    let is_pure_alloc_string = meta_pure
+        && !has_virtual_args
+        && has_str_concat
+        && !has_obj_alloc
+        && !has_other_side_effect;
     let direct_call_ok = osr_pc.is_none()
-        && !(has_for_of_handlers && !compiled.try_exc_pcs.is_empty())
+        && !(meta.iter_loop_count > 0 && !compiled.try_exc_pcs.is_empty())
         && cb.is_ordinary()
         && !cb.is_class_constructor()
         && !cb.is_derived_constructor()
@@ -1776,7 +1795,12 @@ fn finalize_opt_code(
     {
         fast_flags |= code::OPT_FAST_TOP_CTX;
     }
-    if fast_reg_entry != 0 && !may_gc && !has_alloc && (fast_flags & code::OPT_FAST_OK) != 0 {
+    if fast_reg_entry != 0
+        && !has_virtual_args
+        && !may_gc
+        && !has_alloc
+        && (fast_flags & code::OPT_FAST_OK) != 0
+    {
         fast_flags |= code::OPT_FAST_REG;
         match fast_reg_extra {
             FastRegExtra::Env => fast_flags |= code::OPT_FAST_REG_ENV,
@@ -1823,6 +1847,9 @@ fn finalize_opt_code(
             has_alloc,
             may_gc,
             has_for_of_handlers,
+            iter_loop_count: meta.iter_loop_count,
+            for_in_mask: meta.for_in_mask,
+            virtual_args: meta.virtual_args,
             osr_entry_for_of: meta.osr_entry_for_of,
             env_stack_idx: meta.env_stack_idx,
             global_env_len: meta.global_env_len,
@@ -1837,6 +1864,7 @@ fn finalize_opt_code(
             fast_reg_extra,
             dependencies: output.compiled.dependencies.into_boxed_slice(),
             try_exc_pcs: compiled.try_exc_pcs.into_boxed_slice(),
+            binding_stacks: compiled.binding_stacks.into_boxed_slice(),
         },
         const_cells,
         code_b,

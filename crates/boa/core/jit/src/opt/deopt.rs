@@ -146,8 +146,15 @@ pub(super) fn resume_deopted_direct_t2(
     }
 
     // SAFETY: `opt_root` roots the live `OptCode`.
-    let has_for_of_handlers =
-        unsafe { OptCode::from_cell(opt_root.cell_ptr()).has_for_of_handlers };
+    let (iter_loop_count, for_in_mask, virtual_args, binding_stack) = unsafe {
+        let opt = OptCode::from_cell(opt_root.cell_ptr());
+        (
+            opt.iter_loop_count,
+            opt.for_in_mask,
+            opt.virtual_args,
+            opt.binding_stack_for_deopt(deopt_id).map(<[u32]>::to_vec),
+        )
+    };
     context.vm.frame_mut().set_exit_early(true);
     let moved_generic_stored: Vec<StoredIteratorRecord> = moved_generic_rooted
         .into_iter()
@@ -160,7 +167,10 @@ pub(super) fn resume_deopted_direct_t2(
                 outer.registers,
                 exc_pc.saturating_add(1),
                 0,
-                false,
+                0,
+                0,
+                virtual_args,
+                None,
                 false,
                 Vec::new(),
             );
@@ -178,7 +188,10 @@ pub(super) fn resume_deopted_direct_t2(
             context,
             materialized_chain,
             base_iter_len,
-            has_for_of_handlers,
+            iter_loop_count,
+            for_in_mask,
+            virtual_args,
+            binding_stack.as_deref(),
             moved_generic_stored,
         )?;
     }
@@ -203,6 +216,8 @@ pub(super) fn handle_t2_try_exception(
     exc_pc: u32,
     base_iter_len: usize,
 ) -> ControlFlow<boa_core::vm::CompletionRecord> {
+    // SAFETY: `opt_root` roots the live `OptCode`.
+    let virtual_args = unsafe { OptCode::from_cell(opt_root.cell_ptr()).virtual_args };
     let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf, true);
     if let Some(outer) = materialized.into_iter().next() {
         write_frame_registers_and_pc(
@@ -210,7 +225,10 @@ pub(super) fn handle_t2_try_exception(
             outer.registers,
             exc_pc.saturating_add(1),
             base_iter_len,
-            false,
+            0,
+            0,
+            virtual_args,
+            None,
             false,
             Vec::new(),
         );
@@ -232,18 +250,21 @@ pub(super) fn handle_t2_deopt(
     base_iter_len: usize,
 ) -> bool {
     // SAFETY: `opt_root` roots the live `OptCode` and no GC runs while reading metadata.
-    let (reason, has_for_of_handlers, osr_enclosing_pc) = unsafe {
+    let (reason, iter_loop_count, for_in_mask, virtual_args, binding_stack, osr_enclosing_pc) = unsafe {
         let opt = OptCode::from_cell(opt_root.cell_ptr());
         let layout = &opt.deopt_layouts[deopt_id as usize];
         let reason = layout.reason;
-        let has_for_of = opt.has_for_of_handlers;
+        let iter_count = opt.iter_loop_count;
+        let for_in = opt.for_in_mask;
+        let vargs = opt.virtual_args;
+        let bstack = opt.binding_stack_for_deopt(deopt_id).map(<[u32]>::to_vec);
         let enclosing = opt.osr_enclosing_pc;
         if rc_pin_spill {
             opt.invalidated.set(0);
         } else if !(is_osr && reason == DeoptReason::Unreached) {
             opt.invalidate();
         }
-        (reason, has_for_of, enclosing)
+        (reason, iter_count, for_in, vargs, bstack, enclosing)
     };
     let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf, false);
 
@@ -319,7 +340,10 @@ pub(super) fn handle_t2_deopt(
         context,
         materialized,
         base_iter_len,
-        has_for_of_handlers,
+        iter_loop_count,
+        for_in_mask,
+        virtual_args,
+        binding_stack.as_deref(),
         Vec::new(),
     )
     .unwrap_or(0);
@@ -341,11 +365,15 @@ struct MaterializedFrame {
 
 /// Applies an outer-to-inner chain of materialized frames: restores registers & `pc` on the
 /// active outermost VM frame, then pushes and initializes each inlined callee frame in order.
+#[allow(clippy::too_many_arguments)]
 fn apply_materialized_chain(
     context: &mut Context,
     frames: Vec<MaterializedFrame>,
     base_iter_len: usize,
-    has_for_of_handlers: bool,
+    iter_loop_count: u8,
+    for_in_mask: u16,
+    virtual_args: Option<(u16, u32)>,
+    binding_stack: Option<&[u32]>,
     moved_generic: Vec<StoredIteratorRecord>,
 ) -> boa_core::JsResult<usize> {
     let mut iter = frames.into_iter();
@@ -357,7 +385,10 @@ fn apply_materialized_chain(
         outer.registers,
         outer.pc,
         base_iter_len,
-        has_for_of_handlers,
+        iter_loop_count,
+        for_in_mask,
+        virtual_args,
+        binding_stack,
         true,
         moved_generic,
     );
@@ -406,7 +437,10 @@ fn apply_materialized_chain(
             inner.registers,
             inner.pc,
             0,
-            false,
+            0,
+            0,
+            None,
+            None,
             false,
             Vec::new(),
         );
@@ -416,12 +450,16 @@ fn apply_materialized_chain(
     Ok(pushed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_frame_registers_and_pc(
     context: &mut Context,
     registers: Vec<JsValue>,
     pc: u32,
     base_iter_len: usize,
-    has_for_of_handlers: bool,
+    iter_loop_count: u8,
+    for_in_mask: u16,
+    virtual_args: Option<(u16, u32)>,
+    binding_stack: Option<&[u32]>,
     restore_try_vstack: bool,
     moved_generic: Vec<StoredIteratorRecord>,
 ) {
@@ -440,7 +478,25 @@ fn write_frame_registers_and_pc(
             extra_iters.push(js_val);
         }
     }
-    if has_for_of_handlers && extra_iters.len() >= 2 {
+    if let Some((args_reg, create_end_pc)) = virtual_args
+        && pc >= create_end_pc
+        && usize::from(args_reg) < reg_count
+    {
+        let raw_args = context
+            .vm
+            .stack
+            .get_arguments_raw(context.vm.frame())
+            .to_vec();
+        let js_args: Vec<JsValue> = raw_args
+            .into_iter()
+            .map(TracedValue::into_js_value)
+            .collect();
+        let args_obj =
+            boa_core::builtins::function::arguments::UnmappedArguments::new(&js_args, context);
+        let tv = TracedValue::from_js_value(args_obj.into());
+        context.vm.set_register_raw(usize::from(args_reg), tv);
+    }
+    if iter_loop_count > 0 && extra_iters.len() >= 2 {
         let mut existing_generic: Vec<Option<StoredIteratorRecord>> = if !moved_generic.is_empty() {
             moved_generic.into_iter().map(Some).collect()
         } else {
@@ -452,31 +508,111 @@ fn write_frame_registers_and_pc(
             }
         };
         let intact = context.protectors().is_intact(ProtectorKind::ArrayIterator);
-        for pair in extra_iters.chunks_exact(2) {
-            if let Some(idx_i32) = pair[1].as_i32() {
-                if idx_i32 >= 0
-                    && let Some(arr) = pair[0].as_object()
-                {
-                    let mut rec = StoredIteratorRecord::new_inline_array_at(arr, idx_i32 as u64);
-                    if !intact {
-                        rec = rec.into_rooted_with_context(context).into_stored();
+        let mut cursor = 0usize;
+        for loop_id in 0..usize::from(iter_loop_count) {
+            let is_for_in = (for_in_mask & (1u16 << loop_id)) != 0;
+            if is_for_in {
+                if cursor + 3 > extra_iters.len() {
+                    break;
+                }
+                let obj_val = &extra_iters[cursor];
+                let keys_val = &extra_iters[cursor + 1];
+                let idx_val = &extra_iters[cursor + 2];
+                cursor += 3;
+                let neg_handle = idx_val
+                    .as_i32()
+                    .filter(|&n| n < 0)
+                    .or_else(|| keys_val.as_i32().filter(|&n| n < 0));
+                if let Some(neg) = neg_handle {
+                    if let Ok(slot) = usize::try_from(-i64::from(neg) - 1)
+                        && let Some(rel) = slot.checked_sub(base_iter_len)
+                        && let Some(rec) = existing_generic.get_mut(rel).and_then(Option::take)
+                    {
+                        context.vm.frame_mut().iterators.push(rec);
                     }
-                    context.vm.frame_mut().iterators.push(rec);
-                } else if idx_i32 < 0
-                    && let Ok(slot) = usize::try_from(-i64::from(idx_i32) - 1)
-                    && let Some(rel) = slot.checked_sub(base_iter_len)
-                    && let Some(rec) = existing_generic.get_mut(rel).and_then(Option::take)
+                } else if let Some(idx_i32) = idx_val.as_i32()
+                    && idx_i32 >= 0
+                    && let Some(obj) = obj_val.as_object()
+                    && let Some(keys_obj) = keys_val.as_object()
                 {
+                    let elems =
+                        boa_core::object::elements::Elements::from_cell(keys_obj.cell_ptr());
+                    let cap = elems.capacity() as usize;
+                    let split = (2usize + idx_i32 as usize).min(cap);
+                    let mut visited = Vec::with_capacity(split.saturating_sub(2));
+                    let mut remaining = Vec::with_capacity(cap.saturating_sub(split));
+                    for i in 2..split {
+                        #[allow(clippy::cast_possible_truncation)]
+                        if let Some(v) = elems.get_js_value(i as u32)
+                            && let Some(s) = v.as_string()
+                        {
+                            visited.push(s.clone());
+                        }
+                    }
+                    for i in split..cap {
+                        #[allow(clippy::cast_possible_truncation)]
+                        if let Some(v) = elems.get_js_value(i as u32)
+                            && let Some(s) = v.as_string()
+                        {
+                            remaining.push(s.clone());
+                        }
+                    }
+                    let iter_obj = boa_core::builtins::object::for_in_iterator::ForInIterator::create_for_in_iterator_at(
+                        obj,
+                        visited,
+                        remaining,
+                        context,
+                    );
+                    let rec = boa_core::builtins::iterable::IteratorRecord::with_stepper(
+                        iter_obj,
+                        JsValue::undefined(),
+                        boa_core::builtins::iterable::Stepper::ForIn,
+                    )
+                    .into_stored();
                     context.vm.frame_mut().iterators.push(rec);
+                }
+            } else {
+                if cursor + 2 > extra_iters.len() {
+                    break;
+                }
+                let arr_val = &extra_iters[cursor];
+                let idx_val = &extra_iters[cursor + 1];
+                cursor += 2;
+                if let Some(idx_i32) = idx_val.as_i32() {
+                    if idx_i32 >= 0
+                        && let Some(arr) = arr_val.as_object()
+                    {
+                        let mut rec =
+                            StoredIteratorRecord::new_inline_array_at(arr, idx_i32 as u64);
+                        if !intact {
+                            rec = rec.into_rooted_with_context(context).into_stored();
+                        }
+                        context.vm.frame_mut().iterators.push(rec);
+                    } else if idx_i32 < 0
+                        && let Ok(slot) = usize::try_from(-i64::from(idx_i32) - 1)
+                        && let Some(rel) = slot.checked_sub(base_iter_len)
+                        && let Some(rec) = existing_generic.get_mut(rel).and_then(Option::take)
+                    {
+                        context.vm.frame_mut().iterators.push(rec);
+                    }
                 }
             }
         }
-    } else if !has_for_of_handlers
+    } else if iter_loop_count == 0
         && restore_try_vstack
         && extra_iters.len() == 2
         && extra_iters[0].as_boolean() == Some(true)
     {
         context.vm.stack.push(extra_iters[1].clone());
+    }
+    if let Some(indices) = binding_stack {
+        let bindings = context.vm.frame().code_block.bindings.clone();
+        for &bidx in indices {
+            if let Some(mut loc) = bindings.get(bidx as usize).cloned() {
+                drop(context.find_runtime_binding(&mut loc));
+                context.vm.frame_mut().binding_stack.push(loc);
+            }
+        }
     }
     context.vm.frame_mut().pc = pc;
 }

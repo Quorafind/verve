@@ -1,5 +1,6 @@
 //! 持久工作区只保存可恢复的导航信息。Cookie、页面运行时和 Peek 均不序列化。
 
+mod folders;
 mod store;
 
 use std::sync::Arc;
@@ -8,9 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::boosts::BoostStore;
+use crate::shell::components::Config;
 use crate::shell::layout::DEFAULT_SIDEBAR_WIDTH;
 use crate::url_bar::{InternalPage, START_URL, SearchEngine};
 
+pub(crate) use folders::FolderNode;
 pub use store::{State, WorkspaceFile, default_data_dir};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +29,12 @@ pub struct Workspace {
     pub boosts: BoostStore,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    #[serde(
+        default,
+        deserialize_with = "read_components",
+        serialize_with = "write_components"
+    )]
+    pub components: Config,
     pub record_history: bool,
     #[serde(default)]
     pub reduce_motion: bool,
@@ -35,6 +44,27 @@ pub struct Workspace {
     pub previews: LinkPreviews,
     #[serde(default)]
     pub experiments: Experiments,
+}
+
+// 左栏宽度与开关沿用原工作区字段。旧版本、未知组件或损坏的布局不能阻止恢复页面。
+fn read_components<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Config, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    let mut config = serde_json::from_value::<Config>(raw).unwrap_or_default();
+    config.normalize();
+    Ok(config)
+}
+
+fn write_components<S: serde::Serializer>(config: &Config, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut out = s.serialize_struct("Components", 7)?;
+    out.serialize_field("left", &config.left)?;
+    out.serialize_field("right", &config.right)?;
+    out.serialize_field("top", &config.top)?;
+    out.serialize_field("hidden", &config.hidden)?;
+    out.serialize_field("hiddenControls", &config.hidden_controls)?;
+    out.serialize_field("rightOpen", &config.right_open)?;
+    out.serialize_field("rightWidth", &config.right_width)?;
+    out.end()
 }
 
 /// 两种 Peek 手势独立配置。未设置过的工作区保留原有预览行为。
@@ -90,9 +120,34 @@ pub struct Space {
     pub name: String,
     pub profile: u64,
     pub color: SpaceColor,
+    #[serde(default)]
+    pub glass: Glass,
     pub folders: Vec<Folder>,
     pub selected: Option<u64>,
     pub split: Split,
+}
+
+/// 以百分比存储每个空间独立的材质参数。旧工作区与缺少单项的配置使用默认值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glass {
+    #[serde(deserialize_with = "read_percent")]
+    pub intensity: u8,
+    #[serde(deserialize_with = "read_percent")]
+    pub grain: u8,
+}
+
+fn read_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok(i64::deserialize(d)?.clamp(0, 100) as u8)
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Self {
+            intensity: 65,
+            grain: 18,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,6 +155,8 @@ pub struct Folder {
     pub id: u64,
     pub name: String,
     pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -298,6 +355,7 @@ impl Default for Workspace {
             boosts: BoostStore::default(),
             sidebar_open: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            components: Config::default(),
             record_history: true,
             reduce_motion: false,
             search_engine: SearchEngine::default(),
@@ -310,6 +368,21 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    pub fn component_config(&self) -> Config {
+        Config {
+            left_open: self.sidebar_open,
+            left_width: self.sidebar_width,
+            ..self.components.clone()
+        }
+    }
+
+    pub fn set_component_config(&mut self, mut config: Config) {
+        config.normalize();
+        self.sidebar_open = config.left_open;
+        self.sidebar_width = config.left_width;
+        self.components = config;
+    }
+
     /// 待写盘的工作区快照共享归档，只有归档变化时才需要分离旧版本。
     pub fn archive_mut(&mut self) -> &mut Vec<Archived> {
         Arc::make_mut(&mut self.archive)
@@ -337,6 +410,7 @@ impl Workspace {
             boosts: self.boosts.for_profile(profile.id),
             sidebar_open: self.sidebar_open,
             sidebar_width: self.sidebar_width,
+            components: self.component_config(),
             record_history: self.record_history,
             reduce_motion: self.reduce_motion,
             search_engine: self.search_engine,
@@ -398,6 +472,7 @@ impl Workspace {
             name,
             profile,
             color,
+            glass: Glass::default(),
             folders: Vec::new(),
             selected: None,
             split: Split::default(),
@@ -411,6 +486,7 @@ impl Workspace {
             id,
             name,
             collapsed: false,
+            parent: None,
         });
         id
     }
@@ -468,12 +544,22 @@ pub struct Pane {
 impl Split {
     pub const LIMIT: usize = 4;
     pub const GAP: f32 = 7.;
+    const MIN_WIDTH: f32 = 144.;
 
     pub fn contains(&self, id: u64) -> bool {
         self.panes.iter().any(|p| p.id == id)
     }
 
     pub fn insert(&mut self, host: u64, id: u64, left: bool) -> bool {
+        self.insert_pane(host, id, left, None)
+    }
+
+    /// 网页落点只拆分目标栏。width 是包含所有分隔线的内容区逻辑宽度。
+    pub fn insert_at_page(&mut self, host: u64, id: u64, left: bool, width: f32) -> bool {
+        self.insert_pane(host, id, left, Some(width))
+    }
+
+    fn insert_pane(&mut self, host: u64, id: u64, left: bool, width: Option<f32>) -> bool {
         if id == host {
             return false;
         }
@@ -493,7 +579,7 @@ impl Split {
             self.panes.insert(to + usize::from(!left), item);
             return true;
         }
-        if self.panes.len() == Self::LIMIT {
+        if self.panes.len() >= Self::LIMIT {
             return false;
         }
         let index = self
@@ -501,10 +587,60 @@ impl Split {
             .iter()
             .position(|p| p.id == host)
             .expect("split host");
-        self.panes
-            .insert(index + usize::from(!left), Pane { id, weight: 1. });
-        self.balance();
+        let weight = width.and_then(|w| self.halve_pane(index, w));
+        self.panes.insert(
+            index + usize::from(!left),
+            Pane {
+                id,
+                weight: weight.unwrap_or_default(),
+            },
+        );
+        if weight.is_none() {
+            self.balance();
+        }
         true
+    }
+
+    /// 在插入前算出新旧两栏共用的权重。几何或已保存比例无效时交给调用方均分。
+    fn halve_pane(&mut self, index: usize, width: f32) -> Option<f32> {
+        let usable = width - Self::GAP * self.panes.len() as f32;
+        if !usable.is_finite() || usable <= Self::MIN_WIDTH * (self.panes.len() + 1) as f32 {
+            return None;
+        }
+        let total = self.panes.iter().map(|p| p.weight).sum::<f32>();
+        let old = self.available(width);
+        if !total.is_finite()
+            || (total - 1.).abs() > 0.001
+            || self.panes.iter().any(|p| p.weight * old < 1.)
+        {
+            return None;
+        }
+        // 先还原为逻辑宽度，新增的分隔线由目标栏承担。仅在目标过窄时，
+        // 其余各栏按超过最小宽度的部分等比例让出空间。
+        let min = Self::MIN_WIDTH;
+        let mut spare = 0.;
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            pane.weight = pane.weight / total * old;
+            if i != index {
+                spare += (pane.weight - min).max(0.);
+            }
+        }
+        let pair = self.panes[index].weight - Self::GAP;
+        let needed = (2. * min - pair).max(0.);
+        let share = if spare > 0. {
+            (needed / spare).min(1.)
+        } else {
+            0.
+        };
+        let half = pair.max(2. * min) * 0.5 / usable;
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            pane.weight = if i == index {
+                half
+            } else {
+                (pane.weight - (pane.weight - min).max(0.) * share) / usable
+            };
+        }
+        Some(half)
     }
 
     pub fn remove(&mut self, id: u64) {
@@ -550,7 +686,7 @@ impl Split {
         let usable = self.available(width);
         let pair = self.panes[divider].weight + self.panes[divider + 1].weight;
         let start = self.panes[..divider].iter().map(|p| p.weight).sum::<f32>();
-        let min = (144. / usable).min(pair * 0.44);
+        let min = (Self::MIN_WIDTH / usable).min(pair * 0.44);
         let left = ((x - Self::GAP * divider as f32) / usable - start).clamp(min, pair - min);
         self.panes[divider].weight = left;
         self.panes[divider + 1].weight = pair - left;
@@ -560,6 +696,37 @@ impl Split {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_settings_migrate_without_changing_existing_space_colors() -> serde_json::Result<()> {
+        let mut original = Workspace::default();
+        original.current_mut().color = SpaceColor::Rose;
+        original.create_space("Work".into(), None);
+        let mut data = serde_json::to_value(&original)?;
+        data["spaces"][0]
+            .as_object_mut()
+            .expect("space")
+            .remove("glass");
+        data["spaces"][1]["glass"] = serde_json::json!({"grain": 130});
+        let mut w: Workspace = serde_json::from_value(data)?;
+        assert_eq!(w.current().color, SpaceColor::Rose);
+        assert_eq!(w.current().glass, Glass::default());
+        assert_eq!(
+            w.spaces[1].glass,
+            Glass {
+                intensity: 65,
+                grain: 100
+            }
+        );
+        w.current_mut().glass = Glass {
+            intensity: 20,
+            grain: 0,
+        };
+        let next: Workspace = serde_json::from_slice(&serde_json::to_vec(&w)?)?;
+        assert_eq!(next.current().glass, w.current().glass);
+        assert_ne!(next.spaces[1].glass, next.current().glass);
+        Ok(())
+    }
 
     #[test]
     fn older_workspaces_allow_motion_and_preserve_later_changes() -> serde_json::Result<()> {
@@ -638,6 +805,80 @@ mod tests {
         );
         assert_eq!(restorable("verve://settings?profile=2"), None);
         assert_eq!(restorable("verve://settings/made-up"), None);
+    }
+
+    #[test]
+    fn page_drop_preserves_outer_edges_and_splits_the_target_at_fractional_scale() {
+        let width = 1214.4;
+        let scale = 1.25;
+        let mut split = Split::default();
+        split.insert(1, 2, false);
+        split.insert(2, 3, false);
+        for (pane, weight) in split.panes.iter_mut().zip([0.2, 0.5, 0.3]) {
+            pane.weight = weight;
+        }
+        let before = split.clone();
+        assert!(split.insert_at_page(2, 4, true, width));
+        assert_eq!(
+            split.panes.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [1, 4, 2, 3]
+        );
+        assert_eq!(split.edge(0, width, scale), before.edge(0, width, scale));
+        assert_eq!(split.edge(2, width, scale), before.edge(1, width, scale));
+        assert_eq!(split.edge(3, width, scale), before.edge(2, width, scale));
+        let half = (before.available(width) * 0.5 - Split::GAP) / 2.;
+        for pane in &split.panes[1..3] {
+            assert!((pane.weight * split.available(width) - half).abs() < 0.001);
+        }
+        let full = split.clone();
+        assert!(!split.insert_at_page(2, 5, true, width));
+        assert!(!split.insert_at_page(2, 2, true, width));
+        assert_eq!(split, full);
+        assert!(split.insert_at_page(3, 1, false, width));
+        assert_eq!(split.panes[3], full.panes[0]);
+        assert_eq!(split.panes[..3], full.panes[1..]);
+    }
+
+    #[test]
+    fn page_drop_borrows_only_spare_width_and_recovers_from_invalid_geometry() {
+        let mut split = Split::default();
+        assert!(split.insert_at_page(1, 2, false, 1014.));
+        assert_eq!(split.panes[0].weight, 0.5);
+        split.insert(2, 3, false);
+        // 两个相邻页面分别能让出 200 和 400，目标栏缺 39。
+        let width = 344. + 256. + 544. + 2. * Split::GAP;
+        let usable = split.available(width);
+        for (pane, size) in split.panes.iter_mut().zip([344., 256., 544.]) {
+            pane.weight = size / usable;
+        }
+        assert!(split.insert_at_page(2, 4, false, width));
+        for (pane, size) in split.panes.iter().zip([331., 144., 144., 518.]) {
+            assert!((pane.weight * split.available(width) - size).abs() < 0.001);
+        }
+        for w in [0., -1., 10., 302., f32::INFINITY, f32::NAN] {
+            let mut split = Split::default();
+            split.insert(1, 2, false);
+            assert!(split.insert_at_page(1, 3, false, w));
+            assert!(split.panes.iter().all(|pane| pane.weight == 1. / 3.));
+        }
+    }
+
+    #[test]
+    fn page_drop_normalizes_saved_rounding_and_replaces_bad_weights() {
+        for first in [0.6007, 0., -0.2, 12., f32::NAN, f32::INFINITY] {
+            let mut split = Split::default();
+            split.insert(1, 2, false);
+            split.panes[0].weight = first;
+            split.panes[1].weight = 0.4;
+            assert!(split.insert_at_page(1, 3, false, 1200.));
+            assert!(
+                split
+                    .panes
+                    .iter()
+                    .all(|p| p.weight.is_finite() && p.weight > 0.)
+            );
+            assert!((split.panes.iter().map(|p| p.weight).sum::<f32>() - 1.).abs() < 1e-6);
+        }
     }
 
     #[test]

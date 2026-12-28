@@ -245,6 +245,10 @@ pub(crate) fn install(context: &mut Context, prototype: &JsObject) -> JsResult<(
         native::hidden(prototype, JsString::from(*name), query, context)?;
     }
     native::methods(context, prototype, METHODS)?;
+    #[cfg(feature = "browser-components")]
+    if shared(context).hub.supports_browser_components() {
+        super::browser_components::install(context, prototype)?;
+    }
     native::methods(context, prototype, window_geometry::METHODS)?;
     native::methods(context, prototype, NOTHING)?;
     native::accessors(context, prototype, ACCESSORS)

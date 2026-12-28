@@ -24,6 +24,7 @@ enum LinkIntent {
 impl super::Load {
     pub(crate) fn unlink_sheet(&mut self, node: NodeId) {
         self.linked.remove(&node);
+        self.style_preloads.remove(&node);
         self.link_events.remove(&node);
         self.notices.retain(|(owner, _)| *owner != node);
         self.forget_sheet_imports(node);
@@ -189,12 +190,15 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
             LinkIntent::ModulePreload(url) => {
                 let key = format!("modulepreload:{url}");
                 if state.load.linked.get(&node).map(String::as_str) != Some(key.as_str()) {
+                    state.load.style_preloads.remove(&node);
                     state.load.linked.insert(node, key);
                     state.load.module_preloads.push((node, url));
                 }
                 None
             }
             LinkIntent::Stylesheet { url, blocking } => {
+                // 离树期间的属性修改不走已连接节点的激活路径，重新接入时也要核对凭证。
+                invalidate_mismatched_preload(&mut state, node);
                 let key = url.to_string();
                 if state.load.linked.get(&node).map(String::as_str) == Some(key.as_str()) {
                     sync_link_sheet(&mut state, node, false);
@@ -231,6 +235,13 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
     if let Some((url, blocking, blocks_load, key)) = wanted {
         let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
         let cors = CorsMode::of_attribute(attribute.as_deref());
+        if !blocks_load {
+            shared(context)
+                .borrow_mut()
+                .load
+                .style_preloads
+                .insert(node, cors);
+        }
         net::start_as(
             context,
             (url, Destination::Style),
@@ -276,6 +287,10 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
             || state.dom.get(node).and_then(|n| n.tag()) != Some("link")
         {
             return;
+        }
+        // 只在样式表真正启用时检查预加载，单改 crossorigin 不触发请求。
+        if matches!(name, "rel" | "disabled") {
+            invalidate_mismatched_preload(&mut state, node);
         }
         match name {
             "title" | "media" => {
@@ -331,6 +346,15 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
     }
 }
 
+fn invalidate_mismatched_preload(state: &mut State, node: NodeId) {
+    if let Some(&old) = state.load.style_preloads.get(&node)
+        && link_has_sheet(state, node)
+        && old != CorsMode::of_attribute(state.dom.get_attr(node, "crossorigin").as_deref())
+    {
+        clear_link_cached(state, node);
+    }
+}
+
 /// Removes a `<link>` element's cached source text and active cascade sheets (used when `href`
 /// switches to a different resource).
 fn clear_link_cached(state: &mut State, node: NodeId) {
@@ -376,37 +400,81 @@ fn sync_link_sheet(state: &mut State, node: NodeId, blocking_imports: bool) {
     if state.sheets.iter().any(|r| r.owner == owner) {
         return;
     }
-    let Some(LinkSource { text, url, .. }) = state.link_sources.get(&node).cloned() else {
+    let Some(LinkSource {
+        text,
+        url,
+        shareable,
+        ..
+    }) = state.link_sources.get(&node).cloned()
+    else {
         return;
     };
     let tree = state.dom.root_of(node);
     let effective = state.cssom.changed_text(node);
     let original = effective.is_none();
     let content = effective.map_or_else(|| Arc::clone(&text), Arc::from);
-    let sheet = parse_link_sheet(&state.sheets, &url, content);
+    let sheet = parse_link_sheet(
+        state,
+        &url,
+        content,
+        original && shareable && tree == state.dom.document,
+    );
     // 重复外链只保留一份不可变文本。CSSOM 修改后的规则不能替换网络原文。
     if original && let Some(source) = state.link_sources.get_mut(&node) {
         source.text = sheet.shared_source();
     }
-    state.sheets.push(SheetRecord { owner, sheet, tree });
-    // Where its element is in the page, not when it came.
-    state.order_sheets();
-    state.sheets_changed();
+    state.add_link_sheet(SheetRecord { owner, sheet, tree });
     let top = ImportScope::default();
     request_imports(state, (node, &[]), &text, &url, &top, blocking_imports);
 }
 
 // 仅复用已解析的外链规则。相对地址已按最终响应 URL 解析，@import 另有自己的作用域。
-// 每个节点仍独立持有 CSSOM、来源权限和级联位置，移除最后一份时自动释放。
-fn parse_link_sheet(sheets: &[SheetRecord], url: &Url, text: Arc<str>) -> Sheet {
-    if let Some(record) = sheets.iter().find(|record| {
+// 每个节点仍独立持有 CSSOM、来源权限和级联位置。先查本页，保留重复外链的同一份 id。
+fn parse_link_sheet(state: &State, url: &Url, text: Arc<str>, shareable: bool) -> Sheet {
+    if let Some(record) = state.sheets.iter().find(|record| {
         matches!(record.owner, SheetOwner::Link(_))
             && record.sheet.base() == Some(url)
             && record.sheet.source() == text.as_ref()
     }) {
         return record.sheet.clone();
     }
+    if shareable
+        && let Some(cache) = &state.link_sheet_cache
+        && matches!(state.url.scheme(), "http" | "https")
+    {
+        let origin = state.document_origin(state.dom.document);
+        if origin != "null" {
+            return cache.parse(&origin, url, text);
+        }
+    }
     Sheet::from_link(text, url.clone())
+}
+
+// 仅让服务器明确标记公开且不可变的样式表跨文档复用。遇到带引号的扩展指令时保守回退，
+// 避免误把引号中的逗号当作指令分隔符。这不会改变 HTTP 缓存及重新验证行为。
+fn public_sheet(headers: &[(String, String)]) -> bool {
+    let mut public = false;
+    let mut immutable = false;
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+    {
+        if value.contains('"') {
+            return false;
+        }
+        for item in value.split(',').map(str::trim) {
+            let name = item.split('=').next().unwrap_or_default().trim();
+            if ["private", "no-store", "no-cache"]
+                .iter()
+                .any(|d| name.eq_ignore_ascii_case(d))
+            {
+                return false;
+            }
+            public |= item.eq_ignore_ascii_case("public");
+            immutable |= item.eq_ignore_ascii_case("immutable");
+        }
+    }
+    public && immutable
 }
 
 /// A `<style>` joined the document, or its text changed: the sheets it `@import`s are asked
@@ -503,20 +571,26 @@ pub(super) fn fetched(
     doc: &Document,
     node: NodeId,
     blocking: bool,
+    was_preload: bool,
     requested_url: &str,
     cors: CorsMode,
     received: net::Received,
 ) {
     let mut state = doc.state.borrow_mut();
     release(&mut state, blocking);
-    if state.load.linked.get(&node).map(String::as_str) != Some(requested_url) {
+    // 换凭证后 URL 可能完全相同，原预加载的迟到响应不能覆盖新表或触发事件。
+    if state.load.linked.get(&node).map(String::as_str) != Some(requested_url)
+        || (was_preload && state.load.style_preloads.get(&node) != Some(&cors))
+    {
         return;
     }
     if !state.dom.is_connected(node) {
         state.load.linked.remove(&node);
+        state.load.style_preloads.remove(&node);
         return;
     }
     let clean = origin_clean(&state, node, requested_url, &received);
+    let from_network = matches!(received.origin, net::Origin::Fetch { .. });
     let result = received.result;
     let mime_ok = supports_css(&state, node, &result, clean);
     let cors_ok = cors == CorsMode::NoCors || clean;
@@ -533,12 +607,19 @@ pub(super) fn fetched(
             _ => String::new(),
         };
         let origin_clean = clean && (!http_ok || mime_ok);
+        let shareable = ok
+            && clean
+            && from_network
+            && result.status == 200
+            && matches!(result.url.scheme(), "http" | "https")
+            && public_sheet(&result.headers);
         state.link_sources.insert(
             node,
             LinkSource {
                 text: text.into(),
                 url: result.url,
                 origin_clean,
+                shareable,
             },
         );
         if associate {
@@ -677,28 +758,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forget_releases_pending_style_preload_modes() {
+        let mut load = crate::load::Load::default();
+        load.style_preloads.insert(1, CorsMode::NoCors);
+        load.style_preloads.insert(2, CorsMode::NoCors);
+        load.forget(&std::collections::HashSet::from([1]));
+        assert!(!load.style_preloads.contains_key(&1));
+        assert_eq!(load.style_preloads.get(&2), Some(&CorsMode::NoCors));
+    }
+
+    #[test]
+    fn parsed_link_cache_needs_explicit_public_immutable_response() {
+        fn allowed(value: &str) -> bool {
+            public_sheet(&[("Cache-Control".into(), value.into())])
+        }
+        assert!(allowed("PUBLIC, max-age=600, ImmUtable"));
+        assert!(!public_sheet(&[]));
+        for value in [
+            "",
+            "max-age=600",
+            "public",
+            "immutable",
+            "public, immutable, PRIVATE",
+            "NO-STORE, public, immutable",
+            "public, no-cache, immutable",
+            "immutable, x=\"dummy,public,test\"",
+            "not-public, immutable",
+        ] {
+            assert!(!allowed(value), "{value}");
+        }
+        assert!(!public_sheet(&[
+            ("Cache-Control".into(), "public, immutable".into()),
+            ("cache-control".into(), "private".into())
+        ]));
+    }
+
+    #[test]
+    fn parsed_link_cache_is_scoped_to_top_document_origin_and_network_text() {
+        let url = Url::parse("https://static.test/main.css").unwrap();
+        let owner = Url::parse("https://docs.test/path").unwrap();
+        let mut state = State::new(owner.clone());
+        let cache = crate::css::LinkSheetCache::default();
+        state.link_sheet_cache = Some(cache.clone());
+        let parse = |state: &State, permitted: bool| {
+            parse_link_sheet(state, &url, "a{color:red}".into(), permitted)
+        };
+        let a = parse(&state, true);
+        let mut other = State::new(owner.join("/somewhere-else").unwrap());
+        other.link_sheet_cache = Some(cache.clone());
+        let b = parse(&other, true);
+        assert!(Arc::ptr_eq(&a.shared_source(), &b.shared_source()));
+        assert_ne!(a.id(), b.id());
+        assert!(!Arc::ptr_eq(
+            &a.shared_source(),
+            &parse(&other, false).shared_source()
+        ));
+        let mut isolated = State::new(Url::parse("https://unrelated.test/").unwrap());
+        isolated.link_sheet_cache = Some(cache);
+        assert!(!Arc::ptr_eq(
+            &a.shared_source(),
+            &parse(&isolated, true).shared_source()
+        ));
+    }
+
+    #[test]
     fn link_reuse_requires_the_same_response_url_and_source() {
         let url = Url::parse("https://example.org/css/main.css").expect("url");
         let text = "body { background: url(tile.png) }";
-        let sheet = parse_link_sheet(&[], &url, text.into());
+        let mut state = State::new(url.clone());
+        let sheet = parse_link_sheet(&state, &url, text.into(), false);
         let id = sheet.id();
-        let mut records = [SheetRecord {
+        state.sheets = vec![SheetRecord {
             owner: SheetOwner::Link(1),
             sheet,
             tree: 0,
         }];
-        let duplicate = parse_link_sheet(&records, &url, text.into());
+        let duplicate = parse_link_sheet(&state, &url, text.into(), true);
         assert_eq!(duplicate.id(), id);
         assert!(Arc::ptr_eq(
-            &records[0].sheet.shared_source(),
+            &state.sheets[0].sheet.shared_source(),
             &duplicate.shared_source()
         ));
         let redirected = url.join("/other/main.css").expect("redirect");
-        let other = parse_link_sheet(&records, &redirected, text.into());
+        let other = parse_link_sheet(&state, &redirected, text.into(), true);
         assert_ne!(other.id(), id);
         assert_eq!(other.base(), Some(&redirected));
-        assert_ne!(parse_link_sheet(&records, &url, "body{}".into()).id(), id);
-        records[0].owner = SheetOwner::Import(
+        assert_ne!(
+            parse_link_sheet(&state, &url, "body{}".into(), true).id(),
+            id
+        );
+        state.sheets[0].owner = SheetOwner::Import(
             1,
             Box::new(ImportSource {
                 path: vec![1],
@@ -706,7 +855,383 @@ mod tests {
                 origin_clean: true,
             }),
         );
-        assert_ne!(parse_link_sheet(&records, &url, text.into()).id(), id);
+        assert_ne!(parse_link_sheet(&state, &url, text.into(), true).id(), id);
+    }
+
+    #[test]
+    fn parser_and_preload_keep_network_cache_control_when_js_overrides_headers_get() {
+        use verve::transport::{Transport, TransportReply, TransportRequest};
+        struct Css;
+        impl Transport for Css {
+            fn start(&self, request: TransportRequest, reply: TransportReply) {
+                let mut headers = vec![
+                    ("Content-Type".into(), "text/css".into()),
+                    ("Cache-Control".into(), "public, immutable".into()),
+                    ("Access-Control-Allow-Origin".into(), "*".into()),
+                ];
+                if request.url.path() == "/private.css" {
+                    headers.push(("Cache-Control".into(), "no-store".into()));
+                }
+                reply.head(200, "OK".into(), headers);
+                reply.chunk(b"body {color: green}".to_vec());
+                reply.end();
+            }
+            fn pull(&self, _: u64) {}
+            fn cancel(&self, _: u64) {}
+        }
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let cache = crate::css::LinkSheetCache::default();
+                let visit = || {
+                    let mut runtime = verve::Runtime::new();
+                    let doc = crate::install(&mut runtime, crate::Options::default()).unwrap();
+                    doc.set_link_sheet_cache(cache.clone());
+                    runtime.set_permissions(verve::Permissions::all());
+                    runtime.set_transport(Some(Arc::new(Css)));
+                    runtime
+                        .eval(
+                            r#"
+                        const get = Headers.prototype.get;
+                        Headers.prototype.get = function(name) {
+                            if (name === "cache-control") throw Error("unsupported hook");
+                            return get.call(this, name);
+                        };
+                    "#,
+                        )
+                        .unwrap();
+                    doc.load_html(
+                        &mut runtime,
+                        "https://app.test/",
+                        r#"
+                        <link id=a rel=stylesheet crossorigin href=https://cdn.test/a.css>
+                        <link id=b rel=stylesheet crossorigin href=https://cdn.test/private.css>
+                        <link id=c rel=preload as=style crossorigin href=https://cdn.test/pre.css>
+                    "#,
+                    );
+                    for _ in 0..24 {
+                        runtime.run_network_until(None);
+                        runtime.run_microtasks();
+                        doc.pump_loads(&mut runtime);
+                    }
+                    runtime
+                        .eval("document.getElementById('c').rel = 'stylesheet';")
+                        .unwrap();
+                    let state = doc.state.borrow();
+                    ["a", "b", "c"].map(|id| {
+                        let node = state.dom.element_by_id(state.dom.document, id).unwrap();
+                        let source = &state.link_sources[&node];
+                        assert_eq!(&*source.text, "body {color: green}");
+                        assert_eq!(source.shareable, id != "b", "{id}");
+                        Arc::clone(&source.text)
+                    })
+                };
+                let first = visit();
+                let again = visit();
+                assert!(Arc::ptr_eq(&first[0], &again[0]));
+                assert!(!Arc::ptr_eq(&first[1], &again[1]));
+                assert!(Arc::ptr_eq(&first[2], &again[2]));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn append_link_recounts_pseudo_counters_after_same_batch_reorder() {
+        use crate::css::{ContentItem, PseudoElement};
+
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut runtime = verve::Runtime::new();
+                let doc = crate::install(&mut runtime, crate::Options::default()).expect("dom");
+                runtime.eval(r#"
+                    const style = document.createElement('style');
+                    style.textContent = '.root{counter-reset:n}.root i{counter-increment:n}.root i::before{content:counter(n)}';
+                    document.head.appendChild(style);
+                    const link = document.createElement('link');
+                    link.id = 'first';
+                    link.rel = 'stylesheet';
+                    document.head.appendChild(link);
+                    document.body.innerHTML = '<section class="root" id="root"><i id="a"></i><i id="b"></i></section>';
+                "#).expect("fixture");
+                doc.restyle_for_bench();
+                let [parent, a, b, link] = {
+                    let state = doc.state.borrow();
+                    ["root", "a", "b", "first"].map(|id| {
+                        state.dom.element_by_id(state.dom.document, id).expect("node")
+                    })
+                };
+                let check = |first, second| {
+                    let mismatched = doc.restyle_disagreements();
+                    assert!(mismatched.is_empty(), "{mismatched:?}");
+                    let view = doc.view.borrow();
+                    let parts = view.computed.pseudo();
+                    for (node, expected) in [(first, "1"), (second, "2")] {
+                        assert_eq!(
+                            parts[&(node, PseudoElement::Before)].content,
+                            vec![ContentItem::Text(expected.into())]
+                        );
+                    }
+                };
+                check(a, b);
+                {
+                    // 直接在同一批次移动节点和追加表，避免脚本读样式时中途刷新。
+                    let mut state = doc.state.borrow_mut();
+                    state.dom.append(parent, a);
+                    state.link_sources.insert(
+                        link,
+                        LinkSource {
+                            text: ".root { width: 111px }".into(),
+                            url: Url::parse("https://cdn.test/reorder.css").expect("url"),
+                            origin_clean: true,
+                            shareable: false,
+                        },
+                    );
+                    sync_link_sheet(&mut state, link, false);
+                    assert!(state.append_from.is_some());
+                }
+                check(b, a);
+            })
+            .expect("thread")
+            .join()
+            .expect("link append with counters");
+    }
+
+    #[test]
+    fn append_link_targets_preserve_dirty_subtrees_order_and_future_matches() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut runtime = verve::Runtime::new();
+                let doc = crate::install(&mut runtime, crate::Options::default()).expect("dom");
+                runtime.eval(r#"
+                    for (const id of ['first', 'next', 'later', 'duplicate', 'global']) {
+                        const link = document.createElement('link');
+                        link.id = id;
+                        link.rel = 'stylesheet';
+                        document.head.appendChild(link);
+                    }
+                    document.body.innerHTML = '<section class="root"><div class="sample"><span class="leaf"></span></div></section><i></i>';
+                "#).expect("fixture");
+                doc.restyle_for_bench();
+                let add = |id: &str, css: &str, localized: bool| {
+                    let mut state = doc.state.borrow_mut();
+                    let node = state.dom.element_by_id(state.dom.document, id).expect("link");
+                    state.link_sources.insert(node, LinkSource {
+                        text: css.into(),
+                        url: Url::parse("https://cdn.test/common.css").expect("url"),
+                        origin_clean: true,
+                        shareable: false,
+                    });
+                    sync_link_sheet(&mut state, node, false);
+                    assert_eq!(state.append_from.is_some(), localized, "{id}");
+                };
+                let check = || assert!(doc.restyle_disagreements().is_empty());
+                let css = ".root .sample { --w: 23px; color: green } .sample .leaf { width: var(--w) }";
+                add("next", css, true);
+                check();
+                runtime.eval("document.querySelector('i').style.height = '11px'").unwrap();
+                add("first", ".sample { color: blue }", true);
+                check();
+                add("later", ".future { height: 27px }", true);
+                check();
+                runtime.eval("document.querySelector('i').className = 'future'").unwrap();
+                check();
+                add("duplicate", css, false);
+                check();
+                add("global", "@layer theme { .sample { color: orange } }", false);
+                check();
+            })
+            .expect("thread")
+            .join()
+            .expect("link append");
+    }
+
+    fn append_oracle(run: fn(&Document, &mut verve::Runtime)) {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let mut rt = verve::Runtime::new();
+                let doc = crate::install(&mut rt, crate::Options::default()).expect("DOM");
+                rt.eval(
+                    r#"
+                    document.documentElement.className = 'document-root';
+                    const style = document.createElement('style');
+                    style.textContent = '.leaf { width:var(--w, 5px) } .port { width:25vw }';
+                    document.head.appendChild(style);
+                    for (const id of ['a', 'b', 'c', 'd']) {
+                        const link = document.createElement('link');
+                        link.id = id;
+                        link.rel = 'stylesheet';
+                        document.head.appendChild(link);
+                    }
+                    document.body.innerHTML = '<section id="host" class="host"><i id="leaf" class="leaf"></i></section><div id="other" class="port"></div>';
+                    "#,
+                )
+                .expect("fixture");
+                doc.update();
+                run(&doc, &mut rt);
+            })
+            .expect("thread")
+            .join()
+            .expect("append oracle");
+    }
+
+    fn oracle_node(doc: &Document, id: &str) -> NodeId {
+        let state = doc.state.borrow();
+        state
+            .dom
+            .element_by_id(state.dom.document, id)
+            .expect("node")
+    }
+
+    fn oracle_link(doc: &Document, id: &str, text: &str) -> Option<u64> {
+        let node = oracle_node(doc, id);
+        let mut state = doc.state.borrow_mut();
+        state.link_sources.insert(
+            node,
+            LinkSource {
+                text: text.into(),
+                url: Url::parse(&format!("https://cdn.test/{id}.css")).expect("url"),
+                origin_clean: true,
+                shareable: false,
+            },
+        );
+        sync_link_sheet(&mut state, node, false);
+        state.append_from
+    }
+
+    fn oracle_check(doc: &Document, full: bool, expected: &[(&str, &str, &str)]) {
+        // 同时验证真正走到的路径和新建索引后的全量级联，避免全量回退掩盖漏算。
+        assert_eq!(doc.update().changes.restyled_all, full);
+        let differences = doc.restyle_disagreements();
+        assert!(differences.is_empty(), "{differences:?}");
+        let view = doc.view.borrow();
+        for &(id, property, value) in expected {
+            assert_eq!(
+                view.computed.get(oracle_node(doc, id), property),
+                Some(value),
+                "{id}: {property}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_link_oracle_reverse_arrival_inherits_and_keeps_dirty_peer() {
+        append_oracle(|doc, _| {
+            let old = doc.state.borrow().sheets_key;
+            let other = oracle_node(doc, "other");
+            doc.state
+                .borrow_mut()
+                .dom
+                .set_style(other, "height", "37px");
+            // 后序链接先到，两个版本必须共同指向上次完成级联的版本。
+            assert_eq!(oracle_link(doc, "b", ".host { --w: 41px }"), Some(old));
+            assert_eq!(oracle_link(doc, "a", ".host { --w: 19px }"), Some(old));
+            oracle_check(
+                doc,
+                false,
+                &[("leaf", "width", "41px"), ("other", "height", "37px")],
+            );
+
+            // 旧链接顺序也发生变化时，新表的主体集合无法覆盖旧规则的优先级变化。
+            let a = oracle_node(doc, "a");
+            {
+                let mut state = doc.state.borrow_mut();
+                let head = state.dom.head;
+                state.dom.append(head, a);
+            }
+            assert_eq!(oracle_link(doc, "c", ".port { height: 13px }"), None);
+            oracle_check(
+                doc,
+                true,
+                &[("leaf", "width", "19px"), ("other", "height", "37px")],
+            );
+        });
+    }
+
+    #[test]
+    fn append_link_oracle_absent_subject_then_new_descendant() {
+        append_oracle(|doc, _| {
+            let old = doc.state.borrow().sheets_key;
+            let css = ".ready > .future { height: 57px }";
+            assert_eq!(oracle_link(doc, "a", css), Some(old));
+            oracle_check(doc, false, &[]);
+            let host = oracle_node(doc, "host");
+            {
+                let mut state = doc.state.borrow_mut();
+                let dom = &mut state.dom;
+                let child = dom.create_element("span");
+                dom.set_attr(child, "id", "new");
+                dom.set_attr(child, "class", "future");
+                dom.append(host, child);
+            }
+            oracle_check(doc, false, &[]);
+            let child = oracle_node(doc, "new");
+            assert_eq!(doc.view.borrow().computed.get(child, "height"), None);
+            // 只有祖先加入类名，必须用新表的祖先依赖让之前的非命中节点失效。
+            doc.state.borrow_mut().dom.add_class_token(host, "ready");
+            oracle_check(doc, false, &[("new", "height", "57px")]);
+        });
+    }
+
+    #[test]
+    fn append_link_oracle_root_and_layer_break_version_chain() {
+        append_oracle(|doc, _| {
+            let old = doc.state.borrow().sheets_key;
+            assert_eq!(oracle_link(doc, "a", ".leaf { height: 20px }"), Some(old));
+            assert_eq!(oracle_link(doc, "b", ".document-root { --w: 36px }"), None);
+            assert_eq!(oracle_link(doc, "c", ".port { height: 47px }"), None);
+            oracle_check(
+                doc,
+                true,
+                &[("leaf", "width", "36px"), ("other", "height", "47px")],
+            );
+            let layered = "@layer system { .leaf { height: 63px !important } }";
+            assert_eq!(oracle_link(doc, "d", layered), None);
+            oracle_check(doc, true, &[("leaf", "height", "63px")]);
+        });
+    }
+
+    #[test]
+    fn append_link_oracle_pending_viewport_rejects_old_version() {
+        append_oracle(|doc, rt| {
+            let old = doc.state.borrow().sheets_key;
+            doc.set_viewport(rt, 612., 444.);
+            assert!(doc.view.borrow().computed.viewport_pending());
+            let host = oracle_node(doc, "host");
+            doc.state.borrow_mut().dom.set_style(host, "height", "16px");
+            assert_eq!(oracle_link(doc, "a", ".host { --w: 23px }"), Some(old));
+            oracle_check(
+                doc,
+                true,
+                &[("other", "width", "153px"), ("leaf", "width", "23px")],
+            );
+            let next = doc.state.borrow().sheets_key;
+            assert_eq!(oracle_link(doc, "b", ".leaf { height: 51px }"), Some(next));
+            oracle_check(
+                doc,
+                false,
+                &[("leaf", "height", "51px"), ("host", "height", "16px")],
+            );
+        });
+    }
+
+    #[test]
+    fn append_link_rejects_unbounded_or_global_rules() {
+        for css in [
+            "div { width: 2px }",
+            ".sample span { width: var(--w) }",
+            ".a::before { content: 'a' }",
+            ".a { counter-reset: line }",
+            "@property --x { syntax: '<color>'; inherits: true; initial-value: red } .a { color: red }",
+            "@keyframes fade { to { opacity: 1 } } .a { animation: fade 1s }",
+            "@import 'other.css'; .a { width: 1px }",
+        ] {
+            assert!(Sheet::parse(css).append_targets().is_none(), "{css}");
+        }
     }
 
     #[test]
@@ -731,6 +1256,7 @@ mod tests {
                     text: "body { color: red }".into(),
                     url: Url::parse("https://example.org/main.css").expect("url"),
                     origin_clean: true,
+                    shareable: false,
                 };
                 let mut state = doc.state.borrow_mut();
                 let [a, b, c] = ["a", "b", "c"].map(|id| {

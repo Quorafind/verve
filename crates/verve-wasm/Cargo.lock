@@ -3055,6 +3055,7 @@ name = "verve-webview"
 version = "0.1.0"
 dependencies = [
  "image",
+ "skrifa",
  "tiny-skia",
  "url",
  "verve-dom",

@@ -1,0 +1,7 @@
+{
+  "name": "verve-showcase-browser-components",
+  "version": "1.0.0",
+  "description": "Verve 色彩志 · 原生浏览器组件与本地 Electron 工作区",
+  "private": true,
+  "main": "main.js"
+}

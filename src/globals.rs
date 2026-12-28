@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 #[cfg(feature = "wasm")]
 use crate::wasm;
 use crate::{
-    Level, clear_timer_native, console_group, console_label, console_line, console_time, crypto,
-    dom_events, encoding, fetch, indexeddb, intl, log, messaging, microtask, navigator, origin,
-    process, set_timer, shared, streams, url, url_pattern, web, worker, zlib,
+    Level, clear_timer_native, console_group, console_label, console_line, console_time,
+    dom_events, encoding, fetch, log, messaging, microtask, navigator, origin, set_timer, shared,
+    streams, url, web,
 };
 use boa_engine::{
     Context, JsNativeError, JsResult, JsString, JsValue, NativeFunction, js_string,
@@ -25,21 +25,26 @@ pub(super) fn trace_init_enabled() -> bool {
 pub(super) fn install(context: &mut Context) -> JsResult<()> {
     let trace = trace_init_enabled();
     let t0 = trace.then(web_time::Instant::now);
-    let global = context.global_object();
-    context.register_global_property(js_string!("global"), global.clone(), Attribute::all())?;
+    #[cfg(feature = "node")]
+    context.register_global_property(
+        js_string!("global"),
+        context.global_object(),
+        Attribute::all(),
+    )?;
 
     // Timers.
-    let functions: [(
+    let functions: &[(
         &str,
         usize,
         boa_engine::native_function::NativeFunctionPointer,
-    ); 6] = [
+    )] = &[
         ("setTimeout", 2, |_, args, context| {
             set_timer(args, false, true, context)
         }),
         ("setInterval", 2, |_, args, context| {
             set_timer(args, true, true, context)
         }),
+        #[cfg(feature = "node")]
         ("setImmediate", 1, |_, args, context| {
             let mut with_zero = vec![args.first().cloned().unwrap_or_default(), 0.into()];
             with_zero.extend(args.iter().skip(1).cloned());
@@ -47,9 +52,10 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
         }),
         ("clearTimeout", 1, clear_timer_native),
         ("clearInterval", 1, clear_timer_native),
+        #[cfg(feature = "node")]
         ("clearImmediate", 1, clear_timer_native),
     ];
-    for (name, length, function) in functions {
+    for &(name, length, function) in functions {
         context.register_global_callable(
             JsString::from(name),
             length,
@@ -161,25 +167,35 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
     // Node's own modules, which Electron gives a desktop plugin, are made when first required;
     // `process` is a global too, and an `EventEmitter`.
     type ModuleInstaller = fn(&mut Context) -> JsResult<()>;
+    let host: (&str, ModuleInstaller) = match shared(context).bindings.process {
+        Some(install) => ("process", install),
+        None => ("web", remove_node_globals),
+    };
     let installers: &[(&str, ModuleInstaller)] = &[
-        ("intl", intl::install),
+        #[cfg(feature = "intl")]
+        ("intl", crate::intl::install),
         ("encoding", encoding::install),
         ("url", url::install),
         ("origin", origin::install),
-        ("url_pattern", url_pattern::install),
+        #[cfg(feature = "url-pattern")]
+        ("url_pattern", crate::url_pattern::install),
         ("web", web::install),
-        ("crypto", crypto::install),
+        #[cfg(feature = "web-crypto")]
+        ("crypto", crate::crypto::install),
         ("streams", streams::install),
         ("fetch", fetch::install),
-        ("zlib", zlib::install),
+        #[cfg(feature = "compression-streams")]
+        ("zlib", crate::zlib::install),
         ("dom_events", dom_events::install),
         ("messaging", messaging::install),
         ("navigator", navigator::install),
-        ("worker", worker::install),
-        ("indexeddb", indexeddb::install),
+        #[cfg(feature = "web-worker")]
+        ("worker", crate::worker::install),
+        #[cfg(feature = "indexeddb")]
+        ("indexeddb", crate::indexeddb::install),
         #[cfg(feature = "wasm")]
         ("wasm", wasm::install),
-        ("process", process::install),
+        host,
     ];
 
     if !trace {
@@ -208,10 +224,143 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+pub(crate) fn remove_node_globals(context: &mut Context) -> JsResult<()> {
+    let global = context.global_object();
+    for name in crate::NODE_GLOBALS {
+        global.delete_property_or_throw(JsString::from(name), context)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Runtime;
 
+    #[test]
+    fn web_globals_match_the_compiled_capabilities() {
+        let mut runtime = Runtime::new_web();
+        for (name, enabled) in [
+            ("crypto", cfg!(feature = "web-crypto")),
+            ("indexedDB", cfg!(feature = "indexeddb")),
+            ("Intl", cfg!(feature = "intl")),
+            ("URLPattern", cfg!(feature = "url-pattern")),
+            ("Worker", cfg!(feature = "web-worker")),
+            ("WebSocket", cfg!(feature = "websocket")),
+            ("CompressionStream", cfg!(feature = "compression-streams")),
+            ("DecompressionStream", cfg!(feature = "compression-streams")),
+            ("WebAssembly", cfg!(feature = "wasm")),
+            ("URL", true),
+            ("fetch", true),
+            ("TextDecoder", true),
+            ("ReadableStream", true),
+        ] {
+            let present = runtime
+                .eval(&format!("typeof globalThis.{name} !== 'undefined'"))
+                .expect("read web capability")
+                .to_boolean();
+            assert_eq!(present, enabled, "{name}");
+        }
+    }
+
+    #[test]
+    fn web_imports_reject_node_and_local_modules() {
+        let mut runtime = Runtime::new_web();
+        runtime
+            .eval(
+                r#"globalThis.denied = 0;
+                for (const name of ['node:fs', 'fs', 'file:///missing.js']) {
+                    import(name).catch(() => denied++);
+                }"#,
+            )
+            .expect("dynamic imports");
+        assert_eq!(
+            runtime.eval("denied").expect("denied").as_number(),
+            Some(3.)
+        );
+    }
+
+    #[test]
+    fn web_reports_only_rejections_unhandled_at_the_checkpoint() {
+        let mut runtime = Runtime::new_web();
+        runtime
+            .eval(
+                "const handled = Promise.reject('handled'); \
+                 queueMicrotask(() => handled.catch(() => {})); \
+                 Promise.reject('unexpected');",
+            )
+            .expect("queue promises");
+        let lines = runtime.take_console();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.contains("unexpected"));
+        runtime.run_microtasks();
+        assert!(runtime.take_console().is_empty());
+    }
+
+    #[test]
+    fn web_realms_keep_network_factories_without_node_globals() {
+        let mut runtime = Runtime::new_web();
+        let other = runtime.create_world().expect("create web world");
+        for world in [crate::MAIN_WORLD, other] {
+            runtime.enter_world(world);
+            for name in crate::NODE_GLOBALS {
+                assert!(
+                    runtime
+                        .eval(&format!("!('{name}' in globalThis)"))
+                        .expect("inspect web globals")
+                        .to_boolean(),
+                    "{name}"
+                );
+            }
+            for name in ["fs", "child_process", "vm", "worker_threads", "process"] {
+                assert!(!crate::modules::is_builtin(runtime.context(), name));
+            }
+            for name in ["http", "https", "tls", "net", "stream", "events"] {
+                assert_eq!(
+                    crate::modules::is_builtin(runtime.context(), name),
+                    cfg!(feature = "native-http")
+                );
+                #[cfg(feature = "native-http")]
+                crate::modules::node_module(runtime.context(), name).expect("network dependency");
+            }
+        }
+        let mut full = Runtime::new();
+        assert_eq!(
+            crate::modules::is_builtin(full.context(), "node:fs"),
+            cfg!(feature = "node")
+        );
+        assert_eq!(
+            full.eval("typeof process === 'object'")
+                .expect("inspect full host")
+                .to_boolean(),
+            cfg!(feature = "node")
+        );
+    }
+
+    #[cfg(feature = "web-worker")]
+    #[test]
+    fn web_workers_cannot_enable_node() {
+        let mut runtime = Runtime::new_web();
+        runtime.set_workers_node(true);
+        runtime
+            .eval(
+                r#"globalThis.result = null;
+                globalThis.worker = new Worker("data:text/javascript,postMessage([typeof process,typeof require,typeof Buffer].join(':'))");
+                worker.onmessage = event => result = event.data;"#,
+            )
+            .expect("start worker");
+        for _ in 0..50 {
+            runtime.wait_for_workers(std::time::Duration::from_millis(100));
+            runtime.run_workers();
+            let result = runtime.eval("result").expect("worker result");
+            if !result.is_null() {
+                assert_eq!(crate::print(&result), "undefined:undefined:undefined");
+                return;
+            }
+        }
+        panic!("web worker did not reply");
+    }
+
+    #[cfg(all(feature = "node", feature = "indexeddb", feature = "intl"))]
     #[test]
     fn heavy_host_globals_are_lazy_until_first_access() {
         let mut rt = Runtime::new();
@@ -313,6 +462,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn warmed_realm_snapshot_restores_runtime_worlds_and_vm_contexts() {
         crate::warm_realm_snapshot().expect("warm_realm_snapshot succeeds");

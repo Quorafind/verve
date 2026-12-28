@@ -7,9 +7,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(feature = "browser-components")]
+use verve_browser::shell::components::Config;
 use verve_electron::Hub;
 use verve_electron::ids::{ContentsId, WindowId};
 use verve_electron::msg::{FromShell, Rect, ToRendererInput, WindowEvent};
+
+use crate::drag_areas::DragAreas;
 
 /// A window as one look at it finds it. Sizes are in device-independent pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -107,11 +111,22 @@ pub(crate) struct Reporter {
     last: Cell<Observed>,
     closed: Cell<bool>,
     painted: Cell<bool>,
+    pub drag: DragAreas,
+    #[cfg(feature = "browser-components")]
+    layout: std::cell::RefCell<Option<Config>>,
+    #[cfg(feature = "browser-components")]
+    page_size: Cell<(f32, f32)>,
 }
 
 impl Reporter {
     /// The reporter of window `id` as `first` finds it: what is already so is not reported.
-    pub fn new(hub: Arc<Hub>, id: WindowId, contents: ContentsId, first: Observed) -> Rc<Self> {
+    pub fn new(
+        hub: Arc<Hub>,
+        id: WindowId,
+        contents: ContentsId,
+        first: Observed,
+        drag: DragAreas,
+    ) -> Rc<Self> {
         Rc::new(Self {
             hub,
             id,
@@ -119,6 +134,11 @@ impl Reporter {
             last: Cell::new(first),
             closed: Cell::new(false),
             painted: Cell::new(false),
+            drag,
+            #[cfg(feature = "browser-components")]
+            layout: Default::default(),
+            #[cfg(feature = "browser-components")]
+            page_size: Cell::new(first.content),
         })
     }
 
@@ -132,10 +152,11 @@ impl Reporter {
             // A minimized window has no place on the screen: it keeps the one it had.
             (now.bounds, now.content) = (old.bounds, old.content);
         }
-        self.last.set(now);
-        for input in inputs(&old, &now) {
-            self.hub.input(self.contents, input);
+        if old == now {
+            return;
         }
+        self.last.set(now);
+        self.page_change(Some(old), now);
         for event in diff(&old, &now) {
             self.say(event);
         }
@@ -165,7 +186,49 @@ impl Reporter {
     /// what it needs to know to draw.
     pub fn begin(&self, first: Observed) {
         self.last.set(first);
-        for input in inputs(&Observed::default(), &first) {
+        self.page_change(None, first);
+    }
+
+    /// 首次视口交给 begin 一并上报，挂载阶段不额外发送一次调整。
+    #[cfg(feature = "browser-components")]
+    pub fn initial_layout(&self, layout: Option<&Config>) {
+        self.layout.replace(layout.cloned());
+    }
+
+    /// 组件变化只调整页面视口，主进程继续看到真实窗口的大小和位置。
+    #[cfg(feature = "browser-components")]
+    pub fn set_layout(&self, layout: Option<&Config>) {
+        if self.closed.get() || self.layout.borrow().as_ref() == layout {
+            return;
+        }
+        self.layout.replace(layout.cloned());
+        let now = self.last.get();
+        self.page_change(Some(now), now);
+    }
+
+    fn page_change(&self, before: Option<Observed>, now: Observed) {
+        #[cfg(feature = "browser-components")]
+        let (before, now) = {
+            let before = before.map(|look| Observed {
+                content: self.page_size.get(),
+                ..look
+            });
+            let mut next = now;
+            let bounds = self.layout.borrow().as_ref().map(|layout| {
+                next.content = layout.electron_viewport(now.content);
+                let (x, y) = layout.electron_origin(now.content);
+                verve_dom::Rect {
+                    x,
+                    y,
+                    width: next.content.0,
+                    height: next.content.1,
+                }
+            });
+            self.page_size.set(next.content);
+            self.drag.place(bounds);
+            (before, next)
+        };
+        for input in inputs(&before.unwrap_or_default(), &now) {
             self.hub.input(self.contents, input);
         }
     }
@@ -376,7 +439,7 @@ mod tests {
             app_path: ".".into(),
             dark: false,
         };
-        let reporter = Reporter::new(Hub::new(options), 1, 1, shown());
+        let reporter = Reporter::new(Hub::new(options), 1, 1, shown(), DragAreas::new(|_| {}));
         let minimized = Observed {
             minimized: true,
             bounds: at(-32000., -32000., 160., 28.),
@@ -384,5 +447,36 @@ mod tests {
         };
         reporter.sync(minimized);
         assert_eq!(reporter.last.get().bounds, shown().bounds);
+    }
+
+    #[cfg(feature = "browser-components")]
+    #[test]
+    fn resizing_changes_the_page_without_replacing_the_client_area() {
+        use verve_browser::shell::components::{Component, Dock};
+        let hub = Hub::new(verve_electron::ElectronOptions {
+            app_path: ".".into(),
+            dark: false,
+        });
+        let reporter = Reporter::new(hub, 1, 1, shown(), DragAreas::new(|_| {}));
+        let mut layout = Config::default();
+        layout.place(Component::Tabs, Dock::Right, None);
+        layout.set_visible(Component::TabBar, true);
+        reporter.set_layout(Some(&layout));
+        let narrow = Observed {
+            content: (510., 460.),
+            scale: 1.25,
+            ..shown()
+        };
+        for look in [shown(), narrow, shown()] {
+            reporter.sync(look);
+            assert_eq!(reporter.last.get().content, look.content);
+            assert_eq!(
+                reporter.page_size.get(),
+                layout.electron_viewport(look.content)
+            );
+        }
+        reporter.set_layout(None);
+        assert_eq!(reporter.page_size.get(), shown().content);
+        assert_eq!(reporter.last.get(), shown());
     }
 }

@@ -4,6 +4,7 @@
 #![allow(clippy::inline_always)]
 
 use boa_heap::CellPtr;
+use boa_jit_abi::FeedbackIcState;
 
 use crate::builtins::typed_array::object::{
     typed_array_element_get_shortcut, typed_array_element_set_shortcut, typed_array_length_read,
@@ -11,7 +12,7 @@ use crate::builtins::typed_array::object::{
 use crate::heap::TracedValue;
 use crate::object::cell::{
     cell_array_length, cell_get_inobject, cell_header, cell_is_array, cell_set_inobject,
-    cell_shape_ptr,
+    cell_shape, cell_shape_ptr,
 };
 use crate::object::protectors::ProtectorKind;
 use crate::object::prototype::ValidityCell;
@@ -70,11 +71,61 @@ fn field_int(fields: &[StubFieldEntry], idx: u16) -> Option<i32> {
 
 #[inline(always)]
 pub fn read_cell_slot(cell: CellPtr, index: u32, in_object: bool) -> Option<JsValue> {
+    read_slot_value(cell, index, in_object).map(TracedValue::into_js_value)
+}
+
+#[inline(always)]
+fn read_slot_value(cell: CellPtr, index: u32, in_object: bool) -> Option<TracedValue> {
     if in_object {
-        Some(cell_get_inobject(cell, index as usize).to_js_value())
-    } else {
-        SlotArray::from_raw_value(cell_header(cell).slots_raw()).map(|s| s.get(index).to_js_value())
+        if index >= u32::from(cell_shape(cell).inobject_capacity.get()) {
+            return None;
+        }
+        return Some(cell_get_inobject(cell, index as usize));
     }
+    let slots = SlotArray::from_raw_value(cell_header(cell).slots_raw())?;
+    if index >= slots.used() {
+        return None;
+    }
+    Some(slots.get(index))
+}
+
+/// 只处理直接命名读取。源寄存器和反馈向量均由当前帧持有，直到写回不得执行 JS 或触发 GC。
+#[inline]
+pub(in crate::vm) fn try_load_own_register(
+    context: &Context,
+    source: usize,
+    slot: u32,
+) -> Option<TracedValue> {
+    let cell = context.vm.get_register_slot(source).as_cell_ptr()?;
+    let fb = context.vm.frame().feedback.get()?;
+    if FeedbackVector::ic_state(fb, slot) != FeedbackIcState::Monomorphic {
+        return None;
+    }
+    let head = FeedbackVector::ic_stub_head(fb, slot)?;
+    if !head.is_managed::<CacheIrStub>() {
+        return None;
+    }
+    // SAFETY: The current frame strongly roots this type-checked stub via its IC slot.
+    // No allocation or GC occurs while borrowing its fields.
+    let stub = unsafe { CacheIrStub::from_cell(head) };
+    let (shape_field, index, in_object) = match stub.fast {
+        FastStub::OwnFixedLoad {
+            shape_field,
+            slot_index,
+        } => (shape_field, slot_index, true),
+        FastStub::OwnDynamicLoad {
+            shape_field,
+            dynamic_index,
+        } => (shape_field, dynamic_index, false),
+        _ => return None,
+    };
+    if cell_shape_ptr(cell) != field_cell(&stub.fields, shape_field)?
+        || !cell_shape(cell).is_ordinary_kind()
+    {
+        return None;
+    }
+    // 空洞必须由原路径转换为 undefined，不能把内部标记写到 JS 寄存器。
+    read_slot_value(cell, index, in_object).filter(|value| !value.is_hole())
 }
 
 #[inline(always)]
@@ -307,13 +358,12 @@ fn fast_own_load(
     in_object: bool,
     receiver: &JsValue,
 ) -> StubOutcome {
-    let Some(obj) = receiver.as_object() else {
+    let Some(cell) = receiver.with_object(|obj| obj.cell_ptr()) else {
         return StubOutcome::Miss;
     };
     let Some(expected) = field_cell(fields, shape_field) else {
         return StubOutcome::Stale;
     };
-    let cell = obj.cell_ptr();
     if cell_shape_ptr(cell) != expected {
         return StubOutcome::Miss;
     }

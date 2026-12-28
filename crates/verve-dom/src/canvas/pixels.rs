@@ -1,6 +1,7 @@
 //! Pixels at the script boundary: `ImageData` (straight, non-premultiplied RGBA, as the
 //! interface is) against the canvas's premultiplied ones, and the PNG and JPEG a canvas exports.
 
+#[cfg(any(feature = "image-jpeg", feature = "image-png"))]
 use ::image::ImageEncoder;
 use boa_engine::object::builtins::JsUint8ClampedArray;
 use boa_engine::{Context, JsObject, JsResult, JsValue};
@@ -222,35 +223,48 @@ pub struct Encoded {
 
 /// `pixmap` as a PNG, or a JPEG of `quality` (0 to 1) over black.
 pub fn encode(pixmap: &Pixmap, kind: ImageType, quality: f32) -> Option<Encoded> {
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let mut bytes = Vec::new();
-    match kind {
-        ImageType::Jpeg => {
-            // Premultiplied pixels are already composited over black, as JPEG needs.
-            let rgb: Vec<u8> = pixmap
-                .data()
-                .chunks_exact(4)
-                .flat_map(|pixel| pixel[..3].iter().copied())
-                .collect();
-            let percent = match quality.is_finite() {
-                true => (quality.clamp(0., 1.) * 100.).round() as u8,
-                false => (DEFAULT_JPEG_QUALITY * 100.) as u8,
-            };
-            let encoder = ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, percent);
-            encoder
-                .write_image(&rgb, width, height, ::image::ExtendedColorType::Rgb8)
-                .ok()?;
-        }
-        ImageType::Png => {
-            let mut rgba = pixmap.data().to_vec();
-            unpremultiply(&mut rgba);
-            ::image::codecs::png::PngEncoder::new(&mut bytes)
-                .write_image(&rgba, width, height, ::image::ExtendedColorType::Rgba8)
-                .ok()?;
-        }
+    #[cfg(not(any(feature = "image-jpeg", feature = "image-png")))]
+    {
+        let _ = (pixmap, kind, quality);
+        return None;
     }
-    Some(Encoded {
-        mime: kind.mime(),
-        bytes,
-    })
+    #[cfg(any(feature = "image-jpeg", feature = "image-png"))]
+    {
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut bytes = Vec::new();
+        match kind {
+            #[cfg(feature = "image-jpeg")]
+            ImageType::Jpeg => {
+                // Premultiplied pixels are already composited over black, as JPEG needs.
+                let rgb: Vec<u8> = pixmap
+                    .data()
+                    .chunks_exact(4)
+                    .flat_map(|pixel| pixel[..3].iter().copied())
+                    .collect();
+                let percent = match quality.is_finite() {
+                    true => (quality.clamp(0., 1.) * 100.).round() as u8,
+                    false => (DEFAULT_JPEG_QUALITY * 100.) as u8,
+                };
+                let encoder =
+                    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, percent);
+                encoder
+                    .write_image(&rgb, width, height, ::image::ExtendedColorType::Rgb8)
+                    .ok()?;
+            }
+            #[cfg(feature = "image-png")]
+            ImageType::Png => {
+                let mut rgba = pixmap.data().to_vec();
+                unpremultiply(&mut rgba);
+                ::image::codecs::png::PngEncoder::new(&mut bytes)
+                    .write_image(&rgba, width, height, ::image::ExtendedColorType::Rgba8)
+                    .ok()?;
+            }
+            #[cfg(not(all(feature = "image-jpeg", feature = "image-png")))]
+            _ => return None,
+        }
+        Some(Encoded {
+            mime: kind.mime(),
+            bytes,
+        })
+    }
 }

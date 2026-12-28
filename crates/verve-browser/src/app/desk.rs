@@ -168,8 +168,7 @@ impl BrowserWindow {
             if let Some(drag) = &self.resizing_pane {
                 workspace.current_mut().split.clone_from(drag.original());
             }
-            workspace.sidebar_width = self.sidebar_width;
-            workspace.sidebar_open = self.sidebar_open;
+            workspace.set_component_config(self.saved_component_config());
             file.save(
                 workspace,
                 self.tabs
@@ -306,6 +305,9 @@ impl BrowserWindow {
     }
 
     fn change_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 同账号共享收藏 ID，切换后不能把旧空间的拖动落到新空间。
+        cx.stop_active_drag(window);
+        self.set_tab_drop_slot(None, cx);
         // 同账号的收藏会跨空间复用标签，网站防护的来源仅属于打开它的空间。
         for tab in &mut self.tabs {
             if matches!(tab.tier, Tier::Favorite(_))
@@ -314,7 +316,6 @@ impl BrowserWindow {
                 page.forget_source();
             }
         }
-        self.tab_drop_slot = None;
         self.resizing_pane = None;
         self.journal = Default::default();
         self.commands = Default::default();
@@ -357,7 +358,7 @@ impl BrowserWindow {
         self.sync_visibility(window, cx);
         let url = self.tabs[index].session.borrow().url().to_owned();
         self.url_editor.reset_to(&url);
-        if url == START_URL && !self.split_active() {
+        if url == START_URL && !self.split_active() && self.address_available(window) {
             self.focus_address_bar(window, cx);
         } else {
             self.focus_active_page(window, cx);
@@ -380,7 +381,7 @@ impl BrowserWindow {
                     self.tabs[i].last_seen = now_ms();
                     self.schedule_frame_if_needed(i, window, cx);
                 }
-                (false, false) => self.mark_tab_hidden(i, cx),
+                (false, false) => self.mark_tab_hidden(i, window, cx),
                 _ => {}
             }
             if visible {
@@ -397,9 +398,10 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let id = self.tabs[index].id;
+        let next = self.tab_scope().after_leaving_fixed(index);
         self.workspace.current_mut().split.remove(id);
         if index == self.active {
-            if let Some(other) = self.tab_scope().after_leaving_fixed(index) {
+            if let Some(other) = next {
                 self.select_tab(other, window, cx);
             } else {
                 self.open_tab(START_URL.to_owned(), true, window, cx);
@@ -418,7 +420,9 @@ impl BrowserWindow {
         };
         match desk::change_tier(&mut self.workspace, &mut self.tabs, index, tier, now_ms()) {
             Ok(true) => {
-                self.reveal_tab |= index == self.active;
+                // 任一成员移入文件夹都可能改变整组在虚拟列表中的位置。
+                self.reveal_tab |= index == self.active
+                    || (self.split_active() && self.workspace.current().split.contains(id));
                 self.persist_workspace();
                 cx.notify();
             }

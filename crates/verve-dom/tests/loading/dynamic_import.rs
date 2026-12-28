@@ -139,6 +139,60 @@ fn drain_all(page: &mut Page, loader: &AsyncLoader, queue: &RefCell<Vec<PendingF
 }
 
 #[test]
+fn nested_template_before_static_imports_waits_for_both_modulepreloads() {
+    on_page(|| {
+        let html = r#"<!doctype html>
+            <script>
+              window.log = [];
+              window.addEventListener('error', () => window.log.push('error'), true);
+            </script>
+            <link rel="modulepreload" href="/a.js">
+            <link rel="modulepreload" href="/b.js">
+            <script type="module" src="/main.js"
+                    onload="window.log.push('loaded')"
+                    onerror="window.log.push('failed')"></script>"#;
+        let files = [
+            ("a.js", "window.log.push('a'); export const n = 1;"),
+            ("b.js", "window.log.push('b'); export const n = 2;"),
+            (
+                "main.js",
+                r#"const path = x => `/${String(`${x}/${x}`)}/a/b`;
+                   import * as a from "./a.js";
+                   import * as b from "./b.js";
+                   window.log.push(path(a.n + b.n));"#,
+            ),
+        ];
+        let (mut page, loader, counts, queue) = make_page(&files, &[]);
+        page.document
+            .load_html(&mut page.runtime, "app://site/index.html", html);
+        page.document.pump_loads(&mut page.runtime);
+        page.settle();
+        assert_eq!(queue.borrow().len(), 3);
+
+        // 入口先到，预加载按声明的逆序返回。每次放行一项，让加载器有机会执行脚本。
+        for path in ["/main.js", "/b.js", "/a.js"] {
+            assert_eq!(page.eval("window.log.join(',')"), "", "before {path}");
+            let (req, done) = {
+                let mut pending = queue.borrow_mut();
+                let at = pending
+                    .iter()
+                    .position(|(r, _)| r.url.path() == path)
+                    .unwrap();
+                pending.remove(at)
+            };
+            done(loader.answer(req));
+            page.document.pump_loads(&mut page.runtime);
+            page.settle();
+        }
+        drain_all(&mut page, &loader, &queue);
+        assert_eq!(page.eval("window.log.join(',')"), "a,b,/3/3/a/b,loaded");
+        for path in ["main.js", "a.js", "b.js"] {
+            assert_eq!(counts.borrow().get(path).copied(), Some(1), "{path}");
+        }
+    });
+}
+
+#[test]
 fn literal_dynamic_import_fetches_only_when_called_and_shares_the_request() {
     on_page(|| {
         let html = r#"<!doctype html>

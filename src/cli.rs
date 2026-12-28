@@ -802,9 +802,12 @@ pub(crate) fn install_expose_gc(context: &mut Context) -> JsResult<()> {
 /// Whether anything can still make progress; see the module's exit rule.
 fn alive(runtime: &mut Runtime) -> bool {
     let context = runtime.context();
+    #[cfg(feature = "web-worker")]
+    if crate::worker::alive(context) {
+        return true;
+    }
     crate::has_ref_timers(context)
         || crate::process::stdin_keeps_alive(context)
-        || crate::worker::alive(context)
         || crate::worker_threads::alive(context)
         || crate::network::keeps_alive(context)
         || crate::addon::has_active(context)

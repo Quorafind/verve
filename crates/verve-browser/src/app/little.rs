@@ -19,6 +19,7 @@ use verve_webview::GpuiMeasurer;
 use super::BrowserWindow;
 use crate::cookies::BrowserCookies;
 use crate::shell::keys::{KeyInput, LittleShortcut};
+use crate::shell::navigation::APP_NAME;
 use crate::ui::chrome::{
     NavButtons, TOP_FRAME_HEIGHT, render_canvas_frame, render_window_controls,
 };
@@ -173,6 +174,11 @@ fn allow_focus() -> bool {
     !std::env::var_os("VERVE_NO_FOCUS").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+pub(super) fn supports_backdrop(cx: &App) -> bool {
+    // X11 只能提供透明窗口，不能保证窗口后的文字被模糊。
+    !cx.is_test() && (cfg!(any(windows, target_os = "macos")) || cx.compositor_name() == "Wayland")
+}
+
 fn window_options(little: bool, cx: &App) -> WindowOptions {
     let (width, height, min_width, min_height) = if little {
         (720., 620., 480., 320.)
@@ -183,8 +189,13 @@ fn window_options(little: bool, cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(display_id, size(px(width), px(height)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_background: if !little && supports_backdrop(cx) {
+            gpui::WindowBackgroundAppearance::Blurred
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        },
         titlebar: Some(TitlebarOptions {
-            title: Some("Verve Browser".into()),
+            title: Some(APP_NAME.into()),
             appears_transparent: true,
             ..TitlebarOptions::default()
         }),
@@ -459,6 +470,6 @@ impl BrowserWindow {
             .flex_col()
             .bg(rgb(theme.chrome))
             .child(bar)
-            .child(render_canvas_frame(viewport, false, false, theme))
+            .child(render_canvas_frame(viewport, false, false, false, theme))
     }
 }

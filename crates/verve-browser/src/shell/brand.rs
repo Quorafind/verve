@@ -141,8 +141,9 @@ impl<T: Clone> LogoCache<T> {
     ) -> T {
         let mut sets = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(index) = sets.iter().position(|(p, _)| *p == palette) {
-            if index != 0 {
-                let set = sets.remove(index).unwrap();
+            if index != 0
+                && let Some(set) = sets.remove(index)
+            {
                 sets.push_front(set);
             }
         } else {
@@ -160,27 +161,31 @@ impl<T: Clone> LogoCache<T> {
 
 static FRAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
     let doc = roxmltree::Document::parse(LOADING).expect("valid loading SVG");
-    let mut frames = vec![LOADING.to_owned(); FRAME_COUNT];
     let mut edits = Vec::new();
     for track in doc
         .descendants()
         .filter(|node| node.has_tag_name("animate"))
     {
-        let attr = track.attribute("attributeName").unwrap();
+        let attr = track
+            .attribute("attributeName")
+            .expect("loading SVG track must name an attribute");
         let target = track
             .parent_element()
-            .unwrap()
-            .attribute_node(attr)
-            .unwrap();
+            .and_then(|node| node.attribute_node(attr))
+            .expect("loading SVG track must target its parent attribute");
         let times: Vec<f32> = track
             .attribute("keyTimes")
-            .unwrap()
+            .expect("loading SVG track must have key times")
             .split(';')
-            .map(|s| s.parse().unwrap())
+            .map(|s| s.parse().expect("numeric loading SVG key time"))
             .collect();
-        let values: Vec<&str> = track.attribute("values").unwrap().split(';').collect();
+        let values: Vec<&str> = track
+            .attribute("values")
+            .expect("loading SVG track must have key values")
+            .split(';')
+            .collect();
         assert_eq!(times.len(), values.len());
-        let samples = if attr == "d" {
+        let samples: Vec<String> = if attr == "d" {
             // 最后一个点是循环起点，丢掉重复帧。
             assert_eq!(values.len(), FRAME_COUNT + 1);
             values[..FRAME_COUNT]
@@ -188,7 +193,10 @@ static FRAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
                 .map(|v| (*v).to_owned())
                 .collect()
         } else {
-            let numbers: Vec<f32> = values.iter().map(|s| s.parse().unwrap()).collect();
+            let numbers: Vec<f32> = values
+                .iter()
+                .map(|s| s.parse().expect("numeric loading SVG key value"))
+                .collect();
             (0..FRAME_COUNT)
                 .map(|i| {
                     let t = i as f32 / FRAME_COUNT as f32;
@@ -202,17 +210,29 @@ static FRAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
         edits.push((target.range_value(), Some(samples)));
         edits.push((track.range(), None));
     }
-    // 按原文件字节范围从后往前替换，移除动画节点，保留原始渐变和几何结构。
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    for (range, values) in edits {
-        for (i, frame) in frames.iter_mut().enumerate() {
-            frame.replace_range(
-                range.clone(),
-                values.as_ref().map_or("", |v: &Vec<String>| &v[i]),
-            );
-        }
-    }
-    frames
+    // 每帧只存静态片段和当前采样，避免 48 份字符串各自保留整套动画的容量。
+    edits.sort_by_key(|(range, _)| range.start);
+    let fixed = LOADING.len() - edits.iter().map(|(range, _)| range.len()).sum::<usize>();
+    (0..FRAME_COUNT)
+        .map(|i| {
+            let extra: usize = edits
+                .iter()
+                .filter_map(|(_, v)| v.as_ref())
+                .map(|v| v[i].len())
+                .sum();
+            let mut frame = String::with_capacity(fixed + extra);
+            let mut start = 0;
+            for (range, samples) in &edits {
+                frame.push_str(&LOADING[start..range.start]);
+                if let Some(values) = samples {
+                    frame.push_str(&values[i]);
+                }
+                start = range.end;
+            }
+            frame.push_str(&LOADING[start..]);
+            frame
+        })
+        .collect()
 });
 
 #[cfg(test)]
@@ -243,6 +263,8 @@ mod tests {
             }
         }
         assert!(FRAMES.iter().all(|s| !s.contains("<animate")));
+        assert_eq!(FRAMES.len(), FRAME_COUNT);
+        assert!(FRAMES.iter().all(|s| s.capacity() <= 2 * s.len()));
         let palette = BrowserTheme::new(false).brand();
         let start = Logo::Loading.bgra(palette, 0);
         assert_eq!(Logo::Loading.bgra(palette, FRAME_COUNT), start);

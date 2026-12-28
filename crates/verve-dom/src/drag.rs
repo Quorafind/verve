@@ -62,6 +62,10 @@ const THRESHOLD: f32 = 4.;
 
 /// What a drag would do if it were dropped where it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum DropEffect {
     /// It would not be accepted.
     #[default]
@@ -94,7 +98,15 @@ impl DropEffect {
 
 /// What a person drags in from outside the window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ExternalDrag {
+    #[cfg_attr(
+        all(feature = "renderer-process", any(unix, windows)),
+        serde(with = "crate::input::native_paths")
+    )]
     pub files: Vec<PathBuf>,
     pub text: Option<String>,
     pub uri_list: Vec<String>,

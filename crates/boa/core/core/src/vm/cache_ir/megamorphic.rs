@@ -59,13 +59,11 @@ impl Default for MegamorphicCache {
 }
 
 impl MegamorphicCache {
-    /// Creates an empty 1,024-entry megamorphic cache.
+    /// Creates an empty cache. Reserve the table only once a site needs it.
     #[must_use]
     pub fn new() -> Self {
-        let mut vec = Vec::with_capacity(CACHE_SIZE);
-        vec.resize_with(CACHE_SIZE, || None);
         Self {
-            entries: vec.into_boxed_slice(),
+            entries: Box::default(),
             hits: 0,
             misses: 0,
         }
@@ -101,7 +99,7 @@ impl MegamorphicCache {
     ) -> Option<MegamorphicHit> {
         let key_hash = Self::hash_key(key);
         let idx = Self::bucket(shape_id, key_hash);
-        let Some(entry) = self.entries[idx].as_ref() else {
+        let Some(entry) = self.entries.get(idx).and_then(Option::as_ref) else {
             self.misses += 1;
             return None;
         };
@@ -153,6 +151,13 @@ impl MegamorphicCache {
     ) {
         let key_hash = Self::hash_key(&key);
         let idx = Self::bucket(shape_id, key_hash);
+        if self.entries.is_empty() {
+            // 未触发超多态属性访问的文档不需要整张表。首次写入后保留容量，
+            // 避免在 GC 清空缓存后反复分配。
+            let mut entries = Vec::with_capacity(CACHE_SIZE);
+            entries.resize_with(CACHE_SIZE, || None);
+            self.entries = entries.into_boxed_slice();
+        }
         self.entries[idx] = Some(Entry {
             shape_id,
             key_hash,
@@ -230,5 +235,43 @@ impl MegamorphicCache {
     #[must_use]
     pub const fn stats(&self) -> (u64, u64) {
         (self.hits, self.misses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{JsObject, cell::cell_shape_ptr};
+
+    #[test]
+    fn lazy_table_accounts_for_misses_and_reuses_its_storage_after_gc() {
+        let object = JsObject::with_null_proto();
+        let shape = cell_shape_ptr(object.cell_ptr());
+        let name = JsString::from("item");
+        let mut cache = MegamorphicCache::default();
+        assert!(cache.entries.is_empty());
+        assert!(cache.lookup(shape, 9, &name).is_none());
+        assert_eq!(cache.stats(), (0, 1));
+        assert!(cache.collect_live_for_key(&name, 4).is_empty());
+        cache.clear();
+        assert!(cache.entries.is_empty());
+
+        let hit = MegamorphicHit {
+            kind: MegamorphicKind::OwnFixed,
+            holder: None,
+            slot_index: 2,
+        };
+        cache.insert(shape, 9, name.clone(), hit, None);
+        assert_eq!(cache.entries.len(), CACHE_SIZE);
+        let storage = cache.entries.as_ptr();
+        assert_eq!(cache.lookup(shape, 9, &name).unwrap().slot_index, 2);
+        assert_eq!(cache.collect_live_for_key(&name, 4).len(), 1);
+        assert!(cache.lookup(shape, 8, &name).is_none());
+        cache.clear();
+        assert!(cache.lookup(shape, 9, &name).is_none());
+        assert_eq!(cache.stats(), (1, 3));
+        cache.insert(shape, 9, name.clone(), hit, None);
+        assert_eq!(cache.entries.as_ptr(), storage);
+        assert_eq!(cache.lookup(shape, 9, &name).unwrap().slot_index, 2);
     }
 }

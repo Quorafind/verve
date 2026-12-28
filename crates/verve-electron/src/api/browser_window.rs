@@ -80,6 +80,13 @@ fn init(this: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<()
     let fields = Fields::new(given.as_ref());
     let state = shared(context);
     let mut read = window_options::read(&fields, &state.app.name(), context)?;
+    #[cfg(feature = "browser-components")]
+    if let Some(options) = &given
+        && state.hub.supports_browser_components()
+    {
+        read.options.browser_components =
+            super::browser_components::initial_config(options, context)?;
+    }
     let preferences = fields.object("webPreferences", context)?;
     let forced = state.app.sandbox_forced();
     let prefs = web_preferences::read(&Fields::new(preferences.as_ref()), forced, context)?;
@@ -109,6 +116,14 @@ fn init(this: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<()
     {
         let st = record.state.borrow();
         let (width, height) = WindowState::inside_of(st.bounds.width, st.bounds.height, st.frame);
+        #[cfg(feature = "browser-components")]
+        let (width, height) = st
+            .browser_components
+            .as_ref()
+            .map_or((width, height), |config| {
+                let bounds = st.content_bounds();
+                config.electron_viewport((bounds.width, bounds.height))
+            });
         if width > 0. && height > 0. {
             // Seed the renderer with the predicted content viewport immediately so first layout
             // overlaps GPU/window creation instead of laying out at the 1280x800 default first.

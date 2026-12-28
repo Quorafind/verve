@@ -71,11 +71,11 @@ pub(super) fn start(
     cx: &mut Context,
 ) -> JsResult<()> {
     let mut url = with(fetch, |f| f.hop.url.clone());
-    let route = route_of(fetch, &url, cx)?;
+    let route = route_of(fetch, &url, transport.as_ref(), cx)?;
     url.set_fragment(None);
     let id = fresh_id();
     let lenient = crate::browser_net::web_page(cx);
-    let (request, hop) = with(fetch, |f| {
+    let (request, hop, resource_type) = with(fetch, |f| {
         f.request = HeapVal::undefined();
         f.message = HeapVal::undefined();
         let hop = &mut f.hop;
@@ -92,7 +92,7 @@ pub(super) fn start(
             credentials: hop.credentials(),
             cache: hop.cache,
         };
-        (request, hop.sends)
+        (request, hop.sends, hop.resource_type)
     });
     let flight = Flight {
         id,
@@ -108,14 +108,19 @@ pub(super) fn start(
         .borrow_mut()
         .flights
         .insert(id, flight);
-    transport.start(request, TransportReply::new(id, inbox(cx)));
+    transport.start(request, TransportReply::new(id, inbox(cx), resource_type));
     Ok(())
 }
 
 /// How the hop reaches its server: what the host chose for it, else the realm's own proxy
 /// configuration, which `http.request` reads for the realm's `fetch` the same way (`NO_PROXY`,
 /// and `HTTP_PROXY` for `https:` when there is no `HTTPS_PROXY`).
-fn route_of(fetch: &JsObject, url: &url::Url, cx: &mut Context) -> JsResult<TransportRoute> {
+fn route_of(
+    fetch: &JsObject,
+    url: &url::Url,
+    transport: &dyn Transport,
+    cx: &mut Context,
+) -> JsResult<TransportRoute> {
     let refused = |message: &str, cx: &mut Context| {
         crate::native::coded_error(cx, message, "ERR_PROXY_INVALID_CONFIG")
     };
@@ -142,6 +147,8 @@ fn route_of(fetch: &JsObject, url: &url::Url, cx: &mut Context) -> JsResult<Tran
             })
         }
         Route::Unsupported(message) => Err(refused(&message, cx)),
+        // 只在宿主负责本跳路由时跳过 realm 的本地探测，仍执行上面的显式策略。
+        Route::Realm if transport.resolves_proxy() => Ok(TransportRoute::Direct),
         Route::Realm => {
             let Some(config) = crate::network::proxy_config(cx) else {
                 return Ok(TransportRoute::Direct);

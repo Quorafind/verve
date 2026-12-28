@@ -1,8 +1,13 @@
-use crate::workspace::SpaceColor;
+mod glass;
+
+pub use glass::GlassSurface;
+
+use crate::workspace::{Glass, Space, SpaceColor};
 
 #[derive(Clone, Copy)]
 pub struct BrowserTheme {
     space_color: SpaceColor,
+    pub glass: GlassSurface,
     pub chrome: u32,
     pub toolbar: u32,
     pub page: u32,
@@ -38,16 +43,26 @@ impl BrowserTheme {
         }
     }
 
-    /// 空间色用于浏览器外框和品牌标识，页面与正文保持系统明暗模式下的对比度。
-    pub fn tinted(mut self, color: SpaceColor, dark: bool) -> Self {
+    pub fn for_space(space: &Space, dark: bool) -> Self {
+        Self::for_glass(space.color, space.glass, dark)
+    }
+
+    pub fn for_glass(color: SpaceColor, glass: Glass, dark: bool) -> Self {
+        Self::new(dark).with_glass(color, glass, dark)
+    }
+
+    pub fn tinted(self, color: SpaceColor, dark: bool) -> Self {
+        self.with_glass(color, Glass::default(), dark)
+    }
+
+    /// 网页不继承外框透明度，文字、图标和控件仍使用不透明的对比色。
+    fn with_glass(mut self, color: SpaceColor, glass: Glass, dark: bool) -> Self {
         let accent = color.accent(dark);
         let tint = |base, amount| mix(base, accent, amount);
         self.space_color = color;
         self.accent = accent;
-        self.chrome = tint(
-            if dark { 0x17181d } else { 0xffffff },
-            if dark { 10 } else { 11 },
-        );
+        self.glass = GlassSurface::new(accent, glass, dark);
+        self.chrome = mix(self.glass.start, self.glass.end, 35);
         self.tab_inactive = self.chrome;
         self.tab_hover = tint(self.chrome, 9);
         self.border = tint(if dark { 0x31333a } else { 0xf4f4f6 }, 17);
@@ -55,9 +70,10 @@ impl BrowserTheme {
         self.address = tint(self.chrome, 6);
         if dark {
             self.tab_active = tint(self.chrome, 16);
-            self.muted = 0xb0b4c0;
+            self.muted = 0xb9bdc9;
         } else {
-            self.muted = 0x565e70;
+            // 高浓度的冷色起点偏深，次要文字也需随之加深。
+            self.muted = mix(0x4b5368, 0x40485b, u32::from(glass.intensity.min(100)));
         }
         self
     }
@@ -66,6 +82,7 @@ impl BrowserTheme {
         if dark {
             Self {
                 space_color: SpaceColor::Iris,
+                glass: GlassSurface::solid(0x001a_1b22),
                 chrome: 0x001a_1b22,
                 toolbar: 0x0020_222b,
                 page: 0x0014_151b,
@@ -84,6 +101,7 @@ impl BrowserTheme {
         } else {
             Self {
                 space_color: SpaceColor::Iris,
+                glass: GlassSurface::solid(0x00ee_eef4),
                 chrome: 0x00ee_eef4,
                 toolbar: 0x00f6_f6fa,
                 page: 0x00ff_ffff,

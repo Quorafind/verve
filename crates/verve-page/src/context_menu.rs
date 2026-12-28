@@ -3,6 +3,10 @@
 use verve_dom::{Document, NodeId, Pointer};
 
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ContextMenuParams {
     /// 视口内的 CSS 像素。宿主负责加上页面在窗口中的偏移。
     pub x: f32,

@@ -3,8 +3,6 @@
 use super::JsString;
 use crate::{JsStr, StaticString};
 use pastey::paste;
-use rustc_hash::FxHashMap;
-use std::sync::LazyLock;
 
 macro_rules! well_known_statics {
     ( $( $(#[$attr:meta])* ($name:ident, $string:literal) ),+$(,)? ) => {
@@ -64,12 +62,7 @@ impl StaticJsStrings {
     #[inline]
     #[must_use]
     pub fn get_string(string: &JsStr<'_>) -> Option<JsString> {
-        if string.len() > MAX_STATIC_LENGTH {
-            return None;
-        }
-
-        let static_str = *RAW_STATICS_CACHE.get(string)?;
-        Some(JsString::from_static(static_str))
+        lookup(string).map(JsString::from_static)
     }
 
     /// The one-code-unit string for the Latin-1 character `byte`, with no allocation.
@@ -84,11 +77,7 @@ impl StaticJsStrings {
     #[inline]
     #[must_use]
     pub fn get_js_str(string: &JsStr<'_>) -> Option<JsStr<'static>> {
-        if string.len() > MAX_STATIC_LENGTH {
-            return None;
-        }
-
-        Some(RAW_STATICS_CACHE.get(string)?.str)
+        lookup(string).map(|s| s.str)
     }
 
     // Some consts are only used on certain features, which triggers the unused lint.
@@ -257,9 +246,62 @@ const MAX_STATIC_LENGTH: usize = {
     max
 };
 
-/// Map from a `JsStr` to its corresponding `StaticJsString`.
-static RAW_STATICS_CACHE: LazyLock<FxHashMap<JsStr<'static>, &'static StaticString>> =
-    LazyLock::new(|| RAW_STATICS.iter().map(|s| (s.str, s)).collect());
+// 固定词表在编译期建索引。每个进程共享只读页，不再在初始化 JS 时建堆表。
+// 槽号从 1 开始，0 表示链尾。只存偏移，避免引入额外的指针重定位。
+const BUCKETS: usize = 1024;
+
+struct StaticIndex {
+    first: [u16; BUCKETS],
+    next: [u16; RAW_STATICS.len()],
+}
+
+const fn bucket(string: JsStr<'_>) -> usize {
+    let len = string.len();
+    if len == 0 {
+        return 0;
+    }
+    // 词表固定且短。长度和三个码元只用于选桶，命中前仍比较完整字符串。
+    let (first, last, mid) = match string.variant() {
+        crate::JsStrVariant::Latin1(s) => (s[0] as usize, s[len - 1] as usize, s[len / 2] as usize),
+        crate::JsStrVariant::Utf16(s) => (s[0] as usize, s[len - 1] as usize, s[len / 2] as usize),
+    };
+    (((len * 31 + first) * 31 + last) * 31 + mid) % BUCKETS
+}
+
+static INDEX: StaticIndex = {
+    assert!(RAW_STATICS.len() <= u16::MAX as usize);
+    let mut index = StaticIndex {
+        first: [0; BUCKETS],
+        next: [0; RAW_STATICS.len()],
+    };
+    let mut i = 0;
+    while i < RAW_STATICS.len() {
+        let slot = bucket(RAW_STATICS[i].str);
+        index.next[i] = index.first[slot];
+        #[allow(clippy::cast_possible_truncation)]
+        let entry = (i + 1) as u16;
+        index.first[slot] = entry;
+        i += 1;
+    }
+    index
+};
+
+#[inline]
+fn lookup(string: &JsStr<'_>) -> Option<&'static StaticString> {
+    if string.len() > MAX_STATIC_LENGTH {
+        return None;
+    }
+    let mut slot = INDEX.first[bucket(*string)];
+    while slot != 0 {
+        let i = usize::from(slot - 1);
+        let item = &RAW_STATICS[i];
+        if item.str == *string {
+            return Some(item);
+        }
+        slot = INDEX.next[i];
+    }
+    None
+}
 
 /// Array of raw static strings that aren't reference counted.
 const RAW_STATICS: &[StaticString] = &[
@@ -990,3 +1032,36 @@ const RAW_STATICS: &[StaticString] = &[
     StaticString::new(JsStr::latin1("_".as_bytes())),
     StaticString::new(JsStr::latin1("$".as_bytes())),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_index_preserves_both_encodings_and_checks_collisions() {
+        let mut sizes = [0; BUCKETS];
+        for item in RAW_STATICS {
+            sizes[bucket(item.str)] += 1;
+            let bytes = item.str.as_latin1().unwrap();
+            let wide = bytes.iter().copied().map(u16::from).collect::<Vec<_>>();
+            for key in [item.str, JsStr::utf16(&wide)] {
+                let found = StaticJsStrings::get_js_str(&key).unwrap();
+                assert_eq!(found.as_latin1(), Some(bytes));
+                let string = StaticJsStrings::get_string(&key).unwrap();
+                assert_eq!(string.as_str().as_latin1(), Some(bytes));
+            }
+        }
+        assert!(sizes.iter().all(|&size| size <= 4));
+        let collision = JsStr::latin1(b"lxngth");
+        assert_eq!(bucket(collision), bucket(JsStr::latin1(b"length")));
+        for key in [
+            collision,
+            JsStr::latin1(b"length?"),
+            JsStr::latin1(&[b'x'; MAX_STATIC_LENGTH + 1]),
+            JsStr::utf16(&[0xd800, 0x00e9]),
+        ] {
+            assert!(StaticJsStrings::get_js_str(&key).is_none());
+            assert!(StaticJsStrings::get_string(&key).is_none());
+        }
+    }
+}

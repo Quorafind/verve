@@ -33,8 +33,8 @@ use crate::tree::{BoxTree, Builder, read_props, root_font_size};
 pub struct UpdateStats {
     /// Whether the list the engine hands out is not the one it had.
     pub changed: bool,
-    /// How many boxes were laid out: all of them for a full layout, only the dirtied boxes for an
-    /// incremental reread/patch, and none for a repaint or a scroll.
+    /// How many boxes were laid out: boxes actually solved when retaining a solver, the dirtied
+    /// boxes for an incremental reread/patch, and none for a repaint or a scroll.
     pub relayout_nodes: usize,
     /// Whether this update rebuilt `BoxTree` from scratch (`Step::Full`).
     pub full: bool,

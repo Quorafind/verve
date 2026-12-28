@@ -18,6 +18,7 @@ const apps = [
   '02-spa-dashboard',
   '03-list2000-scroll',
   '04-cjk-markdown-files',
+  '06-browser-components',
 ];
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verve-electron-showcase-'));

@@ -1,6 +1,6 @@
 //! 在标签的页面线程提交 Boost，主窗口从不等待脚本执行。
 
-use super::{TabSession, WebPageGuest};
+use super::{Job, Reply, TabSession, WebPageGuest};
 use crate::boosts::origin;
 
 const SHEET: &str = "verve-boost";
@@ -14,11 +14,11 @@ impl TabSession {
         script: Option<String>,
     ) -> async_channel::Receiver<Result<(), String>> {
         let (tx, rx) = async_channel::bounded(1);
-        if let Some(isolate) = self.isolate.as_ref().filter(|_| self.committed) {
-            isolate.send(move |guest, _| {
-                let result = guest.apply_boost(&site, &css, script.as_deref());
-                // 关闭标签后对应的编辑器可直接丢弃结果。
-                let _ = tx.try_send(result);
+        if let Some(renderer) = self.renderer.as_ref().filter(|_| self.committed) {
+            renderer.request(Job::Boost { site, css, script }, move |reply| {
+                if let Reply::Boost(result) = reply {
+                    let _ = tx.try_send(result);
+                }
             });
         }
         rx
@@ -38,7 +38,12 @@ impl WebPageGuest {
         self.publish.needs_publish = true;
     }
 
-    fn apply_boost(&mut self, site: &str, css: &str, script: Option<&str>) -> Result<(), String> {
+    pub(in crate::page_guest) fn apply_boost(
+        &mut self,
+        site: &str,
+        css: &str,
+        script: Option<&str>,
+    ) -> Result<(), String> {
         if self.lifecycle.frozen
             || self.document.awaiting_commit()
             || origin(&self.document.url()).as_deref() != Some(site)
@@ -83,6 +88,43 @@ mod tests {
             frame_waker: None,
             live_videos: None,
         })
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn renderer_pick_rechecks_origin_and_current_hit() {
+        use verve::isolate::Guest;
+
+        let mut guest = guest();
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://example.test/read",
+            "<!doctype html><style>body{margin:0} aside{display:block;width:180px;height:80px}</style><aside id=ad>Ad</aside>",
+        );
+        guest.tick();
+        guest.publish(1, true).expect("first frame");
+        let node = {
+            let dom = guest.document.dom();
+            dom.query(dom.document, "#ad").expect("visible aside")
+        };
+        let pick = |site: &str, point| Job::PickBoost {
+            site: site.to_owned(),
+            node,
+            point,
+        };
+        let site = "https://example.test";
+        assert!(matches!(
+            pick(site, [50., 50.]).apply(&mut guest),
+            Reply::PickBoost(Some(_))
+        ));
+        assert!(matches!(
+            pick("https://other.test", [50., 50.]).apply(&mut guest),
+            Reply::PickBoost(None)
+        ));
+        assert!(matches!(
+            pick(site, [300., 50.]).apply(&mut guest),
+            Reply::PickBoost(None)
+        ));
     }
 
     #[test]

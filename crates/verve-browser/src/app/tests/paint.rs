@@ -109,8 +109,8 @@ fn browser_corner_overlays_do_not_square_off_or_round_internal_pane_edges(cx: &m
     check_rings(cx, 8);
     view.update_in(cx, |b, window, cx| {
         b.split_with(b.tabs[0].id, b.tabs[1].id, false, window, cx);
-        assert_eq!(b.page_corners(0), [0., 0., 0., CONTENT_RADIUS]);
-        assert_eq!(b.page_corners(1), [0., 0., CONTENT_RADIUS, 0.]);
+        assert_eq!(b.page_corners(0), [CONTENT_RADIUS, 0., 0., CONTENT_RADIUS]);
+        assert_eq!(b.page_corners(1), [0., CONTENT_RADIUS, CONTENT_RADIUS, 0.]);
         assert_eq!(
             b.tabs[0].view.read(cx).viewport_corners(),
             b.page_corners(0)

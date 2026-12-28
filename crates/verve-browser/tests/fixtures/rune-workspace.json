@@ -1,6 +1,7 @@
 [
   { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
-  { "t": 0.10, "type": "click", "key": "new-space", "hold": 0.035 },
+  { "t": 0.07, "type": "click", "key": "sidebar-create", "hold": 0.02 },
+  { "t": 0.12, "type": "click", "key": "new-space", "hold": 0.025 },
   { "t": 0.17, "type": "move", "key": "command-palette", "wait_s": 5 },
   { "t": 0.21, "type": "type", "text": "Research", "every": 0.01 },
   { "t": 0.34, "type": "key", "name": "Enter" },
@@ -8,7 +9,8 @@
   { "t": 0.50, "type": "click", "key": "new-folder", "hold": 0.035 },
   { "t": 0.61, "type": "type", "text": "Reading", "every": 0.01 },
   { "t": 0.73, "type": "key", "name": "Enter" },
-  { "t": 0.81, "type": "click", "key": "manage-profiles", "hold": 0.035 },
+  { "t": 0.76, "type": "click", "key": "sidebar-library", "hold": 0.02 },
+  { "t": 0.82, "type": "click", "key": "manage-profiles", "hold": 0.035 },
   { "t": 0.90, "type": "move", "key": "command-palette", "wait_s": 5 },
   { "t": 0.94, "type": "click", "key": "palette-row-0", "hold": 0.035 },
   { "t": 1.02, "type": "type", "text": "Lab", "every": 0.01 },

@@ -12,6 +12,8 @@ use verve_dom::Rect;
 
 mod abspos;
 mod anchor;
+#[cfg(test)]
+mod retry_tests;
 mod scroll;
 
 use abspos::{follow_ghosts, resolve_abs_negative_imcb, resolve_abs_vertical_auto_margins};
@@ -881,6 +883,31 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid, measurer: &dyn TextM
     changed
 }
 
+fn place_column_item(
+    taffy: &mut LayoutTree<Ifc>,
+    node: taffy::NodeId,
+    col: i16,
+    row: i16,
+    span: u16,
+) -> bool {
+    let Ok(current) = taffy.style(node) else {
+        return false;
+    };
+    let track = |start: i16, count| taffy::Line {
+        start: GridPlacement::Line(start.into()),
+        end: GridPlacement::Span(count),
+    };
+    let column = track(col, span);
+    let row = track(row, 1);
+    if current.grid_column == column && current.grid_row == row {
+        return false;
+    }
+    let mut style = current.clone();
+    style.grid_column = column;
+    style.grid_row = row;
+    taffy.set_style(node, style).is_ok()
+}
+
 /// Resolves CSS Multi-column containers (`column-count` / `column-width` / `column-gap`) into
 /// balanced equal-width grid columns sized against each container's available inline width.
 fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
@@ -932,17 +959,8 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
                 let is_span = |c: usize| tree.boxes[c].props.column_span_all;
                 if is_span(flow_children[seg_start]) {
                     let child_taffy = tree.boxes[flow_children[seg_start]].taffy;
-                    if let Ok(mut cs) = tree.taffy.style(child_taffy).cloned() {
-                        cs.grid_column = taffy::Line {
-                            start: GridPlacement::Line(1.into()),
-                            end: GridPlacement::Span(cols as u16),
-                        };
-                        cs.grid_row = taffy::Line {
-                            start: GridPlacement::Line(cursor_row.into()),
-                            end: GridPlacement::Span(1),
-                        };
-                        changed |= tree.taffy.set_style(child_taffy, cs).is_ok();
-                    }
+                    changed |=
+                        place_column_item(&mut tree.taffy, child_taffy, 1, cursor_row, cols as u16);
                     cursor_row += 1;
                     seg_start += 1;
                     continue;
@@ -957,17 +975,7 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
                     let col = (k / seg_rows).min(cols - 1) as i16 + 1;
                     let row = cursor_row + (k % seg_rows) as i16;
                     let child_taffy = tree.boxes[child_idx].taffy;
-                    if let Ok(mut cs) = tree.taffy.style(child_taffy).cloned() {
-                        cs.grid_column = taffy::Line {
-                            start: GridPlacement::Line(col.into()),
-                            end: GridPlacement::Span(1),
-                        };
-                        cs.grid_row = taffy::Line {
-                            start: GridPlacement::Line(row.into()),
-                            end: GridPlacement::Span(1),
-                        };
-                        changed |= tree.taffy.set_style(child_taffy, cs).is_ok();
-                    }
+                    changed |= place_column_item(&mut tree.taffy, child_taffy, col, row, 1);
                 }
                 cursor_row += seg_rows as i16;
                 seg_start = seg_end;
@@ -977,7 +985,7 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
             flow_children.len().div_ceil(cols).max(1)
         };
         let taffy_node = tree.boxes[index].taffy;
-        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
+        let Ok(current) = tree.taffy.style(taffy_node) else {
             continue;
         };
         let mut style = current.clone();
@@ -997,7 +1005,7 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
             taffy::GridAutoFlow::Column
         };
         style.gap.width = length(mc.gap);
-        if style != current {
+        if style != *current {
             changed |= tree.taffy.set_style(taffy_node, style).is_ok();
         }
     }
@@ -1015,7 +1023,7 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
         if !node.props.follow.is_settled_after() {
             continue;
         }
-        let Ok(mut style) = tree.taffy.style(node.taffy).cloned() else {
+        let Ok(style) = tree.taffy.style(node.taffy) else {
             continue;
         };
         let [top, right, bottom, left] = laid.border[index];
@@ -1128,13 +1136,19 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
         }
         let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
         let sized = |px: f32, side: usize| length(if border_box { px + around[side] } else { px });
+        let mut size = style.size;
         if (content[0] - wanted[0]).abs() > 0.01 {
-            style.size.width = sized(wanted[0], 0);
+            size.width = sized(wanted[0], 0);
         }
         if (content[1] - wanted[1]).abs() > 0.01 {
-            style.size.height = sized(wanted[1], 1);
+            size.height = sized(wanted[1], 1);
         }
-        changed |= tree.taffy.set_style(node.taffy, style).is_ok();
+        // 最小或最大尺寸会让实际几何与比例值不同。只有输入约束改变才需重新求解。
+        if size != style.size {
+            let mut updated = style.clone();
+            updated.size = size;
+            changed |= tree.taffy.set_style(node.taffy, updated).is_ok();
+        }
     }
     changed
 }

@@ -564,6 +564,33 @@ impl Lowerer<'_, '_> {
         Ok(self.b.block_params(done_bb)[0])
     }
 
+    pub(super) fn lower_test_shape_dynamic(
+        &mut self,
+        obj: ValueId,
+        expected_shape: ValueId,
+    ) -> ValRes {
+        let v = self.clif_val(obj)?;
+        let exp_raw = self.clif_val(expected_shape)?;
+        let (chk_hdr, done_bb) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done_bb, I8);
+        let is_obj = self.is_object_tag(v);
+        let zero = self.b.ins().iconst(I8, 0);
+        self.b
+            .ins()
+            .brif(is_obj, chk_hdr, &[], done_bb, &[BlockArg::Value(zero)]);
+
+        self.b.switch_to_block(chk_hdr);
+        let ptr = self.untag_pointer(v);
+        let raw_hdr = self.load_t(I64, ptr, 0);
+        let actual = self.b.ins().band_imm_s(raw_hdr, -8);
+        let exp = self.untag_pointer(exp_raw);
+        let ok = self.b.ins().icmp(IntCC::Equal, actual, exp);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(ok)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
     /// Fast-path `ToBoolean` covering `Bool`, `Null`/`Undefined`, `Int32`, `Float64`, `Symbol`,
     /// and non-host JS objects (`InstanceType < Host`, excluding Annex B `IsHTMLDDA`).
     pub(super) fn lower_to_bool(&mut self, val: ValueId, fs: FsId) -> ValRes {

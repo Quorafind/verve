@@ -39,10 +39,13 @@ mod invoke;
 mod window;
 mod worlds;
 
+#[cfg(feature = "web-worker")]
 pub(crate) use host_event::{address_event, finish_event};
 
+#[cfg(feature = "intl")]
+pub(crate) use abort::iterate;
 use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
-pub(crate) use abort::{abort, dependent_signal, iterate, new_signal};
+pub(crate) use abort::{abort, dependent_signal, new_signal};
 pub use hooks::{EventParent, EventScope, is_composed, set_event_parent, set_event_scope};
 pub use host::{
     hold, host_id, host_target_beside_in, host_target_in, keep, kept, legacy_host_target_in,
@@ -103,6 +106,7 @@ pub(crate) enum Kind {
         name: String,
         closed: bool,
     },
+    #[cfg(feature = "websocket")]
     Socket {
         url: String,
         state: u16,

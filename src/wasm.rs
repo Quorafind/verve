@@ -563,6 +563,7 @@ fn bytes_from(value: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
 }
 
 /// Refuses in a `vm` context made with `codeGeneration: { wasm: false }`.
+#[cfg(feature = "node")]
 fn generation_allowed(context: &mut Context) -> JsResult<()> {
     if crate::vm::wasm_allowed(context) {
         return Ok(());
@@ -575,6 +576,7 @@ fn generation_allowed(context: &mut Context) -> JsResult<()> {
 }
 
 fn compile(bytes: &[u8], context: &mut Context) -> JsResult<JsObject> {
+    #[cfg(feature = "node")]
     generation_allowed(context)?;
     let engine = engine(context);
     let module = Module::new(&engine, bytes)
@@ -631,6 +633,7 @@ fn owned(value: &JsValue, kind: &str, context: &mut Context) -> Option<(Rc<Wasm>
 }
 
 fn instantiate(module: &Module, imports: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+    #[cfg(feature = "node")]
     generation_allowed(context)?;
     let (id, wasm) = new_wasm(context);
     let mut linker = wasmi::Linker::<HostData>::new(module.engine());

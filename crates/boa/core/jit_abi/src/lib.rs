@@ -1245,11 +1245,20 @@ pub enum RuntimeFn {
     StringIndexOf = 48,
     /// Safepoint-backed `String.prototype.includes(search[, pos])` fast path.
     StringIncludes = 49,
+    /// Safepoint-backed `Object.prototype.hasOwnProperty` / `Object.hasOwn` fast path.
+    HasOwnProperty = 50,
+    /// Safepoint-backed `CreateForInIterator` returning either a cached `ElementsCell` (`idx >= 0`)
+    /// or a negative `Int32` generic iterator-stack handle.
+    CreateForInIter = 51,
+    /// Zero-GC helper returning the active T2 invocation's actual argument count (`Int32`).
+    GetActualArgc = 52,
+    /// Zero-GC helper returning the active T2 invocation's `idx`-th argument (`HOLE_BITS` on bailout).
+    GetActualArg = 53,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 50;
+    pub const COUNT: usize = 54;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

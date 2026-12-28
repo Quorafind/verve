@@ -1,10 +1,12 @@
 //! Node 22's shared package resolution rules. ESM never probes extensions or directory indexes.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "node")]
 use std::rc::Rc;
 
 use url::Url;
 
+#[cfg(feature = "node")]
 pub(crate) use crate::package_json::{Json as Value, Object};
 use crate::vfs::View;
 
@@ -47,7 +49,7 @@ fn refused(path: &Path) -> ResolveError {
 pub(crate) fn file_url(path: &Path) -> Result<Url> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Url::from_file_path(crate::modules::clean(path)).map_err(|()| {
+        Url::from_file_path(crate::esm::clean(path)).map_err(|()| {
             error(
                 "ERR_INVALID_FILE_URL_PATH",
                 format!("Invalid absolute path: {}", path.display()),
@@ -56,7 +58,7 @@ pub(crate) fn file_url(path: &Path) -> Result<Url> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let cleaned = crate::modules::clean(path);
+        let cleaned = crate::esm::clean(path);
         let raw = cleaned.to_string_lossy();
         let norm = if raw.starts_with('/') {
             format!("file://{raw}")
@@ -101,6 +103,7 @@ pub(crate) fn file_path(url: &Url) -> Result<PathBuf> {
     }
 }
 
+#[cfg(feature = "node")]
 pub(crate) fn manifest(view: &View, dir: &Path) -> Result<Option<Rc<Value>>> {
     if let Some(Some(cached)) =
         crate::permission::with_manifest_cache(|cache| cache.get(dir).cloned())
@@ -142,6 +145,7 @@ pub(crate) fn manifest(view: &View, dir: &Path) -> Result<Option<Rc<Value>>> {
 /// that file, so a lookup that went on would report it missing. A folder that does not exist is
 /// not asked about: Node's `--permission` also refuses those for `require`, but `verve run` is
 /// confined by default, and a missing optional dependency must stay `MODULE_NOT_FOUND` there.
+#[cfg(feature = "node")]
 fn ensure_package_readable(root: &Path) -> Result<()> {
     let path = root.join("package.json");
     if crate::permission::resolution_may_read(&path) {
@@ -151,6 +155,7 @@ fn ensure_package_readable(root: &Path) -> Result<()> {
     }
 }
 
+#[cfg(feature = "node")]
 pub(crate) fn scope(view: &View, path: &Path) -> Result<Option<(PathBuf, Rc<Value>)>> {
     let mut dir = path.parent();
     while let Some(at) = dir {
@@ -216,13 +221,13 @@ fn resolve_inner(rules: &Rules<'_>, specifier: &str, parent: &Url) -> Result<Url
             format!("Invalid module specifier '{specifier}'"),
         ));
     }
-    if crate::node::MODULES
-        .iter()
-        .any(|(name, _)| *name == specifier)
-        && !crate::node::PREFIX_ONLY.contains(&specifier)
+    #[cfg(feature = "node")]
     {
-        return Url::parse(&format!("node:{specifier}"))
-            .map_err(|e| error("ERR_INVALID_MODULE_SPECIFIER", e.to_string()));
+        if crate::node::NAMES.contains(&specifier) && !crate::node::PREFIX_ONLY.contains(&specifier)
+        {
+            return Url::parse(&format!("node:{specifier}"))
+                .map_err(|e| error("ERR_INVALID_MODULE_SPECIFIER", e.to_string()));
+        }
     }
     if let Ok(url) = Url::parse(specifier) {
         return Ok(url);
@@ -232,88 +237,99 @@ fn resolve_inner(rules: &Rules<'_>, specifier: &str, parent: &Url) -> Result<Url
             .join(specifier)
             .map_err(|e| error("ERR_UNSUPPORTED_RESOLVE_REQUEST", e.to_string()));
     }
-    if specifier.starts_with('#') {
-        if specifier == "#" || specifier.starts_with("#/") {
-            return Err(error(
-                "ERR_INVALID_MODULE_SPECIFIER",
-                format!("Invalid package import '{specifier}'"),
-            ));
-        }
-        let path = file_path(parent)?;
-        if let Some((root, json)) = scope(rules.view, &path)?
-            && let Some(map) = json.get("imports").and_then(Value::as_object)
-            && let Some(target) = map_match(rules, map, specifier, &root, true)?
-        {
-            return Ok(target);
-        }
-        return Err(error(
-            "ERR_PACKAGE_IMPORT_NOT_DEFINED",
-            format!("Package import specifier '{specifier}' is not defined in {parent}"),
-        ));
-    }
-    let (name, subpath) = package_name(specifier)?;
-    let path = file_path(parent).map_err(|_| {
-        error(
-            "ERR_UNSUPPORTED_RESOLVE_REQUEST",
-            format!("Cannot resolve '{specifier}' from {parent}"),
-        )
-    })?;
-    if let Some((root, json)) = scope(rules.view, &path)?
-        && json.get("name").and_then(Value::as_str) == Some(name)
-        && let Some(exports) = json.get("exports").filter(|v| !v.is_null())
+    #[cfg(not(feature = "node"))]
     {
-        return exports_resolve(rules, &root, exports, &subpath);
+        Err(error(
+            "ERR_MODULE_NOT_FOUND",
+            format!("Failed to resolve module specifier '{specifier}'"),
+        ))
     }
-    let mut at = path.parent();
-    while let Some(dir) = at {
-        if dir.file_name().is_none_or(|s| s != "node_modules") {
-            let root = dir.join("node_modules").join(name);
-            if crate::fs::sys::is_dir(rules.view, &root) {
-                ensure_package_readable(&root)?;
-                let json = manifest(rules.view, &root)?;
-                if let Some(exports) = json
-                    .as_ref()
-                    .and_then(|j| j.get("exports"))
-                    .filter(|v| !v.is_null())
-                {
-                    return exports_resolve(rules, &root, exports, &subpath);
-                }
-                if subpath != "." {
-                    let candidate = root.join(&subpath[2..]);
-                    if rules.mode == Mode::Require
-                        && let Some(file) = legacy_main(rules.view, &candidate)
-                    {
-                        return file_url(&file);
-                    }
-                    return file_url(&candidate);
-                }
-                let main = json
-                    .as_ref()
-                    .and_then(|j| j.get("main"))
-                    .and_then(Value::as_str);
-                if let Some(main) = main {
-                    let candidate = root.join(main);
-                    if let Some(file) = legacy_main(rules.view, &candidate) {
-                        return file_url(&file);
-                    }
-                }
-                if let Some(file) = legacy_main(rules.view, &root.join("index")) {
-                    return file_url(&file);
-                }
+    #[cfg(feature = "node")]
+    {
+        if specifier.starts_with('#') {
+            if specifier == "#" || specifier.starts_with("#/") {
                 return Err(error(
-                    "ERR_MODULE_NOT_FOUND",
-                    format!("Cannot find package entry '{specifier}' imported from {parent}"),
+                    "ERR_INVALID_MODULE_SPECIFIER",
+                    format!("Invalid package import '{specifier}'"),
                 ));
             }
+            let path = file_path(parent)?;
+            if let Some((root, json)) = scope(rules.view, &path)?
+                && let Some(map) = json.get("imports").and_then(Value::as_object)
+                && let Some(target) = map_match(rules, map, specifier, &root, true)?
+            {
+                return Ok(target);
+            }
+            return Err(error(
+                "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+                format!("Package import specifier '{specifier}' is not defined in {parent}"),
+            ));
         }
-        at = dir.parent();
+        let (name, subpath) = package_name(specifier)?;
+        let path = file_path(parent).map_err(|_| {
+            error(
+                "ERR_UNSUPPORTED_RESOLVE_REQUEST",
+                format!("Cannot resolve '{specifier}' from {parent}"),
+            )
+        })?;
+        if let Some((root, json)) = scope(rules.view, &path)?
+            && json.get("name").and_then(Value::as_str) == Some(name)
+            && let Some(exports) = json.get("exports").filter(|v| !v.is_null())
+        {
+            return exports_resolve(rules, &root, exports, &subpath);
+        }
+        let mut at = path.parent();
+        while let Some(dir) = at {
+            if dir.file_name().is_none_or(|s| s != "node_modules") {
+                let root = dir.join("node_modules").join(name);
+                if crate::fs::sys::is_dir(rules.view, &root) {
+                    ensure_package_readable(&root)?;
+                    let json = manifest(rules.view, &root)?;
+                    if let Some(exports) = json
+                        .as_ref()
+                        .and_then(|j| j.get("exports"))
+                        .filter(|v| !v.is_null())
+                    {
+                        return exports_resolve(rules, &root, exports, &subpath);
+                    }
+                    if subpath != "." {
+                        let candidate = root.join(&subpath[2..]);
+                        if rules.mode == Mode::Require
+                            && let Some(file) = legacy_main(rules.view, &candidate)
+                        {
+                            return file_url(&file);
+                        }
+                        return file_url(&candidate);
+                    }
+                    let main = json
+                        .as_ref()
+                        .and_then(|j| j.get("main"))
+                        .and_then(Value::as_str);
+                    if let Some(main) = main {
+                        let candidate = root.join(main);
+                        if let Some(file) = legacy_main(rules.view, &candidate) {
+                            return file_url(&file);
+                        }
+                    }
+                    if let Some(file) = legacy_main(rules.view, &root.join("index")) {
+                        return file_url(&file);
+                    }
+                    return Err(error(
+                        "ERR_MODULE_NOT_FOUND",
+                        format!("Cannot find package entry '{specifier}' imported from {parent}"),
+                    ));
+                }
+            }
+            at = dir.parent();
+        }
+        Err(error(
+            "ERR_MODULE_NOT_FOUND",
+            format!("Cannot find package '{name}' imported from {parent}"),
+        ))
     }
-    Err(error(
-        "ERR_MODULE_NOT_FOUND",
-        format!("Cannot find package '{name}' imported from {parent}"),
-    ))
 }
 
+#[cfg(feature = "node")]
 fn package_name(specifier: &str) -> Result<(&str, String)> {
     let end = if specifier.starts_with('@') {
         let Some(first) = specifier.find('/') else {
@@ -345,6 +361,7 @@ fn package_name(specifier: &str) -> Result<(&str, String)> {
     ))
 }
 
+#[cfg(feature = "node")]
 fn legacy_main(view: &View, path: &Path) -> Option<PathBuf> {
     let is_file = |path: &Path| crate::fs::sys::is_file(view, path);
     if is_file(path) {
@@ -365,6 +382,7 @@ fn legacy_main(view: &View, path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "node")]
 fn exports_resolve(rules: &Rules<'_>, root: &Path, exports: &Value, subpath: &str) -> Result<Url> {
     let target = if let Some(map) = exports.as_object() {
         let dots = map.keys().filter(|k| k.starts_with('.')).count();
@@ -397,6 +415,7 @@ fn exports_resolve(rules: &Rules<'_>, root: &Path, exports: &Value, subpath: &st
     })
 }
 
+#[cfg(feature = "node")]
 fn map_match(
     rules: &Rules<'_>,
     map: &Object,
@@ -433,6 +452,7 @@ fn map_match(
     Ok(None)
 }
 
+#[cfg(feature = "node")]
 fn invalid_segments(path: &str) -> bool {
     let decoded = decode_url_escapes(path)
         .unwrap_or_else(|_| path.into())
@@ -442,12 +462,14 @@ fn invalid_segments(path: &str) -> bool {
         .any(|part| part == "." || part == ".." || part.eq_ignore_ascii_case("node_modules"))
 }
 
+#[cfg(feature = "node")]
 enum Target {
     Unmatched,
     Blocked,
     Url(Url),
 }
 
+#[cfg(feature = "node")]
 impl Target {
     fn url(self) -> Option<Url> {
         match self {
@@ -457,6 +479,7 @@ impl Target {
     }
 }
 
+#[cfg(feature = "node")]
 fn package_target(
     rules: &Rules<'_>,
     target: &Value,
@@ -574,6 +597,7 @@ pub(crate) fn finalize(view: &View, mut url: Url) -> Result<Url> {
 
 /// `text` with its `%XX` escapes undone, as UTF-8; an escape or text that is not one is the
 /// resolution's `ERR_INVALID_URL`.
+#[cfg(feature = "node")]
 pub(crate) fn decode_url_escapes(text: &str) -> Result<String> {
     let bytes = crate::encoding::percent_decode_strict(text)
         .map_err(|message| error("ERR_INVALID_URL", message))?;

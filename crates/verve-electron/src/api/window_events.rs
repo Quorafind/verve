@@ -29,6 +29,16 @@ pub(crate) fn shell_event(context: &mut Context, window: WindowId, event: Window
     let Some(record) = state.windows.live(window) else {
         return;
     };
+    #[cfg(feature = "browser-components")]
+    match event {
+        WindowEvent::BrowserAction(action) => {
+            return super::browser_components::action(context, &record, action);
+        }
+        WindowEvent::BrowserComponentsChanged(config) => {
+            return super::browser_components::committed(context, &record, config);
+        }
+        _ => {}
+    }
     record.state.borrow_mut().observe(&event);
     state.follow_modal(&record);
     if matches!(event, WindowEvent::FirstPaint) {

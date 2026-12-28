@@ -1,0 +1,9 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "click", "key": "layout-handle", "hold": 0.03 },
+  { "t": 0.22, "type": "drag", "key": "layout-card-tabs", "to": "layout-drop-left", "dur": 0.22 },
+  { "t": 0.54, "type": "drag", "key": "layout-card-address", "to": "layout-drop-hidden", "dur": 0.22 },
+  { "t": 0.88, "type": "click", "key": "layout-done", "hold": 0.03 },
+  { "t": 1.01, "type": "drag", "key": "sidebar-resize-handle-right", "dx": -48, "dur": 0.24 },
+  { "t": 1.40, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

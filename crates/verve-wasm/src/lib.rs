@@ -42,6 +42,38 @@ use crate::fonts::WasmFontSystem;
 const MAX_CONSOLE_LINES: usize = 40;
 const WHITE: [f32; 4] = [1., 1., 1., 1.];
 
+// 单个页面最多保留 12 MiB 的 RGBA 像素。缩略预览可以低于 1 倍，
+// 超过预算时仅减少物理采样，DOM 和输入仍使用原始 CSS 尺寸。
+#[derive(Clone, Copy, PartialEq)]
+struct Viewport {
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+impl Viewport {
+    fn new(width: u32, height: u32, scale: f32) -> Self {
+        Self {
+            width: width.clamp(160, 1920),
+            height: height.clamp(120, 1440),
+            scale: if scale.is_finite() && scale > 0. {
+                scale.clamp(0.125, 8.)
+            } else {
+                1.
+            },
+        }
+    }
+
+    fn target(self) -> (u32, u32, f32) {
+        screenshot::raster_target(
+            (self.width as f32, self.height as f32, self.scale),
+            4096,
+            3 * 1024 * 1024,
+        )
+        .unwrap_or((self.width, self.height, 1.))
+    }
+}
+
 #[derive(Serialize)]
 struct ConsoleEntry {
     level: &'static str,
@@ -60,6 +92,8 @@ struct FrameReport {
     wants_frame: bool,
     width: u32,
     height: u32,
+    pixel_width: u32,
+    pixel_height: u32,
     console: Vec<ConsoleEntry>,
 }
 
@@ -71,36 +105,32 @@ pub struct VerveSandbox {
     document: Document,
     layout: PageLayout,
     console: Rc<RefCell<Vec<ConsoleEntry>>>,
-    width: u32,
-    height: u32,
+    viewport: Viewport,
     last_list: Option<Arc<DisplayList>>,
-    framebuffer: Vec<u8>,
+    framebuffer: Option<tiny_skia::Pixmap>,
 }
 
 #[wasm_bindgen]
 impl VerveSandbox {
     /// Creates a new sandboxed Verve browser instance at CSS pixel dimensions `(width, height)`.
     #[wasm_bindgen(constructor)]
-    pub fn new(width: u32, height: u32) -> Result<VerveSandbox, JsValue> {
+    pub fn new(width: u32, height: u32, scale: Option<f32>) -> Result<VerveSandbox, JsValue> {
         install_panic_hook();
-        let width = width.clamp(160, 1920);
-        let height = height.clamp(120, 1440);
+        let viewport = Viewport::new(width, height, scale.unwrap_or(1.));
         let fonts = Arc::new(WasmFontSystem::new());
         let console = Rc::new(RefCell::new(Vec::new()));
         let (runtime, document, layout) =
-            create_session(Arc::clone(&fonts), Rc::clone(&console), width, height)
+            create_session(Arc::clone(&fonts), Rc::clone(&console), viewport)
                 .map_err(|e| JsValue::from_str(&e))?;
-        let framebuffer = vec![255u8; (width as usize) * (height as usize) * 4];
         Ok(Self {
             fonts,
             runtime,
             document,
             layout,
             console,
-            width,
-            height,
+            viewport,
             last_list: None,
-            framebuffer,
+            framebuffer: None,
         })
     }
 
@@ -112,8 +142,7 @@ impl VerveSandbox {
         if let Ok((runtime, document, layout)) = create_session(
             Arc::clone(&self.fonts),
             Rc::clone(&self.console),
-            self.width,
-            self.height,
+            self.viewport,
         ) {
             self.runtime = runtime;
             self.document = document;
@@ -127,11 +156,10 @@ impl VerveSandbox {
     }
 
     /// Resizes the logical CSS viewport and re-renders the current document.
-    pub fn resize(&mut self, width: u32, height: u32) -> String {
+    pub fn resize(&mut self, width: u32, height: u32, scale: Option<f32>) -> String {
         let t_total = Instant::now();
-        let width = width.clamp(160, 1920);
-        let height = height.clamp(120, 1440);
-        if width == self.width && height == self.height {
+        let viewport = Viewport::new(width, height, scale.unwrap_or(self.viewport.scale));
+        if viewport == self.viewport {
             return self.report_only(
                 false,
                 0.,
@@ -140,10 +168,13 @@ impl VerveSandbox {
                 "default",
             );
         }
-        self.width = width;
-        self.height = height;
-        self.document
-            .set_viewport(&mut self.runtime, width as f32, height as f32);
+        self.viewport = viewport;
+        self.document.set_viewport_with_scale(
+            &mut self.runtime,
+            viewport.width as f32,
+            viewport.height as f32,
+            viewport.scale,
+        );
         self.drain_after_action();
         self.render_frame(true, t_total, "default")
     }
@@ -349,20 +380,22 @@ impl VerveSandbox {
 
     /// Pointer to the straight-alpha RGBA8 framebuffer inside WASM linear memory.
     pub fn framebuffer_ptr(&self) -> *const u8 {
-        self.framebuffer.as_ptr()
+        self.framebuffer
+            .as_ref()
+            .map_or(std::ptr::null(), |p| p.data().as_ptr())
     }
 
-    /// Byte length (`width * height * 4`) of the RGBA8 framebuffer.
+    /// Byte length (`pixel_width * pixel_height * 4`) of the RGBA8 framebuffer.
     pub fn framebuffer_len(&self) -> usize {
-        self.framebuffer.len()
+        self.framebuffer.as_ref().map_or(0, |p| p.data().len())
     }
 
     pub fn width(&self) -> u32 {
-        self.width
+        self.viewport.width
     }
 
     pub fn height(&self) -> u32 {
-        self.height
+        self.viewport.height
     }
 
     pub fn wants_frame(&self) -> bool {
@@ -397,18 +430,25 @@ impl VerveSandbox {
             let t_raster = Instant::now();
             let images = build_image_table(&self.document);
             let videos = VideoFrameTable::default();
-            if let Some(pixmap) = screenshot::render_with_text(
-                &list,
-                &images,
-                &videos,
-                (self.width, self.height),
+            let (width, height, scale) = self.viewport.target();
+            let raster = screenshot::LayerRaster {
+                list: &list,
+                images: &images,
+                videos: &videos,
+                glyphs: self.fonts.as_ref(),
+                scale,
+            };
+            self.framebuffer = raster.render_viewport(
+                (width, height),
                 Some(WHITE),
                 &|_| None,
-                self.fonts.as_ref(),
-            ) {
-                let mut pixels = pixmap.take();
-                unpremultiply(&mut pixels);
-                self.framebuffer = pixels;
+                self.framebuffer.take(),
+            );
+            if let Some(frame) = &mut self.framebuffer {
+                unpremultiply(frame.data_mut());
+            } else {
+                self.last_list = None;
+                return r#"{"ok":false}"#.to_owned();
             }
             raster_ms = t_raster.elapsed().as_secs_f64() * 1000.;
         }
@@ -443,8 +483,10 @@ impl VerveSandbox {
             total_ms: (total_ms * 100.).round() / 100.,
             cursor,
             wants_frame: self.wants_frame(),
-            width: self.width,
-            height: self.height,
+            width: self.viewport.width,
+            height: self.viewport.height,
+            pixel_width: self.framebuffer.as_ref().map_or(0, |p| p.width()),
+            pixel_height: self.framebuffer.as_ref().map_or(0, |p| p.height()),
             console: entries,
         };
         serde_json::to_string(&report).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
@@ -468,8 +510,7 @@ impl VerveSandbox {
 fn create_session(
     fonts: Arc<WasmFontSystem>,
     console: Rc<RefCell<Vec<ConsoleEntry>>>,
-    width: u32,
-    height: u32,
+    viewport: Viewport,
 ) -> Result<(Runtime, Document, PageLayout), String> {
     let mut runtime = Runtime::new();
     let sink_buf = Rc::clone(&console);
@@ -493,7 +534,8 @@ fn create_session(
     let document = verve_dom::install(
         &mut runtime,
         Options {
-            viewport: (width as f32, height as f32),
+            viewport: (viewport.width as f32, viewport.height as f32),
+            device_pixel_ratio: viewport.scale,
             ..Options::default()
         },
     )

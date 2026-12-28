@@ -1,12 +1,12 @@
-//! 原生侧栏只构建可见行。导航、命令入口与空间切换始终留在滚动区外。
+//! 左右侧栏和顶部复用工具、空间切换及列表行。只有列表随内容滚动。
 #[cfg(test)]
 mod hover_tests;
+mod lists;
 mod rows;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, Role, ScrollStrategy, SharedString, Stateful,
-    Window, div, px, rgb, uniform_list,
+    AnyElement, ClickEvent, Context, Div, Role, SharedString, Stateful, Window, div, px, rgb, rgba,
 };
 
 use super::{
@@ -14,8 +14,11 @@ use super::{
     commands::{Action, Mode, Name},
     settings::Section,
 };
+use crate::shell::components::{Component, Control, Dock, TOP_ROW_HEIGHT};
 use crate::shell::layout::TitlebarStyle;
-use crate::ui::chrome::{DraggedTab, NavButtons, render_sidebar_header};
+use crate::shell::sidebar::{GUTTER, MenuKind, space_icon, visible_spaces};
+use crate::ui::chrome::DraggedTab;
+pub(super) use crate::ui::components::hint;
 use crate::ui::icons::{ChromeIcon as Icon, render_icon};
 use crate::ui::theme::BrowserTheme;
 
@@ -29,22 +32,40 @@ impl BrowserWindow {
     pub(super) fn can_reveal_sidebar(&self) -> bool {
         self.workspace.experiments.hover_sidebar
             && !self.sidebar_open
+            && self.workspace.components.visible(Dock::Left).next().is_some()
             && !self.dom_fullscreen
             && self.little.is_none()
             && self.peek_parent().is_none()
-            && !self.interaction_blocked()
+            // 菜单会拦截网页交互，但主题预览仍需保留已经展开的侧栏。
+            && (!self.interaction_blocked()
+                || (self.sidebar_hover.visible && self.sidebar_menu.is_some()))
+    }
+
+    pub(super) fn over_floating_sidebar(
+        &self,
+        p: gpui::Point<gpui::Pixels>,
+        window: &Window,
+    ) -> bool {
+        self.sidebar_hover.visible
+            && p.x >= px(0.)
+            && p.x < px(self.sidebar_width)
+            && p.y >= px(0.)
+            && p.y < window.viewport_size().height - px(self.devtools_reserved_height())
     }
 
     pub(super) fn drag_sidebar(
         &mut self,
         event: &gpui::DragMoveEvent<DraggedTab>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.bounds.contains(&event.event.position) {
+        let p = event.event.position;
+        if event.bounds.contains(&p) {
             // 捕获阶段先清除上一行的落点，随后由命中的子行指定新落点。
             self.set_tab_drop_slot(None, cx);
-        } else {
+        }
+        // 所有停靠区都能收到同一帧移动。离开右栏或顶部并不等于离开左侧浮层。
+        if self.sidebar_hover.visible && !self.over_floating_sidebar(p, window) {
             self.sidebar_hover = Hover::default();
             cx.notify();
         }
@@ -57,11 +78,11 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         if !*entered {
+            if self.sidebar_hover.visible && self.sidebar_menu.is_some() {
+                return;
+            }
             // GPUI 启动拖动也会报告悬停结束。此时由浮层的拖动监听器检测真正离开。
-            if self.sidebar_hover.visible
-                && cx.has_active_drag()
-                && window.mouse_position().x < px(self.sidebar_width)
-            {
+            if cx.has_active_drag() && self.over_floating_sidebar(window.mouse_position(), window) {
                 return;
             }
             // 丢弃计时任务即可取消尚未触发的展开，不留下过期的延时回调。
@@ -92,50 +113,10 @@ impl BrowserWindow {
     }
 }
 
-const NEW_TAB: &str = if cfg!(target_os = "macos") {
-    "⌘ T"
-} else {
-    "Ctrl T"
-};
-
-struct Hint(SharedString, BrowserTheme);
-
-impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.1;
-        div()
-            .max_w(px(350.))
-            .px(px(9.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .bg(rgb(theme.toolbar))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .shadow_sm()
-            .text_color(rgb(theme.text))
-            .text_size(px(12.))
-            .child(self.0.clone())
-    }
-}
-
-pub(super) fn hint(
-    element: Stateful<Div>,
-    text: impl Into<SharedString>,
-    theme: BrowserTheme,
-) -> Stateful<Div> {
-    let text = text.into();
-    element
-        .aria_label(text.clone())
-        .tooltip(move |_, cx| cx.new(|_| Hint(text.clone(), theme)).into())
-}
-
-fn button(
+fn control(
     key: &'static str,
-    title: &'static str,
-    icon: Icon,
-    action: Action,
+    title: impl Into<SharedString>,
     theme: BrowserTheme,
-    cx: &mut Context<BrowserWindow>,
 ) -> Stateful<Div> {
     hint(
         div()
@@ -153,11 +134,22 @@ fn button(
     .items_center()
     .justify_center()
     .hover(move |s| s.bg(rgb(theme.tab_hover)))
-    .child(render_icon(icon, 15., theme.text))
-    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-        cx.stop_propagation();
-        this.run_action(action, "", window, cx);
-    }))
+}
+
+fn button(
+    key: &'static str,
+    title: impl Into<SharedString>,
+    icon: Icon,
+    action: Action,
+    theme: BrowserTheme,
+    cx: &mut Context<BrowserWindow>,
+) -> Stateful<Div> {
+    control(key, title, theme)
+        .child(render_icon(icon, 15., theme.text))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.run_action(action, "", window, cx);
+        }))
 }
 
 fn clip() -> Div {
@@ -167,19 +159,40 @@ fn clip() -> Div {
 impl BrowserWindow {
     pub(super) fn window_tools(
         &self,
-        window: &Window,
+        width: f32,
+        inline: bool,
         theme: BrowserTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let width = f32::from(window.viewport_size().width)
-            - if self.sidebar_open {
-                self.sidebar_width
-            } else {
-                350.
-            };
+        let config = &self.workspace.components;
         let split = self.split_active();
-        let mut tools = div().flex().items_center().flex_shrink_0().gap(px(3.));
-        if !self.sidebar_open && width > 228. {
+        let site = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.settings.is_none());
+        let new_tab = !self.sidebar_open
+            && !self.sidebar_hover.visible
+            && config.dock(Component::Tabs) == Dock::Left
+            && config.is_visible(Component::Tabs)
+            && !config.is_visible(Component::TabBar);
+        // 仅共享系统标题栏时需要按剩余宽度取舍。隐藏的按钮不占位。
+        const GAP: f32 = 3.;
+        let mut room = width + GAP;
+        let mut take = |enabled: bool| {
+            if enabled && (!inline || room >= TitlebarStyle::BUTTON_SIZE + GAP) {
+                room -= TitlebarStyle::BUTTON_SIZE + GAP;
+                true
+            } else {
+                false
+            }
+        };
+        let shield = take(config.control_visible(Control::PrivacyShield));
+        let show_split = take(config.control_visible(Control::SplitView));
+        let show_new = take(new_tab);
+        let save = take(site && config.control_visible(Control::SaveSnapshot));
+        let boost = take(site && config.control_visible(Control::EditBoost));
+        let mut tools = div().flex().items_center().flex_shrink_0().gap(px(GAP));
+        if show_new {
             tools = tools.child(button(
                 "new-tab",
                 "Search or new tab",
@@ -189,31 +202,27 @@ impl BrowserWindow {
                 cx,
             ));
         }
-        if width > 340.
-            && self
-                .tabs
-                .get(self.active)
-                .is_some_and(|t| t.settings.is_none())
-        {
-            tools = tools
-                .child(button(
-                    "save-snapshot",
-                    "Save a snapshot of this view",
-                    Icon::Camera,
-                    Action::Save,
-                    theme,
-                    cx,
-                ))
-                .child(button(
-                    "edit-boost",
-                    "Customize this site",
-                    Icon::Brush,
-                    Action::Boosts,
-                    theme,
-                    cx,
-                ));
+        if save {
+            tools = tools.child(button(
+                "save-snapshot",
+                "Save a snapshot of this view",
+                Icon::Camera,
+                Action::Save,
+                theme,
+                cx,
+            ));
         }
-        if width > 242. {
+        if boost {
+            tools = tools.child(button(
+                "edit-boost",
+                "Customize this site",
+                Icon::Brush,
+                Action::Boosts,
+                theme,
+                cx,
+            ));
+        }
+        if show_split {
             tools = tools.child(
                 button(
                     "split-view",
@@ -227,7 +236,7 @@ impl BrowserWindow {
             );
         }
         tools
-            .child(self.shield_button(width, theme, cx))
+            .when(shield, |t| t.child(self.shield_button(width, theme, cx)))
             .into_any_element()
     }
 
@@ -259,279 +268,90 @@ impl BrowserWindow {
         }
     }
 
-    pub(super) fn render_sidebar_panel(
-        &mut self,
-        nav: NavButtons,
-        address: AnyElement,
-        loading: bool,
+    fn menu_button(
+        &self,
+        kind: MenuKind,
         theme: BrowserTheme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let header = render_sidebar_header(
-            Box::new(|this: &mut Self, window, cx| {
-                this.toggle_sidebar(window, cx);
-            }),
-            nav,
-            crate::shell::brand::Logo::for_load(loading, self.workspace.reduce_motion),
-            theme,
-            cx,
-        );
-        let new_tab = Self::new_tab_button(theme, cx);
-        let list = self.sidebar_tab_list(theme, cx);
-        let panel = div()
-            .id("workspace-sidebar")
-            .w(px(self.sidebar_width))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme.chrome));
-        #[cfg(target_os = "macos")]
-        let panel = panel.child(
-            div()
-                .w_full()
-                .h(px(28.))
-                .flex_shrink_0()
-                .window_control_area(gpui::WindowControlArea::Drag),
-        );
-        panel
-            .child(header)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .pt(px(4.))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .w_full()
-                            .items_center()
-                            .child(address)
-                            .when(loading, |bar| {
-                                bar.child(
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left(px(8.))
-                                        .right(px(8.))
-                                        .h(px(2.))
-                                        .rounded_full()
-                                        .bg(rgb(theme.accent)),
-                                )
-                            }),
-                    )
-                    .child(new_tab),
-            )
-            .child(list)
-            .child(self.space_bar(theme, cx))
+    ) -> Stateful<Div> {
+        let open = self.sidebar_menu.as_ref().is_some_and(|m| m.kind == kind);
+        let (key, title, icon, size) = match kind {
+            MenuKind::Library => ("sidebar-library", "Library", Icon::Layers, 17.),
+            MenuKind::Create if open => ("sidebar-create", "Close menu", Icon::TabClose, 17.),
+            MenuKind::Create => ("sidebar-create", "Create", Icon::Plus, 19.),
+            MenuKind::Theme => ("space-theme", "Edit space theme", Icon::Palette, 15.),
+        };
+        control(key, title, theme)
+            .size(px(30.))
+            .rounded(px(8.))
+            .when(open, |s| s.bg(rgb(theme.tab_hover)))
+            .child(render_icon(icon, size, theme.muted))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_sidebar_menu(kind, window, cx);
+                if let Some(menu) = &mut this.sidebar_menu {
+                    let p = event.position();
+                    menu.anchor = Some((p.x.into(), p.y.into()));
+                }
+            }))
     }
 
-    fn new_tab_button(theme: BrowserTheme, cx: &mut Context<Self>) -> Stateful<Div> {
-        button(
-            "new-tab",
-            "Search or new tab",
-            Icon::Plus,
-            Action::Mode(Mode::Search),
-            theme,
-            cx,
-        )
-        .w_full()
-        .h(px(32.))
-        .px(px(9.))
-        .gap(px(8.))
-        .text_size(px(13.))
-        .child(clip().child("New tab"))
-        .child(
-            div()
-                .text_color(rgb(theme.muted))
-                .text_size(px(11.))
-                .child(NEW_TAB),
-        )
-    }
-
-    fn sidebar_tab_list(
-        &mut self,
-        theme: BrowserTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let rows = self.sidebar_rows();
-        if std::mem::take(&mut self.reveal_tab)
-            && let Some(i) = rows.iter().position(|r| r.is_active(&self.tab_scope()))
-        {
-            self.sidebar_scroll
-                .scroll_to_item(i, ScrollStrategy::Nearest);
-        }
-        uniform_list(
-            "workspace-tabs",
-            rows.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                rows[range]
-                    .iter()
-                    .map(|row| this.sidebar_row(*row, theme, cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.sidebar_scroll)
-        .w_full()
-        .flex_1()
-        .min_h(px(0.))
-    }
-
-    fn space_switcher(&self, theme: BrowserTheme, cx: &mut Context<Self>) -> Div {
-        let space = self.workspace.current();
+    fn space_switcher(&self, width: f32, theme: BrowserTheme, cx: &mut Context<Self>) -> Div {
         let mut switcher = div()
+            .debug_selector(|| "space-switcher".into())
             .flex()
             .items_center()
+            .justify_center()
             .gap(px(3.))
             .flex_1()
             .min_w(px(0.));
-        let size = ((self.sidebar_width - 20. - 4. * 28.) / 21.)
-            .floor()
-            .max(2.) as usize;
-        let index = self
-            .workspace
-            .spaces
-            .iter()
-            .position(|s| s.id == space.id)
-            .unwrap_or_default();
-        let first = index
-            .saturating_sub(size / 2)
-            .min(self.workspace.spaces.len().saturating_sub(size));
-        for next in self.workspace.spaces.iter().skip(first).take(size) {
-            let id = next.id;
-            let active = space.id == id;
-            let dot = hint(
-                div().id(("switch-space", id)).role(Role::Button),
-                next.name.clone(),
+        for space in visible_spaces(&self.workspace, width) {
+            let id = space.id;
+            let active = self.workspace.active == id;
+            let color = if active {
+                theme.accent
+            } else {
+                space.color.accent(self.dark)
+            };
+            let entry = hint(
+                div()
+                    .id(("switch-space", id))
+                    .role(Role::Button)
+                    .debug_selector(move || format!("switch-space-{id}")),
+                space.name.clone(),
                 theme,
             )
-            .w(px(18.))
-            .h(px(23.))
-            .rounded(px(6.))
+            .size(px(28.))
+            .rounded(px(8.))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(move |s| s.bg(rgb(theme.tab_hover)))
-            .child(
-                div()
-                    .rounded_full()
-                    .size(px(if active { 10. } else { 6. }))
-                    .bg(rgb(next.color.accent(self.dark)))
-                    .opacity(if active { 1. } else { 0.55 }),
-            )
+            .when(active, |s| s.bg(rgba((color << 8) | 0x20)))
+            .hover(move |s| s.bg(rgba((color << 8) | 0x30)))
+            .child(render_icon(space_icon(space), 16., color))
             .on_click(cx.listener(move |this, _, window, cx| this.switch_space(id, window, cx)));
-            switcher = switcher.child(dot);
+            switcher = switcher.child(entry);
         }
         switcher
     }
 
-    fn space_identity(&self, theme: BrowserTheme, cx: &mut Context<Self>) -> Div {
-        let space = self.workspace.current();
-        let name = self.workspace.profile_name(space.profile).to_owned();
-        let title = button(
-            "manage-spaces",
-            "Switch space or change theme",
-            Icon::Spaces,
-            Action::Mode(Mode::Spaces),
-            theme,
-            cx,
-        )
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(30.))
-        .px(px(6.))
-        .gap(px(7.))
-        .child(
-            clip()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(space.name.clone()),
-        )
-        .child(render_icon(Icon::ChevronDown, 12., theme.muted));
-        let profile = button(
-            "manage-profiles",
-            "Change the profile for this space",
-            Icon::Profile,
-            Action::Mode(Mode::Profiles),
-            theme,
-            cx,
-        )
-        .w_auto()
-        .max_w(px(self.sidebar_width * 0.41))
-        .min_w(px(30.))
-        .px(px(6.))
-        .gap(px(5.))
-        .bg(rgb(theme.address))
-        .child(
-            div()
-                .min_w(px(0.))
-                .text_size(px(11.))
-                .truncate()
-                .child(name),
-        );
+    pub(super) fn space_bar(&self, width: f32, theme: BrowserTheme, cx: &mut Context<Self>) -> Div {
+        let config = &self.workspace.components;
+        let top = config.dock(Component::Spaces) == Dock::Top;
         div()
+            .debug_selector(|| "space-bar".into())
             .flex()
             .items_center()
-            .gap(px(3.))
-            .child(title)
-            .child(profile)
-    }
-
-    fn space_bar(&self, theme: BrowserTheme, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(3.))
-            .pt(px(6.))
-            .pb(px(8.))
-            .mx(px(8.))
+            .h(px(if top { TOP_ROW_HEIGHT } else { 46. }))
+            .mx(px(GUTTER))
             .flex_shrink_0()
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .child(self.space_identity(theme, cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(self.space_switcher(theme, cx))
-                    .child(button(
-                        "new-space",
-                        "New space",
-                        Icon::Plus,
-                        Action::Mode(Mode::Name(Name::NewSpace)),
-                        theme,
-                        cx,
-                    ))
-                    .child(button(
-                        "archive",
-                        "Archived tabs",
-                        Icon::Archive,
-                        Action::Mode(Mode::Archive),
-                        theme,
-                        cx,
-                    ))
-                    .child(button(
-                        "history",
-                        "Browsing history",
-                        Icon::History,
-                        Action::Mode(Mode::History(false)),
-                        theme,
-                        cx,
-                    ))
-                    .child(button(
-                        "settings",
-                        "Settings",
-                        Icon::Settings,
-                        Action::Settings(Section::Settings),
-                        theme,
-                        cx,
-                    )),
-            )
+            .when(config.control_visible(Control::Library), |bar| {
+                bar.child(self.menu_button(MenuKind::Library, theme, cx))
+            })
+            .child(self.space_switcher(width, theme, cx))
+            .when(config.control_visible(Control::Create), |bar| {
+                bar.child(self.menu_button(MenuKind::Create, theme, cx))
+            })
     }
 }

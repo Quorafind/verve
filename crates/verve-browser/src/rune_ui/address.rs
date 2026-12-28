@@ -1,5 +1,6 @@
 use rune::{Color, El, el, row};
 use verve_browser::address_bar::{AddressContent, AddressStyle as Style};
+use verve_browser::shell::components::Component;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 
 use super::{browser::Browser, icons::icon, view::label};
@@ -71,7 +72,7 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
     if !s.editing
         && !s.workspace.reduce_motion
         && s.current().session.is_loading()
-        && (s.is_little() || !(s.workspace.sidebar_open || s.sidebar_hover))
+        && !s.component_visible(Component::Navigation)
     {
         field = field.child(
             super::icons::logo(

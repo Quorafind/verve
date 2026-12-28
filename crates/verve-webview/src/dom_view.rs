@@ -34,6 +34,8 @@ use crate::pictures::Pictures;
 use crate::plan::{self, Plan};
 use crate::popup;
 
+mod frost;
+
 /// What is called as each frame of a window is built.
 pub type Drawn = Rc<dyn Fn(&Window, Option<Rect>)>;
 

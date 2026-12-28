@@ -16,7 +16,13 @@ use crate::{
     error::JsNativeError,
     heap::HeapObj,
     js_string,
-    object::JsObject,
+    object::{
+        JsObject,
+        cell::{
+            cell_map_compact_after_iteration, cell_map_iterator_entries,
+            cell_map_iterator_lock_handle,
+        },
+    },
     property::{Attribute, PropertyNameKind},
     realm::Realm,
     symbol::JsSymbol,
@@ -35,7 +41,7 @@ struct MapIteratorLock {
 
 impl MapIteratorLock {
     fn new(js_object: JsObject<OrderedMap<JsValue>>) -> Self {
-        let lock = js_object.borrow_mut().data_mut().lock_handle();
+        let lock = cell_map_iterator_lock_handle(js_object.cell_ptr());
         lock.set(lock.get() + 1);
         Self {
             map: Some(HeapObj::from_js_object(js_object)),
@@ -51,7 +57,7 @@ impl MapIteratorLock {
             if next == 0
                 && let Some(js_object) = self.map.take()
             {
-                js_object.borrow_mut().data_mut().drop_tombstones();
+                cell_map_compact_after_iteration(js_object.cell_ptr());
             }
         }
     }
@@ -189,7 +195,7 @@ impl MapIterator {
     /// Zero-`JsString`-materialization, zero-`GlobalSlot` raw step over a `MapIterator` cell.
     #[inline]
     pub fn advance_raw_cell(iter_cell: boa_heap::CellPtr) -> RawMapStep {
-        Self::advance_raw_cell_inner(iter_cell, false)
+        crate::object::cell::cell_advance_map_iterator(iter_cell, false)
     }
 
     /// Like [`Self::advance_raw_cell`], but requires `PropertyNameKind::KeyAndValue` (`entries`)
@@ -197,32 +203,27 @@ impl MapIterator {
     #[cfg(feature = "jit")]
     #[inline]
     pub fn advance_entry_raw_cell(iter_cell: boa_heap::CellPtr) -> RawMapStep {
-        Self::advance_raw_cell_inner(iter_cell, true)
+        crate::object::cell::cell_advance_map_iterator(iter_cell, true)
     }
 
+    /// 调用方省略了迭代器写屏障，此处不得新增指向堆对象的引用。
     #[inline]
-    fn advance_raw_cell_inner(iter_cell: boa_heap::CellPtr, require_entry: bool) -> RawMapStep {
-        let Some(mut map_iterator) = crate::object::cell::cell_try_downcast_mut::<Self>(iter_cell)
-        else {
-            return RawMapStep::NotApplicable;
-        };
-        let item_kind = map_iterator.iteration_kind;
+    pub(crate) fn advance_raw_inner(&mut self, require_entry: bool) -> RawMapStep {
+        let item_kind = self.iteration_kind;
         if require_entry && !matches!(item_kind, PropertyNameKind::KeyAndValue) {
             return RawMapStep::NotApplicable;
         }
-        if let Some(ref obj) = map_iterator.iterated_map {
+        if let Some(ref obj) = self.iterated_map {
             let entry = {
                 let map_ref = obj.map.as_ref().expect("a taken lock is still held here");
-                let Some(entries) = crate::object::cell::cell_try_downcast_ref::<OrderedMap<JsValue>>(
-                    map_ref.cell_ptr(),
-                ) else {
+                let Some(entries) = cell_map_iterator_entries(map_ref) else {
                     return RawMapStep::NotApplicable;
                 };
                 let len = entries.full_len();
                 loop {
-                    let element = entries.get_index_raw(map_iterator.next_index);
-                    map_iterator.next_index += 1;
-                    if element.is_some() || map_iterator.next_index >= len {
+                    let element = entries.get_index_raw(self.next_index);
+                    self.next_index += 1;
+                    if element.is_some() || self.next_index >= len {
                         break element;
                     }
                 }
@@ -234,7 +235,7 @@ impl MapIterator {
                     PropertyNameKind::KeyAndValue => RawMapStep::Next(key, Some(value)),
                 };
             }
-            if let Some(obj) = map_iterator.iterated_map.take() {
+            if let Some(obj) = self.iterated_map.take() {
                 obj.release();
             }
         }

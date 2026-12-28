@@ -463,11 +463,7 @@ fn toolbar(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
 
 pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
     cx.caption_color(Color::srgb(t.muted));
-    let (w, h) = WindowLayout {
-        sidebar: None,
-        ..Default::default()
-    }
-    .content_size(cx.window_size());
+    let (w, h) = WindowLayout::default().content_size(cx.window_size());
     let mut frame = col()
         .size(w + 2., h + 2.)
         .padding(1.)

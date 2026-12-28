@@ -1,8 +1,11 @@
 //! CSS filters on a picture: where a filter group ends, how far its blur and shadows reach,
 //! and each filter function applied to a pixmap.
 
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
+#[cfg(feature = "svg-filters")]
+use image::{
+    ExtendedColorType, ImageEncoder,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use verve_dom::canvas::{blur_pixels, premultiply, unpremultiply};
 use verve_layout::FilterOp;
@@ -34,6 +37,7 @@ pub(crate) fn filter_margin(filters: &[FilterOp]) -> f32 {
             FilterOp::DropShadow { offset, blur, .. } => {
                 m += (blur * 3.).ceil() + offset[0].abs().max(offset[1].abs());
             }
+            #[cfg(feature = "svg-filters")]
             FilterOp::SvgFilter { margin, .. } => m += margin.max(0.),
             _ => {}
         }
@@ -53,6 +57,7 @@ pub(crate) fn apply_filters(pixmap: &mut Pixmap, filters: &[FilterOp]) {
             } => {
                 apply_drop_shadow(pixmap, *offset, *blur, *color);
             }
+            #[cfg(feature = "svg-filters")]
             FilterOp::SvgFilter {
                 id, defs, scale, ..
             } => {
@@ -71,6 +76,7 @@ pub(crate) fn apply_filters(pixmap: &mut Pixmap, filters: &[FilterOp]) {
     }
 }
 
+#[cfg(feature = "svg-filters")]
 fn apply_svg_filter(pixmap: &mut Pixmap, id: &str, defs: &str, scale: f32) {
     let (w, h) = (pixmap.width(), pixmap.height());
     let mut straight = pixmap.data().to_vec();
@@ -102,6 +108,7 @@ pub(crate) fn filter_backdrop(backdrop: &Pixmap, filters: &[FilterOp]) -> Option
         .iter()
         .map(|op| match op {
             FilterOp::Blur(radius) => (radius * 3.).ceil().max(0.),
+            #[cfg(feature = "svg-filters")]
             FilterOp::SvgFilter { margin, .. } => margin.max(0.),
             _ => 0.,
         })

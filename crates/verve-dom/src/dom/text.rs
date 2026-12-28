@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use super::{Dom, Mutation, Node, NodeId, NodeKind, utf16_len};
+use super::direction::first_strong;
+use super::marks::Touch;
+use super::{Dom, Mutation, Namespace, Node, NodeId, NodeKind, utf16_len};
 
 impl Dom {
     /// The text of the node's own Text children, as HTML's "child text content" (a
@@ -62,15 +64,48 @@ impl Dom {
             if let Some(own) = self.node_mut(id).and_then(Node::data_mut) {
                 *own = Arc::from(text);
             }
-            self.mark(id);
+            if !old.is_empty()
+                && !text.is_empty()
+                && matches!(self.get(id).map(|n| &n.kind), Some(NodeKind::Text(_)))
+                && first_strong(&old) == first_strong(text)
+            {
+                self.mark_touched(id, Touch::TextData);
+            } else {
+                self.mark(id);
+            }
             self.record(Mutation::CharacterData { target: id, old });
             return;
         }
+        let local = !text.is_empty() && self.replaces_text_run(id, text);
         self.empty(id);
         if !text.is_empty() {
             let run = self.create_text(text);
-            self.append(id, run);
+            // 始终创建新节点并保留选区、观察器及布局记录。后续混合写入由 mark 撤销标记。
+            if self.append(id, run) && local {
+                self.touched.insert(id, Touch::TextReplacement);
+                self.touched.insert(run, Touch::TextData);
+            }
         }
+    }
+
+    fn replaces_text_run(&self, id: NodeId, text: &str) -> bool {
+        let &[child] = self.children(id) else {
+            return false;
+        };
+        // :empty、dir=auto 的方向和子元素顺序都必须不变。表单和插槽另有隐含状态。
+        !self.is_node_changed(id)
+            && !self.is_node_changed(child)
+            && self.get(id).is_some_and(|node| {
+                node.namespace == Namespace::Html
+                    && node.is_element()
+                    && !matches!(
+                        node.tag(),
+                        Some("option" | "select" | "optgroup" | "textarea" | "slot" | "input")
+                    )
+            })
+            && self.shadow_root(id).is_none()
+            && matches!(self.get(child).map(|n| &n.kind),
+                Some(NodeKind::Text(old)) if !old.is_empty() && first_strong(old) == first_strong(text))
     }
 
     /// 解析器追加相邻文本时只扩展尾部，不反复复制已有内容。

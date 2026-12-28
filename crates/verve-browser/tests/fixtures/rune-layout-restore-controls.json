@@ -1,0 +1,10 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "secondary-click", "key": "reload", "hold": 0.03 },
+  { "t": 0.22, "type": "click", "key": "layout-control-home", "hold": 0.03, "wait_s": 5 },
+  { "t": 0.38, "type": "secondary-click", "key": "privacy-shield", "hold": 0.03 },
+  { "t": 0.50, "type": "click", "key": "layout-control-split-view", "hold": 0.03, "wait_s": 5 },
+  { "t": 0.66, "type": "secondary-click", "key": "sidebar-library", "hold": 0.03 },
+  { "t": 0.78, "type": "click", "key": "layout-control-create", "hold": 0.03, "wait_s": 5 },
+  { "t": 1.20, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

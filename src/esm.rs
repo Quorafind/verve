@@ -1,19 +1,23 @@
 //! Native ECMAScript modules: URL identities, Node packages and synthetic CJS/builtin bridges.
 
+pub(crate) mod shared;
+
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(feature = "node")]
+use std::collections::{BTreeSet, HashSet};
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, JsError, JsObject, JsResult, JsString, JsValue, Module, js_string,
-    module::{
-        DynamicImportToken, ModuleLoader, ModuleRequest, Referrer, SyntheticModuleInitializer,
-    },
+    Context, JsError, JsObject, JsResult, JsString, Module, js_string,
+    module::{DynamicImportToken, ModuleLoader, ModuleRequest, Referrer},
     object::builtins::{JsFunction, JsPromise},
-    property::PropertyKey,
-    script::Script,
+};
+#[cfg(feature = "node")]
+use boa_engine::{
+    JsValue, module::SyntheticModuleInitializer, property::PropertyKey, script::Script,
 };
 use url::Url;
 
@@ -21,6 +25,8 @@ use crate::esm_resolve::{self as resolve, Mode};
 use crate::fs::sys;
 use crate::native::{arg_text, closure, js_text};
 use crate::vfs::View;
+
+pub(crate) use shared::{Loaded, clean};
 
 fn module_error(context: &mut Context, message: &str, code: &str) -> JsError {
     if matches!(
@@ -138,13 +144,17 @@ pub(crate) struct Loader {
     sources: RefCell<HashMap<String, String>>,
     formats: RefCell<HashMap<String, bool>>,
     captured_blobs: RefCell<HashMap<String, Vec<u8>>>,
+    #[cfg(feature = "node")]
     builtin_names: RefCell<HashMap<String, Vec<JsString>>>,
+    #[cfg(feature = "node")]
     requiring: RefCell<HashSet<String>>,
+    #[cfg(feature = "node")]
     require_namespaces: RefCell<HashMap<String, JsObject>>,
     conditions: RefCell<Vec<String>>,
     /// What each import resolved to through the resolve hooks, by its referrer and specifier: the
     /// engine asks once while `import()` runs and again to load, and a referrer must get the same
     /// module for the same specifier every time, whatever a hook would answer now.
+    #[cfg(feature = "node")]
     hooked: RefCell<HashMap<(String, String), Url>>,
     /// The wrapper a format decision parsed for a CommonJS module no extension or package named,
     /// by the module's path and the digest of the source it was parsed from: the load that
@@ -152,6 +162,7 @@ pub(crate) struct Loader {
     /// decide and once to run. The digest is there because that load may not come — a module
     /// graph that fails to link leaves the wrapper behind — and a file written since must not
     /// run from it.
+    #[cfg(feature = "node")]
     cjs_wrappers: RefCell<HashMap<PathBuf, (u64, Script)>>,
     /// Per-realm parsed `package.json` cache keyed by directory path (`None` = absent or
     /// unreadable under current grants). Cleared on permission, VFS, or `fs` write mutations.
@@ -189,6 +200,7 @@ pub(crate) fn resolve_error(context: &mut Context, error: resolve::ResolveError)
 /// about trust, and the cache's own key is what authenticates an entry. A byte order mark is
 /// left out, as the wrapper leaves it out: the load that asks for the wrapper passes the text
 /// with it already stripped.
+#[cfg(feature = "node")]
 fn source_digest(source: &str) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -222,12 +234,14 @@ impl Loader {
         }
     }
 
+    #[cfg(feature = "node")]
     pub(crate) fn is_requiring(&self) -> bool {
         !self.requiring.borrow().is_empty()
     }
 
     /// Keeps the wrapper parsed for the file at `path`, whose source is `source`, for the load
     /// that follows the format decision: the same decision, asked again.
+    #[cfg(feature = "node")]
     pub(crate) fn stash_cjs_wrapper(&self, path: &Path, source: &str, script: Script) {
         self.cjs_wrappers
             .borrow_mut()
@@ -236,6 +250,7 @@ impl Loader {
 
     /// The wrapper kept for `path`, when it was parsed from `source`: a file written since the
     /// decision is parsed again rather than run from the code the decision made.
+    #[cfg(feature = "node")]
     pub(crate) fn take_cjs_wrapper(&self, path: &Path, source: &str) -> Option<Script> {
         let (digest, script) = self
             .cjs_wrappers
@@ -277,6 +292,7 @@ impl Loader {
         request: &ModuleRequest,
         context: &mut Context,
     ) -> Option<Url> {
+        #[cfg(feature = "node")]
         if !self.web() && crate::module_hooks::resolving(context) {
             return None;
         }
@@ -346,10 +362,18 @@ impl Loader {
 
     /// Whether the import being resolved is the web's: its world's rules, else the realm's.
     fn web(&self) -> bool {
-        match self.rules.get() {
-            ModuleRules::Web | ModuleRules::Sealed => true,
-            ModuleRules::Node => false,
-            ModuleRules::Page => self.web_only.get(),
+        #[cfg(not(feature = "node"))]
+        {
+            let _ = self;
+            true
+        }
+        #[cfg(feature = "node")]
+        {
+            match self.rules.get() {
+                ModuleRules::Web | ModuleRules::Sealed => true,
+                ModuleRules::Node => false,
+                ModuleRules::Page => self.web_only.get(),
+            }
         }
     }
 
@@ -389,6 +413,7 @@ impl Loader {
             .get(&world)
             .copied()
             .unwrap_or_default();
+        #[cfg(feature = "node")]
         if matches!(rules, ModuleRules::Node | ModuleRules::Sealed) {
             let path = if foreign { None } else { referrer.path() };
             if path.is_none_or(|path| self.is_document(path)) {
@@ -459,7 +484,8 @@ impl Loader {
         let hooked = self.source_hook.borrow().clone();
         let web = self.web();
         // A world with Node loads local modules as its page's preload does, trusted.
-        let refused = self.local_refused.get() && self.rules.get() != ModuleRules::Node;
+        let refused = self.local_refused.get()
+            && (!cfg!(feature = "node") || self.rules.get() != ModuleRules::Node);
         if map.is_none() && hooked.is_none() && !web && !refused {
             return Ok(Web::Left(specifier.to_owned()));
         }
@@ -547,7 +573,10 @@ impl Loader {
 
     /// The conditions an import resolves under, as a resolve hook is told them.
     pub(crate) fn condition_names(&self) -> Vec<String> {
+        #[cfg(feature = "node")]
         let mut names = vec!["node".to_owned(), "import".to_owned()];
+        #[cfg(not(feature = "node"))]
+        let mut names = vec!["import".to_owned()];
         names.extend(self.conditions.borrow().iter().cloned());
         names
     }
@@ -569,8 +598,13 @@ impl Loader {
         }
         if let Some(parent) = parent {
             let text = parent.to_string_lossy();
+            #[cfg(feature = "node")]
+            let node = |url: &Url| url.scheme() == "node";
+            #[cfg(not(feature = "node"))]
+            let node = |_: &Url| false;
             if let Ok(url) = Url::parse(&text)
-                && (matches!(url.scheme(), "file" | "data" | "blob" | "node")
+                && (matches!(url.scheme(), "file" | "data" | "blob")
+                    || node(&url)
                     || self.is_hosted(&url))
             {
                 return Ok(url);
@@ -592,6 +626,7 @@ impl Loader {
         check_file: bool,
         context: &mut Context,
     ) -> JsResult<Url> {
+        #[cfg(feature = "node")]
         if mode == Mode::Import && !self.web() && crate::module_hooks::resolving(context) {
             let parent = self.parent(parent, true, context)?;
             return crate::module_hooks::resolve(specifier, &parent, check_file, context);
@@ -620,17 +655,20 @@ impl Loader {
         } else {
             specifier
         };
-        if (!specifier.ends_with('/') || mode == Mode::Require)
-            && crate::modules::is_builtin(context, specifier)
+        #[cfg(feature = "node")]
         {
-            let bare = crate::modules::bare_name(specifier);
-            return Url::parse(&format!("node:{bare}")).map_err(|_| {
-                module_error(
-                    context,
-                    "Invalid builtin module name",
-                    "ERR_INVALID_MODULE_SPECIFIER",
-                )
-            });
+            if (!specifier.ends_with('/') || mode == Mode::Require)
+                && crate::modules::is_builtin(context, specifier)
+            {
+                let bare = crate::modules::bare_name(specifier);
+                return Url::parse(&format!("node:{bare}")).map_err(|_| {
+                    module_error(
+                        context,
+                        "Invalid builtin module name",
+                        "ERR_INVALID_MODULE_SPECIFIER",
+                    )
+                });
+            }
         }
         let parent = self.parent(parent, mode == Mode::Import, context)?;
         let result = {
@@ -641,6 +679,7 @@ impl Loader {
         let url = result.map_err(|e| resolve_error(context, e))?;
         match url.scheme() {
             "file" | "data" | "blob" => {}
+            #[cfg(feature = "node")]
             "node" => {
                 if !url.path().ends_with('/') && crate::modules::is_builtin(context, url.as_str()) {
                     return Ok(url);
@@ -652,11 +691,14 @@ impl Loader {
                 ));
             }
             _ => {
+                let supported = if cfg!(feature = "node") {
+                    "file:, data:, blob: and node:"
+                } else {
+                    "file:, data: and blob:"
+                };
                 return Err(module_error(
                     context,
-                    &format!(
-                        "Only file:, data:, blob: and node: module URLs are supported. Received {url}"
-                    ),
+                    &format!("Only {supported} module URLs are supported. Received {url}"),
                     "ERR_UNSUPPORTED_ESM_URL_SCHEME",
                 ));
             }
@@ -718,26 +760,30 @@ impl Loader {
     ) -> JsResult<Url> {
         let name = request.specifier().to_std_string_escaped();
         // The hooks are Node's: no web import is shown to them, nor decided by them.
-        if self.web() || !crate::module_hooks::resolving(context) {
-            return self.resolve(&name, self.path_of(referrer), Mode::Import, true, context);
+        #[cfg(feature = "node")]
+        {
+            if !self.web() && crate::module_hooks::resolving(context) {
+                // Per world: a pathless script of one world is not another's.
+                let key = (
+                    in_world(
+                        context,
+                        &self
+                            .path_of(referrer)
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    ),
+                    name.clone(),
+                );
+                if let Some(url) = self.hooked.borrow().get(&key) {
+                    return Ok(url.clone());
+                }
+                let url =
+                    self.resolve(&key.1, self.path_of(referrer), Mode::Import, true, context)?;
+                self.hooked.borrow_mut().insert(key, url.clone());
+                return Ok(url);
+            }
         }
-        // Per world: a pathless script of one world is not another's.
-        let key = (
-            in_world(
-                context,
-                &self
-                    .path_of(referrer)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            ),
-            name,
-        );
-        if let Some(url) = self.hooked.borrow().get(&key) {
-            return Ok(url.clone());
-        }
-        let url = self.resolve(&key.1, self.path_of(referrer), Mode::Import, true, context)?;
-        self.hooked.borrow_mut().insert(key, url.clone());
-        Ok(url)
+        self.resolve(&name, self.path_of(referrer), Mode::Import, true, context)
     }
 
     fn request(
@@ -787,8 +833,10 @@ impl Loader {
             "file" => {
                 let path = resolve::file_path(url).map_err(|e| resolve_error(context, e))?;
                 let known_ext = |ext: &str| match ext {
-                    "js" | "mjs" | "cjs" | "json" => true,
-                    #[cfg(feature = "typescript")]
+                    "js" | "mjs" | "json" => true,
+                    #[cfg(feature = "node")]
+                    "cjs" => true,
+                    #[cfg(all(feature = "node", feature = "typescript"))]
                     "ts" | "mts" | "cts" => true,
                     _ => false,
                 };
@@ -838,7 +886,10 @@ impl Loader {
                         "ERR_MODULE_NOT_FOUND",
                     )
                 })?;
+                #[cfg(feature = "node")]
                 let text = crate::modules::preprocess_source(&path, &text, context)?.into_owned();
+                #[cfg(not(feature = "node"))]
+                let text = text;
                 Ok((text, path.extension().is_some_and(|ext| ext == "json")))
             }
             "data" => data_source(url, context),
@@ -903,10 +954,19 @@ impl Loader {
         }
         // What the module is made from: by the `registerHooks` load hooks when there are any,
         // by the runtime's own loading otherwise.
+        #[cfg(feature = "node")]
         let hooked = !self.web() && crate::module_hooks::loading(context);
+        #[cfg(not(feature = "node"))]
+        let hooked = false;
+        #[cfg(feature = "node")]
         let loaded = if hooked {
             crate::module_hooks::load(url, context)?
         } else {
+            self.own_load(url, None, context)?
+        };
+        #[cfg(not(feature = "node"))]
+        let loaded = {
+            let _ = hooked;
             self.own_load(url, None, context)?
         };
         let json = loaded.format == "json";
@@ -914,32 +974,34 @@ impl Loader {
         attributes(request, json, context)?;
         self.formats.borrow_mut().insert(key.clone(), json);
         let module = match loaded.format.as_str() {
+            #[cfg(feature = "node")]
             "builtin" => self.builtin_module(url, context)?,
             "json" => {
-                let value = if !hooked
-                    && !self.web()
-                    && url.scheme() == "file"
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                {
-                    // The same object `require` answers for the file.
-                    let path = resolve::file_path(url).map_err(|e| resolve_error(context, e))?;
-                    crate::modules::load_file(context, &path, None)?
-                } else {
-                    let parse = context
-                        .intrinsics()
-                        .objects()
-                        .json()
-                        .get(js_string!("parse"), context)?;
-                    crate::call(
-                        context,
-                        &parse,
-                        &JsValue::undefined(),
-                        &[js_text(source.trim_start_matches('\u{feff}'))],
-                    )?
+                let value = {
+                    #[cfg(feature = "node")]
+                    {
+                        if !hooked
+                            && !self.web()
+                            && url.scheme() == "file"
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                        {
+                            // The same object `require` answers for the file.
+                            let path =
+                                resolve::file_path(url).map_err(|e| resolve_error(context, e))?;
+                            crate::modules::load_file(context, &path, None)?
+                        } else {
+                            shared::parse_json(&source, context)?
+                        }
+                    }
+                    #[cfg(not(feature = "node"))]
+                    {
+                        shared::parse_json(&source, context)?
+                    }
                 };
                 Module::from_value_as_default(value, context)
             }
+            #[cfg(feature = "node")]
             "commonjs" if url.scheme() == "file" => {
                 let path = resolve::file_path(url).map_err(|e| resolve_error(context, e))?;
                 let mut names = BTreeSet::new();
@@ -980,9 +1042,10 @@ impl Loader {
         url: &Url,
         format: Option<String>,
         context: &mut Context,
-    ) -> JsResult<crate::module_hooks::Loaded> {
+    ) -> JsResult<Loaded> {
+        #[cfg(feature = "node")]
         if url.scheme() == "node" {
-            return Ok(crate::module_hooks::Loaded {
+            return Ok(Loaded {
                 format: format.unwrap_or_else(|| "builtin".to_owned()),
                 source: None,
             });
@@ -991,6 +1054,7 @@ impl Loader {
         let format = match format {
             Some(format) => format,
             None if json => "json".to_owned(),
+            #[cfg(feature = "node")]
             None if url.scheme() == "file"
                 && !self.web()
                 && !self.sources.borrow().contains_key(url.as_str()) =>
@@ -1008,13 +1072,14 @@ impl Loader {
             }
             None => "module".to_owned(),
         };
-        Ok(crate::module_hooks::Loaded {
+        Ok(Loaded {
             format,
             source: Some(source),
         })
     }
 
     /// A builtin as a module: its exports, live, under their own names.
+    #[cfg(feature = "node")]
     fn builtin_module(&self, url: &Url, context: &mut Context) -> JsResult<Module> {
         if url.scheme() != "node" {
             return Err(module_error(
@@ -1070,6 +1135,7 @@ impl Loader {
         evaluated.then(JsFunction::from_object(fulfill), None, context)
     }
 
+    #[cfg(feature = "node")]
     pub(crate) fn require(&self, path: &Path, context: &mut Context) -> JsResult<JsValue> {
         let _rules = self.enter_world(context);
         let url =
@@ -1127,6 +1193,7 @@ impl Loader {
         result
     }
 
+    #[cfg(feature = "node")]
     pub(crate) fn sync_builtins(&self, context: &mut Context) -> JsResult<()> {
         let names = self.builtin_names.borrow().clone();
         let modules: Vec<(String, Module)> = self
@@ -1160,6 +1227,7 @@ impl Loader {
         Ok(())
     }
 
+    #[cfg(feature = "node")]
     pub(crate) fn forget(&self, filename: &Path, context: &mut Context) {
         let text = filename.to_string_lossy();
         let url = Url::parse(&text)
@@ -1198,6 +1266,7 @@ impl ModuleLoader for Loader {
         let Some(fetcher) = self.dynamic_fetcher.borrow().clone() else {
             return Some(token);
         };
+        #[cfg(feature = "node")]
         if let Err(err) = crate::vm::guard_import(token.referrer(), token.request(), context) {
             let _ = token.finish(Err(err), context);
             return None;
@@ -1229,6 +1298,7 @@ impl ModuleLoader for Loader {
         request: &ModuleRequest,
         context: &mut Context,
     ) -> JsResult<()> {
+        #[cfg(feature = "node")]
         crate::vm::guard_import(referrer, request, context)?;
         self.prepare(referrer, request, context)
     }
@@ -1248,6 +1318,7 @@ impl ModuleLoader for Loader {
             return;
         };
         let _ = meta.set(js_string!("url"), js_text(url.as_str()), false, context);
+        #[cfg(feature = "node")]
         if url.scheme() == "file"
             && let Ok(path) = resolve::file_path(&url)
         {
@@ -1289,17 +1360,16 @@ impl ModuleLoader for Loader {
 
 pub(crate) fn absolute(path: &Path, context: &Context) -> PathBuf {
     if path.is_absolute() {
-        crate::modules::clean(path)
+        clean(path)
     } else {
-        crate::modules::clean(
-            &PathBuf::from(crate::shared(context).cwd.borrow().clone()).join(path),
-        )
+        clean(&PathBuf::from(crate::shared(context).cwd.borrow().clone()).join(path))
     }
 }
 
 /// Whether `path` names the format of what it holds — an ES module, or a CommonJS one — by its
 /// extension or by the `type` of the package it is in; `None` when neither says, so the source
 /// itself decides (see [`crate::modules::format`]).
+#[cfg(feature = "node")]
 pub(crate) fn named_format(path: &Path, context: &mut Context) -> JsResult<Option<bool>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("mjs") => return Ok(Some(true)),
@@ -1370,6 +1440,7 @@ fn attributes(request: Option<&ModuleRequest>, json: bool, context: &mut Context
     }
 }
 
+#[cfg(feature = "node")]
 fn synthetic(url: &Url, mut names: Vec<JsString>, builtin: bool, context: &mut Context) -> Module {
     names.retain(|n| n != &js_string!("default"));
     names.push(js_string!("default"));
@@ -1410,6 +1481,7 @@ fn synthetic(url: &Url, mut names: Vec<JsString>, builtin: bool, context: &mut C
     )
 }
 
+#[cfg(feature = "node")]
 fn cjs_names(
     path: &Path,
     source: &str,

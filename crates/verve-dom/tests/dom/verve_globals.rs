@@ -45,6 +45,7 @@ fn the_runtimes_own_globals_behave_as_without_a_document() {
     });
 }
 
+#[cfg(feature = "node")]
 #[test]
 fn verve_dom_run_runs_a_script_with_a_document() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_verve-dom"))

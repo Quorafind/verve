@@ -6,6 +6,7 @@ fn fake_clock() -> (Rc<Cell<f64>>, Runtime) {
     (time, Runtime::with_clock(move || read.get()))
 }
 
+#[cfg(feature = "node")]
 #[test]
 fn a_module_exports_through_module_exports_and_reads_a_builtin() {
     let (_, mut rt) = fake_clock();
@@ -33,7 +34,7 @@ fn a_host_that_holds_script_timers_still_runs_the_others() {
     rt.eval(
         "var log = []; setTimeout(() => log.push('timeout'), 10);
          setInterval(() => log.push('interval'), 10);
-         setImmediate(() => log.push('immediate'));
+         if (typeof setImmediate === 'function') setImmediate(() => log.push('immediate'));
          var c = new MessageChannel(); c.port1.onmessage = () => log.push('message');
          c.port2.postMessage(0);",
     )
@@ -44,12 +45,20 @@ fn a_host_that_holds_script_timers_still_runs_the_others() {
     rt.run_due_free();
     assert_eq!(
         print(&rt.eval("log.join(',')").unwrap()),
-        "immediate,message"
+        if cfg!(feature = "node") {
+            "immediate,message"
+        } else {
+            "message"
+        }
     );
     rt.run_due();
     assert_eq!(
         print(&rt.eval("log.join(',')").unwrap()),
-        "immediate,message,timeout,interval"
+        if cfg!(feature = "node") {
+            "immediate,message,timeout,interval"
+        } else {
+            "message,timeout,interval"
+        }
     );
 }
 
@@ -101,10 +110,16 @@ fn async_functions_settle_before_the_host_looks_again() {
     let (_, mut rt) = fake_clock();
     rt.eval(
         "var done = []; (async () => { await null; done.push(1); await Promise.resolve(); done.push(2); })();
-         queueMicrotask(() => done.push('m')); process.nextTick(x => done.push(x), 't');",
+         queueMicrotask(() => done.push('m'));
+         if (typeof process !== 'undefined') process.nextTick(x => done.push(x), 't');",
     )
     .unwrap();
-    assert_eq!(print(&rt.eval("done.join(',')").unwrap()), "t,1,m,2");
+    let expected = if cfg!(feature = "node") {
+        "t,1,m,2"
+    } else {
+        "1,m,2"
+    };
+    assert_eq!(print(&rt.eval("done.join(',')").unwrap()), expected);
 }
 
 #[test]

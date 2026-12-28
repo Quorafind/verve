@@ -796,36 +796,64 @@ impl JsObject {
         // 2. Let desc be a new Property Descriptor that initially has no fields.
         let mut desc = PropertyDescriptor::builder();
 
-        // 3. Let hasEnumerable be ? HasProperty(Obj, "enumerable").
-        // 4. If hasEnumerable is true, then ...
-        if let Some(enumerable) = self.try_get(js_string!("enumerable"), context)? {
-            // a. Let enumerable be ! ToBoolean(? Get(Obj, "enumerable")).
-            // b. Set desc.[[Enumerable]] to enumerable.
-            desc = desc.enumerable(enumerable.to_boolean());
-        }
+        // 仅在前四项都是自有数据属性时读取槽。get、set 仍须按序查找原型。
+        let own_data = || {
+            if !self.is_ordinary() {
+                return None;
+            }
+            let object = self.borrow();
+            let props = object.properties();
+            let enumerable =
+                props.lookup_data_slot(&PropertyKey::String(js_string!("enumerable")))?;
+            let configurable =
+                props.lookup_data_slot(&PropertyKey::String(js_string!("configurable")))?;
+            let value = props.lookup_data_slot(&PropertyKey::String(js_string!("value")))?;
+            let writable = props.lookup_data_slot(&PropertyKey::String(js_string!("writable")))?;
+            Some((
+                props.get_slot_value_fast(enumerable).to_boolean(),
+                props.get_slot_value_fast(configurable).to_boolean(),
+                props.get_slot_value_fast(value),
+                props.get_slot_value_fast(writable).to_boolean(),
+            ))
+        };
+        if let Some((enumerable, configurable, value, writable)) = own_data() {
+            desc = desc
+                .enumerable(enumerable)
+                .configurable(configurable)
+                .value(value)
+                .writable(writable);
+        } else {
+            // 3. Let hasEnumerable be ? HasProperty(Obj, "enumerable").
+            // 4. If hasEnumerable is true, then ...
+            if let Some(enumerable) = self.try_get(js_string!("enumerable"), context)? {
+                // a. Let enumerable be ! ToBoolean(? Get(Obj, "enumerable")).
+                // b. Set desc.[[Enumerable]] to enumerable.
+                desc = desc.enumerable(enumerable.to_boolean());
+            }
 
-        // 5. Let hasConfigurable be ? HasProperty(Obj, "configurable").
-        // 6. If hasConfigurable is true, then ...
-        if let Some(configurable) = self.try_get(js_string!("configurable"), context)? {
-            // a. Let configurable be ! ToBoolean(? Get(Obj, "configurable")).
-            // b. Set desc.[[Configurable]] to configurable.
-            desc = desc.configurable(configurable.to_boolean());
-        }
+            // 5. Let hasConfigurable be ? HasProperty(Obj, "configurable").
+            // 6. If hasConfigurable is true, then ...
+            if let Some(configurable) = self.try_get(js_string!("configurable"), context)? {
+                // a. Let configurable be ! ToBoolean(? Get(Obj, "configurable")).
+                // b. Set desc.[[Configurable]] to configurable.
+                desc = desc.configurable(configurable.to_boolean());
+            }
 
-        // 7. Let hasValue be ? HasProperty(Obj, "value").
-        // 8. If hasValue is true, then ...
-        if let Some(value) = self.try_get(js_string!("value"), context)? {
-            // a. Let value be ? Get(Obj, "value").
-            // b. Set desc.[[Value]] to value.
-            desc = desc.value(value);
-        }
+            // 7. Let hasValue be ? HasProperty(Obj, "value").
+            // 8. If hasValue is true, then ...
+            if let Some(value) = self.try_get(js_string!("value"), context)? {
+                // a. Let value be ? Get(Obj, "value").
+                // b. Set desc.[[Value]] to value.
+                desc = desc.value(value);
+            }
 
-        // 9. Let hasWritable be ? HasProperty(Obj, ).
-        // 10. If hasWritable is true, then ...
-        if let Some(writable) = self.try_get(js_string!("writable"), context)? {
-            // a. Let writable be ! ToBoolean(? Get(Obj, "writable")).
-            // b. Set desc.[[Writable]] to writable.
-            desc = desc.writable(writable.to_boolean());
+            // 9. Let hasWritable be ? HasProperty(Obj, ).
+            // 10. If hasWritable is true, then ...
+            if let Some(writable) = self.try_get(js_string!("writable"), context)? {
+                // a. Let writable be ! ToBoolean(? Get(Obj, "writable")).
+                // b. Set desc.[[Writable]] to writable.
+                desc = desc.writable(writable.to_boolean());
+            }
         }
 
         // 11. Let hasGet be ? HasProperty(Obj, "get").

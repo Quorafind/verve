@@ -9,7 +9,8 @@ use crate::{
     property::PropertyDescriptor,
 };
 
-pub(crate) mod for_in_iterator;
+#[doc(hidden)]
+pub mod for_in_iterator;
 
 /// An ordinary JavaScript `Object` (`JsData` marker).
 #[derive(Debug, Default, Clone, Copy, Trace, JsData)]
@@ -31,6 +32,32 @@ impl OrdinaryObject {
         let Some(desc) = desc else {
             return Ok(JsValue::undefined());
         };
+
+        if let (Some(value), Some(writable), Some(enumerable), Some(configurable)) = (
+            desc.value(),
+            desc.writable(),
+            desc.enumerable(),
+            desc.configurable(),
+        ) {
+            // 槽顺序与当前 realm 的 data_descriptor 模板一致。
+            let obj = context
+                .vm
+                .realm()
+                .intrinsics()
+                .templates()
+                .data_descriptor()
+                .create_in(
+                    OrdinaryObject,
+                    vec![
+                        value.clone(),
+                        writable.into(),
+                        enumerable.into(),
+                        configurable.into(),
+                    ],
+                    &mut context.heap,
+                );
+            return Ok(obj.into());
+        }
 
         let proto = context.intrinsics().constructors().object().prototype();
         let obj = JsObject::with_object_proto_in(proto, &mut context.heap);

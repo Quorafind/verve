@@ -73,6 +73,13 @@ impl<T: TabInfo> Tabs<'_, T> {
     /// 按收藏、固定（含文件夹）、Today 的顺序切换，组内保留拖放顺序。
     pub fn current_indices(&self) -> Vec<usize> {
         let space = self.workspace.current();
+        // 折叠不关闭标签。按整棵树的顺序切换，侧栏会临时显示当前路径。
+        let order = space.folder_order().unwrap_or_default();
+        let positions: std::collections::HashMap<_, _> = order
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node.folder.id, i))
+            .collect();
         let mut indices = (0..self.tabs.len())
             .filter(|&i| {
                 let tab = self.tabs[i].meta();
@@ -81,12 +88,24 @@ impl<T: TabInfo> Tabs<'_, T> {
             .collect::<Vec<_>>();
         indices.sort_by_key(|&i| match self.tabs[i].meta().tier {
             Tier::Favorite(id) => (0, self.workspace.favorites.iter().position(|f| f.id == id)),
-            Tier::Pinned(folder) => (
-                1,
-                folder.and_then(|id| space.folders.iter().position(|f| f.id == id)),
-            ),
+            Tier::Pinned(folder) => (1, folder.and_then(|id| positions.get(&id).copied())),
             _ => (2, None),
         });
+        // 与侧栏的组合行顺序一致。收藏快捷方式与分屏中的同一实例只切换一次。
+        if let Some(group) = self.split_row(&order) {
+            let anchor = group.anchor();
+            let members = group.members();
+            let slot = indices
+                .iter()
+                .take_while(|&&i| match anchor {
+                    Some(host) => host != i,
+                    None => matches!(self.tabs[i].meta().tier, Tier::Favorite(_)),
+                })
+                .filter(|i| !members.contains(i))
+                .count();
+            indices.retain(|i| !members.contains(i));
+            indices.splice(slot..slot, members.iter().copied());
+        }
         indices
     }
 
@@ -120,8 +139,46 @@ impl<T: TabInfo> Tabs<'_, T> {
             .min_by_key(|i| i.abs_diff(old))
     }
 
-    /// 离开固定标签时先回到最近的 Today，全部固定时再按最近使用时间选择。
+    /// 分屏顺序与标签数组、文件夹顺序都可能不同。移除焦点窗格前先找右邻，再向左找。
+    pub fn active_pane_neighbor(&self, index: usize) -> Option<usize> {
+        if index != self.active || !self.tab_in_scope(index) {
+            return None;
+        }
+        let id = self.tabs[index].meta().id;
+        let panes = &self.workspace.current().split.panes;
+        let at = panes.iter().position(|pane| pane.id == id)?;
+        panes[at + 1..]
+            .iter()
+            .chain(panes[..at].iter().rev())
+            .filter_map(|pane| self.scoped_index(pane.id))
+            .find(|&i| i != index && !matches!(self.tabs[i].meta().tier, Tier::Peek { .. }))
+    }
+
+    /// 摘出后台成员（含挂起的分屏）不抢焦点。旧菜单不能操作已离组的标签。
+    pub fn after_detaching_pane(&self, id: u64) -> Option<usize> {
+        if self.fullscreen
+            || self.peek_parent().is_some()
+            || !self.tab_in_scope(self.active)
+            || !self.workspace.current().split.contains(id)
+        {
+            return None;
+        }
+        let index = self.scoped_index(id)?;
+        if index == self.active {
+            self.active_pane_neighbor(index)
+        } else {
+            Some(self.active)
+        }
+    }
+
+    /// 离开固定标签时优先保留分屏，其次回到最近的 Today，全部固定时再按最近使用时间选择。
     pub fn after_leaving_fixed(&self, index: usize) -> Option<usize> {
+        if index != self.active && self.tab_in_scope(self.active) {
+            return Some(self.active);
+        }
+        if let Some(i) = self.active_pane_neighbor(index) {
+            return Some(i);
+        }
         self.current_indices()
             .into_iter()
             .filter(|&i| i != index)
@@ -154,6 +211,42 @@ impl<T: TabInfo> Tabs<'_, T> {
                 .is_some_and(|id| self.workspace.current().split.contains(id))
     }
 
+    /// 切到组外后可以从当前页新建分屏，原组的窗格数量不影响新组。
+    pub fn can_add_pane(&self) -> bool {
+        !self.fullscreen
+            && self.peek_parent().is_none()
+            && self.tab_in_scope(self.active)
+            && (!self.split_active()
+                || self.workspace.current().split.panes.len() < crate::workspace::Split::LIMIT)
+    }
+
+    /// 满组仍允许在成员之间重排。悬挂的组必须按目标空间的成员数判定容量。
+    pub fn can_drop_on_pane(&self, host: u64, source: u64) -> bool {
+        let split = &self.workspace.current().split;
+        split.contains(host)
+            && (split.panes.len() < crate::workspace::Split::LIMIT || split.contains(source))
+            && self.can_pair_tabs(host, source)
+    }
+
+    /// 网页落点限于当前实际展示的窗格。切到普通单页后，挂起的分屏不再占用落点。
+    pub fn can_drop_on_page(&self, host: u64, source: u64) -> bool {
+        if self.split_active() {
+            self.can_drop_on_pane(host, source)
+        } else {
+            self.base_id() == Some(host) && self.can_pair_tabs(host, source)
+        }
+    }
+
+    fn can_pair_tabs(&self, host: u64, source: u64) -> bool {
+        !self.fullscreen
+            && self.peek_parent().is_none()
+            && host != source
+            && [host, source].into_iter().all(|id| {
+                self.scoped_index(id)
+                    .is_some_and(|i| !matches!(self.tabs[i].meta().tier, Tier::Peek { .. }))
+            })
+    }
+
     pub fn tab_visible(&self, index: usize) -> bool {
         if !self.tab_in_scope(index) {
             return false;
@@ -179,10 +272,8 @@ impl Workspace {
     }
 
     pub fn reveal_folder(&mut self, tier: Tier) {
-        if let Tier::Pinned(Some(id)) = tier
-            && let Some(folder) = self.current_mut().folders.iter_mut().find(|f| f.id == id)
-        {
-            folder.collapsed = false;
+        if let Tier::Pinned(Some(id)) = tier {
+            self.current_mut().expand_folder_path(id);
         }
     }
 }
@@ -309,6 +400,35 @@ mod tests {
         assert_eq!(scope(&w, &tabs, 0).nearby_selection(3), Some(0));
         assert_eq!(scope(&w, &tabs, 4).nearby_selection(4), Some(3));
         assert_eq!(scope(&w, &[], 0).nearby_selection(0), None);
+    }
+
+    #[test]
+    fn pane_focus_uses_visual_order_before_tab_order_or_recency() {
+        let mut w = Workspace::default();
+        let split = &mut w.current_mut().split;
+        assert!(split.insert(9, 3, false));
+        assert!(split.insert(3, 5, false));
+        let mut tabs = [
+            tab(&w, 5, Tier::Pinned(None)),
+            tab(&w, 9, Tier::Today),
+            tab(&w, 3, Tier::Favorite(7)),
+            tab(&w, 20, Tier::Today),
+            tab(&w, 21, Tier::Peek { parent: 3 }),
+        ];
+        let s = scope(&w, &tabs, 2);
+        assert_eq!(s.after_leaving_fixed(2), Some(0));
+        assert_eq!(s.active_pane_neighbor(1), None);
+        assert_eq!(s.after_detaching_pane(3), Some(0));
+        assert_eq!(s.after_detaching_pane(9), Some(2));
+        assert_eq!(s.after_detaching_pane(20), None);
+        assert_eq!(scope(&w, &tabs, 0).after_detaching_pane(5), Some(2));
+        assert_eq!(scope(&w, &tabs, 3).after_detaching_pane(3), Some(3));
+        assert_eq!(scope(&w, &tabs, 4).after_detaching_pane(3), None);
+        assert_eq!(scope(&w, &tabs, tabs.len()).after_detaching_pane(3), None);
+        // 右边的页面已离开当前账号，应回到左边；不可切换到旧账号。
+        tabs[0].profile += 1;
+        assert_eq!(scope(&w, &tabs, 2).after_detaching_pane(3), Some(1));
+        assert_eq!(scope(&w, &tabs, 2).after_detaching_pane(5), None);
     }
 
     #[test]

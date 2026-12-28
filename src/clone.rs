@@ -20,7 +20,9 @@ mod tree;
 use boa_engine::{Context, JsResult, JsValue};
 
 pub use bytes::CloneBytesError;
-pub(crate) use copy::{entries, refused};
+#[cfg(any(feature = "web-worker", feature = "node"))]
+pub(crate) use copy::entries;
+pub(crate) use copy::refused;
 use tree::Tree;
 
 /// A value out of a realm: `Send`, so it can be handed to another thread.

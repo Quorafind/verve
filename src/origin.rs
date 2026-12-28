@@ -154,6 +154,7 @@ pub fn set_host_origin_extractor(context: &mut Context, extractor: HostOriginExt
 /// Extracts the origin of the currently running realm's global object (worker or DOM window).
 pub(crate) fn current_origin(context: &mut Context) -> Option<OriginValue> {
     let global = context.global_object();
+    #[cfg(feature = "web-worker")]
     if let Some(origin) = crate::worker::scope::origin_value_of(&global, context) {
         return Some(origin);
     }
@@ -220,6 +221,7 @@ fn origin_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         if let Some(origin) = crate::dom_events::event_origin(&value) {
             return new_origin(context, origin);
         }
+        #[cfg(feature = "web-worker")]
         if let Some(origin) = crate::worker::scope::origin_value_of(&object, context) {
             return new_origin(context, origin);
         }

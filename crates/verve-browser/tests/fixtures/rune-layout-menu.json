@@ -1,0 +1,16 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "secondary-click", "key": "component-address", "hold": 0.03 },
+  { "t": 0.20, "type": "click", "key": "layout-hide", "hold": 0.03, "wait_s": 5 },
+  { "t": 0.30, "type": "key", "name": "l", "cmd": true },
+  { "t": 0.37, "type": "move", "key": "top-address", "wait_s": 5 },
+  { "t": 0.43, "type": "key", "name": "Escape" },
+  { "t": 0.52, "type": "secondary-click", "key": "layout-handle", "hold": 0.03 },
+  { "t": 0.64, "type": "click", "key": "layout-show-address", "hold": 0.03, "wait_s": 5 },
+  { "t": 0.76, "type": "move", "key": "address", "wait_s": 5 },
+  { "t": 0.82, "type": "key", "name": "u", "cmd": true, "shift": true },
+  { "t": 0.96, "type": "click", "key": "layout-reset", "hold": 0.03, "wait_s": 5 },
+  { "t": 1.11, "type": "click", "key": "layout-swap", "hold": 0.03 },
+  { "t": 1.27, "type": "key", "name": "Escape" },
+  { "t": 1.39, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

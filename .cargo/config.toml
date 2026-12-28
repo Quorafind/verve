@@ -8,5 +8,5 @@ RUST_MIN_STACK = "16777216"
 rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
 
 [alias]
-browser-rune = "build --locked --release -p verve-browser --no-default-features --features rune,devtools,jit --bin verve-browser-rune"
-browser-window = "run --locked -p verve-browser --no-default-features --features rune,devtools --bin verve-browser-rune --"
+browser-rune = "build --locked --release -p verve-browser --no-default-features --features rune,web,devtools,jit --bin verve-browser-rune"
+browser-window = "run --locked -p verve-browser --no-default-features --features rune,web,devtools --bin verve-browser-rune --"

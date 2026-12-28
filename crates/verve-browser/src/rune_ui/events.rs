@@ -4,6 +4,7 @@ use rune::{Drag, Ime, KeyEvent, Phase, PointerButton, PointerEvent, Tx, WheelEve
 use verve_browser::address_bar::AddressKeyOutcome;
 use verve_browser::page_guest::MenuEdit;
 use verve_browser::shell::commands::{Action, BrowserShortcut, Mode};
+use verve_browser::shell::components::{Component, Dock};
 use verve_browser::shell::keys::TextClipboard;
 use verve_browser::shell::navigation::Navigation;
 use verve_browser::shell::panes::Swipe;
@@ -34,8 +35,10 @@ impl PastePosition {
 
 #[cfg(test)]
 mod tests {
-    use super::PastePosition;
+    use super::{Browser, BrowserShortcut, Component, Dock, PastePosition};
+    use rune::{Env, Runtime};
     use verve_browser::address_bar::UrlEditor;
+    use verve_browser::workspace::Tier;
 
     #[test]
     fn paste_requires_unchanged_address_selection_and_caret() {
@@ -47,6 +50,95 @@ mod tests {
         assert!(selected != end);
         editor.move_left();
         assert!(end != PastePosition::address(&editor));
+    }
+
+    fn last_address_row(height: f32) -> Browser {
+        let mut browser = Browser::new(None, false, None).expect("Rune window");
+        browser.window_size = (900., height);
+        browser.push_deferred("verve://settings".into(), Tier::Today);
+        let mut config = browser.workspace.component_config();
+        for item in [
+            Component::Navigation,
+            Component::Favorites,
+            Component::Pinned,
+            Component::Tabs,
+            Component::Spaces,
+            Component::TabBar,
+            Component::Address,
+        ] {
+            config.place(item, Dock::Top, None);
+        }
+        browser.workspace.set_component_config(config);
+        browser
+    }
+
+    #[test]
+    fn held_enter_after_done_cannot_submit_the_address() {
+        use rune::{Key, KeyEvent, Mods, Tx};
+        use verve_browser::shell::components::Edit;
+
+        let mut browser = last_address_row(360.);
+        browser.focus_address();
+        browser.apply_layout(Edit::Start);
+        assert!(browser.layout_open());
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::NONE,
+        };
+        let mut tx = Tx::default();
+        assert!(browser.key_down(&enter, &mut tx));
+        assert!(!browser.layout_open());
+        tx.key_repeat = true;
+        assert!(browser.key_down(&enter, &mut tx));
+        assert!(browser.editing);
+        assert!(browser.key_up(&enter, &mut tx));
+        assert!(browser.layout_ui.consumed_key.is_none());
+    }
+
+    #[test]
+    fn address_shortcut_reveals_the_last_top_row_before_typing() {
+        // 360px 窗高可显示五行，底部工具面板占用 162px 时只剩一行。
+        for height in [360., 198.] {
+            let browser = last_address_row(height);
+            let size = browser.window_size;
+            let mut rt = Runtime::new(browser, crate::view::window, size, Env::new(false, 1.));
+            rt.frame(0.);
+            rt.update(|b, tx| {
+                assert!(b.shortcut(BrowserShortcut::FocusAddress, tx));
+                assert!(b.editing);
+            });
+            rt.frame(1. / 60.);
+            let ([_, top, _, area], _) = rt.presented("top-components").expect("top viewport");
+            let ([_, y, _, h], _) = rt.presented("address").expect("address field");
+            assert!(
+                y >= top && y + h <= top + area,
+                "address {y}+{h} outside {top}+{area}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_or_missing_toolbar_falls_back_without_rewriting_the_dock() {
+        for height in [146., 160.] {
+            let browser = last_address_row(height);
+            assert!(!browser.component_visible(Component::Address));
+            assert_eq!(
+                browser.component_config().dock(Component::Address),
+                Dock::Top
+            );
+            let mut rt = Runtime::new(
+                browser,
+                crate::view::window,
+                (900., height),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            rt.update(|b, tx| {
+                assert!(b.shortcut(BrowserShortcut::FocusAddress, tx));
+            });
+            rt.frame(1. / 60.);
+            assert!(rt.presented("top-address").is_some());
+        }
     }
 }
 
@@ -79,6 +171,15 @@ impl Browser {
         if !self.window_active {
             return false;
         }
+        let shell = input::shell_key(e, tx);
+        let key = shell.as_input();
+        if self.capture_layout_key(e, key, tx) {
+            return true;
+        }
+        if self.sidebar_menu.is_some() {
+            self.sidebar_key(key, tx);
+            return true;
+        }
         if self.switcher_key(e, tx, true) {
             return true;
         }
@@ -88,8 +189,6 @@ impl Browser {
         if self.prompt_open() {
             return self.prompt_key(e, tx);
         }
-        let shell = input::shell_key(e, tx);
-        let key = shell.as_input();
         if self.snapshot_key(key) {
             return true;
         }
@@ -154,7 +253,24 @@ impl Browser {
     fn shortcut(&mut self, shortcut: BrowserShortcut, tx: &mut Tx) -> bool {
         use BrowserShortcut::*;
         match shortcut {
-            FocusAddress => self.focus_address(),
+            FocusAddress | KeepAndFocusAddress => {
+                if shortcut == KeepAndFocusAddress {
+                    self.keep_peek();
+                }
+                self.focus_address();
+                if self.component_config().dock(Component::Address) == Dock::Top
+                    && self.component_visible(Component::Address)
+                {
+                    // 直接定位整行，避免地址框位于滚动区之外时只命中被裁剪的内部控件。
+                    // 键盘激活须在首个输入前完成，已可见时保留当前滚动位置。
+                    tx.scroll_center_unless_visible_in_instant(
+                        "top-components",
+                        "component-address",
+                    );
+                } else {
+                    tx.scroll_into_view("address");
+                }
+            }
             ToggleWindowFullscreen => tx.toggle_full_screen(),
             ExitPageFullscreen => self.current().session.exit_fullscreen(),
             StopLoading if self.current().session.is_loading() => {
@@ -163,16 +279,16 @@ impl Browser {
             Consume => {}
             Command(action) => self.command(action),
             DismissPeek => self.dismiss_peek(),
-            KeepAndFocusAddress => {
-                self.keep_peek();
-                self.focus_address();
-            }
             StopLoading => return false,
         }
         true
     }
 
     pub fn key_up(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.layout_ui.consumed_key.as_ref() == Some(&e.key) {
+            self.layout_ui.consumed_key = None;
+            return true;
+        }
         if self.switcher_key(e, tx, false) {
             return true;
         }
@@ -262,7 +378,7 @@ impl Browser {
     }
 
     pub fn ime(&mut self, e: &Ime, tx: &mut Tx) -> bool {
-        if !self.window_active {
+        if !self.window_active || self.layout_open() {
             return false;
         }
         if self.boosts_open() {
@@ -310,6 +426,8 @@ impl Browser {
             self.cancel_sidebar_drag();
             self.cancel_pane_drag();
             self.keys.clear();
+            self.layout_editor.dismiss_menu();
+            self.layout_ui = Default::default();
             self.dismiss_popups();
             self.preedit.clear();
             self.cancel_pointer();
@@ -361,7 +479,11 @@ impl Browser {
         }
         let tab = &mut self.tabs[index];
         if let Some(input) = tab.mouse.drag(drag, tx, |x, y| hit(&tab.surface, x, y)) {
-            tab.session.send_input(input);
+            let serial = tab.session.send_input(input);
+            // 脚本可能先更新标题。按下与释放都有帧回执，连续移动允许合并。
+            if drag.phase != Phase::Move {
+                tab.frames.wait_for_input(serial);
+            }
         }
     }
 
@@ -403,6 +525,8 @@ impl Browser {
         }
         let tab = &mut self.tabs[i];
         let input = tab.mouse.wheel(event, |x, y| hit(&tab.surface, x, y));
-        tab.session.send_input(input) != 0
+        let serial = tab.session.send_input(input);
+        tab.frames.wait_for_input(serial);
+        serial != 0
     }
 }

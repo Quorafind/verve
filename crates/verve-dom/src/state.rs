@@ -31,6 +31,7 @@ pub struct LinkSource {
     pub text: std::sync::Arc<str>,
     pub url: url::Url,
     pub origin_clean: bool,
+    pub shareable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,8 +210,11 @@ pub struct State {
     /// How many worlds there are: the page's, and the isolated ones made for it.
     pub worlds: WorldId,
     pub sheets: Vec<SheetRecord>,
+    pub link_sheet_cache: Option<crate::css::LinkSheetCache>,
     /// Moves when a sheet comes, goes or changes.
     pub sheets_key: u64,
+    /// 连续一批可局部重算的外链之前的样式版本。
+    pub(crate) append_from: Option<u64>,
     /// What the `<style>` elements held when they were last read.
     pub style_texts: Vec<(NodeId, String)>,
     pub style_revision: Option<u64>,
@@ -438,7 +442,9 @@ impl State {
             pinned_lists: Vec::new(),
             worlds: 1,
             sheets: Vec::new(),
+            link_sheet_cache: None,
             sheets_key: 1,
+            append_from: None,
             style_texts: Vec::new(),
             style_revision: None,
             styler: None,
@@ -960,7 +966,48 @@ impl State {
         self.sheets_changed();
     }
 
+    /// 原有表可以整体后移，但任何两张旧表的相对顺序都不能改变。
+    pub(crate) fn add_link_sheet(&mut self, record: SheetRecord) {
+        let sheet = &record.sheet;
+        let plan = if record.tree == self.dom.document
+            && !self.dom.is_in_quirks_mode(self.dom.document)
+            && (self.append_from.is_some()
+                || self
+                    .styler
+                    .as_ref()
+                    .is_some_and(|(key, _)| *key == self.sheets_key))
+            && let Some(targets) = sheet.append_targets()
+            && !self.sheets.iter().any(|r| r.sheet.id() == sheet.id())
+            && let Some(nodes) = self.collect_targeted_nodes(&targets)
+        {
+            let order: Vec<_> = self.sheets.iter().map(|r| r.owner.clone()).collect();
+            Some((order, nodes))
+        } else {
+            None
+        };
+        let previous = self.append_from.unwrap_or(self.sheets_key);
+        let added = record.owner.clone();
+        self.sheets.push(record);
+        self.order_sheets();
+        self.sheets_changed();
+        if let Some((order, nodes)) = plan
+            && self
+                .sheets
+                .iter()
+                .filter(|r| r.owner != added)
+                .map(|r| &r.owner)
+                .eq(order.iter())
+        {
+            // 始终重建规则索引，保留并合并原有 DOM 变更；目标整棵子树重新级联。
+            self.append_from = Some(previous);
+            for node in nodes {
+                self.dom.mark(node);
+            }
+        }
+    }
+
     pub fn sheets_changed(&mut self) {
+        self.append_from = None;
         self.sheets_key = self.sheets_key.wrapping_add(1);
         self.touch();
     }

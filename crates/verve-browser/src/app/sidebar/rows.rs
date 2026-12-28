@@ -1,19 +1,26 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, MouseButton, MouseDownEvent,
-    Role, Stateful, div, px, rgb,
+    Role, Stateful, div, px, rgb, rgba,
 };
 
 use super::{
-    Action, BrowserTheme, BrowserWindow, Icon, Mode, Name, button, clip, hint, render_icon,
+    Action, BrowserTheme, BrowserWindow, GUTTER, Icon, MenuKind, Mode, Name, button, clip, control,
+    hint, render_icon, space_icon,
 };
-use crate::shell::sidebar::{Row, Section, TabDrop, favorite_label, tab_drop};
+use crate::shell::components::TOP_ROW_HEIGHT;
+use crate::shell::sidebar::{ITEM_HEIGHT, ROW_HEIGHT, Row, Section, TabDrop, tab_drop};
 use crate::ui::chrome::{DraggedTab, DraggedTabPreview};
+use crate::ui::icons::site_symbol;
 use crate::url_bar::START_URL;
 use crate::workspace::Tier;
 
+mod split;
 #[cfg(test)]
 mod tests;
+mod tiles;
+
+const INDENT: f32 = 12.;
 
 fn drag(
     row: Stateful<Div>,
@@ -56,15 +63,15 @@ fn target(
 
 fn item() -> Div {
     div()
-        .h(px(32.))
+        .h(px(ITEM_HEIGHT))
         .w_full()
         .flex()
         .items_center()
-        .gap(px(7.))
-        .rounded(px(8.))
+        .gap(px(8.))
+        .rounded(px(10.))
         .pl(px(9.))
         .pr(px(4.))
-        .text_size(px(13.))
+        .text_size(px(13.5))
 }
 
 impl BrowserWindow {
@@ -72,116 +79,134 @@ impl BrowserWindow {
         self.tab_scope().sidebar_rows()
     }
 
-    pub(super) fn sidebar_row(&self, row: Row, theme: BrowserTheme, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sidebar_row(
+        &self,
+        row: Row,
+        width: f32,
+        horizontal: bool,
+        theme: BrowserTheme,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let contents = match row {
-            Row::Header(section, count) => self
-                .section_row(section, count, theme, cx)
+            Row::Header(Section::Favorites, _) => self.quick_tiles(theme, cx).into_any_element(),
+            Row::Header(Section::Pinned, _) => self.space_title(theme, cx).into_any_element(),
+            Row::Header(Section::Today, _) => self.today(horizontal, theme, cx).into_any_element(),
+            Row::Apps(i, instances) => self
+                .favorite_tiles(i, &instances, theme, cx)
                 .into_any_element(),
-            Row::Apps(i, instances) => {
-                let mut group = div().w_full().flex().items_center().gap(px(5.));
-                for (at, index) in instances
-                    .into_iter()
-                    .take(self.tab_scope().favorite_columns())
-                    .enumerate()
-                {
-                    if let Some(favorite) = self.workspace.favorites.get(i + at) {
-                        group = group.child(self.app_tile(favorite, index, theme, cx));
-                    } else {
-                        group = group.child(div().flex_1());
-                    }
-                }
-                group.into_any_element()
-            }
             Row::Folder(i, count) => self.folder_row(i, count, theme, cx).into_any_element(),
+            Row::Split(group) => self.split_row(group, width, theme, cx).into_any_element(),
             Row::Tab(i) => self.tab_row(i, theme, cx),
         };
         div()
             .w_full()
-            .h(px(36.))
-            .px(px(8.))
+            .h(px(if horizontal {
+                TOP_ROW_HEIGHT
+            } else {
+                ROW_HEIGHT
+            }))
+            .px(px(GUTTER))
             .flex()
             .items_center()
             .child(contents)
     }
 
-    fn section_row(
+    fn space_title(&self, theme: BrowserTheme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let space = self.workspace.current();
+        let profile = self.workspace.profile_name(space.profile);
+        let description = format!("{} · {profile}", space.name);
+        let title = control("manage-spaces", description, theme)
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(7.))
+            .child(render_icon(space_icon(space), 15., theme.accent))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(rgb(theme.muted))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(space.name.clone()),
+            )
+            .child(render_icon(Icon::ChevronDown, 12., theme.muted))
+            .child(div().flex_1())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.prompt(Mode::Spaces, window, cx);
+            }));
+        let row = item()
+            .id("pinned")
+            .debug_selector(|| "pinned".into())
+            .px(px(0.))
+            .gap(px(0.))
+            .child(title)
+            .child(self.menu_button(MenuKind::Theme, theme, cx))
+            .child(button(
+                "new-folder",
+                "New folder",
+                Icon::Folder,
+                Action::Mode(Mode::Name(Name::NewFolder(None))),
+                theme,
+                cx,
+            ));
+        target(row, Section::Pinned, None, theme, cx)
+    }
+
+    fn today(
         &self,
-        section: Section,
-        count: usize,
+        horizontal: bool,
         theme: BrowserTheme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (key, label, icon) = match section {
-            Section::Favorites => ("favorites", "Favorites", Icon::Star),
-            Section::Pinned => ("pinned", "Pinned", Icon::Pin),
-            Section::Today => ("today", "Today", Icon::Clock),
+        let shortcut = if cfg!(target_os = "macos") {
+            "New Tab · ⌘ T"
+        } else {
+            "New Tab · Ctrl T"
         };
-        let mut row = item()
-            .id(key)
-            .debug_selector(|| key.to_owned())
-            .text_size(px(11.5))
-            .font_weight(FontWeight::SEMIBOLD)
+        let create = control("new-tab", shortcut, theme)
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(ITEM_HEIGHT))
+            .px(px(9.))
+            .gap(px(8.))
+            .text_size(px(13.5))
             .text_color(rgb(theme.muted))
-            .child(render_icon(icon, 13., theme.muted))
-            .child(clip().child(label))
-            .when(count > 0, |div| div.child(count.to_string()));
-        if let Some(tab) = self.tabs.get(self.active) {
-            let id = tab.id;
-            row = match section {
-                Section::Favorites => {
-                    let is_app = matches!(tab.tier, Tier::Favorite(_));
-                    row.child(button(
-                        "toggle-favorite",
-                        if is_app {
-                            "Remove from Favorites"
-                        } else {
-                            "Add this page to Favorites"
-                        },
-                        if is_app { Icon::Check } else { Icon::Plus },
-                        Action::Favorite(id),
-                        theme,
-                        cx,
-                    ))
-                }
-                Section::Pinned => row
-                    .child(button(
-                        "new-folder",
-                        "New folder",
-                        Icon::Folder,
-                        Action::Mode(Mode::Name(Name::NewFolder(None))),
-                        theme,
-                        cx,
-                    ))
-                    .child(button(
-                        "pin-current",
-                        "Pin this tab",
-                        Icon::Plus,
-                        Action::Tier(id, Tier::Pinned(None)),
-                        theme,
-                        cx,
-                    )),
-                Section::Today => {
-                    let label = self.workspace.archive_after.label();
-                    row.child(
-                        button(
-                            "auto-archive",
-                            "Choose when to archive inactive tabs",
-                            Icon::Archive,
-                            Action::Mode(Mode::Expiry),
-                            theme,
-                            cx,
-                        )
-                        .w_auto()
-                        .gap(px(4.))
-                        .px(px(5.))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::NORMAL)
-                        .child(label),
-                    )
-                }
-            };
-        }
-        target(row, section, None, theme, cx)
+            .child(render_icon(Icon::Plus, 17., theme.muted))
+            .child(clip().child("New Tab"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.prompt(Mode::Search, window, cx);
+            }));
+        let row = div()
+            .id("today")
+            .debug_selector(|| "today".into())
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(if horizontal { ITEM_HEIGHT } else { ROW_HEIGHT }))
+            .relative()
+            .when(!horizontal, |r| {
+                r.pt(px(5.)).child(
+                    div()
+                        .absolute()
+                        .left(px(9.))
+                        .right(px(9.))
+                        .top(px(2.))
+                        .h(px(1.))
+                        .bg(rgba((theme.muted << 8) | 0x2b)),
+                )
+            })
+            .child(create)
+            .child(button(
+                "auto-archive",
+                format!("Auto-archive · {}", self.workspace.archive_after.label()),
+                Icon::Archive,
+                Action::Mode(Mode::Expiry),
+                theme,
+                cx,
+            ));
+        target(row, Section::Today, None, theme, cx)
     }
 
     fn folder_row(
@@ -191,7 +216,8 @@ impl BrowserWindow {
         theme: BrowserTheme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let f = &self.workspace.current().folders[i];
+        let space = self.workspace.current();
+        let f = &space.folders[i];
         let id = f.id;
         let icon = if f.collapsed {
             Icon::Folder
@@ -200,6 +226,7 @@ impl BrowserWindow {
         };
         let row = hint(
             item()
+                .pl(px(9. + INDENT * space.folder_depth(id) as f32))
                 .id(("folder", id))
                 .role(Role::Button)
                 .debug_selector(move || format!("folder-{i}")),
@@ -208,7 +235,7 @@ impl BrowserWindow {
         )
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(theme.tab_hover)))
-        .child(render_icon(icon, 15., theme.accent))
+        .child(render_icon(icon, 16., theme.accent))
         .child(clip().child(f.name.clone()))
         .child(
             div()
@@ -241,108 +268,34 @@ impl BrowserWindow {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, _, window, cx| {
-                this.prompt(Mode::Name(Name::Folder(id)), window, cx);
+                this.prompt(Mode::ManageFolder(id), window, cx);
                 cx.stop_propagation();
             }),
         );
         target(row, Section::Pinned, Some(id), theme, cx)
     }
 
-    fn app_tile(
-        &self,
-        f: &crate::workspace::Favorite,
-        index: Option<usize>,
-        theme: BrowserTheme,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let active = index.is_some_and(|i| self.tab_scope().sidebar_active(i));
-        let compact = self.workspace.experiments.compact_favorites;
-        let id = f.id;
-        let (label, initial) = favorite_label(f);
-        let tile = hint(
-            div()
-                .id(("favorite", id))
-                .role(Role::Button)
-                .debug_selector(move || format!("favorite-{id}")),
-            label.clone(),
-            theme,
-        )
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(32.))
-        .when(compact, |s| s.justify_center())
-        .when(!compact, |s| s.px(px(7.)))
-        .rounded(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .cursor_pointer()
-        .bg(rgb(if active {
-            theme.tab_active
-        } else {
-            theme.address
-        }))
-        .when(active, |s| {
-            s.shadow_sm().border_1().border_color(rgb(theme.accent))
-        })
-        .hover(move |s| s.bg(rgb(theme.tab_hover)))
-        .child(
-            div()
-                .size(px(19.))
-                .flex_shrink_0()
-                .rounded(px(6.))
-                .bg(rgb(theme.toolbar))
-                .text_color(rgb(theme.accent))
-                .font_weight(FontWeight::BOLD)
-                .flex()
-                .justify_center()
-                .items_center()
-                .text_size(px(11.))
-                .child(initial),
-        )
-        .when(!compact, |s| {
-            s.child(clip().text_size(px(12.)).child(label.clone()))
-        })
-        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-            this.select_favorite(id, window, cx);
-            // 选中过程可能关闭 Peek 并重排索引，重新校验当前实例。
-            if event.click_count() == 2
-                && this.tabs[this.active].tier == Tier::Favorite(id)
-                && let Some(favorite) = this.workspace.favorites.iter().find(|f| f.id == id)
-            {
-                if this.tabs[this.active].session.borrow().url() == favorite.url {
-                    return;
-                }
-                let url = favorite.url.clone();
-                this.navigate_active(&url, window, cx);
-            }
-        }));
-        if let Some(index) = index {
-            let tab = self.tabs[index].id;
-            drag(tile, tab, label, active, theme).on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    this.prompt(Mode::Tab(tab), window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-        } else {
-            tile
-        }
+    fn sidebar_title(&self, i: usize, session: &crate::page_guest::TabSession) -> String {
+        let title = self.tabs[i].display_title(session, &self.workspace);
+        title[..title.floor_char_boundary(1024)].to_owned()
     }
 
     fn tab_row(&self, i: usize, theme: BrowserTheme, cx: &mut Context<Self>) -> AnyElement {
         let tab = &self.tabs[i];
         let id = tab.id;
         let tier = tab.tier;
+        let depth = match tier {
+            Tier::Pinned(Some(folder)) => self.workspace.current().folder_depth(folder) + 1,
+            _ => 0,
+        };
         let active = self.tab_scope().sidebar_active(i);
         let selected = self.tab_visible(i);
         let s = tab.session.borrow();
         let sleeping = s.is_discarded() || s.is_frozen();
-        let title = tab.display_title(&s, &self.workspace);
-        let title = title[..title.floor_char_boundary(1024)].to_owned();
+        let title = self.sidebar_title(i, &s);
         let leading = self.tab_leading(i, &s, selected, theme, cx);
         let text = clip()
+            .when(active, |r| r.font_weight(FontWeight::MEDIUM))
             .when(sleeping, |r| r.text_color(rgb(theme.muted)))
             .child(title.clone());
         let text = if tab.pin.is_some() {
@@ -369,10 +322,12 @@ impl BrowserWindow {
         )
         .group(group.clone())
         .cursor_pointer()
-        .when(matches!(tier, Tier::Pinned(Some(_))), |r| r.pl(px(24.)))
+        .pl(px(9. + INDENT * depth as f32))
         .when(active, |r| r.bg(rgb(theme.tab_active)).shadow_sm())
         .when(!active, |r| r.hover(move |s| s.bg(rgb(theme.tab_hover))))
-        .when(selected && !active, |r| r.bg(rgb(theme.address)))
+        .when(selected && !active, |r| {
+            r.bg(rgba((theme.accent << 8) | 0x16))
+        })
         .when(self.tab_drop_slot == Some(i), |r| {
             r.border_t_2().border_color(rgb(theme.accent))
         })
@@ -391,7 +346,7 @@ impl BrowserWindow {
         )
         .child(leading)
         .child(text);
-        let row = Self::tab_mouse_actions(row, id, cx);
+        let row = Self::tab_mouse_actions(row, id, false, cx);
         let (symbol, label, action) = if tier.fixed() {
             (Icon::More, "Tab actions", Action::Mode(Mode::Tab(id)))
         } else {
@@ -399,9 +354,8 @@ impl BrowserWindow {
         };
         let control = button("tab-control", label, symbol, action, theme, cx)
             .size(px(21.))
-            .when(!active, |s| {
-                s.opacity(0.).group_hover(group, |s| s.opacity(1.))
-            });
+            .opacity(0.)
+            .group_hover(group, |s| s.opacity(1.));
         let row = drag(row.child(control), id, title, active, theme);
         Self::tab_drop_target(row, i, id, tier, cx)
     }
@@ -416,22 +370,8 @@ impl BrowserWindow {
     ) -> AnyElement {
         let tab = &self.tabs[i];
         let id = tab.id;
-        let away = tab.pin.as_deref().is_some_and(|p| p.url != s.url());
-        let icon = if let Some(page) = &tab.settings {
-            page.icon()
-        } else if s.is_discarded() || s.is_frozen() {
-            Icon::Moon
-        } else if s.is_loading() {
-            Icon::Clock
-        } else if s.url() == START_URL {
-            return crate::ui::icons::logo(crate::shell::brand::Logo::Mark, theme.brand(), 15.);
-        } else if selected && self.split_active() {
-            Icon::Split
-        } else {
-            Icon::Globe
-        };
-        if away {
-            button(
+        if tab.pin.as_deref().is_some_and(|p| p.url != s.url()) {
+            return button(
                 "back-to-pin",
                 "Back to pinned URL",
                 Icon::Back,
@@ -439,16 +379,42 @@ impl BrowserWindow {
                 theme,
                 cx,
             )
-            .size(px(21.))
+            .size(px(22.))
             .mx(px(-3.))
-            .into_any_element()
-        } else {
-            render_icon(icon, 15., if selected { theme.accent } else { theme.muted })
-                .into_any_element()
+            .into_any_element();
         }
+        self.site_icon(i, s, selected, theme)
     }
 
-    fn tab_mouse_actions(row: Stateful<Div>, id: u64, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn site_icon(
+        &self,
+        i: usize,
+        s: &crate::page_guest::TabSession,
+        selected: bool,
+        theme: BrowserTheme,
+    ) -> AnyElement {
+        let icon = if let Some(page) = &self.tabs[i].settings {
+            page.icon()
+        } else if s.is_loading() {
+            Icon::Clock
+        } else if s.url() == START_URL {
+            return crate::ui::icons::logo(crate::shell::brand::Logo::Mark, theme.brand(), 16.);
+        } else if s.url().starts_with("https://") || s.url().starts_with("http://") {
+            return site_symbol(s.url(), s.title(), self.dark, 16.);
+        } else if s.is_discarded() || s.is_frozen() {
+            Icon::Moon
+        } else {
+            Icon::Globe
+        };
+        render_icon(icon, 16., if selected { theme.accent } else { theme.muted }).into_any_element()
+    }
+
+    fn tab_mouse_actions(
+        row: Stateful<Div>,
+        id: u64,
+        rename_cell: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         row.on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -463,8 +429,13 @@ impl BrowserWindow {
                 cx.stop_propagation();
             }),
         )
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.run_action(Action::Tab(id), "", window, cx);
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            let action = if rename_cell && event.click_count() == 2 {
+                Action::Mode(Mode::Name(Name::Pinned(id)))
+            } else {
+                Action::Tab(id)
+            };
+            this.run_action(action, "", window, cx);
         }))
     }
 

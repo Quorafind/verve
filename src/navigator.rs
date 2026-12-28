@@ -10,7 +10,11 @@
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 
 use crate::native::{array, exports, js_text, object};
-use crate::process::{CHROME_VERSION, ELECTRON_VERSION};
+
+/// `process.versions.electron`: the Electron release this runtime answers as.
+pub const ELECTRON_VERSION: &str = "39.2.0";
+/// `process.versions.chrome`: the Chromium that Electron release is built on.
+pub const CHROME_VERSION: &str = "142.0.7444.59";
 
 /// What the user agent says the machine is, and what `navigator.platform` answers.
 fn machine() -> (&'static str, &'static str) {

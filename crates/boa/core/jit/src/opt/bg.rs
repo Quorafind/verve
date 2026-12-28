@@ -32,6 +32,23 @@ use super::{CompiledMirData, OptCompileMeta, optimize_and_lower_mir};
 /// multi-core hosts so compilation bursts like DeltaBlue/RayTrace drain in parallel).
 const MIN_BG_WORKER_THREADS: usize = 1;
 const MAX_BG_WORKER_THREADS: usize = 4;
+static WORKER_LIMIT: OnceLock<usize> = OnceLock::new();
+
+/// Caps the process-wide pool of background T2 compilers without starting any threads.
+///
+/// Call before creating the first JIT context. Returns false if a limit was already set
+/// or the pool has started. The request cannot raise the default cap or disable JIT.
+#[must_use]
+pub fn set_background_jit_worker_limit(limit: std::num::NonZeroUsize) -> bool {
+    WORKER_LIMIT.set(limit.get()).is_ok()
+}
+
+fn worker_count(limit: &OnceLock<usize>, available: usize) -> usize {
+    let requested = *limit.get_or_init(|| MAX_BG_WORKER_THREADS);
+    requested
+        .min(available)
+        .clamp(MIN_BG_WORKER_THREADS, MAX_BG_WORKER_THREADS)
+}
 
 /// Maximum concurrent in-flight background T2 jobs per VM to bound memory under bursty loads.
 const MAX_IN_FLIGHT_PER_VM: usize = 32;
@@ -113,10 +130,9 @@ impl BgWorkerPool {
                 Mutex::new(VecDeque::<BgCompileRequest>::new()),
                 Condvar::new(),
             ));
-            let worker_count = std::thread::available_parallelism()
-                .map_or(MIN_BG_WORKER_THREADS, |n| {
-                    n.get().clamp(MIN_BG_WORKER_THREADS, MAX_BG_WORKER_THREADS)
-                });
+            let available = std::thread::available_parallelism()
+                .map_or(MIN_BG_WORKER_THREADS, std::num::NonZeroUsize::get);
+            let worker_count = worker_count(&WORKER_LIMIT, available);
             for idx in 0..worker_count {
                 let q = Arc::clone(&queue);
                 drop(
@@ -383,6 +399,19 @@ pub(crate) fn wait_and_poll_bg_compiles(context: &mut Context, max_wait: Duratio
         super::install_bg_compiled(context, job, res);
     }
     poll_bg_compiles(context);
+}
+
+#[test]
+fn worker_limit_respects_process_and_host_budgets() {
+    let defaults = OnceLock::new();
+    assert_eq!(worker_count(&defaults, 64), 4);
+    assert!(defaults.set(2).is_err());
+    let limited = OnceLock::from(2);
+    assert_eq!(worker_count(&limited, 1), 1);
+    assert_eq!(worker_count(&limited, 16), 2);
+    assert_eq!(worker_count(&OnceLock::from(1), 32), 1);
+    assert_eq!(worker_count(&OnceLock::from(100), 64), 4);
+    assert_eq!(worker_count(&OnceLock::new(), 0), 1);
 }
 
 /// Blocks until all in-flight background T2 jobs for `context` complete and installs them.

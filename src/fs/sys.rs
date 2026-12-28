@@ -15,6 +15,7 @@ use boa_engine::{Context, JsResult};
 use crate::vfs::{self, View};
 
 use super::fd::Handle;
+pub(crate) use super::source::{is_dir, is_file, read, read_to_string, realpath};
 use super::stat::{
     DIRENT_DIR, DIRENT_FILE, DIRENT_LINK, S_IFMT, StatNumbers, dirent_kind, stat_numbers,
 };
@@ -164,25 +165,6 @@ pub(crate) fn stat(view: &View, path: &Path, follow: bool) -> io::Result<Meta> {
     Ok(Meta::Disk(meta))
 }
 
-pub(crate) fn read(view: &View, path: &Path) -> io::Result<Vec<u8>> {
-    let mut timed = crate::timing::named(crate::timing::Account::File, || {
-        path.to_string_lossy().into_owned()
-    });
-    let read = match view.read(path) {
-        Some(bytes) => bytes.map(|bytes| bytes.into_owned()),
-        None => std::fs::read(path),
-    };
-    if let (Some(timed), Ok(bytes)) = (timed.as_mut(), &read) {
-        timed.bytes(bytes.len());
-    }
-    read
-}
-
-pub(crate) fn read_to_string(view: &View, path: &Path) -> io::Result<String> {
-    let bytes = read(view, path)?;
-    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
 /// The names in `path`, each with the kind Node's `Dirent` codes it as. An entry the disk
 /// fails to read is left out, as `readdir` leaves it out; [`read_dir_whole`] fails on it.
 pub(crate) fn read_dir(view: &View, path: &Path) -> io::Result<Vec<(String, u32)>> {
@@ -224,23 +206,8 @@ fn dirent_code(kind: vfs::Kind) -> u32 {
     }
 }
 
-pub(crate) fn realpath(view: &View, path: &Path) -> io::Result<PathBuf> {
-    match view.realpath(path) {
-        Some(found) => found,
-        None => std::fs::canonicalize(path),
-    }
-}
-
 pub(crate) fn exists(view: &View, path: &Path) -> bool {
     stat(view, path, true).is_ok()
-}
-
-pub(crate) fn is_file(view: &View, path: &Path) -> bool {
-    stat(view, path, true).is_ok_and(|meta| meta.is_file())
-}
-
-pub(crate) fn is_dir(view: &View, path: &Path) -> bool {
-    stat(view, path, true).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Opens `path` as `flags` would. Only the overlay is asked first, so a disk open pays no stat

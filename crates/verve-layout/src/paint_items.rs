@@ -17,7 +17,7 @@ pub struct PaintItems {
 
 impl PaintItems {
     /// Constructs a segmented item list from per-chunk slices.
-    pub(crate) fn from_segments(segments: Vec<Arc<[PaintItem]>>) -> Self {
+    pub fn from_segments(segments: Vec<Arc<[PaintItem]>>) -> Self {
         let total = segments.iter().map(|s| s.len()).sum();
         Self {
             segments: Arc::new(segments),
@@ -45,7 +45,7 @@ impl PaintItems {
 
     /// Underlying per-chunk slices.
     #[inline]
-    pub(crate) fn segments(&self) -> &[Arc<[PaintItem]>] {
+    pub fn segments(&self) -> &[Arc<[PaintItem]>] {
         &self.segments
     }
 

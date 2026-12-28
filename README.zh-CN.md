@@ -35,6 +35,12 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 
 默认桌面前端为 GPUI。运行 `cargo browser-rune` 可构建 Rune 发布版，运行 `cargo browser-window --demo --cpu --snap target/window.png` 可离线截取 Rune 整窗。两端共用的浏览器控件和窗口测试见[浏览器 GUI 接入指南](docs/browser-gui.zh-CN.md)。
 
+编译时可选用实验性 [`renderer-process`](docs/renderer-process.zh-CN.md)，让每个已加载的网页拥有独立进程。结束页面进程会关闭对应的普通标签。该特性用于崩溃隔离，不提供系统权限沙箱。
+
+开启实验特性 `renderer-process` 可让每个已加载的外部网页使用独立进程，在任务管理器中结束对应 PID 即可关闭该普通标签。详见[编译、隔离边界与资源对照](docs/renderer-process.zh-CN.md)。
+
+按 `Ctrl+Shift+U` 可将面板拖到左栏、顶部或右栏。Verve Electron 可用 `browser-components` 按窗口挂载控件，详见[布局与主进程接入](docs/browser-components.zh-CN.md)和[离线演示](examples/showcase/electron/06-browser-components/README.md)。
+
 ## 网页如何呈现在屏幕上
 
 1. **加载资源并运行脚本**。`verve-net` 获取网页资源，各标签页通过独立的隔离环境运行 [Bushtit JavaScript 引擎](crates/boa/)。启用 JIT 的构建会限制各标签页的机器码用量，也支持通过 `--jitless` 关闭 JIT。

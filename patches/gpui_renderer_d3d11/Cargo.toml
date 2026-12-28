@@ -16,6 +16,8 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
+# 小图以短图集承载，避免隔离标签的首块图片独占一整张大纹理。
+compact-image-atlas = []
 bench-support = ["gpui/bench-support", "headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.

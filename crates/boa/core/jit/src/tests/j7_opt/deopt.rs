@@ -792,3 +792,362 @@ fn o29_t2_typeof_in_instanceof_and_for_each_batch() {
         .expect("eager o29 post");
     assert_eq!(got_eager_post, exp_post);
 }
+
+#[test]
+fn o30_t2_for_in_virtual_args_and_has_own_property() {
+    let script = r#"
+        "use strict";
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const RESERVED = { key: true, ref: true, __self: true, __source: true };
+
+        // 1. React.createElement-shaped: top-level `arguments.length` + `arguments[i + 2]`
+        //    + two `for...in` loops + `hasOwn.call(b, d)` + `!RESERVED.hasOwnProperty(d)`.
+        function createEl(type, config, children) {
+            let propName;
+            const props = {};
+            let key = null;
+            if (config != null) {
+                if (config.key !== undefined) key = "" + config.key;
+                for (propName in config) {
+                    if (hasOwn.call(config, propName) && !RESERVED.hasOwnProperty(propName)) {
+                        props[propName] = config[propName];
+                    }
+                }
+            }
+            const childrenLength = arguments.length - 2;
+            if (childrenLength === 1) {
+                props.children = children;
+            } else if (childrenLength > 1) {
+                const childArray = Array(childrenLength);
+                for (let i = 0; i < childrenLength; i++) {
+                    childArray[i] = arguments[i + 2];
+                }
+                props.children = childArray;
+            }
+            if (type && type.defaultProps) {
+                const def = type.defaultProps;
+                for (propName in def) {
+                    if (props[propName] === undefined) {
+                        props[propName] = def[propName];
+                    }
+                }
+            }
+            return { type, key, props };
+        }
+
+        // 2. React diffProperties-shaped: 5 `for...in` loops (2 outer + 3 nested) + `continue`.
+        function diffProps(lastProps, nextProps) {
+            let updatePayload = 0;
+            for (const propKey in lastProps) {
+                if (nextProps.hasOwnProperty(propKey) || !lastProps.hasOwnProperty(propKey) || lastProps[propKey] == null) {
+                    continue;
+                }
+                if (propKey === "style") {
+                    const lastStyle = lastProps[propKey];
+                    for (const styleName in lastStyle) {
+                        if (lastStyle.hasOwnProperty(styleName)) {
+                            updatePayload += styleName.length;
+                        }
+                    }
+                } else {
+                    updatePayload += propKey.length;
+                }
+            }
+            for (const propKey in nextProps) {
+                const nextProp = nextProps[propKey];
+                const lastProp = lastProps != null ? lastProps[propKey] : undefined;
+                if (!nextProps.hasOwnProperty(propKey) || nextProp === lastProp || (nextProp == null && lastProp == null)) {
+                    continue;
+                }
+                if (propKey === "style") {
+                    if (lastProp) {
+                        for (const styleName in lastProp) {
+                            if (lastProp.hasOwnProperty(styleName) && (!nextProp || !nextProp.hasOwnProperty(styleName))) {
+                                updatePayload += 10;
+                            }
+                        }
+                        for (const styleName in nextProp) {
+                            if (nextProp.hasOwnProperty(styleName) && lastProp[styleName] !== nextProp[styleName]) {
+                                updatePayload += 20;
+                            }
+                        }
+                    } else {
+                        updatePayload += 30;
+                    }
+                } else {
+                    updatePayload += 1;
+                }
+            }
+            return updatePayload;
+        }
+
+        // 3. Property-copy hot loop (`for...in` + `hasOwnProperty` + `Object.hasOwn`).
+        function copyProps(src) {
+            const dst = {};
+            for (const k in src) {
+                if (src.hasOwnProperty(k) && Object.hasOwn(src, k)) {
+                    dst[k] = src[k];
+                }
+            }
+            return dst;
+        }
+
+        // 4. Native T2-to-T2 caller invoking `createEl` with varying arg counts (0, 1, 3 children).
+        function renderTree(n) {
+            let acc = 0;
+            const Comp = { defaultProps: { role: "item", tabIndex: 0 } };
+            for (let i = 0; i < n; i++) {
+                const e0 = createEl("span", { id: i, key: i, cls: "a" });
+                const e1 = createEl("div", { id: i, cls: "b", ref: null }, e0);
+                const e3 = createEl(Comp, { id: i, title: "t" + i }, e0, e1, i);
+                acc += e3.props.children.length + e3.props.tabIndex + e3.props.role.length;
+                const d = diffProps(
+                    { a: 1, b: i, style: { color: "red", margin: 1 } },
+                    { b: i + 1, c: 3, style: { color: "blue", padding: 2 } }
+                );
+                const cp = copyProps({ x: i, y: i + 1, z: i + 2, w: "ok" });
+                acc += d + cp.x + cp.z;
+            }
+            return acc;
+        }
+
+        // 5. Mid-loop mutation / delete / prototype modification / Proxy / Array edge cases.
+        function forInMutate(obj, mode) {
+            const seen = [];
+            for (const k in obj) {
+                seen.push(k);
+                if (mode === 1 && k === "a") {
+                    delete obj.b;
+                } else if (mode === 2 && k === "a") {
+                    Object.setPrototypeOf(obj, { p: 99 });
+                } else if (mode === 3 && k === "a") {
+                    obj[0] = "idx";
+                }
+            }
+            return seen.join(",");
+        }
+
+        // 6. Cold escape of top-level virtual `arguments` and non-integer index deopt.
+        function sumOrEscape(idx, escape) {
+            let s = arguments.length;
+            if (escape) {
+                return Array.prototype.slice.call(arguments).join(":");
+            }
+            return s + ":" + String(arguments[idx]);
+        }
+
+        // 7. Test262 evaluation order: Object.hasOwn(O, P) evaluates ToObject(O) before ToPropertyKey(P),
+        //    whereas Object.prototype.hasOwnProperty(V) evaluates ToPropertyKey(V) before ToObject(this).
+        function testEvalOrder() {
+            const log = [];
+            const badKey = { toString() { log.push("key"); return "a"; } };
+            try { Object.hasOwn(null, badKey); } catch (e) { log.push("ho:" + e.name); }
+            try { hasOwn.call(null, badKey); } catch (e) { log.push("hop:" + e.name); }
+            return log.join("|");
+        }
+
+        // 8. React Fiber-loop shaped outer-closure assignments (`GetLocator`, `GetNameAndLocator`,
+        //    `SetNameByLocator`): `Y = b`, `dh = !1`, `rh |= node.lanes`, including mid-expression deopt.
+        const fiberHarness = (function () {
+            var __wip = null;
+            var __lanes = 0;
+            var __dirty = false;
+            function fiberStep(node) {
+                if (node !== null) {
+                    __dirty = true;
+                    __lanes |= node.lanes;
+                    __wip = node;
+                } else {
+                    __dirty = false;
+                    __wip = null;
+                }
+                return __lanes;
+            }
+            return {
+                fiberStep,
+                summary() { return __lanes + "|" + __dirty + "|" + (__wip ? __wip.lanes : -1); },
+            };
+        })();
+        const fiberStep = fiberHarness.fiberStep;
+        globalThis.__o30_fiberStep = fiberStep;
+        let fiberAcc = 0;
+        for (let i = 0; i < 80; i++) {
+            fiberAcc += fiberStep({ lanes: (i & 7) + 1 });
+            fiberAcc += fiberStep(null);
+        }
+        // Trigger mid-expression shape deopt inside `__lanes |= node.lanes` (between GetNameAndLocator & SetNameByLocator).
+        fiberAcc += fiberStep({ extra: 1, lanes: 16 });
+
+        globalThis.__o30_createEl = createEl;
+        globalThis.__o30_diffProps = diffProps;
+        globalThis.__o30_copyProps = copyProps;
+        globalThis.__o30_renderTree = renderTree;
+
+        let out = renderTree(120);
+        for (let k = 0; k < 60; k++) {
+            out += renderTree(2);
+        }
+        // Warm up forInMutate & sumOrEscape on fast path, then trigger deopt paths.
+        let mutRes = "";
+        for (let i = 0; i < 80; i++) {
+            mutRes = forInMutate({ a: 1, b: 2, c: 3 }, 0);
+        }
+        const m1 = forInMutate({ a: 1, b: 2, c: 3 }, 1);
+        const m2 = forInMutate({ a: 1, b: 2, c: 3 }, 2);
+        const m3 = forInMutate({ a: 1, b: 2, c: 3 }, 3);
+        const mArr = forInMutate(["u", "v"], 0);
+        const mProxy = forInMutate(new Proxy({ k1: 1, k2: 2 }, {}), 0);
+
+        let argRes = "";
+        for (let i = 0; i < 80; i++) {
+            argRes = sumOrEscape(i & 1, false, "X", "Y");
+        }
+        const argEsc = sumOrEscape(0, true, "P", "Q");
+        const argNonInt = sumOrEscape("length", false, "P", "Q");
+        const argOob = sumOrEscape(9, false, "P", "Q");
+        const orderRes = testEvalOrder();
+
+        out + "|" + mutRes + "|" + m1 + "|" + m2 + "|" + m3 + "|" + mArr + "|" + mProxy
+            + "|" + argRes + "|" + argEsc + "|" + argNonInt + "|" + argOob + "|" + orderRes
+            + "|" + fiberAcc + "|" + fiberHarness.summary()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o30");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got = def.eval(Source::from_bytes(script)).expect("def o30");
+    crate::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got, expected);
+
+    // Run a second hot batch after background T2 install to verify T2 execution & zero deopt loop.
+    let post = "{ let s = renderTree(160); for (let i = 0; i < 120; i++) s += __o30_fiberStep({ lanes: i & 31 }); s }";
+    let exp_post = t0.eval(Source::from_bytes(post)).expect("t0 o30 post");
+    let got_post = def.eval(Source::from_bytes(post)).expect("def o30 post");
+    crate::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_post, exp_post);
+    let post2 = "{ let s = renderTree(160); for (let i = 0; i < 120; i++) s += __o30_fiberStep({ lanes: i & 31 }); s }";
+    let exp_post2 = t0.eval(Source::from_bytes(post2)).expect("t0 o30 post2");
+    let got_post2 = def.eval(Source::from_bytes(post2)).expect("def o30 post2");
+    crate::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_post2, exp_post2);
+
+    for name in [
+        "__o30_createEl",
+        "__o30_diffProps",
+        "__o30_copyProps",
+        "__o30_renderTree",
+        "__o30_fiberStep",
+    ] {
+        let f = def
+            .global_object()
+            .get(boa_core::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = boa_core::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        assert!(
+            boa_core::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must install live T2 OptCode (flags={:#x}, diag={:?})",
+            boa_core::vm::feedback::FeedbackVector::flags(fb),
+            boa_core::object::cell::cell_function_inline_info(fobj.cell_ptr())
+                .map(|(cb, _, _)| crate::opt::diagnose_code_block(&mut def, &cb, Some(fb)))
+        );
+    }
+
+    // Stress Moving GC (`move_all = true; verify = true`) under eager T2 compilation.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager.eval(Source::from_bytes(script)).expect("eager o30");
+    assert_eq!(got_eager, expected);
+    let got_eager_post = eager
+        .eval(Source::from_bytes(post))
+        .expect("eager o30 post");
+    assert_eq!(got_eager_post, exp_post);
+}
+
+#[test]
+fn o30_for_in_direct_callback_slow_deopt() {
+    let script = r#"
+        "use strict";
+        // Regression: a pure `for...in` function (`iter_loop_count > 0`, `has_for_of_handlers == false`)
+        // invoked through `Array.prototype.forEach` / `Function.prototype.call` / T2-to-T2 must not
+        // lose its active `ForInIterator` when a `ShapeMismatch` deopt fires inside the loop body.
+        function sumForIn(entry) {
+            let acc = 0;
+            const obj = entry.obj;
+            for (const k in obj) {
+                if (Object.prototype.hasOwnProperty.call(obj, k)) {
+                    // Monomorphic property access on `entry.meta` that will ShapeMismatch-deopt.
+                    acc += entry.meta.weight + k.length;
+                }
+            }
+            return acc;
+        }
+        const proto = { inherited: 1 };
+        const slowObj = Object.create(proto);
+        slowObj.a = 1;
+        slowObj.bb = 2;
+        slowObj.ccc = 3;
+
+        const fastObj = { x: 1, yy: 2, zzz: 3 };
+        const warmMeta = { weight: 10 };
+        const deoptMeta = { extra: 0, weight: 7 };
+
+        const batch = [];
+        for (let i = 0; i < 80; i++) {
+            batch.push({ obj: fastObj, meta: warmMeta });
+        }
+        // Trigger slow-path `ForInIterator` + mid-loop `ShapeMismatch` via `Array.prototype.forEach`.
+        let total = 0;
+        batch.forEach(function(item) {
+            total += sumForIn(item);
+        });
+        const mixed = [
+            { obj: fastObj, meta: warmMeta },
+            { obj: slowObj, meta: deoptMeta },
+            { obj: ["u", "vv"], meta: deoptMeta },
+            { obj: fastObj, meta: deoptMeta },
+        ];
+        mixed.forEach(sumForIn);
+        for (let i = 0; i < mixed.length; i++) {
+            total += sumForIn.call(null, mixed[i]);
+        }
+        // Also test throwing inside slow `for...in` invoked via `forEach` leaves no leaked iterator.
+        function throwInForIn(obj) {
+            for (const k in obj) {
+                if (k === "bb") throw new Error("stop");
+            }
+        }
+        for (let i = 0; i < 80; i++) {
+            throwInForIn({ a: 1 });
+        }
+        let caught = 0;
+        try {
+            [slowObj].forEach(throwInForIn);
+        } catch (e) {
+            caught += 1;
+        }
+        total + ":" + caught
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0");
+
+    for tier in [TierMode::Default, TierMode::T2Eager] {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(tier);
+        let got = ctx.eval(Source::from_bytes(script)).expect("jit");
+        crate::opt::bg::wait_bg_compiles_for_test(&mut ctx);
+        assert_eq!(got, expected, "mismatch in {tier:?}");
+    }
+}

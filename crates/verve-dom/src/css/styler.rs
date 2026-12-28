@@ -14,12 +14,13 @@ use super::media::{Environment, MediaQuery};
 use super::profile;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
-use super::selector::{Combinator, Compound, Pseudo, Visit};
+use super::selector::{AttrSelector, Combinator, Compound, Pseudo, Selector, Visit, match_attr};
 use super::sheet::{Declaration, RegisteredProperty, Rule, Sheet};
 
 mod conditions;
 mod invalidation;
 pub(super) mod viewport;
+use crate::dom::marks::Touch;
 use crate::dom::{Dom, Node, NodeId, NodeKind};
 use crate::fxhash::{FxHashMap, FxHashSet};
 
@@ -250,6 +251,12 @@ impl SiblingTarget {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct AfterReader {
+    pub(super) shape: Compound,
+    pub(super) subject_only: bool,
+}
+
 /// What the selectors of the rules in use read beside the element itself, which decides what
 /// else has to be worked out again when an element changes.
 ///
@@ -273,16 +280,21 @@ pub struct Features {
     sibling_subsequent: Vec<SiblingTarget>,
     /// One of them counts what comes after the subject (`:nth-last-child(2n)`,
     /// `:last-of-type`): a change can reach any of the siblings before it, not only those after.
-    pub(super) sibling_back: Vec<Compound>,
+    pub(super) sibling_back: Vec<AfterReader>,
     /// One of them asks only whether anything comes after the subject (`:last-child`,
     /// `:only-child`): a change can reach the sibling just before it, and those after. What each
     /// says of its element.
-    pub(super) sibling_edge: Vec<Compound>,
+    pub(super) sibling_edge: Vec<AfterReader>,
     /// A selector reads the `style` attribute (`[style]`) or `content: attr(style)`.
     pub(super) reads_style_attr: bool,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
-    has_classes: FxHashSet<u64>,
+    /// 在规则直接目标以外读取的类名和 data-/aria- 属性。
+    /// 值为 true 表示至少一次出现在 :has() 内，需要向前和向上传播。
+    attribute_reads: FxHashMap<Touch, bool>,
+    reads_class_elsewhere: bool,
+    /// 首次创建 class 时，只需检查可能影响其他元素的原始属性条件。
+    indirect_class_attrs: Vec<AttrSelector>,
     has_reads_class_attr: bool,
     /// :has() 以 + 或 ~ 开头，或其嵌套选择器回读祖先在后续兄弟中的位置。
     pub(super) has_before: bool,
@@ -333,12 +345,28 @@ impl Features {
             Visit::Pseudo(Pseudo::Active) => self.active = true,
             Visit::Pseudo(Pseudo::FocusWithin) => self.focus_within = true,
             Visit::Pseudo(Pseudo::Defined) => self.defined = true,
-            Visit::StyleAttr => self.reads_style_attr = true,
-            Visit::HasClass(class) => {
-                self.has_classes
-                    .insert(crate::dom::marks::class_token_key(class));
+            Visit::Attribute {
+                attr,
+                local,
+                same_subject,
+            } => {
+                let name = attr.name.as_str();
+                if name.eq_ignore_ascii_case("style") {
+                    self.reads_style_attr = true;
+                } else if !local && name.eq_ignore_ascii_case("class") {
+                    self.reads_class_elsewhere = true;
+                    self.has_reads_class_attr |= in_has;
+                    if !same_subject && !self.indirect_class_attrs.contains(attr) {
+                        self.indirect_class_attrs.push(attr.clone());
+                    }
+                } else if !local && let Some(touch) = Touch::data_or_aria(name) {
+                    *self.attribute_reads.entry(touch).or_default() |= in_has;
+                }
             }
-            Visit::HasClassAttr => self.has_reads_class_attr = true,
+            Visit::ClassDependency(class) => {
+                let token = Touch::class_token(class);
+                *self.attribute_reads.entry(token).or_default() |= in_has;
+            }
             Visit::SiblingTarget {
                 shape,
                 parent,
@@ -399,8 +427,45 @@ impl Features {
         }
     }
 
-    pub(super) fn has_reads_class(&self, key: u64) -> bool {
-        self.has_reads_class_attr || self.has_classes.contains(&key)
+    pub(super) fn local_attribute_change(&self, dom: &Dom, id: NodeId, touch: Touch) -> bool {
+        match touch {
+            Touch::Style => !self.reads_style_attr,
+            Touch::ClassAndStyle(key) => {
+                !self.reads_style_attr
+                    && !self.reads_class_elsewhere
+                    && !self.attribute_reads.contains_key(&Touch::ClassToken(key))
+            }
+            Touch::ClassCreated(key) => {
+                // 旧值缺失，只有新增属性能命中的条件才可能改变。复用完整属性匹配，
+                // 保留大小写、命名空间与所有运算符的语义。
+                !self.attribute_reads.contains_key(&Touch::ClassToken(key))
+                    && dom.get(id).is_some_and(|node| {
+                        !self
+                            .indirect_class_attrs
+                            .iter()
+                            .any(|attr| match_attr(dom, id, node, attr))
+                    })
+            }
+            Touch::ClassToken(_) if self.reads_class_elsewhere => false,
+            Touch::ClassToken(_) | Touch::DataOrAria(_) => {
+                !self.attribute_reads.contains_key(&touch)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn may_affect_has(&self, touch: Touch) -> bool {
+        let touch = match touch {
+            Touch::ClassCreated(key) => Touch::ClassToken(key),
+            other => other,
+        };
+        match touch {
+            Touch::ClassToken(_) if self.has_reads_class_attr => true,
+            Touch::ClassToken(_) | Touch::DataOrAria(_) => {
+                self.attribute_reads.get(&touch).copied().unwrap_or(false)
+            }
+            _ => true,
+        }
     }
 
     /// Whether attribute/class mutations on an element can reach any sibling without a child-list
@@ -557,11 +622,31 @@ impl<'a> ActiveMedia<'a> {
 }
 
 impl Features {
+    fn note_after_readers(&mut self, selector: &Selector, scoped: bool) {
+        let readers = selector.after_readers();
+        if readers.is_empty() {
+            return;
+        }
+        let subject_only = !scoped && selector.positions_on_subject();
+        for (shape, edge) in readers {
+            let bucket = if edge {
+                &mut self.sibling_edge
+            } else {
+                &mut self.sibling_back
+            };
+            bucket.push(AfterReader {
+                shape,
+                subject_only,
+            });
+        }
+    }
+
     fn note_rule(&mut self, rule: &Rule) {
         self.note_declarations(&rule.declarations);
         for scope in &rule.scopes {
             for list in scope.root.iter().chain(scope.limit.iter()) {
                 for selector in &list.0 {
+                    self.note_after_readers(selector, true);
                     selector.visit(false, false, &mut |visit, in_has| {
                         self.note(visit, in_has);
                     });
@@ -569,6 +654,7 @@ impl Features {
             }
         }
         for selector in &rule.selectors.0 {
+            self.note_after_readers(selector, !rule.scopes.is_empty());
             selector.visit(true, false, &mut |visit, in_has| {
                 self.note(visit, in_has);
             });
@@ -667,13 +753,6 @@ impl Styler {
                 && !self.parts.contains(&part)
             {
                 self.parts.push(part);
-            }
-            for (shape, edge) in selector.after_readers() {
-                if edge {
-                    self.features.sibling_edge.push(shape);
-                } else {
-                    self.features.sibling_back.push(shape);
-                }
             }
             let subject = selector.subject();
             let reach = subject.reach;

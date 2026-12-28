@@ -1,6 +1,49 @@
 use super::{box_page, frames, near, number, on_page};
 
 #[test]
+fn overlay_respects_child_effects_and_same_frame_script_changes() {
+    on_page(|| {
+        let mut page = box_page(
+            "@keyframes parent { from { color: rgb(0, 0, 0); opacity: 0 }
+                                 to { color: rgb(100, 0, 0); opacity: 1 } }
+             @keyframes local { from { color: rgb(0, 0, 0) } to { color: rgb(0, 100, 0) } }
+             @keyframes badge { from { opacity: 0.2 } to { opacity: 0.6 } }
+             #box { color: rgb(0, 0, 0); opacity: 0; animation: parent 100ms linear both }
+             #box::before { content: ''; animation: badge 100ms linear both }
+             #local { opacity: inherit; animation: local 100ms linear both }",
+            "<div id=box><span id=plain></span><div id=local><i id=leaf></i></div></div>",
+        );
+        let host = page.find("#box");
+        let plain = page.find("#plain");
+        let local = page.find("#local");
+        let leaf = page.find("#leaf");
+        frames(&mut page, &[0., 50.]);
+        let check = |page: &super::Page, color: &str| {
+            let snap = page.document.snapshot();
+            assert_eq!(snap.style(host, "color"), Some(color));
+            assert_eq!(snap.style(plain, "color"), Some(color));
+            assert_eq!(snap.style(local, "color"), Some("rgb(0, 50, 0)"));
+            assert_eq!(snap.style(leaf, "color"), Some("rgb(0, 50, 0)"));
+            assert_eq!(snap.style(local, "opacity"), Some("0.5"));
+            let badge = &snap.pseudo[&(host, verve_dom::css::PseudoElement::Before)];
+            assert_eq!(badge.style.get("opacity").map(String::as_str), Some("0.4"));
+        };
+        check(&page, "rgb(50, 0, 0)");
+        // 时钟未推进，脚本修改后也必须重新采样。取消后露出原有 CSS 动画。
+        page.eval(
+            "const tint = box.animate([{color: 'rgb(0, 0, 0)'}, {color: 'rgb(0, 0, 100)'}],
+                                      {duration: 100, fill: 'both'});
+             tint.currentTime = 25;",
+        );
+        check(&page, "rgb(0, 0, 25)");
+        page.eval("tint.currentTime = 75");
+        check(&page, "rgb(0, 0, 75)");
+        page.eval("tint.cancel()");
+        check(&page, "rgb(50, 0, 0)");
+    });
+}
+
+#[test]
 fn web_animations_composite_overlay_and_cssom_shorthand_regressions() {
     on_page(|| {
         let mut page = box_page(

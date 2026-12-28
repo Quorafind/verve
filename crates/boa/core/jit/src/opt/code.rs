@@ -97,6 +97,12 @@ pub(crate) struct OptCode {
     pub(crate) may_gc: bool,
     /// True when the compiled function contains lowered synchronous array `for-of` handlers.
     pub(crate) has_for_of_handlers: bool,
+    /// Number of lowered `for-of`/`for-in` loops whose virtual slots follow `reg_count + 1`.
+    pub(crate) iter_loop_count: u8,
+    /// Bitmask of lowered iterator loops that are `for-in` (3 slots `[obj, keys, idx]`) vs `for-of` (2 slots).
+    pub(crate) for_in_mask: u16,
+    /// Top-level virtualized strict-mode `arguments` metadata: `(args_reg, create_end_pc)`.
+    pub(crate) virtual_args: Option<(u16, u32)>,
     /// True when this OSR entry starts directly at an active `for-of` `IteratorNext` header
     /// reusing the caller VM frame's top `iterators` slot.
     pub(crate) osr_entry_for_of: bool,
@@ -120,6 +126,8 @@ pub(crate) struct OptCode {
     pub(crate) dependencies: Box<[Dependency]>,
     /// Mapping `(fs_id_raw, outer_try_pc)` for deopt sites inside an enclosing `try` handler.
     pub(crate) try_exc_pcs: Box<[(u32, u32)]>,
+    /// Mapping `(fs_id_raw, binding_indices)` for deopt sites with active `binding_stack` entries.
+    pub(crate) binding_stacks: Box<[(u32, Box<[u32]>)]>,
 }
 
 /// Byte offset of `OptCode` payload inside `ManagedCell<OptCode>` (`#[repr(C)] { CellHeader, T }`).
@@ -201,6 +209,19 @@ impl OptCode {
         self.try_exc_pcs
             .iter()
             .find_map(|&(id, pc)| (id == fs_raw).then_some(pc))
+    }
+
+    /// Returns the active `CallFrame::binding_stack` binding indices for `deopt_id`, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn binding_stack_for_deopt(&self, deopt_id: u32) -> Option<&[u32]> {
+        if self.binding_stacks.is_empty() {
+            return None;
+        }
+        let fs_raw = self.deopt_layouts.get(deopt_id as usize)?.fs.raw();
+        self.binding_stacks
+            .iter()
+            .find_map(|(id, st)| (*id == fs_raw).then_some(st.as_ref()))
     }
 
     /// Borrows a live `ManagedCell<OptCode>` payload reference.

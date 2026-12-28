@@ -147,6 +147,8 @@ pub(crate) fn highlight_layer(state: DomReadHandle, highlight: Highlight) -> imp
         },
     )
     .absolute()
+    .left_0()
+    .top_0()
     .size_full()
 }
 
@@ -157,21 +159,31 @@ pub(crate) fn pick_layer(state: DomReadHandle, picker: Picker) -> impl IntoEleme
         |bounds, window: &mut Window, _| window.insert_hitbox(bounds, HitboxBehavior::BlockMouse),
         move |bounds, hitbox, window: &mut Window, _: &mut App| {
             window.set_cursor_style(CursorStyle::Crosshair, &hitbox);
+            // 监听器覆盖整窗，但拾取只属于页面，避开两侧面板、顶栏和编辑浮层。
+            let surface = hitbox.id;
             let at = move |position: gpui::Point<Pixels>| {
                 let x = f32::from(position.x - bounds.origin.x);
                 let y = f32::from(position.y - bounds.origin.y);
                 (x, y)
             };
             let (moving, over) = (state.clone(), Rc::clone(&picker));
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 if phase == DispatchPhase::Bubble {
                     let (x, y) = at(event.position);
-                    over(PickEvent::Hover(moving.hit_test(x, y)));
+                    let target = if surface.is_hovered(window) {
+                        moving.hit_test(x, y)
+                    } else {
+                        None
+                    };
+                    over(PickEvent::Hover(target));
                 }
             });
             let (clicked, state) = (picker, state.clone());
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx: &mut App| {
-                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx: &mut App| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && surface.is_hovered(window)
+                {
                     let (x, y) = at(event.position);
                     clicked(PickEvent::Click(state.hit_test(x, y)));
                     cx.stop_propagation();
@@ -179,7 +191,11 @@ pub(crate) fn pick_layer(state: DomReadHandle, picker: Picker) -> impl IntoEleme
             });
         },
     )
+    // 绝对定位的默认起点在前一项 DomElement 的下方。明确贴合页面原点，
+    // 防止嵌入布局裁剪掉整层拾取区域。
     .absolute()
+    .left_0()
+    .top_0()
     .size_full()
 }
 

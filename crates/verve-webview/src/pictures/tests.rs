@@ -54,6 +54,86 @@ fn table_of(color: u8) -> Arc<ImageTable> {
 }
 
 #[test]
+#[cfg(feature = "renderer-process")]
+fn window_tiles_share_the_plain_image_and_retire_faded_copies_on_replacement() {
+    let key = ImageKey(3);
+    let mut pictures = Pictures::default();
+    let new_table = |tile: &Arc<crate::WindowTile>| {
+        Arc::new(ImageTable::from_bgra_tiles([(key, tile.clone())]))
+    };
+    let original = vec![37, 81, 166, 200, 45, 72, 33, 255];
+    let ptr = original.as_ptr();
+    let tile = Arc::new(crate::WindowTile::new(2, 1, original).unwrap());
+    pictures.set_table(new_table(&tile));
+    let plain = pictures.image(key, 0, 1.).unwrap();
+    assert!(Arc::ptr_eq(&plain, &tile.image));
+    assert_eq!(plain.as_bytes(0).unwrap().as_ptr(), ptr);
+    assert!(pictures.by_page[&key].frames.is_none());
+    let faded = pictures.image(key, 0, 0.5).unwrap();
+    assert_eq!(bytes(&faded), [37, 81, 166, 100, 45, 72, 33, 128]);
+    assert_eq!(tile.pixels(), &[37, 81, 166, 200, 45, 72, 33, 255]);
+
+    // 同一块随其他槽位的更新进入新表，不应重复上传或淘汰。
+    pictures.set_table(new_table(&tile));
+    assert!(pictures.take_retired().is_empty());
+    assert!(Arc::ptr_eq(&plain, &pictures.image(key, 10, 1.).unwrap()));
+    assert!(Arc::ptr_eq(&faded, &pictures.image(key, 0, 0.5).unwrap()));
+    let replacement = Arc::new(crate::WindowTile::new(1, 1, vec![2, 4, 6, 255]).unwrap());
+    pictures.set_table(new_table(&replacement));
+    let retired = pictures.take_retired();
+    assert_eq!(retired.len(), 2);
+    assert!(retired.iter().any(|image| Arc::ptr_eq(image, &plain)));
+    assert!(retired.iter().any(|image| Arc::ptr_eq(image, &faded)));
+    assert!(Arc::ptr_eq(
+        &replacement.image,
+        &pictures.image(key, 0, 1.).unwrap()
+    ));
+
+    // 相同键在常规图片和进程图块之间切换时，不能使用旧来源的句柄。
+    pictures.set_table(table_of(19));
+    assert!(Arc::ptr_eq(&pictures.take_retired()[0], &replacement.image));
+    let decoded = pictures.image(key, 0, 1.).unwrap();
+    assert_eq!(bytes(&decoded), [19, 0, 0, 255]);
+    pictures.set_table(new_table(&tile));
+    assert!(Arc::ptr_eq(&pictures.take_retired()[0], &decoded));
+    assert!(Arc::ptr_eq(&pictures.image(key, 0, 1.).unwrap(), &plain));
+    pictures.set_table(Arc::default());
+    assert!(Arc::ptr_eq(&pictures.take_retired()[0], &plain));
+    assert!(pictures.image(key, 0, 1.).is_none());
+}
+
+#[test]
+#[cfg(feature = "renderer-process")]
+fn idle_window_tiles_retire_the_oldest_handle_and_can_be_drawn_again() {
+    let mut pictures = Pictures::default();
+    let tiles = [1, 2].map(|color| {
+        Arc::new(crate::WindowTile::new(1024, 768, vec![color; 1024 * 768 * 4]).unwrap())
+    });
+    let [a, b] = [
+        verve_layout::canvas_key(1, 0),
+        verve_layout::canvas_key(2, 0),
+    ];
+    pictures.set_table(Arc::new(ImageTable::from_bgra_tiles([
+        (a, tiles[0].clone()),
+        (b, tiles[1].clone()),
+    ])));
+    pictures.image(a, 0, 1.).unwrap();
+    pictures.end_frame();
+    pictures.image(b, 0, 1.).unwrap();
+    pictures.end_frame();
+    pictures.end_frame();
+    let retired = pictures.take_retired();
+    assert_eq!(retired.len(), 1);
+    assert!(Arc::ptr_eq(&retired[0], &tiles[0].image));
+    assert!(!pictures.by_page.contains_key(&a));
+    assert!(pictures.by_page.contains_key(&b));
+    assert!(Arc::ptr_eq(
+        &pictures.image(a, 0, 1.).unwrap(),
+        &tiles[0].image
+    ));
+}
+
+#[test]
 fn a_page_picture_is_made_once_remade_when_replaced_and_given_up_when_not_drawn() {
     let mut pictures = Pictures::default();
     assert!(pictures.image(ImageKey(3), 0, 1.).is_none());
@@ -63,10 +143,22 @@ fn a_page_picture_is_made_once_remade_when_replaced_and_given_up_when_not_drawn(
     assert!(Arc::ptr_eq(&first, &again));
     assert_eq!(first.frame_count(), 1);
     // The table replaced the picture: the old one is given up, the new one is made.
+    let frames = Arc::clone(pictures.table.get(ImageKey(3)).unwrap());
+    pictures.set_table(Arc::new(ImageTable::new([(ImageKey(3), frames)].into())));
+    assert!(pictures.take_retired().is_empty());
+    assert!(Arc::ptr_eq(
+        &first,
+        &pictures.image(ImageKey(3), 0, 1.).unwrap()
+    ));
     pictures.set_table(table_of(2));
+    // 换表后即使当前图片不再绘制，旧像素也必须进入本轮回收队列。
+    let retired = pictures.take_retired();
+    assert_eq!(retired.len(), 1);
+    assert!(Arc::ptr_eq(&first, &retired[0]));
+    assert!(pictures.by_page.is_empty());
     let next = pictures.image(ImageKey(3), 0, 1.).expect("a picture");
     assert!(!Arc::ptr_eq(&first, &next));
-    assert_eq!(pictures.take_retired().len(), 1);
+    assert!(pictures.take_retired().is_empty());
     pictures.end_frame();
     // Drawn once more within the grace period it is the same picture.
     assert!(Arc::ptr_eq(

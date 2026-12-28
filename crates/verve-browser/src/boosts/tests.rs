@@ -78,6 +78,36 @@ fn eraser_prefers_unique_ids_and_preserves_sibling_identity() {
     assert!(selector(&dom, dom.head).is_none());
 }
 
+#[cfg(feature = "renderer-process")]
+#[test]
+fn renderer_pick_checks_the_path_and_includes_hidden_siblings() {
+    let mut dom = Dom::new();
+    let first = dom.create_element("aside");
+    let second = dom.create_element("aside");
+    for node in [first, second] {
+        dom.set_attr(node, "id", "duplicate");
+        dom.append(dom.body, node);
+    }
+    dom.set_attr(first, "hidden", "");
+    let (path, css) = pick_path(&dom, second).expect("second aside");
+    assert_eq!(css, "body > aside:nth-of-type(2)");
+    let bytes = serde_json::to_vec(&path).unwrap();
+    let mut path: PickPath = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(path.css(), Some(css));
+    path.anchor = Some("a, body".into());
+    assert!(path.css().is_none());
+    path.anchor = None;
+    path.steps = vec![(Some("a{}body".into()), 1)];
+    assert!(path.css().is_none());
+    path.steps = vec![(None, 0)];
+    assert!(path.css().is_none());
+    path.steps.clear();
+    assert!(path.css().is_none());
+    path.steps = vec![(None, 1); 65];
+    assert!(path.css().is_none());
+    assert!(serde_json::from_slice::<PickPath>(&serde_json::to_vec(&path).unwrap()).is_err());
+}
+
 #[test]
 fn untrusted_markup_cannot_add_rules_through_the_eraser() {
     let mut dom = Dom::new();

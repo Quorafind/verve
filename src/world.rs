@@ -93,14 +93,22 @@ pub fn in_world<R>(context: &mut Context, world: WorldId, f: impl FnOnce(&mut Co
 
 /// The realm of `world`, if there is one.
 pub fn world_realm(context: &Context, world: WorldId) -> Option<Realm> {
-    let world = list(context).get(world as usize).cloned().flatten();
-    world.map(|(realm, _)| realm)
+    let Some(worlds) = context.get_data::<Worlds>() else {
+        return (world == MAIN_WORLD).then(|| context.realm().clone());
+    };
+    let worlds = worlds.0.borrow();
+    let (realm, _) = worlds.get(world as usize)?.as_ref()?;
+    Some(realm.clone())
 }
 
 /// The global object of `world`, if there is one.
 pub fn world_global(context: &Context, world: WorldId) -> Option<JsObject> {
-    let world = list(context).get(world as usize).cloned().flatten();
-    world.map(|(_, global)| global)
+    let Some(worlds) = context.get_data::<Worlds>() else {
+        return (world == MAIN_WORLD).then(|| context.global_object());
+    };
+    let worlds = worlds.0.borrow();
+    let (_, global) = worlds.get(world as usize)?.as_ref()?;
+    Some(global.clone())
 }
 
 /// The world whose global object `object` is.

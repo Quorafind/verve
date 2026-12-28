@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::cascade::{Computed, Style};
-use super::styler::Features;
+use super::styler::{AfterReader, Features};
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, NodeId};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -138,7 +138,7 @@ pub(super) enum RootMode {
     Whole,
     /// Recompute the root, descending into children only when its own style changed.
     Prune,
-    /// Inline style changed only: recompute the root, descending into children only when an
+    /// Local style input changed: recompute the root, descending into children only when an
     /// inherited, custom, or explicitly-`inherit`ed property changed.
     StyleOnly,
 }
@@ -336,24 +336,35 @@ impl Reached {
     fn earlier(&mut self, dom: &Dom, features: &Features, before: &[NodeId]) {
         if !features.sibling_back.is_empty() {
             for sibling in before {
-                if !self.seen_whole.contains(sibling)
-                    && features
-                        .sibling_back
-                        .iter()
-                        .any(|shape| shape.is_on(dom, *sibling))
-                {
-                    self.whole(*sibling);
-                }
+                self.earlier_subject(dom, *sibling, &features.sibling_back);
             }
         }
-        if let Some(last) = before.last()
-            && !self.seen_whole.contains(last)
-            && features
-                .sibling_edge
-                .iter()
-                .any(|shape| shape.is_on(dom, *last))
-        {
-            self.whole(*last);
+        if let Some(&last) = before.last() {
+            self.earlier_subject(dom, last, &features.sibling_edge);
+        }
+    }
+
+    fn earlier_subject(&mut self, dom: &Dom, id: NodeId, readers: &[AfterReader]) {
+        if self.seen_whole.contains(&id) {
+            return;
+        }
+        // 只命中目标自身时仍需重算伪元素、容器及继承。任何间接依赖都优先走整树。
+        let mut own = false;
+        for reader in readers {
+            if (own && reader.subject_only) || !reader.shape.is_on(dom, id) {
+                continue;
+            }
+            if !reader.subject_only
+                || dom.shadow_root(id).is_some()
+                || dom.flat_parent(id) != dom.parent(id)
+            {
+                self.whole(id);
+                return;
+            }
+            own = true;
+        }
+        if own {
+            self.own(id);
         }
     }
 
@@ -466,14 +477,26 @@ pub(super) fn roots(
         }
         let element = dom.get(id).is_some_and(|node| node.is_element());
         let touch = touched.get(&id).copied();
-        if touch == Some(Touch::Style)
-            && !features.reads_style_attr
-            && id != dom.html
+        // 文字替换未改变选择器能看到的树形。后续清空或改向会撤销子节点上的标记。
+        if touch == Some(Touch::TextData)
+            || (touch == Some(Touch::TextReplacement)
+                && matches!(dom.children(id), [child] if touched.get(child) == Some(&Touch::TextData)))
+        {
+            out.whole(id);
+            continue;
+        }
+        // 只有当前节点的选择器可能受影响时，仍重算伪元素、attr() 和必要的继承值。
+        if touch.is_some_and(|change| features.local_attribute_change(dom, id, change))
+            && (id != dom.html || !matches!(touch, Some(Touch::Style | Touch::ClassAndStyle(_))))
             && !dom.is_iframe_document_root(id)
             && dom.shadow_root(id).is_none()
             && select_of(dom, id).is_none()
         {
-            out.style_only(id);
+            if id == dom.html {
+                out.own(id);
+            } else {
+                out.style_only(id);
+            }
             continue;
         }
         // What a host's light children are slotted into, and what its slots show when they have
@@ -493,14 +516,21 @@ pub(super) fn roots(
             out.whole(select);
         }
         match touch {
-            None | Some(Touch::Style | Touch::ClassToken(_)) => {
+            None
+            | Some(
+                Touch::Style
+                | Touch::ClassAndStyle(_)
+                | Touch::ClassToken(_)
+                | Touch::ClassCreated(_)
+                | Touch::DataOrAria(_)
+                | Touch::TextReplacement
+                | Touch::TextData,
+            ) => {
                 out.whole(id);
                 if element {
                     out.note_attr_sibling(dom, features, id);
                     // 保留自身、后代和普通兄弟传播；只排除无关的 :has() 反向传播。
-                    if let Some(Touch::ClassToken(key)) = touch
-                        && !features.has_reads_class(key)
-                    {
+                    if touch.is_some_and(|change| !features.may_affect_has(change)) {
                         continue;
                     }
                 }

@@ -1,0 +1,8 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "key", "name": ",", "cmd": true },
+  { "t": 0.21, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
+  { "t": 0.30, "type": "drag", "key": "tabBar-tab-1", "to": "viewport-2", "dur": 0.43 },
+  { "t": 0.95, "type": "move", "key": "divider-0", "wait_s": 5 },
+  { "t": 1.16, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

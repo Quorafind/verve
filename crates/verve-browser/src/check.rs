@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 
 use verve_browser::cookies::BrowserCookies;
 use verve_browser::page_guest::{TabAction, TabInit, TabSession};
-use verve_browser::shell::frame::{DEFAULT_SETTLE, FrameScheduler};
+use verve_browser::shell::frame::{
+    Capture, DEFAULT_SETTLE, FrameScheduler, flush_timing, paint_stats, sample_startup,
+    write_timing, write_timing_sync,
+};
 use verve_browser::timeline::SystemGlyphs;
-use verve_layout::{DisplayList, HeadlessMeasurer, ImageTable, PaintItem, TextMeasurer, trace};
-use verve_page::VideoFrameTable;
-use verve_webview::{GpuiMeasurer, screenshot};
+use verve_layout::{DisplayList, HeadlessMeasurer, TextMeasurer, trace};
+use verve_webview::{GpuiMeasurer, screenshot::GlyphRaster};
 
 const SIZE: (u32, u32) = (1280, 800);
 
@@ -24,6 +26,12 @@ pub(super) struct Options {
     pub viewport: Option<(u32, u32)>,
 }
 
+impl Options {
+    pub(super) fn passes(self) -> u64 {
+        if self.repeat { 2 } else { 1 }
+    }
+}
+
 pub(super) fn viewport(raw: &str) -> Option<(u32, u32)> {
     let (width, height) = raw.split_once(['x', 'X'])?;
     let w = width.parse::<u32>().ok()?;
@@ -34,42 +42,63 @@ pub(super) fn viewport(raw: &str) -> Option<(u32, u32)> {
 
 #[derive(Default)]
 struct Frame {
-    list: Option<Arc<DisplayList>>,
-    images: Arc<ImageTable>,
-    videos: Arc<VideoFrameTable>,
+    local: Capture,
+    #[cfg(feature = "renderer-process")]
+    remote: Option<verve_browser::page_guest::process::Observation>,
 }
 
 impl Frame {
+    fn items(&self) -> Option<usize> {
+        #[cfg(feature = "renderer-process")]
+        if let Some(observation) = self.remote {
+            return Some(observation.items);
+        }
+        self.local.list.as_ref().map(|list| list.items.len())
+    }
+
     fn write(
         &self,
+        _tab: &TabSession,
         path: &Path,
         glyphs: Option<&SystemGlyphs>,
         size: (u32, u32),
     ) -> Result<(), String> {
-        let list = self.list.as_ref().ok_or("no page to draw")?;
-        let white = Some([1.; 4]);
-        let Some(glyphs) = glyphs else {
-            return screenshot::write_with_videos(
-                path,
-                list,
-                &self.images,
-                &self.videos,
-                size,
-                white,
-            );
+        let glyphs = glyphs.map(|g| g as &dyn GlyphRaster);
+        let local = || self.local.png(glyphs, size);
+        #[cfg(feature = "renderer-process")]
+        let png = match self.remote {
+            Some(observation) => _tab
+                .renderer_capture(observation, size, Duration::from_secs(5))
+                .map_err(|e| e.to_string())?,
+            None => local()?,
         };
-        let picture = screenshot::render_with_text(
-            list,
-            &self.images,
-            &self.videos,
-            size,
-            white,
-            &|_| None,
-            glyphs,
-        )
-        .ok_or("could not allocate screenshot")?;
-        let png = screenshot::encode_png(picture)?;
+        #[cfg(not(feature = "renderer-process"))]
+        let png = local()?;
         std::fs::write(path, png).map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "renderer-process")]
+    fn observe_remote(
+        &mut self,
+        tab: &TabSession,
+        clock: &mut FrameScheduler,
+        times: &mut Milestones,
+        now: Duration,
+        track: bool,
+    ) {
+        let Some(observed) = tab.renderer_observation() else {
+            return;
+        };
+        clock.acknowledge(observed.wants_frame, observed.applied);
+        if track
+            && observed.items > 0
+            && self
+                .remote
+                .is_none_or(|old| old.revision != observed.revision)
+        {
+            times.observe_revision(now, || (observed.text, observed.heading));
+        }
+        self.remote = Some(observed);
     }
 }
 
@@ -93,9 +122,10 @@ pub(super) fn run(
         eprintln!("verve-browser: {e}");
         return ExitCode::FAILURE;
     }
-    let platform = options
-        .web_fonts
-        .then(|| gpui_platform::current_platform(false));
+    let local_fonts = options.web_fonts;
+    #[cfg(feature = "renderer-process")]
+    let local_fonts = local_fonts && !verve_browser::page_guest::process::renders_remotely(&url);
+    let platform = local_fonts.then(|| gpui_platform::current_platform(false));
     let (measurer, glyphs): (Arc<dyn TextMeasurer>, _) = match &platform {
         Some(platform) => {
             let system = platform.text_system();
@@ -109,7 +139,7 @@ pub(super) fn run(
     };
     let cookies = BrowserCookies::new();
     let size = options.viewport.unwrap_or(SIZE);
-    let count = if options.repeat { 2 } else { 1 };
+    let count = options.passes();
     let mut ok = true;
     for id in 1..=count {
         let start = Instant::now();
@@ -136,7 +166,7 @@ pub(super) fn run(
         let (frame, times) = observe(&mut tab, rx, start, timeout, options);
         trace::instant("browser", "observation.end", &[("pass", id)]);
         let elapsed_ms = start.elapsed().as_millis();
-        let items = frame.list.as_ref().map_or(0, |l| l.items.len());
+        let items = frame.items().unwrap_or(0);
         report(&tab, &url, elapsed_ms, items);
         if options.timings {
             times.print(&tab, id, options.settle.unwrap_or(DEFAULT_SETTLE));
@@ -147,15 +177,15 @@ pub(super) fn run(
             && let Some(path) = &path
         {
             let paint = Instant::now();
-            if let Err(err) = frame.write(path, glyphs.as_ref(), size) {
+            if let Err(err) = frame.write(&tab, path, glyphs.as_ref(), size) {
                 eprintln!("verve-browser: screenshot failed: {err}");
                 return ExitCode::FAILURE;
             }
             if options.timings {
-                eprintln!(
+                write_timing_sync(format_args!(
                     "[check] screenshot_and_png_ms={}",
                     paint.elapsed().as_millis()
-                );
+                ));
             }
         }
         ok &= items > 0 && !tab.is_loading();
@@ -184,33 +214,6 @@ fn report(tab: &TabSession, url: &str, elapsed_ms: u128, items: usize) {
     );
 }
 
-// 在页面线程已有的统计区间结束时采样，避免从主线程轮询 DOM、强制布局或等待脚本。
-// 数值为累计耗时，尚未结束的外层调用会在后续样本中计入。
-fn sample_startup() {
-    use verve::timing::Account as A;
-    let stats = verve::timing::snapshot();
-    let ms = |accounts: &[A]| {
-        accounts
-            .iter()
-            .map(|&kind| stats.us[kind as usize])
-            .sum::<u64>()
-            / 1000
-    };
-    eprintln!(
-        "[startup] wall_ms={} idle_ms={} compile_ms={} callbacks_ms={} style_ms={} layout_ms={} host_ms={}",
-        stats.wall_us / 1000,
-        ms(&[A::Idle]),
-        ms(&[A::Compile]),
-        ms(&[A::Script, A::Timers, A::Micro, A::Events, A::Frames]),
-        ms(&[A::StyleForced, A::StyleFrame]),
-        ms(&[A::LayoutForced, A::LayoutFrame]),
-        ms(&[A::Turn]),
-    );
-    if stats.wall_us < 30_000_000 {
-        verve::timing::tick_at(Instant::now() + Duration::from_millis(500));
-    }
-}
-
 #[derive(Default)]
 struct Milestones {
     commit: Option<Duration>,
@@ -235,6 +238,11 @@ fn observe(
     let mut clock = FrameScheduler::default();
     while start.elapsed() < timeout {
         let (view, actions) = tab.poll();
+        #[cfg(feature = "renderer-process")]
+        if actions.contains(&TabAction::RendererExited) {
+            eprintln!("verve-browser: renderer exited during page check");
+            return (Frame::default(), times);
+        }
         let now = start.elapsed();
         if actions.iter().any(|a| matches!(a, TabAction::Visit { .. })) {
             milestone(&mut times.commit, "commit", now);
@@ -252,25 +260,35 @@ fn observe(
                 if (options.timings || trace::enabled())
                     && !list.items.is_empty()
                     && frame
+                        .local
                         .list
                         .as_ref()
                         .is_none_or(|l| l.revision != list.revision)
                 {
                     times.observe_list(&list, now, options.viewport.unwrap_or(SIZE));
                 }
-                frame.list = Some(list);
+                frame.local.list = Some(list);
             }
-            frame.images = v.images;
+            frame.local.images = v.images;
             if !tab.has_live_videos() {
-                frame.videos = v.videos;
+                frame.local.videos = v.videos;
             }
+        } else {
+            #[cfg(feature = "renderer-process")]
+            frame.observe_remote(
+                tab,
+                &mut clock,
+                &mut times,
+                now,
+                options.timings || trace::enabled(),
+            );
         }
         if let Some(videos) = tab.poll_live_videos() {
-            frame.videos = videos;
+            frame.local.videos = videos;
         }
         if !tab.is_loading() {
             let since = milestone(&mut times.load, "load", now);
-            if frame.list.is_some()
+            if frame.items().is_some()
                 && now.saturating_sub(since) >= options.settle.unwrap_or(DEFAULT_SETTLE)
             {
                 break;
@@ -292,50 +310,40 @@ fn milestone(value: &mut Option<Duration>, name: &'static str, now: Duration) ->
 }
 
 impl Milestones {
-    fn observe_list(&mut self, list: &DisplayList, now: Duration, size: (u32, u32)) {
-        milestone(&mut self.display, "display_list", now);
+    fn observe_revision(&mut self, now: Duration, measure: impl FnOnce() -> (bool, f32)) {
+        // 两种模式都继续累计不同清单的数量，仅在文字里程碑齐全前读取字形统计。
         self.revisions += 1;
         if self.large_text_opaque.is_some() {
             return;
         }
-        // 只统计视口内实际参与绘制的文字。大号文字用来区分导航先出现与正文淡入，
-        // 它是可复现的近似指标，不能替代最终合成器上的 FCP 或 LCP。
-        let port = verve_dom::Rect::new(0., 0., size.0 as f32, size.1 as f32);
-        let items = list.placed_within(&|_| None, port);
-        for (i, placed) in items.iter().enumerate() {
-            let PaintItem::Glyphs { color, size, .. } = placed.item else {
-                continue;
-            };
-            let alpha = color[3] * placed.opacity;
-            if alpha <= 0. || (self.text.is_some() && *size < 32.) {
-                continue;
-            }
-            let Some(mut rect) = verve_webview::plan::text_target(&items, i) else {
-                continue;
-            };
-            if let Some(m) = placed.transform {
-                rect = verve_layout::Affine2D { m }.map_rect(rect);
-            }
-            if port.intersection(&rect).is_some() {
-                milestone(&mut self.text, "text", now);
-                if *size >= 32. {
-                    milestone(&mut self.large_text_start, "large_text.start", now);
-                    if alpha >= 0.5 {
-                        milestone(&mut self.large_text, "large_text.half", now);
-                    }
-                    if alpha >= 0.95 {
-                        milestone(&mut self.large_text_opaque, "large_text.opaque", now);
-                        return;
-                    }
-                }
-            }
+        let (text, alpha) = measure();
+        milestone(&mut self.display, "display_list", now);
+        if text {
+            milestone(&mut self.text, "text", now);
         }
+        if alpha > 0. {
+            milestone(&mut self.large_text_start, "large_text.start", now);
+        }
+        if alpha >= 0.5 {
+            milestone(&mut self.large_text, "large_text.half", now);
+        }
+        if alpha >= 0.95 {
+            milestone(&mut self.large_text_opaque, "large_text.opaque", now);
+        }
+    }
+
+    fn observe_list(&mut self, list: &DisplayList, now: Duration, size: (u32, u32)) {
+        self.observe_revision(now, || {
+            let port = verve_dom::Rect::new(0., 0., size.0 as f32, size.1 as f32);
+            let (_, text, alpha) = paint_stats(list, port);
+            (text, alpha)
+        });
     }
 
     fn print(&self, tab: &TabSession, pass: u64, settle: Duration) {
         let ms =
             |time: Option<Duration>| time.map_or_else(|| "-".into(), |t| t.as_millis().to_string());
-        eprintln!(
+        write_timing_sync(format_args!(
             "[check] pass={pass} commit_ms={} first_list_ms={} first_text_list_ms={} first_large_text_start_ms={} first_large_text_list_ms={} first_large_text_opaque_ms={} load_ms={} display_revisions={} settle_ms={}",
             ms(self.commit),
             ms(self.display),
@@ -346,7 +354,7 @@ impl Milestones {
             ms(self.load),
             self.revisions,
             settle.as_millis()
-        );
+        ));
         // Resource Timing 来自页面。只接受固定数量的数字，不输出资源 URL 或页面自定义字符串。
         if let Ok(raw) = tab.eval_blocking(RESOURCE_TIMES.into(), Duration::from_secs(1))
             && let Ok(rows) = serde_json::from_str::<[[u64; 5]; 6]>(&raw)
@@ -357,11 +365,12 @@ impl Milestones {
                     .zip(rows)
             {
                 if count > 0 {
-                    eprintln!(
+                    write_timing(format_args!(
                         "[resources] {kind} count={count} unique={unique} first_start_ms={first} last_end_ms={last} longest_ms={slowest}"
-                    );
+                    ));
                 }
             }
+            flush_timing();
         }
     }
 }
@@ -388,7 +397,7 @@ const RESOURCE_TIMES: &str = r#"(() => {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verve_layout::{FontKey, GlyphOrientation, PlacedGlyph};
+    use verve_layout::{FontKey, GlyphOrientation, PaintItem, PlacedGlyph};
 
     fn text(size: f32, y: f32, alpha: f32) -> DisplayList {
         let glyph = PlacedGlyph {
@@ -418,6 +427,21 @@ mod tests {
             .into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn opaque_heading_keeps_counting_revisions_without_sampling_again() {
+        let mut times = Milestones::default();
+        let ms = Duration::from_millis;
+        times.observe_revision(ms(3), || (true, 0.94));
+        assert_eq!(times.large_text_opaque, None);
+        times.observe_revision(ms(4), || (true, 0.95));
+        times.observe_revision(ms(5), || panic!("already measured"));
+        times.observe_list(&text(48., 100., 1.), ms(6), SIZE);
+        assert_eq!(times.revisions, 4);
+        assert_eq!(times.display, Some(ms(3)));
+        assert_eq!(times.large_text, Some(ms(3)));
+        assert_eq!(times.large_text_opaque, Some(ms(4)));
     }
 
     #[test]

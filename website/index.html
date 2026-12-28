@@ -802,7 +802,8 @@
 
     .pg-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 540px;
+      /* 留出分隔线的 1px，避免 540px 的画布被整幅缩小。 */
+      grid-template-columns: minmax(0, 1fr) 541px;
     }
 
     .pg-editor-col {
@@ -876,8 +877,8 @@
       display: block;
       width: 100%;
       max-width: 540px;
+      /* 沿用物理缓冲的实际宽高比，125% 缩放时高度会取整到 538px。 */
       height: auto;
-      aspect-ratio: 540 / 430;
       outline: none;
       background: #ffffff;
     }
@@ -1814,7 +1815,7 @@
               <p class="pg-overlay-title">Render a page with Verve</p>
               <p class="pg-overlay-sub">Verve runs in a WebAssembly sandbox in your browser.</p>
               <button class="btn btn-primary" id="pg-load" type="button">Load Verve Engine (WASM)</button>
-              <p class="pg-overlay-note" id="pg-size">~4.5 MB compressed &middot; loads on demand</p>
+              <p class="pg-overlay-note" id="pg-size">~5 MB compressed &middot; loads on demand</p>
             </div>
           </div>
 
@@ -2281,6 +2282,6 @@ verve-browser --jitless --check verve://start`,
       renderTab(currentKey);
     })();
   </script>
-  <script type="module" src="/sandbox.js?v=6"></script>
+  <script type="module" src="/sandbox.js?v=7"></script>
 </body>
 </html>

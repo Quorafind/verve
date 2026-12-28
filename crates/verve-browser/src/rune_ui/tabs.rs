@@ -3,30 +3,55 @@
 use std::time::Instant;
 use verve_browser::discard::{ExistingTab, InitialLoad, Policy};
 use verve_browser::page_guest::TabInit;
+use verve_browser::shell::components::{Component, Resolved, TOP_ROW_HEIGHT};
 use verve_browser::shell::layout::WindowLayout;
 use verve_browser::shell::tabs::TabInfo;
 use verve_browser::url_bar::START_URL;
-use verve_browser::workspace::{Pin, SavedTab, Tier, Workspace, now_ms};
+use verve_browser::workspace::{Pin, SavedTab, Tier, now_ms};
 
 use super::browser::{Browser, Tab};
 
-fn layout(workspace: &Workspace, little: bool, fullscreen: bool) -> WindowLayout {
+fn layout(
+    components: &Resolved,
+    little: bool,
+    fullscreen: bool,
+    tools_height: f32,
+) -> WindowLayout {
+    if little || fullscreen {
+        return WindowLayout {
+            fullscreen,
+            ..Default::default()
+        };
+    }
     WindowLayout {
-        sidebar: (!little && workspace.sidebar_open).then_some(workspace.sidebar_width),
+        sidebar: components.left,
+        right_sidebar: components.right,
+        top_extra: components.top_extra(),
         fullscreen,
-        tools_height: 0.,
+        tools_height,
     }
 }
 
 impl Browser {
-    pub(super) fn window_layout(&self) -> WindowLayout {
-        let frame = layout(&self.workspace, self.is_little(), self.fullscreen);
+    /// 启动预排、分屏和整窗绘制都用同一份有效尺寸。窄窗暂收的面板不改用户配置。
+    pub(super) fn component_layout(&self, size: (f32, f32)) -> (Resolved, WindowLayout) {
         #[cfg(feature = "devtools")]
-        let frame = WindowLayout {
-            tools_height: self.console_height(),
-            ..frame
-        };
-        frame
+        let tools = self.console_height();
+        #[cfg(not(feature = "devtools"))]
+        let tools = 0.;
+        let mut components = self
+            .component_config()
+            .resolve((size.0, (size.1 - tools).max(0.)));
+        // 高度不足一行时，滚动也无法看清完整地址。让标题栏接管，避免两个输入框共用焦点。
+        if components.top_extra() < TOP_ROW_HEIGHT {
+            components.top.retain(|&item| item != Component::Address);
+        }
+        let frame = layout(&components, self.is_little(), self.fullscreen, tools);
+        (components, frame)
+    }
+
+    pub(super) fn window_layout(&self) -> WindowLayout {
+        self.component_layout(self.window_size).1
     }
 
     pub(super) fn allocate_tab_id(&mut self) -> u64 {
@@ -200,7 +225,10 @@ impl Browser {
         self.switcher.activated(tab.meta.id);
         self.workspace.remember_selection(tab.meta);
         self.refresh_visibility();
-        if self.current().session.url() == START_URL && !self.model().split_active() {
+        if self.current().session.url() == START_URL
+            && !self.model().split_active()
+            && (self.is_little() || self.workspace.components.is_visible(Component::Address))
+        {
             self.focus_address();
         } else {
             self.focus_page();
@@ -216,7 +244,7 @@ impl Browser {
             let corners = self.model().page_corners(i);
             let tab = &mut self.tabs[i];
             tab.surface.viewport_corners = corners;
-            if !self.panes.dragging() {
+            if !self.panes.dragging() && self.sidebar_drag.is_none() {
                 tab.set_viewport((w, h, self.scale));
             }
         }
@@ -225,6 +253,10 @@ impl Browser {
         for i in 0..self.tabs.len() {
             let visible = self.model().tab_visible(i);
             let tab = &mut self.tabs[i];
+            // 唤醒已丢弃的起始页之前确定工作区颜色，避免用旧颜色加载后再排版。
+            if visible {
+                tab.session.set_start_color(color);
+            }
             match (visible, tab.hidden_since.is_some()) {
                 (true, true) => {
                     tab.hidden_since = None;
@@ -236,15 +268,23 @@ impl Browser {
                     tab.hidden_since = Some(now);
                     tab.cancel_drag();
                     tab.session.set_visible(false);
+                    // 进程页恢复时会重发完整快照，宿主无需保留后台图块。
+                    #[cfg(feature = "renderer-process")]
+                    if tab
+                        .surface
+                        .list
+                        .as_deref()
+                        .is_some_and(verve_browser::page_guest::is_projected_frame)
+                    {
+                        tab.new_document();
+                        continue;
+                    }
                     tab.pixels = Default::default();
                     tab.paint_failed = false;
                     tab.paint_needed = false;
                     tab.surface.open_select = None;
                 }
                 _ => {}
-            }
-            if visible {
-                tab.session.set_start_color(color);
             }
         }
         self.archive_check = None;
@@ -270,6 +310,35 @@ impl Browser {
         tab.session.close();
     }
 
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn renderer_exited(&mut self, index: usize) {
+        let id = self.tabs[index].meta.id;
+        // 来源页退出不能连带关闭仍在工作的预览。
+        if self.model().peek_parent() == Some(id) {
+            self.keep_peek();
+        }
+        if self.tabs[index].meta.tier.fixed() {
+            if self.model().tab_in_scope(index) {
+                self.close(id);
+            } else {
+                self.workspace.forget_tab(id);
+                self.persist_workspace();
+            }
+            // 保留固定入口，清空旧文档和画面，选择时再恢复。
+            let tab = &mut self.tabs[index];
+            tab.session.discard_exited_renderer();
+            tab.new_document();
+        } else if !self.model().tab_in_scope(index) {
+            self.remove_tab(index);
+            self.persist_workspace();
+        } else if self.tabs.len() == 1 {
+            self.remove_tab(index);
+            self.open(START_URL.into(), true);
+        } else {
+            self.close(id);
+        }
+    }
+
     pub(super) fn close(&mut self, id: u64) {
         let Some(index) = self
             .model()
@@ -279,19 +348,26 @@ impl Browser {
             return;
         };
         let tier = self.tabs[index].meta.tier;
+        if self.model().peek_parent() == Some(id) {
+            self.dismiss_peek();
+        }
+        let Some(index) = self.model().scoped_index(id) else {
+            return;
+        };
+        if self.workspace.current().split.contains(id) {
+            self.cancel_pane_drag();
+        }
         if tier.fixed() {
             self.leave_fixed(index);
             return;
         }
-        if self.model().peek_parent() == Some(id) {
-            self.dismiss_peek();
-        }
-        let Some(index) = self.model().tab_index(id) else {
-            return;
-        };
         let return_to = match tier {
             Tier::Peek { parent } => Some(parent),
-            _ if self.active == index => self.tabs[index].return_to,
+            _ if self.active == index => self
+                .model()
+                .active_pane_neighbor(index)
+                .map(|i| self.tabs[i].meta.id)
+                .or(self.tabs[index].return_to),
             _ => None,
         };
         if self.tabs.len() == 1 && self.workspace.spaces.len() == 1 {
@@ -373,10 +449,11 @@ impl Browser {
 
 #[test]
 fn little_starts_at_the_rendered_width_even_when_the_main_sidebar_is_open() {
-    let mut workspace = Workspace::default();
+    let mut workspace = verve_browser::workspace::Workspace::default();
     workspace.sidebar_open = true;
     let size = (720., 620.);
-    let little = layout(&workspace, true, false);
+    let components = workspace.component_config().resolve(size);
+    let little = layout(&components, true, false, 0.);
     assert_eq!(
         little.initial_size(size),
         WindowLayout::default().content_size(size)
@@ -386,7 +463,32 @@ fn little_starts_at_the_rendered_width_even_when_the_main_sidebar_is_open() {
         WindowLayout::default().content_origin()
     );
     assert_eq!(
-        layout(&workspace, false, false).sidebar,
+        layout(&components, false, false, 0.).sidebar,
         Some(workspace.sidebar_width)
     );
+}
+
+#[test]
+fn custom_panels_reserve_their_own_space_only_on_the_main_desktop() {
+    use verve_browser::shell::components::{Config, Dock};
+    let mut config = Config::default();
+    config.place(Component::Tabs, Dock::Right, None);
+    config.set_visible(Component::TabBar, true);
+    let size = (1200., 800.);
+    let components = config.resolve(size);
+    let desktop = layout(&components, false, false, 150.);
+    assert_eq!(desktop.content_origin(), (253., 77.));
+    assert_eq!(desktop.content_size(size), (694., 564.));
+    let fullscreen = layout(&components, false, true, 150.);
+    assert_eq!(fullscreen.content_origin(), (0., 0.));
+    assert_eq!(fullscreen.content_size(size), size);
+    let little = layout(&components, true, false, 150.);
+    assert_eq!(
+        little.content_size(size),
+        WindowLayout::default().content_size(size)
+    );
+    let narrow = layout(&config.resolve((480., 360.)), false, false, 0.);
+    assert_eq!(narrow.right_sidebar, None);
+    assert!(config.right_open);
+    assert_eq!(config.dock(Component::Tabs), Dock::Right);
 }

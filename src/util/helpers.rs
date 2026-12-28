@@ -232,6 +232,7 @@ fn deprecate(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
 }
 
 /// Whether `NODE_DEBUG` names `section`: a comma-separated list of names, `*` matching any run.
+#[cfg(feature = "node")]
 fn debug_enabled(section: &str, context: &mut Context) -> JsResult<bool> {
     let process = crate::native::global(context, "process")?;
     let env = get(&process, "env", context)?;
@@ -247,6 +248,7 @@ fn debug_enabled(section: &str, context: &mut Context) -> JsResult<bool> {
         .any(|pattern| glob(pattern, &section)))
 }
 
+#[cfg(feature = "node")]
 fn glob(pattern: &str, text: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == text,
@@ -259,6 +261,7 @@ fn glob(pattern: &str, text: &str) -> bool {
     }
 }
 
+#[cfg(feature = "node")]
 fn debuglog(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let section = arg_text(args, 0, context)?;
     let enabled = debug_enabled(&section, context)?;
@@ -332,6 +335,7 @@ pub(super) const UTIL_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(JsValue::undefined())
     }),
     ("deprecate", 3, deprecate),
+    #[cfg(feature = "node")]
     ("debuglog", 2, debuglog),
     ("isDeepStrictEqual", 2, |_, args, cx| {
         Ok(deep_equal(&arg(args, 0), &arg(args, 1), true, cx)?.into())

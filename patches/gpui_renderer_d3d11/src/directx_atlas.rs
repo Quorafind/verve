@@ -260,6 +260,16 @@ impl DirectXAtlasTextures {
     ) -> Option<&mut DirectXAtlasTexture> {
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
+        } else if cfg!(feature = "compact-image-atlas")
+            && is_image
+            && matches!(kind, AtlasTextureKind::Polychrome)
+            && min_size.height.0 <= 256
+        {
+            // 256 像素图块按行打包。一次分配 1 MiB，放得下四块，字形页不变。
+            Size {
+                height: DevicePixels(256),
+                ..DEFAULT_ATLAS_SIZE
+            }
         } else {
             DEFAULT_ATLAS_SIZE
         };
@@ -490,6 +500,39 @@ mod tests {
             })
             .expect("allocation should succeed")
             .expect("callback returns Some")
+    }
+
+    #[test]
+    fn image_tiles_share_a_row_and_taller_images_still_fit() {
+        let atlas = create_atlas();
+        let size = Size {
+            width: DevicePixels(256),
+            height: DevicePixels(256),
+        };
+        let id = insert_tile(&atlas, make_image_key(0), size).texture_id;
+        let bytes = if cfg!(feature = "compact-image-atlas") {
+            1024 * 256 * 4
+        } else {
+            1024 * 1024 * 4
+        };
+        assert_eq!(atlas.texture_bytes(id), bytes);
+        for i in 1..4 {
+            assert_eq!(insert_tile(&atlas, make_image_key(i), size).texture_id, id);
+        }
+        let tall = Size {
+            height: DevicePixels(257),
+            ..size
+        };
+        let other = insert_tile(&atlas, make_image_key(4), tall).texture_id;
+        assert_eq!(atlas.texture_bytes(other), 1024 * 1024 * 4);
+        if cfg!(feature = "compact-image-atlas") {
+            assert_ne!(id, other);
+            for i in 0..4 {
+                atlas.remove(&make_image_key(i));
+            }
+            assert!(atlas.get_texture_view(id).is_none());
+            assert!(atlas.get_texture_view(other).is_some());
+        }
     }
 
     #[test]

@@ -225,6 +225,85 @@ fn the_route_is_the_proxy_the_realm_would_have_chosen() {
 }
 
 #[test]
+fn host_routed_hops_and_hints_leave_the_socket_proxy_cold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use verve::transport::{ConnectionHint, TransportReply, connection_hint};
+
+    struct Hosted(Arc<Fake>, AtomicUsize);
+
+    impl Transport for Hosted {
+        fn resolves_proxy(&self) -> bool {
+            true
+        }
+
+        fn start(&self, request: TransportRequest, reply: TransportReply) {
+            self.0.start(request, reply);
+        }
+
+        fn pull(&self, id: u64) {
+            self.0.pull(id);
+        }
+
+        fn cancel(&self, id: u64) {
+            self.0.cancel(id);
+        }
+
+        fn connection_hint(&self, _: &url::Url, hint: ConnectionHint, _: TransportRoute) {
+            assert!(matches!(hint, ConnectionHint::Connect { .. }));
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let fake = Fake::new(|_| Answer::ok("ok"));
+    let hosted = Arc::new(Hosted(fake.clone(), AtomicUsize::new(0)));
+    let mut rt = Runtime::new();
+    rt.set_proxy_detector(|| {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Some(ProxyEnv {
+            http_proxy: Some("http://proxy.test:3280".into()),
+            ..ProxyEnv::default()
+        })
+    });
+    rt.set_transport(Some(hosted.clone()));
+    let url = url::Url::parse("https://a.test/").unwrap();
+    let connect = ConnectionHint::Connect { credentials: true };
+    connection_hint(rt.context(), &url, connect);
+    assert_eq!(hosted.1.load(Ordering::Relaxed), 0);
+    rt.set_permissions(Permissions::all());
+    connection_hint(rt.context(), &url, connect);
+    connection_hint(rt.context(), &url, ConnectionHint::Dns);
+    assert_eq!(hosted.1.load(Ordering::Relaxed), 1);
+    let body = "result = await (await fetch('https://a.test/')).text();";
+    assert_eq!(run(&mut rt, &fake, body), r#""ok""#);
+    rt.set_worker_permissions(Permissions::all());
+    rt.set_worker_setup(Some(|rt, _| {
+        let url = url::Url::parse("https://worker.test/").unwrap();
+        connection_hint(
+            rt.context(),
+            &url,
+            ConnectionHint::Connect { credentials: true },
+        );
+        connection_hint(rt.context(), &url, ConnectionHint::Dns);
+        Ok(())
+    }));
+    fetch_in_workers(&mut rt, &fake, 1, "ok");
+    assert_eq!(hosted.1.load(Ordering::Relaxed), 2);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+    rt.set_transport(Some(fake.clone()));
+    assert_eq!(run(&mut rt, &fake, body), r#""ok""#);
+    assert!(matches!(&fake.requests()[2].route,
+        TransportRoute::Proxy { host, port: 3280, .. } if host == "proxy.test"));
+    assert!(rt.proxy_env().is_some());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    rt.set_proxy_env(None);
+    assert_eq!(run(&mut rt, &fake, body), r#""ok""#);
+    assert_eq!(fake.requests()[3].route, TransportRoute::Direct);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn a_proxy_the_realm_cannot_use_fails_the_fetch_before_the_transport() {
     let fake = Fake::new(|_| Answer::ok("."));
     let mut rt = realm(&fake);
@@ -1342,6 +1421,46 @@ fn a_workers_fetch_goes_through_its_pages_transport() {
     let fake = Fake::new(|request| Answer::ok(&format!("answered {}", request.url.path())));
     let mut rt = realm(&fake);
     rt.set_worker_permissions(Permissions::all());
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    rt.set_proxy_detector(|| {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Some(ProxyEnv {
+            http_proxy: Some("http://proxy.test:3280".into()),
+            ..ProxyEnv::default()
+        })
+    });
+    fetch_in_workers(&mut rt, &fake, 1, "answered /data");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.as_str(), "http://worker.test/data");
+    assert!(matches!(&requests[0].route,
+        TransportRoute::Proxy { host, port: 3280, .. } if host == "proxy.test"));
+    assert!(rt.proxy_env().is_some());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn workers_and_page_share_a_negative_proxy_detection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let fake = Fake::new(|_| Answer::ok("direct"));
+    let mut rt = realm(&fake);
+    rt.set_worker_permissions(Permissions::all());
+    rt.set_proxy_detector(|| {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        None
+    });
+    fetch_in_workers(&mut rt, &fake, 2, "direct");
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert!(rt.proxy_env().is_none());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.route == TransportRoute::Direct));
+}
+
+fn fetch_in_workers(rt: &mut Runtime, fake: &Fake, count: usize, expected: &str) {
     rt.eval(
         r#"
         globalThis.heard = [];
@@ -1350,14 +1469,21 @@ fn a_workers_fetch_goes_through_its_pages_transport() {
                 .then(r => r.text())
                 .then(text => postMessage(text), e => postMessage('failed ' + e + ' ' + (e.cause && e.cause.code)));
         `;
-        const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
-        globalThis.worker = new Worker(url);
-        worker.onmessage = (e) => heard.push(e.data);
+        globalThis.workerUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        globalThis.workers = [];
     "#,
     )
     .unwrap();
+    for _ in 0..count {
+        rt.eval(
+            "workers.push(new Worker(workerUrl));
+             workers[workers.length - 1].onmessage = e => heard.push(e.data);",
+        )
+        .unwrap();
+    }
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !rt.eval("heard.length > 0").unwrap().to_boolean() {
+    let done = format!("heard.length >= {count}");
+    while !rt.eval(&done).unwrap().to_boolean() {
         rt.wait_for_workers(Duration::from_millis(50));
         rt.run_workers();
         rt.run_due();
@@ -1367,13 +1493,14 @@ fn a_workers_fetch_goes_through_its_pages_transport() {
             fake.log()
         );
     }
-    assert_eq!(
-        verve::print(&rt.eval("heard[0]").unwrap()),
-        "answered /data"
-    );
-    let requests = fake.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].url.as_str(), "http://worker.test/data");
+    for i in 0..count {
+        assert_eq!(
+            verve::print(&rt.eval(&format!("heard[{i}]")).unwrap()),
+            expected
+        );
+    }
+    rt.eval("workers.forEach(w => w.terminate()); URL.revokeObjectURL(workerUrl);")
+        .unwrap();
 }
 
 #[test]

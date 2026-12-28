@@ -109,8 +109,7 @@ pub(crate) struct State {
 struct Streams {
     /// The leases given out and not dropped yet.
     active: usize,
-    /// Whether it has ever given one: how long it may idle, and whether a request lost on it
-    /// may be sent again.
+    /// Whether a stream was submitted. A cancelled lease need not open a stream.
     used: bool,
     /// When the last lease was dropped, or the session came up.
     quiet_since: Instant,
@@ -143,11 +142,21 @@ impl State {
         self.retired.store(true, Ordering::Release);
     }
 
-    /// A lease is given: whether the session had given one before.
+    /// A lease is given: whether the session had already carried a request.
     pub(crate) fn begin(&self) -> bool {
         let mut streams = self.streams();
         streams.active += 1;
-        std::mem::replace(&mut streams.used, true)
+        streams.used
+    }
+
+    // 冷启动时样式会先提交，租约顺序不再代表流的顺序。只在冷批次
+    // 核对实际流号。后续租约已确认连接用过，不再读取流号或重复加锁。
+    fn submitted(&self, stream: &SendStream<Bytes>) -> bool {
+        let reused = stream.stream_id().as_u32() != 1;
+        if !reused {
+            self.streams().used = true;
+        }
+        reused
     }
 
     /// A lease is dropped: whether it was the last one out.
@@ -171,22 +180,28 @@ impl State {
 /// Sends `request` on a stream of the session `shared` leases, gives the sink the head, and reads
 /// the body ahead of the reader.
 pub(crate) async fn answer(
-    shared: Shared,
+    mut shared: Shared,
     request: &Request,
     sink: &Guarded,
     pulls: &mut Pulls,
     keeping: &mut Keeping,
 ) -> Result<Read, Attempt> {
     let head = head_of(request).map_err(Attempt::Failed)?;
-    let lost = |error: h2::Error| before_head(&shared, &error);
+    let opening = shared.before_headers().await;
+    let lost = |error: h2::Error| {
+        let used = shared.reused || shared.state.streams().used;
+        before_head(&shared, &error, used)
+    };
     let mut sender = shared.sender.clone().ready().await.map_err(lost)?;
     let upload = request.body.as_deref().filter(|body| !body.is_empty());
     let (response, send) = sender.send_request(head, upload.is_none()).map_err(lost)?;
+    let reused = shared.reused || shared.state.submitted(&send);
+    drop(opening);
     let response = match upload {
         None => response.await,
         Some(body) => while_sending(response, send, Bytes::copy_from_slice(body)).await,
     }
-    .map_err(lost)?;
+    .map_err(|error| before_head(&shared, &error, reused))?;
     let (parts, mut stream) = response.into_parts();
     let mut body = Body::new();
     keeping.head(
@@ -372,12 +387,12 @@ fn take(stream: &mut RecvStream, body: &mut Body, bytes: Bytes) {
 /// `GOAWAY` came first, or it answered `REFUSED_STREAM`) may be sent again, and so may one on a
 /// session that had carried requests before and turned out broken: it may have broken while it
 /// idled. A session that broke or is going away takes no more requests.
-fn before_head(shared: &Shared, error: &h2::Error) -> Attempt {
+fn before_head(shared: &Shared, error: &h2::Error, reused: bool) -> Attempt {
     retire_if_broken(shared, error);
     let refused = (error.is_go_away() && error.is_remote())
         || (error.is_reset() && error.reason() == Some(Reason::REFUSED_STREAM));
     let broken = error.is_io() || error.is_go_away();
-    if refused || (broken && shared.reused) {
+    if refused || (broken && reused) {
         Attempt::Lost(failure(error))
     } else {
         Attempt::Failed(failure(error))

@@ -1,0 +1,10 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "secondary-click", "key": "tab-2" },
+  { "t": 0.21, "type": "type", "text": "remove from split", "every": 0.007 },
+  { "t": 0.42, "type": "key", "name": "Enter" },
+  { "t": 0.60, "type": "secondary-click", "key": "tab-4" },
+  { "t": 0.71, "type": "type", "text": "remove from split", "every": 0.007 },
+  { "t": 0.92, "type": "key", "name": "Enter" },
+  { "t": 1.15, "type": "move", "key": "tab-5", "wait_s": 5 }
+]

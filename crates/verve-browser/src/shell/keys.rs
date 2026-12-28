@@ -46,6 +46,11 @@ impl KeyInput<'_> {
         self.control || self.platform
     }
 
+    /// 长按只能确认、取消或切换一次。方向键可连续移动卡片和菜单选中项。
+    pub fn repeats_layout_action(self) -> bool {
+        self.held && matches!(self.key, "escape" | "enter" | "return" | "space" | " ")
+    }
+
     /// 从主窗口和轻量窗口都可以打开新的轻量窗口。
     pub fn little_shortcut(self, little: bool) -> Option<LittleShortcut> {
         use LittleShortcut::*;

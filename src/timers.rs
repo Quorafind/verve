@@ -8,19 +8,22 @@
 //! promises and `setInterval` as an async iterator, each stopped by an `AbortSignal`, and
 //! `scheduler.wait` and `scheduler.yield`.
 
+use boa_engine::{Context, JsNativeError, JsResult, JsValue};
+#[cfg(feature = "node")]
 use boa_engine::{
-    Context, JsNativeError, JsResult, JsSymbol, JsValue,
+    JsSymbol,
     heap::{HeapObj, HeapVal},
     js_string,
     native_function::NativeFunctionPointer,
     object::builtins::JsPromise,
 };
 
+#[cfg(feature = "node")]
 use crate::native::{
     ClassSpec, HeapResolvers, arg, array, class, closure, exports, function, get, hidden, invoke,
     js_text, object,
 };
-use crate::{Millis, hooks, shared};
+use crate::{Millis, shared};
 
 /// A timer `setTimeout` or `setInterval` started.
 pub(crate) struct Timer {
@@ -29,6 +32,7 @@ pub(crate) struct Timer {
     pub(crate) callback: JsValue,
     pub(crate) args: Vec<JsValue>,
     /// Whether it keeps a process waiting for it: Node's `ref()` and `unref()`.
+    #[cfg(feature = "node")]
     pub(crate) refed: bool,
     /// Whether a host that holds timers back (a page out of sight) holds this one: the page's own
     /// `setTimeout` and `setInterval`, which is all a browser's background throttling holds. The
@@ -39,6 +43,7 @@ pub(crate) struct Timer {
 }
 
 /// The error an aborted timer rejects with: Node's `AbortError`, `cause` the signal's reason.
+#[cfg(feature = "node")]
 fn abort_error(signal: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let error = boa_engine::JsNativeError::error()
         .with_message("The operation was aborted")
@@ -50,6 +55,7 @@ fn abort_error(signal: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     Ok(error.into())
 }
 
+#[cfg(feature = "node")]
 fn delay_of(value: &JsValue, context: &mut Context) -> JsResult<f64> {
     if value.is_undefined() {
         Ok(1.)
@@ -61,11 +67,13 @@ fn delay_of(value: &JsValue, context: &mut Context) -> JsResult<f64> {
 // ─── Timeout ────────────────────────────────────────────────────────────────────────────────
 
 /// The timer a `Timeout` stands for: its id, and what `refresh` needs to start it again.
+#[cfg(feature = "node")]
 fn timeout_id(this: &JsValue, context: &mut Context) -> JsResult<f64> {
     get(this, "_id", context)?.to_number(context)
 }
 
 /// `ref()` and `unref()`: whether the timer keeps a process (`verve run`) waiting for it.
+#[cfg(feature = "node")]
 fn set_ref(this: &JsValue, refed: bool, context: &mut Context) -> JsResult<JsValue> {
     if let Some(t) = this.as_object() {
         hidden(&t, js_string!("_ref"), refed, context)?;
@@ -77,6 +85,7 @@ fn set_ref(this: &JsValue, refed: bool, context: &mut Context) -> JsResult<JsVal
     Ok(this.clone())
 }
 
+#[cfg(feature = "node")]
 const TIMEOUT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("ref", 0, |this, _, cx| set_ref(this, true, cx)),
     ("unref", 0, |this, _, cx| set_ref(this, false, cx)),
@@ -110,6 +119,7 @@ const TIMEOUT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 /// A `Timeout` for a timer just started.
+#[cfg(feature = "node")]
 fn timeout(
     args: &[JsValue],
     repeat: bool,
@@ -156,6 +166,7 @@ fn timeout(
     Ok(made.into())
 }
 
+#[cfg(feature = "node")]
 const TIMERS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("setTimeout", 2, |_, args, cx| {
         timeout(args, false, false, cx)
@@ -171,6 +182,7 @@ const TIMERS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("clearImmediate", 1, clear),
 ];
 
+#[cfg(feature = "node")]
 fn clear(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let given = arg(args, 0);
     let id = if given.is_object() {
@@ -184,6 +196,7 @@ fn clear(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVal
     Ok(JsValue::undefined())
 }
 
+#[cfg(feature = "node")]
 pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     let module = object(context);
     exports(context, &module, TIMERS)?;
@@ -211,6 +224,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
 // ─── timers/promises ────────────────────────────────────────────────────────────────────────
 
 /// Settles a pending timer promise: resolved with `value`.
+#[cfg(feature = "node")]
 fn fire(
     _: &JsValue,
     _: &[JsValue],
@@ -222,6 +236,7 @@ fn fire(
 }
 
 /// An aborted signal's listener: the timer cleared, the promise rejected.
+#[cfg(feature = "node")]
 fn aborted(
     _: &JsValue,
     _: &[JsValue],
@@ -235,6 +250,7 @@ fn aborted(
 }
 
 /// `setTimeout(delay, value, { signal })` as a promise.
+#[cfg(feature = "node")]
 fn delayed(
     delay: f64,
     value: JsValue,
@@ -278,6 +294,7 @@ fn delayed(
 
 /// The state of a `setInterval` iterator, kept on it: its timer, the ticks not yet taken, and
 /// the `next()` calls waiting for one.
+#[cfg(feature = "node")]
 fn interval_tick(
     _: &JsValue,
     _: &[JsValue],
@@ -302,6 +319,7 @@ fn interval_tick(
     Ok(JsValue::undefined())
 }
 
+#[cfg(feature = "node")]
 fn step(value: JsValue, done: bool, context: &mut Context) -> JsResult<JsValue> {
     let result = object(context);
     result.set(js_string!("value"), value, false, context)?;
@@ -309,6 +327,7 @@ fn step(value: JsValue, done: bool, context: &mut Context) -> JsResult<JsValue> 
     Ok(result.into())
 }
 
+#[cfg(feature = "node")]
 const INTERVAL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("next", 0, |this, _, cx| {
         let Some(iterator) = this.as_object() else {
@@ -346,6 +365,7 @@ const INTERVAL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
 ];
 
+#[cfg(feature = "node")]
 fn interval_iterator(delay: f64, value: JsValue, context: &mut Context) -> JsResult<JsValue> {
     let iterator = object(context);
     crate::native::methods(context, &iterator, INTERVAL_METHODS)?;
@@ -369,6 +389,7 @@ fn interval_iterator(delay: f64, value: JsValue, context: &mut Context) -> JsRes
     Ok(iterator.into())
 }
 
+#[cfg(feature = "node")]
 const PROMISES: &[(&str, usize, NativeFunctionPointer)] = &[
     ("setTimeout", 3, |_, args, cx| {
         let delay = delay_of(&arg(args, 0), cx)?;
@@ -383,6 +404,7 @@ const PROMISES: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
 ];
 
+#[cfg(feature = "node")]
 pub(crate) fn promises_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     let module = object(context);
     exports(context, &module, PROMISES)?;
@@ -425,7 +447,8 @@ pub(crate) fn set_timer(
     // As browsers and Node both do: a delay that is not a positive number is no delay, and an
     // interval of no delay is one millisecond, or it would never let anything else run.
     // Run, when it fires, with the `AsyncLocalStorage` stores set as it was started.
-    let callback = hooks::carry_callback(callback, context);
+    #[cfg(feature = "node")]
+    let callback = crate::hooks::carry_callback(callback, context);
     let id = set_timeout_as(
         context,
         callback,
@@ -477,6 +500,7 @@ pub fn set_timeout_as(
             repeat: repeat.then_some(delay.max(1.)),
             callback,
             args,
+            #[cfg(feature = "node")]
             refed: true,
             throttle,
             world: crate::world::current_world(context),
@@ -494,6 +518,7 @@ pub(crate) fn clear_world(context: &Context, world: crate::WorldId) {
 }
 
 /// Whether the timer `id` keeps a process waiting for it; see `Timeout.unref()`.
+#[cfg(feature = "node")]
 pub(crate) fn ref_timer(context: &Context, id: u32, refed: bool) {
     if let Some(timer) = shared(context).timers.borrow_mut().get_mut(&id) {
         timer.refed = refed;
@@ -501,6 +526,7 @@ pub(crate) fn ref_timer(context: &Context, id: u32, refed: bool) {
 }
 
 /// Whether any timer keeps a process waiting for it.
+#[cfg(feature = "node")]
 pub(crate) fn has_ref_timers(context: &Context) -> bool {
     shared(context).timers.borrow().values().any(|t| t.refed)
 }

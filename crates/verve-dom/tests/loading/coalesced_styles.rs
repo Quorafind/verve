@@ -148,6 +148,141 @@ fn modes_preload_and_late_dynamic_links_remain_separate() {
 }
 
 #[test]
+fn style_preload_promotion_rechecks_credentials_and_ignores_stale_replies() {
+    on_page(|| {
+        for (initial, promoted, completed) in [
+            ("anonymous", "use-credentials", false),
+            ("use-credentials", "anonymous", true),
+        ] {
+            let (mut page, pending) = load(&format!(
+                r#"<!doctype html>
+                <script>window.events = []</script>
+                <link id=p rel=preload as=style crossorigin="{initial}" href=https://cdn.test/a.css
+                    onload="events.push(this.rel)" onerror="events.push('error')">"#
+            ));
+            let mut requests = pending.take();
+            assert_eq!(requests.len(), 1);
+            let (request, reply) = requests.pop().expect("preload");
+            assert_eq!(request.credentials, initial == "use-credentials");
+            assert!(!page.document.has_blocking_sheets());
+            let mut old = Some(reply);
+            if completed {
+                answer(old.take().expect("initial preload"));
+                pump(&mut page);
+            }
+            page.eval(&format!(
+                "const link = document.querySelector('#p'); link.setAttribute('crossorigin', '{promoted}')"
+            ));
+            pump(&mut page);
+            assert!(pending.take().is_empty());
+            page.eval("link.rel = 'stylesheet'");
+            pump(&mut page);
+            let mut requests = pending.take();
+            assert_eq!(requests.len(), 1);
+            let (request, reply) = requests.pop().expect("promoted stylesheet");
+            assert_eq!(request.credentials, promoted == "use-credentials");
+            if let Some(old) = old {
+                old.fail("ECONNRESET", "obsolete preload".into());
+                pump(&mut page);
+            }
+            assert!(page.document.has_blocking_sheets());
+            assert_eq!(
+                page.eval("events.join()"),
+                if completed { "preload" } else { "" }
+            );
+            assert_eq!(page.eval("document.styleSheets.length"), "0");
+            answer(reply);
+            pump(&mut page);
+            assert!(!page.document.has_blocking_sheets());
+            assert!(pending.take().is_empty());
+            assert_eq!(page.eval("document.styleSheets.length"), "1");
+            assert_eq!(
+                page.eval("events.join()"),
+                if completed {
+                    "preload,stylesheet"
+                } else {
+                    "stylesheet"
+                }
+            );
+        }
+    });
+}
+
+#[test]
+fn reattached_style_preload_rechecks_credentials_before_reusing_a_pending_request() {
+    on_page(|| {
+        let (mut page, pending) = load(
+            r#"<!doctype html>
+            <script>window.events = []</script>
+            <link id=p rel=preload as=style crossorigin=anonymous href=https://cdn.test/a.css
+                onload="events.push(this.rel)" onerror="events.push('error')">"#,
+        );
+        let mut requests = pending.take();
+        assert_eq!(requests.len(), 1);
+        let (request, old) = requests.pop().expect("anonymous preload");
+        assert!(!request.credentials);
+        page.eval(
+            "const link = document.querySelector('#p');
+             link.remove();
+             link.setAttribute('crossorigin', 'use-credentials');
+             link.rel = 'stylesheet';",
+        );
+        pump(&mut page);
+        assert!(pending.take().is_empty());
+        page.eval("document.head.appendChild(link)");
+        pump(&mut page);
+        let mut requests = pending.take();
+        assert_eq!(requests.len(), 1);
+        let (request, current) = requests.pop().expect("credentialed stylesheet");
+        assert!(request.credentials);
+        answer(current);
+        pump(&mut page);
+        assert_eq!(page.eval("events.join()"), "stylesheet");
+
+        old.fail("ECONNRESET", "obsolete preload".into());
+        pump(&mut page);
+        assert_eq!(page.eval("events.join()"), "stylesheet");
+        assert_eq!(page.eval("link.sheet.cssRules.length"), "1");
+        assert!(!page.document.has_blocking_sheets());
+    });
+}
+
+#[test]
+fn style_preload_promotion_reuses_equivalent_anonymous_modes() {
+    on_page(|| {
+        for completed in [false, true] {
+            let (mut page, pending) = load(
+                r#"<!doctype html>
+                <script>window.events = 0</script>
+                <link id=p rel=preload as=style crossorigin href=https://cdn.test/a.css
+                    onload="events++">"#,
+            );
+            let mut requests = pending.take();
+            assert_eq!(requests.len(), 1);
+            let mut reply = Some(requests.pop().expect("preload").1);
+            if completed {
+                answer(reply.take().expect("initial preload"));
+                pump(&mut page);
+            }
+            page.eval(
+                "const link = document.querySelector('#p');
+                 link.setAttribute('crossorigin', 'anonymous'); link.rel = 'stylesheet'",
+            );
+            if let Some(reply) = reply {
+                answer(reply);
+            }
+            pump(&mut page);
+            assert!(pending.take().is_empty());
+            assert!(!page.document.has_blocking_sheets());
+            assert_eq!(
+                page.eval("[events,document.styleSheets.length].join()"),
+                "1,1"
+            );
+        }
+    });
+}
+
+#[test]
 fn removing_one_node_does_not_cancel_its_sibling() {
     on_page(|| {
         let (mut page, pending) = load(

@@ -38,19 +38,17 @@ struct SharedDeviceSlot {
     /// Short-lived strong ref created by [`prewarm_shared_webgl_device`] until the first active
     /// context claims it or [`reclaim_idle_shared_webgl_device`] drops it.
     prewarm_hold: Option<(Arc<SharedWebGlDevice>, Instant)>,
-    /// Cached `wgpu::Adapter` handle (no logical device memory) plus last-use timestamp populated
-    /// during startup prewarm so first-draw fingerprint or canvas calls never stall the JS thread
-    /// for 400+ ms DX12 scans, while still reclaiming cleanly after prolonged inactivity.
+    /// Adapter and last-use timestamp. Speculative enumeration does not open a logical device.
     adapter: Option<(wgpu::Adapter, Instant)>,
     /// True while a thread is enumerating [`shared_webgl_adapter`], preventing concurrent
     /// main-thread + prewarm-thread calls from paying two 400+ ms DX12 adapter scans at once.
     adapter_building: bool,
+    adapter_failed_at: Option<Instant>,
     /// True while a thread is running [`build_shared_webgl_device`], preventing concurrent
     /// main-thread + prewarm-thread calls from constructing two DX12 logical devices at once.
     building: bool,
 }
 
-static ADAPTER_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
 static SHARED_WEBGL_ADAPTER_NAMES: OnceLock<(String, String)> = OnceLock::new();
 static SHARED_WEBGL_DEVICE: OnceLock<(Mutex<SharedDeviceSlot>, Condvar)> = OnceLock::new();
 static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -77,7 +75,7 @@ pub(crate) fn gpu_trace_enabled() -> bool {
     })
 }
 
-/// Returns cached `(adapter_name, adapter_vendor)` once any WebGL adapter/device has been probed,
+/// Returns cached `(adapter_name, adapter_vendor)` once WebGL has requested a logical device,
 /// without holding a strong reference to `wgpu::Device`.
 pub(super) fn cached_webgl_adapter_names() -> Option<(&'static str, &'static str)> {
     SHARED_WEBGL_ADAPTER_NAMES
@@ -120,7 +118,6 @@ pub fn reclaim_idle_shared_webgl_device(max_idle: Duration) -> bool {
             .as_ref()
             .is_some_and(|(_, since)| since.elapsed() >= max_idle.max(Duration::from_secs(30)));
         let dropped_adapter = if idle_no_device && adapter_expired {
-            ADAPTER_PREWARM_STARTED.store(false, Ordering::Release);
             guard.adapter.take()
         } else {
             None
@@ -151,13 +148,17 @@ fn webgl_power_preference() -> wgpu::PowerPreference {
     }
 }
 
-struct AdapterBuildGuard;
+struct AdapterBuildGuard<'a>(&'a (Mutex<SharedDeviceSlot>, Condvar));
 
-impl Drop for AdapterBuildGuard {
+const ADAPTER_PREWARM_COOLDOWN: Duration = Duration::from_secs(2);
+
+impl Drop for AdapterBuildGuard<'_> {
     fn drop(&mut self) {
-        let (lock, cv) = device_slot();
+        let (lock, cv) = self.0;
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         guard.adapter_building = false;
+        // 启动线程失败时闭包也会被释放。只限制投机重试，正式请求仍可立即接手。
+        guard.adapter_failed_at = guard.adapter.is_none().then(Instant::now);
         cv.notify_all();
     }
 }
@@ -178,7 +179,10 @@ fn shared_webgl_adapter() -> Result<wgpu::Adapter, GpuError> {
             guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
     }
-    let _guard = AdapterBuildGuard;
+    enumerate_webgl_adapter(AdapterBuildGuard(device_slot()))
+}
+
+fn enumerate_webgl_adapter(build: AdapterBuildGuard<'_>) -> Result<wgpu::Adapter, GpuError> {
     let t0 = Instant::now();
     let _ = crate::shared_instance();
     let inst_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -186,49 +190,50 @@ fn shared_webgl_adapter() -> Result<wgpu::Adapter, GpuError> {
     let adapter = request_adapter(webgl_power_preference(), false)
         .ok_or_else(|| GpuError::internal("No GPU adapter available for WebGL"))?;
     let adapter_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let info = adapter.get_info();
-    let _ = SHARED_WEBGL_ADAPTER_NAMES.set((info.name.clone(), format!("0x{:x}", info.vendor)));
     if gpu_trace_enabled() {
+        let info = adapter.get_info();
         eprintln!(
             "[gpu] shared_webgl_adapter: inst={inst_ms:.1}ms adapter={adapter_ms:.1}ms name={:?} type={:?} backend={:?}",
             info.name, info.device_type, info.backend
         );
     }
+    let (lock, _) = build.0;
     let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     guard.adapter = Some((adapter.clone(), Instant::now()));
     Ok(adapter)
 }
 
-/// Enumerates the shared WebGL `wgpu::Adapter` on a background thread without creating a logical
-/// `wgpu::Device` or allocating driver view/texture memory.
-///
-/// Cold DX12/DXGI adapter enumeration takes ~350–500 ms on first process launch; running it off
-/// the main thread during browser startup / network fetches overlaps driver enumeration with page
-/// loading so first-draw fingerprint or canvas calls no longer stall the JS thread.
-pub fn prewarm_shared_webgl_adapter() {
-    if let Some((lock, _)) = SHARED_WEBGL_DEVICE.get()
-        && lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .adapter
-            .is_some()
-    {
-        return;
+fn reserve_adapter_prewarm(
+    slot: &(Mutex<SharedDeviceSlot>, Condvar),
+) -> Option<AdapterBuildGuard<'_>> {
+    let mut guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.adapter.is_some() || guard.adapter_building || guard.building {
+        return None;
     }
+    if guard
+        .adapter_failed_at
+        .is_some_and(|failed| failed.elapsed() < ADAPTER_PREWARM_COOLDOWN)
+    {
+        return None;
+    }
+    guard.adapter_building = true;
+    Some(AdapterBuildGuard(slot))
+}
+
+/// Overlap cold adapter enumeration with page work without opening a logical device.
+pub fn prewarm_shared_webgl_adapter() {
     if std::env::var_os("VERVE_GPU_PREWARM").is_some_and(|v| v == "0") {
         return;
     }
-    if ADAPTER_PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+    // 与同步路径共用枚举标记。启动失败、枚举失败或线程异常都会释放标记并唤醒等待者。
+    let Some(build) = reserve_adapter_prewarm(device_slot()) else {
         return;
-    }
-    let spawned = std::thread::Builder::new()
+    };
+    let _ = std::thread::Builder::new()
         .name("webgl-adapter-prewarm".into())
-        .spawn(|| {
-            let _ = shared_webgl_adapter();
+        .spawn(move || {
+            let _ = enumerate_webgl_adapter(build);
         });
-    if spawned.is_err() {
-        ADAPTER_PREWARM_STARTED.store(false, Ordering::Release);
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -237,6 +242,8 @@ fn build_shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
     let adapter = shared_webgl_adapter()?;
     let adapter_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let info = adapter.get_info();
+    // 仅在原有的设备初始化路径公开名称，预热不改变纯探测页的 renderer/vendor。
+    let _ = SHARED_WEBGL_ADAPTER_NAMES.set((info.name.clone(), format!("0x{:x}", info.vendor)));
     let views = WEBGL_VIEW_DESCRIPTORS.min(adapter.limits().max_non_sampler_bindings);
     let t2 = Instant::now();
     let (device, queue, errors) = request_device(
@@ -449,4 +456,31 @@ fn make_fallback_tex(
         dimension: Some(view_dim),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_prewarm_releases_reservation_on_cancel_and_never_reserves_device() {
+        let slot = (Mutex::new(SharedDeviceSlot::default()), Condvar::new());
+        let reservation = reserve_adapter_prewarm(&slot).unwrap();
+        assert!(reserve_adapter_prewarm(&slot).is_none());
+        {
+            let guard = slot.0.lock().unwrap();
+            assert!(guard.adapter_building);
+            assert!(!guard.building);
+            assert!(guard.prewarm_hold.is_none());
+            assert_eq!(guard.weak.strong_count(), 0);
+        }
+        drop(reservation);
+        assert!(!slot.0.lock().unwrap().adapter_building);
+        assert!(reserve_adapter_prewarm(&slot).is_none());
+        slot.0.lock().unwrap().adapter_failed_at = Some(Instant::now() - ADAPTER_PREWARM_COOLDOWN);
+        slot.0.lock().unwrap().building = true;
+        assert!(reserve_adapter_prewarm(&slot).is_none());
+        slot.0.lock().unwrap().building = false;
+        assert!(reserve_adapter_prewarm(&slot).is_some());
+    }
 }

@@ -6,6 +6,8 @@ mod support;
 mod api;
 #[path = "app/app_lifecycle.rs"]
 mod app_lifecycle;
+#[path = "app/browser_components.rs"]
+mod browser_components;
 #[path = "app/browser_window.rs"]
 mod browser_window;
 #[path = "app/define.rs"]

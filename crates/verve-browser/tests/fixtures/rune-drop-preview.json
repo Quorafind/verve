@@ -1,0 +1,4 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 1.14, "type": "drag", "key": "tab-2", "dx": 840, "dy": 126, "dur": 0.45 }
+]

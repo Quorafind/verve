@@ -23,6 +23,7 @@ roxmltree = "0.21"
 unicode-segmentation = "1.12"
 # `localStorage`, kept on disk when the embedder says where.
 serde_json = "1"
+serde = { version = "1", features = ["derive", "rc"], optional = true }
 # canvas 2D: paths, strokes, gradients, blending — rasterised on the CPU in the renderer
 # thread, so a script's `fillRect` lands in pixels before it returns.
 tiny-skia = { optional = true, version = "0.11", default-features = false, features = ["std", "simd"] }
@@ -47,17 +48,30 @@ web-time = "1.1"
 fontdb = { optional = true, version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
 
 [features]
-default = ["canvas"]
+default = ["canvas", "web-platform", "image-codecs"]
+image-codecs = ["image-png", "image-jpeg", "image-gif", "image-webp", "image-bmp", "image-ico"]
+image-png = ["image/png"]
+image-jpeg = ["image/jpeg"]
+image-gif = ["image/gif"]
+image-webp = ["image/webp"]
+image-bmp = ["image/bmp"]
+image-ico = ["image/ico", "image-bmp", "image-png"]
+web-platform = ["verve/web-platform", "web-worker", "indexeddb"]
+web-worker = ["verve/web-worker"]
+indexeddb = ["verve/indexeddb"]
+node = ["verve/node", "web-platform"]
 # Canvas 2D: the CPU rasteriser and the font stack. Without it `getContext('2d')` answers
 # `null` and `<img>` still reads its size from the header.
 canvas = ["dep:tiny-skia", "dep:fontdb", "dep:rustybuzz", "dep:skrifa"]
 # GPU-accelerated `<canvas>` contexts (`webgpu`, `webgl`, `webgl2`) and `navigator.gpu`.
 gpu = ["canvas", "dep:verve-gpu"]
+renderer-process = ["dep:serde"]
 
 # `verve-dom run`: `verve run`, with a document in the realm.
 [[bin]]
 name = "verve-dom"
 path = "src/bin/verve-dom.rs"
+required-features = ["node"]
 
 [dev-dependencies]
 verve = { path = "../..", default-features = false, features = ["npm"] }

@@ -203,6 +203,14 @@ fn through(proxy: &str, no_proxy: Option<&str>) -> ProxyEnv {
 /// Runs `body`, an async function's body that sets `result`, on a runtime of its own thread;
 /// answers `result` as JSON.
 fn run(body: &str, permissions: Permissions, proxy: Option<ProxyEnv>) -> String {
+    run_configured(body, permissions, move |rt| rt.set_proxy_env(proxy))
+}
+
+fn run_configured(
+    body: &str,
+    permissions: Permissions,
+    configure: impl FnOnce(&mut Runtime) + Send + 'static,
+) -> String {
     let script = format!(
         "(async () => {{ {body}\n}})().catch(e => {{ globalThis.result = ['threw', String(e), e && e.cause ? String(e.cause.code || e.cause) : null]; }});"
     );
@@ -212,36 +220,38 @@ fn run(body: &str, permissions: Permissions, proxy: Option<ProxyEnv>) -> String 
             verve::set_thread_stack(16 * 1024 * 1024);
             let mut rt = Runtime::new();
             rt.set_permissions(permissions);
-            rt.set_proxy_env(proxy);
+            configure(&mut rt);
             rt.add_trusted_certificates(tls::localhost().cert.as_bytes())
                 .unwrap();
             rt.eval(&tls::prelude()).unwrap();
             let entry =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/proxy-entry.cjs");
             rt.load_module(&entry, &script).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                rt.run_network_until(Some(Instant::now() + Duration::from_millis(5)));
-                rt.run_due();
-                if rt
-                    .eval("globalThis.result !== undefined")
-                    .unwrap()
-                    .to_boolean()
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "proxy test timed out: {:?}",
-                    rt.take_console()
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            verve::print(&rt.eval("JSON.stringify(globalThis.result)").unwrap())
+            wait_result(&mut rt, Instant::now() + Duration::from_secs(30))
         })
         .unwrap()
         .join()
         .unwrap()
+}
+
+fn wait_result(rt: &mut Runtime, deadline: Instant) -> String {
+    loop {
+        rt.run_network_until(Some(Instant::now() + Duration::from_millis(5)));
+        rt.run_due();
+        if rt
+            .eval("globalThis.result !== undefined")
+            .unwrap()
+            .to_boolean()
+        {
+            return verve::print(&rt.eval("JSON.stringify(globalThis.result)").unwrap());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "proxy test timed out: {:?}",
+            rt.take_console()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// `http.get(url, options)`'s answer: `[status, body]`, or `['error', code, statusCode]`.
@@ -256,6 +266,54 @@ const GET: &str = r#"
 "#;
 
 // ─── Tests ──────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn running_reactor_replaces_then_clears_the_proxy() {
+    static SECOND: std::sync::OnceLock<ProxyEnv> = std::sync::OnceLock::new();
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let first = Proxy::start(false);
+    let second = Proxy::start(false);
+    let initial = through(&first.url(), None);
+    SECOND.set(through(&second.url(), None)).unwrap();
+    // 只允许目标端口。源站每次都关连接，切换后必须重新检查实际代理端点。
+    let target = origin(3);
+    let permissions = granting(vec![rule("127.0.0.1", Some(target))]);
+    let base = format!("http://127.0.0.1:{target}");
+    let direct = format!("globalThis.result = await (await fetch('{base}/direct')).text();");
+    let result = run_configured(&direct, permissions, move |rt| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let fetch = |rt: &mut Runtime, path: &str| {
+            rt.eval(&format!(
+                "globalThis.result = undefined;
+                 fetch('{base}/{path}').then(r => r.text()).then(
+                   text => globalThis.result = text, () => globalThis.result = 'failed');"
+            ))
+            .unwrap();
+            assert_eq!(wait_result(rt, deadline), r#""hello""#);
+        };
+        rt.set_proxy_env(Some(initial));
+        fetch(rt, "first");
+        assert_eq!(rt.network_diagnostics().reactor_threads, 1);
+        rt.set_proxy_detector(|| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            SECOND.get().cloned()
+        });
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        fetch(rt, "second");
+        rt.set_proxy_env(None);
+        assert!(rt.proxy_env().is_none());
+        rt.eval("globalThis.result = undefined").unwrap();
+    });
+    assert_eq!(result, r#""hello""#);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    for (proxy, path) in [(first, "first"), (second, "second")] {
+        let heads = proxy.heads();
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].starts_with(&format!(
+            "GET http://127.0.0.1:{target}/{path} HTTP/1.1\r\n"
+        )));
+    }
+}
 
 #[test]
 fn fetch_sends_http_to_the_proxy_with_the_whole_url() {
@@ -434,6 +492,27 @@ fn an_ungranted_target_is_refused_before_the_proxy_is_reached() {
 #[test]
 fn websockets_go_through_a_connect_tunnel() {
     let proxy = Proxy::start(false);
+    let env = through(&proxy.url(), None);
+    check_websocket_proxy(proxy, move |rt| rt.set_proxy_env(Some(env)));
+}
+
+#[test]
+fn deferred_socket_proxy_supplies_the_reactor_with_the_tunnel_endpoint() {
+    static PROXY: std::sync::OnceLock<ProxyEnv> = std::sync::OnceLock::new();
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let proxy = Proxy::start(false);
+    PROXY.set(through(&proxy.url(), None)).unwrap();
+    check_websocket_proxy(proxy, |rt| {
+        rt.set_proxy_detector(|| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            PROXY.get().cloned()
+        });
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    });
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}
+
+fn check_websocket_proxy(proxy: Proxy, configure: impl FnOnce(&mut Runtime) + Send + 'static) {
     let port = echo_websocket();
     let body = format!(
         "globalThis.result = await new Promise(done => {{
@@ -445,7 +524,7 @@ fn websockets_go_through_a_connect_tunnel() {
     );
     let permissions = granting(vec![rule("localhost", Some(port))]);
     assert_eq!(
-        run(&body, permissions, Some(through(&proxy.url(), None))),
+        run_configured(&body, permissions, configure),
         r#"["echo","ping"]"#
     );
     let heads = proxy.heads();

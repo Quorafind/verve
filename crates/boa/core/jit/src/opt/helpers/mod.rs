@@ -24,12 +24,13 @@ pub(super) use collections::{
 pub(super) use iter_ops::{
     ITER_STEP_DEOPT_BITS, ITER_STEP_MODE_DISCARD, ITER_STEP_MODE_ENTRY_BOTH,
     ITER_STEP_MODE_ENTRY_KEY, ITER_STEP_MODE_ENTRY_VALUE, ITER_STEP_MODE_NORMAL,
-    rt_t2_get_sync_iter, rt_t2_in, rt_t2_instance_of, rt_t2_iter_step, rt_t2_parse_float,
-    rt_t2_regexp_exec, rt_t2_regexp_exec_bool, rt_t2_regexp_test, rt_t2_strict_eq, rt_t2_to_number,
-    rt_t2_typeof,
+    rt_t2_create_for_in_iter, rt_t2_get_actual_arg, rt_t2_get_actual_argc, rt_t2_get_sync_iter,
+    rt_t2_in, rt_t2_instance_of, rt_t2_iter_step, rt_t2_parse_float, rt_t2_regexp_exec,
+    rt_t2_regexp_exec_bool, rt_t2_regexp_test, rt_t2_strict_eq, rt_t2_to_number, rt_t2_typeof,
 };
 pub(super) use property::{
-    rt_t2_array_push_slow, rt_t2_reflect_get, rt_t2_set_array_length, rt_t2_set_keyed_generic,
+    rt_t2_array_push_slow, rt_t2_has_own_property, rt_t2_reflect_get, rt_t2_set_array_length,
+    rt_t2_set_keyed_generic, try_has_own_property_fast,
 };
 pub(super) use string::{
     rt_direct_add_generic, rt_direct_concat_slice, rt_t2_add_chain, rt_t2_add_generic,

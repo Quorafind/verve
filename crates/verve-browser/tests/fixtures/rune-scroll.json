@@ -2,5 +2,5 @@
   { "t": 0.1, "type": "move", "key": "page-ready", "wait_s": 10 },
   { "t": 0.2, "type": "wheel", "key": "page-ready", "dx": 0, "dy": -280 },
   { "t": 0.4, "type": "move", "key": "page-title:Scrolled", "wait_s": 10 },
-  { "t": 0.5, "type": "move", "key": "page-ready" }
+  { "t": 0.5, "type": "move", "key": "page-ready", "wait_s": 10 }
 ]

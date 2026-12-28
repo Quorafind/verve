@@ -1,11 +1,17 @@
 //! What an error nobody caught says on the console of a realm that has a sink: where it was
 //! thrown, taken from its stack.
 
+#[cfg(feature = "node")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use boa_engine::error::{EngineError, RuntimeLimitError};
+#[cfg(feature = "node")]
 use boa_engine::property::PropertyKey;
-use boa_engine::{Context, JsError, JsObject, JsString, JsSymbol, JsValue, js_string};
+use boa_engine::{Context, JsError, js_string};
+#[cfg(feature = "node")]
+use boa_engine::{JsObject, JsString, JsSymbol, JsValue};
 
+#[cfg(feature = "node")]
 use crate::native::{self, invoke, js_text};
 use crate::{Level, SourcePos, console_line, console_line_at, describe, shared, thrown_at};
 
@@ -15,11 +21,18 @@ use crate::{Level, SourcePos, console_line, console_line_at, describe, shared, t
 /// [`crate::Runtime::set_error_reporter`].
 pub type ErrorReporter = fn(&mut Context, &JsError) -> bool;
 
+pub(crate) fn interrupted(error: &JsError) -> bool {
+    matches!(
+        error.as_engine(),
+        Some(EngineError::RuntimeLimit(RuntimeLimitError::Interrupted))
+    )
+}
+
 /// An error nobody caught (a listener's, a timer's, a callback's): heard by the host's
 /// [`ErrorReporter`] first, if it has one, then written where an uncaught error goes: the
 /// console.
 pub fn report(context: &mut Context, error: &JsError) {
-    if crate::vm::interrupted(error) {
+    if interrupted(error) {
         return;
     }
     if let Some(reporter) = shared(context).error_reporter.get()
@@ -44,26 +57,34 @@ pub fn reporting<R>(context: &mut Context, report: impl FnOnce(&mut Context) -> 
 
 /// [`report`] past the host's [`ErrorReporter`]: for a host that has told its listeners already.
 pub fn report_to_console(context: &mut Context, error: &JsError) {
-    if crate::vm::interrupted(error) {
+    if interrupted(error) {
         return;
     }
-    if crate::domain::handle_error(context, error) {
-        return;
-    }
-    if shared(context).profile.borrow().is_some() {
-        crate::process::uncaught(context, error);
-        return;
-    }
-    if crate::process::heard_by_listeners(context, error)
-        || crate::process::report_to_host(context, error)
+    #[cfg(feature = "node")]
     {
-        return;
+        if crate::domain::handle_error(context, error) {
+            return;
+        }
+        if shared(context).profile.borrow().is_some() {
+            crate::process::uncaught(context, error);
+            return;
+        }
+        if crate::process::heard_by_listeners(context, error)
+            || crate::process::report_to_host(context, error)
+        {
+            return;
+        }
+        let line = console_uncaught(context, "Uncaught", error);
+        crate::process::after_uncaught(context, |_| line);
     }
-    let line = console_uncaught(context, "Uncaught", error);
-    crate::process::after_uncaught(context, |_| line);
+    #[cfg(not(feature = "node"))]
+    {
+        console_uncaught(context, "Uncaught", error);
+    }
 }
 
 /// Whether the first warning of the process has said how to trace warnings.
+#[cfg(feature = "node")]
 static TRACE_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// Writes the console line of an error nobody caught, `prefix` first, and answers the line with
@@ -129,6 +150,7 @@ fn frame_position(frame: &str) -> Option<SourcePos> {
 /// the warning was created)", named by the program's own file name — with `--trace-deprecation`
 /// when the warning is a `DeprecationWarning`. Only a host that reports its uncaught errors has it
 /// (an Electron main process); `verve run` writes its warnings as before.
+#[cfg(feature = "node")]
 pub(crate) fn trace_hint(context: &mut Context, warning: &str) -> Option<String> {
     if !crate::process::reports_to_host(context) || TRACE_HINT_SHOWN.swap(true, Ordering::SeqCst) {
         return None;
@@ -140,6 +162,7 @@ pub(crate) fn trace_hint(context: &mut Context, warning: &str) -> Option<String>
 }
 
 /// The hint for a first warning named `warning`, for a program started as `argv0`.
+#[cfg(feature = "node")]
 fn hint_text(argv0: &str, warning: &str) -> String {
     let name = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
     let name = name.strip_suffix(".exe").unwrap_or(name);
@@ -156,6 +179,7 @@ fn hint_text(argv0: &str, warning: &str) -> String {
 /// warns even when a listener heard the rejection), so the rejection is two warnings — the reason
 /// (its stack, if it is an error) and the advice with the rejection's number `id` — and no
 /// `uncaughtException`, no error box, and the process goes on with `process.exitCode` set to 1.
+#[cfg(feature = "node")]
 pub(crate) fn warn_unhandled_rejection(context: &mut Context, reason: &JsValue, id: u64) {
     let process = native::global(context, "process").unwrap_or_default();
     let text = reason_text(context, reason);
@@ -169,12 +193,14 @@ pub(crate) fn warn_unhandled_rejection(context: &mut Context, reason: &JsValue, 
 
 /// A rejection that was warned of and has a handler now: Node's second look at it, when nobody
 /// listens for `rejectionHandled` (Electron 39.8.10 writes it).
+#[cfg(feature = "node")]
 pub(crate) fn warn_handled_rejection(context: &mut Context, id: u64) {
     let message = format!("Promise rejection was handled asynchronously (rejection id: {id})");
     warn(context, "PromiseRejectionHandledWarning", &message);
 }
 
 /// `process.emitWarning` of an error named `name`.
+#[cfg(feature = "node")]
 fn warn(context: &mut Context, name: &str, message: &str) {
     let process = native::global(context, "process").unwrap_or_default();
     let warning = boa_engine::JsNativeError::error()
@@ -186,6 +212,7 @@ fn warn(context: &mut Context, name: &str, message: &str) {
 
 /// The value of the data property `key` of `object` or of the nearest prototype that has one;
 /// `None` when the first property found is an accessor, or when there is none. Nothing runs.
+#[cfg(feature = "node")]
 fn data_property(object: &JsObject, key: &PropertyKey) -> Option<JsValue> {
     let mut at = Some(object.clone());
     while let Some(current) = at {
@@ -199,6 +226,7 @@ fn data_property(object: &JsObject, key: &PropertyKey) -> Option<JsValue> {
 }
 
 /// The text of the string data property `name` of `object`, as `data_property` finds it.
+#[cfg(feature = "node")]
 fn data_text(object: &JsObject, name: JsString) -> Option<String> {
     let value = data_property(object, &PropertyKey::from(name))?;
     Some(value.as_string()?.to_std_string_escaped())
@@ -209,6 +237,7 @@ fn data_text(object: &JsObject, name: JsString) -> Option<String> {
 /// digits, `#<Name>` for an object whose `toString` is `Object.prototype.toString`, `Name: message`
 /// for one whose `toString` is `Error.prototype.toString`, else `[object Tag]`. No getter and no
 /// user function runs. Anything else is shown as `util.inspect` shows it.
+#[cfg(feature = "node")]
 fn reason_text(context: &mut Context, reason: &JsValue) -> String {
     if let Some(text) = reason.as_string() {
         return text.to_std_string_escaped();
@@ -292,6 +321,7 @@ fn reason_text(context: &mut Context, reason: &JsValue) -> String {
 }
 
 /// Node's advice for an unhandled rejection numbered `id`.
+#[cfg(feature = "node")]
 fn advice(id: u64) -> String {
     format!(
         "Unhandled promise rejection. This error originated either by throwing inside of an \
@@ -304,8 +334,11 @@ fn advice(id: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{advice, frame_position, hint_text};
+    use super::frame_position;
+    #[cfg(feature = "node")]
+    use super::{advice, hint_text};
 
+    #[cfg(feature = "node")]
     #[test]
     fn the_hint_names_the_flag_of_the_first_warning_and_the_program() {
         let plain = hint_text("C:\\app\\electron.exe", "UnhandledPromiseRejectionWarning");
@@ -320,6 +353,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "node")]
     #[test]
     fn the_advice_names_the_rejection_and_nothing_of_its_reason() {
         let text = advice(3);

@@ -545,9 +545,9 @@ pub(crate) fn repl_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         },
     )?;
     module.set(js_string!("REPLServer"), server, false, context)?;
-    let names: Vec<JsValue> = crate::node::MODULES
+    let names: Vec<JsValue> = crate::node::NAMES
         .iter()
-        .map(|(n, _)| js_text(n))
+        .map(|name| js_text(name))
         .collect();
     let names = array(context, names);
     module.set(js_string!("builtinModules"), names, false, context)?;

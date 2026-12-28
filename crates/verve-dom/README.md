@@ -19,8 +19,9 @@ runtime.eval("document.body.innerHTML = '<button>Go</button>'")?;
 let update = document.update(); // a Snapshot, and what changed since the last one
 ```
 
-`verve-dom run` is `verve run` with a document in the realm, for trying a script from the
-command line.
+`verve-dom run` is `verve run` with a document in the realm. Build the command-line
+host with `cargo build -p verve-dom --features node --bin verve-dom`. Browser builds
+do not need that feature.
 
 ## How it is put together
 

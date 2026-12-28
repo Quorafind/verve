@@ -1,0 +1,11 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "click", "key": "layout-handle", "hold": 0.03 },
+  { "t": 0.24, "type": "click", "key": "layout-reset", "hold": 0.03 },
+  { "t": 0.39, "type": "click", "key": "layout-swap", "hold": 0.03 },
+  { "t": 0.55, "type": "click", "key": "layout-done", "hold": 0.03 },
+  { "t": 0.78, "type": "secondary-click", "key": "component-address", "hold": 0.03 },
+  { "t": 0.92, "type": "click", "key": "layout-top", "hold": 0.03, "wait_s": 5 },
+  { "t": 1.12, "type": "move", "key": "top-components", "wait_s": 5 },
+  { "t": 1.30, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

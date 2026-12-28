@@ -297,6 +297,8 @@ struct Reply {
     cors: bool,
     /// Whether this is the load of a document, which may turn out to be an attachment.
     document: bool,
+    /// 合并在预加载中的样式表仍然需要原始响应的缓存声明。
+    style: bool,
     /// Where the pieces of a body read as it arrives go: the window's document's.
     #[boa_heap(ignore)]
     pieces: Option<Pieces>,
@@ -391,6 +393,7 @@ fn through_fetch(
         response: None,
         cors: cors.is_some(),
         document: matches!(destination, Destination::Document | Destination::Frame),
+        style: destination == Destination::Style,
         pieces,
     };
     let started = (|| -> JsResult<()> {
@@ -475,6 +478,7 @@ fn copy_of(reply: &Reply) -> Reply {
         response: reply.response.clone(),
         cors: reply.cors,
         document: reply.document,
+        style: reply.style,
         pieces: reply.pieces.clone(),
     }
 }
@@ -617,7 +621,14 @@ fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult
         .response
         .as_ref()
         .map_or_else(JsValue::default, |r| r.to_js_object().into());
-    let (status, finally, mime, kept_headers) = head_of(&response, context)?;
+    let (status, finally, mime, mut kept_headers) = head_of(&response, context)?;
+    if reply.style
+        && let Some(control) = response
+            .as_object()
+            .and_then(|obj| verve::fetch_cache_control(&obj))
+    {
+        kept_headers.push(("cache-control".to_owned(), control));
+    }
     let bytes = args
         .first()
         .and_then(JsValue::as_object)

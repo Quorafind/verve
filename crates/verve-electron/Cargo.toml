@@ -12,12 +12,14 @@ publish = false
 
 [dependencies]
 # The feature set docs/electron/size.md settled on for the Electron build: no defaults, WebAssembly and N-API.
-verve = { path = "../..", default-features = false, features = ["wasm", "napi", "sqlite"] }
+verve = { path = "../..", default-features = false, features = ["node", "web-platform", "wasm", "napi", "sqlite"] }
 verve-dom = { path = "../verve-dom" }
 # The boxes of a page: laid out on its own thread, and the display list the shell draws.
 verve-layout = { path = "../verve-layout" }
 # Shared Electron-free page engine glue: layout bridge, async images, input protocol, purge hook.
 verve-page = { path = "../verve-page" }
+# 主进程和无头窗口只需要浏览器的布局模型，不链接 GPUI 或浏览器工作区。
+verve-browser-components = { path = "../verve-browser-components", optional = true }
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 # The collector's `Trace`, for the native state IPC keeps in the engine's objects.
 boa_heap = { workspace = true }
@@ -78,6 +80,7 @@ serde_json = "1"
 
 [features]
 default = ["diagnostics"]
+browser-components = ["dep:verve-browser-components"]
 # Runtime diagnostics (`VERVE_TRACE_STARTUP`, `VERVE_TRACE_MEMORY`, `VERVE_JS_PROFILE`).
 # Disabled by default in the shipping `electron` binary (`verve-gpui`) to reduce binary size.
 diagnostics = ["verve/diagnostics"]

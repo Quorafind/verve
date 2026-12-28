@@ -7,7 +7,11 @@ use crate::app::commands::{Action, Mode};
 use crate::workspace::{Expiry, SpaceColor, WorkspaceFile, now_ms};
 
 #[cfg(debug_assertions)]
-fn drag_to(selector: &'static str, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+pub(super) fn drag_over(
+    selector: &'static str,
+    to: gpui::Point<gpui::Pixels>,
+    cx: &mut VisualTestContext,
+) {
     let start = cx.debug_bounds(selector).expect("drag origin").center();
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_move(
@@ -16,6 +20,12 @@ fn drag_to(selector: &'static str, to: gpui::Point<gpui::Pixels>, cx: &mut Visua
         Modifiers::default(),
     );
     cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+fn drag_to(selector: &'static str, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+    drag_over(selector, to, cx);
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
 }
@@ -87,7 +97,80 @@ fn drag_into_pane_resize_and_reorder_preserves_both_sessions(cx: &mut TestAppCon
     });
 }
 
-fn submit(query: &str, cx: &mut VisualTestContext) {
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn dropping_on_a_webpage_previews_and_splits_only_the_chosen_half(cx: &mut TestAppContext) {
+    let (view, cx) = open_test_browser(vec!["about:blank".into(); 5], cx);
+    cx.simulate_resize(gpui::size(px(1600.), px(840.)));
+    cx.run_until_parked();
+    // 先在左边创建第二栏，然后依次在左栏右侧、右栏左侧插入，均落在整窗中间。
+    for (source, host, left, expected) in [
+        ("tab-1", 1, true, &[2, 1][..]),
+        ("tab-2", 2, false, &[2, 3, 1]),
+        ("tab-3", 1, true, &[2, 3, 4, 1]),
+    ] {
+        let before = view.read_with(cx, |b, _| {
+            b.tabs
+                .iter()
+                .map(|t| (t.id, t.last_viewport))
+                .collect::<Vec<_>>()
+        });
+        let (page, overlay) = if host == 1 {
+            ("pane-1", "pane-drop-1")
+        } else {
+            ("pane-2", "pane-drop-2")
+        };
+        let pane = cx.debug_bounds(page).expect("target page");
+        let half = pane.size.width * 0.25;
+        let to = point(
+            pane.center().x + if left { -half } else { half },
+            pane.center().y,
+        );
+        drag_over(source, to, cx);
+        let preview = cx.debug_bounds(overlay).expect("page preview");
+        assert!(preview.contains(&to));
+        assert!(preview.size.width <= pane.size.width * 0.5 + px(1.));
+        view.read_with(cx, |b, _| {
+            assert_eq!(b.pane_drop, Some((host, left)));
+            assert!(
+                b.tabs
+                    .iter()
+                    .zip(&before)
+                    .all(|(t, &(_, vp))| t.last_viewport == vp)
+            );
+        });
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |b, _| {
+            let panes = &b.workspace.current().split.panes;
+            assert!(panes.iter().map(|p| p.id).eq(expected.iter().copied()));
+            let added = panes.len() as u64;
+            assert_eq!(b.tabs[b.active].id, added);
+            assert!(b.pane_drop.is_none() && b.tab_drop_slot.is_none());
+            for (tab, (id, old)) in b.tabs.iter().zip(before) {
+                assert_eq!(tab.id, id);
+                if id == host || id == added {
+                    let target = (f32::from(pane.size.width) - crate::workspace::Split::GAP) / 2.;
+                    assert!((tab.last_viewport.0 - target).abs() <= 1.);
+                } else if expected.contains(&id) {
+                    assert!((tab.last_viewport.0 - old.0).abs() <= 1.);
+                }
+            }
+        });
+    }
+    let first = cx.debug_bounds("pane-2").expect("left pane").center();
+    drag_over("tab-4", first, cx);
+    assert!(cx.debug_bounds("pane-drop-2").is_none());
+    cx.simulate_mouse_up(first, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |b, _| {
+        let panes = &b.workspace.current().split.panes;
+        assert!(panes.iter().map(|p| p.id).eq([2, 3, 4, 1]));
+        assert_eq!(b.tabs[b.active].id, 4);
+    });
+}
+
+pub(super) fn submit(query: &str, cx: &mut VisualTestContext) {
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(query.into())));
     cx.simulate_keystrokes("ctrl-v enter");
     cx.run_until_parked();

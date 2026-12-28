@@ -517,25 +517,32 @@ enum Last {
     Operator,
     /// A name, a number, a string, `)` or `]`: a `/` after it divides.
     Operand,
+    /// 控制语句的条件括号结束后可以紧跟正则表达式。
+    Control,
+    /// 点号后的关键字是属性名，允许其间存在注释。
+    Dot,
 }
 
 /// Words after which an expression, and so a regular expression, may start.
-const BEFORE_EXPRESSION: &[&str] = &[
-    "return",
-    "typeof",
-    "instanceof",
-    "in",
-    "of",
-    "new",
-    "delete",
-    "void",
-    "throw",
-    "case",
-    "do",
-    "else",
-    "yield",
-    "await",
-];
+fn before_expression(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "typeof"
+            | "instanceof"
+            | "in"
+            | "of"
+            | "new"
+            | "delete"
+            | "void"
+            | "throw"
+            | "case"
+            | "do"
+            | "else"
+            | "yield"
+            | "await"
+    )
+}
 
 /// The specifiers a module's static `import` and `export … from` statements name, and its
 /// `import()` of a literal, found by reading its tokens (comments, strings and regular
@@ -543,57 +550,75 @@ const BEFORE_EXPRESSION: &[&str] = &[
 pub(super) fn imports_of(source: &str) -> Vec<Import> {
     let bytes = source.as_bytes();
     let mut found = Vec::new();
+    // 每层模板插值各自记录未配对的花括号。复用普通表达式的注释、正则、
+    // 字符串与 import() 处理，避免嵌套模板吞掉后续真正的模块依赖。
+    let mut holes: Vec<usize> = Vec::new();
+    let mut controls = Vec::new();
     let mut at = 0;
     let mut last = Last::Operator;
     while at < bytes.len() {
-        if let Some(end) = comment_end(source, at) {
-            at = end;
-            continue;
-        }
         match bytes[at] {
-            b'/' => {
-                let regex = (last == Last::Operator)
-                    .then(|| regex_end(bytes, at))
-                    .flatten();
-                at = regex.unwrap_or(at + 1);
-                last = if regex.is_some() {
-                    Last::Operand
-                } else {
-                    Last::Operator
+            b'/' => (at, last) = scan_slash(source, at, last),
+            b'`' => (at, last) = template_chunk(bytes, at + 1, &mut holes),
+            b'{' => {
+                if let Some(depth) = holes.last_mut() {
+                    *depth += 1;
+                }
+                at += 1;
+                last = Last::Operator;
+            }
+            b'}' if holes.last() == Some(&0) => {
+                holes.pop();
+                (at, last) = template_chunk(bytes, at + 1, &mut holes);
+            }
+            b'}' => {
+                at += 1;
+                last = match holes.last_mut() {
+                    Some(depth) => {
+                        *depth -= 1;
+                        Last::Operand
+                    }
+                    None => Last::Operator,
                 };
             }
-            quote @ (b'"' | b'\'' | b'`') => {
+            quote @ (b'"' | b'\'') => {
                 at = skip_string(bytes, at, quote);
                 last = Last::Operand;
             }
-            b if is_word_start(b) => {
-                let end = word_end(bytes, at);
-                let word = &source[at..end];
-                let before = source[..at].trim_end().chars().last();
-                if before != Some('.')
-                    && matches!(word, "import" | "export")
-                    && let Some((specifier, dynamic, next)) =
-                        statement(source, end, word == "import")
-                {
-                    found.push(Import { specifier, dynamic });
-                    at = next;
-                    last = Last::Operand;
-                    continue;
-                }
-                last = if before == Some('.') || !BEFORE_EXPRESSION.contains(&word) {
-                    Last::Operand
-                } else {
-                    Last::Operator
-                };
-                at = end;
+            128..=255 if let Some(end) = space_end(source, at) => at = end,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 128..=255 => {
+                (at, last) = scan_word(source, at, last, &mut found, &mut controls);
             }
-            b if b.is_ascii_digit() => {
-                at = word_end(bytes, at);
+            b'0'..=b'9' => {
+                at = word_end(source, at);
                 last = Last::Operand;
             }
-            b')' | b']' => {
+            b'(' => {
+                controls.push(last == Last::Control);
+                at += 1;
+                last = Last::Operator;
+            }
+            b')' => {
+                at += 1;
+                last = if controls.pop() == Some(true) {
+                    Last::Operator
+                } else {
+                    Last::Operand
+                };
+            }
+            b']' => {
                 at += 1;
                 last = Last::Operand;
+            }
+            // 前缀仍需操作数，后缀仍是操作数。拆成两个运算符会吞掉后面的除法。
+            op @ (b'+' | b'-') if bytes.get(at + 1) == Some(&op) => at += 2,
+            b'.' if bytes[at..].starts_with(b"...") => {
+                at += 3;
+                last = Last::Operator;
+            }
+            b'.' => {
+                at += 1;
+                last = Last::Dot;
             }
             b if b.is_ascii_whitespace() => at += 1,
             _ => {
@@ -605,16 +630,94 @@ pub(super) fn imports_of(source: &str) -> Vec<Import> {
     found
 }
 
-fn is_word_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+fn scan_word(
+    source: &str,
+    at: usize,
+    last: Last,
+    found: &mut Vec<Import>,
+    controls: &mut Vec<bool>,
+) -> (usize, Last) {
+    let end = word_end(source, at);
+    let word = &source[at..end];
+    if last == Last::Dot {
+        return (end, Last::Operand);
+    }
+    if matches!(word, "import" | "export")
+        && let Some((specifier, dynamic, next)) = statement(source, end, word == "import")
+    {
+        // 动态导入读到字符串为止，已跨过左括号，右括号仍由外层处理。
+        if dynamic {
+            controls.push(false);
+        }
+        found.push(Import { specifier, dynamic });
+        return (next, Last::Operand);
+    }
+    let last = match word {
+        "if" | "while" | "for" | "switch" | "catch" | "with" => Last::Control,
+        _ if before_expression(word) => Last::Operator,
+        _ => Last::Operand,
+    };
+    (end, last)
 }
 
-/// The index after the name (or number) that starts at `at`.
-fn word_end(bytes: &[u8], at: usize) -> usize {
-    at + bytes[at..]
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'$')
-        .count()
+/// 注释保留前一个词的状态，其他斜杠按表达式位置区分正则和除法。
+fn scan_slash(source: &str, at: usize, last: Last) -> (usize, Last) {
+    if let Some(end) = comment_end(source, at) {
+        return (end, last);
+    }
+    if last == Last::Operator
+        && let Some(end) = regex_end(source.as_bytes(), at)
+    {
+        return (end, Last::Operand);
+    }
+    (at + 1, Last::Operator)
+}
+
+/// 跳过模板原文，遇到未转义的 `${` 才切回表达式。用显式栈处理任意嵌套。
+fn template_chunk(bytes: &[u8], mut at: usize, holes: &mut Vec<usize>) -> (usize, Last) {
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'\\' => at += 2,
+            b'`' => return (at + 1, Last::Operand),
+            b'$' if bytes.get(at + 1) == Some(&b'{') => {
+                holes.push(0);
+                return (at + 2, Last::Operator);
+            }
+            _ => at += 1,
+        }
+    }
+    (bytes.len(), Last::Operand)
+}
+
+/// JS 的非 ASCII 空白，含 BOM 和两种行分隔符。
+fn space_end(source: &str, at: usize) -> Option<usize> {
+    let c = source[at..].chars().next()?;
+    (c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')).then_some(at + c.len_utf8())
+}
+
+/// 标识符保持完整，避免把非 ASCII 变量末尾的 import 当成关键字。
+fn word_end(source: &str, mut at: usize) -> usize {
+    // 压缩脚本里标识符非常密集。常见字符只查一次表，非 ASCII 再按字符读。
+    const ASCII_WORD: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut i = 0;
+        while i < 128 {
+            let b = i as u8;
+            table[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+            i += 1;
+        }
+        table
+    };
+    while let Some(&b) = source.as_bytes().get(at) {
+        if ASCII_WORD[usize::from(b)] {
+            at += 1;
+        } else if !b.is_ascii() && space_end(source, at).is_none() {
+            at = source.ceil_char_boundary(at + 1);
+        } else {
+            break;
+        }
+    }
+    at
 }
 
 /// The index after the comment that starts at `at`, if one does.
@@ -625,10 +728,9 @@ fn comment_end(source: &str, at: usize) -> Option<usize> {
     }
     match bytes.get(at + 1) {
         Some(b'/') => Some(
-            at + bytes[at..]
-                .iter()
-                .position(|b| *b == b'\n')
-                .unwrap_or(bytes.len() - at),
+            source[at..]
+                .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or(bytes.len(), |end| at + end),
         ),
         Some(b'*') => Some(
             source[at + 2..]
@@ -647,6 +749,7 @@ fn regex_end(bytes: &[u8], at: usize) -> Option<usize> {
     while let Some(&byte) = bytes.get(i) {
         match byte {
             b'\n' | b'\r' => return None,
+            0xe2 if matches!(bytes.get(i + 1..i + 3), Some([0x80, 0xa8 | 0xa9])) => return None,
             b'\\' => i += 1,
             b'[' => class = true,
             b']' => class = false,
@@ -673,6 +776,12 @@ fn trivia(source: &str, mut at: usize) -> usize {
     loop {
         match bytes.get(at) {
             Some(b) if b.is_ascii_whitespace() => at += 1,
+            Some(b)
+                if !b.is_ascii()
+                    && let Some(end) = space_end(source, at) =>
+            {
+                at = end
+            }
             _ => match comment_end(source, at) {
                 Some(end) => at = end,
                 None => return at,
@@ -712,8 +821,8 @@ fn statement(source: &str, from: usize, is_import: bool) -> Option<(String, bool
             }
             b',' | b'*' => {}
             b'"' | b'\'' if braces > 0 => at = skip_string(bytes, at, bytes[at]) - 1,
-            b if is_word_start(b) => {
-                let end = word_end(bytes, at);
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 128..=255 => {
+                let end = word_end(source, at);
                 if braces == 0 && &source[at..end] == "from" {
                     let quote = trivia(source, end);
                     return is_quote(bytes.get(quote))
@@ -788,6 +897,70 @@ mod tests {
             kinds,
             [false, false, false, false, false, false, true, false]
         );
+    }
+
+    #[test]
+    fn nested_templates_preserve_module_edges() {
+        let source = r#"
+            const f = x => `/${String(`${x}/${x}`)}/a/b`;
+            import * as ns from './dep.js';
+            const markup = `\`\${import('raw')} ${{
+                nested: `text import('fake') ${/[`{}]/.test("}") /* } */ ? import('./lazy.js') : 0}`,
+                ratio: 8 / 2
+            }.ratio} and more`;
+            export { f } from './last.js';
+        "#;
+        let imports = imports_of(source);
+        let actual: Vec<_> = imports
+            .iter()
+            .map(|i| (i.specifier.as_str(), i.dynamic))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("./dep.js", false),
+                ("./lazy.js", true),
+                ("./last.js", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn division_in_template_expressions_does_not_hide_imports() {
+        for expr in [
+            "x++ / 2",
+            "x-- / 2",
+            "++x / 2",
+            "数量 / 2",
+            "x\u{a0}/ 2",
+            "items.map(x => x) / 2",
+            "obj.if(x) / 2",
+            "obj. /* property */ while(x) / 2",
+            "测试import('./not-a-module')",
+            "(() => { if ((x)) /'/.test(''); })()",
+            "(() => { while /* test */ (x) /[}']/.test(x--); })()",
+        ] {
+            let source = format!("const s = `${{{expr}}}`; import './dep.js'");
+            assert_eq!(specifiers(&source), ["./dep.js"], "{expr}");
+        }
+    }
+
+    #[test]
+    fn scan_handles_all_js_line_terminators_in_templates() {
+        for end in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            let source = format!("`${{1 // comment{end}}}`; import{end}'./dep.js'");
+            assert_eq!(specifiers(&source), ["./dep.js"], "{end:?}");
+        }
+    }
+
+    #[test]
+    fn template_scan_is_iterative_and_tolerates_incomplete_input() {
+        let mut deep = "`${".repeat(4096);
+        deep.push_str("'value'");
+        deep.push_str(&"}`".repeat(4096));
+        deep.push_str(";import './final.js'");
+        assert_eq!(specifiers(&deep), ["./final.js"]);
+        assert!(imports_of("`未完成的模板 ${`内部\\").is_empty());
     }
 
     #[test]

@@ -5,10 +5,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+#[cfg(feature = "node")]
+use boa_engine::JsObject;
 use boa_engine::job::{GenericJob, Job, JobExecutor, NativeAsyncJob, PromiseJob};
 use boa_engine::{
-    Context, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
-    object::builtins::JsArray,
+    Context, JsNativeError, JsResult, JsString, JsValue, js_string, object::builtins::JsArray,
 };
 
 use crate::native::{arg, js_text, object};
@@ -17,19 +18,24 @@ use crate::{hooks, report};
 /// A queued microtask paired with its captured `AsyncLocalStorage` snapshot (zero-alloc when empty).
 struct ScheduledJob {
     job: PromiseJob,
+    #[cfg(feature = "node")]
     stores: Vec<(JsObject, JsValue)>,
 }
 
 impl ScheduledJob {
-    fn capture(job: PromiseJob, context: &Context) -> Self {
+    fn capture(job: PromiseJob, _context: &Context) -> Self {
         Self {
             job,
-            stores: hooks::snapshot_stores(context),
+            #[cfg(feature = "node")]
+            stores: hooks::snapshot_stores(_context),
         }
     }
 
     fn run(self, context: &mut Context) -> JsResult<JsValue> {
-        hooks::run_with_stores(context, self.stores, |cx| self.job.call(cx))
+        #[cfg(feature = "node")]
+        return hooks::run_with_stores(context, self.stores, |cx| self.job.call(cx));
+        #[cfg(not(feature = "node"))]
+        self.job.call(context)
     }
 }
 
@@ -37,6 +43,7 @@ impl ScheduledJob {
 /// `queueMicrotask`, generic jobs, and native async module jobs.
 #[derive(Default)]
 pub(crate) struct Microtasks {
+    #[cfg(feature = "native-http")]
     next_ticks: RefCell<VecDeque<ScheduledJob>>,
     queue: RefCell<VecDeque<ScheduledJob>>,
     generic: RefCell<VecDeque<GenericJob>>,
@@ -49,6 +56,7 @@ pub(crate) struct Microtasks {
 
 /// The jobs a nested beat set aside ([`Microtasks::set_aside`]).
 pub(crate) struct Aside {
+    #[cfg(feature = "native-http")]
     next_ticks: VecDeque<ScheduledJob>,
     queue: VecDeque<ScheduledJob>,
     generic: VecDeque<GenericJob>,
@@ -67,6 +75,7 @@ impl Microtasks {
     pub(crate) fn set_aside(&self) -> Aside {
         self.focused.set(self.focused.get() + 1);
         Aside {
+            #[cfg(feature = "native-http")]
             next_ticks: std::mem::take(&mut self.next_ticks.borrow_mut()),
             queue: std::mem::take(&mut self.queue.borrow_mut()),
             generic: std::mem::take(&mut self.generic.borrow_mut()),
@@ -77,6 +86,7 @@ impl Microtasks {
     /// Puts what [`Microtasks::set_aside`] took back, ahead of what the nested beat left.
     pub(crate) fn put_back(&self, aside: Aside) {
         self.focused.set(self.focused.get().saturating_sub(1));
+        #[cfg(feature = "native-http")]
         put_in_front(&self.next_ticks, aside.next_ticks);
         put_in_front(&self.queue, aside.queue);
         put_in_front(&self.generic, aside.generic);
@@ -84,6 +94,7 @@ impl Microtasks {
     }
 
     /// Queues a `process.nextTick` callback carrying the active `AsyncLocalStorage` snapshot.
+    #[cfg(feature = "native-http")]
     pub(crate) fn push_next_tick(&self, job: PromiseJob, context: &Context) {
         self.next_ticks
             .borrow_mut()
@@ -91,8 +102,11 @@ impl Microtasks {
     }
 
     fn has_pending(&self) -> bool {
-        !self.next_ticks.borrow().is_empty()
-            || !self.queue.borrow().is_empty()
+        #[cfg(feature = "native-http")]
+        if !self.next_ticks.borrow().is_empty() {
+            return true;
+        }
+        !self.queue.borrow().is_empty()
             || !self.generic.borrow().is_empty()
             || !self.asynchronous.borrow().is_empty()
     }
@@ -119,7 +133,9 @@ impl JobExecutor for Microtasks {
     fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
         loop {
             // Node drains the `nextTick` queue completely before each promise microtask.
+            #[cfg(feature = "native-http")]
             let next_tick = self.next_ticks.borrow_mut().pop_front();
+            #[cfg(feature = "native-http")]
             if let Some(job) = next_tick {
                 if let Err(error) = job.run(context) {
                     report(context, &error);

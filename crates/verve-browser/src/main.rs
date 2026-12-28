@@ -6,6 +6,12 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+// 在 Windows，按文档建立的轻量子进程与宿主都使用系统堆。显式启用分配
+// 跟踪时仍使用它所包装的 mimalloc。一个程序的分配器不能在运行中更换。
+#[cfg(not(all(windows, feature = "renderer-process", not(feature = "alloc-trace"))))]
+mod allocator;
+#[cfg(all(windows, feature = "renderer-process", not(feature = "alloc-trace")))]
+use verve_browser::system_heap as allocator;
 mod check;
 
 use std::path::{Path, PathBuf};
@@ -16,80 +22,6 @@ use gpui::{App, Application, QuitMode};
 use verve_browser::app::little;
 use verve_browser::terminal::attach_parent_console;
 use verve_browser::url_bar::{START_URL, normalize_input};
-
-#[cfg(all(
-    not(feature = "alloc-trace"),
-    any(target_os = "windows", target_os = "macos")
-))]
-#[global_allocator]
-static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
-
-#[cfg(all(
-    feature = "alloc-trace",
-    any(target_os = "windows", target_os = "macos")
-))]
-#[global_allocator]
-static ALLOCATOR: verve_browser::alloc_trace::TracingMiMalloc =
-    verve_browser::alloc_trace::TracingMiMalloc;
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn init_allocator() {
-    // Values from `mimalloc.h`'s `enum mi_option_e`.
-    const MI_OPTION_EAGER_COMMIT: std::ffi::c_int = 3;
-    const MI_OPTION_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
-    const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
-    const MI_OPTION_ARENA_PURGE_MULT: std::ffi::c_int = 24;
-    const MI_OPTION_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
-
-    unsafe extern "C" {
-        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
-        fn mi_collect(force: bool);
-    }
-
-    fn purge() {
-        // SAFETY: `MiMalloc` is the active global allocator and `mi_collect` is thread-safe.
-        unsafe {
-            mi_collect(true);
-        }
-    }
-
-    // SAFETY: Configures mimalloc defaults before worker threads start while keeping explicit
-    // `MIMALLOC_*` environment overrides working.
-    unsafe {
-        mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
-        mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
-        // Keep purge delay short (10 ms) and disable extending the delay on new frees so active
-        // 60 fps video/canvas pages do not starve purging and retain hundreds of megabytes of
-        // already-freed segments.
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 10);
-        mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
-        mi_option_set_default(MI_OPTION_PURGE_EXTEND_DELAY, 0);
-    }
-    verve_page::allocator::register_purge(purge);
-    verve::boa_engine::heap::register_thread_purge(purge);
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn init_allocator() {
-    fn purge() {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-        // SAFETY: `malloc_trim(0)` is a thread-safe glibc call returning free pages to the OS.
-        unsafe {
-            let _ = malloc_trim(0);
-        }
-    }
-    verve_page::allocator::register_purge(purge);
-    verve::boa_engine::heap::register_thread_purge(purge);
-}
-
-#[cfg(not(any(
-    target_os = "windows",
-    target_os = "macos",
-    all(target_os = "linux", target_env = "gnu")
-)))]
-fn init_allocator() {}
 
 enum Mode {
     Version,
@@ -325,11 +257,21 @@ fn run_gui(urls: Vec<String>, little: bool, data_dir: Option<PathBuf>) -> ExitCo
     // WebGL context so non-WebGL pages (such as video playback) avoid DX12 adapter overhead.
     verve_browser::net::prewarm(&urls);
     verve_webview::prewarm_gpu();
-    let _ = std::thread::Builder::new()
-        .name("realm-prewarm".into())
-        .spawn(|| {
-            let _ = verve::warm_realm_snapshot();
-        });
+    // 网页只会使用其自身进程里的 JS 快照，宿主无需提前保留一份。
+    #[cfg(feature = "renderer-process")]
+    let warm_local = urls.is_empty()
+        || urls
+            .iter()
+            .any(|url| !verve_browser::page_guest::process::renders_remotely(url));
+    #[cfg(not(feature = "renderer-process"))]
+    let warm_local = true;
+    if warm_local {
+        let _ = std::thread::Builder::new()
+            .name("realm-prewarm".into())
+            .spawn(|| {
+                let _ = verve::warm_realm_snapshot();
+            });
+    }
     let platform = gpui_platform::current_platform(false);
     let fonts = platform.text_system();
     let application =
@@ -349,13 +291,10 @@ fn run_gui(urls: Vec<String>, little: bool, data_dir: Option<PathBuf>) -> ExitCo
     if std::env::var_os("VERVE_MEM_DUMP").is_some_and(|v| !v.is_empty() && v != "0") {
         #[cfg(feature = "alloc-trace")]
         verve_browser::alloc_trace::dump_summary();
-        unsafe extern "C" {
-            fn mi_stats_print(out: *mut std::ffi::c_void);
-        }
-        // SAFETY: `mi_stats_print(NULL)` is mimalloc's thread-safe stderr stats dump.
-        unsafe {
-            mi_stats_print(std::ptr::null_mut());
-        }
+        #[cfg(not(all(windows, feature = "renderer-process", not(feature = "alloc-trace"))))]
+        allocator::dump_stats();
+        #[cfg(all(windows, feature = "renderer-process", not(feature = "alloc-trace")))]
+        eprintln!("VERVE_MEM_DUMP: Windows system heap in use, no mimalloc statistics");
     }
     ExitCode::SUCCESS
 }
@@ -394,11 +333,48 @@ fn run_check(
 }
 
 fn main() -> ExitCode {
-    init_allocator();
+    allocator::init();
+    #[cfg(feature = "renderer-process")]
+    if let Some(code) = verve_browser::page_guest::process::worker_entry(|| {
+        // 子进程只排版和栅格化。窗口、事件循环、GPU 设备由浏览器持有。
+        let system = gpui_platform::current_text_system();
+        let text = std::sync::Arc::new(gpui::TextSystem::new(system.clone()));
+        Ok((
+            std::sync::Arc::new(verve_webview::GpuiMeasurer::new(text)),
+            std::sync::Arc::new(verve_browser::timeline::SystemGlyphs::for_renderer(system)),
+        ))
+    }) {
+        return code;
+    }
     if std::env::var_os("VERVE_TRACE_STARTUP").is_some_and(|v| !v.is_empty() && v != "0") {
         verve::timing::enable(|_| {});
     }
-    match parse_args(std::env::args().skip(1)) {
+    let mode = parse_args(std::env::args().skip(1));
+    #[cfg(feature = "renderer-process")]
+    if matches!(mode, Mode::Gui { .. } | Mode::Check { .. }) {
+        let Ok(exe) = std::env::current_exe() else {
+            eprintln!("verve-browser: cannot locate renderer executable");
+            return ExitCode::FAILURE;
+        };
+        use verve_browser::page_guest::process::{self, Mode as RendererMode};
+        let purpose = match &mode {
+            Mode::Check {
+                screenshot,
+                options,
+                ..
+            } => RendererMode::Check {
+                // 每次访问各用一个标签。仅最后一次访问可能生成截图。
+                capture_tab: screenshot.as_ref().map(|_| options.passes()),
+            },
+            _ => RendererMode::Desktop,
+        };
+        process::enable(exe, purpose);
+    }
+    run_mode(mode)
+}
+
+fn run_mode(mode: Mode) -> ExitCode {
+    match mode {
         Mode::Version => {
             attach_parent_console();
             println!("verve-browser {}", env!("CARGO_PKG_VERSION"));

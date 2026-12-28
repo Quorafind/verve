@@ -549,6 +549,11 @@ impl<NodeContext> LayoutTree<NodeContext> {
             && !self.nodes.iter().any(|n| n.cell.is_set())
     }
 
+    /// 连续删除大段内容时，释放不再合适的求解器高水位和测量缓存。
+    pub(crate) fn fits_rebuild(&self, needed: usize) -> bool {
+        self.nodes.len() <= needed.saturating_mul(2)
+    }
+
     pub(crate) fn forget_settle(&mut self) {
         self.save_styles = false;
         self.independent_sizes.clear();

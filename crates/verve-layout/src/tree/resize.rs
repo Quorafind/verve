@@ -4,7 +4,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use verve_dom::css::{ContentItem, Style};
-use verve_dom::fxhash::FxHashSet;
+use verve_dom::dom::SlotAssignment;
+use verve_dom::fxhash::{FxHashMap, FxHashSet};
 use verve_dom::{NodeId, Snapshot};
 
 use super::{BoxTree, Builder, TreeFeatures, root_font_size};
@@ -52,31 +53,153 @@ pub(crate) struct Previous {
     dimensions: Option<Vec<usize>>,
     stable_metrics: bool,
     unboxed: FxHashSet<NodeId>,
+    pub(super) reused_props: bool,
     pub(super) preserved: Vec<usize>,
 }
 
 impl Previous {
     pub(crate) fn new(
-        mut tree: BoxTree,
+        tree: BoxTree,
         old: &Snapshot,
         new: &Snapshot,
         restyled: &[NodeId],
     ) -> Box<Self> {
-        tree.taffy.restore_styles();
-        let mut this = Box::new(Self {
-            dirty: vec![0; tree.boxes.len()],
-            tree,
-            dimensions: Some(Vec::new()),
-            stable_metrics: true,
-            unboxed: FxHashSet::default(),
-            preserved: Vec::new(),
-        });
+        let mut this = Self::from_tree(tree);
         if !this.classify(old, new, restyled) {
             this.dimensions = None;
             this.stable_metrics = false;
             this.dirty.fill(PROPS | DESCEND | WALK);
         }
         this
+    }
+
+    fn from_tree(mut tree: BoxTree) -> Box<Self> {
+        tree.taffy.restore_styles();
+        Box::new(Self {
+            dirty: vec![0; tree.boxes.len()],
+            tree,
+            dimensions: Some(Vec::new()),
+            stable_metrics: true,
+            unboxed: FxHashSet::default(),
+            reused_props: false,
+            preserved: Vec::new(),
+        })
+    }
+
+    /// 同视口变化时没有尺寸捷径。重新构造所有变动宿主的内容，跨分支输入
+    /// 无法验证时仅保留求解器。回收、字体、文档和全量重算由 take_previous 排除。
+    pub(crate) fn for_dom(
+        tree: BoxTree,
+        old: &Snapshot,
+        new: &Snapshot,
+        changes: &verve_dom::Changes,
+    ) -> Box<Self> {
+        let mut this = Self::from_tree(tree);
+        this.tree.fixed_units = false;
+        this.dimensions = None;
+        this.stable_metrics = false;
+        if old.dom.html != new.dom.html
+            || old.device_pixel_ratio != new.device_pixel_ratio
+            || old.url != new.url
+            || !same_images(old, new)
+            || root_font_size(old) != root_font_size(new)
+            || this.tree.features.has(TreeFeatures::CIS_AUTO)
+            || !this.tree.top_layer.is_empty()
+            || !new.scroll_animations.is_empty()
+            || old
+                .pseudo
+                .values()
+                .chain(new.pseudo.values())
+                .any(|p| !literal(&p.content))
+            || !this.check_generated(old, new, false)
+            || !this.mark_hosts(old, new, changes)
+            || !this.mark_hosts(new, old, changes)
+        {
+            this.dirty.fill(PROPS | DESCEND | WALK);
+        }
+        this
+    }
+
+    /// 两个快照分别沿父链找旧宿主。新节点、文本和 display:contents 没有自己的
+    /// 旧盒。失效整个宿主，覆盖匿名行的拆合、继承、包含块以及旧父级的内容。
+    fn mark_hosts(
+        &mut self,
+        snapshot: &Snapshot,
+        other: &Snapshot,
+        changes: &verve_dom::Changes,
+    ) -> bool {
+        let dom = &snapshot.dom;
+        let Some(html) = self.tree.html else {
+            return false;
+        };
+        let mut hosts = FxHashMap::default();
+        hosts.insert(dom.html, (html, false));
+        let mut path = Vec::new();
+        // 资源可能独立于 DOM 提交。双向核对帧的新增、消失、换代与固有尺寸。
+        let canvases = snapshot.canvases.iter().filter_map(|(&id, frame)| {
+            let unchanged = other.canvases.get(&id).is_some_and(|before| {
+                before.generation == frame.generation
+                    && before.width == frame.width
+                    && before.height == frame.height
+                    && Arc::ptr_eq(&before.pixels, &frame.pixels)
+            });
+            (!unchanged).then_some(id)
+        });
+        let media = snapshot
+            .media
+            .iter()
+            .filter_map(|(&id, state)| (other.media.get(&id) != Some(state)).then_some(id));
+        // same_images 已核对所有载荷。这里只剩 img 自己选中的 URL 和像素密度。
+        let images = snapshot
+            .image_sources
+            .iter()
+            .filter_map(|(&id, src)| (other.image_sources.get(&id) != Some(src)).then_some(id));
+        for node in changes
+            .nodes
+            .iter()
+            .chain(&changes.restyled)
+            .copied()
+            .chain(canvases)
+            .chain(media)
+            .chain(images)
+        {
+            if !dom.is_connected(node) {
+                continue;
+            }
+            // 沿逻辑父链回溯，未分配的轻 DOM 节点也能回到宿主。文档边界
+            // （如 iframe）不能按影子根处理。缓存已确认的路径，每条边只走一次。
+            let mut id = node;
+            let (mut index, mut in_shadow) = loop {
+                if let Some(&known) = hosts.get(&id) {
+                    break known;
+                }
+                path.push(id);
+                let Some(parent) = dom.parent(id).or_else(|| dom.shadow_host(id)) else {
+                    return false;
+                };
+                id = parent;
+            };
+            while let Some(id) = path.pop() {
+                // 命名槽只分配宿主自己的子节点。槽重排可能改变同名槽、回退内容
+                // 和继承来源，故整个宿主（无盒时为最近的有盒祖先）一起重建。
+                if !in_shadow && let Some(i) = self.tree.box_of(id) {
+                    index = i;
+                }
+                if let Some(root) = dom.shadow_root(id) {
+                    if in_shadow
+                        || !dom
+                            .shadow(root)
+                            .is_some_and(|s| s.assignment == SlotAssignment::Named)
+                    {
+                        return false;
+                    }
+                    in_shadow = true;
+                }
+                hosts.insert(id, (index, in_shadow));
+            }
+            self.dirty[index] |= PROPS | DESCEND | WALK;
+        }
+        true
     }
 
     fn classify(&mut self, old: &Snapshot, new: &Snapshot, restyled: &[NodeId]) -> bool {
@@ -243,15 +366,20 @@ impl Previous {
         }
     }
 
-    pub(super) fn prepare_branches(&mut self, snapshot: &Snapshot) {
+    pub(super) fn prepare_branches(&mut self, snapshot: &Snapshot, rebuild: bool) {
         self.propagate(snapshot);
         let t = &mut self.tree;
         for i in 0..t.boxes.len() {
+            if self.dirty[i] & PROPS != 0 {
+                continue;
+            }
             let node = &t.boxes[i];
             if Some(i) == t.html
                 || Some(i) == t.body
                 || node.props.rendered_legend
                 || node.props.display == Display::Table
+                // SVG 定义可在任意分支新增、修改或消失，消费者要重新解析引用。
+                || (rebuild && snapshot.node_style(node.node).is_some_and(super::references_svg))
                 || t.markers.contains_key(&i)
                 || node.parent() != node.flat_parent()
             {
@@ -266,7 +394,8 @@ impl Previous {
             if self.dirty[i] != 0
                 && let Some(p) = t.boxes[i].flat_parent()
             {
-                self.dirty[p] |= WALK;
+                // 表单与替换元素可能读取后代内容作为自身的固有尺寸。
+                self.dirty[p] |= if rebuild { PROPS | WALK } else { WALK };
             }
         }
         if crate::trace::enabled() {
@@ -291,9 +420,13 @@ impl Previous {
         }
     }
 
-    pub(super) fn props(&self, id: NodeId) -> Option<Rc<BoxProps>> {
+    pub(super) fn props(&mut self, id: NodeId) -> Option<Rc<BoxProps>> {
         let idx = self.tree.box_of(id)?;
-        (self.dirty[idx] & PROPS == 0).then(|| self.tree.boxes[idx].props.clone())
+        if self.dirty[idx] & PROPS != 0 {
+            return None;
+        }
+        self.reused_props = true;
+        Some(self.tree.boxes[idx].props.clone())
     }
 }
 

@@ -33,6 +33,7 @@ pub(crate) mod async_io;
 mod classes;
 mod fd;
 mod original;
+mod source;
 mod stat;
 pub(crate) mod sys;
 

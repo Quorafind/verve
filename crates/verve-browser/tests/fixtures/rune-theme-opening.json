@@ -1,0 +1,6 @@
+[
+  { "t": 0.04, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 1.00, "type": "click", "key": "space-theme", "hold": 0.03 },
+  { "t": 1.12, "type": "click", "key": "theme-color-Lagoon", "hold": 0.03 },
+  { "t": 1.24, "type": "drag", "key": "theme-intensity", "dx": 55, "dy": 0, "dur": 0.1 }
+]

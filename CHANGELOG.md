@@ -11,8 +11,11 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 - **Scrolling performance**: Keep visible, viewport-sized rounded groups intact across scroll boundaries and retain actively reused bakes through short scroll reversals without raising cache byte limits. Skip invisible box layers and offscreen shadow bakes.
 - **DOM attribute updates**: Avoid style invalidation for same-value ARIA and data attribute writes while preserving mutation records and custom element callbacks.
 - **Background tabs**: Freeze hidden tabs and release unused surface and picture caches while retaining the active tab's rendering state.
+- **Windows app name**: Embed `VERSIONINFO` in `verve-browser`, `verve-browser-rune` and `verve-console` so the taskbar hover header, Alt+Tab, Task Manager and file properties show **Verve Browser** instead of the executable names. The version numbers come from `Cargo.toml` through a build-time header, so the three resource scripts no longer spell them out.
 
 滚动时不再因 SVG 延迟重绘短暂回到页首。渐变按依赖关系重绘，圆角卡片在可复用时不再因子行跨越视口边界而重复栅格化。跳过透明图层、屏外阴影和同值 ARIA/data 属性的无效样式重算，并回收后台标签页的闲置资源。
+
+Windows 任务栏、Alt+Tab、任务管理器和文件属性不再显示 `verve-browser.exe`，改为显示 **Verve Browser**。
 
 ---
 

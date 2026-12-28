@@ -767,3 +767,136 @@ fn deferred_feedback_vector_and_release_idle_caches_preserve_js_and_generators()
     );
     assert!(ctx.verify_heap().is_ok());
 }
+
+#[test]
+fn managed_code_counts_match_live_cells_across_gc() {
+    let mut context = Context::default();
+    context.heap_options_mut().move_all = true;
+    context.heap_options_mut().verify = true;
+    context
+        .eval(Source::from_bytes(
+            "function f(x){return x+1} globalThis.keep = [f, y => f(y)]; f(5)",
+        ))
+        .unwrap();
+    for _ in 0..3 {
+        context.collect_gc();
+        let mut actual = 0;
+        context.heap.for_each_live_cell(|cell, kind| {
+            if cell.is_managed::<crate::vm::CodeBlock>() {
+                actual += 1;
+                assert!(super::is_managed_cell::<crate::vm::CodeBlock>(cell, kind));
+                assert!(!super::is_managed_cell::<EngineCell>(cell, kind));
+            }
+        });
+        let (compiled, lazy, bytes) = context.code_block_memory_summary();
+        assert!(compiled > 0 && bytes > 0);
+        assert_eq!(actual, compiled + lazy);
+        let bins = context.detailed_cell_histogram();
+        assert_eq!(
+            bins.iter().find(|item| item.0 == "CodeBlock").unwrap().1,
+            actual
+        );
+        assert!(context.verify_heap().is_ok());
+    }
+    assert_eq!(
+        context
+            .eval(Source::from_bytes("keep[1](9)"))
+            .unwrap()
+            .as_number(),
+        Some(10.0)
+    );
+}
+
+#[test]
+fn managed_cells_of_equal_size_keep_distinct_types_after_move() {
+    #[repr(C)]
+    #[derive(Trace)]
+    struct First {
+        field: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Trace)]
+    struct Second {
+        field: u64,
+    }
+
+    assert_eq!(
+        size_of::<ManagedCell<First>>(),
+        size_of::<ManagedCell<Second>>()
+    );
+    let mut context = Context::default();
+    context.heap_options_mut().move_all = true;
+    context.heap_options_mut().verify = true;
+    context.scope(|context, scope| {
+        let first = context.alloc_managed(scope, First { field: 1 });
+        let second = context.alloc_managed(scope, Second { field: 2 });
+        context.collect_heap();
+        let mut found = [0; 2];
+        context.heap.for_each_live_cell(|cell, kind| {
+            if cell == first.cell_ptr() || cell == second.cell_ptr() {
+                let a = cell == first.cell_ptr();
+                assert_eq!(super::is_managed_cell::<First>(cell, kind), a);
+                assert_eq!(super::is_managed_cell::<Second>(cell, kind), !a);
+                found[usize::from(a)] += 1;
+            }
+        });
+        assert_eq!(found, [1, 1]);
+    });
+}
+
+#[test]
+fn release_idle_caches_preserves_cached_closure_and_source() {
+    let src = r#"
+        function make(seed) {
+            let n = seed;
+            return function step(delta) { n += delta; return n; };
+        }
+        globalThis.step = make(11);
+        step(5)
+    "#;
+    let bytes = {
+        let mut producer = Context::default();
+        let program = crate::Script::parse(Source::from_bytes(src), None, &mut producer).unwrap();
+        program.code_cache(&mut producer).unwrap().unwrap()
+    };
+    let mut context = Context::default();
+    context.heap_options_mut().verify = true;
+    context.heap_options_mut().move_all = true;
+    let prog = crate::Script::from_code_cache(&bytes, src, None, None, &mut context).unwrap();
+    assert_eq!(prog.evaluate(&mut context).unwrap().as_number(), Some(16.0));
+    drop(prog);
+    let function = context
+        .global_object()
+        .get(js_string!("step"), &mut context)
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let lazy = || {
+        function
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .unwrap()
+            .codeblock()
+            .is_lazy()
+    };
+    for value in [19.0, 22.0] {
+        assert!(!lazy());
+        context.release_idle_caches();
+        assert!(lazy());
+        let body = context
+            .eval(Source::from_bytes("step.toString()"))
+            .unwrap()
+            .to_string(&mut context)
+            .unwrap()
+            .to_std_string_escaped();
+        assert_eq!(body, "function step(delta) { n += delta; return n; }");
+        assert_eq!(
+            context
+                .eval(Source::from_bytes("step(3)"))
+                .unwrap()
+                .as_number(),
+            Some(value)
+        );
+        assert!(context.verify_heap().is_ok());
+    }
+}

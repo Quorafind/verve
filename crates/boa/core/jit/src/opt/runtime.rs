@@ -49,15 +49,17 @@ use super::direct::read_top_context_bits;
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
     rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
-    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_in, rt_t2_instance_of,
-    rt_t2_iter_step, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map,
-    rt_t2_new_set, rt_t2_parse_float, rt_t2_reflect_get, rt_t2_regexp_exec, rt_t2_regexp_exec_bool,
-    rt_t2_regexp_test, rt_t2_set_add, rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has,
-    rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain,
-    rt_t2_string_append_owned, rt_t2_string_char, rt_t2_string_cmp, rt_t2_string_ends_with,
-    rt_t2_string_includes, rt_t2_string_index_of, rt_t2_string_slice, rt_t2_string_starts_with,
-    rt_t2_to_number, rt_t2_typeof, rt_t2_weak_map_delete, rt_t2_weak_map_get, rt_t2_weak_map_has,
-    rt_t2_weak_map_set, rt_t2_write_barrier, try_direct_string_builtin,
+    rt_t2_create_for_in_iter, rt_t2_deoptimize, rt_t2_get_actual_arg, rt_t2_get_actual_argc,
+    rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_has_own_property, rt_t2_in,
+    rt_t2_instance_of, rt_t2_iter_step, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has,
+    rt_t2_map_set, rt_t2_new_map, rt_t2_new_set, rt_t2_parse_float, rt_t2_reflect_get,
+    rt_t2_regexp_exec, rt_t2_regexp_exec_bool, rt_t2_regexp_test, rt_t2_set_add,
+    rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic,
+    rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned,
+    rt_t2_string_char, rt_t2_string_cmp, rt_t2_string_ends_with, rt_t2_string_includes,
+    rt_t2_string_index_of, rt_t2_string_slice, rt_t2_string_starts_with, rt_t2_to_number,
+    rt_t2_typeof, rt_t2_weak_map_delete, rt_t2_weak_map_get, rt_t2_weak_map_has,
+    rt_t2_weak_map_set, rt_t2_write_barrier, try_direct_string_builtin, try_has_own_property_fast,
 };
 use super::native_call::{
     NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline_bytes,
@@ -118,11 +120,14 @@ pub(crate) struct T2ExecCtx {
     pub(super) fast_call_depth: u32,
     /// Upper bound on `fast_call_depth` (`0` when stress/interrupt/limit checks force fallback).
     pub(super) fast_call_limit: u32,
-    /// Scratch slot passing the `value` half of a `[key, value]` `MapIterator` entry between
-    /// `ITER_STEP_MODE_ENTRY_BOTH` and the immediately following `ITER_STEP_MODE_TAKE_VAL`.
+    /// 可移动 GC 扫描的 Map 值根。`JitContext` 的 `iter_second_val` 仅供机器码立即读取。
     pub(super) iter_entry_val: core::cell::Cell<RawValue>,
     /// Cumulative byte estimate of external RC strings pinned in `t2_rc_pin_pool` by this frame.
     pub(super) rc_pin_bytes: usize,
+    /// Caller argument slice pointer for `try_direct_t2_call` frames (`null` when entered from VM frame).
+    pub(super) direct_args_ptr: *const u64,
+    /// Actual argument count for `try_direct_t2_call` frames.
+    pub(super) direct_argc: u32,
 }
 
 const T2_SF_PC_OFFSET: i32 = offset_of!(T2ExecCtx, safepoint_ret_pc) as i32;
@@ -563,6 +568,29 @@ extern "C" fn rt_t2_call_generic(
                     try_direct_string_builtin(exec, context, callee_bits, this_bits, args_slice)
                 {
                     return res_bits;
+                }
+            } else if fast_fns
+                .object_has_own_property
+                .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+            {
+                let key_bits = args_slice.first().copied().unwrap_or(UNDEFINED_BITS);
+                if let Some(has) = try_has_own_property_fast(
+                    RawValue::from_bits(this_bits),
+                    RawValue::from_bits(key_bits),
+                ) {
+                    return RawValue::from_bool(has).to_bits();
+                }
+            } else if fast_fns
+                .object_has_own
+                .is_some_and(|f| ptr::fn_addr_eq(fp, f))
+            {
+                let obj_bits = args_slice.first().copied().unwrap_or(UNDEFINED_BITS);
+                let key_bits = args_slice.get(1).copied().unwrap_or(UNDEFINED_BITS);
+                if let Some(has) = try_has_own_property_fast(
+                    RawValue::from_bits(obj_bits),
+                    RawValue::from_bits(key_bits),
+                ) {
+                    return RawValue::from_bool(has).to_bits();
                 }
             } else if fast_fns.regexp_exec.is_some_and(|f| ptr::fn_addr_eq(fp, f)) {
                 is_regexp_exec = true;
@@ -1353,6 +1381,8 @@ fn try_direct_t2_call(
         fast_call_limit: child_fast_limit,
         iter_entry_val: core::cell::Cell::new(RawValue::UNDEFINED),
         rc_pin_bytes: 0,
+        direct_args_ptr: args_slice.as_ptr(),
+        direct_argc: u32::try_from(args_slice.len()).unwrap_or(u32::MAX),
     };
 
     // Relay live TLAB bump window directly from caller to callee to avoid double sync/refresh on
@@ -1569,6 +1599,8 @@ pub(crate) fn build_runtime_table_direct() -> [usize; RuntimeFn::COUNT] {
         (RuntimeFn::WeakMapHas, rt_t2_weak_map_has as *const u8),
         (RuntimeFn::WeakMapDelete, rt_t2_weak_map_delete as *const u8),
         (RuntimeFn::TypeOf, rt_t2_typeof as *const u8),
+        (RuntimeFn::GetActualArgc, rt_t2_get_actual_argc as *const u8),
+        (RuntimeFn::GetActualArg, rt_t2_get_actual_arg as *const u8),
     ] {
         table[rf.index()] = ptr as usize;
     }
@@ -1586,7 +1618,7 @@ pub(crate) fn direct_runtime_table_ptr() -> usize {
 }
 
 /// Number of safepoint-wrapped T2 runtime helpers in [`t2_safepoint_targets`].
-pub(crate) const T2_SAFEPOINT_TARGET_COUNT: usize = 25;
+pub(crate) const T2_SAFEPOINT_TARGET_COUNT: usize = 27;
 
 /// Canonical `(RuntimeFn, target_fn_ptr)` list of all T2 safepoint-wrapped helpers.
 pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); T2_SAFEPOINT_TARGET_COUNT] {
@@ -1672,6 +1704,14 @@ pub(crate) fn t2_safepoint_targets() -> [(RuntimeFn, usize); T2_SAFEPOINT_TARGET
         (
             RuntimeFn::StringIncludes,
             rt_t2_string_includes as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::HasOwnProperty,
+            rt_t2_has_own_property as *const u8 as usize,
+        ),
+        (
+            RuntimeFn::CreateForInIter,
+            rt_t2_create_for_in_iter as *const u8 as usize,
         ),
     ]
 }
@@ -1950,6 +1990,8 @@ fn invoke_opt_code(
         fast_call_limit,
         iter_entry_val: core::cell::Cell::new(RawValue::UNDEFINED),
         rc_pin_bytes: 0,
+        direct_args_ptr: ptr::null(),
+        direct_argc: 0,
     };
     if launch.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);

@@ -29,6 +29,8 @@ pub enum Mode {
     Colors,
     Tab(u64),
     Folder(u64),
+    ManageFolder(u64),
+    MoveFolder(u64),
     Expiry,
     Archive,
     History(bool),
@@ -43,6 +45,7 @@ pub enum Name {
     Profile,
     NewProfile,
     NewFolder(Option<u64>),
+    NewSubfolder(u64),
     Folder(u64),
     Pinned(u64),
     Favorite(u64),
@@ -58,6 +61,7 @@ pub enum Action {
     Color(SpaceColor),
     Tab(u64),
     Tier(u64, Tier),
+    MoveFolder(u64, Option<u64>),
     BackToPin(u64),
     ReplacePin(u64),
     ResetTabName(u64),
@@ -65,6 +69,7 @@ pub enum Action {
     Launch(u64),
     Split(u64),
     NewPane,
+    DetachPane(u64),
     StopSplit,
     Balance,
     Close(u64),
@@ -156,6 +161,9 @@ impl Name {
                 let folder = workspace.create_folder(name);
                 return tab.map(|id| Action::Tier(id, Tier::Pinned(Some(folder))));
             }
+            Self::NewSubfolder(parent) => {
+                workspace.create_subfolder(parent, &name)?;
+            }
             Self::Folder(id) => {
                 if let Some(f) = workspace
                     .current_mut()
@@ -198,6 +206,8 @@ impl Mode {
             Self::Colors => "Choose a space color…",
             Self::Tab(_) => "Tab actions…",
             Self::Folder(_) => "Pin to a folder…",
+            Self::ManageFolder(_) => "Folder actions…",
+            Self::MoveFolder(_) => "Move folder to…",
             Self::Expiry => "Archive inactive Today tabs after…",
             Self::Archive => "Search archived tabs…",
             Self::History(false) => "Search browsing history…",
@@ -208,6 +218,7 @@ impl Mode {
             Self::Name(Name::Profile) => "Rename this profile…",
             Self::Name(Name::NewProfile) => "New profile name…",
             Self::Name(Name::NewFolder(_)) => "New folder name…",
+            Self::Name(Name::NewSubfolder(_)) => "New subfolder name…",
             Self::Name(Name::Folder(_)) => "Rename this folder…",
             Self::Name(Name::Pinned(_)) => "Rename this pinned tab…",
             Self::Name(Name::Favorite(_)) => "Rename this Favorite across spaces…",

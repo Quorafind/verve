@@ -4,11 +4,13 @@ use mio::{
     Interest, Poll, Token,
     net::{TcpListener, TcpStream},
 };
+#[cfg(feature = "node")]
+use std::sync::mpsc;
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -291,6 +293,7 @@ impl ReactorLoop {
         }
     }
 
+    #[cfg(feature = "node")]
     pub(super) fn handle_export_handle(
         &mut self,
         id: Id,
@@ -325,10 +328,12 @@ impl ReactorLoop {
         let _ = reply.send(res);
     }
 
+    #[cfg(feature = "node")]
     pub(super) fn handle_import_socket(&mut self, id: Id, stream: TcpStream) {
         self.sockets.insert(id, Connection::new(stream, false));
     }
 
+    #[cfg(feature = "node")]
     pub(super) fn handle_import_listener(&mut self, id: Id, mut socket: TcpListener) {
         match self
             .poll

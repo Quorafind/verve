@@ -849,6 +849,66 @@ fn for_in_continue_label() {
 }
 
 #[test]
+fn for_in_reused_validity_survives_gc_and_prototype_changes() {
+    use crate::{Context, JsValue, NativeFunction, js_string};
+    use boa_parser::Source;
+
+    let mut ctx = Context::default();
+    ctx.heap_mut().set_move_all(true);
+    ctx.heap_mut().set_verify_on_gc(true);
+    ctx.register_global_callable(
+        js_string!("moveHeap"),
+        0,
+        NativeFunction::from_fn_ptr(|_, _, ctx| {
+            ctx.collect_heap();
+            Ok(JsValue::undefined())
+        }),
+    )
+    .expect("register moving GC callback");
+    let result = ctx
+        .eval(Source::from_bytes(indoc! {r#"
+            const parent = {};
+            const obj = Object.create(parent);
+            obj.a = 1;
+            Object.defineProperty(obj, 'hidden', { value: 2 });
+            obj.b = 3;
+            obj.c = 4;
+            function keys(o) {
+                const out = [];
+                for (const k in o) out.push(k);
+                return out.join(',');
+            }
+            const before = keys(obj);
+            moveHeap();
+            const during = [];
+            for (const k in obj) {
+                during.push(k);
+                if (k === 'a') {
+                    moveHeap();
+                    Object.setPrototypeOf(parent, { hidden: 5, extra: 6 });
+                    moveHeap();
+                }
+            }
+            Object.setPrototypeOf(parent, null);
+            const refreshed = keys(obj);
+            const after = [];
+            for (const k in obj) {
+                after.push(k);
+                if (k === 'a') delete obj.b;
+            }
+            const proxy = new Proxy(obj, {
+                ownKeys() { return ['c', 'hidden', 'a']; }
+            });
+            [before, during.join(','), refreshed, after.join(','), keys(proxy)].join('|')
+        "#}))
+        .expect("enumerate across moving GC and invalidation");
+    assert_eq!(
+        result.as_string().expect("string").to_std_string_escaped(),
+        "a,b,c|a,b,c,extra|a,b,c|a,c|c,a"
+    );
+}
+
+#[test]
 fn for_in_fast_path_and_deopt_edge_cases() {
     run_test_actions([
         // Plain object & null-prototype object.

@@ -165,6 +165,16 @@ impl Results<'_> {
         }
     }
 
+    fn exit_split(&mut self) {
+        self.push(
+            Icon::ClosePane,
+            "Exit split view",
+            "Keep all tabs",
+            "",
+            Action::StopSplit,
+        );
+    }
+
     fn settings_actions(&mut self, reduce_motion: bool) {
         self.push(
             Icon::Settings,
@@ -250,6 +260,7 @@ impl<T: CommandTab> Tabs<'_, T> {
                                 Name::NewSpace => "Create space with a separate profile",
                                 Name::NewProfile => "Create profile and bind it to this space",
                                 Name::NewFolder(_) => "Create folder in this space",
+                                Name::NewSubfolder(_) => "Create subfolder",
                                 _ => "Save name",
                             },
                             "Enter",
@@ -264,6 +275,8 @@ impl<T: CommandTab> Tabs<'_, T> {
             Mode::Profiles => self.profile_results(&mut list),
             Mode::Colors => self.color_results(&mut list),
             Mode::Folder(id) => self.folder_results(id, &mut list),
+            Mode::ManageFolder(id) => self.manage_folder_results(id, &mut list),
+            Mode::MoveFolder(id) => self.move_folder_results(id, &mut list),
             Mode::Expiry => self.expiry_results(&mut list),
             Mode::Archive => self.archive_results(&mut list),
             Mode::History(_) => {}
@@ -303,14 +316,8 @@ impl<T: CommandTab> Tabs<'_, T> {
     }
 
     fn split_results(&self, list: &mut Results<'_>) {
-        if self.split_active() {
-            list.push(
-                Icon::ClosePane,
-                "Exit split view",
-                "Keep all tabs",
-                "",
-                Action::StopSplit,
-            );
+        if self.split_active() && self.peek_parent().is_none() {
+            list.exit_split();
             list.push(
                 Icon::Split,
                 "Equal widths",
@@ -319,7 +326,9 @@ impl<T: CommandTab> Tabs<'_, T> {
                 Action::Balance,
             );
         }
-        self.tab_results(list, true);
+        if self.can_add_pane() {
+            self.tab_results(list, true);
+        }
     }
 
     fn profile_results(&self, list: &mut Results<'_>) {
@@ -372,7 +381,6 @@ impl<T: CommandTab> Tabs<'_, T> {
     }
 
     fn folder_results(&self, id: u64, list: &mut Results<'_>) {
-        let space = self.workspace.current();
         list.push(
             Icon::Plus,
             "New folder",
@@ -387,14 +395,100 @@ impl<T: CommandTab> Tabs<'_, T> {
             "",
             Action::Tier(id, Tier::Pinned(None)),
         );
-        for folder in &space.folders {
+        self.folder_choices(list, "Pin here", |folder| {
+            Some(Action::Tier(id, Tier::Pinned(Some(folder))))
+        });
+    }
+
+    fn manage_folder_results(&self, id: u64, list: &mut Results<'_>) {
+        let space = self.workspace.current();
+        let Some(folder) = space.folders.iter().find(|f| f.id == id) else {
+            return;
+        };
+        list.push(
+            Icon::Brush,
+            "Rename folder",
+            &folder.name,
+            "",
+            Action::Mode(Mode::Name(Name::Folder(id))),
+        );
+        if space.can_add_subfolder(id) {
             list.push(
-                Icon::Folder,
+                Icon::Plus,
+                "New subfolder",
                 &folder.name,
-                &space.name,
-                "Pin here",
-                Action::Tier(id, Tier::Pinned(Some(folder.id))),
+                "",
+                Action::Mode(Mode::Name(Name::NewSubfolder(id))),
             );
+        }
+        if !space.folder_targets(id).is_empty() {
+            list.push(
+                Icon::FolderOpen,
+                "Move folder to…",
+                &folder.name,
+                "",
+                Action::Mode(Mode::MoveFolder(id)),
+            );
+        }
+        if let Some(tab) = self.tabs.get(self.active).map(TabInfo::meta)
+            && self.tab_in_scope(self.active)
+            && !matches!(tab.tier, Tier::Peek { .. })
+            && tab.tier != Tier::Pinned(Some(id))
+        {
+            list.push(
+                Icon::Pin,
+                "Pin current tab here",
+                if matches!(tab.tier, Tier::Favorite(_)) {
+                    "Removes this Favorite across spaces"
+                } else {
+                    &folder.name
+                },
+                "",
+                Action::Tier(tab.id, Tier::Pinned(Some(id))),
+            );
+        }
+    }
+
+    fn move_folder_results(&self, id: u64, list: &mut Results<'_>) {
+        let space = self.workspace.current();
+        let targets: std::collections::HashSet<_> = space.folder_targets(id).into_iter().collect();
+        if targets.contains(&None) {
+            list.push(
+                Icon::Spaces,
+                "Move to root",
+                &space.name,
+                "",
+                Action::MoveFolder(id, None),
+            );
+        }
+        self.folder_choices(list, "Move here", |parent| {
+            targets
+                .contains(&Some(parent))
+                .then_some(Action::MoveFolder(id, Some(parent)))
+        });
+    }
+
+    /// 显示父级路径，避免不同目录下的同名文件夹混淆。
+    fn folder_choices(
+        &self,
+        list: &mut Results<'_>,
+        hint: &str,
+        action: impl Fn(u64) -> Option<Action>,
+    ) {
+        let space = self.workspace.current();
+        let mut path = vec![space.name.as_str()];
+        for node in space.folder_order().unwrap_or_default() {
+            path.truncate(node.depth + 1);
+            if let Some(action) = action(node.folder.id) {
+                list.push(
+                    Icon::Folder,
+                    &node.folder.name,
+                    &path.join(" › "),
+                    hint,
+                    action,
+                );
+            }
+            path.push(&node.folder.name);
         }
     }
 
@@ -498,17 +592,13 @@ impl<T: CommandTab> Tabs<'_, T> {
             });
         }
         if split {
-            if !self.split_active()
-                || self.workspace.current().split.panes.len() < crate::workspace::Split::LIMIT
-            {
-                list.push(
-                    Icon::Plus,
-                    "New split pane",
-                    "Open a new tab alongside this page",
-                    "",
-                    Action::NewPane,
-                );
-            }
+            list.push(
+                Icon::Plus,
+                "New split pane",
+                "Open a new tab alongside this page",
+                "",
+                Action::NewPane,
+            );
         } else {
             for f in self
                 .workspace
@@ -590,7 +680,17 @@ impl<T: CommandTab> Tabs<'_, T> {
             let title = details.display_title(tab.tier, self.workspace);
             list.pin_actions(id, tab.tier, title);
             list.fixed_tab_actions(id, tab.tier, title, &details);
-            if i != self.active && !self.tab_visible(i) {
+            if self.after_detaching_pane(id).is_some() {
+                list.push(
+                    Icon::ClosePane,
+                    "Remove from split",
+                    title,
+                    "",
+                    Action::DetachPane(id),
+                );
+                list.exit_split();
+            }
+            if self.can_add_pane() && !self.tab_visible(i) {
                 list.push(
                     Icon::Split,
                     "Split with current tab",

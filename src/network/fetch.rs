@@ -27,7 +27,11 @@
 //! A realm whose host set a [`Transport`](crate::transport::Transport) sends each `http:` and
 //! `https:` hop through it, not through `http.request`: what comes before the hop and after its
 //! response head is the same, and the answer is read from the transport (`Source`) where it was
-//! read from the message. Without one nothing here changes either.
+//! read from the message.
+//!
+//! The realm's own client is a build option: only a build with `node` or `native-http` carries
+//! one (`native`). Without either, a hop with no transport is refused — `fetch` never opens a
+//! connection it was not given, so there is no way around the host's permissions.
 
 use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsString, JsValue,
@@ -44,7 +48,7 @@ use crate::browser_net::{
     ResponseHead, Route, fresh_id, gate,
 };
 use crate::fetch::{CacheMode, Fetched, FetchedBody, OutgoingBody};
-use crate::native::{HeapResolvers, arg, closure, get, invoke, js_text, list_of, object, text_of};
+use crate::native::{HeapResolvers, arg, closure, get, invoke, js_text, object};
 use crate::streams::{error_value, pending, reject, when};
 
 mod agent;
@@ -53,6 +57,10 @@ mod coding;
 mod cookies;
 pub(crate) mod flight;
 mod local;
+/// 仅在本构建允许自带 HTTP 客户端时编译；否则 `fetch` 只走 `Transport`。
+#[allow(unexpected_cfgs)]
+#[cfg(any(feature = "node", feature = "native-http"))]
+mod native;
 mod policy;
 mod referrer;
 mod source;
@@ -165,7 +173,7 @@ struct Hop {
     /// The `Request`'s `cache` mode, which a transport is told.
     cache: CacheMode,
     /// The request as it last went on the wire, on a connection from the pool (`reused`); it
-    /// is sent once more if that connection was closed under it ([`agent::retry`]).
+    /// is sent once more if that connection was closed under it (the node client's retry).
     wire: Vec<(String, String)>,
     reused: bool,
     retried: bool,
@@ -516,8 +524,8 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         let resource = format!("{host}:{port}");
         let message = format!("Verve's permissions do not allow connecting to {resource}");
         let refusal = plain_error(cx, &message, Some("ERR_ACCESS_DENIED"));
-        super::tcp::put(&refusal, "permission", js_text("net"), cx)?;
-        super::tcp::put(&refusal, "resource", js_text(&resource), cx)?;
+        put(&refusal, "permission", js_text("net"), cx)?;
+        put(&refusal, "resource", js_text(&resource), cx)?;
         return Err(JsError::from_opaque(refusal));
     }
     // A page's request goes as `navigator.userAgent` says, as a browser's does.
@@ -631,106 +639,44 @@ fn note_redirect(fetch: &JsObject, response: ResponseHead, to: &str, cx: &mut Co
 }
 
 /// Puts the request on the wire with these headers: through the realm's transport when it has
-/// one, else on its own client.
+/// one, else on its own client when this build carries one. A build with neither refuses: it
+/// never reaches for a client it was not given, so nothing here can bypass the host's
+/// permissions.
 fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> JsResult<()> {
     if let Some(transport) = flight::transport_for(fetch, cx) {
         return flight::start(fetch, transport, &wire, cx);
     }
-    let (url, (method, body), hop) = with(fetch, |f| {
-        (f.hop.url.clone(), f.hop.outgoing(), f.hop.sends)
-    });
-    let https = url.scheme() == "https";
-    let host = url
-        .host_str()
-        .unwrap_or_default()
-        .trim_matches(['[', ']'])
-        .to_owned();
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if https { 443 } else { 80 });
-    let module = crate::modules::node_module(cx, if https { "https" } else { "http" })?;
-    let agent = agent::agent(&module, cx)?;
-    let options = JsObject::with_null_proto_in(cx.heap_mut());
-    let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
-    let headers = with(fetch, |f| agent::spelled(&wire, f.hop.spelled.as_deref()));
-    let headers = header_object(&headers, cx)?;
-    for (key, value) in [
-        ("protocol", js_text(&format!("{}:", url.scheme()))),
-        ("hostname", js_text(&host)),
-        ("port", port.into()),
-        ("path", js_text(if path.is_empty() { "/" } else { path })),
-        ("method", js_text(&method)),
-        ("__exactMethod", true.into()),
-        ("__exactHeaders", true.into()),
-        (
-            "insecureHTTPParser",
-            crate::browser_net::web_page(cx).into(),
-        ),
-        ("agent", agent),
-        ("headers", headers.into()),
-    ] {
-        options.set(JsString::from(key), value, false, cx)?;
-    }
-    set_route(fetch, &options, &url, cx)?;
-    let request = invoke(&module, "request", &[options.into()], cx)?;
-    with(fetch, |f| {
-        f.request = HeapVal::from_js_value(request.clone());
-        f.message = HeapVal::undefined();
-        f.hop.ticket = None;
-    });
-    for (event, listener) in [
-        ("response", on_response as Listener),
-        ("error", on_request_error),
-    ] {
-        let listener = closure(
-            cx,
-            "",
-            1,
-            listener,
-            (HeapObj::from_js_object(fetch.clone()), hop),
-        );
-        invoke(&request, "on", &[js_text(event), listener.into()], cx)?;
-    }
-    let reused = get(&request, "reusedSocket", cx)?.to_boolean();
-    with(fetch, |f| (f.hop.wire, f.hop.reused) = (wire, reused));
-    // A connection from the pool is in use again: its idle timer stops.
-    if reused {
-        let socket = get(&request, "socket", cx)?;
-        invoke(&socket, "setTimeout", &[0.into()], cx)?;
-    }
-    let end = match body {
-        Some(bytes) => vec![crate::encoding::make_buffer(cx, bytes)?],
-        None => Vec::new(),
-    };
-    invoke(&request, "end", &end, cx)?;
-    Ok(())
+    without_transport(fetch, wire, cx)
 }
 
-/// Puts the route the host chose for this hop on the request's options: a proxy of its own, or
-/// the direct connection. Without a host, or when it leaves the route to the realm, the agent's
-/// configuration decides.
-fn set_route(
+/// The hop with no transport to carry it: the realm's own HTTP client when this build has one,
+/// else a refusal. The refusal is an `Error` with a `code`, so the promise rejects as the
+/// standard says (`TypeError: fetch failed` with its cause) rather than throwing past the
+/// caller.
+#[allow(unexpected_cfgs)]
+#[cfg(any(feature = "node", feature = "native-http"))]
+fn without_transport(
     fetch: &JsObject,
-    options: &JsObject,
-    url: &url::Url,
+    wire: Vec<(String, String)>,
     cx: &mut Context,
 ) -> JsResult<()> {
-    match chosen_route(fetch, url) {
-        Route::Realm => {}
-        Route::Direct => crate::network::proxy::direct(options, cx)?,
-        Route::Via { host, port } => {
-            let tunnel = url.scheme() == "https";
-            crate::network::proxy::via(options, (host, port), tunnel, cx)?;
-        }
-        Route::Unsupported(message) => {
-            return Err(crate::native::coded_error(
-                cx,
-                &message,
-                "ERR_PROXY_INVALID_CONFIG",
-            ));
-        }
-    }
-    Ok(())
+    native::dispatch(fetch, wire, cx)
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(not(any(feature = "node", feature = "native-http")))]
+fn without_transport(
+    _fetch: &JsObject,
+    _wire: Vec<(String, String)>,
+    cx: &mut Context,
+) -> JsResult<()> {
+    let message = "fetch needs a Transport: this build carries no HTTP client of its own \
+                   (enable `node` or `native-http`, or set one with Runtime::set_transport)";
+    Err(JsError::from_opaque(plain_error(
+        cx,
+        message,
+        Some("ERR_TRANSPORT_REQUIRED"),
+    )))
 }
 
 /// The route the host chose for this hop, [`Route::Realm`] when it chose none.
@@ -739,7 +685,6 @@ fn chosen_route(fetch: &JsObject, url: &url::Url) -> Route {
     net.map_or(Route::Realm, |net| net.proxy(url))
 }
 
-type Listener = fn(&JsValue, &[JsValue], &(HeapObj, u32), &mut Context) -> JsResult<JsValue>;
 type BodyListener = fn(&JsValue, &[JsValue], &HeapObj, &mut Context) -> JsResult<JsValue>;
 
 /// The request's headers as `http.request` takes them, with what undici adds when they are not
@@ -785,15 +730,6 @@ fn wire_list(
     joined
 }
 
-/// The headers as the plain object `http.request` takes.
-fn header_object(list: &[(String, String)], cx: &mut Context) -> JsResult<JsObject> {
-    let headers = JsObject::with_null_proto_in(cx.heap_mut());
-    for (name, value) in list {
-        headers.set(JsString::from(name.as_str()), js_text(value), false, cx)?;
-    }
-    Ok(headers)
-}
-
 /// A `Location` value, a byte string, read as UTF-8 when its bytes are, as undici and Chromium
 /// read one.
 fn utf8_location(value: &str) -> String {
@@ -806,58 +742,6 @@ fn utf8_location(value: &str) -> String {
 /// Whether a listener belongs to a hop the fetch has moved past, or to a fetch already over.
 fn stale(fetch: &JsObject, hop: u32) -> bool {
     with(fetch, |f| f.hop.done || f.hop.sends != hop)
-}
-
-fn on_request_error(
-    _: &JsValue,
-    args: &[JsValue],
-    (fetch, hop): &(HeapObj, u32),
-    cx: &mut Context,
-) -> JsResult<JsValue> {
-    let fetch = &fetch.to_js_object();
-    if !stale(fetch, *hop) {
-        if let Some(wire) = agent::retry(fetch, &arg(args, 0), cx)? {
-            dispatch(fetch, wire, cx)?;
-            return Ok(JsValue::undefined());
-        }
-        let cause = undici_cause(arg(args, 0), cx)?;
-        fail(fetch, cause, cx);
-    }
-    Ok(JsValue::undefined())
-}
-
-fn on_response(
-    _: &JsValue,
-    args: &[JsValue],
-    (fetch, hop): &(HeapObj, u32),
-    cx: &mut Context,
-) -> JsResult<JsValue> {
-    let fetch = &fetch.to_js_object();
-    let message = arg(args, 0);
-    let source = Source::Message(message.clone());
-    if stale(fetch, *hop) {
-        source.drain(cx)?;
-        return Ok(JsValue::undefined());
-    }
-    let status = get(&message, "statusCode", cx)?.as_number().unwrap_or(0.) as u16;
-    let status_text = get(&message, "statusMessage", cx)?;
-    let status_text = if status_text.is_undefined() {
-        String::new()
-    } else {
-        text_of(&status_text, cx)?
-    };
-    let mut headers = Vec::new();
-    for pair in list_of(&get(&message, "rawHeaders", cx)?, cx)?.chunks_exact(2) {
-        let (name, value) = (text_of(&pair[0], cx)?, text_of(&pair[1], cx)?);
-        headers.push(wire_header(&(name, value)));
-    }
-    let head = ResponseHead {
-        status,
-        status_text,
-        headers,
-    };
-    answered(fetch, *hop, source, head, cx)?;
-    Ok(JsValue::undefined())
 }
 
 /// A header of a response as the fetch keeps it: its name lower-cased, its value without the
@@ -1382,6 +1266,15 @@ fn teardown(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
 
 // ─── Errors ─────────────────────────────────────────────────────────────────────────────────
 
+/// A plain property on an error object, as the socket stack's `put` sets it (that module is
+/// not part of a transport-only build).
+fn put(target: &JsValue, key: &str, value: impl Into<JsValue>, cx: &mut Context) -> JsResult<()> {
+    if let Some(object) = target.as_object() {
+        object.set(JsString::from(key), value, false, cx)?;
+    }
+    Ok(())
+}
+
 /// An `Error` with `message`, and Node's `code` when there is one.
 pub(crate) fn plain_error(cx: &mut Context, message: &str, code: Option<&str>) -> JsValue {
     match code {
@@ -1398,19 +1291,6 @@ pub(crate) fn type_error_with_cause(cx: &mut Context, message: &str, cause: JsVa
     crate::native::construct_global(cx, "TypeError", &[js_text(message), options.into()])
         .map(JsValue::from)
         .unwrap_or_default()
-}
-
-/// A proxy's refusal to tunnel, as undici's `ProxyAgent` reports it; any other error as it is.
-fn undici_cause(error: JsValue, cx: &mut Context) -> JsResult<JsValue> {
-    if crate::print(&get(&error, "code", cx)?) != "ERR_PROXY_TUNNEL" {
-        return Ok(error);
-    }
-    let status = crate::print(&get(&error, "statusCode", cx)?);
-    let message = format!("Proxy response ({status}) !== 200 when HTTP Tunneling");
-    let cause = plain_error(cx, &message, Some("UND_ERR_ABORTED"));
-    super::tcp::put(&cause, "name", js_text("RequestAbortedError"), cx)?;
-    super::tcp::put(&cause, "cause", error, cx)?;
-    Ok(cause)
 }
 
 /// `TypeError: fetch failed`, as undici rejects with for any network error.

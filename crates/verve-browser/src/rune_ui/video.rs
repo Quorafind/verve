@@ -7,20 +7,21 @@ use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
 use verve_dom::NodeId;
 use verve_page::media::{VideoFrame, VideoFrameTable, VideoSample};
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "media"))]
 mod windows;
 
 // Rune 只公布实际窗口的 D3D12 设备。整窗截图也要使用相同的 NV12 采样路径。
 #[cfg(windows)]
 pub(super) struct CaptureDevice(Option<rune::compose::DeviceKey>);
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "media"))]
 static WAITING_FOR_CAPTURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 impl CaptureDevice {
     pub(super) fn new() -> Self {
+        #[cfg(feature = "media")]
         WAITING_FOR_CAPTURE.store(true, std::sync::atomic::Ordering::Release);
         Self(None)
     }
@@ -32,19 +33,23 @@ impl rune::Compositor<super::browser::Browser> for CaptureDevice {
         if self.0 != Some(f.device_key()) {
             rune::native_surface::note_device(f.device, true);
             self.0 = Some(f.device_key());
-            WAITING_FOR_CAPTURE.store(false, std::sync::atomic::Ordering::Release);
-            // 脚本可以在第 0 帧前等待页面，此时仅保留每个节点最新的租约。
-            // 在 draw_ui 前补交，暂停在第一帧的视频也能直接采样。
-            for videos in
-                f.rt.state
-                    .tabs
-                    .iter_mut()
-                    .filter_map(|tab| tab.live.as_mut())
+            #[cfg(feature = "media")]
             {
-                for (_, video) in videos.surfaces.values_mut() {
-                    if let Some(frame) = video.texture.frame.take() {
-                        *video = upload(VideoSample::Texture(frame), Some(std::mem::take(video)))
-                            .unwrap_or_default();
+                WAITING_FOR_CAPTURE.store(false, std::sync::atomic::Ordering::Release);
+                // 脚本可以在第 0 帧前等待页面，此时仅保留每个节点最新的租约。
+                // 在 draw_ui 前补交，暂停在第一帧的视频也能直接采样。
+                for videos in
+                    f.rt.state
+                        .tabs
+                        .iter_mut()
+                        .filter_map(|tab| tab.live.as_mut())
+                {
+                    for (_, video) in videos.surfaces.values_mut() {
+                        if let Some(frame) = video.texture.frame.take() {
+                            *video =
+                                upload(VideoSample::Texture(frame), Some(std::mem::take(video)))
+                                    .unwrap_or_default();
+                        }
                     }
                 }
             }
@@ -65,7 +70,7 @@ fn trace() -> bool {
 #[derive(Default)]
 struct VideoSurface {
     surface: NativeSurface,
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "media"))]
     texture: windows::Texture,
 }
 
@@ -103,7 +108,7 @@ impl Videos {
     /// 快照延长共享纹理的寿命，实际用到该节点时才回读像素。
     pub(super) fn capture(&self) -> Arc<VideoFrameTable> {
         let frames = self.surfaces.iter().filter_map(|(&node, (_, video))| {
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "media"))]
             if let Some(frame) = &video.texture.frame {
                 return Some((node, VideoSample::Texture(frame.clone())));
             }
@@ -123,12 +128,12 @@ impl Videos {
 
 fn upload(sample: VideoSample, previous: Option<VideoSurface>) -> Option<VideoSurface> {
     let video = previous.unwrap_or_default();
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "media"))]
     let mut video = VideoSurface {
         surface: video.surface,
         texture: windows::Texture::default(),
     };
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "media"))]
     if let VideoSample::Texture(frame) = &sample {
         if WAITING_FOR_CAPTURE.load(std::sync::atomic::Ordering::Acquire) {
             video.texture.frame = Some(frame.clone());

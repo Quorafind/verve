@@ -64,13 +64,17 @@ mod support_tests;
 mod text_measurer;
 #[cfg(feature = "gpui")]
 mod wheel;
+#[cfg(feature = "renderer-process")]
+mod window_tile;
 
 #[cfg(feature = "gpui")]
-pub use app_region::{AppRegion, drag_area, drag_area_without, regions_of};
+pub use app_region::{AppRegion, drag_area, drag_area_without, project_drag_rect, regions_of};
 #[cfg(feature = "gpui")]
 pub use dom_view::{DomReadHandle, DomView, OverlayFn, Shown, white};
 #[cfg(feature = "gpui")]
 pub use text_measurer::GpuiMeasurer;
+#[cfg(feature = "renderer-process")]
+pub use window_tile::WindowTile;
 
 /// Starts warming the GPU driver on a background thread; call as early as the process knows a
 /// window will open. `VERVE_GPU_PREWARM=0` turns it off.

@@ -46,16 +46,13 @@ use self::stdio::install_lazy_stdio;
 use crate::native::{
     arg, arg_text, array, coded_error, exports, function, invoke, js_text, object, text_of,
 };
+use crate::navigator::{CHROME_VERSION, ELECTRON_VERSION};
 use crate::{Level, console_line};
 
 /// The Node release `process.version` claims: the one Electron 39, and with it Obsidian's
 /// current desktop app (1.14), is built on. Plugins check these — Media Extended refuses an
 /// Electron older than 39 — so they match the user agent the embedder gives its `navigator`.
 pub const NODE_VERSION: &str = "22.20.0";
-/// `process.versions.electron`: the Electron release this runtime answers as.
-pub const ELECTRON_VERSION: &str = "39.2.0";
-/// `process.versions.chrome`: the Chromium that Electron release is built on.
-pub const CHROME_VERSION: &str = "142.0.7444.59";
 /// `process.versions.modules`, Node's `NODE_MODULE_VERSION`: the ABI a native addon is built
 /// for in Electron 39 (observed on 39.8.10).
 pub const MODULES_VERSION: &str = "140";
@@ -436,6 +433,7 @@ fn exit_behavior(context: &Context) -> ExitBehavior {
 /// `process.exit(code)`: what the realm's [`ExitBehavior`] says happens.
 fn exit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let parsed_code = exit_code_of(&arg(args, 0), context)?;
+    #[cfg(feature = "node")]
     if let Some(err) = crate::worker_threads::request_exit(context, parsed_code) {
         return Err(err);
     }

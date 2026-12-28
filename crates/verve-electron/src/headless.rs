@@ -125,6 +125,17 @@ impl Outcome {
         let shown = &window.shown;
         for event in events {
             let input = match &event {
+                #[cfg(feature = "browser-components")]
+                WindowEvent::BrowserComponentsApplied
+                | WindowEvent::BrowserComponentsChanged(_) => {
+                    let (width, height) =
+                        window.viewport_of(shown.bounds.width, shown.bounds.height);
+                    Some(ToRendererInput::Viewport {
+                        width,
+                        height,
+                        scale,
+                    })
+                }
                 WindowEvent::Resized { width, height } => {
                     let (width, height) = window.viewport_of(*width, *height);
                     Some(ToRendererInput::Viewport {
@@ -422,6 +433,30 @@ impl HeadlessShell {
         if let Some(found) = self.state().windows.get_mut(&window) {
             let events = found.resize(width, height);
             out.window(found, events, scale);
+        }
+        self.deliver(out);
+    }
+
+    /// 模拟用户提交布局，先改变实际网页视口，再通知该窗口的主进程监听器。
+    #[cfg(feature = "browser-components")]
+    pub fn commit_browser_components(
+        &self,
+        window: WindowId,
+        mut config: verve_browser_components::Config,
+    ) {
+        let scale = self.primary().scale_factor;
+        let mut out = Outcome::default();
+        if let Some(found) = self.state().windows.get_mut(&window)
+            && !found.shown.closed
+            && found.browser_components.is_some()
+        {
+            config.normalize();
+            found.browser_components = Some(config.clone());
+            out.window(
+                found,
+                vec![WindowEvent::BrowserComponentsChanged(config)],
+                scale,
+            );
         }
         self.deliver(out);
     }
@@ -850,6 +885,28 @@ fn describe(msg: &ToShell) -> String {
             "[window {window}] create {}x{} {:?}",
             options.width, options.height, options.title
         ),
+        // 应用标签和页面状态可能携带本地路径、长 data URL、查询凭据和未激活文档。
+        // 无头验证只需要知道哪个窗口收到了几项数据，不展开整份内容。
+        #[cfg(feature = "browser-components")]
+        ToShell::Window {
+            window,
+            op: WindowOp::SetBrowserTabs(tabs),
+        } => {
+            format!(
+                "[window {window}] SetBrowserTabs (count={})",
+                tabs.tabs.len()
+            )
+        }
+        #[cfg(feature = "browser-components")]
+        ToShell::Window {
+            window,
+            op: WindowOp::SetBrowserPage(page),
+        } => {
+            format!(
+                "[window {window}] SetBrowserPage (loading={})",
+                page.loading
+            )
+        }
         ToShell::Window { window, op } => format!("[window {window}] {op:?}"),
         ToShell::Menu(op) => format!("[menu] {}", menu::describe(op)),
         ToShell::Quit { exit_code } => format!("[app] quit {exit_code}"),
@@ -873,7 +930,40 @@ fn describe(msg: &ToShell) -> String {
     }
 }
 
+#[cfg(all(test, feature = "browser-components"))]
+#[test]
+fn component_traces_do_not_expand_page_addresses_and_background_tabs() {
+    use crate::msg::{BrowserPage, BrowserTab, BrowserTabs};
+    let trace = |op| describe(&ToShell::Window { window: 8, op });
+    let url = String::from("file:///private/folder/?token=example");
+    let tab = BrowserTab {
+        id: "draft".into(),
+        url: url.clone(),
+        ..Default::default()
+    };
+    let tabs = BrowserTabs {
+        tabs: vec![tab],
+        active_id: None,
+    };
+    let page = BrowserPage {
+        url,
+        ..Default::default()
+    };
+    assert_eq!(
+        trace(WindowOp::SetBrowserTabs(tabs)),
+        "[window 8] SetBrowserTabs (count=1)"
+    );
+    assert_eq!(
+        trace(WindowOp::SetBrowserPage(page)),
+        "[window 8] SetBrowserPage (loading=false)"
+    );
+}
+
 impl ShellPort for HeadlessShell {
+    fn supports_browser_components(&self) -> bool {
+        cfg!(feature = "browser-components")
+    }
+
     fn send(&self, msg: ToShell) {
         if self.trace {
             crate::log::stderr!("{}", describe(&msg));

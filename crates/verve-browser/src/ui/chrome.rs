@@ -1,10 +1,8 @@
 use gpui::prelude::*;
-use gpui::{
-    ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, Window, WindowControlArea, div,
-    px, rgb,
-};
+use gpui::{ClickEvent, Context, Window, WindowControlArea, div, px, rgb};
 
 use crate::shell::brand::Logo;
+use crate::shell::components::{Config, Control};
 use crate::shell::layout::{TitlebarStyle as Bar, truncate_title};
 use crate::ui::corners::{CONTENT_RADIUS, FRAME_RADIUS, corner_mask};
 use crate::ui::icons::{ChromeIcon, render_hover_icon, render_icon};
@@ -70,19 +68,63 @@ pub struct NavButtons {
     pub home: gpui::AnyElement,
 }
 
+impl NavButtons {
+    fn priorities(config: &Config) -> impl Iterator<Item = Control> + '_ {
+        [
+            Control::Reload,
+            Control::Back,
+            Control::Forward,
+            Control::Home,
+        ]
+        .into_iter()
+        .filter(|&control| config.control_visible(control))
+    }
+
+    pub(crate) fn count(config: &Config) -> usize {
+        Self::priorities(config).count()
+    }
+
+    // 窄窗按优先级保留按钮，实际呈现仍保持原始导航顺序。
+    fn visible(self, config: &Config, limit: usize) -> impl Iterator<Item = gpui::AnyElement> + '_ {
+        [
+            (Control::Back, self.back),
+            (Control::Forward, self.forward),
+            (Control::Reload, self.reload),
+            (Control::Home, self.home),
+        ]
+        .into_iter()
+        .filter_map(move |(control, element)| {
+            Self::priorities(config)
+                .take(limit)
+                .any(|c| c == control)
+                .then_some(element)
+        })
+    }
+
+    pub(crate) fn row(self, config: &Config, limit: usize) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(Bar::GAP))
+            .children(self.visible(config, limit))
+    }
+}
+
 pub struct TopFrameProps<V: 'static> {
     pub sidebar_open: bool,
-    pub active_title: String,
+    pub active_title: Option<String>,
     pub tools: Option<gpui::AnyElement>,
     pub theme: BrowserTheme,
     pub on_toggle_sidebar: Option<TabActionCallback<V>>,
-    pub nav: Option<NavButtons>,
+    pub nav: Option<gpui::AnyElement>,
     pub address: Option<gpui::AnyElement>,
 }
 
 pub(crate) fn render_sidebar_header<V: 'static>(
+    dock: crate::shell::components::Dock,
     on_toggle_sidebar: TabActionCallback<V>,
     nav: NavButtons,
+    config: &Config,
     brand: Logo,
     theme: BrowserTheme,
     cx: &mut Context<V>,
@@ -110,6 +152,7 @@ pub(crate) fn render_sidebar_header<V: 'static>(
                 )),
         )
         .child(sidebar_toggle_button(
+            dock,
             "sidebar-collapse-btn",
             on_toggle_sidebar,
             theme,
@@ -121,10 +164,7 @@ pub(crate) fn render_sidebar_header<V: 'static>(
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
-        .child(nav.back)
-        .child(nav.forward)
-        .child(nav.reload)
-        .child(nav.home)
+        .children(nav.visible(config, 4))
 }
 
 /// Renders the vertical drag handle between the sidebar and the framed web canvas.
@@ -133,23 +173,13 @@ pub fn render_sidebar_resize_handle<V: 'static>(
     on_start_resize: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("sidebar-resize-handle")
-        .w(px(FRAME_PAD))
-        .h_full()
-        .flex_shrink_0()
-        .bg(rgb(theme.chrome))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor(CursorStyle::ResizeLeftRight)
-        .hover(|s| s.bg(rgb(theme.tab_hover)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                on_start_resize(this, cx);
-            }),
-        )
+    super::components::grip(
+        crate::shell::components::Dock::Left,
+        FRAME_PAD,
+        theme,
+        move |view, _, _, _, cx| on_start_resize(view, cx),
+        cx,
+    )
 }
 
 /// Renders the slim top frame bar above the canvas (window drag & controls, plus compact
@@ -167,7 +197,6 @@ pub fn render_top_frame<V: 'static>(
         .px(px(Bar::PADDING))
         .gap(px(Bar::GAP))
         .flex_shrink_0()
-        .bg(rgb(theme.chrome))
         .flex()
         .flex_row()
         .items_center();
@@ -179,6 +208,7 @@ pub fn render_top_frame<V: 'static>(
         }
         if let Some(on_toggle) = props.on_toggle_sidebar {
             bar = bar.child(sidebar_toggle_button(
+                crate::shell::components::Dock::Left,
                 "sidebar-expand-btn",
                 on_toggle,
                 theme,
@@ -186,11 +216,7 @@ pub fn render_top_frame<V: 'static>(
             ));
         }
         if let Some(nav) = props.nav {
-            bar = bar
-                .child(nav.back)
-                .child(nav.forward)
-                .child(nav.reload)
-                .child(nav.home);
+            bar = bar.child(nav);
         }
         if let Some(address) = props.address {
             bar = bar.child(
@@ -223,14 +249,16 @@ pub fn render_top_frame<V: 'static>(
                 .flex_row()
                 .items_center()
                 .window_control_area(WindowControlArea::Drag)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme.muted))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(truncate_title(&props.active_title, Bar::MAX_TITLE_CHARS)),
-                ),
+                .when_some(props.active_title, |area, title| {
+                    area.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.muted))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(truncate_title(&title, Bar::MAX_TITLE_CHARS)),
+                    )
+                }),
         );
     }
 
@@ -241,6 +269,7 @@ pub fn render_top_frame<V: 'static>(
 pub fn render_canvas_frame(
     viewport: gpui::Stateful<gpui::Div>,
     sidebar_open: bool,
+    right_open: bool,
     fullscreen: bool,
     theme: BrowserTheme,
 ) -> gpui::Div {
@@ -259,9 +288,8 @@ pub fn render_canvas_frame(
         .min_h(px(0.))
         .w_full()
         .pl(px(left_pad))
-        .pr(px(FRAME_PAD))
+        .pr(px(if right_open { 0. } else { FRAME_PAD }))
         .pb(px(FRAME_PAD))
-        .bg(rgb(theme.chrome))
         .flex()
         .flex_col()
         .child(
@@ -286,7 +314,8 @@ pub fn render_canvas_frame(
         )
 }
 
-fn sidebar_toggle_button<V: 'static>(
+pub(crate) fn sidebar_toggle_button<V: 'static>(
+    dock: crate::shell::components::Dock,
     id: &'static str,
     on_toggle: TabActionCallback<V>,
     theme: BrowserTheme,
@@ -308,7 +337,11 @@ fn sidebar_toggle_button<V: 'static>(
             on_toggle(this, window, cx);
         }))
         .child(render_hover_icon(
-            ChromeIcon::Sidebar,
+            if dock == crate::shell::components::Dock::Right {
+                ChromeIcon::SidebarRight
+            } else {
+                ChromeIcon::Sidebar
+            },
             Bar::ICON_SIZE,
             theme.muted,
             id,
@@ -415,6 +448,7 @@ pub fn nav_button<V: 'static>(
     let color = if enabled { theme.text } else { theme.muted };
     let mut button = div()
         .id(id)
+        .debug_selector(move || id.into())
         .w(px(Bar::BUTTON_SIZE))
         .h(px(Bar::BUTTON_SIZE))
         .flex_shrink_0()

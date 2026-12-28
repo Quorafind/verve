@@ -15,7 +15,7 @@ use std::time::Duration;
 use h2::Reason;
 use support::h2server::{Answer, Asked, H2Server};
 use support::{
-    Event, Gate, Identity, Proxy, ProxyOptions, QUIET, Server, WAIT, echo_paths, fetch, get,
+    Call, Event, Gate, Identity, Proxy, ProxyOptions, QUIET, Server, WAIT, echo_paths, fetch, get,
     identity, read_together, resolving, start,
 };
 use verve_net::{NetConfig, NetService, Route};
@@ -73,6 +73,124 @@ fn all_at_once(service: &NetService, port: u16, paths: &[String]) -> Vec<String>
 
 fn paths(count: usize) -> Vec<String> {
     (0..count).map(|n| format!("/{n}")).collect()
+}
+
+fn cold_style_batch(max_streams: Option<u32>) -> (usize, Vec<String>) {
+    use verve_net::RequestClass::{Asset, Stylesheet};
+
+    let identity = identity(NAME);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&seen);
+    let server = H2Server::start(&identity, max_streams, move |asked| {
+        assert_eq!(asked.header("priority"), None);
+        observed
+            .lock()
+            .unwrap()
+            .push((asked.stream, asked.path.clone()));
+        Answer::ok(asked.path.clone()).after(Duration::from_millis(150))
+    });
+    let proxy = Proxy::start(ProxyOptions {
+        authorization: None,
+        stall: Some(1),
+    });
+    let service = NetService::new(patient(&identity)).unwrap();
+    let launch = |path, class| {
+        let mut req = get(&url(server.port, path));
+        req.route = Route::Proxy {
+            host: "127.0.0.1".to_owned(),
+            port: proxy.port(),
+            authorization: None,
+        };
+        support::start_with_class(&service, req, class)
+    };
+    // 特意让资源先排队，并使用与类型无关的路径名。
+    let first = launch("/asset.css", Asset);
+    proxy.stalled.recv_timeout(WAIT).unwrap();
+    let cancelled = launch("/cancelled", Stylesheet);
+    let calls = vec![
+        first,
+        launch("/one", Stylesheet),
+        launch("/two", Asset),
+        launch("/three", Stylesheet),
+    ];
+    service.cancel(cancelled.id);
+    assert!(calls[0].is_quiet());
+    proxy.gate.open();
+    let replies = read_together(&service, calls);
+    assert!(replies.iter().all(Result::is_ok));
+    assert_eq!(server.accepted(), 1);
+    let mut streams = seen.lock().unwrap();
+    streams.sort_unstable();
+    assert_eq!(streams.len(), 4);
+    let paths = streams.drain(..).map(|(_, path)| path).collect();
+    (server.peak(), paths)
+}
+
+#[test]
+fn a_cold_session_opens_style_streams_first_and_releases_assets_before_answers() {
+    let (peak, paths) = cold_style_batch(None);
+    assert!(peak > 2);
+    assert!(
+        paths[..2]
+            .iter()
+            .all(|p| matches!(p.as_str(), "/one" | "/three"))
+    );
+    assert!(
+        paths[2..]
+            .iter()
+            .all(|p| matches!(p.as_str(), "/asset.css" | "/two"))
+    );
+}
+
+#[test]
+fn a_cold_drop_retries_by_stream_order_even_if_the_asset_got_the_first_lease() {
+    use verve_net::RequestClass::{Asset, Stylesheet};
+
+    let identity = identity(NAME);
+    let server = H2Server::start(&identity, None, |asked| {
+        if asked.connection == 0 {
+            if asked.stream == 1 {
+                assert_eq!(asked.path, "/style");
+                return Answer::ok("").drop_connection();
+            }
+            return Answer::ok("unexpected").after(Duration::from_secs(1));
+        }
+        Answer::ok(asked.path.clone())
+    });
+    let proxy = Proxy::start(ProxyOptions {
+        authorization: None,
+        stall: Some(1),
+    });
+    let service = NetService::new(patient(&identity)).unwrap();
+    let launch = |path, class| {
+        let mut req = get(&url(server.port, path));
+        req.route = Route::Proxy {
+            host: "127.0.0.1".to_owned(),
+            port: proxy.port(),
+            authorization: None,
+        };
+        support::start_with_class(&service, req, class)
+    };
+    let asset = launch("/asset", Asset);
+    proxy.stalled.recv_timeout(WAIT).unwrap();
+    let style = launch("/style", Stylesheet);
+    assert!(asset.is_quiet());
+    proxy.gate.open();
+    // 首流断开应直接报错，后续流可在新连接上重试一次。
+    let mut replies = read_together(&service, vec![asset, style]).into_iter();
+    assert_eq!(replies.next().unwrap().unwrap().text(), "/asset");
+    assert!(replies.next().unwrap().is_err());
+    assert_eq!(server.accepted(), 2);
+}
+
+#[test]
+fn a_cold_style_batch_finishes_on_a_single_stream_session() {
+    let (peak, mut paths) = cold_style_batch(Some(1));
+    assert_eq!(peak, 1);
+    // 对端的初始 SETTINGS 到达之前提交的流可能被拒绝后重试，只约束首个流。
+    assert!(matches!(paths[0].as_str(), "/one" | "/three"));
+    paths.sort_unstable();
+    assert_eq!(paths, ["/asset.css", "/one", "/three", "/two"]);
 }
 
 #[test]
@@ -404,8 +522,26 @@ fn an_origin_known_to_speak_only_http1_opens_a_connection_for_each_request_at_on
     assert_eq!(texts, paths(4));
 }
 
+fn through_proxy(service: &NetService, proxy: &Proxy, port: u16, paths: &[String]) -> Vec<Call> {
+    let route = Route::Proxy {
+        host: "127.0.0.1".to_owned(),
+        port: proxy.port(),
+        authorization: None,
+    };
+    let first = get(&url(port, "/"));
+    service.preconnect(&first.url, route.clone(), first.credentials);
+    paths
+        .iter()
+        .map(|path| {
+            let mut request = get(&url(port, path));
+            request.route = route.clone();
+            start(service, request)
+        })
+        .collect()
+}
+
 #[test]
-fn requests_waiting_for_a_first_connection_that_stalls_open_their_own_after_a_while() {
+fn a_spare_tunnel_serves_the_queue_while_the_first_connect_is_stalled() {
     let identity = identity(NAME);
     let carried = Arc::new(Mutex::new(HashSet::new()));
     let seen = Arc::clone(&carried);
@@ -422,24 +558,13 @@ fn requests_waiting_for_a_first_connection_that_stalls_open_their_own_after_a_wh
         ..config(&identity)
     })
     .unwrap();
-    let calls: Vec<_> = paths(3)
-        .iter()
-        .map(|path| {
-            let mut request = get(&url(server.port, path));
-            request.route = Route::Proxy {
-                host: "127.0.0.1".to_owned(),
-                port: proxy.port(),
-                authorization: None,
-            };
-            start(&service, request)
-        })
-        .collect();
+    let calls = through_proxy(&service, &proxy, server.port, &paths(8));
     proxy.stalled.recv_timeout(WAIT).unwrap();
     let texts: Vec<_> = read_together(&service, calls)
         .into_iter()
         .map(|response| response.unwrap().text())
         .collect();
-    assert_eq!(texts, paths(3));
+    assert_eq!(texts, paths(8));
     assert_eq!(carried.lock().unwrap().len(), 1, "one session carried them");
     let connects = proxy
         .heads()
@@ -447,6 +572,86 @@ fn requests_waiting_for_a_first_connection_that_stalls_open_their_own_after_a_wh
         .filter(|head| head.starts_with("CONNECT "))
         .count();
     assert!(connects >= 2, "{connects} tunnels were asked for");
+}
+
+#[test]
+fn a_third_tunnel_serves_the_queue_after_cancellation_with_two_stalled_connects() {
+    let identity = identity(NAME);
+    let server = H2Server::start(&identity, None, echo(Duration::ZERO));
+    let proxy = Proxy::with_stalls(None, |n| n <= 2);
+    let service = NetService::new(NetConfig {
+        max_per_pool: 3,
+        session_wait: Duration::from_millis(100),
+        ..config(&identity)
+    })
+    .unwrap();
+    // 起初只有两个请求，收到两个 CONNECT 后必定尚未启动第三条隧道。
+    let mut requested = paths(8);
+    let mut calls = through_proxy(&service, &proxy, server.port, &requested[..2]);
+    for _ in 0..2 {
+        proxy.stalled.recv_timeout(WAIT).unwrap();
+    }
+    let cancelled = calls.pop().unwrap();
+    service.cancel(cancelled.id);
+    assert!(cancelled.is_dropped());
+    assert_eq!(proxy.heads().len(), 2);
+
+    // 保持前两条挂起。取消等待者不能释放正在建连的槽位，余下请求共用第三条。
+    calls.extend(through_proxy(
+        &service,
+        &proxy,
+        server.port,
+        &requested[2..],
+    ));
+    let texts: Vec<_> = read_together(&service, calls)
+        .into_iter()
+        .map(|response| response.unwrap().text())
+        .collect();
+    requested.remove(1);
+    assert_eq!(texts, requested);
+    assert_eq!(proxy.heads().len(), 3);
+    assert_eq!(server.accepted(), 1);
+}
+
+#[test]
+fn slow_proxy_tls_opens_one_spare_then_http1_releases_the_queue() {
+    let identity = identity(NAME);
+    let handshake = Gate::closed();
+    let respond = Gate::closed();
+    let tls_gate = Arc::clone(&handshake);
+    let response_gate = Arc::clone(&respond);
+    let server = Server::tls(&identity, move |_, stream| {
+        // CONNECT 已经返回，等测试放行才协商 TLS。首批请求暂不应答，防止连接被复用。
+        tls_gate.wait();
+        if let Some(request) = support::read_request(stream) {
+            response_gate.wait();
+            let _ = support::ok(stream, request.path());
+        }
+    });
+    let proxy = Proxy::start(ProxyOptions {
+        authorization: None,
+        stall: None,
+    });
+    let service = NetService::new(NetConfig {
+        session_wait: QUIET * 4,
+        ..config(&identity)
+    })
+    .unwrap();
+    let calls = through_proxy(&service, &proxy, server.port, &paths(6));
+    let _ = until(|| server.accepted(), 2);
+    // 留出同时发起的 CONNECT 到达本地代理的时间，仍在下一轮放行之前。
+    thread::sleep(QUIET);
+    let probing = proxy.heads().len();
+    handshake.open();
+    let parallel = until(|| server.accepted(), 6);
+    respond.open();
+    assert_eq!(probing, 2);
+    assert_eq!(parallel, 6);
+    let texts: Vec<_> = read_together(&service, calls)
+        .into_iter()
+        .map(|response| response.unwrap().text())
+        .collect();
+    assert_eq!(texts, paths(6));
 }
 
 #[test]

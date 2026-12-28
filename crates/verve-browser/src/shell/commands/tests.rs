@@ -199,6 +199,39 @@ fn command_indices_expire_on_mode_change_and_history_uses_its_own_index() {
 }
 
 #[test]
+fn folder_commands_resolve_paths_and_hide_invalid_destinations() {
+    let mut w = Workspace::default();
+    let root = w.create_folder("Root".into());
+    let other = w.create_folder("Other".into());
+    let tabs = [tab(&w, 7, "Project")];
+    Name::NewSubfolder(root).apply(&mut w, " Doc\ns ");
+    let docs = w.current().folders[2].id;
+    assert_eq!(Mode::Name(Name::Folder(docs)).initial(&w), "Docs");
+    let nested = w.create_subfolder(docs, "Nested").unwrap();
+    let leaf = w.create_subfolder(nested, "Leaf").unwrap();
+    let s = scope(&w, &tabs);
+    let actions = s.results(Mode::ManageFolder(docs), "").1;
+    assert!(actions.contains(&Action::Mode(Mode::Name(Name::Folder(docs)))));
+    assert!(actions.contains(&Action::Mode(Mode::Name(Name::NewSubfolder(docs)))));
+    assert!(actions.contains(&Action::Mode(Mode::MoveFolder(docs))));
+    assert!(actions.contains(&Action::Tier(7, Tier::Pinned(Some(docs)))));
+    assert_eq!(
+        s.results(Mode::MoveFolder(docs), "").1,
+        [
+            Action::MoveFolder(docs, None),
+            Action::MoveFolder(docs, Some(other)),
+        ]
+    );
+    let (rows, actions) = s.results(Mode::Folder(7), "Leaf");
+    assert_eq!(actions, [Action::Tier(7, Tier::Pinned(Some(leaf)))]);
+    assert!(rows[0].detail.ends_with("Root › Docs › Nested"));
+    let actions = s.results(Mode::ManageFolder(leaf), "").1;
+    assert!(!actions.contains(&Action::Mode(Mode::Name(Name::NewSubfolder(leaf)))));
+    assert!(s.results(Mode::ManageFolder(999), "").1.is_empty());
+    assert!(s.results(Mode::MoveFolder(999), "").1.is_empty());
+}
+
+#[test]
 fn names_are_cleaned_before_mutation_and_creation_returns_the_follow_up_action() {
     let mut w = Workspace::default();
     let active = w.active;
@@ -308,6 +341,43 @@ fn favorite_name_uses_the_shared_entry_id_even_when_a_live_tab_has_its_own_title
         assert_eq!(actions, [action]);
         assert_eq!(rows[0].title, "书签");
     }
+}
+
+#[test]
+fn full_split_only_offers_valid_actions_and_can_be_managed_while_suspended() {
+    let mut w = Workspace::default();
+    for id in 2..=4 {
+        assert!(w.current_mut().split.insert(id - 1, id, false));
+    }
+    let mut tabs = [1, 2, 3, 4, 5, 6].map(|id| tab(&w, id, "Page"));
+    tabs[5].tier = Tier::Peek { parent: 1 };
+    let mut s = scope(&w, &tabs);
+    assert_eq!(
+        s.results(Mode::Split, "").1,
+        [Action::StopSplit, Action::Balance]
+    );
+    for id in [1, 3] {
+        let menu = s.results(Mode::Tab(id), "").1;
+        assert!(menu.contains(&Action::DetachPane(id)));
+        assert!(menu.contains(&Action::StopSplit));
+        assert!(!menu.contains(&Action::Split(id)));
+    }
+    let outside = s.results(Mode::Tab(5), "").1;
+    assert!(!outside.contains(&Action::Split(5)));
+    assert!(!outside.contains(&Action::DetachPane(5)));
+    assert!(!outside.contains(&Action::StopSplit));
+
+    s.active = 4;
+    let suspended = s.results(Mode::Tab(2), "").1;
+    assert!(suspended.contains(&Action::DetachPane(2)));
+    assert!(suspended.contains(&Action::StopSplit));
+    assert!(s.results(Mode::Split, "").1.contains(&Action::NewPane));
+
+    s.active = 5;
+    assert!(s.results(Mode::Split, "").1.is_empty());
+    let preview = s.results(Mode::Tab(1), "").1;
+    assert!(!preview.contains(&Action::DetachPane(1)));
+    assert!(!preview.contains(&Action::StopSplit));
 }
 
 #[test]

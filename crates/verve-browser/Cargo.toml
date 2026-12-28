@@ -26,6 +26,23 @@ name = "verve-console"
 path = "src/bin/verve-console.rs"
 required-features = ["devtools"]
 
+[[bin]]
+name = "verve-render"
+path = "src/bin/verve-render.rs"
+required-features = ["render-core"]
+
+[[test]]
+name = "browser"
+required-features = ["shell"]
+
+[[test]]
+name = "gpu_smoke"
+required-features = ["shell", "gpu"]
+
+[[test]]
+name = "gpu_video"
+required-features = ["gpu-video"]
+
 [[test]]
 name = "check"
 path = "tests/check.rs"
@@ -36,49 +53,112 @@ name = "rune"
 path = "tests/rune.rs"
 required-features = ["rune"]
 
+[[test]]
+name = "renderer_process"
+path = "tests/renderer_process.rs"
+required-features = ["renderer-process"]
+
+[[test]]
+name = "renderer_failure"
+path = "tests/renderer_failure.rs"
+required-features = ["renderer-process"]
+
 [dependencies]
-verve = { path = "../..", default-features = false, features = ["wasm"] }
-verve-dom = { path = "../verve-dom", features = ["gpu"] }
-verve-layout = { path = "../verve-layout" }
-verve-page = { path = "../verve-page", features = ["media"] }
-verve-webview = { path = "../verve-webview", default-features = false }
-verve-net = { path = "../verve-net" }
-roxmltree = "0.21"
+verve-browser-components = { path = "../verve-browser-components", optional = true }
+verve = { path = "../..", default-features = false, optional = true }
+verve-dom = { path = "../verve-dom", default-features = false, optional = true }
+verve-layout = { path = "../verve-layout", optional = true, default-features = false }
+verve-page = { path = "../verve-page", default-features = false, optional = true }
+verve-webview = { path = "../verve-webview", default-features = false, optional = true }
+verve-net = { path = "../verve-net", optional = true }
+roxmltree = { version = "0.21", optional = true }
 gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, default-features = false, features = [
     "desktop-shell", "cpu-boot", "text-system", "embedded-fonts", "svg",
     "tooling", "png", "x11", "metal-backend", "native-file-dialog", "text-edit",
-    "virtual-list", "app-drag", "native-surface",
+    "virtual-list", "app-drag", "native-surface", "layer-effects",
 ] }
 tempfile = { version = "3", optional = true }
 rustybuzz = { version = "0.20", default-features = false, features = ["std"], optional = true }
 skrifa = { version = "0.36", default-features = false, features = ["std"], optional = true }
-tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
-async-channel = "2"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+async-channel = { version = "2", optional = true }
 url = "2.5"
-cookie = { version = "0.18", default-features = false }
+cookie = { version = "0.18", default-features = false, optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
-arc-swap = "1.9"
-serde_json = "1"
-getrandom = "0.3"
+postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
+serde_bytes = { version = "0.11", optional = true }
+arc-swap = { version = "1.9", optional = true }
+serde_json = { version = "1", optional = true }
+getrandom = { version = "0.3", optional = true }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
+mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
 
 [target.'cfg(windows)'.build-dependencies]
-embed-resource = "3"
+embed-resource = { version = "3", optional = true }
 
 [features]
-default = ["gpui", "devtools"]
-gpui = ["dep:gpui", "dep:gpui_platform", "verve-webview/gpui", "verve-webview/gpu-video"]
-rune = ["dep:rune", "dep:tempfile", "dep:rustybuzz", "dep:skrifa"]
-devtools = ["verve/diagnostics"]
-jit = ["verve/jit"]
-alloc-trace = []
+default = ["gpui", "web", "gpu-video", "devtools"]
+web = ["net-service", "wasm", "gpu", "media"]
+js = ["dep:verve"]
+dom = ["js", "dep:verve-dom"]
+layout = ["dom", "dep:verve-layout", "dep:verve-page"]
+canvas = ["dom", "verve-dom/canvas"]
+gpu = ["canvas", "verve-dom/gpu"]
+media = ["layout", "verve-page/media"]
+wasm = ["js", "verve/wasm"]
+net-service = ["js", "dep:verve-net", "dep:serde_json", "dep:getrandom", "dep:windows-sys"]
+svg = ["layout", "verve-layout/svg", "verve-webview?/svg"]
+svg-images = ["svg", "verve-layout/svg-images"]
+paint = ["layout", "canvas", "dep:verve-webview"]
+svg-filters = ["paint", "svg-images", "verve-webview/svg-filters"]
+render-core = ["layout"]
+headless = ["render-core", "native-http"]
+minimal = ["render-core", "net-service"]
+native-http = ["js", "verve/native-http"]
+node-host = ["js", "verve/node"]
+web-platform = ["web-crypto", "indexeddb", "web-worker", "websocket", "intl", "url-pattern", "compression-streams"]
+web-crypto = ["js", "verve/web-crypto"]
+indexeddb = ["js", "verve/indexeddb", "verve-dom?/indexeddb"]
+web-worker = ["js", "verve/web-worker", "verve-dom?/web-worker"]
+websocket = ["native-http", "verve/websocket"]
+intl = ["js", "verve/intl"]
+url-pattern = ["js", "verve/url-pattern"]
+compression-streams = ["js", "verve/compression-streams"]
+code-cache = ["js", "verve/code-cache"]
+image-codecs = ["image-png", "image-jpeg", "image-gif", "image-webp", "image-bmp", "image-ico"]
+image-png = ["dom", "verve-dom/image-png", "verve-page?/image-png"]
+image-jpeg = ["dom", "verve-dom/image-jpeg", "verve-page?/image-jpeg"]
+image-gif = ["dom", "verve-dom/image-gif", "verve-page?/image-gif"]
+image-webp = ["dom", "verve-dom/image-webp", "verve-page?/image-webp"]
+image-bmp = ["dom", "verve-dom/image-bmp", "verve-page?/image-bmp"]
+image-ico = ["dom", "verve-dom/image-ico", "verve-page?/image-ico"]
+png = ["headless", "png-output", "svg-filters"]
+png-output = ["render-core", "paint", "image-png", "verve-webview/png", "dep:rustybuzz", "dep:skrifa"]
+shell = [
+    "paint", "svg-filters", "verve-webview/png", "web-platform", "image-codecs", "code-cache",
+    "dep:verve-browser-components", "dep:roxmltree", "dep:tiny-skia",
+    "dep:async-channel", "dep:cookie", "dep:arc-swap", "dep:serde_json",
+    "dep:getrandom", "dep:windows-sys",
+]
+gpui = ["shell", "dep:gpui", "dep:gpui_platform", "dep:mimalloc-safe", "dep:embed-resource", "verve-webview/gpui"]
+gpu-video = ["gpui", "media", "verve-webview/gpu-video"]
+rune = ["shell", "dep:rune", "dep:tempfile", "dep:rustybuzz", "dep:skrifa", "dep:embed-resource"]
+devtools = ["verve?/diagnostics", "dep:embed-resource"]
+# 实验模式仅由浏览器入口开启，每个已加载的网页独占一个渲染进程。
+renderer-process = [
+    "shell", "net-service",
+    "dep:postcard", "dep:serde_bytes", "verve-page/renderer-process",
+    "verve-layout/renderer-process", "verve-webview/renderer-process", "gpui_platform?/text-system",
+    "windows-sys/Win32_System_Memory", "windows-sys/Win32_System_SystemServices",
+]
+jit = ["js", "verve/jit"]
+alloc-trace = ["js", "dep:mimalloc-safe"]
 
 [dev-dependencies]
 tempfile = "3"

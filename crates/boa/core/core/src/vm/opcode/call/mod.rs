@@ -248,7 +248,13 @@ impl CallReg {
                         .vm
                         .get_register_slot(this.into())
                         .as_cell_ptr()
-                        .filter(|&c| crate::object::cell::cell_is_function(c))
+                        .filter(|&c| {
+                            crate::object::cell::cell_is_function(c)
+                                || crate::object::cell::cell_try_downcast_ref::<
+                                    crate::native_function::NativeFunctionObject,
+                                >(c)
+                                .is_some()
+                        })
                 })
                 .flatten();
             crate::vm::feedback::FeedbackVector::record_call_target_with_recv_in(

@@ -13,6 +13,7 @@ use verve_browser::cookies::BrowserCookies;
 use verve_browser::locations::Locations;
 use verve_browser::page_guest::TabSession;
 use verve_browser::protection;
+use verve_browser::shell::components::Editor;
 use verve_browser::shell::context_menu::PageMenu;
 use verve_browser::shell::frame::FrameScheduler;
 use verve_browser::shell::inbox::Inbox;
@@ -78,10 +79,15 @@ impl Tab {
         self.surface.clear_document();
         self.mouse = Mouse::default();
         self.frames.document_changed();
+        #[cfg(feature = "renderer-process")]
+        self.pixels.retire_cpu_images();
         self.pixels = Default::default();
         self.live = None;
         self.paint_needed = false;
         self.paint_failed = false;
+        // 先释放上一份文档的宿主像素，再让新网页的首帧进入窗口。
+        #[cfg(feature = "renderer-process")]
+        verve_page::allocator::purge();
     }
 
     pub fn ready(&self) -> bool {
@@ -155,13 +161,16 @@ pub(super) struct Browser {
     pub journal: Journal,
     pub settings: Settings,
     pub sidebar: Sidebar,
+    pub sidebar_menu: Option<verve_browser::shell::sidebar::SidebarMenu>,
+    pub layout_editor: Editor,
+    pub layout_ui: super::customize::State,
     pub panes: Panes,
     pub pending_clipboard: Option<String>,
     pub message: Option<(String, Instant)>,
     pub archive_check: Option<Instant>,
     pub purge_deadline: [Option<Instant>; 2],
     pub metadata_due: Option<Instant>,
-    pub sidebar_drag: Option<f32>,
+    pub sidebar_drag: Option<super::sidebar_layout::Resize>,
     pub sidebar_hover: bool,
     pub hover_due: Option<f64>,
     pub swipe: verve_browser::shell::panes::Swipe,
@@ -218,6 +227,9 @@ impl Browser {
             journal: Default::default(),
             settings: Default::default(),
             sidebar: Default::default(),
+            sidebar_menu: None,
+            layout_editor: Default::default(),
+            layout_ui: Default::default(),
             panes: Default::default(),
             pending_clipboard: None,
             message: None,
@@ -325,12 +337,14 @@ impl Browser {
         self.tabs.iter().enumerate().all(|(i, tab)| {
             !self.model().tab_visible(i)
                 || tab.session.internal_page().is_some()
-                || (tab.ready() && !tab.session.is_loading())
+                || (tab.ready() && !tab.session.is_loading() && !tab.frames.input_pending())
         })
     }
 
     pub fn basic_interaction_blocked(&self) -> bool {
-        self.page_menu.is_some()
+        self.layout_open()
+            || self.sidebar_menu.is_some()
+            || self.page_menu.is_some()
             || self.select.is_some()
             || self.prompt_open()
             || self.boosts_open()
@@ -350,6 +364,8 @@ impl Browser {
         };
         let target = if !self.window_active {
             Focus::WindowInactive
+        } else if self.layout_open() {
+            Focus::Popup
         } else if self.editing {
             Focus::Address
         } else if self.basic_interaction_blocked()
@@ -423,6 +439,7 @@ impl Browser {
     }
 
     pub fn dismiss_popups(&mut self) {
+        self.close_sidebar_menu();
         self.page_menu = None;
         self.close_select();
     }

@@ -125,6 +125,15 @@ pub(crate) struct Scrollers {
 }
 
 impl Scrollers {
+    /// 内容范围由布局决定，滚动只改变视口位置。根元素使用整页范围。
+    pub(crate) fn content_size(&self, tree: &BoxTree, laid: &Laid, index: usize) -> [f32; 2] {
+        if Some(index) == tree.html {
+            self.page
+        } else {
+            laid.scroll_size(index)
+        }
+    }
+
     pub(crate) fn of(tree: &BoxTree, laid: &Laid) -> Self {
         let counted = counted_boxes(tree);
         Self {
@@ -674,10 +683,11 @@ pub(crate) fn clamp_scroll_offset(
 ) -> ([f32; 2], [f32; 2], [f32; 2]) {
     let node = &tree.boxes[index];
     let is_page = Some(index) == tree.html;
-    let (size, client) = if is_page {
-        (scrollers.page, [tree.viewport.0, tree.viewport.1])
+    let size = scrollers.content_size(tree, laid, index);
+    let client = if is_page {
+        [tree.viewport.0, tree.viewport.1]
     } else {
-        (laid.scroll_size(index), laid.client(index))
+        laid.client(index)
     };
     let most = [(size[0] - client[0]).max(0.), (size[1] - client[1]).max(0.)];
     let axes_scroll = if is_page {

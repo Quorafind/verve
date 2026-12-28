@@ -60,6 +60,22 @@ impl SlotTable {
         Arc::make_mut(chunk).get_mut(index & SLOT_CHUNK_MASK)
     }
 
+    /// 只给宿主收到的节点分配槽。保留页面原有的编号，不能按最高编号填满整张表。
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn host_slot(&mut self, index: usize) -> &mut Slot {
+        let chunk = index >> SLOT_CHUNK_SHIFT;
+        let place = index & SLOT_CHUNK_MASK;
+        if chunk >= self.chunks.len() {
+            self.chunks.resize(chunk + 1, Arc::default());
+        }
+        self.len = self.len.max(index + 1);
+        let slots = Arc::make_mut(&mut self.chunks[chunk]);
+        if place >= slots.len() {
+            slots.resize(place + 1, Slot::default());
+        }
+        &mut slots[place]
+    }
+
     pub(super) fn push(&mut self, slot: Slot) {
         let chunk_idx = self.len >> SLOT_CHUNK_SHIFT;
         if chunk_idx == self.chunks.len() {

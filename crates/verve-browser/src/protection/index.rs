@@ -81,7 +81,11 @@ const TRACKER_HOSTS: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum BlockedBy {
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub(crate) enum BlockedBy {
     Ads,
     Trackers,
     Plugin,

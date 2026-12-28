@@ -4,10 +4,10 @@ use std::time::Instant;
 
 use super::BrowserWindow;
 use crate::page_guest::TabAction;
+use crate::shell::components::{Component, Dock};
+use crate::shell::layout::{FRAME_PAD, TOP_FRAME_HEIGHT};
 pub(super) use crate::shell::panes::Swipe;
-use crate::shell::panes::{
-    PANE_HEADER, PEEK_CONTENT_RADIUS, PEEK_HEADER, PEEK_INSET, PEEK_RADIUS, PeekLayout,
-};
+use crate::shell::panes::{PEEK_CONTENT_RADIUS, PEEK_HEADER, PEEK_INSET, PEEK_RADIUS, PeekLayout};
 use crate::ui::chrome::{DraggedTab, render_hover_pill};
 use crate::ui::corners::corner_mask;
 use crate::ui::icons::{ChromeIcon, render_icon};
@@ -59,6 +59,17 @@ impl BrowserWindow {
                             TouchPhase::Started | TouchPhase::Cancelled
                         ) {
                             this.swipe.reset();
+                        }
+                        // 横向面板优先消费轨迹板滚动，避免寻找标签时意外切换空间。
+                        if let Some(dock) = this.panel_at(event.position, window)
+                            && (dock == Dock::Top
+                                || this
+                                    .workspace
+                                    .components
+                                    .visible(dock)
+                                    .any(|component| component == Component::TabBar))
+                        {
+                            return;
                         }
                         if event.touch_phase == TouchPhase::Cancelled {
                             cx.stop_propagation();
@@ -281,17 +292,12 @@ impl BrowserWindow {
         self.activate(self.active, window, cx);
     }
 
-    fn take_out_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let panes = &self.workspace.current().split.panes;
-        let Some(other) = panes.iter().find(|p| p.id != id).map(|p| p.id) else {
+    pub(super) fn take_out_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_scope().after_detaching_pane(id) else {
             return;
         };
+        self.resizing_pane = None;
         self.workspace.current_mut().split.remove(id);
-        let index = if self.tabs[self.active].id == id {
-            self.tab_index(other).unwrap_or(self.active)
-        } else {
-            self.active
-        };
         self.activate(index, window, cx);
     }
 
@@ -392,6 +398,34 @@ impl BrowserWindow {
         self.tab_scope().page_corners(index)
     }
 
+    pub(super) fn sidebar_backdrop(
+        &self,
+        window: &Window,
+        theme: BrowserTheme,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let mut layer = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .opacity(1. - theme.glass.opacity);
+        // 激活分栏未必在左边。让各页按自己的实际窗口原点裁剪，分隔条和工具栏不采样。
+        for (index, _) in self.pane_viewports(window) {
+            let tab = &self.tabs[index];
+            let session = tab.session.borrow();
+            if !session.is_loading()
+                && !session.is_discarded()
+                && session.internal_page().is_none()
+                && !session.url().starts_with("verve:")
+                && tab.layout_ready(window.scale_factor(), cx)
+            {
+                layer = layer.child(tab.view.read(cx).frosted_backdrop());
+            }
+        }
+        layer
+    }
+
     pub(super) fn render_pages(
         &self,
         window: &Window,
@@ -430,33 +464,24 @@ impl BrowserWindow {
                 .when(split, |p| p.w(px(width)).flex_shrink_0())
                 .when(!split, |p| p.flex_1());
             pane = self.pane_interactions(pane, id, cx);
-            if split {
-                pane = pane.child(self.pane_header(index, theme, cx));
-            }
             pane = pane.child(if self.tabs[index].settings.is_some() {
                 self.render_settings(index, width, theme, cx)
             } else {
                 self.pane_surface(index, width, theme, cx)
             });
-            if let Some((host, left)) = self.pane_drop
-                && host == id
-                && cx.has_active_drag()
-            {
+            if split && self.tab_scope().base_id() == Some(id) {
                 pane = pane.child(
                     div()
+                        .debug_selector(move || format!("pane-active-{id}"))
                         .absolute()
-                        .top(px(0.))
-                        .h_full()
-                        .w(gpui::relative(0.5))
-                        .when(left, |d| d.left(px(0.)))
-                        .when(!left, |d| d.right(px(0.)))
-                        .bg(rgba((theme.accent << 8) | 0x24))
-                        .border_2()
-                        .border_color(rgb(theme.accent))
-                        .rounded(px(12.)),
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(2.))
+                        .bg(rgb(theme.accent)),
                 );
             }
-            viewport = viewport.child(pane);
+            viewport = viewport.child(self.page_drop_targets(pane, id, theme, window, cx));
         }
         if !self.dom_fullscreen
             && let Some(tab) = self.tabs.get(self.active)
@@ -468,13 +493,50 @@ impl BrowserWindow {
         viewport
     }
 
+    fn page_drop_targets(
+        &self,
+        mut pane: gpui::Stateful<gpui::Div>,
+        id: u64,
+        theme: BrowserTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        if !self.page_drop_enabled() {
+            return pane;
+        }
+        let dragging = cx.has_active_drag();
+        let preview = self.pane_drop.filter(|(host, _)| {
+            *host == id && dragging && self.panel_at(window.mouse_position(), window).is_none()
+        });
+        // 放在页面子控件之后。左右两半独立接收松手，避免沿用上一帧的方向。
+        for left in [true, false] {
+            pane = pane.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .w(gpui::relative(0.5))
+                    .when(left, |d| d.left_0())
+                    .when(!left, |d| d.right_0())
+                    .when(dragging, |d| d.occlude())
+                    .when(preview == Some((id, left)), |d| {
+                        d.child(Self::page_drop_preview(id, theme))
+                    })
+                    .on_drop(cx.listener(move |this, source: &DraggedTab, window, cx| {
+                        this.drop_on_page(id, source.id, left, window, cx);
+                    })),
+            );
+        }
+        pane
+    }
+
     fn pane_interactions(
         &self,
         pane: gpui::Stateful<gpui::Div>,
         id: u64,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let mut pane = pane.capture_any_mouse_down(cx.listener(
+        let pane = pane.capture_any_mouse_down(cx.listener(
             move |this, _: &MouseDownEvent, window, cx| {
                 if !this.interaction_blocked()
                     && this.peek_parent().is_none()
@@ -488,78 +550,121 @@ impl BrowserWindow {
                 }
             },
         ));
-        if !self.dom_fullscreen && self.little.is_none() {
-            pane = pane
-                .on_drag_move(
-                    cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                        if !event.bounds.contains(&event.event.position)
-                            || (this.sidebar_hover.visible
-                                && event.event.position.x < px(this.sidebar_width))
-                        {
-                            return;
-                        }
-                        let left = event.event.position.x < event.bounds.center().x;
-                        this.set_pane_drop(id, left, cx);
-                    }),
-                )
-                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-                    let left = this.pane_drop == Some((id, true));
-                    this.split_with(id, dragged.id, left, window, cx);
-                }));
-        }
-        pane
+        pane.on_drag_move(cx.listener(
+            move |this, event: &DragMoveEvent<DraggedTab>, window, cx| {
+                let pos = event.event.position;
+                if this.panel_at(pos, window).is_some() {
+                    return;
+                }
+                if !event.bounds.contains(&pos) {
+                    // 拖过分隔条或工具栏时清理旧落点，不能覆盖相邻窗格刚写入的落点。
+                    if this.pane_drop.is_some_and(|(host, _)| host == id) {
+                        this.set_tab_drop_slot(None, cx);
+                    }
+                    return;
+                }
+                if this.page_drop_enabled()
+                    && this.tab_scope().can_drop_on_page(id, event.drag(cx).id)
+                {
+                    this.set_pane_drop(id, pos.x < event.bounds.center().x, cx);
+                } else {
+                    this.set_tab_drop_slot(None, cx);
+                }
+            },
+        ))
     }
 
-    fn pane_header(&self, i: usize, theme: BrowserTheme, cx: &mut Context<Self>) -> gpui::Div {
-        let tab = &self.tabs[i];
-        let id = tab.id;
-        let selected = self.tab_scope().base_id() == Some(id);
+    fn panel_at(&self, pos: gpui::Point<gpui::Pixels>, window: &Window) -> Option<Dock> {
+        // 标签行和网页可使用同一个 host ID。GPUI 给所有监听器发送移动事件，
+        // 不能让窗格的移出事件清掉面板刚写入的落点。分隔条不属于面板。
+        let size = window.viewport_size();
+        let layout = self.window_layout(window);
+        if pos.x < px(0.)
+            || pos.y < px(0.)
+            || pos.x >= size.width
+            || pos.y >= size.height - px(layout.tools_height)
+        {
+            return None;
+        }
+        if self.over_floating_sidebar(pos, window) || layout.sidebar.is_some_and(|w| pos.x < px(w))
+        {
+            return Some(Dock::Left);
+        }
+        let top = px(TOP_FRAME_HEIGHT);
+        if pos.y < top {
+            return None;
+        }
+        if layout
+            .right_sidebar
+            .is_some_and(|w| pos.x >= size.width - px(w))
+        {
+            return Some(Dock::Right);
+        }
+        (pos.y < top + px(layout.top_extra)
+            && pos.x >= px(layout.sidebar.map_or(0., |w| w + FRAME_PAD))
+            && pos.x < size.width - px(layout.right_sidebar.map_or(0., |w| w + FRAME_PAD)))
+        .then_some(Dock::Top)
+    }
+
+    fn page_drop_enabled(&self) -> bool {
+        self.little.is_none()
+            && !self.dom_fullscreen
+            && self.peek_parent().is_none()
+            && !self.interaction_blocked()
+    }
+
+    fn drop_on_page(
+        &mut self,
+        host: u64,
+        source: u64,
+        left: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab_drop_slot(None, cx);
+        if !self.page_drop_enabled()
+            || self.panel_at(window.mouse_position(), window).is_some()
+            || !self.tab_scope().can_drop_on_page(host, source)
+        {
+            return;
+        }
+        let width = self.expected_viewport(window).0;
+        if let Some(index) = self.tab_index(source)
+            && self
+                .workspace
+                .current_mut()
+                .split
+                .insert_at_page(host, source, left, width)
+        {
+            self.activate(index, window, cx);
+        }
+    }
+
+    fn page_drop_preview(id: u64, theme: BrowserTheme) -> gpui::Div {
         div()
-            .w_full()
-            .h(px(PANE_HEADER))
-            .flex_shrink_0()
-            .px(px(9.))
-            .bg(rgb(if selected {
-                theme.tab_active
-            } else {
-                theme.chrome
-            }))
-            .border_b_1()
-            .border_color(rgb(if selected { theme.accent } else { theme.border }))
+            .debug_selector(move || format!("pane-drop-{id}"))
+            .absolute()
+            .top(px(5.))
+            .bottom(px(5.))
+            .left(px(5.))
+            .right(px(5.))
+            .rounded(px(12.))
+            .bg(rgba((theme.accent << 8) | 0x22))
+            .border_1()
+            .border_color(rgba((theme.accent << 8) | 0xaa))
             .flex()
             .items_center()
-            .gap(px(8.))
-            .text_xs()
-            .text_color(rgb(theme.text))
-            .child(render_icon(
-                tab.settings
-                    .as_ref()
-                    .map_or(ChromeIcon::Globe, |page| page.icon()),
-                13.,
-                if selected { theme.accent } else { theme.muted },
-            ))
-            .child(
-                div().flex_1().min_w(px(0.)).truncate().child(
-                    tab.display_title(&tab.session.borrow(), &self.workspace)
-                        .to_owned(),
-                ),
-            )
+            .justify_center()
             .child(
                 div()
-                    .id(("detach", id))
-                    .role(gpui::Role::Button)
-                    .aria_label("Remove from split")
-                    .size(px(21.))
+                    .size(px(40.))
+                    .rounded(px(12.))
+                    .shadow_sm()
+                    .bg(rgba((theme.tab_active << 8) | 0xee))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme.tab_hover)))
-                    .child(render_icon(ChromeIcon::ClosePane, 14., theme.muted))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.take_out_pane(id, window, cx)
-                    })),
+                    .child(render_icon(ChromeIcon::Split, 22., theme.accent)),
             )
     }
 

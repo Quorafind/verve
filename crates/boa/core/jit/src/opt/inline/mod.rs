@@ -335,7 +335,7 @@ impl GraphCtx {
             terminated =
                 self.emit_instr(&item.instr, item.pc, item.next_pc, &decoded[idx + 1..])?;
         }
-        if !self.frame.vstack.is_empty() {
+        if !self.frame.vstack.is_empty() || !self.frame.binding_stack.is_empty() {
             return Err(BuildFailure::Unsupported);
         }
         if !terminated {
@@ -412,6 +412,7 @@ impl GraphCtx {
             env_param: enter.env_val,
             env_stack_idx: self.frame.env_stack_idx,
             vstack: Vec::new(),
+            binding_stack: Vec::new(),
             snap: enter.snap,
             live_in: enter.live_in,
             inline_depth: next_depth,

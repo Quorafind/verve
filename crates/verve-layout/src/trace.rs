@@ -19,6 +19,11 @@ static ON: AtomicBool = AtomicBool::new(false);
 static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
 static NEXT_THREAD: AtomicU32 = AtomicU32::new(1);
 
+#[cfg(feature = "renderer-process")]
+mod renderer;
+#[cfg(feature = "renderer-process")]
+pub use renderer::{RendererEvent, forward_renderer, record_renderer};
+
 thread_local! {
     static THREAD: u32 = NEXT_THREAD.fetch_add(1, Ordering::Relaxed);
 }
@@ -107,7 +112,7 @@ impl Span {
 impl Drop for Span {
     fn drop(&mut self) {
         if let Some(began) = self.began {
-            write_event(self.cat, self.name, 'X', Some(began), &self.args);
+            write_event(self.cat, self.name, Some(began), &self.args);
         }
     }
 }
@@ -115,17 +120,27 @@ impl Drop for Span {
 /// A moment: `name` in the category `cat`, happening now.
 pub fn instant(cat: &'static str, name: &'static str, args: &[(&'static str, u64)]) {
     if enabled() {
-        write_event(cat, name, 'i', None, args);
+        write_event(cat, name, None, args);
     }
 }
 
 fn write_event(
-    cat: &str,
-    name: &str,
-    phase: char,
+    cat: &'static str,
+    name: &'static str,
     began: Option<Instant>,
     args: &[(&'static str, u64)],
 ) {
+    #[cfg(feature = "renderer-process")]
+    if let Some(forward) = renderer::FORWARD.get() {
+        forward(RendererEvent {
+            cat,
+            name,
+            thread: THREAD.with(|id| *id),
+            duration_us: began.map(|start| micros(start.elapsed())),
+            args,
+        });
+        return;
+    }
     let Some(sink) = SINK.get() else { return };
     let thread = THREAD.with(|id| *id);
     let Ok(mut sink) = sink.lock() else { return };
@@ -135,30 +150,43 @@ fn write_event(
     }
     let now = Instant::now();
     let start = began.unwrap_or(now);
-    let line = event_line(
-        (cat, name, phase),
-        micros(start.saturating_duration_since(sink.began)),
+    let timestamp = micros(start.saturating_duration_since(sink.began));
+    #[cfg(target_arch = "wasm32")]
+    let pid = 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    let pid = std::process::id();
+    sink.append(
+        (cat, name),
+        timestamp,
         began.map(|began| micros(now.saturating_duration_since(began))),
-        (
-            {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    1u32
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    std::process::id()
-                }
-            },
-            thread,
-        ),
+        (pid, thread),
         args,
-        sink.written == 0,
     );
-    sink.written += 1;
-    // A write that fails (a full disk) ends the trace; the app goes on.
-    if sink.out.write_all(line.as_bytes()).is_err() || sink.out.flush().is_err() {
-        ON.store(false, Ordering::Release);
+}
+
+impl Sink {
+    fn append(
+        &mut self,
+        (cat, name): (&str, &str),
+        ts: u64,
+        duration: Option<u64>,
+        source: (u32, u32),
+        args: &[(&str, u64)],
+    ) {
+        let phase = if duration.is_some() { 'X' } else { 'i' };
+        let line = event_line(
+            (cat, name, phase),
+            ts,
+            duration,
+            source,
+            args,
+            self.written == 0,
+        );
+        self.written += 1;
+        // A write that fails (a full disk) ends the trace; the app goes on.
+        if self.out.write_all(line.as_bytes()).is_err() || self.out.flush().is_err() {
+            ON.store(false, Ordering::Release);
+        }
     }
 }
 

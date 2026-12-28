@@ -127,6 +127,17 @@ pub fn start(service: &NetService, request: Request) -> Call {
     Call { id, events }
 }
 
+pub fn start_with_class(
+    service: &NetService,
+    request: Request,
+    class: verve_net::RequestClass,
+) -> Call {
+    let (sender, events) = mpsc::channel();
+    let id = request.id;
+    service.start_with_class(request, Box::new(Collector(sender)), class);
+    Call { id, events }
+}
+
 /// A `GET` of `url` for a page: no credentials, nothing in the headers.
 pub fn get(url: &str) -> Request {
     static IDS: AtomicU64 = AtomicU64::new(1);
@@ -474,6 +485,14 @@ pub struct Proxy {
 
 impl Proxy {
     pub fn start(options: ProxyOptions) -> Self {
+        Self::with_stalls(options.authorization, move |n| options.stall == Some(n))
+    }
+
+    /// Holds each matching CONNECT (numbered from one) until the gate opens.
+    pub fn with_stalls(
+        authorization: Option<&'static str>,
+        stall: impl Fn(usize) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let heads = Arc::new(Mutex::new(Vec::new()));
         let gate = Gate::closed();
         let (stalled_tx, stalled) = mpsc::channel();
@@ -483,7 +502,7 @@ impl Proxy {
             let mut client = client;
             while let Some(received) = read_request(&mut client) {
                 shared_heads.lock().unwrap().push(received.head.clone());
-                if let Some(expected) = options.authorization
+                if let Some(expected) = authorization
                     && received.header("proxy-authorization") != Some(expected)
                 {
                     let _ = reply(&mut client, "407 Proxy Authentication Required", &[], b"");
@@ -491,7 +510,7 @@ impl Proxy {
                 }
                 if received.request_line().starts_with("CONNECT ") {
                     let number = connects.fetch_add(1, Ordering::SeqCst) + 1;
-                    if options.stall == Some(number) {
+                    if stall(number) {
                         let _ = stalled_tx.send(());
                         shared_gate.wait();
                     }

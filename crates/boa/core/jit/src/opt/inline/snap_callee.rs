@@ -626,6 +626,9 @@ fn check_vstack_balanced(
                 break;
             }
             match item.instr {
+                Instruction::GetLocator { .. }
+                | Instruction::GetNameAndLocator { .. }
+                | Instruction::SetNameByLocator { .. } => return false,
                 Instruction::PushFromRegister { .. } => depth += 1,
                 Instruction::PopIntoRegister { .. } | Instruction::Pop => {
                     let Some(next) = depth.checked_sub(1) else {

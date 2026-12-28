@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext as _, AsyncApp, Bounds, PromptButton, PromptLevel, Rgba, TitlebarOptions,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowOptions as GpuiOptions, point, px, rgba, size,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowOptions as GpuiOptions,
+    point, px, rgba, size,
 };
 use verve_electron::Hub;
 use verve_electron::ids::{ContentsId, WindowId};
@@ -23,13 +23,17 @@ use verve_electron::msg::{
 };
 use verve_layout::{DisplayList, ImageTable};
 use verve_page::{HoverNotice, VideoFrameTable};
-use verve_webview::{
-    AppRegion, DomView, GpuiMeasurer, Shown, drag_area_without, regions_of, white,
-};
+use verve_webview::{AppRegion, DomView, GpuiMeasurer, Shown, regions_of, white};
 
+#[cfg(feature = "browser-components")]
+use crate::components::{ChromeRoot, PageHandle};
+use crate::drag_areas::DragAreas;
 use crate::platform::{self, Native, Target};
 use crate::report::{KeyRoute, Reporter};
 use crate::shell::{Inbox, Item};
+
+#[cfg(not(feature = "browser-components"))]
+type PageHandle = gpui::WindowHandle<DomView>;
 
 /// How long the main process may take to answer a close before a second try closes the window
 /// without it: the page is not responding.
@@ -49,7 +53,7 @@ pub type Look = (Arc<DisplayList>, (f32, f32), Option<Rgba>, Arc<ImageTable>);
 
 /// A window the shell has open.
 pub(crate) struct Window {
-    handle: WindowHandle<DomView>,
+    handle: PageHandle,
     pub contents: ContentsId,
     /// The window this one is a child of: it goes when its parent does.
     pub parent: Option<WindowId>,
@@ -61,11 +65,6 @@ pub(crate) struct Window {
     asked: Rc<Cell<Option<Instant>>>,
     /// The regions the last display list had, to see when they change.
     listed: RefCell<Vec<AppRegion>>,
-    /// The regions the window is dragged by now, from the display list or an embedder's call:
-    /// what the drag area is made of again when a pop-up opens or closes.
-    regions: Rc<RefCell<Vec<AppRegion>>>,
-    /// The place of the open pop-up, which the system's drag area leaves out.
-    hole: Rc<Cell<Option<verve_dom::Rect>>>,
     /// The token of the frame asked for the page and not sent yet; 0 for none.
     frame_asked: Rc<Cell<u64>>,
     /// The last token given.
@@ -186,13 +185,27 @@ pub(crate) async fn open(
     } = opening;
     let bounds = opening_bounds(options, display);
     let color = background(options);
+    #[cfg(feature = "browser-components")]
+    let (layout, events) = (options.browser_components.clone(), Arc::clone(hub));
     let opened = cx
         .open_window(gpui_options(options, bounds), move |_, cx| {
-            cx.new(|cx| {
+            let page = cx.new(|cx| {
                 let mut view = DomView::new(color);
                 view.attach(cx);
                 view
-            })
+            });
+            #[cfg(feature = "browser-components")]
+            let page = cx.new(|cx| {
+                ChromeRoot::new(
+                    page,
+                    layout,
+                    move |event| {
+                        events.from_shell(FromShell::Window { window: id, event });
+                    },
+                    cx,
+                )
+            });
+            page
         })
         .await;
     verve_electron::trace::mark(verve_electron::trace::Point::WindowOpened);
@@ -207,7 +220,20 @@ pub(crate) async fn open(
     let native = Native::attach(target, options, owner.map(|owner| &*owner.native), cx);
     native.place(bounds);
     verve_electron::trace::mark(verve_electron::trace::Point::WindowAttached);
-    let reporter = Reporter::new(Arc::clone(hub), id, contents, native.observe());
+    // 窗口本身持有回调，弱引用避免通过平台观察器延长原生窗口寿命。
+    let target = Rc::downgrade(&native);
+    let drag = DragAreas::new(move |area| {
+        if let Some(native) = target.upgrade() {
+            native.set_drag_area(area);
+        }
+    });
+    let reporter = Reporter::new(Arc::clone(hub), id, contents, native.observe(), drag);
+    #[cfg(feature = "browser-components")]
+    let handle = {
+        let handle = PageHandle(handle);
+        handle.attach(Rc::clone(&reporter), cx).ok()?;
+        handle
+    };
     let asked = Rc::new(Cell::new(None));
     let window = Window {
         handle,
@@ -219,8 +245,6 @@ pub(crate) async fn open(
         reporter,
         asked,
         listed: RefCell::default(),
-        regions: Rc::default(),
-        hole: Rc::default(),
         frame_asked: Rc::default(),
         frame_token: Cell::new(0),
         undrawn_since: Cell::new(None),
@@ -251,7 +275,6 @@ impl Window {
         let route = KeyRoute::new(Arc::clone(hub), self.contents);
         let jobs = route.jobs();
         let told_jobs = Rc::clone(&jobs);
-        let (shared_regions, shared_hole) = (Rc::clone(&self.regions), Rc::clone(&self.hole));
         let (seen, contents) = (Arc::clone(hub), self.contents);
         // An error is a window that is gone before it was set up, and it needs nothing then.
         let _ = self.handle.update(cx, move |view, window, cx| {
@@ -273,10 +296,7 @@ impl Window {
             view.on_draw(Rc::new(move |window, popup| {
                 verve_electron::trace::mark(verve_electron::trace::Point::FirstDraw);
                 // A pop-up over a drag area is not part of it, while it is open.
-                if shared_hole.replace(popup) != popup {
-                    let regions = shared_regions.borrow();
-                    native.set_drag_area(drag_area_without(&regions, popup));
-                }
+                painted.drag.popup(popup);
                 if let Some(look) = native.looked(window) {
                     painted.sync(look);
                 }
@@ -355,6 +375,11 @@ impl Window {
     pub fn apply(&self, op: WindowOp, cx: &mut AsyncApp) {
         let native = &self.native;
         match op {
+            #[cfg(feature = "browser-components")]
+            WindowOp::SetBrowserComponents(_)
+            | WindowOp::SetBrowserCustomizing(_)
+            | WindowOp::SetBrowserTabs(_)
+            | WindowOp::SetBrowserPage(_) => self.handle.apply(op, cx),
             WindowOp::Show => self.show_now(true, cx),
             WindowOp::ShowInactive => self.show_now(false, cx),
             WindowOp::Hide => native.hide(),
@@ -399,6 +424,10 @@ impl Window {
             WindowOp::Close | WindowOp::CloseAnswer { .. } | WindowOp::Destroy => return,
             // `Unmaximize` of a window that is not maximized does nothing.
             WindowOp::Unmaximize => {}
+            // 工作区的其他包可能单独启用 verve-electron 的可选消息。
+            #[cfg(not(feature = "browser-components"))]
+            #[allow(unreachable_patterns)]
+            _ => {}
         }
         self.reporter.sync(native.observe());
     }
@@ -636,9 +665,7 @@ impl Window {
 
     /// Sets the regions the window is dragged by.
     pub fn set_app_regions(&self, regions: Vec<AppRegion>, cx: &mut AsyncApp) {
-        self.regions.replace(regions.clone());
-        let area = drag_area_without(&regions, self.hole.get());
-        self.native.set_drag_area(area);
+        self.reporter.drag.replace(regions.clone());
         self.show(move |view| view.set_app_regions(regions), cx);
     }
 

@@ -1,16 +1,25 @@
 //! System getaddrinfo and DNS records run on the reactor's fixed resolver pool, never on the
 //! JavaScript thread. Unsupported record types fail with ENOSYS rather than fabricated data.
+use std::net::IpAddr;
+use std::sync::{PoisonError, RwLock};
+
+#[cfg(any(feature = "native-http", feature = "node"))]
 use super::{Id, reactor::Command};
-#[cfg(feature = "dns-records")]
+#[cfg(all(
+    feature = "dns-records",
+    any(feature = "native-http", feature = "node")
+))]
 use crate::native::invoke;
+#[cfg(any(feature = "native-http", feature = "node"))]
 use crate::native::{
     arg, arg_text, array, closure, coded_error_value, get, js_text, object, text_of,
 };
+#[cfg(any(feature = "native-http", feature = "node"))]
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string, object::builtins::JsPromise};
+#[cfg(any(feature = "native-http", feature = "node"))]
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
-    sync::{PoisonError, RwLock},
+    net::{SocketAddr, ToSocketAddrs},
 };
 
 /// The names this process answers itself, as a hosts file does: a domain, and every name under
@@ -48,6 +57,7 @@ pub fn mapped_host(name: &str) -> Option<IpAddr> {
 
 /// The answer for a name [`map_host`] gave an address, without asking the system: `None` for
 /// any other name, and for the record queries, which go to the name servers.
+#[cfg(any(feature = "native-http", feature = "node"))]
 fn mapped_answer(query: &Query) -> Option<Result<Answer, String>> {
     let address = mapped_host(&query.host)?;
     let family = if address.is_ipv4() { 4 } else { 6 };
@@ -70,6 +80,7 @@ fn mapped_answer(query: &Query) -> Option<Result<Answer, String>> {
     }
 }
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 #[derive(Clone, Debug)]
 pub(crate) struct Query {
     pub host: String,
@@ -80,6 +91,7 @@ pub(crate) struct Query {
     #[cfg(feature = "dns-records")]
     pub ttl: bool,
 }
+#[cfg(any(feature = "native-http", feature = "node"))]
 #[derive(Debug)]
 pub(crate) enum Answer {
     Connect(Vec<SocketAddr>),
@@ -87,12 +99,14 @@ pub(crate) enum Answer {
     #[cfg(feature = "dns-records")]
     Records(serde_json::Value),
 }
+#[cfg(any(feature = "native-http", feature = "node"))]
 #[derive(Default)]
 pub(crate) struct State {
     pub pending: HashMap<Id, Pending>,
     pub servers: Vec<SocketAddr>,
     pub order: String,
 }
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) struct Pending {
     callback: JsValue,
     reject: JsValue,
@@ -103,6 +117,7 @@ pub(crate) struct Pending {
     order: String,
 }
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn resolve(query: Query) -> Result<Answer, String> {
     if let Some(answer) = mapped_answer(&query) {
         return answer;
@@ -192,7 +207,10 @@ pub(crate) fn resolve(query: Query) -> Result<Answer, String> {
 /// random port for each query, and Windows answers WSAEACCES for ports in its excluded ranges
 /// (Hyper-V and WinNAT reserve blocks of them): that is the system's port choice failing, not
 /// the name server's answer.
-#[cfg(feature = "dns-records")]
+#[cfg(all(
+    feature = "dns-records",
+    any(feature = "native-http", feature = "node")
+))]
 fn retry<T>(
     mut query: impl FnMut() -> Result<T, hickory_resolver::error::ResolveError>,
 ) -> Result<T, hickory_resolver::error::ResolveError> {
@@ -213,6 +231,7 @@ fn retry<T>(
     }
 }
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 fn start(args: &[JsValue], kind: &str, promise: bool, cx: &mut Context) -> JsResult<JsValue> {
     let host = arg_text(args, 0, cx)?;
     let options = arg(args, 1);
@@ -306,6 +325,7 @@ fn start(args: &[JsValue], kind: &str, promise: bool, cx: &mut Context) -> JsRes
     Ok(result)
 }
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn install(module: &JsObject, promises: bool, cx: &mut Context) -> JsResult<()> {
     for name in [
         "lookup",
@@ -417,6 +437,7 @@ pub(crate) fn install(module: &JsObject, promises: bool, cx: &mut Context) -> Js
     Ok(())
 }
 
+#[cfg(any(feature = "native-http", feature = "node"))]
 pub(crate) fn deliver(id: Id, result: Result<Answer, String>, cx: &mut Context) -> JsResult<()> {
     let pending = crate::shared(cx)
         .network

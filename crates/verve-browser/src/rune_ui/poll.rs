@@ -37,6 +37,11 @@ impl Browser {
         changed |= updates.changed;
         changed |= self.dispatch_actions(updates.pending);
         if self.applied_fullscreen != self.fullscreen {
+            if self.fullscreen {
+                self.layout_editor.dismiss_menu();
+                self.layout_ui = Default::default();
+                self.cancel_sidebar_drag();
+            }
             self.applied_fullscreen = self.fullscreen;
             self.refresh_visibility();
             tx.set_full_screen(self.fullscreen);
@@ -86,12 +91,25 @@ impl Browser {
             let tab = &mut self.tabs[i];
             let source = (tab.meta.id, tab.session.generation());
             let (view, actions) = tab.session.poll();
+            // 仍需 poll 归还帧额度，但不能让途中收到的旧帧重新占用后台表面。
+            #[cfg(feature = "renderer-process")]
+            let view = view.filter(|frame| {
+                visible
+                    || !frame
+                        .display_list
+                        .as_deref()
+                        .is_some_and(verve_browser::page_guest::is_projected_frame)
+            });
             if let Some(view) = view {
+                let pending = tab.frames.input_pending();
                 tab.frames.observe(&view);
+                // 点击未改变内容或滚到边界时也要恢复页面就绪标记。
+                updates.changed |= visible && pending && !tab.frames.input_pending();
                 let result =
                     surface::present(&mut tab.surface, view, tab.session.has_live_videos());
                 if visible {
-                    tab.paint_needed |= result.redraw || result.viewport_changed;
+                    tab.paint_needed |= result.content_changed || result.viewport_changed;
+                    updates.changed |= result.redraw;
                     updates.refresh_select |= active;
                 }
                 if !active {
@@ -103,6 +121,8 @@ impl Browser {
             }
             for action in actions {
                 match action {
+                    #[cfg(feature = "renderer-process")]
+                    TabAction::RendererExited => updates.pending.push((source, action)),
                     TabAction::DocumentChanged(_) => {
                         // 返回的显示清单属于前一代文档。
                         self.tabs[i].new_document();
@@ -155,8 +175,17 @@ impl Browser {
             let Some(i) = self.model().tab_index(id) else {
                 continue;
             };
-            if self.tabs[i].session.generation() != generation
-                || !self.model().tab_visible(i)
+            if self.tabs[i].session.generation() != generation {
+                continue;
+            }
+            // 进程退出也要处理后台和其他空间的标签，不能套用前台交互过滤。
+            #[cfg(feature = "renderer-process")]
+            if matches!(action, TabAction::RendererExited) {
+                self.renderer_exited(i);
+                changed = true;
+                continue;
+            }
+            if !self.model().tab_visible(i)
                 || (self.model().peek_parent().is_some() && self.active != i)
             {
                 continue;
@@ -260,5 +289,87 @@ impl Tab {
         self.live
             .as_ref()
             .map_or_else(|| self.surface.videos.clone(), Videos::capture)
+    }
+}
+
+#[cfg(all(test, feature = "renderer-process"))]
+mod tests {
+    use super::*;
+    use verve_browser::url_bar::START_URL;
+    use verve_browser::workspace::Tier;
+
+    fn source(tab: &Tab) -> (u64, u64) {
+        (tab.meta.id, tab.session.generation())
+    }
+
+    #[test]
+    fn hidden_projected_surface_is_released_without_waiting_for_the_timer() {
+        let mut b = Browser::new(None, false, None).unwrap();
+        b.open("about:blank".into(), true);
+        let index = b.active;
+        b.tabs[index].surface.list = Some(std::sync::Arc::new(verve_layout::DisplayList {
+            revision: u64::MAX,
+            ..Default::default()
+        }));
+        b.open_peek("about:blank".into());
+        assert!(b.tabs[index].surface.list.is_some());
+        b.dismiss_peek();
+        b.open("about:blank".into(), true);
+        assert!(b.tabs[index].hidden_since.is_some());
+        assert!(b.tabs[index].surface.list.is_none());
+    }
+
+    #[test]
+    fn renderer_exits_in_a_batch_do_not_target_shifted_indices_or_close_the_window() {
+        let mut b = Browser::new(None, false, None).unwrap();
+        b.open("about:blank".into(), true);
+        let first = source(b.current());
+        b.open(START_URL.into(), true);
+        let second = source(b.current());
+        b.dispatch_actions(vec![
+            (first, TabAction::RendererExited),
+            ((second.0, second.1 - 1), TabAction::RendererExited),
+        ]);
+        assert_eq!(b.tabs.len(), 1);
+        assert_eq!(source(b.current()), second);
+        b.dispatch_actions(vec![(second, TabAction::RendererExited)]);
+        assert!(!b.closing);
+        assert_ne!(b.current().meta.id, second.0);
+        assert_eq!(b.current().session.url(), START_URL);
+    }
+
+    #[test]
+    fn renderer_exit_closes_only_the_failed_side_of_a_peek() {
+        let mut b = Browser::new(None, false, None).unwrap();
+        b.open(START_URL.into(), true);
+        let parent = source(b.current());
+        b.open_peek("about:blank".into());
+        let peek = source(b.current());
+        b.dispatch_actions(vec![(peek, TabAction::RendererExited)]);
+        assert_eq!(source(b.current()), parent);
+        b.open_peek("about:blank".into());
+        let peek = source(b.current());
+        b.dispatch_actions(vec![(parent, TabAction::RendererExited)]);
+        assert_eq!(b.tabs.len(), 1);
+        assert_eq!(source(b.current()), peek);
+        assert_eq!(b.current().meta.tier, Tier::Today);
+    }
+
+    #[test]
+    fn renderer_exit_in_split_releases_the_pin_and_restores_its_neighbor() {
+        let mut b = Browser::new(None, false, None).unwrap();
+        b.open(START_URL.into(), true);
+        let host = source(b.current());
+        let id = b.push_deferred("about:blank".into(), Tier::Pinned(None));
+        b.split_with(host.0, id, false);
+        let pin = source(b.current());
+        b.dispatch_actions(vec![(pin, TabAction::RendererExited)]);
+        assert_eq!(source(b.current()), host);
+        assert!(!b.model().split_active());
+        let index = b.model().tab_index(id).unwrap();
+        assert!(b.tabs[index].session.is_discarded());
+        b.select(id);
+        assert_eq!(b.current().meta.id, id);
+        assert!(b.current().session.generation() > pin.1);
     }
 }

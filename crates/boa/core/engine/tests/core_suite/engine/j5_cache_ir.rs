@@ -374,6 +374,155 @@ fn end_to_end_keyed_length_global_ics_and_code_cache_v9_roundtrip() {
 }
 
 #[test]
+fn named_loads_preserve_values_and_fallbacks_across_moving_gc() {
+    let context = &mut Context::default();
+    context.heap_mut().set_verify_on_gc(true);
+    context.heap_mut().set_move_all(true);
+    eval(
+        context,
+        r#"
+        const token = {};
+        const record = { first: token };
+        for (let i = 0; i < 40; ++i) record["padding" + i] = i;
+        record.last = "payload-" + record.padding39;
+        function first(o) { return o.first; }
+        function last(o) { return o.last; }
+        for (let i = 0; i < 12; ++i) {
+            if (first(record) !== token || last(record) !== "payload-39") throw Error("warmup");
+        }
+        record.first = "changed";
+        record.last = token;
+        "#,
+    );
+    context.collect_heap();
+    let result = eval(
+        context,
+        r#"
+        if (first(record) !== "changed" || last(record) !== token) throw Error("relocation");
+        let calls = 0;
+        Object.defineProperty(record, "first", {
+            get() { ++calls; return this.last; }, configurable: true
+        });
+        if (first(record) !== token || calls !== 1) throw Error("getter");
+        const proxy = new Proxy(record, { get(o, k) { ++calls; return k; } });
+        if (last(proxy) !== "last" || calls !== 2) throw Error("proxy");
+        delete record.last;
+        Object.setPrototypeOf(record, { last: 73 });
+        if (last(record) !== 73 || first(record) !== 73 || calls !== 3) throw Error("inherited");
+        const child = { __proto__: record, last: 91, read() { return super.first; } };
+        if (child.read() !== 91 || calls !== 4) throw Error("receiver");
+        const sparse = new Array(1000);
+        Object.setPrototypeOf(sparse, { 7: token });
+        function size(o) { return o.length; }
+        if (size(sparse) !== 1000 || sparse[7] !== token) throw Error("hole");
+        sparse.length = 2;
+        size(sparse) === 2 && size("abc") === 3
+        "#,
+    );
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
+fn literal_fields_survive_moving_gc_during_and_after_initialization() {
+    let context = &mut Context::default();
+    context.heap_mut().set_generational(true);
+    context.heap_mut().set_verify_on_gc(true);
+    context.heap_mut().set_move_all(true);
+    let gc = crate::NativeFunction::from_fn_ptr(|_, _, ctx| {
+        ctx.collect_heap();
+        Ok(JsValue::undefined())
+    });
+    context
+        .register_global_builtin_callable(js_string!("__move"), 0, gc)
+        .expect("register __move");
+    let minor = crate::NativeFunction::from_fn_ptr(|_, _, ctx| {
+        ctx.collect_heap_minor();
+        Ok(JsValue::undefined())
+    });
+    context
+        .register_global_builtin_callable(js_string!("__minor"), 0, minor)
+        .expect("register __minor");
+    // 16 项及以下会先求值后分配。用 17 项确保 __move 位于两次字段写入之间。
+    let result = eval(
+        context,
+        r#"
+        function make(value, token, n, move) {
+            return {
+                value, token, text: "row-" + n, before: { n },
+                selected: true, parent: null, key: n, children: [n],
+                middle: move ? __move() : 42,
+                after: { n: n + 1 }, alias: value,
+                enabled: false, label: "item-" + n, flags: n & 1,
+                count: 12345678901234567890n, negative: -0, empty: null
+            };
+        }
+        function run() {
+            const token = Symbol("row");
+            for (let n = 0; n < 48; n++) {
+                const row = make({ n }, token, n, n === 46);
+                if (n === 46) __minor();
+                if (n === 47) __move();
+                if (row.alias !== row.value || row.value.n !== n || row.token !== token ||
+                    row.children[0] !== n || row.label !== "item-" + n || row.flags !== (n & 1) ||
+                    row.text !== "row-" + n || row.before.n !== n || row.after.n !== n + 1 ||
+                    row.middle !== (n === 46 ? undefined : 42) || row.empty !== null ||
+                    row.count !== 12345678901234567890n || !Object.is(row.negative, -0))
+                    return false;
+            }
+            return true;
+        }
+        run()
+        "#,
+    );
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
+fn direct_named_loads_keep_register_results_live_after_source_is_cleared() {
+    let context = &mut Context::default();
+    context.heap_mut().set_verify_on_gc(true);
+    context.heap_mut().set_move_all(true);
+    let gc = crate::NativeFunction::from_fn_ptr(|_, _, ctx| {
+        ctx.collect_heap();
+        Ok(JsValue::undefined())
+    });
+    context
+        .register_global_builtin_callable(js_string!("__move"), 0, gc)
+        .expect("register __move");
+    let result = eval(
+        context,
+        r#"
+        const item = { value: null, length: 0 };
+        for (let i = 0; i < 12; ++i) item["extra" + i] = i;
+        item.tail = null;
+        function capture(row, move) {
+            const a = row.value, b = row.tail, len = row.length;
+            row.value = row.tail = null;
+            row.length = 0;
+            if (move) __move();
+            return a === b && a.n === len;
+        }
+        for (let i = 1; i <= 12; ++i) {
+            item.value = item.tail = { n: i };
+            item.length = i;
+            if (!capture(item, i >= 11)) throw Error("live result");
+        }
+        function read(o) { return o.value; }
+        for (const v of [1, "text", Symbol("s"), 12345678901234567890n, null, undefined]) {
+            item.value = v;
+            if (read(item) !== v || read(item) !== v) throw Error("value tag");
+        }
+        let hits = 0;
+        const other = { get value() { ++hits; __move(); return 42; } };
+        if (read(other) !== 42 || hits !== 1 || read(0) !== undefined) throw Error("fallback");
+        try { read(null); } catch (e) { hits += e instanceof TypeError; }
+        hits === 2
+        "#,
+    );
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
 fn cache_ir_getter_setter_and_add_slot_survive_moving_gc_relocation() {
     let context = &mut Context::default();
     context.heap_mut().set_verify_on_gc(true);

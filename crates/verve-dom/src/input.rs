@@ -2,6 +2,10 @@
 
 /// The modifier keys held.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,
@@ -11,6 +15,10 @@ pub struct Modifiers {
 
 /// The pointer, where it is and what it pressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Pointer {
     pub x: f32,
     pub y: f32,
@@ -28,6 +36,10 @@ pub struct Pointer {
 /// A key, as `KeyboardEvent` has it: `key` (`"a"`, `"Enter"`, `"ArrowLeft"`) and `code`
 /// (`"KeyA"`, `"Enter"`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Key {
     pub key: String,
     pub code: String,
@@ -72,4 +84,25 @@ pub(crate) enum LastInput {
     Nothing,
     Keyboard,
     Pointer,
+}
+
+/// 选择、粘贴和拖入的文件共用原生路径编码。直接序列化 PathBuf 会拒绝
+/// 非 UTF-8 文件名，同机 IPC 通过 OsStr 保留 Unix 字节或 Windows 宽字符。
+#[cfg(all(feature = "renderer-process", any(unix, windows)))]
+pub mod native_paths {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(paths.iter().map(|path| path.as_os_str()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<PathBuf>, D::Error> {
+        Ok(Vec::<OsString>::deserialize(input)?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect())
+    }
 }

@@ -152,6 +152,7 @@ fn feature_matches(feature: &str, env: &Environment) -> bool {
         ("pointer" | "any-pointer", Some(v)) => v == "fine",
         ("pointer" | "any-pointer", None) => true,
         ("orientation", Some(v)) => (v == "landscape") == (env.width >= env.height),
+        ("resolution", Some(v)) => resolution(v) == Some(env.device_pixel_ratio),
         ("min-resolution" | "-webkit-min-device-pixel-ratio", Some(v)) => {
             resolution(v).is_some_and(|r| env.device_pixel_ratio >= r)
         }

@@ -28,6 +28,7 @@ impl FuncBuilder {
                 entry: BlockId::new(0),
                 osr_entry: None,
                 try_exc_pcs: Vec::new(),
+                binding_stacks: Vec::new(),
             },
             BlockId::new(0),
         );
@@ -79,6 +80,10 @@ impl FuncBuilder {
     /// Associates `fs` with an enclosing outer-frame `try/catch/finally` bytecode PC.
     pub fn record_try_exc_pc(&mut self, fs: FsId, outer_pc: u32) {
         self.0.try_exc_pcs.push((fs, outer_pc));
+    }
+    /// Associates `fs` with active intra-block `CallFrame::binding_stack` binding indices.
+    pub fn record_binding_stack(&mut self, fs: FsId, indices: Box<[u32]>) {
+        self.0.binding_stacks.push((fs, indices));
     }
     /// Registers a [`VirtualObject`] description and returns its [`AllocId`].
     pub fn create_virtual_object(&mut self, obj: VirtualObject) -> AllocId {

@@ -14,6 +14,8 @@
 //! not what runs — the file is, as `require` reads it — though its named exports are read from
 //! that source.
 
+#![cfg(feature = "node")]
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
@@ -27,6 +29,8 @@ use url::Url;
 
 use crate::esm_resolve::Mode;
 use crate::native::{arg, array, closure, get, js_text, object, text_of};
+
+pub(crate) use crate::esm::shared::Loaded;
 
 /// One `registerHooks` call's hooks.
 struct Hook {
@@ -303,12 +307,6 @@ fn format_of_url(url: &Url) -> Option<&'static str> {
 }
 
 // ─── Loading ────────────────────────────────────────────────────────────────────────────────
-
-/// What a module is made from: its format, and its source (none for a builtin).
-pub(crate) struct Loaded {
-    pub(crate) format: String,
-    pub(crate) source: Option<String>,
-}
 
 /// Loads `url` through the load hooks.
 pub(crate) fn load(url: &Url, context: &mut Context) -> JsResult<Loaded> {

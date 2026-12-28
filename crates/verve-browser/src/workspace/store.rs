@@ -47,6 +47,7 @@ fn invalid() -> io::Error {
 const MAX_SAVED_ID: u64 = (1 << 53) - 1;
 
 fn validate_structure(w: &mut Workspace) -> io::Result<()> {
+    w.set_component_config(w.component_config());
     let mut ids = HashSet::new();
     let mut identities = HashSet::new();
     if w.profiles
@@ -79,6 +80,15 @@ fn validate_structure(w: &mut Workspace) -> io::Result<()> {
         .any(|s| !w.profiles.iter().any(|p| p.id == s.profile))
     {
         return Err(invalid());
+    }
+    for space in &mut w.spaces {
+        space.folder_order().ok_or_else(invalid)?;
+        for folder in &mut space.folders {
+            folder.name = clean_name(&folder.name);
+            if folder.name.is_empty() {
+                return Err(invalid());
+            }
+        }
     }
     for favorite in &mut w.favorites {
         favorite.url = restorable(&favorite.url).ok_or_else(invalid)?;
@@ -318,6 +328,99 @@ mod tests {
             archived_at: 43,
         });
         state
+    }
+
+    #[test]
+    fn component_layout_survives_restart_legacy_files_and_unrecognized_ids() -> io::Result<()> {
+        use crate::shell::components::{Component, Config, Control, Dock};
+        let dir = tempfile::tempdir()?;
+        let mut state = with_archive();
+        let mut config = Config::default();
+        config.place(Component::Spaces, Dock::Right, None);
+        config.set_visible(Component::Address, false);
+        config.set_visible(Component::TabBar, true);
+        config.set_control_visible(Control::Back, false);
+        config.set_control_visible(Control::Library, false);
+        config.left_width = 310.;
+        config.left_open = false;
+        config.right_width = 222.;
+        state.workspace.set_component_config(config.clone());
+        write_state(dir.path(), &state)?;
+        let restored = WorkspaceFile::read(dir.path())?;
+        assert_eq!(restored.workspace.component_config(), config);
+        assert_eq!(restored.workspace.for_little().component_config(), config);
+
+        let path = dir.path().join("workspace.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let workspace = saved["workspace"].as_object_mut().expect("workspace");
+        assert!(workspace["components"].get("leftOpen").is_none());
+        workspace.remove("components");
+        let expected = Config {
+            left_open: false,
+            left_width: 310.,
+            ..Config::default()
+        };
+        for old in [true, false] {
+            if !old {
+                saved["workspace"]["components"] = serde_json::json!({"top":["future-component"]});
+            }
+            fs::write(&path, serde_json::to_vec(&saved)?)?;
+            let loaded = WorkspaceFile::read(dir.path())?;
+            assert_eq!(loaded.workspace.component_config(), expected);
+            assert_eq!(loaded.tabs[0].id, state.tabs[0].id);
+            assert_eq!(loaded.workspace.archive.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_folders_roundtrip_and_root_folders_need_no_parent_field() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = with_archive();
+        let root = state.workspace.create_folder("Work".into());
+        let child = state.workspace.create_subfolder(root, "Docs").unwrap();
+        state.tabs[0].tier = Tier::Pinned(Some(child));
+        state.workspace.current_mut().folders[0].collapsed = true;
+        state.workspace.current_mut().folders[1].name = " 文\n档 ".into();
+        write_state(dir.path(), &state)?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("workspace.json"))?)?;
+        let folders = &json["workspace"]["spaces"][0]["folders"];
+        assert!(folders[0].get("parent").is_none());
+        assert_eq!(folders[1]["parent"], root);
+        let restored = WorkspaceFile::read(dir.path())?;
+        let space = restored.workspace.current();
+        assert!(space.folders[0].collapsed);
+        assert_eq!(space.folder_depth(child), 1);
+        assert_eq!(space.folders[1].name, "文档");
+        assert_eq!(restored.tabs[0].tier, Tier::Pinned(Some(child)));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_folder_trees_never_reach_the_sidebar() {
+        let mut state = State::default();
+        let root = state.workspace.create_folder("Root".into());
+        let child = state.workspace.create_subfolder(root, "Child").unwrap();
+        let third = state.workspace.create_subfolder(child, "Three").unwrap();
+        let fourth = state.workspace.create_subfolder(third, "Four").unwrap();
+        state.workspace.create_folder("Five".into());
+        state.validate().unwrap();
+        state.workspace.current_mut().folders[4].parent = Some(fourth);
+        assert!(state.validate().is_err());
+        state.workspace.current_mut().folders[4].parent = None;
+        for parent in [root, child, u64::MAX] {
+            state.workspace.current_mut().folders[0].parent = Some(parent);
+            assert!(state.validate().is_err());
+        }
+        state.workspace.current_mut().folders[0].parent = None;
+        state.workspace.current_mut().folders[1].name = "\n ".into();
+        assert!(state.validate().is_err());
+        state.workspace.current_mut().folders[1].name = "Child".into();
+        state.workspace.active = state.workspace.create_space("Other".into(), None);
+        state.workspace.create_folder("Other".into());
+        state.workspace.current_mut().folders[0].parent = Some(root);
+        assert!(state.validate().is_err());
     }
 
     #[test]

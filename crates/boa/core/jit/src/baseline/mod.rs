@@ -322,11 +322,8 @@ pub(crate) fn try_enter_t1_at_depth(
     if let Some(flow) = crate::opt::try_enter_t2(context, Some(code_root.cell_ptr())) {
         return Some(flow);
     }
-    Some(execute_t1_frame(
-        context,
-        code_root.cell_ptr(),
-        native_depth,
-    ))
+    // 复用已有的可重定位根，嵌套调用和 GC 期间始终保持代码存活。
+    Some(execute_t1_frame(context, &code_root, native_depth))
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -365,8 +362,8 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
     if let Some(sfi_cell) = existing_sfi {
         let sfi = SharedFunctionInfo::from_cell(sfi_cell);
         if let Some(code_cell) = sfi.baseline_code_cell() {
+            // 只有进程共享跳板初始化成功后才会发布 T1 代码。命中时无需再次初始化。
             SharedFunctionInfo::mark_jit_used(sfi_cell);
-            let _ = jit_state_mut(context).baseline.ensure_trampoline()?;
             return Some(code_cell);
         }
         if sfi.tier() == TierState::BaselineFailed {
@@ -438,10 +435,11 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn execute_t1_frame(
     context: &mut Context,
-    code_cell_ptr: CellPtr,
+    code_root: &TempRoot,
     native_depth: u32,
 ) -> ControlFlow<CompletionRecord> {
-    let code_root = TempRoot::new(code_cell_ptr);
+    let tramps = SharedJitTrampolines::get_or_init()
+        .expect("shared trampolines initialized before T1 execution");
     let frame_depth = context.vm.frames.len();
     {
         let base = &mut jit_state_mut(context).baseline;
@@ -501,9 +499,6 @@ fn execute_t1_frame(
             native_depth,
             completion: None,
         };
-
-        let tramps = SharedJitTrampolines::get_or_init()
-            .expect("shared trampolines initialized before T1 execution");
 
         // SAFETY: `tramps` and `entry_ptr` are live RX mappings rooted process-wide and via
         // `code_root`; `rctx` lives on this stack frame and `js_fp` is fixed-address memory.

@@ -194,6 +194,61 @@ pub(super) struct Scanner {
 }
 
 impl Scanner {
+    /// 只预看首段明确的头部标签，不推进阻塞解析器的扫描游标或预加载预算。
+    fn head_hints(&mut self, text: &str, url: &Url, origin: Option<&str>) -> Vec<PreconnectHint> {
+        const LIMIT: usize = 4096;
+        let mut input = &text[..text.floor_char_boundary(LIMIT)];
+        let mut hints = Vec::new();
+        loop {
+            input = input.trim_ascii_start();
+            if let Some(doctype) = input.get(..15)
+                && doctype.eq_ignore_ascii_case("<!doctype html>")
+            {
+                input = &input[doctype.len()..];
+                continue;
+            }
+            if !input.starts_with('<') {
+                break;
+            }
+            let Some((name, false, attrs, end)) = parse_tag(input, 0) else {
+                break;
+            };
+            // 遇到 base、策略声明、脚本、模板或不明确的标签就交回正常解析。
+            if name.is_empty() || !complete_head_attrs(attrs) {
+                break;
+            }
+            input = &input[end..];
+            if name.eq_ignore_ascii_case("html") || name.eq_ignore_ascii_case("head") {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("meta")
+                && has_attr(attrs, "charset")
+                && !has_attr(attrs, "http-equiv")
+                && !has_attr(attrs, "name")
+            {
+                continue;
+            }
+            if !name.eq_ignore_ascii_case("link") {
+                break;
+            }
+            let Some(hint) = link_preconnect_hint(attrs, url, origin) else {
+                continue;
+            };
+            if has_attr(attrs, "media")
+                || find_attr(attrs, "href")
+                    .and_then(|raw| Url::parse(raw.trim_ascii()).ok())
+                    .as_ref()
+                    != Some(&hint.url)
+            {
+                break;
+            }
+            if self.record_preconnect(&hint) {
+                hints.push(hint);
+            }
+        }
+        hints
+    }
+
     /// Records an origin-level preconnect/dns-prefetch hint and returns `true` when it should be
     /// dispatched (deduplicated per origin, allowing upgrade from `dns-prefetch` to `preconnect`).
     fn record_preconnect(&mut self, hint: &PreconnectHint) -> bool {
@@ -368,8 +423,44 @@ impl Scanner {
     }
 }
 
-/// Dispatches an origin-deduplicated `<link rel="preconnect">` / `dns-prefetch` hint to the
-/// realm's transport (if any).
+/// 主文档已经绑定最终来源，首段尚未交给 DOM。只提前连接，不发资源请求。
+pub(super) fn warm_head(
+    doc: &Document,
+    runtime: &mut verve::Runtime,
+    head: &super::LoadResult,
+    text: &str,
+) {
+    if !(200..300).contains(&head.status)
+        || !matches!(head.url.scheme(), "http" | "https")
+        || !head.mime.as_deref().is_some_and(|mime| {
+            mime.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii()
+                .eq_ignore_ascii_case("text/html")
+        })
+    {
+        return;
+    }
+    let hints = {
+        let mut state = doc.state.borrow_mut();
+        if state.load.loader.is_some()
+            || state.load.ready != Ready::Loading
+            || state.url != head.url
+        {
+            return;
+        }
+        let origin = (!state.universal_access).then(|| state.document_origin(state.dom.document));
+        state
+            .load
+            .preload_scanner
+            .head_hints(text, &head.url, origin.as_deref())
+    };
+    for hint in hints {
+        verve::transport::connection_hint(runtime.context(), &hint.url, hint.kind);
+    }
+}
+
 pub(super) fn hint_preconnect(context: &boa_engine::Context, hint: PreconnectHint) {
     let should_send = shared(context)
         .borrow_mut()
@@ -597,6 +688,37 @@ fn has_attr(attrs: &str, target: &str) -> bool {
 struct AttrIter<'a> {
     src: &'a str,
     pos: usize,
+}
+
+/// 普通前瞻允许读取部分属性，提前连接则必须确认策略和凭证属性没有被截断。
+fn complete_head_attrs(attrs: &str) -> bool {
+    let mut iter = AttrIter::new(attrs);
+    let mut start = 0;
+    while let Some((name, value)) = iter.next() {
+        let raw = &attrs[start..iter.pos];
+        if !raw.as_bytes()[0].is_ascii_whitespace()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_'))
+            || raw.contains(['<', '\0'])
+        {
+            return false;
+        }
+        let Some(tail) = raw.trim_ascii_start().strip_prefix(name) else {
+            return false;
+        };
+        if let Some(after) = tail.trim_ascii_start().strip_prefix('=') {
+            let after = after.trim_ascii_start();
+            if after.is_empty()
+                || (!after.starts_with(['"', '\'']) && value.contains(['"', '\'', '`', '=']))
+            {
+                return false;
+            }
+        }
+        // 无值属性的迭代器会提前吃掉后面的空白。
+        start += raw.trim_ascii_end().len();
+    }
+    iter.pos == attrs.len() && matches!(attrs[start..].trim_ascii(), "" | "/")
 }
 
 impl<'a> AttrIter<'a> {
@@ -891,6 +1013,124 @@ mod tests {
         let (used, found) = scanner.scan(html, true, &base, &env);
         assert_eq!(used, html.len());
         found
+    }
+
+    #[test]
+    fn head_hints_stop_at_policy_and_parser_boundaries() {
+        let url = Url::parse("https://site.test/").unwrap();
+        let link = "<link rel=preconnect href=https://cdn.test crossorigin>";
+        for prefix in [
+            "<base href=https://elsewhere.test>",
+            "<meta http-equiv=Content-Security-Policy content=\"default-src 'none'\">",
+            "<meta name=referrer content=no-referrer>",
+            "<script type=importmap>",
+            "<style>",
+            "<template>",
+            "<!--",
+            "<body>",
+            "<iframe>",
+            "<link rel=stylesheet href=/style.css><script src=/app.js></script>",
+        ] {
+            let mut scanner = Scanner::default();
+            let text = format!("{prefix}{link}");
+            assert!(scanner.head_hints(&text, &url, None).is_empty(), "{prefix}");
+            assert_eq!(scanner.emitted, 0);
+        }
+        for text in [
+            "<link rel=preconnect href=/relative>",
+            "<link rel=preconnect href=https://cdn.test media=print>",
+            "<link rel=preconnect href=https://cdn.test",
+            "<link rel=preconnect href=file:///tmp>",
+        ] {
+            assert!(Scanner::default().head_hints(text, &url, None).is_empty());
+        }
+        let beyond = format!("{}{link}", " ".repeat(4096));
+        assert!(
+            Scanner::default()
+                .head_hints(&beyond, &url, None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn head_hints_reject_partial_attributes_before_credentials_and_policy() {
+        let url = Url::parse("https://site.test/").unwrap();
+        let origin = Some("https://site.test");
+        let valid = r#"<link rel="preconnect" href="https://cdn.test" crossorigin>"#;
+        for malformed in [
+            "<link rel=preconnect href=https://cdn.test = crossorigin>",
+            "<meta charset=utf-8 = http-equiv=Content-Security-Policy>",
+            "<link rel=preconnect href=https://cdn.test crossorigin=>",
+            r#"<link rel="preconnect"href="https://cdn.test" crossorigin>"#,
+        ] {
+            let mut scanner = Scanner::default();
+            let input = format!("{malformed}{valid}");
+            assert!(
+                scanner.head_hints(&input, &url, origin).is_empty(),
+                "{malformed}"
+            );
+            assert!(scanner.preconnected.is_empty());
+        }
+        let mut scanner = Scanner::default();
+        let text = format!(
+            r#"<!DOCTYPE html><html lang="en" data-dark-theme="dark">
+            <head><meta charset="utf-8">
+            <link rel="dns-prefetch" href="https://cdn.test">{valid}<script type="importmap">"#
+        );
+        let hints = scanner.head_hints(&text, &url, origin);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].kind, ConnectionHint::Dns);
+        assert_eq!(
+            hints[1].kind,
+            ConnectionHint::Connect { credentials: false }
+        );
+    }
+
+    #[test]
+    fn streaming_head_connects_before_parser_and_shares_its_budget() {
+        use crate::load::{LoadResult, Piece};
+
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut runtime = verve::Runtime::new();
+                let doc = crate::install(&mut runtime, crate::Options::default()).expect("DOM");
+                let initial = Url::parse("https://initial.test/").unwrap();
+                doc.start_load(&mut runtime, &initial);
+                let head = LoadResult {
+                    status: 200,
+                    url: Url::parse("https://final.test/").unwrap(),
+                    mime: Some("text/html; charset=utf-8".into()),
+                    headers: vec![],
+                    body: Ok(vec![]),
+                };
+                doc.document_piece(&mut runtime, Piece::Head(head));
+                let text = br#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+                    <link rel=dns-prefetch href=https://cdn.test>
+                    <link rel=preconnect href=https://cdn.test crossorigin>
+                    <link rel=preconnect href=https://final.test crossorigin>
+                    <script>window.ran = true</script>
+                    <link rel=preconnect href=https://later.test>"#;
+                doc.document_piece(&mut runtime, Piece::Bytes(text.to_vec()));
+                {
+                    let state = doc.state.borrow();
+                    assert!(state.dom.query(state.dom.document, "link").is_none());
+                    let scanner = &state.load.preload_scanner;
+                    assert_eq!(scanner.preconnected.len(), 2);
+                    assert!(scanner.preconnected["https://cdn.test:443"].anonymous);
+                    assert!(scanner.preconnected["https://final.test:443"].credentialed);
+                    assert_eq!(scanner.emitted, 0);
+                    assert!(state.load.preloads.is_empty());
+                }
+                doc.document_piece(&mut runtime, Piece::End);
+                doc.pump_loads(&mut runtime);
+                let state = doc.state.borrow();
+                assert!(state.dom.query(state.dom.document, "link").is_some());
+                assert_eq!(state.load.preload_scanner.preconnected.len(), 3);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

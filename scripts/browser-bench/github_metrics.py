@@ -25,10 +25,10 @@ _ACCOUNT = re.compile(rf"({_DECIMAL})ms\(([0-9]+)\)")
 SETTLE_MS = 6500
 
 
-def complete_window(row: dict) -> bool:
+def complete_window(row: dict, settle_ms: int = SETTLE_MS) -> bool:
     """配置的等待时间不等于实际观察时长。排除因总超时而提前结束的访问。"""
-    return (row["settle_ms"] == SETTLE_MS and math.isfinite(row["elapsed_ms"])
-            and row["elapsed_ms"] >= row["load_ms"] + SETTLE_MS)
+    return (row["settle_ms"] == settle_ms and math.isfinite(row["elapsed_ms"])
+            and row["elapsed_ms"] >= row["load_ms"] + settle_ms)
 
 
 def _integer(value: str) -> int:
@@ -58,6 +58,12 @@ def _fields(lines: list[str], prefix: str, required: str) -> dict[str, str]:
         return {key: fields[key] for key in required.split()}
     except KeyError as error:
         raise ValueError(f"missing {error.args[0]} in {prefix.strip()}") from None
+
+
+def load_window(line: str) -> dict[str, int]:
+    """回环页面无需外站资源计数，仍按同一检查行协议读取观察期。"""
+    return {key: _integer(value) for key, value in
+            _fields([line], "[check] ", "pass load_ms settle_ms").items()}
 
 
 def _live_pass(report: str, lines: list[str], number: int) -> dict:

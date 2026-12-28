@@ -31,7 +31,7 @@ verve = { path = "../..", default-features = false }
 verve-dom = { path = "../verve-dom" }
 verve-layout = { path = "../verve-layout" }
 verve-page = { path = "../verve-page" }
-verve-webview = { path = "../verve-webview", default-features = false }
+verve-webview = { path = "../verve-webview", default-features = false, features = ["svg-filters"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 rustybuzz = { version = "0.20", default-features = false, features = ["std"] }
 skrifa = { version = "0.36", default-features = false, features = ["std"] }
@@ -53,3 +53,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# 高分屏每帧处理的像素更多。只对绘制热路径优化速度，其他依赖仍优先减小下载体积。
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.verve-webview]
+opt-level = 3

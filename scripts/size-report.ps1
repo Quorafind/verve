@@ -9,7 +9,7 @@ param(
     [string]$Package = "",
     [string]$Bin = "verve",
     [string[]]$Features = @(),
-    [ValidateSet("release", "dist")]
+    [ValidateSet("release", "dist", "small")]
     [string]$Profile = "release",
     [int]$MaxBytes = 0,
     [switch]$NoBloat
@@ -25,9 +25,16 @@ if ($Package -ne "") {
 }
 
 $featureArgs = @()
-if ($Features.Count -gt 0 -and $Features -ne @("none")) {
+if ($Bin -in @("verve", "verve-dom") -and $Features.Count -gt 0) {
+    if ($Features -contains "none") {
+        $Features = @("node")
+    } elseif ($Features -notcontains "node") {
+        $Features = @("node") + @($Features)
+    }
+}
+if ($Features.Count -gt 0 -and ($Features -join ",") -ne "none") {
     $featureArgs = @("--no-default-features", "--features", ($Features -join ","))
-} elseif ($Features -eq @("none")) {
+} elseif (($Features -join ",") -eq "none") {
     $featureArgs = @("--no-default-features")
 }
 

@@ -80,6 +80,7 @@ impl Lowerer<'_, '_> {
             Op::LoadFrameReg(r) => Some(self.load_t(I64, self.args_ptr, i32::from(r.raw()) * 8)),
             Op::GuardShape(o, s) => self.lower_guard_shape(*o, *s, req_fs(fs)?)?,
             Op::TestShape(o, s) => Some(self.lower_test_shape(*o, *s)?),
+            Op::TestShapeDynamic(o, s) => Some(self.lower_test_shape_dynamic(*o, *s)?),
             Op::ToBool(v) => Some(self.lower_to_bool(*v, req_fs(fs)?)?),
             Op::GuardInt32(v) => self.lower_guard_tag(*v, INT32_TAG, req_fs(fs)?)?,
             Op::GuardNumber(v) => self.lower_guard_number(*v, req_fs(fs)?)?,
@@ -146,13 +147,19 @@ impl Lowerer<'_, '_> {
             Op::StoreHeaderShape(o, s) => self.lower_store_header_shape(*o, *s)?,
             Op::CallSelf(a) => Some(self.lower_call_self(a, req_fs(fs)?)?),
             Op::CallJs(t, r, a) => Some(self.lower_call_js(*t, *r, a, req_fs(fs)?)?),
-            Op::CallRuntime(f, a) => {
-                Some(if matches!(f, RuntimeFn::TypeOf | RuntimeFn::StrictEq) {
+            Op::CallRuntime(f, a) => Some(
+                if matches!(
+                    f,
+                    RuntimeFn::TypeOf
+                        | RuntimeFn::StrictEq
+                        | RuntimeFn::GetActualArgc
+                        | RuntimeFn::GetActualArg
+                ) {
                     self.lower_pure_runtime_call(*f, a)?
                 } else {
                     self.lower_call_runtime(*f, a, req_fs(fs)?)?
-                })
-            }
+                },
+            ),
             Op::CallNative(b, r, a) => Some(self.lower_call_native(*b, *r, a, req_fs(fs)?)?),
             Op::Intrinsic(op) => Some(self.lower_intrinsic(*op, fs)?),
         };

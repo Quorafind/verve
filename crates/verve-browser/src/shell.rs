@@ -3,6 +3,7 @@
 
 pub mod brand;
 pub mod commands;
+pub use verve_browser_components as components;
 #[cfg(feature = "devtools")]
 pub mod console;
 pub mod context_menu;

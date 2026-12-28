@@ -14,6 +14,7 @@ publish = false
 [[bin]]
 name = "verve"
 path = "src/bin/verve.rs"
+required-features = ["node"]
 
 [workspace]
 # `verve-dom`: a document for the realm, opt-in — see its README.
@@ -24,8 +25,9 @@ path = "src/bin/verve.rs"
 # `verve-net`: the browser's network service: one pool of connections for every tab, frame and worker of a process.
 # `verve-page`: shared page engine glue (layout/DOM bridge, async image decode, input protocol), with zero GPUI/Electron deps.
 # `verve-webview`: embeddable GPUI webview component (`DomView`, `DomElement`, `GpuiMeasurer`, `screenshot`), zero Electron deps.
+# `verve-browser-components`: shared layout and editing, without a GUI or a browser runtime.
 # `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
-members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout", "crates/verve-http1", "crates/verve-net"]
+members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser-components", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout", "crates/verve-http1", "crates/verve-net"]
 # Verve's dedicated JS engine (Immix Moving GC, NaN-boxed RawValue, T1/T2 JIT, boa_regex)
 # lives in its own sub-workspace for independent engine/JIT verification and lint profiles.
 exclude = ["crates/boa", "crates/taffy", "patches/resvg", "crates/verve-wasm"]
@@ -38,7 +40,7 @@ gpui = { git = "https://github.com/Quorafind/gpui", rev = "156ab9d44f90f732703f4
 gpui_platform = { git = "https://github.com/Quorafind/gpui", rev = "156ab9d44f90f732703f4a99cee0c07a3ac12875", features = ["font-kit", "wayland", "x11"] }
 # Image decoding and encoding, once for `verve-dom` (`<img>`, canvas) and `verve-electron` (`nativeImage`): the
 # codecs the browser needs and no more.
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false }
 boa_heap = { path = "crates/boa/core/heap" }
 
 # The stricter lints every workspace member crate takes (`[lints] workspace = true`); see docs/electron/style.md.
@@ -63,28 +65,28 @@ url = "2.5"
 form_urlencoded = "1.2"
 # `crypto`: the system's randomness, and the digests `crypto.subtle` answers.
 getrandom = "0.3"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
 # Node's `crypto` and `crypto.subtle`: RustCrypto's digests, key derivation, the AES block
 # cipher and GHASH — GCM, CBC, CTR and the key wrap are built on those in `crypto.rs`.
-md-5 = "0.10"
-hmac = "0.12"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-hkdf = "0.12"
-scrypt = { version = "0.11", default-features = false }
-aes = "0.8"
-ghash = "0.5"
+md-5 = { version = "0.10", optional = true }
+hmac = { version = "0.12", optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
+hkdf = { version = "0.12", optional = true }
+scrypt = { version = "0.11", default-features = false, optional = true }
+aes = { version = "0.8", optional = true }
+ghash = { version = "0.5", optional = true }
 # Public-key cryptography (`node:crypto` & `crypto.subtle`): RSA (generate, PKCS#1 v1.5, PSS,
 # OAEP), ECDSA/ECDH (P-256, P-384), Ed25519 (via `ring`, already in the graph for rustls),
 # and X25519.
-rsa = { version = "0.9", default-features = false, features = ["std", "sha2", "sha1", "pem"] }
-p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "pem"] }
-p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "pem"] }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "precomputed-tables"] }
-rand_core = "0.6"
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2", "sha1", "pem"], optional = true }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "pem"], optional = true }
+p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "pem"], optional = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "precomputed-tables"], optional = true }
+rand_core = { version = "0.6", optional = true }
 # `zlib` and the compression streams: deflate by miniz_oxide, in Rust, and brotli.
 flate2 = "1"
-crc32fast = "1"
+crc32fast = { version = "1", optional = true }
 brotli = "8"
 # Read-only memory-mapped code cache packs so large cached modules stay file-backed instead of
 # duplicating tens of megabytes into private heap memory.
@@ -92,7 +94,7 @@ brotli = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # `Intl.Segmenter`: grapheme clusters, words and sentences, by Unicode's rules (UAX #29).
-unicode-segmentation = "1.12"
+unicode-segmentation = { version = "1.12", optional = true }
 # The zone the system's clock is set to, by its IANA name: `Intl`'s default `timeZone`.
 # WebAssembly, run by an interpreter written in Rust. Only with the `wasm` feature.
 wasmi = { version = "0.35", optional = true }
@@ -118,7 +120,7 @@ x509-parser = { version = "0.18", optional = true }
 
 # The HTTP/1 message parser `http` reads with: a crate of its own, so that `verve-net` uses it
 # without compiling the kernel.
-verve-http1 = { path = "crates/verve-http1" }
+verve-http1 = { path = "crates/verve-http1", optional = true }
 
 # `module.stripTypeScriptTypes`: oxc's TypeScript parser, for the spans the strip mode blanks
 # out, and its transformer and printer for the transform mode. 0.146 is the newest oxc that
@@ -141,16 +143,16 @@ base64 = { version = "0.23", optional = true }
 
 # Native OS I/O, TLS, sockets, memory-mapped code caches, and system timezones (excluded on wasm32).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-ring = "0.17"
-memmap2 = "0.9"
-iana-time-zone = "0.1"
-mio = { version = "1.2", features = ["net", "os-poll", "os-ext"] }
-socket2 = { version = "0.6", features = ["all"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
-rustls-native-certs = "0.8"
-webpki-roots = "1.0"
-rustls-pemfile = "2.2"
-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+ring = { version = "0.17", optional = true }
+memmap2 = { version = "0.9", optional = true }
+iana-time-zone = { version = "0.1", optional = true }
+mio = { version = "1.2", features = ["net", "os-poll", "os-ext"], optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+webpki-roots = { version = "1.0", optional = true }
+rustls-pemfile = { version = "2.2", optional = true }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b", "js"] }
@@ -167,15 +169,33 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 [features]
 # Every API Verve carries by default. An Electron build turns off what its compatibility target
 # does not need, one switch at a time; see `docs/electron/size.md`.
-default = ["npm", "typescript", "wasm", "napi", "sqlite", "dns-records", "x509", "brotli", "diagnostics"]
+default = ["node", "web-platform", "npm", "typescript", "wasm", "napi", "sqlite", "dns-records", "x509", "brotli", "diagnostics"]
+node = ["native-http", "web-crypto", "code-cache", "dep:crc32fast"]
+web-platform = ["web-crypto", "indexeddb", "web-worker", "websocket", "intl", "url-pattern", "compression-streams"]
+crypto-primitives = [
+    "dep:aes", "dep:ghash", "dep:hkdf", "dep:md-5", "dep:pbkdf2", "dep:scrypt", "dep:sha1", "dep:sha2", "dep:hmac",
+    "dep:p256", "dep:p384", "dep:rand_core", "dep:ring", "dep:rsa", "dep:x25519-dalek",
+]
+web-crypto = ["crypto-primitives"]
+indexeddb = []
+web-worker = []
+native-http = [
+    "crypto-primitives", "dep:verve-http1", "dep:mio", "dep:socket2", "dep:rustls",
+    "dep:rustls-native-certs", "dep:webpki-roots", "dep:rustls-pemfile",
+]
+websocket = ["native-http", "dep:tungstenite"]
+intl = ["dep:unicode-segmentation", "dep:iana-time-zone"]
+url-pattern = []
+compression-streams = ["dep:crc32fast"]
 # Runtime diagnostics (`VERVE_JS_PROFILE` sampling profiler). Embedders like `electron` can turn
 # this off in shipping builds to save binary size.
 diagnostics = []
 # The npm installer: an embedder that installs no packages leaves out its HTTP client.
-npm = ["dep:ureq", "dep:tar", "dep:base64"]
+npm = ["node", "dep:ureq", "dep:tar", "dep:base64"]
 # `module.stripTypeScriptTypes`: oxc's TypeScript parser and transformer. Without it the
 # function is still there and throws `ERR_NOT_SUPPORTED`.
 typescript = [
+    "node",
     "dep:oxc_allocator",
     "dep:oxc_ast",
     "dep:oxc_ast_visit",
@@ -189,9 +209,9 @@ typescript = [
 # `WebAssembly`, run by wasmi. Without it there is no `WebAssembly` global.
 wasm = ["dep:wasmi"]
 # Node-API (N-API v10) native `.node` addons via `require` and `process.dlopen`.
-napi = ["dep:verve-napi"]
+napi = ["node", "dep:verve-napi"]
 # Native `node:sqlite` (`DatabaseSync`, `StatementSync`, `backup`) via bundled SQLite.
-sqlite = ["dep:libsqlite3-sys"]
+sqlite = ["node", "dep:libsqlite3-sys"]
 # `dns.resolve4/6/Txt/Srv`: record queries by hickory. Without it only `dns.lookup` answers.
 dns-records = ["dep:hickory-resolver"]
 # `getPeerCertificate`'s subject, issuer, validity and SANs, by x509-parser. Without it the
@@ -205,7 +225,8 @@ brotli = []
 jit = ["boa_engine/jit"]
 # Every runtime made with `Runtime::new` keeps a code cache in `VERVE_CODE_CACHE`, as `verve run`
 # does: for running whole test suites with one. An embedder sets its directory itself.
-code-cache-env = []
+code-cache = ["dep:memmap2", "dep:hmac", "dep:sha2"]
+code-cache-env = ["code-cache"]
 
 [[example]]
 name = "jit_probe"
@@ -215,6 +236,7 @@ required-features = ["jit"]
 [[test]]
 name = "run_as_node"
 harness = false
+required-features = ["node"]
 
 [dev-dependencies]
 serde_json = "1"
@@ -355,6 +377,32 @@ opt-level = 3
 # can build the shipping profile without changing the release one.
 [profile.dist]
 inherits = "release"
+
+# 嵌入式分发优先体积。保留 unwind，让页面线程仍可捕获 panic。
+[profile.small]
+inherits = "release"
+opt-level = "z"
+
+[profile.small.package.boa_core]
+opt-level = "z"
+[profile.small.package.boa_builtins]
+opt-level = "z"
+[profile.small.package.boa_engine]
+opt-level = "z"
+[profile.small.package.boa_parser]
+opt-level = "z"
+[profile.small.package.boa_heap]
+opt-level = "z"
+[profile.small.package.boa_jit_abi]
+opt-level = "z"
+[profile.small.package.boa_regex]
+opt-level = "z"
+[profile.small.package.boa_interner]
+opt-level = "z"
+[profile.small.package.boa_string]
+opt-level = "z"
+[profile.small.package.regress]
+opt-level = "z"
 
 # Release code with symbols and line tables, for a sampling profiler: the recipe is in
 # docs/electron/perf-js.md. The release and dist binaries are unchanged by it.

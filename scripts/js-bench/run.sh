@@ -12,7 +12,7 @@
 #   scripts/js-bench/run.sh --jit-only --profile out/prof --trace --only vdom <verve.exe> [node]
 #
 # The columns are the ones docs/electron/perf-js.md's tables use, so a row pastes straight in.
-# The test names are bench.js's fourteen (or classic.js's five with --classic, frontend.js's four
+# The test names are bench.js's fourteen (or classic.js's five with --classic, frontend.js's five
 # with --frontend), the probe names scaling.js's; a probe is timed at n and at 4n, and a ratio
 # above 8 is super-linear, above 5 suspicious.
 #

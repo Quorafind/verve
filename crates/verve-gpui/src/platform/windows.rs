@@ -64,6 +64,8 @@ struct Hook {
     destroyed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Whether the window covers its display: it is then not dragged, resized or maximized.
     fullscreen: Cell<bool>,
+    frameless: bool,
+    movable: bool,
     resizable: Cell<bool>,
     maximizable: Cell<bool>,
     /// What the page says the window is dragged by.
@@ -183,6 +185,8 @@ impl Native {
             look: RefCell::new(None),
             destroyed: RefCell::new(None),
             fullscreen: Cell::new(false),
+            frameless: !crate::window::framed(options),
+            movable: options.movable,
             resizable: Cell::new(options.resizable),
             maximizable: Cell::new(options.maximizable),
             drag: RefCell::new(Vec::new()),
@@ -666,13 +670,20 @@ unsafe extern "system" fn procedure(
         return w::MA_NOACTIVATE as LRESULT;
     }
     let result = sys!(w::CallWindowProcW(previous, hwnd, msg, wparam, lparam));
-    let sizing = [w::HTTOP, w::HTTOPLEFT, w::HTTOPRIGHT].contains(&(result as u32));
-    if msg == w::WM_NCHITTEST && (hook.fullscreen.get() || (!hook.resizable.get() && sizing)) {
-        // GPUI's answers (drag area, top edge) are for a window that is not full screen and
-        // resizable. GPUI tests the top edge before the drag area, so a drag bar that reaches the
-        // top of a window that cannot be resized is answered here.
-        let dragged = !hook.fullscreen.get() && in_drag_area(hwnd, lparam, &hook.drag.borrow());
-        return if dragged { w::HTCAPTION } else { w::HTCLIENT } as LRESULT;
+    if msg == w::WM_NCHITTEST {
+        if hook.fullscreen.get() {
+            return w::HTCLIENT as LRESULT;
+        }
+        // GPUI 用上一帧的鼠标命中判断拖窗。退出全屏或布局变化后，系统可在
+        // 鼠标移动前查询新位置。无边框窗口按本次坐标判断，保留可缩放边缘。
+        let hit = result as u32;
+        let page = hook.frameless && matches!(hit, w::HTCLIENT | w::HTCAPTION);
+        let fixed_top =
+            !hook.resizable.get() && matches!(hit, w::HTTOP | w::HTTOPLEFT | w::HTTOPRIGHT);
+        if page || fixed_top {
+            let dragged = hook.movable && in_drag_area(hwnd, lparam, &hook.drag.borrow());
+            return if dragged { w::HTCAPTION } else { w::HTCLIENT } as LRESULT;
+        }
     }
     match msg {
         w::WM_GETMINMAXINFO => limit_tracking(hwnd, lparam, hook.limits.get()),
@@ -698,6 +709,9 @@ unsafe extern "system" fn procedure(
 
 /// Whether the screen point of a `WM_NCHITTEST` is in one of the rectangles of the window's content.
 fn in_drag_area(hwnd: HWND, lparam: LPARAM, area: &[Rect]) -> bool {
+    if area.is_empty() {
+        return false;
+    }
     let mut at = POINT {
         x: (lparam & 0xffff) as i16 as i32,
         y: ((lparam >> 16) & 0xffff) as i16 as i32,

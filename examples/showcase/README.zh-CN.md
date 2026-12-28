@@ -43,6 +43,7 @@ node browser/run-all.mjs verve-browser
 ./electron electron-asar/02-spa-dashboard.asar
 ./electron electron-asar/03-list2000-scroll.asar
 ./electron electron-asar/04-cjk-markdown-files.asar
+./electron electron-asar/06-browser-components.asar
 ```
 
 | 场景包 | 验证内容 |
@@ -51,6 +52,7 @@ node browser/run-all.mjs verve-browser
 | `02-spa-dashboard.asar` | 现代 SPA 工作台：CSS 自定义属性深浅主题切换、实时搜索过滤、批量新增 100 条 DOM 增量更新与耗时统计 |
 | `03-list2000-scroll.asar` | 2,000 行大列表布局与 60 fps 平滑滚轮滚动，带实时 FPS 与 `scrollHeight` 监测 |
 | `04-cjk-markdown-files.asar` | 中/日/韩/Emoji 混排、内联 SVG 图标、Markdown 实时预览、原生文件保存/打开对话框及后台非阻塞 `fs.promises` 读写 |
+| `06-browser-components.asar` | Verve 色彩志。启用 `browser-components` 后可拖动左右面板、切换顶部标签、隐藏单个按钮。普通 Electron 和未启用特性的版本可离线翻阅画册。 |
 | `replace-installed-app/` | 零风险 PowerShell 助手脚本：在独立沙盒**副本**中替换任意已安装 Electron 应用（如 Obsidian）的可执行文件，绝不触碰原安装目录与个人数据 |
 
 ### 一键自动回归与耗时对比

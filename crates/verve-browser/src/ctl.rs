@@ -208,12 +208,10 @@ fn handle_client(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let Ok(cloned) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(cloned);
+    // Windows 上 try_clone 可能产生可继承的套接字。首条请求与渲染器启动
+    // 重叠时，子进程会延长连接寿命，让读到 EOF 才返回的控制台一直等待。
     let mut line = String::new();
-    let Ok(n) = reader.read_line(&mut line) else {
+    let Ok(n) = BufReader::new(&stream).read_line(&mut line) else {
         return;
     };
     if n == 0 {
@@ -261,6 +259,8 @@ fn handle_client(
             let _ = writeln!(stream, "ERR timed out waiting for browser window");
         }
     }
+    // 协议是一问一答。显式结束写端，让响应边界与其他句柄的释放时间无关。
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn parse_opt_index(arg: &str, usage: &str) -> Result<Option<usize>, String> {
@@ -400,6 +400,32 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_receives_eof_before_a_retained_socket_is_closed() {
+        use std::io::Read;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // 模拟新进程在接收首条查询时持有的套接字副本。
+        let retained = stream.try_clone().unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        writeln!(client, "test elements").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || handle_client(stream, "test", &tx));
+            let request = rx.recv_blocking().unwrap();
+            assert!(matches!(request.command, ControlCommand::Elements));
+            request.respond("{}".into());
+        });
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "{}\n");
+        drop(retained);
+    }
 
     #[test]
     fn endpoint_tokens_are_fixed_width_hex() {
