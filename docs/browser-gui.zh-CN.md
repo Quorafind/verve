@@ -79,7 +79,7 @@ cargo test --locked -p verve-browser --no-default-features --test browser shell:
 3. **显示和驱动帧**。用 `shell::surface::present` 把视图提交到 `PageSurface`。
    [GPUI](../crates/verve-browser/src/ui/surface.rs) 直接更新 `DomView`。
    [Rune](../crates/verve-browser/src/rune_ui/browser.rs) 用 `SoftwareSurface`
-   保留最新快照、显示清单和媒体表，只栅格化可见分栏和预览页。用 `FrameScheduler::observe`
+   保留最新快照、显示清单和媒体表，只绘制可见分栏和预览页。用 `FrameScheduler::observe`
    接收回执。有显示回调的宿主使用 `request` 和 `dispatch`，轮询宿主使用 `tick`。
 4. **适配输入**。把平台事件转换成 `shell::keys::KeyInput` 或 `verve_page::PageInput`。
    可以复用 `UrlEditor`、`PaletteModel`、`PageMenu` 和 `verve_webview::popup::Popup`。
@@ -136,10 +136,35 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
   补齐缺字，需要系统安装相应字体。可变网页字体按 CSS 和字体本身的范围选择
   `wght` 字重，排版、度量和绘制使用相同坐标。每条规则最多缓存 64 个字重，
   超过上限时尝试后续候选。其他变化轴仍用默认值，暂缺彩色字形。
-- [PagePixels](../crates/verve-browser/src/rune_ui/pixels.rs) 按设备像素比绘制可见网页，
-  输入和页面布局仍使用逻辑像素。单帧最多 64 MiB，单边上限 8192 像素。
+
+## 网页合成与视频
+
+两个窗口后端按 [paint_steps](../crates/verve-webview/src/plan/steps.rs) 遍历同一份视口计划。
+相邻的不透明填充和边框可以合并，滤镜、蒙版和组透明度保留边界。
+[简单变换和透明度](../crates/verve-webview/src/plan/gpu.rs)、
+[离屏缓存键](../crates/verve-webview/src/effect_key.rs) 和视频增量同步均由公共层处理。
+
+- Rune 根据窗口当前渲染器切换。[GPU 场景](../crates/verve-browser/src/rune_ui/pixels/scene.rs)
+  使用原生矩形、渐变、阴影、图片和裁剪层。文字、SVG、超过短边一半的非对称圆角
+  和复杂效果由共享软件画笔生成局部纹理，下一帧按内容复用。
+  背景滤镜和混合需要较早的绘制结果，先合成到最后一个
+  依赖背景的命令组，再继续绘制其余层。
+- [视频直通](../crates/verve-browser/src/rune_ui/video.rs) 按节点复用 `NativeSurface`。
+  解码线程发布新帧后，UI 按帧序号更新表面，普通换帧无需重排或重绘整页。
+  两端都向解码器报告裁剪前的显示物理尺寸。当前 Windows 媒体后端提供 BGRA 字节，
+  独占时可以直接移交缓冲区，上传 GPU 仍有一次传输。历史截图按需冻结当前帧。
+  后台标签释放表面前会把已取走的暂停帧归还媒体通道，解码器已更新或移除的帧优先。
+- `--cpu`、设备降级、纹理超预算和必须采样直通视频的复杂效果使用整页软件绘制。
+  [PagePixels](../crates/verve-browser/src/rune_ui/pixels.rs) 使用逻辑坐标布局和命中，
+  按设备比例绘制。每帧页面纹理预算 64 MiB，单边上限 8192 像素，视频表面单独管理。
   设备缩放导致超限时会降低采样率，逻辑视口本身超限时显示提示。
-  网页使用软件栅格化。Rune 可使用 GPU 合成窗口，尚未接入 GPUI 的视频直出和网页 GPU 合成。
+
+有 GPU 适配器时可单独运行以下整窗对照。Windows 视频用例还需要 Media Foundation
+和带 libx264 的 ffmpeg，在临时目录生成无声测试片，检验换帧、色序、圆角和前景遮挡。
+
+```powershell
+cargo test --locked -p verve-browser --no-default-features --features rune,devtools --test rune composition:: -- --ignored
+```
 
 ## 离线复现与截图
 

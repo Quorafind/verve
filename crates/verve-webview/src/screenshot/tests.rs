@@ -92,6 +92,37 @@ fn device_viewport_scales_subpixel_boxes_glyph_size_and_pen_once() {
     // 字形左上角偏移已是设备像素，不再乘比例。
     assert_eq!(pixel(&frame, 13, 19), [0, 0, 0, 255]);
     assert_eq!(pixel(&frame, 12, 19), [255; 4]);
+    // 同一字形经局部图层平移和蒙版嵌套后，仍使用宿主字形及原始 DPR。
+    let mut commands = plan::plan(&list, &|_| None).commands;
+    commands.insert(
+        0,
+        Command {
+            clip: None,
+            shape: Shape::MaskBegin(Arc::new(plan::MaskPlan {
+                bounds: Rect::new(4., 7., 5., 5.),
+                layers: vec![],
+                clip_shape: Some(verve_layout::ClipPathShape::Circle {
+                    cx: 2.5,
+                    cy: 2.5,
+                    r: 2.5,
+                }),
+            })),
+        },
+    );
+    commands.push(Command {
+        clip: None,
+        shape: Shape::MaskEnd,
+    });
+    let raster = LayerRaster {
+        list: &list,
+        images: &images,
+        videos: &videos,
+        glyphs: &Sample(16.),
+        scale: 2.,
+    };
+    let tile = raster.render(&commands, (7, 11), (12, 14), None).unwrap();
+    assert_eq!(pixel(&tile, 6, 8), [0, 0, 0, 255]);
+    assert_eq!(pixel(&tile, 5, 8), [0; 4]);
     let screenshot = render_with_text(
         &list,
         &images,

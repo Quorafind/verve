@@ -68,12 +68,7 @@ pub(crate) fn bake_clip_box(full: Rect, viewport: Rect, scale: f32) -> Option<Re
     }
 }
 
-/// Returns `Some([tx, ty])` when `m` is a pure 2D translation (identity linear part).
-pub(crate) fn pure_translation([a, b, c, d, e, f]: [f32; 6]) -> Option<[f32; 2]> {
-    const EPS: f32 = 1e-4;
-    ((a - 1.).abs() < EPS && b.abs() < EPS && c.abs() < EPS && (d - 1.).abs() < EPS)
-        .then_some([e, f])
-}
+pub(crate) use crate::plan::gpu::pure_translation;
 
 /// Bakes a CSS `filter` group into a device-pixel pixmap.
 pub(crate) fn bake_filter(
@@ -562,13 +557,7 @@ pub(crate) fn bake_shadow_cutout(
         spread,
         color,
     } = shadow;
-    let reach = (blur.max(0.) * 1.5).ceil() + 2.;
-    let shape = Rect::new(
-        bounds.x + offset[0] - spread - reach,
-        bounds.y + offset[1] - spread - reach,
-        bounds.width + 2. * (spread + reach),
-        bounds.height + 2. * (spread + reach),
-    );
+    let shape = crate::plan::shadow_bounds(bounds, offset, blur, spread);
     let clipped = match bake_clip_box(shape, viewport, scale) {
         Some(vp) => shape.intersection(&vp)?,
         None => shape,

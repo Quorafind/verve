@@ -29,10 +29,8 @@ use verve_layout::{
 };
 use verve_page::{VideoFrame, VideoFrameTable};
 
-mod effect_key;
-
-use effect_key::{
-    hash_commands, hash_filters, hash_mask_plan, hash_paint, hash_rect_shifted,
+use crate::effect_key::{
+    self, hash_commands, hash_filters, hash_mask_plan, hash_paint, hash_rect_shifted,
     hash_viewport_if_clipped,
 };
 
@@ -188,7 +186,7 @@ impl Pictures {
                 videos,
                 scale,
             };
-            crate::masked::bake(surface, group, mask, ctx)
+            crate::masked::bake(surface, group, mask, ctx, None)
         })
     }
 
@@ -582,13 +580,7 @@ impl Pictures {
             color,
         } = shadow;
         let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
-        let reach = (blur.max(0.) * 1.5).ceil() + 2.;
-        let shape = Rect::new(
-            bounds.x + offset[0] - spread - reach,
-            bounds.y + offset[1] - spread - reach,
-            bounds.width + 2. * (spread + reach),
-            bounds.height + 2. * (spread + reach),
-        );
+        let shape = crate::plan::shadow_bounds(bounds, offset, blur, spread);
         shape.intersection(&viewport)?;
         let mut hasher = self.effect_hasher(list, scale, 12, &[], shift);
         hash_rect_shifted(&mut hasher, bounds, shift, scale);
@@ -771,51 +763,18 @@ impl Pictures {
     /// Applies an incremental direct-channel video update, moving uniquely owned frame pixel
     /// buffers directly into GPU sprite images without retaining a duplicate `VideoFrameTable`
     /// copy in CPU RAM.
-    pub(crate) fn apply_live_videos(
-        &mut self,
-        mut table: VideoFrameTable,
-        removed: &[NodeId],
-    ) -> bool {
-        let mut changed = false;
-        for &node in removed {
-            if let Some((_, mut old)) = self.by_video.remove(&node) {
-                old.give_up(&mut self.retired);
-                changed = true;
-            }
-        }
-        let nodes: Vec<NodeId> = table.iter().map(|(&node, _)| node).collect();
-        for node in nodes {
-            let Some(frame) = table.take(node) else {
-                continue;
-            };
-            let seq = frame.seq;
-            if self
-                .by_video
-                .get(&node)
-                .is_some_and(|(seen_seq, _)| *seen_seq == seq)
-            {
-                continue;
-            }
-            if let Some((_, mut old)) = self.by_video.remove(&node) {
+    pub(crate) fn apply_live_videos(&mut self, table: VideoFrameTable, removed: &[NodeId]) -> bool {
+        table.apply_delta(removed, &mut self.by_video, |_, frame, old| {
+            if let Some(mut old) = old {
                 old.give_up(&mut self.retired);
             }
-            if let Some(plain) = video_picture(frame).map(Arc::new) {
-                self.by_video.insert(
-                    node,
-                    (
-                        seq,
-                        Picture {
-                            plain,
-                            faded: None,
-                            drawn: false,
-                            idle: 0,
-                        },
-                    ),
-                );
-                changed = true;
-            }
-        }
-        changed
+            Some(Picture {
+                plain: Arc::new(video_picture(frame?)?),
+                faded: None,
+                drawn: false,
+                idle: 0,
+            })
+        })
     }
 
     /// Returns the GPU sprite image for the latest video frame of `node` at `opacity`.
@@ -1249,13 +1208,6 @@ fn expand_rect(rect: Rect, margin: f32) -> Rect {
     )
 }
 
-fn rect_contains(outer: Rect, inner: Rect) -> bool {
-    inner.x >= outer.x
-        && inner.y >= outer.y
-        && inner.x + inner.width <= outer.x + outer.width
-        && inner.y + inner.height <= outer.y + outer.height
-}
-
 impl Picture {
     /// Whether the picture is kept: a frame drew it, or fewer than `grace` frames have not.
     fn keep(&mut self, retired: &mut Vec<Arc<RenderImage>>, grace: u32) -> bool {
@@ -1332,10 +1284,7 @@ fn page_picture(frames: &ImageFrames, frame_idx: usize) -> Option<RenderImage> {
 /// the media backend or an offscreen effect snapshot.
 fn video_picture(frame: Arc<VideoFrame>) -> Option<RenderImage> {
     let (width, height) = (frame.width, frame.height);
-    let bytes = match Arc::try_unwrap(frame) {
-        Ok(owned) => Arc::try_unwrap(owned.pixels).unwrap_or_else(|shared| (*shared).clone()),
-        Err(shared) => (*shared.pixels).clone(),
-    };
+    let bytes = frame.into_bgra()?;
     let image = image::RgbaImage::from_raw(width, height, bytes)?;
     Some(RenderImage::new(vec![image::Frame::new(image)]))
 }

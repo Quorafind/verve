@@ -100,6 +100,19 @@ pub struct VideoFrame {
     pub pixels: Arc<Vec<u8>>,
 }
 
+impl VideoFrame {
+    /// 校验紧密排列的 BGRA 帧。两层引用均独占时直接移交解码缓冲区。
+    pub fn into_bgra(self: Arc<Self>) -> Option<Vec<u8>> {
+        let len = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)?;
+        if len == 0 || self.pixels.len() != len {
+            return None;
+        }
+        Some(Arc::unwrap_or_clone(Arc::unwrap_or_clone(self).pixels))
+    }
+}
+
 /// 按 DOM `NodeId` 索引的当前视频帧快照表（独立于 `DisplayList` 与 `ImageTable`）。
 #[derive(Clone, Debug, Default)]
 pub struct VideoFrameTable {
@@ -130,6 +143,41 @@ impl VideoFrameTable {
 
     pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &Arc<VideoFrame>)> {
         self.frames.iter()
+    }
+
+    pub fn into_frames(self) -> impl Iterator<Item = (NodeId, Arc<VideoFrame>)> {
+        self.frames.into_iter()
+    }
+
+    /// 将直通增量应用到当前文档的纹理表，未提及的节点保持不变。
+    /// 回调接收节点、新帧及可复用的旧纹理。移除时新帧为空，回调仅负责回收。
+    /// 若上传失败，返回 None 清除旧纹理。返回值表示是否需要重绘。
+    pub fn apply_delta<T>(
+        self,
+        removed: &[NodeId],
+        current: &mut HashMap<NodeId, (u64, T)>,
+        mut update: impl FnMut(NodeId, Option<Arc<VideoFrame>>, Option<T>) -> Option<T>,
+    ) -> bool {
+        let mut changed = false;
+        for &node in removed {
+            if let Some((_, old)) = current.remove(&node) {
+                let _ = update(node, None, Some(old));
+                changed = true;
+            }
+        }
+        for (node, frame) in self.into_frames() {
+            let seq = frame.seq;
+            if current.get(&node).is_some_and(|(seen, _)| *seen == seq) {
+                continue;
+            }
+            let old = current.remove(&node).map(|(_, value)| value);
+            changed |= old.is_some();
+            if let Some(value) = update(node, Some(frame), old) {
+                current.insert(node, (seq, value));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// 比较两份视频帧表是否指向完全相同的节点集合与帧序号（无需逐像素比较）。
@@ -180,13 +228,25 @@ impl LiveVideoFrames {
         self.revision.load(Ordering::Acquire)
     }
 
+    /// 按完整显示框上报物理尺寸，局部裁剪或滚动不应改变解码分辨率。
+    pub fn report_bounds(&self, node: NodeId, bounds: verve_dom::Rect, scale: f32) {
+        if ![bounds.width, bounds.height, scale]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+        {
+            return;
+        }
+        let physical = |side: f32| (side * scale.max(1.)).ceil() as u32;
+        self.set_display_size(node, physical(bounds.width), physical(bounds.height));
+    }
+
     /// 上报 `node` 当前在屏幕上实际绘制的物理像素尺寸（按 16px 量化防抖，无变化不取写锁）。
     pub fn set_display_size(&self, node: NodeId, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
-        let qw = ((width + 15) & !15).max(16);
-        let qh = ((height + 15) & !15).max(16);
+        let qw = width.saturating_add(15) & !15;
+        let qh = height.saturating_add(15) & !15;
         if let Ok(guard) = self.display_sizes.read()
             && guard.get(&node).copied() == Some((qw, qh))
         {
@@ -300,6 +360,30 @@ impl LiveVideoFrames {
         };
         *last_rev = self.revision.load(Ordering::Acquire);
         Some((VideoFrameTable::new(std::mem::take(&mut *guard)), removed))
+    }
+
+    /// 后台标签释放直通表面前，归还尚无后续帧的画面，暂停时也能再次取出。
+    /// 仅供同一文档的单消费者调用。复制纹理时不阻塞解码线程，写回时再确认节点状态。
+    pub fn restore_taken(&self, capture: impl FnOnce() -> Arc<VideoFrameTable>) {
+        {
+            let frames = self.frames.read().unwrap_or_else(|e| e.into_inner());
+            let live = self.live_nodes.lock().unwrap_or_else(|e| e.into_inner());
+            if frames.len() == live.len() {
+                return;
+            }
+        }
+        let saved = capture();
+        let mut frames = self.frames.write().unwrap_or_else(|e| e.into_inner());
+        let live = self.live_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let before = frames.len();
+        for (&node, frame) in saved.iter() {
+            if live.contains(&node) {
+                frames.entry(node).or_insert_with(|| Arc::clone(frame));
+            }
+        }
+        if frames.len() != before {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn notify_waker(&self) -> bool {
@@ -486,6 +570,92 @@ fn coalesce_updates(updates: Vec<(NodeId, u64, MediaUpdate)>) -> Vec<(NodeId, u6
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    fn sample_frame(seq: u64) -> Arc<VideoFrame> {
+        Arc::new(VideoFrame {
+            seq,
+            width: 1,
+            height: 1,
+            pixels: Arc::new(vec![1, 2, 3, 255]),
+        })
+    }
+
+    #[test]
+    fn video_bgra_moves_unique_pixels_and_checks_size() {
+        let frame = sample_frame(1);
+        let original = frame.pixels.as_ptr();
+        let mut copy = Arc::clone(&frame).into_bgra().unwrap();
+        copy[0] = 0;
+        assert_eq!(frame.pixels[0], 1);
+        let moved = frame.into_bgra().unwrap();
+        assert_eq!(moved.as_ptr(), original);
+
+        for (width, height) in [(0, 1), (2, 1), (u32::MAX, u32::MAX)] {
+            let invalid = Arc::new(VideoFrame {
+                width,
+                height,
+                ..(*sample_frame(1)).clone()
+            });
+            assert!(invalid.into_bgra().is_none());
+        }
+    }
+
+    #[test]
+    fn video_delta_updates_only_changed_nodes_and_retires_stale_images() {
+        let delta = |seq| VideoFrameTable::new(HashMap::from([(7, sample_frame(seq))]));
+        let mut current = HashMap::from([(7, (1, 10)), (8, (2, 20)), (9, (3, 30))]);
+        assert!(!delta(1).apply_delta(&[], &mut current, |_, _, _| unreachable!()));
+        let mut retired = Vec::new();
+        assert!(
+            delta(2).apply_delta(&[8, 8], &mut current, |node, frame, old| {
+                retired.push((node, old.unwrap()));
+                frame.map(|_| 40)
+            })
+        );
+        assert_eq!(retired, [(8, 20), (7, 10)]);
+        assert_eq!(current, HashMap::from([(7, (2, 40)), (9, (3, 30))]));
+        assert!(delta(3).apply_delta(&[], &mut current, |_, _, _| None));
+        assert!(!current.contains_key(&7));
+        assert!(!delta(4).apply_delta(&[], &mut current, |_, _, _| None));
+    }
+
+    #[test]
+    fn releasing_surfaces_restores_only_unreplaced_live_frames() {
+        let live = LiveVideoFrames::new();
+        live.restore_taken(|| unreachable!("没有直通帧时不读取表面"));
+        for node in 1..=3 {
+            live.set_frame(node, sample_frame(1));
+        }
+        let mut revision = 0;
+        let (taken, _) = live.take_if_changed(&mut revision).unwrap();
+        live.restore_taken(|| {
+            live.set_frame(2, sample_frame(2));
+            live.remove_frame(3);
+            Arc::new(taken)
+        });
+        live.restore_taken(|| unreachable!("已有完整画面"));
+        let (next, removed) = live.take_if_changed(&mut revision).unwrap();
+        assert_eq!(next.get(1).unwrap().seq, 1);
+        assert_eq!(next.get(2).unwrap().seq, 2);
+        assert!(next.get(3).is_none());
+        assert_eq!(removed, [3]);
+        live.restore_taken(|| Arc::new(next));
+        assert!(live.take_if_changed(&mut revision).is_some());
+    }
+
+    #[test]
+    fn video_bounds_scale_round_and_saturate() {
+        use verve_dom::Rect;
+        let live = LiveVideoFrames::new();
+        let bounds = Rect::new(-100., -200., 32.25, 16.);
+        live.report_bounds(7, bounds, 1.5);
+        assert_eq!(live.display_size(7), Some((64, 32)));
+        live.report_bounds(7, bounds, f32::NAN);
+        live.report_bounds(7, Rect::new(0., 0., 0., 20.), 1.);
+        assert_eq!(live.display_size(7), Some((64, 32)));
+        live.report_bounds(7, Rect::new(0., 0., f32::MAX, 1.), 2.);
+        assert_eq!(live.display_size(7), Some((u32::MAX - 15, 16)));
+    }
 
     #[test]
     fn live_video_frames_tracks_revisions_and_invokes_direct_waker() {

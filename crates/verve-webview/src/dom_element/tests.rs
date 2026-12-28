@@ -1,11 +1,10 @@
 //! Tests of the GPU fast paths and of the quads painted for boxes: which rounded-clip and
 //! opacity groups the GPU paints, the backdrop of a border, and the radii of an outer shadow.
 
-use super::fast_path::{
-    command_fits_rounded_gpu, commands_pairwise_disjoint, edge_strip_radii,
-    flatten_rounded_clip_group,
-};
 use super::*;
+use crate::plan::flatten_gpu_group;
+use crate::plan::gpu::commands_pairwise_disjoint;
+use crate::plan::rounded::{command_fits_rounded_gpu, edge_strip_radii};
 
 #[test]
 fn rounded_clip_gpu_accepts_full_bleed_and_edge_strips_and_rejects_partial_corner_bleed() {
@@ -143,7 +142,7 @@ fn rounded_clip_gpu_flattens_axis_aligned_transforms() {
             shape: Shape::TransformEnd,
         },
     ];
-    let flat = flatten_rounded_clip_group(&progress).expect("scaleX progress flattens");
+    let flat = flatten_gpu_group(&progress).expect("scaleX progress flattens");
     assert_eq!(flat.len(), 1);
     match &flat[0].shape {
         Shape::Fill { bounds, .. } => assert_eq!(*bounds, Rect::new(10., 0., 100., 4.)),
@@ -168,17 +167,15 @@ fn rounded_clip_gpu_flattens_axis_aligned_transforms() {
             shape: Shape::TransformEnd,
         },
     ];
-    assert!(flatten_rounded_clip_group(&rotated).is_none());
+    assert!(flatten_gpu_group(&rotated).is_none());
 }
 
 #[test]
-fn border_matching_backdrop_keeps_rgb_and_opaque_merge_rejects_translucent_fill() {
+fn border_matching_backdrop_keeps_rgb() {
     let border = hsla([0.9, 0.91, 0.92, 1.]);
     let clear = transparent_matching(border);
     assert_eq!(clear.a, 0.);
     assert_eq!((clear.h, clear.s, clear.l), (border.h, border.s, border.l));
-    assert!(opaque_quad_background(&Paint::Solid([1., 1., 1., 1.])).is_some());
-    assert!(opaque_quad_background(&Paint::Solid([1., 1., 1., 0.5])).is_none());
 }
 
 #[test]
@@ -302,7 +299,7 @@ fn rounded_clip_flattens_invisible_and_gpu_safe_opacity_overlays() {
             shape: Shape::OpacityEnd,
         },
     ];
-    let flat = flatten_rounded_clip_group(&group).expect("gpu-safe rounded clip group");
+    let flat = flatten_gpu_group(&group).expect("gpu-safe rounded clip group");
     assert_eq!(flat.len(), 2);
     match &flat[1].shape {
         Shape::Fill {

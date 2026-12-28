@@ -30,6 +30,7 @@ mod storage;
 mod switcher;
 mod tabs;
 mod titlebar;
+mod video;
 mod view;
 
 use rune::tooling::{FlagValue, flags};

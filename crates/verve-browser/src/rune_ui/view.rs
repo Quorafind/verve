@@ -1,6 +1,6 @@
 //! Rune 只负责把浏览器模型映射到窗口控件。页面内容来自 Verve 的显示清单。
 
-use rune::{Color, Cx, El, ImageFilter, PointerButton, TextStyle, col, el, row, text};
+use rune::{Color, Cx, El, PointerButton, TextStyle, col, el, row, text};
 use verve_browser::shell::icons::ChromeIcon as Icon;
 use verve_browser::shell::layout::{FRAME_PAD, FRAME_RADIUS, TitlebarStyle as Bar};
 use verve_browser::shell::theme::BrowserTheme as Theme;
@@ -48,6 +48,11 @@ pub(super) fn button(
 }
 
 pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
+    // CPU 快速启动、设备切换都会使 Rune 重新求值。下一次 poll 重建可见页面。
+    let gpu = !s.cpu_only && cx.renderer_kind().is_gpu();
+    if s.gpu.replace(gpu) != gpu {
+        (s.wake)();
+    }
     let t = Theme::new(s.dark).tinted(s.workspace.current().color, s.dark);
     let size = cx.window_size();
     let mut root = if s.fullscreen {
@@ -193,9 +198,9 @@ pub(super) fn page(s: &Browser, index: usize, t: Theme, radius: f32) -> El {
         .on_hover_change(move |b: &mut Browser, inside, _| b.hover(id, inside))
         .on_wheel(move |b: &mut Browser, e, _| b.wheel(id, e));
     if tab.pixels.ready() {
-        content = content
-            .pixels(tab.pixels.image())
-            .image_filter(ImageFilter::Linear);
+        content = tab
+            .pixels
+            .present(content, id, tab.live.as_ref(), s.gpu.get());
     }
     frame = frame.child(content);
     if !active {

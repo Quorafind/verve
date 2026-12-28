@@ -19,12 +19,18 @@ use verve_layout::{
 };
 
 mod bounds;
-mod scopes;
-
+pub(crate) mod gpu;
 #[cfg(feature = "gpui")]
-pub(crate) use bounds::transform_rect;
+pub(crate) mod rounded;
+mod scopes;
+mod steps;
+
 pub use bounds::{backdrop_slice, commands_bounds};
+#[cfg(feature = "gpui")]
+pub(crate) use bounds::{shadow_bounds, transform_rect};
+pub use gpu::flatten_gpu_group;
 use scopes::EffectScopes;
+pub use steps::{PaintStep, paint_steps};
 
 /// 视口与指针坐标都用逻辑像素。矩形的右、下边界不计入，圆弧边界计入。
 /// 圆角半径依次为左上、右上、右下、左下，宿主输入与离线几何共用这个判断。
@@ -269,6 +275,14 @@ impl Shape {
     /// Bounding rectangle for offscreen effect baking and backdrop intersection (includes text).
     pub(crate) fn effect_bounds(&self) -> Option<Rect> {
         match self {
+            Shape::Shadow {
+                bounds,
+                offset,
+                blur,
+                spread,
+                inset: false,
+                ..
+            } => Some(bounds::shadow_bounds(*bounds, *offset, *blur, *spread)),
             Shape::Glyphs { bounds, .. }
             | Shape::FilterBegin { bounds, .. }
             | Shape::RoundedClipBegin { bounds, .. } => Some(*bounds),

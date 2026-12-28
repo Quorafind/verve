@@ -7,7 +7,8 @@ use verve_browser::shell::commands::Mode;
 use verve_browser::shell::navigation::window_title;
 use verve_browser::shell::surface;
 
-use super::browser::Browser;
+use super::browser::{Browser, Tab};
+use super::video::Videos;
 
 #[derive(Default)]
 struct PageUpdates {
@@ -96,13 +97,8 @@ impl Browser {
                     tab.surface.open_select = None;
                 }
             }
-            if visible {
-                if let Some(videos) = tab.session.poll_live_videos() {
-                    tab.paint_needed |= tab.surface.show_videos(videos);
-                }
-                if let Some(delay) = tab.frames.tick(&tab.session) {
-                    tx.wake_after(delay);
-                }
+            if visible && let Some(delay) = tab.frames.tick(&tab.session) {
+                tx.wake_after(delay);
             }
             for action in actions {
                 match action {
@@ -200,24 +196,68 @@ impl Browser {
 
     fn paint_visible_pages(&mut self) -> bool {
         let mut changed = false;
+        let gpu = self.gpu.get();
         for tab in &mut self.tabs {
-            if tab.hidden_since.is_some() || !std::mem::take(&mut tab.paint_needed) {
+            if tab.hidden_since.is_some() || tab.surface.list.is_none() {
+                continue;
+            }
+            // 导航动作处理完且新文档已发布，才可消费单消费者通道。
+            let Some((w, h)) = tab.surface.published_viewport() else {
+                continue;
+            };
+            let live = tab.session.live_videos_handle();
+            if live.is_some() && tab.update_videos(gpu) {
+                changed = true;
+                tab.paint_needed |= !tab.pixels.composited();
+            }
+            if !std::mem::take(&mut tab.paint_needed) && tab.pixels.gpu_requested() == gpu {
                 continue;
             }
             let surface = &tab.surface;
-            if let (Some(list), Some((w, h))) = (&surface.list, surface.published_viewport()) {
+            if let Some(list) = &surface.list {
                 let size = (w, h, tab.viewport.2);
-                tab.paint_failed = !tab.pixels.paint(
+                tab.paint_failed = !tab.pixels.paint(super::pixels::Frame {
                     list,
-                    &surface.images,
-                    &surface.videos,
-                    &*self.fonts,
-                    size,
-                    self.dark,
-                );
+                    images: &surface.images,
+                    videos: &surface.videos,
+                    direct: tab.live.as_ref(),
+                    sink: live.as_deref(),
+                    glyphs: &*self.fonts,
+                    viewport: size,
+                    dark: self.dark,
+                    gpu,
+                });
                 changed = true;
             }
         }
         changed
+    }
+}
+
+impl Tab {
+    fn update_videos(&mut self, gpu: bool) -> bool {
+        // CPU 启动时只借用快照。启用直通后始终以增量表为准，避免设备切换
+        // 将已被取走的暂停帧误判为删除，也不再保留旧快照的像素引用。
+        if gpu && self.live.is_none() {
+            self.surface.videos = Default::default();
+            self.session.reset_live_video_cursor();
+            self.live = Some(Videos::default());
+            self.paint_needed = true;
+        }
+        if let Some(videos) = &mut self.live {
+            self.session
+                .poll_live_videos_delta()
+                .is_some_and(|(frames, removed)| videos.update(frames, &removed))
+        } else {
+            self.session
+                .poll_live_videos()
+                .is_some_and(|frames| self.surface.show_videos(frames))
+        }
+    }
+
+    pub(super) fn capture_videos(&self) -> std::sync::Arc<verve_page::VideoFrameTable> {
+        self.live
+            .as_ref()
+            .map_or_else(|| self.surface.videos.clone(), Videos::capture)
     }
 }

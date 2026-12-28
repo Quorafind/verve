@@ -15,7 +15,7 @@ use verve_layout::{ClipPathShape, Composite, DisplayList, FilterOp, ImageTable};
 use verve_page::VideoFrameTable;
 
 use crate::plan::{Command, MaskPlan, MaskPlanLayer, Shape, TextClipPlan};
-use crate::screenshot::{GlyphCtx, Painter};
+use crate::screenshot::{GlyphCtx, GlyphRaster, Painter};
 
 /// The most pixels a side of a masked picture has.
 const MOST_SIDE: u32 = 4096;
@@ -38,12 +38,17 @@ pub(crate) struct BakeSurface<'a> {
 
 /// The device pixels `bounds` covers at `scale`: left, top, width and height.
 pub(crate) fn device_rect(bounds: Rect, scale: f32) -> Option<(i32, i32, u32, u32)> {
+    layer_rect(bounds, scale, MOST_SIDE)
+}
+
+/// 将逻辑包围盒向外取整到物理像素边界，避免裁掉亚像素边缘。
+pub fn layer_rect(bounds: Rect, scale: f32, max_side: u32) -> Option<(i32, i32, u32, u32)> {
     let left = (bounds.x * scale).floor();
     let top = (bounds.y * scale).floor();
     let right = ((bounds.x + bounds.width) * scale).ceil();
     let bottom = ((bounds.y + bounds.height) * scale).ceil();
     let (width, height) = (right - left, bottom - top);
-    (width >= 1. && height >= 1. && width <= MOST_SIDE as f32 && height <= MOST_SIDE as f32)
+    (width >= 1. && height >= 1. && width <= max_side as f32 && height <= max_side as f32)
         .then_some((left as i32, top as i32, width as u32, height as u32))
 }
 
@@ -54,6 +59,7 @@ pub(crate) fn bake(
     group: &[Command],
     mask: &MaskPlan,
     glyph_ctx: Option<GlyphCtx<'_>>,
+    glyphs: Option<(&dyn GlyphRaster, f32)>,
 ) -> Option<Baked> {
     let BakeSurface {
         list,
@@ -67,6 +73,7 @@ pub(crate) fn bake(
     }
     let mut covered =
         Painter::over_with_glyphs(Pixmap::new(width, height)?, list, images, videos, glyph_ctx);
+    covered.glyphs = glyphs;
     covered.run(&moved_all(group, (x, y), scale));
     // Bottom layer first: each layer above combines with what is under it.
     let mut under: Option<Vec<f32>> = None;
@@ -136,7 +143,7 @@ fn combine(how: Composite, above: f32, below: f32) -> f32 {
 }
 
 /// `commands` with their places moved to a picture whose top left is `(x, y)` device pixels at
-/// `scale`. Text is left out: the software painter does not draw it.
+/// `scale`. 字形笔位由绘制时使用的栅格器按设备比例处理。
 pub(crate) fn moved_all(commands: &[Command], origin: (i32, i32), scale: f32) -> Vec<Command> {
     commands
         .iter()

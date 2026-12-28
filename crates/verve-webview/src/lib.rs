@@ -22,6 +22,7 @@ mod drop;
 mod dwrite_fonts;
 #[cfg(feature = "gpui")]
 mod echo;
+mod effect_key;
 #[cfg(feature = "gpui")]
 mod effects_bake;
 #[cfg(feature = "gpui")]

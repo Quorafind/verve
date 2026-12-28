@@ -2,12 +2,19 @@
 use verve_dom::Rect;
 use verve_layout::Affine2D;
 
-use super::{Command, Shape};
-use crate::masked::{
-    blend_group_len, group_len, opacity_group_len, rounded_clip_group_len, text_clip_group_len,
-    transform_group_len,
-};
-use crate::screenshot::{filter_group_len, filter_margin};
+use super::{Command, Shape, paint_steps};
+use crate::screenshot::filter_margin;
+
+/// 外阴影含三倍标准差的模糊范围和两像素抗锯齿余量。
+pub(crate) fn shadow_bounds(bounds: Rect, offset: [f32; 2], blur: f32, spread: f32) -> Rect {
+    let reach = (blur.max(0.) * 1.5).ceil() + 2.;
+    Rect::new(
+        bounds.x + offset[0] - spread - reach,
+        bounds.y + offset[1] - spread - reach,
+        bounds.width + 2. * (spread + reach),
+        bounds.height + 2. * (spread + reach),
+    )
+}
 
 /// 离屏绘制给变换后的图形每边留一个逻辑像素，避免边缘被裁掉。
 pub(crate) fn transform_rect(rect: Rect, m: [f32; 6]) -> Rect {
@@ -25,69 +32,37 @@ pub fn commands_bounds(commands: &[Command]) -> Option<Rect> {
 }
 
 /// 返回有包围盒的顶层命令或整组效果。没有闭合命令时最多消费剩余切片。
-fn groups(mut rest: &[Command]) -> impl Iterator<Item = (&[Command], Rect)> {
-    std::iter::from_fn(move || {
-        while !rest.is_empty() {
-            let (step, bounds) = top_unit_bounds(rest);
-            let (unit, next) = rest.split_at(step.clamp(1, rest.len()));
-            rest = next;
-            if let Some(bounds) = bounds {
-                return Some((unit, bounds));
+fn groups(commands: &[Command]) -> impl Iterator<Item = (&[Command], Rect)> {
+    paint_steps(commands).filter_map(|step| {
+        let command = &step.commands[0];
+        let bounds = match &command.shape {
+            Shape::MaskBegin(mask) => mask.bounds,
+            Shape::FilterBegin { bounds, filters } => {
+                let m = filter_margin(filters);
+                Rect::new(
+                    bounds.x - m,
+                    bounds.y - m,
+                    bounds.width + 2. * m,
+                    bounds.height + 2. * m,
+                )
             }
-        }
-        None
+            Shape::TransformBegin(matrix) => {
+                transform_rect(commands_bounds(step.inner())?, *matrix)
+            }
+            Shape::BlendBegin(_) | Shape::OpacityBegin(_) => commands_bounds(step.inner())?,
+            Shape::TextClipBegin(plan) => plan.bounds,
+            Shape::RoundedClipBegin { bounds, .. } => *bounds,
+            // 可合并的底色和边框具有相同的几何范围及裁剪。
+            other => {
+                let bounds = other.effect_bounds()?;
+                match command.clip {
+                    Some(clip) => bounds.intersection(&clip)?,
+                    None => bounds,
+                }
+            }
+        };
+        Some((step.commands, bounds))
     })
-}
-
-/// Returns `(command_count, bounds)` for the single top-level command or effect group at `slice[0]`.
-fn top_unit_bounds(slice: &[Command]) -> (usize, Option<Rect>) {
-    match &slice[0].shape {
-        Shape::MaskBegin(mask) => {
-            let len = group_len(slice);
-            (len + 1, Some(mask.bounds))
-        }
-        Shape::FilterBegin { bounds, filters } => {
-            let len = filter_group_len(slice);
-            let m = filter_margin(filters);
-            let expanded = Rect::new(
-                bounds.x - m,
-                bounds.y - m,
-                bounds.width + 2. * m,
-                bounds.height + 2. * m,
-            );
-            (len + 1, Some(expanded))
-        }
-        Shape::TransformBegin(matrix) => {
-            let len = transform_group_len(slice);
-            let inner = commands_bounds(&slice[1..len.min(slice.len())]);
-            (len + 1, inner.map(|b| transform_rect(b, *matrix)))
-        }
-        Shape::BlendBegin(_) => {
-            let len = blend_group_len(slice);
-            let inner = commands_bounds(&slice[1..len.min(slice.len())]);
-            (len + 1, inner)
-        }
-        Shape::TextClipBegin(plan) => {
-            let len = text_clip_group_len(slice);
-            (len + 1, Some(plan.bounds))
-        }
-        Shape::RoundedClipBegin { bounds, .. } => {
-            let len = rounded_clip_group_len(slice);
-            (len + 1, Some(*bounds))
-        }
-        Shape::OpacityBegin(_) => {
-            let len = opacity_group_len(slice);
-            let inner = commands_bounds(&slice[1..len.min(slice.len())]);
-            (len + 1, inner)
-        }
-        other => {
-            let mut b = other.effect_bounds();
-            if let (Some(r), Some(clip)) = (b, slice[0].clip) {
-                b = r.intersection(&clip);
-            }
-            (1, b)
-        }
-    }
 }
 
 /// 从已经绘制的命令中提取与目标区域相交的背景，顺序不变。

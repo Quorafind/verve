@@ -512,6 +512,12 @@ impl BrowserWindow {
                     .is_some_and(|since| since.elapsed() >= SURFACE_RELEASE_DELAY))
         {
             self.tabs[idx].surface_released = true;
+            let view = self.tabs[idx].view.read(cx);
+            if !view.waiting_for_document()
+                && let Some(sink) = self.tabs[idx].session.borrow().live_videos_handle()
+            {
+                sink.restore_taken(|| view.videos());
+            }
             self.tabs[idx]
                 .view
                 .update(cx, |v, _| v.release_surface(window));

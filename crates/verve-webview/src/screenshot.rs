@@ -25,6 +25,10 @@ use verve_page::VideoFrameTable;
 mod borders;
 mod filters;
 mod skia;
+mod viewport;
+
+pub use crate::masked::layer_rect;
+pub use viewport::{LayerRaster, render_viewport_with_text};
 
 pub(crate) use filters::{apply_filters, filter_backdrop, filter_group_len, filter_margin};
 pub(crate) use skia::rounded;
@@ -204,46 +208,13 @@ pub fn render_with_text(
     )
 }
 
-/// 仅栅格化可见视口。目标是设备像素宽、高及每 CSS 像素对应的设备像素数。
-/// 滚动偏移和显示清单保留 CSS 坐标，字形栅格器接收设备像素字号。
-pub fn render_viewport_with_text(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
-    (width, height, scale): (u32, u32, f32),
-    background: Option<Rgba>,
-    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
-    glyphs: &dyn GlyphRaster,
-) -> Option<Pixmap> {
-    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0. {
-        return None;
-    }
-    render_inner(
-        list,
-        images,
-        videos,
-        (width, height),
-        background,
-        || {
-            let window = Rect::new(0., 0., width as f32 / scale, height as f32 / scale);
-            let commands = plan::plan_within(list, offset_of, window).commands;
-            if scale == 1. {
-                commands
-            } else {
-                masked::moved_all(&commands, (0, 0), scale)
-            }
-        },
-        Some((glyphs, scale)),
-    )
-}
-
-fn render_inner(
+fn render_inner<C: AsRef<[Command]>>(
     list: &DisplayList,
     images: &ImageTable,
     videos: &VideoFrameTable,
     (width, height): (u32, u32),
     background: Option<Rgba>,
-    commands: impl FnOnce() -> Vec<Command>,
+    commands: impl FnOnce() -> C,
     glyphs: Option<(&dyn GlyphRaster, f32)>,
 ) -> Option<Pixmap> {
     let mut picture = Pixmap::new(width.max(1), height.max(1))?;
@@ -252,7 +223,7 @@ fn render_inner(
     }
     let mut painter = Painter::over(picture, list, images, videos);
     painter.glyphs = glyphs;
-    painter.run(&commands());
+    painter.run(commands().as_ref());
     Some(painter.picture)
 }
 
@@ -375,7 +346,7 @@ pub(crate) struct Painter<'a> {
     /// Active `mix-blend-mode` stack (`Shape::BlendBegin` / `BlendEnd`).
     blends: Vec<SkiaBlendMode>,
     /// 离屏子组也应沿用同一个字体系统与字形笔位比例。
-    glyphs: Option<(&'a dyn GlyphRaster, f32)>,
+    pub(crate) glyphs: Option<(&'a dyn GlyphRaster, f32)>,
 }
 
 impl<'a> Painter<'a> {
@@ -441,9 +412,13 @@ impl<'a> Painter<'a> {
                     videos: self.videos,
                     scale: 1.,
                 };
-                if let Some(baked) =
-                    masked::bake(surface, &commands[at + 1..at + len], mask, glyph_ctx)
-                {
+                if let Some(baked) = masked::bake(
+                    surface,
+                    &commands[at + 1..at + len],
+                    mask,
+                    glyph_ctx,
+                    self.glyphs,
+                ) {
                     let paint = PixmapPaint {
                         blend_mode: self.current_blend(),
                         ..PixmapPaint::default()

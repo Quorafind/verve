@@ -25,9 +25,8 @@ use crate::dom_view::DomState;
 use crate::effects_bake::{BorderImageSpec, ShadowSpec, StyledBorderSpec};
 use crate::ime;
 use crate::input;
-use crate::masked;
 use crate::pictures::Baked;
-use crate::plan::{Command, Paint, Shape};
+use crate::plan::{Command, Paint, Shape, paint_steps};
 use crate::screenshot;
 use crate::text_measurer::GpuiMeasurer;
 use crate::wheel;
@@ -734,32 +733,21 @@ impl DomElement {
         window: &mut Window,
         cx: &App,
     ) {
-        let mut at = 0;
-        while at < commands.len() {
-            match &commands[at].shape {
+        for step in paint_steps(commands) {
+            let command = &step.commands[0];
+            let group = step.inner();
+            match &command.shape {
                 Shape::MaskBegin(mask) => {
-                    let len = masked::group_len(&commands[at..]);
-                    let group = &commands[at + 1..at + len];
                     self.paint_masked(mask, group, ctx, window, cx);
-                    at += len + 1;
                 }
                 Shape::FilterBegin { bounds, filters } => {
-                    let len = screenshot::filter_group_len(&commands[at..]);
-                    let group = &commands[at + 1..at + len];
                     self.paint_filtered(*bounds, filters, group, ctx, window, cx);
-                    at += len + 1;
                 }
                 Shape::TransformBegin(matrix) => {
-                    let len = masked::transform_group_len(&commands[at..]);
-                    let group = &commands[at + 1..at + len];
                     self.paint_transformed(*matrix, group, ctx, window, cx);
-                    at += len + 1;
                 }
                 Shape::BlendBegin(mode) => {
-                    let len = masked::blend_group_len(&commands[at..]);
-                    let group = &commands[at + 1..at + len];
-                    self.paint_blended(&commands[..at], *mode, group, ctx, window, cx);
-                    at += len + 1;
+                    self.paint_blended(step.prior, *mode, group, ctx, window, cx);
                 }
                 Shape::BackdropFilter {
                     bounds,
@@ -767,52 +755,25 @@ impl DomElement {
                     filters,
                 } => {
                     self.paint_backdrop_filter(
-                        &commands[..at],
-                        (*bounds, *radii, filters, commands[at].clip),
+                        step.prior,
+                        (*bounds, *radii, filters, command.clip),
                         ctx,
                         window,
                         cx,
                     );
-                    at += 1;
                 }
                 Shape::TextClipBegin(plan) => {
-                    let len = masked::text_clip_group_len(&commands[at..]);
-                    let group = &commands[at + 1..at + len];
                     self.paint_text_clip(plan, group, ctx, window, cx);
-                    at += len + 1;
                 }
                 Shape::RoundedClipBegin { bounds, radii } => {
-                    let len = masked::rounded_clip_group_len(&commands[at..]);
-                    let group = &commands[at + 1..at + len];
                     self.paint_rounded_clip(*bounds, *radii, group, ctx, window, cx);
-                    at += len + 1;
                 }
                 Shape::OpacityBegin(alpha) => {
-                    let len = masked::opacity_group_len(&commands[at..]);
-                    let group = &commands[at + 1..at + len];
                     self.paint_opacity_group(*alpha, group, ctx, window, cx);
-                    at += len + 1;
                 }
-                _ => at += self.paint_plain_step(commands, at, ctx.list, ctx.origin, window),
+                _ => self.paint_plain_step(step.commands, ctx.list, ctx.origin, window),
             }
         }
-    }
-
-    fn paint_plain_step(
-        &self,
-        commands: &[Command],
-        at: usize,
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        window: &mut Window,
-    ) -> usize {
-        if at + 1 < commands.len()
-            && self.try_paint_filled_border(&commands[at], &commands[at + 1], origin, window)
-        {
-            return 2;
-        }
-        self.paint_command(&commands[at], list, origin, window);
-        1
     }
 
     /// Whether a rectangle of the page is in the window and in its clip.
@@ -828,55 +789,53 @@ impl DomElement {
         at.intersects(&view) && clip.is_none_or(|clip| at.intersects(&in_window(origin, clip)))
     }
 
-    /// Merges an opaque `Shape::Fill` immediately followed by a matching `Shape::Border` into a
-    /// single GPUI `quad` so rounded corners get exact inner/outer antialiasing without halo bleed.
-    fn try_paint_filled_border(
+    /// 公共计划已判断两条命令可合并。GPUI 用同一个 quad 绘制圆角边框和底色。
+    fn paint_plain_step(
         &self,
-        fill_cmd: &Command,
-        border_cmd: &Command,
+        commands: &[Command],
+        list: &DisplayList,
         origin: gpui::Point<Pixels>,
         window: &mut Window,
-    ) -> bool {
-        let (
-            Shape::Fill {
-                bounds: fb,
-                radii: fr,
-                paint,
-            },
-            Shape::Border {
-                bounds: bb,
-                radii: br,
-                widths,
-                color,
-                dashed,
-            },
-        ) = (&fill_cmd.shape, &border_cmd.shape)
-        else {
-            return false;
-        };
-        if fill_cmd.clip != border_cmd.clip || fb != bb || fr != br || color[3] <= 0. {
-            return false;
+    ) {
+        let first = &commands[0];
+        if let Shape::Fill {
+            bounds,
+            radii,
+            paint,
+        } = &first.shape
+            && let Some(Command {
+                shape:
+                    Shape::Border {
+                        widths,
+                        color,
+                        dashed,
+                        ..
+                    },
+                ..
+            }) = commands.get(1)
+            && let Some(background) = quad_background(paint)
+        {
+            if !self.shows(*bounds, first.clip, origin, window) {
+                return;
+            }
+            let mask = first.clip.map(|clip| ContentMask {
+                bounds: in_window(origin, clip),
+            });
+            window.with_content_mask(mask, |window| {
+                window.paint_quad(gpui::quad(
+                    in_window(origin, *bounds),
+                    corners(*radii),
+                    background,
+                    border_edges(*widths),
+                    hsla(*color),
+                    border_style(*dashed),
+                ));
+            });
+            return;
         }
-        let Some(background) = opaque_quad_background(paint) else {
-            return false;
-        };
-        if !self.shows(*fb, fill_cmd.clip, origin, window) {
-            return true;
+        for command in commands {
+            self.paint_command(command, list, origin, window);
         }
-        let mask = fill_cmd.clip.map(|clip| ContentMask {
-            bounds: in_window(origin, clip),
-        });
-        window.with_content_mask(mask, |window| {
-            window.paint_quad(gpui::quad(
-                in_window(origin, *fb),
-                corners(*fr),
-                background,
-                border_edges(*widths),
-                hsla(*color),
-                border_style(*dashed),
-            ));
-        });
-        true
     }
 
     fn fill(
@@ -889,20 +848,14 @@ impl DomElement {
         window: &mut Window,
     ) {
         let at = in_window(origin, bounds);
-        let background: Background = match paint {
-            Paint::Solid(color) => hsla(*color).into(),
-            Paint::Linear { angle, from, to } => linear_gradient(
-                *angle,
-                linear_color_stop(hsla(from.0), from.1),
-                linear_color_stop(hsla(to.0), to.1),
-            ),
-            Paint::Raster { key, alpha } => {
-                if let Some(picture) = self.picture(*key, *alpha, list, window) {
-                    // An error is a picture GPUI could not take; the box stays as it is.
-                    let _ = window.paint_image(at, at, corners(radii), picture, 0, false);
-                }
-                return;
+        if let Paint::Raster { key, alpha } = paint {
+            if let Some(picture) = self.picture(*key, *alpha, list, window) {
+                let _ = window.paint_image(at, at, corners(radii), picture, 0, false);
             }
+            return;
+        }
+        let Some(background) = quad_background(paint) else {
+            return;
         };
         let mut quad = gpui::fill(at, background);
         quad.corner_radii = corners(radii);
@@ -959,16 +912,10 @@ impl DomElement {
         origin: gpui::Point<Pixels>,
         window: &mut Window,
     ) {
-        let scale = window.scale_factor().max(1.0);
-        let phys_w = (bounds.width * scale).ceil().max(0.0) as u32;
-        let phys_h = (bounds.height * scale).ceil().max(0.0) as u32;
         let picture = {
             let mut state = self.state.borrow_mut();
-            if let Some(sink) = &state.live_videos
-                && phys_w > 0
-                && phys_h > 0
-            {
-                sink.set_display_size(node, phys_w, phys_h);
+            if let Some(sink) = &state.live_videos {
+                sink.report_bounds(node, bounds, window.scale_factor());
             }
             state.pictures.video(node, alpha)
         };
@@ -1028,11 +975,8 @@ pub(super) fn shadow_cutout_strips(
     blur: f32,
     spread: f32,
 ) -> [Option<Rect>; 4] {
-    let reach = (blur.max(0.) * 1.5).ceil() + 2.;
-    let sx0 = bounds.x + offset[0] - spread - reach;
-    let sy0 = bounds.y + offset[1] - spread - reach;
-    let sw = bounds.width + 2. * (spread + reach);
-    let sh = bounds.height + 2. * (spread + reach);
+    let shadow = crate::plan::shadow_bounds(bounds, offset, blur, spread);
+    let (sx0, sy0, sw, sh) = (shadow.x, shadow.y, shadow.width, shadow.height);
     if sw <= 0. || sh <= 0. {
         return [None; 4];
     }
@@ -1160,17 +1104,15 @@ fn border_style(dashed: bool) -> BorderStyle {
     }
 }
 
-fn opaque_quad_background(paint: &Paint) -> Option<Background> {
+fn quad_background(paint: &Paint) -> Option<Background> {
     match paint {
-        Paint::Solid(c) if c[3] >= 0.999 => Some(hsla(*c).into()),
-        Paint::Linear { angle, from, to } if from.0[3] >= 0.999 && to.0[3] >= 0.999 => {
-            Some(linear_gradient(
-                *angle,
-                linear_color_stop(hsla(from.0), from.1),
-                linear_color_stop(hsla(to.0), to.1),
-            ))
-        }
-        _ => None,
+        Paint::Solid(c) => Some(hsla(*c).into()),
+        Paint::Linear { angle, from, to } => Some(linear_gradient(
+            *angle,
+            linear_color_stop(hsla(from.0), from.1),
+            linear_color_stop(hsla(to.0), to.1),
+        )),
+        Paint::Raster { .. } => None,
     }
 }
 

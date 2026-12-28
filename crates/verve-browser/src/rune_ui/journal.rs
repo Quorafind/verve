@@ -174,7 +174,7 @@ impl Browser {
         let capture = SnapshotFrame::new(
             frame,
             tab.surface.images.clone(),
-            tab.surface.videos.clone(),
+            tab.capture_videos(),
             glyphs,
         );
         match worker.save_snapshot(visit, capture) {

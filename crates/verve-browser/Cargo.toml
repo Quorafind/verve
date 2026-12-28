@@ -48,7 +48,7 @@ gpui_platform = { workspace = true, optional = true }
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, default-features = false, features = [
     "desktop-shell", "cpu-boot", "text-system", "embedded-fonts", "svg",
     "tooling", "png", "x11", "metal-backend", "native-file-dialog", "text-edit",
-    "virtual-list", "app-drag",
+    "virtual-list", "app-drag", "native-surface",
 ] }
 tempfile = { version = "3", optional = true }
 rustybuzz = { version = "0.20", default-features = false, features = ["std"], optional = true }

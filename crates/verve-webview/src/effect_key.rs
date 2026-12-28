@@ -8,7 +8,6 @@ use verve_dom::Rect;
 use verve_layout::{ClipPathShape, DisplayList, FilterOp, ImageKey, ImageTable};
 use verve_page::VideoFrameTable;
 
-use super::rect_contains;
 use crate::plan::{Command, MaskPlan, Paint, Shape};
 
 pub(super) fn quantize_px(value: f32, scale: f32) -> i64 {
@@ -31,6 +30,7 @@ pub(super) fn hash_rect_shifted(
         .hash(hasher);
 }
 
+#[cfg(feature = "gpui")]
 pub(super) fn hash_viewport_if_clipped(
     hasher: &mut impl std::hash::Hasher,
     clip_box: Rect,
@@ -39,7 +39,11 @@ pub(super) fn hash_viewport_if_clipped(
     scale: f32,
 ) {
     use std::hash::Hash;
-    if rect_contains(clip_box, full_box) {
+    if full_box.x >= clip_box.x
+        && full_box.y >= clip_box.y
+        && full_box.x + full_box.width <= clip_box.x + clip_box.width
+        && full_box.y + full_box.height <= clip_box.y + clip_box.height
+    {
         false.hash(hasher);
     } else {
         true.hash(hasher);

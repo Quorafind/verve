@@ -1,5 +1,6 @@
 //! Rune 桌面端状态。每个标签保留各自的会话和显示清单，只有可见的分栏栅格化。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use super::{
     settings::Settings,
     sidebar::Sidebar,
     switcher::Switcher,
+    video::Videos,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub(super) struct Tab {
     pub viewport: (f32, f32, f32),
     pub origin: [f32; 2],
     pub pixels: PagePixels,
+    /// 直通通道移交帧后，暂停的视频也要能随页面重绘和保存。
+    pub live: Option<Videos>,
     pub paint_needed: bool,
     pub paint_failed: bool,
 }
@@ -75,6 +79,7 @@ impl Tab {
         self.mouse = Mouse::default();
         self.frames.document_changed();
         self.pixels = Default::default();
+        self.live = None;
         self.paint_needed = false;
         self.paint_failed = false;
     }
@@ -105,6 +110,7 @@ impl Tab {
 pub(super) struct Browser {
     pub startup: Option<String>,
     pub cpu_only: bool,
+    pub gpu: Cell<bool>,
     pub fonts: Arc<RuneFonts>,
     pub wake: Waker,
     pub wake_tx: async_channel::Sender<()>,
@@ -167,6 +173,7 @@ impl Browser {
             address: UrlEditor::default(),
             startup,
             cpu_only: false,
+            gpu: Cell::new(false),
             fonts: Arc::new(RuneFonts::new()?),
             wake: Arc::new(|| {}),
             wake_tx,

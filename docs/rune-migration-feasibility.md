@@ -1,7 +1,7 @@
 # Verve 从 GPUI 迁移至 Rune (`anomalyco/rune`) 可行性与工程难度评估
 
 > 本文保留初期评估的背景。当前已接入可选的 `verve-browser-rune`，
-> 共享交互层、软件页面绘制路径和复现命令见[浏览器 GUI 接入指南](browser-gui.zh-CN.md)。
+> 共享交互层、网页 GPU 合成、BGRA 视频直出和软件回退见[浏览器 GUI 接入指南](browser-gui.zh-CN.md)。
 
 > - **文档状态**：源码级预调研完成（可供后续 Agent 直接接手执行 Stage 0 / Stage 1 PoC）
 > - **调研日期**：2026-12-25

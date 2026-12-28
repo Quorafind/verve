@@ -10,6 +10,8 @@ use verve_browser::address_bar::AddressStyle;
 use verve_browser::shell::layout::{TOP_FRAME_HEIGHT, TitlebarStyle};
 use verve_browser::workspace::WorkspaceFile;
 
+#[path = "rune/composition.rs"]
+mod composition;
 #[path = "rune/site.rs"]
 mod site;
 
@@ -49,14 +51,34 @@ fn capture_session<'a>(
     size: (u32, u32),
     root: Option<&Path>,
 ) -> Window {
+    capture_with_renderer(start, script, size, root, Renderer::Cpu)
+}
+
+enum Renderer {
+    Cpu,
+    Gpu,
+}
+
+fn capture_with_renderer<'a>(
+    start: impl IntoIterator<Item = &'a str>,
+    script: Option<&str>,
+    size: (u32, u32),
+    root: Option<&Path>,
+    renderer: Renderer,
+) -> Window {
     let dir = tempfile::tempdir().expect("temporary screenshot directory");
     let path = dir.path().join("window.png");
     let tree_path = dir.path().join("tree.json");
     let mut command = Command::new(env!("CARGO_BIN_EXE_verve-browser-rune"));
+    match renderer {
+        Renderer::Cpu => command.arg("--cpu").env("RUNE_CPU_FIRST", "only"),
+        // 禁止设备初始化失败时自动退回 CpuPainter，否则两张截图可能都来自 CPU。
+        Renderer::Gpu => command.env("RUNE_CPU_FIRST", "off"),
+    };
     command
         .current_dir(dir.path())
         .args(start)
-        .args(["--cpu", "--scale", "1"])
+        .args(["--scale", "1"])
         .arg("--size")
         .arg(format!("{}x{}", size.0, size.1))
         .arg("--tree")

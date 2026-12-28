@@ -49,6 +49,7 @@ impl Browser {
                     && tab.surface.list.is_none()
                     && tab.surface.images.is_empty()
                     && tab.surface.videos.is_empty()
+                    && tab.live.as_ref().is_none_or(|videos| videos.is_empty())
                     && !tab.pixels.ready()
                     && !tab.paint_failed
                 {
@@ -57,7 +58,12 @@ impl Browser {
                 let remaining =
                     SURFACE_RELEASE_DELAY.saturating_sub(now.saturating_duration_since(since));
                 if remaining.is_zero() || tab.session.is_frozen() {
-                    // set_visible(true) 会强制发布完整快照，视频还需重置独立通道的游标。
+                    // 暂停的视频没有下一帧，释放前先归还已从直通通道取走的画面。
+                    if let Some(videos) = &tab.live
+                        && let Some(sink) = tab.session.live_videos_handle()
+                    {
+                        sink.restore_taken(|| videos.capture());
+                    }
                     tab.new_document();
                     tab.session.reset_live_video_cursor();
                     released = true;

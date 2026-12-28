@@ -90,6 +90,7 @@ impl Browser {
             mouse: Default::default(),
             hidden_since: (!visible).then(Instant::now),
             pixels: Default::default(),
+            live: None,
             paint_needed: visible,
             paint_failed: false,
         });
