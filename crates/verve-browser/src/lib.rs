@@ -27,6 +27,8 @@ pub mod net;
 pub mod page_guest;
 pub mod protection;
 pub mod proxy;
+#[cfg(all(windows, feature = "rune"))]
+pub mod rune_video_interop;
 pub mod shell;
 #[cfg(any(feature = "gpui", feature = "rune"))]
 pub mod terminal;

@@ -13,6 +13,8 @@ mod loader;
 mod mse_source;
 mod mse_types;
 mod shared_gpu;
+mod texture;
+pub use texture::{SharedVideoFrame, VideoOutput};
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};

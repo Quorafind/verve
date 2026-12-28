@@ -9,6 +9,8 @@ pub mod stream;
 mod unsupported;
 #[cfg(all(windows, feature = "media"))]
 pub mod windows;
+#[cfg(all(windows, feature = "media"))]
+pub use windows::{SharedVideoFrame, VideoOutput};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,14 +115,57 @@ impl VideoFrame {
     }
 }
 
+/// 同一份增量表可以携带像素或纹理。仅软件绘制、导出等像素消费者触发回读。
+#[derive(Clone, Debug)]
+pub enum VideoSample {
+    Bgra(Arc<VideoFrame>),
+    #[cfg(all(windows, feature = "media"))]
+    Texture(Arc<SharedVideoFrame>),
+}
+
+impl VideoSample {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Bgra(frame) => frame.seq,
+            #[cfg(all(windows, feature = "media"))]
+            Self::Texture(frame) => frame.seq,
+        }
+    }
+
+    pub fn cpu(&self) -> Option<&Arc<VideoFrame>> {
+        match self {
+            Self::Bgra(frame) => Some(frame),
+            #[cfg(all(windows, feature = "media"))]
+            Self::Texture(frame) => frame.cpu(),
+        }
+    }
+
+    pub fn into_cpu(self) -> Option<Arc<VideoFrame>> {
+        match self {
+            Self::Bgra(frame) => Some(frame),
+            #[cfg(all(windows, feature = "media"))]
+            Self::Texture(frame) => frame.cpu().cloned(),
+        }
+    }
+}
+
 /// 按 DOM `NodeId` 索引的当前视频帧快照表（独立于 `DisplayList` 与 `ImageTable`）。
 #[derive(Clone, Debug, Default)]
 pub struct VideoFrameTable {
-    frames: HashMap<NodeId, Arc<VideoFrame>>,
+    frames: HashMap<NodeId, VideoSample>,
 }
 
 impl VideoFrameTable {
     pub fn new(frames: HashMap<NodeId, Arc<VideoFrame>>) -> Self {
+        Self::from_samples(
+            frames
+                .into_iter()
+                .map(|(node, f)| (node, VideoSample::Bgra(f)))
+                .collect(),
+        )
+    }
+
+    pub fn from_samples(frames: HashMap<NodeId, VideoSample>) -> Self {
         Self { frames }
     }
 
@@ -133,20 +178,22 @@ impl VideoFrameTable {
     }
 
     pub fn get(&self, node: NodeId) -> Option<&Arc<VideoFrame>> {
+        self.sample(node)?.cpu()
+    }
+
+    pub fn sample(&self, node: NodeId) -> Option<&VideoSample> {
         self.frames.get(&node)
     }
 
     /// Removes and returns the video frame for `node`, transferring unique ownership when possible.
     pub fn take(&mut self, node: NodeId) -> Option<Arc<VideoFrame>> {
-        self.frames.remove(&node)
+        self.frames.remove(&node)?.into_cpu()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &Arc<VideoFrame>)> {
-        self.frames.iter()
-    }
-
-    pub fn into_frames(self) -> impl Iterator<Item = (NodeId, Arc<VideoFrame>)> {
-        self.frames.into_iter()
+        self.frames
+            .iter()
+            .filter_map(|(node, sample)| Some((node, sample.cpu()?)))
     }
 
     /// 将直通增量应用到当前文档的纹理表，未提及的节点保持不变。
@@ -156,7 +203,7 @@ impl VideoFrameTable {
         self,
         removed: &[NodeId],
         current: &mut HashMap<NodeId, (u64, T)>,
-        mut update: impl FnMut(NodeId, Option<Arc<VideoFrame>>, Option<T>) -> Option<T>,
+        mut update: impl FnMut(NodeId, Option<VideoSample>, Option<T>) -> Option<T>,
     ) -> bool {
         let mut changed = false;
         for &node in removed {
@@ -165,8 +212,8 @@ impl VideoFrameTable {
                 changed = true;
             }
         }
-        for (node, frame) in self.into_frames() {
-            let seq = frame.seq;
+        for (node, frame) in self.frames {
+            let seq = frame.seq();
             if current.get(&node).is_some_and(|(seen, _)| *seen == seq) {
                 continue;
             }
@@ -183,17 +230,21 @@ impl VideoFrameTable {
     /// 比较两份视频帧表是否指向完全相同的节点集合与帧序号（无需逐像素比较）。
     pub fn same_seqs(&self, other: &Self) -> bool {
         self.frames.len() == other.frames.len()
-            && self
-                .frames
-                .iter()
-                .all(|(node, frame)| other.frames.get(node).is_some_and(|o| o.seq == frame.seq))
+            && self.frames.iter().all(|(node, frame)| {
+                other
+                    .frames
+                    .get(node)
+                    .is_some_and(|o| o.seq() == frame.seq())
+            })
     }
 }
 
 /// 跨线程实时视频帧直通通道：解码线程写入最新帧并直接唤醒宿主 UI 线程拉取上屏，
 /// 彻底绕过页面 Isolate 的 JS/Layout 主循环阻塞。
 pub struct LiveVideoFrames {
-    frames: RwLock<HashMap<NodeId, Arc<VideoFrame>>>,
+    frames: RwLock<HashMap<NodeId, VideoSample>>,
+    #[cfg(all(windows, feature = "media"))]
+    output: OnceLock<VideoOutput>,
     /// 当前仍有视频帧存活（含已被直通消费走但尚未移除）的节点集合。
     live_nodes: Mutex<std::collections::HashSet<NodeId>>,
     /// 自上次直通消费以来被移除的视频节点集合，供单消费者增量同步精准卸载旧纹理。
@@ -215,6 +266,8 @@ impl LiveVideoFrames {
     pub fn new() -> Self {
         Self {
             frames: RwLock::new(HashMap::new()),
+            #[cfg(all(windows, feature = "media"))]
+            output: OnceLock::new(),
             live_nodes: Mutex::new(std::collections::HashSet::new()),
             removed: Mutex::new(Vec::new()),
             display_sizes: RwLock::new(HashMap::new()),
@@ -274,6 +327,16 @@ impl LiveVideoFrames {
 
     /// 写入指定节点的最新解码帧并递增版本号；若已注册直通唤醒器则立即唤醒并返回 `true`。
     pub fn set_frame(&self, node: NodeId, frame: Arc<VideoFrame>) -> bool {
+        self.set_sample(node, VideoSample::Bgra(frame))
+    }
+
+    /// 由活动窗口在创建播放器之前选择输出格式。无窗口的消费者默认使用像素。
+    #[cfg(all(windows, feature = "media"))]
+    pub fn request_textures(&self, output: VideoOutput) {
+        let _ = self.output.set(output);
+    }
+
+    fn set_sample(&self, node: NodeId, frame: VideoSample) -> bool {
         let displaced = {
             let mut guard = self.frames.write().unwrap_or_else(|e| e.into_inner());
             let prev = guard.insert(node, frame);
@@ -286,7 +349,7 @@ impl LiveVideoFrames {
             self.revision.fetch_add(1, Ordering::Release);
             prev
         };
-        if let Some(prev) = displaced
+        if let Some(VideoSample::Bgra(prev)) = displaced
             && let Ok(owned) = Arc::try_unwrap(prev)
             && let Ok(pixels) = Arc::try_unwrap(owned.pixels)
         {
@@ -322,17 +385,19 @@ impl LiveVideoFrames {
 
     /// 读取指定节点当前最新解码帧。
     pub fn frame_of(&self, node: NodeId) -> Option<Arc<VideoFrame>> {
-        self.frames
+        let frame = self
+            .frames
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&node)
-            .cloned()
+            .cloned()?;
+        frame.into_cpu()
     }
 
     /// 获取当前完整视频帧快照表。
     pub fn snapshot(&self) -> VideoFrameTable {
         let guard = self.frames.read().unwrap_or_else(|e| e.into_inner());
-        VideoFrameTable::new(guard.clone())
+        VideoFrameTable::from_samples(guard.clone())
     }
 
     /// 若自 `last_rev` 以来帧表发生过更新，则拍摄最新快照并推进 `last_rev`；否则无锁返回 `None`。
@@ -343,7 +408,7 @@ impl LiveVideoFrames {
         }
         let guard = self.frames.read().unwrap_or_else(|e| e.into_inner());
         *last_rev = self.revision.load(Ordering::Acquire);
-        Some(VideoFrameTable::new(guard.clone()))
+        Some(VideoFrameTable::from_samples(guard.clone()))
     }
 
     /// 若自 `last_rev` 以来帧表发生过更新，则取出当前所有新到达帧与被移除节点列表并移交唯一所有权
@@ -359,7 +424,10 @@ impl LiveVideoFrames {
             std::mem::take(&mut *rem)
         };
         *last_rev = self.revision.load(Ordering::Acquire);
-        Some((VideoFrameTable::new(std::mem::take(&mut *guard)), removed))
+        Some((
+            VideoFrameTable::from_samples(std::mem::take(&mut *guard)),
+            removed,
+        ))
     }
 
     /// 后台标签释放直通表面前，归还尚无后续帧的画面，暂停时也能再次取出。
@@ -376,9 +444,9 @@ impl LiveVideoFrames {
         let mut frames = self.frames.write().unwrap_or_else(|e| e.into_inner());
         let live = self.live_nodes.lock().unwrap_or_else(|e| e.into_inner());
         let before = frames.len();
-        for (&node, frame) in saved.iter() {
+        for (&node, frame) in &saved.frames {
             if live.contains(&node) {
-                frames.entry(node).or_insert_with(|| Arc::clone(frame));
+                frames.entry(node).or_insert_with(|| frame.clone());
             }
         }
         if frames.len() != before {

@@ -151,9 +151,23 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
   依赖背景的命令组，再继续绘制其余层。
 - [视频直通](../crates/verve-browser/src/rune_ui/video.rs) 按节点复用 `NativeSurface`。
   解码线程发布新帧后，UI 按帧序号更新表面，普通换帧无需重排或重绘整页。
-  两端都向解码器报告裁剪前的显示物理尺寸。当前 Windows 媒体后端提供 BGRA 字节，
-  独占时可以直接移交缓冲区，上传 GPU 仍有一次传输。历史截图按需冻结当前帧。
+  两端都向解码器报告裁剪前的显示物理尺寸。历史截图按需冻结当前帧。
   后台标签释放表面前会把已取走的暂停帧归还媒体通道，解码器已更新或移除的帧优先。
+- Windows 两端共用 [Media Foundation 帧服务器](../crates/verve-page/src/media/windows/engine.rs)
+  和 [D3D11 纹理池](../crates/verve-page/src/media/windows/texture.rs)。
+  普通源和 MSE 优先协商 NV12。`TransferVideoFrame` 的目标就是窗口采样的共享纹理。
+  每个播放器最多保留四个槽。窗口等就绪栅栏后绘制，归还帧引用且 GPU 完成读取后才可覆盖。
+  窗口仍占用全部槽时跳过新帧，媒体线程继续处理音频和控制命令。
+- [Rune](../crates/verve-browser/src/rune_video_interop.rs) 在呈现用的 D3D12 设备上
+  打开双平面资源，交给 `NativeSurface::push_decoded`。
+  [GPUI 的 D3D11 补丁](../patches/gpui_renderer_d3d11/README.md)
+  从同一 NV12 纹理创建 Y、UV 两个视图，在原图像批次中完成采样和色彩转换。
+  优先按流标记选 BT.601 或 BT.709，缺少标记时按原视频高度判定。
+  两条路径都复用页面的裁剪、透明度和绘制顺序。
+- 这里的零拷贝范围从 MF 输出纹理到窗口采样。MF 或驱动内部仍可能缩放、转色或使用软件解码。
+  NV12 不可用时尝试共享 BGRA。GPUI 可直接采样 BGRA，Rune 的 `push_shared`
+  兼容路径会做一次 GPU 内复制。跨适配器导入失败或设备不支持共享时改用软件帧。
+  需要源像素的截图及离屏效果按需回读，同一帧只读一次。读取整窗合成结果不要求读取视频源。
 - `--cpu`、设备降级、纹理超预算和必须采样直通视频的复杂效果使用整页软件绘制。
   [PagePixels](../crates/verve-browser/src/rune_ui/pixels.rs) 使用逻辑坐标布局和命中，
   按设备比例绘制。每帧页面纹理预算 64 MiB，单边上限 8192 像素，视频表面单独管理。
@@ -164,7 +178,12 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
 
 ```powershell
 cargo test --locked -p verve-browser --no-default-features --features rune,devtools --test rune composition:: -- --ignored
+cargo test --locked -p verve-browser --test gpu_video -- --ignored --test-threads=1
 ```
+
+可用 `VERVE_VIDEO_TRACE=1` 跟踪共享纹理写入、两端绘制和释放信号。
+普通 NV12 播放应出现 `nv12` 或 `draw shared`，不应出现 `readback`、`software`
+或 `shared-copy`。单独的快照和降级用例会主动触发这些路径。
 
 ## 离线复现与截图
 

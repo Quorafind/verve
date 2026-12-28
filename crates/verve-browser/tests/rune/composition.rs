@@ -115,6 +115,25 @@ fn gpu_video_advances_behind_clipped_page_content() {
         Renderer::Gpu,
     );
     assert!(win.element("page-gpu-1").is_some());
+    assert!(
+        win.trace.contains("[rune-video] nv12 seq=")
+            && win.trace.contains("[rune-video] release seq="),
+        "missing D3D12 NV12 import or release signal\n{}",
+        win.trace
+    );
+    for event in [
+        "[video-texture] readback",
+        "[video-texture] software",
+        "[rune-video] shared-copy",
+        "[rune-video] bytes",
+        "[rune-video] fallback",
+    ] {
+        assert!(
+            !win.trace.contains(event),
+            "unexpected {event}\n{}",
+            win.trace
+        );
+    }
     let [left, top, ..] = win.rect("viewport");
     for (x, y, expected) in [
         (60, 120, [255, 0, 0]),

@@ -70,7 +70,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [features]
 default = ["gpui", "devtools"]
-gpui = ["dep:gpui", "dep:gpui_platform", "verve-webview/gpui"]
+gpui = ["dep:gpui", "dep:gpui_platform", "verve-webview/gpui", "verve-webview/gpu-video"]
 rune = ["dep:rune", "dep:tempfile", "dep:rustybuzz", "dep:skrifa"]
 devtools = ["verve/diagnostics"]
 jit = ["verve/jit"]
@@ -79,7 +79,7 @@ alloc-trace = []
 [dev-dependencies]
 tempfile = "3"
 gpui = { workspace = true, features = ["test-support"] }
-gpui_platform = { workspace = true, features = ["text-system"] }
+gpui_platform = { workspace = true, features = ["text-system", "headless-renderer"] }
 
 [lints]
 workspace = true

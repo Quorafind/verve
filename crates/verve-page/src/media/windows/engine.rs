@@ -11,10 +11,9 @@ use std::time::{Duration, Instant};
 
 use verve_dom::{MediaCommand, MediaCommandKind, MediaSettings, MediaUpdate, NodeId};
 use windows::Win32::Foundation::S_OK;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
-    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
+    CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFMediaEngine, IMFMediaEngineClassFactory,
+    IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
     MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_ERR, MF_MEDIA_ENGINE_ERR_ABORTED,
     MF_MEDIA_ENGINE_ERR_DECODE, MF_MEDIA_ENGINE_ERR_NETWORK, MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED,
     MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH,
@@ -36,6 +35,7 @@ use super::frame::FrameGrabber;
 use super::loader::MfLibrary;
 use super::mse_source::{MSE_URL_PREFIX, MseMediaEngineExtension};
 use super::shared_gpu::{SharedD3d11Media, acquire_shared_d3d11, release_shared_d3d11};
+use super::texture::VideoOutput;
 use crate::media::mse::MseSession;
 use crate::media::{LiveVideoFrames, MediaByteSource, VideoFrame, VideoFrameTable};
 
@@ -104,8 +104,8 @@ impl SharedBridge {
         self.wake();
     }
 
-    pub(crate) fn set_frame(&self, node: NodeId, frame: Arc<VideoFrame>) {
-        if !self.live_frames.set_frame(node, frame) {
+    fn set_frame(&self, node: NodeId, frame: crate::media::VideoSample) {
+        if !self.live_frames.set_sample(node, frame) {
             self.wake();
         }
     }
@@ -161,7 +161,7 @@ impl IMFMediaEngineNotify_Impl for EngineNotify_Impl {
 struct PlayerEntry {
     generation: u64,
     engine: IMFMediaEngine,
-    _engine_ex: IMFMediaEngineEx,
+    engine_ex: IMFMediaEngineEx,
     source: Option<MediaByteSource>,
     mse: Option<Arc<MseSession>>,
     grabber: FrameGrabber,
@@ -449,7 +449,7 @@ impl EngineWorker {
                 self.hidden = hidden;
                 if hidden && !was_hidden {
                     for (&node, entry) in &mut self.players {
-                        entry.grabber = FrameGrabber::default();
+                        entry.grabber.release_targets();
                         self.bridge.remove_frame(node);
                         if let Some(mse) = &entry.mse {
                             mse.set_hidden(true);
@@ -602,6 +602,42 @@ impl EngineWorker {
         }
     }
 
+    /// 普通视频和 MSE 共用帧服务器，尽量让 MF 直接协商窗口所需的纹理格式。
+    fn frame_server(
+        &self,
+        attrs: &IMFAttributes,
+        node: NodeId,
+        generation: u64,
+    ) -> WinResult<IMFMediaEngine> {
+        let notify: IMFMediaEngineNotify = EngineNotify {
+            node,
+            generation,
+            tx: self.tx_self.clone(),
+        }
+        .into();
+        // SAFETY: 回调和 DXGI 管理器由 attrs 持有，播放器在所属 MTA 线程创建。
+        unsafe {
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.gpu().dxgi_manager)?;
+        }
+        let create = |output: VideoOutput| {
+            // SAFETY: 输出格式来自固定的 DXGI 枚举，dwFlags = 0 使用 Frame-Server 模式。
+            unsafe {
+                attrs.SetUINT32(
+                    &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+                    output.format().0 as u32,
+                )?;
+                self.factory.CreateInstance(0, attrs)
+            }
+        };
+        if self.bridge.live_frames.output.get() == Some(&VideoOutput::Nv12)
+            && let Ok(engine) = create(VideoOutput::Nv12)
+        {
+            return Ok(engine);
+        }
+        create(VideoOutput::Bgra)
+    }
+
     fn create_player(
         &self,
         node: NodeId,
@@ -611,23 +647,7 @@ impl EngineWorker {
         source: MediaByteSource,
     ) -> WinResult<PlayerEntry> {
         let attrs = self.mf.create_attributes(4)?;
-        let notify: IMFMediaEngineNotify = EngineNotify {
-            node,
-            generation,
-            tx: self.tx_self.clone(),
-        }
-        .into();
-        // SAFETY: 为 `IMFMediaEngineClassFactory::CreateInstance` 配置回调、DXGI 管理器与 BGRA 输出格式。
-        unsafe {
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.gpu().dxgi_manager)?;
-            attrs.SetUINT32(
-                &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
-                DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
-            )?;
-        }
-        // SAFETY: `dwflags = 0` 创建 Frame-Server 模式的 `IMFMediaEngine`。
-        let engine = unsafe { self.factory.CreateInstance(0, &attrs)? };
+        let engine = self.frame_server(&attrs, node, generation)?;
         let setup = (|| -> WinResult<IMFMediaEngineEx> {
             let engine_ex: IMFMediaEngineEx = engine.cast()?;
             apply_settings(&engine, settings);
@@ -653,7 +673,7 @@ impl EngineWorker {
         Ok(PlayerEntry {
             generation,
             engine,
-            _engine_ex: engine_ex,
+            engine_ex,
             source: Some(source),
             mse: None,
             grabber: FrameGrabber::default(),
@@ -712,24 +732,9 @@ impl EngineWorker {
         let session = MseSession::new(source_id);
         let extension = MseMediaEngineExtension::create(Arc::clone(&self.mf), Arc::clone(&session));
         let attrs = self.mf.create_attributes(5)?;
-        let notify: IMFMediaEngineNotify = EngineNotify {
-            node,
-            generation,
-            tx: self.tx_self.clone(),
-        }
-        .into();
-        // SAFETY: 为 MSE 播放器注册自定义 `MF_MEDIA_ENGINE_EXTENSION` 与 DXGI / BGRA 渲染参数。
-        unsafe {
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.gpu().dxgi_manager)?;
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_EXTENSION, &extension)?;
-            attrs.SetUINT32(
-                &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
-                DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
-            )?;
-        }
-        // SAFETY: 创建 Frame-Server 模式 `IMFMediaEngine` 并以虚拟 `verve-mse://` 协议触发扩展拦截。
-        let engine = unsafe { self.factory.CreateInstance(0, &attrs)? };
+        // SAFETY: 注册拦截虚拟 verve-mse:// 协议的扩展，生命周期由 attrs 管理。
+        unsafe { attrs.SetUnknown(&MF_MEDIA_ENGINE_EXTENSION, &extension)? };
+        let engine = self.frame_server(&attrs, node, generation)?;
         let setup = (|| -> WinResult<IMFMediaEngineEx> {
             let engine_ex: IMFMediaEngineEx = engine.cast()?;
             apply_settings(&engine, settings);
@@ -754,7 +759,7 @@ impl EngineWorker {
         Ok(PlayerEntry {
             generation,
             engine,
-            _engine_ex: engine_ex,
+            engine_ex,
             source: None,
             mse: Some(session),
             grabber: FrameGrabber::default(),
@@ -1230,6 +1235,9 @@ fn emit_metadata(node: NodeId, generation: u64, player: &mut PlayerEntry, bridge
     player.has_video = has_video && width > 0 && height > 0;
     player.width = width;
     player.height = height;
+    if player.has_video {
+        player.grabber.set_matrix(&player.engine_ex, height);
+    }
     player.metadata_sent = true;
     bridge.push_update(
         node,
@@ -1270,7 +1278,7 @@ fn emit_buffered(node: NodeId, generation: u64, engine: &IMFMediaEngine, bridge:
 fn try_grab_frame(
     node: NodeId,
     player: &mut PlayerEntry,
-    gpu: &SharedD3d11Media,
+    gpu: &Arc<SharedD3d11Media>,
     seq: u64,
     bridge: &SharedBridge,
     force: bool,
@@ -1300,13 +1308,11 @@ fn try_grab_frame(
         bridge.live_frames.display_size(node),
     );
     if let Some(frame) = player.grabber.grab(
-        &gpu.device,
-        &gpu.ctx,
-        &gpu.ctx_lock,
+        gpu,
         &player.engine,
-        grab_w,
-        grab_h,
+        (grab_w, grab_h),
         seq,
+        bridge.live_frames.output.get().copied(),
     ) {
         bridge.set_frame(node, frame);
         return true;

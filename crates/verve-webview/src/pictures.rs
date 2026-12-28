@@ -27,7 +27,11 @@ use verve_layout::{
     BlendMode, DisplayList, FilterOp, ImageFrames, ImageKey, ImageTable, RasterSpec, VectorSpec,
     canvas_slot,
 };
+use verve_page::media::VideoSample;
 use verve_page::{VideoFrame, VideoFrameTable};
+
+mod video;
+use video::VideoPicture;
 
 use crate::effect_key::{
     self, hash_commands, hash_filters, hash_mask_plan, hash_paint, hash_rect_shifted,
@@ -49,7 +53,7 @@ pub(crate) struct Pictures {
     /// SVG pictures by key and the size in pixels they were drawn at.
     by_vector: HashMap<(ImageKey, u32, u32), Picture>,
     /// Live video textures indexed by DOM `NodeId` and monotonic frame sequence number.
-    by_video: HashMap<NodeId, (u64, Picture)>,
+    by_video: HashMap<NodeId, (u64, VideoPicture)>,
     /// Offscreen effect groups (mask, filter, transform, blend, backdrop-filter, text-clip,
     /// elliptical fill, rounded clip, opacity, styled border, border image, shadow cutout) made
     /// into pictures, keyed by shift-normalized content hash with bounded idle retention.
@@ -61,6 +65,8 @@ pub(crate) struct Pictures {
     pub(crate) backing: [f32; 4],
     table: Arc<ImageTable>,
     videos: Arc<VideoFrameTable>,
+    /// 直通期间 videos 只为离屏效果保留纹理引用，完整截图还需要恢复 CPU 图片。
+    direct_videos: bool,
     retired: Vec<Arc<RenderImage>>,
     /// What the window's pictures tell the memory trace, when a hook is registered.
     mem: Option<Box<dyn crate::hooks::MemorySink>>,
@@ -712,8 +718,9 @@ impl Pictures {
 
     /// 旧文档的同号节点不属于新清单。纹理仍由正常的帧末清理路径回收。
     pub(crate) fn clear_videos(&mut self) {
+        self.direct_videos = false;
         for (_, (_, mut picture)) in self.by_video.drain() {
-            picture.give_up(&mut self.retired);
+            picture.image.give_up(&mut self.retired);
         }
         if !self.videos.is_empty() {
             self.videos = Arc::new(VideoFrameTable::default());
@@ -723,10 +730,15 @@ impl Pictures {
     /// 直通视频已将 BGRA 缓冲区移交给 RenderImage。仅在显式截图时读取，
     /// 避免在正常播放路径保留第二份视频帧或提前消费下一帧。
     pub(crate) fn capture_videos(&self) -> Arc<VideoFrameTable> {
-        if self.by_video.is_empty() || !self.videos.is_empty() {
+        if !self.direct_videos || self.by_video.is_empty() {
             return Arc::clone(&self.videos);
         }
         let frames = self.by_video.iter().filter_map(|(&node, (seq, picture))| {
+            #[cfg(all(windows, feature = "gpu-video"))]
+            if let Some(frame) = &picture.shared {
+                return Some((node, VideoSample::Texture(Arc::clone(&frame.0))));
+            }
+            let picture = &picture.image;
             let size = picture.plain.size(0);
             let frame = VideoFrame {
                 seq: *seq,
@@ -734,26 +746,29 @@ impl Pictures {
                 height: u32::try_from(size.height.0).ok()?,
                 pixels: Arc::new(picture.plain.as_bytes(0)?.to_vec()),
             };
-            Some((node, Arc::new(frame)))
+            Some((node, VideoSample::Bgra(Arc::new(frame))))
         });
-        Arc::new(VideoFrameTable::new(frames.collect()))
+        Arc::new(VideoFrameTable::from_samples(frames.collect()))
     }
 
     /// Updates the current video frame snapshot table without invalidating the display list or
     /// layout plan. Returns `true` when any node's frame sequence changed or left the table.
     pub(crate) fn set_videos(&mut self, table: Arc<VideoFrameTable>) -> bool {
-        if Arc::ptr_eq(&self.videos, &table) || self.videos.same_seqs(&table) {
+        if !self.direct_videos
+            && (Arc::ptr_eq(&self.videos, &table) || self.videos.same_seqs(&table))
+        {
             return false;
         }
+        self.direct_videos = false;
         let stale: Vec<NodeId> = self
             .by_video
             .iter()
-            .filter(|(node, (seq, _))| table.get(**node).is_none_or(|frame| frame.seq != *seq))
+            .filter(|(node, (seq, _))| table.sample(**node).is_none_or(|frame| frame.seq() != *seq))
             .map(|(node, _)| *node)
             .collect();
         for node in stale {
             if let Some((_, mut picture)) = self.by_video.remove(&node) {
-                picture.give_up(&mut self.retired);
+                picture.image.give_up(&mut self.retired);
             }
         }
         self.videos = table;
@@ -764,46 +779,47 @@ impl Pictures {
     /// buffers directly into GPU sprite images without retaining a duplicate `VideoFrameTable`
     /// copy in CPU RAM.
     pub(crate) fn apply_live_videos(&mut self, table: VideoFrameTable, removed: &[NodeId]) -> bool {
-        table.apply_delta(removed, &mut self.by_video, |_, frame, old| {
+        if !self.direct_videos {
+            self.videos = Arc::default();
+            self.direct_videos = true;
+        }
+        let changed = table.apply_delta(removed, &mut self.by_video, |_, frame, old| {
             if let Some(mut old) = old {
-                old.give_up(&mut self.retired);
+                old.image.give_up(&mut self.retired);
             }
-            Some(Picture {
-                plain: Arc::new(video_picture(frame?)?),
-                faded: None,
-                drawn: false,
-                idle: 0,
-            })
-        })
+            VideoPicture::new(frame?)
+        });
+        #[cfg(all(windows, feature = "gpu-video"))]
+        if changed {
+            // 只有需要软件合成的效果组才会通过 get() 触发实际回读。
+            let textures = self.by_video.iter().filter_map(|(&node, (_, picture))| {
+                let lease = picture.shared.as_ref()?;
+                Some((node, VideoSample::Texture(Arc::clone(&lease.0))))
+            });
+            self.videos = Arc::new(VideoFrameTable::from_samples(textures.collect()));
+        }
+        changed
+    }
+
+    fn video_for_node(&mut self, node: NodeId) -> Option<&mut VideoPicture> {
+        if let Entry::Vacant(entry) = self.by_video.entry(node) {
+            let sample = self.videos.sample(node)?;
+            entry.insert((sample.seq(), VideoPicture::new(sample.clone())?));
+        }
+        self.by_video.get_mut(&node).map(|(_, picture)| picture)
     }
 
     /// Returns the GPU sprite image for the latest video frame of `node` at `opacity`.
     pub(crate) fn video(&mut self, node: NodeId, opacity: f32) -> Option<Arc<RenderImage>> {
-        if let Some(frame) = self.videos.get(node) {
-            let seq = frame.seq;
-            if let Some((seen_seq, picture)) = self.by_video.get_mut(&node)
-                && *seen_seq == seq
-            {
-                return shown(picture, opacity, &mut self.retired);
-            }
-            if let Some((_, mut old)) = self.by_video.remove(&node) {
-                old.give_up(&mut self.retired);
-            }
-            let frame = Arc::clone(frame);
-            let plain = Arc::new(video_picture(frame)?);
-            let (_, picture) = self.by_video.entry(node).or_insert((
-                seq,
-                Picture {
-                    plain,
-                    faded: None,
-                    drawn: false,
-                    idle: 0,
-                },
-            ));
-            return shown(picture, opacity, &mut self.retired);
-        }
+        self.video_for_node(node)?;
         let (_, picture) = self.by_video.get_mut(&node)?;
-        shown(picture, opacity, &mut self.retired)
+        #[cfg(all(windows, feature = "gpu-video"))]
+        if let Some(frame) = &picture.shared {
+            let cpu = VideoPicture::new(VideoSample::Bgra(Arc::clone(frame.0.cpu()?)))?;
+            picture.image.give_up(&mut self.retired);
+            *picture = cpu;
+        }
+        shown(&mut picture.image, opacity, &mut self.retired)
     }
 
     /// The picture under `key` (at animation frame `frame`) for a place `pixels` wide and high (in
@@ -939,7 +955,7 @@ impl Pictures {
         self.by_vector
             .retain(|_, picture| picture.keep(retired, VECTOR_IDLE_FRAMES));
         self.by_video
-            .retain(|_, (_, picture)| picture.keep(retired, u32::MAX));
+            .retain(|_, (_, picture)| picture.image.keep(retired, u32::MAX));
         self.by_page
             .retain(|_, entry| entry.picture.keep(retired, u32::MAX));
         self.trim_idle_vectors();
@@ -1055,7 +1071,8 @@ impl Pictures {
         let (gradients, gradient_bytes) = sum(&mut self.by_gradient.values());
         let (pages, page_bytes) = sum(&mut self.by_page.values().map(|entry| &entry.picture));
         let (vectors, vector_bytes) = sum(&mut self.by_vector.values());
-        let (videos, video_bytes) = sum(&mut self.by_video.values().map(|(_, picture)| picture));
+        let (videos, video_bytes) =
+            sum(&mut self.by_video.values().map(|(_, picture)| &picture.image));
         let (masks, mask_bytes) = self.by_mask.values().fold((0u64, 0u64), |(n, b), entry| {
             entry
                 .baked

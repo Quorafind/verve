@@ -260,7 +260,7 @@ fn hash_shape_media_and_border(
             6u8.hash(hasher);
             hash_rect_shifted(hasher, *bounds, s, sc);
             hash_rect_shifted(hasher, *visible, s, sc);
-            let seq = ctx.videos.get(*node).map(|f| f.seq);
+            let seq = ctx.videos.sample(*node).map(|f| f.seq());
             (radii.map(f32::to_bits), *node, seq, alpha.to_bits()).hash(hasher);
         }
         Shape::Caret { bounds, color } => {

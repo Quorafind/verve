@@ -313,6 +313,44 @@ fn video_frames_replace_old_textures_immediately_without_leaking() {
 }
 
 #[test]
+fn live_delta_reuses_images_and_switches_to_authoritative_snapshots() {
+    let mut pictures = Pictures::default();
+    let delta = |node, seq, blue| {
+        let frame = Arc::new(VideoFrame {
+            seq,
+            width: 1,
+            height: 1,
+            pixels: Arc::new(vec![blue, 0, 0, 255]),
+        });
+        VideoFrameTable::new([(node, frame)].into())
+    };
+    assert!(pictures.apply_live_videos(delta(2, 1, 21), &[]));
+    let first = pictures.video(2, 1.).unwrap();
+    let faded = pictures.video(2, 0.5).unwrap();
+    assert!(!pictures.apply_live_videos(delta(2, 1, 99), &[]));
+    assert!(pictures.apply_live_videos(delta(3, 1, 31), &[]));
+    assert!(Arc::ptr_eq(&first, &pictures.video(2, 1.).unwrap()));
+    let captured = pictures.capture_videos();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured.get(2).unwrap().pixels[0], 21);
+    assert!(pictures.apply_live_videos(VideoFrameTable::default(), &[2]));
+    assert!(pictures.video(2, 1.).is_none());
+    let retired = pictures.take_retired();
+    assert_eq!(retired.len(), 2);
+    assert!(retired.iter().any(|v| Arc::ptr_eq(v, &faded)));
+
+    // 空快照也必须清除仍在直通缓存里的节点，不能按空 CPU 表将其去重。
+    assert!(pictures.set_videos(Arc::default()));
+    assert!(pictures.capture_videos().is_empty());
+    assert!(pictures.video(3, 1.).is_none());
+    assert_eq!(pictures.take_retired().len(), 1);
+    assert!(pictures.set_videos(Arc::new(delta(2, 2, 22))));
+    assert!(pictures.apply_live_videos(delta(2, 3, 23), &[]));
+    assert_eq!(pictures.capture_videos().get(2).unwrap().pixels[0], 23);
+    assert_eq!(captured.get(2).unwrap().pixels[0], 21);
+}
+
+#[test]
 fn a_mask_without_video_is_kept_while_frames_change_and_one_with_video_is_remade() {
     let mut pictures = Pictures::default();
     let list = DisplayList::default();

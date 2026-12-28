@@ -273,6 +273,8 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
         launch: desk::Launch,
     ) -> Self {
+        #[cfg(windows)]
+        crate::page_guest::use_window_video();
         let (opened, saved, warning) = launch.open(&wake_tx);
         let palette = cx.new(Palette::new);
         cx.subscribe_in(

@@ -3258,7 +3258,6 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://github.com/Quorafind/gpui?rev=156ab9d44f90f732703f4a99cee0c07a3ac12875#156ab9d44f90f732703f4a99cee0c07a3ac12875"
 dependencies = [
  "anyhow",
  "etagere",
@@ -9151,6 +9150,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "gpui_renderer_d3d11",
  "image",
  "tiny-skia 0.11.4",
  "url",

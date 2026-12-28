@@ -42,6 +42,17 @@ use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_pa
 
 pub use self::tab_session::{MenuEdit, TabInit, TabSession};
 
+// 两个窗口各自是独立的可执行程序。在第一个页面线程启动前选择输出，
+// 无头运行、CPU 窗口和未注册直通唤醒器的页面仍使用软件帧。
+#[cfg(windows)]
+static WINDOW_VIDEO: std::sync::OnceLock<verve_page::media::VideoOutput> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn use_window_video() {
+    let _ = WINDOW_VIDEO.set(verve_page::media::VideoOutput::Nv12);
+}
+
 /// Standard desktop browser User-Agent sent to web servers.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
@@ -368,6 +379,10 @@ impl WebPageGuest {
         }
         let live_frames = media.live_video_frames();
         let direct_video = config.frame_waker.is_some() && live_frames.is_some();
+        #[cfg(windows)]
+        if direct_video && let (Some(live), Some(output)) = (&live_frames, WINDOW_VIDEO.get()) {
+            live.request_textures(*output);
+        }
         if let Some(frame_waker) = config.frame_waker {
             media.set_frame_waker(Some(frame_waker));
         }

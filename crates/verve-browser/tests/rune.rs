@@ -18,6 +18,8 @@ mod site;
 struct Window {
     frame: RgbaImage,
     tree: serde_json::Value,
+    #[cfg(windows)]
+    trace: String,
 }
 
 impl Window {
@@ -73,7 +75,9 @@ fn capture_with_renderer<'a>(
     match renderer {
         Renderer::Cpu => command.arg("--cpu").env("RUNE_CPU_FIRST", "only"),
         // 禁止设备初始化失败时自动退回 CpuPainter，否则两张截图可能都来自 CPU。
-        Renderer::Gpu => command.env("RUNE_CPU_FIRST", "off"),
+        Renderer::Gpu => command
+            .env("RUNE_CPU_FIRST", "off")
+            .env("VERVE_VIDEO_TRACE", "1"),
     };
     command
         .current_dir(dir.path())
@@ -105,7 +109,12 @@ fn capture_with_renderer<'a>(
     assert_eq!(frame.dimensions(), size);
     let tree = serde_json::from_slice(&std::fs::read(tree_path).expect("read window tree"))
         .expect("parse Rune window tree");
-    Window { frame, tree }
+    Window {
+        frame,
+        tree,
+        #[cfg(windows)]
+        trace: String::from_utf8_lossy(&run.stderr).into_owned(),
+    }
 }
 
 #[test]

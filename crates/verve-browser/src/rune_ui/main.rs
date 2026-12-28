@@ -235,6 +235,10 @@ fn run() -> Result<(), String> {
     };
     // 文件要保留到 Rune 的事件循环完成读取。
     let _wait_script = options.prepare_capture()?;
+    #[cfg(windows)]
+    if !options.cpu {
+        verve_browser::page_guest::use_window_video();
+    }
     let capture = capture::Capture::new(options.capture_delay());
     let root = match locations::initialize(options.data_root()) {
         Ok(root) => root,
@@ -260,7 +264,14 @@ fn run() -> Result<(), String> {
     browser.capture = capture;
     // Rune 默认快速退出。正常析构才能等待后台数据写入和字体线程结束。
     rune::orderly_exit();
-    browser_app(browser).args(options.rune).try_run()
+    let app = browser_app(browser);
+    #[cfg(windows)]
+    let app = if !options.cpu && !options.rune.is_empty() {
+        app.compositor(video::CaptureDevice::new())
+    } else {
+        app
+    };
+    app.args(options.rune).try_run()
 }
 
 fn browser_app(browser: Browser) -> rune::App<Browser> {

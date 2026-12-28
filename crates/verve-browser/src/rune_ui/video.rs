@@ -5,11 +5,73 @@ use std::sync::Arc;
 
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
 use verve_dom::NodeId;
-use verve_page::media::{VideoFrame, VideoFrameTable};
+use verve_page::media::{VideoFrame, VideoFrameTable, VideoSample};
+
+#[cfg(windows)]
+mod windows;
+
+// Rune 只公布实际窗口的 D3D12 设备。整窗截图也要使用相同的 NV12 采样路径。
+#[cfg(windows)]
+pub(super) struct CaptureDevice(Option<rune::compose::DeviceKey>);
+
+#[cfg(windows)]
+static WAITING_FOR_CAPTURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+impl CaptureDevice {
+    pub(super) fn new() -> Self {
+        WAITING_FOR_CAPTURE.store(true, std::sync::atomic::Ordering::Release);
+        Self(None)
+    }
+}
+
+#[cfg(windows)]
+impl rune::Compositor<super::browser::Browser> for CaptureDevice {
+    fn render(&mut self, f: &mut rune::compose::Frame<'_, super::browser::Browser>) {
+        if self.0 != Some(f.device_key()) {
+            rune::native_surface::note_device(f.device, true);
+            self.0 = Some(f.device_key());
+            WAITING_FOR_CAPTURE.store(false, std::sync::atomic::Ordering::Release);
+            // 脚本可以在第 0 帧前等待页面，此时仅保留每个节点最新的租约。
+            // 在 draw_ui 前补交，暂停在第一帧的视频也能直接采样。
+            for videos in
+                f.rt.state
+                    .tabs
+                    .iter_mut()
+                    .filter_map(|tab| tab.live.as_mut())
+            {
+                for (_, video) in videos.surfaces.values_mut() {
+                    if let Some(frame) = video.texture.frame.take() {
+                        *video = upload(VideoSample::Texture(frame), Some(std::mem::take(video)))
+                            .unwrap_or_default();
+                    }
+                }
+            }
+        }
+        f.draw_ui();
+    }
+
+    fn supports_cpu(&self) -> bool {
+        true
+    }
+}
+
+fn trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("VERVE_VIDEO_TRACE").is_some())
+}
+
+#[derive(Default)]
+struct VideoSurface {
+    surface: NativeSurface,
+    #[cfg(windows)]
+    texture: windows::Texture,
+}
 
 #[derive(Default)]
 pub(super) struct Videos {
-    surfaces: HashMap<NodeId, (u64, NativeSurface)>,
+    surfaces: HashMap<NodeId, (u64, VideoSurface)>,
     generation: u64,
 }
 
@@ -31,17 +93,21 @@ impl Videos {
     }
 
     pub(super) fn get(&self, node: NodeId) -> Option<&NativeSurface> {
-        self.surfaces.get(&node).map(|(_, surface)| surface)
+        self.surfaces.get(&node).map(|(_, video)| &video.surface)
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.surfaces.is_empty()
     }
 
-    /// 只在需要软件快照时复制表面中的 BGRA，播放期间不保留第二份像素。
+    /// 快照延长共享纹理的寿命，实际用到该节点时才回读像素。
     pub(super) fn capture(&self) -> Arc<VideoFrameTable> {
-        let frames = self.surfaces.iter().filter_map(|(&node, (_, surface))| {
-            let latest = surface.latest_video_frame()?;
+        let frames = self.surfaces.iter().filter_map(|(&node, (_, video))| {
+            #[cfg(windows)]
+            if let Some(frame) = &video.texture.frame {
+                return Some((node, VideoSample::Texture(frame.clone())));
+            }
+            let latest = video.surface.latest_video_frame()?;
             let bytes = latest.as_bytes()?;
             let frame = VideoFrame {
                 seq: latest.id(),
@@ -49,13 +115,41 @@ impl Videos {
                 height: bytes.height,
                 pixels: Arc::new(bytes.planes[0].clone()),
             };
-            Some((node, Arc::new(frame)))
+            Some((node, VideoSample::Bgra(Arc::new(frame))))
         });
-        Arc::new(VideoFrameTable::new(frames.collect()))
+        Arc::new(VideoFrameTable::from_samples(frames.collect()))
     }
 }
 
-fn upload(frame: Arc<VideoFrame>, previous: Option<NativeSurface>) -> Option<NativeSurface> {
+fn upload(sample: VideoSample, previous: Option<VideoSurface>) -> Option<VideoSurface> {
+    let video = previous.unwrap_or_default();
+    #[cfg(windows)]
+    let mut video = VideoSurface {
+        surface: video.surface,
+        texture: windows::Texture::default(),
+    };
+    #[cfg(windows)]
+    if let VideoSample::Texture(frame) = &sample {
+        if WAITING_FOR_CAPTURE.load(std::sync::atomic::Ordering::Acquire) {
+            video.texture.frame = Some(frame.clone());
+            return Some(video);
+        }
+        // push_shared 在绘制时才执行导入，上一帧的异步错误也要触发回退。
+        let result = match video.surface.last_error() {
+            Some(error) => Err(error),
+            None => video.texture.replace(&video.surface, frame.clone()),
+        };
+        match result {
+            Ok(()) => return Some(video),
+            Err(error) => {
+                frame.disable();
+                if trace() {
+                    eprintln!("[rune-video] fallback seq={} error={error}", frame.seq);
+                }
+            }
+        }
+    }
+    let frame = sample.into_cpu()?;
     let seq = frame.seq;
     let bytes = ByteFrame::new(
         frame.width,
@@ -64,9 +158,11 @@ fn upload(frame: Arc<VideoFrame>, previous: Option<NativeSurface>) -> Option<Nat
         ColorInfo::default(),
         [frame.into_bgra()?, Vec::new()],
     );
-    let surface = previous.unwrap_or_default();
-    surface.push_bytes(bytes, seq).ok()?;
-    Some(surface)
+    video.surface.push_bytes(bytes, seq).ok()?;
+    if trace() {
+        eprintln!("[rune-video] bytes seq={seq}");
+    }
+    Some(video)
 }
 
 #[cfg(test)]

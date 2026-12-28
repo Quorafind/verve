@@ -917,6 +917,17 @@ impl DomElement {
             if let Some(sink) = &state.live_videos {
                 sink.report_bounds(node, bounds, window.scale_factor());
             }
+            #[cfg(all(windows, feature = "gpu-video"))]
+            if state.pictures.paint_shared_video(
+                node,
+                window,
+                in_window(origin, visible),
+                in_window(origin, bounds),
+                corners(radii),
+                alpha,
+            ) {
+                return;
+            }
             state.pictures.video(node, alpha)
         };
         let Some(picture) = picture else {
