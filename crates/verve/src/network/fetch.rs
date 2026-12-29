@@ -529,14 +529,40 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         return Err(JsError::from_opaque(refusal));
     }
     // A page's request goes as `navigator.userAgent` says, as a browser's does.
+    let web_page = crate::browser_net::web_page(cx);
     let agent = with(fetch, |f| f.gate.as_ref().and_then(|g| g.net.user_agent()))
-        .or_else(|| crate::browser_net::web_page(cx).then(|| crate::navigator::agent_of(cx)));
+        .or_else(|| web_page.then(|| crate::navigator::agent_of(cx)));
+    let meta = web_page.then(|| {
+        let (resource_type, gate_initiator) = with(fetch, |f| {
+            (
+                f.hop.resource_type,
+                f.gate.as_ref().and_then(|g| g.head.initiator.clone()),
+            )
+        });
+        let referer_hdr = headers
+            .iter()
+            .find(|(n, _)| n == "referer")
+            .map(|(_, v)| v.clone());
+        let initiator = referer_hdr.or(gate_initiator).or_else(|| {
+            (resource_type != crate::browser_net::ResourceType::MainFrame)
+                .then(|| crate::origin::current_origin(cx).map(|o| o.serialize()))
+                .flatten()
+        });
+        let accept_lang = crate::navigator::accept_language(cx);
+        agent::FetchMetadata::for_request(
+            &url,
+            resource_type,
+            cors.is_some(),
+            initiator.as_deref(),
+            accept_lang,
+        )
+    });
     if let Some(mut asked) = preflight_of(fetch, cx) {
         // The network's own request: the host is not asked about it. It is referred as the
         // request it asks for is.
         asked.extend(headers.iter().filter(|(n, _)| n == "referer").cloned());
         with(fetch, |f| f.hop.preflight = true);
-        let wire = wire_list(&asked, "OPTIONS", None, agent.as_deref());
+        let wire = wire_list(&asked, "OPTIONS", None, agent.as_deref(), meta.as_ref());
         return dispatch(fetch, wire, cx);
     }
     let credentials = with(fetch, |f| f.hop.credentials());
@@ -544,7 +570,13 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         cookies::attach(&url, &mut headers, cx);
     }
     auth::attach(fetch, &url, &mut headers, cx);
-    let wire = wire_list(&headers, &method, body.as_deref(), agent.as_deref());
+    let wire = wire_list(
+        &headers,
+        &method,
+        body.as_deref(),
+        agent.as_deref(),
+        meta.as_ref(),
+    );
     // A request the host watches waits for its say before it is sent.
     let watch = with(fetch, |f| {
         let gate = f.gate.as_mut()?;
@@ -696,6 +728,7 @@ fn wire_list(
     method: &str,
     body: Option<&[u8]>,
     agent: Option<&str>,
+    meta: Option<&agent::FetchMetadata>,
 ) -> Vec<(String, String)> {
     let mut joined: Vec<(String, String)> = Vec::new();
     for (name, value) in list {
@@ -712,14 +745,30 @@ fn wire_list(
         None if matches!(method, "POST" | "PUT" | "PATCH") => Some(0),
         None => None,
     };
-    let defaults = [
-        ("accept", Some("*/*".to_owned())),
-        ("accept-language", Some("*".to_owned())),
-        ("sec-fetch-mode", Some("cors".to_owned())),
-        ("user-agent", Some(agent.unwrap_or("Verve").to_owned())),
-        ("accept-encoding", Some("gzip, deflate, br".to_owned())),
-        ("content-length", length.map(|n| n.to_string())),
-    ];
+    let mut defaults: Vec<(&'static str, Option<String>)> = match meta {
+        Some(meta) => {
+            let mut list = vec![
+                ("accept", Some(meta.accept.to_owned())),
+                ("accept-language", Some(meta.accept_language.clone())),
+                ("sec-fetch-dest", Some(meta.dest.to_owned())),
+                ("sec-fetch-mode", Some(meta.mode.to_owned())),
+                ("sec-fetch-site", Some(meta.site.to_owned())),
+            ];
+            if meta.navigation_user {
+                list.push(("sec-fetch-user", Some("?1".to_owned())));
+                list.push(("upgrade-insecure-requests", Some("1".to_owned())));
+            }
+            list
+        }
+        None => vec![
+            ("accept", Some("*/*".to_owned())),
+            ("accept-language", Some("*".to_owned())),
+            ("sec-fetch-mode", Some("cors".to_owned())),
+        ],
+    };
+    defaults.push(("user-agent", Some(agent.unwrap_or("Verve").to_owned())));
+    defaults.push(("accept-encoding", Some("gzip, deflate, br".to_owned())));
+    defaults.push(("content-length", length.map(|n| n.to_string())));
     for (name, value) in defaults {
         if let Some(value) = value
             && !joined.iter().any(|(n, _)| n == name)

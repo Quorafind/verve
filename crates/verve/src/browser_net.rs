@@ -645,9 +645,7 @@ pub(crate) fn realm_fetch(cx: &Context) -> InternalFetch {
         .map(|kind| std::mem::replace(kind, ResourceType::Xhr));
     InternalFetch {
         net: state.net.clone(),
-        resource_type: kind
-            .filter(|_| state.filter.is_some())
-            .unwrap_or(ResourceType::Xhr),
+        resource_type: kind.unwrap_or(ResourceType::Xhr),
         initiator: None,
         client: state.page.take(),
     }

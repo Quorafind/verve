@@ -1111,11 +1111,9 @@ impl Document {
         let did = !items.is_empty() || !pieces.is_empty();
         for (token, result) in items {
             let wait = {
+                let end = verve::now(runtime.context());
                 let mut state = self.state.borrow_mut();
-                state
-                    .load
-                    .timings
-                    .finish(token, verve::now(runtime.context()));
+                timing::finish_load(&mut state, token, end, &result.result);
                 state.load.waiting.remove(&token)
             };
             if let Some(wait) = wait {

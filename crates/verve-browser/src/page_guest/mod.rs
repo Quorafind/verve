@@ -57,8 +57,13 @@ pub fn use_window_video() {
     let _ = WINDOW_VIDEO.set(verve_page::media::VideoOutput::Nv12);
 }
 
-/// Standard desktop browser User-Agent sent to web servers.
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
+/// Standard desktop browser User-Agent sent to web servers, aligned with `verve::navigator`'s
+/// Chromium major version and this package's real `Verve/<version>` brand token.
+pub const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ",
+    "Chrome/142.0.0.0 Safari/537.36 Verve/",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]

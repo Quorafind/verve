@@ -22,7 +22,22 @@ struct Start {
 struct Resource {
     start: Start,
     end: f64,
+    status: u16,
+    encoded_body_size: u64,
+    decoded_body_size: u64,
+    transfer_size: u64,
+    timing_allow: bool,
     objects: HashMap<verve::WorldId, JsObject>,
+}
+
+/// Completed response metadata recorded into a [`PerformanceResourceTiming`] entry.
+pub(super) struct FinishInfo<'a> {
+    pub end: f64,
+    pub status: u16,
+    pub decoded_body_size: u64,
+    pub headers: &'a [(String, String)],
+    pub same_origin: bool,
+    pub doc_origin: &'a str,
 }
 
 #[derive(Default)]
@@ -38,7 +53,11 @@ impl Timings {
         self.entries.retain(|document, _| !gone.contains(document));
     }
 
-    pub(super) fn finish(&mut self, token: u64, end: f64) {
+    pub(super) fn pending_document(&self, token: u64) -> Option<NodeId> {
+        self.pending.get(&token).map(|start| start.document)
+    }
+
+    pub(super) fn finish(&mut self, token: u64, info: FinishInfo<'_>) {
         let Some(start) = self.pending.remove(&token) else {
             return;
         };
@@ -46,16 +65,74 @@ impl Timings {
         if entries.len() >= BUFFER_SIZE {
             return;
         }
+        let timing_allow =
+            info.same_origin || timing_allow_origin_allows(info.headers, info.doc_origin);
+        let encoded = info
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+            .unwrap_or(info.decoded_body_size);
+        let transfer = if info.status == 0 || info.status == 304 {
+            0
+        } else {
+            encoded.saturating_add(300)
+        };
         let at = entries.partition_point(|entry| entry.start.time <= start.time);
         entries.insert(
             at,
             Resource {
                 start,
-                end,
+                end: info.end,
+                status: info.status,
+                encoded_body_size: encoded,
+                decoded_body_size: info.decoded_body_size,
+                transfer_size: transfer,
+                timing_allow,
                 objects: HashMap::new(),
             },
         );
     }
+}
+
+/// Records a completed [`super::LoadResult`] into the owning document's resource timing buffer.
+pub(super) fn finish_load(
+    state: &mut crate::state::State,
+    token: u64,
+    end: f64,
+    result: &super::LoadResult,
+) {
+    let doc = state
+        .load
+        .timings
+        .pending_document(token)
+        .unwrap_or(state.dom.document);
+    let same_origin = state.shares_origin(&result.url, doc);
+    let doc_origin = state.document_origin(doc);
+    let decoded_body_size = result.body.as_ref().map_or(0, |b| b.len() as u64);
+    state.load.timings.finish(
+        token,
+        FinishInfo {
+            end,
+            status: result.status,
+            decoded_body_size,
+            headers: &result.headers,
+            same_origin,
+            doc_origin: &doc_origin,
+        },
+    );
+}
+
+/// W3C Resource Timing §4.5: `Timing-Allow-Origin` check for cross-origin resources.
+fn timing_allow_origin_allows(headers: &[(String, String)], doc_origin: &str) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("timing-allow-origin")
+            && v.split(',').any(|item| {
+                let item = item.trim();
+                item == "*"
+                    || (!doc_origin.is_empty() && doc_origin != "null" && item == doc_origin)
+            })
+    })
 }
 
 pub(super) fn begin(
@@ -76,6 +153,8 @@ pub(super) fn begin(
         (_, Destination::Script | Destination::Module) => "script",
         (_, Destination::Image) => "img",
         (_, Destination::Font) => "css",
+        (_, Destination::Frame) => "iframe",
+        (_, Destination::Fetch) => "fetch",
         _ => return,
     };
     let document = client
@@ -91,27 +170,79 @@ pub(super) fn begin(
 }
 
 impl Resource {
+    fn fields(&self) -> [(&'static str, JsValue); 22] {
+        let start = self.start.time;
+        let end = self.end.max(start);
+        let duration = (end - start).max(0.);
+        let allowed = self.timing_allow;
+        let zero = 0.0_f64;
+        let secure_start = if allowed && self.start.name.starts_with("https:") {
+            start
+        } else {
+            zero
+        };
+        let t = |val: f64| if allowed { val } else { zero };
+        let sz = |val: u64| if allowed { val as f64 } else { 0.0 };
+        let status = if allowed { u32::from(self.status) } else { 0 };
+        [
+            ("name", js_text(&self.start.name)),
+            ("entryType", js_string!("resource").into()),
+            ("initiatorType", js_text(self.start.initiator)),
+            ("nextHopProtocol", js_text("")),
+            ("startTime", start.into()),
+            ("duration", duration.into()),
+            ("workerStart", zero.into()),
+            ("redirectStart", zero.into()),
+            ("redirectEnd", zero.into()),
+            ("fetchStart", start.into()),
+            ("domainLookupStart", t(start).into()),
+            ("domainLookupEnd", t(start).into()),
+            ("connectStart", t(start).into()),
+            ("secureConnectionStart", secure_start.into()),
+            ("connectEnd", t(start).into()),
+            ("requestStart", t(start).into()),
+            ("responseStart", t(end).into()),
+            ("responseEnd", end.into()),
+            ("responseStatus", status.into()),
+            ("transferSize", sz(self.transfer_size).into()),
+            ("encodedBodySize", sz(self.encoded_body_size).into()),
+            ("decodedBodySize", sz(self.decoded_body_size).into()),
+        ]
+    }
+
     fn object_for(&mut self, context: &mut Context) -> JsResult<JsValue> {
         let world = verve::current_world(context);
         if let Some(object) = self.objects.get(&world) {
             return Ok(object.clone().into());
         }
         let object = native::object(context);
-        // 只暴露原始请求地址和实际观测的时间，不泄露跨源重定向地址或响应细节。
-        for (name, value) in [
-            ("name", js_text(&self.start.name)),
-            ("entryType", js_string!("resource").into()),
-            ("initiatorType", js_text(self.start.initiator)),
-            ("startTime", self.start.time.into()),
-            ("duration", (self.end - self.start.time).max(0.).into()),
-            ("responseEnd", self.end.into()),
-        ] {
+        for (name, value) in self.fields() {
             object.define_property_or_throw(
                 js_string!(name),
                 PropertyDescriptor::builder().value(value).enumerable(true),
                 context,
             )?;
         }
+        let to_json = native::function(context, "toJSON", 0, |this, _, cx| {
+            let out = native::object(cx);
+            if let Some(obj) = this.as_object() {
+                for key in obj.own_property_keys(cx)? {
+                    let val = obj.get(key.clone(), cx)?;
+                    if !val.is_callable() {
+                        out.set(key, val, false, cx)?;
+                    }
+                }
+            }
+            Ok(out.into())
+        });
+        object.define_property_or_throw(
+            js_string!("toJSON"),
+            PropertyDescriptor::builder()
+                .value(to_json)
+                .writable(true)
+                .configurable(true),
+            context,
+        )?;
         self.objects.insert(world, object.clone());
         Ok(object.into())
     }

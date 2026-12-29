@@ -269,7 +269,7 @@ impl State {
 
     /// Whether a document at `url` has the origin of the document `doc`: local pages (`file:`)
     /// each other's too, as Electron lets them be.
-    fn shares_origin(&self, url: &Url, doc: NodeId) -> bool {
+    pub(super) fn shares_origin(&self, url: &Url, doc: NodeId) -> bool {
         let other = self.document_url(self.origin_document(doc));
         (url.scheme() == "file" && other.scheme() == "file")
             || self.schemes.same_origin(url, &other)

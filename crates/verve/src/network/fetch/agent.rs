@@ -45,3 +45,92 @@ pub(super) fn merged(headers: Vec<(String, String)>) -> Vec<(String, String)> {
     }
     kept
 }
+
+/// W3C Fetch Metadata & browser default HTTP headers for web-page requests.
+pub(super) struct FetchMetadata {
+    pub accept: &'static str,
+    pub accept_language: String,
+    pub dest: &'static str,
+    pub mode: &'static str,
+    pub site: &'static str,
+    pub navigation_user: bool,
+}
+
+impl FetchMetadata {
+    /// Computes W3C Fetch Metadata headers (`Sec-Fetch-Dest`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`),
+    /// standard `Accept`, and RFC 9110 `Accept-Language` for a browser page request.
+    pub(super) fn for_request(
+        url: &url::Url,
+        resource_type: crate::browser_net::ResourceType,
+        is_cors: bool,
+        initiator_url: Option<&str>,
+        accept_language: String,
+    ) -> Self {
+        use crate::browser_net::ResourceType;
+        let dest = match resource_type {
+            ResourceType::MainFrame => "document",
+            ResourceType::SubFrame => "iframe",
+            ResourceType::Script => "script",
+            ResourceType::Stylesheet => "style",
+            ResourceType::Image => "image",
+            ResourceType::Font => "font",
+            ResourceType::Media => "video",
+            ResourceType::Object => "object",
+            ResourceType::Xhr
+            | ResourceType::Ping
+            | ResourceType::CspReport
+            | ResourceType::WebSocket
+            | ResourceType::Other => "empty",
+        };
+        let mode = match resource_type {
+            ResourceType::MainFrame | ResourceType::SubFrame => "navigate",
+            ResourceType::Xhr | ResourceType::Ping | ResourceType::CspReport => "cors",
+            _ if is_cors => "cors",
+            _ => "no-cors",
+        };
+        let accept = match resource_type {
+            ResourceType::MainFrame | ResourceType::SubFrame => {
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            }
+            ResourceType::Stylesheet => "text/css,*/*;q=0.1",
+            ResourceType::Image => {
+                "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
+            }
+            _ => "*/*",
+        };
+        let site = fetch_site(url, resource_type, initiator_url);
+        Self {
+            accept,
+            accept_language,
+            dest,
+            mode,
+            site,
+            navigation_user: resource_type == ResourceType::MainFrame,
+        }
+    }
+}
+
+fn fetch_site(
+    target_url: &url::Url,
+    resource_type: crate::browser_net::ResourceType,
+    initiator_url: Option<&str>,
+) -> &'static str {
+    let Some(raw) = initiator_url.filter(|s| !s.is_empty() && *s != "null") else {
+        return if resource_type == crate::browser_net::ResourceType::MainFrame {
+            "none"
+        } else {
+            "cross-site"
+        };
+    };
+    let Some(init_origin) = crate::origin::OriginValue::parse(raw) else {
+        return "cross-site";
+    };
+    let target_origin = crate::origin::OriginValue::from_url(target_url);
+    if target_origin.is_same_origin(&init_origin) {
+        "same-origin"
+    } else if target_origin.site().is_some() && target_origin.site() == init_origin.site() {
+        "same-site"
+    } else {
+        "cross-site"
+    }
+}

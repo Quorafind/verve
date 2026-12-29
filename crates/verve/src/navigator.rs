@@ -53,7 +53,7 @@ pub(crate) fn agent_of(context: &Context) -> String {
     set.unwrap_or_else(user_agent)
 }
 
-/// Puts `agent`, and the `appVersion` that follows from it, on `navigator`.
+/// Puts `agent`, its `appVersion`, and consistent `userAgentData` on `navigator`.
 fn set_agent(navigator: &JsObject, agent: &str, context: &mut Context) -> JsResult<()> {
     navigator.set(js_string!("userAgent"), js_text(agent), false, context)?;
     navigator.set(
@@ -62,7 +62,75 @@ fn set_agent(navigator: &JsObject, agent: &str, context: &mut Context) -> JsResu
         false,
         context,
     )?;
+    let data = client_hints(context, agent)?;
+    navigator.set(js_string!("userAgentData"), data, false, context)?;
     Ok(())
+}
+
+/// Parses brand entries `(brand, major_version)` and full Chromium version from `agent` so
+/// `navigator.userAgentData` stays strictly consistent with `navigator.userAgent`.
+fn parse_ua_hints(agent: &str) -> (Vec<(String, String)>, Vec<(String, String)>, String) {
+    let token_ver = |prefix: &str| -> Option<String> {
+        agent.split_whitespace().find_map(|tok| {
+            tok.strip_prefix(prefix)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let chrome_full = token_ver("Chrome/").unwrap_or_else(|| CHROME_VERSION.to_owned());
+    let chrome_major = chrome_full
+        .split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("142")
+        .to_owned();
+    let mut brands = vec![
+        ("Not)A;Brand".to_owned(), "8".to_owned()),
+        ("Chromium".to_owned(), chrome_major),
+    ];
+    let mut full_list = vec![
+        ("Not)A;Brand".to_owned(), "8.0.0.0".to_owned()),
+        ("Chromium".to_owned(), chrome_full.clone()),
+    ];
+    if let Some(verve_full) = token_ver("Verve/") {
+        let verve_major = verve_full
+            .split('.')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("0")
+            .to_owned();
+        brands.push(("Verve".to_owned(), verve_major));
+        full_list.push(("Verve".to_owned(), verve_full));
+    }
+    (brands, full_list, chrome_full)
+}
+
+/// Formats an RFC 9110 `Accept-Language` header value from the realm's `navigator.language`.
+pub(crate) fn accept_language(context: &mut Context) -> String {
+    let lang = crate::native::lazy_value(context, "navigator")
+        .and_then(|nav| nav.as_object())
+        .and_then(|nav| nav.get(js_string!("language"), context).ok())
+        .and_then(|val| val.as_string())
+        .map(|s| s.to_std_string_escaped())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 35
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .unwrap_or_else(|| "en-US".to_owned());
+    let primary = lang.replace('_', "-");
+    if let Some((base, _)) = primary.split_once('-') {
+        if base.eq_ignore_ascii_case("en") {
+            format!("{primary},{base};q=0.9")
+        } else {
+            format!("{primary},{base};q=0.9,en;q=0.8")
+        }
+    } else if primary.eq_ignore_ascii_case("en") {
+        "en-US,en;q=0.9".to_owned()
+    } else {
+        format!("{primary},en;q=0.8")
+    }
 }
 
 /// The user agent `navigator` answers from now on, whole. The realm's own record is replaced,
@@ -85,18 +153,22 @@ pub(crate) fn set_user_agent(context: &mut Context, agent: String) {
     let _ = set_agent(&navigator, &agent, context);
 }
 
-/// `navigator.userAgentData`: Chromium's client hints.
-fn client_hints(context: &mut Context) -> JsResult<JsObject> {
-    let major = CHROME_VERSION.split('.').next().unwrap_or("138");
+/// `navigator.userAgentData`: W3C User-Agent Client Hints derived from `agent`.
+fn client_hints(context: &mut Context, agent: &str) -> JsResult<JsObject> {
+    let (brand_pairs, full_pairs, ua_full) = parse_ua_hints(agent);
     let data = object(context);
-    let mut brands = Vec::new();
-    for (brand, version) in [("Not)A;Brand", "8"), ("Chromium", major)] {
-        let entry = object(context);
-        entry.set(js_string!("brand"), js_text(brand), false, context)?;
-        entry.set(js_string!("version"), js_text(version), false, context)?;
-        brands.push(entry.into());
-    }
-    let brands = array(context, brands);
+    let make_brands = |pairs: &[(String, String)], cx: &mut Context| -> JsResult<JsValue> {
+        let mut out = Vec::with_capacity(pairs.len());
+        for (brand, version) in pairs {
+            let entry = object(cx);
+            entry.set(js_string!("brand"), js_text(brand), false, cx)?;
+            entry.set(js_string!("version"), js_text(version), false, cx)?;
+            out.push(entry.into());
+        }
+        Ok(array(cx, out))
+    };
+    let brands = make_brands(&brand_pairs, context)?;
+    let full_list = make_brands(&full_pairs, context)?;
     data.set(js_string!("brands"), brands, false, context)?;
     data.set(js_string!("mobile"), false, false, context)?;
     let hint_platform = match std::env::consts::OS {
@@ -110,6 +182,13 @@ fn client_hints(context: &mut Context) -> JsResult<JsObject> {
         false,
         context,
     )?;
+    crate::native::hidden(
+        &data,
+        js_string!("__uaFullVersion"),
+        js_text(&ua_full),
+        context,
+    )?;
+    crate::native::hidden(&data, js_string!("__fullVersionList"), full_list, context)?;
     exports(
         context,
         &data,
@@ -127,12 +206,10 @@ fn client_hints(context: &mut Context) -> JsResult<JsObject> {
                 };
                 values.set(js_string!("architecture"), js_text(arch), false, cx)?;
                 values.set(js_string!("bitness"), js_text("64"), false, cx)?;
-                values.set(
-                    js_string!("uaFullVersion"),
-                    js_text(CHROME_VERSION),
-                    false,
-                    cx,
-                )?;
+                let full_ver = crate::native::get(this, "__uaFullVersion", cx)?;
+                values.set(js_string!("uaFullVersion"), full_ver, false, cx)?;
+                let full_list = crate::native::get(this, "__fullVersionList", cx)?;
+                values.set(js_string!("fullVersionList"), full_list, false, cx)?;
                 values.set(js_string!("platformVersion"), js_text(""), false, cx)?;
                 values.set(js_string!("model"), js_text(""), false, cx)?;
                 crate::native::settled(Ok(values.into()), cx)
@@ -181,7 +258,7 @@ fn make(context: &mut Context) -> JsResult<JsValue> {
     let languages = array(context, vec![js_text("en-US"), js_text("en")]);
     navigator.set(js_string!("languages"), languages, false, context)?;
 
-    let data = client_hints(context)?;
+    let data = client_hints(context, &agent)?;
     navigator.set(js_string!("userAgentData"), data, false, context)?;
     exports(
         context,

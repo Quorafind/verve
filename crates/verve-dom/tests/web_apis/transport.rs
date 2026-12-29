@@ -249,3 +249,76 @@ fn a_workers_requests_go_through_its_pages_transport_synchronous_ones_too() {
         assert_eq!(paths, ["/async", "/sync"]);
     });
 }
+
+#[test]
+fn page_requests_carry_fetch_metadata_and_bcp47_accept_language() {
+    on_page(|| {
+        let fake = Fake::new(|request| {
+            match request.url.path() {
+            "/index.html" => Answer::status(200)
+                .header("Content-Type", "text/html")
+                .chunk("<!doctype html><head><script>window.out = [];</script><link rel=stylesheet href='/s.css'><script src='/a.js'></script></head><body></body>"),
+            "/s.css" => Answer::status(200)
+                .header("Content-Type", "text/css")
+                .chunk("body { color: red; }"),
+            "/a.js" => Answer::status(200)
+                .header("Content-Type", "text/javascript")
+                .chunk("fetch('https://other.test/api').then(r => r.text()).then(t => { window.out = [t]; });"),
+            "/api" => Answer::status(200)
+                .header("Access-Control-Allow-Origin", "*")
+                .chunk("ok"),
+            _ => Answer::status(404),
+        }
+        });
+        let mut page = Page::new(Options {
+            url: "about:blank".to_owned(),
+            language: Some("zh-CN".to_owned()),
+            loader: Some(Box::new(ThroughFetch)),
+            ..Options::default()
+        });
+        page.runtime.set_permissions(verve::Permissions::all());
+        page.runtime
+            .set_transport(Some(Arc::clone(&fake) as Arc<dyn Transport>));
+        page.document
+            .navigate_initial(&mut page.runtime, "https://app.example/index.html");
+        page.eval("window.out = [];");
+        assert_eq!(outcome(&mut page, 1), ["ok"]);
+
+        let hdr = |path: &str, name: &str| -> String {
+            let reqs = fake.requests();
+            let req = reqs
+                .iter()
+                .find(|r| r.url.path() == path)
+                .unwrap_or_else(|| panic!("missing request for {path}"));
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+
+        assert_eq!(hdr("/index.html", "sec-fetch-dest"), "document");
+        assert_eq!(hdr("/index.html", "sec-fetch-mode"), "navigate");
+        assert_eq!(hdr("/index.html", "sec-fetch-site"), "none");
+        assert_eq!(hdr("/index.html", "sec-fetch-user"), "?1");
+        assert!(hdr("/index.html", "accept").contains("text/html"));
+        assert_eq!(
+            hdr("/index.html", "accept-language"),
+            "zh-CN,zh;q=0.9,en;q=0.8"
+        );
+
+        assert_eq!(hdr("/s.css", "sec-fetch-dest"), "style");
+        assert_eq!(hdr("/s.css", "sec-fetch-mode"), "no-cors");
+        assert_eq!(hdr("/s.css", "sec-fetch-site"), "same-origin");
+        assert!(hdr("/s.css", "accept").contains("text/css"));
+
+        assert_eq!(hdr("/a.js", "sec-fetch-dest"), "script");
+        assert_eq!(hdr("/a.js", "sec-fetch-mode"), "no-cors");
+        assert_eq!(hdr("/a.js", "sec-fetch-site"), "same-origin");
+
+        assert_eq!(hdr("/api", "sec-fetch-dest"), "empty");
+        assert_eq!(hdr("/api", "sec-fetch-mode"), "cors");
+        assert_eq!(hdr("/api", "sec-fetch-site"), "cross-site");
+        assert_eq!(hdr("/api", "accept-language"), "zh-CN,zh;q=0.9,en;q=0.8");
+    });
+}

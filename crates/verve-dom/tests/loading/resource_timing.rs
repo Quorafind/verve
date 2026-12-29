@@ -128,3 +128,106 @@ fn preload_consumed_as_a_stylesheet_is_counted_once() {
         );
     });
 }
+
+#[test]
+fn resource_timing_exposes_status_and_sizes_with_timing_allow_origin_guard() {
+    struct MultiOriginLoader;
+    impl Loader for MultiOriginLoader {
+        fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+            let url = request.url.clone();
+            let (status, mime, headers, body): (u16, &str, Vec<(String, String)>, &str) =
+                match (url.host_str(), url.path()) {
+                    (Some("a.test"), "/index.html") => (
+                        200,
+                        "text/html",
+                        vec![],
+                        "<!doctype html><head></head><body></body>",
+                    ),
+                    (Some("a.test"), "/same.js") => (
+                        200,
+                        "text/javascript",
+                        vec![("Content-Length".into(), "14".into())],
+                        "window.ok = 1;",
+                    ),
+                    (Some("b.test"), "/blocked.js") => (
+                        200,
+                        "text/javascript",
+                        vec![("Content-Length".into(), "14".into())],
+                        "window.x1 = 1;",
+                    ),
+                    (Some("b.test"), "/allowed.js") => (
+                        200,
+                        "text/javascript",
+                        vec![
+                            ("Content-Length".into(), "14".into()),
+                            ("Timing-Allow-Origin".into(), "*".into()),
+                        ],
+                        "window.x2 = 1;",
+                    ),
+                    _ => (404, "text/plain", vec![], "nope"),
+                };
+            done(LoadResult {
+                status,
+                url,
+                mime: Some(mime.to_owned()),
+                headers,
+                body: Ok(body.as_bytes().to_vec()),
+            });
+        }
+        fn handles(&self, scheme: &str) -> bool {
+            scheme == "https"
+        }
+    }
+
+    on_page(|| {
+        let mut page = Page::new(Options {
+            loader: Some(Box::new(MultiOriginLoader)),
+            ..Options::default()
+        });
+        page.document
+            .navigate_initial(&mut page.runtime, "https://a.test/index.html");
+        settle(&mut page);
+        page.eval(
+            r#"
+            performance.clearResourceTimings();
+            for (const src of [
+                'https://a.test/same.js',
+                'https://b.test/blocked.js',
+                'https://b.test/allowed.js',
+            ]) {
+                const s = document.createElement('script');
+                s.src = src;
+                document.head.appendChild(s);
+            }
+            "#,
+        );
+        settle(&mut page);
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const byName = (u) => performance.getEntriesByName(u, 'resource')[0];
+                    const same = byName('https://a.test/same.js');
+                    const blocked = byName('https://b.test/blocked.js');
+                    const allowed = byName('https://b.test/allowed.js');
+                    const json = same.toJSON();
+                    return [
+                        same.responseStatus,
+                        same.decodedBodySize,
+                        same.encodedBodySize,
+                        same.transferSize > same.encodedBodySize,
+                        same.secureConnectionStart >= same.startTime,
+                        json.responseStatus,
+                        blocked.responseStatus,
+                        blocked.decodedBodySize,
+                        blocked.transferSize,
+                        allowed.responseStatus,
+                        allowed.decodedBodySize,
+                    ].join('|');
+                })()
+                "#
+            ),
+            "200|14|14|true|true|200|0|0|0|200|14"
+        );
+    });
+}

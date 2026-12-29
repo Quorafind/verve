@@ -372,6 +372,40 @@ fn navigator_says_it_is_electrons_chromium() {
 }
 
 #[test]
+fn user_agent_data_stays_consistent_with_custom_verve_user_agent() {
+    let mut rt = Runtime::new();
+    rt.set_user_agent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Verve/0.2.1".to_owned(),
+    );
+    rt.eval(
+        r#"
+        globalThis.res = '';
+        const b = navigator.userAgentData.brands;
+        const chrome = b.find(x => x.brand === 'Chromium');
+        const verve = b.find(x => x.brand === 'Verve');
+        navigator.userAgentData.getHighEntropyValues(['uaFullVersion', 'fullVersionList']).then(h => {
+            const fullVerve = h.fullVersionList.find(x => x.brand === 'Verve');
+            res = [
+                chrome?.version,
+                verve?.version,
+                h.uaFullVersion,
+                fullVerve?.version,
+            ].join('|');
+        });
+        "#,
+    )
+    .expect("eval");
+    rt.run_microtasks();
+    let got = rt
+        .eval("res")
+        .expect("read")
+        .to_string(rt.context())
+        .expect("str")
+        .to_std_string_escaped();
+    assert_eq!(got, "142|0|142.0.0.0|0.2.1");
+}
+
+#[test]
 fn the_host_may_put_its_own_event_classes_in_place() {
     let log = run(
         r#"
